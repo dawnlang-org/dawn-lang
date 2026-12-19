@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ 8e5f8762ac631612 -->
+<!-- doc-check: translation-of docs/spec.md @ 0f1c82dd1a1b442f -->
 
 # Dawn Language Specification
 
@@ -4717,6 +4717,9 @@ two together; one module too many or too few fails it):
 - `std/net`: cooperative non-blocking networking and timers (`Fiber`, `Timer`, `Net`, and
   `with_reactor`) built on the native `epoll` reactor and `ctl` fibers; its design is in
   [`reactor-net-design.md`](reactor-net-design.md)
+- `std/domain`: share-nothing multi-core domains, off-heap atomic refc `SharedBytes`, and
+  `eventfd`-integrated MPMC channels (`Domain` effect and `with_domain_real`); its design
+  is in [`std-domain-design.md`](std-domain-design.md)
 
 `std/hamt` and `std/pvec` are **internal modules** — the representations
 of `Map`/`Set`/`List` (§11). They are bundled along with std and reference each other
