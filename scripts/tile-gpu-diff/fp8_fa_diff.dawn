@@ -1,0 +1,640 @@
+# Dual-path FP64 independent host oracle for GPU P0 N19 FP8 (F8E4M3FN) GQA / Causal FlashAttention.
+#
+# Reads kernel geometry strictly from the recorder's receipt (never copies plan
+# constants and never imports tileref or factory code). Decodes exact uploaded
+# F8E4M3FN bit patterns on the host and evaluates every case against TWO
+# independent FP64 host references:
+#   1. Oracle 1 (FP8 online P*256 simulation in FP64): computes S = (Q @ K^T) * qk_scale,
+#      FP64 softmax P, P_q = f8e4m3fn(P * 256.0) / 256.0, O = (P_q @ V) * v_scale / l.
+#      Enforces strict numerical tolerance, 0-ULP exact dyadic witness, zero NaN/Inf,
+#      0 sentinel corruption, read-only input invariance, and 2-launch bit-exact determinism.
+#   2. Oracle 2 (ideal unquantized FP64 attention): computes O_ideal = (P @ V) * v_scale / l
+#      and reports end-to-end quantization envelope (ideal-err), proving the 256x exponent
+#      shift preserves sub-1e-3 attention weights that would otherwise underflow in E4M3.
+use std/io
+use std/gpu
+use std/gpu.{Gpu, with_gpu_real}
+use std/narrow
+use std/float.{INFINITY}
+use std/list
+use std/map
+use std/math
+use std/fmt
+use std/str
+
+const SENT_ROWS: Int = 64
+const POISON_ELEMS: Int = 4096
+const OUT_SENTINEL: Float = -1280.0
+const LN2: Float = 0.6931471805599453
+
+fn require(ok: Bool, why: String) -> Unit = if not ok { panic("fp8_fa corpus: ${why}") }
+fn fill(n: Int, v: Float) -> List[Float] = list.map(range(0, n), _i => v)
+fn imax(a: Int, b: Int) -> Int = if a > b { a } else { b }
+fn imin(a: Int, b: Int) -> Int = if a < b { a } else { b }
+fn ceil_div(a: Int, b: Int) -> Int = (a + b - 1) / b
+fn is_finite(x: Float) -> Bool = x == x && x != INFINITY && x != 0.0 - INFINITY
+fn fabs(x: Float) -> Float = if x < 0.0 { 0.0 - x } else { x }
+
+fn q_e4m3(x: Float) -> Float = narrow.round_f8e4m3fn(x)
+fn q_f32(x: Float) -> Float = narrow.round_f32(x)
+fn e4m3_nan() -> Float = narrow.f8e4m3fn_of_bits(0x7F)
+
+fn q_out_bits(dt: String, x: Float) -> Int =
+  if dt == "bf16" { narrow.bf16_bits(narrow.round_bf16(x)) }
+  else if dt == "f16" { narrow.f16_bits(narrow.round_f16(x)) }
+  else { narrow.f32_bits(narrow.round_f32(x)) }
+
+fn sent_rows_for(bhq: Int, seq_q: Int, bm: Int) -> Int = {
+  let padded_seq = ceil_div(seq_q, bm) * bm
+  let extra = bhq * (padded_seq - seq_q)
+  imax(SENT_ROWS, extra + SENT_ROWS)
+}
+
+fn hash_u16(seed: Int, a: Int, b: Int) -> Int = {
+  let h0 = ((a + 1) * 1103515245 + (b + 3) * 2654435761 + seed) & 0x7FFFFFFF
+  ((h0 >> 7) ^ (h0 * 1597334677)) & 0xFFFF
+}
+
+fn hash_e4m3(seed: Int, a: Int, b: Int, amp: Float) -> Float = {
+  let u = to_float(hash_u16(seed, a, b)) / 32768.0 - 1.0
+  q_e4m3(u * amp)
+}
+
+fn dyadic_v(kvh: Int, col: Int) -> Float = {
+  let sgn = if kvh % 2 == 0 { 1.0 } else { 0.0 - 1.0 }
+  let mag = match (col + kvh) % 4 {
+    0 -> 0.25
+    1 -> 0.5
+    2 -> 1.0
+    _ -> 1.5
+  }
+  q_e4m3(sgn * mag)
+}
+
+type Plan = {
+  cubin: String,
+  id: String,
+  batch: Int,
+  hq: Int,
+  hkv: Int,
+  seq_q: Int,
+  cap_kv: Int,
+  d: Int,
+  causal: Bool,
+  bm: Int,
+  bn: Int,
+  pv_promote: Bool,
+  out_dt: String,
+}
+
+type Verdict = {
+  ok: Bool,
+  diff: Int,
+  sent_bad: Int,
+  nonfin: Int,
+  max_err: Float,
+  ideal_err: Float,
+  tol: Float,
+  max_ratio: Float,
+  detail: String,
+}
+
+fn run_device(p: Plan, q_in: List[Float], k_in: List[Float], v_in: List[Float],
+  descales: List[Float], kv_len: Int, sent_rows: Int, repeat_det: Bool) -> Result[(List[Float], List[Float], List[Float], List[Float], List[Float], Bool), ForeignError] !Gpu = {
+  let bhq = p.batch * p.hq
+  let out_elems = bhq * p.seq_q * p.d
+  let sent_elems = sent_rows * p.d
+  let q_full = q_in ++ fill(POISON_ELEMS, e4m3_nan())
+  let k_full = k_in ++ fill(POISON_ELEMS, e4m3_nan())
+  let v_full = v_in ++ fill(POISON_ELEMS, e4m3_nan())
+  let ds_full = descales ++ fill(64, 0.0 - 999.0)
+  let o_init = fill(out_elems + sent_elems, OUT_SENTINEL)
+  let hq_b = gpu.gpu_alloc("f8E4M3FN", len(q_full))?
+  let hk_b = gpu.gpu_alloc("f8E4M3FN", len(k_full))?
+  let hv_b = gpu.gpu_alloc("f8E4M3FN", len(v_full))?
+  let ho_b = gpu.gpu_alloc(p.out_dt, len(o_init))?
+  let hd_b = gpu.gpu_alloc("f32", len(ds_full))?
+  let release = () => {
+    let _ = gpu.gpu_free(hq_b)
+    let _ = gpu.gpu_free(hk_b)
+    let _ = gpu.gpu_free(hv_b)
+    let _ = gpu.gpu_free(ho_b)
+    let _ = gpu.gpu_free(hd_b)
+  }
+  let res: Result[(List[Float], List[Float], List[Float], List[Float], List[Float], Bool), ForeignError] = {
+    gpu.gpu_copy_from_host(hq_b, gpu.encode_floats("f8E4M3FN", q_full))?
+    gpu.gpu_copy_from_host(hk_b, gpu.encode_floats("f8E4M3FN", k_full))?
+    gpu.gpu_copy_from_host(hv_b, gpu.encode_floats("f8E4M3FN", v_full))?
+    gpu.gpu_copy_from_host(ho_b, gpu.encode_floats(p.out_dt, o_init))?
+    gpu.gpu_copy_from_host(hd_b, gpu.encode_floats("f32", ds_full))?
+    let gx = ceil_div(p.seq_q, p.bm)
+    let gy = 1
+    let gz = bhq
+    let args = [gpu.Buffer(hq_b), gpu.Buffer(hk_b), gpu.Buffer(hv_b), gpu.Buffer(ho_b), gpu.Buffer(hd_b), gpu.Word("i32", kv_len)]
+    gpu.gpu_launch(p.id, gx, gy, gz, args)?
+    gpu.gpu_sync()?
+    let raw_o1 = gpu.gpu_copy_to_host(ho_b)?
+    let dec_o1 = gpu.decode_floats(p.out_dt, raw_o1)
+    var det_ok = true
+    if repeat_det {
+      gpu.gpu_copy_from_host(ho_b, gpu.encode_floats(p.out_dt, o_init))?
+      gpu.gpu_launch(p.id, gx, gy, gz, args)?
+      gpu.gpu_sync()?
+      let raw_o2 = gpu.gpu_copy_to_host(ho_b)?
+      if raw_o1 != raw_o2 { det_ok = false }
+    }
+    let dec_q = gpu.decode_floats("f8E4M3FN", gpu.gpu_copy_to_host(hq_b)?)
+    let dec_k = gpu.decode_floats("f8E4M3FN", gpu.gpu_copy_to_host(hk_b)?)
+    let dec_v = gpu.decode_floats("f8E4M3FN", gpu.gpu_copy_to_host(hv_b)?)
+    let dec_d = gpu.decode_floats("f32", gpu.gpu_copy_to_host(hd_b)?)
+    Ok((dec_o1, dec_q, dec_k, dec_v, dec_d, det_ok))
+  }
+  release()
+  res
+}
+
+fn check_readonly_e4m3(orig: List[Float], back: List[Float]) -> Int = {
+  var bad = 0
+  let n = len(orig)
+  for i in range(0, n) {
+    let a = orig[i]
+    let b = back[i]
+    let a_nan = a != a
+    let b_nan = b != b
+    if a_nan != b_nan { bad = bad + 1 }
+    else if not a_nan && narrow.f8e4m3fn_bits(narrow.round_f8e4m3fn(a)) != narrow.f8e4m3fn_bits(narrow.round_f8e4m3fn(b)) { bad = bad + 1 }
+  }
+  bad
+}
+
+fn check_readonly_f32(orig: List[Float], back: List[Float]) -> Int = {
+  var bad = 0
+  let n = len(orig)
+  for i in range(0, n) {
+    if narrow.f32_bits(q_f32(orig[i])) != narrow.f32_bits(q_f32(back[i])) { bad = bad + 1 }
+  }
+  bad
+}
+
+fn dual_oracle_row(p: Plan, q_in: List[Float], k_in: List[Float], v_in: List[Float],
+  qk_scale: Float, v_scale: Float, kv_len: Int, bh: Int, qi: Int) -> (List[Float], List[Float]) = {
+  let group = p.hq / p.hkv
+  let kvh = bh / group
+  let d = p.d
+  let q_off = (bh * p.seq_q + qi) * d
+  let k_head_off = kvh * p.cap_kv * d
+  let limit = if p.causal { imin(qi + kv_len - p.seq_q, kv_len - 1) } else { kv_len - 1 }
+  var scores: List[Float] = []
+  var m = 0.0 - INFINITY
+  for ki in range(0, limit + 1) {
+    let k_off = k_head_off + ki * d
+    var dot = 0.0
+    for di in range(0, d) {
+      dot = dot + q_in[q_off + di] * k_in[k_off + di]
+    }
+    let s = dot * qk_scale
+    scores = scores ++ [s]
+    if s > m { m = s }
+  }
+  var p_ideal: List[Float] = []
+  var p_fp8: List[Float] = []
+  var l = 0.0
+  for ki in range(0, limit + 1) {
+    let pv = math.exp(scores[ki] - m)
+    l = l + pv
+    p_ideal = p_ideal ++ [pv]
+    p_fp8 = p_fp8 ++ [q_e4m3(pv * 256.0) / 256.0]
+  }
+  var o_fp8: List[Float] = []
+  var o_ideal: List[Float] = []
+  for di in range(0, d) {
+    var acc_fp8 = 0.0
+    var acc_id = 0.0
+    for ki in range(0, limit + 1) {
+      let vv = v_in[k_head_off + ki * d + di]
+      acc_fp8 = acc_fp8 + p_fp8[ki] * vv
+      acc_id = acc_id + p_ideal[ki] * vv
+    }
+    o_fp8 = o_fp8 ++ [(acc_fp8 / l) * v_scale]
+    o_ideal = o_ideal ++ [(acc_id / l) * v_scale]
+  }
+  (o_fp8, o_ideal)
+}
+
+fn evaluate_case(p: Plan, case_name: String, q_in: List[Float], k_in: List[Float], v_in: List[Float],
+  descales: List[Float], kv_len: Int, abs_tol: Float, rel_tol: Float, exact_0ulp: Bool,
+  repeat_det: Bool, row_stride: Int) -> Result[Verdict, ForeignError] !Gpu = {
+  let bhq = p.batch * p.hq
+  let d = p.d
+  let out_elems = bhq * p.seq_q * d
+  let sent_rows = sent_rows_for(bhq, p.seq_q, p.bm)
+  let (got_o, back_q, back_k, back_v, back_d, det_ok) = run_device(p, q_in, k_in, v_in, descales, kv_len, sent_rows, repeat_det)?
+
+  var sent_bad = 0
+  let sent_bits = q_out_bits(p.out_dt, OUT_SENTINEL)
+  for idx in range(out_elems, out_elems + sent_rows * d) {
+    if q_out_bits(p.out_dt, got_o[idx]) != sent_bits { sent_bad = sent_bad + 1 }
+  }
+  let ro_bad = check_readonly_e4m3(q_in, back_q) +
+    check_readonly_e4m3(k_in, back_k) +
+    check_readonly_e4m3(v_in, back_v) +
+    check_readonly_f32(descales, back_d)
+
+  var nonfin = 0
+  for idx in range(0, out_elems) {
+    if not is_finite(got_o[idx]) { nonfin = nonfin + 1 }
+  }
+
+  var diff = 0
+  var max_err = 0.0
+  var ideal_err = 0.0
+  var max_ratio = 0.0
+  var worst_detail = ""
+  for bh in range(0, bhq) {
+    let qk_sc = q_f32(descales[bh * 2])
+    let v_sc = q_f32(descales[bh * 2 + 1])
+    var qi = 0
+    while qi < p.seq_q {
+      let (ref_fp8, ref_id) = dual_oracle_row(p, q_in, k_in, v_in, qk_sc, v_sc, kv_len, bh, qi)
+      let row_off = (bh * p.seq_q + qi) * d
+      for di in range(0, d) {
+        let gv = got_o[row_off + di]
+        let rv = ref_fp8[di]
+        let iv = ref_id[di]
+        let err = fabs(gv - rv)
+        let ierr = fabs(gv - iv)
+        if err > max_err { max_err = err }
+        if ierr > ideal_err { ideal_err = ierr }
+        let allow = if exact_0ulp { 0.0 } else {
+          let r = fabs(rv) * rel_tol
+          if r > abs_tol { r } else { abs_tol }
+        }
+        let ratio = if allow > 0.0 { err / allow } else if err == 0.0 { 0.0 } else { 999.0 }
+        if ratio > max_ratio { max_ratio = ratio }
+        let bad_here = if exact_0ulp { q_out_bits(p.out_dt, gv) != q_out_bits(p.out_dt, rv) } else { err > allow || not is_finite(gv) }
+        if bad_here {
+          if diff == 0 {
+            worst_detail = "bh=${bh},q=${qi},d=${di} got=${gv} ref=${rv} ideal=${iv} err=${err} allow=${allow}"
+          }
+          diff = diff + 1
+        }
+      }
+      if qi == p.seq_q - 1 { qi = p.seq_q }
+      else {
+        let nxt = qi + row_stride
+        qi = if nxt >= p.seq_q { p.seq_q - 1 } else { nxt }
+      }
+    }
+  }
+  var det_msg = ""
+  if not det_ok { det_msg = " non-deterministic-2launch" }
+  if ro_bad > 0 { det_msg = "${det_msg} readonly-mutated=${ro_bad}" }
+  let ok = diff == 0 && sent_bad == 0 && nonfin == 0 && ro_bad == 0 && det_ok
+  Ok(Verdict {
+    ok = ok,
+    diff = diff,
+    sent_bad = sent_bad,
+    nonfin = nonfin,
+    max_err = max_err,
+    ideal_err = ideal_err,
+    tol = abs_tol,
+    max_ratio = max_ratio,
+    detail = "${worst_detail}${det_msg}",
+  })
+}
+
+fn gen_e1_unit(p: Plan) -> (List[Float], List[Float], List[Float], List[Float]) = {
+  let bhq = p.batch * p.hq
+  let bhkv = p.batch * p.hkv
+  let q_in = fill(bhq * p.seq_q * p.d, 0.0)
+  let k_in = fill(bhkv * p.cap_kv * p.d, 1.0)
+  var v_in: List[Float] = []
+  for kvh in range(0, bhkv) {
+    for _ki in range(0, p.cap_kv) {
+      for di in range(0, p.d) {
+        v_in = v_in ++ [dyadic_v(kvh, di)]
+      }
+    }
+  }
+  var ds: List[Float] = []
+  for _bh in range(0, bhq) { ds = ds ++ [1.0, 1.0] }
+  (q_in, k_in, v_in, ds)
+}
+
+fn gen_random_case(p: Plan, seed: Int, kv_len: Int, distinct_descales: Bool,
+  rising_peak: Bool, poison_suffix: Bool) -> (List[Float], List[Float], List[Float], List[Float]) = {
+  let bhq = p.batch * p.hq
+  let bhkv = p.batch * p.hkv
+  let d = p.d
+  var q_in: List[Float] = []
+  for bh in range(0, bhq) {
+    for qi in range(0, p.seq_q) {
+      for di in range(0, d) {
+        let v = if rising_peak && di == 0 { 1.0 }
+        else if rising_peak && di == 1 { 0.5 }
+        else { hash_e4m3(seed + bh * 17, qi, di, 0.75) }
+        q_in = q_in ++ [v]
+      }
+    }
+  }
+  var k_in: List[Float] = []
+  var v_in: List[Float] = []
+  for kvh in range(0, bhkv) {
+    let head_bias = if kvh % 2 == 0 { 0.5 } else { 0.0 - 0.5 }
+    for ki in range(0, p.cap_kv) {
+      let is_tail = ki >= kv_len
+      for di in range(0, d) {
+        let kv = if is_tail && poison_suffix { e4m3_nan() }
+        else if is_tail { 16.0 }
+        else if rising_peak && di == 0 {
+          if ki >= p.bn { 4.0 } else { 0.0 }
+        }
+        else if rising_peak && di == 1 {
+          if ki >= p.bn { 2.0 } else { 0.0 }
+        }
+        else { q_e4m3(hash_e4m3(seed + 101 + kvh * 29, ki, di, 0.75) + (if di == 0 { head_bias } else { 0.0 })) }
+        let vv = if is_tail && poison_suffix { e4m3_nan() }
+        else if is_tail { 0.0 - 16.0 }
+        else if rising_peak && ki >= p.bn {
+          q_e4m3((0.0 - 1.5) * dyadic_v(kvh, di))
+        }
+        else { q_e4m3(hash_e4m3(seed + 211 + kvh * 37, ki, di, 1.25) + head_bias) }
+        k_in = k_in ++ [kv]
+        v_in = v_in ++ [vv]
+      }
+    }
+  }
+  var ds: List[Float] = []
+  for bh in range(0, bhq) {
+    if distinct_descales {
+      let qk_sc = match bh % 4 {
+        0 -> 0.25
+        1 -> 0.5
+        2 -> 0.125
+        _ -> 0.375
+      }
+      let v_sc = match bh % 4 {
+        0 -> 1.5
+        1 -> 0.5
+        2 -> 2.0
+        _ -> 0.75
+      }
+      ds = ds ++ [qk_sc, v_sc]
+    } else {
+      ds = ds ++ [0.25, 1.0]
+    }
+  }
+  (q_in, k_in, v_in, ds)
+}
+
+fn gen_e4_longk(p: Plan) -> (List[Float], List[Float], List[Float], List[Float]) = {
+  let bhq = p.batch * p.hq
+  let bhkv = p.batch * p.hkv
+  let d = p.d
+  var q_in: List[Float] = []
+  for bh in range(0, bhq) {
+    for qi in range(0, p.seq_q) {
+      for di in range(0, d) {
+        let v = if di == 0 { 1.0 } else if di == 1 { 0.5 } else { 0.0 }
+        q_in = q_in ++ [v]
+      }
+    }
+  }
+  var k_in: List[Float] = []
+  var v_in: List[Float] = []
+  for kvh in range(0, bhkv) {
+    for ki in range(0, p.cap_kv) {
+      let last_blk = ki >= p.cap_kv - 128
+      let first_blk = ki < 128
+      for di in range(0, d) {
+        let kv = if di == 0 {
+          if last_blk { 4.0 } else if first_blk { 1.0 } else { 0.0 }
+        } else if di == 1 {
+          if kvh == 0 { 0.5 } else { 0.0 - 0.5 }
+        } else { 0.0 }
+        let vv = if last_blk { q_e4m3(0.0 - 1.5 * dyadic_v(kvh, di)) }
+        else if first_blk { q_e4m3(2.0 * dyadic_v(kvh, di)) }
+        else { q_e4m3(0.125 * dyadic_v(kvh, di)) }
+        k_in = k_in ++ [kv]
+        v_in = v_in ++ [vv]
+      }
+    }
+  }
+  var ds: List[Float] = []
+  for bh in range(0, bhq) {
+    let qk_sc = if bh % 2 == 0 { 0.5 } else { 0.75 }
+    let v_sc = if bh % 2 == 0 { 1.0 } else { 1.5 }
+    ds = ds ++ [qk_sc, v_sc]
+  }
+  (q_in, k_in, v_in, ds)
+}
+
+fn gen_e5_small_prob(p: Plan) -> (List[Float], List[Float], List[Float], List[Float]) = {
+  # Key 0 has raw dot = +11.0 (with qk_scale = LN2 -> score_log2 = +11.0, V = 0).
+  # Keys 1..63 have raw dot = 0.0 (score_log2 = 0.0 -> P = 2^-11 = 4.88e-4, V = +32.0).
+  # Keys 64..127 have raw dot = -16.0 (P = 2^-27 ~ 0).
+  # With P * 256.0: P_q = 2^-11 * 256 = 0.125 (EXACT normal in F8E4M3FN!), O ~ +0.955.
+  # Without * 256.0: 2^-11 < 2^-10 underflows to 0.0 in F8E4M3FN, O = 0.0!
+  let bhq = p.batch * p.hq
+  let bhkv = p.batch * p.hkv
+  let d = p.d
+  var q_in: List[Float] = []
+  for _bh in range(0, bhq) {
+    for _qi in range(0, p.seq_q) {
+      for di in range(0, d) {
+        q_in = q_in ++ [if di == 0 { 1.0 } else { 0.0 }]
+      }
+    }
+  }
+  var k_in: List[Float] = []
+  var v_in: List[Float] = []
+  for kvh in range(0, bhkv) {
+    for ki in range(0, p.cap_kv) {
+      let kv0 = if ki == 0 { 11.0 } else if ki < 64 { 0.0 } else { 0.0 - 16.0 }
+      let vval = if ki == 0 { 0.0 } else if ki < 64 { if kvh % 2 == 0 { 32.0 } else { 0.0 - 32.0 } } else { 0.0 }
+      for di in range(0, d) {
+        k_in = k_in ++ [if di == 0 { kv0 } else { 0.0 }]
+        v_in = v_in ++ [if di % 2 == 0 { vval } else { vval * 0.5 }]
+      }
+    }
+  }
+  var ds: List[Float] = []
+  for _bh in range(0, bhq) { ds = ds ++ [LN2, 1.0] }
+  (q_in, k_in, v_in, ds)
+}
+
+fn split_ws(line: String) -> List[String] = {
+  let parts = str.split(str.trim(line), " ")
+  list.filter(parts, s => len(s) > 0)
+}
+
+fn split_lines(s: String) -> List[String] =
+  str.split(s, "\n")
+
+fn parse_int(s: String) -> Int = match fmt.parse_int(s) {
+  Some(n) -> n
+  None -> panic("fp8_fa corpus: bad int `${s}`")
+}
+
+fn parse_receipt(dir: String, receipt_path: String) -> List[Plan] !io = {
+  let text = match io.with_fs_real(() => io.read_file(receipt_path)) {
+    Ok(s) -> s
+    Err(e) -> panic("fp8_fa corpus: cannot read receipt `${receipt_path}`: ${e}")
+  }
+  var plans: List[Plan] = []
+  for raw in split_lines(text) {
+    let cols = split_ws(raw)
+    if len(cols) == 12 && cols[0] == "case" {
+      let id = cols[1]
+      plans = plans ++ [Plan {
+        cubin = "${dir}/${id}.cubin",
+        id = id,
+        batch = parse_int(cols[2]),
+        hq = parse_int(cols[3]),
+        hkv = parse_int(cols[4]),
+        seq_q = parse_int(cols[5]),
+        cap_kv = parse_int(cols[6]),
+        d = parse_int(cols[7]),
+        causal = parse_int(cols[8]) != 0,
+        bm = parse_int(cols[9]),
+        bn = parse_int(cols[10]),
+        pv_promote = parse_int(cols[11]) != 0,
+        out_dt = "f32",
+      }]
+    } else if len(cols) == 13 && cols[0] == "case" {
+      let id = cols[1]
+      plans = plans ++ [Plan {
+        cubin = "${dir}/${id}.cubin",
+        id = id,
+        batch = parse_int(cols[2]),
+        hq = parse_int(cols[3]),
+        hkv = parse_int(cols[4]),
+        seq_q = parse_int(cols[5]),
+        cap_kv = parse_int(cols[6]),
+        d = parse_int(cols[7]),
+        causal = parse_int(cols[8]) != 0,
+        bm = parse_int(cols[9]),
+        bn = parse_int(cols[10]),
+        pv_promote = parse_int(cols[11]) != 0,
+        out_dt = cols[12],
+      }]
+    }
+  }
+  require(len(plans) == 9, "expected 9 cases in receipt, got ${len(plans)}")
+  plans
+}
+
+fn report(p: Plan, case_name: String, v: Verdict) -> Unit !io = {
+  let tag = if v.ok { "PASS" } else { "FAIL" }
+  println("${tag} fp8_fa ${p.id} ${case_name} different=${v.diff} sentinel=${v.sent_bad} nonfinite=${v.nonfin} max-error=${v.max_err} ideal-err=${v.ideal_err} tol=${v.tol} ratio=${v.max_ratio} ${v.detail}")
+}
+
+fn exec_case(p: Plan, cname: String, q: List[Float], k: List[Float], v: List[Float], ds: List[Float],
+  kvl: Int, atol: Float, rtol: Float, exact0: Bool, det: Bool, stride: Int) -> Bool !(Gpu | io) = {
+  match evaluate_case(p, cname, q, k, v, ds, kvl, atol, rtol, exact0, det, stride) {
+    Ok(vd) -> {
+      report(p, cname, vd)
+      vd.ok
+    }
+    Err(e) -> {
+      println("FAIL fp8_fa ${p.id} ${cname} gpu-error=${e.message}")
+      false
+    }
+  }
+}
+
+fn lookup_plan(by_id: Map[String, Plan], id: String) -> Plan = match map.get(by_id, id) {
+  Some(p) -> p
+  None -> panic("fp8_fa corpus: missing case `${id}`")
+}
+
+fn run_all(arch: String, plans: List[Plan]) -> Bool !io = {
+  var m_plans: Map[String, Plan] = map.empty()
+  var kernels: Map[String, Bytes] = map.empty()
+  for p in plans {
+    m_plans = map.insert(m_plans, p.id, p)
+    let bytes = io.with_fs_real(() => match io.read_bytes(p.cubin) {
+      Ok(b) -> b
+      Err(e) -> panic("fp8_fa corpus: cannot read `${p.cubin}`: ${e}")
+    })
+    kernels = map.insert(kernels, p.id, bytes)
+  }
+  let by_id = m_plans
+  let (pass_cnt, total_cnt) = with_gpu_real(kernels, () => {
+    var pass = 0
+    var tot = 0
+
+    # 1. E1 exact 0-ULP unit-scale dyadic witness + 2-launch determinism
+    let p1 = lookup_plan(by_id, "f_mha_d64_f32")
+    let (q1, k1, v1, d1) = gen_e1_unit(p1)
+    if exec_case(p1, "e1-unit-scale", q1, k1, v1, d1, 64, 0.0, 0.0, true, true, 1) { pass = pass + 1 }
+    tot = tot + 1
+
+    # 2. E2 distinct per-head descales on MHA d=64 F32
+    let (q2, k2, v2, d2) = gen_random_case(p1, 1007, 64, true, false, false)
+    if exec_case(p1, "e2-per-head-scales", q2, k2, v2, d2, 64, 5.0e-3, 1.5e-2, false, false, 4) { pass = pass + 1 }
+    tot = tot + 1
+
+    # 3. GQA d=128 BF16 non-causal
+    let p3 = lookup_plan(by_id, "f_gqa_d128_bf16")
+    let (q3, k3, v3, d3) = gen_random_case(p3, 2011, 128, true, false, false)
+    if exec_case(p3, "gqa-d128-bf16", q3, k3, v3, d3, 128, 3.5e-2, 4.0e-2, false, false, 8) { pass = pass + 1 }
+    tot = tot + 1
+
+    # 4. Causal GQA d=128 BF16 rectangular kv_len=193 < cap_kv=256 (rising peak across blocks + causal align)
+    let p4 = lookup_plan(by_id, "f_causal_d128_bf16")
+    let (q4, k4, v4, d4) = gen_random_case(p4, 3019, 193, true, true, false)
+    if exec_case(p4, "causal-gqa-d128", q4, k4, v4, d4, 193, 4.5e-2, 5.0e-2, false, false, 8) { pass = pass + 1 }
+    tot = tot + 1
+
+    # 5. Square causal seq_q == kv_len == cap_kv == 128 (causal-mask RED, wrong-causal-align GREEN)
+    let p5 = lookup_plan(by_id, "f_causal_sq_eq_kv")
+    let (q5, k5, v5, d5) = gen_random_case(p5, 4027, 128, true, false, false)
+    if exec_case(p5, "causal-sq-eq-kv", q5, k5, v5, d5, 128, 1.5e-2, 2.0e-2, false, false, 8) { pass = pass + 1 }
+    tot = tot + 1
+
+    # 6. Non-aligned tail seq_q=71, kv_len=117 < cap_kv=135, g=3, 0x7F NaN suffix poison
+    let p6 = lookup_plan(by_id, "f_tail_g3_f32")
+    let (q6, k6, v6, d6) = gen_random_case(p6, 5039, 117, true, false, true)
+    if exec_case(p6, "tail-g3-poison", q6, k6, v6, d6, 117, 1.0e-2, 2.0e-2, false, false, 7) { pass = pass + 1 }
+    tot = tot + 1
+
+    # 7. MQA hkv=1 causal F16 output library control, kv_len=103
+    let p7 = lookup_plan(by_id, "f_mqa_d64_f16")
+    let (q7, k7, v7, d7) = gen_random_case(p7, 6043, 103, true, false, false)
+    if exec_case(p7, "mqa-causal-f16", q7, k7, v7, d7, 103, 1.5e-2, 2.5e-2, false, false, 8) { pass = pass + 1 }
+    tot = tot + 1
+
+    # 8. E4 Hopper 14-bit WGMMA truncation + multi-block online alpha probe (cap_kv=2048)
+    let p8 = lookup_plan(by_id, "f_longk_hopper14")
+    let (q8, k8, v8, d8) = gen_e4_longk(p8)
+    if exec_case(p8, "e4-hopper14-longk", q8, k8, v8, d8, 2048, 5.0e-3, 1.0e-2, false, false, 16) { pass = pass + 1 }
+    tot = tot + 1
+
+    # 9. Decode seq_q=1, kv_len=193 < cap_kv=256 + 0x7F NaN suffix poison + 2-launch determinism
+    let p9 = lookup_plan(by_id, "f_decode_sq1_bf16")
+    let (q9, k9, v9, d9) = gen_random_case(p9, 7057, 193, true, true, true)
+    if exec_case(p9, "decode-sq1-kv193", q9, k9, v9, d9, 193, 4.5e-2, 5.0e-2, false, true, 1) { pass = pass + 1 }
+    tot = tot + 1
+
+    # 10. E5 small-probability P*256 underflow witness (P = 2^-11 -> 0.125 exact normal in E4M3)
+    let p10 = lookup_plan(by_id, "f_small_prob_p256")
+    let (q10, k10, v10, d10) = gen_e5_small_prob(p10)
+    if exec_case(p10, "e5-small-prob-p256", q10, k10, v10, d10, 128, 2.0e-3, 5.0e-3, false, false, 16) { pass = pass + 1 }
+    tot = tot + 1
+
+    (pass, tot)
+  })
+  println("tiers ${pass_cnt}/${total_cnt} arch=${arch}")
+  pass_cnt == total_cnt
+}
+
+pub fn main() -> Unit !io = io.with_exit_real(() => match args() {
+  [arch, dir, receipt] -> {
+    let plans = parse_receipt(dir, receipt)
+    let ok = run_all(arch, plans)
+    println("tile-gpu-diff: ${if ok { "pass" } else { "fail" }}")
+    if not ok { io.exit(1) }
+  }
+  _ -> panic("usage: fp8_fa_diff <arch> <dir> <receipt>")
+})

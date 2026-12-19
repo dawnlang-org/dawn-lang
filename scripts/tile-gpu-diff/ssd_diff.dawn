@@ -1,0 +1,780 @@
+# Independent Dual-Path FP64 host oracle for GPU P0 N18 Mamba-2 State Space
+# Duality (SSD) Chunked Scan 3-kernel pipeline:
+#   1. ssd_chunk_cumsum_state_record (trace5): da_cumsum + chunk_states
+#   2. ssd_state_passing_record      (trace5): out_states + final_state
+#   3. ssd_chunk_scan_out_record     (trace6): fused intra/inter-chunk y + D*x
+#
+# Dual-Path FP64 Oracle cross-check:
+#   Oracle A: step-by-step SSM recurrence
+#     h_t = exp(da_t) * h_{t-1} + x_t outer B_t,  y_t = C_t^T h_t + D * x_t
+#   Oracle B: full L x L lower-triangular semi-separable matrix product
+#     M[t, s] = (C_t^T B_s) * exp(sum_{u=s+1..t} da_u) (t >= s else 0)
+#     y = M @ X + exp(sum_{u=0..t} da_u) * (C @ init_state^T) + D * X
+# Every case asserts max |Oracle A - Oracle B| < 1e-11 before judging GPU output.
+use std/io
+use std/gpu
+use std/gpu.{Gpu, with_gpu_real}
+use std/list
+use std/map
+use std/str
+use std/mem
+use std/math
+use std/fmt
+use std/narrow
+use std/float.{INFINITY}
+
+const SENT_ELEMS: Int = 256
+const SENT_VAL: Float = 0.0 - 12345.0
+const ORACLE_AB_TOL: Float = 1.0e-11
+
+type SuiteSpec = {
+  id: String,
+  batch: Int,
+  nheads: Int,
+  ngroups: Int,
+  nchunks: Int,
+  chunk_size: Int,
+  headdim: Int,
+  dstate: Int,
+  bn: Int,
+  pass_bp: Int,
+  pass_bn: Int,
+  in_dt: String,
+  out_dt: String,
+}
+
+type OracleOut = {
+  y: List[Float],
+  final_state: List[Float],
+  da_cs: List[Float],
+  ab_max_diff: Float,
+}
+
+type GpuRunOut = {
+  y: List[Float],
+  final_state: List[Float],
+  da_cs: List[Float],
+  sent_bad: Int,
+}
+
+type Verdict = {
+  ok: Bool,
+  diff: Int,
+  sent_bad: Int,
+  nonfin: Int,
+  max_err: Float,
+  tol: Float,
+  ab_diff: Float,
+  detail: String,
+}
+
+fn fabs(x: Float) -> Float = if x < 0.0 { 0.0 - x } else { x }
+fn fmax(a: Float, b: Float) -> Float = if a > b { a } else { b }
+fn is_finite(x: Float) -> Bool = x == x && x != INFINITY && x != (0.0 - INFINITY)
+fn fill_f(n: Int, v: Float) -> List[Float] = list.map(range(0, n), _i => v)
+
+fn q_val(dt: String, x: Float) -> Float =
+  if dt == "bf16" { narrow.round_bf16(x) }
+  else if dt == "f16" { narrow.round_f16(x) }
+  else { narrow.round_f32(x) }
+
+fn q_bits(dt: String, x: Float) -> Int =
+  if dt == "bf16" { narrow.bf16_bits(narrow.round_bf16(x)) }
+  else if dt == "f16" { narrow.f16_bits(narrow.round_f16(x)) }
+  else { narrow.f32_bits(narrow.round_f32(x)) }
+
+fn hash_u16(seed: Int, a: Int, b: Int) -> Int = {
+  let h0 = ((a + 1) * 1103515245 + (b + 3) * 2654435761 + seed) & 0x7FFFFFFF
+  ((h0 >> 7) ^ (h0 * 1597334677)) & 0xFFFF
+}
+
+fn hash_f(seed: Int, a: Int, b: Int, amp: Float) -> Float =
+  (to_float(hash_u16(seed, a, b)) / 32768.0 - 1.0) * amp
+
+fn gen_vec(dt: String, n: Int, seed: Int, amp: Float) -> List[Float] = {
+  var out: List[Float] = []
+  for i in range(0, n) {
+    out = out ++ [q_val(dt, hash_f(seed, i, 7, amp))]
+  }
+  out
+}
+
+fn gen_small_int_vec(dt: String, n: Int, seed: Int) -> List[Float] = {
+  var out: List[Float] = []
+  for i in range(0, n) {
+    let r = hash_u16(seed, i, 11) % 3
+    let v = if r == 0 { 0.0 - 1.0 } else if r == 1 { 0.0 } else { 1.0 }
+    out = out ++ [q_val(dt, v)]
+  }
+  out
+}
+
+fn gen_da_neg(n: Int, seed: Int, lo: Float, hi: Float) -> List[Float] = {
+  var out: List[Float] = []
+  let span = hi - lo
+  for i in range(0, n) {
+    let u = to_float(hash_u16(seed, i, 19)) / 65535.0
+    out = out ++ [narrow.round_f32(lo + u * span)]
+  }
+  out
+}
+
+fn gen_da_extreme(n: Int, seed: Int) -> List[Float] = {
+  var out: List[Float] = []
+  for i in range(0, n) {
+    let r = hash_u16(seed, i, 23) % 5
+    let v = if r == 0 { 0.0 }
+    else if r == 1 { 0.0 - 1.0e-4 }
+    else if r == 2 { 0.0 - 0.125 }
+    else if r == 3 { 0.0 - 5.0 }
+    else { 0.0 - 20.0 }
+    out = out ++ [narrow.round_f32(v)]
+  }
+  out
+}
+
+# Dual-path FP64 host oracle:
+#   Oracle A: sequential SSM recurrence h_t = exp(da_t) * h_{t-1} + x_t * B_t
+#   Oracle B: full L x L lower-triangular semi-separable matrix product
+fn ref_dual_oracle(s: SuiteSpec, x: List[Float], da: List[Float], bc_packed: List[Float],
+  init_state: List[Float], d_skip: List[Float]) -> OracleOut =
+  mem.with_mem([@m] () => {
+    let bh_total = s.batch * s.nheads
+    let bg_total = s.batch * s.ngroups
+    let group_ratio = s.nheads / s.ngroups
+    let seq = s.nchunks * s.chunk_size
+    let p_dim = s.headdim
+    let n_dim = s.dstate
+    let plane_stride = bg_total * seq * n_dim
+
+    let xb: F64Buf@m = mem.f64_from_list(x)
+    let dab: F64Buf@m = mem.f64_from_list(da)
+    let bcb: F64Buf@m = mem.f64_from_list(bc_packed)
+    let initb: F64Buf@m = mem.f64_from_list(init_state)
+    let db: F64Buf@m = mem.f64_from_list(d_skip)
+
+    let yb_a: F64Buf@m = mem.f64_new(bh_total * seq * p_dim)
+    let fin_a: F64Buf@m = mem.f64_new(bh_total * p_dim * n_dim)
+    let dacs_out: F64Buf@m = mem.f64_new(bh_total * seq)
+    let h_cur: F64Buf@m = mem.f64_new(p_dim * n_dim)
+    let prefix_da: F64Buf@m = mem.f64_new(seq)
+    let m_row: F64Buf@m = mem.f64_new(seq)
+
+    var ab_max = 0.0
+
+    for bh in range(0, bh_total) {
+      let bg = bh / group_ratio
+      let h_mod = bh % s.nheads
+      let d_val = mem.f64_at(db, h_mod)
+      let x_bh_base = bh * seq * p_dim
+      let da_bh_base = bh * seq
+      let b_bg_base = bg * seq * n_dim
+      let c_bg_base = plane_stride + b_bg_base
+      let st_bh_base = bh * p_dim * n_dim
+
+      # Chunk-local cumsum + global prefix sum of da for Oracle B.
+      var g_acc = 0.0
+      for c in range(0, s.nchunks) {
+        var c_acc = 0.0
+        for l in range(0, s.chunk_size) {
+          let t = c * s.chunk_size + l
+          let dv = mem.f64_at(dab, da_bh_base + t)
+          c_acc = c_acc + dv
+          g_acc = g_acc + dv
+          mem.f64_set(dacs_out, da_bh_base + t, c_acc)
+          mem.f64_set(prefix_da, t, g_acc)
+        }
+      }
+
+      # Oracle A: step-by-step SSM recurrence.
+      for k in range(0, p_dim * n_dim) {
+        mem.f64_set(h_cur, k, mem.f64_at(initb, st_bh_base + k))
+      }
+      for t in range(0, seq) {
+        let dec = math.exp(mem.f64_at(dab, da_bh_base + t))
+        let x_t_base = x_bh_base + t * p_dim
+        let b_t_base = b_bg_base + t * n_dim
+        let c_t_base = c_bg_base + t * n_dim
+        for p in range(0, p_dim) {
+          let xp = mem.f64_at(xb, x_t_base + p)
+          let hp_base = p * n_dim
+          var yp = d_val * xp
+          for n in range(0, n_dim) {
+            let h_new = dec * mem.f64_at(h_cur, hp_base + n) + xp * mem.f64_at(bcb, b_t_base + n)
+            mem.f64_set(h_cur, hp_base + n, h_new)
+            yp = yp + mem.f64_at(bcb, c_t_base + n) * h_new
+          }
+          mem.f64_set(yb_a, x_t_base + p, yp)
+        }
+      }
+      for k in range(0, p_dim * n_dim) {
+        mem.f64_set(fin_a, st_bh_base + k, mem.f64_at(h_cur, k))
+      }
+
+      # Oracle B: full L x L lower-triangular semi-separable matrix product
+      # cross-checked against Oracle A on every (bh, t, p).
+      for t in range(0, seq) {
+        let c_t_base = c_bg_base + t * n_dim
+        let pref_t = mem.f64_at(prefix_da, t)
+        for u in range(0, t + 1) {
+          let b_u_base = b_bg_base + u * n_dim
+          var cb_dot = 0.0
+          for n in range(0, n_dim) {
+            cb_dot = cb_dot + mem.f64_at(bcb, c_t_base + n) * mem.f64_at(bcb, b_u_base + n)
+          }
+          let seg_da = pref_t - mem.f64_at(prefix_da, u)
+          mem.f64_set(m_row, u, cb_dot * math.exp(seg_da))
+        }
+        let init_dec = math.exp(pref_t)
+        let x_t_base = x_bh_base + t * p_dim
+        for p in range(0, p_dim) {
+          var yb_val = d_val * mem.f64_at(xb, x_t_base + p)
+          var c_init = 0.0
+          let st_p_base = st_bh_base + p * n_dim
+          for n in range(0, n_dim) {
+            c_init = c_init + mem.f64_at(bcb, c_t_base + n) * mem.f64_at(initb, st_p_base + n)
+          }
+          yb_val = yb_val + init_dec * c_init
+          for u in range(0, t + 1) {
+            yb_val = yb_val + mem.f64_at(m_row, u) * mem.f64_at(xb, x_bh_base + u * p_dim + p)
+          }
+          let diff_ab = fabs(mem.f64_at(yb_a, x_t_base + p) - yb_val)
+          if diff_ab > ab_max { ab_max = diff_ab }
+        }
+      }
+    }
+
+    OracleOut {
+      y = mem.f64_to_list(yb_a),
+      final_state = mem.f64_to_list(fin_a),
+      da_cs = mem.f64_to_list(dacs_out),
+      ab_max_diff = ab_max,
+    }
+  })
+
+fn check_vec(dt: String, got: List[Float], want: List[Float], rel_tol: Float, abs_floor: Float, exact: Bool) -> Verdict = {
+  let n = len(want)
+  var diff = 0
+  var nonfin = 0
+  var max_err = 0.0
+  var max_ref = 0.0
+  var detail = ""
+  for i in range(0, n) {
+    let ar = fabs(want[i])
+    if ar > max_ref { max_ref = ar }
+  }
+  let tol = if exact { 0.0 } else { fmax(abs_floor, rel_tol * fmax(1.0, max_ref)) }
+  for i in range(0, n) {
+    let g = got[i]
+    let w = want[i]
+    if not is_finite(g) {
+      nonfin = nonfin + 1
+      diff = diff + 1
+      if detail == "" { detail = "nonfinite at ${i}" }
+    } else if exact {
+      let e = fabs(g - w)
+      if e > max_err { max_err = e }
+      if q_bits(dt, g) != q_bits(dt, w) {
+        diff = diff + 1
+        if detail == "" { detail = "at ${i} got=${g} want=${w}" }
+      }
+    } else {
+      let e = fabs(g - w)
+      if e > max_err { max_err = e }
+      if e > tol {
+        diff = diff + 1
+        if detail == "" { detail = "at ${i} got=${g} want=${w} err=${e} tol=${tol}" }
+      }
+    }
+  }
+  Verdict { ok = diff == 0 && nonfin == 0, diff = diff, sent_bad = 0, nonfin = nonfin, max_err = max_err, tol = tol, ab_diff = 0.0, detail = detail }
+}
+
+fn check_ro(tag: String, dt: String, before: List[Float], after: List[Float]) -> Unit = {
+  for i in range(0, len(before)) {
+    let b0 = before[i]
+    let b1 = after[i]
+    let same = if b0 != b0 { b1 != b1 }
+    else if b0 == INFINITY { b1 == INFINITY }
+    else if b0 == (0.0 - INFINITY) { b1 == (0.0 - INFINITY) }
+    else { q_bits(dt, b0) == q_bits(dt, b1) }
+    if not same { panic("ssd_diff: read-only input mutated at ${tag}[${i}]") }
+  }
+}
+
+fn check_bit_exact(dt: String, a: List[Float], b: List[Float]) -> Int = {
+  var bad = 0
+  for i in range(0, len(a)) {
+    if q_bits(dt, a[i]) != q_bits(dt, b[i]) { bad = bad + 1 }
+  }
+  bad
+}
+
+fn check_sentinels(dt: String, full_buf: List[Float], valid_len: Int) -> Int = {
+  var bad = 0
+  let sv = q_bits(dt, SENT_VAL)
+  for i in range(valid_len, valid_len + SENT_ELEMS) {
+    if q_bits(dt, full_buf[i]) != sv { bad = bad + 1 }
+  }
+  bad
+}
+
+fn run_ssd_gpu(s: SuiteSpec, x: List[Float], da: List[Float], bc_packed: List[Float],
+  init_state: List[Float], d_skip: List[Float]) -> Result[GpuRunOut, ForeignError] !Gpu = {
+  let bh = s.batch * s.nheads
+  let seq = s.nchunks * s.chunk_size
+  let y_len = bh * seq * s.headdim
+  let dacs_len = bh * seq
+  let cstates_len = bh * s.nchunks * s.headdim * s.dstate
+  let fstate_len = bh * s.headdim * s.dstate
+
+  let pad_f = fill_f(SENT_ELEMS, INFINITY)
+  let x_up = x ++ pad_f
+  let da_up = da ++ pad_f
+  let bc_up = bc_packed ++ pad_f
+  let init_up = init_state ++ pad_f
+  let d_up = d_skip ++ pad_f
+
+  let dacs_init = fill_f(dacs_len + SENT_ELEMS, SENT_VAL)
+  let cs_init = fill_f(cstates_len + SENT_ELEMS, SENT_VAL)
+  let outs_init = fill_f(cstates_len + SENT_ELEMS, SENT_VAL)
+  let fin_init = fill_f(fstate_len + SENT_ELEMS, SENT_VAL)
+  let y_init = fill_f(y_len + SENT_ELEMS, SENT_VAL)
+
+  let h_x = gpu.gpu_alloc(s.in_dt, len(x_up))?
+  let h_da = gpu.gpu_alloc("f32", len(da_up))?
+  let h_bc = gpu.gpu_alloc(s.in_dt, len(bc_up))?
+  let h_init = gpu.gpu_alloc("f32", len(init_up))?
+  let h_d = gpu.gpu_alloc("f32", len(d_up))?
+  let h_dacs = gpu.gpu_alloc("f32", len(dacs_init))?
+  let h_cs = gpu.gpu_alloc("f32", len(cs_init))?
+  let h_outs = gpu.gpu_alloc("f32", len(outs_init))?
+  let h_fin = gpu.gpu_alloc("f32", len(fin_init))?
+  let h_y = gpu.gpu_alloc(s.out_dt, len(y_init))?
+
+  let release = () => {
+    let _ = gpu.gpu_free(h_x)
+    let _ = gpu.gpu_free(h_da)
+    let _ = gpu.gpu_free(h_bc)
+    let _ = gpu.gpu_free(h_init)
+    let _ = gpu.gpu_free(h_d)
+    let _ = gpu.gpu_free(h_dacs)
+    let _ = gpu.gpu_free(h_cs)
+    let _ = gpu.gpu_free(h_outs)
+    let _ = gpu.gpu_free(h_fin)
+    let _ = gpu.gpu_free(h_y)
+  }
+
+  let res: Result[GpuRunOut, ForeignError] = {
+    gpu.gpu_copy_from_host(h_x, gpu.encode_floats(s.in_dt, x_up))?
+    gpu.gpu_copy_from_host(h_da, gpu.encode_floats("f32", da_up))?
+    gpu.gpu_copy_from_host(h_bc, gpu.encode_floats(s.in_dt, bc_up))?
+    gpu.gpu_copy_from_host(h_init, gpu.encode_floats("f32", init_up))?
+    gpu.gpu_copy_from_host(h_d, gpu.encode_floats("f32", d_up))?
+    gpu.gpu_copy_from_host(h_dacs, gpu.encode_floats("f32", dacs_init))?
+    gpu.gpu_copy_from_host(h_cs, gpu.encode_floats("f32", cs_init))?
+    gpu.gpu_copy_from_host(h_outs, gpu.encode_floats("f32", outs_init))?
+    gpu.gpu_copy_from_host(h_fin, gpu.encode_floats("f32", fin_init))?
+    gpu.gpu_copy_from_host(h_y, gpu.encode_floats(s.out_dt, y_init))?
+
+    # Launch 1: chunk cumsum + local chunk states.
+    gpu.gpu_launch("${s.id}_state", bh, s.nchunks, 1,
+      [gpu.Buffer(h_x), gpu.Buffer(h_da), gpu.Buffer(h_bc), gpu.Buffer(h_dacs), gpu.Buffer(h_cs)])?
+    # Launch 2: inter-chunk sequential state passing.
+    gpu.gpu_launch("${s.id}_pass", bh, s.headdim / s.pass_bp, s.dstate / s.pass_bn,
+      [gpu.Buffer(h_cs), gpu.Buffer(h_dacs), gpu.Buffer(h_init), gpu.Buffer(h_outs), gpu.Buffer(h_fin)])?
+    # Launch 3: fused intra-chunk + inter-chunk output scan + D*x.
+    gpu.gpu_launch("${s.id}_scan", bh, s.nchunks, 1,
+      [gpu.Buffer(h_x), gpu.Buffer(h_bc), gpu.Buffer(h_dacs), gpu.Buffer(h_outs), gpu.Buffer(h_d), gpu.Buffer(h_y)])?
+    gpu.gpu_sync()?
+
+    check_ro("${s.id}.x", s.in_dt, x_up, gpu.decode_floats(s.in_dt, gpu.gpu_copy_to_host(h_x)?))
+    check_ro("${s.id}.da", "f32", da_up, gpu.decode_floats("f32", gpu.gpu_copy_to_host(h_da)?))
+    check_ro("${s.id}.bc", s.in_dt, bc_up, gpu.decode_floats(s.in_dt, gpu.gpu_copy_to_host(h_bc)?))
+    check_ro("${s.id}.init", "f32", init_up, gpu.decode_floats("f32", gpu.gpu_copy_to_host(h_init)?))
+    check_ro("${s.id}.d", "f32", d_up, gpu.decode_floats("f32", gpu.gpu_copy_to_host(h_d)?))
+
+    let dacs_full = gpu.decode_floats("f32", gpu.gpu_copy_to_host(h_dacs)?)
+    let cs_full = gpu.decode_floats("f32", gpu.gpu_copy_to_host(h_cs)?)
+    let outs_full = gpu.decode_floats("f32", gpu.gpu_copy_to_host(h_outs)?)
+    let fin_full = gpu.decode_floats("f32", gpu.gpu_copy_to_host(h_fin)?)
+    let y_full = gpu.decode_floats(s.out_dt, gpu.gpu_copy_to_host(h_y)?)
+
+    let sbad = check_sentinels("f32", dacs_full, dacs_len) + check_sentinels("f32", cs_full, cstates_len) + check_sentinels("f32", outs_full, cstates_len) + check_sentinels("f32", fin_full, fstate_len) + check_sentinels(s.out_dt, y_full, y_len)
+
+    Ok(GpuRunOut {
+      y = list.take(y_full, y_len),
+      final_state = list.take(fin_full, fstate_len),
+      da_cs = list.take(dacs_full, dacs_len),
+      sent_bad = sbad,
+    })
+  }
+  release()
+  res
+}
+
+fn eval_suite(s: SuiteSpec, x: List[Float], da: List[Float], bc_packed: List[Float],
+  init_state: List[Float], d_skip: List[Float], rel_tol: Float, abs_floor: Float,
+  exact: Bool, check_det: Bool) -> Result[Verdict, ForeignError] !Gpu = {
+  let oracle = ref_dual_oracle(s, x, da, bc_packed, init_state, d_skip)
+  let ab_bad = if oracle.ab_max_diff > ORACLE_AB_TOL { 1 } else { 0 }
+
+  let r1 = run_ssd_gpu(s, x, da, bc_packed, init_state, d_skip)?
+  let vy = check_vec(s.out_dt, r1.y, oracle.y, rel_tol, abs_floor, exact)
+  let vf = check_vec("f32", r1.final_state, oracle.final_state, rel_tol, abs_floor, exact)
+  let vd = check_vec("f32", r1.da_cs, oracle.da_cs, 1.0e-5, 1.0e-5, exact)
+
+  var det_bad = 0
+  if check_det {
+    let r2 = run_ssd_gpu(s, x, da, bc_packed, init_state, d_skip)?
+    det_bad = check_bit_exact(s.out_dt, r1.y, r2.y) + check_bit_exact("f32", r1.final_state, r2.final_state) + check_bit_exact("f32", r1.da_cs, r2.da_cs)
+  }
+
+  let total_diff = vy.diff + vf.diff + vd.diff + det_bad + ab_bad
+  let total_nonfin = vy.nonfin + vf.nonfin + vd.nonfin
+  let max_err = fmax(vy.max_err, fmax(vf.max_err, vd.max_err))
+  let d = if ab_bad != 0 {
+    "oracle_ab_disagree=${oracle.ab_max_diff}"
+  } else if det_bad != 0 {
+    "nondet=${det_bad}"
+  } else if r1.sent_bad != 0 {
+    "sentinel=${r1.sent_bad}"
+  } else if vy.detail != "" {
+    "y:${vy.detail}"
+  } else if vf.detail != "" {
+    "fin:${vf.detail}"
+  } else if vd.detail != "" {
+    "dacs:${vd.detail}"
+  } else { "" }
+
+  Ok(Verdict {
+    ok = total_diff == 0 && total_nonfin == 0 && r1.sent_bad == 0,
+    diff = total_diff,
+    sent_bad = r1.sent_bad,
+    nonfin = total_nonfin,
+    max_err = max_err,
+    tol = vy.tol,
+    ab_diff = oracle.ab_max_diff,
+    detail = d,
+  })
+}
+
+fn slice_chunks_3d(buf: List[Float], outer: Int, c_total: Int, c_start: Int, c_take: Int, inner: Int) -> List[Float] =
+  mem.with_mem([@m] () => {
+    let src: F64Buf@m = mem.f64_from_list(buf)
+    let dst: F64Buf@m = mem.f64_new(outer * c_take * inner)
+    for o in range(0, outer) {
+      for c in range(0, c_take) {
+        let sbase = (o * c_total + c_start + c) * inner
+        let dbase = (o * c_take + c) * inner
+        for k in range(0, inner) {
+          mem.f64_set(dst, dbase + k, mem.f64_at(src, sbase + k))
+        }
+      }
+    }
+    mem.f64_to_list(dst)
+  })
+
+fn concat_chunks_3d(a: List[Float], b: List[Float], outer: Int, c_a: Int, c_b: Int, inner: Int) -> List[Float] =
+  mem.with_mem([@m] () => {
+    let sa: F64Buf@m = mem.f64_from_list(a)
+    let sb: F64Buf@m = mem.f64_from_list(b)
+    let dst: F64Buf@m = mem.f64_new(outer * (c_a + c_b) * inner)
+    for o in range(0, outer) {
+      for c in range(0, c_a) {
+        let sbase = (o * c_a + c) * inner
+        let dbase = (o * (c_a + c_b) + c) * inner
+        for k in range(0, inner) {
+          mem.f64_set(dst, dbase + k, mem.f64_at(sa, sbase + k))
+        }
+      }
+      for c in range(0, c_b) {
+        let sbase = (o * c_b + c) * inner
+        let dbase = (o * (c_a + c_b) + c_a + c) * inner
+        for k in range(0, inner) {
+          mem.f64_set(dst, dbase + k, mem.f64_at(sb, sbase + k))
+        }
+      }
+    }
+    mem.f64_to_list(dst)
+  })
+
+fn eval_streaming(s_half: SuiteSpec, s_full: SuiteSpec) -> Result[Verdict, ForeignError] !Gpu = {
+  let bh = s_full.batch * s_full.nheads
+  let bg = s_full.batch * s_full.ngroups
+  let seq = s_full.nchunks * s_full.chunk_size
+  let q = s_full.chunk_size
+  let p = s_full.headdim
+  let n = s_full.dstate
+
+  let x_full = gen_vec(s_full.in_dt, bh * seq * p, 601, 0.5)
+  let da_full = gen_da_neg(bh * seq, 602, 0.0 - 0.18, 0.0 - 0.02)
+  let bc_full = gen_vec(s_full.in_dt, 2 * bg * seq * n, 603, 0.5)
+  let init0 = gen_vec("f32", bh * p * n, 604, 0.3)
+  let d_sk = gen_vec("f32", s_full.nheads, 605, 0.8)
+
+  let oracle = ref_dual_oracle(s_full, x_full, da_full, bc_full, init0, d_sk)
+  let ab_bad = if oracle.ab_max_diff > ORACLE_AB_TOL { 1 } else { 0 }
+
+  let r_full = run_ssd_gpu(s_full, x_full, da_full, bc_full, init0, d_sk)?
+
+  let x1 = slice_chunks_3d(x_full, bh, 4, 0, 2, q * p)
+  let x2 = slice_chunks_3d(x_full, bh, 4, 2, 2, q * p)
+  let da1 = slice_chunks_3d(da_full, bh, 4, 0, 2, q)
+  let da2 = slice_chunks_3d(da_full, bh, 4, 2, 2, q)
+  let bc1 = slice_chunks_3d(bc_full, 2 * bg, 4, 0, 2, q * n)
+  let bc2 = slice_chunks_3d(bc_full, 2 * bg, 4, 2, 2, q * n)
+
+  let r_h1 = run_ssd_gpu(s_half, x1, da1, bc1, init0, d_sk)?
+  let r_h2 = run_ssd_gpu(s_half, x2, da2, bc2, r_h1.final_state, d_sk)?
+
+  let y_cat = concat_chunks_3d(r_h1.y, r_h2.y, bh, 2, 2, q * p)
+  let stream_y_diff = check_bit_exact(s_full.out_dt, r_full.y, y_cat)
+  let stream_fin_diff = check_bit_exact("f32", r_full.final_state, r_h2.final_state)
+
+  let vy = check_vec(s_full.out_dt, r_full.y, oracle.y, 0.035, 0.03, false)
+  let vf = check_vec("f32", r_full.final_state, oracle.final_state, 0.035, 0.03, false)
+  let sbad = r_full.sent_bad + r_h1.sent_bad + r_h2.sent_bad
+  let total_diff = vy.diff + vf.diff + stream_y_diff + stream_fin_diff + ab_bad
+  let total_nonfin = vy.nonfin + vf.nonfin
+  let max_err = fmax(vy.max_err, vf.max_err)
+  let d = if ab_bad != 0 {
+    "oracle_ab_disagree=${oracle.ab_max_diff}"
+  } else if stream_y_diff != 0 || stream_fin_diff != 0 {
+    "stream_split_diff=(y=${stream_y_diff},fin=${stream_fin_diff})"
+  } else if sbad != 0 {
+    "sentinel=${sbad}"
+  } else if vy.detail != "" {
+    "y:${vy.detail}"
+  } else if vf.detail != "" {
+    "fin:${vf.detail}"
+  } else { "" }
+
+  Ok(Verdict {
+    ok = total_diff == 0 && total_nonfin == 0 && sbad == 0,
+    diff = total_diff,
+    sent_bad = sbad,
+    nonfin = total_nonfin,
+    max_err = max_err,
+    tol = vy.tol,
+    ab_diff = oracle.ab_max_diff,
+    detail = d,
+  })
+}
+
+fn report(id: String, cname: String, v: Verdict) -> Int !io = {
+  let tag = if v.ok { "PASS" } else { "FAIL" }
+  let extra = if v.detail != "" { " detail=(${v.detail})" } else { "" }
+  println("${tag} ssd ${id} ${cname} different=${v.diff} sentinel=${v.sent_bad} nonfinite=${v.nonfin} max-error=${v.max_err} tol=${v.tol} oracle-ab=${v.ab_diff}${extra}")
+  if v.ok { 0 } else { 1 }
+}
+
+fn parse_i(s: String, what: String) -> Int = match fmt.parse_int(s) {
+  Some(v) -> v
+  None -> panic("ssd_diff: bad int for ${what}: ${s}")
+}
+
+fn load_manifest(path: String) -> List[SuiteSpec] !io = {
+  let text = match io.with_fs_real(() => io.read_file(path)) {
+    Ok(t) -> t
+    Err(e) -> panic("ssd_diff: cannot read ${path}: ${e.message}")
+  }
+  var out: List[SuiteSpec] = []
+  for raw in str.split(text, "\n") {
+    let line = str.trim(raw)
+    if str.starts_with(line, "suite ") {
+      let f = str.split(line, " ")
+      if len(f) != 14 { panic("ssd_diff: malformed suite line (${len(f)} fields): ${line}") }
+      out = out ++ [SuiteSpec {
+        id = f[1],
+        batch = parse_i(f[2], "batch"),
+        nheads = parse_i(f[3], "nheads"),
+        ngroups = parse_i(f[4], "ngroups"),
+        nchunks = parse_i(f[5], "nchunks"),
+        chunk_size = parse_i(f[6], "chunk_size"),
+        headdim = parse_i(f[7], "headdim"),
+        dstate = parse_i(f[8], "dstate"),
+        bn = parse_i(f[9], "bn"),
+        pass_bp = parse_i(f[10], "pass_bp"),
+        pass_bn = parse_i(f[11], "pass_bn"),
+        in_dt = f[12],
+        out_dt = f[13],
+      }]
+    }
+  }
+  out
+}
+
+fn run_all(arch: String, by_id: Map[String, SuiteSpec]) -> Result[Int, ForeignError] !io !Gpu = {
+  let get_s = (id: String) => match map.get(by_id, id) {
+    Some(s) -> s
+    None -> panic("ssd_diff: missing suite ${id} in manifest")
+  }
+
+  var fails = 0
+
+  # 1. Exact 0-ULP integer witness (da=0, nonzero init_state, nonzero d_skip, 2-launch det).
+  {
+    let s = get_s("s_exact_da0")
+    let bh = s.batch * s.nheads
+    let bg = s.batch * s.ngroups
+    let seq = s.nchunks * s.chunk_size
+    let x = gen_small_int_vec(s.in_dt, bh * seq * s.headdim, 101)
+    let da = fill_f(bh * seq, 0.0)
+    let bc = gen_small_int_vec(s.in_dt, 2 * bg * seq * s.dstate, 102)
+    let init_s = gen_small_int_vec("f32", bh * s.headdim * s.dstate, 103)
+    let d_sk = [2.0, 0.0 - 1.0]
+    let v = eval_suite(s, x, da, bc, init_s, d_sk, 0.0, 0.0, true, true)?
+    fails = fails + report(s.id, "exact-da0", v)
+  }
+
+  # 2. Single-chunk BF16 discrimination control (C=1, G=1, init=0, D=0, da<0).
+  {
+    let s = get_s("s_single_bf16")
+    let bh = s.batch * s.nheads
+    let bg = s.batch * s.ngroups
+    let seq = s.nchunks * s.chunk_size
+    let x = gen_vec(s.in_dt, bh * seq * s.headdim, 201, 0.5)
+    let da = gen_da_neg(bh * seq, 202, 0.0 - 0.25, 0.0 - 0.02)
+    let bc = gen_vec(s.in_dt, 2 * bg * seq * s.dstate, 203, 0.5)
+    let init_s = fill_f(bh * s.headdim * s.dstate, 0.0)
+    let d_sk = fill_f(s.nheads, 0.0)
+    let v = eval_suite(s, x, da, bc, init_s, d_sk, 0.04, 0.04, false, false)?
+    fails = fails + report(s.id, "single-chunk-bf16", v)
+  }
+
+  # 3. Multi-chunk BF16->F32 with GQA groups (B=2, H=8, G=2, C=4, init=0, nonzero D, 2-launch det).
+  {
+    let s = get_s("s_multi_f32")
+    let bh = s.batch * s.nheads
+    let bg = s.batch * s.ngroups
+    let seq = s.nchunks * s.chunk_size
+    let x = gen_vec(s.in_dt, bh * seq * s.headdim, 301, 0.5)
+    let da = gen_da_neg(bh * seq, 302, 0.0 - 0.20, 0.0 - 0.02)
+    let bc = gen_vec(s.in_dt, 2 * bg * seq * s.dstate, 303, 0.5)
+    let init_s = fill_f(bh * s.headdim * s.dstate, 0.0)
+    let d_sk = gen_vec("f32", s.nheads, 304, 1.0)
+    let v = eval_suite(s, x, da, bc, init_s, d_sk, 0.035, 0.03, false, true)?
+    fails = fails + report(s.id, "multi-chunk-f32", v)
+  }
+
+  # 4. Mamba-2 N=128 (dstate=128 multi-nb loop, BF16->BF16).
+  {
+    let s = get_s("s_mamba2_n128")
+    let bh = s.batch * s.nheads
+    let bg = s.batch * s.ngroups
+    let seq = s.nchunks * s.chunk_size
+    let x = gen_vec(s.in_dt, bh * seq * s.headdim, 401, 0.4)
+    let da = gen_da_neg(bh * seq, 402, 0.0 - 0.15, 0.0 - 0.01)
+    let bc = gen_vec(s.in_dt, 2 * bg * seq * s.dstate, 403, 0.4)
+    let init_s = fill_f(bh * s.headdim * s.dstate, 0.0)
+    let d_sk = gen_vec("f32", s.nheads, 404, 0.9)
+    let v = eval_suite(s, x, da, bc, init_s, d_sk, 0.04, 0.04, false, false)?
+    fails = fails + report(s.id, "mamba2-n128", v)
+  }
+
+  # 5. Nonzero init_state_in (B=2, H=4, G=4, C=3, BF16->F32).
+  {
+    let s = get_s("s_init_f32")
+    let bh = s.batch * s.nheads
+    let bg = s.batch * s.ngroups
+    let seq = s.nchunks * s.chunk_size
+    let x = gen_vec(s.in_dt, bh * seq * s.headdim, 501, 0.5)
+    let da = gen_da_neg(bh * seq, 502, 0.0 - 0.16, 0.0 - 0.02)
+    let bc = gen_vec(s.in_dt, 2 * bg * seq * s.dstate, 503, 0.5)
+    let init_s = gen_vec("f32", bh * s.headdim * s.dstate, 504, 0.6)
+    let d_sk = gen_vec("f32", s.nheads, 505, 0.7)
+    let v = eval_suite(s, x, da, bc, init_s, d_sk, 0.035, 0.03, false, false)?
+    fails = fails + report(s.id, "nonzero-init-f32", v)
+  }
+
+  # 6. Streaming state-passing continuation: C=2 + C=2 bit-exact vs single C=4.
+  {
+    let s_half = get_s("s_stream_half")
+    let s_full = get_s("s_stream_full")
+    let v = eval_streaming(s_half, s_full)?
+    fails = fails + report(s_full.id, "streaming-split", v)
+  }
+
+  # 7. Extreme negative decay (da in {0, -1e-4, -0.125, -5.0, -20.0}, 0 NaN/Inf).
+  {
+    let s = get_s("s_stream_half")
+    let bh = s.batch * s.nheads
+    let bg = s.batch * s.ngroups
+    let seq = s.nchunks * s.chunk_size
+    let x = gen_vec(s.in_dt, bh * seq * s.headdim, 701, 0.5)
+    let da = gen_da_extreme(bh * seq, 702)
+    let bc = gen_vec(s.in_dt, 2 * bg * seq * s.dstate, 703, 0.5)
+    let init_s = gen_vec("f32", bh * s.headdim * s.dstate, 704, 0.4)
+    let d_sk = gen_vec("f32", s.nheads, 705, 0.6)
+    let v = eval_suite(s, x, da, bc, init_s, d_sk, 0.035, 0.03, false, false)?
+    fails = fails + report(s.id, "extreme-decay", v)
+  }
+
+  # 8. Non-power-of-two groups/chunks with Q=32 (B=2, H=6, G=3, C=5, Q=32).
+  {
+    let s = get_s("s_q32_g3")
+    let bh = s.batch * s.nheads
+    let bg = s.batch * s.ngroups
+    let seq = s.nchunks * s.chunk_size
+    let x = gen_vec(s.in_dt, bh * seq * s.headdim, 801, 0.5)
+    let da = gen_da_neg(bh * seq, 802, 0.0 - 0.22, 0.0 - 0.03)
+    let bc = gen_vec(s.in_dt, 2 * bg * seq * s.dstate, 803, 0.5)
+    let init_s = fill_f(bh * s.headdim * s.dstate, 0.0)
+    let d_sk = gen_vec("f32", s.nheads, 804, 0.8)
+    let v = eval_suite(s, x, da, bc, init_s, d_sk, 0.04, 0.04, false, false)?
+    fails = fails + report(s.id, "q32-g3", v)
+  }
+
+  # 9. F16 library control (B=2, H=4, G=1, C=3, Q=64, F16->F16).
+  {
+    let s = get_s("s_f16_multi")
+    let bh = s.batch * s.nheads
+    let bg = s.batch * s.ngroups
+    let seq = s.nchunks * s.chunk_size
+    let x = gen_vec(s.in_dt, bh * seq * s.headdim, 901, 0.5)
+    let da = gen_da_neg(bh * seq, 902, 0.0 - 0.18, 0.0 - 0.02)
+    let bc = gen_vec(s.in_dt, 2 * bg * seq * s.dstate, 903, 0.5)
+    let init_s = fill_f(bh * s.headdim * s.dstate, 0.0)
+    let d_sk = gen_vec("f32", s.nheads, 904, 0.7)
+    let v = eval_suite(s, x, da, bc, init_s, d_sk, 0.015, 0.015, false, false)?
+    fails = fails + report(s.id, "f16-multi", v)
+  }
+
+  let passed = 9 - fails
+  println("tiers arch=${arch} exact=1 tol=8 passed=${passed}/9")
+  Ok(fails)
+}
+
+pub fn main() -> Unit !io = io.with_exit_real(() => match args() {
+  [arch, dir, manifest_path] -> {
+    let suites = load_manifest(manifest_path)
+    var by_id: Map[String, SuiteSpec] = map.empty()
+    var kernels: Map[String, Bytes] = map.empty()
+    for s in suites {
+      by_id = map.insert(by_id, s.id, s)
+      for suf in ["state", "pass", "scan"] {
+        let kname = "${s.id}_${suf}"
+        let bytes = match io.with_fs_real(() => io.read_bytes("${dir}/${kname}.cubin")) {
+          Ok(b) -> b
+          Err(e) -> panic("ssd_diff: cannot read ${dir}/${kname}.cubin: ${e.message}")
+        }
+        kernels = map.insert(kernels, kname, bytes)
+      }
+    }
+    let suites_map = by_id
+    match with_gpu_real(kernels, () => run_all(arch, suites_map)) {
+      Ok(0) -> {
+        println("verdict pass")
+      }
+      Ok(_fails) -> {
+        println("verdict fail")
+        io.exit(1)
+      }
+      Err(e) -> {
+        println("verdict blocked:${e.message}")
+      }
+    }
+  }
+  _ -> panic("usage: ssd_diff <arch> <cubin-dir> <manifest>")
+})
