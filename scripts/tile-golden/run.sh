@@ -576,6 +576,10 @@ kernels=(
   layernorm_bf16_d768 layernorm_bf16_tail layernorm_f16_d1539 layernorm_f32_large layernorm_nobias_bf16 res_layernorm_bf16_tail res_layernorm_bf16_large res_layernorm_f16_d3072
   paged_kv_gqa_p16_d64_bf16 paged_kv_gqa_p16_d128_bf16 paged_kv_gqa_p32_d128_f32 paged_kv_gqa_p64_d128_bf16 paged_kv_p128_subblk_bf16 paged_kv_mqa_wide_g32_bf16 paged_kv_empty_splits_bf16 paged_kv_gqa_p16_d128_f16
   fp8_blk_gemm_sq_f32 fp8_blk_gemm_tn128_bf16 fp8_blk_gemm_tail_f32 fp8_blk_gemm_longk_f32 fp8_blk_gemm_llm_bf16 fp8_mxfp8_gemm_sq_f32 fp8_mxfp8_gemm_tail_f32 fp8_mxfp8_gemm_llm_bf16
+  swiglu_bwd_bf16_tail swiglu_bwd_f32_ffn swiglu_packed_bwd_bf16 ce_bwd_bf16_v32k ce_bwd_f32_v50257 ce_smooth_bwd_bf16_v50257 rmsnorm_bwd_part_bf16_d257 rmsnorm_bwd_part_bf16_d4096 rmsnorm_bwd_dgamma_d4096
+  fa_fwd_lse_gqa_bf16 fa_bwd_pre_bf16 fa_bwd_dkdv_gqa_bf16_d64 fa_bwd_dq_gqa_bf16_d64 fa_bwd_dkdv_causal_tail_f32 fa_bwd_dq_causal_tail_f32 fa_bwd_dkdv_d128_bf16 fa_bwd_dq_d128_f16
+  moe_route_mixtral_e8_k2 moe_route_nonpow2_e12_k4 moe_route_qwen_e64_k8 moe_ggemm_mixtral_bf16 moe_ggemm_tail_f32 moe_ggemm_f16_e16 moe_combine_k2_bf16 moe_combine_k8_f32
+  adamw_f32_n256 adamw_bf16_n1024 adamw_bf16_tail_n777 adamw_bf16_f32g_n513 adamw_f16_n512 adamw_bf16_sm90_n16384 adamw_fp32_5arg_n1024 adamw_fp32_5arg_tail_n777
   gemm_bf16 gemm_bf16_sm90 gemm_bf16_sm100 gemm_scale_bf16 gemm_bias_relu_bf16 gemm_bias_relu_bf16_sm100
   matmul_tail matmul_f16_tail matmul_f16_tail_sm90 matmul_f16_tail_sm100 matmul_i8_tail_sm100
   gemm_bf16_tail gemm_bf16_tail_sm90 gemm_bf16_tail_sm100 gemm_scale_bf16_tail gemm_bias_relu_bf16_tail gemm_bias_relu_bf16_tail_sm100
@@ -758,6 +762,10 @@ mutants=(
   ln-type-rejections ln-drop-mean ln-naive-ex2-var ln-drop-var-tail-mask ln-drop-welford-cross-term ln-div-padded-d ln-drop-eps ln-drop-gamma ln-drop-beta ln-drop-residual ln-use-rsqrt ln-out-roundup
   paged-kv-type-rejections paged-kv-bad-btable-group paged-kv-drop-btable paged-kv-v-reads-k paged-kv-wrong-hkv paged-kv-drop-tail-mask paged-kv-bad-subblk paged-kv-drop-empty-guard paged-kv-ignore-seq-len paged-kv-drop-log2e
   fp8-invalid-plan-reject fp8-mxfp8-bad-block fp8-arch-refuse-sm86 fp8-mxfp8-refuse-sm90 fp8-blk-drop-sa fp8-blk-drop-sb fp8-blk-no-reset-mma fp8-blk-bad-k-scale-idx fp8-blk-bad-sb-n-idx fp8-blk-swap-ab fp8-mxfp8-swap-scales fp8-mxfp8-bad-k-scale
+  llm-bwd-domain-rejections swiglu-bwd-drop-deriv-term swiglu-bwd-swap-outputs swiglu-bwd-exp-pos-sign swiglu-bwd-packed-bad-off ce-bwd-drop-target-one ce-bwd-drop-ignore-zero ce-bwd-drop-dloss-mul ce-bwd-smooth-drop-eps-v rmsnorm-bwd-drop-proj rmsnorm-bwd-div-padded-d rmsnorm-bwd-bad-row-part rmsnorm-bwd-dgamma-drop-g0
+  fabwd-bad-domain-reject fabwd-drop-delta fabwd-wrong-ds-sign fabwd-drop-p-mul fabwd-drop-causal-dkdv fabwd-drop-causal-dq fabwd-bad-causal-offset fabwd-gqa-only-r0 fabwd-drop-dk-scale fabwd-drop-dq-scale fabwd-drop-q-tail-mask fabwd-drop-k-tail-mask fabwd-lse-delta-swap fabwd-bad-preprocess-delta
+  moe-invalid-domain-reject moe-route-drop-mask-out moe-route-bad-tie-break moe-route-drop-renorm moe-route-pad-zero moe-route-drop-max-shift moe-ggemm-ignore-expert moe-ggemm-ignore-sorted moe-ggemm-no-pad-sentinel moe-ggemm-bad-k-loop moe-combine-drop-weight moe-combine-only-s0 moe-combine-wrong-slot
+  adamw-invalid-domain-reject adamw-drop-weight-decay adamw-coupled-l2 adamw-drop-bc1 adamw-drop-bc2 adamw-drop-sqrt adamw-drop-eps adamw-drop-grad-scale adamw-swap-betas adamw-skip-m-store adamw-skip-v-store adamw-skip-model-sync adamw-drop-tail-mask
   gemm-bias-after-convert gemm-relu-before-bias gemm-scale-dropped
   fa-tail-no-mask fa-tail-q-roundup fa-tail-extent-short
   mm-tail-k-floor mm-tail-no-pad mm-tail-out-roundup
@@ -4368,6 +4376,209 @@ if run_item fp8-mxfp8-swap-scales; then
 fi
 if run_item fp8-mxfp8-bad-k-scale; then
   gemm_mutant fp8-mxfp8-bad-k-scale fp8_mxfp8_gemm_sq_f32
+fi
+
+if run_item llm-bwd-domain-rejections; then
+  project "$work/llm-bwd-domain" "$root/packages/tileir" "$root/scripts/tile-golden/families/llm_bwd/kernels.dawn"
+  for probe in swiglu_zero_rows swiglu_packed_overflow ce_neg_eps ce_one_eps ce_zero_vocab rms_zero_g rms_g_gt_rows rms_dim_too_big rms_bad_dgamma_bd; do
+    if "$root/bin/dawn" run "$work/llm-bwd-domain" -- --llm-bwd-domain-probe "$probe" > "$work/llm-bwd.$probe.out" 2>&1; then
+      fail "llm-bwd-domain-rejections: invalid probe $probe was accepted"
+    fi
+  done
+  "$root/bin/dawn" run "$work/llm-bwd-domain" -- --llm-bwd-domain-probe ok_all > "$work/llm-bwd.ok.out" 2>&1 || {
+    cat "$work/llm-bwd.ok.out" >&2
+    fail "llm-bwd-domain-rejections: positive N13a domain control failed"
+  }
+  echo "PASS  llm-bwd domain: 9 invalid probes refused; legal suite and 64-bit N*V accepted"
+fi
+if run_item swiglu-bwd-drop-deriv-term; then
+  gemm_mutant swiglu-bwd-drop-deriv-term swiglu_bwd_bf16_tail
+fi
+if run_item swiglu-bwd-swap-outputs; then
+  gemm_mutant swiglu-bwd-swap-outputs swiglu_bwd_bf16_tail
+fi
+if run_item swiglu-bwd-exp-pos-sign; then
+  gemm_mutant swiglu-bwd-exp-pos-sign swiglu_bwd_bf16_tail
+fi
+if run_item swiglu-bwd-packed-bad-off; then
+  gemm_mutant swiglu-bwd-packed-bad-off swiglu_packed_bwd_bf16
+fi
+if run_item ce-bwd-drop-target-one; then
+  gemm_mutant ce-bwd-drop-target-one ce_bwd_bf16_v32k
+fi
+if run_item ce-bwd-drop-ignore-zero; then
+  gemm_mutant ce-bwd-drop-ignore-zero ce_bwd_bf16_v32k
+fi
+if run_item ce-bwd-drop-dloss-mul; then
+  gemm_mutant ce-bwd-drop-dloss-mul ce_bwd_bf16_v32k
+fi
+if run_item ce-bwd-smooth-drop-eps-v; then
+  gemm_mutant ce-bwd-smooth-drop-eps-v ce_smooth_bwd_bf16_v50257
+fi
+if run_item rmsnorm-bwd-drop-proj; then
+  gemm_mutant rmsnorm-bwd-drop-proj rmsnorm_bwd_part_bf16_d257
+fi
+if run_item rmsnorm-bwd-div-padded-d; then
+  gemm_mutant rmsnorm-bwd-div-padded-d rmsnorm_bwd_part_bf16_d257
+fi
+if run_item rmsnorm-bwd-bad-row-part; then
+  gemm_mutant rmsnorm-bwd-bad-row-part rmsnorm_bwd_part_bf16_d257
+fi
+if run_item rmsnorm-bwd-dgamma-drop-g0; then
+  gemm_mutant rmsnorm-bwd-dgamma-drop-g0 rmsnorm_bwd_dgamma_d4096
+fi
+
+if run_item fabwd-bad-domain-reject; then
+  project "$work/fabwd-domain" "$root/packages/tileir" "$root/scripts/tile-golden/families/fa2_bwd/kernels.dawn"
+  for probe in zero_seq_q zero_seq_kv bad_gqa_div bad_d_96 bad_tile_non_pow2 bad_pre_bq bad_scale_zero; do
+    if "$root/bin/dawn" run "$work/fabwd-domain" -- --fa2-bwd-domain-probe "$probe" > "$work/fabwd.$probe.out" 2>&1; then
+      fail "fabwd-bad-domain-reject: invalid probe $probe was accepted"
+    fi
+  done
+  "$root/bin/dawn" run "$work/fabwd-domain" -- --fa2-bwd-domain-probe ok_all > "$work/fabwd.ok.out" 2>&1 || {
+    cat "$work/fabwd.ok.out" >&2
+    fail "fabwd-bad-domain-reject: positive N13b domain control failed"
+  }
+  echo "PASS  fa2-bwd domain: 7 invalid probes refused; legal four-kernel suite accepted"
+fi
+if run_item fabwd-drop-delta; then
+  gemm_mutant fabwd-drop-delta fa_bwd_dkdv_gqa_bf16_d64
+fi
+if run_item fabwd-wrong-ds-sign; then
+  gemm_mutant fabwd-wrong-ds-sign fa_bwd_dkdv_gqa_bf16_d64
+fi
+if run_item fabwd-drop-p-mul; then
+  gemm_mutant fabwd-drop-p-mul fa_bwd_dkdv_gqa_bf16_d64
+fi
+if run_item fabwd-drop-causal-dkdv; then
+  gemm_mutant fabwd-drop-causal-dkdv fa_bwd_dkdv_causal_tail_f32
+fi
+if run_item fabwd-drop-causal-dq; then
+  gemm_mutant fabwd-drop-causal-dq fa_bwd_dq_causal_tail_f32
+fi
+if run_item fabwd-bad-causal-offset; then
+  gemm_mutant fabwd-bad-causal-offset fa_bwd_dkdv_causal_tail_f32
+fi
+if run_item fabwd-gqa-only-r0; then
+  gemm_mutant fabwd-gqa-only-r0 fa_bwd_dkdv_gqa_bf16_d64
+fi
+if run_item fabwd-drop-dk-scale; then
+  gemm_mutant fabwd-drop-dk-scale fa_bwd_dkdv_gqa_bf16_d64
+fi
+if run_item fabwd-drop-dq-scale; then
+  gemm_mutant fabwd-drop-dq-scale fa_bwd_dq_gqa_bf16_d64
+fi
+if run_item fabwd-drop-q-tail-mask; then
+  gemm_mutant fabwd-drop-q-tail-mask fa_bwd_dkdv_causal_tail_f32
+fi
+if run_item fabwd-drop-k-tail-mask; then
+  gemm_mutant fabwd-drop-k-tail-mask fa_bwd_dq_causal_tail_f32
+fi
+if run_item fabwd-lse-delta-swap; then
+  gemm_mutant fabwd-lse-delta-swap fa_bwd_dq_gqa_bf16_d64
+fi
+if run_item fabwd-bad-preprocess-delta; then
+  gemm_mutant fabwd-bad-preprocess-delta fa_bwd_pre_bf16
+fi
+
+if run_item moe-invalid-domain-reject; then
+  project "$work/moe-domain" "$root/packages/tileir" "$root/scripts/tile-golden/families/moe/kernels.dawn"
+  for probe in zero_tokens too_few_experts too_many_experts bad_topk_3 topk_gt_experts ggemm_zero_tiles ggemm_bad_tm combine_bad_bn; do
+    if "$root/bin/dawn" run "$work/moe-domain" -- --moe-domain-probe "$probe" > "$work/moe.$probe.out" 2>&1; then
+      fail "moe-invalid-domain-reject: invalid probe $probe was accepted"
+    fi
+  done
+  "$root/bin/dawn" run "$work/moe-domain" -- --moe-domain-probe ok_all > "$work/moe.ok.out" 2>&1 || {
+    cat "$work/moe.ok.out" >&2
+    fail "moe-invalid-domain-reject: positive N14 domain control failed"
+  }
+  echo "PASS  moe domain: 8 invalid probes refused; legal three-kernel suite accepted"
+fi
+if run_item moe-route-drop-mask-out; then
+  gemm_mutant moe-route-drop-mask-out moe_route_mixtral_e8_k2
+fi
+if run_item moe-route-bad-tie-break; then
+  gemm_mutant moe-route-bad-tie-break moe_route_nonpow2_e12_k4
+fi
+if run_item moe-route-drop-renorm; then
+  gemm_mutant moe-route-drop-renorm moe_route_mixtral_e8_k2
+fi
+if run_item moe-route-pad-zero; then
+  gemm_mutant moe-route-pad-zero moe_route_nonpow2_e12_k4
+fi
+if run_item moe-route-drop-max-shift; then
+  gemm_mutant moe-route-drop-max-shift moe_route_mixtral_e8_k2
+fi
+if run_item moe-ggemm-ignore-expert; then
+  gemm_mutant moe-ggemm-ignore-expert moe_ggemm_mixtral_bf16
+fi
+if run_item moe-ggemm-ignore-sorted; then
+  gemm_mutant moe-ggemm-ignore-sorted moe_ggemm_mixtral_bf16
+fi
+if run_item moe-ggemm-no-pad-sentinel; then
+  gemm_mutant moe-ggemm-no-pad-sentinel moe_ggemm_mixtral_bf16
+fi
+if run_item moe-ggemm-bad-k-loop; then
+  gemm_mutant moe-ggemm-bad-k-loop moe_ggemm_tail_f32
+fi
+if run_item moe-combine-drop-weight; then
+  gemm_mutant moe-combine-drop-weight moe_combine_k2_bf16
+fi
+if run_item moe-combine-only-s0; then
+  gemm_mutant moe-combine-only-s0 moe_combine_k2_bf16
+fi
+if run_item moe-combine-wrong-slot; then
+  gemm_mutant moe-combine-wrong-slot moe_combine_k2_bf16
+fi
+
+if run_item adamw-invalid-domain-reject; then
+  project "$work/adamw-domain" "$root/packages/tileir" "$root/scripts/tile-golden/families/adamw/kernels.dawn"
+  for probe in zero_n neg_n overflow_i32 bad_bn_64 bad_bn_192 bad_bn_2048 fp32_5arg_bad_bn; do
+    if "$root/bin/dawn" run "$work/adamw-domain" -- --adamw-domain-probe "$probe" > "$work/adamw.$probe.out" 2>&1; then
+      fail "adamw-invalid-domain-reject: invalid probe $probe was accepted"
+    fi
+  done
+  "$root/bin/dawn" run "$work/adamw-domain" -- --adamw-domain-probe ok_all > "$work/adamw.ok.out" 2>&1 || {
+    cat "$work/adamw.ok.out" >&2
+    fail "adamw-invalid-domain-reject: positive N15 domain control failed"
+  }
+  echo "PASS  adamw domain: 7 invalid probes refused; legal N15 suite accepted"
+fi
+if run_item adamw-drop-weight-decay; then
+  gemm_mutant adamw-drop-weight-decay adamw_bf16_n1024
+fi
+if run_item adamw-coupled-l2; then
+  gemm_mutant adamw-coupled-l2 adamw_bf16_n1024
+fi
+if run_item adamw-drop-bc1; then
+  gemm_mutant adamw-drop-bc1 adamw_f32_n256
+fi
+if run_item adamw-drop-bc2; then
+  gemm_mutant adamw-drop-bc2 adamw_f32_n256
+fi
+if run_item adamw-drop-sqrt; then
+  gemm_mutant adamw-drop-sqrt adamw_f32_n256
+fi
+if run_item adamw-drop-eps; then
+  gemm_mutant adamw-drop-eps adamw_f32_n256
+fi
+if run_item adamw-drop-grad-scale; then
+  gemm_mutant adamw-drop-grad-scale adamw_bf16_tail_n777
+fi
+if run_item adamw-swap-betas; then
+  gemm_mutant adamw-swap-betas adamw_bf16_n1024
+fi
+if run_item adamw-skip-m-store; then
+  gemm_mutant adamw-skip-m-store adamw_bf16_n1024
+fi
+if run_item adamw-skip-v-store; then
+  gemm_mutant adamw-skip-v-store adamw_bf16_n1024
+fi
+if run_item adamw-skip-model-sync; then
+  gemm_mutant adamw-skip-model-sync adamw_bf16_n1024
+fi
+if run_item adamw-drop-tail-mask; then
+  gemm_mutant adamw-drop-tail-mask adamw_bf16_tail_n777
 fi
 
 if run_item gemm-bias-after-convert; then
