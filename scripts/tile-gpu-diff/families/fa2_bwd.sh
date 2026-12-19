@@ -85,4 +85,4 @@ grep -Eq "^PASS fa2_bwd s_mha_nc_f32 exact-0ulp-det different=0 sentinel=0 nonfi
   fail "fa2_bwd: exact-0ulp-det must be 0-ULP and bit-exact deterministic"
 echo "PASS  fa2_bwd: FlashAttention-2 GQA backward oracle ($(sed -n 's/^tiers //p' "$work/fa2_bwd.out" | tail -n 1)) verified on $gpu_name"
 family_verdict=pass
-family_summary="fa2_bwd:$(sed -n 's/^tiers //p' "$work/fa2_bwd.out" | tail -n 1) asm=$asm_probe o0=-"
+family_summary="fa2_bwd:$(sed -n 's/^tiers //p' "$work/fa2_bwd.out" | tail -n 1) asm=$asm_probe"
