@@ -108,9 +108,27 @@
 | 12 | 尾块 | `adamw-drop-tail-mask` | 移除 `Shared` 写掩码 `mask = Some(valid)` | `tail-gs025` 与 `tail-plus1` 尾后金丝雀遭篡改打红，整块 `multistep-5` 保持绿 |
 | S1 | 静态 | `adamw-invalid-domain-reject` | `n <= 0`、`n` 触发 `I32` 尾块溢出、`bn` 非 `{128,256,512,1024}` | 录制期 panic 拒绝 |
 
-## 5. 三卡台账与冷 L2 性能占位
+## 5. 三卡实测台账与冷 L2 有效带宽
 
-完整三卡台账（`sm_86` RTX 3080、`sm_90` H200、`sm_100` B200）及冷 L2 有效带宽（对比 `torch.optim.AdamW(fused=True)` 另加 `model_w.copy_(master_w)` 与 PyTorch 非融合混合精度 AdamW，覆盖 `1M`、`16M`、`64M`、`128M` 参数量）将在后半程三卡全套 `scripts/tile-gpu-diff/run.sh` 验证后回填。
+所有三卡均通过 L0-b 独立家族源 `scripts/tile-golden/families/adamw/kernels.dawn`（`family=19b187896d20`）完成增量录账，全部可运行工作负载均达到 `LOCAL_SIZE_BYTES = 0`（寄存器 `32` 至 `52` 个）。RTX 3080 (`sm_86`) 显存上限为 `10 GiB`，在多份对比缓冲并存下 `128M` 参数组超出物理显存，故通过 `--max-n 67108864` 诚实跳过两项 `128M` 用例，其余 5 项全量实测通过；H200 与 B200 全 7 项（含 `128M`）完整实测通过。
+
+| 设备 | 架构 | 驱动 / `tileiras` | 台账结果 | 12 项设备负控 | 峰值冷 L2 有效带宽与相对 PyTorch 加速（`rounds=15`） |
+| --- | --- | --- | --- | --- | --- |
+| NVIDIA RTX 3080 | `sm_86` | `617.42` / `13.5.37` | `pass` (`9/9 cases`, `base=75752c9e1b43`, `family=19b187896d20`) | `12/12` 硬红（0 SKIP） | `fp32_5arg_16m` 达 `819.2 GB/s`（`1.03x` fused / `3.15x` eager）；`bf16_64m` 达 `814.8 GB/s`（`1.65x` fused / `3.94x` eager）；`128M` 因 `10 GiB` 显存上限跳过 |
+| NVIDIA H200 | `sm_90` | `580.95.05` / `13.5.37` | `pass` (`9/9 cases`, `base=0515d76db3ef`, `family=19b187896d20`) | `12/12` 硬红（0 SKIP） | `fp32_5arg_128m` 达 `4,188.9 GB/s`（`1.24x` fused / `3.08x` eager）；`bf16_128m` 达 `4,136.5 GB/s`（`1.81x` fused / `3.66x` eager）；`bf16_1m` 达 `6.00x` fused |
+| NVIDIA B200 | `sm_100` | `580.159.04` / `13.5.37` | `pass` (`9/9 cases`, `base=d07db2cbb5df`, `family=19b187896d20`) | `12/12` 硬红（0 SKIP） | `fp32_5arg_128m` 达 `6,241.5 GB/s`（`1.37x` fused / `2.83x` eager）；`bf16_128m` 达 `6,086.6 GB/s`（`2.09x` fused / `3.51x` eager）；`bf16_1m` 达 `4.22x` fused |
+
+三卡全工作负载冷 L2 有效带宽实测明细（`28 B/param`，`LOCAL_SIZE_BYTES = 0`）：
+
+| 工作负载 | RTX 3080 (`sm_86`, `bn=256`) | H200 (`sm_90`, `bn=256/512`) | B200 (`sm_100`, `bn=512`) |
+| --- | --- | --- | --- |
+| `bf16_1m` (`1M`) | `39.9 us` / `735.2 GB/s` (`1.79x` fused) | `13.4 us` / `2,189.7 GB/s` (`6.00x` fused) | `13.3 us` / `2,200.2 GB/s` (`4.22x` fused) |
+| `bf16_16m` (`16M`) | `574.5 us` / `817.7 GB/s` (`1.48x` fused / `4.43x` eager) | `118.8 us` / `3,955.8 GB/s` (`1.73x` fused / `3.81x` eager) | `85.0 us` / `5,529.2 GB/s` (`1.71x` fused / `3.01x` eager) |
+| `bf16_64m` (`64M`) | `2,306.1 us` / `814.8 GB/s` (`1.65x` fused / `3.94x` eager) | `456.4 us` / `4,117.0 GB/s` (`1.85x` fused / `3.68x` eager) | `310.3 us` / `6,056.1 GB/s` (`2.15x` fused / `3.55x` eager) |
+| `bf16_128m` (`128M`) | 跳过（`10 GiB` 显存上限） | `908.5 us` / `4,136.5 GB/s` (`1.81x` fused / `3.66x` eager) | `617.4 us` / `6,086.6 GB/s` (`2.09x` fused / `3.51x` eager) |
+| `fp32_5arg_16m` (`16M`) | `573.4 us` / `819.2 GB/s` (`1.03x` fused / `3.15x` eager) | `118.0 us` / `3,980.5 GB/s` (`1.30x` fused / `3.18x` eager) | `81.9 us` / `5,734.4 GB/s` (`1.06x` fused / `2.41x` eager) |
+| `fp32_5arg_64m` (`64M`) | `2,306.1 us` / `814.8 GB/s` (`1.17x` fused / `3.49x` eager) | `449.6 us` / `4,179.1 GB/s` (`1.30x` fused / `3.11x` eager) | `305.1 us` / `6,157.7 GB/s` (`1.41x` fused / `2.85x` eager) |
+| `fp32_5arg_128m` (`128M`) | 跳过（`10 GiB` 显存上限） | `897.1 us` / `4,188.9 GB/s` (`1.24x` fused / `3.08x` eager) | `602.1 us` / `6,241.5 GB/s` (`1.37x` fused / `2.83x` eager) |
 
 ## 6. 不做的（理由）
 

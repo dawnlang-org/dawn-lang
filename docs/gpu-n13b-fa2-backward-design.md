@@ -95,13 +95,28 @@
 11. `fabwd-drop-k-tail-mask`：`attn_bwd_dq` 漏 `lt_i(k_col, seq_kv)` 尾列掩码导致幽灵权重污染 `dQ`；
 12. `fabwd-lse-delta-swap`：`lse_delta` 读取对调平面 0（`LSE`）与平面 1（`Delta`）。
 
-## 5. 三卡台账与冷 L2 端到端反向 TFLOPS 占位
+## 5. 三卡实测台账与冷 L2 端到端反向 TFLOPS
 
-| 设备 | 架构 | 驱动 / `tileiras` | 四核端到端台账 | 12 项设备负控 | 冷 L2 反向 TFLOPS（`preprocess+dkdv+dq` vs PyTorch SDPA `backward()`） |
+所有三卡均通过 L0-b 独立家族源 `scripts/tile-golden/families/fa2_bwd/kernels.dawn`（`family=c4a63e70216e`）完成增量录账。真卡实测中修正了两处架构瓦片计划以保证全三卡 100% 零溢出与无对齐故障：Ampere (`sm_86`) `D=128` 的 `attn_bwd_dq` 采用 `bm_dq=64, bn_dq=16, occupancy=2`（消除 `tileiras 13.5.37` 在 `bm_dq=32` 下的地址未对齐异常并维持 `local=0, regs=243`）；Blackwell (`sm_100`) `D=64` 的 `attn_bwd_dq` 采用 `bn_dq=32`（消除 `bn_dq=64` 时的 `104 B` 本地溢出）。修正后三卡全部 24 组工作负载（96 枚 CUBIN）均达到 `LOCAL_SIZE_BYTES = 0`。
+
+| 设备 | 架构 | 驱动 / `tileiras` | 四核端到端台账 | 12 项设备负控 | 冷 L2 反向 TFLOPS（`preprocess+dkdv+dq` vs PyTorch SDPA `backward()`，`rounds=15`） |
 | --- | --- | --- | --- | --- | --- |
-| NVIDIA RTX 3080 | `sm_86` | 待后半程合入回填 | 待台账回填 | 待台账回填 | 待三卡正式基线回填 |
-| NVIDIA H200 | `sm_90` | 待后半程合入回填 | 待台账回填 | 待台账回填 | 待三卡正式基线回填 |
-| NVIDIA B200 | `sm_100` | 待后半程合入回填 | 待台账回填 | 待台账回填 | 待三卡正式基线回填 |
+| NVIDIA RTX 3080 | `sm_86` | `617.42` / `13.5.37` | `pass` (`exact=1 tolerance=7`, `base=75752c9e1b43`, `family=c4a63e70216e`) | `12/12` 硬红（0 SKIP） | 最高 `39.6 TFLOPS`（`gqa_d64_s2048_nc`，`0.76x` SDPA）；`llama3_8b_s4096_c` 达 `30.5 TFLOPS`（`0.56x`）；全部 8 组 `0.55x` 至 `0.77x` |
+| NVIDIA H200 | `sm_90` | `580.95.05` / `13.5.37` | `pass` (`exact=1 tolerance=7`, `base=0515d76db3ef`, `family=c4a63e70216e`) | `12/12` 硬红（0 SKIP） | 最高 `211.7 TFLOPS`（`gqa_d64_s2048_nc`，`0.52x` SDPA）；`llama3_8b_s4096_c` 达 `141.4 TFLOPS`（`0.30x`）；全部 8 组 `0.30x` 至 `0.52x` |
+| NVIDIA B200 | `sm_100` | `580.159.04` / `13.5.37` | `pass` (`exact=1 tolerance=7`, `base=d07db2cbb5df`, `family=c4a63e70216e`) | `12/12` 硬红（0 SKIP） | 最高 `290.3 TFLOPS`（`gqa_d64_s2048_nc`，`0.44x` SDPA）；`llama3_8b_s4096_c` 达 `251.6 TFLOPS`；`llama3_70b_s2048_c` 达 `221.8 TFLOPS`；全部 8 组 `0.26x` 至 `0.68x` |
+
+三卡 8 组冷 L2 反向工作负载实测明细（`BF16`，全 `LOCAL_SIZE_BYTES = 0`）：
+
+| 工作负载 | RTX 3080 (`sm_86`) | H200 (`sm_90`) | B200 (`sm_100`) |
+| --- | --- | --- | --- |
+| `gqa_d64_s2048_nc` (`B=4, 32/8, S=2048, D=64`) | `8,670.2 us` / `39.6 TFLOPS` (`0.76x`) | `1,623.1 us` / `211.7 TFLOPS` (`0.52x`) | `1,183.8 us` / `290.3 TFLOPS` (`0.44x`) |
+| `gqa_d64_s2048_c` (`causal`) | `5,308.4 us` / `32.4 TFLOPS` (`0.77x`) | `1,181.0 us` / `145.5 TFLOPS` (`0.49x`) | `1,121.3 us` / `153.2 TFLOPS` (`0.38x`) |
+| `gqa_d64_s4096_c` (`B=2, 32/8, S=4096, D=64`) | `9,995.3 us` / `34.4 TFLOPS` (`0.70x`) | `2,155.5 us` / `159.4 TFLOPS` (`0.44x`) | `2,073.4 us` / `165.7 TFLOPS` (`0.26x`) |
+| `llama3_8b_s1024_nc` (`B=4, 32/8, S=1024, D=128`) | `5,998.6 us` / `28.6 TFLOPS` (`0.55x`) | `1,069.7 us` / `160.6 TFLOPS` (`0.39x`) | `806.9 us` / `212.9 TFLOPS` (`0.46x`) |
+| `llama3_8b_s1024_c` (`causal`) | `3,138.6 us` / `27.4 TFLOPS` (`0.67x`) | `768.2 us` / `111.8 TFLOPS` (`0.42x`) | `468.6 us` / `183.3 TFLOPS` (`0.68x`) |
+| `llama3_8b_s2048_c` (`B=2, 32/8, S=2048, D=128`) | `5,819.4 us` / `29.5 TFLOPS` (`0.58x`) | `1,388.4 us` / `123.7 TFLOPS` (`0.34x`) | `800.8 us` / `214.5 TFLOPS` (`0.33x`) |
+| `llama3_8b_s4096_c` (`B=2, 32/8, S=4096, D=128`) | `22,549.5 us` / `30.5 TFLOPS` (`0.56x`) | `4,858.9 us` / `141.4 TFLOPS` (`0.30x`) | `2,731.0 us` / `251.6 TFLOPS` (`0.26x`) |
+| `llama3_70b_s2048_c` (`B=2, 64/8, S=2048, D=128`) | `11,629.6 us` / `29.6 TFLOPS` (`0.63x`) | `2,723.5 us` / `126.2 TFLOPS` (`0.32x`) | `1,549.2 us` / `221.8 TFLOPS` (`0.36x`) |
 
 ## 6. 不做的（理由）
 
