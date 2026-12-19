@@ -1036,6 +1036,32 @@ dawn_adt *dawn_io_net_read(int64_t stream_h, int64_t max_bytes);
 dawn_adt *dawn_io_net_write(int64_t stream_h, const dawn_bytes *data, int64_t offset);
 dawn_adt *dawn_io_net_shutdown_write(int64_t stream_h);
 dawn_adt *dawn_io_net_close(int64_t handle);
+/* Share-nothing multi-core domains, off-heap atomic refc SharedBytes, and
+ * MPMC channels with Linux eventfd integration for std/domain. Normal
+ * dawn_hdr.rc remains strictly non-atomic; only SharedBytes and Channel
+ * records carry atomic reference counts across OS threads. Non-POSIX and
+ * wasm32-wasi targets return honest io.unsupported_backend refusals. */
+int64_t dawn_io_domain_cpu_count(void);
+int64_t dawn_io_domain_current_id(void);
+dawn_adt *dawn_io_domain_spawn(dawn_clo *entry);
+dawn_adt *dawn_io_domain_join(int64_t handle);
+dawn_adt *dawn_io_domain_share_bytes(const dawn_bytes *data);
+dawn_adt *dawn_io_domain_shared_clone(int64_t handle);
+dawn_adt *dawn_io_domain_shared_len(int64_t handle);
+dawn_adt *dawn_io_domain_shared_to_bytes(int64_t handle);
+dawn_adt *dawn_io_domain_shared_slice(int64_t handle, int64_t from, int64_t to);
+dawn_adt *dawn_io_domain_shared_drop(int64_t handle);
+dawn_adt *dawn_io_domain_chan_new(int64_t cap);
+dawn_adt *dawn_io_domain_chan_clone(int64_t handle);
+dawn_adt *dawn_io_domain_chan_close(int64_t handle);
+dawn_adt *dawn_io_domain_chan_drop(int64_t handle);
+dawn_adt *dawn_io_domain_chan_send_int(int64_t handle, int64_t val, bool block);
+dawn_adt *dawn_io_domain_chan_recv_int(int64_t handle, bool block);
+dawn_adt *dawn_io_domain_chan_send_bytes(int64_t handle, const dawn_bytes *data, bool block);
+dawn_adt *dawn_io_domain_chan_recv_bytes(int64_t handle, bool block);
+dawn_adt *dawn_io_domain_chan_send_shared(int64_t handle, int64_t sb_handle, bool block);
+dawn_adt *dawn_io_domain_chan_recv_shared(int64_t handle, bool block);
+dawn_adt *dawn_io_domain_chan_watch(int64_t handle, bool for_write);
 dawn_array *dawn_args(void);
 
 /* The GPU runtime module behind std/gpu's `with_gpu_real`: the CUDA driver
