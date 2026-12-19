@@ -108,9 +108,28 @@
 | 12 | Combine | `moe-combine-wrong-slot` | `load_view` 错用线性 `block_id(0)` 替代 `idx_of(slot)` | 排程重排后的多专家归约用例打红 |
 | S1 | 静态 | `moe-invalid-domain-reject` | `K > E`、`K` 非 `{1,2,4,8}`、`E > 256`、越界瓦片或非法 `num_tiles` | 录制期 panic 拒绝 |
 
-## 5. 三卡台账与冷 L2 性能占位
+## 5. 三卡实测台账与冷 L2 性能对账
 
-完整三卡台账（`sm_86` RTX 3080、`sm_90` H200、`sm_100` B200）及冷 L2 有效 TFLOPS / 相对 PyTorch 逐专家循环加速比（Mixtral 8x7B 与 Qwen-MoE，含均匀路由与 Zipf 偏斜路由）将在后半程三卡全套 `scripts/tile-gpu-diff/run.sh` 验证后回填。
+所有三卡均通过 L0-b 独立家族源 `scripts/tile-golden/families/moe/kernels.dawn`（`family=19eda2717d94`）完成增量录账，全部 27 组工作负载（81 枚 CUBIN：`route`、`ggemm`、`combine`）在三张卡上均达到 `LOCAL_SIZE_BYTES = 0`。
+
+| 设备 | 架构 | 驱动 / `tileiras` | 三核端到端台账 | 12 项设备负控 | 关键冷 L2 性能（`rounds=15`，对比 PyTorch 逐专家循环） |
+| --- | --- | --- | --- | --- | --- |
+| NVIDIA RTX 3080 | `sm_86` | `617.42` / `13.5.37` | `pass` (`exact=2 tolerance=6`, `base=75752c9e1b43`, `family=19eda2717d94`) | `12/12` 硬红（0 SKIP） | Qwen-MoE (`E=64, K=8`) `T=32/256` 达 `6.49x`/`6.47x`、`T=2048` 达 `1.75x`；GGEMM 最高 `37.7 TFLOPS`，Combine 最高 `811.6 GB/s` |
+| NVIDIA H200 | `sm_90` | `580.95.05` / `13.5.37` | `pass` (`exact=2 tolerance=6`, `base=0515d76db3ef`, `family=19eda2717d94`) | `12/12` 硬红（0 SKIP） | Qwen-MoE `T=256/32` 达 `18.13x`/`17.58x`、`T=2048` 达 `4.61x`；GGEMM 最高 `109.0 TFLOPS`，Combine 最高 `2,432.0 GB/s` |
+| NVIDIA B200 | `sm_100` | `580.159.04` / `13.5.37` | `pass` (`exact=2 tolerance=6`, `base=d07db2cbb5df`, `family=19eda2717d94`) | `12/12` 硬红（0 SKIP） | Qwen-MoE `T=32/256` 达 `21.40x`/`19.66x`、`T=2048` Zipf 达 `5.51x`；GGEMM 最高 `187.2 TFLOPS`，Combine 最高 `2,797.1 GB/s` |
+
+三卡 Mixtral 8x7B 与 Qwen-MoE 冷 L2 端到端实测明细（`BF16`，全 `LOCAL_SIZE_BYTES = 0`）：
+
+| 工作负载 | RTX 3080 (`sm_86`) | H200 (`sm_90`) | B200 (`sm_100`) | 填充比 |
+| --- | --- | --- | --- | --- |
+| `mixtral_t16_unif` (`T=16, E=8, K=2`) | `1,333.2 us` (`1.04x`) | `489.2 us` (`1.25x`) | `336.9 us` (`1.23x`) | `14.00x` |
+| `mixtral_t128_unif` (`T=128, E=8, K=2`) | `1,417.2 us` (`1.26x`) | `571.9 us` (`1.31x`) | `458.7 us` (`1.06x`) | `2.00x` |
+| `mixtral_t1024_zipf` (`T=1024, zipf`) | `6,382.6 us` / `37.7 TFLOPS` (`1.07x`) | `2,486.2 us` / `98.5 TFLOPS` (`0.46x`) | `1,464.3 us` / `168.2 TFLOPS` (`0.54x`) | `1.12x` |
+| `mixtral_t4096_unif` (`T=4096`) | `33,979.4 us` / `811.6 GB/s comb` (`0.69x`) | `9,010.5 us` / `109.0 TFLOPS` (`0.37x`) | `5,268.3 us` / `187.2 TFLOPS` (`0.42x`) | `1.03x` |
+| `qwen_e64_t32_unif` (`T=32, E=64, K=8`) | `598.0 us` (`6.49x`) | `260.4 us` (`17.58x`) | `153.8 us` (`21.40x`) | `16.00x` |
+| `qwen_e64_t256_unif` (`T=256, E=64, K=8`) | `649.2 us` (`6.47x`) | `261.9 us` (`18.13x`) | `174.9 us` (`19.66x`) | `2.00x` |
+| `qwen_e64_t2048_unif` (`T=2048, uniform`) | `3,296.3 us` (`1.75x`) | `1,049.5 us` (`4.54x`) | `663.2 us` / `159.9 TFLOPS` (`5.21x`) | `1.12x` |
+| `qwen_e64_t2048_zipf` (`T=2048, zipf`) | `3,060.7 us` (`1.74x`) | `1,046.5 us` (`4.61x`) | `632.8 us` / `169.4 TFLOPS` (`5.51x`) | `1.09x` |
 
 ## 6. 不做的（理由）
 
