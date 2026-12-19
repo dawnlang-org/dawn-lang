@@ -580,6 +580,11 @@ kernels=(
   fa_fwd_lse_gqa_bf16 fa_bwd_pre_bf16 fa_bwd_dkdv_gqa_bf16_d64 fa_bwd_dq_gqa_bf16_d64 fa_bwd_dkdv_causal_tail_f32 fa_bwd_dq_causal_tail_f32 fa_bwd_dkdv_d128_bf16 fa_bwd_dq_d128_f16
   moe_route_mixtral_e8_k2 moe_route_nonpow2_e12_k4 moe_route_qwen_e64_k8 moe_ggemm_mixtral_bf16 moe_ggemm_tail_f32 moe_ggemm_f16_e16 moe_combine_k2_bf16 moe_combine_k8_f32
   adamw_f32_n256 adamw_bf16_n1024 adamw_bf16_tail_n777 adamw_bf16_f32g_n513 adamw_f16_n512 adamw_bf16_sm90_n16384 adamw_fp32_5arg_n1024 adamw_fp32_5arg_tail_n777
+  w4a16_decode_m1_g128_bf16 w4a16_decode_m16_g128_f32 w4a16_nonpow2_mn_g64_bf16 w4a16_g32_sym_bf16 w4a16_splitk_m1_s4_bf16 w4a16_splitk_empty_s8_f32 w4a16_splitk_reduce_s4_bf16 w4a16_batch_m65_g128_bf16 w4a16_decode_m8_g128_f16
+  qknorm_q_qwen3_d128_bf16 qknorm_kv_qwen3_p16_bf16 qknorm_kv_gemma3_d256_bf16 qknorm_q_interleaved_d64_f32 qknorm_kv_interleaved_p64_bf16 qknorm_kv_pad_slots_bf16 qknorm_q_gemma_bh4_bf16 qknorm_kv_d128_f16
+  ssd_single_chunk_n64_bf16 ssd_pass_n64_f32 ssd_scan_single_n64_bf16 ssd_scan_multi_n64_f32 ssd_scan_mamba2_n128_bf16 ssd_state_mamba2_n128_bf16 ssd_scan_q32_g3_bf16 ssd_scan_multi_n64_f16
+  fp8_fa_g1_mha_d64_f32 fp8_fa_g2_gqa_d128_bf16 fp8_fa_g3_causal_gqa_d128_bf16 fp8_fa_g4_tail_nonaligned_f32 fp8_fa_g5_mqa_d64_f16 fp8_fa_g6_longk_hopper14_f32 fp8_fa_g7_decode_sq1_bf16 fp8_fa_g8_sm100_direct_acc_bf16
+  n20_bf16_pers_sm86 n20_bf16_pers_tail_sm86 n20_bf16_pers_sm90 n20_bf16_pers_sm100 n20_mxfp8_pers_sm100 n20_fp8blk_swiz_sm100 n20_moe_swiz_sm90 n20_moe_swiz_sm100
   gemm_bf16 gemm_bf16_sm90 gemm_bf16_sm100 gemm_scale_bf16 gemm_bias_relu_bf16 gemm_bias_relu_bf16_sm100
   matmul_tail matmul_f16_tail matmul_f16_tail_sm90 matmul_f16_tail_sm100 matmul_i8_tail_sm100
   gemm_bf16_tail gemm_bf16_tail_sm90 gemm_bf16_tail_sm100 gemm_scale_bf16_tail gemm_bias_relu_bf16_tail gemm_bias_relu_bf16_tail_sm100
@@ -766,6 +771,11 @@ mutants=(
   fabwd-bad-domain-reject fabwd-drop-delta fabwd-wrong-ds-sign fabwd-drop-p-mul fabwd-drop-causal-dkdv fabwd-drop-causal-dq fabwd-bad-causal-offset fabwd-gqa-only-r0 fabwd-drop-dk-scale fabwd-drop-dq-scale fabwd-drop-q-tail-mask fabwd-drop-k-tail-mask fabwd-lse-delta-swap fabwd-bad-preprocess-delta
   moe-invalid-domain-reject moe-route-drop-mask-out moe-route-bad-tie-break moe-route-drop-renorm moe-route-pad-zero moe-route-drop-max-shift moe-ggemm-ignore-expert moe-ggemm-ignore-sorted moe-ggemm-no-pad-sentinel moe-ggemm-bad-k-loop moe-combine-drop-weight moe-combine-only-s0 moe-combine-wrong-slot
   adamw-invalid-domain-reject adamw-drop-weight-decay adamw-coupled-l2 adamw-drop-bc1 adamw-drop-bc2 adamw-drop-sqrt adamw-drop-eps adamw-drop-grad-scale adamw-swap-betas adamw-skip-m-store adamw-skip-v-store adamw-skip-model-sync adamw-drop-tail-mask
+  w4a16-invalid-domain-reject w4a16-bad-shift-stride w4a16-drop-nibble-mask w4a16-reverse-nibbles w4a16-bad-unpack-perm w4a16-drop-zero-point w4a16-drop-scale w4a16-scale-before-sub w4a16-bad-group-idx w4a16-drop-k-tail w4a16-splitk-ignore-split-id w4a16-splitk-drop-last-split w4a16-splitk-overwrite-acc
+  qknorm-invalid-domain-reject qknorm-drop-rmsnorm qknorm-drop-gamma qknorm-drop-gamma-offset qknorm-drop-eps qknorm-rope-bad-sign qknorm-rope-swap-cos-sin qknorm-rope-wrong-layout qknorm-rope-ignore-pos qknorm-drop-slot-guard qknorm-drop-v-plane-offset qknorm-swap-hkv-page-stride qknorm-norm-v-mistake
+  ssd-invalid-domain-reject ssd-drop-scan-sum ssd-drop-state-decay ssd-flip-state-decay ssd-pass-drop-scale ssd-pass-drop-init ssd-pass-post-store ssd-scan-drop-causal-mask ssd-scan-drop-off-decay ssd-scan-drop-y-off ssd-scan-drop-d-skip ssd-scan-swap-bc-plane ssd-bad-group-map
+  fp8-fa-invalid-domain-reject fp8-fa-sm86-arch-reject fp8-fa-drop-qk-scale fp8-fa-drop-v-scale fp8-fa-drop-log2e fp8-fa-drop-p-quant-scale fp8-fa-wrong-p-unscale fp8-fa-drop-causal-mask fp8-fa-wrong-causal-align fp8-fa-drop-kv-len-mask fp8-fa-drop-gqa-group fp8-fa-drop-alpha-rescale fp8-fa-drop-l-norm fp8-fa-swap-head-descales
+  n20-invalid-domain-reject n20-arch-floor-reject n20-mxfp8-force-cga2 n20-sm90-force-occ2 n20-swizzle-drop-first-m n20-swizzle-ignore-tail-gm n20-swizzle-swap-div-rem n20-pers-double-step n20-pers-single-iter n20-pers-drop-k-loop n20-fp8blk-drop-scale n20-mxfp8-drop-scale-kb n20-moe-wrong-expert-idx n20-moe-drop-swizzle-n
   gemm-bias-after-convert gemm-relu-before-bias gemm-scale-dropped
   fa-tail-no-mask fa-tail-q-roundup fa-tail-extent-short
   mm-tail-k-floor mm-tail-no-pad mm-tail-out-roundup
@@ -1143,9 +1153,9 @@ check_global_syms_symbols() { # cubin
 # between.
 kernel_arch() { # kernel
   case "$1" in
-    fp8_mxfp8_gemm_sq_f32|fp8_mxfp8_gemm_tail_f32|fp8_mxfp8_gemm_llm_bf16|gemm_f32_sm100|gemm_f32_tail_sm100|gemm_f16_sm100|gemm_f16_tail_sm100|flash_bf16_tail_sm100_d64|flash_bf16_tail_sm100_d128|gemm_bf16_sm100|gemm_bias_relu_bf16_sm100|gemm_bf16_tail_sm100|gemm_bias_relu_bf16_tail_sm100|matmul_f16_tail_sm100|matmul_i8_tail_sm100|matmul_f16_sm100|matmul_i8_sm100|matmul_sm100|flash_bf16_sm100_d64|flash_bf16_sm100_d128|dtype_e4m3|dtype_e5m2|dtype_e8m0|e8m0_source|dtype_e2m1|mmaf_scaled_e4m3|mmaf_scaled_e5m2|mmaf_scaled_fp4_e8m0_v16|mmaf_scaled_fp4_e8m0_v32|mmaf_scaled_fp4_e4m3_v16|mmaf_scaled_e5m2_acc|mmaf_scaled_fp4_e8m0_v16_acc) echo sm_100 ;;
+    n20_bf16_pers_sm100|n20_mxfp8_pers_sm100|n20_fp8blk_swiz_sm100|n20_moe_swiz_sm100|fp8_fa_g8_sm100_direct_acc_bf16|fp8_mxfp8_gemm_sq_f32|fp8_mxfp8_gemm_tail_f32|fp8_mxfp8_gemm_llm_bf16|gemm_f32_sm100|gemm_f32_tail_sm100|gemm_f16_sm100|gemm_f16_tail_sm100|flash_bf16_tail_sm100_d64|flash_bf16_tail_sm100_d128|gemm_bf16_sm100|gemm_bias_relu_bf16_sm100|gemm_bf16_tail_sm100|gemm_bias_relu_bf16_tail_sm100|matmul_f16_tail_sm100|matmul_i8_tail_sm100|matmul_f16_sm100|matmul_i8_sm100|matmul_sm100|flash_bf16_sm100_d64|flash_bf16_sm100_d128|dtype_e4m3|dtype_e5m2|dtype_e8m0|e8m0_source|dtype_e2m1|mmaf_scaled_e4m3|mmaf_scaled_e5m2|mmaf_scaled_fp4_e8m0_v16|mmaf_scaled_fp4_e8m0_v32|mmaf_scaled_fp4_e4m3_v16|mmaf_scaled_e5m2_acc|mmaf_scaled_fp4_e8m0_v16_acc) echo sm_100 ;;
     dtype_e5m3|mmaf_scaled_e5m3|mmaf_scaled_fp4_e5m3_v32) echo sm_107 ;;
-    fp8_blk_gemm_sq_f32|fp8_blk_gemm_tn128_bf16|fp8_blk_gemm_tail_f32|fp8_blk_gemm_longk_f32|fp8_blk_gemm_llm_bf16|gemm_f32_sm90|gemm_f32_tail_sm90|gemm_f16_sm90|gemm_f16_tail_sm90|flash_bf16_tail_sm90_d64|flash_bf16_tail_sm90_d128|gemm_bf16_sm90|gemm_bf16_tail_sm90|matmul_f16_tail_sm90|matmul_f16_sm90|matmul_i8_sm90|matmul_sm90|flash_bf16_sm90_d64|flash_bf16_sm90_d128) echo sm_90 ;;
+    n20_bf16_pers_sm90|n20_moe_swiz_sm90|fp8_fa_g1_mha_d64_f32|fp8_fa_g2_gqa_d128_bf16|fp8_fa_g3_causal_gqa_d128_bf16|fp8_fa_g4_tail_nonaligned_f32|fp8_fa_g5_mqa_d64_f16|fp8_fa_g6_longk_hopper14_f32|fp8_fa_g7_decode_sq1_bf16|fp8_blk_gemm_sq_f32|fp8_blk_gemm_tn128_bf16|fp8_blk_gemm_tail_f32|fp8_blk_gemm_longk_f32|fp8_blk_gemm_llm_bf16|gemm_f32_sm90|gemm_f32_tail_sm90|gemm_f16_sm90|gemm_f16_tail_sm90|flash_bf16_tail_sm90_d64|flash_bf16_tail_sm90_d128|gemm_bf16_sm90|gemm_bf16_tail_sm90|matmul_f16_tail_sm90|matmul_f16_sm90|matmul_i8_sm90|matmul_sm90|flash_bf16_sm90_d64|flash_bf16_sm90_d128) echo sm_90 ;;
     view_atomic_bf16) echo sm_89 ;;
     *) echo "$gpu_name" ;;
   esac
@@ -4580,6 +4590,307 @@ fi
 if run_item adamw-drop-tail-mask; then
   gemm_mutant adamw-drop-tail-mask adamw_bf16_tail_n777
 fi
+
+if run_item w4a16-invalid-domain-reject; then
+  project "$work/w4a16-domain" "$root/packages/tileir" "scripts/tile-golden/families/w4a16/kernels.dawn"
+  for probe in zero_m bad_n_mod8 bad_group_96 bad_k_mod_g bad_g_mod_bk zero_splits bad_bm bad_bn overflow_i32; do
+    if "$root/bin/dawn" run "$work/w4a16-domain" -- --w4a16-domain-probe "$probe" > "$work/w4a16.$probe.out" 2>&1; then
+      fail "w4a16-invalid-domain-reject: invalid probe $probe was accepted"
+    fi
+  done
+  "$root/bin/dawn" run "$work/w4a16-domain" -- --w4a16-domain-probe ok_all > "$work/w4a16.ok.out" 2>&1 || {
+    cat "$work/w4a16.ok.out" >&2
+    fail "w4a16-invalid-domain-reject: positive N16 domain control failed"
+  }
+  echo "PASS  w4a16 domain: 9 invalid probes refused; legal N16 suite accepted"
+fi
+if run_item w4a16-bad-shift-stride; then
+  gemm_mutant w4a16-bad-shift-stride w4a16_decode_m1_g128_bf16
+fi
+if run_item w4a16-drop-nibble-mask; then
+  gemm_mutant w4a16-drop-nibble-mask w4a16_decode_m1_g128_bf16
+fi
+if run_item w4a16-reverse-nibbles; then
+  gemm_mutant w4a16-reverse-nibbles w4a16_decode_m1_g128_bf16
+fi
+if run_item w4a16-bad-unpack-perm; then
+  gemm_mutant w4a16-bad-unpack-perm w4a16_decode_m1_g128_bf16
+fi
+if run_item w4a16-drop-zero-point; then
+  gemm_mutant w4a16-drop-zero-point w4a16_decode_m16_g128_f32
+fi
+if run_item w4a16-drop-scale; then
+  gemm_mutant w4a16-drop-scale w4a16_decode_m16_g128_f32
+fi
+if run_item w4a16-scale-before-sub; then
+  gemm_mutant w4a16-scale-before-sub w4a16_decode_m16_g128_f32
+fi
+if run_item w4a16-bad-group-idx; then
+  gemm_mutant w4a16-bad-group-idx w4a16_decode_m1_g128_bf16
+fi
+if run_item w4a16-drop-k-tail; then
+  gemm_mutant w4a16-drop-k-tail w4a16_decode_m1_g128_bf16
+fi
+if run_item w4a16-splitk-ignore-split-id; then
+  gemm_mutant w4a16-splitk-ignore-split-id w4a16_splitk_m1_s4_bf16
+fi
+if run_item w4a16-splitk-drop-last-split; then
+  gemm_mutant w4a16-splitk-drop-last-split w4a16_splitk_reduce_s4_bf16
+fi
+if run_item w4a16-splitk-overwrite-acc; then
+  gemm_mutant w4a16-splitk-overwrite-acc w4a16_splitk_reduce_s4_bf16
+fi
+
+if run_item qknorm-invalid-domain-reject; then
+  project "$work/qknorm-domain" "$root/packages/tileir" "scripts/tile-golden/families/qknorm/kernels.dawn"
+  for probe in zero_tokens zero_hq zero_hkv bad_head_dim_96 bad_page_size_24 zero_eps neg_eps inf_gamma_offset bad_bh_3 overflow_pool; do
+    if "$root/bin/dawn" run "$work/qknorm-domain" -- --qknorm-domain-probe "$probe" > "$work/qknorm.$probe.out" 2>&1; then
+      fail "qknorm-invalid-domain-reject: invalid probe $probe was accepted"
+    fi
+  done
+  "$root/bin/dawn" run "$work/qknorm-domain" -- --qknorm-domain-probe ok_all > "$work/qknorm.ok.out" 2>&1 || {
+    cat "$work/qknorm.ok.out" >&2
+    fail "qknorm-invalid-domain-reject: positive N17 domain control failed"
+  }
+  echo "PASS  qknorm domain: 10 invalid probes refused; legal N17 suite accepted"
+fi
+if run_item qknorm-drop-rmsnorm; then
+  gemm_mutant qknorm-drop-rmsnorm qknorm_q_qwen3_d128_bf16
+fi
+if run_item qknorm-drop-gamma; then
+  gemm_mutant qknorm-drop-gamma qknorm_q_qwen3_d128_bf16
+fi
+if run_item qknorm-drop-gamma-offset; then
+  gemm_mutant qknorm-drop-gamma-offset qknorm_kv_gemma3_d256_bf16
+fi
+if run_item qknorm-drop-eps; then
+  gemm_mutant qknorm-drop-eps qknorm_q_qwen3_d128_bf16
+fi
+if run_item qknorm-rope-bad-sign; then
+  gemm_mutant qknorm-rope-bad-sign qknorm_q_qwen3_d128_bf16
+fi
+if run_item qknorm-rope-swap-cos-sin; then
+  gemm_mutant qknorm-rope-swap-cos-sin qknorm_q_qwen3_d128_bf16
+fi
+if run_item qknorm-rope-wrong-layout; then
+  gemm_mutant qknorm-rope-wrong-layout qknorm_q_interleaved_d64_f32
+fi
+if run_item qknorm-rope-ignore-pos; then
+  gemm_mutant qknorm-rope-ignore-pos qknorm_q_qwen3_d128_bf16
+fi
+if run_item qknorm-drop-slot-guard; then
+  gemm_mutant qknorm-drop-slot-guard qknorm_kv_pad_slots_bf16
+fi
+if run_item qknorm-drop-v-plane-offset; then
+  gemm_mutant qknorm-drop-v-plane-offset qknorm_kv_qwen3_p16_bf16
+fi
+if run_item qknorm-swap-hkv-page-stride; then
+  gemm_mutant qknorm-swap-hkv-page-stride qknorm_kv_qwen3_p16_bf16
+fi
+if run_item qknorm-norm-v-mistake; then
+  gemm_mutant qknorm-norm-v-mistake qknorm_kv_qwen3_p16_bf16
+fi
+
+if run_item ssd-invalid-domain-reject; then
+  project "$work/ssd-domain" "$root/packages/tileir" "scripts/tile-golden/families/ssd/kernels.dawn"
+  for probe in zero_batch zero_nchunks bad_group_div bad_chunk_size_48 bad_headdim_96 bad_dstate_96 bad_bn_24 bad_pass_bp bad_pass_bn overflow_i32; do
+    if "$root/bin/dawn" run "$work/ssd-domain" -- --ssd-domain-probe "$probe" > "$work/ssd.$probe.out" 2>&1; then
+      fail "ssd-invalid-domain-reject: invalid probe $probe was accepted"
+    fi
+  done
+  "$root/bin/dawn" run "$work/ssd-domain" -- --ssd-domain-probe ok_all > "$work/ssd.ok.out" 2>&1 || {
+    cat "$work/ssd.ok.out" >&2
+    fail "ssd-invalid-domain-reject: positive N18 domain control failed"
+  }
+  echo "PASS  ssd domain: 10 invalid probes refused; legal N18 suite accepted"
+fi
+if run_item ssd-drop-scan-sum; then
+  gemm_mutant ssd-drop-scan-sum ssd_single_chunk_n64_bf16
+fi
+if run_item ssd-drop-state-decay; then
+  gemm_mutant ssd-drop-state-decay ssd_single_chunk_n64_bf16
+fi
+if run_item ssd-flip-state-decay; then
+  gemm_mutant ssd-flip-state-decay ssd_single_chunk_n64_bf16
+fi
+if run_item ssd-pass-drop-scale; then
+  gemm_mutant ssd-pass-drop-scale ssd_pass_n64_f32
+fi
+if run_item ssd-pass-drop-init; then
+  gemm_mutant ssd-pass-drop-init ssd_pass_n64_f32
+fi
+if run_item ssd-pass-post-store; then
+  gemm_mutant ssd-pass-post-store ssd_pass_n64_f32
+fi
+if run_item ssd-scan-drop-causal-mask; then
+  gemm_mutant ssd-scan-drop-causal-mask ssd_scan_multi_n64_f32
+fi
+if run_item ssd-scan-drop-off-decay; then
+  gemm_mutant ssd-scan-drop-off-decay ssd_scan_multi_n64_f32
+fi
+if run_item ssd-scan-drop-y-off; then
+  gemm_mutant ssd-scan-drop-y-off ssd_scan_multi_n64_f32
+fi
+if run_item ssd-scan-drop-d-skip; then
+  gemm_mutant ssd-scan-drop-d-skip ssd_scan_multi_n64_f32
+fi
+if run_item ssd-scan-swap-bc-plane; then
+  gemm_mutant ssd-scan-swap-bc-plane ssd_scan_multi_n64_f32
+fi
+if run_item ssd-bad-group-map; then
+  gemm_mutant ssd-bad-group-map ssd_scan_multi_n64_f32
+fi
+
+if run_item fp8-fa-invalid-domain-reject; then
+  project "$work/fp8-fa-domain" "$root/packages/tileir" "scripts/tile-golden/families/fp8_fa/kernels.dawn"
+  for probe in zero_batch zero_seq_q zero_cap_kv bad_gqa_div bad_d_96 bad_bm_48 bad_bn_32 overflow_i32; do
+    if "$root/bin/dawn" run "$work/fp8-fa-domain" -- --fp8-fa-domain-probe "$probe" > "$work/fp8-fa.$probe.out" 2>&1; then
+      fail "fp8-fa-invalid-domain-reject: invalid probe $probe was accepted"
+    fi
+  done
+  "$root/bin/dawn" run "$work/fp8-fa-domain" -- --fp8-fa-domain-probe ok_all > "$work/fp8-fa.ok.out" 2>&1 || {
+    cat "$work/fp8-fa.ok.out" >&2
+    fail "fp8-fa-invalid-domain-reject: positive N19 domain control failed"
+  }
+  echo "PASS  fp8-fa domain: 8 invalid probes refused; legal N19 suite accepted"
+fi
+if run_item fp8-fa-sm86-arch-reject; then
+  if [ -n "$tileiras" ]; then
+    for k in fp8_fa_g1_mha_d64_f32 fp8_fa_g8_sm100_direct_acc_bf16; do
+      rc=0
+      "$tileiras" --gpu-name sm_86 -o "$work/refuse-sm86-$k.cubin" "$here/$k.tilebc" > "$work/refuse-sm86-$k.log" 2>&1 || rc=$?
+      [ "$rc" = 5 ] && grep -Fq "unsupported type 'f8E4M3FN'" "$work/refuse-sm86-$k.log" || {
+        cat "$work/refuse-sm86-$k.log" >&2
+        fail "fp8-fa-sm86-arch-reject: expected rc=5 unsupported type f8E4M3FN for $k, got rc=$rc"
+      }
+    done
+    echo "PASS  arch-floor: sm_86 refuses FP8 FlashAttention with rc=5 (unsupported type 'f8E4M3FN')"
+  fi
+fi
+if run_item fp8-fa-drop-qk-scale; then
+  gemm_mutant fp8-fa-drop-qk-scale fp8_fa_g2_gqa_d128_bf16
+fi
+if run_item fp8-fa-drop-v-scale; then
+  gemm_mutant fp8-fa-drop-v-scale fp8_fa_g2_gqa_d128_bf16
+fi
+if run_item fp8-fa-drop-log2e; then
+  gemm_mutant fp8-fa-drop-log2e fp8_fa_g2_gqa_d128_bf16
+fi
+if run_item fp8-fa-drop-p-quant-scale; then
+  gemm_mutant fp8-fa-drop-p-quant-scale fp8_fa_g2_gqa_d128_bf16
+fi
+if run_item fp8-fa-wrong-p-unscale; then
+  gemm_mutant fp8-fa-wrong-p-unscale fp8_fa_g2_gqa_d128_bf16
+fi
+if run_item fp8-fa-drop-causal-mask; then
+  gemm_mutant fp8-fa-drop-causal-mask fp8_fa_g3_causal_gqa_d128_bf16
+fi
+if run_item fp8-fa-wrong-causal-align; then
+  gemm_mutant fp8-fa-wrong-causal-align fp8_fa_g3_causal_gqa_d128_bf16
+fi
+if run_item fp8-fa-drop-kv-len-mask; then
+  gemm_mutant fp8-fa-drop-kv-len-mask fp8_fa_g3_causal_gqa_d128_bf16
+fi
+if run_item fp8-fa-drop-gqa-group; then
+  gemm_mutant fp8-fa-drop-gqa-group fp8_fa_g2_gqa_d128_bf16
+fi
+if run_item fp8-fa-drop-alpha-rescale; then
+  gemm_mutant fp8-fa-drop-alpha-rescale fp8_fa_g2_gqa_d128_bf16
+fi
+if run_item fp8-fa-drop-l-norm; then
+  gemm_mutant fp8-fa-drop-l-norm fp8_fa_g2_gqa_d128_bf16
+fi
+if run_item fp8-fa-swap-head-descales; then
+  gemm_mutant fp8-fa-swap-head-descales fp8_fa_g2_gqa_d128_bf16
+fi
+
+if run_item n20-invalid-domain-reject; then
+  project "$work/n20-domain" "$root/packages/tileir" "scripts/tile-golden/families/persistent/kernels.dawn"
+  for probe in zero_m zero_n zero_k bad_gm_zero bad_tm_48 bad_tn_96 mxfp8_cga2 fp8blk_persistent sm90_occ2 moe_zero_tiles moe_bad_gm; do
+    if "$root/bin/dawn" run "$work/n20-domain" -- --n20-domain-probe "$probe" > "$work/n20.$probe.out" 2>&1; then
+      fail "n20-invalid-domain-reject: invalid probe $probe was accepted"
+    fi
+  done
+  "$root/bin/dawn" run "$work/n20-domain" -- --n20-domain-probe ok_all > "$work/n20.ok.out" 2>&1 || {
+    cat "$work/n20.ok.out" >&2
+    fail "n20-invalid-domain-reject: positive N20 domain control failed"
+  }
+  echo "PASS  n20 domain: 11 invalid probes refused; legal N20 suite accepted"
+fi
+if run_item n20-arch-floor-reject; then
+  if [ -n "$tileiras" ]; then
+    for k in n20_fp8blk_swiz_sm100 n20_mxfp8_pers_sm100; do
+      rc=0
+      "$tileiras" --gpu-name sm_86 -o "$work/refuse-sm86-$k.cubin" "$here/$k.tilebc" > "$work/refuse-sm86-$k.log" 2>&1 || rc=$?
+      [ "$rc" = 5 ] && grep -Fq "unsupported type 'f8E4M3FN'" "$work/refuse-sm86-$k.log" || {
+        cat "$work/refuse-sm86-$k.log" >&2
+        fail "n20-arch-floor-reject: expected rc=5 unsupported type f8E4M3FN on sm_86 for $k, got rc=$rc"
+      }
+    done
+    rc=0
+    "$tileiras" --gpu-name sm_90 -o "$work/refuse-sm90-mxfp8.cubin" "$here/n20_mxfp8_pers_sm100.tilebc" > "$work/refuse-sm90-mxfp8.log" 2>&1 || rc=$?
+    [ "$rc" = 5 ] && grep -Fq "unsupported type 'f8E8M0FNU'" "$work/refuse-sm90-mxfp8.log" || {
+      cat "$work/refuse-sm90-mxfp8.log" >&2
+      fail "n20-arch-floor-reject: expected rc=5 unsupported type f8E8M0FNU on sm_90 for n20_mxfp8_pers_sm100, got rc=$rc"
+    }
+    echo "PASS  arch-floor: sm_86 refuses FP8-blk/MXFP8 (rc=5) and sm_90 refuses MXFP8 (rc=5)"
+  fi
+fi
+n20_guardrail_mutant() { # mutant, probe
+  local m="$1" probe="$2"
+  kernel_mutant_project "$m"
+  build_native "$work/m-$m" "$work/m-$m.bin" -O0
+  clean_project_for "scripts/tile-golden/families/persistent/kernels.dawn"
+  if run_jvm "$clean_proj" "$work/$m.clean" --n20-domain-probe "$probe"; then
+    fail "$m: clean tree accepted guardrail probe $probe"
+  fi
+  run_jvm "$work/m-$m" "$work/$m.jvm" --n20-domain-probe "$probe" || {
+    cat "$work/$m.jvm.err" >&2
+    fail "$m: mutated JVM did not accept guardrail probe $probe"
+  }
+  run_native "$work/m-$m.bin" "$work/$m.native" --n20-domain-probe "$probe" || {
+    cat "$work/$m.native.err" >&2
+    fail "$m: mutated native did not accept guardrail probe $probe"
+  }
+  echo "PASS  mutant: $m (clean refuses $probe; mutated JVM and native accept it)"
+}
+if run_item n20-mxfp8-force-cga2; then
+  n20_guardrail_mutant n20-mxfp8-force-cga2 mxfp8_cga2
+fi
+if run_item n20-sm90-force-occ2; then
+  n20_guardrail_mutant n20-sm90-force-occ2 sm90_occ2
+fi
+if run_item n20-swizzle-drop-first-m; then
+  gemm_mutant n20-swizzle-drop-first-m n20_bf16_pers_tail_sm86
+fi
+if run_item n20-swizzle-ignore-tail-gm; then
+  gemm_mutant n20-swizzle-ignore-tail-gm n20_bf16_pers_tail_sm86
+fi
+if run_item n20-swizzle-swap-div-rem; then
+  gemm_mutant n20-swizzle-swap-div-rem n20_bf16_pers_sm86
+fi
+if run_item n20-pers-double-step; then
+  gemm_mutant n20-pers-double-step n20_bf16_pers_sm86
+fi
+if run_item n20-pers-single-iter; then
+  gemm_mutant n20-pers-single-iter n20_bf16_pers_sm86
+fi
+if run_item n20-pers-drop-k-loop; then
+  gemm_mutant n20-pers-drop-k-loop n20_bf16_pers_sm86
+fi
+if run_item n20-fp8blk-drop-scale; then
+  gemm_mutant n20-fp8blk-drop-scale n20_fp8blk_swiz_sm100
+fi
+if run_item n20-mxfp8-drop-scale-kb; then
+  gemm_mutant n20-mxfp8-drop-scale-kb n20_mxfp8_pers_sm100
+fi
+if run_item n20-moe-wrong-expert-idx; then
+  gemm_mutant n20-moe-wrong-expert-idx n20_moe_swiz_sm90
+fi
+if run_item n20-moe-drop-swizzle-n; then
+  gemm_mutant n20-moe-drop-swizzle-n n20_moe_swiz_sm90
+fi
+
 
 if run_item gemm-bias-after-convert; then
   gemm_mutant gemm-bias-after-convert gemm_bias_relu_bf16

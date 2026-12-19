@@ -441,3 +441,8 @@ GitHub URL——那套实现不在 main。
 - [GPU N15：融合混合精度 AdamW 优化器步（Fused Mixed-Precision AdamW）与三卡契约](gpu-n15-adamw-design.md)
 - [`packages/safetensors` 纯 Dawn 流式读写包设计](safetensors-design.md)
 - [`packages/llm` 纯 Dawn 大语言模型前端与参考推理编排设计](llm-engine-design.md)
+- [GPU N16：W4A16 / INT4 分组量化仅权重量化 GEMM 与两阶段无原子加 Split-K 契约](gpu-n16-w4a16-gemm-design.md)
+- [GPU N17：融合 QK-Norm + RoPE + Paged KV-Cache Append 契约](gpu-n17-qknorm-rope-kv-design.md)
+- [GPU N18：Mamba-2 State Space Duality（SSD）分块扫描三核流水线契约](gpu-n18-mamba2-ssd-design.md)
+- [GPU N19：FP8（`F8E4M3FN`）GQA / Causal FlashAttention（`sm_90` + `sm_100`）](gpu-n19-fp8-flash-attn-design.md)
+- [GPU N20：持久化块调度（Persistent Tile Scheduling）、Group-M L2 Swizzle 与 EntryHints 性能跃迁](gpu-n20-persistent-tuning-design.md)
