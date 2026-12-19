@@ -4379,7 +4379,7 @@ if run_item fp8-mxfp8-bad-k-scale; then
 fi
 
 if run_item llm-bwd-domain-rejections; then
-  project "$work/llm-bwd-domain" "$root/packages/tileir" "$root/scripts/tile-golden/families/llm_bwd/kernels.dawn"
+  project "$work/llm-bwd-domain" "$root/packages/tileir" "scripts/tile-golden/families/llm_bwd/kernels.dawn"
   for probe in swiglu_zero_rows swiglu_packed_overflow ce_neg_eps ce_one_eps ce_zero_vocab rms_zero_g rms_g_gt_rows rms_dim_too_big rms_bad_dgamma_bd; do
     if "$root/bin/dawn" run "$work/llm-bwd-domain" -- --llm-bwd-domain-probe "$probe" > "$work/llm-bwd.$probe.out" 2>&1; then
       fail "llm-bwd-domain-rejections: invalid probe $probe was accepted"
@@ -4429,7 +4429,7 @@ if run_item rmsnorm-bwd-dgamma-drop-g0; then
 fi
 
 if run_item fabwd-bad-domain-reject; then
-  project "$work/fabwd-domain" "$root/packages/tileir" "$root/scripts/tile-golden/families/fa2_bwd/kernels.dawn"
+  project "$work/fabwd-domain" "$root/packages/tileir" "scripts/tile-golden/families/fa2_bwd/kernels.dawn"
   for probe in zero_seq_q zero_seq_kv bad_gqa_div bad_d_96 bad_tile_non_pow2 bad_pre_bq bad_scale_zero; do
     if "$root/bin/dawn" run "$work/fabwd-domain" -- --fa2-bwd-domain-probe "$probe" > "$work/fabwd.$probe.out" 2>&1; then
       fail "fabwd-bad-domain-reject: invalid probe $probe was accepted"
@@ -4482,7 +4482,7 @@ if run_item fabwd-bad-preprocess-delta; then
 fi
 
 if run_item moe-invalid-domain-reject; then
-  project "$work/moe-domain" "$root/packages/tileir" "$root/scripts/tile-golden/families/moe/kernels.dawn"
+  project "$work/moe-domain" "$root/packages/tileir" "scripts/tile-golden/families/moe/kernels.dawn"
   for probe in zero_tokens too_few_experts too_many_experts bad_topk_3 topk_gt_experts ggemm_zero_tiles ggemm_bad_tm combine_bad_bn; do
     if "$root/bin/dawn" run "$work/moe-domain" -- --moe-domain-probe "$probe" > "$work/moe.$probe.out" 2>&1; then
       fail "moe-invalid-domain-reject: invalid probe $probe was accepted"
@@ -4532,7 +4532,7 @@ if run_item moe-combine-wrong-slot; then
 fi
 
 if run_item adamw-invalid-domain-reject; then
-  project "$work/adamw-domain" "$root/packages/tileir" "$root/scripts/tile-golden/families/adamw/kernels.dawn"
+  project "$work/adamw-domain" "$root/packages/tileir" "scripts/tile-golden/families/adamw/kernels.dawn"
   for probe in zero_n neg_n overflow_i32 bad_bn_64 bad_bn_192 bad_bn_2048 fp32_5arg_bad_bn; do
     if "$root/bin/dawn" run "$work/adamw-domain" -- --adamw-domain-probe "$probe" > "$work/adamw.$probe.out" 2>&1; then
       fail "adamw-invalid-domain-reject: invalid probe $probe was accepted"
