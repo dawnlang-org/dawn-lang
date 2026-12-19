@@ -358,6 +358,7 @@ def main():
     ap.add_argument("--tileiras", required=True, help="Path to pinned tileiras")
     ap.add_argument("--rounds", type=int, default=15, help="Interleaved cold-L2 rounds per workload")
     ap.add_argument("--bn", type=int, default=0, help="Override tile width bn (0 = arch default)")
+    ap.add_argument("--max-n", type=int, default=0, help="Skip workloads with n > max_n (0 = run all)")
     ap.add_argument("--sweep-bn", action="store_true", help="Sweep bn in {256, 512, 1024} on bf16_64m")
     ap.add_argument("--out", default="", help="Write JSON report to path")
     args = ap.parse_args()
@@ -374,6 +375,7 @@ def main():
         wdir = Path(td)
         rec_cmd = build_recorder(wdir, Path(args.dawnc), Path(args.std), use_jar=args.use_jar)
         results = []
+        skipped = []
         if args.sweep_bn:
             for bn in (256, 512, 1024):
                 r = bench_workload(
@@ -389,6 +391,10 @@ def main():
                 )
         else:
             for wid, kind, n, mdt, gdt, bpp in WORKLOADS:
+                if args.max_n > 0 and n > args.max_n:
+                    skipped.append(dict(id=wid, n=n, reason=f"n={n} > max_n={args.max_n}"))
+                    print(f"{wid:14s} SKIP (n={n} > max_n={args.max_n})")
+                    continue
                 r = bench_workload(
                     drv, rec_cmd, args.tileiras, gpu_name, wdir, flush_buf,
                     wid, kind, n, args.bn, mdt, gdt, bpp, args.rounds, torch,
@@ -408,6 +414,8 @@ def main():
         torch_version=torch.__version__,
         flush_mib=round(flush_bytes / (1024 * 1024), 1),
         rounds=args.rounds,
+        max_n=args.max_n,
+        skipped=skipped,
         results=results,
     )
     if args.out:
