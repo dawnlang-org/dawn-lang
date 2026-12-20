@@ -41,7 +41,16 @@ OpenSSL 严禁接管 OS 套接字（不使用 `SSL_set_fd`）。每个会话在 
 ## 3. 公开 API 概览
 
 - `tls/tls`：`TlsClientConfig`、`TlsServerConfig`、`SelfSignedPem`、`TlsStream`（opaque）、`default_client_config`、`default_server_config`、`pem_server_config`、`tls_openssl_version`、`tls_connect`、`tls_accept`、`with_tls_connect`、`tls_read`、`tls_write_all`、`tls_shutdown`、`tls_close`、`tls_protocol_version`、`tls_alpn_selected`、`tls_peer_sni`、`generate_self_signed_pem`。
-- `tls/https`：`HttpsConfig`、`default_https_config`、`https_request`、`https_get`、`https_stream_sse`（复用 `web/reactor_client` 的 `ClientRequest` / `ClientResponse` / `ClientConfig` 与 `web/sse` 的 `SseEvent` / `SseParser`）。
+- `tls/https`：`HttpsConfig`、`default_https_config`、`HttpsBody`（`BodyBytes` / `BodyFileSpan`）、`HttpsResponseHead`、`https_head_header`、`HttpsBodyReader`（opaque）、`HttpsPoolConfig`、`HttpsPoolStats`、`default_https_pool_config`、`HttpsPoolKey`（opaque）、`PooledTlsConn`（opaque）、`HttpsPool`、`with_https_pool`、`https_request`、`https_get`、`https_request_body`、`https_request_file`、`https_request_stream`、`https_request_stream_body`、`https_body_next`、`https_body_close`、`with_https_stream`、`with_https_stream_body`、`https_stream_chunks`、`https_stream_sse`、`pool_https_request`、`pool_https_get`、`pool_https_request_body`、`pool_https_request_file`、`pool_https_stream_chunks`、`HttpsBatchItem`、`https_batch_item`、`https_batch`。
+
+### 3.1 流式拉读响应、`BodyFileSpan` 分块上传、Keep-Alive 连接池与并发批处理
+
+为满足网盘/WebDAV 大体量代理与高频外部 HTTPS API 调用（恒定内存与连接复用），`tls/https` 在纯 Dawn 协议层扩展四项能力，并保持既有 `https_request` / `https_get` / `https_stream_sse` 100% 兼容：
+
+1. **拉式流式响应（`HttpsBodyReader` / `with_https_stream`）**：解析响应状态行与响应头后立即返回 `(HttpsResponseHead, HttpsBodyReader)`，调用方经 `https_body_next(reader, max_bytes)` 按块增量拉读，统一覆盖 `Content-Length`、`Transfer-Encoding: chunked`（完整消费尾部 trailer 以保障 Keep-Alive 边界清洁）、无正文状态（`HEAD`/1xx/204/304）与 EOF 结束流；`with_https_stream` / `with_https_stream_body` 经 `bracket` 绑定 `https_body_close`，确保正常结束、提前中止、错误或超时取消均零泄漏释放 `SSL*` 与 FD。
+2. **文件切片零整包缓冲上传（`BodyFileSpan` / `https_request_file`）**：写请求头前先通过 `std/io.file_size` 校验 `[offset, offset + length)` 范围合法性（越界在发包前直接返回 `tls.invalid_request`），随后以 64 KiB 固定步长经 `std/io.read_range` 流式写入 `tls_write_all`，避免将大文件整块读入堆内存。
+3. **单域合作式 HTTPS Keep-Alive 连接池（`HttpsPool` / `with_https_pool`）**：对齐 `web/reactor_client.ClientPool` 代数效果形态，采用结构化不透明键 `HttpsPoolKey`（严格包含 `host`、`port`、`server_name`、`verify_peer`、`min_tls_1_3`、`alpn`、`ca_file`、`ca_pem`），杜绝跨主机、跨 SNI 或跨验证策略混用 TLS 会话；支持单键上限、总空闲上限、基于单调时钟（`std/io.now` / `elapsed_ns`）的 `idle_ttl_ms` 淘汰、`Connection: close` 自动丢弃、空闲断连单次透明重试，以及 `bracket` 退出全量关闭。
+4. **单反应堆并发批处理（`https_batch`）**：在同一单线程 `std/net.with_reactor` `epoll` 循环内按 `max_concurrency` 派生协作纤程，每条工作纤程各自安装 `with_https_pool` 复用 Keep-Alive 会话；原生端通过 `tls_shim.c` 中受互斥锁保护、经 `bracket` 释放的有界字节槽（`tls_slot_*`，零临时文件、零额外 FD）按原输入顺序回收任意二进制响应，非原生后端自动退化为顺序池化执行。
 
 ## 4. 实测性能与安全负控
 
@@ -51,7 +60,12 @@ OpenSSL 严禁接管 OS 套接字（不使用 `SSL_set_fd`）。每个会话在 
 - **单核 Memory-BIO 性能（2026-12-20 探针实测）**：200 次完整 TLS 1.3 ECDSA P-256 握手耗时 `0.148 s`（`738.9 us/hs`，`1,353 hs/s`）；64 MiB 批量回环加解密耗时 `0.041 s`（`1,579.8 MiB/s`，约 `12.6 Gbps`）。
 - **功能与极端分片测试**：TLS 1.3 握手、SNI、ALPN `http/1.1`、文件证书与内存 PEM 双路径、7 字节极端分片 32 KiB 载荷逐字节一致、回环 `https_get` 与 chunked `https_stream_sse` 全部通过。
 - **安全负控全部强拒**：空 `server_name`（`tls.invalid_config`）、错主机名（`tls.hostname_mismatch`）、非信任自签 CA（`tls.cert_verify_failed`）、握手半途 EOF（`tls.eof`）、缺失共享库（`tls.no_library`）、JVM 后端（`tls.unsupported_backend`）。
-- **内存安全**：`native-asan-tests.sh`（ASan + UBSan + LSan `detect_leaks=1`）全套通过，0 报错、0 字节泄漏。
+- **流式/连接池/并发批处理实测（2026-12-20，对本机真实 Python `ssl` TLS 1.3 服务器）**：
+  - `HttpsPool` 50 次顺序请求：仅 1 次 TLS 1.3 握手（`hits=49`、`misses=1`，命中率 `98.0%`，耗时 `70 ms`，约 `714 req/s`）；`Connection: close` 即时丢弃（`idle_count=0`）；`idle_ttl_ms=40` 经 60 ms 静默后准确淘汰重建（`evictions=1`）。
+  - 4 MiB 随机二进制拉式 chunked 流式下载耗时 `24 ms`（约 `166.7 MiB/s`），4 MiB 随机二进制 `BodyFileSpan`（偏移 `1024`）分块上传耗时 `25 ms`（约 `160.0 MiB/s`），双端逐字节 SHA-256 完全一致；整轮进程峰值 RSS 仅 `10,632 KiB`（约 `10.4 MiB`）。
+  - `https_batch` 对 80 ms 慢接口并发 8 路请求耗时 `88 ms`（8/8 成功，相对 640 ms 串行提速约 `7.3x`）。
+  - 池安全隔离负控实测：同一 `(127.0.0.1, port)` 在同一 `with_https_pool` 内先以 `verify_peer=false` 预热缓存后，后续 `verify_peer=true`（系统默认 CA）与错误 SNI（`wrong.test.local`）均未命中缓存并分别被精确拒收为 `tls.cert_verify_failed` 与 `tls.hostname_mismatch`。
+- **内存安全**：`native-asan-tests.sh`（ASan + UBSan + LSan `detect_leaks=1`）全套 104/104 通过，0 报错、0 字节泄漏；JVM `test packages/tls` 104/104 与 Native `test packages/tls` 104/104 全绿。
 
 ## 5. 不做的（理由）
 
