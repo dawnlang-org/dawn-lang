@@ -915,6 +915,9 @@ fn sort2[T: Ord2](xs: List[T]) -> List[T] = ...   # 约束：[T: Trait (+ Trait)
     `Show`，不借 `B` 的 `Display`（不透明类型不继承任何渲染，§2.7）。
   语言自带的唯一一份是 `impl Display[Char]`（在 `std/char`，§1.5；同一个模块也写了
   那一层对应的 `impl Show[Char]`）。
+
+#### 运算符、字面量与分阶段协议 trait
+
 - **`Add`/`Sub`/`Mul`/`Div`/`Rem`/`Neg`**（背后是 `+`、二元 `-`、`*`、`/`、`%`、一元 `-`，
   §4.3）：同质、单参数，
   `trait Add[T] { effect Add = !()  fn add(a: T, b: T) -> T !T.Add }`，其余同形
@@ -966,6 +969,9 @@ checks remain independent of ordinary closure value captures.
   各带同名关联效果，默认纯，泛型转发写 `!T.Shl` 等；条件 impl 同样可写 `effect Shl = !T.Shl` 等受约束投影转发。
   语言仅为 Int 提供七份 impl，三个 Amount 都绑定 Int；opaque 不继承它们，主体模块须显式实现。
   多个 bound 的 Amount 不自动相等，不提供关联类型相等约束。七个名字占用 trait 与 effect 声明位置。
+
+#### 一致性、关联类型与关联效果
+
 - **一致性**：全程序每个「trait × 类型」至多一个 impl；**孤儿规则**：impl 只能
   写在 trait 或主体类型的声明模块。impl 全局生效，不需要 `use`。
 - **主体形状**：一个类型构造器，作用在**互不相同的类型变量**上，而那些变量恰好是
@@ -1032,6 +1038,9 @@ fn head_or[C: Head[c] + ^{c}, ^c](c: C, d: C.Item) -> C.Item =   # The projectio
     证据，槽位形状只取决于 trait 声明。非条件 impl 与 trait 默认行仍保持至多绑定单个 ground 原子。
   - **bound 是检查，不是定义**：投影读出的永远是 impl 的实际绑定（每个主体唯一）；
     消费者在 bound 上写下的行只是上界（impl 侧 ⊑ 它），两者并存。
+
+#### Ord、Eq 与 Hash 的规范定义
+
 - 预置 `trait Ord[T] { fn cmp(a: T, b: T) -> Int }` 及 `Int`/`Bool`/`String`/`Bytes`/`Unit`
   的 impl（`Unit` 的 `cmp` 恒为 `0`，§2.1；**`Float` 没有**，NaN 下无全序可给——拒绝理由见 §4.3 数值边缘语义，2026-07-26
   撤销了此前照 `Double.compare` 给的那份）。
@@ -3766,6 +3775,8 @@ std → 内建，std 模块自己的 `pub fn len` 正是靠这一条合法。**p
 > `x.fn(...)` 限定调用。哪边实现（内建 or std 包装）不影响拼写与语义
 > （[`docs/builtins-to-stdlib.md`](builtins-to-stdlib.md)）。
 
+### 11.1 文本解析与编码
+
 **数字的文本形式。** `parse_int` / `parse_float` 的**接受语言是这段
 EBNF**，由 `std/fmt` 自己的扫描器实施（两后端不再各自委托宿主解析器的文法；宿主只在
 `parse_float` 通过校验后做十进制→二进制的**正确舍入**，IEEE 754 最近偶数——在该子集上
@@ -3845,6 +3856,8 @@ RFC 4648 section 4 的标准字母表，`Url*` 用 section 5 的 url/文件名�
 （multipart 上传、WebDAV PUT）、crypto/签名、HTTP 收发都直接走 `Bytes`，不再借道 latin-1
 字符串。
 
+### 11.2 命名族、集合与游标
+
 **命名族。** 长度只有 `len` 一个名字，判空只有 `is_empty` 一个名字——`str`/`list`/`map`/
 `set`/`bytes` 五处同拼写。**唯一具名例外是 `bytes.buf_at(b: Buf, i)`**：`bytes.at` 已经是成品
 `Bytes` 的取字节，而语言无重载，故写入游标只能另取一名（判据与例外见 CONTRIBUTING「命名族」）。
@@ -3893,6 +3906,8 @@ RFC 4648 section 4 的标准字母表，`Url*` 用 section 5 的 url/文件名�
 编译错误，诊断指回 `std/map`/`std/set`/`std/list`（§10.6）。表示要能换，而能换的前提是
 没人依赖它——[标准库参考](https://dawnlang.org/zh/stdlib.html)因此也不列这两个模块。
 容器的语义（持久接口、键须 `Eq + Hash`、迭代按插入序、相等与顺序无关）在 §2.2。
+
+### 11.3 IO、文件系统与子进程
 
 **IO 的表态。** `std/io` 的控制台、环境与子进程函数是 `!io`；文件函数走具名效果 `Fs`（§6.5），
 生产 handler 是 `io.with_fs_real`，测试用一张表应答。会失败的一律回 `Result[T, ForeignError]`（§9.8.1）——
@@ -3969,6 +3984,8 @@ RFC 4648 section 4 的标准字母表，`Url*` 用 section 5 的 url/文件名�
   - 由此得一条不变式：**`String` 里没有非良构的 UTF-8**。这不是修辞——它挡的是
     overlong 编码顺流而下、被下游按码点走的原语当成真字符
     （[`stdlib-impl-notes.md`](stdlib-impl-notes.md)）
+
+### 11.4 数学内建与定宽整数
 
 **数学内建。** 数字的公开内建表面限于
 `Int`/`Float` 算术运算符；内建转换函数是

@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ f3b5dc10a0f204fd -->
+<!-- doc-check: translation-of docs/spec.md @ 5224b00dc39f8d59 -->
 
 # Dawn Language Specification
 
@@ -1151,6 +1151,9 @@ fn sort2[T: Ord2](xs: List[T]) -> List[T] = ...   # bound: [T: Trait (+ Trait)*]
     §2.7).
   The one impl that ships with the language is `impl Display[Char]` (in `std/char`, §1.5; the
   same module writes the other layer's `impl Show[Char]`).
+
+#### Operator, literal, and staged protocol traits
+
 - **`Add`/`Sub`/`Mul`/`Div`/`Rem`/`Neg`** (behind `+`, binary `-`, `*`, `/`, `%` and unary `-`,
   §4.3): homogeneous, one type parameter,
   `trait Add[T] { effect Add = !()  fn add(a: T, b: T) -> T !T.Add }`, the others alike (`Neg`
@@ -1219,6 +1222,9 @@ checks remain independent of ordinary closure value captures.
   inherit none of them and need explicit impls in their declaring module. Amounts from different
   bounds are distinct; no associated-type equality constraint is provided. All seven trait
   names also reserve effect declaration positions.
+
+#### Coherence, associated types, and associated effects
+
 - **Coherence**: at most one impl per "trait × type" across the whole program; the **orphan
   rule**: an impl can only be written in the module that declares the trait or the subject type.
   Impls take effect globally, no `use` needed.
@@ -1323,6 +1329,9 @@ fn head_or[C: Head[c] + ^{c}, ^c](c: C, d: C.Item) -> C.Item =   # the projectio
   - **A bound is a check, not a definition**: a projection always reads the impl's actual
     binding (unique per subject); a row written on a consumer's bound is only an upper bound
     (the impl's side ⊑ it), and the two coexist.
+
+#### Normative definitions of Ord, Eq, and Hash
+
 - The built-in `trait Ord[T] { fn cmp(a: T, b: T) -> Int }` and the impls for
   `Int`/`Bool`/`String`/`Bytes`/`Unit` (`Unit`'s `cmp` is always `0`, §2.1; **`Float` has none**: under NaN there is no total order to
   give — the reasons for refusing are in §4.3, numeric edge semantics; the one previously given
@@ -4799,6 +4808,8 @@ declared and found as usual, and `${...}`, `==`, `for..in` still find their impl
 > std wrapper) affects neither its spelling nor its semantics
 > ([`docs/builtins-to-stdlib.md`](builtins-to-stdlib.md)).
 
+### 11.1 Text parsing and encoding
+
 **The textual form of numbers.** The **language accepted by** `parse_int` / `parse_float`
 **is this EBNF**, enforced by `std/fmt`'s own scanner (the two backends no
 longer each delegate the grammar to a host parser; the host only does the decimal→binary
@@ -4906,6 +4917,8 @@ content-wise `==`/`!=`. Binary request bodies (multipart upload, WebDAV PUT),
 crypto/signing and HTTP traffic all go through `Bytes` directly, no longer by way of a
 latin-1 string.
 
+### 11.2 Naming families, collections, and cursors
+
 **Naming families.** Length has exactly one name, `len`, and emptiness exactly one name,
 `is_empty` — the same spelling in all five of `str`/`list`/`map`/`set`/`bytes`. **The one
 named exception is `bytes.buf_at(b: Buf, i)`**: `bytes.at` is already the byte lookup of a finished
@@ -4980,6 +4993,8 @@ be replaceable, and being replaceable requires that nobody depends on it — whi
 [standard library reference](https://dawnlang.org/stdlib.html) does not list these
 two modules either. The semantics of the containers (persistent interface, keys must be
 `Eq + Hash`, iteration in insertion order, equality independent of order) are in §2.2.
+
+### 11.3 IO, filesystem, and subprocesses
 
 **Where IO stands.** `std/io`'s console, environment and subprocess functions are `!io`; the
 file functions ride the named effect `Fs` (§6.5), whose production handler is `io.with_fs_real`
@@ -5109,6 +5124,8 @@ behaviours are:
     That is not rhetoric — it stops overlong encodings from flowing downstream and being
     taken for real characters by primitives that walk by code point
     ([`stdlib-impl-notes.md`](stdlib-impl-notes.md))
+
+### 11.4 Math builtins and fixed-width integers
 
 **Math builtins.** The public builtin numeric surface is limited to `Int`/`Float` arithmetic operators; the builtin
 conversion functions are
