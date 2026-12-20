@@ -203,7 +203,7 @@ def main():
                     status, output = run("test", slot_root / "selfhost/src" / (mod + ".dawn"), timeout=600)
                     return idx, status, output
                 target = slot_root / "selfhost"
-                status, output = run("test", target, tiered_c1=False)
+                status, output = run("test", target, timeout=600, tiered_c1=False)
                 return idx, status, output
             finally:
                 (slot_root / path).write_text(originals[path])
