@@ -458,8 +458,11 @@ pub fn main() -> Unit !io = {
 }
 '''
     write(app / "src/main.dawn", source)
+    version_match = re.search(r'^version\s*=\s*"([^"]+)"', (PACKAGE / "dawn.toml").read_text(), re.M)
+    assert version_match, "packages/sqlite/dawn.toml missing version"
+    pkg_version = version_match.group(1)
     for kind, dep in [("path", '[deps]\nsqlite = ' + json.dumps(str(PACKAGE)) + "\n"),
-                      ("url", '[deps.sqlite]\nurl = ' + json.dumps(archive.as_uri()) + '\nversion = "0.1.0"\nhash = ' + json.dumps(hash) + '\nsubdir = "packages/sqlite"\n')]:
+                      ("url", '[deps.sqlite]\nurl = ' + json.dumps(archive.as_uri()) + '\nversion = ' + json.dumps(pkg_version) + '\nhash = ' + json.dumps(hash) + '\nsubdir = "packages/sqlite"\n')]:
         write(app / "dawn.toml", 'schema = 1\nname = "consumer"\nversion = "1.0.0"\n' + dep)
         binary = work / (kind + "-consumer")
         run([driver, "build", app, "-o", binary], env=env)
