@@ -24,7 +24,7 @@ from doc_metadata_test import verify_oracle
 
 PACKAGES = ('bpe', 'fspath', 'inflate', 'json', 'llm', 'safetensors', 'sha2',
             'sqlite', 'tea-core', 'tea-dom', 'tea-term', 'tileauto',
-            'tileinterp', 'tileir', 'tileref', 'web', 'web-jvm', 'xmap')
+            'tileinterp', 'tileir', 'tileref', 'tls', 'web', 'web-jvm', 'xmap')
 
 
 def detect_jobs():
