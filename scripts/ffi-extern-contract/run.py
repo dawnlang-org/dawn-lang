@@ -202,13 +202,24 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--no-mutants", action="store_true")
     parser.add_argument("--dawnc", default=None)
+    parser.add_argument("--skip-jvm", action="store_true")
+    parser.add_argument("--jvm-only", action="store_true")
     args = parser.parse_args()
 
+    if args.skip_jvm and args.jvm_only:
+        print("error: --skip-jvm and --jvm-only are mutually exclusive", file=sys.stderr)
+        raise SystemExit(2)
     dawnc = None
     if args.dawnc == "":
         print("error: --dawnc requires a non-empty path", file=sys.stderr)
         raise SystemExit(2)
     raw_dawnc = args.dawnc if args.dawnc is not None else os.environ.get("DAWNC_BIN", "")
+    if args.jvm_only and raw_dawnc:
+        print("error: --jvm-only cannot be combined with --dawnc / DAWNC_BIN", file=sys.stderr)
+        raise SystemExit(2)
+    if args.skip_jvm and not raw_dawnc:
+        print("error: --skip-jvm requires --dawnc or DAWNC_BIN", file=sys.stderr)
+        raise SystemExit(2)
     if raw_dawnc:
         dawnc = resolve_native_driver(raw_dawnc)
         os.environ.pop("DAWN_SEED_CHAIN", None)
@@ -227,6 +238,29 @@ def main():
     d_env = dawn_env()
     with tempfile.TemporaryDirectory(prefix="ffi-extern.", dir=os.environ.get("TMPDIR")) as directory:
         work = Path(directory)
+        if args.jvm_only:
+            def check_jvm_only_fallback():
+                transcript(run([*dawn_fast, "run", HERE / "roundtrip.dawn"], env=d_env))
+                return "JVM fallback: independent transcript without a linked C stub"
+
+            with ThreadPoolExecutor(max_workers=min(jobs, 3)) as pool:
+                java_refusal_f = pool.submit(
+                    red, dawn_fast, d_env, work, "java",
+                    'use java "java.lang.Math"\nfn f(x: Int) -> Int !io = extern c "f" else Math.abs(x)\n',
+                    "fallback must be portable Dawn",
+                )
+                no_fb_f = pool.submit(
+                    red, dawn_fast, d_env, work, "jvm-no-fallback",
+                    'fn f() -> Int !io = extern c "f"\npub fn main() -> Unit = ()\n',
+                    "extern function `f` has no fallback body and the JVM backend has no C",
+                    "run",
+                )
+                jvm_fb_f = pool.submit(check_jvm_only_fallback)
+                ok(java_refusal_f.result())
+                ok(no_fb_f.result())
+                ok(jvm_fb_f.result())
+            print(f"ffi extern contract (--jvm-only): OK ({time.monotonic() - start:.1f}s)", flush=True)
+            return
         # Refusals come first, each paired with an accepted case below.
         cases = [
             ("pub", 'pub fn f(x: Int) -> Int !io = extern c "f" else x\n', "an extern function cannot be `pub`"),
@@ -392,7 +426,9 @@ def main():
                 by_name = {name: fut for name, fut in mutant_fs}
                 for name in [*owners, "borrow-drop"]:
                     ok(by_name[name].result())
-    if dawnc:
+    if args.skip_jvm:
+        print(f"ffi extern contract (--skip-jvm): OK ({time.monotonic() - start:.1f}s)", flush=True)
+    elif dawnc:
         print(f"ffi extern contract: OK ({time.monotonic() - start:.1f}s; --dawnc: jvm-no-fallback and JVM fallback legs skipped under --dawnc)", flush=True)
     else:
         print(f"ffi extern contract: OK ({time.monotonic() - start:.1f}s)", flush=True)

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
@@ -33,8 +34,8 @@ def bitwise_result(text):
     return result
 
 
-def expected_bitwise(index):
-    return dict(mutants=BITWISE_MUTANTS, values=BITWISE_VALUES) if index == 0 else None
+def expected_bitwise(index, *, skip_bitwise=False):
+    return dict(mutants=BITWISE_MUTANTS, values=BITWISE_VALUES) if (index == 0 and not skip_bitwise) else None
 
 
 def registry():
@@ -89,7 +90,22 @@ def receipt(index, total, ran, bitwise, identity):
     return dict(schema=2, shard=index, shards=total, ran=ran, bitwise=bitwise, identity=identity)
 
 
-def validate(row, shards, identity):
+def bitwise_receipt(bitwise, identity):
+    return dict(schema=2, kind='bitwise', bitwise=bitwise, identity=identity)
+
+
+def validate_bitwise_row(row, identity):
+    if not isinstance(row, dict) or set(row) != {'schema', 'kind', 'bitwise', 'identity'}:
+        raise ValueError('Invalid checker bitwise receipt schema')
+    if type(row['schema']) is not int or row['schema'] != 2 or row['kind'] != 'bitwise':
+        raise ValueError('Wrong checker bitwise receipt version or kind')
+    if row['identity'] != identity:
+        raise ValueError('Wrong checker input, producer or plan identity')
+    if row['bitwise'] != expected_bitwise(0):
+        raise ValueError('Missing or repeated bitwise values or compiling mutants')
+
+
+def validate(row, shards, identity, *, skip_bitwise=False, allow_external_bitwise=False):
     if not isinstance(row, dict) or set(row) != {'schema', 'shard', 'shards', 'ran', 'bitwise', 'identity'}:
         raise ValueError('Invalid checker coverage receipt schema')
     index = row['shard']
@@ -101,7 +117,10 @@ def validate(row, shards, identity):
         raise ValueError('Wrong checker input, producer or plan identity')
     if row['ran'] != shards[index]:
         raise ValueError('Checker completion differs from its complete selector')
-    if row['bitwise'] != expected_bitwise(index):
+    if allow_external_bitwise and index == 0:
+        if row['bitwise'] not in (expected_bitwise(0), None):
+            raise ValueError('Missing or repeated bitwise values or compiling mutants')
+    elif row['bitwise'] != expected_bitwise(index, skip_bitwise=skip_bitwise):
         raise ValueError('Missing or repeated bitwise values or compiling mutants')
 
 
@@ -115,23 +134,41 @@ def write_json(path, value):
 def check(directory, shards, identity):
     records = [json.loads(path.read_text()) for path in sorted(directory.rglob('checker-selector-*.json'))]
     for row in records:
-        validate(row, shards, identity)
+        validate(row, shards, identity, allow_external_bitwise=True)
     if collections.Counter(row['shard'] for row in records) != collections.Counter(range(len(shards))):
         raise ValueError('Missing or repeated checker selector')
     if collections.Counter(name for row in records for name in row['ran']) != collections.Counter(registry().keys()):
         raise ValueError('Incomplete checker corpus union')
+    bitwise_paths = sorted(directory.rglob('checker-bitwise*.json'))
+    if len(bitwise_paths) > 1:
+        raise ValueError('Repeated bitwise contract receipt')
+    for path in bitwise_paths:
+        validate_bitwise_row(json.loads(path.read_text()), identity)
+    has_embedded = any(row['bitwise'] is not None for row in records)
+    has_external = len(bitwise_paths) == 1
+    if has_embedded and has_external:
+        raise ValueError('Repeated bitwise contract receipt')
+    if not has_embedded and not has_external:
+        raise ValueError('Missing bitwise contract receipt')
     print(f'OK: complete checker union, {len(shards)} selectors, {len(registry())} cases and one complete bitwise contract')
 
 
-def prepare(index, shards, plan, state):
-    write_json(state / 'prepared.json', receipt(index, len(shards), shards[index], expected_bitwise(index), input_identity(plan)))
-    print(f'OK: checker selector {index} prepared, {len(shards[index])} complete cases and current input identity')
+def prepare(index, shards, plan, state, *, skip_bitwise=False):
+    if skip_bitwise and index != 0:
+        raise ValueError('--skip-bitwise applies only to selector 0')
+    write_json(state / 'prepared.json', receipt(index, len(shards), shards[index], expected_bitwise(index, skip_bitwise=skip_bitwise), input_identity(plan)))
+    suffix = ' (bitwise deferred)' if skip_bitwise else ''
+    print(f'OK: checker selector {index} prepared, {len(shards[index])} complete cases and current input identity{suffix}')
 
 
-def run(index, shards, plan, state):
+def run(index, shards, plan, state, *, skip_bitwise=False, dawnc=''):
+    if skip_bitwise and index != 0:
+        raise ValueError('--skip-bitwise applies only to selector 0')
+    if dawnc and index == 0 and not skip_bitwise:
+        raise ValueError('--dawnc / DAWNC_BIN on selector 0 requires --skip-bitwise')
     prepared = json.loads((state / 'prepared.json').read_text())
     # Full input hashing belongs to the explicit prepare and receipt steps.
-    validate(prepared, shards, prepared['identity'])
+    validate(prepared, shards, prepared['identity'], skip_bitwise=skip_bitwise)
     if prepared['shard'] != index:
         raise ValueError('Prepared checker selector differs from the requested selector')
     targets = registry()
@@ -142,42 +179,85 @@ def run(index, shards, plan, state):
         bitwise_log = directory / 'bitwise.log'
         cases.write_text(''.join(targets[name] + '\n' for name in shards[index]))
         env = dict(os.environ, CHECKER_CORPUS_CASES=str(cases), CHECKER_CORPUS_COMPLETED=str(completed),
-                   CHECKER_CORPUS_SELECTOR=str(index), CHECKER_CORPUS_BITWISE_LOG=str(bitwise_log))
+                   CHECKER_CORPUS_SELECTOR=str(index), CHECKER_CORPUS_BITWISE_LOG=str(bitwise_log),
+                   CHECKER_CORPUS_SKIP_BITWISE='1' if skip_bitwise else '0')
+        if dawnc:
+            env['DAWNC_BIN'] = dawnc
+            env.pop('DAWN_SEED_CHAIN', None)
+            env.pop('DAWN_SEED', None)
         print(f'CONTROL checker selector {index} entry verified', flush=True)
         subprocess.run(['bash', str(HERE / 'run.sh'), '--execute-selector'], cwd=ROOT, env=env, check=True)
         actual = completed.read_text().splitlines()
-        expected = shards[index] + (['@bitwise'] if index == 0 else [])
+        run_bitwise = index == 0 and not skip_bitwise
+        expected = shards[index] + (['@bitwise'] if run_bitwise else [])
         if actual != expected:
             raise ValueError('Executed checker cases or bitwise contract differ from the selector')
-        bitwise = bitwise_result(bitwise_log.read_text()) if index == 0 else None
+        bitwise = bitwise_result(bitwise_log.read_text()) if run_bitwise else None
         write_json(state / 'completed.json', receipt(index, len(shards), actual[:len(shards[index])],
                                                    bitwise, prepared['identity']))
     print(f'OK: checker selector {index} completed after cleanup, {len(shards[index])} cases', flush=True)
 
 
-def record(index, shards, plan, state, coverage):
+def record(index, shards, plan, state, coverage, *, skip_bitwise=False):
+    if skip_bitwise and index != 0:
+        raise ValueError('--skip-bitwise applies only to selector 0')
     row = json.loads((state / 'completed.json').read_text())
-    validate(row, shards, input_identity(plan))
+    validate(row, shards, input_identity(plan), skip_bitwise=skip_bitwise)
     if row['shard'] != index:
         raise ValueError('Completed checker selector differs from the requested selector')
     write_json(coverage / f'checker-selector-{index}.json', row)
     print(f'OK: checker selector {index} receipt verified against current inputs')
 
 
+def run_bitwise_only(plan, coverage, *, dawnc=''):
+    if dawnc:
+        raise ValueError('--bitwise-only cannot be combined with --dawnc / DAWNC_BIN')
+    proc = subprocess.Popen(
+        [sys.executable, str(ROOT / 'scripts/bitwise-contract/check.py')],
+        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    lines = []
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        lines.append(line)
+    rc = proc.wait()
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, proc.args)
+    bitwise = bitwise_result(''.join(lines))
+    write_json(coverage / 'checker-bitwise.json', bitwise_receipt(bitwise, input_identity(plan)))
+    print('OK: checker bitwise contract receipt verified against current inputs', flush=True)
+
+
 def selftest():
     shards = read_plan(PLAN, 2)
     identity = {'commit': 'a' * 40, 'inputs': 'b' * 64, 'plan': 'c' * 64}
     base = [receipt(i, 2, names, expected_bitwise(i), identity) for i, names in enumerate(shards)]
+    split_base = [receipt(i, 2, names, None, identity) for i, names in enumerate(shards)]
+    ext_bw = bitwise_receipt(expected_bitwise(0), identity)
     with tempfile.TemporaryDirectory(prefix='checker-coverage-test-') as temp:
         root = Path(temp)
-        def verify(records):
+        def verify(records, bitwise_rows=()):
             for path in root.glob('*.json'):
                 path.unlink()
             for i, row in enumerate(records):
                 (root / f'checker-selector-{i}.json').write_text(json.dumps(row))
+            for i, brow in enumerate(bitwise_rows):
+                suffix = '' if i == 0 else f'-{i}'
+                (root / f'checker-bitwise{suffix}.json').write_text(json.dumps(brow))
             check(root, shards, identity)
         verify(base)
-        controls = {'missing selector': base[:-1], 'repeated selector': [*base, base[0]]}
+        verify(split_base, [ext_bw])
+        controls = {
+            'missing selector': (base[:-1], ()),
+            'repeated selector': ([*base, base[0]], ()),
+            'duplicate embedded and external bitwise': (base, [ext_bw]),
+            'duplicate external bitwise': (split_base, [ext_bw, ext_bw]),
+            'external bitwise wrong kind': (split_base, [dict(ext_bw, kind='other')]),
+            'external bitwise wrong identity': (split_base, [dict(ext_bw, identity=dict(identity, commit='d' * 40))]),
+            'external bitwise missing mutant': (split_base, [dict(ext_bw, bitwise=dict(mutants=BITWISE_MUTANTS[:-1], values=BITWISE_VALUES))]),
+        }
         for label, field, value in [
                 ('wrong number', 'shard', 2), ('wrong count', 'shards', 3),
                 ('boolean number', 'shard', True), ('boolean count', 'shards', True),
@@ -193,13 +273,13 @@ def selftest():
                 ('missing values', 'bitwise', dict(mutants=BITWISE_MUTANTS, values=BITWISE_VALUES[:-1]))]:
             rows = copy.deepcopy(base)
             rows[0][field] = value
-            controls[label] = rows
+            controls[label] = (rows, ())
         rows = copy.deepcopy(base)
         rows[1]['bitwise'] = expected_bitwise(0)
-        controls['repeated bitwise'] = rows
-        for label, rows in controls.items():
+        controls['repeated bitwise'] = (rows, ())
+        for label, (rows, brows) in controls.items():
             try:
-                verify(rows)
+                verify(rows, brows)
             except ValueError:
                 continue
             raise RuntimeError('Checker coverage accepted ' + label)
@@ -242,14 +322,20 @@ def main():
     parser.add_argument('--plan', type=Path, default=PLAN)
     parser.add_argument('--state-dir', type=Path)
     parser.add_argument('--coverage-dir', type=Path)
+    parser.add_argument('--skip-bitwise', action='store_true')
+    parser.add_argument('--dawnc', default=None)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--check-shards', action='store_true')
     modes.add_argument('--check-coverage', action='store_true')
     modes.add_argument('--prepare-selector', action='store_true')
     modes.add_argument('--write-receipt', action='store_true')
+    modes.add_argument('--bitwise-only', action='store_true')
     modes.add_argument('--self-test', action='store_true')
     args = parser.parse_args()
     try:
+        if args.dawnc == '':
+            parser.error('--dawnc requires a non-empty path')
+        dawnc = args.dawnc if args.dawnc is not None else os.environ.get('DAWNC_BIN', '')
         if args.self_test:
             selftest()
             return
@@ -263,16 +349,23 @@ def main():
                 parser.error('--check-coverage requires --coverage-dir')
             check(args.coverage_dir, shards, input_identity(args.plan))
             return
+        if args.bitwise_only:
+            if args.coverage_dir is None:
+                parser.error('--bitwise-only requires --coverage-dir')
+            if args.skip_bitwise:
+                parser.error('--bitwise-only cannot be combined with --skip-bitwise')
+            run_bitwise_only(args.plan, args.coverage_dir, dawnc=dawnc)
+            return
         if args.shard is None or not 0 <= args.shard < len(shards) or args.state_dir is None:
             parser.error('execution requires an in-range --shard and --state-dir')
         if args.prepare_selector:
-            prepare(args.shard, shards, args.plan, args.state_dir)
+            prepare(args.shard, shards, args.plan, args.state_dir, skip_bitwise=args.skip_bitwise)
         elif args.write_receipt:
             if args.coverage_dir is None:
                 parser.error('--write-receipt requires --coverage-dir')
-            record(args.shard, shards, args.plan, args.state_dir, args.coverage_dir)
+            record(args.shard, shards, args.plan, args.state_dir, args.coverage_dir, skip_bitwise=args.skip_bitwise)
         else:
-            run(args.shard, shards, args.plan, args.state_dir)
+            run(args.shard, shards, args.plan, args.state_dir, skip_bitwise=args.skip_bitwise, dawnc=dawnc)
     except (ValueError, TypeError, KeyError, OSError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
 

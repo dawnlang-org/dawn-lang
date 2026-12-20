@@ -6,6 +6,8 @@
 #   ./scripts/checker-corpus/run.sh --record         # regenerate them
 #   ./scripts/checker-corpus/run.sh --dawnc <path>   # pure-native zero-Java run
 #   ./scripts/checker-corpus/run.sh --only-java      # JVM-only `use java` subset
+#   ./scripts/checker-corpus/run.sh --dawnc <path> --shards 2 --shard 0 --skip-bitwise --state-dir <dir>
+#   ./scripts/checker-corpus/run.sh --dawnc <path> --shards 2 --shard 1 --state-dir <dir>
 #
 # Each cases/<name>.dawn (or cases/<name>.d/entry.dawn, for the few that need a
 # second module) is checked with `dawn __check`, whose `D` lines carry span,
@@ -68,23 +70,32 @@ fi
 
 if [ -n "$dawnc" ]; then
   dawnc="$(dawn_resolve_native_driver "$PWD" "$dawnc")"
-  if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != "--execute-selector" ]; }; then
-    echo "error: --dawnc / DAWNC_BIN cannot be combined with $1" >&2
-    exit 2
-  fi
+  for arg in "$@"; do
+    case "$arg" in
+      --record|--bitwise-only)
+        echo "error: --dawnc / DAWNC_BIN cannot be combined with $arg" >&2
+        exit 2
+        ;;
+    esac
+  done
   unset DAWN_SEED_CHAIN DAWN_SEED
+  export DAWNC_BIN="$dawnc"
 fi
 
 mode=check
 selector=
 case "${1:-}" in
   --execute-selector)
+    [ "$#" -eq 1 ] || { echo "error: --execute-selector takes no extra arguments" >&2; exit 2; }
     selector=${CHECKER_CORPUS_SELECTOR:?missing checker selector}
     case "$selector" in 0|1) ;; *) echo 'FAIL: checker selector out of range' >&2; exit 1 ;; esac
     [ -f "${CHECKER_CORPUS_CASES:?missing checker cases}" ]
     [ -n "${CHECKER_CORPUS_COMPLETED:?missing checker completion log}" ]
     ;;
-  --record) mode=record ;;
+  --record)
+    [ "$#" -eq 1 ] || { echo "error: --record takes no extra arguments" >&2; exit 2; }
+    mode=record
+    ;;
   '') ;;
   *) exec python3 -I -B "$here/shards.py" "$@" ;;
 esac
@@ -403,7 +414,7 @@ else
 fi
 
 # Diagnostic bytes alone cannot prove the Int route or finite-width semantics.
-if [ "$selector" != 1 ]; then
+if [ "$selector" != 1 ] && [ "${CHECKER_CORPUS_SKIP_BITWISE:-0}" != 1 ]; then
   if [ -n "$selector" ]; then
     python3 scripts/bitwise-contract/check.py | tee "${CHECKER_CORPUS_BITWISE_LOG:?missing bitwise transcript}"
   else
