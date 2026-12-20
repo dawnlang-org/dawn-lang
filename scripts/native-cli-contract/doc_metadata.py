@@ -22,8 +22,8 @@ from prepare import prepare
 from semantic import source_cases
 from doc_metadata_test import verify_oracle
 
-PACKAGES = ('bpe', 'fspath', 'inflate', 'json', 'llm', 'safetensors', 'sha2',
-            'sqlite', 'tea-core', 'tea-dom', 'tea-term', 'tileauto',
+PACKAGES = ('bpe', 'fspath', 'inflate', 'json', 'llm', 'nccl', 'safetensors',
+            'sha2', 'sqlite', 'tea-core', 'tea-dom', 'tea-term', 'tileauto',
             'tileinterp', 'tileir', 'tileref', 'tls', 'web', 'web-jvm', 'xmap')
 
 
