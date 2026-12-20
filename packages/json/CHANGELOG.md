@@ -3,6 +3,27 @@
 Newest first. The manifest name carries the major from 2.0.0 on (`json2`,
 `json3`); consumers keep `use json/...` by aliasing the dependency as `json`.
 
+## 3.1.0
+
+- **Additive:** add `json/codec` for zero-macro, reflection-free JSON record
+  encoding and decoding built on `derive Product` (`HNil`/`HCons`/`Product`)
+  and static supertrait entailment (`ToJson`, `FromJson`, `JsonCodec`,
+  `Prototype`, `ToJsonFields`, `FromJsonFields`).
+- Built-in instances cover `Int` (exact 64-bit `JInt` without silent float
+  truncation), `Float` (`JNum` and widened `JInt`), `Bool`, `String`, `Json`,
+  `Option[T]` (accepting both absent keys and explicit `null` as `None`), and
+  `List[T]`, including conditional `JsonCodec[Option[T]]` and
+  `JsonCodec[List[T]]`.
+- Provide both one-line record trait entry points (`encode_record`,
+  `decode_record`, `to_json_string`, `from_json_string`, `from_json`) and
+  zero-impl helpers (`encode_product`, `decode_product`, `decode_product_at`,
+  `product_to_json_string`, `product_from_json_string`).
+- Add `DecodeOptions` (`strict`, `duplicates`) so `strict = true` propagates
+  into nested records and array elements to reject unknown extra keys with
+  `UnknownField` and dotted field paths (such as `shipping.legacy` or
+  `items[0].bogus`), while keeping `duplicates = Reject` by default.
+- Zero changes to `json/value`, `json/lexer`, `json/parser`, or `json/render`.
+
 ## 3.0.0
 
 - **Breaking:** the package identity is `json3`. `value.JsonErrorKind` gains

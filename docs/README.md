@@ -36,6 +36,8 @@ prints how many there are on every run.
 
 | [sqlite-product-codec-design.md](sqlite-product-codec-design.md) | current | `packages/sqlite` 0.2.0 `sqlite/codec` 零宏类型安全行编解码与参数绑定设计（`derive Product` + 菱形 Supertrait `RowCodec`）。 |
 
+| [json-product-codec-design.md](json-product-codec-design.md) | current | `packages/json` 3.1.0 `json/codec` 基于 `derive Product` 与静态 Supertrait（`ToJson`/`FromJson`/`JsonCodec`）的零宏类型安全 JSON 记录编解码、嵌套严格模式与路径诊断设计。 |
+
 ## 权威规范
 
 | 文档 | 生命周期 | 说明 |
