@@ -71,13 +71,15 @@
   11. `ssd-scan-swap-bc-plane`（Kernel 3 错将 `bc_packed` 平面 0 当作 `C` 读取）
   12. `ssd-bad-group-map`（错把分组索引 `bg` 恒置 0，破坏 `ngroups > 1` 映射）
 
-## 4. 三卡正式台账与冷 L2 基准（待三卡录账回填）
+## 4. 三卡正式台账与冷 L2 基准
 
-| 架构 / 设备 | 驱动 / `tileiras` | `LOCAL / STACK` | SASS MMA | 双路径 Oracle & 12/12 负控 | 代表性 Mamba-2-2.7B 冷 L2 延迟 / TFLOPS / vs PyTorch |
+三卡均在 `tileiras 13.5.37` 下通过 L0 按家族独立台账（`family=9fefe2ce5d60`）全量实卡验证：双路径独立 FP64 Oracle（逐步递推与全局半可分矩阵乘互相自检）`exact=1 tol=8 passed=9/9` 全过、`12/12` 实卡设备负控全部硬红（0 SKIP），且三卡 12 组冷 L2 基准共 36/36 实例全部满足 `LOCAL_SIZE_BYTES = 0`。
+
+| 架构 / 设备 | 驱动 / `tileiras` | `LOCAL / STACK` | SASS MMA | 双路径 Oracle & 12/12 负控 | 代表性 Mamba-2-2.7B 冷 L2 延迟 / TFLOPS / 带宽 / vs PyTorch |
 | --- | --- | --- | --- | --- | --- |
-| `sm_86` (RTX 3080) | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 |
-| `sm_90` (NVIDIA H200) | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 |
-| `sm_100` (NVIDIA B200) | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 |
+| `sm_86` (RTX 3080) | `617.42` / `13.5.37` (`pass`) | `0 / 0` (12/12) | 硬件 MMA | `9/9` PASS, `12/12` 硬红 | `hybrid_g8_n64_l2048`: `325.6 us` (`15.23x` chunked / `441.7x` rec); `mamba2_n128_l8192`: `15.44 TF` / `627.8 GB/s`; `hybrid_g8_n128_l8192`: `638.9 GB/s` |
+| `sm_90` (NVIDIA H200) | `580.95.05` / `13.5.37` (`pass`) | `0 / 0` (12/12) | 硬件 MMA | `9/9` PASS, `12/12` 硬红 | `mamba2_n64_l512`: `43.84 us` (`21.42x` chunked / `1,271.7x` rec); `mamba2_n128_l16384`: `54.36 TF` / `2,207.0 GB/s` (`11.42x`); `mamba2_n64_l2048`: `1,683.2x` rec |
+| `sm_100` (NVIDIA B200) | `580.159.04` / `13.5.37` (`pass`) | `0 / 0` (12/12) | 硬件 MMA | `9/9` PASS, `12/12` 硬红 | `mamba2_n64_l512`: `36.83 us` (`15.72x` chunked); `mamba2_n128_l16384`: `60.16 TF` / `2,442.4 GB/s` (`9.32x`); `hybrid_g8_n128_l8192`: `2,505.7 GB/s` / `58.60 TF` |
 
 ## 5. 不做的（理由）
 

@@ -58,13 +58,17 @@ p_f8 = float_to_float(p * 256.0, F8E4M3FN)
   - 静态：`fp8-fa-invalid-domain-reject`、`fp8-fa-sm86-arch-reject`（验证 `sm_86` `rc = 5` `unsupported type 'f8E4M3FN'`）。
   - 设备级：`fp8-fa-drop-qk-scale`、`fp8-fa-drop-v-scale`、`fp8-fa-drop-log2e`、`fp8-fa-drop-p-quant-scale`、`fp8-fa-wrong-p-unscale`、`fp8-fa-drop-causal-mask`、`fp8-fa-wrong-causal-align`、`fp8-fa-drop-kv-len-mask`、`fp8-fa-drop-gqa-group`、`fp8-fa-drop-alpha-rescale`、`fp8-fa-drop-l-norm`、`fp8-fa-swap-head-descales`。
 
-## 5. 双卡实测台账占位（待三卡正式录账回填）
+## 5. 三卡实测台账与冷 L2 基准
 
-| 架构 | 硬件 | 正式录账行 | 冷 L2 峰值 TFLOPS（`D=128`） | 相对 N7 BF16 加速 |
+三卡均在 `tileiras 13.5.37` 下完成 L0 按家族独立台账（`family=497d7bcf16ce`）：`sm_86` 按 `arch_floor = sm_90` 洁净记录 `skipped:arch_floor@sm_90`（静态探针校验 `tileiras rc = 5`）；`sm_90`（H200）与 `sm_100`（B200）双卡 `10/10` 独立 FP64 Oracle 全过、`12/12` 实卡设备负控全部硬红（0 SKIP），且双卡 16 组冷 L2 基准共 32/32 实例全部满足 `LOCAL_SIZE_BYTES = 0`、与 FP32 参考余弦相似度全程 `>= 0.99962`。
+
+| 架构 | 硬件 | 正式录账行与状态 | 冷 L2 峰值 TFLOPS（`D=128` / `D=64`） | Decode 有效带宽与精度备注 |
 | --- | --- | --- | --- | --- |
-| `sm_86` | RTX 3080 | 架构墙 `rc = 5` 洁净跳过 | 不适用 | 不适用 |
-| `sm_90` | NVIDIA H200 | 待 `ledger-sm90.txt` 正式录账 | 待正式录账回填 | 待正式录账回填 |
-| `sm_100` | NVIDIA B200 | 待 `ledger-sm100.txt` 正式录账 | 待正式录账回填 | 待正式录账回填 |
+| `sm_86` | RTX 3080 (`617.42`) | `skipped:arch_floor@sm_90`（架构墙 `rc = 5`） | 不适用 | 静态探针实证 `unsupported type 'f8E4M3FN'` |
+| `sm_90` | NVIDIA H200 (`580.95.05`) | `pass` (`10/10`, `12/12` 硬红, `LOCAL=0`) | `464.3 TF` (`llama3_8b_s8192_nc`, `0.67x` PT BF16 SDPA) / `418.1 TF` (`causal`) / `313.6 TF` (`D=64`) | `dec_kv8192`: `549.5 GB/s`, `cos=0.99962..0.99974`（`pv_promote=true` 杜绝 Hopper 14-bit 截断） |
+| `sm_100` | NVIDIA B200 (`580.159.04`) | `pass` (`10/10`, `12/12` 硬红, `LOCAL=0`) | `533.9 TF` (`llama3_8b_s8192_nc`) / `506.1 TF` (`causal`) / `582.9 TF` (`mha_d64_s4096_nc`, `0.62x` PT) | `dec_kv8192`: `434.2 GB/s`, `cos=0.99964..0.99975`（单 CTA 在线 `P*256` 量化无 warp 特化流水） |
+
+注：在无后端改动的通用单层循环结构下，内循环逐块 `exp2` + `P * 256.0 -> F8E4M3FN` 转换及 H200 的 `pv_promote` 独立累加使当前 FP8 吞吐低于手写 warp-specialized cuDNN/FA3 BF16 SDPA 与 N7 BF16（H200 `510.7 TF` / B200 `857.6 TF`），但完整打通了零溢出 `F8E4M3FN` 注意力数值契约、Hopper 14-bit 防线与双卡 12/12 设备负控守护。
 
 ## 6. 不做的（理由）
 
