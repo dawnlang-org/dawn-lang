@@ -2,7 +2,7 @@
 
 A JSON (RFC 8259) parser and renderer in pure Dawn that keeps integers exact and reports errors a caller can branch on.
 
-The package identity is `json3` 3.0.0; keep the `json` dependency alias so imports stay `use json/...`.
+The package identity is `json3` 3.1.0; keep the `json` dependency alias so imports stay `use json/...`.
 
 ```dawn
 use json/parser.{parse, Reject}
@@ -33,6 +33,53 @@ fn reformat(text: String) -> String =
   `Truncated`, `Trailing`, `Depth`, `NumberRange`, `Duplicate`), a code-point
   `offset` and a `message`; nesting deeper than `MAX_DEPTH` (512) is a `Depth`
   error.
+- `json/codec` adds zero-macro, reflection-free record encoding and decoding
+  built on `derive Product` and static supertrait entailment (`ToJson`,
+  `FromJson`, `JsonCodec`, `Prototype`). One-off records work with zero trait
+  impls via `encode_product` / `decode_product` / `product_to_json_string` /
+  `product_from_json_string`, while reusable and nested records opt in with
+  one-line `Prototype` / `ToJson` / `FromJson` / `JsonCodec` impls. Optional
+  `strict = true` rejects unknown keys across nested objects and arrays with
+  dotted field paths.
 - `json/lexer` is public because the parser imports it; callers do not need it.
+
+## Typed Record Codec (`json/codec`)
+
+```dawn
+use json/codec.{
+  Prototype,
+  ToJson,
+  FromJson,
+  JsonCodec,
+  CodecError,
+  DecodeOptions,
+  encode_product,
+  decode_product_at,
+  to_json_string,
+  from_json_string,
+}
+use json/value.{Json}
+
+type User = {
+  id: Int,
+  name: String,
+  bio: Option[String],
+} derive Product, Show
+
+impl Prototype[User] {
+  fn prototype() -> User = from_product(prototype())
+}
+
+impl ToJson[User] {
+  fn to_json(v: User) -> Json = encode_product(v, x => to_product(x))
+}
+
+impl FromJson[User] {
+  fn from_json_at(path: String, j: Json, opts: DecodeOptions) -> Result[User, CodecError] =
+    decode_product_at(path, j, opts, x => to_product(x), r => from_product(r))
+}
+
+impl JsonCodec[User] { }
+```
 
 Changes between versions: [CHANGELOG.md](CHANGELOG.md). Migration guide: [MIGRATION.md](MIGRATION.md).
