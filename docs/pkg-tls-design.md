@@ -51,6 +51,7 @@ OpenSSL 严禁接管 OS 套接字（不使用 `SSL_set_fd`）。每个会话在 
 2. **文件切片零整包缓冲上传（`BodyFileSpan` / `https_request_file`）**：写请求头前先通过 `std/io.file_size` 校验 `[offset, offset + length)` 范围合法性（越界在发包前直接返回 `tls.invalid_request`），随后以 64 KiB 固定步长经 `std/io.read_range` 流式写入 `tls_write_all`，避免将大文件整块读入堆内存。
 3. **单域合作式 HTTPS Keep-Alive 连接池（`HttpsPool` / `with_https_pool`）**：对齐 `web/reactor_client.ClientPool` 代数效果形态，采用结构化不透明键 `HttpsPoolKey`（严格包含 `host`、`port`、`server_name`、`verify_peer`、`min_tls_1_3`、`alpn`、`ca_file`、`ca_pem`），杜绝跨主机、跨 SNI 或跨验证策略混用 TLS 会话；支持单键上限、总空闲上限、基于单调时钟（`std/io.now` / `elapsed_ns`）的 `idle_ttl_ms` 淘汰、`Connection: close` 自动丢弃、空闲断连单次透明重试，以及 `bracket` 退出全量关闭。
 4. **单反应堆并发批处理（`https_batch`）**：在同一单线程 `std/net.with_reactor` `epoll` 循环内按 `max_concurrency` 派生协作纤程，每条工作纤程各自安装 `with_https_pool` 复用 Keep-Alive 会话；原生端通过 `tls_shim.c` 中受互斥锁保护、经 `bracket` 释放的有界字节槽（`tls_slot_*`，零临时文件、零额外 FD）按原输入顺序回收任意二进制响应，非原生后端自动退化为顺序池化执行。
+5. **自动原生 DNS 解析与 SNI 严格隔离**：`open_live_tls` 对 IPv4/IPv6 字面量直连 `std/net.net_tcp_connect`（零 DNS 快路径），对非 IP 域名经 `std/net.net_resolve` 解析并按返回地址顺序尝试建连，解析失败或返回空列表均 fail-closed 报错；无论是否经由 DNS 解析，TLS SNI（`SSL_CTRL_SET_TLSEXT_HOSTNAME`）、证书主机名校验（`X509_VERIFY_PARAM_set1_host`）、HTTP `Host` 头与 `HttpsPoolKey` 始终严格绑定调用方传入的原始域名（或显式 `server_name`），绝不退化为解析后的 IP 地址。
 
 ## 4. 实测性能与安全负控
 
