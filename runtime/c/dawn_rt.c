@@ -3565,18 +3565,65 @@ static _Noreturn void dawn_ctl_discard(bool run_releases) {
   dawn_unwind_to(h);
 }
 
-/* Every stack that runs Dawn code is the same size, DAWN_STACK_BYTES, for the
- * reason dawn_rt.h gives there: general tail calls are not implemented and a
- * big stack is the substitute, matching the JVM's -Xss512m. A remainder is
- * not "a block's tail" in general: the compiler wraps its whole run in
- * `io.with_exit_real`, so the native compiler and its LSP live entirely on a
- * carrier, and on the JVM a Continuation mounts on a platform thread whose
- * stack is the same -Xss.
+/* Every stack that runs Dawn code defaults to DAWN_STACK_BYTES (512 MiB) for
+ * the reason dawn_rt.h gives: general tail calls are not implemented and a big
+ * stack is the substitute, matching the JVM's -Xss512m. The compiler wraps its
+ * whole run in `io.with_exit_real`, so the native compiler and its LSP live on
+ * a carrier, and deep recursion tests (`ctl_deep_stack.dawn`, 15k-deep checks)
+ * rely on that 512 MiB virtual ceiling.
  *
- * It is address space, not memory: pages are touched only as the stack
- * grows, so resident size is 4 KiB per touched page. Under RLIMIT_AS
- * (`ulimit -v`), running out is refused by name below. */
+ * High-concurrency reactor fibers (`std/net.with_reactor`, `packages/web`) do
+ * not need 512 MiB per live connection and would exhaust RLIMIT_AS (`ulimit -v`)
+ * after fewer than 20 concurrent fibers. When a domain has an active network
+ * reactor (`dawn_net_high > dawn_net_free_top`), new carriers automatically
+ * reserve DAWN_CTL_REACTOR_STACK_BYTES (2 MiB) plus a PROT_NONE guard page.
+ * Setting `DAWN_CTL_STACK_MB` to an integer in 1..512 overrides both tiers
+ * (parsed once and cached atomically; invalid values fall back safely). */
 #define DAWN_CTL_STACK_BYTES DAWN_STACK_BYTES
+#define DAWN_CTL_REACTOR_STACK_BYTES ((size_t)2 << 20)
+#define DAWN_CTL_STACK_MIN_MB 1u
+#define DAWN_CTL_STACK_MAX_MB 512u
+
+static int dawn_ctl_stack_mb_override(void) {
+  static int cached = 0;
+  int v = DAWN_ATOMIC_LOAD_RELAXED(&cached);
+  if (v != 0) return v;
+  int parsed = -1;
+  const char *env = getenv("DAWN_CTL_STACK_MB");
+  if (env != NULL && env[0] != '\0') {
+    unsigned long mb = 0;
+    const char *p = env;
+    bool ok = true;
+    while (*p != '\0') {
+      if (*p < '0' || *p > '9') {
+        ok = false;
+        break;
+      }
+      mb = mb * 10u + (unsigned long)(*p - '0');
+      if (mb > DAWN_CTL_STACK_MAX_MB) {
+        ok = false;
+        break;
+      }
+      p++;
+    }
+    if (ok && mb >= DAWN_CTL_STACK_MIN_MB && mb <= DAWN_CTL_STACK_MAX_MB) {
+      parsed = (int)mb;
+    }
+  }
+  __atomic_store_n(&cached, parsed, __ATOMIC_RELAXED);
+  return parsed;
+}
+
+static size_t dawn_ctl_stack_bytes(void) {
+  int ov = dawn_ctl_stack_mb_override();
+  if (ov > 0) return (size_t)ov << 20;
+#if defined(__linux__) && !defined(__wasi__)
+  if (dawn_net_high > dawn_net_free_top) {
+    return DAWN_CTL_REACTOR_STACK_BYTES;
+  }
+#endif
+  return DAWN_CTL_STACK_BYTES;
+}
 
 /* The process ends here on purpose, so it is "dying" in the sense the
  * report at exit reads: without the flag, exit(1) runs dawn_ctl_report, which
@@ -3695,7 +3742,7 @@ static size_t dawn_fiber_page_size(void) {
 
 static dawn_carrier *dawn_ctl_carrier_new(dawn_ctl *f) {
   size_t page = dawn_fiber_page_size();
-  size_t usable = DAWN_CTL_STACK_BYTES;
+  size_t usable = dawn_ctl_stack_bytes();
   size_t total = usable + page;
   void *map = NULL;
   dawn_carrier *c = (dawn_carrier *)dawn_alloc(sizeof *c);
@@ -3703,20 +3750,28 @@ static dawn_carrier *dawn_ctl_carrier_new(dawn_ctl *f) {
   c->act = f;
   pthread_once(&dawn_ctl_report_once, dawn_ctl_register_report_once);
 #if !DAWN_FIBER_ASAN
-  if (dawn_fiber_pool_len > 0 &&
-      dawn_fiber_pool[dawn_fiber_pool_len - 1].map_size == total) {
-    dawn_fiber_pool_len--;
-    map = dawn_fiber_pool[dawn_fiber_pool_len].map;
+  for (size_t i = dawn_fiber_pool_len; i > 0; i--) {
+    if (dawn_fiber_pool[i - 1].map_size == total) {
+      map = dawn_fiber_pool[i - 1].map;
+      dawn_fiber_pool_len--;
+      if (i - 1 < dawn_fiber_pool_len) {
+        dawn_fiber_pool[i - 1] = dawn_fiber_pool[dawn_fiber_pool_len];
+      }
+      break;
+    }
   }
 #endif
   if (map == NULL) {
     map = mmap(NULL, total, PROT_READ | PROT_WRITE,
                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (map == MAP_FAILED) {
+      char msg[128];
       free(c);
-      dawn_ctl_carrier_refused(
-          ": each live continuation reserves 512 MiB of address space "
-          "(is `ulimit -v` set?)");
+      snprintf(msg, sizeof msg,
+               ": each live continuation reserves %zu MiB of address space "
+               "(is `ulimit -v` set?)",
+               usable >> 20);
+      dawn_ctl_carrier_refused(msg);
     }
     if (mprotect(map, page, PROT_NONE) != 0) {
       munmap(map, total);
@@ -3861,12 +3916,16 @@ static dawn_carrier *dawn_ctl_carrier_new(dawn_ctl *f) {
   if (pthread_attr_init(&at) != 0) {
     dawn_ctl_carrier_refused("");
   }
-  (void)pthread_attr_setstacksize(&at, DAWN_CTL_STACK_BYTES);
+  size_t usable = dawn_ctl_stack_bytes();
+  (void)pthread_attr_setstacksize(&at, usable);
   if (pthread_create(&c->th, &at, dawn_ctl_carrier_main, c) != 0) {
+    char msg[128];
     pthread_attr_destroy(&at);
-    dawn_ctl_carrier_refused(
-        ": each live continuation reserves 512 MiB of address space "
-        "(is `ulimit -v` set?)");
+    snprintf(msg, sizeof msg,
+             ": each live continuation reserves %zu MiB of address space "
+             "(is `ulimit -v` set?)",
+             usable >> 20);
+    dawn_ctl_carrier_refused(msg);
   }
   pthread_attr_destroy(&at);
   c->spawned = true;
