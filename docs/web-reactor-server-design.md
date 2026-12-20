@@ -39,7 +39,17 @@ Phase 1B-2 在 `packages/web` 新增 `web/reactor_server` (`packages/web/src/rea
 ### 2.3 并发连接背压 (`max_connections`) 与优雅停止 (`ServerHandle`)
 
 - **零惊群、零轮询连接槽位信号量**: 监听循环在启动时建立一对内部回环 TCP 令牌流 (`sem_r`, `sem_w`, 由 `bracket` 守护并在退出时关闭)。仅由单一监听纤程调用 `net_tcp_accept` / `net_unix_accept` (杜绝多纤程惊群); 每条连接纤程在退出 `bracket` 内先关闭客户端套接字再向 `sem_w` 写入 1 字节令牌。当 `in_flight >= cfg.max_connections` 时, 监听纤程阻塞于 `net_read(sem_r, 4096)`, 任意一条连接结束即由 `epoll` 微秒级唤醒并一次收割全部归还令牌。在不支持内部回环的假 `Net` 处理器单测中自动回退为按 `FiberId` 队列有序 `fiber_join` 限流。
-- **结构化停止 (`start_tcp` / `start_unix` / `stop_server`)**: `start_tcp` 绑定套接字后立即查询 `net_tcp_local_port` 写入不透明 `ServerHandle` (支持传 `port = 0` 获取系统分配的临时端口), 派生监听纤程。`stop_server(handle)` 取消并 `fiber_join` 监听纤程, 并幂等关闭监听套接字句柄, 即使在启动后零纳秒内调用也不会泄漏监听 fd。
+- **结构化停止与在途连接排空 (`start_tcp` / `start_unix` / `stop_server` / `drain_server`)**: `start_tcp` 绑定套接字后立即查询 `net_tcp_local_port` 写入不透明 `ServerHandle` (支持传 `port = 0` 获取系统分配的临时端口), 派生监听纤程并保留 `(sem_r, sem_w, state_r, state_w)` 令牌与状态计数跟踪器。`stop_server(handle)` 取消并 `fiber_join` 监听纤程, 幂等关闭监听套接字与跟踪器句柄, 即使在启动后零纳秒内调用也不会泄漏 fd。`drain_server(handle, timeout_ms) -> Bool !Fiber !Timer !Net !io` 先按 `stop_server` 语义停收新连接, 再基于 `epoll` 协作等待所有已接入的在途连接纤程完成响应并关闭套接字 (全部排空后清理跟踪器并返回 `true`, 超出 `timeout_ms` 仍未排空则返回 `false` 且支持继续重试或随后调用 `stop_server`; `timeout_ms <= 0` 立即检查返回)。
+
+### 2.4 协作式异步纤程路由 (`AsyncRoute` 与 `ReactorRoutes`)
+
+既有 `Route` 保持 `fn(Request) -> Result[Response, HttpError] !io` 以便与 `web/exchange` 和 JVM 共享, 无法在处理器体内直接调用 `!Fiber !Timer !Net`。为原生常驻服务 (如长轮询 `ChatHub`、带 `with_timeout` 的 `std/domain` `Channel` 订阅或非阻塞出站 `reactor_client` 代理) 引入:
+
+- **`AsyncHandler` 与 `AsyncRoute`**: 处理函数类型为 `fn(Request) -> Response !Fiber !Timer !Net !io`, 提供 `async_route`、`async_route_get`、`async_route_post`、`async_route_put`、`async_route_delete`、`async_tagged`、`async_guarded`、`async_body_limit` 构造辅助。
+- **`ReactorRoutes` 组合路由表**: 以 `reactor_routes`、`with_stream_routes`、`with_async_routes` 将常规 `Route`、`StreamRoute` 与 `AsyncRoute` 汇总传入 `*_routes` 入口 (`serve_tcp_stream_routes`、`serve_unix_stream_routes`、`serve_tcp_listener_routes`、`serve_unix_listener_routes`、`serve_tcp_routes`、`serve_unix_routes`、`start_tcp_routes`、`start_unix_routes`、`run_tcp_routes`、`run_unix_routes`), 不破坏既有 `ServerConfig` 与全部旧入口签名。
+- **启动统一校验与连接内零阻塞分发**: `compile_routes` 将 `StreamRoute` 与 `AsyncRoute` 映射为代理路由并与 `Route` 一并交由 `validate_routes` 检查重路与遮蔽 (允许同路径不同 HTTP 动词跨表共存); 运行时沿用 `build_request_buf`、`Guard`、`body_limit`、点段拒收、路径参数 `params` 注入、中间件短接与响应头合并、`HEAD` 无正文分帧、HTTP/1.1 Keep-Alive 复用与 `catch_panic` 500 隔离。
+
+在单线程 Linux `epoll` 反应堆实测 (3 轮): 并发挂起 4 路 `220 ms` `AsyncRoute` 长轮询请求期间, 并发 16 路快速请求全部返回中位仅 `3.01 ms` (`2.95 ms` 至 `3.10 ms`, 远低于 `30 ms`, 实证 `epoll` 零阻塞); `std/domain` `Channel` 配合 `with_timeout(500, ...)` 在 `20 ms` 投递后中位 `20.91 ms` 立即唤醒 (额外开销 `< 1 ms`), `with_timeout(60, ...)` 超时中位 `60.95 ms` 返回。
 
 ## 3. 实测验证与性能数据
 
