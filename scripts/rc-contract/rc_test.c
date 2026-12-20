@@ -793,18 +793,52 @@ static void test_immortal_graph(void) {
  * Different slot counts so that stays true: two identical read-only objects
  * are two the compiler is allowed to fold into one address. */
 
-static const dawn_dict dict_tmpl_a = {1, {NULL}, 0, {NULL}};
-static const dawn_dict dict_tmpl_b = {2, {NULL}, 0, {NULL}};
-static dawn_dict dict_arg_x = {1, {NULL}, 0, {NULL}};
-static dawn_dict dict_arg_y = {1, {NULL}, 0, {NULL}};
+static void *const dict_slots_1[1] = {NULL};
+static void *const dict_slots_2[2] = {NULL, NULL};
+static int dict_wide_slot_tags[24];
+static void *const dict_slots_24[24] = {
+    &dict_wide_slot_tags[0],  &dict_wide_slot_tags[1],
+    &dict_wide_slot_tags[2],  &dict_wide_slot_tags[3],
+    &dict_wide_slot_tags[4],  &dict_wide_slot_tags[5],
+    &dict_wide_slot_tags[6],  &dict_wide_slot_tags[7],
+    &dict_wide_slot_tags[8],  &dict_wide_slot_tags[9],
+    &dict_wide_slot_tags[10], &dict_wide_slot_tags[11],
+    &dict_wide_slot_tags[12], &dict_wide_slot_tags[13],
+    &dict_wide_slot_tags[14], &dict_wide_slot_tags[15],
+    &dict_wide_slot_tags[16], &dict_wide_slot_tags[17],
+    &dict_wide_slot_tags[18], &dict_wide_slot_tags[19],
+    &dict_wide_slot_tags[20], &dict_wide_slot_tags[21],
+    &dict_wide_slot_tags[22], &dict_wide_slot_tags[23],
+};
 
-/* One relation, asked for twice, is one dictionary. */
+static const dawn_dict dict_tmpl_a = {1, dict_slots_1, 0, NULL};
+static const dawn_dict dict_tmpl_b = {2, dict_slots_2, 0, NULL};
+static const dawn_dict dict_tmpl_24 = {24, dict_slots_24, 0, NULL};
+static dawn_dict dict_arg_x = {1, dict_slots_1, 0, NULL};
+static dawn_dict dict_arg_y = {1, dict_slots_1, 0, NULL};
+
+/* One relation, asked for twice, is one dictionary (including > 16 slots/args). */
 static void test_dict_is_shared(void) {
-  dawn_dict *first = dawn_dict_new(&dict_tmpl_a, 1, &dict_arg_x);
-  dawn_dict *again = dawn_dict_new(&dict_tmpl_a, 1, &dict_arg_x);
+  dawn_dict *const one_x[1] = {&dict_arg_x};
+  dawn_dict *first = dawn_dict_new(&dict_tmpl_a, 1, one_x);
+  dawn_dict *again = dawn_dict_new(&dict_tmpl_a, 1, one_x);
   check(first == again, "the same relation is the same dictionary");
   check(first->nargs == 1, "and carries its argument count");
   check(first->args[0] == &dict_arg_x, "and its argument");
+
+  dawn_dict *wide_args[24];
+  for (int i = 0; i < 24; i++) {
+    wide_args[i] = (i & 1) ? &dict_arg_y : &dict_arg_x;
+  }
+  dawn_dict *w1 = dawn_dict_new(&dict_tmpl_24, 24, wide_args);
+  dawn_dict *w2 = dawn_dict_new(&dict_tmpl_24, 24, wide_args);
+  check(w1 == w2, "a 24-arg dictionary is shared across calls");
+  check(w1->nslots == 24 && w1->nargs == 24, "and preserves 24 slots and 24 args");
+  check(w1->slots[0] == &dict_wide_slot_tags[0] &&
+            w1->slots[23] == &dict_wide_slot_tags[23],
+        "and keeps slots beyond the old 16-entry ceiling");
+  check(w1->args[0] == &dict_arg_x && w1->args[23] == &dict_arg_y,
+        "and keeps argument pointers beyond the old 16-entry ceiling");
 }
 
 /* A template whose body still mentions a type variable is a *family*, so the
@@ -814,11 +848,26 @@ static void test_dict_is_shared(void) {
  * -- so nothing else can go red when the key stops carrying them. This is the
  * only place that shape exists. */
 static void test_dict_family_is_keyed(void) {
-  dawn_dict *x = dawn_dict_new(&dict_tmpl_b, 1, &dict_arg_x);
-  dawn_dict *y = dawn_dict_new(&dict_tmpl_b, 1, &dict_arg_y);
+  dawn_dict *const one_x[1] = {&dict_arg_x};
+  dawn_dict *const one_y[1] = {&dict_arg_y};
+  dawn_dict *x = dawn_dict_new(&dict_tmpl_b, 1, one_x);
+  dawn_dict *y = dawn_dict_new(&dict_tmpl_b, 1, one_y);
   check(x != y, "one template with two arguments is two dictionaries");
   check(x->args[0] == &dict_arg_x, "each holding the argument it was built for");
   check(y->args[0] == &dict_arg_y, "the other one included");
+
+  dawn_dict *wide_a[24];
+  dawn_dict *wide_b[24];
+  for (int i = 0; i < 24; i++) {
+    wide_a[i] = &dict_arg_x;
+    wide_b[i] = &dict_arg_x;
+  }
+  wide_b[23] = &dict_arg_y;
+  dawn_dict *da = dawn_dict_new(&dict_tmpl_24, 24, wide_a);
+  dawn_dict *db = dawn_dict_new(&dict_tmpl_24, 24, wide_b);
+  check(da != db, "24-arg family differing only at slot 23 produces distinct dicts");
+  check(da->args[23] == &dict_arg_x && db->args[23] == &dict_arg_y,
+        "and retains distinct slot 23 pointers without truncation");
 }
 
 /* ---- the allocator (dawn_rt.h, DAWN_SLAB_ACTIVE) ------------------------

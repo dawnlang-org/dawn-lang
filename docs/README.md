@@ -73,6 +73,8 @@ Playground 补全生成入口：[play-ui-builtins-design.md](play-ui-builtins-de
 
 原生 Share-Nothing 多核域、`SharedBytes` 与 `eventfd` 纤程通道设计：[std-domain-design.md](std-domain-design.md)。
 
+原生运行时 `dawn_drop_slow` 热路径优化与无硬顶柔性 `dawn_dict` 设计：[rt-drop-slow-and-dict-flex-design.md](rt-drop-slow-and-dict-flex-design.md)。
+
 | 文档 | 生命周期 | 说明 |
 |---|---|---|
 | [codebase-audit-v2.md](codebase-audit-v2.md) | current | v0.60 冻结严重度与证据、机器权威的当前四状态分区、冻结 P1 映射和执行顺序。 |

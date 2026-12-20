@@ -212,9 +212,27 @@ typedef struct {
   dawn_dict *dict_ptr;
 } worker_arg;
 
-static const dawn_dict test_dict_tmpl = {.nslots = 1, .slots = {NULL}, .nargs = 0};
-static dawn_dict test_dict_arg_a = {.nslots = 1, .slots = {NULL}, .nargs = 0};
-static dawn_dict test_dict_arg_b = {.nslots = 1, .slots = {NULL}, .nargs = 0};
+static void *const test_dict_slots_1[1] = {NULL};
+static int test_dict_slot_tags[24];
+static void *const test_dict_slots_24[24] = {
+    &test_dict_slot_tags[0],  &test_dict_slot_tags[1],
+    &test_dict_slot_tags[2],  &test_dict_slot_tags[3],
+    &test_dict_slot_tags[4],  &test_dict_slot_tags[5],
+    &test_dict_slot_tags[6],  &test_dict_slot_tags[7],
+    &test_dict_slot_tags[8],  &test_dict_slot_tags[9],
+    &test_dict_slot_tags[10], &test_dict_slot_tags[11],
+    &test_dict_slot_tags[12], &test_dict_slot_tags[13],
+    &test_dict_slot_tags[14], &test_dict_slot_tags[15],
+    &test_dict_slot_tags[16], &test_dict_slot_tags[17],
+    &test_dict_slot_tags[18], &test_dict_slot_tags[19],
+    &test_dict_slot_tags[20], &test_dict_slot_tags[21],
+    &test_dict_slot_tags[22], &test_dict_slot_tags[23],
+};
+
+static const dawn_dict test_dict_tmpl = {.nslots = 1, .slots = test_dict_slots_1, .nargs = 0, .args = NULL};
+static const dawn_dict test_dict_tmpl_24 = {.nslots = 24, .slots = test_dict_slots_24, .nargs = 0, .args = NULL};
+static dawn_dict test_dict_arg_a = {.nslots = 1, .slots = test_dict_slots_1, .nargs = 0, .args = NULL};
+static dawn_dict test_dict_arg_b = {.nslots = 1, .slots = test_dict_slots_1, .nargs = 0, .args = NULL};
 
 static void *worker_fn(void *raw) {
   worker_arg *wa = (worker_arg *)raw;
@@ -265,10 +283,21 @@ static void *worker_fn(void *raw) {
   CHECK(dawn_peek_int(dawn_array_get(arr, 127)) == 254, "array value mismatch");
   dawn_drop(arr);
 
-  /* 4. Per-domain trait dictionary interning. */
-  dawn_dict *d1 = dawn_dict_new(&test_dict_tmpl, 2, &test_dict_arg_a, &test_dict_arg_b);
-  dawn_dict *d2 = dawn_dict_new(&test_dict_tmpl, 2, &test_dict_arg_a, &test_dict_arg_b);
+  /* 4. Per-domain trait dictionary interning (including > 16 slots and args). */
+  dawn_dict *const pair_ab[2] = {&test_dict_arg_a, &test_dict_arg_b};
+  dawn_dict *d1 = dawn_dict_new(&test_dict_tmpl, 2, pair_ab);
+  dawn_dict *d2 = dawn_dict_new(&test_dict_tmpl, 2, pair_ab);
   CHECK(d1 == d2, "same-domain dict interning must deduplicate");
+  dawn_dict *wide_args[24];
+  for (int i = 0; i < 24; i++) {
+    wide_args[i] = (i & 1) ? &test_dict_arg_b : &test_dict_arg_a;
+  }
+  dawn_dict *w1 = dawn_dict_new(&test_dict_tmpl_24, 24, wide_args);
+  dawn_dict *w2 = dawn_dict_new(&test_dict_tmpl_24, 24, wide_args);
+  CHECK(w1 == w2 && w1->nslots == 24 && w1->nargs == 24,
+        "24-slot/24-arg dict must deduplicate cleanly per domain");
+  CHECK(w1->slots[23] == &test_dict_slot_tags[23] && w1->args[23] == &test_dict_arg_b,
+        "24-slot/24-arg dict must retain trailing entries");
   wa->dict_ptr = d1;
 
   /* 5. User-space ctl fibers (or pthread fallback under TSan). */
