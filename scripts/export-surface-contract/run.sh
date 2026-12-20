@@ -872,7 +872,13 @@ mutant_diverges() {
   local jtmp="$task_tmp/jtmp"
   mkdir -p "$jtmp"
   if [ -n "$dawnc" ]; then
-    if ( ulimit -s 8192 2>/dev/null || true; exec timeout 120 "$mutant" __check "$cases/$name.dawn" ) > "$out" 2>&1; then
+    # `recurse-adt-fields` concatenates `path ++ " field"` on every frame, so
+    # an 8 MB stack lets live heap grow quadratically past a 16 GB runner's
+    # RAM and OOM-kill the CI worker before SIGSEGV trips. Cap both stack
+    # (2 MB, cutting quadratic heap 16x while remaining well above normal
+    # single-file check depth) and address space (1.5 GB, matching JVM
+    # `-Xmx1536m`) so divergence terminates promptly inside the child.
+    if ( ulimit -s 2048 2>/dev/null || true; ulimit -v 1572864 2>/dev/null || true; exec timeout 120 "$mutant" __check "$cases/$name.dawn" ) > "$out" 2>&1; then
       cat "$out" >&2
       fail "$mutation: the recursive type still checks once"
     fi

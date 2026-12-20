@@ -32,6 +32,7 @@ from native_seed import (
     inputs as native_inputs,
     launcher,
     lockchain,
+    recipe as native_recipe,
     toolchain,
 )
 
@@ -113,6 +114,63 @@ def control_records_raw(seed_sha256, scripts_dir=SCRIPTS):
     }
 
 
+def _live_toolchain_recipe(cc, pinned, recipe_sha):
+    """Probe the portable C compiler/driver/linker recipe identity without walking /usr/include.
+
+    Cross-runner artifact sharing binds portable recipe_identity (compiler bytes,
+    version, triple, resource_dir, static driver inputs, flags, and ld.bfd
+    version) while keeping each producer's full host snapshot verified inside
+    chain-receipt.json. Host-local ldd glibc-hwcaps paths or unrelated headers
+    vary across identical ubuntu-24.04 runner CPU SKUs and are deliberately
+    excluded from compilation schema 2 (native_seed/inputs.py).
+    """
+    env = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
+    probe = native_recipe.compiler_probe(cc, env, pinned=pinned)
+    driver = toolchain.driver_inputs(probe['executable'], env)
+    ld = subprocess.run(
+        ['/usr/bin/ld.bfd', '--version'],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    c.require(
+        ld.returncode == 0 and not ld.stderr and ld.stdout.splitlines(),
+        'toolchain-identity',
+        'linker version probe failed',
+    )
+    linker = {'executable': '/usr/bin/ld.bfd', 'version': ld.stdout.splitlines()[0]}
+    toolchain.verify_linker(linker)
+    c.require(
+        not pinned
+        or (
+            probe['executable'] == '/usr/lib/llvm-18/bin/clang'
+            and probe['resource_dir'] == '/usr/lib/llvm-18/lib/clang/18'
+            and Path('/usr/lib/gcc/x86_64-linux-gnu/13').is_dir()
+        ),
+        'toolchain-recipe',
+        'the Ubuntu clang 18.1.3 and GCC 13 layout is required',
+    )
+    inputs_meta = {
+        name: {'path': path, 'sha256': c.digest(c.regular_bytes(Path(path)))}
+        for name, path in driver['files'].items()
+    }
+    recipe_id = {
+        'recipe': toolchain.RECIPE if pinned else 'development-clang-gcc13-static-v1',
+        'recipe_sha256': recipe_sha,
+        'clang': {key: probe[key] for key in ('sha256', 'version', 'triple')},
+        'inputs': inputs_meta,
+        'flags': [*native_recipe.STAGE_OPTIONS, *driver['flags']],
+        'ld_version': linker['version'],
+    }
+    return {
+        'compiler': probe,
+        'driver': driver,
+        'linker': linker,
+        'recipe_identity': recipe_id,
+    }
+
+
 def live_state(repo=ROOT, scripts_dir=SCRIPTS):
     refuse_seed_overrides()
     commit = c.git(repo, 'rev-parse', 'HEAD').decode().strip()
@@ -120,13 +178,23 @@ def live_state(repo=ROOT, scripts_dir=SCRIPTS):
     lock, launcher_controls = launcher.controls(repo)
     c.require(lock is not None, 'lock-missing', 'native seed lock is required')
     cc, dev_cc = development_cc()
-    tc = toolchain.prepare(cc, pinned=not dev_cc)
-    toolchain.verify_record(tc, pinned=not dev_cc)
-    compilation = native_inputs.compilation(files, lock, tc)
+    selected = native_inputs.compilation_files(files)
+    c.require('selfhost/src/nmain.dawn' in selected, 'source-missing', 'native entry missing')
+    recipe_sha = c.digest(selected['scripts/cc-units.sh'][1])
+    tc_live = _live_toolchain_recipe(cc, not dev_cc, recipe_sha)
+    tc_sha = c.digest(c.canonical(tc_live['recipe_identity']))
+    compilation = {
+        'schema': 2,
+        'kind': 'native-compilation-inputs',
+        'source_sha256': c.inventory_sha(c.inventory(selected)),
+        'transform_sha256': c.digest(selected['scripts/native_seed/contract.py'][1]),
+        'seed': native_inputs.seed_identity(lock),
+        'recipe_sha256': recipe_sha,
+        'toolchain_sha256': tc_sha,
+    }
     without = {k: v for k, v in compilation.items() if k != 'toolchain_sha256'}
     without_sha = c.digest(c.canonical(without))
     comp_sha = c.digest(c.canonical(compilation))
-    tc_sha = compilation['toolchain_sha256']
     controls_raw = control_records_raw(compilation['seed']['seed']['sha256'], scripts_dir=scripts_dir)
     controls_sha = c.digest(c.canonical(controls_raw))
     cache_key = f'{without_sha[:16]}-{tc_sha[:12]}-{controls_sha[:12]}'
@@ -139,7 +207,10 @@ def live_state(repo=ROOT, scripts_dir=SCRIPTS):
         'controls_sha256': controls_sha,
         'cc': cc,
         'dev_cc': dev_cc,
-        'tc': tc,
+        'compiler': tc_live['compiler'],
+        'driver': tc_live['driver'],
+        'linker': tc_live['linker'],
+        'recipe_identity': tc_live['recipe_identity'],
         'compilation': compilation,
         'compilation_sha256': comp_sha,
         'compilation_without_toolchain_sha256': without_sha,
@@ -354,7 +425,10 @@ def validate_cached_bundle(cache_dir, live, *, probe_fn=None):
         'stale cache: compilation closure or toolchain moved',
     )
     _stale(
-        chain['toolchain'] == live['tc']
+        chain['recipe_identity'] == live['recipe_identity']
+        and chain['toolchain']['compiler'] == live['compiler']
+        and chain['toolchain']['driver'] == live['driver']
+        and chain['toolchain']['linker'] == live['linker']
         and gen_inputs['development_cc'] == live['dev_cc'],
         'stale cache: pinned C compiler identity moved',
     )
@@ -754,7 +828,10 @@ def _make_synthetic_bundle(work):
             'seed_sha256': seed_sha,
         },
         'dev_cc': False,
-        'tc': tc,
+        'compiler': tc['compiler'],
+        'driver': tc['driver'],
+        'linker': tc['linker'],
+        'recipe_identity': recipe_id,
         'compilation': compilation,
         'compilation_sha256': comp_sha,
         'compilation_without_toolchain_sha256': without_sha,
@@ -776,13 +853,62 @@ def selftest():
         hit = validate_cached_bundle(bundle, live, probe_fn=probe_ok)
         assert hit['status'] == 'hit' and hit['build_id'] == probed[1], hit
 
-        # 2. Stale controls: missing dir, empty dir, moved compilation_without_toolchain, moved controls.
+        # 1b. Cross-runner host-inventory drift (e.g. different glibc-hwcaps shared lib
+        # or unrelated /usr/include file on another ubuntu-24.04 CPU SKU) hits when
+        # portable recipe_identity, compiler, driver, and linker match.
+        sku_dir = work / 'cross-sku'
+        shutil.copytree(bundle, sku_dir)
+        for child in sku_dir.iterdir():
+            child.chmod(0o755 if child.name == 'dawnc' else 0o644)
+        sku_chain = c.read_json(sku_dir / 'chain-receipt.json')
+        extra_path = 'lib/x86_64-linux-gnu/glibc-hwcaps/x86-64-v4/libm.so.6'
+        extra_row = {
+            'path': extra_path,
+            'kind': 'file',
+            'size': 4,
+            'sha256': c.digest(b'sku4'),
+            'executable': False,
+        }
+        sku_tc = sku_chain['toolchain']
+        sku_tc['inventory'] = sorted([*sku_tc['inventory'], extra_row], key=lambda r: r['path'])
+        sku_tc['inventory_sha256'] = c.inventory_sha(sku_tc['inventory'])
+        sku_tc['origins'][extra_path] = '/' + extra_path
+        toolchain.verify_record(sku_tc, pinned=True)
+        sku_chain_raw = c.canonical(sku_chain)
+        sku_chain_sha = c.digest(sku_chain_raw)
+        sku_gen = c.read_json(sku_dir / 'generation.json')
+        sku_gen['inputs']['environment_sha256'] = native_inputs.toolchain_identity(sku_tc)
+        sku_gen['chain_sha256'] = sku_chain_sha
+        sku_gen_raw = c.canonical(sku_gen)
+        sku_committed = {
+            'schema': 1,
+            'kind': 'native-launcher-commit',
+            'inputs_sha256': c.digest(c.canonical(sku_gen['inputs'])),
+            'receipt_sha256': c.digest(sku_gen_raw),
+            'chain_sha256': sku_chain_sha,
+        }
+        (sku_dir / 'chain-receipt.json').write_bytes(sku_chain_raw)
+        (sku_dir / 'generation.json').write_bytes(sku_gen_raw)
+        (sku_dir / 'committed.json').write_bytes(c.canonical(sku_committed))
+        sku_hit = validate_cached_bundle(sku_dir, live, probe_fn=probe_ok)
+        assert sku_hit['status'] == 'hit' and sku_hit['build_id'] == probed[1], sku_hit
+
+        # 2. Stale controls: missing dir, empty dir, moved compilation_without_toolchain,
+        # moved controls, moved compiler/driver/linker/recipe/dev_cc.
+        bad_compiler = dict(live['compiler'], resource_dir='/usr/lib/llvm-19/lib/clang/19')
+        bad_linker = dict(live['linker'], version='GNU ld (GNU Binutils for Ubuntu) 2.43')
+        bad_recipe = copy.deepcopy(live['recipe_identity'])
+        bad_recipe['ld_version'] = 'GNU ld (GNU Binutils for Ubuntu) 2.43'
         for label, target_dir, mod_live in (
             ('missing dir', work / 'absent', live),
             ('empty dir', work / 'empty', live),
             ('moved compilation_without_toolchain', bundle, dict(live, compilation_without_toolchain_sha256='0' * 64)),
             ('moved controls', bundle, dict(live, launcher_controls={'chain': ['0' * 64], 'revoked': {}})),
             ('moved std tree', bundle, dict(live, std_sha256='0' * 64)),
+            ('moved compiler resource_dir', bundle, dict(live, compiler=bad_compiler)),
+            ('moved linker version', bundle, dict(live, linker=bad_linker)),
+            ('moved recipe_identity', bundle, dict(live, recipe_identity=bad_recipe)),
+            ('flipped dev_cc', bundle, dict(live, dev_cc=True)),
         ):
             if label == 'empty dir':
                 target_dir.mkdir()

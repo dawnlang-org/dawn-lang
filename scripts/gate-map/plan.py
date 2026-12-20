@@ -520,9 +520,18 @@ def playground_family(gates, gate_jobs):
 
 
 def checker_corpus_family(gates, gate_jobs):
-    return split_shard_family(
+    family = split_shard_family(
         gates, gate_jobs, r"scripts/checker-corpus/run\.sh", 2, 'checker corpus',
     )
+    for gate in gates:
+        if gate.workflow != GATES_NAME:
+            continue
+        for command in gate.commands:
+            if re.search(r"(?:^|\s)scripts/checker-corpus/shards\.py\b.*--bitwise-only\b", command):
+                job = gate.id.split(' / ', 1)[0]
+                if job in gate_jobs:
+                    family.add(job)
+    return family
 
 
 def native_diff_family(gates, gate_jobs):
@@ -866,7 +875,7 @@ def selftest():
         ("capture_jvm", view.capture_jvm, 2),
         ("lsp_memo", view.lsp_memo, 3),
         ("playground", view.playground, 2),
-        ("checker_corpus", view.checker_corpus, 2),
+        ("checker_corpus", view.checker_corpus, 3),
         ("native_diff", view.native_diff, 2),
         ("syntax", view.syntax, 4),
         ("builtin_type", view.builtin_type, 3),
@@ -888,6 +897,9 @@ def selftest():
         ("native diff companion (math-contract/audit.py)",
          ["scripts/math-contract/audit.py"],
          view.native_diff | {"mutant-shards-complete"}),
+        ("checker bitwise companion (bitwise-contract/mutate.py)",
+         ["scripts/bitwise-contract/mutate.py"],
+         view.checker_corpus | {"mutant-shards-complete"}),
     ]
     for label, probe_paths, must_include in family_probes:
         is_all, got, _reason = decide(PR, "b", probe_paths, None, real_map, jobs)

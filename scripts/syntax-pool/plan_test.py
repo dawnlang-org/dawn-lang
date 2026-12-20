@@ -27,6 +27,8 @@ def rejects(call,label):
 
 clean_env=dict(os.environ)
 clean_env.pop('MUTANT_COVERAGE_DIR',None)
+clean_env.pop('DAWNC_BIN',None)
+clean_env.pop('DAWN_BIN',None)
 
 with tempfile.TemporaryDirectory(prefix='syntax-pool-fixtures-') as temp:
     fixture_tree=Path(temp);helpers=fixture_tree/'scripts/syntax-pool';helpers.mkdir(parents=True)

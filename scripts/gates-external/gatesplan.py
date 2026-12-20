@@ -83,6 +83,7 @@ SUBSTITUTIONS = {
     "actions/setup-node@v4": (
         "node-host", {"node-version", "cache", "cache-dependency-path"}),
     "actions/setup-java@v4": ("jdk21-host", {"distribution", "java-version"}),
+    "graalvm/setup-graalvm@v1": ("jdk21-host", {"distribution", "java-version", "github-token"}),
 }
 
 # Adjustments the local backend makes that are not `uses:` substitutions but
@@ -429,7 +430,7 @@ def parse(gates_text, action_text=None):
             clean = {}
             for key, value in with_.items():
                 value = str(value)
-                if uses == TOOLCHAIN_ACTION and key == "github-token":
+                if uses in (TOOLCHAIN_ACTION, "graalvm/setup-graalvm@v1") and key == "github-token":
                     if value.replace(" ", "") != "${{secrets.GITHUB_TOKEN}}":
                         raise PlanError(f"{swhere}: github-token is {value!r}")
                     continue  # never forwarded: the local backend has no token
@@ -453,6 +454,11 @@ def parse(gates_text, action_text=None):
             if uses == "actions/setup-java@v4":
                 if clean.get("java-version") != "21":
                     raise PlanError(f"{swhere}: setup-java asks for {clean.get('java-version')!r}")
+            if uses == "graalvm/setup-graalvm@v1":
+                if clean.get("java-version") != "21":
+                    raise PlanError(f"{swhere}: setup-graalvm asks for {clean.get('java-version')!r}")
+                if clean.get("distribution") != "graalvm-community":
+                    raise PlanError(f"{swhere}: setup-graalvm asks for {clean.get('distribution')!r}")
             actions.append({"kind": "use", "name": name, "uses": uses,
                             "replacement": replacement, "with": clean, "env": env,
                             "id": step.get("id"), "if": condition})
@@ -589,6 +595,14 @@ def self_test(repo):
                                                "with": {"submodules": "true"}}])}),
         "setup-java other version": doc({"a": job([{"uses": "actions/setup-java@v4",
                                                      "with": {"java-version": "17"}}])}),
+        "setup-graalvm other version": doc({"a": job([{"uses": "graalvm/setup-graalvm@v1",
+                                                        "with": {"java-version": "17",
+                                                                 "distribution": "graalvm-community",
+                                                                 "github-token": "${{ secrets.GITHUB_TOKEN }}"}}])}),
+        "setup-graalvm other distribution": doc({"a": job([{"uses": "graalvm/setup-graalvm@v1",
+                                                             "with": {"java-version": "21",
+                                                                      "distribution": "graalvm",
+                                                                      "github-token": "${{ secrets.GITHUB_TOKEN }}"}}])}),
         "top-level env": doc({"a": job([{"run": "echo"}])}, env={"A": "1"}),
         "top-level defaults": doc({"a": job([{"run": "echo"}])}, defaults={"run": {"shell": "sh"}}),
         "run and uses": doc({"a": job([{"run": "echo", "uses": "actions/checkout@v4"}])}),
