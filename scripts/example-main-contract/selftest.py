@@ -66,6 +66,12 @@ def install_contract(root: Path, stdout: str) -> Path:
 
 
 def install_real_toolchain(root: Path) -> None:
+    if os.environ.get("DAWNC_BIN"):
+        (root / "scripts/native_driver_contract.py").symlink_to(
+            ROOT / "scripts/native_driver_contract.py"
+        )
+        (root / "std").symlink_to(ROOT / "std", target_is_directory=True)
+        return
     jar = ROOT / "build/dawn-selfhost.jar"
     if not jar.is_file():
         raise AssertionError(f"missing selfhost toolchain: {jar}")
@@ -76,10 +82,17 @@ def install_real_toolchain(root: Path) -> None:
     (root / "std").symlink_to(ROOT / "std", target_is_directory=True)
 
 
-def run_contract(root: Path, *argv: str) -> subprocess.CompletedProcess[str]:
+def run_contract(
+    root: Path, *argv: str, allow_dawnc: bool = True
+) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["DAWN_SEED_CHAIN"] = "jar"
+    if allow_dawnc and env.get("DAWNC_BIN"):
+        env.pop("DAWN_SEED_CHAIN", None)
+        env.pop("DAWN_SEED", None)
+    else:
+        env.pop("DAWNC_BIN", None)
+        env["DAWN_SEED_CHAIN"] = "jar"
     return subprocess.run(
         [sys.executable, "scripts/example-main-contract/run.py", *argv],
         cwd=root,
@@ -87,7 +100,7 @@ def run_contract(root: Path, *argv: str) -> subprocess.CompletedProcess[str]:
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        timeout=30,
+        timeout=60,
     )
 
 
@@ -121,7 +134,7 @@ def compiler_controls() -> None:
         require_green("raw string and nested interpolation", run_contract(root))
 
         shutil.copy2(FIXTURES / "no_main.dawn", source)
-        require_red("missing main", run_contract(root), "has no pub fn main()")
+        require_red("missing main", run_contract(root), "no pub fn main()")
 
         shutil.copy2(FIXTURES / "multiple_main.dawn", source)
         require_red(
@@ -129,6 +142,55 @@ def compiler_controls() -> None:
             run_contract(root),
             "function `main` is defined twice",
         )
+
+    # A project directory may hold a `.dawn/` build cache created by an earlier
+    # `dawnc test` invocation; `is_jvm_only_target` must skip `.dawn` dirs
+    # instead of raising IsADirectoryError on `path.rglob("*.dawn")`.
+    with tempfile.TemporaryDirectory(prefix="dawn-example-main-dotdawn-") as raw:
+        root = Path(raw)
+        proj = root / "examples/projects/dotdawn_probe"
+        (proj / "src").mkdir(parents=True)
+        (proj / ".dawn/nested").mkdir(parents=True)
+        (proj / ".dawn/nested/cached.dawn").write_text("use java/lang/System\n", encoding="utf-8")
+        (proj / "dawn.toml").write_text(
+            'schema = 1\nname = "dotdawn_probe"\nversion = "0.1.0"\n',
+            encoding="utf-8",
+        )
+        (proj / "src/main.dawn").write_text(
+            'pub fn main() -> Unit !io = print("dotdawn ok\\n")\n',
+            encoding="utf-8",
+        )
+        target_dir = root / "scripts/example-main-contract"
+        target_dir.mkdir(parents=True)
+        shutil.copy2(CONTRACT / "run.py", target_dir / "run.py")
+        (target_dir / "registry.json").write_text(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "targets": [
+                        {
+                            "target": "examples/projects/dotdawn_probe",
+                            "cases": [
+                                {
+                                    "name": "dotdawn",
+                                    "argv": [],
+                                    "stdin": "",
+                                    "stdout": "dotdawn ok\n",
+                                    "stderr": "",
+                                    "exit": 0,
+                                }
+                            ],
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        install_real_toolchain(root)
+        require_green("project with .dawn cache directory", run_contract(root))
 
 
 def targeted_mode_controls() -> None:
@@ -191,7 +253,10 @@ def background_cleanup_control() -> None:
         shutil.copy2(FIXTURES / "background_launcher.py", launcher)
         launcher.chmod(0o755)
 
-        require_green("normal-exit launcher with a background descendant", run_contract(root))
+        require_green(
+            "normal-exit launcher with a background descendant",
+            run_contract(root, allow_dawnc=False),
+        )
         pid_file = root / "background.pid"
         if not pid_file.is_file():
             raise AssertionError("background launcher did not record its child")

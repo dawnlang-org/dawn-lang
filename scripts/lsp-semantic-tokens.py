@@ -1050,7 +1050,29 @@ def test_owner_red_native(dawnc, work, name, owner, stop):
         shutil.rmtree(d, ignore_errors=True)
 
 
-def build_native_mutant(dawnc, work, name, stop, workers):
+def prepare_native_mutant_cache(work):
+    cache_dir = os.path.join(work, "obj-cache")
+    rt_obj = os.path.join(work, "dawn_rt.o")
+    os.makedirs(cache_dir, exist_ok=True)
+    build_env = dict(os.environ)
+    build_env.pop("DAWN_SEED_CHAIN", None)
+    build_env.pop("DAWN_SEED", None)
+    rc, out = _run_managed(
+        [
+            sys.executable, "-B",
+            os.path.join(ROOT, "scripts", "cc-mutant-units.py"),
+            "--opt", "O0",
+            "--compile-rt-obj", rt_obj,
+        ],
+        build_env,
+    )
+    if rc != 0:
+        sys.stderr.write(out)
+        raise RuntimeError("precompiling dawn_rt.o for native mutants failed")
+    return cache_dir, rt_obj
+
+
+def build_native_mutant(dawnc, work, name, stop, workers, cache_dir, rt_obj):
     if stop.is_set():
         return None, None
     d, src_root, entry = native_mutant_tree(work, name)
@@ -1063,10 +1085,19 @@ def build_native_mutant(dawnc, work, name, stop, workers):
     build_env.pop("DAWN_SEED", None)
     build_env.setdefault("DAWN_STD", os.path.join(ROOT, "std"))
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
-    build_env["CC_JOBS"] = str(max(1, min(8, cpus // max(1, workers))))
+    cc_jobs = str(max(1, min(8, cpus // max(1, workers))))
     for step_label, step_cmd in (
         ("emitc", [dawnc, "emitc", entry, "--split", cdir]),
-        ("cc", [os.path.join(ROOT, "scripts", "cc-units.sh"), "-o", out_bin, cdir]),
+        ("cc", [
+            sys.executable, "-B",
+            os.path.join(ROOT, "scripts", "cc-mutant-units.py"),
+            "--opt", "O0",
+            "--cache-dir", cache_dir,
+            "--rt-obj", rt_obj,
+            "--jobs", cc_jobs,
+            "-o", out_bin,
+            cdir,
+        ]),
     ):
         if stop.is_set():
             return None, None
@@ -1155,6 +1186,7 @@ def main():
     workers = detect_jobs(len(MUTANTS))
     work = tempfile.mkdtemp(prefix="lsp-semantic-tokens-mutants.")
     stop = threading.Event()
+    cache_dir, rt_obj = prepare_native_mutant_cache(work) if dawnc else (None, None)
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
     try:
         # Schedule the longer selfhost module test mutants first (LPT) so they
@@ -1170,7 +1202,7 @@ def main():
         for idx, (name, owner) in enumerate(MUTANTS):
             if not owner.startswith(TEST_OWNER):
                 if dawnc:
-                    futs[idx] = pool.submit(build_native_mutant, dawnc, work, name, stop, workers)
+                    futs[idx] = pool.submit(build_native_mutant, dawnc, work, name, stop, workers, cache_dir, rt_obj)
                 else:
                     futs[idx] = pool.submit(build_mutant, builder, work, name, stop)
         for idx, (name, owner) in enumerate(MUTANTS):

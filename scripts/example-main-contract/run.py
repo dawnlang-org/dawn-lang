@@ -296,6 +296,8 @@ def is_jvm_only_target(target: str) -> bool:
         if manifest.is_file() and "[java-deps]" in manifest.read_text(encoding="utf-8", errors="ignore"):
             return True
         for src in path.rglob("*.dawn"):
+            if not src.is_file() or ".dawn" in src.relative_to(path).parts:
+                continue
             if "use java" in src.read_text(encoding="utf-8", errors="ignore"):
                 return True
     return False

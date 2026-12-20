@@ -218,6 +218,7 @@ user, and close the world-writable temp directories, before the steps run.
 | `actions/download-artifact@v4` | `artifact-fetch-local` | every artifact matching `pattern` copied to `<path>/<name>` |
 | `actions/setup-node@v4` | `node-host` | the host's `node` (the prefix's node 20 under `--prefix`), whose version is recorded in the bundle |
 | `actions/setup-java@v4` | `jdk21-host` | the same local JDK 21 (GraalVM CE, not Temurin; the prefix's under `--prefix`); only `java-version: '21'` is accepted |
+| `graalvm/setup-graalvm@v1` | `jdk21-host` | the same local GraalVM CE 21 (the prefix's under `--prefix`); only `java-version: '21'` and `distribution: 'graalvm-community'` are accepted |
 | `adjust:runner-temp` | `per-job-directory` | `RUNNER_TEMP` and `${{ runner.temp }}` point at a per-job directory outside the worktree |
 | `adjust:tmpdir` | `per-job-directory` | `TMPDIR` is per job |
 | `adjust:literal-tmp-paths` | `machine-wide-lock` | a step naming a literal `/tmp/<name>` path holds a lock on it, so two runs of this script cannot share it |
