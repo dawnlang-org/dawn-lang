@@ -1037,6 +1037,9 @@ dawn_adt *dawn_io_net_read(int64_t stream_h, int64_t max_bytes);
 dawn_adt *dawn_io_net_write(int64_t stream_h, const dawn_bytes *data, int64_t offset);
 dawn_adt *dawn_io_net_shutdown_write(int64_t stream_h);
 dawn_adt *dawn_io_net_close(int64_t handle);
+dawn_adt *dawn_io_net_resolve(dawn_str *host);
+dawn_adt *dawn_io_net_signal_watch(void);
+dawn_adt *dawn_io_net_signal_read(int64_t handle);
 /* Share-nothing multi-core domains, off-heap atomic refc SharedBytes, and
  * MPMC channels with Linux eventfd integration for std/domain. Normal
  * dawn_hdr.rc remains strictly non-atomic; only SharedBytes and Channel
