@@ -1008,3 +1008,149 @@ dawn_adt *DAWN_EXTERN(tls_gen_self_signed)(dawn_str *cn, dawn_str *san) {
   return dawn_ffi_ok(s);
 #endif
 }
+
+/* ---- Bounded in-memory byte slot boxes for cooperative fiber batches ----
+ * Why this lives here: std/net.fiber_spawn runs callbacks returning Unit
+ * without capturing outer mutable vars. Keeping a tiny mutex-protected array
+ * of owned byte buffers behind a monotonic token lets https_batch collect
+ * arbitrary binary responses in deterministic input order with zero temp
+ * files, zero extra sockets, and guaranteed bracket cleanup under LSan. */
+
+#ifndef __wasi__
+struct tls_slot_entry {
+  unsigned char *data;
+  size_t len;
+};
+
+struct tls_slot_box {
+  int64_t token;
+  int64_t count;
+  struct tls_slot_entry *slots;
+  struct tls_slot_box *next;
+};
+
+static pthread_mutex_t g_slot_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct tls_slot_box *g_slot_boxes = NULL;
+static int64_t g_next_slot_token = 1;
+
+static struct tls_slot_box *find_slot_box_locked(int64_t token) {
+  struct tls_slot_box *cur = g_slot_boxes;
+  while (cur) {
+    if (cur->token == token) return cur;
+    cur = cur->next;
+  }
+  return NULL;
+}
+
+static void destroy_slot_box(struct tls_slot_box *box) {
+  if (!box) return;
+  if (box->slots) {
+    for (int64_t i = 0; i < box->count; i++) {
+      free(box->slots[i].data);
+    }
+    free(box->slots);
+  }
+  free(box);
+}
+#endif
+
+dawn_adt *DAWN_EXTERN(tls_slot_alloc)(int64_t count) {
+#ifdef __wasi__
+  (void)count;
+  return tls_unsupported();
+#else
+  if (count < 0 || count > 65536) {
+    return dawn_ffi_err("tls.range", "batch slot count out of range");
+  }
+  struct tls_slot_box *box = calloc(1, sizeof(*box));
+  if (!box) {
+    return dawn_ffi_err("tls.no_memory", "slot box allocation failed");
+  }
+  if (count > 0) {
+    box->slots = calloc((size_t)count, sizeof(*box->slots));
+    if (!box->slots) {
+      free(box);
+      return dawn_ffi_err("tls.no_memory", "slot array allocation failed");
+    }
+  }
+  box->count = count;
+  pthread_mutex_lock(&g_slot_mu);
+  int64_t tok = g_next_slot_token++;
+  box->token = tok;
+  box->next = g_slot_boxes;
+  g_slot_boxes = box;
+  pthread_mutex_unlock(&g_slot_mu);
+  return dawn_ffi_ok(dawn_ffi_box_int(tok));
+#endif
+}
+
+dawn_adt *DAWN_EXTERN(tls_slot_set)(int64_t token, int64_t index, dawn_bytes *data) {
+#ifdef __wasi__
+  (void)token; (void)index; (void)data;
+  return tls_unsupported();
+#else
+  int64_t n = dawn_ffi_bytes_len(data);
+  const unsigned char *src = dawn_ffi_bytes_data(data);
+  unsigned char *copy = NULL;
+  if (n > 0) {
+    copy = malloc((size_t)n);
+    if (!copy) {
+      return dawn_ffi_err("tls.no_memory", "slot copy allocation failed");
+    }
+    memcpy(copy, src, (size_t)n);
+  }
+  pthread_mutex_lock(&g_slot_mu);
+  struct tls_slot_box *box = find_slot_box_locked(token);
+  if (!box || index < 0 || index >= box->count) {
+    pthread_mutex_unlock(&g_slot_mu);
+    free(copy);
+    return dawn_ffi_err("tls.invalid_handle", "invalid batch slot handle or index");
+  }
+  free(box->slots[index].data);
+  box->slots[index].data = copy;
+  box->slots[index].len = (size_t)n;
+  pthread_mutex_unlock(&g_slot_mu);
+  return dawn_ffi_ok(dawn_ffi_box_unit());
+#endif
+}
+
+dawn_adt *DAWN_EXTERN(tls_slot_get)(int64_t token, int64_t index) {
+#ifdef __wasi__
+  (void)token; (void)index;
+  return tls_unsupported();
+#else
+  pthread_mutex_lock(&g_slot_mu);
+  struct tls_slot_box *box = find_slot_box_locked(token);
+  if (!box || index < 0 || index >= box->count) {
+    pthread_mutex_unlock(&g_slot_mu);
+    return dawn_ffi_err("tls.invalid_handle", "invalid batch slot handle or index");
+  }
+  const unsigned char *ptr = box->slots[index].data;
+  size_t len = box->slots[index].len;
+  dawn_bytes *out = dawn_ffi_bytes_copy(ptr ? ptr : (const unsigned char *)"", (int64_t)len);
+  pthread_mutex_unlock(&g_slot_mu);
+  return dawn_ffi_ok(out);
+#endif
+}
+
+dawn_adt *DAWN_EXTERN(tls_slot_free)(int64_t token) {
+#ifdef __wasi__
+  (void)token;
+  return tls_unsupported();
+#else
+  pthread_mutex_lock(&g_slot_mu);
+  struct tls_slot_box **pp = &g_slot_boxes;
+  struct tls_slot_box *found = NULL;
+  while (*pp) {
+    if ((*pp)->token == token) {
+      found = *pp;
+      *pp = found->next;
+      break;
+    }
+    pp = &(*pp)->next;
+  }
+  pthread_mutex_unlock(&g_slot_mu);
+  if (found) destroy_slot_box(found);
+  return dawn_ffi_ok(dawn_ffi_box_unit());
+#endif
+}
