@@ -192,6 +192,41 @@ expect('ask is a complete identifier', tokenClasses('use a/b ask ab'), [
   ['use', 'tok-keyword'], ['a', 'tok-variableName'], ['b', 'tok-variableName'],
   ['ask', 'tok-variableName'], ['ab', 'tok-variableName'],
 ])
+// v0.108.0 syntax highlighting parity: comptime, extern c, supertraits, derive Product, associated effects.
+expect('comptime assert, value params, and comptime if', tokenClasses(
+  'comptime assert(ALIGN % 8 == 0, "aligned")\nfn scale(comptime factor: Int, x: Int) -> Int = comptime if factor == 1 { x } else { x * factor }',
+), [
+  ['comptime', 'tok-keyword'], ['assert', 'tok-keyword'], ['ALIGN', 'tok-typeName'],
+  ['8', 'tok-number'], ['0', 'tok-number'], ['"aligned"', 'tok-string'],
+  ['fn', 'tok-keyword'], ['scale', 'tok-def'], ['comptime', 'tok-keyword'],
+  ['factor', 'tok-variableName'], ['Int', 'tok-typeName'], ['x', 'tok-variableName'],
+  ['Int', 'tok-typeName'], ['Int', 'tok-typeName'], ['comptime', 'tok-keyword'],
+  ['if', 'tok-keyword'], ['factor', 'tok-variableName'], ['1', 'tok-number'],
+  ['x', 'tok-variableName'], ['else', 'tok-keyword'], ['x', 'tok-variableName'],
+  ['factor', 'tok-variableName'],
+])
+expect('extern c contextual keywords and ordinary names', tokenClasses(
+  'fn f(x: Int) -> Int !io = extern c "f"\nlet extern = 1\nlet c = 2',
+), [
+  ['fn', 'tok-keyword'], ['f', 'tok-def'], ['x', 'tok-variableName'],
+  ['Int', 'tok-typeName'], ['Int', 'tok-typeName'], ['!io', 'tok-keyword'],
+  ['extern', 'tok-keyword'], ['c', 'tok-keyword'], ['"f"', 'tok-string'],
+  ['let', 'tok-keyword'], ['extern', 'tok-variableName'], ['1', 'tok-number'],
+  ['let', 'tok-keyword'], ['c', 'tok-variableName'], ['2', 'tok-number'],
+])
+expect('supertraits, derive Product, and associated-effect rows', tokenClasses(
+  'type Point = { x: Int } derive Product\ntrait Child[T]: Base[T] {\n  effect E = !()\n}\nimpl[T: Child] Child[Wrap[T]] {\n  effect E = !T.E\n}\nlet v = opt!()',
+), [
+  ['type', 'tok-keyword'], ['Point', 'tok-typeName'], ['x', 'tok-variableName'],
+  ['Int', 'tok-typeName'], ['derive', 'tok-keyword'], ['Product', 'tok-typeName'],
+  ['trait', 'tok-keyword'], ['Child', 'tok-typeName'], ['T', 'tok-typeName'],
+  ['Base', 'tok-typeName'], ['T', 'tok-typeName'], ['effect', 'tok-keyword'],
+  ['E', 'tok-typeName'], ['!', 'tok-keyword'],
+  ['impl', 'tok-keyword'], ['T', 'tok-typeName'], ['Child', 'tok-typeName'],
+  ['Child', 'tok-typeName'], ['Wrap', 'tok-typeName'], ['T', 'tok-typeName'],
+  ['effect', 'tok-keyword'], ['E', 'tok-typeName'], ['!T.E', 'tok-keyword'],
+  ['let', 'tok-keyword'], ['v', 'tok-variableName'], ['opt', 'tok-variableName'],
+])
 // Reuse a parsed prefix across edits and independent branches. The long list
 // crosses StreamLanguage's cached state chunks, exercising copyState as well
 // as its newline callback (including blank lines).

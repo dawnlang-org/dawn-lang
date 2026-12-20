@@ -7,6 +7,11 @@
 - Cover qualified record literals (`m.T { f = 1 }`, `m.T { ..base, f = 1 }`)
   in the TextMate scope corpus, aligning with companion `*.test.dawn` files
   and server-side qualified member completion.
+- Highlight `assert` in `comptime assert(...)` as a contextual keyword and
+  empty effect rows (`!()`) as effect annotations, and cover `comptime`
+  value parameters and `comptime if`, `extern c`, supertraits, `derive Product`,
+  and associated-effect forwarding (`effect E = !T.E`, `!T.E`) in the scope
+  contract.
 - Update source-checkout setup for the native default chain. Document an
   explicit `DAWN_SEED_CHAIN=jar` wrapper for JVM features and Java-aware
   language-server sessions, alongside direct release JAR configuration.
