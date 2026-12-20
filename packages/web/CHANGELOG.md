@@ -1,5 +1,30 @@
 # web changelog
 
+## 10.2.0
+
+Added, nothing removed or changed for a caller of 10.1:
+
+- **`web/extract`**: pure Dawn, macro-free, reflection-free request extraction
+  and JSON record encoding built on `derive Product` and static supertrait
+  entailment:
+  - Structured error model: `ExtractError`, `ExtractErrorKind` (`MissingField`,
+    `InvalidValue`, `MalformedBody`, `NotAnObject`, `SchemaMismatch`),
+    `extract_error_code`, `extract_error_to_http`, and `extract_to_http`.
+  - Query and form extraction: `Prototype[T]`, `FromParam[T]` (`Int`, `Float`,
+    `Bool`, `String`, `Option[T]`, `List[T]`), `FromParamList[L]` (`HNil`,
+    `HCons`), `FromParams[R]: Product[R]`, `decode_product_params`,
+    `extract_query`, `extract_form`, `extract_query_product`, and
+    `extract_form_product`.
+  - JSON record codec: `FromJsonVal[T]: Prototype[T]` (with default
+    `from_json_field` separating missing keys from explicit `null`),
+    `ToJsonVal[T]`, `FromJsonFields[L]`, `ToJsonFields[L]` (supporting `Int`,
+    `Float`, `Bool`, `String`, `Option[T]`, `List[T]`, `Json`, and nested
+    `Product` records), `decode_product_json_at`, `decode_product_json`,
+    `encode_product_json`, `decode_json_record`, `encode_json_record`,
+    `extract_json_body` (enforcing `duplicates = Reject`),
+    `extract_json_body_product`, `json_record_response`, and
+    `json_product_response`.
+
 ## 10.1.0
 
 Added, nothing removed or changed for a caller of 10.0:
