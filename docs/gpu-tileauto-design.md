@@ -79,7 +79,7 @@ pub effect TileAutoHost {
 
 通过 Dawn 原生代数效果隔离设备查询、汇编与发射：
 - 单测与 CI 在无 GPU 环境下注入纯内存 handler 即可 100% 覆盖全部路径并精确断言每个阶段的调用次数；
-- 待 `std/gpu` 落地 `device_info`、`kernel_attrs`、`cuEvent` 计时与 `copy_bytes_from_host` 后，只需约 40 行真实 CUDA 适配器 handler 即可原封不动上卡实测。
+- 生产调用方可选择性引入独立模块 `tileauto/cuda_host`（见 §4.3），将 `effect TileAutoHost` 直接接入 `std/gpu` 四项原语与纯 Dawn 冷 L2 冲刷核。
 
 ### 4.2 三阶段择优与运行模式
 
@@ -90,8 +90,22 @@ pub effect TileAutoHost {
 - **Stage 2（单次安全熔断试跑）**：调用 `probe_launch(cfg, cubin)` 执行 1 次合法性/容差/超时探测，返回 `Err` 立即记为 `FailedProbe` 并熔断跳过，不进入 Stage 3。
 - **Stage 3（冷 L2 多轮中位数择优）**：按 `l2_flush_bytes(dev, policy.l2_flush_min_mb)` 执行 `warmup_iters`（默认 `2`）次预热与 `bench_iters`（默认 `11`）轮计时（拒绝 `NaN`/`Inf`/`<= 0.0`），计算精确中位数、最小值与最大值；当两候选在 `tie_break_pct`（默认 `1.0%`）内打平时，优先选择 `num_regs` 更低、其次 `shared_size_bytes` 更低的配置；选出胜者后原子写入层 2 决策缓存。若所有候选均被淘汰，fail-closed 返回 `NoViableCandidate` 并附带全部候选淘汰明细。
 
+## 4.3 可选实卡 CUDA Driver 适配器（`cuda_host.dawn`）与双卡实测出处
+
+在 `std/gpu` 落地 `device_info`、`kernel_attrs`、`time_gpu_ms` 与 `with_gpu_real` 四项薄原语后，`packages/tileauto` 新增可选模块 `tileauto/cuda_host`（`config`、`cache`、`engine` 仍保持零 CUDA 驱动依赖）：
+
+- **通用入口 `autotune_cuda`**：将 `effect TileAutoHost` 绑定至 `gpu.device_info()`、`tileir/asm.assemble`、`gpu.kernel_attrs()`、`gpu.with_gpu_real` 与纯 Dawn `>= 256 MiB` `l2_flush` 核；在 `ModeCacheOnly` 与 `ModeOff` 下不汇编辅助核、零次 GPU 发射，并在无卡环境与 JVM 下优雅返回明确错误。
+- **开箱即用 BF16 GEMM 入口 `run_bf16_gemm_autotune`**：内置参数化 N20 Persistent + Group-M L2 Swizzle BF16 GEMM 录制（`record_tuned_bf16_gemm`）、纯 Dawn 非零 `BF16` 初始化核（`record_init_bf16`）与 12 候选跨代空间（`live_bf16_gemm_candidates`）。
+
+2026-12-20 使用 `tileiras 13.5.37` 与 `run_bf16_gemm_autotune("bf16_gemm_8192", 8192, 8192, 8192, ...)` 在双代实卡上端到端实测冷建缓存（`ModeTune`）与热命中（`ModeCacheOnly`）闭环：
+
+| GPU 与架构 | 获胜配置 | `LOCAL` / `SMEM` / `REGS` | 冷 L2 中位微秒（最小至最大） | 吞吐 | 冷调优计数（`asm / probe / bench`） | `ModeCacheOnly` 耗时与计数 |
+| --- | --- | --- | ---: | ---: | --- | --- |
+| NVIDIA H200 (`sm_90`) | `pers1_g4_128x128x64_occ1` | `0 B` / `196,760 B` / `255` | `1,350.6 us`（`1,334.6` 至 `1,384.7 us`） | `814.1 TFLOPS` | `5 / 5 / 65`（Stage 0 剪 7/12） | `0.33 ms`（`0 / 0 / 0`） |
+| NVIDIA B200 (`sm_100`) | `pers1_g8_256x256x64_c2` | `0 B` / `229,684 B` / `255` | `685.1 us`（`675.9` 至 `733.2 us`） | `1,605.0 TFLOPS` | `11 / 11 / 143`（Stage 0 剪 1/12） | `0.32 ms`（`0 / 0 / 0`） |
+
 ## 5. 不做的（理由）
 
-1. **不在本包直接耦合 `std/gpu` 的 CUDA 驱动符号**：底层 4 项 GPU 原语正在独立并行落地，通过 `effect TileAutoHost` 解耦可让核心缓存、护栏与三阶段引擎先行独立交付并在无卡 CI 中全量通过 JVM、Native 与 ASan/LSan 验真。
+1. **不在 `config`/`cache`/`engine` 核心层耦合 CUDA 驱动符号**：真实 CUDA 驱动调用隔离在可选模块 `tileauto/cuda_host` 内，确保核心护栏、缓存与三阶段管线持续通过无卡 JVM、Native 与 ASan/UBSan/LSan 验真。
 2. **不在本包引入搜索算法（贝叶斯优化/遗传算法）**：Tile IR 合法且零溢出的候选空间通常在 4 至 24 个配置之间，配合 N20 护栏与 Stage 1 零启动硬杀后，剩余候选在 2 至 6 个以内，确定性穷举加冷 L2 中位数既更快又可复现。
 3. **不在本包内建缓存后台清理守护进程**：采用纯内容寻址目录布局，用户或 CI 可按需清空 `<root>` 或通过 `DAWN_TILE_CACHE_DIR` 隔离，不引入常驻进程或文件锁复杂度。

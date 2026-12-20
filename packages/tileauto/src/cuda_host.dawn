@@ -1,0 +1,657 @@
+# Production CUDA Driver `TileAutoHost` adapter for `packages/tileauto`.
+#
+# Why this adapter lives in its own module (`tileauto/cuda_host`) instead of
+# `tileauto/engine`:
+# 1. `tileauto/config`, `tileauto/cache`, and `tileauto/engine` stay strictly
+#    free of concrete CUDA driver calls so the guardrail, cache, and three-stage
+#    tuning logic remain pure and testable behind `effect TileAutoHost`.
+# 2. Production GPU callers opt in to `tileauto/cuda_host` to bind
+#    `effect TileAutoHost` directly to `std/gpu` (`device_info`, `kernel_attrs`,
+#    `time_gpu_ms`, `with_gpu_real`), `tileir/asm.assemble`, and a pure-Dawn
+#    >= 256 MiB `l2_flush` kernel for cold-L2 hardware timing and atomic disk
+#    cache write-back.
+
+use std/bytes
+use std/gpu
+use std/gpu.{Gpu, DeviceBuffer, Free, LaunchArg, buffer_arg, scalar_arg, erase}
+use std/io
+use std/map
+use std/narrow.{BF16, F32, f32}
+use tileir/asm
+use tileir/bytecode
+use tileir/dev.{
+  Dev,
+  ViewHints,
+  By,
+  NoPadding,
+  PadZero,
+  Tile,
+  Idx,
+  Param,
+  GridView,
+  block_id,
+  broadcast,
+  coord,
+  d_range,
+  full,
+  i_const,
+  idx_add,
+  idx_as_tile,
+  idx_const,
+  idx_div,
+  idx_mul,
+  idx_of,
+  idx_rem,
+  idx_sub,
+  load_at,
+  min_i,
+  mma,
+  num_blocks,
+  partition_view,
+  scalar,
+  scatter,
+  store_view,
+  tensor_view,
+  tile_at,
+  to
+}
+use tileir/prog.{TileProg, In, Shared, Scalar, cells, trace2, trace3}
+use config.{
+  Bf16Gemm,
+  DeviceCaps,
+  TileConfig,
+  GuardrailPolicy,
+  default_guardrails,
+  filter_configs,
+  tile_config,
+  to_entry_hints,
+  to_view_hints,
+  persistent_grid_x,
+  l2_flush_bytes
+}
+use cache.{KernelAttrs}
+use engine.{
+  TileAutoHost,
+  TuneMode,
+  ModeTune,
+  ModeCacheOnly,
+  ModeOff,
+  TunePolicy,
+  TuneRequest,
+  TuneResult,
+  autotune,
+  explain_error
+}
+
+## Tile width (in F32 elements) for the pure-Dawn cold-L2 flush and BF16 init kernels.
+pub const L2_FLUSH_TILE: Int = 1024
+
+## Default canonical `tileiras` version string included in cubin and tune cache keys.
+pub const DEFAULT_TILEIRAS_VERSION: String = "13.5.37"
+
+## Configuration for the live CUDA driver `TileAutoHost` adapter.
+pub type CudaHostConfig = {
+  entry_name: String,
+  tileiras: String,
+  tileiras_version: String,
+} derive Show
+
+## Telemetry returned from one live `TileAutoHost` autotuning invocation.
+pub type LiveTuneRun = {
+  result: TuneResult,
+  wall_ms: Float,
+  asm_calls: Int,
+  probe_calls: Int,
+  bench_calls: Int,
+} derive Show
+
+## Build a `CudaHostConfig` with default `tileiras` executable and version pin.
+pub fn default_cuda_host_config(
+  entry_name: String,
+  tileiras: String = "tileiras",
+  tileiras_version: String = DEFAULT_TILEIRAS_VERSION,
+) -> CudaHostConfig = CudaHostConfig {
+  entry_name = entry_name,
+  tileiras = tileiras,
+  tileiras_version = tileiras_version,
+}
+
+fn ceil_div(a: Int, b: Int) -> Int = (a + b - 1) / b
+
+fn f32_arg(v: Float) -> LaunchArg = erase(scalar_arg(f32(v)))
+
+fn buf_arg[D](b: DeviceBuffer[D]) -> LaunchArg = erase(buffer_arg(b))
+
+fn gpu_err(ctx: String, e: ForeignError) -> String =
+  "${ctx}: ${e.kind}: ${e.message}"
+
+## Convert `std/gpu.DeviceInfo` into `tileauto/config.DeviceCaps`.
+pub fn device_caps_from_info(info: gpu.DeviceInfo) -> DeviceCaps = DeviceCaps {
+  arch = gpu.arch_name(info),
+  name = info.name,
+  sm_count = info.sm_count,
+  l2_bytes = info.l2_bytes,
+  max_smem_bytes = info.max_smem_bytes,
+}
+
+## Compute the `F32` element count for a cold-L2 flush buffer covering at least
+## `flush_bytes` bytes, rounded up to a positive multiple of `L2_FLUSH_TILE`.
+pub fn flush_f32_elems(flush_bytes: Int) -> Int = {
+  let target = if flush_bytes <= 0 { 4 * L2_FLUSH_TILE } else { flush_bytes }
+  ceil_div(target, 4 * L2_FLUSH_TILE) * L2_FLUSH_TILE
+}
+
+## Record the pure-Dawn cold-L2 flush kernel (`"l2_flush"`), which streams a
+## scalar F32 fill across a `>= 256 MiB` buffer to evict resident L2 lines.
+pub fn record_l2_flush() -> TileProg = {
+  let (prog, _e) = trace2(
+    "l2_flush",
+    Shared(F32),
+    Scalar(F32),
+    (buf, val_sc) => {
+      let idx = coord(tile_at(block_id(0), L2_FLUSH_TILE), [L2_FLUSH_TILE], 0, 1)
+      scatter(buf, idx, broadcast(scalar(val_sc), [L2_FLUSH_TILE]))
+    },
+  )
+  prog
+}
+
+## Record a pure-Dawn deterministic non-zero finite BF16 buffer initializer
+## (`"init_bf16"`) so timed GEMM candidates operate on non-trivial finite inputs.
+pub fn record_init_bf16() -> TileProg = {
+  let (prog, _e) = trace2(
+    "init_bf16",
+    Shared(BF16),
+    Scalar(F32),
+    (dst, val_sc) => {
+      let idx = coord(tile_at(block_id(0), L2_FLUSH_TILE), [L2_FLUSH_TILE], 0, 1)
+      scatter(dst, idx, broadcast(scalar(val_sc), [L2_FLUSH_TILE]).to(BF16))
+    },
+  )
+  prog
+}
+
+## Assemble a `TileProg` to `.cubin` bytes for `arch` using `tileiras`.
+pub fn assemble_prog_cubin(
+  prog: TileProg,
+  arch: String,
+  tileiras: String,
+) -> Result[Bytes, String] !io =
+  match io.with_fs_real(() => io.with_proc_real(() => asm.assemble(prog, arch, tileiras))) {
+    Ok(c) -> Ok(c)
+    Err(e) -> Err(asm.explain(e))
+  }
+
+fn swizzle_group_m(tile_id: Idx, m_tiles: Int, n_tiles: Int, gm: Int) -> (Idx, Idx) !Dev =
+  if gm <= 1 || m_tiles <= 1 || n_tiles <= 1 {
+    (idx_div(tile_id, idx_const(n_tiles)), idx_rem(tile_id, idx_const(n_tiles)))
+  } else {
+    let gsz = idx_const(gm * n_tiles)
+    let group_id = idx_div(tile_id, gsz)
+    let first_m = idx_mul(group_id, idx_const(gm))
+    let in_group = idx_rem(tile_id, gsz)
+    let cur_gm = if m_tiles % gm == 0 {
+      idx_const(gm)
+    } else {
+      idx_of(min_i(idx_as_tile(idx_sub(idx_const(m_tiles), first_m)), i_const(gm)))
+    }
+    let pid_m = idx_add(first_m, idx_rem(in_group, cur_gm))
+    let pid_n = idx_div(in_group, cur_gm)
+    (pid_m, pid_n)
+  }
+
+fn gemm_one_tile(
+  cfg: TileConfig,
+  m_tiles: Int,
+  n_tiles: Int,
+  k_iters: Int,
+  tile_id: Idx,
+  a: Param[BF16],
+  b: Param[BF16],
+  cv: GridView[BF16],
+  vh: List[(String, ViewHints)],
+) -> Unit !Dev = {
+  let (pid_m, pid_n) = swizzle_group_m(tile_id, m_tiles, n_tiles, cfg.group_m)
+  var acc: Tile[F32] = full([cfg.bm, cfg.bn], f32(0.0))
+  for kb in d_range(idx_const(0), idx_const(k_iters)) {
+    let ta = load_at(a, [pid_m, kb], hints = vh)
+    let tb = load_at(b, [kb, pid_n], hints = vh)
+    acc = mma(ta, tb, acc)
+  }
+  store_view(cv, [pid_m, pid_n], acc.to(BF16))
+}
+
+## Record a parametric N20 Persistent + Group-M L2-swizzled BF16 GEMM kernel
+## (`C[M, N] = A[M, K] @ B[K, N]`) for candidate `cfg` and target `arch`.
+pub fn record_tuned_bf16_gemm(
+  entry_name: String,
+  m: Int,
+  n: Int,
+  k: Int,
+  cfg: TileConfig,
+  arch: String,
+) -> TileProg = {
+  let eh = if cfg.occ != None || cfg.cga != None || cfg.warps != None {
+    [(arch, to_entry_hints(cfg))]
+  } else {
+    []
+  }
+  let vh = match cfg.stages {
+    Some(_) -> [(arch, to_view_hints(cfg))]
+    None -> []
+  }
+  let m_tiles = ceil_div(m, cfg.bm)
+  let n_tiles = ceil_div(n, cfg.bn)
+  let total_tiles = m_tiles * n_tiles
+  let k_iters = ceil_div(k, cfg.bk)
+  let (prog, _e) = trace3(
+    entry_name,
+    In(BF16, cells([m, k], [cfg.bm, cfg.bk], along = [Free, Free], pad = PadZero)),
+    In(BF16, cells([k, n], [cfg.bk, cfg.bn], along = [Free, Free], pad = PadZero)),
+    Shared(BF16),
+    (a, b, c) => {
+      let z = idx_const(0)
+      let cv = partition_view(tensor_view(c, z, [m, n], [n, 1]), [cfg.bm, cfg.bn], [0, 1], NoPadding)
+      if cfg.persistent {
+        for tile_id in d_range(block_id(0), idx_const(total_tiles), step = By(num_blocks(0))) {
+          gemm_one_tile(cfg, m_tiles, n_tiles, k_iters, tile_id, a, b, cv, vh)
+        }
+      } else {
+        gemm_one_tile(cfg, m_tiles, n_tiles, k_iters, block_id(0), a, b, cv, vh)
+      }
+    },
+    hints = eh,
+  )
+  prog
+}
+
+## Compute the 1D grid launch dimension for a BF16 GEMM candidate on `dev`,
+## clamping persistent grids to `sm_count * occ` and aligning to `cga`.
+pub fn gemm_grid_x(dev: DeviceCaps, cfg: TileConfig, m: Int, n: Int) -> Int = {
+  let total = ceil_div(m, cfg.bm) * ceil_div(n, cfg.bn)
+  if cfg.persistent {
+    persistent_grid_x(dev, cfg, total)
+  } else {
+    total
+  }
+}
+
+## Curated live BF16 GEMM candidate space exercising Stage 0 N20 guardrails,
+## Stage 1 zero-launch spill/shared-memory screening, and top N20 contenders
+## for both Hopper (`sm_90`) and Blackwell (`sm_100`).
+pub fn live_bf16_gemm_candidates() -> List[TileConfig] = [
+  tile_config("bad_latency3_128x128x64", 128, 128, 64, group_m = 8, persistent = true, stages = Some(3)),
+  tile_config("cga2_128x128x64", 128, 128, 64, cga = Some(2), group_m = 8, persistent = true),
+  tile_config("occ2_128x128x64", 128, 128, 64, occ = Some(2), group_m = 8, persistent = true),
+  tile_config("pers1_g8_128x128x64_occ1", 128, 128, 64, occ = Some(1), group_m = 8, persistent = true),
+  tile_config("swiz_g8_128x128x64", 128, 128, 64, group_m = 8, persistent = false),
+  tile_config("pers1_g4_128x128x64_occ1", 128, 128, 64, occ = Some(1), group_m = 4, persistent = true),
+  tile_config("pers1_g8_128x64x64_occ1", 128, 64, 64, occ = Some(1), group_m = 8, persistent = true),
+  tile_config("pers1_g8_128x128x128_occ1", 128, 128, 128, occ = Some(1), group_m = 8, persistent = true),
+  tile_config("pers1_g8_256x256x64_c2", 256, 256, 64, occ = Some(1), cga = Some(2), group_m = 8, persistent = true),
+  tile_config("swiz_g8_256x256x64_c2", 256, 256, 64, cga = Some(2), group_m = 8, persistent = false),
+  tile_config("pers2_g8_256x128x128_c2", 256, 128, 128, occ = Some(2), cga = Some(2), group_m = 8, persistent = true),
+  tile_config("pers1_g8_256x128x128_c2", 256, 128, 128, occ = Some(1), cga = Some(2), group_m = 8, persistent = true),
+]
+
+## Run `tileauto/engine.autotune` against a live CUDA driver using `std/gpu`
+## (`device_info`, `kernel_attrs`, `time_gpu_ms`, `with_gpu_real`),
+## `tileir/asm.assemble`, and a pure-Dawn cold-L2 flush kernel.
+##
+## `build_prog` records a `TileProg` for `(cfg, dev)` whose entry name matches
+## `host_cfg.entry_name`. `run_kernel` executes one candidate launch given
+## `(cfg, dev, cubin, flush_cubin, flush_bytes, timed)` and returns elapsed
+## microseconds when `timed == true` (or `0.0` for a probe launch).
+##
+## In `ModeCacheOnly` and `ModeOff`, `l2_flush` is not assembled and zero GPU
+## launches occur.
+pub fn autotune_cuda(
+  req: TuneRequest,
+  policy: TunePolicy,
+  host_cfg: CudaHostConfig,
+  build_prog: fn(TileConfig, DeviceCaps) -> TileProg,
+  run_kernel: fn(TileConfig, DeviceCaps, Bytes, Bytes, Int, Bool) -> Result[Float, String] !io,
+) -> Result[LiveTuneRun, String] !io = {
+  let info = match gpu.device_info() {
+    Ok(d) -> d
+    Err(e) -> return Err(gpu_err("gpu.device_info", e))
+  }
+  let caps = device_caps_from_info(info)
+  let flush_cubin = match policy.mode {
+    ModeTune -> assemble_prog_cubin(record_l2_flush(), caps.arch, host_cfg.tileiras)?
+    ModeCacheOnly | ModeOff -> bytes.utf8("")
+  }
+  let t0 = io.with_clock_real(() => io.now())
+
+  let (res, asm_calls, probe_calls, bench_calls) = io.with_fs_real(() => {
+    with handle TileAutoHost {
+      var asm_n: Int = 0
+      var probe_n: Int = 0
+      var bench_n: Int = 0
+      var last_prog: Option[(Bytes, TileProg)] = None
+      device_caps() => caps
+      assembler_version() => host_cfg.tileiras_version
+      emit_bc(cfg, dev) => {
+        let prog = build_prog(cfg, dev)
+        let bc = bytecode.encode(prog)
+        last_prog = Some((bc, prog))
+        Ok(bc)
+      }
+      assemble_and_inspect(bc, dev, _ver) => {
+        asm_n = asm_n + 1
+        match last_prog {
+          Some((saved_bc, prog)) ->
+            if saved_bc != bc {
+              Err("emit_bc / assemble_and_inspect bytecode mismatch")
+            } else {
+              match assemble_prog_cubin(prog, dev.arch, host_cfg.tileiras) {
+                Err(msg) -> Err(msg)
+                Ok(cubin) -> match gpu.kernel_attrs(cubin, host_cfg.entry_name) {
+                  Err(e) -> Err(gpu_err("gpu.kernel_attrs", e))
+                  Ok(ka) -> Ok((cubin, KernelAttrs {
+                    local_size_bytes = ka.local_size_bytes,
+                    shared_size_bytes = ka.shared_size_bytes,
+                    num_regs = ka.num_regs,
+                  }))
+                }
+              }
+            }
+          None -> Err("assemble_and_inspect called before emit_bc")
+        }
+      }
+      probe_launch(cfg, cubin) => {
+        probe_n = probe_n + 1
+        let fb = l2_flush_bytes(caps, policy.l2_flush_min_mb)
+        match run_kernel(cfg, caps, cubin, flush_cubin, fb, false) {
+          Ok(_) -> Ok(())
+          Err(msg) -> Err(msg)
+        }
+      }
+      bench_launch_us(cfg, cubin, flush_bytes) => {
+        bench_n = bench_n + 1
+        run_kernel(cfg, caps, cubin, flush_cubin, flush_bytes, true)
+      }
+    }
+    let out = autotune(req, policy)
+    (out, asm_n, probe_n, bench_n)
+  })
+
+  let t1 = io.with_clock_real(() => io.now())
+  let wall_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0
+  match res {
+    Ok(tr) -> Ok(LiveTuneRun {
+      result = tr,
+      wall_ms = wall_ms,
+      asm_calls = asm_calls,
+      probe_calls = probe_calls,
+      bench_calls = bench_calls,
+    })
+    Err(e) -> Err(explain_error(e))
+  }
+}
+
+fn launch_gemm_once(
+  entry_name: String,
+  gx: Int,
+  a: DeviceBuffer[BF16],
+  b: DeviceBuffer[BF16],
+  c: DeviceBuffer[BF16],
+) -> Result[Unit, String] !Gpu =
+  match gpu.launch(entry_name, gx, [buf_arg(a), buf_arg(b), buf_arg(c)]) {
+    Ok(_) -> Ok(())
+    Err(e) -> Err(gpu_err("gpu.launch(${entry_name})", e))
+  }
+
+fn gemm_probe_or_bench(
+  entry_name: String,
+  cubin: Bytes,
+  flush_cubin: Bytes,
+  init_cubin: Bytes,
+  m: Int,
+  n: Int,
+  k: Int,
+  gx: Int,
+  flush_bytes: Int,
+  timed: Bool,
+) -> Result[Float, String] !io = {
+  var kmap: Map[String, Bytes] = map.empty()
+  kmap = map.insert(kmap, entry_name, cubin)
+  kmap = map.insert(kmap, "l2_flush", flush_cubin)
+  kmap = map.insert(kmap, "init_bf16", init_cubin)
+  let flush_elems = flush_f32_elems(flush_bytes)
+  let a_blocks = ceil_div(m * k, L2_FLUSH_TILE)
+  let b_blocks = ceil_div(k * n, L2_FLUSH_TILE)
+  let a_alloc = a_blocks * L2_FLUSH_TILE
+  let b_alloc = b_blocks * L2_FLUSH_TILE
+  let c_alloc = m * n
+
+  gpu.with_gpu_real(kmap, () => {
+    let a = match gpu.alloc(BF16, a_alloc) {
+      Ok(x) -> x
+      Err(e) -> return Err(gpu_err("alloc A", e))
+    }
+    let b = match gpu.alloc(BF16, b_alloc) {
+      Ok(x) -> x
+      Err(e) -> {
+        let _ = gpu.free(a)
+        return Err(gpu_err("alloc B", e))
+      }
+    }
+    let c = match gpu.alloc(BF16, c_alloc) {
+      Ok(x) -> x
+      Err(e) -> {
+        let _ = gpu.free(b)
+        let _ = gpu.free(a)
+        return Err(gpu_err("alloc C", e))
+      }
+    }
+    let fl = match gpu.alloc(F32, flush_elems) {
+      Ok(x) -> x
+      Err(e) -> {
+        let _ = gpu.free(c)
+        let _ = gpu.free(b)
+        let _ = gpu.free(a)
+        return Err(gpu_err("alloc flush_buf", e))
+      }
+    }
+
+    let init_res: Result[Unit, String] =
+      match gpu.launch("init_bf16", a_blocks, [buf_arg(a), f32_arg(0.03125)]) {
+        Err(e) -> Err(gpu_err("init A", e))
+        Ok(_) -> match gpu.launch("init_bf16", b_blocks, [buf_arg(b), f32_arg(-0.015625)]) {
+          Err(e) -> Err(gpu_err("init B", e))
+          Ok(_) -> Ok(())
+        }
+      }
+    let out_res: Result[Float, String] = match init_res {
+      Err(msg) -> Err(msg)
+      Ok(_) ->
+        if not timed {
+          match launch_gemm_once(entry_name, gx, a, b, c) {
+            Err(msg) -> Err(msg)
+            Ok(_) -> match gpu.sync() {
+              Ok(_) -> Ok(0.0)
+              Err(e) -> Err(gpu_err("gpu.sync(probe)", e))
+            }
+          }
+        } else {
+          match gpu.launch("l2_flush", flush_elems / L2_FLUSH_TILE, [buf_arg(fl), f32_arg(1.0)]) {
+            Err(e) -> Err(gpu_err("gpu.launch(l2_flush)", e))
+            Ok(_) ->
+              match gpu.time_gpu_ms(() => launch_gemm_once(entry_name, gx, a, b, c)) {
+                Err(e) -> Err(gpu_err("time_gpu_ms(gemm)", e))
+                Ok((lres, ms)) -> match lres {
+                  Ok(_) -> Ok(ms * 1000.0)
+                  Err(msg) -> Err(msg)
+                }
+              }
+          }
+        }
+    }
+
+    let _ = gpu.free(fl)
+    let _ = gpu.free(c)
+    let _ = gpu.free(b)
+    let _ = gpu.free(a)
+    out_res
+  })
+}
+
+## Run live `tileauto/engine.autotune` on real GPU hardware for BF16 GEMM `(M, N, K)`
+## with cold-L2 (`>= 256 MiB`) hardware event timing and atomic disk cache write-back.
+##
+## In `ModeCacheOnly` and `ModeOff`, helper kernels are not assembled and zero GPU
+## launches occur.
+pub fn run_bf16_gemm_autotune(
+  op_id: String,
+  m: Int,
+  n: Int,
+  k: Int,
+  candidates: List[TileConfig],
+  cache_root: String,
+  tileiras: String,
+  mode: TuneMode,
+  guardrails: GuardrailPolicy = default_guardrails(),
+  tileiras_version: String = DEFAULT_TILEIRAS_VERSION,
+) -> Result[LiveTuneRun, String] !io = {
+  if m <= 0 || n <= 0 || k <= 0 {
+    return Err("run_bf16_gemm_autotune: m, n, and k must be positive")
+  }
+  let entry_name = "tuned_bf16_gemm"
+  let info = match gpu.device_info() {
+    Ok(d) -> d
+    Err(e) -> return Err(gpu_err("gpu.device_info", e))
+  }
+  let caps = device_caps_from_info(info)
+  let init_cubin = match mode {
+    ModeTune -> assemble_prog_cubin(record_init_bf16(), caps.arch, tileiras)?
+    ModeCacheOnly | ModeOff -> bytes.utf8("")
+  }
+  let policy = TunePolicy {
+    mode = mode,
+    max_local_bytes = 0,
+    warmup_iters = 2,
+    bench_iters = 11,
+    l2_flush_min_mb = 256,
+    tie_break_pct = 1.0,
+    guardrails = guardrails,
+  }
+  let req = TuneRequest {
+    op_id = op_id,
+    op_kind = Bf16Gemm,
+    shape_key = "${m}x${n}x${k}",
+    dtype = "bf16",
+    candidates = candidates,
+    cache_root = Some(cache_root),
+  }
+  let host_cfg = default_cuda_host_config(entry_name, tileiras = tileiras, tileiras_version = tileiras_version)
+  autotune_cuda(
+    req,
+    policy,
+    host_cfg,
+    (cfg, dev) => record_tuned_bf16_gemm(entry_name, m, n, k, cfg, dev.arch),
+    (cfg, dev, cubin, flush_cubin, flush_bytes, timed) => {
+      let gx = gemm_grid_x(dev, cfg, m, n)
+      gemm_probe_or_bench(entry_name, cubin, flush_cubin, init_cubin, m, n, k, gx, flush_bytes, timed)
+    },
+  )
+}
+
+# ---- CPU-only unit tests (run identically on JVM, native, and ASan/LSan) ----
+
+test "device_caps_from_info, flush_f32_elems, and gemm_grid_x cover sm_90 and sm_100" {
+  let h200 = device_caps_from_info(gpu.DeviceInfo {
+    name = "NVIDIA H200",
+    cc_major = 9,
+    cc_minor = 0,
+    sm_count = 132,
+    l2_bytes = 62914560,
+    total_mem_bytes = 151397597184,
+    max_smem_bytes = 232448,
+  })
+  assert h200.arch == "sm_90"
+  assert h200.sm_count == 132
+  assert h200.l2_bytes == 62914560
+
+  let b200 = device_caps_from_info(gpu.DeviceInfo {
+    name = "NVIDIA B200",
+    cc_major = 10,
+    cc_minor = 0,
+    sm_count = 148,
+    l2_bytes = 132644864,
+    total_mem_bytes = 193273528320,
+    max_smem_bytes = 232448,
+  })
+  assert b200.arch == "sm_100"
+
+  assert flush_f32_elems(0) == L2_FLUSH_TILE
+  assert flush_f32_elems(256 * 1024 * 1024) == 67108864
+  assert flush_f32_elems(256 * 1024 * 1024 + 4) == 67108864 + L2_FLUSH_TILE
+
+  let c_pers = tile_config("p", 128, 128, 64, occ = Some(1), group_m = 8, persistent = true)
+  let c_swiz = tile_config("s", 128, 128, 64, group_m = 8, persistent = false)
+  let c_cga2 = tile_config("c", 256, 256, 64, occ = Some(1), cga = Some(2), group_m = 8, persistent = true)
+  assert gemm_grid_x(h200, c_pers, 4096, 4096) == 132
+  assert gemm_grid_x(h200, c_swiz, 4096, 4096) == 1024
+  assert gemm_grid_x(b200, c_cga2, 8192, 8192) == 148
+  assert gemm_grid_x(b200, c_cga2, 8192, 8192) % 2 == 0
+}
+
+test "cuda_host records deterministic Tile IR kernels and filters curated BF16 GEMM space" {
+  let fl1 = bytecode.encode(record_l2_flush())
+  let fl2 = bytecode.encode(record_l2_flush())
+  assert len(fl1) > 48 && fl1 == fl2
+
+  let in1 = bytecode.encode(record_init_bf16())
+  let in2 = bytecode.encode(record_init_bf16())
+  assert len(in1) > 48 && in1 == in2
+
+  let cands = live_bf16_gemm_candidates()
+  assert len(cands) == 12
+  let g_h200_1 = bytecode.encode(record_tuned_bf16_gemm("tuned_bf16_gemm", 4096, 4096, 4096, cands[3], "sm_90"))
+  let g_h200_2 = bytecode.encode(record_tuned_bf16_gemm("tuned_bf16_gemm", 4096, 4096, 4096, cands[3], "sm_90"))
+  assert len(g_h200_1) > 48 && g_h200_1 == g_h200_2
+
+  let g_b200 = bytecode.encode(record_tuned_bf16_gemm("tuned_bf16_gemm", 8192, 8192, 8192, cands[8], "sm_100"))
+  assert len(g_b200) > 48 && g_b200 != g_h200_1
+
+  let h200 = DeviceCaps {
+    arch = "sm_90",
+    name = "NVIDIA H200",
+    sm_count = 132,
+    l2_bytes = 62914560,
+    max_smem_bytes = 232448,
+  }
+  let b200 = DeviceCaps {
+    arch = "sm_100",
+    name = "NVIDIA B200",
+    sm_count = 148,
+    l2_bytes = 132644864,
+    max_smem_bytes = 232448,
+  }
+  let f_h200 = filter_configs(Bf16Gemm, h200, cands)
+  assert len(f_h200.kept) == 5 && len(f_h200.rejected) == 7
+  let f_b200 = filter_configs(Bf16Gemm, b200, cands)
+  assert len(f_b200.kept) == 11 && len(f_b200.rejected) == 1
+}
+
+test "run_bf16_gemm_autotune rejects invalid shapes and degrades cleanly without cache or GPU" {
+  let cands = live_bf16_gemm_candidates()
+  match run_bf16_gemm_autotune("bad_shape", 0, 128, 128, cands, "/tmp/unused", "tileiras", ModeCacheOnly) {
+    Err(msg) -> { assert msg == "run_bf16_gemm_autotune: m, n, and k must be positive" }
+    Ok(_) -> { assert false }
+  }
+
+  let tmp = match io.with_fs_real(() => io.temp_dir("", "tileauto-cuda-host-")) {
+    Ok(d) -> d
+    Err(_) -> "/tmp"
+  }
+  # On hosts without a GPU driver (and on JVM), gpu.device_info returns an explicit
+  # ForeignError; on hosts with a live GPU, ModeCacheOnly fails closed with cache_only miss.
+  let out = run_bf16_gemm_autotune("probe_cache_only", 4096, 4096, 4096, cands, tmp, "tileiras", ModeCacheOnly)
+  match out {
+    Err(msg) -> { assert len(msg) > 0 }
+    Ok(_) -> { assert false }
+  }
+  let _ = io.with_fs_real(() => io.delete(tmp))
+}
