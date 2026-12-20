@@ -67,6 +67,8 @@
 #
 #   ./scripts/wasm-dom-contract/run.sh
 #   ./scripts/wasm-dom-contract/run.sh --record        # re-record all transcripts
+#   ./scripts/wasm-dom-contract/run.sh --skip-jvm --dawnc /path/to/dawnc
+#   ./scripts/wasm-dom-contract/run.sh --jvm-only
 #   DAWNC_BIN=/path/to/dawnc ./scripts/wasm-dom-contract/run.sh
 #   DAWN_WASM_CONTRACT_JOBS=4 ./scripts/wasm-dom-contract/run.sh
 #
@@ -82,12 +84,72 @@ set -euo pipefail
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
 here="$root/scripts/wasm-dom-contract"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 record=0
-[ "${1:-}" = "--record" ] && record=1
+skip_jvm=0
+jvm_only=0
+DAWNC="${DAWNC_BIN:-}"
+explicit_dawnc=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --record)
+      record=1
+      shift
+      ;;
+    --skip-jvm)
+      skip_jvm=1
+      shift
+      ;;
+    --jvm-only)
+      jvm_only=1
+      shift
+      ;;
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: $0 [--record] [--dawnc <native dawnc>] [--skip-jvm | --jvm-only]" >&2; exit 2; }
+      DAWNC="$2"
+      explicit_dawnc=1
+      shift 2
+      ;;
+    --dawnc=*)
+      DAWNC="${1#--dawnc=}"
+      [ -n "$DAWNC" ] || { echo "usage: $0 [--record] [--dawnc <native dawnc>] [--skip-jvm | --jvm-only]" >&2; exit 2; }
+      explicit_dawnc=1
+      shift
+      ;;
+    *)
+      echo "usage: $0 [--record] [--dawnc <native dawnc>] [--skip-jvm | --jvm-only]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ "$skip_jvm" -eq 1 ] && [ "$jvm_only" -eq 1 ]; then
+  echo "error: --skip-jvm and --jvm-only are mutually exclusive" >&2
+  exit 2
+fi
+if [ "$record" -eq 1 ] && { [ "$skip_jvm" -eq 1 ] || [ "$jvm_only" -eq 1 ]; }; then
+  echo "error: --record cannot be combined with --skip-jvm or --jvm-only" >&2
+  exit 2
+fi
+if [ "$jvm_only" -eq 1 ] && [ -n "$DAWNC" ]; then
+  echo "error: --jvm-only cannot be combined with --dawnc / DAWNC_BIN" >&2
+  exit 2
+fi
+if [ "$skip_jvm" -eq 1 ] && [ -z "$DAWNC" ]; then
+  echo "error: --skip-jvm requires --dawnc or DAWNC_BIN" >&2
+  exit 2
+fi
+if [ "$skip_jvm" -eq 1 ] || [ "$explicit_dawnc" -eq 1 ]; then
+  DAWNC="$(dawn_resolve_native_driver "$root" "$DAWNC")"
+  if [ "$skip_jvm" -eq 1 ]; then
+    unset DAWN_SEED_CHAIN DAWN_SEED
+  fi
+fi
 
 detect_jobs() {
   local raw="${DAWN_WASM_CONTRACT_JOBS:-}"
@@ -115,13 +177,19 @@ export DAWN_WASM_CONTRACT_JOBS="$jobs"
 
 # Warm bin/dawn once so collect.sh, flags.sh, and retained.sh share the exact
 # java binary and freshly verified selfhost JAR without repeating SHA-256 stamps.
-if [ -z "${DAWN_BIN:-}" ] && [ -x "$root/bin/dawn" ]; then
+if [ "$skip_jvm" -eq 0 ] && [ -z "${DAWN_BIN:-}" ] && [ -x "$root/bin/dawn" ]; then
   "$root/bin/dawn" --version >/dev/null
   DAWN_WASM_DOM_JAVA="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn")"
   DAWN_WASM_DOM_SJAR="$root/build/dawn-selfhost.jar"
   if [ -n "$DAWN_WASM_DOM_JAVA" ] && [ -f "$DAWN_WASM_DOM_SJAR" ]; then
     export DAWN_WASM_DOM_JAVA DAWN_WASM_DOM_SJAR
   fi
+fi
+
+if [ "$jvm_only" -eq 1 ]; then
+  "$here/retained.sh" --jvm-only
+  echo "wasm dom contract ok (--jvm-only: retained state JVM process + 3/3 production mutants killed)"
+  exit 0
 fi
 
 pool_pids=()
@@ -172,8 +240,13 @@ for sub in "${node_subs[@]}"; do
   fi
 done
 
-"$here/collect.sh"
-"$here/flags.sh"
+if [ -n "$DAWNC" ]; then
+  DAWNC_BIN="$DAWNC" "$here/collect.sh"
+  DAWNC_BIN="$DAWNC" "$here/flags.sh"
+else
+  "$here/collect.sh"
+  "$here/flags.sh"
+fi
 
 fail=0
 demo="$root/examples/projects/tea_dom_counter_contract"
@@ -194,7 +267,6 @@ if ! command -v node >/dev/null; then
 fi
 
 # ---- the driver under test ------------------------------------------------
-DAWNC="${DAWNC_BIN:-}"
 if [ -z "$DAWNC" ]; then
   echo "building the native driver from selfhost/src/nmain.dawn..."
   # the units compile in parallel (scripts/cc-units.sh, docs/c-tu-split-design.md)
@@ -210,6 +282,7 @@ case "$DAWNC" in /*) ;; *) DAWNC="$root/$DAWNC" ;; esac
 # is forwarded so its JVM/wasm transcript is refreshed along with the demos.
 retained_args=()
 [ "$record" -eq 1 ] && retained_args+=(--record)
+[ "$skip_jvm" -eq 1 ] && retained_args+=(--skip-jvm)
 DAWNC_BIN="$DAWNC" "$here/retained.sh" "${retained_args[@]}"
 
 build_reactor_job() { # <label> <project> <out.wasm>
@@ -444,4 +517,8 @@ report_mutant todo-msg "a payload lands in the wrong field"
 report_mutant todo-filter "the done filter admits everything"
 
 if [ "$fail" != 0 ]; then exit 1; fi
-echo "wasm dom contract ok (2 transcripts + 3 plateaus + 9 mutants, plus retained state and its seam/production mutants, the keyed ops, the props, the payloads, the foreign elements, the worker host, the collector and the flags)"
+if [ "$skip_jvm" -eq 1 ]; then
+  echo "wasm dom contract ok (--skip-jvm: 2 transcripts + 3 plateaus + 9 mutants, plus retained state wasm/seam/production mutants, the keyed ops, the props, the payloads, the foreign elements, the worker host, the collector and the flags)"
+else
+  echo "wasm dom contract ok (2 transcripts + 3 plateaus + 9 mutants, plus retained state and its seam/production mutants, the keyed ops, the props, the payloads, the foreign elements, the worker host, the collector and the flags)"
+fi
