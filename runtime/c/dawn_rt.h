@@ -1124,6 +1124,23 @@ dawn_unit dawn_gpu_track_buf_host(int64_t handle, int64_t devptr, int64_t nbytes
 dawn_unit dawn_gpu_untrack_buf_host(int64_t handle);
 dawn_adt *dawn_gpu_memcpy_htod_offset_host(int64_t handle, int64_t dst_byte_offset, const dawn_bytes *data);
 dawn_adt *dawn_gpu_memcpy_dtoh_offset_host(int64_t handle, int64_t src_byte_offset, int64_t nbytes); /* Result[Bytes, _] */
+dawn_adt *dawn_gpu_stream_create_host(void);    /* Result[Int, _] */
+dawn_adt *dawn_gpu_stream_sync_host(int64_t stream);
+dawn_adt *dawn_gpu_stream_destroy_host(int64_t stream);
+dawn_adt *dawn_gpu_graph_capture_begin_host(int64_t stream);
+dawn_adt *dawn_gpu_graph_capture_end_host(int64_t stream); /* Result[Int, _] */
+dawn_unit dawn_gpu_graph_capture_abort_host(int64_t stream);
+dawn_adt *dawn_gpu_graph_launch_host(int64_t graph, int64_t stream);
+dawn_adt *dawn_gpu_graph_destroy_host(int64_t graph);
+dawn_adt *dawn_gpu_graph_nodes_host(int64_t graph); /* Result[Int, _] */
+dawn_adt *dawn_gpu_event_record_on_host(int64_t ev, int64_t stream);
+dawn_adt *dawn_gpu_device_count_host(void); /* Result[Int, _] */
+dawn_adt *dawn_gpu_device_name_at_host(int64_t ordinal); /* Result[String, _] */
+dawn_adt *dawn_gpu_device_attrs_at_host(int64_t ordinal); /* Result[Array[Int], _] */
+dawn_adt *dawn_gpu_set_device_host(int64_t ordinal);
+dawn_adt *dawn_gpu_device_ptr_raw_host(int64_t handle); /* Result[Array[Int], _] */
+dawn_adt *dawn_gpu_stream_ptr_raw_host(int64_t stream); /* Result[Int, _] */
+dawn_adt *dawn_gpu_set_stream_host(int64_t stream); /* Result[Int, _] */
 
 /* `f` returns an erased slot, so one cast serves whatever `T` is -- the same
  * reason the JVM hands these an `Fn0` whose `apply` returns `Object`.
