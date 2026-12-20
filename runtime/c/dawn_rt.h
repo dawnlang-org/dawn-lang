@@ -853,6 +853,30 @@ void dawn_own_leftover(void *frame);
     return dawn_ret_; \
   } while (0)
 
+/* Progressive tail-call attribute for signature-matched mutual tail calls
+ * (docs/self-tail-call-design.md). Active only when the C compiler enforces
+ * `musttail` natively (Clang on non-Wasm, Wasm with `-mtail-call`, or
+ * GCC 15+); expands to empty on GCC <= 14 and default WASI so generated C
+ * compiles cleanly under `-Wall -Werror`. */
+#if defined(__wasm__) || defined(__wasi__)
+#  if defined(__wasm_tail_call__) && defined(__has_attribute)
+#    if __has_attribute(musttail)
+#      define DAWN_MUSTTAIL __attribute__((musttail))
+#    endif
+#  endif
+#elif defined(__clang__) && defined(__has_attribute)
+#  if __has_attribute(musttail)
+#    define DAWN_MUSTTAIL __attribute__((musttail))
+#  endif
+#elif defined(__GNUC__) && !defined(__clang__) && (__GNUC__ >= 15) && defined(__has_attribute)
+#  if __has_attribute(musttail)
+#    define DAWN_MUSTTAIL __attribute__((musttail))
+#  endif
+#endif
+#ifndef DAWN_MUSTTAIL
+#  define DAWN_MUSTTAIL
+#endif
+
 /* Take a freshly built object graph out of the ledger for good: every node
  * reachable from `p` gets an immortal header, so dup and drop return
  * immediately on all of them and `dawn_is_unique` is false everywhere in it.

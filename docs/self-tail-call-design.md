@@ -73,9 +73,51 @@ Dawn 语言规范 §12.4 承诺自递归尾调用编译为循环、不增长调�
 | `gcc -O2` + ASan/UBSan/LSan | 5,000,000 | 512 KiB | 10.70 s | 656,192 KiB (含 ASan shadow) | PASS (`rc=0`, 0 泄漏/0 UAF/0 UB) |
 | 负控非尾递归 (`gcc -O0`) | 20,000 | 512 KiB | < 0.05 s | N/A | 预期崩溃 (`SIGSEGV`, `rc=139`) |
 
-## 5. 不做的（理由）
+## 5. 同签名互递归 `DAWN_MUSTTAIL` 渐进优化
 
-1. **不做互递归尾调用（`musttail`）**：`gcc-13.3.0` 不支持 `musttail`，且 Clang `musttail` 强制调用双方 C 原型参数个数与类型严格一致，无法覆盖编译器中常见的异签名互递归。
-2. **不做动态闭包（`CDynamic`）、字典槽（`CMethod`）与默认方法（`CDefault`）循环化**：被调目标在调用点静态未知，强行特化会引入额外间接分支与代码膨胀。
-3. **不改动 JVM 后端与 `ir/lower.dawn`**：本改动严格收敛在 C 后端，保证 JVM 字节码与现有非自尾 C 函数输出零变动、零 `Emit-Change`；`lower.dawn:4084` 对变字典多态递归的独立守卫另案跟进。
+在直接自尾调用循环化之上，本设计对满足严格 C 原型一致性的跨函数互递归尾调用提供渐进式 `DAWN_MUSTTAIL` 发射（不改变非互尾函数代码，不要求全局 ABI 擦除）：
+
+### 5.1 可移植宏（`runtime/c/dawn_rt.h`）
+
+在 `runtime/c/dawn_rt.h` 新增 fail-closed 宏 `DAWN_MUSTTAIL`：
+
+- 非 Wasm 平台的 Clang 且 `__has_attribute(musttail)` 时展开为 `__attribute__((musttail))`；
+- Wasm/WASI 仅当同时定义了 `__wasm_tail_call__`（显式开启 `-mtail-call`）且 `__has_attribute(musttail)` 时展开，默认 WASI 展开为空宏；
+- GCC 15+ 且 `__has_attribute(musttail)` 时展开，GCC 14 及以下（含当前系统 GCC 13）展开为空宏，确保在 `gcc`、`clang-20` 与默认 WASI 下零编译错误、零告警。
+
+### 5.2 编译器五项 fail-closed 判定条件
+
+仅当以下五项条件同时成立时才发射 `DAWN_MUSTTAIL return ...`：
+
+1. **尾位置直接跨函数调用**：目标为 `CDirect` 或 `CImpl` 且非自调用（自调用已降为循环）；排除 `CDynamic`、`CMethod`、`CDefault`、带闭包捕获的函数、测试函数、返回 `Never` 的函数及直接含 `ctl_*` 原语的函数；
+2. **C 原型逐位严格一致**：在 `emit_units` 汇总全程序 `fn_shapes: Map[String, CFnShape]`，精确比对调用者与被调者发射后的返回 C 类型及全部参数 C 类型列表（覆盖值类型、指针、`dawn_unit`、`dawn_dict*` 与效果证据参数），任意不匹配立即拒绝；
+3. **Perceus `drop-before-tail-call` 前置**：`c/rc.dawn` 仅对体内存在同签名互尾调用的函数开启 `tail_hoist`，将与尾调用借用实参无关的局部拥有变量 `CSDrop` 前置到尾调用之前（并支持穿透 `CIf` 尾分支与 `CReturn`）；若尾调用存在调用后借用临时释放（`intr_args` 产生的 `temps`）或借用参数依赖待释放符号，保守不标 `musttail`；
+4. **零活动 `cleanup` 作用域（Quiet 直发与 T4b 内层块）**：
+   - 无拥有槽位或 `DAWN_QUIET_FRAME`（无 `cleanup` 属性）函数在清零 `dawn_own[0] = 0`（并跑 `DAWN_OWN_ASSERT_CLEAR()`）后直接发射 `DAWN_MUSTTAIL return callee(...);`；
+   - 非 `quiet` 函数（含 `DAWN_OWN_FRAME` 的 `__attribute__((cleanup(dawn_own_drop)))`）采用 T4b 内层块布局：在外层无 `cleanup` 作用域声明参数传递槽 `dawn_tc_a0..aK`，将 `DAWN_OWN_FRAME` 与函数体放入内层 `{ ... }` 块；尾调用前求值实参写入 `dawn_tc_a*`，执行 `DAWN_OWN_ASSERT_CLEAR(); dawn_own[0] = 0; goto dawn_tail_<id>;` 退出 `cleanup` 作用域后，在块外 `dawn_tail_<id>: ;` 处发射 `DAWN_MUSTTAIL return callee(dawn_tc_a0, ...);`。若实参求值或前序路径触发 `raise`，内层 `DAWN_OWN_FRAME` 正常退栈清理全部活跃拥有槽，零泄漏零双重释放；
+5. **非互尾函数零变更**：无同签名互尾调用的函数完全走原路径，零字节变化，零 `Emit-Change`。
+
+### 5.3 互递归 5,000,000 层 512 KiB 栈实测矩阵
+
+在本地 x86_64 Linux 上，同样将 `ulimit -s 512` 与 `DAWN_STACK_BYTES = 512 KiB` 同时收紧至 512 KiB，运行包含以下 5 项场景的互递归测试程序（前 4 项均执行 5,000,000 次跨函数互尾跳）：
+
+1. 2 参纯标量互递归 `even2`/`odd2`（5,000,000 层 -> `7500000`）；
+2. 堆分配 `String`/Record 且含尾调用前释放旧拥有参数的互递归 `even_heap`/`odd_heap`（5,000,000 层 -> `k_1:5000000`，T4b 内层块 + `drop-before-tail-call`）；
+3. 9 参数同签名含栈传参槽与轮转交换的互递归 `even9`/`odd9`（5,000,000 层 -> `36`）；
+4. 非 `quiet` T4b 内层块 `DAWN_OWN_FRAME` 互递归 `even_raise`/`odd_raise`，在第 2,500,000 层携活跃拥有局部触发 `ctl` 效果中止退栈（-> `caught:boom_eoeoeoeoeoeoeo_keep_e_2500000_u_1`）；
+5. 异签名互递归安全回退 `mismatch_a(2 参)`/`mismatch_b(3 参)`（验证零 `DAWN_MUSTTAIL` 发射，零编译错 -> `400`）。
+
+| 工具链与配置 | 互递归深度 | 栈上限 | 墙钟耗时 | 峰值 RSS | 结果 |
+|---|---|---|---|---|---|
+| `clang-20 -O0` + `DAWN_OWN_CHECK` | 5,000,000 | 512 KiB | 1.54 s | 2,640 KiB | PASS (`rc=0`, 每次跳转零残留槽) |
+| `clang-20 -O2` | 500,000 | 512 KiB | 0.06 s | 2,668 KiB | PASS (`rc=0`) |
+| `clang-20 -O2` | 5,000,000 | 512 KiB | 0.69 s | 2,744 KiB | PASS (`rc=0`, 10x 深度 O(1) RSS) |
+| `clang-20 -O2` + ASan/UBSan/LSan + `DAWN_OWN_CHECK` | 5,000,000 | 512 KiB | 5.75 s | 486,192 KiB (含 ASan shadow) | PASS (`rc=0`, 0 泄漏/0 UAF/0 UB) |
+| `gcc -O2 -Wall -Werror`（`-Wno-unused-label`） | 500,000 | 默认栈 | < 0.1 s | 正常 | PASS (`DAWN_MUSTTAIL` 退化为空宏，零告警零报错) |
+
+## 6. 不做的（理由）
+
+1. **不做异签名互递归强行 ABI 擦除或 trampoline**：会破坏普通直调的寄存器传参与借用推断收益；异签名互递归在检测到原型不同时严格回退为普通调用。
+2. **不做动态闭包（`CDynamic`）、字典槽（`CMethod`）与默认方法（`CDefault`）循环化或 `musttail`**：被调目标或擦除适配器边界在调用点静态未知。
+3. **不改动 JVM 后端与 `ir/lower.dawn`**：本改动严格收敛在 C 后端与 `runtime/c/dawn_rt.h`，保证 JVM 字节码与现有非自尾/非互尾 C 函数输出零变动、零 `Emit-Change`；`lower.dawn:4084` 对变字典多态递归的独立守卫另案跟进。
 4. **不做跨 `ctl` 挂起点或 `handle` 边界的尾调用合并**：跨越处理器安装或续延捕获点改变运行时控制栈语义，必须保留显式调用边界。
