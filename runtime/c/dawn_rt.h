@@ -457,25 +457,26 @@ dawn_clo *dawn_clo_new_wide(void *fn, int32_t ncap, const uint64_t *mask);
  * called it the cleanest part of native codegen, and it is. The JVM backend
  * uses an interface plus a singleton for the same thing.
  *
- * DAWN_DICT_MAX only bounds the static initialiser's shape; a dictionary is
- * never indexed beyond the slot count its trait declares. */
-#define DAWN_DICT_MAX 16
+ * Both `slots` and `args` are pointer-indirected so a dictionary has no fixed
+ * method or type-parameter ceiling and stays 32 bytes on 64-bit targets
+ * (16 bytes on wasm32) instead of embedding fixed-width arrays. */
 typedef struct dawn_dict {
   int32_t nslots;
-  void *slots[DAWN_DICT_MAX];
+  void *const *slots;
   /* A dictionary whose subject still mentions a type parameter is a function
    * of its arguments' dictionaries -- `Eq[Option[T]]` is not one relation but
    * a family, and which one is decided by the caller's `Eq[T]`. Those
-   * arguments live here, and a slot body reads them back out of the
-   * dictionary it is already handed. Zero for every dictionary the compiler
-   * can build once, which is still nearly all of them. */
+   * arguments live behind `args`, and a slot body reads them back out of the
+   * dictionary it is already handed. NULL (with nargs == 0) for every static
+   * dictionary the compiler can build once. */
   int32_t nargs;
-  struct dawn_dict *args[DAWN_DICT_MAX];
+  struct dawn_dict *const *args;
 } dawn_dict;
 
-/* Copy a static dictionary's slots and bind its arguments. Variadic in the
- * arguments so a call site emits one expression. */
-dawn_dict *dawn_dict_new(const dawn_dict *tmpl, int32_t nargs, ...);
+/* Copy a static dictionary's header and bind `nargs` argument dictionaries
+ * in a single contiguous allocation (interned per domain). */
+dawn_dict *dawn_dict_new(const dawn_dict *tmpl, int32_t nargs,
+                         dawn_dict *const *args);
 
 /* boxing: a type-variable slot holds one of three things. NULL; a pointer to
  * an object with a header; or an immediate, a value whose lowest bit is 1
