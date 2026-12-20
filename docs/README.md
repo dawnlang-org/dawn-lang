@@ -69,6 +69,8 @@ Playground 补全生成入口：[play-ui-builtins-design.md](play-ui-builtins-de
 
 原生非阻塞 `epoll` 反应堆与 `std/net` 设计：[reactor-net-design.md](reactor-net-design.md)。
 
+`std/net` DNS 解析与 Linux `signalfd` 优雅停机信号设计：[net-dns-and-signal-design.md](net-dns-and-signal-design.md)。
+
 原生运行时 Share-Nothing 域与 TLS 封装设计：[domain-tls-design.md](domain-tls-design.md)。
 
 原生 Share-Nothing 多核域、`SharedBytes` 与 `eventfd` 纤程通道设计：[std-domain-design.md](std-domain-design.md)。

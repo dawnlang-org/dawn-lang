@@ -37,10 +37,12 @@
 #endif
 #if defined(__linux__) && !defined(__wasi__)
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/signalfd.h>
 #include <sys/un.h>
 #endif
 
@@ -1330,9 +1332,18 @@ int dawn_rt_main(int argc, char **argv, void (*entry)(void)) {
  * whatever the OS gave the main thread. Held in a static because casting an
  * object pointer to a function pointer is not conforming C, only POSIX. */
 static void (*dawn_entry_fn)(void);
+#if defined(__linux__) && !defined(__wasi__)
+static sigset_t dawn_entry_sigmask;
+static bool dawn_entry_has_sigmask = false;
+#endif
 
 static void *dawn_stack_thread(void *unused) {
   (void)unused;
+#if defined(__linux__) && !defined(__wasi__)
+  if (dawn_entry_has_sigmask) {
+    (void)pthread_sigmask(SIG_SETMASK, &dawn_entry_sigmask, NULL);
+  }
+#endif
   dawn_entry_fn();
   return NULL;
 }
@@ -1343,13 +1354,37 @@ int dawn_rt_main(int argc, char **argv, void (*entry)(void)) {
   dawn_rt_init(argc, argv);
   dawn_entry_fn = entry;
   if (pthread_attr_init(&at) == 0) {
+#if defined(__linux__) && !defined(__wasi__)
+    /* Block SIGINT/SIGTERM on the idle joiner thread so that when Dawn code
+     * installs a signalfd via io_net_signal_watch(), process-directed signals
+     * are delivered to the signalfd instead of killing the joiner thread.
+     * dawn_stack_thread restores the original mask before running entry(),
+     * preserving default Ctrl-C / SIGTERM behavior for programs that do not
+     * install a signal watcher. */
+    sigset_t blk;
+    sigemptyset(&blk);
+    sigaddset(&blk, SIGINT);
+    sigaddset(&blk, SIGTERM);
+    dawn_entry_has_sigmask = (pthread_sigmask(SIG_BLOCK, &blk, &dawn_entry_sigmask) == 0);
+#endif
     int ok = pthread_attr_setstacksize(&at, DAWN_STACK_BYTES) == 0 &&
              pthread_create(&th, &at, dawn_stack_thread, NULL) == 0;
     pthread_attr_destroy(&at);
     if (ok) {
       pthread_join(th, NULL);
+#if defined(__linux__) && !defined(__wasi__)
+      if (dawn_entry_has_sigmask) {
+        (void)pthread_sigmask(SIG_SETMASK, &dawn_entry_sigmask, NULL);
+      }
+#endif
       return 0;
     }
+#if defined(__linux__) && !defined(__wasi__)
+    if (dawn_entry_has_sigmask) {
+      (void)pthread_sigmask(SIG_SETMASK, &dawn_entry_sigmask, NULL);
+      dawn_entry_has_sigmask = false;
+    }
+#endif
   }
   /* Run anyway rather than refuse to start -- but say so, because the whole
    * point of the big stack is that the failure it prevents is silent. */
@@ -7286,7 +7321,8 @@ enum {
   DAWN_NET_KIND_TCP_STREAM = 3,
   DAWN_NET_KIND_UNIX_LISTENER = 4,
   DAWN_NET_KIND_UNIX_STREAM = 5,
-  DAWN_NET_KIND_EVENTFD = 6
+  DAWN_NET_KIND_EVENTFD = 6,
+  DAWN_NET_KIND_SIGNALFD = 7
 };
 
 struct dawn_net_slot {
@@ -7294,6 +7330,8 @@ struct dawn_net_slot {
   uint32_t gen;
   uint8_t kind;
   bool active;
+  bool has_saved_sigmask;
+  sigset_t saved_sigmask;
 };
 
 /* `dawn_net_table`, `dawn_net_cap`, `dawn_net_next_gen`, `dawn_net_free_stack`,
@@ -7315,6 +7353,7 @@ static bool dawn_net_grow(void) {
     dawn_net_table[i].gen = 0;
     dawn_net_table[i].kind = DAWN_NET_KIND_NONE;
     dawn_net_table[i].active = false;
+    dawn_net_table[i].has_saved_sigmask = false;
   }
   dawn_net_cap = next_cap;
   return true;
@@ -7334,6 +7373,7 @@ static int64_t dawn_net_alloc_slot(int fd, uint8_t kind) {
   dawn_net_table[idx].gen = gen;
   dawn_net_table[idx].kind = kind;
   dawn_net_table[idx].active = true;
+  dawn_net_table[idx].has_saved_sigmask = false;
   return (int64_t)(((uint64_t)idx << 32) | (uint64_t)gen);
 }
 
@@ -7436,7 +7476,8 @@ dawn_adt *dawn_io_net_poll_ctl(int64_t poll_h, int64_t op, int64_t target_h, int
                                   (1u << DAWN_NET_KIND_TCP_STREAM) |
                                   (1u << DAWN_NET_KIND_UNIX_LISTENER) |
                                   (1u << DAWN_NET_KIND_UNIX_STREAM) |
-                                  (1u << DAWN_NET_KIND_EVENTFD));
+                                  (1u << DAWN_NET_KIND_EVENTFD) |
+                                  (1u << DAWN_NET_KIND_SIGNALFD));
   dawn_net_slot *ts = NULL;
   rc = dawn_net_lookup(target_h, target_mask, &ts);
   if (rc != 0) return dawn_net_handle_err("net.poll_ctl", rc);
@@ -7829,18 +7870,135 @@ dawn_adt *dawn_io_net_close(int64_t handle) {
                                (1u << DAWN_NET_KIND_TCP_STREAM) |
                                (1u << DAWN_NET_KIND_UNIX_LISTENER) |
                                (1u << DAWN_NET_KIND_UNIX_STREAM) |
-                               (1u << DAWN_NET_KIND_EVENTFD));
+                               (1u << DAWN_NET_KIND_EVENTFD) |
+                               (1u << DAWN_NET_KIND_SIGNALFD));
   dawn_net_slot *s = NULL;
   int rc = dawn_net_lookup(handle, all_mask, &s);
   if (rc != 0) return dawn_net_handle_err("net.close", rc);
   int fd = s->fd;
+  bool restore_mask = (s->kind == DAWN_NET_KIND_SIGNALFD && s->has_saved_sigmask);
+  sigset_t old_mask = s->saved_sigmask;
   uint32_t idx = (uint32_t)((uint64_t)handle >> 32);
   s->active = false;
   s->fd = -1;
   s->kind = DAWN_NET_KIND_NONE;
+  s->has_saved_sigmask = false;
   dawn_net_free_stack[dawn_net_free_top++] = (int32_t)idx;
   if (fd >= 0) (void)close(fd);
+  if (restore_mask) (void)pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
   return dawn_ok(dawn_box_unit(DAWN_UNIT));
+}
+
+dawn_adt *dawn_io_net_resolve(dawn_str *host) {
+  if (host == NULL || host->len <= 0 || dawn_has_nul(host)) {
+    return dawn_io_foreign_err("net.invalid_addr", "net.resolve: host must be non-empty and free of NUL bytes");
+  }
+  char stack_host[256];
+  char *hbuf = stack_host;
+  if (host->len >= (int64_t)sizeof(stack_host)) {
+    hbuf = (char *)dawn_sys_malloc((size_t)host->len + 1);
+    if (hbuf == NULL) {
+      return dawn_io_foreign_err("net.resolve_failed", "net.resolve: out of memory");
+    }
+  }
+  memcpy(hbuf, host->p, (size_t)host->len);
+  hbuf[host->len] = '\0';
+
+  struct addrinfo hints;
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+
+  struct addrinfo *res = NULL;
+  int gai = getaddrinfo(hbuf, NULL, &hints, &res);
+  if (hbuf != stack_host) dawn_sys_free(hbuf);
+  if (gai != 0) {
+    if (gai == EAI_SYSTEM) {
+      return dawn_net_errno_err("net.resolve_failed", "net.resolve", errno);
+    }
+    char msg[256];
+    snprintf(msg, sizeof msg, "net.resolve: %s", gai_strerror(gai));
+    return dawn_io_foreign_err("net.resolve_failed", msg);
+  }
+
+  dawn_array *out = dawn_array_new();
+  for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
+    char ip[INET6_ADDRSTRLEN];
+    const char *ok = NULL;
+    if (p->ai_family == AF_INET) {
+      ok = inet_ntop(AF_INET, &((struct sockaddr_in *)p->ai_addr)->sin_addr, ip, sizeof(ip));
+    } else if (p->ai_family == AF_INET6) {
+      ok = inet_ntop(AF_INET6, &((struct sockaddr_in6 *)p->ai_addr)->sin6_addr, ip, sizeof(ip));
+    }
+    if (ok == NULL) continue;
+    int64_t ip_len = (int64_t)strlen(ip);
+    bool dup = false;
+    for (int32_t i = 0; i < out->len; i++) {
+      const dawn_str *prev = (const dawn_str *)out->buf->data[i];
+      if (prev->len == ip_len && memcmp(prev->p, ip, (size_t)ip_len) == 0) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) {
+      out = dawn_array_push_own(out, dawn_str_from_os(ip, ip_len));
+    }
+  }
+  freeaddrinfo(res);
+  if (out->len == 0) {
+    dawn_drop((dawn_hdr *)out);
+    return dawn_io_foreign_err("net.resolve_failed", "net.resolve: no IPv4 or IPv6 addresses found");
+  }
+  return dawn_ok(out);
+}
+
+dawn_adt *dawn_io_net_signal_watch(void) {
+  sigset_t mask;
+  sigset_t old_mask;
+  sigemptyset(&mask);
+  sigaddset(&mask, SIGINT);
+  sigaddset(&mask, SIGTERM);
+  int prc = pthread_sigmask(SIG_BLOCK, &mask, &old_mask);
+  if (prc != 0) {
+    return dawn_net_errno_err("net.signal_failed", "net.signal_watch", prc);
+  }
+  int sfd = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
+  if (sfd < 0) {
+    int err = errno;
+    (void)pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
+    return dawn_net_errno_err("net.signal_failed", "net.signal_watch", err);
+  }
+  int64_t h = dawn_net_alloc_slot(sfd, DAWN_NET_KIND_SIGNALFD);
+  if (h < 0) {
+    close(sfd);
+    (void)pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
+    return dawn_io_foreign_err("net.table_full", "net.signal_watch: handle table capacity exceeded");
+  }
+  uint32_t idx = (uint32_t)((uint64_t)h >> 32);
+  dawn_net_table[idx].saved_sigmask = old_mask;
+  dawn_net_table[idx].has_saved_sigmask = true;
+  return dawn_ok(dawn_box_int(h));
+}
+
+dawn_adt *dawn_io_net_signal_read(int64_t handle) {
+  dawn_net_slot *s = NULL;
+  int rc = dawn_net_lookup(handle, (uint8_t)(1u << DAWN_NET_KIND_SIGNALFD), &s);
+  if (rc != 0) return dawn_net_handle_err("net.signal_read", rc);
+  struct signalfd_siginfo si;
+  ssize_t r;
+  for (;;) {
+    r = read(s->fd, &si, sizeof(si));
+    if (r < 0 && errno == EINTR) continue;
+    break;
+  }
+  if (r < 0) {
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return dawn_ok(dawn_box_int(0));
+    return dawn_net_errno_err("net.signal_failed", "net.signal_read", errno);
+  }
+  if (r != (ssize_t)sizeof(si)) {
+    return dawn_io_foreign_err("net.signal_failed", "net.signal_read: short read on signalfd");
+  }
+  return dawn_ok(dawn_box_int((int64_t)si.ssi_signo));
 }
 
 #else
@@ -7903,6 +8061,17 @@ dawn_adt *dawn_io_net_shutdown_write(int64_t s) {
 dawn_adt *dawn_io_net_close(int64_t h) {
   (void)h;
   return dawn_net_unsupported("net.close");
+}
+dawn_adt *dawn_io_net_resolve(dawn_str *h) {
+  (void)h;
+  return dawn_net_unsupported("net.resolve");
+}
+dawn_adt *dawn_io_net_signal_watch(void) {
+  return dawn_net_unsupported("net.signal_watch");
+}
+dawn_adt *dawn_io_net_signal_read(int64_t h) {
+  (void)h;
+  return dawn_net_unsupported("net.signal_read");
 }
 
 #endif
@@ -9966,7 +10135,23 @@ dawn_adt *dawn_io_domain_spawn(dawn_clo *entry) {
   if (err == 0) {
     size_t want_stack = (DAWN_ASAN || DAWN_TSAN) ? ((size_t)8 << 20) : ((size_t)16 << 20);
     (void)pthread_attr_setstacksize(&attr, want_stack);
+    /* Block SIGINT/SIGTERM on the newly created domain thread from creation
+     * (zero race window) while restoring the caller's mask immediately,
+     * symmetric with the idle joiner thread in dawn_rt_main. Programs that
+     * never install net_wait_shutdown_signal keep default Ctrl-C / SIGTERM
+     * termination on the main domain, while programs that do install
+     * net_wait_shutdown_signal receive process-directed SIGINT/SIGTERM
+     * deterministically on signalfd regardless of how many background
+     * std/domain workers were spawned beforehand. */
+    sigset_t blk, prev;
+    sigemptyset(&blk);
+    sigaddset(&blk, SIGINT);
+    sigaddset(&blk, SIGTERM);
+    bool masked = (pthread_sigmask(SIG_BLOCK, &blk, &prev) == 0);
     err = pthread_create(&task->thr, &attr, dawn_dom_worker_main, task);
+    if (masked) {
+      (void)pthread_sigmask(SIG_SETMASK, &prev, NULL);
+    }
     pthread_attr_destroy(&attr);
   }
   if (err != 0) {
