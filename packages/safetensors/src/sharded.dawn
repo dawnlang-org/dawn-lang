@@ -1,0 +1,454 @@
+# Multi-shard HuggingFace `model.safetensors.index.json` streaming loader over
+# `std/io !Fs` with unified single-file `model.safetensors` fallback.
+#
+# Why a separate module beside `safetensors`:
+#   - 7B to 70B+ checkpoints are split across multiple Safetensors v1 files
+#     indexed by `model.safetensors.index.json`. Keeping single-file `SafeFile`
+#     untouched preserves 100% backward compatibility while exposing a unified
+#     `ShardedSafe` handle that opens only the index JSON and each shard's
+#     header (`io.read_range`) in milliseconds with zero bulk payload reads.
+#   - Rank-aware slice helpers (`read_row_shard_chunk` and `read_col_shard_row`)
+#     issue targeted `io.read_range` calls strictly for a rank's Tensor-Parallel
+#     partition so multi-GPU SPMD loaders avoid reading or buffering peer ranks'
+#     weights on disk or host RAM.
+
+use std/bytes
+use std/io
+use std/io.{Fs, with_fs_real}
+use std/map
+use std/str
+use json/parser
+use json/value.{JInt, JNum, JStr, JObj, error_text as json_error_text}
+use dtype
+use format.{
+  DEFAULT_MAX_HEADER_BYTES,
+  SafeError,
+  IoFailure,
+  InvalidJson,
+  InvalidHeaderStructure,
+  TensorNotFound,
+  ChunkOutOfRange,
+  TensorInfo,
+  TensorData,
+  make_error,
+  error_text,
+  tensor_byte_len,
+  validate_header_limit,
+}
+use safetensors.{
+  SafeFile,
+  open_file_with_limit,
+  read_tensor_chunk as file_read_tensor_chunk,
+  write_file,
+}
+
+## Unified streaming handle covering either a multi-shard HuggingFace
+## `model.safetensors.index.json` checkpoint or a single `model.safetensors`
+## file. Only shard headers are held in memory; tensor payloads stream on demand.
+pub type ShardedSafe = {
+  dir: String,
+  index_path: Option[String],
+  total_size: Option[Int],
+  names: List[String],
+  shard_list: List[String],
+  tensor_to_shard: Map[String, String],
+  shards: Map[String, SafeFile],
+}
+
+type ParsedIndex = {
+  total_size: Option[Int],
+  names: List[String],
+  shard_list: List[String],
+  weight_map: Map[String, String],
+}
+
+fn io_err(fe: ForeignError) -> SafeError =
+  make_error(IoFailure(fe.kind), fe.kind ++ ": " ++ fe.message)
+
+fn is_safe_shard_name(name: String) -> Bool =
+  if len(name) == 0 || str.starts_with(name, "/") || str.starts_with(name, "\\") {
+    false
+  } else if str.contains(name, "..") || str.contains(name, "/") || str.contains(name, "\\") {
+    false
+  } else {
+    true
+  }
+
+fn parse_index_json(raw: String) -> Result[ParsedIndex, SafeError] = {
+  let root = match parser.parse(raw, duplicates = parser.Reject) {
+    Ok(j) -> j
+    Err(e) -> return Err(make_error(InvalidJson(json_error_text(e)), "invalid index JSON: " ++ json_error_text(e)))
+  }
+  let top = match root {
+    JObj(m) -> m
+    _ -> return Err(make_error(InvalidHeaderStructure("index root must be object"), "index JSON root must be an object"))
+  }
+  let total_size = match map.get(top, "metadata") {
+    None -> None
+    Some(JObj(meta)) -> match map.get(meta, "total_size") {
+      Some(JInt(n)) -> if n >= 0 { Some(n) } else { return Err(make_error(InvalidHeaderStructure("negative total_size"), "metadata.total_size must be non-negative")) }
+      Some(JNum(f)) -> if f >= 0.0 { Some(to_int(f)) } else { return Err(make_error(InvalidHeaderStructure("negative total_size"), "metadata.total_size must be non-negative")) }
+      Some(_) -> return Err(make_error(InvalidHeaderStructure("bad total_size"), "metadata.total_size must be a number"))
+      None -> None
+    }
+    Some(_) -> return Err(make_error(InvalidHeaderStructure("bad metadata"), "index 'metadata' must be an object"))
+  }
+  let wm_obj = match map.get(top, "weight_map") {
+    Some(JObj(m)) -> m
+    _ -> return Err(make_error(InvalidHeaderStructure("missing weight_map"), "index JSON must contain object field 'weight_map'"))
+  }
+  var names: List[String] = []
+  var shard_list: List[String] = []
+  var seen_shards: Map[String, Bool] = map.empty()
+  var weight_map: Map[String, String] = map.empty()
+  for (tname, val) in map.entries(wm_obj) {
+    let fname = match val {
+      JStr(s) -> s
+      _ -> return Err(make_error(InvalidHeaderStructure("bad shard filename"), "weight_map['${tname}'] must be a string"))
+    }
+    if not is_safe_shard_name(fname) {
+      return Err(make_error(InvalidHeaderStructure("unsafe shard path"), "unsafe shard filename '${fname}' for tensor '${tname}'"))
+    }
+    names = names ++ [tname]
+    weight_map = map.insert(weight_map, tname, fname)
+    if not map.has(seen_shards, fname) {
+      seen_shards = map.insert(seen_shards, fname, true)
+      shard_list = shard_list ++ [fname]
+    }
+  }
+  if len(names) == 0 {
+    return Err(make_error(InvalidHeaderStructure("empty weight_map"), "index JSON 'weight_map' must be non-empty"))
+  }
+  Ok(ParsedIndex {
+    total_size = total_size,
+    names = names,
+    shard_list = shard_list,
+    weight_map = weight_map,
+  })
+}
+
+## Open either a multi-shard HuggingFace checkpoint (`model.safetensors.index.json`)
+## or a single-file `model.safetensors` under `model_dir`, validating every
+## referenced shard header and confirming every indexed tensor exists.
+pub fn open_checkpoint_with_limit(
+  model_dir: String,
+  max_header_bytes: Int
+) -> Result[ShardedSafe, SafeError] !Fs = {
+  let _ = validate_header_limit(max_header_bytes)?
+  let idx_path = model_dir ++ "/model.safetensors.index.json"
+  if io.exists(idx_path) {
+    let raw_idx = match io.read_file(idx_path) {
+      Ok(s) -> s
+      Err(fe) -> return Err(io_err(fe))
+    }
+    let idx = parse_index_json(raw_idx)?
+    var shards: Map[String, SafeFile] = map.empty()
+    for fname in idx.shard_list {
+      let sf = open_file_with_limit(model_dir ++ "/" ++ fname, max_header_bytes)?
+      shards = map.insert(shards, fname, sf)
+    }
+    # Fail closed if any tensor in weight_map is absent from its declared shard.
+    for tname in idx.names {
+      let fname = match map.get(idx.weight_map, tname) {
+        Some(f) -> f
+        None -> return Err(make_error(TensorNotFound(tname), "missing index entry for '${tname}'"))
+      }
+      let sf = match map.get(shards, fname) {
+        Some(f) -> f
+        None -> return Err(make_error(InvalidHeaderStructure("missing shard"), "shard '${fname}' not loaded"))
+      }
+      if not map.has(sf.header.tensors, tname) {
+        return Err(make_error(
+          TensorNotFound(tname),
+          "index maps tensor '${tname}' to '${fname}', but it is absent from that shard header"
+        ))
+      }
+    }
+    Ok(ShardedSafe {
+      dir = model_dir,
+      index_path = Some(idx_path),
+      total_size = idx.total_size,
+      names = idx.names,
+      shard_list = idx.shard_list,
+      tensor_to_shard = idx.weight_map,
+      shards = shards,
+    })
+  } else {
+    let single_name = "model.safetensors"
+    let sf = open_file_with_limit(model_dir ++ "/" ++ single_name, max_header_bytes)?
+    var tmap: Map[String, String] = map.empty()
+    var total_b = 0
+    for tname in sf.header.names {
+      tmap = map.insert(tmap, tname, single_name)
+      match map.get(sf.header.tensors, tname) {
+        Some(info) -> { total_b = total_b + tensor_byte_len(info) }
+        None -> ()
+      }
+    }
+    var shards: Map[String, SafeFile] = map.empty()
+    shards = map.insert(shards, single_name, sf)
+    Ok(ShardedSafe {
+      dir = model_dir,
+      index_path = None,
+      total_size = Some(total_b),
+      names = sf.header.names,
+      shard_list = [single_name],
+      tensor_to_shard = tmap,
+      shards = shards,
+    })
+  }
+}
+
+## Open a single-file or multi-shard Safetensors checkpoint under `model_dir`
+## using the default 64 MiB header limit.
+pub fn open_checkpoint(model_dir: String) -> Result[ShardedSafe, SafeError] !Fs =
+  open_checkpoint_with_limit(model_dir, DEFAULT_MAX_HEADER_BYTES)
+
+## Whether `s` was opened from a `model.safetensors.index.json` multi-shard index.
+pub fn is_sharded(s: ShardedSafe) -> Bool =
+  match s.index_path {
+    Some(_) -> true
+    None -> false
+  }
+
+## Number of Safetensors shard files referenced by `s`.
+pub fn shard_count(s: ShardedSafe) -> Int = len(s.shard_list)
+
+## Ordered list of unique shard filenames referenced by `s`.
+pub fn shard_names(s: ShardedSafe) -> List[String] = s.shard_list
+
+## Ordered list of all tensor names exposed by `s`.
+pub fn tensor_names(s: ShardedSafe) -> List[String] = s.names
+
+## Shard filename owning `name`, or `None`.
+pub fn tensor_shard(s: ShardedSafe, name: String) -> Option[String] =
+  map.get(s.tensor_to_shard, name)
+
+## Validated [TensorInfo] for `name` across all shards, or `None`.
+pub fn tensor_info(s: ShardedSafe, name: String) -> Option[TensorInfo] =
+  match map.get(s.tensor_to_shard, name) {
+    None -> None
+    Some(fname) -> match map.get(s.shards, fname) {
+      None -> None
+      Some(sf) -> map.get(sf.header.tensors, name)
+    }
+  }
+
+## Sum of raw payload byte lengths across all indexed tensors in `s`.
+pub fn total_tensor_bytes(s: ShardedSafe) -> Int = {
+  var total = 0
+  for name in s.names {
+    match tensor_info(s, name) {
+      Some(info) -> { total = total + tensor_byte_len(info) }
+      None -> ()
+    }
+  }
+  total
+}
+
+## Stream a checked byte slice `[byte_offset, byte_offset + byte_len)` of tensor
+## `name` directly from its owning shard via one `io.read_range` call.
+pub fn read_tensor_chunk(
+  s: ShardedSafe,
+  name: String,
+  byte_offset: Int,
+  byte_len: Int
+) -> Result[Bytes, SafeError] !Fs =
+  match map.get(s.tensor_to_shard, name) {
+    None -> Err(make_error(TensorNotFound(name), "tensor '${name}' not found in checkpoint"))
+    Some(fname) -> match map.get(s.shards, fname) {
+      None -> Err(make_error(InvalidHeaderStructure("missing shard"), "shard '${fname}' not loaded"))
+      Some(sf) -> file_read_tensor_chunk(sf, name, byte_offset, byte_len)
+    }
+  }
+
+## Read the entire raw little-endian payload of tensor `name` from its shard.
+pub fn read_tensor_bytes(s: ShardedSafe, name: String) -> Result[Bytes, SafeError] !Fs =
+  match tensor_info(s, name) {
+    None -> Err(make_error(TensorNotFound(name), "tensor '${name}' not found in checkpoint"))
+    Some(info) -> read_tensor_chunk(s, name, 0, tensor_byte_len(info))
+  }
+
+## Read a streaming chunk `[local_byte_offset, local_byte_offset + byte_len)`
+## within rank's contiguous ColumnParallel (`1 / world_size`) partition of
+## `name`, never reading bytes belonging to peer ranks.
+pub fn read_row_shard_chunk(
+  s: ShardedSafe,
+  name: String,
+  rank: Int,
+  world_size: Int,
+  local_byte_offset: Int,
+  byte_len: Int
+) -> Result[Bytes, SafeError] !Fs = {
+  if world_size <= 0 || rank < 0 || rank >= world_size {
+    return Err(make_error(
+      InvalidHeaderStructure("bad rank"),
+      "invalid rank ${rank} for world_size ${world_size}"
+    ))
+  }
+  let info = match tensor_info(s, name) {
+    Some(i) -> i
+    None -> return Err(make_error(TensorNotFound(name), "tensor '${name}' not found"))
+  }
+  let tlen = tensor_byte_len(info)
+  if tlen % world_size != 0 {
+    return Err(make_error(
+      ChunkOutOfRange(name, local_byte_offset, byte_len, tlen),
+      "tensor '${name}' byte length ${tlen} is not divisible by world_size ${world_size}"
+    ))
+  }
+  let shard_bytes = tlen / world_size
+  if local_byte_offset < 0 || byte_len < 0 || local_byte_offset > shard_bytes || byte_len > shard_bytes - local_byte_offset {
+    return Err(make_error(
+      ChunkOutOfRange(name, local_byte_offset, byte_len, shard_bytes),
+      "rank ${rank} slice [${local_byte_offset}, +${byte_len}) out of range for shard size ${shard_bytes}"
+    ))
+  }
+  read_tensor_chunk(s, name, rank * shard_bytes + local_byte_offset, byte_len)
+}
+
+## Read ONLY rank's `[cols / world_size]` column slice of row `row_idx` from a
+## 2D row-major `[rows, cols]` RowParallel weight tensor `name` using a single
+## targeted `io.read_range` call.
+pub fn read_col_shard_row(
+  s: ShardedSafe,
+  name: String,
+  rank: Int,
+  world_size: Int,
+  row_idx: Int
+) -> Result[Bytes, SafeError] !Fs = {
+  if world_size <= 0 || rank < 0 || rank >= world_size {
+    return Err(make_error(
+      InvalidHeaderStructure("bad rank"),
+      "invalid rank ${rank} for world_size ${world_size}"
+    ))
+  }
+  let info = match tensor_info(s, name) {
+    Some(i) -> i
+    None -> return Err(make_error(TensorNotFound(name), "tensor '${name}' not found"))
+  }
+  if len(info.shape) != 2 {
+    return Err(make_error(
+      InvalidHeaderStructure("expected 2D tensor"),
+      "read_col_shard_row requires 2D tensor, got rank ${len(info.shape)} for '${name}'"
+    ))
+  }
+  let rows = info.shape[0]
+  let cols = info.shape[1]
+  if row_idx < 0 || row_idx >= rows || cols % world_size != 0 {
+    return Err(make_error(
+      ChunkOutOfRange(name, row_idx, cols, rows),
+      "row ${row_idx} or cols ${cols} invalid for shape [${rows}, ${cols}] world_size ${world_size}"
+    ))
+  }
+  let eb = dtype.dtype_byte_size(info.dtype)
+  let row_bytes = cols * eb
+  let cols_loc = cols / world_size
+  let loc_bytes = cols_loc * eb
+  let byte_off = row_idx * row_bytes + rank * loc_bytes
+  read_tensor_chunk(s, name, byte_off, loc_bytes)
+}
+
+# ---- sharded checkpoint tests ----
+
+fn must_sharded[T](r: Result[T, SafeError]) -> T =
+  match r {
+    Ok(v) -> v
+    Err(e) -> panic("unexpected SafeError: " ++ error_text(e))
+  }
+
+fn make_seq_bytes(n: Int, base: Int) -> Bytes = {
+  var b = bytes.buf()
+  var i = 0
+  while i < n {
+    b = bytes.put(b, (base + i) & 0xFF)
+    i = i + 1
+  }
+  bytes.freeze(b)
+}
+
+test "sharded open_checkpoint reads multi-shard HF index, single-file fallback, and rank-sliced reads" {
+  with_fs_real(() => {
+    let base_dir = match io.temp_dir("", "dawn_st_sharded_") {
+      Ok(d) -> d
+      Err(e) -> panic(e.message)
+    }
+    let multi_dir = base_dir ++ "/dawn_st_sharded_test"
+    let single_dir = base_dir ++ "/dawn_st_single_test"
+    let _ = io.mkdirs(multi_dir)
+    let _ = io.mkdirs(single_dir)
+
+    # Shard 1: 4x8 BF16 (64 bytes)
+    let w1_bytes = make_seq_bytes(64, 10)
+    let t1 = TensorData { name = "layer0.q", dtype = dtype.BF16, shape = [4, 8], data = w1_bytes }
+    # Shard 2: 4x8 BF16 (64 bytes) + 8 F32 (32 bytes)
+    let w2_bytes = make_seq_bytes(64, 90)
+    let n2_bytes = make_seq_bytes(32, 200)
+    let t2 = TensorData { name = "layer1.o", dtype = dtype.BF16, shape = [4, 8], data = w2_bytes }
+    let t3 = TensorData { name = "norm.w", dtype = dtype.F32, shape = [8], data = n2_bytes }
+
+    let s1 = "model-00001-of-00002.safetensors"
+    let s2 = "model-00002-of-00002.safetensors"
+    must_sharded(write_file(multi_dir ++ "/" ++ s1, [t1], map.empty()))
+    must_sharded(write_file(multi_dir ++ "/" ++ s2, [t2, t3], map.empty()))
+    let idx_json = "{\"metadata\":{\"total_size\":160},\"weight_map\":{\"layer0.q\":\"" ++ s1 ++ "\",\"layer1.o\":\"" ++ s2 ++ "\",\"norm.w\":\"" ++ s2 ++ "\"}}"
+    match io.write_file(multi_dir ++ "/model.safetensors.index.json", idx_json) {
+      Ok(_) -> ()
+      Err(e) -> panic(e.message)
+    }
+
+    let ckpt = must_sharded(open_checkpoint(multi_dir))
+    assert is_sharded(ckpt)
+    assert shard_count(ckpt) == 2
+    assert len(tensor_names(ckpt)) == 3
+    assert total_tensor_bytes(ckpt) == 160
+    assert tensor_shard(ckpt, "layer0.q") == Some(s1)
+    assert tensor_shard(ckpt, "layer1.o") == Some(s2)
+    assert must_sharded(read_tensor_bytes(ckpt, "layer0.q")) == w1_bytes
+    assert must_sharded(read_tensor_bytes(ckpt, "norm.w")) == n2_bytes
+
+    # ColumnParallel rank-sliced read across world_size = 4 (each rank gets 16 bytes)
+    let r2_col = must_sharded(read_row_shard_chunk(ckpt, "layer0.q", 2, 4, 0, 16))
+    assert r2_col == bytes.slice(w1_bytes, 32, 48)
+
+    # RowParallel column-sliced row read: 4x8 BF16 (row=16 bytes), world_size=4 -> 4 bytes/row/rank
+    let r3_row1 = must_sharded(read_col_shard_row(ckpt, "layer1.o", 3, 4, 1))
+    assert r3_row1 == bytes.slice(w2_bytes, 16 + 12, 16 + 16)
+
+    # Single-file fallback
+    must_sharded(write_file(single_dir ++ "/model.safetensors", [t1, t3], map.empty()))
+    let single = must_sharded(open_checkpoint(single_dir))
+    assert not is_sharded(single)
+    assert shard_count(single) == 1
+    assert len(tensor_names(single)) == 2
+    assert must_sharded(read_tensor_bytes(single, "layer0.q")) == w1_bytes
+
+    # Negative controls: path traversal, duplicate keys, empty map, missing tensor in shard
+    match parse_index_json("{\"weight_map\":{\"a\":\"../evil.safetensors\"}}") { Err(_) -> (), Ok(_) -> { assert false } }
+    match parse_index_json("{\"weight_map\":{\"a\":\"s1.safetensors\",\"a\":\"s2.safetensors\"}}") { Err(_) -> (), Ok(_) -> { assert false } }
+    match parse_index_json("{\"weight_map\":{}}") { Err(_) -> (), Ok(_) -> { assert false } }
+    match parse_index_json("{\"metadata\":{\"total_size\":-1},\"weight_map\":{\"a\":\"s1.safetensors\"}}") { Err(_) -> (), Ok(_) -> { assert false } }
+    match read_row_shard_chunk(ckpt, "layer0.q", 4, 4, 0, 16) { Err(_) -> (), Ok(_) -> { assert false } }
+    match read_col_shard_row(ckpt, "norm.w", 0, 2, 0) { Err(_) -> (), Ok(_) -> { assert false } }
+
+    # Missing tensor declared in index must fail closed during open_checkpoint
+    let bad_idx = "{\"weight_map\":{\"layer0.q\":\"" ++ s1 ++ "\",\"ghost.w\":\"" ++ s1 ++ "\"}}"
+    match io.write_file(multi_dir ++ "/model.safetensors.index.json", bad_idx) {
+      Ok(_) -> ()
+      Err(e) -> panic(e.message)
+    }
+    match open_checkpoint(multi_dir) {
+      Err(e) -> { assert e.kind == TensorNotFound("ghost.w") }
+      Ok(_) -> { assert false }
+    }
+
+    # Clean up temp files and directories
+    let _ = io.delete(multi_dir ++ "/" ++ s1)
+    let _ = io.delete(multi_dir ++ "/" ++ s2)
+    let _ = io.delete(multi_dir ++ "/model.safetensors.index.json")
+    let _ = io.delete(single_dir ++ "/model.safetensors")
+    let _ = io.delete(multi_dir)
+    let _ = io.delete(single_dir)
+    let _ = io.delete(base_dir)
+  })
+}

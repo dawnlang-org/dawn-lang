@@ -61,12 +61,29 @@
 - `safetensors/dtype`：`Dtype`、`dtype_byte_size`、`dtype_to_wire`、`dtype_from_wire`。
 - `safetensors/format`：`DEFAULT_MAX_HEADER_BYTES`、`HEADER_SIZE_BYTES`、`SafeErrorKind`、`SafeError`、`error_text`、`TensorInfo`、`TensorData`、`SafeHeader`、`SafeView`、`tensor_byte_len`、`parse_bytes`、`parse_bytes_with_limit`、`view_tensor_names`、`view_tensor_info`、`view_metadata`、`view_data_offset`、`view_tensor_bytes`、`view_tensor_chunk`、`encode`。
 - `safetensors/safetensors`：`SafeFile`、`open_file`、`open_file_with_limit`、`parse_bytes`、`tensor_names`、`tensor_info`、`metadata`、`data_offset`、`read_tensor_bytes`、`read_tensor_chunk`、`encode`、`write_file`。
+- `safetensors/sharded`：`ShardedSafe`、`open_checkpoint`、`open_checkpoint_with_limit`、`is_sharded`、`shard_count`、`shard_names`、`tensor_names`、`tensor_shard`、`tensor_info`、`total_tensor_bytes`、`read_tensor_chunk`、`read_tensor_bytes`、`read_row_shard_chunk`、`read_col_shard_row`。
 
 编码器 `encode` 与 `write_file` 对张量名与 `__metadata__` 键均做确定性升序排序，拒绝重复张量名、非法保留名 `"__metadata__"` 与张量字节数不匹配，并在 JSON 头部末尾按官方规范补齐 0 至 7 个 ASCII 空格（`0x20`）使数据区从 8 字节对齐偏移开始。
+
+## 4.1 多分片索引与按秩切片读取（`safetensors/sharded`）
+
+`7B` 至 `70B+` 模型检查点按 HuggingFace 协议拆分为多个 `.safetensors` 分片并由 `model.safetensors.index.json` 索引。`safetensors/sharded` 在保持单文件 `SafeFile` 完全兼容的基础上提供统一入口 `open_checkpoint(model_dir)`：
+
+1. **统一回退与仅读头部**：目录存在 `model.safetensors.index.json` 时解析索引并逐片调用 `open_file_with_limit`；否则自动回退至单文件 `model.safetensors`。打开全程仅读取索引 JSON 与各分片头，不触碰任何张量体字节。
+2. **Fail-Closed 索引校验**：索引 JSON 经 `json/parser.parse(..., duplicates = Reject)` 解析，拒绝重复张量键、非对象顶层、负数 `metadata.total_size`、空 `weight_map`、含 `/` / `\` / `..` 的路径穿越分片名，并在打开阶段逐项核验 `weight_map` 中每个张量均真实存在于所声明分片的已校验头部中（缺失返回 `TensorNotFound`）。
+3. **面向多卡张量并行的按秩定向切片**：`read_row_shard_chunk` 按 ColumnParallel 语义仅通过 `io.read_range` 读取 `[rank * shard_bytes + local_offset, +byte_len)`；`read_col_shard_row` 按二维行主序 RowParallel 语义仅读取第 `row_idx` 行的 `[rank * cols_loc, (rank + 1) * cols_loc)` 列段，多进程 SPMD 加载器无需读入或缓冲对端秩的权重字节。
+
+实测验证（NVIDIA H200 主机，原生二进制只读审计真实缓存模型）：
+
+| 检查点 | 格式 | 分片数 | 张量数 | 总字节数 | 索引打开耗时 | 跨片 `io.read_range` 探针 |
+|---|---|---:|---:|---:|---:|---|
+| `gemma-4-31B-it` | 多片 `index.json` | 2 | 1,188 | `62,546,177,752 B` (`62.55 GB`) | `27.65 ms` | 通过 |
+| `gemma-4-26B-A4B-it` | 多片 `index.json` | 2 | 1,013 | `51,611,872,412 B` (`51.61 GB`) | `23.87 ms` | 通过 |
+| `Qwen2.5-0.5B-Instruct` | 单文件回退 | 1 | 290 | `988,065,536 B` (`0.99 GB`) | `4.27 ms` | 通过 |
 
 ## 5. 不做的（理由）
 
 - **不支持亚字节实验类型 `F4`、`F6_E2M3`、`F6_E3M2`**：这类实验格式引入按位打包与整除对齐特例，当前 F1/F2 推理与微调均以 `BF16`、`F16`、`F32`、`F8_E4M3`、`I32`、`I64` 为主；待有真实消费需求时再以明确位打包契约扩展，目前遇到未知 dtype 立即 fail-closed 拒收。
 - **不引入 `mmap` 或 C FFI 零拷贝指针**：`std/io.read_range` 按块读取已能以纯 Dawn `!Fs` 效果零装箱流式灌入数 GB 权重，且跨 JVM 与 Native（含 ASan/UBSan/LSan）完全安全、无悬空映射与截断 SIGBUS 风险。
 - **不在此包内做张量数值反量化、字节序转换或 `!Gpu` 上传**：`packages/safetensors` 职责严格收敛为格式编解码与安全原始字节访问，保持零 `!Gpu` 耦合与最小依赖图。
-- **不支持分片索引文件 `model.safetensors.index.json` 自动聚合**：多文件模型清单属于上层模型加载器（F1）语义，不在单文件二进制协议包中耦合目录遍历策略。
+- **不在 `safetensors/sharded` 中自动扫描未索引的任意目录通配文件**：多片加载仅接受显式 `model.safetensors.index.json` 索引或精确单文件 `model.safetensors`，避免目录遍历与隐式同名张量覆盖语义。

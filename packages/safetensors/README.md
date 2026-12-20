@@ -13,5 +13,6 @@ Pure Dawn Safetensors v1 binary reader and writer with streaming range reads ove
 | `safetensors/dtype` | `Dtype` enum covering all Safetensors v1 element formats, wire-name parsing/formatting, and exact element byte width |
 | `safetensors/format` | Pure in-memory Safetensors v1 header parser, strict interval/shape validator, `SafeHeader` / `TensorMeta` / `SafeError` types, and deterministic binary writer |
 | `safetensors/safetensors` | Streaming `!Fs` file handle (`SafeFile`), header-only `open_file`, range-checked `read_tensor_bytes` / `read_tensor_chunk`, and `write_file` |
+| `safetensors/sharded` | Unified multi-shard HuggingFace `model.safetensors.index.json` and single-file `model.safetensors` handle (`ShardedSafe`), strict index/path validation, and rank-sliced `read_row_shard_chunk` / `read_col_shard_row` streaming reads |
 
 Changes between versions: [CHANGELOG.md](CHANGELOG.md).
