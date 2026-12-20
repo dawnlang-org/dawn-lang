@@ -25,6 +25,7 @@
   3. `web/reactor_client`（`packages/web/src/reactor_client.dawn`）：
      - 支持 `TcpEndpoint(host, port)` 与 `UnixEndpoint(path)`、`ClientRequest`、`ClientResponse`、`ClientConfig`（`connect_timeout_ms`、`read_timeout_ms`、`total_timeout_ms`、`max_head_bytes`、`max_body_bytes`、`keep_alive`）。
      - 提供一次性请求 `request`、分块回调消费 `request_stream_chunks`、SSE 逐事件回调消费 `request_sse`（回调返回 `false` 立即早停并关闭连接）。
+     - 对称补齐拉式流式消费与 `FileSpan` 零整包缓冲分块上传：`ClientBody`（`ClientBodyBytes` / `ClientBodyFileSpan(path, offset, length)`，发请求头前经 `std/io.file_size` 校验范围并按 64 KiB `std/io.read_range` 增量写出）、`ClientResponseHead` 与不透明 `ClientBodyReader`（`client_body_next`、`client_body_done`、`client_body_close`），提供单次与 `bracket` 守护入口（`request_body`、`request_file`、`request_stream_open_body`、`request_stream_open`、`with_client_stream_body`、`with_client_stream`）以及连接池复用入口（`pool_request_body`、`pool_request_file`、`with_pool_stream_body`、`with_pool_stream`；消费完整 chunked trailer 后才归还 Keep-Alive 连接，早停或异常时由 `bracket` 关闭连接零 FD 泄漏）。
      - 基于代数效果 `ClientPool` 与 handler 局部状态 + `bracket` 排空守卫提供 `with_client_pool` / `pool_request` / `pool_stats`，支持按端点复用 Keep-Alive 空闲连接、陈旧连接 EOF 单次自动重试，并在正常返回、panic 或 `with_timeout` `discard(k)` 取消时自动关闭所有池内套接字。
 
 ## 3. 端到端压测与互通实测
@@ -40,7 +41,8 @@
 
 - **系统 `curl -N -sS -i` 逐帧 SSE 互通验证**：服务端按每 120 ms 间隔发送 `: heartbeat` 与 5 条具名 SSE 事件（`tok-0` 至 `tok-4`），`curl -N` 实测返回头含 `Content-Type: text/event-stream; charset=utf-8`、`Cache-Control: no-cache`、`X-Accel-Buffering: no` 与 `Transfer-Encoding: chunked`，逐帧到达时间分别为 `4.5 ms`、`125.0 ms`、`245.3 ms`、`365.5 ms`、`485.5 ms`（首尾跨度 `481.0 ms`，证实逐帧即时刷新、零整包缓冲）。
 - **客户端中途断连槽位回收验证**：在 `max_connections = 2` 的服务端上连续执行 4 次 `curl -N --max-time 0.22` 中途断连，随后立即访问 `/health` 返回 `200 ok`，服务端进程 `/proc/<pid>/fd` 精确保持 `7 -> 7`，证实断连后连接纤程立即终止并归还 `max_connections` 槽位与套接字。
-- **全套测试与内存安全门禁**：`packages/web` 在原生后端（121/121）、JVM 后端（121/121）及原生 ASan+UBSan+LSan（121/121，零错误零内存泄漏）全部通过；`web-exchange-contract`（78/78 夹具 + 13/13 负控 + 256 MiB 流式内存上限）与 `pub-doc-check`（19/19）全绿。
+- **全套测试与内存安全门禁**：`packages/web` 在原生后端（127/127）、JVM 后端（127/127）及原生 ASan+UBSan+LSan（127/127，零错误零内存泄漏）全部通过；`web-exchange-contract`（78/78 夹具 + 13/13 负控 + 256 MiB 流式内存上限）与 `pub-doc-check` 全绿。
+- **4 MiB `ClientBodyFileSpan` 上传与 4 MiB chunked 拉式流式下载往返实测**（单进程原生 `-O2`，非零偏移 7,777 切片上传 4 MiB + 32/64 KiB 分块回显拉读，5 轮 `with_pool_stream_body`）：单轮往返墙钟 `39.4` 至 `44.2 ms`，中位数 **`41.2 ms`**（双向合计 **`194.2 MiB/s`**，单向 **`97.1 MiB/s`**），连接池 4 hits / 1 miss / 1 idle，稳态 `VmRSS` **`7.0 MiB`**，SHA-256 逐字节一致，早停自动关闭连接不回池。
 
 ## 4. 不做的（理由）
 
