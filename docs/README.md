@@ -467,3 +467,4 @@ GitHub URL——那套实现不在 main。
 - [GPU N19：FP8（`F8E4M3FN`）GQA / Causal FlashAttention（`sm_90` + `sm_100`）](gpu-n19-fp8-flash-attn-design.md)
 - [GPU N20：持久化块调度（Persistent Tile Scheduling）、Group-M L2 Swizzle 与 EntryHints 性能跃迁](gpu-n20-persistent-tuning-design.md)
 - [`std/gpu` 非阻塞 CUDA Stream、CUDA Graph 捕获与多卡 Primary Context 原语设计](gpu-stream-graph-design.md)
+- [`packages/nccl` 零硬依赖 NCCL 2.x 集合通信与点对点通信包设计](pkg-nccl-design.md)
