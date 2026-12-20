@@ -53,8 +53,46 @@ Recoverable errors use `ForeignError.kind`: `sqlite.no_library`, `no_symbol`,
 `version`, `invalid_handle`, `embedded_nul`, `range`, `statement_state`,
 `empty_sql`, `multiple_statements`, `parameter_count`, `column_count`,
 `invalid_utf8`, `busy`, `locked`, `readonly`, `cant_open`, `constraint`,
-`no_memory`, `extension`, `nested_transaction`, and generic `error`, all with
-the `sqlite.` prefix. SQLite messages are copied before cleanup.
+`no_memory`, `extension`, `nested_transaction`, `type_mismatch`, `no_rows`,
+`too_many_rows`, and generic `error`, all with the `sqlite.` prefix. SQLite
+messages are copied before cleanup.
+
+## Typed Row Decoding and Parameter Binding (`sqlite/codec`)
+
+Use `sqlite/codec` for zero-macro, type-safe mapping between SQLite rows and
+`derive Product` records. `FromSql` and `ToSql` cover `Int`, `Float`, `Bool`
+(stored as `0`/`1` integers), `String`, `Bytes` (stored losslessly as canonical
+lowercase hex text), and `Option[T]` (mapping SQL `NULL` to `None`).
+`FromRowList` and `ToParamsList` recurse over prelude `HNil`/`HCons`, while
+`RowDecode[R]: Product[R]`, `RowEncode[R]: Product[R]`, and
+`RowCodec[R]: RowDecode[R] + RowEncode[R]` compose via static supertrait
+entailment.
+
+```dawn
+use sqlite/sqlite
+use sqlite/codec
+
+type User = { id: Int, name: String, active: Bool, bio: Option[String] } derive Product
+
+impl codec.RowDecode[User] {
+  fn row_cols(p: codec.Proxy[User]) -> List[sqlite.Col] =
+    codec.product_cols(p, r => to_product(r))
+  fn row_sample(p: codec.Proxy[User]) -> User =
+    codec.product_sample(p, r => to_product(r), repr => from_product(repr))
+  fn decode_row_values(values: List[sqlite.Value]) -> Result[User, ForeignError] =
+    codec.decode_product_row(values, r => to_product(r), repr => from_product(repr))
+}
+impl codec.RowEncode[User] {
+  fn encode_row_values(row: User) -> List[sqlite.Value] =
+    codec.to_params_list(to_product(row))
+}
+impl codec.RowCodec[User] { }
+```
+
+With those impls in place, call `codec.bind_record(user)` to build bind
+parameters and `codec.query_as`, `codec.query_one_as`, `codec.query_opt_as`, or
+`codec.decode_row` to decode rows with compiler-derived field names attached to
+`sqlite.column_count` and `sqlite.type_mismatch` diagnostics.
 
 
 Run `scripts/sqlite-contract/run.sh --native` for engine, ownership, transaction
