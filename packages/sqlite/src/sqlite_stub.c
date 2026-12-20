@@ -1,6 +1,8 @@
 /* Keep SQLite outside the compiler and the Dawn allocator. The table stores
  * only C resources, never borrowed Dawn values. Positive tokens are never reused;
  * deleting the final entry leaves no global root hiding a leaked SQLite object.
+ * One-time library loading uses pthread_once; handle tables are thread-local so
+ * share-nothing std/domain threads stay isolated with zero single-thread locks.
  * Production resolves one system soname; fixtures interpose the loader externally. */
 #include "dawn_ffi.h"
 DAWN_FFI_REQUIRE(1);
@@ -12,6 +14,7 @@ static dawn_adt *unsupported(void) {
 #else
 #include <dlfcn.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include "sqlite_api.h"
 
@@ -19,28 +22,27 @@ static struct sqlite_api api;
 static void *library;
 static const char *loader_kind;
 static const char *loader_message;
+static pthread_once_t load_once = PTHREAD_ONCE_INIT;
 
-static dawn_adt *load_api(void) {
-  if (library) return NULL;
-  if (loader_kind) return dawn_ffi_err(loader_kind, loader_message);
+static void load_api_once(void) {
   void *lib = dlopen("libsqlite3.so.0", RTLD_NOW | RTLD_LOCAL);
   if (!lib) {
     loader_kind = "sqlite.no_library";
     loader_message = "cannot load libsqlite3.so.0";
-    return dawn_ffi_err(loader_kind, loader_message);
+    return;
   }
 #define RESOLVE(field) do { \
   *(void **)(&api.field) = dlsym(lib, "sqlite3_" #field); \
   if (!api.field) { loader_kind = "sqlite.no_symbol"; \
     loader_message = "missing sqlite3_" #field; dlclose(lib); \
-    memset(&api, 0, sizeof(api)); return dawn_ffi_err(loader_kind, loader_message); } \
+    memset(&api, 0, sizeof(api)); return; } \
 } while (0)
   RESOLVE(open_v2); RESOLVE(close); RESOLVE(prepare_v2); RESOLVE(finalize);
   RESOLVE(errmsg); RESOLVE(extended_errcode); RESOLVE(libversion_number);
   if (api.libversion_number() < 3035005) {
     dlclose(lib); memset(&api, 0, sizeof(api));
     loader_kind = "sqlite.version"; loader_message = "SQLite 3.35.5 or newer is required";
-    return dawn_ffi_err(loader_kind, loader_message);
+    return;
   }
   RESOLVE(bind_parameter_count); RESOLVE(bind_int64); RESOLVE(bind_double);
   RESOLVE(bind_text); RESOLVE(bind_null); RESOLVE(step); RESOLVE(column_count);
@@ -49,7 +51,14 @@ static dawn_adt *load_api(void) {
   RESOLVE(last_insert_rowid); RESOLVE(get_autocommit); RESOLVE(busy_timeout);
   RESOLVE(db_config); RESOLVE(load_extension); RESOLVE(free);
   library = lib;
-  return NULL;
+#undef RESOLVE
+}
+
+static dawn_adt *load_api(void) {
+  pthread_once(&load_once, load_api_once);
+  if (library) return NULL;
+  return dawn_ffi_err(loader_kind ? loader_kind : "sqlite.no_library",
+                      loader_message ? loader_message : "cannot load libsqlite3.so.0");
 }
 
 struct handle {
@@ -58,8 +67,8 @@ struct handle {
   union { sqlite3 *db; sqlite3_stmt *stmt; } ptr;
   struct handle *next;
 };
-static struct handle *handles;
-static int64_t next_token = 1;
+static _Thread_local struct handle *handles;
+static _Thread_local int64_t next_token = 1;
 
 static struct handle *find_handle(int64_t token, int kind) {
   for (struct handle *h = handles; h; h = h->next)
