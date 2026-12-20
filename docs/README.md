@@ -67,6 +67,8 @@ Playground 补全生成入口：[play-ui-builtins-design.md](play-ui-builtins-de
 
 原生 `ctl` 轻量用户态纤程运行时设计：[fiber-runtime-design.md](fiber-runtime-design.md)。
 
+原生 `ctl` 纤程虚拟栈分级与可配上限设计：[ctl-fiber-stack-size-design.md](ctl-fiber-stack-size-design.md)。
+
 原生非阻塞 `epoll` 反应堆与 `std/net` 设计：[reactor-net-design.md](reactor-net-design.md)。
 
 `std/net` DNS 解析与 Linux `signalfd` 优雅停机信号设计：[net-dns-and-signal-design.md](net-dns-and-signal-design.md)。
