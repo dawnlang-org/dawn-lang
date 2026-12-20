@@ -13,5 +13,6 @@ Declarative GPU autotuner and dual-layer content-addressed disk cache for Tile I
 | `tileauto/config` | `TileConfig`, `DeviceCaps`, `OpKind`, `GuardrailPolicy`, Tile IR hint conversions, persistent grid alignment, preset candidate spaces, and the four empirical N20 hardware guardrails |
 | `tileauto/cache` | Dual-layer content-addressed disk cache (`cubin_key` / `tune_key`), strict duplicate-key-rejecting JSON parsing, same-directory `temp_file` + `rename` atomic publication, and corruption recovery |
 | `tileauto/engine` | `TileAutoHost` effect, `TunePolicy` / `TuneMode`, and the three-stage pipeline (Stage 1 resource hard-kill on `local_size_bytes > max_local_bytes` or `shared_size_bytes > max_smem_bytes`, Stage 2 single-launch safety breaker, Stage 3 cold-L2 multi-round median selection with resource tie-breaking) |
+| `tileauto/cuda_host` | Opt-in live CUDA Driver `TileAutoHost` adapter over `std/gpu` (`device_info`, `kernel_attrs`, `time_gpu_ms`, `with_gpu_real`), `tileir/asm.assemble`, a pure-Dawn `>= 256 MiB` `l2_flush` kernel, `autotune_cuda`, and turnkey `run_bf16_gemm_autotune` |
 
 Changes between versions: [CHANGELOG.md](CHANGELOG.md).
