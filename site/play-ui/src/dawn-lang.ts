@@ -27,8 +27,8 @@ import type { EditorView } from '@codemirror/view'
 
 const KEYWORDS = new Set([
   'fn', 'let', 'var', 'type', 'const', 'use', 'java', 'pub', 'match', 'if',
-  'else', 'for', 'in', 'while', 'return', 'comptime', 'test', 'assert', 'not', 'derive',
-  'trait', 'impl', 'effect', 'alias', 'break', 'continue',
+  'else', 'for', 'in', 'while', 'with', 'return', 'comptime', 'test', 'assert', 'not',
+  'derive', 'trait', 'impl', 'effect', 'handle', 'opaque', 'alias', 'break', 'continue',
 ])
 
 // Custom tags for the two classes the standard set doesn't cover cleanly: the
@@ -80,6 +80,8 @@ interface State {
   contexts: Context[]
   // the previous significant token was `fn`, so the next identifier is a def name
   afterFn: boolean
+  // the previous significant token was contextual `extern` in `extern c "..."`
+  afterExtern: boolean
   usePhase: UsePhase
 }
 
@@ -134,15 +136,24 @@ function scanStringBody(stream: any, closer: string, raw: boolean): boolean {
 
 export const dawnMode = StreamLanguage.define<State>({
   name: 'dawn',
-  startState: () => ({ contexts: [], afterFn: false, usePhase: 'idle' }),
-  copyState: state => ({ contexts: state.contexts.map(frame => ({ ...frame })), afterFn: state.afterFn, usePhase: state.usePhase }),
+  startState: () => ({ contexts: [], afterFn: false, afterExtern: false, usePhase: 'idle' }),
+  copyState: state => ({
+    contexts: state.contexts.map(frame => ({ ...frame })),
+    afterFn: state.afterFn,
+    afterExtern: state.afterExtern,
+    usePhase: state.usePhase,
+  }),
   blankLine(state) {
+    state.afterExtern = false
     state.usePhase = useNewline(state.usePhase)
     const top = state.contexts[state.contexts.length - 1]
     if (top?.kind === 'string' && top.closer === '"') state.contexts.pop()
   },
   token(stream, state) {
-    if (stream.sol()) state.usePhase = useNewline(state.usePhase)
+    if (stream.sol()) {
+      state.afterExtern = false
+      state.usePhase = useNewline(state.usePhase)
+    }
     // An unfinished ordinary string stops at the line boundary. Do not pop
     // an enclosing string while a multi-line interpolation is still code.
     let context = state.contexts[state.contexts.length - 1]
@@ -164,7 +175,9 @@ export const dawnMode = StreamLanguage.define<State>({
 
     if (stream.eatSpace()) return null
     const wasAfterFn = state.afterFn
+    const wasAfterExtern = state.afterExtern
     state.afterFn = false
+    state.afterExtern = false
 
     const ch = stream.peek() as string
 
@@ -222,15 +235,37 @@ export const dawnMode = StreamLanguage.define<State>({
       return 'number'
     }
 
+    // effect row atoms (`!io`, `!Ask`, `!T.E`, `!dep.Ask`) and `!` opening
+    // `!(...)` / `!()` (excluding postfix unwrap calls like `opt!()`).
+    if (ch === '!') {
+      if (stream.match(/^![A-Za-z_][A-Za-z0-9_]*(?:\.[A-Z][A-Za-z0-9_]*)?/)) {
+        state.usePhase = 'idle'
+        return 'keyword'
+      }
+      if (stream.string[stream.pos + 1] === '(' &&
+          (stream.pos === 0 || /[\s=,>]/.test(stream.string[stream.pos - 1]))) {
+        stream.next()
+        state.usePhase = 'idle'
+        return 'keyword'
+      }
+    }
+
     // identifier / keyword / type / definition name
     if (isIdentStart(ch)) {
       const start = stream.pos
       stream.next()
       while (isIdentChar(stream.peek() ?? '')) stream.next()
       const word = stream.string.slice(start, stream.pos)
+      const tail = stream.string.slice(stream.pos)
+      const isExtern = word === 'extern' && /^\s+c\s+"/.test(tail)
+      const isExternC = wasAfterExtern && word === 'c' && /^\s*"/.test(tail)
       const rename = word === 'as' && (state.usePhase === 'pathEnd' || state.usePhase === 'itemEnd')
       state.usePhase = context ? 'idle' : useToken(state.usePhase, word, !IMPORT_RESERVED.has(word))
-      if (rename || KEYWORDS.has(word)) {
+      if (isExtern) {
+        state.afterExtern = true
+        return 'keyword'
+      }
+      if (isExternC || rename || KEYWORDS.has(word)) {
         if (word === 'fn') state.afterFn = true
         return 'keyword'
       }
@@ -351,7 +386,7 @@ export function lexContext(text: string, pos: number): 'code' | 'comment' | 'str
 // `skipFrom` is the start of the word being typed, which would otherwise
 // offer itself as its own completion.
 function docDecls(doc: string, skipFrom: number) {
-  const re = /\b(?:fn|let|var|const|type)\s+([A-Za-z_]\w*)|\|\s*([A-Z]\w*)/g
+  const re = /\b(?:fn|let|var|const|type|alias|trait|effect)\s+([A-Za-z_]\w*)|\|\s*([A-Z]\w*)/g
   const seen = new Set<string>()
   const out: { label: string; type: string; boost: number }[] = []
   let m: RegExpExecArray | null

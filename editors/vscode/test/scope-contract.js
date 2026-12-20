@@ -97,41 +97,70 @@ function compilerOperators() {
     add(kind, spelling);
   }
 
-  const twoStart = lexerSource.indexOf("fn two_kind(");
-  const twoEnd = lexerSource.indexOf("fn one_kind(", twoStart);
-  assert.notEqual(twoStart, -1, "two-character operator table is missing");
-  assert.notEqual(twoEnd, -1, "two-character operator table has no end anchor");
-  const twoBody = lexerSource.slice(twoStart, twoEnd);
-  let twoEntries = 0;
-  for (const match of twoBody.matchAll(
-    /(?:if|else if) c == '(.)' && c1 == '(.)' \{ Some\(\(([A-Z]+), "([^"]*)"\)\) \}/g
+  const singleStart = lexerSource.indexOf("fn single_punct_tok(");
+  const singleEnd = lexerSource.indexOf("fn lex_multi_punct(", singleStart);
+  assert.notEqual(singleStart, -1, "single-character operator table is missing");
+  assert.notEqual(singleEnd, -1, "multi-character operator table is missing");
+  const singleBody = lexerSource.slice(singleStart, singleEnd);
+  let singleEntries = 0;
+  for (const match of singleBody.matchAll(
+    /^\s*(\d+)\s*->\s*tok\(([A-Z]+),\s*"([^"]*)"/gm
   )) {
-    addTableEntry(match[3], match[1] + match[2], match[4]);
-    twoEntries += 1;
+    const ch = String.fromCharCode(Number(match[1]));
+    addTableEntry(match[2], ch, match[3]);
+    singleEntries += 1;
   }
 
-  const oneStart = twoEnd;
-  const oneEnd = lexerSource.indexOf("fn lex_symbol(", oneStart);
-  assert.notEqual(oneEnd, -1, "one-character operator table has no end anchor");
-  const oneBody = lexerSource.slice(oneStart, oneEnd);
-  let oneEntries = 0;
-  for (const match of oneBody.matchAll(
-    /^\s*'(.)' -> Some\(\(([A-Z]+), "([^"]*)"\)\)\s*$/gm
-  )) {
-    addTableEntry(match[2], match[1], match[3]);
-    oneEntries += 1;
+  const multiStart = singleEnd;
+  const multiEnd = lexerSource.indexOf("fn lex_symbol_slow(", multiStart);
+  assert.notEqual(multiEnd, -1, "multi-character operator table has no end anchor");
+  const multiBody = lexerSource.slice(multiStart, multiEnd);
+  let multiEntries = 0;
+  const armMatches = [...multiBody.matchAll(/^ {4}(\d+)\s*->\s*$/gm)];
+  assert.ok(armMatches.length > 0, "the multi-character operator table matched no arms");
+  for (let index = 0; index < armMatches.length; index += 1) {
+    const b0 = String.fromCharCode(Number(armMatches[index][1]));
+    const armStart = armMatches[index].index + armMatches[index][0].length;
+    const armEnd = index + 1 < armMatches.length ? armMatches[index + 1].index : multiBody.length;
+    const armBody = multiBody.slice(armStart, armEnd);
+    const lines = armBody.split("\n");
+    let b1 = null;
+    let b2 = null;
+    for (const line of lines) {
+      const mB1 = line.match(/^\s*(?:\}\s*else\s+)?if b1 == (\d+)\s*\{/);
+      if (mB1) {
+        b1 = String.fromCharCode(Number(mB1[1]));
+        b2 = null;
+        continue;
+      }
+      const mB2 = line.match(/bytes\.at\(s\.raw, at_bi \+ 2\) == (\d+)\s*\{/);
+      if (mB2) {
+        b2 = String.fromCharCode(Number(mB2[1]));
+        continue;
+      }
+      if (/^\s*\}\s*else\s*\{/.test(line)) {
+        if (b2 !== null) {
+          b2 = null;
+        } else {
+          b1 = null;
+        }
+        continue;
+      }
+      const mTok = line.match(/tok\(([A-Z]+),\s*"([^"]*)"/);
+      if (mTok && mTok[1] !== "EOF") {
+        const expectedChars = b0 + (b1 || "") + (b2 || "");
+        addTableEntry(mTok[1], expectedChars, mTok[2]);
+        multiEntries += 1;
+      }
+    }
   }
 
   // Both tables are read out of source text, so the shape they are written in
   // is this scraper's input. A table that matched nothing used to surface as
   // "every operator lacks a spelling" several assertions later, which is how a
   // batch that only rewrote the tables read as a broken grammar.
-  assert.ok(twoEntries > 0, "the two-character operator table matched no entries");
-  assert.ok(oneEntries > 0, "the one-character operator table matched no entries");
-
-  const unsignedShift = lexerSource.match(/tok\(USHR,\s*"([^"]+)"/);
-  assert.ok(unsignedShift, "USHR spelling is missing");
-  add("USHR", unsignedShift[1]);
+  assert.ok(singleEntries > 0, "the single-character operator table matched no entries");
+  assert.ok(multiEntries > 0, "the multi-character operator table matched no entries");
 
   const missing = operatorKinds.filter(kind => !mappings.has(kind));
   assert.deepEqual(missing, [], `operator TokKinds lack lexer spellings: ${missing.join(", ")}`);
