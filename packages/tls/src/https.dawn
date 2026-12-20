@@ -1,0 +1,755 @@
+# Cooperative non-blocking HTTPS/1.1 client over tls and web/* types.
+#
+# Why this module lives in packages/tls instead of packages/web: packages/web
+# stays 100% pure Dawn (zero C FFI) so JVM, WASI, and native programs share it
+# without native shims. This module depends on packages/web to reuse
+# ClientRequest, ClientResponse, ClientConfig, SseEvent, and SseParser over
+# TlsStream inside std/net.with_reactor.
+
+use std/bytes
+use std/map
+use std/str
+use std/net.{
+  Fiber,
+  Timer,
+  Net,
+  with_reactor,
+  with_timeout,
+  fiber_spawn,
+  fiber_join,
+  net_tcp_listen,
+  net_tcp_local_port,
+  net_tcp_accept,
+  net_tcp_connect,
+  net_close_stream,
+  net_close_listener,
+}
+use web/reactor_client.{
+  ClientRequest,
+  ClientResponse,
+  ClientConfig,
+  default_client_config,
+  client_request,
+  client_get,
+  with_client_header,
+  client_header,
+  client_body_text,
+}
+use web/sse.{SseEvent, SseParser, sse_parser_new, sse_parser_feed, sse_parser_finish}
+use tls.{
+  TlsClientConfig,
+  TlsServerConfig,
+  TlsStream,
+  default_client_config as default_tls_client_config,
+  pem_server_config,
+  tls_openssl_version,
+  tls_connect,
+  tls_accept,
+  tls_read,
+  tls_write_all,
+  tls_shutdown,
+  tls_close,
+  generate_self_signed_pem,
+}
+
+# ---- Public configuration ----
+
+## Combined HTTP/1.1 timeout/limit settings and TLS client configuration for
+## [https_request], [https_get], and [https_stream_sse].
+pub type HttpsConfig = {
+  client: ClientConfig,
+  tls: TlsClientConfig,
+}
+
+## Default [HttpsConfig]: [default_client_config] paired with
+## [default_tls_client_config] (strict certificate and hostname verification).
+pub fn default_https_config() -> HttpsConfig =
+  HttpsConfig {
+    client = default_client_config(),
+    tls = default_tls_client_config(),
+  }
+
+# ---- Internal HTTP/1.1 wire helpers ----
+
+fn max_chunk_line() -> Int = 1024
+
+fn http_err(code: String, message: String) -> ForeignError =
+  ForeignError { kind = "tls." ++ code, message = message, cause = None }
+
+fn concat2(a: Bytes, b: Bytes) -> Bytes = {
+  var buf = bytes.buf()
+  buf = bytes.put_bytes(buf, a)
+  buf = bytes.put_bytes(buf, b)
+  bytes.freeze(buf)
+}
+
+fn concat_all(chunks: List[Bytes]) -> Bytes = {
+  var buf = bytes.buf()
+  for c in chunks {
+    buf = bytes.put_bytes(buf, c)
+  }
+  bytes.freeze(buf)
+}
+
+fn has_header_ci(headers: List[(String, String)], target: String) -> Bool = {
+  let lo = str.to_lower(target)
+  for pair in headers {
+    let (k, _) = pair
+    if str.to_lower(k) == lo {
+      return true
+    }
+  }
+  false
+}
+
+fn format_request_bytes(host: String, port: Int, req: ClientRequest) -> Bytes = {
+  var lines: List[String] = ["${req.method} ${req.path} HTTP/1.1"]
+  if not has_header_ci(req.headers, "host") {
+    let host_hdr = if port == 443 { host } else { "${host}:${to_string(port)}" }
+    lines = lines ++ ["Host: ${host_hdr}"]
+  }
+  if not has_header_ci(req.headers, "connection") {
+    lines = lines ++ ["Connection: close"]
+  }
+  if len(req.body) > 0 && not has_header_ci(req.headers, "content-length") {
+    lines = lines ++ ["Content-Length: ${to_string(len(req.body))}"]
+  }
+  for pair in req.headers {
+    let (k, v) = pair
+    lines = lines ++ ["${k}: ${v}"]
+  }
+  let head = bytes.utf8(join(lines, "\r\n") ++ "\r\n\r\n")
+  if len(req.body) == 0 { head } else { concat2(head, req.body) }
+}
+
+fn parse_uint(raw: String) -> Option[Int] = {
+  let t = str.trim(raw)
+  let raw_b = bytes.utf8(t)
+  let n = len(raw_b)
+  if n == 0 {
+    return None
+  }
+  var acc = 0
+  var i = 0
+  while i < n {
+    let b = bytes.at(raw_b, i)
+    if b < 48 || b > 57 {
+      return None
+    }
+    acc = acc * 10 + (b - 48)
+    i = i + 1
+  }
+  Some(acc)
+}
+
+fn parse_chunk_size(line: String) -> Option[Int] = {
+  let head = match str.index_of(line, ";") {
+    Some(i) -> str.slice(line, 0, i)
+    None -> line
+  }
+  let t = str.trim(head)
+  let raw_b = bytes.utf8(t)
+  let n = len(raw_b)
+  if n == 0 || n > 14 {
+    return None
+  }
+  var acc = 0
+  var i = 0
+  while i < n {
+    let b = bytes.at(raw_b, i)
+    let d = if b >= 48 && b <= 57 {
+      b - 48
+    } else if b >= 65 && b <= 70 {
+      b - 55
+    } else if b >= 97 && b <= 102 {
+      b - 87
+    } else {
+      return None
+    }
+    acc = acc * 16 + d
+    i = i + 1
+  }
+  Some(acc)
+}
+
+fn parse_status_line(line: String) -> Result[(Int, String), ForeignError] = {
+  let sp1 = match str.index_of(line, " ") {
+    Some(i) -> i
+    None -> return Err(http_err("http_error", "malformed HTTP status line"))
+  }
+  let proto = str.slice(line, 0, sp1)
+  if not str.starts_with(proto, "HTTP/1.") {
+    return Err(http_err("http_error", "unsupported HTTP version in status line"))
+  }
+  let rest = str.slice(line, sp1 + 1, len(line))
+  let (code_s, reason) = match str.index_of(rest, " ") {
+    Some(j) -> (str.slice(rest, 0, j), str.slice(rest, j + 1, len(rest)))
+    None -> (rest, "")
+  }
+  if len(code_s) != 3 {
+    return Err(http_err("http_error", "invalid HTTP status code"))
+  }
+  match parse_uint(code_s) {
+    Some(code) -> Ok((code, reason))
+    None -> Err(http_err("http_error", "invalid HTTP status code"))
+  }
+}
+
+fn parse_response_head(
+  head_text: String,
+) -> Result[(Int, String, Map[String, List[String]]), ForeignError] = {
+  let lines = str.split(head_text, "\r\n")
+  if len(lines) == 0 {
+    return Err(http_err("http_error", "empty HTTP response head"))
+  }
+  let (status, reason) = parse_status_line(lines[0])?
+  var headers: Map[String, List[String]] = map.empty()
+  var i = 1
+  while i < len(lines) {
+    let line = lines[i]
+    if line != "" {
+      let colon = match str.index_of(line, ":") {
+        Some(c) -> c
+        None -> return Err(http_err("http_error", "malformed HTTP response header"))
+      }
+      let name = str.to_lower(str.trim(str.slice(line, 0, colon)))
+      let value = str.trim(str.slice(line, colon + 1, len(line)))
+      let prev = match map.get(headers, name) {
+        Some(vs) -> vs
+        None -> []
+      }
+      headers = map.insert(headers, name, prev ++ [value])
+    }
+    i = i + 1
+  }
+  Ok((status, reason, headers))
+}
+
+fn is_chunked_response(headers: Map[String, List[String]]) -> Bool =
+  match map.get(headers, "transfer-encoding") {
+    None -> false
+    Some(vals) -> {
+      var found = false
+      for v in vals {
+        if str.contains(str.to_lower(v), "chunked") {
+          found = true
+        }
+      }
+      found
+    }
+  }
+
+fn response_content_length(
+  headers: Map[String, List[String]],
+) -> Result[Option[Int], ForeignError] =
+  match map.get(headers, "content-length") {
+    None -> Ok(None)
+    Some(vals) ->
+      if len(vals) == 0 {
+        Ok(None)
+      } else {
+        match parse_uint(vals[0]) {
+          Some(n) -> Ok(Some(n))
+          None -> Err(http_err("http_error", "invalid Content-Length header"))
+        }
+      }
+  }
+
+fn run_timed[T](
+  timeout_ms: Int,
+  op: fn() -> Result[T, ForeignError] !Fiber !Timer !Net !io,
+  msg: String,
+) -> Result[T, ForeignError] !Fiber !Timer !Net !io =
+  match with_timeout(timeout_ms, op) {
+    None -> Err(http_err("timeout", msg))
+    Some(res) -> res
+  }
+
+fn read_head_and_leftover(
+  stream: TlsStream,
+  cfg: ClientConfig,
+) -> Result[(Int, String, Map[String, List[String]], Bytes), ForeignError] !Fiber !Timer !Net !io = {
+  let sep = bytes.utf8("\r\n\r\n")
+  var buf = bytes.utf8("")
+  var head_end: Option[Int] = None
+  while head_end == None {
+    match bytes.index_of(buf, sep) {
+      Some(pos) -> { head_end = Some(pos) }
+      None -> {
+        if len(buf) > cfg.max_head_bytes {
+          return Err(http_err("http_error", "HTTP response head exceeds max_head_bytes"))
+        }
+        let chunk = run_timed(
+          cfg.read_timeout_ms,
+          () => tls_read(stream, 8192),
+          "HTTPS header read timed out",
+        )?
+        if len(chunk) == 0 {
+          return Err(http_err("eof", "unexpected EOF while reading HTTPS response headers"))
+        }
+        buf = concat2(buf, chunk)
+      }
+    }
+  }
+  let pos = match head_end {
+    Some(p) -> p
+    None -> 0
+  }
+  let head_bytes = bytes.slice(buf, 0, pos)
+  let leftover = bytes.slice(buf, pos + 4, len(buf))
+  let (status, reason, headers) = parse_response_head(bytes.decode_utf8_lossy(head_bytes))?
+  Ok((status, reason, headers, leftover))
+}
+
+fn read_chunked_stream[T](
+  stream: TlsStream,
+  cfg: ClientConfig,
+  initial: Bytes,
+  init_state: T,
+  on_chunk: fn(T, Bytes) -> (T, Bool) !Fiber !Timer !Net !io,
+) -> Result[T, ForeignError] !Fiber !Timer !Net !io = {
+  let crlf = bytes.utf8("\r\n")
+  var buf = initial
+  var acc = init_state
+  var done = false
+  var total_body = 0
+  while not done {
+    var line_pos = bytes.index_of(buf, crlf)
+    while line_pos == None {
+      if len(buf) > max_chunk_line() {
+        return Err(http_err("http_error", "chunked size line exceeds limit"))
+      }
+      let more = run_timed(
+        cfg.read_timeout_ms,
+        () => tls_read(stream, 8192),
+        "HTTPS chunked read timed out",
+      )?
+      if len(more) == 0 {
+        return Err(http_err("eof", "unexpected EOF reading chunk size"))
+      }
+      buf = concat2(buf, more)
+      line_pos = bytes.index_of(buf, crlf)
+    }
+    let lp = match line_pos {
+      Some(i) -> i
+      None -> 0
+    }
+    let size_line = bytes.decode_utf8_lossy(bytes.slice(buf, 0, lp))
+    buf = bytes.slice(buf, lp + 2, len(buf))
+    let sz = match parse_chunk_size(size_line) {
+      Some(n) -> n
+      None -> return Err(http_err("http_error", "invalid HTTP chunk size"))
+    }
+    if sz == 0 {
+      done = true
+    } else {
+      total_body = total_body + sz
+      if cfg.max_body_bytes > 0 && total_body > cfg.max_body_bytes {
+        return Err(http_err("http_error", "HTTPS response body exceeds max_body_bytes"))
+      }
+      let need = sz + 2
+      while len(buf) < need {
+        let more = run_timed(
+          cfg.read_timeout_ms,
+          () => tls_read(stream, 16384),
+          "HTTPS chunk payload read timed out",
+        )?
+        if len(more) == 0 {
+          return Err(http_err("eof", "unexpected EOF reading chunk payload"))
+        }
+        buf = concat2(buf, more)
+      }
+      let chunk_data = bytes.slice(buf, 0, sz)
+      if bytes.at(buf, sz) != 13 || bytes.at(buf, sz + 1) != 10 {
+        return Err(http_err("http_error", "missing CRLF after HTTP chunk"))
+      }
+      buf = bytes.slice(buf, need, len(buf))
+      let (acc1, cont) = on_chunk(acc, chunk_data)
+      acc = acc1
+      if not cont {
+        done = true
+      }
+    }
+  }
+  Ok(acc)
+}
+
+fn read_body_stream[T](
+  stream: TlsStream,
+  cfg: ClientConfig,
+  headers: Map[String, List[String]],
+  leftover: Bytes,
+  init_state: T,
+  on_chunk: fn(T, Bytes) -> (T, Bool) !Fiber !Timer !Net !io,
+) -> Result[T, ForeignError] !Fiber !Timer !Net !io = {
+  if is_chunked_response(headers) {
+    return read_chunked_stream(stream, cfg, leftover, init_state, on_chunk)
+  }
+  let content_len = response_content_length(headers)?
+  var acc = init_state
+  var got = 0
+  match content_len {
+    Some(expected) -> {
+      if cfg.max_body_bytes > 0 && expected > cfg.max_body_bytes {
+        return Err(http_err("http_error", "HTTPS response body exceeds max_body_bytes"))
+      }
+      if len(leftover) > 0 {
+        let take = if len(leftover) > expected { expected } else { len(leftover) }
+        let piece = bytes.slice(leftover, 0, take)
+        got = got + take
+        let (acc1, cont) = on_chunk(acc, piece)
+        acc = acc1
+        if not cont {
+          return Ok(acc)
+        }
+      }
+      while got < expected {
+        let want = expected - got
+        let ask = if want > 16384 { 16384 } else { want }
+        let chunk = run_timed(
+          cfg.read_timeout_ms,
+          () => tls_read(stream, ask),
+          "HTTPS body read timed out",
+        )?
+        if len(chunk) == 0 {
+          return Err(http_err("eof", "truncated HTTPS response body"))
+        }
+        let take = if len(chunk) > want { want } else { len(chunk) }
+        let piece = if take == len(chunk) { chunk } else { bytes.slice(chunk, 0, take) }
+        got = got + take
+        let (acc1, cont) = on_chunk(acc, piece)
+        acc = acc1
+        if not cont {
+          return Ok(acc)
+        }
+      }
+      Ok(acc)
+    }
+    None -> {
+      if len(leftover) > 0 {
+        got = got + len(leftover)
+        if cfg.max_body_bytes > 0 && got > cfg.max_body_bytes {
+          return Err(http_err("http_error", "HTTPS response body exceeds max_body_bytes"))
+        }
+        let (acc1, cont) = on_chunk(acc, leftover)
+        acc = acc1
+        if not cont {
+          return Ok(acc)
+        }
+      }
+      var eof = false
+      while not eof {
+        let chunk = run_timed(
+          cfg.read_timeout_ms,
+          () => tls_read(stream, 16384),
+          "HTTPS body read timed out",
+        )?
+        if len(chunk) == 0 {
+          eof = true
+        } else {
+          got = got + len(chunk)
+          if cfg.max_body_bytes > 0 && got > cfg.max_body_bytes {
+            return Err(http_err("http_error", "HTTPS response body exceeds max_body_bytes"))
+          }
+          let (acc1, cont) = on_chunk(acc, chunk)
+          acc = acc1
+          if not cont {
+            eof = true
+          }
+        }
+      }
+      Ok(acc)
+    }
+  }
+}
+
+fn open_https_stream(
+  host: String,
+  port: Int,
+  cfg: HttpsConfig,
+  server_name: Option[String],
+) -> Result[TlsStream, ForeignError] !Fiber !Timer !Net !io = {
+  let sni = match server_name {
+    Some(s) -> s
+    None -> host
+  }
+  let tcp = run_timed(
+    cfg.client.connect_timeout_ms,
+    () => net_tcp_connect(host, port),
+    "HTTPS TCP connect timed out",
+  )?
+  match run_timed(
+    cfg.client.connect_timeout_ms,
+    () => tls_connect(tcp, sni, cfg.tls),
+    "HTTPS TLS handshake timed out",
+  ) {
+    Err(e) -> {
+      net_close_stream(tcp)
+      Err(e)
+    }
+    Ok(s) -> Ok(s)
+  }
+}
+
+fn do_https_stream[T](
+  host: String,
+  port: Int,
+  req: ClientRequest,
+  cfg: HttpsConfig,
+  server_name: Option[String],
+  init_state: T,
+  on_chunk: fn(T, Bytes) -> (T, Bool) !Fiber !Timer !Net !io,
+) -> Result[(ClientResponse, T), ForeignError] !Fiber !Timer !Net !io = {
+  let stream = open_https_stream(host, port, cfg, server_name)?
+  with held <- bracket(stream, s => tls_close(s))
+  let host_for_hdr = match server_name {
+    Some(s) -> s
+    None -> host
+  }
+  let wire = format_request_bytes(host_for_hdr, port, req)
+  run_timed(
+    cfg.client.read_timeout_ms,
+    () => tls_write_all(held, wire),
+    "HTTPS request write timed out",
+  )?
+  let (status, reason, headers, leftover) = read_head_and_leftover(held, cfg.client)?
+  let final_state = read_body_stream(held, cfg.client, headers, leftover, init_state, on_chunk)?
+  let _ = tls_shutdown(held)
+  let resp = ClientResponse {
+    status = status,
+    reason = reason,
+    headers = headers,
+    body = bytes.utf8(""),
+  }
+  Ok((resp, final_state))
+}
+
+# ---- Public API ----
+
+## Send an HTTP/1.1 request over TLS to `host:port` and return the buffered
+## [ClientResponse]. Pass `server_name` when connecting by IP while verifying a
+## DNS certificate name.
+pub fn https_request(
+  host: String,
+  port: Int,
+  req: ClientRequest,
+  cfg: HttpsConfig = default_https_config(),
+  server_name: Option[String] = None,
+) -> Result[ClientResponse, ForeignError] !Fiber !Timer !Net !io = {
+  let init_chunks: List[Bytes] = []
+  let (resp, chunks) = do_https_stream(
+    host,
+    port,
+    req,
+    cfg,
+    server_name,
+    init_chunks,
+    (acc, chunk) => (acc ++ [chunk], true),
+  )?
+  Ok(ClientResponse { ..resp, body = concat_all(chunks) })
+}
+
+## Send a `GET` request over TLS to `host:port` at `path`.
+pub fn https_get(
+  host: String,
+  port: Int,
+  path: String,
+  cfg: HttpsConfig = default_https_config(),
+  server_name: Option[String] = None,
+) -> Result[ClientResponse, ForeignError] !Fiber !Timer !Net !io =
+  https_request(host, port, client_get(path), cfg, server_name)
+
+## Send an HTTP/1.1 request over TLS and incrementally parse Server-Sent Events
+## (`text/event-stream`) using [web/sse.SseParser], invoking `on_event` for
+## each completed [SseEvent]. Return `(next_state, false)` to stop early and
+## close the TLS connection cleanly.
+pub fn https_stream_sse[T](
+  host: String,
+  port: Int,
+  req: ClientRequest,
+  cfg: HttpsConfig,
+  init: T,
+  on_event: fn(T, SseEvent) -> (T, Bool) !Fiber !Timer !Net !io,
+  server_name: Option[String] = None,
+) -> Result[(ClientResponse, T), ForeignError] !Fiber !Timer !Net !io = {
+  var sse_req = req
+  if not has_header_ci(sse_req.headers, "accept") {
+    sse_req = with_client_header(sse_req, "Accept", "text/event-stream")
+  }
+  if not has_header_ci(sse_req.headers, "cache-control") {
+    sse_req = with_client_header(sse_req, "Cache-Control", "no-cache")
+  }
+  let stream_cfg = HttpsConfig {
+    client = ClientConfig { ..cfg.client, max_body_bytes = 0 },
+    tls = cfg.tls,
+  }
+  let init_pair: (SseParser, T) = (sse_parser_new(), init)
+  let (resp, (p_end, final_acc)) = do_https_stream(
+    host,
+    port,
+    sse_req,
+    stream_cfg,
+    server_name,
+    init_pair,
+    (st, chunk) => {
+      let (p0, acc0) = st
+      let (p1, evs) = sse_parser_feed(p0, chunk)
+      var acc = acc0
+      var keep_going = true
+      for ev in evs {
+        let (acc1, cont) = on_event(acc, ev)
+        acc = acc1
+        if not cont {
+          keep_going = false
+          break
+        }
+      }
+      ((p1, acc), keep_going)
+    },
+  )?
+  let _ = sse_parser_finish(p_end)
+  Ok((resp, final_acc))
+}
+
+# ---- Unit and loopback HTTPS + SSE tests ----
+
+test "HTTP/1.1 request formatting, chunk size, and status/header parsing" {
+  let req = with_client_header(client_request("POST", "/v1/chat", bytes.utf8("hi")), "X-Key", "1")
+  let wire = bytes.decode_utf8_lossy(format_request_bytes("api.dawn.local", 443, req))
+  assert str.starts_with(wire, "POST /v1/chat HTTP/1.1\r\n")
+  assert str.contains(wire, "Host: api.dawn.local\r\n")
+  assert str.contains(wire, "Content-Length: 2\r\n")
+  assert str.ends_with(wire, "\r\n\r\nhi")
+  assert parse_chunk_size("1a;ext=1") == Some(26)
+  assert parse_chunk_size("0") == Some(0)
+  assert parse_chunk_size("xyz") == None
+
+  let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4"
+  match parse_response_head(head) {
+    Ok((status, reason, hdrs)) -> {
+      assert status == 200
+      assert reason == "OK"
+      assert map.get(hdrs, "content-type") == Some(["text/plain"])
+    }
+    Err(_) -> { assert false }
+  }
+}
+
+fn run_https_get_loopback(
+  srv_cfg: TlsServerConfig,
+  cli_cfg: HttpsConfig,
+) -> Result[ClientResponse, ForeignError] !Fiber !Timer !Net !io = {
+  let l = net_tcp_listen("127.0.0.1", 0, false)?
+  with listener <- bracket(l, x => net_close_listener(x))
+  let port = net_tcp_local_port(listener)?
+  let sf = fiber_spawn(() => {
+    match net_tcp_accept(listener) {
+      Err(_) -> ()
+      Ok(s) -> match tls_accept(s, srv_cfg) {
+        Err(_) -> net_close_stream(s)
+        Ok(ts) -> {
+          with held <- bracket(ts, x => tls_close(x))
+          let _ = tls_read(held, 4096)
+          let body = "hello-https"
+          let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nConnection: close\r\n\r\n" ++ body
+          let _ = tls_write_all(held, bytes.utf8(resp))
+          let _ = tls_shutdown(held)
+          ()
+        }
+      }
+    }
+  })
+  let res = https_get("127.0.0.1", port, "/hello", cli_cfg, Some("dawn.test.local"))
+  fiber_join(sf)
+  res
+}
+
+fn run_https_sse_loopback(
+  srv_cfg: TlsServerConfig,
+  cli_cfg: HttpsConfig,
+) -> Result[(ClientResponse, List[String]), ForeignError] !Fiber !Timer !Net !io = {
+  let l = net_tcp_listen("127.0.0.1", 0, false)?
+  with listener <- bracket(l, x => net_close_listener(x))
+  let port = net_tcp_local_port(listener)?
+  let sf = fiber_spawn(() => {
+    match net_tcp_accept(listener) {
+      Err(_) -> ()
+      Ok(s) -> match tls_accept(s, srv_cfg) {
+        Err(_) -> net_close_stream(s)
+        Ok(ts) -> {
+          with held <- bracket(ts, x => tls_close(x))
+          let _ = tls_read(held, 4096)
+          let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+          let _ = tls_write_all(held, bytes.utf8(head))
+          let c1 = "data: tok1\n\n"
+          let c2 = "event: delta\ndata: tok2\n\n"
+          let _ = tls_write_all(held, bytes.utf8("c\r\n" ++ c1 ++ "\r\n"))
+          let _ = tls_write_all(held, bytes.utf8("19\r\n" ++ c2 ++ "\r\n"))
+          let _ = tls_write_all(held, bytes.utf8("0\r\n\r\n"))
+          let _ = tls_shutdown(held)
+          ()
+        }
+      }
+    }
+  })
+  let init_evs: List[String] = []
+  let res = https_stream_sse(
+    "127.0.0.1",
+    port,
+    client_get("/events"),
+    cli_cfg,
+    init_evs,
+    (acc, ev) => {
+      let ev_name = match ev.event {
+        Some(n) -> n
+        None -> "message"
+      }
+      (acc ++ ["${ev_name}:${ev.data}"], true)
+    },
+    Some("dawn.test.local"),
+  )
+  fiber_join(sf)
+  res
+}
+
+test "HTTPS loopback GET and incremental chunked SSE streaming" {
+  match tls_openssl_version() {
+    Err(e) -> { assert e.kind == "tls.unsupported_backend" }
+    Ok(_) -> {
+      let pem = match generate_self_signed_pem("dawn.test.local", "DNS:dawn.test.local,IP:127.0.0.1") {
+        Ok(p) -> p
+        Err(e) -> panic("cert gen failed: ${e.kind}: ${e.message}")
+      }
+      let srv_cfg = pem_server_config(pem.cert_pem, pem.key_pem)
+      let cli_cfg = HttpsConfig {
+        client = default_client_config(),
+        tls = TlsClientConfig {
+          ..default_tls_client_config(),
+          ca_pem = Some(pem.cert_pem),
+          min_tls_1_3 = true,
+        },
+      }
+
+      # 1. Fixed Content-Length HTTPS GET
+      match with_reactor(() => run_https_get_loopback(srv_cfg, cli_cfg)) {
+        Ok(Ok(resp)) -> {
+          assert resp.status == 200
+          assert client_header(resp, "content-type") == Some("text/plain")
+          assert client_body_text(resp) == "hello-https"
+        }
+        Ok(Err(e)) -> panic("HTTPS GET failed: ${e.kind}: ${e.message}")
+        Err(e) -> panic("reactor failed: ${e.kind}: ${e.message}")
+      }
+
+      # 2. Chunked HTTPS SSE stream
+      match with_reactor(() => run_https_sse_loopback(srv_cfg, cli_cfg)) {
+        Ok(Ok((resp, evs))) -> {
+          assert resp.status == 200
+          assert evs == ["message:tok1", "delta:tok2"]
+        }
+        Ok(Err(e)) -> panic("HTTPS SSE failed: ${e.kind}: ${e.message}")
+        Err(e) -> panic("reactor failed: ${e.kind}: ${e.message}")
+      }
+    }
+  }
+}
