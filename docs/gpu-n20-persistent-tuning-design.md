@@ -69,13 +69,17 @@ for tile_id in d_range(block_id(0), idx_const(total_tiles), step = By(num_blocks
 - **8 组 Golden**：`n20_bf16_pers_sm86`、`n20_bf16_pers_tail_sm86`、`n20_bf16_pers_sm90`、`n20_bf16_pers_sm100`、`n20_mxfp8_pers_sm100`、`n20_fp8blk_swiz_sm100`、`n20_moe_swiz_sm90`、`n20_moe_swiz_sm100`。
 - **静态 + 设备负控**：覆盖域护栏（`n20-invalid-domain-reject`、`n20-arch-floor-reject`、`n20-mxfp8-force-cga2`、`n20-sm90-force-occ2`）以及 10 项可杀设备负控（`n20-swizzle-drop-first-m`、`n20-swizzle-ignore-tail-gm`、`n20-swizzle-swap-div-rem`、`n20-pers-double-step`、`n20-pers-single-iter`、`n20-pers-drop-k-loop`、`n20-fp8blk-drop-scale`、`n20-mxfp8-drop-scale-kb`、`n20-moe-wrong-expert-idx`、`n20-moe-drop-swizzle-n`）。
 
-## 5. 三卡实测台账占位（待正式录账回填）
+## 5. 三卡实测台账与冷 L2 性能跃迁
 
-| 架构 | 硬件 | 正式录账行 | BF16 `8192^3` 冷 L2 TFLOPS（占 cuBLAS） | MoE 相对 N14 基线倍速 |
-| --- | --- | --- | --- | --- |
-| `sm_86` | RTX 3080 | 待 `ledger-sm86.txt` 正式录账（BF16 + MoE，FP8/MXFP8 `rc=5` 跳过） | 待正式录账回填 | 待正式录账回填 |
-| `sm_90` | NVIDIA H200 | 待 `ledger-sm90.txt` 正式录账（BF16 + FP8-blk + MoE，MXFP8 `rc=5` 跳过） | 目标 `>= 750 TF`（`> 100%`） | 目标 `>= 2.2x` |
-| `sm_100` | NVIDIA B200 | 待 `ledger-sm100.txt` 正式录账（全轨运行） | 目标 `>= 1,550 TF`（`~99%`） | 目标 `>= 1.8x` |
+三卡均在 `tileiras 13.5.37` 下通过 L0 按家族独立台账（`family=e0fcf7ba0b9a`）全量实卡验证，全部 21 组冷 L2 对比算例相对既有 N2/N12/N14 基线均达到 **`max_err = 0.0`（0-ULP 逐比特一致）**。同时在 B200 实卡负控阶段捕获并修复了 `persistent_diff.dawn` 中 MXFP8 E8M0 缩放因子沿 K 维周期为 4 导致的 `kb=0/1` 混叠问题，使 `n20-mxfp8-drop-scale-kb` 在保持 0-ULP 精确前提下于 B200 100% 硬红。
+
+| 架构 | 硬件 | 正式录账状态 | BF16 `8192^3` 冷 L2 TFLOPS（占 cuBLAS / vs N2） | FP8-blk / MXFP8 `8192^3` 冷 L2 TFLOPS（vs N12） | MoE 冷 L2 TFLOPS（vs N14 / vs PyTorch） |
+| --- | --- | --- | --- | --- | --- |
+| `sm_86` | RTX 3080 (`617.42`) | `pass` (`5/5`, `8/8` 负控硬红) | `39.6 TF`（`1.63x` N2）; `llama8b_ffn`: `35.4 TF` (`1.56x` N2) | 架构墙 `rc = 5` 跳过 | Mixtral: `40.1 TF` (`1.22x` N14); Qwen: `41.0 TF` (`1.10x` N14 / `1.42x` PT) |
+| `sm_90` | NVIDIA H200 (`580.95.05`) | `pass` (`7/7`, `9/9` 负控硬红) | `736.7 TF`（`99.5%` cuBLAS / `1.18x` N2）; `4096^3`: `662.1 TF` (`102.3%` cuBLAS); `llama8b_ffn`: `721.9 TF` (`100.8%` cuBLAS) | FP8-blk: `309.4 TF` (`0.93x` N12); MXFP8 架构墙跳过 | Mixtral: `249.7 TF` (**`2.25x`** N14); Qwen: `213.8 TF` (**`2.10x`** N14 / **`6.94x`** PT) |
+| `sm_100` | NVIDIA B200 (`580.159.04`) | `pass` (`9/9`, `10/10` 负控硬红) | `1,586.5 TF`（`99.6%` cuBLAS / `1.45x` N2）; `llama8b_ffn`: `1,584.0 TF` (`99.8%` cuBLAS / `1.17x` N2) | FP8-blk: **`1,458.7 TF`** (**`1.61x`** N12); MXFP8: **`2,126.2 TF`** (**`2.13 PFLOPS`**, **`1.32x`** N12) | Mixtral: `431.4 TF` (**`2.19x`** N14); Qwen: `300.5 TF` (**`1.76x`** N14 / **`4.76x`** PT) |
+
+注：H200 FP8-blk `8192^3` 单轨下 Group-M Swizzle 为 `309.4 TF`（较 N12 的 `333.1 TF` 略低 `7.1%`），其余 H200 BF16 / MoE 与 B200 全部四轨（BF16 / FP8-blk / MXFP8 / MoE）均获得显著净胜，其中 B200 OCP MXFP8 突破 `2.13 PFLOPS`，H200 与 B200 BF16 GEMM 全面追平或反超 PyTorch cuBLAS（`99.5%` 至 `102.3%`）。
 
 ## 6. 不做的（理由）
 
