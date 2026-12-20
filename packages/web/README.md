@@ -28,6 +28,7 @@ TLS is terminated in front of it (nginx or similar).
 | `web/router` | routes, `route_get` and friends, `tagged`, `body_limit`, `guarded`, and the dispatch a server runs (`dispatch_segs`, `validate_routes`, `Dispatch`) |
 | `web/middleware` | `with_logging`, `with_logging_to_stderr`, `with_cors`, `with_cors_config`, `CorsConfig`, `default_cors_config`, `with_body_limit` |
 | `web/wire` | `parse_form`, `form_value`, `form_all`, and the path and query rules every server shares |
+| `web/extract` | `derive Product` typed query/form extraction (`extract_query`, `extract_form`) and JSON object record codecs (`extract_json_body`, `decode_json_record`, `encode_json_record`, `json_record_response`) |
 | `web/exchange` | `serve_exchange`: one HTTP/1.1 request in, one response out, over a `Transport`; and the decisions every server makes after the parse |
 
 None of it names a Java type, so `dawnc check packages/web` and `dawnc doc
@@ -166,7 +167,7 @@ site, including through nested constructors. Wrappers declare and forward
 attributes an illegal error header to the rendering call. Returned 400 errors
 keep their wording; `json_ok` and `try_with_header` keep their signatures.
 
-The package identity is `web10` 10.1.0; the source callback remains the version 8
+The package identity is `web10` 10.2.0; the source callback remains the version 8
 `read(pos, n)` protocol and `Transport.write` takes `(pos, b)` with the
 cumulative response wire offset. The JVM adapter remains `web_jvm2` 2.0.1.
 Upgrade both from the same release tag; keep the dependency aliases `web` and
@@ -291,5 +292,62 @@ serve_app_with(cfg, routes, middleware)
 and pass the same value as `fmt:` where the application renders errors
 itself: `error_response(e, fmt = site)`, `query_int_bounded(req, "page", 1, 1,
 -1, fmt: site)`.
+
+## Typed extraction and JSON codecs
+
+`web/extract` decodes query strings, URL-encoded forms, and JSON request bodies
+directly into `derive Product` records and encodes records back into JSON
+responses with zero macros and zero runtime reflection:
+
+```dawn
+use web/types.{Request, Response, HttpError}
+use web/extract.{
+  ExtractError,
+  Prototype,
+  FromParams,
+  FromJsonVal,
+  ToJsonVal,
+  product_prototype,
+  decode_product_params,
+  decode_product_json_at,
+  encode_product_json,
+  extract_query,
+  extract_json_body,
+  extract_to_http,
+  json_record_response,
+}
+use json/value.{Json}
+
+type SearchQuery = { q: String, page: Option[Int] } derive Product
+impl FromParams[SearchQuery] {
+  fn decode_params(params: Map[String, List[String]]) -> Result[SearchQuery, ExtractError] =
+    decode_product_params(params, x => to_product(x), r => from_product(r))
+}
+
+type ItemResp = { title: String, page: Int } derive Product
+impl Prototype[ItemResp] {
+  fn prototype() -> ItemResp = from_product(prototype())
+}
+impl FromJsonVal[ItemResp] {
+  fn from_json_val(path: String, j: Json) -> Result[ItemResp, ExtractError] =
+    decode_product_json_at(path, j, x => to_product(x), r => from_product(r))
+}
+impl ToJsonVal[ItemResp] {
+  fn to_json_val(v: ItemResp) -> Json = encode_product_json(v, x => to_product(x))
+}
+
+fn search(req: Request) -> Result[Response, HttpError] !io = {
+  let qr: Result[SearchQuery, ExtractError] = extract_query(req)
+  let q = extract_to_http(qr)?
+  Ok(json_record_response(200, ItemResp { title = q.q, page = unwrap_or(q.page, 1) }))
+}
+```
+
+For one-off records that do not need nested reuse, `extract_query_product`,
+`extract_form_product`, `extract_json_body_product`, and `json_product_response`
+work directly on any `derive Product` record with no trait `impl` blocks at all.
+`extract_json_body` parses bodies with `json/parser.parse(..., duplicates = Reject)`
+and reports missing required fields, type mismatches, non-object values, and
+duplicate keys with exact nested field paths (such as `address.zip` or `items[1].qty`).
 
 Changes between versions, with migration notes: [CHANGELOG.md](CHANGELOG.md).
