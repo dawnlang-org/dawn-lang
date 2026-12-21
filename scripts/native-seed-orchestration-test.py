@@ -109,12 +109,12 @@ def terminal_registry_controls(tmp):
     refuses('release bypass of the checked collector is structurally rejected', lambda: registry.check_workflows(bad))
 
 
-def qualified(directory):
+def qualified(directory, execution=None):
     directory.mkdir()
     commit = 'c' * 40
     subject = c.read_lock(ROOT / 'scripts/native-seed-candidate-v0.104.0.json')
     comp = {'seed': inputs.seed_identity(subject)}
-    execution = test_support.hosted_record(commit)
+    execution = test_support.hosted_record(commit) if execution is None else execution
     receipt = {'kind': 'native-qualification-package', 'source_commit': commit, 'execution': execution,
                'coverage': ['Q' + str(i) for i in range(1, 11)], 'compilation': comp,
                'compilation_sha256': c.digest(c.canonical(comp)), 'qualified_seed_sha256': subject['seed']['sha256'],
@@ -673,6 +673,53 @@ def main():
         ok(o.verify_archive(archive, sha)['kind'] == 'complete-native-qualification', 'complete archive verifies')
         refuses('wrong archive receipt', lambda: o.verify_archive(archive, 'a'*64))
         permanent_archive_controls(tmp, archive, sha)
+        # Historical pre-migration archives verify only for registered former repo
+        # with matching repository/workflow_ref; live hosted and third-party fail.
+        import repo_env
+        current_repo = repo_env.read()['DAWN_GITHUB_REPO']
+        former_repo = repo_env.former_github_repo()
+        ok(bool(former_repo) and former_repo != current_repo,
+           'scripts/repo.env registers distinct former repository coordinate')
+        commit = 'c' * 40
+        former_exec = dict(
+            test_support.hosted_record(commit),
+            repository=former_repo,
+            workflow_ref=f'{former_repo}/.github/workflows/release.yml@refs/heads/main',
+        )
+        former_dir = tmp / 'qualification-former'
+        former_sha = qualified(former_dir, execution=former_exec)
+        former_archive = tmp / 'qualification-former.tar.gz'
+        o.archive(former_dir, former_archive)
+        ok(o.verify_archive(former_archive, former_sha)['kind'] == 'complete-native-qualification',
+           'historical archive from registered former repo verifies')
+        refuses('new promotion archive refuses former repo when allow_former_repo=False',
+                lambda: o.verify_archive(former_archive, former_sha, allow_former_repo=False))
+        refuses('direct qualification_receipt refuses former repo by default',
+                lambda: o.advance().qualification_receipt(former_dir, 'seed-promotion'))
+        for label, bad_exec in (
+            ('former repo mixed with current workflow_ref',
+             dict(former_exec, workflow_ref=f'{current_repo}/.github/workflows/release.yml@refs/heads/main')),
+            ('current repo mixed with former workflow_ref',
+             dict(former_exec, repository=current_repo)),
+            ('third-party repo archive',
+             dict(former_exec, repository='evil/dawn-lang',
+                  workflow_ref='evil/dawn-lang/.github/workflows/release.yml@refs/heads/main')),
+        ):
+            bad_dir = tmp / ('qualification-' + label.replace(' ', '-'))
+            bad_sha = qualified(bad_dir, execution=bad_exec)
+            bad_archive = tmp / ('qualification-' + label.replace(' ', '-') + '.tar.gz')
+            o.archive(bad_dir, bad_archive)
+            refuses(label, lambda a=bad_archive, s=bad_sha: o.verify_archive(a, s))
+        former_env = dict(
+            test_support.hosted_environment(commit),
+            GITHUB_REPOSITORY=former_repo,
+            GITHUB_WORKFLOW_REF=f'{former_repo}/.github/workflows/release.yml@refs/heads/main',
+        )
+        with patch.dict(os.environ, former_env):
+            refuses('provenance.hosted refuses former repo for current execution',
+                    lambda: provenance.hosted(commit, release=True))
+            refuses('provenance.current refuses former repo for current execution',
+                    lambda: provenance.current(former_exec, commit, release=True))
         # Six independent executions, even though each full CLI itself has two cold roots.
         execution = test_support.hosted_record('c'*40)
         rows = []

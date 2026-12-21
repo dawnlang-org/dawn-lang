@@ -42,7 +42,7 @@ VERIFY_STEPS = ['verify-cold', 'verify-package']
 CANDIDATE = HERE / 'native-seed-candidate-v0.104.0.json'
 
 
-def qualification_receipt(directory, reason):
+def qualification_receipt(directory, reason, allow_former_repo=False):
     """The receipt digest of a complete, independently verified qualification. Strict."""
     directory = Path(directory)
     request = c.read_json(directory / 'request.json')
@@ -51,7 +51,8 @@ def qualification_receipt(directory, reason):
               request['reason'] == reason, 'lock-qualification',
               f'the qualification must have been run for the reason {reason}')
     c.oid(request['commit'], 'qualification commit')
-    provenance.verify(request['execution'], request['commit'], hosted=True)
+    provenance.verify(request['execution'], request['commit'], hosted=True,
+                      allow_former_repo=allow_former_repo)
     receipt_bytes = c.regular_bytes(directory / 'receipt.json')
     receipt = c.read_json(directory / 'receipt.json')
     c.require(type(receipt) is dict and receipt.get('kind') == 'native-qualification-package' and

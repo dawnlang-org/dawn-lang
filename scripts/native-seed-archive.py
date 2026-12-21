@@ -130,7 +130,7 @@ def retain(tag, lock_path=None, qualification=None):
                           run['path'] in ('.github/workflows/native-seed-qualify.yml', '.github/workflows/release.yml'),
                           'qualification-origin', 'qualification artifact came from another or failed workflow')
                 native_fetch.artifact(str(run['id']), name, directory, run['head_sha'], expected_names=(asset,))
-        manifest = o.verify_archive(archive, sha)
+        manifest = o.verify_archive(archive, sha, allow_former_repo=(qualification is None))
         # The immutable receipt is the content address. Its subject must be the
         # actual S named by the release lock, not merely a valid other package.
         import tarfile

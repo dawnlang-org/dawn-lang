@@ -156,6 +156,18 @@ def main():
             provenance.current(receipt['execution'], receipt['source_commit'], release=True)
             mismatch = dict(receipt['execution'], run_id='456')
             refused(lambda: provenance.current(mismatch, receipt['source_commit'], release=True), 'another hosted run')
+        import repo_env
+        former_repo = repo_env.former_github_repo()
+        assert former_repo and former_repo != repo_env.read()['DAWN_GITHUB_REPO']
+        former_receipt = copy.deepcopy(receipt)
+        former_receipt['execution'] = dict(
+            receipt['execution'],
+            repository=former_repo,
+            workflow_ref=f'{former_repo}/.github/workflows/release.yml@refs/heads/main',
+        )
+        path.write_bytes(c.canonical(former_receipt))
+        refused(lambda: builder.verify_receipt(path, ROOT, lock, b, a, hosted=True),
+                'former repo in current release receipt')
         path.write_bytes(c.canonical(receipt))
         print('OK distinct environment snapshots retain recipe equality and development scope')
         diagnostics = io.StringIO()

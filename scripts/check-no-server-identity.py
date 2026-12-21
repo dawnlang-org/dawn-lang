@@ -45,6 +45,7 @@ import repo_env  # scripts/repo_env.py, the reader of scripts/repo.env
 # them: the guard looks for the copies of what is checked in.
 COORDINATES = repo_env.read()
 GITHUB_REPO = COORDINATES["DAWN_GITHUB_REPO"]
+FORMER_GITHUB_REPO = COORDINATES.get("DAWN_GITHUB_REPO_FORMER")
 SITE_ORIGIN = COORDINATES["DAWN_SITE_ORIGIN"]
 SITE_HOST = urllib.parse.urlsplit(SITE_ORIGIN).hostname
 
@@ -60,6 +61,11 @@ COORDINATE_SCAN_SHELL = re.compile(r"site/[^/]+\.sh")
 COORDINATE_ALLOWED = [
     ("scripts/repo.env", f"DAWN_GITHUB_REPO={GITHUB_REPO}",
      "the definition"),
+    *(
+        [("scripts/repo.env", f"DAWN_GITHUB_REPO_FORMER={FORMER_GITHUB_REPO}",
+          "the pre-migration repository definition for historical archives")]
+        if FORMER_GITHUB_REPO else []
+    ),
     ("scripts/repo.env", f"DAWN_SITE_ORIGIN={SITE_ORIGIN}",
      "the definition"),
     ("site/src/html/page.dawn",
@@ -182,7 +188,7 @@ def tracked_text_files() -> list[str]:
 
 def coordinate_hits(paths: list[str]) -> list[str]:
     """Copies of the repository or site coordinates outside repo.env."""
-    needles = (GITHUB_REPO, SITE_HOST)
+    needles = tuple(n for n in (GITHUB_REPO, FORMER_GITHUB_REPO, SITE_HOST) if n)
     allowed: dict[tuple[str, str], bool] = {
         (path, line): False for path, line, _why in COORDINATE_ALLOWED}
     hits: list[str] = []

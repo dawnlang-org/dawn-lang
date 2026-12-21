@@ -11,7 +11,7 @@ def development(commit):
     return {'kind': 'development', 'commit': commit}
 
 
-def verify(value, commit, hosted=False, release=False):
+def verify(value, commit, hosted=False, release=False, allow_former_repo=False):
     c.require(type(value) is dict, 'execution-origin', 'execution record required')
     if value.get('kind') == 'development':
         c.fields(value, 'kind commit', 'development execution')
@@ -19,9 +19,16 @@ def verify(value, commit, hosted=False, release=False):
                   'local generations are development stamps, not qualification or release evidence')
         return value
     c.fields(value, 'kind commit repository run_id run_attempt workflow_ref runner', 'hosted execution')
-    repository = repo_env.read()['DAWN_GITHUB_REPO']
+    coords = repo_env.read()
+    allowed_repos = [coords['DAWN_GITHUB_REPO']]
+    if allow_former_repo:
+        former = coords.get('DAWN_GITHUB_REPO_FORMER')
+        if former:
+            allowed_repos.append(former)
+    repository = value['repository']
     c.require(value['kind'] == 'hosted-release' and value['commit'] == commit and
-              value['repository'] == repository and value['runner'] == 'github-hosted/Linux/X64' and
+              type(repository) is str and repository in allowed_repos and
+              value['runner'] == 'github-hosted/Linux/X64' and
               all(type(value[k]) is str and re.fullmatch(r'[1-9][0-9]*', value[k])
                   for k in ('run_id', 'run_attempt')) and
               type(value['workflow_ref']) is str and
