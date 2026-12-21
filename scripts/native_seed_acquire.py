@@ -269,15 +269,38 @@ def materialize(directory, work, mode):
         shutil.copyfile(directory / 'origin-run.json', work / 'origin-run.json')
 
 
+SIOCGIFFLAGS = 0x8913
+SIOCSIFFLAGS = 0x8914
+IFF_UP = 0x1
+
+
+def enable_loopback():
+    """Bring up `lo` inside a freshly unshared network namespace."""
+    import fcntl
+    import struct
+    parent = os.environ['NATIVE_PARENT_NETNS']
+    current = os.readlink('/proc/self/ns/net')
+    fetch.require(parent != current, 'setup-netns did not enter a new network namespace')
+    interfaces = [name for _, name in socket.if_nameindex()]
+    fetch.require(interfaces == ['lo'], 'isolated network namespace must contain only lo')
+    req = struct.pack('16sH22x', b'lo', 0)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stream:
+        flags = struct.unpack('16sH22x', fcntl.ioctl(stream.fileno(), SIOCGIFFLAGS, req))[1]
+        if not (flags & IFF_UP):
+            fcntl.ioctl(stream.fileno(), SIOCSIFFLAGS, struct.pack('16sH22x', b'lo', flags | IFF_UP))
+
+
 def offline_command(command, hosted=False):
     if hosted:
         fetch.require(os.environ.get('GITHUB_ACTIONS') == 'true' and
                       os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted',
                       'privileged network setup requires the hosted qualification runner')
-        # Create only a network namespace, then drop back to the runner UID
-        # with an empty capability bounding set. The original cold sandbox
-        # must remain free to create its own single user namespace.
-        return ['sudo', '-n', '-E', 'unshare', '--net', '--', 'setpriv',
+        # Create only a network namespace, bring up `lo` while still root in the
+        # new netns, then drop back to the runner UID with an empty capability
+        # bounding set. The original cold sandbox must remain free to create its
+        # own single user namespace.
+        setup = [sys.executable, '-B', str(ROOT / 'scripts/native-seed-acquire.py'), 'setup-netns', '--']
+        return ['sudo', '-n', '-E', 'unshare', '--net', '--', *setup, 'setpriv',
                 '--reuid=' + str(os.getuid()), '--regid=' + str(os.getgid()),
                 '--init-groups', '--bounding-set=-all', '--inh-caps=-all', '--ambient-caps=-all',
                 '--', '/usr/bin/env', 'PATH=' + os.environ['PATH'], 'HOME=' + os.environ['HOME'], *command]
@@ -291,17 +314,20 @@ def network_check():
     fetch.require(parent != current, 'root did not enter a new network namespace')
     status = Path('/proc/self/status').read_text()
     fetch.require(re.search(r'^CapBnd:\s+0+$',status,re.M), 'root retained a capability bounding set')
+    interfaces = [name for _, name in socket.if_nameindex()]
+    fetch.require(interfaces == ['lo'], 'isolated network namespace must contain only lo')
     with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as stream:
         stream.settimeout(2)
         result = stream.connect_ex(('1.1.1.1',443))
     fetch.require(result != 0, 'external connection succeeded inside an offline root')
     fetch.record(dict(name='root-network',attempt=1,state='offline-network-verified',
-                      pin='separate-network-namespace-and-no-capabilities',connect_errno=result))
+                      pin='separate-network-namespace-loopback-only-and-no-capabilities',
+                      interfaces=interfaces,connect_errno=result))
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('command', choices=('key', 'acquire', 'pack', 'unpack', 'materialize', 'offline', 'execute'))
+    p.add_argument('command', choices=('key', 'acquire', 'pack', 'unpack', 'materialize', 'offline', 'setup-netns', 'execute'))
     p.add_argument('--hosted', action='store_true')
     p.add_argument('--mode', choices=('initial','mechanism','pairs','promotion'), default='mechanism')
     p.add_argument('--directory', type=Path)
@@ -323,6 +349,10 @@ def main():
         unpack(args.archive, args.sha256, args.directory, args.mode)
     elif args.command == 'materialize':
         materialize(args.directory, args.work, args.mode)
+    elif args.command == 'setup-netns':
+        fetch.require(command, 'command required after setup-netns')
+        enable_loopback()
+        os.execvp(command[0], command)
     elif args.command == 'execute':
         network_check()
         os.execvpe(command[0],command,os.environ)
