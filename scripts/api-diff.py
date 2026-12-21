@@ -455,6 +455,11 @@ def load_obj(snap, where: str) -> dict:
                 raise DiffError(f"{where}: unit {uname!r} lists module {path!r} twice")
             at = f"{where} {uname}/{path}"
             entry = {k: by_name(module.get(k, []), at, SINGULAR[k]) for k in KINDS}
+            for tname, trait in entry["traits"].items():
+                if "supertraits" in trait:
+                    supers = trait["supertraits"]
+                    if not isinstance(supers, list) or any(not isinstance(s, str) or not s for s in supers):
+                        raise DiffError(f"{at}: trait {tname!r} supertraits must be a list of strings")
             impls = module.get("impls", [])
             if not isinstance(impls, list):
                 raise DiffError(f"{at}: impls is not a list")
@@ -519,6 +524,12 @@ def diff_trait(d: Diff, where: str, name: str, old: dict, new: dict) -> None:
     if old.get("typeParam") != new.get("typeParam"):
         d.add(BREAK, where, f"{what} type parameter changed",
               was_now(old.get("typeParam"), new.get("typeParam")))
+    osup, nsup = set(old.get("supertraits") or []), set(new.get("supertraits") or [])
+    for sname in sorted(nsup - osup):
+        d.add(BREAK, where, f"{what}: supertrait `{sname}` added "
+                            "(every impl must satisfy it)")
+    for sname in sorted(osup - nsup):
+        d.add(NARROW, where, f"{what}: supertrait `{sname}` removed")
     oa, na = set(old.get("assoc") or []), set(new.get("assoc") or [])
     for aname in sorted(oa - na):
         d.add(BREAK, where, f"{what}: associated type `{aname}` removed")
@@ -912,6 +923,42 @@ GOLDEN = (
          "- `u` `m`: trait `Tree`: method `relate` added (every impl must provide it)"],
     ),
     (
+        "trait supertrait added",
+        _one(_mod("m", traits=[{"name": "Row", "typeParam": "T", "assoc": [], "methods": []}])),
+        _one(_mod("m", traits=[{"name": "Row", "typeParam": "T", "supertraits": ["Eq"],
+                                "assoc": [], "methods": []}])),
+        ["## Breaking (1)", "",
+         "- `u` `m`: trait `Row`: supertrait `Eq` added (every impl must satisfy it)"],
+    ),
+    (
+        "trait supertrait removed",
+        _one(_mod("m", traits=[{"name": "Row", "typeParam": "T", "supertraits": ["Eq"],
+                                "assoc": [], "methods": []}])),
+        _one(_mod("m", traits=[{"name": "Row", "typeParam": "T", "assoc": [], "methods": []}])),
+        ["## Narrowings (1)", "",
+         "- `u` `m`: trait `Row`: supertrait `Eq` removed"],
+    ),
+    (
+        "trait supertrait changed",
+        _one(_mod("m", traits=[{"name": "Row", "typeParam": "T", "supertraits": ["Eq"],
+                                "assoc": [], "methods": []}])),
+        _one(_mod("m", traits=[{"name": "Row", "typeParam": "T", "supertraits": ["Ord"],
+                                "assoc": [], "methods": []}])),
+        ["## Breaking (1)", "",
+         "- `u` `m`: trait `Row`: supertrait `Ord` added (every impl must satisfy it)",
+         "",
+         "## Narrowings (1)", "",
+         "- `u` `m`: trait `Row`: supertrait `Eq` removed"],
+    ),
+    (
+        "trait supertraits reordered",
+        _one(_mod("m", traits=[{"name": "Row", "typeParam": "T", "supertraits": ["Eq", "Show"],
+                                "assoc": [], "methods": []}])),
+        _one(_mod("m", traits=[{"name": "Row", "typeParam": "T", "supertraits": ["Show", "Eq"],
+                                "assoc": [], "methods": []}])),
+        [],
+    ),
+    (
         "impl removed",
         _one(_mod("m", impls=["Show[Cursor]", "Eq[Cursor]"])),
         _one(_mod("m", impls=["Eq[Cursor]"])),
@@ -995,6 +1042,12 @@ MUTANTS = (
      '{"name": "a", "sig": "fn a()"}, {"name": "a", "sig": "fn a()"}]}]}}}'),
     ("impls is not a list",
      '{"schema": 1, "units": {"u": {"modules": [{"path": "m", "impls": 7}]}}}'),
+    ("trait supertraits is not a list",
+     '{"schema": 1, "units": {"u": {"modules": [{"path": "m", "traits": ['
+     '{"name": "Row", "supertraits": "Eq"}]}]}}}'),
+    ("trait supertrait is not a string",
+     '{"schema": 1, "units": {"u": {"modules": [{"path": "m", "traits": ['
+     '{"name": "Row", "supertraits": [7]}]}]}}}'),
 )
 
 

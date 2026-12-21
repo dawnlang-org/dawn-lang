@@ -39,8 +39,10 @@ What goes in, and why the shape is ours rather than `dawn doc`'s:
     sends readers to that flag rather than listing the names, so it is surface
     in the same sense a signature is. Only builtins carry it (doc.dawn,
     `comptime_field`); `api-diff.py` compares signatures and does not read it.
-  * a trait's `captureContract` is kept verbatim, like its method signatures.
-    It describes the caller's type contract, not documentation prose.
+  * a trait's `captureContract`, `supertraits` (canonically sorted), and any
+    associated type `captureBound` are kept, like its method signatures. They
+    describe the caller's and implementor's type contract, not documentation
+    prose.
 
 Unknown keys are an error, not a silent drop. If `dawn doc` grows a field --
 another kind of declaration, another attribute on a signature -- a snapshot
@@ -85,12 +87,12 @@ ENTRY_KEYS = {
     "fns": {"name", "sig", "comptime", "doc", "links", "examples"},
     "consts": {"name", "type", "doc", "links", "examples"},
     "types": {"name", "record", "typeParams", "ctors", "doc", "links", "examples"},
-    "traits": {"name", "typeParam", "captureContract", "assoc", "effectAssoc", "methods", "doc", "links", "examples"},
+    "traits": {"name", "typeParam", "captureContract", "supertraits", "assoc", "effectAssoc", "methods", "doc", "links", "examples"},
     "effects": {"name", "ops", "doc", "links", "examples"},
 }
 CTOR_KEYS = {"name", "fields", "doc", "links", "examples"}
 FIELD_KEYS = {"name", "type", "doc", "links"}
-ASSOC_KEYS = {"name", "doc", "links"}
+ASSOC_KEYS = {"name", "captureBound", "doc", "links"}
 EFFECT_ASSOC_KEYS = {"name", "default", "doc", "links"}
 METHOD_KEYS = {"name", "sig", "hasDefault", "doc", "links"}
 OP_KEYS = {"name", "sig", "doc", "links"}
@@ -119,8 +121,14 @@ def assoc_name(assoc, where: str) -> str:
     if isinstance(assoc, str):
         return assoc
     if isinstance(assoc, dict):
-        name = strip_doc(assoc, ASSOC_KEYS, where).get("name")
+        cleaned = strip_doc(assoc, ASSOC_KEYS, where)
+        name = cleaned.get("name")
         if isinstance(name, str):
+            if "captureBound" in cleaned:
+                bound = cleaned["captureBound"]
+                if not isinstance(bound, str) or not bound:
+                    raise SnapshotError(f"{where}: associated type {name!r} has invalid captureBound")
+                return f"{name}: {bound}"
             return name
     raise SnapshotError(f"{where}: an associated type has no name")
 
@@ -139,10 +147,19 @@ def clean_entry(kind: str, entry: dict, where: str) -> dict:
             ctors.append(ctor)
         out["ctors"] = ctors
     elif kind == "traits":
+        if "supertraits" in out:
+            supers = out["supertraits"]
+            if not isinstance(supers, list) or any(not isinstance(s, str) or not s for s in supers):
+                raise SnapshotError(f"{at}: supertraits must be a list of strings")
+            if supers:
+                out["supertraits"] = sorted(supers)
+            else:
+                out.pop("supertraits")
         # `assoc` has two spellings in `dawn doc`: a module's traits carry
         # `{"name": ..., "doc": ...}` (doc.dawn:357-364) and the prelude's
         # carry the bare name (doc.dawn:757-760). The only thing the object
-        # form adds is the doc this snapshot drops, so both become the name.
+        # form adds is the doc this snapshot drops (plus an optional
+        # `captureBound`), so both normalize to a canonical string.
         out["assoc"] = [assoc_name(a, at) for a in out.get("assoc", [])]
         if "effectAssoc" in out:
             out["effectAssoc"] = [
@@ -289,9 +306,13 @@ CLEAN_DOC = {
                    "ctors": [{"name": "T", "doc": "prose", "examples": ["assert T { a = 1 } == T { a = 1 }"],
                               "fields": [{"name": "a", "type": "Int", "doc": None}]}]}],
         "traits": [{"name": "Tr", "typeParam": "W", "captureContract": "trait Tr[W: ^{c}, ^c]",
-                    "assoc": [{"name": "It", "doc": None}],
+                    "supertraits": ["Show", "Eq"],
+                    "assoc": [{"name": "It", "doc": None},
+                              {"name": "Item", "captureBound": "^{c}", "doc": None}],
                     "methods": [{"name": "go", "sig": "fn go[W: Tr](w: W) -> W",
-                                 "hasDefault": False, "doc": "prose"}]}],
+                                 "hasDefault": False, "doc": "prose"}]},
+                   {"name": "Plain", "typeParam": "T", "supertraits": [],
+                    "assoc": [], "methods": []}],
         "impls": ["Show[T]"],
     }],
     "groups": [{"name": "io", "fns": [{"name": "println",
@@ -393,9 +414,14 @@ def self_test(verbose: bool = True) -> int:
         ("doc" not in json.dumps(modules), "a doc comment survived into the snapshot"),
         ("links" not in json.dumps(modules), "a doc's links survived into the snapshot"),
         ("examples" not in json.dumps(modules), "a declaration's examples survived into the snapshot"),
-        (modules[2]["traits"][0]["assoc"] == ["It"], "the object assoc form was not flattened"),
+        (modules[2]["traits"][0]["assoc"] == ["It", "Item: ^{c}"],
+         "the object assoc form or captureBound was not normalized"),
         (modules[2]["traits"][0].get("captureContract") == "trait Tr[W: ^{c}, ^c]",
          "a trait capture contract was not preserved"),
+        (modules[2]["traits"][0].get("supertraits") == ["Eq", "Show"],
+         "trait supertraits were not canonically sorted"),
+        ("supertraits" not in modules[2]["traits"][1],
+         "empty trait supertraits were not canonicalized away"),
         (modules[1]["traits"][0]["assoc"] == ["Item"], "the string assoc form was not kept"),
         (modules[0]["fns"][1].get("comptime") == "refused", "a builtin's comptime flag was not kept"),
     ):
@@ -426,6 +452,12 @@ def self_test(verbose: bool = True) -> int:
          mutate(["modules", 0, "fns", 0], lambda f: f.pop("name"))),
         ("an associated type that is neither a name nor an object",
          mutate(["modules", 0, "traits", 0], lambda t: t.update({"assoc": [7]}))),
+        ("an associated type with a non-string captureBound",
+         mutate(["modules", 0, "traits", 0, "assoc", 1], lambda a: a.update({"captureBound": 7}))),
+        ("trait supertraits that is not a list",
+         mutate(["modules", 0, "traits", 0], lambda t: t.update({"supertraits": "Eq"}))),
+        ("trait supertraits containing a non-string",
+         mutate(["modules", 0, "traits", 0], lambda t: t.update({"supertraits": [7]}))),
     )
     for label, doc in mutants:
         try:
