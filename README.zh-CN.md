@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of README.md @ 2ab9d5d87b5d02ff -->
+<!-- doc-check: translation-of README.md @ 1b4137af7597bb8f -->
 
 <p align="center">
   <a href="https://dawnlang.org">
@@ -182,8 +182,9 @@ dawn lsp                # 语言服务器，走 stdio
 
 ## 状态
 
-当前工具链 0.107.0。v0.107.0 已发布，源码检出现在默认用 native 链构建
-（[发布说明](docs/v0.107.0-release-notes.en.md)）。
+当前工具链 0.108.0。
+v0.108.0 处于发版准备阶段（[发布说明](docs/v0.108.0-release-notes.en.md)）；
+源码检出默认使用已发布的 v0.107.0 种子通过 native 链构建。
 
 ## 许可证
 

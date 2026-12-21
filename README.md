@@ -187,8 +187,9 @@ backend. The VS Code extension is on the [marketplace](https://marketplace.visua
 
 ## Status
 
-Current toolchain 0.107.0. <!-- doc-check: version --> v0.107.0 is released, and source
-checkouts now build with the native chain by default ([release notes](docs/v0.107.0-release-notes.en.md)).
+Current toolchain 0.108.0. <!-- doc-check: version -->
+v0.108.0 is in release preparation ([release notes](docs/v0.108.0-release-notes.en.md));
+source checkouts build with the native chain by default using the published v0.107.0 seed.
 
 ## License
 
