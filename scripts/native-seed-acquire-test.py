@@ -216,6 +216,95 @@ def main():
                         'independently verify full qualification', 'register the independently verified arm'):
                     assert step['run'].lstrip().startswith('python3 -B scripts/native-seed-acquire.py offline --hosted --')
         check('every qualification root uses shared inputs and offline execution', dispatch_contract)
+        def full_repo_not_shallowed():
+            import subprocess
+            import fetch_transport
+
+            def git(repo, *args):
+                return subprocess.run(
+                    ['git', *args], cwd=repo, check=True, capture_output=True, text=True,
+                ).stdout.strip()
+
+            env = dict(
+                os.environ,
+                GIT_AUTHOR_NAME='Test',
+                GIT_AUTHOR_EMAIL='test@example.invalid',
+                GIT_COMMITTER_NAME='Test',
+                GIT_COMMITTER_EMAIL='test@example.invalid',
+            )
+
+            def git_commit_file(repo, rel, content, msg):
+                p = repo / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(content)
+                subprocess.run(['git', 'add', rel], cwd=repo, check=True, capture_output=True, env=env)
+                subprocess.run(['git', 'commit', '-q', '-m', msg], cwd=repo, check=True, capture_output=True, env=env)
+                return git(repo, 'rev-parse', 'HEAD')
+
+            origin = tmp / 'git-origin'
+            origin.mkdir()
+            git(origin, 'init', '-q', '-b', 'main')
+            c1 = git_commit_file(origin, 'std/sample.txt', b'pub fn a() -> Int = 1\n', 'first commit')
+            std_bytes = b'pub fn a() -> Int = 2\n'
+            c2 = git_commit_file(origin, 'std/sample.txt', std_bytes, 'second commit')
+            assert c1 != c2
+            tag = 'v0.107.0'
+            git(origin, 'tag', tag, c2)
+
+            full_clone = tmp / 'git-full-clone'
+            subprocess.run(['git', 'clone', '-q', origin.as_uri(), str(full_clone)],
+                           check=True, capture_output=True)
+            assert git(full_clone, 'rev-parse', '--is-shallow-repository') == 'false'
+            assert fetch_transport.shallow_args(full_clone) == []
+
+            jar_bytes = b'pinned seed jar bytes'
+            std_sha = fetch_transport.tree_digest({'sample.txt': std_bytes})
+            (full_clone / 'scripts').mkdir(parents=True, exist_ok=True)
+            (full_clone / 'selfhost').mkdir(parents=True, exist_ok=True)
+            (full_clone / 'scripts/seed-release.txt').write_text(tag + '\n')
+            (full_clone / 'scripts/seed-checksums.txt').write_text(f'{fetch.digest(jar_bytes)}  {tag}\n')
+            (full_clone / 'scripts/seed-std-checksums.txt').write_text(f'{std_sha}  {tag}\n')
+            (full_clone / 'scripts/native-fetch-inputs.json').write_text(json.dumps({'artifacts': []}))
+            (full_clone / 'selfhost/dawn.lock').write_text('')
+
+            cache = tmp / 'jvm-cache'
+            seed_jar = cache / 'seeds' / tag / 'seed.jar'
+            seed_jar.parent.mkdir(parents=True, exist_ok=True)
+            seed_jar.write_bytes(jar_bytes)
+
+            with patch.object(fetch_transport, 'ROOT', full_clone):
+                fetch_transport.prepare_jvm(cache)
+
+            assert (cache / 'seeds' / ('std-' + tag) / 'sample.txt').read_bytes() == std_bytes
+            assert git(full_clone, 'rev-parse', '--is-shallow-repository') == 'false'
+            assert not (full_clone / '.git/shallow').exists()
+
+            # A subsequent git_commit fetch on the same full clone must also preserve full history.
+            fetch_transport.git_commit(full_clone, c2)
+            assert git(full_clone, 'rev-parse', '--is-shallow-repository') == 'false'
+            assert not (full_clone / '.git/shallow').exists()
+
+            # Creating a bundle at the same commit as the fetched tag must import cleanly.
+            bundle = tmp / 'source.bundle'
+            git(full_clone, 'update-ref', 'refs/native-inputs/pair', c2)
+            git(full_clone, 'bundle', 'create', str(bundle), 'refs/native-inputs/pair')
+            empty = tmp / 'git-bundle-target'
+            empty.mkdir()
+            git(empty, 'init', '-q')
+            git(empty, 'fetch', '--no-tags', str(bundle), 'refs/native-inputs/pair:refs/native-inputs/pair')
+            assert git(empty, 'rev-parse', 'refs/native-inputs/pair') == c2
+            git(empty, 'fsck', '--no-reflogs', '--no-dangling', c2)
+
+            # An already shallow repository keeps passing --depth 1.
+            shallow_clone = tmp / 'git-shallow-clone'
+            subprocess.run(['git', 'clone', '-q', '--depth', '1', origin.as_uri(), str(shallow_clone)],
+                           check=True, capture_output=True)
+            assert git(shallow_clone, 'rev-parse', '--is-shallow-repository') == 'true'
+            assert fetch_transport.shallow_args(shallow_clone) == ['--depth', '1']
+            fetch_transport.git_commit(shallow_clone, c2)
+            assert git(shallow_clone, 'rev-parse', '--is-shallow-repository') == 'true'
+        check('prepare_jvm and git_commit never shallow a full checkout and preserve bundle fetch',
+              full_repo_not_shallowed)
     if failures:
         raise AssertionError(', '.join(failures))
     print('OK: shared acquisition controls')
