@@ -156,7 +156,7 @@ def archive(directory, target):
     return manifest
 
 
-def verify_archive(path, expected):
+def verify_archive(path, expected, allow_former_repo=True):
     """Stream the entire saved inventory; never extract executable archive paths."""
     c.sha(expected, 'qualification receipt')
     inventory, documents = [], {}
@@ -220,5 +220,6 @@ def verify_archive(path, expected):
                     with package.extractfile(member) as source, (directory / name).open('xb') as target:
                         import shutil
                         shutil.copyfileobj(source, target)
-        advance().qualification_receipt(directory, request['reason'])
+        advance().qualification_receipt(directory, request['reason'],
+                                        allow_former_repo=allow_former_repo)
     return manifest

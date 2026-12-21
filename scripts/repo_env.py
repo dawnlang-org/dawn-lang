@@ -57,6 +57,11 @@ def github_repo():
     return get("DAWN_GITHUB_REPO")
 
 
+def former_github_repo(path=ENV_FILE):
+    """Pre-migration `owner/name` for immutable historical archive verification, or None."""
+    return read(path).get("DAWN_GITHUB_REPO_FORMER")
+
+
 def site_origin():
     """The public site's origin, scheme and host, no trailing slash."""
     return get("DAWN_SITE_ORIGIN")
