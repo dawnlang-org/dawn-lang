@@ -42,6 +42,16 @@ def cached(url, expected, destination):
     return data
 
 
+def shallow_args(repo):
+    """Pass `--depth 1` only when `repo` is already shallow; never shallow a full checkout."""
+    result = subprocess.run(
+        ['git', 'rev-parse', '--is-shallow-repository'],
+        cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+    )
+    out = result.stdout.strip() if isinstance(result.stdout, (bytes, str)) else b''
+    return ['--depth', '1'] if result.returncode == 0 and out in (b'true', 'true') else []
+
+
 def git_commit(repo, commit):
     require(re.fullmatch('[0-9a-f]{40}', commit), 'a full Git commit pin is required')
     def validate(_):
@@ -49,7 +59,7 @@ def git_commit(repo, commit):
         require(actual == commit, 'fetched Git commit differs')
         command(['git', 'fsck', '--no-reflogs', '--no-dangling', commit], cwd=repo)
     return acquire('git:' + commit,
-                   lambda: command(['git', 'fetch', '--no-tags', '--depth', '1', 'origin', commit], cwd=repo),
+                   lambda: command(['git', 'fetch', '--no-tags', *shallow_args(repo), 'origin', commit], cwd=repo),
                    validate, pin=commit)
 
 
@@ -95,7 +105,7 @@ def prepare_jvm(cache):
                 lambda files: require(tree_digest(files) == expected, 'cached std digest differs'), pin=expected)
     else:
         def transfer():
-            command(['git', 'fetch', '--no-tags', '--depth', '1', 'origin', 'refs/tags/' + tag], cwd=ROOT)
+            command(['git', 'fetch', '--no-tags', *shallow_args(ROOT), 'origin', 'refs/tags/' + tag], cwd=ROOT)
             return command(['git', 'archive', 'FETCH_HEAD', 'std'], cwd=ROOT)
         files = {}
         def validate(raw):
