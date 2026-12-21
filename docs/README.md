@@ -100,6 +100,9 @@ comptime 字节常量设计：[comptime-bytes-design.md](comptime-bytes-design.m
 
 ## 当前架构与流程
 
+[v0.108.0 英文发行正文](v0.108.0-release-notes.en.md)与
+[中文说明及准备状态](v0.108.0-release-notes.md)（均 proposed，尚未发布；发版准备进行中）。
+
 [v0.107.0 英文发行正文](v0.107.0-release-notes.en.md)与
 [中文说明及准备状态](v0.107.0-release-notes.md)（均 proposed，尚未发布；源码默认已切 native）。
 

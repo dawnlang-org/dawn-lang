@@ -3,6 +3,15 @@
 The standard library ships with the compiler release. Source package versions
 are recorded separately in their own changelogs.
 
+## 0.108.0 (release preparation)
+
+- **Breaking:** `std/mem` capture checking now rejects escaping `Mem[@s]` buffers across `ctl` continuations and Java SAM boundaries, and `discard` tracks callback captures.
+- Add `std/net` (non-blocking TCP and Unix domain sockets on an `epoll` reactor, `Net` and `Timer` effects, DNS host resolution via `resolve_host` and `net_resolve`, and Linux `signalfd` shutdown signal handling).
+- Add `std/domain` (share-nothing multi-core domains, `SharedBytes`, and `eventfd` fiber channels).
+- Add `effect Spawn` (`Child`, `Stdio`, `ExitStatus`, `SpawnSpec`, `spawn`, `wait_child`, `wait_any`, `kill_child`, `with_child`, `with_spawn_real`) and `close_stdout_write` to `std/io`.
+- Add prelude `HNil`, `HCons[H, T]`, and derivable `Product[R]` for record types.
+- Add four thin native execution primitives to `std/gpu`, and optimize hot paths in `std/pvec`, `std/hamt`, and `std/list`.
+
 ## 0.107.0 (release preparation)
 
 - **Breaking:** remove `std/provenance` and the provenance primitives together

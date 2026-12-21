@@ -27,7 +27,7 @@ P4-0 通过合法 set-chain 生成 seq2；JVM 能力由调用者显式选择 jar
   `README.zh-CN.md` 是它的译本。**改对外文案时先改英文，再改中文译本**——
   译本头部的 `<!-- doc-check: translation-of ... @ <digest> -->` 记着原文的摘要，
   英文一动、中文没跟，`scripts/doc-check.py` 就红（登记表在该脚本的 `TRANSLATIONS`）。
-  公开发行正文 `docs/v0.107.0-release-notes.en.md` 同样用英文；中文说明另记准备与放行状态。
+  公开发行正文 `docs/v0.108.0-release-notes.en.md` 同样用英文；中文说明另记准备与放行状态。
   方向是这么定的：谁是派生物，腐烂就落在谁身上；对外层的读者大多不读中文，
   把英文做成派生物等于把腐烂藏在最多人看、最没人校对的那一面。
 - **提交信息也是英文**，一行祈使句主题。这里曾长期写着 `type(scope): 中文摘要`——
@@ -176,7 +176,7 @@ release）、`selfhost-run-diff.sh`（CLI 转写）、`selfhost-fmt-diff.sh`（�
 
 ## 发布与跨仓契约
 
-版本在 `selfhost/src/version.dawn` 的 `VERSION`，当前为 0.107.0，已在最终输入冻结前准备。
+版本在 `selfhost/src/version.dawn` 的 `VERSION`，当前为 0.108.0，已进入发版准备（发布与晋级前保持 v0.107.0 native seq3 种子）。
 D12-2 P3-5 的最终输入资格、拟晋级 B 自身资格与独立 verify、三组重链配对及五项演练已通过。
 P4-0 先通过 `set-chain native --reason p4-default` 生成 seq2 并切默认，再开始新形态窗口；
 旧窗口样本不迁移。**P3-6 未在新窗口达到七个 UTC 样本日、至少十次成功 main push 且 native
