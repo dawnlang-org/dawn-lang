@@ -170,12 +170,14 @@ def main():
                 pass
         check('artifact verifies every member after outer digest', artifact_pin)
         def offline():
-            # The hosted entry proves real namespace separation and denied
-            # routing before every command. Push fixtures exercise that same
-            # guard without requiring sandbox executables in a gate prefix.
+            # The hosted entry proves real namespace separation, loopback-only
+            # interfaces, and denied routing before every command. Push fixtures
+            # exercise that same guard without requiring sandbox executables in
+            # a gate prefix.
             with patch.dict(os.environ,{'NATIVE_PARENT_NETNS':'parent'}), \
                  patch.object(module().os,'readlink',return_value='child') as namespace, \
                  patch.object(Path,'read_text',return_value='CapBnd:\t0000000000000000\n') as status, \
+                 patch.object(module().socket,'if_nameindex',return_value=[(1,'lo')]) as ifaces, \
                  patch.object(module().socket,'socket') as socket:
                 connection = socket.return_value.__enter__.return_value
                 connection.connect_ex.return_value = 101
@@ -187,19 +189,107 @@ def main():
                 connection.connect_ex.return_value = 0
                 rejects('successful external connection')
                 connection.connect_ex.return_value = 101
+                ifaces.return_value = [(1,'lo'),(2,'eth0')]
+                rejects('non-loopback interface present')
+                ifaces.return_value = []
+                rejects('missing loopback interface')
+                ifaces.return_value = [(1,'lo')]
                 namespace.return_value = 'parent'
                 rejects('unchanged namespace')
                 namespace.return_value = 'child'
                 status.return_value = 'CapBnd:\t0000000000000001\n'
                 rejects('retained capabilities')
-        check('root guard rejects allowed network, shared namespace and capabilities', offline)
+        check('root guard rejects allowed network, extra interfaces, shared namespace and capabilities', offline)
+        def loopback_setup_unit():
+            import fcntl
+            import struct
+            calls = []
+            def fake_ioctl(fd, req, arg):
+                calls.append((req, arg))
+                if req == module().SIOCGIFFLAGS:
+                    return struct.pack('16sH22x', b'lo', 0)
+                return arg
+            with patch.dict(os.environ, {'NATIVE_PARENT_NETNS': 'parent'}), \
+                 patch.object(module().os, 'readlink', return_value='child') as namespace, \
+                 patch.object(module().socket, 'if_nameindex', return_value=[(1, 'lo')]) as ifaces, \
+                 patch.object(module().socket, 'socket') as sock, \
+                 patch.object(fcntl, 'ioctl', side_effect=fake_ioctl):
+                sock.return_value.__enter__.return_value.fileno.return_value = 9
+                module().enable_loopback()
+                assert len(calls) == 2
+                assert calls[0][0] == module().SIOCGIFFLAGS
+                assert calls[1][0] == module().SIOCSIFFLAGS
+                assert struct.unpack('16sH22x', calls[1][1]) == (b'lo' + b'\x00' * 14, module().IFF_UP)
+                ifaces.return_value = [(1, 'lo'), (2, 'eth0')]
+                try:
+                    module().enable_loopback()
+                    raise AssertionError('extra interface accepted by enable_loopback')
+                except fetch.IntegrityError:
+                    pass
+                ifaces.return_value = [(1, 'lo')]
+                namespace.return_value = 'parent'
+                try:
+                    module().enable_loopback()
+                    raise AssertionError('unchanged namespace accepted by enable_loopback')
+                except fetch.IntegrityError:
+                    pass
+        check('enable_loopback sets IFF_UP only on lo in a new namespace', loopback_setup_unit)
         def hosted_namespace():
             with patch.dict(os.environ,{'GITHUB_ACTIONS':'true','RUNNER_ENVIRONMENT':'github-hosted'}):
                 argv = module().offline_command(['/bin/true'],hosted=True)
-                assert argv[:7] == ['sudo','-n','-E','unshare','--net','--','setpriv']
+                assert argv[:6] == ['sudo','-n','-E','unshare','--net','--']
+                setup_idx = argv.index('setup-netns')
+                setpriv_idx = argv.index('setpriv')
+                assert setup_idx < setpriv_idx and argv[setup_idx + 1] == '--'
                 assert '--bounding-set=-all' in argv and '--unshare-user' not in argv
                 assert '--reuid='+str(os.getuid()) in argv and argv[-1]=='/bin/true'
-        check('hosted outer isolation leaves the cold user namespace independent',hosted_namespace)
+        check('hosted outer isolation enables loopback before setpriv and leaves userns independent',hosted_namespace)
+        def real_netns_loopback():
+            import subprocess
+            probe = subprocess.run(['unshare', '-rn', 'true'], capture_output=True)
+            if probe.returncode != 0:
+                return
+            entry = str(Path(__file__).resolve().parents[1] / 'scripts/native-seed-acquire.py')
+            verify_code = (
+                "import socket, threading\n"
+                "assert [n for _, n in socket.if_nameindex()] == ['lo']\n"
+                "def check_loopback(family, host, payload):\n"
+                "    with socket.socket(family, socket.SOCK_STREAM) as srv:\n"
+                "        srv.bind((host, 0))\n"
+                "        srv.listen(1)\n"
+                "        port = srv.getsockname()[1]\n"
+                "        got = []\n"
+                "        def accept_one():\n"
+                "            conn, _ = srv.accept()\n"
+                "            with conn:\n"
+                "                got.append(conn.recv(16))\n"
+                "                conn.sendall(payload)\n"
+                "        t = threading.Thread(target=accept_one)\n"
+                "        t.start()\n"
+                "        with socket.socket(family, socket.SOCK_STREAM) as cli:\n"
+                "            cli.settimeout(2)\n"
+                "            cli.connect((host, port))\n"
+                "            cli.sendall(payload)\n"
+                "            assert cli.recv(16) == payload\n"
+                "        t.join(timeout=2)\n"
+                "        assert got == [payload]\n"
+                "check_loopback(socket.AF_INET, '127.0.0.1', b'ping4')\n"
+                "if socket.has_ipv6:\n"
+                "    check_loopback(socket.AF_INET6, '::1', b'ping6')\n"
+                "with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as ext:\n"
+                "    ext.settimeout(2)\n"
+                "    rc = ext.connect_ex(('1.1.1.1', 443))\n"
+                "    assert rc != 0, f'external connect succeeded: {rc}'\n"
+            )
+            env = dict(os.environ, NATIVE_PARENT_NETNS=os.readlink('/proc/self/ns/net'))
+            res = subprocess.run(
+                ['unshare', '-rn', sys.executable, '-B', entry, 'setup-netns', '--',
+                 sys.executable, '-B', '-c', verify_code],
+                env=env, capture_output=True, text=True,
+            )
+            assert res.returncode == 0, f'real netns check failed: {res.stdout}\n{res.stderr}'
+        check('real unshare netns brings up lo for IPv4/IPv6 while blocking external routing',
+              real_netns_loopback)
         def dispatch_contract():
             import yaml
             definition = yaml.safe_load((Path(__file__).resolve().parents[1] / '.github/workflows/native-seed-qualify.yml').read_text())
