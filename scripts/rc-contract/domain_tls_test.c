@@ -172,6 +172,9 @@ static void exercise_net(void) {
       dawn_drop(fin);
       if (ok) break;
     }
+    /* Remove cli_h from poll_h once connected so level-triggered EPOLLOUT does
+     * not spin the server read loop before the loopback payload arrives. */
+    unwrap_ok_unit(dawn_io_net_poll_ctl(poll_h, 3, cli_h, 0), "poll_ctl del client OUT");
   }
 
   dawn_str *msg_s = dawn_str_copy("hello-domain-tls-payload-0123456789", 35);
