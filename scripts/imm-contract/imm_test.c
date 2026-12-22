@@ -433,6 +433,11 @@ static void case_bytes_pack_imm(void) {
 static int gpu_expect_n;
 static unsigned long long gpu_seen[8];
 
+static int fake_ctx_set_current(dawn_cu_context ctx) {
+  (void)ctx;
+  return 0;
+}
+
 static int fake_get_function(dawn_cu_function *f, dawn_cu_module m, const char *name) {
   (void)m;
   (void)name;
@@ -455,7 +460,11 @@ static void case_gpu_launch_args_imm(void) {
 #ifdef __wasi__
   return;
 #else
-  dawn_gpu.ready = true;
+  dawn_gpu.lib_loaded = true;
+  dawn_gpu.device_count = 1;
+  dawn_gpu.active_dev = 0;
+  dawn_gpu.devs[0].retained = true;
+  dawn_gpu.ctx_set_current = fake_ctx_set_current;
   dawn_gpu.module_get_function = fake_get_function;
   dawn_gpu.launch_kernel = fake_launch;
   /* device addresses: small ones are immediates, the high ones are not */
