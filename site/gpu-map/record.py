@@ -253,7 +253,8 @@ def harness_source(src: str, *, with_bytecode: bool = False) -> str:
         fail(f"kernels.dawn has {src.count(CUT_AT)} of {CUT_AT.strip()!r}, expected 1")
     src = src[:src.index(CUT_AT)]
     # the kernel's dispatch arm, traced with the side table instead: its
-    # `traceN` call becomes `trace_calls` over the same markers, erased
+    # `with_arg(kernel_builder(...), ...)` chain becomes `trace_calls` over the
+    # same markers, erased
     arm = re.search(r'^  "' + NAME + r'" -> \{\n((?:    .*\n)+)  \}\n', src, re.M)
     if arm:
         lines = arm.group(1)
@@ -267,20 +268,42 @@ def harness_source(src: str, *, with_bytecode: bool = False) -> str:
     else:
         fail(f"kernels.dawn's dispatch has no arm for {NAME}")
     body = " ".join(l.strip() for l in lines.splitlines())
-    m = re.fullmatch(r'let \(p, _e\) = trace([1-5])\((.*)\) p', body)
+    m = re.fullmatch(r'let \(p, _e\) = (with_arg\(.*\)) p', body)
     if not m:
-        fail(f"the {NAME} arm is not one traceN call answered as `p`: {body}")
-    args = split_args(m.group(2))
-    count = int(m.group(1))
-    if len(args) != count + 2 or args[0] != f'"{NAME}"' or args[-1] != 'fa_kernel(BF16, fa_bf16_math())':
-        fail(f"the {NAME} arm does not trace {NAME} itself with {count} markers: {body}")
-    markers = args[1:-1]
+        fail(f"the {NAME} arm is not one with_arg(kernel_builder(...)) chain answered as `p`: {body}")
+    chain = m.group(1)
+    markers = []
+    cur = chain
+    first = True
+    while cur.startswith("with_arg(") and cur.endswith(")"):
+        parts = split_args(cur[len("with_arg("):-1])
+        if len(parts) != 4:
+            fail(f"unexpected with_arg arity in {NAME} arm: {cur}")
+        if first:
+            kb_m = re.fullmatch(r'kernel_builder\((.*)\)', parts[0])
+            if not kb_m or split_args(kb_m.group(1))[0] != f'"{NAME}"':
+                fail(f"the {NAME} arm does not start with kernel_builder({NAME!r}): {parts[0]}")
+            first = False
+        markers.append(parts[2])
+        lam = parts[3]
+        if "=>" not in lam:
+            fail(f"expected lambda in with_arg of {NAME} arm: {lam}")
+        cur = lam.split("=>", 1)[1].strip()
+    rec_m = re.fullmatch(r'record_entry\([^,]+,\s*\(\)\s*=>\s*(.*)\)', cur)
+    if not rec_m:
+        fail(f"the {NAME} arm does not end in record_entry: {cur}")
+    call_expr = rec_m.group(1).strip()
+    callee_m = re.fullmatch(r'\((.*)\)\([^()]*\)', call_expr)
+    callee = callee_m.group(1).strip() if callee_m else call_expr.split("(", 1)[0].strip()
+    count = len(markers)
+    if callee != 'fa_kernel(BF16, fa_bf16_math())':
+        fail(f"the {NAME} arm does not trace {NAME} with fa_kernel(BF16, fa_bf16_math()): {callee}")
     formats = [re.match(r'(?:In|Out|Shared|Scalar)\(([A-Z0-9]+)', k).group(1) for k in markers]
     if count != 5 or formats != ["BF16", "BF16", "BF16", "F32", "F32"]:
         fail("reader instance must use BF16 inputs and F32 output/scale")
     params = ", ".join(f"param({d}, {k})" for k, d in enumerate(formats))
     erased = ", ".join(f"erase({k})" for k in markers)
-    traced = f'trace_calls("{NAME}", [], () => ({args[-1]})({params}), markers = [{erased}])'
+    traced = f'trace_calls("{NAME}", [], () => ({callee})({params}), markers = [{erased}])'
     main = MAIN.replace("%TRACE%", traced).replace("%NAME%", NAME)
     if with_bytecode:
         main = main.replace("  match line_map(p, calls) {",

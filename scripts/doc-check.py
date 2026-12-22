@@ -859,7 +859,7 @@ def check_pinned_sample(stem: str, sample: pathlib.Path, out: pathlib.Path) -> l
         if line.startswith("const ") and (stem != "flash_attn" or line.split()[1].rstrip(":") in fixture_constants) and line not in original_lines | fixture_lines:
             bad.append(f"{rel}: `{line}` is not a line of {original}")
     if stem == "flash_attn":
-        for fragment in ['trace5("flash_attn_bf16_demo",', 'fa_kernel(BF16, fa_bf16_math())',
+        for fragment in ['kernel_builder("flash_attn_bf16_demo")', 'fa_kernel(BF16, fa_bf16_math())',
                          'Out(F32,', 'Scalar(F32)', '["bf16", "bf16", "bf16", "f32"]']:
             if fragment not in text:
                 bad.append(f"{rel}: reader-instance wiring missing {fragment!r}")

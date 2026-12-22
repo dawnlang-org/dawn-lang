@@ -189,7 +189,7 @@ os.execv(tool, [tool] + a)
             assert d['ok'] and d['cached'] is False and 'calls' not in d, (name, d)
             assert '\n'.join(d['pane']['text']) + '\n' == expected, (name, d)
             assert reason in d['unmapped'], (name, d)
-            line = code[:code.index('trace3("vadd"')].count('\n') + 1
+            line = code[:code.index('kernel_builder("vadd")')].count('\n') + 1
             assert f'at line {line} ' in d['unmapped'], ('original position', name, d)
             if reason == 'in lambda':
                 assert 'IO context cannot be confirmed from the parse tree' in d['unmapped'], d

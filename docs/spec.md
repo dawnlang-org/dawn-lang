@@ -4263,7 +4263,7 @@ panic 在两个目标上都退出 1；`scripts/wasm-dom-contract/run.sh` 把 rea
 
 理由、路线与实测见 [`tile-backend-design.md`](tile-backend-design.md) §4–§6。
 
-`trace1` 到 `trace6` 的 cell 标记与 typed launch 共用 `std/gpu.CellAxis`：
+`kernel_builder` / `with_arg` / `record_entry` 的 cell 标记与 typed launch 共用 `std/gpu.CellAxis`：
 `Axis(k)` 一对一跟随网格轴，`Free` 由调用者传 cell 下标，`Grouped(k,g)` 只读并选
 floor(block_id(k)/g)。Grouped 仅用于静态容量 In，g 是正 i32，grid 必须完整分组；
 Out 只接受 Axis 单射。整数沿轴列表不再是接口。
@@ -4271,7 +4271,7 @@ Out 只接受 Axis 单射。整数沿轴列表不再是接口。
 `read_prefix` 从 In Grid 的一个 Free storage 维创建只读 `ReadView`，逻辑 shape 收窄，
 容量 strides 与原 Param 保持完整。`read_at` 读取合法 cell，`read_blocks` 查询有效域；
 `extent_of` 和 `blocks_of` 仍查询容量。length 必须是 rank-0 i32，调用者在发射前保证
-1 <= length <= capacity；Entry6 不从标量位置推断领域约束。ReadView 没有写接口，
+1 <= length <= capacity；`Entry[P]` 不从标量位置推断领域约束。ReadView 没有写接口，
 不隐式转 GridView。这些是库组合，不新增设备 opcode、语言语法或 ABI 参数。
 
 
@@ -4287,11 +4287,11 @@ Out 只接受 Axis 单射。整数沿轴列表不再是接口。
   `unsigned_cmp` 只改变比较方式。`consti` / `i_const` 仍按目标宽度截断，普通 i32
   加乘仍回绕。几何查询与自动几何常量采用数值可表示检查；pointer stride 可为零或负，
   但须在 signed-i32 内。静态 view shape / stride metadata 保留 int64，必要的静态
-  suffix 乘法在计算前检查 int64 上界，不计算未使用的 total。`trace1` 到 `trace6` 返回的 Entry 携带实际物化的自动
-  动态 extent 与 suffix 的 `GeometryUse`；typed launch 在调用 handler 前检查这些
+  suffix 乘法在计算前检查 int64 上界，不计算未使用的 total。`kernel_builder` / `with_arg` / `record_entry` 返回的 `Entry[P]` 携带实际物化的自动
+  动态 extent 与 suffix 的 `GeometryUse`；`launch_entry` 在调用 handler 前检查这些
   正乘积不超过 2147483647，越界返回 `gpu.geometry_i32`，并报参数、原存储维度、
   因子、乘积、录制与发射位置。静态 int64 metadata 和只问 blocks 的大 tile 不受此限。
-  手写 `entry1` 到 `entry6` 必须显式传入与程序相符的义务列表；没有自动物化值时为 `[]`。
+  手写 `entry[P]` 必须显式传入参数名列表与与程序相符的义务列表；没有自动物化值时为 `[]`。
 - **记录**：`tileir/prog` 的 `trace_kernel(name, params, body)` 在**宿主运行期**、在记录
   handler 下把 `body` 跑恰好一次，答一个 `TileProg`（SSA 形式的 ADT）。`params` 是入口各参数
   的格式名，按位置。同一个体按同一顺序发同样的操作，得到的记录相等。
