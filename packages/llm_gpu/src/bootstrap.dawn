@@ -1,0 +1,665 @@
+# Pure Dawn std/net TCP Rendezvous Store for zero-shared-filesystem SPMD bootstrap (Phase M4-d).
+#
+# Why a pure Dawn TCP Rendezvous server instead of /tmp/nccl.id files:
+#   - Eliminates any shared-filesystem assumption between ranks (works identically
+#     on single-node multi-GPU and multi-node TCP networks).
+#   - Rank 0 listens via std/net epoll reactor, validates fixed-size binary hello
+#     frames (magic, version, op, world_size, rank, step), holds connections until
+#     every unique worker rank 1..world_size-1 arrives (forming a true synchronous
+#     TCP barrier), and broadcasts the 128-byte ncclUniqueId (or barrier ack).
+#   - Worker ranks retry TCP connect with bounded backoff up to timeout_ms so rank
+#     startup skew never races.
+
+use std/bytes
+use std/net.{
+  TcpListener,
+  TcpStream,
+  Net,
+  Timer,
+  Fiber,
+  net_tcp_local_port,
+  net_tcp_accept,
+  net_tcp_connect,
+  net_close_stream,
+  write_all,
+  read_exact,
+  with_tcp_listener,
+  with_tcp_stream,
+  with_timeout,
+  with_reactor,
+  fiber_spawn,
+  fiber_join,
+  sleep_ms,
+}
+use std/str
+use nccl/nccl.{UNIQUE_ID_BYTES, get_unique_id}
+
+## Wire magic identifying Dawn TCP Rendezvous frames (`"DWNR"`).
+pub const RENDEZVOUS_MAGIC: Int = 0x44574E52
+
+## Wire protocol version for TCP Rendezvous frames.
+pub const RENDEZVOUS_VERSION: Int = 1
+
+## Operation code: broadcast 128-byte `ncclUniqueId` from rank 0 to all workers.
+pub const OP_UNIQUE_ID: Int = 1
+
+## Operation code: synchronous TCP barrier across all `world_size` ranks.
+pub const OP_BARRIER: Int = 2
+
+## Status code: request accepted and barrier released.
+pub const STATUS_OK: Int = 0
+
+## Status code: frame magic mismatch.
+pub const STATUS_BAD_MAGIC: Int = 1
+
+## Status code: protocol version mismatch.
+pub const STATUS_BAD_VERSION: Int = 2
+
+## Status code: `world_size` does not match rank 0.
+pub const STATUS_WORLD_MISMATCH: Int = 3
+
+## Status code: `rank` is outside `[1, world_size)`.
+pub const STATUS_RANK_OUT_OF_RANGE: Int = 4
+
+## Status code: `rank` already registered in this round.
+pub const STATUS_DUPLICATE_RANK: Int = 5
+
+## Status code: `step` does not match the active round.
+pub const STATUS_STEP_MISMATCH: Int = 6
+
+## Status code: unknown operation code.
+pub const STATUS_BAD_OP: Int = 7
+
+## Fixed byte length of a client hello frame (6 little-endian u32 fields).
+pub const HELLO_FRAME_BYTES: Int = 24
+
+## Fixed byte length of a server reply header (4 little-endian u32 fields).
+pub const REPLY_HEADER_BYTES: Int = 16
+
+## Decoded client hello frame sent by worker ranks `1..world_size-1`.
+pub type HelloFrame = {
+  magic: Int,
+  version: Int,
+  op: Int,
+  world_size: Int,
+  rank: Int,
+  step: Int,
+}
+
+## Decoded server reply header returned by rank 0.
+pub type ReplyHeader = {
+  magic: Int,
+  status: Int,
+  step: Int,
+  payload_len: Int,
+}
+
+fn put_u32_le(b: bytes.Buf, v: Int) -> bytes.Buf = {
+  let b1 = bytes.put(b, v & 0xFF)
+  let b2 = bytes.put(b1, (v >> 8) & 0xFF)
+  let b3 = bytes.put(b2, (v >> 16) & 0xFF)
+  bytes.put(b3, (v >> 24) & 0xFF)
+}
+
+fn get_u32_le(raw: Bytes, off: Int) -> Int = {
+  let b0 = bytes.at(raw, off)
+  let b1 = bytes.at(raw, off + 1) << 8
+  let b2 = bytes.at(raw, off + 2) << 16
+  let b3 = bytes.at(raw, off + 3) << 24
+  b0 | b1 | b2 | b3
+}
+
+## Parse a `"host:port"` TCP master address, enforcing non-empty host and port in `[1, 65535]`.
+pub fn parse_master_addr(addr: String) -> Result[(String, Int), String] =
+  match str.rsplit_once(addr, ":") {
+    None -> Err("invalid master_addr '${addr}': expected host:port")
+    Some((host, port_s)) -> {
+      if host == "" {
+        return Err("invalid master_addr '${addr}': empty host")
+      }
+      match parse_int(port_s) {
+        None -> Err("invalid master_addr '${addr}': non-integer port '${port_s}'")
+        Some(port) -> if port < 1 || port > 65535 {
+          Err("invalid master_addr '${addr}': port ${port} out of range [1, 65535]")
+        } else {
+          Ok((host, port))
+        }
+      }
+    }
+  }
+
+## Encode a 24-byte little-endian client hello frame.
+pub fn encode_hello(f: HelloFrame) -> Bytes = {
+  var b = bytes.buf()
+  b = put_u32_le(b, f.magic)
+  b = put_u32_le(b, f.version)
+  b = put_u32_le(b, f.op)
+  b = put_u32_le(b, f.world_size)
+  b = put_u32_le(b, f.rank)
+  b = put_u32_le(b, f.step)
+  bytes.freeze(b)
+}
+
+## Decode a 24-byte client hello frame.
+pub fn decode_hello(raw: Bytes) -> Result[HelloFrame, String] =
+  if len(raw) != HELLO_FRAME_BYTES {
+    Err("hello frame length ${len(raw)} != ${HELLO_FRAME_BYTES}")
+  } else {
+    Ok(HelloFrame {
+      magic = get_u32_le(raw, 0),
+      version = get_u32_le(raw, 4),
+      op = get_u32_le(raw, 8),
+      world_size = get_u32_le(raw, 12),
+      rank = get_u32_le(raw, 16),
+      step = get_u32_le(raw, 20),
+    })
+  }
+
+## Encode a 16-byte server reply header followed by `payload`.
+pub fn encode_reply(status: Int, step: Int, payload: Bytes) -> Bytes = {
+  var b = bytes.buf()
+  b = put_u32_le(b, RENDEZVOUS_MAGIC)
+  b = put_u32_le(b, status)
+  b = put_u32_le(b, step)
+  b = put_u32_le(b, len(payload))
+  b = bytes.put_bytes(b, payload)
+  bytes.freeze(b)
+}
+
+## Decode a 16-byte server reply header.
+pub fn decode_reply_header(raw: Bytes) -> Result[ReplyHeader, String] =
+  if len(raw) != REPLY_HEADER_BYTES {
+    Err("reply header length ${len(raw)} != ${REPLY_HEADER_BYTES}")
+  } else {
+    Ok(ReplyHeader {
+      magic = get_u32_le(raw, 0),
+      status = get_u32_le(raw, 4),
+      step = get_u32_le(raw, 8),
+      payload_len = get_u32_le(raw, 12),
+    })
+  }
+
+## Human-readable diagnostic name for a Rendezvous wire status code.
+pub fn status_name(code: Int) -> String =
+  if code == STATUS_OK { "ok" }
+  else if code == STATUS_BAD_MAGIC { "bad_magic" }
+  else if code == STATUS_BAD_VERSION { "bad_version" }
+  else if code == STATUS_WORLD_MISMATCH { "world_mismatch" }
+  else if code == STATUS_RANK_OUT_OF_RANGE { "rank_out_of_range" }
+  else if code == STATUS_DUPLICATE_RANK { "duplicate_rank" }
+  else if code == STATUS_STEP_MISMATCH { "step_mismatch" }
+  else if code == STATUS_BAD_OP { "bad_op" }
+  else { "unknown_status(${code})" }
+
+fn list_contains_int(xs: List[Int], target: Int) -> Bool = {
+  for x in xs {
+    if x == target { return true }
+  }
+  false
+}
+
+## Validate a decoded client hello against the active server round and seen worker ranks.
+pub fn validate_hello(
+  f: HelloFrame,
+  expected_op: Int,
+  expected_world: Int,
+  expected_step: Int,
+  seen_ranks: List[Int]
+) -> Int =
+  if f.magic != RENDEZVOUS_MAGIC {
+    STATUS_BAD_MAGIC
+  } else if f.version != RENDEZVOUS_VERSION {
+    STATUS_BAD_VERSION
+  } else if f.op != expected_op {
+    STATUS_BAD_OP
+  } else if f.world_size != expected_world {
+    STATUS_WORLD_MISMATCH
+  } else if f.rank < 1 || f.rank >= expected_world {
+    STATUS_RANK_OUT_OF_RANGE
+  } else if f.step != expected_step {
+    STATUS_STEP_MISMATCH
+  } else if list_contains_int(seen_ranks, f.rank) {
+    STATUS_DUPLICATE_RANK
+  } else {
+    STATUS_OK
+  }
+
+fn serve_round_accept_loop(
+  listener: TcpListener,
+  op: Int,
+  world_size: Int,
+  step: Int,
+  reply_ok: Bytes,
+  seen: List[Int],
+  peers: List[TcpStream]
+) -> Result[Unit, String] !Net = {
+  let need = world_size - 1
+  if len(peers) >= need {
+    var write_err: Option[String] = None
+    for p in peers {
+      match write_all(p, reply_ok) {
+        Ok(_) -> ()
+        Err(e) -> { write_err = Some("rendezvous reply write failed: ${e.kind}: ${e.message}") }
+      }
+    }
+    return match write_err {
+      Some(msg) -> Err(msg)
+      None -> Ok(())
+    }
+  }
+  let empty = bytes.utf8("")
+  let s = match net_tcp_accept(listener) {
+    Ok(st) -> st
+    Err(e) -> return Err("rendezvous accept failed: ${e.kind}: ${e.message}")
+  }
+  # Check the hello frame; if invalid, reply error, close immediately, and loop without holding FD.
+  let valid_rank: Option[Int] = match read_exact(s, HELLO_FRAME_BYTES) {
+    Err(_e) -> {
+      let _ = write_all(s, encode_reply(STATUS_BAD_MAGIC, step, empty))
+      net_close_stream(s)
+      None
+    }
+    Ok(raw) -> match decode_hello(raw) {
+      Err(_e) -> {
+        let _ = write_all(s, encode_reply(STATUS_BAD_MAGIC, step, empty))
+        net_close_stream(s)
+        None
+      }
+      Ok(hello) -> {
+        let st_code = validate_hello(hello, op, world_size, step, seen)
+        if st_code != STATUS_OK {
+          let _ = write_all(s, encode_reply(st_code, step, empty))
+          net_close_stream(s)
+          None
+        } else {
+          Some(hello.rank)
+        }
+      }
+    }
+  }
+  match valid_rank {
+    None -> serve_round_accept_loop(listener, op, world_size, step, reply_ok, seen, peers)
+    Some(rk) -> {
+      # Bracket guarantees every held peer stream closes even if with_timeout discards the fiber.
+      with held <- bracket(s, x => net_close_stream(x))
+      serve_round_accept_loop(listener, op, world_size, step, reply_ok, seen ++ [rk], peers ++ [held])
+    }
+  }
+}
+
+## Run one server-side TCP Rendezvous round on an already-bound `listener`.
+## Holds all `world_size - 1` validated worker connections until every rank
+## `1..world_size-1` arrives, then broadcasts `payload` and closes cleanly.
+pub fn serve_round_on_listener(
+  listener: TcpListener,
+  op: Int,
+  world_size: Int,
+  step: Int,
+  payload: Bytes,
+  timeout_ms: Int
+) -> Result[Unit, String] !Net !Timer !Fiber !io = {
+  if world_size <= 1 { return Ok(()) }
+  let reply_ok = encode_reply(STATUS_OK, step, payload)
+  let res: Option[Result[Unit, String]] = with_timeout(timeout_ms, () =>
+      serve_round_accept_loop(listener, op, world_size, step, reply_ok, [], [])
+  )
+  match res {
+    None -> Err("rendezvous server timed out after ${timeout_ms} ms")
+    Some(r) -> r
+  }
+}
+
+fn client_exchange_on_stream(
+  st: TcpStream,
+  hello_bytes: Bytes,
+  step: Int,
+  expected_payload_len: Int
+) -> Result[Bytes, String] !Net = {
+  match write_all(st, hello_bytes) {
+    Err(e) -> return Err("rendezvous hello write failed: ${e.kind}: ${e.message}")
+    Ok(_) -> ()
+  }
+  let hdr_raw = match read_exact(st, REPLY_HEADER_BYTES) {
+    Err(e) -> return Err("rendezvous reply header read failed: ${e.kind}: ${e.message}")
+    Ok(b) -> b
+  }
+  let hdr = decode_reply_header(hdr_raw)?
+  if hdr.magic != RENDEZVOUS_MAGIC {
+    return Err("rendezvous reply magic mismatch")
+  }
+  if hdr.status != STATUS_OK {
+    return Err("rendezvous rejected by rank 0: ${status_name(hdr.status)}")
+  }
+  if hdr.step != step {
+    return Err("rendezvous reply step mismatch: got ${hdr.step}, expected ${step}")
+  }
+  if hdr.payload_len != expected_payload_len {
+    return Err("rendezvous payload length ${hdr.payload_len} != expected ${expected_payload_len}")
+  }
+  if hdr.payload_len == 0 {
+    Ok(bytes.utf8(""))
+  } else {
+    match read_exact(st, hdr.payload_len) {
+      Err(e) -> Err("rendezvous payload read failed: ${e.kind}: ${e.message}")
+      Ok(b) -> Ok(b)
+    }
+  }
+}
+
+fn client_connect_and_exchange(
+  host: String,
+  port: Int,
+  hello_bytes: Bytes,
+  step: Int,
+  expected_payload_len: Int,
+  retry_ms: Int
+) -> Result[Bytes, String] !Net !Timer = {
+  var connected: Option[TcpStream] = None
+  while match connected { Some(_) -> false, None -> true } {
+    match net_tcp_connect(host, port) {
+      Ok(s) -> { connected = Some(s) }
+      Err(_) -> sleep_ms(retry_ms)
+    }
+  }
+  match connected {
+    None -> Err("rendezvous connect loop exited without stream")
+    Some(s) -> {
+      with st <- bracket(s, x => net_close_stream(x))
+      client_exchange_on_stream(st, hello_bytes, step, expected_payload_len)
+    }
+  }
+}
+
+## Run one worker-side TCP Rendezvous round against `host:port` with bounded connect retry.
+pub fn client_round_tcp(
+  host: String,
+  port: Int,
+  op: Int,
+  world_size: Int,
+  rank: Int,
+  step: Int,
+  expected_payload_len: Int,
+  timeout_ms: Int,
+  retry_ms: Int = 50
+) -> Result[Bytes, String] !Net !Timer !Fiber !io = {
+  let hello_bytes = encode_hello(HelloFrame {
+    magic = RENDEZVOUS_MAGIC,
+    version = RENDEZVOUS_VERSION,
+    op = op,
+    world_size = world_size,
+    rank = rank,
+    step = step,
+  })
+  let res: Option[Result[Bytes, String]] = with_timeout(timeout_ms, () =>
+      client_connect_and_exchange(host, port, hello_bytes, step, expected_payload_len, retry_ms)
+  )
+  match res {
+    None -> Err("rendezvous client rank ${rank} timed out after ${timeout_ms} ms connecting to ${host}:${port}")
+    Some(r) -> r
+  }
+}
+
+## Exchange a 128-byte `ncclUniqueId` across `world_size` ranks over pure Dawn
+## `std/net` TCP (`master_addr = "host:port"`), with zero shared-filesystem files.
+## Rank 0 generates the unique ID, listens on `master_addr`, waits for all
+## `world_size - 1` workers, and broadcasts it atomically.
+pub fn tcp_rendezvous_unique_id(
+  master_addr: String,
+  world_size: Int,
+  rank: Int,
+  timeout_ms: Int = 30000
+) -> Result[Bytes, String] !io = {
+  if world_size <= 0 {
+    return Err("tcp_rendezvous_unique_id: world_size must be positive, got ${world_size}")
+  }
+  if rank < 0 || rank >= world_size {
+    return Err("tcp_rendezvous_unique_id: rank ${rank} out of range [0, ${world_size})")
+  }
+  let (host, port) = parse_master_addr(master_addr)?
+  if rank == 0 {
+    let uid = match get_unique_id() {
+      Ok(u) -> u
+      Err(e) -> return Err("nccl.get_unique_id: ${e.kind}: ${e.message}")
+    }
+    if world_size == 1 { return Ok(uid) }
+    let r: Result[Result[Unit, String], ForeignError] = with_reactor(() => {
+      match with_tcp_listener(host, port, true, l =>
+          serve_round_on_listener(l, OP_UNIQUE_ID, world_size, 0, uid, timeout_ms)
+      ) {
+        Ok(inner) -> inner
+        Err(e) -> Err("tcp_rendezvous listen(${host}:${port}): ${e.kind}: ${e.message}")
+      }
+    })
+    match r {
+      Ok(Ok(_)) -> Ok(uid)
+      Ok(Err(msg)) -> Err(msg)
+      Err(e) -> Err("tcp_rendezvous reactor: ${e.kind}: ${e.message}")
+    }
+  } else {
+    let r: Result[Result[Bytes, String], ForeignError] = with_reactor(() =>
+        client_round_tcp(host, port, OP_UNIQUE_ID, world_size, rank, 0, UNIQUE_ID_BYTES, timeout_ms)
+    )
+    match r {
+      Ok(inner) -> inner
+      Err(e) -> Err("tcp_rendezvous reactor: ${e.kind}: ${e.message}")
+    }
+  }
+}
+
+## Execute a synchronous TCP barrier across all `world_size` ranks for round `step`
+## via `master_addr = "host:port"`.
+pub fn tcp_barrier(
+  master_addr: String,
+  world_size: Int,
+  rank: Int,
+  step: Int,
+  timeout_ms: Int = 30000
+) -> Result[Unit, String] !io = {
+  if world_size <= 1 { return Ok(()) }
+  if rank < 0 || rank >= world_size {
+    return Err("tcp_barrier: rank ${rank} out of range [0, ${world_size})")
+  }
+  let (host, port) = parse_master_addr(master_addr)?
+  let empty = bytes.utf8("")
+  if rank == 0 {
+    let r: Result[Result[Unit, String], ForeignError] = with_reactor(() => {
+      match with_tcp_listener(host, port, true, l =>
+          serve_round_on_listener(l, OP_BARRIER, world_size, step, empty, timeout_ms)
+      ) {
+        Ok(inner) -> inner
+        Err(e) -> Err("tcp_barrier listen(${host}:${port}): ${e.kind}: ${e.message}")
+      }
+    })
+    match r {
+      Ok(inner) -> inner
+      Err(e) -> Err("tcp_barrier reactor: ${e.kind}: ${e.message}")
+    }
+  } else {
+    let r: Result[Result[Bytes, String], ForeignError] = with_reactor(() =>
+        client_round_tcp(host, port, OP_BARRIER, world_size, rank, step, 0, timeout_ms)
+    )
+    match r {
+      Ok(Ok(_)) -> Ok(())
+      Ok(Err(msg)) -> Err(msg)
+      Err(e) -> Err("tcp_barrier reactor: ${e.kind}: ${e.message}")
+    }
+  }
+}
+
+# ---- tests ----
+
+fn make_test_payload_128() -> Bytes = {
+  var b = bytes.buf()
+  var i = 0
+  while i < 128 {
+    b = bytes.put(b, (i * 7 + 13) & 0xFF)
+    i = i + 1
+  }
+  bytes.freeze(b)
+}
+
+test "parse_master_addr and hello/reply wire framing validate all negative controls" {
+  assert parse_master_addr("127.0.0.1:29500") == Ok(("127.0.0.1", 29500))
+  match parse_master_addr("no-port") { Err(_) -> (), Ok(_) -> { assert false } }
+  match parse_master_addr(":29500") { Err(_) -> (), Ok(_) -> { assert false } }
+  match parse_master_addr("127.0.0.1:0") { Err(_) -> (), Ok(_) -> { assert false } }
+  match parse_master_addr("127.0.0.1:70000") { Err(_) -> (), Ok(_) -> { assert false } }
+
+  let good = HelloFrame {
+    magic = RENDEZVOUS_MAGIC,
+    version = RENDEZVOUS_VERSION,
+    op = OP_UNIQUE_ID,
+    world_size = 4,
+    rank = 2,
+    step = 0,
+  }
+  let enc = encode_hello(good)
+  assert len(enc) == HELLO_FRAME_BYTES
+  assert decode_hello(enc) == Ok(good)
+  assert validate_hello(good, OP_UNIQUE_ID, 4, 0, [1]) == STATUS_OK
+  assert validate_hello(HelloFrame { ..good, magic = 0xDEADBEEF }, OP_UNIQUE_ID, 4, 0, []) == STATUS_BAD_MAGIC
+  assert validate_hello(HelloFrame { ..good, version = 99 }, OP_UNIQUE_ID, 4, 0, []) == STATUS_BAD_VERSION
+  assert validate_hello(HelloFrame { ..good, op = OP_BARRIER }, OP_UNIQUE_ID, 4, 0, []) == STATUS_BAD_OP
+  assert validate_hello(HelloFrame { ..good, world_size = 2 }, OP_UNIQUE_ID, 4, 0, []) == STATUS_WORLD_MISMATCH
+  assert validate_hello(HelloFrame { ..good, rank = 0 }, OP_UNIQUE_ID, 4, 0, []) == STATUS_RANK_OUT_OF_RANGE
+  assert validate_hello(HelloFrame { ..good, rank = 4 }, OP_UNIQUE_ID, 4, 0, []) == STATUS_RANK_OUT_OF_RANGE
+  assert validate_hello(good, OP_UNIQUE_ID, 4, 0, [1, 2]) == STATUS_DUPLICATE_RANK
+  assert validate_hello(HelloFrame { ..good, step = 3 }, OP_UNIQUE_ID, 4, 0, []) == STATUS_STEP_MISMATCH
+}
+
+fn probe_rejected_status(port: Int, frame: HelloFrame, expected_status: Int) -> Result[Unit, String] !Net = {
+  let r: Result[Result[Unit, String], ForeignError] = with_tcp_stream("127.0.0.1", port, s => {
+    match write_all(s, encode_hello(frame)) {
+      Err(e) -> Err("probe write: ${e.message}")
+      Ok(_) -> match read_exact(s, REPLY_HEADER_BYTES) {
+        Err(e) -> Err("probe read: ${e.message}")
+        Ok(raw) -> match decode_reply_header(raw) {
+          Err(m) -> Err(m)
+          Ok(h) -> if h.status == expected_status {
+            Ok(())
+          } else {
+            Err("probe expected status ${expected_status}, got ${h.status}")
+          }
+        }
+      }
+    }
+  })
+  match r {
+    Ok(inner) -> inner
+    Err(e) -> Err("probe connect: ${e.kind}: ${e.message}")
+  }
+}
+
+fn run_loopback_on_listener(l: TcpListener) -> Result[Unit, String] !Net !Timer !Fiber !io = {
+  let payload = make_test_payload_128()
+  let empty = bytes.utf8("")
+  let port = match net_tcp_local_port(l) {
+    Ok(p) -> p
+    Err(e) -> return Err("local_port: ${e.message}")
+  }
+
+  # Spawn rank 0 server for OP_UNIQUE_ID round; main fiber drives negative controls + worker 3.
+  let f_srv1 = fiber_spawn(() => {
+    match serve_round_on_listener(l, OP_UNIQUE_ID, 4, 0, payload, 3000) {
+      Ok(_) -> ()
+      Err(msg) -> panic("server unique_id round failed: " ++ msg)
+    }
+  })
+  let f1 = fiber_spawn(() => {
+    match client_round_tcp("127.0.0.1", port, OP_UNIQUE_ID, 4, 1, 0, 128, 3000, 10) {
+      Ok(b) -> if b != payload { panic("rank 1 payload mismatch") } else { () }
+      Err(msg) -> panic("rank 1 failed: " ++ msg)
+    }
+  })
+  let f2 = fiber_spawn(() => {
+    sleep_ms(10)
+    match client_round_tcp("127.0.0.1", port, OP_UNIQUE_ID, 4, 2, 0, 128, 3000, 10) {
+      Ok(b) -> if b != payload { panic("rank 2 payload mismatch") } else { () }
+      Err(msg) -> panic("rank 2 failed: " ++ msg)
+    }
+  })
+
+  # Wait briefly for rank 1 to register, then verify all 3 bad-frame rejections directly.
+  sleep_ms(20)
+  probe_rejected_status(port, HelloFrame {
+    magic = 0xBAD00000, version = RENDEZVOUS_VERSION, op = OP_UNIQUE_ID,
+    world_size = 4, rank = 3, step = 0,
+  }, STATUS_BAD_MAGIC)?
+  probe_rejected_status(port, HelloFrame {
+    magic = RENDEZVOUS_MAGIC, version = RENDEZVOUS_VERSION, op = OP_UNIQUE_ID,
+    world_size = 4, rank = 9, step = 0,
+  }, STATUS_RANK_OUT_OF_RANGE)?
+  probe_rejected_status(port, HelloFrame {
+    magic = RENDEZVOUS_MAGIC, version = RENDEZVOUS_VERSION, op = OP_UNIQUE_ID,
+    world_size = 4, rank = 1, step = 0,
+  }, STATUS_DUPLICATE_RANK)?
+
+  # Now rank 3 completes the 4-rank round and receives the exact 128-byte payload.
+  let r3_payload = client_round_tcp("127.0.0.1", port, OP_UNIQUE_ID, 4, 3, 0, 128, 3000, 10)?
+  if r3_payload != payload {
+    return Err("rank 3 payload mismatch")
+  }
+  fiber_join(f1)
+  fiber_join(f2)
+  fiber_join(f_srv1)
+
+  # Barrier round (step = 7) across all 4 ranks.
+  let f_srv2 = fiber_spawn(() => {
+    match serve_round_on_listener(l, OP_BARRIER, 4, 7, empty, 3000) {
+      Ok(_) -> ()
+      Err(msg) -> panic("server barrier round failed: " ++ msg)
+    }
+  })
+  let bf1 = fiber_spawn(() => {
+    match client_round_tcp("127.0.0.1", port, OP_BARRIER, 4, 1, 7, 0, 3000, 10) {
+      Ok(_) -> ()
+      Err(msg) -> panic("barrier rank 1 failed: " ++ msg)
+    }
+  })
+  let bf2 = fiber_spawn(() => {
+    match client_round_tcp("127.0.0.1", port, OP_BARRIER, 4, 2, 7, 0, 3000, 10) {
+      Ok(_) -> ()
+      Err(msg) -> panic("barrier rank 2 failed: " ++ msg)
+    }
+  })
+  let _ = client_round_tcp("127.0.0.1", port, OP_BARRIER, 4, 3, 7, 0, 3000, 10)?
+  fiber_join(bf1)
+  fiber_join(bf2)
+  fiber_join(f_srv2)
+
+  # Timeout negative control: server expects 2 workers with nobody connecting.
+  match serve_round_on_listener(l, OP_BARRIER, 3, 99, empty, 80) {
+    Err(msg) -> if not str.contains(msg, "timed out") {
+      Err("expected timeout error, got: " ++ msg)
+    } else {
+      Ok(())
+    }
+    Ok(_) -> Err("expected timeout error but server succeeded")
+  }
+}
+
+fn run_loopback_4rank_tcp_test() -> Result[Unit, String] !Net !Timer !Fiber !io = {
+  let r: Result[Result[Unit, String], ForeignError] =
+    with_tcp_listener("127.0.0.1", 0, false, l => run_loopback_on_listener(l))
+  match r {
+    Ok(inner) -> inner
+    Err(e) -> Err("listener failed: ${e.kind}: ${e.message}")
+  }
+}
+
+test "bootstrap loopback TCP 4-rank unique id exchange, barrier, and negative controls" {
+  let res: Result[Result[Unit, String], ForeignError] =
+    with_reactor(() => run_loopback_4rank_tcp_test())
+  match res {
+    Ok(Ok(_)) -> ()
+    Ok(Err(msg)) -> panic("bootstrap loopback test failed: " ++ msg)
+    Err(e) -> {
+      # JVM, non-Linux native, and wasm32-wasi honestly report io.unsupported_backend.
+      if e.kind == "io.unsupported_backend" {
+        ()
+      } else {
+        panic("bootstrap loopback reactor error: " ++ e.kind ++ ": " ++ e.message)
+      }
+    }
+  }
+}

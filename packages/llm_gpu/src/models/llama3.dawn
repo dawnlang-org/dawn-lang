@@ -1,0 +1,453 @@
+# Thin Layer-3 Llama-3 model implementation over `tileops/*` and `runtime/*`.
+#
+# Implements `CausalLM[Llama3Model]` for `TP=1/2/4/8` wide 8B+ Llama-3
+# checkpoints (no QKV bias, untied vocab-parallel `lm_head` + `ncclAllGather`,
+# Standard or Llama-3 piecewise RoPE, SwiGLU, Fused Residual+RMSNorm, D=128 GQA
+# attention, bucketed Prefill CUDA Graph, and state-driven Decode CUDA Graph).
+
+use std/bytes
+use std/gpu
+use std/gpu.{Gpu, DeviceBuffer, LaunchArg}
+use std/io
+use std/math
+use std/narrow.{BF16, F32}
+use llm/config.{ModelConfig, Llama, Standard, Llama3, parse_config, error_text as cfg_error_text}
+use tileops/args.{buf_arg, i32_arg, f32_arg, ceil_div, unpack_bf16_scalar}
+use tileops/registry.{OpSpec}
+use tileops/embed.{EmbedSpec, record_embed}
+use tileops/norm.{PlainRmsNorm, FusedResidualRmsNorm, NormSpec, record_norm}
+use tileops/linear.{Prefill, Decode1Row, LinearSpec, record_linear}
+use tileops/mlp.{SwiGlu, MlpSpec, record_mlp}
+use tileops/rope_kv.{StandardRope, Llama3Rope, RopeKvSpec, compute_rope_inv_freq, record_rope_kv}
+use tileops/attn.{Contiguous, AttnSpec, record_attn}
+use tileops/head.{LmHeadSpec, ArgmaxPart, ArgmaxFinal, ArgmaxFinalState, ArgmaxSpec, record_lm_head, record_argmax}
+use runtime/tp.{TpContext, tp_all_reduce_bf16, tp_all_gather_f32}
+use runtime/weights.{
+  WeightSource,
+  upload_full_bf16,
+  upload_col_parallel_concat,
+  upload_row_parallel_batched,
+  upload_vocab_shard
+}
+use runtime/kv.{KvLayerLayout, KvCachePool, uniform_kv_layouts}
+use runtime/state.{DecodeState, DEFAULT_ARGMAX_TILE}
+use models/causal_lm.{
+  CausalLM,
+  ModelMeta,
+  Llama3Chat,
+  LayerHiddenSnap,
+  parse_model_config,
+  validate_tp,
+  model_meta,
+  op_specs,
+  kv_layouts,
+  decode_min_nodes
+}
+
+## Zero-sized marker type for the Llama-3 `CausalLM` implementation.
+pub type Llama3Model =
+  | Llama3Model
+
+## Per-layer GPU BF16 weight buffers for one Llama-3 Transformer block.
+pub type Llama3LayerWeights = {
+  input_norm: DeviceBuffer[BF16],
+  qkv_weight: DeviceBuffer[BF16],
+  o_weight: DeviceBuffer[BF16],
+  post_norm: DeviceBuffer[BF16],
+  gate_up_weight: DeviceBuffer[BF16],
+  down_weight: DeviceBuffer[BF16],
+}
+
+## Full GPU BF16 weights for a Llama-3 checkpoint on one TP rank.
+pub type Llama3Weights = {
+  embed_tokens: DeviceBuffer[BF16],
+  layers: List[Llama3LayerWeights],
+  final_norm: DeviceBuffer[BF16],
+  lm_head: DeviceBuffer[BF16],
+  lm_head_owned: Bool,
+  total_bytes: Int,
+  upload_ms: Float,
+}
+
+## Model-specific GPU activation scratch and RoPE tables for Llama-3.
+pub type Llama3Scratch = {
+  max_seq: Int,
+  h0: DeviceBuffer[BF16],
+  h1: DeviceBuffer[BF16],
+  norm: DeviceBuffer[BF16],
+  qkv_lin: DeviceBuffer[BF16],
+  q_rot: DeviceBuffer[BF16],
+  attn_out: DeviceBuffer[BF16],
+  proj_out: DeviceBuffer[BF16],
+  gate_up: DeviceBuffer[BF16],
+  mlp_mid: DeviceBuffer[BF16],
+  cos_tbl: DeviceBuffer[F32],
+  sin_tbl: DeviceBuffer[F32],
+}
+
+fn l3_launch(name: String, gx: Int, args: List[LaunchArg], gy: Int = 1) -> Result[Unit, ForeignError] !Gpu =
+  gpu.launch(name, gx, args, gy = gy)
+
+fn l3_contains(xs: List[Int], v: Int) -> Bool = {
+  for x in xs {
+    if x == v { return true }
+  }
+  false
+}
+
+fn l3_read_bf16_row(buf: DeviceBuffer[BF16], row: Int, width: Int) -> Result[List[Float], ForeignError] !io = {
+  let raw = gpu.copy_bytes_to_host(buf, row * width * 2, width * 2)?
+  var out: List[Float] = []
+  var i = 0
+  while i < width {
+    out = out ++ [unpack_bf16_scalar(bytes.slice(raw, i * 2, i * 2 + 2))]
+    i = i + 1
+  }
+  Ok(out)
+}
+
+fn l3_decode_op(k_dim: Int) -> String =
+  if k_dim % 256 == 0 { "op_decode_widek" } else { "op_decode_nobias" }
+
+impl CausalLM[Llama3Model] {
+  type Config = ModelConfig
+  type Weights = Llama3Weights
+  type Scratch = Llama3Scratch
+
+  fn parse_model_config(_m: Llama3Model, raw_json: String) -> Result[ModelConfig, String] = {
+    let cfg = match parse_config(raw_json) {
+      Ok(c) -> c
+      Err(e) -> return Err("llama3 config: " ++ cfg_error_text(e))
+    }
+    match cfg.arch {
+      Llama -> if not cfg.qkv_bias { Ok(cfg) } else { Err("llama3 requires qkv_bias=false") }
+      _ -> Err("expected llama architecture in config.json")
+    }
+  }
+
+  fn validate_tp(_m: Llama3Model, cfg: ModelConfig, tp_size: Int, max_seq: Int) -> Result[Unit, String] = {
+    if (tp_size != 1 && tp_size != 2 && tp_size != 4 && tp_size != 8) || max_seq <= 0 || max_seq > 16384 {
+      return Err("llama3 requires tp_size in {1,2,4,8} and max_seq in [1,16384], got tp=${tp_size}, max_seq=${max_seq}")
+    }
+    if cfg.hidden_size % 256 != 0 || cfg.num_attention_heads % tp_size != 0 || cfg.num_key_value_heads % tp_size != 0 {
+      return Err("llama3 dimensions not divisible by tp_size=${tp_size}")
+    }
+    let q_loc = (cfg.num_attention_heads / tp_size) * cfg.head_dim
+    let ff_loc = cfg.intermediate_size / tp_size
+    if cfg.intermediate_size % tp_size != 0 || q_loc % 128 != 0 || ff_loc % 128 != 0 || cfg.vocab_size % (tp_size * 4) != 0 {
+      return Err("llama3 local TP shapes q_loc=${q_loc}, ff_loc=${ff_loc}, V=${cfg.vocab_size} violate tile alignment")
+    }
+    Ok(())
+  }
+
+  fn model_meta(_m: Llama3Model, cfg: ModelConfig, model_id: String) -> ModelMeta =
+    ModelMeta {
+      model_id = model_id,
+      arch_name = "llama3",
+      vocab_size = cfg.vocab_size,
+      num_layers = cfg.num_hidden_layers,
+      hidden_size = cfg.hidden_size,
+      eos_token_ids = [128001, 128009],
+      chat_template = Llama3Chat,
+    }
+
+  fn op_specs(_m: Llama3Model, cfg: ModelConfig, tp_size: Int, max_seq: Int) -> Result[List[OpSpec], String] = {
+    let h = cfg.hidden_size
+    let hq = cfg.num_attention_heads / tp_size
+    let hkv = cfg.num_key_value_heads / tp_size
+    let d = cfg.head_dim
+    let o1 = record_embed(EmbedSpec { name = "op_l3_embed", hidden = h, vocab_parallel = false, scaled = false, state_driven = false })?
+    let o2 = record_norm(NormSpec { name = "op_l3_rmsnorm", kind = PlainRmsNorm, hidden = h, max_seq = max_seq, gamma_plus_one = false, gemma_bf16_norm = false })?
+    let o3 = record_norm(NormSpec { name = "op_l3_fused_res_rmsnorm", kind = FusedResidualRmsNorm, hidden = h, max_seq = max_seq, gamma_plus_one = false, gemma_bf16_norm = false })?
+    let o4 = record_linear(LinearSpec { name = "op_prefill_nobias", mode = Prefill(64, 64, 64), has_bias = false, bias_hidden = 0 })?
+    let o5 = record_linear(LinearSpec { name = "op_decode_nobias", mode = Decode1Row(128), has_bias = false, bias_hidden = 0 })?
+    let o6 = record_linear(LinearSpec { name = "op_decode_widek", mode = Decode1Row(256), has_bias = false, bias_hidden = 0 })?
+    let o7 = record_mlp(MlpSpec { name = "op_swiglu_prefill", act = SwiGlu, fused_decode = false, tile_width = 128, bk = 128, unroll = 2 })?
+    let o8 = record_mlp(MlpSpec { name = "op_swiglu_decode", act = SwiGlu, fused_decode = true, tile_width = 128, bk = 128, unroll = 2 })?
+    let o9 = record_rope_kv(RopeKvSpec { name = "op_l3_rope_kv", hq = hq, hkv = hkv, head_dim = d, max_seq = max_seq, qk_norm = false, k_eq_v = false, v_norm = false, state_driven = false, eps = cfg.rms_norm_eps })?
+    let o10 = record_rope_kv(RopeKvSpec { name = "op_l3_rope_kv_state", hq = hq, hkv = hkv, head_dim = d, max_seq = max_seq, qk_norm = false, k_eq_v = false, v_norm = false, state_driven = true, eps = cfg.rms_norm_eps })?
+    let o11 = record_attn(AttnSpec { name = "op_l3_attn_prefill", hq = hq, hkv = hkv, head_dim = d, window = None, k_eq_v = false, scale_override = None, is_decode = false, state_driven = false, kv_storage = Contiguous(max_seq) })?
+    let o12 = record_attn(AttnSpec { name = "op_l3_attn_decode_state", hq = hq, hkv = hkv, head_dim = d, window = None, k_eq_v = false, scale_override = None, is_decode = true, state_driven = true, kv_storage = Contiguous(max_seq) })?
+    let o13 = record_lm_head(LmHeadSpec { name = "op_lm_head", unroll = 4, bk = 128, softcap = None, state_driven = false })?
+    let o14 = record_lm_head(LmHeadSpec { name = "op_lm_head_state", unroll = 4, bk = 128, softcap = None, state_driven = true })?
+    let o15 = record_argmax(ArgmaxSpec { name = "op_argmax_part", stage = ArgmaxPart, tile_width = DEFAULT_ARGMAX_TILE })?
+    let o16 = record_argmax(ArgmaxSpec { name = "op_argmax_final", stage = ArgmaxFinal, tile_width = 256 })?
+    let o17 = record_argmax(ArgmaxSpec { name = "op_argmax_final_state", stage = ArgmaxFinalState, tile_width = 256 })?
+    Ok([o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15, o16, o17])
+  }
+
+  fn kv_layouts(_m: Llama3Model, cfg: ModelConfig, tp_size: Int, max_seq: Int) -> List[KvLayerLayout] =
+    uniform_kv_layouts(cfg.num_hidden_layers, cfg.num_key_value_heads / tp_size, cfg.head_dim, max_seq)
+
+  fn load_weights(_m: Llama3Model, cfg: ModelConfig, src: WeightSource, tp: TpContext) -> Result[Llama3Weights, ForeignError] !Gpu !io = {
+    let t0 = io.with_clock_real(() => io.now())
+    let h = cfg.hidden_size
+    let ff = cfg.intermediate_size
+    let (embed, eb) = upload_full_bf16(src, "model.embed_tokens.weight")?
+    var total_b = eb
+    var layers: List[Llama3LayerWeights] = []
+    var l = 0
+    while l < cfg.num_hidden_layers {
+      let p = "model.layers.${l}."
+      let (in_n, b1) = upload_full_bf16(src, p ++ "input_layernorm.weight")?
+      let (qkv_w, b2) = upload_col_parallel_concat(src, [p ++ "self_attn.q_proj.weight", p ++ "self_attn.k_proj.weight", p ++ "self_attn.v_proj.weight"], tp.world_size, tp.rank)?
+      let (o_w, b3) = upload_row_parallel_batched(src, p ++ "self_attn.o_proj.weight", h, cfg.num_attention_heads * cfg.head_dim, tp.world_size, tp.rank)?
+      let (post_n, b4) = upload_full_bf16(src, p ++ "post_attention_layernorm.weight")?
+      let (gu_w, b5) = upload_col_parallel_concat(src, [p ++ "mlp.gate_proj.weight", p ++ "mlp.up_proj.weight"], tp.world_size, tp.rank)?
+      let (d_w, b6) = upload_row_parallel_batched(src, p ++ "mlp.down_proj.weight", h, ff, tp.world_size, tp.rank)?
+      total_b = total_b + b1 + b2 + b3 + b4 + b5 + b6
+      layers = layers ++ [Llama3LayerWeights {
+        input_norm = in_n,
+        qkv_weight = qkv_w,
+        o_weight = o_w,
+        post_norm = post_n,
+        gate_up_weight = gu_w,
+        down_weight = d_w,
+      }]
+      l = l + 1
+    }
+    let (fnorm, fb) = upload_full_bf16(src, "model.norm.weight")?
+    total_b = total_b + fb
+    let (lm_head, lm_owned) = if cfg.tie_word_embeddings && tp.world_size == 1 {
+      (embed, false)
+    } else {
+      let lname = if cfg.tie_word_embeddings { "model.embed_tokens.weight" } else { "lm_head.weight" }
+      let (lw, lb) = upload_vocab_shard(src, lname, tp.world_size, tp.rank)?
+      total_b = total_b + lb
+      (lw, true)
+    }
+    let t1 = io.with_clock_real(() => io.now())
+    Ok(Llama3Weights {
+      embed_tokens = embed,
+      layers = layers,
+      final_norm = fnorm,
+      lm_head = lm_head,
+      lm_head_owned = lm_owned,
+      total_bytes = total_b,
+      upload_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0,
+    })
+  }
+
+  fn free_weights(_m: Llama3Model, w: Llama3Weights) -> Unit !Gpu = {
+    let _ = gpu.free(w.embed_tokens)
+    if w.lm_head_owned { let _ = gpu.free(w.lm_head) }
+    let _ = gpu.free(w.final_norm)
+    for lw in w.layers {
+      let _ = gpu.free(lw.input_norm)
+      let _ = gpu.free(lw.qkv_weight)
+      let _ = gpu.free(lw.o_weight)
+      let _ = gpu.free(lw.post_norm)
+      let _ = gpu.free(lw.gate_up_weight)
+      let _ = gpu.free(lw.down_weight)
+    }
+  }
+
+  fn alloc_scratch(_m: Llama3Model, cfg: ModelConfig, tp: TpContext, max_seq: Int) -> Result[Llama3Scratch, ForeignError] !Gpu !io = {
+    let h = cfg.hidden_size
+    let hq = cfg.num_attention_heads / tp.world_size
+    let hkv = cfg.num_key_value_heads / tp.world_size
+    let q_loc = hq * cfg.head_dim
+    let qkv_loc = q_loc + 2 * hkv * cfg.head_dim
+    let ff_loc = cfg.intermediate_size / tp.world_size
+    let half = cfg.head_dim / 2
+    let mode = match cfg.rope_scaling {
+      Standard -> StandardRope(cfg.rope_theta)
+      Llama3(f, lo, hi, orig) -> Llama3Rope(cfg.rope_theta, f, lo, hi, orig)
+    }
+    let inv = compute_rope_inv_freq(cfg.head_dim, mode)
+    var cs: List[Float] = []
+    var sn: List[Float] = []
+    var p = 0
+    while p < max_seq {
+      let pf = to_float(p)
+      var i = 0
+      while i < half {
+        let ang = pf * inv[i]
+        cs = cs ++ [math.cos(ang)]
+        sn = sn ++ [math.sin(ang)]
+        i = i + 1
+      }
+      p = p + 1
+    }
+    let cos_tbl = gpu.alloc(F32, max_seq * half)?
+    let sin_tbl = gpu.alloc(F32, max_seq * half)?
+    gpu.copy_bytes_from_host(cos_tbl, 0, bytes.pack_floats(cs, 4))?
+    gpu.copy_bytes_from_host(sin_tbl, 0, bytes.pack_floats(sn, 4))?
+    Ok(Llama3Scratch {
+      max_seq = max_seq,
+      h0 = gpu.alloc(BF16, max_seq * h)?,
+      h1 = gpu.alloc(BF16, max_seq * h)?,
+      norm = gpu.alloc(BF16, max_seq * h)?,
+      qkv_lin = gpu.alloc(BF16, max_seq * qkv_loc)?,
+      q_rot = gpu.alloc(BF16, hq * max_seq * cfg.head_dim)?,
+      attn_out = gpu.alloc(BF16, max_seq * q_loc)?,
+      proj_out = gpu.alloc(BF16, max_seq * h)?,
+      gate_up = gpu.alloc(BF16, max_seq * 2 * ff_loc)?,
+      mlp_mid = gpu.alloc(BF16, max_seq * ff_loc)?,
+      cos_tbl = cos_tbl,
+      sin_tbl = sin_tbl,
+    })
+  }
+
+  fn free_scratch(_m: Llama3Model, sc: Llama3Scratch) -> Unit !Gpu = {
+    let _ = gpu.free(sc.h0)
+    let _ = gpu.free(sc.h1)
+    let _ = gpu.free(sc.norm)
+    let _ = gpu.free(sc.qkv_lin)
+    let _ = gpu.free(sc.q_rot)
+    let _ = gpu.free(sc.attn_out)
+    let _ = gpu.free(sc.proj_out)
+    let _ = gpu.free(sc.gate_up)
+    let _ = gpu.free(sc.mlp_mid)
+    let _ = gpu.free(sc.cos_tbl)
+    let _ = gpu.free(sc.sin_tbl)
+  }
+
+  fn emit_prefill(
+    _m: Llama3Model,
+    cfg: ModelConfig,
+    w: Llama3Weights,
+    sc: Llama3Scratch,
+    kv: KvCachePool,
+    st: DecodeState,
+    tp: TpContext,
+    seq_len: Int,
+    state_lm_row: Bool,
+    capture_layers: List[Int]
+  ) -> Result[List[LayerHiddenSnap], ForeignError] !Gpu !io = {
+    let h = cfg.hidden_size
+    let hq = cfg.num_attention_heads / tp.world_size
+    let hkv = cfg.num_key_value_heads / tp.world_size
+    let q_loc = hq * cfg.head_dim
+    let qkv_loc = q_loc + 2 * hkv * cfg.head_dim
+    let ff_loc = cfg.intermediate_size / tp.world_size
+    let v_loc = cfg.vocab_size / tp.world_size
+    let eps = f32_arg(cfg.rms_norm_eps)
+    let m_tiles = ceil_div(seq_len, 64)
+    let q_blks = ceil_div(seq_len, 64)
+    var snaps: List[LayerHiddenSnap] = []
+
+    l3_launch("op_l3_embed", seq_len, [buf_arg(w.embed_tokens), buf_arg(st.token_ids), buf_arg(sc.h0), i32_arg(seq_len)], gy = h / 128)?
+    l3_launch("op_l3_rmsnorm", seq_len, [buf_arg(sc.h0), buf_arg(w.layers[0].input_norm), buf_arg(sc.norm), eps])?
+
+    var l = 0
+    while l < cfg.num_hidden_layers {
+      let lw = w.layers[l]
+      let kv_buf = kv.buffers[l]
+      l3_launch("op_prefill_nobias", ceil_div(qkv_loc, 64), [buf_arg(sc.norm), buf_arg(lw.qkv_weight), buf_arg(sc.qkv_lin), i32_arg(seq_len), i32_arg(qkv_loc), i32_arg(h)], gy = m_tiles)?
+      l3_launch("op_l3_rope_kv", seq_len, [buf_arg(sc.qkv_lin), buf_arg(sc.cos_tbl), buf_arg(sc.sin_tbl), buf_arg(sc.q_rot), buf_arg(kv_buf), i32_arg(0)], gy = hq + hkv)?
+      l3_launch("op_l3_attn_prefill", q_blks, [buf_arg(sc.q_rot), buf_arg(kv_buf), buf_arg(sc.attn_out), i32_arg(seq_len), i32_arg(seq_len)], gy = hq)?
+      l3_launch("op_prefill_nobias", ceil_div(h, 64), [buf_arg(sc.attn_out), buf_arg(lw.o_weight), buf_arg(sc.proj_out), i32_arg(seq_len), i32_arg(h), i32_arg(q_loc)], gy = m_tiles)?
+      tp_all_reduce_bf16(tp, sc.proj_out, seq_len * h)?
+      l3_launch("op_l3_fused_res_rmsnorm", seq_len, [buf_arg(sc.proj_out), buf_arg(sc.h0), buf_arg(lw.post_norm), buf_arg(sc.h1), buf_arg(sc.norm), eps])?
+      l3_launch("op_prefill_nobias", ceil_div(2 * ff_loc, 64), [buf_arg(sc.norm), buf_arg(lw.gate_up_weight), buf_arg(sc.gate_up), i32_arg(seq_len), i32_arg(2 * ff_loc), i32_arg(h)], gy = m_tiles)?
+      l3_launch("op_swiglu_prefill", ff_loc / 128, [buf_arg(sc.gate_up), buf_arg(sc.mlp_mid), i32_arg(seq_len), i32_arg(ff_loc)], gy = seq_len)?
+      l3_launch("op_prefill_nobias", ceil_div(h, 64), [buf_arg(sc.mlp_mid), buf_arg(lw.down_weight), buf_arg(sc.proj_out), i32_arg(seq_len), i32_arg(h), i32_arg(ff_loc)], gy = m_tiles)?
+      tp_all_reduce_bf16(tp, sc.proj_out, seq_len * h)?
+      let next_g = if l + 1 < cfg.num_hidden_layers { w.layers[l + 1].input_norm } else { w.final_norm }
+      l3_launch("op_l3_fused_res_rmsnorm", seq_len, [buf_arg(sc.proj_out), buf_arg(sc.h1), buf_arg(next_g), buf_arg(sc.h0), buf_arg(sc.norm), eps])?
+      if l3_contains(capture_layers, l) {
+        let row = l3_read_bf16_row(sc.h0, seq_len - 1, h)?
+        snaps = snaps ++ [LayerHiddenSnap { layer = l, hidden = row }]
+      }
+      l = l + 1
+    }
+
+    let lm_dst = if tp.world_size > 1 { st.logits_loc } else { st.logits_full }
+    if state_lm_row {
+      l3_launch("op_lm_head_state", v_loc / 4, [buf_arg(sc.norm), buf_arg(w.lm_head), buf_arg(lm_dst), buf_arg(st.state_buf), i32_arg(v_loc), i32_arg(h)])?
+    } else {
+      l3_launch("op_lm_head", v_loc / 4, [buf_arg(sc.norm), buf_arg(w.lm_head), buf_arg(lm_dst), i32_arg(v_loc), i32_arg(h), i32_arg(seq_len - 1)])?
+    }
+    tp_all_gather_f32(tp, st.logits_loc, st.logits_full, v_loc)?
+    l3_launch("op_argmax_part", st.n_argmax_parts, [buf_arg(st.logits_full), buf_arg(st.part_vals), buf_arg(st.part_idxs), i32_arg(cfg.vocab_size)])?
+    l3_launch("op_argmax_final", 1, [buf_arg(st.part_vals), buf_arg(st.part_idxs), buf_arg(st.out_tok), i32_arg(st.n_argmax_parts)])?
+    Ok(snaps)
+  }
+
+  fn emit_decode_state(
+    _m: Llama3Model,
+    cfg: ModelConfig,
+    w: Llama3Weights,
+    sc: Llama3Scratch,
+    kv: KvCachePool,
+    st: DecodeState,
+    tp: TpContext
+  ) -> Result[Unit, ForeignError] !Gpu !io = {
+    let h = cfg.hidden_size
+    let hq = cfg.num_attention_heads / tp.world_size
+    let hkv = cfg.num_key_value_heads / tp.world_size
+    let q_loc = hq * cfg.head_dim
+    let qkv_loc = q_loc + 2 * hkv * cfg.head_dim
+    let ff_loc = cfg.intermediate_size / tp.world_size
+    let v_loc = cfg.vocab_size / tp.world_size
+    let eps = f32_arg(cfg.rms_norm_eps)
+    let o_op = l3_decode_op(q_loc)
+    let d_op = l3_decode_op(ff_loc)
+
+    l3_launch("op_l3_embed", 1, [buf_arg(w.embed_tokens), buf_arg(st.state_buf), buf_arg(sc.h0), i32_arg(1)], gy = h / 128)?
+    l3_launch("op_l3_rmsnorm", 1, [buf_arg(sc.h0), buf_arg(w.layers[0].input_norm), buf_arg(sc.norm), eps])?
+
+    var l = 0
+    while l < cfg.num_hidden_layers {
+      let lw = w.layers[l]
+      let kv_buf = kv.buffers[l]
+      l3_launch("op_decode_widek", qkv_loc, [buf_arg(sc.norm), buf_arg(lw.qkv_weight), buf_arg(sc.qkv_lin), i32_arg(qkv_loc), i32_arg(h)])?
+      l3_launch("op_l3_rope_kv_state", 1, [buf_arg(sc.qkv_lin), buf_arg(sc.cos_tbl), buf_arg(sc.sin_tbl), buf_arg(sc.q_rot), buf_arg(kv_buf), buf_arg(st.state_buf)], gy = hq + hkv)?
+      l3_launch("op_l3_attn_decode_state", hq, [buf_arg(sc.q_rot), buf_arg(kv_buf), buf_arg(sc.attn_out), buf_arg(st.state_buf)])?
+      l3_launch(o_op, h, [buf_arg(sc.attn_out), buf_arg(lw.o_weight), buf_arg(sc.proj_out), i32_arg(h), i32_arg(q_loc)])?
+      tp_all_reduce_bf16(tp, sc.proj_out, h)?
+      l3_launch("op_l3_fused_res_rmsnorm", 1, [buf_arg(sc.proj_out), buf_arg(sc.h0), buf_arg(lw.post_norm), buf_arg(sc.h1), buf_arg(sc.norm), eps])?
+      l3_launch("op_swiglu_decode", ff_loc / 2, [buf_arg(sc.norm), buf_arg(lw.gate_up_weight), buf_arg(sc.mlp_mid), i32_arg(ff_loc), i32_arg(h)])?
+      l3_launch(d_op, h, [buf_arg(sc.mlp_mid), buf_arg(lw.down_weight), buf_arg(sc.proj_out), i32_arg(h), i32_arg(ff_loc)])?
+      tp_all_reduce_bf16(tp, sc.proj_out, h)?
+      let next_g = if l + 1 < cfg.num_hidden_layers { w.layers[l + 1].input_norm } else { w.final_norm }
+      l3_launch("op_l3_fused_res_rmsnorm", 1, [buf_arg(sc.proj_out), buf_arg(sc.h1), buf_arg(next_g), buf_arg(sc.h0), buf_arg(sc.norm), eps])?
+      l = l + 1
+    }
+
+    let lm_dst = if tp.world_size > 1 { st.logits_loc } else { st.logits_full }
+    l3_launch("op_lm_head", v_loc / 4, [buf_arg(sc.norm), buf_arg(w.lm_head), buf_arg(lm_dst), i32_arg(v_loc), i32_arg(h), i32_arg(0)])?
+    tp_all_gather_f32(tp, st.logits_loc, st.logits_full, v_loc)?
+    l3_launch("op_argmax_part", st.n_argmax_parts, [buf_arg(st.logits_full), buf_arg(st.part_vals), buf_arg(st.part_idxs), i32_arg(cfg.vocab_size)])?
+    l3_launch("op_argmax_final_state", 1, [buf_arg(st.part_vals), buf_arg(st.part_idxs), buf_arg(st.state_buf), buf_arg(st.gen_history), i32_arg(st.n_argmax_parts)])
+  }
+
+  fn decode_min_nodes(_m: Llama3Model, cfg: ModelConfig, _tp_size: Int) -> Int =
+    5 + 8 * cfg.num_hidden_layers
+}
+
+## Build a validated Llama-3-8B architecture configuration with configurable
+## layer count (`4` for compact multi-shard parity, `32` for full 8B scaling)
+## and vocabulary size (`128256` default).
+pub fn llama3_8b_config(num_layers: Int, vocab_size: Int = 128256) -> ModelConfig =
+  ModelConfig {
+    arch = Llama,
+    vocab_size = vocab_size,
+    hidden_size = 4096,
+    intermediate_size = 14336,
+    num_hidden_layers = num_layers,
+    num_attention_heads = 32,
+    num_key_value_heads = 8,
+    head_dim = 128,
+    max_position_embeddings = 8192,
+    rms_norm_eps = 1.0e-5,
+    rope_theta = 500000.0,
+    rope_scaling = Standard,
+    tie_word_embeddings = false,
+    qkv_bias = false,
+  }
+
+test "models/llama3 validates TP=1/2/4/8 catalogs and KV layouts without GPU" {
+  let raw = "{\"model_type\":\"llama\",\"vocab_size\":128256,\"hidden_size\":4096,\"intermediate_size\":14336,\"num_hidden_layers\":32,\"num_attention_heads\":32,\"num_key_value_heads\":8,\"max_position_embeddings\":8192,\"rms_norm_eps\":1e-5,\"rope_theta\":500000.0,\"tie_word_embeddings\":false}"
+  let cfg = match parse_model_config(Llama3Model, raw) { Ok(c) -> c, Err(e) -> panic(e) }
+  assert match validate_tp(Llama3Model, cfg, 1, 2048) { Ok(_) -> true, Err(_) -> false }
+  assert match validate_tp(Llama3Model, cfg, 4, 2048) { Ok(_) -> true, Err(_) -> false }
+  assert match validate_tp(Llama3Model, cfg, 3, 2048) { Err(_) -> true, Ok(_) -> false }
+  let ops = match op_specs(Llama3Model, cfg, 4, 2048) { Ok(v) -> v, Err(e) -> panic(e) }
+  assert len(ops) == 17
+  let kvs = kv_layouts(Llama3Model, cfg, 4, 2048)
+  assert len(kvs) == 32 && kvs[0].hkv_local == 2 && kvs[0].head_dim == 128
+  let meta = model_meta(Llama3Model, cfg, "Llama-3-8B")
+  assert meta.eos_token_ids == [128001, 128009] && decode_min_nodes(Llama3Model, cfg, 4) == 261
+}

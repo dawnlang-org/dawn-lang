@@ -1,0 +1,793 @@
+# Slim GPU training-adapter model weights, workspace, and Prefill/Decode helper
+# retained for Stage F2/M4 training modules (`train`, `fsdp_train`, `hsdp`,
+# `pp_1f1b`, `parallel_3d`). All inference and serving paths run over the
+# three-layer stack (`tileops/*` + `runtime/*` + `models/*`).
+#
+# Why chunked `gpu.copy_bytes_from_host` instead of `gpu.copy_from_host`:
+# `copy_from_host` takes a boxed `List[BF16]` on the host, which would allocate
+# ~500 million host values for a 0.99 GB checkpoint. Reading 8 MiB slices from
+# `safetensors.read_tensor_chunk` and handing raw `Bytes` directly to
+# `gpu.copy_bytes_from_host` uploads the entire model in native Safetensors
+# `[N, K]` BF16 layout with ~8 MiB peak host memory and zero transposition.
+#
+# Why two ping-pong residual buffers (`h0`, `h1`) with fused residual+RMSNorm:
+# Alternating between `h0` and `h1` eliminates buffer aliasing in
+# `fused_res_rmsnorm_bf16(x, res, gamma, res_out, norm_out, eps)` and removes
+# 48 standalone residual-add launches per token while preserving exact BF16
+# post-layer hidden states in `h0` for layer-by-layer PyTorch parity dumps.
+
+use std/bytes
+use std/int/i32.{I32}
+use std/gpu
+use std/gpu.{Gpu, DeviceBuffer, LaunchArg, Word, buffer_arg, scalar_arg, erase}
+use std/io
+use std/map
+use std/math
+use std/narrow.{BF16, F32, f32}
+use safetensors/dtype.{BF16 as StBF16}
+use safetensors/format.{error_text as st_error_text}
+use safetensors/safetensors.{SafeFile, read_tensor_chunk}
+use llm/config.{ModelConfig, kv_dim}
+use llm/forward.{compute_rope_inv_freq, bf16_bits_to_float}
+use llm/weights.{WeightPlan, plan_weights, error_text as weight_error_text}
+use kernels.{
+  PREFILL_BM,
+  PREFILL_BN,
+  DECODE_BN,
+  DECODE_FGU_UNROLL,
+  DECODE_WIDEK_BN,
+  LM_HEAD_UNROLL,
+  ATTN_BQ,
+  SWIGLU_TILE,
+  ARGMAX_TILE,
+  ARGMAX_FINAL_TILE,
+  ceil_div,
+  validate_gpu_config,
+  decode_launches_per_token
+}
+
+## Streaming chunk size (8 MiB) used when transferring Safetensors weights to VRAM.
+pub const UPLOAD_CHUNK_BYTES: Int = 8388608
+
+## Device weight buffers for one Qwen2 Transformer layer (all BF16, row-major `[N, K]`).
+## `qkv_weight`/`qkv_bias` concatenate Q, K, V contiguously and `gate_up_weight`
+## concatenates Gate and Up contiguously during streaming upload (zero extra VRAM).
+pub type GpuLayerWeights = {
+  input_norm: DeviceBuffer[BF16],
+  qkv_weight: DeviceBuffer[BF16],
+  qkv_bias: DeviceBuffer[BF16],
+  o_weight: DeviceBuffer[BF16],
+  post_norm: DeviceBuffer[BF16],
+  gate_up_weight: DeviceBuffer[BF16],
+  down_weight: DeviceBuffer[BF16],
+}
+
+## Device weight buffers for the full Qwen2 model plus upload telemetry.
+pub type GpuModelWeights = {
+  config: ModelConfig,
+  embed_tokens: DeviceBuffer[BF16],
+  layers: List[GpuLayerWeights],
+  final_norm: DeviceBuffer[BF16],
+  lm_head: DeviceBuffer[BF16],
+  lm_head_owned: Bool,
+  total_bytes: Int,
+  upload_ms: Float,
+}
+
+## Reusable device activation scratchpads, RoPE tables, and per-layer KV caches.
+pub type GpuWorkspace = {
+  max_seq: Int,
+  token_ids: DeviceBuffer[I32],
+  h0: DeviceBuffer[BF16],
+  h1: DeviceBuffer[BF16],
+  norm: DeviceBuffer[BF16],
+  qkv_lin: DeviceBuffer[BF16],
+  q_rot: DeviceBuffer[BF16],
+  attn_out: DeviceBuffer[BF16],
+  proj_out: DeviceBuffer[BF16],
+  gate_up: DeviceBuffer[BF16],
+  mlp_mid: DeviceBuffer[BF16],
+  logits: DeviceBuffer[F32],
+  part_vals: DeviceBuffer[F32],
+  part_idxs: DeviceBuffer[I32],
+  out_tok: DeviceBuffer[I32],
+  decode_state: DeviceBuffer[I32],
+  gen_history: DeviceBuffer[I32],
+  cos_tbl: DeviceBuffer[F32],
+  sin_tbl: DeviceBuffer[F32],
+  kv_caches: List[DeviceBuffer[BF16]],
+}
+
+## Per-layer hidden state snapshot captured from GPU VRAM during a parity pass.
+pub type LayerSnapshot = {
+  layer: Int,
+  hidden: List[Float],
+}
+
+## Output of `run_prefill`: first predicted token ID, host/GPU timing, and
+## optional hidden-state / logit captures for numerical parity verification.
+pub type PrefillResult = {
+  next_token: Int,
+  seq_len: Int,
+  host_ms: Float,
+  gpu_ms: Float,
+  launches: Int,
+  snapshots: List[LayerSnapshot],
+  logits: Option[List[Float]],
+}
+
+## Output of one `run_decode_step`: next predicted token ID plus per-step
+## host wall-clock, host launch-submission time, `cuEvent` GPU execution time,
+## and exact `cuLaunchKernel` count.
+pub type DecodeStepResult = {
+  next_token: Int,
+  kv_len: Int,
+  host_ms: Float,
+  submit_ms: Float,
+  gpu_ms: Float,
+  launches: Int,
+}
+
+fn i32_arg(v: Int) -> LaunchArg = Word("i32", v & 0xFFFFFFFF)
+fn f32_arg(v: Float) -> LaunchArg = erase(scalar_arg(f32(v)))
+fn buf_arg[D](b: DeviceBuffer[D]) -> LaunchArg = erase(buffer_arg(b))
+
+fn gpu_err(ctx: String, e: ForeignError) -> String =
+  "${ctx}: ${e.kind}: ${e.message}"
+
+fn upload_bf16_into(
+  sf: SafeFile,
+  plan: WeightPlan,
+  name: String,
+  buf: DeviceBuffer[BF16],
+  dst_byte_off: Int
+) -> Result[Int, String] !Gpu !io = {
+  let entry = match map.get(plan.by_name, name) {
+    Some(e) -> e
+    None -> return Err("tensor '${name}' missing from validated weight plan")
+  }
+  match entry.dtype {
+    StBF16 -> ()
+    _ -> return Err("tensor '${name}' must be BF16 for GPU engine")
+  }
+  var off = 0
+  while off < entry.byte_len {
+    let rem = entry.byte_len - off
+    let take = if rem < UPLOAD_CHUNK_BYTES { rem } else { UPLOAD_CHUNK_BYTES }
+    let cur_off = off
+    let chunk = match io.with_fs_real(() => read_tensor_chunk(sf, name, cur_off, take)) {
+      Ok(b) -> b
+      Err(e) -> return Err("read_tensor_chunk('${name}') failed: " ++ st_error_text(e))
+    }
+    match gpu.copy_bytes_from_host(buf, dst_byte_off + cur_off, chunk) {
+      Ok(_) -> ()
+      Err(e) -> return Err(gpu_err("copy_bytes_from_host(${name})", e))
+    }
+    off = off + take
+  }
+  Ok(entry.byte_len)
+}
+
+fn upload_bf16_concat(
+  sf: SafeFile,
+  plan: WeightPlan,
+  names: List[String]
+) -> Result[DeviceBuffer[BF16], String] !Gpu !io = {
+  var total_bytes = 0
+  for name in names {
+    let entry = match map.get(plan.by_name, name) {
+      Some(e) -> e
+      None -> return Err("tensor '${name}' missing from validated weight plan")
+    }
+    match entry.dtype {
+      StBF16 -> ()
+      _ -> return Err("tensor '${name}' must be BF16 for GPU engine")
+    }
+    total_bytes = total_bytes + entry.byte_len
+  }
+  let buf = match gpu.alloc(BF16, total_bytes / 2) {
+    Ok(b) -> b
+    Err(e) -> return Err(gpu_err("gpu.alloc(concat)", e))
+  }
+  var dst_off = 0
+  for name in names {
+    let nbytes = upload_bf16_into(sf, plan, name, buf, dst_off)?
+    dst_off = dst_off + nbytes
+  }
+  Ok(buf)
+}
+
+fn upload_bf16_tensor(
+  sf: SafeFile,
+  plan: WeightPlan,
+  name: String
+) -> Result[DeviceBuffer[BF16], String] !Gpu !io =
+  upload_bf16_concat(sf, plan, [name])
+
+## Validate and stream-upload all BF16 Qwen2 weights from `sf` directly into
+## GPU VRAM using chunked `gpu.copy_bytes_from_host` with contiguous QKV and
+## Gate+Up layout fusion. Set `untie_lm_head = true` to allocate an independent
+## trainable copy of `lm_head` even when `tie_word_embeddings = true`.
+pub fn upload_weights(
+  cfg: ModelConfig,
+  sf: SafeFile,
+  untie_lm_head: Bool = false
+) -> Result[GpuModelWeights, String] !Gpu !io = {
+  if not cfg.qkv_bias {
+    return Err("upload_weights expects Qwen2 config with qkv_bias=true")
+  }
+  let plan = match plan_weights(cfg, sf) {
+    Ok(p) -> p
+    Err(e) -> return Err(weight_error_text(e))
+  }
+  let t0 = io.with_clock_real(() => io.now())
+  let embed = upload_bf16_tensor(sf, plan, "model.embed_tokens.weight")?
+  var layers: List[GpuLayerWeights] = []
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let p = "model.layers.${l}."
+    let in_norm = upload_bf16_tensor(sf, plan, p ++ "input_layernorm.weight")?
+    let qkv_w = upload_bf16_concat(sf, plan, [
+      p ++ "self_attn.q_proj.weight",
+      p ++ "self_attn.k_proj.weight",
+      p ++ "self_attn.v_proj.weight",
+    ])?
+    let qkv_b = upload_bf16_concat(sf, plan, [
+      p ++ "self_attn.q_proj.bias",
+      p ++ "self_attn.k_proj.bias",
+      p ++ "self_attn.v_proj.bias",
+    ])?
+    let ow = upload_bf16_tensor(sf, plan, p ++ "self_attn.o_proj.weight")?
+    let post_norm = upload_bf16_tensor(sf, plan, p ++ "post_attention_layernorm.weight")?
+    let gu_w = upload_bf16_concat(sf, plan, [
+      p ++ "mlp.gate_proj.weight",
+      p ++ "mlp.up_proj.weight",
+    ])?
+    let dw = upload_bf16_tensor(sf, plan, p ++ "mlp.down_proj.weight")?
+    layers = layers ++ [GpuLayerWeights {
+      input_norm = in_norm,
+      qkv_weight = qkv_w,
+      qkv_bias = qkv_b,
+      o_weight = ow,
+      post_norm = post_norm,
+      gate_up_weight = gu_w,
+      down_weight = dw,
+    }]
+    l = l + 1
+  }
+  let fnorm = upload_bf16_tensor(sf, plan, "model.norm.weight")?
+  let lm_head_owned = untie_lm_head || not cfg.tie_word_embeddings
+  let lm_head = if cfg.tie_word_embeddings {
+    if untie_lm_head {
+      upload_bf16_tensor(sf, plan, "model.embed_tokens.weight")?
+    } else {
+      embed
+    }
+  } else {
+    upload_bf16_tensor(sf, plan, "lm_head.weight")?
+  }
+  let t1 = io.with_clock_real(() => io.now())
+  let ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0
+  Ok(GpuModelWeights {
+    config = cfg,
+    embed_tokens = embed,
+    layers = layers,
+    final_norm = fnorm,
+    lm_head = lm_head,
+    lm_head_owned = lm_head_owned,
+    total_bytes = plan.total_bytes,
+    upload_ms = ms,
+  })
+}
+
+## Free all device weight buffers held by `w`.
+pub fn free_weights(w: GpuModelWeights) -> Unit !Gpu = {
+  let _ = gpu.free(w.embed_tokens)
+  if w.lm_head_owned {
+    let _ = gpu.free(w.lm_head)
+  }
+  let _ = gpu.free(w.final_norm)
+  for lw in w.layers {
+    let _ = gpu.free(lw.input_norm)
+    let _ = gpu.free(lw.qkv_weight)
+    let _ = gpu.free(lw.qkv_bias)
+    let _ = gpu.free(lw.o_weight)
+    let _ = gpu.free(lw.post_norm)
+    let _ = gpu.free(lw.gate_up_weight)
+    let _ = gpu.free(lw.down_weight)
+  }
+}
+
+## Allocate reusable GPU activations, KV caches, and precomputed RoPE tables.
+pub fn alloc_workspace(cfg: ModelConfig, max_seq: Int) -> Result[GpuWorkspace, String] !Gpu !io = {
+  validate_gpu_config(cfg, max_seq)?
+  let h = cfg.hidden_size
+  let k_dim = kv_dim(cfg)
+  let qkv_dim = h + 2 * k_dim
+  let ff = cfg.intermediate_size
+  let half = cfg.head_dim / 2
+
+  let token_ids = match gpu.alloc(I32, max_seq) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc token_ids", e)) } }
+  let h0 = match gpu.alloc(BF16, max_seq * h) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc h0", e)) } }
+  let h1 = match gpu.alloc(BF16, max_seq * h) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc h1", e)) } }
+  let norm = match gpu.alloc(BF16, max_seq * h) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc norm", e)) } }
+  let qkv_lin = match gpu.alloc(BF16, max_seq * qkv_dim) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc qkv_lin", e)) } }
+  let q_rot = match gpu.alloc(BF16, cfg.num_attention_heads * max_seq * cfg.head_dim) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc q_rot", e)) } }
+  let attn_out = match gpu.alloc(BF16, max_seq * h) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc attn_out", e)) } }
+  let proj_out = match gpu.alloc(BF16, max_seq * h) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc proj_out", e)) } }
+  let gate_up = match gpu.alloc(BF16, max_seq * 2 * ff) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc gate_up", e)) } }
+  let mlp_mid = match gpu.alloc(BF16, max_seq * ff) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc mlp_mid", e)) } }
+  let logits = match gpu.alloc(F32, cfg.vocab_size) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc logits", e)) } }
+  let part_vals = match gpu.alloc(F32, ARGMAX_FINAL_TILE) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc part_vals", e)) } }
+  let part_idxs = match gpu.alloc(I32, ARGMAX_FINAL_TILE) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc part_idxs", e)) } }
+  let out_tok = match gpu.alloc(I32, 1) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc out_tok", e)) } }
+  let decode_state = match gpu.alloc(I32, 4) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc decode_state", e)) } }
+  let gen_history = match gpu.alloc(I32, max_seq) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc gen_history", e)) } }
+  let cos_tbl = match gpu.alloc(F32, max_seq * half) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc cos_tbl", e)) } }
+  let sin_tbl = match gpu.alloc(F32, max_seq * half) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc sin_tbl", e)) } }
+
+  # Precompute F32 cos/sin RoPE tables on host and upload once
+  let inv_freq = compute_rope_inv_freq(cfg)
+  var cos_vals: List[Float] = []
+  var sin_vals: List[Float] = []
+  var pos = 0
+  while pos < max_seq {
+    let pf = to_float(pos)
+    var i = 0
+    while i < half {
+      let ang = pf * inv_freq[i]
+      cos_vals = cos_vals ++ [math.cos(ang)]
+      sin_vals = sin_vals ++ [math.sin(ang)]
+      i = i + 1
+    }
+    pos = pos + 1
+  }
+  match gpu.copy_bytes_from_host(cos_tbl, 0, bytes.pack_floats(cos_vals, 4)) {
+    Ok(_) -> ()
+    Err(e) -> return Err(gpu_err("upload cos_tbl", e))
+  }
+  match gpu.copy_bytes_from_host(sin_tbl, 0, bytes.pack_floats(sin_vals, 4)) {
+    Ok(_) -> ()
+    Err(e) -> return Err(gpu_err("upload sin_tbl", e))
+  }
+
+  var kv_caches: List[DeviceBuffer[BF16]] = []
+  let kv_layer_elems = 2 * cfg.num_key_value_heads * max_seq * cfg.head_dim
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let kvb = match gpu.alloc(BF16, kv_layer_elems) {
+      Ok(b) -> b
+      Err(e) -> return Err(gpu_err("alloc kv_cache[${l}]", e))
+    }
+    kv_caches = kv_caches ++ [kvb]
+    l = l + 1
+  }
+
+  Ok(GpuWorkspace {
+    max_seq = max_seq,
+    token_ids = token_ids,
+    h0 = h0,
+    h1 = h1,
+    norm = norm,
+    qkv_lin = qkv_lin,
+    q_rot = q_rot,
+    attn_out = attn_out,
+    proj_out = proj_out,
+    gate_up = gate_up,
+    mlp_mid = mlp_mid,
+    logits = logits,
+    part_vals = part_vals,
+    part_idxs = part_idxs,
+    out_tok = out_tok,
+    decode_state = decode_state,
+    gen_history = gen_history,
+    cos_tbl = cos_tbl,
+    sin_tbl = sin_tbl,
+    kv_caches = kv_caches,
+  })
+}
+
+## Free all reusable GPU workspace and KV-cache buffers.
+pub fn free_workspace(ws: GpuWorkspace) -> Unit !Gpu = {
+  let _ = gpu.free(ws.token_ids)
+  let _ = gpu.free(ws.h0)
+  let _ = gpu.free(ws.h1)
+  let _ = gpu.free(ws.norm)
+  let _ = gpu.free(ws.qkv_lin)
+  let _ = gpu.free(ws.q_rot)
+  let _ = gpu.free(ws.attn_out)
+  let _ = gpu.free(ws.proj_out)
+  let _ = gpu.free(ws.gate_up)
+  let _ = gpu.free(ws.mlp_mid)
+  let _ = gpu.free(ws.logits)
+  let _ = gpu.free(ws.part_vals)
+  let _ = gpu.free(ws.part_idxs)
+  let _ = gpu.free(ws.out_tok)
+  let _ = gpu.free(ws.decode_state)
+  let _ = gpu.free(ws.gen_history)
+  let _ = gpu.free(ws.cos_tbl)
+  let _ = gpu.free(ws.sin_tbl)
+  for kv in ws.kv_caches {
+    let _ = gpu.free(kv)
+  }
+}
+
+fn contains_int(xs: List[Int], target: Int) -> Bool = {
+  for x in xs {
+    if x == target { return true }
+  }
+  false
+}
+
+fn read_bf16_row(buf: DeviceBuffer[BF16], row: Int, width: Int) -> Result[List[Float], String] !io = {
+  let raw = match gpu.copy_bytes_to_host(buf, row * width * 2, width * 2) {
+    Ok(b) -> b
+    Err(e) -> return Err(gpu_err("copy_bytes_to_host(bf16 row)", e))
+  }
+  let u16s = bytes.unpack_ints(raw, 2, false)
+  var out: List[Float] = []
+  for u in u16s {
+    out = out ++ [bf16_bits_to_float(u)]
+  }
+  Ok(out)
+}
+
+fn read_f32_vec(buf: DeviceBuffer[F32], n: Int) -> Result[List[Float], String] !io = {
+  let raw = match gpu.copy_bytes_to_host(buf, 0, n * 4) {
+    Ok(b) -> b
+    Err(e) -> return Err(gpu_err("copy_bytes_to_host(f32 vec)", e))
+  }
+  Ok(bytes.unpack_floats(raw, 4))
+}
+
+fn read_single_i32(buf: DeviceBuffer[I32]) -> Result[Int, String] !io = {
+  let raw = match gpu.copy_bytes_to_host(buf, 0, 4) {
+    Ok(b) -> b
+    Err(e) -> return Err(gpu_err("copy_bytes_to_host(i32)", e))
+  }
+  Ok(bytes.unpack_ints(raw, 4, true)[0])
+}
+
+fn launch_checked(name: String, gx: Int, args: List[LaunchArg], gy: Int = 1) -> Result[Unit, String] !Gpu =
+  match gpu.launch(name, gx, args, gy = gy) {
+    Ok(_) -> Ok(())
+    Err(e) -> Err(gpu_err("gpu.launch(${name})", e))
+  }
+
+fn launch_argmax(ws: GpuWorkspace, vocab_size: Int) -> Result[Unit, String] !Gpu = {
+  let n_parts = ceil_div(vocab_size, ARGMAX_TILE)
+  launch_checked(
+    "argmax_part",
+    n_parts,
+    [buf_arg(ws.logits), buf_arg(ws.part_vals), buf_arg(ws.part_idxs), i32_arg(vocab_size)]
+  )?
+  launch_checked(
+    "argmax_final",
+    1,
+    [buf_arg(ws.part_vals), buf_arg(ws.part_idxs), buf_arg(ws.out_tok), i32_arg(n_parts)]
+  )
+}
+
+fn prefill_kernels(
+  w: GpuModelWeights,
+  ws: GpuWorkspace,
+  seq_len: Int,
+  capture_layers: List[Int]
+) -> Result[(List[LayerSnapshot], Int), String] !Gpu !io = {
+  let cfg = w.config
+  let h = cfg.hidden_size
+  let k_dim = kv_dim(cfg)
+  let qkv_dim = h + 2 * k_dim
+  let ff = cfg.intermediate_size
+  let eps_arg = f32_arg(cfg.rms_norm_eps)
+  let m_tiles = ceil_div(seq_len, PREFILL_BM)
+  let q_blks = ceil_div(seq_len, ATTN_BQ)
+  let rope_heads = cfg.num_attention_heads + cfg.num_key_value_heads
+
+  var snaps: List[LayerSnapshot] = []
+  var launches = 0
+
+  launch_checked(
+    "embed_gather",
+    seq_len,
+    [buf_arg(w.embed_tokens), buf_arg(ws.token_ids), buf_arg(ws.h0), i32_arg(seq_len)],
+    gy = h / 128
+  )?
+  launches = launches + 1
+
+  launch_checked(
+    "rmsnorm_bf16",
+    seq_len,
+    [buf_arg(ws.h0), buf_arg(w.layers[0].input_norm), buf_arg(ws.norm), eps_arg]
+  )?
+  launches = launches + 1
+
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let lw = w.layers[l]
+    let kv = ws.kv_caches[l]
+
+    launch_checked(
+      "linear_prefill_bias",
+      ceil_div(qkv_dim, PREFILL_BN),
+      [buf_arg(ws.norm), buf_arg(lw.qkv_weight), buf_arg(lw.qkv_bias), buf_arg(ws.qkv_lin), i32_arg(seq_len), i32_arg(qkv_dim)],
+      gy = m_tiles
+    )?
+
+    launch_checked(
+      "rope_qkv_append",
+      seq_len,
+      [buf_arg(ws.qkv_lin), buf_arg(ws.cos_tbl), buf_arg(ws.sin_tbl), buf_arg(ws.q_rot), buf_arg(kv), i32_arg(0)],
+      gy = rope_heads
+    )?
+
+    launch_checked(
+      "gqa_attn_prefill",
+      q_blks,
+      [buf_arg(ws.q_rot), buf_arg(kv), buf_arg(ws.attn_out), i32_arg(seq_len), i32_arg(seq_len)],
+      gy = cfg.num_attention_heads
+    )?
+
+    launch_checked(
+      "linear_prefill_nobias",
+      ceil_div(h, PREFILL_BN),
+      [buf_arg(ws.attn_out), buf_arg(lw.o_weight), buf_arg(ws.proj_out), i32_arg(seq_len), i32_arg(h), i32_arg(h)],
+      gy = m_tiles
+    )?
+
+    launch_checked(
+      "fused_res_rmsnorm_bf16",
+      seq_len,
+      [buf_arg(ws.proj_out), buf_arg(ws.h0), buf_arg(lw.post_norm), buf_arg(ws.h1), buf_arg(ws.norm), eps_arg]
+    )?
+
+    launch_checked(
+      "linear_prefill_nobias",
+      ceil_div(2 * ff, PREFILL_BN),
+      [buf_arg(ws.norm), buf_arg(lw.gate_up_weight), buf_arg(ws.gate_up), i32_arg(seq_len), i32_arg(2 * ff), i32_arg(h)],
+      gy = m_tiles
+    )?
+    launch_checked(
+      "swiglu_packed_bf16",
+      ff / SWIGLU_TILE,
+      [buf_arg(ws.gate_up), buf_arg(ws.mlp_mid), i32_arg(seq_len), i32_arg(ff)],
+      gy = seq_len
+    )?
+    launch_checked(
+      "linear_prefill_nobias",
+      ceil_div(h, PREFILL_BN),
+      [buf_arg(ws.mlp_mid), buf_arg(lw.down_weight), buf_arg(ws.proj_out), i32_arg(seq_len), i32_arg(h), i32_arg(ff)],
+      gy = m_tiles
+    )?
+
+    let next_gamma = if l + 1 < cfg.num_hidden_layers {
+      w.layers[l + 1].input_norm
+    } else {
+      w.final_norm
+    }
+    launch_checked(
+      "fused_res_rmsnorm_bf16",
+      seq_len,
+      [buf_arg(ws.proj_out), buf_arg(ws.h1), buf_arg(next_gamma), buf_arg(ws.h0), buf_arg(ws.norm), eps_arg]
+    )?
+
+    launches = launches + 9
+    if contains_int(capture_layers, l) {
+      let row = read_bf16_row(ws.h0, seq_len - 1, h)?
+      snaps = snaps ++ [LayerSnapshot { layer = l, hidden = row }]
+    }
+    l = l + 1
+  }
+
+  launch_checked(
+    "lm_head_f32",
+    cfg.vocab_size / LM_HEAD_UNROLL,
+    [buf_arg(ws.norm), buf_arg(w.lm_head), buf_arg(ws.logits), i32_arg(cfg.vocab_size), i32_arg(h), i32_arg(seq_len - 1)]
+  )?
+  launches = launches + 1
+
+  launch_argmax(ws, cfg.vocab_size)?
+  launches = launches + 2
+  Ok((snaps, launches))
+}
+
+## Execute Prefill for `prompt_tokens` starting at KV position 0, populating all
+## layer KV caches and returning the first greedy-predicted token ID.
+## Pass `capture_layers` (e.g. `[0, 5, 11, 17, 23]`) and `capture_logits = true`
+## to export last-token layer hidden states and full F32 logits for parity checks.
+pub fn run_prefill(
+  w: GpuModelWeights,
+  ws: GpuWorkspace,
+  prompt_tokens: List[Int],
+  capture_layers: List[Int] = [],
+  capture_logits: Bool = false
+) -> Result[PrefillResult, String] !Gpu !io = {
+  let cfg = w.config
+  let seq_len = len(prompt_tokens)
+  if seq_len <= 0 || seq_len > ws.max_seq {
+    return Err("prefill seq_len (${seq_len}) out of range [1, ${ws.max_seq}]")
+  }
+
+  let t0 = io.with_clock_real(() => io.now())
+  match gpu.copy_bytes_from_host(ws.token_ids, 0, bytes.pack_ints(prompt_tokens, 4)) {
+    Ok(_) -> ()
+    Err(e) -> return Err(gpu_err("upload prompt_tokens", e))
+  }
+
+  let (body_res, gpu_ms) = match gpu.time_gpu_ms(() => prefill_kernels(w, ws, seq_len, capture_layers)) {
+    Ok(pair) -> pair
+    Err(e) -> return Err(gpu_err("time_gpu_ms(prefill)", e))
+  }
+  let (snaps, launches) = body_res?
+  let next_tok = read_single_i32(ws.out_tok)?
+  let t1 = io.with_clock_real(() => io.now())
+  let host_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0
+  let logits_opt = if capture_logits {
+    Some(read_f32_vec(ws.logits, cfg.vocab_size)?)
+  } else {
+    None
+  }
+  Ok(PrefillResult {
+    next_token = next_tok,
+    seq_len = seq_len,
+    host_ms = host_ms,
+    gpu_ms = gpu_ms,
+    launches = launches,
+    snapshots = snaps,
+    logits = logits_opt,
+  })
+}
+
+fn decode_kernels(
+  w: GpuModelWeights,
+  ws: GpuWorkspace,
+  pos: Int,
+  kv_len: Int
+) -> Result[(Int, Float), String] !Gpu !io = {
+  let t_sub0 = io.with_clock_real(() => io.now())
+  let cfg = w.config
+  let h = cfg.hidden_size
+  let k_dim = kv_dim(cfg)
+  let qkv_dim = h + 2 * k_dim
+  let ff = cfg.intermediate_size
+  let eps_arg = f32_arg(cfg.rms_norm_eps)
+  let rope_heads = cfg.num_attention_heads + cfg.num_key_value_heads
+
+  var launches = 0
+
+  launch_checked(
+    "embed_gather",
+    1,
+    [buf_arg(w.embed_tokens), buf_arg(ws.token_ids), buf_arg(ws.h0), i32_arg(1)],
+    gy = h / 128
+  )?
+  launches = launches + 1
+
+  launch_checked(
+    "rmsnorm_bf16",
+    1,
+    [buf_arg(ws.h0), buf_arg(w.layers[0].input_norm), buf_arg(ws.norm), eps_arg]
+  )?
+  launches = launches + 1
+
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let lw = w.layers[l]
+    let kv = ws.kv_caches[l]
+
+    launch_checked(
+      "linear_decode_bias",
+      ceil_div(qkv_dim, DECODE_BN),
+      [buf_arg(ws.norm), buf_arg(lw.qkv_weight), buf_arg(lw.qkv_bias), buf_arg(ws.qkv_lin), i32_arg(qkv_dim), i32_arg(h)]
+    )?
+
+    launch_checked(
+      "rope_qkv_append",
+      1,
+      [buf_arg(ws.qkv_lin), buf_arg(ws.cos_tbl), buf_arg(ws.sin_tbl), buf_arg(ws.q_rot), buf_arg(kv), i32_arg(pos)],
+      gy = rope_heads
+    )?
+
+    launch_checked(
+      "gqa_attn_decode",
+      cfg.num_attention_heads,
+      [buf_arg(ws.q_rot), buf_arg(kv), buf_arg(ws.attn_out), i32_arg(kv_len)]
+    )?
+
+    launch_checked(
+      "linear_decode_nobias",
+      ceil_div(h, DECODE_BN),
+      [buf_arg(ws.attn_out), buf_arg(lw.o_weight), buf_arg(ws.proj_out), i32_arg(h), i32_arg(h)]
+    )?
+
+    launch_checked(
+      "fused_res_rmsnorm_bf16",
+      1,
+      [buf_arg(ws.proj_out), buf_arg(ws.h0), buf_arg(lw.post_norm), buf_arg(ws.h1), buf_arg(ws.norm), eps_arg]
+    )?
+
+    launch_checked(
+      "fused_gate_up_swiglu_decode",
+      ff / DECODE_FGU_UNROLL,
+      [buf_arg(ws.norm), buf_arg(lw.gate_up_weight), buf_arg(ws.mlp_mid), i32_arg(ff), i32_arg(h)]
+    )?
+    launch_checked(
+      "linear_decode_widek",
+      ceil_div(h, DECODE_WIDEK_BN),
+      [buf_arg(ws.mlp_mid), buf_arg(lw.down_weight), buf_arg(ws.proj_out), i32_arg(h), i32_arg(ff)]
+    )?
+
+    let next_gamma = if l + 1 < cfg.num_hidden_layers {
+      w.layers[l + 1].input_norm
+    } else {
+      w.final_norm
+    }
+    launch_checked(
+      "fused_res_rmsnorm_bf16",
+      1,
+      [buf_arg(ws.proj_out), buf_arg(ws.h1), buf_arg(next_gamma), buf_arg(ws.h0), buf_arg(ws.norm), eps_arg]
+    )?
+
+    launches = launches + 8
+    l = l + 1
+  }
+
+  launch_checked(
+    "lm_head_f32",
+    cfg.vocab_size / LM_HEAD_UNROLL,
+    [buf_arg(ws.norm), buf_arg(w.lm_head), buf_arg(ws.logits), i32_arg(cfg.vocab_size), i32_arg(h), i32_arg(0)]
+  )?
+  launches = launches + 1
+
+  launch_argmax(ws, cfg.vocab_size)?
+  launches = launches + 2
+  let t_sub1 = io.with_clock_real(() => io.now())
+  let submit_ms = to_float(io.elapsed_ns(t_sub0, t_sub1)) / 1000000.0
+  Ok((launches, submit_ms))
+}
+
+## Execute one incremental Decode step for `token_id` at KV position `pos`,
+## measuring host wall-clock (`io.now`), async host launch submission time, and
+## hardware `cuEvent` GPU execution time (`gpu.time_gpu_ms`) along with the
+## exact `cuLaunchKernel` count.
+pub fn run_decode_step(
+  w: GpuModelWeights,
+  ws: GpuWorkspace,
+  token_id: Int,
+  pos: Int
+) -> Result[DecodeStepResult, String] !Gpu !io = {
+  if pos < 0 || pos >= ws.max_seq {
+    return Err("decode pos (${pos}) out of range [0, ${ws.max_seq})")
+  }
+  let kv_len = pos + 1
+
+  let t0 = io.with_clock_real(() => io.now())
+  match gpu.copy_bytes_from_host(ws.token_ids, 0, bytes.pack_ints([token_id], 4)) {
+    Ok(_) -> ()
+    Err(e) -> return Err(gpu_err("upload decode token_id", e))
+  }
+
+  let (body_res, gpu_ms) = match gpu.time_gpu_ms(() => decode_kernels(w, ws, pos, kv_len)) {
+    Ok(pair) -> pair
+    Err(e) -> return Err(gpu_err("time_gpu_ms(decode)", e))
+  }
+  let (launches, submit_ms) = body_res?
+  let next_tok = read_single_i32(ws.out_tok)?
+  let t1 = io.with_clock_real(() => io.now())
+  let host_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0
+  Ok(DecodeStepResult {
+    next_token = next_tok,
+    kv_len = kv_len,
+    host_ms = host_ms,
+    submit_ms = submit_ms,
+    gpu_ms = gpu_ms,
+    launches = launches,
+  })
+}
+
+test "engine launch count and helper invariants hold without GPU" {
+  assert decode_launches_per_token(24) == 197
+  assert UPLOAD_CHUNK_BYTES == 8388608
+  assert contains_int([0, 5, 11, 17, 23], 11)
+  assert not contains_int([0, 5, 11, 17, 23], 12)
+}

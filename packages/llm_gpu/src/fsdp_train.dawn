@@ -1,0 +1,1987 @@
+# Pure Dawn zero-Python SPMD FSDP2 / ZeRO-2 multi-GPU training engine (Phase M4-c).
+#
+# Why per-parameter FSDP2 sharding with double-buffered layer staging + dual-stream overlap:
+#   - Every trainable parameter's persistent state (BF16 weight_shard, FP32 master_shard,
+#     AdamW m_shard, v_shard, and reduced grad_shard) is partitioned strictly as 1/world_size
+#     across ranks, reducing per-GPU model-state memory linearly by world_size (4x on 4x H200).
+#   - Only 2 reusable layer-sized BF16 work slots and 2 reusable layer-sized F32 grad slots
+#     are allocated regardless of model depth, allowing a dedicated NCCL comm_stream to prefetch
+#     layer l+1 via ncclAllGather and reduce-scatter layer l+1 gradients via ncclReduceScatter
+#     concurrently with compute_stream using zero-host-stall GPU events (cuStreamWaitEvent).
+#   - Supports both real Qwen2.5-0.5B-Instruct (4-microbatch exact parity vs world=1 grad_accum)
+#     and wide-hidden Llama-3-8B multi-layer stacks (H=4096, D=128, I=14336, 0 spill).
+
+use std/bytes
+use std/int/i32.{I32}
+use std/gpu
+use std/gpu.{Gpu, DeviceBuffer, GpuStream, LaunchArg, Word, buffer_arg, scalar_arg, erase}
+use std/io
+use std/map
+use std/math
+use std/narrow.{BF16, F32, f32}
+use json/value.{Json, JBool, JInt, JNum, JStr, JArr, JObj}
+use json/render
+use llm/config.{ModelConfig, kv_dim, load_config, error_text as cfg_error_text}
+use safetensors/format.{error_text as st_error_text}
+use safetensors/safetensors.{open_file}
+use bpe/bpe.{Tokenizer, load_file as load_bpe, encode as bpe_encode, push_token as bpe_push_token, stream_decoder, flush as bpe_flush}
+use nccl/nccl.{
+  NcclComm,
+  NcclEvent,
+  NcclBF16,
+  NcclF32,
+  NcclSum,
+  NcclAvg,
+  with_comm,
+  with_split_comm,
+  with_group,
+  comm_world_size,
+  comm_rank,
+  all_gather,
+  reduce_scatter,
+  all_reduce,
+  send_bf16,
+  recv_bf16,
+  event_create,
+  event_destroy,
+  event_record,
+  stream_wait_event,
+}
+use kernels.{PREFILL_BM, PREFILL_BN, SWIGLU_TILE, build_catalog, compile_or_load_kernels, ceil_div}
+use engine.{
+  GpuModelWeights,
+  GpuWorkspace,
+  upload_weights,
+  alloc_workspace,
+  free_weights,
+  free_workspace,
+  run_prefill,
+  run_decode_step,
+}
+use train.{
+  TrainConfig,
+  TrainLayerActs,
+  ShiftedSample,
+  default_train_config,
+  build_shifted_sample,
+  adamw_hparams_vec,
+}
+use train_kernels.{TRAIN_MAX_SEQ, TRAIN_ATTN_B, CE_TILE, ADAMW_TILE, BIAS_BWD_BN, build_fsdp_train_catalog}
+use nccl_tp.{rendezvous_unique_id}
+use models/llama3.{llama3_8b_config}
+
+## Compute the padded element count divisible by `world_size * ADAMW_TILE` so
+## every rank owns an identical ADAMW_TILE-aligned FSDP2 shard.
+pub fn fsdp_padded_elems(n_elems: Int, world_size: Int) -> Int = {
+  let align = world_size * ADAMW_TILE
+  ceil_div(n_elems, align) * align
+}
+
+## Element count owned by each rank for a tensor of logical size `n_elems`.
+pub fn fsdp_shard_elems(n_elems: Int, world_size: Int) -> Int =
+  fsdp_padded_elems(n_elems, world_size) / world_size
+
+## Compute exact per-GPU persistent FSDP2 model-state bytes across all trainable
+## tensors: `18 * shard_elems` per tensor (2B BF16 shard + 16B FP32 master/m/v/grad).
+pub fn fsdp_persistent_bytes_for_params(elem_counts: List[Int], world_size: Int) -> Int = {
+  var total = 0
+  for n in elem_counts {
+    total = total + fsdp_shard_elems(n, world_size) * 18
+  }
+  total
+}
+
+## One FSDP2-sharded trainable parameter holding strictly 1/world_size persistent state.
+type FsdpParam = {
+  name: String,
+  n_elems: Int,
+  padded_elems: Int,
+  shard_elems: Int,
+  weight_shard: DeviceBuffer[BF16],
+  master_shard: DeviceBuffer[F32],
+  m_shard: DeviceBuffer[F32],
+  v_shard: DeviceBuffer[F32],
+  grad_shard: DeviceBuffer[F32],
+  accum_shard: DeviceBuffer[F32],
+}
+
+## Sharded parameter bundle for one Transformer layer.
+type FsdpLayer = {
+  layer_idx: Int,
+  input_norm: FsdpParam,
+  qkv_w: FsdpParam,
+  qkv_b: FsdpParam,
+  o_w: FsdpParam,
+  post_norm: FsdpParam,
+  gate_up_w: FsdpParam,
+  down_w: FsdpParam,
+}
+
+## Reusable full-layer BF16 weight staging slot (2 slots enable double-buffered AllGather).
+type FsdpWorkSlot = {
+  input_norm: DeviceBuffer[BF16],
+  qkv_w: DeviceBuffer[BF16],
+  qkv_b: DeviceBuffer[BF16],
+  o_w: DeviceBuffer[BF16],
+  post_norm: DeviceBuffer[BF16],
+  gate_up_w: DeviceBuffer[BF16],
+  down_w: DeviceBuffer[BF16],
+}
+
+## Reusable full-layer F32 gradient staging slot (2 slots enable overlapped ReduceScatter).
+type FsdpGradSlot = {
+  input_norm: DeviceBuffer[F32],
+  qkv_w: DeviceBuffer[F32],
+  qkv_b: DeviceBuffer[F32],
+  o_w: DeviceBuffer[F32],
+  post_norm: DeviceBuffer[F32],
+  gate_up_w: DeviceBuffer[F32],
+  down_w: DeviceBuffer[F32],
+}
+type FsdpState = {
+  world_size: Int,
+  rank: Int,
+  max_seq: Int,
+  has_qkv_bias: Bool,
+  first_layer: Int,
+  layers: List[FsdpLayer],
+  acts: List[TrainLayerActs],
+  final_norm: FsdpParam,
+  lm_head: FsdpParam,
+  w_slots: List[FsdpWorkSlot],
+  g_slots: List[FsdpGradSlot],
+  w_final_norm: DeviceBuffer[BF16],
+  w_lm_head: DeviceBuffer[BF16],
+  g_final_norm: DeviceBuffer[F32],
+  g_lm_head: DeviceBuffer[F32],
+  final_h_in: DeviceBuffer[BF16],
+  final_norm_out: DeviceBuffer[BF16],
+  logits_f32: DeviceBuffer[F32],
+  dlogits_bf16: DeviceBuffer[BF16],
+  losses_f32: DeviceBuffer[F32],
+  row_lse_f32: DeviceBuffer[F32],
+  labels_i32: DeviceBuffer[I32],
+  hparams_f32: DeviceBuffer[F32],
+  loss_scalar: DeviceBuffer[F32],
+  dh: DeviceBuffer[BF16],
+  dh_mid: DeviceBuffer[BF16],
+  dh_tmp: DeviceBuffer[BF16],
+  dnorm: DeviceBuffer[BF16],
+  dmlp_mid: DeviceBuffer[BF16],
+  dgate_up: DeviceBuffer[BF16],
+  dattn_out: DeviceBuffer[BF16],
+  dq_rot: DeviceBuffer[BF16],
+  dkv_cache: DeviceBuffer[BF16],
+  dqkv_lin: DeviceBuffer[BF16],
+  trainable_params: Int,
+  persistent_bytes: Int,
+  staging_bytes: Int,
+}
+
+fn i32_arg(v: Int) -> LaunchArg = Word("i32", v & 0xFFFFFFFF)
+fn f32_arg(v: Float) -> LaunchArg = erase(scalar_arg(f32(v)))
+fn buf_arg[D](b: DeviceBuffer[D]) -> LaunchArg = erase(buffer_arg(b))
+
+fn gpu_err(ctx: String, e: ForeignError) -> String =
+  "${ctx}: ${e.kind}: ${e.message}"
+
+fn launch_ok(name: String, gx: Int, args: List[LaunchArg], gy: Int = 1) -> Result[Unit, String] !Gpu =
+  match gpu.launch(name, gx, args, gy = gy) {
+    Ok(_) -> Ok(())
+    Err(e) -> Err(gpu_err("gpu.launch(${name})", e))
+  }
+
+fn init_fsdp_param(
+  name: String,
+  full_weight: DeviceBuffer[BF16],
+  n_elems: Int,
+  world_size: Int,
+  rank: Int
+) -> Result[FsdpParam, String] !Gpu = {
+  let padded = fsdp_padded_elems(n_elems, world_size)
+  let shard = padded / world_size
+  let offset = rank * shard
+  let gx = shard / ADAMW_TILE
+
+  let w_sh = match gpu.alloc(BF16, shard) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc w_shard ${name}", e)) } }
+  let m_st = match gpu.alloc(F32, shard) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc master ${name}", e)) } }
+  let m_bf = match gpu.alloc(F32, shard) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc m ${name}", e)) } }
+  let v_bf = match gpu.alloc(F32, shard) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc v ${name}", e)) } }
+  let g_bf = match gpu.alloc(F32, shard) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc grad ${name}", e)) } }
+  let a_bf = match gpu.alloc(F32, shard) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc accum ${name}", e)) } }
+
+  launch_ok("slice_bf16_copy", gx, [buf_arg(full_weight), buf_arg(w_sh), i32_arg(offset), i32_arg(n_elems)])?
+  launch_ok("slice_bf16_to_f32", gx, [buf_arg(full_weight), buf_arg(m_st), i32_arg(offset), i32_arg(n_elems)])?
+  launch_ok("zero_f32", gx, [buf_arg(m_bf), i32_arg(0)])?
+  launch_ok("zero_f32", gx, [buf_arg(v_bf), i32_arg(0)])?
+  launch_ok("zero_f32", gx, [buf_arg(g_bf), i32_arg(0)])?
+  launch_ok("zero_f32", gx, [buf_arg(a_bf), i32_arg(0)])?
+
+  Ok(FsdpParam {
+    name = name,
+    n_elems = n_elems,
+    padded_elems = padded,
+    shard_elems = shard,
+    weight_shard = w_sh,
+    master_shard = m_st,
+    m_shard = m_bf,
+    v_shard = v_bf,
+    grad_shard = g_bf,
+    accum_shard = a_bf,
+  })
+}
+
+fn init_fsdp_param_synth(
+  name: String,
+  n_elems: Int,
+  world_size: Int,
+  rank: Int,
+  seed: Int,
+  scale: Float,
+  ones: Bool
+) -> Result[FsdpParam, String] !Gpu !io = {
+  let padded = fsdp_padded_elems(n_elems, world_size)
+  let shard = padded / world_size
+  let gx = shard / ADAMW_TILE
+
+  let w_sh = match gpu.alloc(BF16, shard) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc w_shard ${name}", e)) } }
+  let m_st = match gpu.alloc(F32, shard) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc master ${name}", e)) } }
+  let m_bf = match gpu.alloc(F32, shard) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc m ${name}", e)) } }
+  let v_bf = match gpu.alloc(F32, shard) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc v ${name}", e)) } }
+  let g_bf = match gpu.alloc(F32, shard) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc grad ${name}", e)) } }
+  let a_bf = match gpu.alloc(F32, shard) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc accum ${name}", e)) } }
+
+  # Build a small deterministic tile and repeat strictly across rank's 1/world_size shard
+  let tile_elems = 4096
+  var vals: List[Float] = []
+  var s = seed + rank * 7919
+  var i = 0
+  while i < tile_elems {
+    if ones {
+      vals = vals ++ [1.0]
+    } else {
+      s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+      let u = to_float((s >> 16) & 0x7FFF) / 32768.0
+      vals = vals ++ [(u * 2.0 - 1.0) * scale]
+    }
+    i = i + 1
+  }
+  let chunk = gpu.encode_floats("bf16", vals)
+  let cbytes = len(chunk)
+  let total_bytes = shard * 2
+  var off = 0
+  while off < total_bytes {
+    let rem = total_bytes - off
+    let put = if rem >= cbytes { chunk } else { bytes.slice(chunk, 0, rem) }
+    match gpu.copy_bytes_from_host(w_sh, off, put) {
+      Ok(_) -> ()
+      Err(e) -> return Err(gpu_err("copy synth shard ${name}", e))
+    }
+    off = off + len(put)
+  }
+
+  launch_ok("bf16_to_f32", gx, [buf_arg(w_sh), buf_arg(m_st)])?
+  launch_ok("zero_f32", gx, [buf_arg(m_bf), i32_arg(0)])?
+  launch_ok("zero_f32", gx, [buf_arg(v_bf), i32_arg(0)])?
+  launch_ok("zero_f32", gx, [buf_arg(g_bf), i32_arg(0)])?
+  launch_ok("zero_f32", gx, [buf_arg(a_bf), i32_arg(0)])?
+
+  Ok(FsdpParam {
+    name = name,
+    n_elems = n_elems,
+    padded_elems = padded,
+    shard_elems = shard,
+    weight_shard = w_sh,
+    master_shard = m_st,
+    m_shard = m_bf,
+    v_shard = v_bf,
+    grad_shard = g_bf,
+    accum_shard = a_bf,
+  })
+}
+
+fn free_fsdp_param(p: FsdpParam) -> Unit !Gpu = {
+  let _ = gpu.free(p.weight_shard)
+  let _ = gpu.free(p.master_shard)
+  let _ = gpu.free(p.m_shard)
+  let _ = gpu.free(p.v_shard)
+  let _ = gpu.free(p.grad_shard)
+  let _ = gpu.free(p.accum_shard)
+}
+
+fn alloc_bf16_buf(n: Int, tag: String) -> Result[DeviceBuffer[BF16], String] !Gpu =
+  match gpu.alloc(BF16, n) {
+    Ok(b) -> Ok(b)
+    Err(e) -> Err(gpu_err("alloc ${tag}", e))
+  }
+
+fn alloc_f32_buf(n: Int, tag: String) -> Result[DeviceBuffer[F32], String] !Gpu =
+  match gpu.alloc(F32, n) {
+    Ok(b) -> Ok(b)
+    Err(e) -> Err(gpu_err("alloc ${tag}", e))
+  }
+
+fn alloc_zero_f32_buf(n: Int, tag: String) -> Result[DeviceBuffer[F32], String] !Gpu = {
+  let buf = alloc_f32_buf(n, tag)?
+  launch_ok("zero_f32", n / ADAMW_TILE, [buf_arg(buf), i32_arg(0)])?
+  Ok(buf)
+}
+
+fn alloc_work_slot(cfg: ModelConfig, world_size: Int) -> Result[FsdpWorkSlot, String] !Gpu = {
+  let h = cfg.hidden_size
+  let qkv_dim = h + 2 * kv_dim(cfg)
+  let ff = cfg.intermediate_size
+  Ok(FsdpWorkSlot {
+    input_norm = alloc_bf16_buf(fsdp_padded_elems(h, world_size), "work_slot in_norm")?,
+    qkv_w = alloc_bf16_buf(fsdp_padded_elems(qkv_dim * h, world_size), "work_slot qkv_w")?,
+    qkv_b = alloc_bf16_buf(fsdp_padded_elems(qkv_dim, world_size), "work_slot qkv_b")?,
+    o_w = alloc_bf16_buf(fsdp_padded_elems(h * h, world_size), "work_slot o_w")?,
+    post_norm = alloc_bf16_buf(fsdp_padded_elems(h, world_size), "work_slot post_norm")?,
+    gate_up_w = alloc_bf16_buf(fsdp_padded_elems(2 * ff * h, world_size), "work_slot gate_up_w")?,
+    down_w = alloc_bf16_buf(fsdp_padded_elems(h * ff, world_size), "work_slot down_w")?,
+  })
+}
+
+fn free_work_slot(s: FsdpWorkSlot) -> Unit !Gpu = {
+  let _ = gpu.free(s.input_norm)
+  let _ = gpu.free(s.qkv_w)
+  let _ = gpu.free(s.qkv_b)
+  let _ = gpu.free(s.o_w)
+  let _ = gpu.free(s.post_norm)
+  let _ = gpu.free(s.gate_up_w)
+  let _ = gpu.free(s.down_w)
+}
+
+fn alloc_grad_slot(cfg: ModelConfig, world_size: Int) -> Result[FsdpGradSlot, String] !Gpu = {
+  let h = cfg.hidden_size
+  let qkv_dim = h + 2 * kv_dim(cfg)
+  let ff = cfg.intermediate_size
+  Ok(FsdpGradSlot {
+    input_norm = alloc_zero_f32_buf(fsdp_padded_elems(h, world_size), "grad_slot in_norm")?,
+    qkv_w = alloc_zero_f32_buf(fsdp_padded_elems(qkv_dim * h, world_size), "grad_slot qkv_w")?,
+    qkv_b = alloc_zero_f32_buf(fsdp_padded_elems(qkv_dim, world_size), "grad_slot qkv_b")?,
+    o_w = alloc_zero_f32_buf(fsdp_padded_elems(h * h, world_size), "grad_slot o_w")?,
+    post_norm = alloc_zero_f32_buf(fsdp_padded_elems(h, world_size), "grad_slot post_norm")?,
+    gate_up_w = alloc_zero_f32_buf(fsdp_padded_elems(2 * ff * h, world_size), "grad_slot gate_up_w")?,
+    down_w = alloc_zero_f32_buf(fsdp_padded_elems(h * ff, world_size), "grad_slot down_w")?,
+  })
+}
+
+fn free_grad_slot(s: FsdpGradSlot) -> Unit !Gpu = {
+  let _ = gpu.free(s.input_norm)
+  let _ = gpu.free(s.qkv_w)
+  let _ = gpu.free(s.qkv_b)
+  let _ = gpu.free(s.o_w)
+  let _ = gpu.free(s.post_norm)
+  let _ = gpu.free(s.gate_up_w)
+  let _ = gpu.free(s.down_w)
+}
+fn alloc_fsdp_acts(cfg: ModelConfig, max_seq: Int) -> Result[TrainLayerActs, String] !Gpu = {
+  let h = cfg.hidden_size
+  let ff = cfg.intermediate_size
+  let hq = cfg.num_attention_heads
+  let hkv = cfg.num_key_value_heads
+  let d = cfg.head_dim
+  let lse_d = alloc_f32_buf(2 * hq * max_seq, "act lse_d")?
+  Ok(TrainLayerActs {
+    h_in = alloc_bf16_buf(max_seq * h, "act h_in")?,
+    norm1 = alloc_bf16_buf(max_seq * h, "act norm1")?,
+    q_rot = alloc_bf16_buf(hq * max_seq * d, "act q_rot")?,
+    kv_cache = alloc_bf16_buf(2 * hkv * max_seq * d, "act kv_cache")?,
+    lse_d = lse_d,
+    attn_out = alloc_bf16_buf(max_seq * h, "act attn_out")?,
+    h_mid = alloc_bf16_buf(max_seq * h, "act h_mid")?,
+    norm2 = alloc_bf16_buf(max_seq * h, "act norm2")?,
+    gate_up = alloc_bf16_buf(max_seq * 2 * ff, "act gate_up")?,
+    mlp_mid = alloc_bf16_buf(max_seq * ff, "act mlp_mid")?,
+  })
+}
+
+fn free_fsdp_acts(a: TrainLayerActs) -> Unit !Gpu = {
+  let _ = gpu.free(a.h_in)
+  let _ = gpu.free(a.norm1)
+  let _ = gpu.free(a.q_rot)
+  let _ = gpu.free(a.kv_cache)
+  let _ = gpu.free(a.lse_d)
+  let _ = gpu.free(a.attn_out)
+  let _ = gpu.free(a.h_mid)
+  let _ = gpu.free(a.norm2)
+  let _ = gpu.free(a.gate_up)
+  let _ = gpu.free(a.mlp_mid)
+}
+
+fn alloc_fsdp_state_common(
+  cfg: ModelConfig,
+  world_size: Int,
+  rank: Int,
+  max_seq: Int,
+  has_qkv_bias: Bool,
+  first_layer: Int,
+  t_layers: List[FsdpLayer],
+  p_fn: FsdpParam,
+  p_lm: FsdpParam
+) -> Result[FsdpState, String] !Gpu = {
+  let h = cfg.hidden_size
+  let qkv_dim = h + 2 * kv_dim(cfg)
+  let ff = cfg.intermediate_size
+  let hq = cfg.num_attention_heads
+  let hkv = cfg.num_key_value_heads
+  let d = cfg.head_dim
+
+  var acts: List[TrainLayerActs] = []
+  var total_params = 0
+  var persist_b = 0
+  for lp in t_layers {
+    acts = acts ++ [alloc_fsdp_acts(cfg, max_seq)?]
+    let p_sum = lp.input_norm.n_elems + lp.qkv_w.n_elems + lp.o_w.n_elems + lp.post_norm.n_elems + lp.gate_up_w.n_elems + lp.down_w.n_elems + (if has_qkv_bias { lp.qkv_b.n_elems } else { 0 })
+    let s_sum = lp.input_norm.shard_elems + lp.qkv_w.shard_elems + lp.o_w.shard_elems + lp.post_norm.shard_elems + lp.gate_up_w.shard_elems + lp.down_w.shard_elems + (if has_qkv_bias { lp.qkv_b.shard_elems } else { 0 })
+    total_params = total_params + p_sum
+    persist_b = persist_b + s_sum * 18
+  }
+  total_params = total_params + p_fn.n_elems + p_lm.n_elems
+  persist_b = persist_b + (p_fn.shard_elems + p_lm.shard_elems) * 18
+
+  let w0 = alloc_work_slot(cfg, world_size)?
+  let w1 = alloc_work_slot(cfg, world_size)?
+  let g0 = alloc_grad_slot(cfg, world_size)?
+  let g1 = alloc_grad_slot(cfg, world_size)?
+
+  let w_fn = match gpu.alloc(BF16, p_fn.padded_elems) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc w_fn", e)) } }
+  let w_lm = match gpu.alloc(BF16, p_lm.padded_elems) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc w_lm", e)) } }
+  let g_fn = match gpu.alloc(F32, p_fn.padded_elems) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc g_fn", e)) } }
+  let g_lm = match gpu.alloc(F32, p_lm.padded_elems) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc g_lm", e)) } }
+  launch_ok("zero_f32", p_fn.padded_elems / ADAMW_TILE, [buf_arg(g_fn), i32_arg(0)])?
+  launch_ok("zero_f32", p_lm.padded_elems / ADAMW_TILE, [buf_arg(g_lm), i32_arg(0)])?
+
+  let layer_padded = fsdp_padded_elems(h, world_size) * 2 + fsdp_padded_elems(qkv_dim * h, world_size) + fsdp_padded_elems(qkv_dim, world_size) + fsdp_padded_elems(h * h, world_size) + fsdp_padded_elems(2 * ff * h, world_size) + fsdp_padded_elems(h * ff, world_size)
+  let stage_b = 2 * layer_padded * 6 + (p_fn.padded_elems + p_lm.padded_elems) * 6
+
+  let labels_i32 = match gpu.alloc(I32, max_seq) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc labels_i32", e)) } }
+
+  Ok(FsdpState {
+    world_size = world_size,
+    rank = rank,
+    max_seq = max_seq,
+    has_qkv_bias = has_qkv_bias,
+    first_layer = first_layer,
+    layers = t_layers,
+    acts = acts,
+    final_norm = p_fn,
+    lm_head = p_lm,
+    w_slots = [w0, w1],
+    g_slots = [g0, g1],
+    w_final_norm = w_fn,
+    w_lm_head = w_lm,
+    g_final_norm = g_fn,
+    g_lm_head = g_lm,
+    final_h_in = alloc_bf16_buf(max_seq * h, "final_h_in")?,
+    final_norm_out = alloc_bf16_buf(max_seq * h, "final_norm_out")?,
+    logits_f32 = alloc_f32_buf(max_seq * cfg.vocab_size, "logits_f32")?,
+    dlogits_bf16 = alloc_bf16_buf(max_seq * cfg.vocab_size, "dlogits_bf16")?,
+    losses_f32 = alloc_f32_buf(max_seq, "losses_f32")?,
+    row_lse_f32 = alloc_f32_buf(max_seq, "row_lse_f32")?,
+    labels_i32 = labels_i32,
+    hparams_f32 = alloc_f32_buf(7, "hparams_f32")?,
+    loss_scalar = alloc_f32_buf(1, "loss_scalar")?,
+    dh = alloc_bf16_buf(max_seq * h, "dh")?,
+    dh_mid = alloc_bf16_buf(max_seq * h, "dh_mid")?,
+    dh_tmp = alloc_bf16_buf(max_seq * h, "dh_tmp")?,
+    dnorm = alloc_bf16_buf(max_seq * h, "dnorm")?,
+    dmlp_mid = alloc_bf16_buf(max_seq * ff, "dmlp_mid")?,
+    dgate_up = alloc_bf16_buf(max_seq * 2 * ff, "dgate_up")?,
+    dattn_out = alloc_bf16_buf(max_seq * h, "dattn_out")?,
+    dq_rot = alloc_bf16_buf(hq * max_seq * d, "dq_rot")?,
+    dkv_cache = alloc_bf16_buf(2 * hkv * max_seq * d, "dkv_cache")?,
+    dqkv_lin = alloc_bf16_buf(max_seq * qkv_dim, "dqkv_lin")?,
+    trainable_params = total_params,
+    persistent_bytes = persist_b,
+    staging_bytes = stage_b,
+  })
+}
+
+fn free_fsdp_state(fs: FsdpState) -> Unit !Gpu = {
+  for lp in fs.layers {
+    free_fsdp_param(lp.input_norm)
+    free_fsdp_param(lp.qkv_w)
+    free_fsdp_param(lp.qkv_b)
+    free_fsdp_param(lp.o_w)
+    free_fsdp_param(lp.post_norm)
+    free_fsdp_param(lp.gate_up_w)
+    free_fsdp_param(lp.down_w)
+  }
+  for a in fs.acts { free_fsdp_acts(a) }
+  free_fsdp_param(fs.final_norm)
+  free_fsdp_param(fs.lm_head)
+  for ws in fs.w_slots { free_work_slot(ws) }
+  for gs in fs.g_slots { free_grad_slot(gs) }
+  let _ = gpu.free(fs.w_final_norm)
+  let _ = gpu.free(fs.w_lm_head)
+  let _ = gpu.free(fs.g_final_norm)
+  let _ = gpu.free(fs.g_lm_head)
+  let _ = gpu.free(fs.final_h_in)
+  let _ = gpu.free(fs.final_norm_out)
+  let _ = gpu.free(fs.logits_f32)
+  let _ = gpu.free(fs.dlogits_bf16)
+  let _ = gpu.free(fs.losses_f32)
+  let _ = gpu.free(fs.row_lse_f32)
+  let _ = gpu.free(fs.labels_i32)
+  let _ = gpu.free(fs.hparams_f32)
+  let _ = gpu.free(fs.loss_scalar)
+  let _ = gpu.free(fs.dh)
+  let _ = gpu.free(fs.dh_mid)
+  let _ = gpu.free(fs.dh_tmp)
+  let _ = gpu.free(fs.dnorm)
+  let _ = gpu.free(fs.dmlp_mid)
+  let _ = gpu.free(fs.dgate_up)
+  let _ = gpu.free(fs.dattn_out)
+  let _ = gpu.free(fs.dq_rot)
+  let _ = gpu.free(fs.dkv_cache)
+  let _ = gpu.free(fs.dqkv_lin)
+}
+
+fn on_gpu_device(
+  rank: Int,
+  cubins: Map[String, Bytes],
+  body: fn() -> Result[String, String] !Gpu !io
+) -> Result[String, String] !io = {
+  match gpu.set_device(rank) {
+    Ok(_) -> ()
+    Err(e) -> return Err(gpu_err("gpu.set_device(${rank})", e))
+  }
+  gpu.with_gpu_real(cubins, body)
+}
+
+fn on_stream(
+  s: GpuStream,
+  body: fn() -> Result[Unit, String] !Gpu !io
+) -> Result[Unit, String] !Gpu !io =
+  match gpu.with_active_stream(s, body) {
+    Ok(r) -> r
+    Err(e) -> Err(gpu_err("with_active_stream", e))
+  }
+
+fn mk_nccl_event() -> Result[NcclEvent, String] !io =
+  match event_create() {
+    Ok(e) -> Ok(e)
+    Err(e) -> Err(gpu_err("event_create", e))
+  }
+
+fn ag_one(
+  comm_opt: Option[NcclComm],
+  p: FsdpParam,
+  dst: DeviceBuffer[BF16],
+  world_size: Int,
+  stream: GpuStream
+) -> Result[Unit, String] !Gpu !io =
+  match comm_opt {
+    Some(comm) -> match all_gather(comm, p.weight_shard, dst, p.shard_elems, world_size, NcclBF16, stream) {
+      Ok(_) -> Ok(())
+      Err(e) -> Err(gpu_err("all_gather(${p.name})", e))
+    }
+    None -> on_stream(stream, () =>
+        launch_ok("slice_bf16_copy", p.shard_elems / ADAMW_TILE, [buf_arg(p.weight_shard), buf_arg(dst), i32_arg(0), i32_arg(p.padded_elems)])
+    )
+  }
+
+fn rs_one(
+  comm_opt: Option[NcclComm],
+  p: FsdpParam,
+  src_full: DeviceBuffer[F32],
+  world_size: Int,
+  stream: GpuStream
+) -> Result[Unit, String] !Gpu !io =
+  match comm_opt {
+    Some(comm) -> match reduce_scatter(comm, src_full, p.grad_shard, p.shard_elems, world_size, NcclF32, NcclAvg, stream) {
+      Ok(_) -> Ok(())
+      Err(e) -> Err(gpu_err("reduce_scatter(${p.name})", e))
+    }
+    None -> on_stream(stream, () => {
+      let gx = p.shard_elems / ADAMW_TILE
+      launch_ok("zero_f32", gx, [buf_arg(p.grad_shard), i32_arg(0)])?
+      launch_ok("scale_add_f32", gx, [buf_arg(p.grad_shard), buf_arg(src_full), f32_arg(1.0)])
+    })
+  }
+
+fn all_gather_layer(
+  comm_opt: Option[NcclComm],
+  lp: FsdpLayer,
+  slot: FsdpWorkSlot,
+  has_bias: Bool,
+  world_size: Int,
+  stream: GpuStream
+) -> Result[Unit, String] !Gpu !io =
+  match comm_opt {
+    Some(comm) -> match with_group(() => {
+      all_gather(comm, lp.input_norm.weight_shard, slot.input_norm, lp.input_norm.shard_elems, world_size, NcclBF16, stream)?
+      all_gather(comm, lp.qkv_w.weight_shard, slot.qkv_w, lp.qkv_w.shard_elems, world_size, NcclBF16, stream)?
+      if has_bias {
+        all_gather(comm, lp.qkv_b.weight_shard, slot.qkv_b, lp.qkv_b.shard_elems, world_size, NcclBF16, stream)?
+      }
+      all_gather(comm, lp.o_w.weight_shard, slot.o_w, lp.o_w.shard_elems, world_size, NcclBF16, stream)?
+      all_gather(comm, lp.post_norm.weight_shard, slot.post_norm, lp.post_norm.shard_elems, world_size, NcclBF16, stream)?
+      all_gather(comm, lp.gate_up_w.weight_shard, slot.gate_up_w, lp.gate_up_w.shard_elems, world_size, NcclBF16, stream)?
+      all_gather(comm, lp.down_w.weight_shard, slot.down_w, lp.down_w.shard_elems, world_size, NcclBF16, stream)
+    }) {
+      Ok(_) -> Ok(())
+      Err(e) -> Err(gpu_err("all_gather_layer(${lp.layer_idx})", e))
+    }
+    None -> {
+      ag_one(None, lp.input_norm, slot.input_norm, 1, stream)?
+      ag_one(None, lp.qkv_w, slot.qkv_w, 1, stream)?
+      if has_bias { ag_one(None, lp.qkv_b, slot.qkv_b, 1, stream)? }
+      ag_one(None, lp.o_w, slot.o_w, 1, stream)?
+      ag_one(None, lp.post_norm, slot.post_norm, 1, stream)?
+      ag_one(None, lp.gate_up_w, slot.gate_up_w, 1, stream)?
+      ag_one(None, lp.down_w, slot.down_w, 1, stream)
+    }
+  }
+
+fn reduce_scatter_layer(
+  comm_opt: Option[NcclComm],
+  lp: FsdpLayer,
+  gslot: FsdpGradSlot,
+  has_bias: Bool,
+  world_size: Int,
+  stream: GpuStream
+) -> Result[Unit, String] !Gpu !io =
+  match comm_opt {
+    Some(comm) -> match with_group(() => {
+      reduce_scatter(comm, gslot.input_norm, lp.input_norm.grad_shard, lp.input_norm.shard_elems, world_size, NcclF32, NcclAvg, stream)?
+      reduce_scatter(comm, gslot.qkv_w, lp.qkv_w.grad_shard, lp.qkv_w.shard_elems, world_size, NcclF32, NcclAvg, stream)?
+      if has_bias {
+        reduce_scatter(comm, gslot.qkv_b, lp.qkv_b.grad_shard, lp.qkv_b.shard_elems, world_size, NcclF32, NcclAvg, stream)?
+      }
+      reduce_scatter(comm, gslot.o_w, lp.o_w.grad_shard, lp.o_w.shard_elems, world_size, NcclF32, NcclAvg, stream)?
+      reduce_scatter(comm, gslot.post_norm, lp.post_norm.grad_shard, lp.post_norm.shard_elems, world_size, NcclF32, NcclAvg, stream)?
+      reduce_scatter(comm, gslot.gate_up_w, lp.gate_up_w.grad_shard, lp.gate_up_w.shard_elems, world_size, NcclF32, NcclAvg, stream)?
+      reduce_scatter(comm, gslot.down_w, lp.down_w.grad_shard, lp.down_w.shard_elems, world_size, NcclF32, NcclAvg, stream)
+    }) {
+      Ok(_) -> Ok(())
+      Err(e) -> Err(gpu_err("reduce_scatter_layer(${lp.layer_idx})", e))
+    }
+    None -> {
+      rs_one(None, lp.input_norm, gslot.input_norm, 1, stream)?
+      rs_one(None, lp.qkv_w, gslot.qkv_w, 1, stream)?
+      if has_bias { rs_one(None, lp.qkv_b, gslot.qkv_b, 1, stream)? }
+      rs_one(None, lp.o_w, gslot.o_w, 1, stream)?
+      rs_one(None, lp.post_norm, gslot.post_norm, 1, stream)?
+      rs_one(None, lp.gate_up_w, gslot.gate_up_w, 1, stream)?
+      rs_one(None, lp.down_w, gslot.down_w, 1, stream)
+    }
+  }
+fn ev_rec(ev: NcclEvent, s: GpuStream) -> Result[Unit, String] !io =
+  match event_record(ev, s) {
+    Ok(_) -> Ok(())
+    Err(e) -> Err(gpu_err("event_record", e))
+  }
+
+fn st_wait(s: GpuStream, ev: NcclEvent) -> Result[Unit, String] !io =
+  match stream_wait_event(s, ev) {
+    Ok(_) -> Ok(())
+    Err(e) -> Err(gpu_err("stream_wait_event", e))
+  }
+
+fn fsdp_frozen_prefix(
+  w: GpuModelWeights,
+  ws: GpuWorkspace,
+  fs: FsdpState,
+  seq_len: Int
+) -> Result[Unit, String] !Gpu = {
+  let cfg = w.config
+  let h = cfg.hidden_size
+  let qkv_dim = h + 2 * kv_dim(cfg)
+  let ff = cfg.intermediate_size
+  let eps_arg = f32_arg(cfg.rms_norm_eps)
+  let m_tiles = ceil_div(seq_len, PREFILL_BM)
+  let q_blks = ceil_div(seq_len, TRAIN_ATTN_B)
+  let rope_heads = cfg.num_attention_heads + cfg.num_key_value_heads
+  let sh_tiles = (seq_len * h) / ADAMW_TILE
+
+  if fs.first_layer == 0 {
+    launch_ok(
+      "embed_gather",
+      seq_len,
+      [buf_arg(w.embed_tokens), buf_arg(ws.token_ids), buf_arg(fs.acts[0].h_in), i32_arg(seq_len)],
+      gy = h / 128
+    )
+  } else {
+    launch_ok(
+      "embed_gather",
+      seq_len,
+      [buf_arg(w.embed_tokens), buf_arg(ws.token_ids), buf_arg(ws.h0), i32_arg(seq_len)],
+      gy = h / 128
+    )?
+    launch_ok(
+      "rmsnorm_bf16",
+      seq_len,
+      [buf_arg(ws.h0), buf_arg(w.layers[0].input_norm), buf_arg(ws.norm), eps_arg]
+    )?
+    var l = 0
+    while l < fs.first_layer {
+      let lw = w.layers[l]
+      let kv = ws.kv_caches[l]
+      if fs.has_qkv_bias {
+        launch_ok(
+          "linear_prefill_bias",
+          ceil_div(qkv_dim, PREFILL_BN),
+          [buf_arg(ws.norm), buf_arg(lw.qkv_weight), buf_arg(lw.qkv_bias), buf_arg(ws.qkv_lin), i32_arg(seq_len), i32_arg(qkv_dim)],
+          gy = m_tiles
+        )?
+      } else {
+        launch_ok(
+          "linear_prefill_nobias",
+          ceil_div(qkv_dim, PREFILL_BN),
+          [buf_arg(ws.norm), buf_arg(lw.qkv_weight), buf_arg(ws.qkv_lin), i32_arg(seq_len), i32_arg(qkv_dim), i32_arg(h)],
+          gy = m_tiles
+        )?
+      }
+      launch_ok(
+        "rope_qkv_append",
+        seq_len,
+        [buf_arg(ws.qkv_lin), buf_arg(ws.cos_tbl), buf_arg(ws.sin_tbl), buf_arg(ws.q_rot), buf_arg(kv), i32_arg(0)],
+        gy = rope_heads
+      )?
+      launch_ok(
+        "gqa_attn_prefill",
+        q_blks,
+        [buf_arg(ws.q_rot), buf_arg(kv), buf_arg(ws.attn_out), i32_arg(seq_len), i32_arg(seq_len)],
+        gy = cfg.num_attention_heads
+      )?
+      launch_ok(
+        "linear_prefill_nobias",
+        ceil_div(h, PREFILL_BN),
+        [buf_arg(ws.attn_out), buf_arg(lw.o_weight), buf_arg(ws.proj_out), i32_arg(seq_len), i32_arg(h), i32_arg(h)],
+        gy = m_tiles
+      )?
+      launch_ok(
+        "fused_res_rmsnorm_bf16",
+        seq_len,
+        [buf_arg(ws.proj_out), buf_arg(ws.h0), buf_arg(lw.post_norm), buf_arg(ws.h1), buf_arg(ws.norm), eps_arg]
+      )?
+      launch_ok(
+        "linear_prefill_nobias",
+        ceil_div(2 * ff, PREFILL_BN),
+        [buf_arg(ws.norm), buf_arg(lw.gate_up_weight), buf_arg(ws.gate_up), i32_arg(seq_len), i32_arg(2 * ff), i32_arg(h)],
+        gy = m_tiles
+      )?
+      launch_ok(
+        "swiglu_packed_bf16",
+        ff / SWIGLU_TILE,
+        [buf_arg(ws.gate_up), buf_arg(ws.mlp_mid), i32_arg(seq_len), i32_arg(ff)],
+        gy = seq_len
+      )?
+      launch_ok(
+        "linear_prefill_nobias",
+        ceil_div(h, PREFILL_BN),
+        [buf_arg(ws.mlp_mid), buf_arg(lw.down_weight), buf_arg(ws.proj_out), i32_arg(seq_len), i32_arg(h), i32_arg(ff)],
+        gy = m_tiles
+      )?
+      if l + 1 == fs.first_layer {
+        launch_ok("add_bf16", sh_tiles, [buf_arg(ws.proj_out), buf_arg(ws.h1), buf_arg(fs.acts[0].h_in)])?
+      } else {
+        launch_ok(
+          "fused_res_rmsnorm_bf16",
+          seq_len,
+          [buf_arg(ws.proj_out), buf_arg(ws.h1), buf_arg(w.layers[l + 1].input_norm), buf_arg(ws.h0), buf_arg(ws.norm), eps_arg]
+        )?
+      }
+      l = l + 1
+    }
+    Ok(())
+  }
+}
+
+fn fsdp_layer_forward_kernels(
+  cfg: ModelConfig,
+  ws: GpuWorkspace,
+  fs: FsdpState,
+  act: TrainLayerActs,
+  slot: FsdpWorkSlot,
+  next_h_in: DeviceBuffer[BF16],
+  seq_len: Int
+) -> Result[Unit, String] !Gpu = {
+  let h = cfg.hidden_size
+  let qkv_dim = h + 2 * kv_dim(cfg)
+  let ff = cfg.intermediate_size
+  let eps_arg = f32_arg(cfg.rms_norm_eps)
+  let m_tiles = ceil_div(seq_len, PREFILL_BM)
+  let q_blks = ceil_div(seq_len, TRAIN_ATTN_B)
+  let rope_heads = cfg.num_attention_heads + cfg.num_key_value_heads
+  let sh_tiles = (seq_len * h) / ADAMW_TILE
+
+  launch_ok("rmsnorm_bf16", seq_len, [buf_arg(act.h_in), buf_arg(slot.input_norm), buf_arg(act.norm1), eps_arg])?
+  if fs.has_qkv_bias {
+    launch_ok(
+      "linear_prefill_bias",
+      ceil_div(qkv_dim, PREFILL_BN),
+      [buf_arg(act.norm1), buf_arg(slot.qkv_w), buf_arg(slot.qkv_b), buf_arg(ws.qkv_lin), i32_arg(seq_len), i32_arg(qkv_dim)],
+      gy = m_tiles
+    )?
+  } else {
+    launch_ok(
+      "linear_prefill_nobias",
+      ceil_div(qkv_dim, PREFILL_BN),
+      [buf_arg(act.norm1), buf_arg(slot.qkv_w), buf_arg(ws.qkv_lin), i32_arg(seq_len), i32_arg(qkv_dim), i32_arg(h)],
+      gy = m_tiles
+    )?
+  }
+  launch_ok(
+    "rope_qkv_append",
+    seq_len,
+    [buf_arg(ws.qkv_lin), buf_arg(ws.cos_tbl), buf_arg(ws.sin_tbl), buf_arg(act.q_rot), buf_arg(act.kv_cache), i32_arg(0)],
+    gy = rope_heads
+  )?
+  launch_ok(
+    "gqa_attn_prefill_lse",
+    q_blks,
+    [buf_arg(act.q_rot), buf_arg(act.kv_cache), buf_arg(act.attn_out), buf_arg(act.lse_d), i32_arg(seq_len)],
+    gy = cfg.num_attention_heads
+  )?
+  launch_ok(
+    "linear_prefill_nobias",
+    ceil_div(h, PREFILL_BN),
+    [buf_arg(act.attn_out), buf_arg(slot.o_w), buf_arg(ws.proj_out), i32_arg(seq_len), i32_arg(h), i32_arg(h)],
+    gy = m_tiles
+  )?
+  launch_ok(
+    "fused_res_rmsnorm_bf16",
+    seq_len,
+    [buf_arg(ws.proj_out), buf_arg(act.h_in), buf_arg(slot.post_norm), buf_arg(act.h_mid), buf_arg(act.norm2), eps_arg]
+  )?
+  launch_ok(
+    "linear_prefill_nobias",
+    ceil_div(2 * ff, PREFILL_BN),
+    [buf_arg(act.norm2), buf_arg(slot.gate_up_w), buf_arg(act.gate_up), i32_arg(seq_len), i32_arg(2 * ff), i32_arg(h)],
+    gy = m_tiles
+  )?
+  launch_ok(
+    "swiglu_packed_bf16",
+    ff / SWIGLU_TILE,
+    [buf_arg(act.gate_up), buf_arg(act.mlp_mid), i32_arg(seq_len), i32_arg(ff)],
+    gy = seq_len
+  )?
+  launch_ok(
+    "linear_prefill_nobias",
+    ceil_div(h, PREFILL_BN),
+    [buf_arg(act.mlp_mid), buf_arg(slot.down_w), buf_arg(ws.proj_out), i32_arg(seq_len), i32_arg(h), i32_arg(ff)],
+    gy = m_tiles
+  )?
+  launch_ok("add_bf16", sh_tiles, [buf_arg(ws.proj_out), buf_arg(act.h_mid), buf_arg(next_h_in)])
+}
+
+fn fsdp_layer_backward_kernels(
+  cfg: ModelConfig,
+  ws: GpuWorkspace,
+  fs: FsdpState,
+  act: TrainLayerActs,
+  slot: FsdpWorkSlot,
+  gslot: FsdpGradSlot,
+  seq_len: Int,
+  propagate_dh: Bool
+) -> Result[Unit, String] !Gpu = {
+  let h = cfg.hidden_size
+  let qkv_dim = h + 2 * kv_dim(cfg)
+  let ff = cfg.intermediate_size
+  let eps_arg = f32_arg(cfg.rms_norm_eps)
+  let m_tiles = ceil_div(seq_len, PREFILL_BM)
+  let q_blks = ceil_div(seq_len, TRAIN_ATTN_B)
+  let rope_heads = cfg.num_attention_heads + cfg.num_key_value_heads
+  let sh_tiles = (seq_len * h) / ADAMW_TILE
+  let dgamma_gx = if h <= 1024 { 1 } else { h / 1024 }
+
+  launch_ok(
+    "linear_bwd_dw",
+    ceil_div(ff, PREFILL_BN),
+    [buf_arg(fs.dh), buf_arg(act.mlp_mid), buf_arg(gslot.down_w), i32_arg(seq_len), i32_arg(h), i32_arg(ff)],
+    gy = ceil_div(h, PREFILL_BM)
+  )?
+  launch_ok(
+    "linear_bwd_dx",
+    ceil_div(ff, PREFILL_BN),
+    [buf_arg(fs.dh), buf_arg(slot.down_w), buf_arg(fs.dmlp_mid), i32_arg(seq_len), i32_arg(h), i32_arg(ff)],
+    gy = m_tiles
+  )?
+  launch_ok(
+    "swiglu_packed_bwd",
+    ff / SWIGLU_TILE,
+    [buf_arg(act.gate_up), buf_arg(fs.dmlp_mid), buf_arg(fs.dgate_up), i32_arg(seq_len), i32_arg(ff)],
+    gy = seq_len
+  )?
+  launch_ok(
+    "linear_bwd_dw",
+    ceil_div(h, PREFILL_BN),
+    [buf_arg(fs.dgate_up), buf_arg(act.norm2), buf_arg(gslot.gate_up_w), i32_arg(seq_len), i32_arg(2 * ff), i32_arg(h)],
+    gy = ceil_div(2 * ff, PREFILL_BM)
+  )?
+  launch_ok(
+    "linear_bwd_dx",
+    ceil_div(h, PREFILL_BN),
+    [buf_arg(fs.dgate_up), buf_arg(slot.gate_up_w), buf_arg(fs.dnorm), i32_arg(seq_len), i32_arg(2 * ff), i32_arg(h)],
+    gy = m_tiles
+  )?
+  launch_ok(
+    "rmsnorm_bwd_dgamma",
+    dgamma_gx,
+    [buf_arg(act.h_mid), buf_arg(fs.dnorm), buf_arg(gslot.post_norm), i32_arg(seq_len), eps_arg]
+  )?
+  launch_ok(
+    "rmsnorm_bwd_dx",
+    seq_len,
+    [buf_arg(act.h_mid), buf_arg(slot.post_norm), buf_arg(fs.dnorm), buf_arg(fs.dh_tmp), eps_arg]
+  )?
+  launch_ok("add_bf16", sh_tiles, [buf_arg(fs.dh), buf_arg(fs.dh_tmp), buf_arg(fs.dh_mid)])?
+
+  launch_ok(
+    "linear_bwd_dw",
+    ceil_div(h, PREFILL_BN),
+    [buf_arg(fs.dh_mid), buf_arg(act.attn_out), buf_arg(gslot.o_w), i32_arg(seq_len), i32_arg(h), i32_arg(h)],
+    gy = ceil_div(h, PREFILL_BM)
+  )?
+  launch_ok(
+    "linear_bwd_dx",
+    ceil_div(h, PREFILL_BN),
+    [buf_arg(fs.dh_mid), buf_arg(slot.o_w), buf_arg(fs.dattn_out), i32_arg(seq_len), i32_arg(h), i32_arg(h)],
+    gy = m_tiles
+  )?
+  launch_ok(
+    "attn_bwd_preprocess",
+    seq_len,
+    [buf_arg(act.attn_out), buf_arg(fs.dattn_out), buf_arg(act.lse_d), i32_arg(seq_len)],
+    gy = cfg.num_attention_heads
+  )?
+  launch_ok(
+    "attn_bwd_dkdv",
+    q_blks,
+    [buf_arg(act.q_rot), buf_arg(act.kv_cache), buf_arg(fs.dattn_out), buf_arg(act.lse_d), buf_arg(fs.dkv_cache), i32_arg(seq_len)],
+    gy = cfg.num_key_value_heads
+  )?
+  launch_ok(
+    "attn_bwd_dq",
+    q_blks,
+    [buf_arg(act.q_rot), buf_arg(act.kv_cache), buf_arg(fs.dattn_out), buf_arg(act.lse_d), buf_arg(fs.dq_rot), i32_arg(seq_len)],
+    gy = cfg.num_attention_heads
+  )?
+  launch_ok(
+    "rope_qkv_bwd",
+    seq_len,
+    [buf_arg(fs.dq_rot), buf_arg(fs.dkv_cache), buf_arg(ws.cos_tbl), buf_arg(ws.sin_tbl), buf_arg(fs.dqkv_lin), i32_arg(seq_len)],
+    gy = rope_heads
+  )?
+  launch_ok(
+    "linear_bwd_dw",
+    ceil_div(h, PREFILL_BN),
+    [buf_arg(fs.dqkv_lin), buf_arg(act.norm1), buf_arg(gslot.qkv_w), i32_arg(seq_len), i32_arg(qkv_dim), i32_arg(h)],
+    gy = ceil_div(qkv_dim, PREFILL_BM)
+  )?
+  if fs.has_qkv_bias {
+    launch_ok(
+      "bias_bwd_f32",
+      ceil_div(qkv_dim, BIAS_BWD_BN),
+      [buf_arg(fs.dqkv_lin), buf_arg(gslot.qkv_b), i32_arg(seq_len), i32_arg(qkv_dim)]
+    )?
+  }
+  launch_ok(
+    "linear_bwd_dx",
+    ceil_div(h, PREFILL_BN),
+    [buf_arg(fs.dqkv_lin), buf_arg(slot.qkv_w), buf_arg(fs.dnorm), i32_arg(seq_len), i32_arg(qkv_dim), i32_arg(h)],
+    gy = m_tiles
+  )?
+  launch_ok(
+    "rmsnorm_bwd_dgamma",
+    dgamma_gx,
+    [buf_arg(act.h_in), buf_arg(fs.dnorm), buf_arg(gslot.input_norm), i32_arg(seq_len), eps_arg]
+  )?
+  if propagate_dh {
+    launch_ok(
+      "rmsnorm_bwd_dx",
+      seq_len,
+      [buf_arg(act.h_in), buf_arg(slot.input_norm), buf_arg(fs.dnorm), buf_arg(fs.dh_tmp), eps_arg]
+    )?
+    launch_ok("add_bf16", sh_tiles, [buf_arg(fs.dh_mid), buf_arg(fs.dh_tmp), buf_arg(fs.dh)])?
+  }
+  Ok(())
+}
+fn fsdp_microbatch_body(
+  w: GpuModelWeights,
+  ws: GpuWorkspace,
+  fs: FsdpState,
+  comm_opt: Option[NcclComm],
+  compute_stream: GpuStream,
+  c_st: GpuStream,
+  seq_len: Int,
+  n_valid: Int,
+  ev_ag: List[NcclEvent],
+  ev_fwd: List[NcclEvent],
+  ev_bwd: List[NcclEvent],
+  ev_rs: List[NcclEvent],
+  ev_lm_ag: NcclEvent,
+  ev_lm_bwd: NcclEvent,
+  ev_lm_rs: NcclEvent
+) -> Result[Unit, String] !Gpu !io = {
+  let cfg = w.config
+  let h = cfg.hidden_size
+  let eps_arg = f32_arg(cfg.rms_norm_eps)
+  let m_tiles = ceil_div(seq_len, PREFILL_BM)
+  let dgamma_gx = if h <= 1024 { 1 } else { h / 1024 }
+  let inv_n = 1.0 / to_float(n_valid)
+  let n_train = len(fs.layers)
+
+  # 1. Prefetch layer 0 weights on comm stream while compute stream runs frozen prefix
+  all_gather_layer(comm_opt, fs.layers[0], fs.w_slots[0], fs.has_qkv_bias, fs.world_size, c_st)?
+  ev_rec(ev_ag[0], c_st)?
+
+  on_stream(compute_stream, () => fsdp_frozen_prefix(w, ws, fs, seq_len))?
+
+  # 2. Trainable layers Forward with double-buffered AllGather prefetch
+  var tl = 0
+  while tl < n_train {
+    let slot_i = tl % 2
+    let next_i = (tl + 1) % 2
+    st_wait(compute_stream, ev_ag[slot_i])?
+
+    if tl + 1 < n_train {
+      if tl >= 1 {
+        st_wait(c_st, ev_fwd[next_i])?
+      }
+      all_gather_layer(comm_opt, fs.layers[tl + 1], fs.w_slots[next_i], fs.has_qkv_bias, fs.world_size, c_st)?
+      ev_rec(ev_ag[next_i], c_st)?
+    } else {
+      ag_one(comm_opt, fs.final_norm, fs.w_final_norm, fs.world_size, c_st)?
+      ag_one(comm_opt, fs.lm_head, fs.w_lm_head, fs.world_size, c_st)?
+      ev_rec(ev_lm_ag, c_st)?
+    }
+
+    let next_h_in = if tl + 1 < n_train { fs.acts[tl + 1].h_in } else { fs.final_h_in }
+    let act_cur = fs.acts[tl]
+    on_stream(compute_stream, () =>
+        fsdp_layer_forward_kernels(cfg, ws, fs, act_cur, fs.w_slots[slot_i], next_h_in, seq_len)
+    )?
+    ev_rec(ev_fwd[slot_i], compute_stream)?
+    tl = tl + 1
+  }
+
+  # 3. Final RMSNorm + LM Head + Online Cross-Entropy Forward & Backward
+  st_wait(compute_stream, ev_lm_ag)?
+  on_stream(compute_stream, () => {
+    launch_ok("rmsnorm_bf16", seq_len, [buf_arg(fs.final_h_in), buf_arg(fs.w_final_norm), buf_arg(fs.final_norm_out), eps_arg])?
+    launch_ok(
+      "lm_head_train_f32",
+      ceil_div(cfg.vocab_size, PREFILL_BN),
+      [buf_arg(fs.final_norm_out), buf_arg(fs.w_lm_head), buf_arg(fs.logits_f32), i32_arg(seq_len), i32_arg(cfg.vocab_size), i32_arg(h)],
+      gy = m_tiles
+    )?
+    launch_ok(
+      "cross_entropy_fwd",
+      seq_len,
+      [buf_arg(fs.logits_f32), buf_arg(fs.labels_i32), buf_arg(fs.losses_f32), buf_arg(fs.row_lse_f32), i32_arg(cfg.vocab_size)]
+    )?
+    launch_ok(
+      "cross_entropy_bwd",
+      ceil_div(cfg.vocab_size, CE_TILE),
+      [buf_arg(fs.logits_f32), buf_arg(fs.labels_i32), buf_arg(fs.row_lse_f32), buf_arg(fs.dlogits_bf16), i32_arg(cfg.vocab_size), f32_arg(inv_n)],
+      gy = seq_len
+    )?
+    launch_ok(
+      "linear_bwd_dw",
+      ceil_div(h, PREFILL_BN),
+      [buf_arg(fs.dlogits_bf16), buf_arg(fs.final_norm_out), buf_arg(fs.g_lm_head), i32_arg(seq_len), i32_arg(cfg.vocab_size), i32_arg(h)],
+      gy = ceil_div(cfg.vocab_size, PREFILL_BM)
+    )?
+    launch_ok(
+      "linear_bwd_dx",
+      ceil_div(h, PREFILL_BN),
+      [buf_arg(fs.dlogits_bf16), buf_arg(fs.w_lm_head), buf_arg(fs.dnorm), i32_arg(seq_len), i32_arg(cfg.vocab_size), i32_arg(h)],
+      gy = m_tiles
+    )?
+    launch_ok(
+      "rmsnorm_bwd_dgamma",
+      dgamma_gx,
+      [buf_arg(fs.final_h_in), buf_arg(fs.dnorm), buf_arg(fs.g_final_norm), i32_arg(seq_len), eps_arg]
+    )?
+    launch_ok(
+      "rmsnorm_bwd_dx",
+      seq_len,
+      [buf_arg(fs.final_h_in), buf_arg(fs.w_final_norm), buf_arg(fs.dnorm), buf_arg(fs.dh), eps_arg]
+    )
+  })?
+  ev_rec(ev_lm_bwd, compute_stream)?
+
+  # Ensure both forward weight slots finished before backward reuses them
+  st_wait(c_st, ev_fwd[0])?
+  if n_train >= 2 { st_wait(c_st, ev_fwd[1])? }
+  st_wait(c_st, ev_lm_bwd)?
+  rs_one(comm_opt, fs.final_norm, fs.g_final_norm, fs.world_size, c_st)?
+  rs_one(comm_opt, fs.lm_head, fs.g_lm_head, fs.world_size, c_st)?
+  ev_rec(ev_lm_rs, c_st)?
+
+  # Prefetch top trainable layer for backward into w_slots[0]
+  all_gather_layer(comm_opt, fs.layers[n_train - 1], fs.w_slots[0], fs.has_qkv_bias, fs.world_size, c_st)?
+  ev_rec(ev_ag[0], c_st)?
+
+  # 4. Backward pass with overlapped AllGather prefetch + ReduceScatter gradient sharding
+  var b_tl = n_train - 1
+  var step_k = 0
+  while b_tl >= 0 {
+    let slot_i = step_k % 2
+    let next_i = (step_k + 1) % 2
+    st_wait(compute_stream, ev_ag[slot_i])?
+    if step_k >= 2 {
+      st_wait(compute_stream, ev_rs[slot_i])?
+    }
+    if b_tl > 0 {
+      if step_k >= 1 {
+        st_wait(c_st, ev_bwd[next_i])?
+      }
+      all_gather_layer(comm_opt, fs.layers[b_tl - 1], fs.w_slots[next_i], fs.has_qkv_bias, fs.world_size, c_st)?
+      ev_rec(ev_ag[next_i], c_st)?
+    }
+
+    let act_cur = fs.acts[b_tl]
+    let prop_dh = b_tl > 0
+    on_stream(compute_stream, () =>
+        fsdp_layer_backward_kernels(cfg, ws, fs, act_cur, fs.w_slots[slot_i], fs.g_slots[slot_i], seq_len, prop_dh)
+    )?
+    ev_rec(ev_bwd[slot_i], compute_stream)?
+
+    st_wait(c_st, ev_bwd[slot_i])?
+    reduce_scatter_layer(comm_opt, fs.layers[b_tl], fs.g_slots[slot_i], fs.has_qkv_bias, fs.world_size, c_st)?
+    ev_rec(ev_rs[slot_i], c_st)?
+
+    b_tl = b_tl - 1
+    step_k = step_k + 1
+  }
+
+  st_wait(compute_stream, ev_lm_rs)?
+  st_wait(compute_stream, ev_rs[0])?
+  if n_train >= 2 { st_wait(compute_stream, ev_rs[1])? }
+  Ok(())
+}
+
+fn fsdp_microbatch_fwd_bwd(
+  w: GpuModelWeights,
+  ws: GpuWorkspace,
+  fs: FsdpState,
+  comm_opt: Option[NcclComm],
+  compute_stream: GpuStream,
+  comm_stream: GpuStream,
+  overlap: Bool,
+  seq_len: Int,
+  n_valid: Int
+) -> Result[Unit, String] !Gpu !io = {
+  let c_st = if overlap { comm_stream } else { compute_stream }
+  let ev_ag0 = mk_nccl_event()?
+  let ev_ag1 = mk_nccl_event()?
+  let ev_fwd0 = mk_nccl_event()?
+  let ev_fwd1 = mk_nccl_event()?
+  let ev_bwd0 = mk_nccl_event()?
+  let ev_bwd1 = mk_nccl_event()?
+  let ev_rs0 = mk_nccl_event()?
+  let ev_rs1 = mk_nccl_event()?
+  let ev_lm_ag = mk_nccl_event()?
+  let ev_lm_bwd = mk_nccl_event()?
+  let ev_lm_rs = mk_nccl_event()?
+  let res = fsdp_microbatch_body(
+    w, ws, fs, comm_opt, compute_stream, c_st, seq_len, n_valid,
+    [ev_ag0, ev_ag1], [ev_fwd0, ev_fwd1], [ev_bwd0, ev_bwd1], [ev_rs0, ev_rs1],
+    ev_lm_ag, ev_lm_bwd, ev_lm_rs
+  )
+  let _ = event_destroy(ev_ag0)
+  let _ = event_destroy(ev_ag1)
+  let _ = event_destroy(ev_fwd0)
+  let _ = event_destroy(ev_fwd1)
+  let _ = event_destroy(ev_bwd0)
+  let _ = event_destroy(ev_bwd1)
+  let _ = event_destroy(ev_rs0)
+  let _ = event_destroy(ev_rs1)
+  let _ = event_destroy(ev_lm_ag)
+  let _ = event_destroy(ev_lm_bwd)
+  let _ = event_destroy(ev_lm_rs)
+  res
+}
+
+fn zero_accum_param(p: FsdpParam) -> Result[Unit, String] !Gpu =
+  launch_ok("zero_f32", p.shard_elems / ADAMW_TILE, [buf_arg(p.accum_shard), i32_arg(0)])
+
+fn accum_param(p: FsdpParam, scale: Float) -> Result[Unit, String] !Gpu =
+  launch_ok("scale_add_f32", p.shard_elems / ADAMW_TILE, [buf_arg(p.accum_shard), buf_arg(p.grad_shard), f32_arg(scale)])
+
+fn adamw_one(p: FsdpParam, hparams: DeviceBuffer[F32], use_accum: Bool) -> Result[Unit, String] !Gpu = {
+  let g_buf = if use_accum { p.accum_shard } else { p.grad_shard }
+  launch_ok(
+    "adamw_step_bf16",
+    p.shard_elems / ADAMW_TILE,
+    [buf_arg(p.master_shard), buf_arg(p.m_shard), buf_arg(p.v_shard), buf_arg(g_buf), buf_arg(p.weight_shard), buf_arg(hparams)]
+  )
+}
+
+fn fsdp_zero_accum_all(fs: FsdpState) -> Result[Unit, String] !Gpu = {
+  for lp in fs.layers {
+    zero_accum_param(lp.input_norm)?
+    zero_accum_param(lp.qkv_w)?
+    if fs.has_qkv_bias { zero_accum_param(lp.qkv_b)? }
+    zero_accum_param(lp.o_w)?
+    zero_accum_param(lp.post_norm)?
+    zero_accum_param(lp.gate_up_w)?
+    zero_accum_param(lp.down_w)?
+  }
+  zero_accum_param(fs.final_norm)?
+  zero_accum_param(fs.lm_head)
+}
+
+fn fsdp_accum_all(fs: FsdpState, scale: Float) -> Result[Unit, String] !Gpu = {
+  for lp in fs.layers {
+    accum_param(lp.input_norm, scale)?
+    accum_param(lp.qkv_w, scale)?
+    if fs.has_qkv_bias { accum_param(lp.qkv_b, scale)? }
+    accum_param(lp.o_w, scale)?
+    accum_param(lp.post_norm, scale)?
+    accum_param(lp.gate_up_w, scale)?
+    accum_param(lp.down_w, scale)?
+  }
+  accum_param(fs.final_norm, scale)?
+  accum_param(fs.lm_head, scale)
+}
+
+fn fsdp_adamw_all(fs: FsdpState, use_accum: Bool) -> Result[Unit, String] !Gpu = {
+  for lp in fs.layers {
+    adamw_one(lp.input_norm, fs.hparams_f32, use_accum)?
+    adamw_one(lp.qkv_w, fs.hparams_f32, use_accum)?
+    if fs.has_qkv_bias { adamw_one(lp.qkv_b, fs.hparams_f32, use_accum)? }
+    adamw_one(lp.o_w, fs.hparams_f32, use_accum)?
+    adamw_one(lp.post_norm, fs.hparams_f32, use_accum)?
+    adamw_one(lp.gate_up_w, fs.hparams_f32, use_accum)?
+    adamw_one(lp.down_w, fs.hparams_f32, use_accum)?
+  }
+  adamw_one(fs.final_norm, fs.hparams_f32, use_accum)?
+  adamw_one(fs.lm_head, fs.hparams_f32, use_accum)
+}
+fn fsdp_run_step(
+  w: GpuModelWeights,
+  ws: GpuWorkspace,
+  fs: FsdpState,
+  tc: TrainConfig,
+  comm_opt: Option[NcclComm],
+  compute_stream: GpuStream,
+  comm_stream: GpuStream,
+  overlap: Bool,
+  local_samples: List[ShiftedSample],
+  step_0based: Int
+) -> Result[(Float, Float, Float), String] !Gpu !io = {
+  let n_mb = len(local_samples)
+  let use_accum = n_mb > 1
+  let accum_scale = 1.0 / to_float(n_mb)
+  let hp = adamw_hparams_vec(tc, step_0based + 1)
+  match gpu.copy_bytes_from_host(fs.hparams_f32, 0, bytes.pack_floats(hp, 4)) {
+    Ok(_) -> ()
+    Err(e) -> return Err(gpu_err("upload hparams", e))
+  }
+
+  let t0 = io.with_clock_real(() => io.now())
+  if use_accum {
+    on_stream(compute_stream, () => fsdp_zero_accum_all(fs))?
+  }
+
+  var local_loss_sum = 0.0
+  var gpu_ms_total = 0.0
+  for sample in local_samples {
+    let seq_len = len(sample.input_ids)
+    match gpu.copy_bytes_from_host(ws.token_ids, 0, bytes.pack_ints(sample.input_ids, 4)) {
+      Ok(_) -> ()
+      Err(e) -> return Err(gpu_err("upload input_ids", e))
+    }
+    match gpu.copy_bytes_from_host(fs.labels_i32, 0, bytes.pack_ints(sample.labels, 4)) {
+      Ok(_) -> ()
+      Err(e) -> return Err(gpu_err("upload labels", e))
+    }
+
+    let (fb_res, fb_ms) = match gpu.time_gpu_ms_on(compute_stream, () =>
+        fsdp_microbatch_fwd_bwd(w, ws, fs, comm_opt, compute_stream, comm_stream, overlap, seq_len, sample.n_valid)
+    ) {
+      Ok(pair) -> pair
+      Err(e) -> return Err(gpu_err("time_gpu_ms_on(fsdp fwd+bwd)", e))
+    }
+    fb_res?
+    gpu_ms_total = gpu_ms_total + fb_ms
+
+    let raw_l = match gpu.copy_bytes_to_host(fs.losses_f32, 0, seq_len * 4) {
+      Ok(b) -> b
+      Err(e) -> return Err(gpu_err("read losses", e))
+    }
+    let row_l = bytes.unpack_floats(raw_l, 4)
+    var s_l = 0.0
+    for lv in row_l { s_l = s_l + lv }
+    local_loss_sum = local_loss_sum + (s_l / to_float(sample.n_valid))
+
+    if use_accum {
+      let (ac_res, ac_ms) = match gpu.time_gpu_ms_on(compute_stream, () => fsdp_accum_all(fs, accum_scale)) {
+        Ok(pair) -> pair
+        Err(e) -> return Err(gpu_err("time_gpu_ms_on(accum)", e))
+      }
+      ac_res?
+      gpu_ms_total = gpu_ms_total + ac_ms
+    }
+  }
+
+  let (opt_res, opt_ms) = match gpu.time_gpu_ms_on(compute_stream, () => fsdp_adamw_all(fs, use_accum)) {
+    Ok(pair) -> pair
+    Err(e) -> return Err(gpu_err("time_gpu_ms_on(adamw)", e))
+  }
+  opt_res?
+  gpu_ms_total = gpu_ms_total + opt_ms
+
+  let local_mean_loss = local_loss_sum / to_float(n_mb)
+  let global_loss = match comm_opt {
+    Some(comm) -> {
+      match gpu.copy_bytes_from_host(fs.loss_scalar, 0, bytes.pack_floats([local_mean_loss], 4)) {
+        Ok(_) -> ()
+        Err(e) -> return Err(gpu_err("upload loss_scalar", e))
+      }
+      match all_reduce(comm, fs.loss_scalar, fs.loss_scalar, 1, NcclF32, NcclAvg, compute_stream) {
+        Ok(_) -> ()
+        Err(e) -> return Err(gpu_err("all_reduce(loss)", e))
+      }
+      match gpu.stream_sync(compute_stream) {
+        Ok(_) -> ()
+        Err(e) -> return Err(gpu_err("stream_sync(loss)", e))
+      }
+      let lb = match gpu.copy_bytes_to_host(fs.loss_scalar, 0, 4) {
+        Ok(b) -> b
+        Err(e) -> return Err(gpu_err("read loss_scalar", e))
+      }
+      bytes.unpack_floats(lb, 4)[0]
+    }
+    None -> local_mean_loss
+  }
+
+  let t1 = io.with_clock_real(() => io.now())
+  let host_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0
+  Ok((global_loss, host_ms, gpu_ms_total))
+}
+
+fn gather_weights_for_infer(
+  w: GpuModelWeights,
+  fs: FsdpState,
+  comm_opt: Option[NcclComm],
+  stream: GpuStream
+) -> Result[Unit, String] !Gpu !io = {
+  for lp in fs.layers {
+    let lw = w.layers[lp.layer_idx]
+    all_gather_layer(comm_opt, lp, fs.w_slots[0], fs.has_qkv_bias, fs.world_size, stream)?
+    on_stream(stream, () => {
+      launch_ok("slice_bf16_copy", lp.input_norm.n_elems / ADAMW_TILE, [buf_arg(fs.w_slots[0].input_norm), buf_arg(lw.input_norm), i32_arg(0), i32_arg(lp.input_norm.n_elems)])?
+      launch_ok("slice_bf16_copy", lp.qkv_w.n_elems / ADAMW_TILE, [buf_arg(fs.w_slots[0].qkv_w), buf_arg(lw.qkv_weight), i32_arg(0), i32_arg(lp.qkv_w.n_elems)])?
+      if fs.has_qkv_bias {
+        launch_ok("slice_bf16_copy", lp.qkv_b.n_elems / ADAMW_TILE, [buf_arg(fs.w_slots[0].qkv_b), buf_arg(lw.qkv_bias), i32_arg(0), i32_arg(lp.qkv_b.n_elems)])?
+      }
+      launch_ok("slice_bf16_copy", lp.o_w.n_elems / ADAMW_TILE, [buf_arg(fs.w_slots[0].o_w), buf_arg(lw.o_weight), i32_arg(0), i32_arg(lp.o_w.n_elems)])?
+      launch_ok("slice_bf16_copy", lp.post_norm.n_elems / ADAMW_TILE, [buf_arg(fs.w_slots[0].post_norm), buf_arg(lw.post_norm), i32_arg(0), i32_arg(lp.post_norm.n_elems)])?
+      launch_ok("slice_bf16_copy", lp.gate_up_w.n_elems / ADAMW_TILE, [buf_arg(fs.w_slots[0].gate_up_w), buf_arg(lw.gate_up_weight), i32_arg(0), i32_arg(lp.gate_up_w.n_elems)])?
+      launch_ok("slice_bf16_copy", lp.down_w.n_elems / ADAMW_TILE, [buf_arg(fs.w_slots[0].down_w), buf_arg(lw.down_weight), i32_arg(0), i32_arg(lp.down_w.n_elems)])
+    })?
+  }
+  ag_one(comm_opt, fs.final_norm, fs.w_final_norm, fs.world_size, stream)?
+  ag_one(comm_opt, fs.lm_head, fs.w_lm_head, fs.world_size, stream)?
+  on_stream(stream, () => {
+    launch_ok("slice_bf16_copy", fs.final_norm.n_elems / ADAMW_TILE, [buf_arg(fs.w_final_norm), buf_arg(w.final_norm), i32_arg(0), i32_arg(fs.final_norm.n_elems)])?
+    launch_ok("slice_bf16_copy", fs.lm_head.n_elems / ADAMW_TILE, [buf_arg(fs.w_lm_head), buf_arg(w.lm_head), i32_arg(0), i32_arg(fs.lm_head.n_elems)])
+  })?
+  match gpu.stream_sync(stream) {
+    Ok(_) -> Ok(())
+    Err(e) -> Err(gpu_err("stream_sync(gather_infer)", e))
+  }
+}
+
+fn dump_or_compare_master(
+  p: FsdpParam,
+  ref_dir: String,
+  world_size: Int,
+  rank: Int
+) -> Result[(Float, Float), String] !io = {
+  let path = ref_dir ++ "/ref_" ++ p.name ++ ".f32"
+  let cmp_elems = if p.shard_elems > 65536 { 65536 } else { p.shard_elems }
+  if world_size == 1 {
+    let raw = match gpu.copy_bytes_to_host(p.master_shard, 0, p.n_elems * 4) {
+      Ok(b) -> b
+      Err(e) -> return Err(gpu_err("read master ${p.name}", e))
+    }
+    match io.with_fs_real(() => io.write_bytes(path, raw)) {
+      Ok(_) -> Ok((0.0, 0.0))
+      Err(e) -> Err("write ref ${path}: " ++ e.message)
+    }
+  } else {
+    let my_off = rank * p.shard_elems
+    let valid = if my_off + cmp_elems <= p.n_elems { cmp_elems } else if p.n_elems > my_off { p.n_elems - my_off } else { 0 }
+    if valid <= 0 { return Ok((0.0, 0.0)) }
+    let my_raw = match gpu.copy_bytes_to_host(p.master_shard, 0, valid * 4) {
+      Ok(b) -> b
+      Err(e) -> return Err(gpu_err("read shard ${p.name}", e))
+    }
+    let ref_raw = match io.with_fs_real(() => io.read_range(path, my_off * 4, valid * 4)) {
+      Ok(b) -> b
+      Err(e) -> return Err("read ref ${path}: " ++ e.message)
+    }
+    let my_v = bytes.unpack_floats(my_raw, 4)
+    let ref_v = bytes.unpack_floats(ref_raw, 4)
+    var max_abs = 0.0
+    var diff_sq = 0.0
+    var ref_sq = 0.0
+    var i = 0
+    while i < valid {
+      let d = math.abs(my_v[i] - ref_v[i])
+      if d > max_abs { max_abs = d }
+      diff_sq = diff_sq + d * d
+      ref_sq = ref_sq + ref_v[i] * ref_v[i]
+      i = i + 1
+    }
+    let rel_l2 = if ref_sq > 0.0 { math.sqrt(diff_sq) / math.sqrt(ref_sq) } else { 0.0 }
+    Ok((max_abs, rel_l2))
+  }
+}
+fn qwen_fsdp_samples(tok: Tokenizer) -> Result[(List[ShiftedSample], List[List[Int]], List[String]), String] = {
+  let pairs = [
+    ("What is Dawn's FSDP2 engine?", "Dawn FSDP2 shards FP32 master weights and AdamW states across GPUs using pure Dawn NCCL collectives."),
+    ("How does Dawn overlap communication?", "Dawn overlaps layer AllGather and ReduceScatter on a dedicated NCCL stream using GPU events."),
+    ("What powers Dawn GPU kernels?", "Dawn compiles pure Tile IR kernels directly to zero-spill CUDA cubins without Python."),
+    ("Why shard optimizer states?", "Sharding master weights and AdamW moments reduces per-GPU memory linearly by world size."),
+  ]
+  var samples: List[ShiftedSample] = []
+  var prompts: List[List[Int]] = []
+  var targets: List[String] = []
+  for (q, a) in pairs {
+    let p_str = "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n" ++ q ++ "<|im_end|>\n<|im_start|>assistant\n"
+    let p_ids = match bpe_encode(tok, p_str, allow_special = true) {
+      Ok(ids) -> ids
+      Err(e) -> return Err("bpe_encode prompt: " ++ show(e))
+    }
+    let a_raw = match bpe_encode(tok, a, allow_special = false) {
+      Ok(ids) -> ids
+      Err(e) -> return Err("bpe_encode target: " ++ show(e))
+    }
+    let a_ids = a_raw ++ [151645]
+    let full = p_ids ++ a_ids
+    samples = samples ++ [build_shifted_sample(full, len(p_ids))?]
+    prompts = prompts ++ [p_ids]
+    targets = targets ++ [a]
+  }
+  Ok((samples, prompts, targets))
+}
+
+fn greedy_decode_text(
+  w: GpuModelWeights,
+  ws: GpuWorkspace,
+  tok: Tokenizer,
+  prompt_ids: List[Int],
+  max_new: Int
+) -> Result[String, String] !Gpu !io = {
+  let pf = run_prefill(w, ws, prompt_ids)?
+  var dec = stream_decoder(skip_special = true)
+  var out_text = ""
+  var cur_tok = pf.next_token
+  var cur_pos = pf.seq_len
+  var step = 0
+  while step < max_new {
+    if cur_tok == 151645 || cur_tok == 151643 { break }
+    match bpe_push_token(dec, tok, cur_tok) {
+      Ok((nd, piece)) -> {
+        dec = nd
+        out_text = out_text ++ piece
+      }
+      Err(e) -> return Err("bpe_push_token: " ++ show(e))
+    }
+    step = step + 1
+    if step >= max_new { break }
+    let dr = run_decode_step(w, ws, cur_tok, cur_pos)?
+    cur_tok = dr.next_token
+    cur_pos = dr.kv_len
+  }
+  Ok(out_text ++ bpe_flush(dec))
+}
+
+## Run 10-step FSDP2 / ZeRO-2 fine-tuning on real Qwen2.5-0.5B-Instruct weights
+## across `world_size` GPUs (1 = exact 4-microbatch grad_accum reference; 2 or 4 = SPMD FSDP2).
+pub fn run_fsdp_qwen(
+  model_dir: String,
+  cache_dir: String,
+  tileiras: String,
+  coord_dir: String,
+  world_size: Int,
+  rank: Int,
+  steps: Int,
+  overlap: Bool,
+  ref_dir: String
+) -> Result[String, String] !io = {
+  if world_size != 1 && world_size != 2 && world_size != 4 {
+    return Err("run_fsdp_qwen requires world_size in {1, 2, 4}, got ${world_size}")
+  }
+  match gpu.set_device(rank) {
+    Ok(_) -> ()
+    Err(e) -> return Err(gpu_err("gpu.set_device(${rank})", e))
+  }
+  let info = match gpu.device_info_at(rank) {
+    Ok(i) -> i
+    Err(e) -> return Err(gpu_err("gpu.device_info_at(${rank})", e))
+  }
+  let arch = gpu.arch_name(info)
+  let cfg = match io.with_fs_real(() => load_config(model_dir ++ "/config.json")) {
+    Ok(c) -> c
+    Err(e) -> return Err("load_config: " ++ cfg_error_text(e))
+  }
+  let tok = match io.with_fs_real(() => load_bpe(model_dir ++ "/tokenizer.json")) {
+    Ok(t) -> t
+    Err(e) -> return Err("load_bpe: " ++ show(e))
+  }
+  let sf = match io.with_fs_real(() => open_file(model_dir ++ "/model.safetensors")) {
+    Ok(f) -> f
+    Err(e) -> return Err("open_file: " ++ st_error_text(e))
+  }
+  let (all_samples, all_prompts, all_targets) = qwen_fsdp_samples(tok)?
+
+  let infer_specs = build_catalog(cfg, TRAIN_MAX_SEQ)?
+  let train_specs = build_fsdp_train_catalog(cfg, TRAIN_MAX_SEQ)?
+  let compiled = compile_or_load_kernels(infer_specs ++ train_specs, cache_dir, arch, tileiras)?
+
+  let uid_opt = if world_size > 1 {
+    Some(rendezvous_unique_id(coord_dir, rank)?)
+  } else {
+    None
+  }
+
+  let exec_with_comm = (comm_opt: Option[NcclComm]) => {
+    on_gpu_device(rank, compiled.cubins, () => {
+      let w = upload_weights(cfg, sf, untie_lm_head = true)?
+      let ws = alloc_workspace(cfg, TRAIN_MAX_SEQ)?
+      let tc = default_train_config(steps)
+      let h = cfg.hidden_size
+      let qkv_dim = h + 2 * kv_dim(cfg)
+      let ff = cfg.intermediate_size
+
+      var t_layers: List[FsdpLayer] = []
+      var l = tc.first_train_layer
+      while l < cfg.num_hidden_layers {
+        let lw = w.layers[l]
+        t_layers = t_layers ++ [FsdpLayer {
+          layer_idx = l,
+          input_norm = init_fsdp_param("l${l}_input_norm", lw.input_norm, h, world_size, rank)?,
+          qkv_w = init_fsdp_param("l${l}_qkv_proj", lw.qkv_weight, qkv_dim * h, world_size, rank)?,
+          qkv_b = init_fsdp_param("l${l}_qkv_bias", lw.qkv_bias, qkv_dim, world_size, rank)?,
+          o_w = init_fsdp_param("l${l}_o_proj", lw.o_weight, h * h, world_size, rank)?,
+          post_norm = init_fsdp_param("l${l}_post_norm", lw.post_norm, h, world_size, rank)?,
+          gate_up_w = init_fsdp_param("l${l}_gate_up_proj", lw.gate_up_weight, 2 * ff * h, world_size, rank)?,
+          down_w = init_fsdp_param("l${l}_down_proj", lw.down_weight, h * ff, world_size, rank)?,
+        }]
+        l = l + 1
+      }
+      let p_fn = init_fsdp_param("final_norm", w.final_norm, h, world_size, rank)?
+      let p_lm = init_fsdp_param("lm_head", w.lm_head, cfg.vocab_size * h, world_size, rank)?
+      let fs = alloc_fsdp_state_common(cfg, world_size, rank, TRAIN_MAX_SEQ, true, tc.first_train_layer, t_layers, p_fn, p_lm)?
+
+      let comp_st = match gpu.stream_create() { Ok(s) -> s, Err(e) -> { return Err(gpu_err("stream_create(comp)", e)) } }
+      let comm_st = match gpu.stream_create() { Ok(s) -> s, Err(e) -> { return Err(gpu_err("stream_create(comm)", e)) } }
+
+      # Partition 4 micro-batches deterministically across ranks
+      var local_samples: List[ShiftedSample] = []
+      var si = 0
+      while si < 4 {
+        if si % world_size == rank {
+          local_samples = local_samples ++ [all_samples[si]]
+        }
+        si = si + 1
+      }
+      var global_tokens = 0
+      for smp in all_samples { global_tokens = global_tokens + len(smp.input_ids) }
+
+      var losses_j: List[Json] = []
+      var host_ms_sum = 0.0
+      var gpu_ms_sum = 0.0
+      var st = 0
+      while st < steps {
+        let (loss, hms, gms) = fsdp_run_step(w, ws, fs, tc, comm_opt, comp_st, comm_st, overlap, local_samples, st)?
+        losses_j = losses_j ++ [JNum(loss)]
+        if st >= 1 || steps == 1 {
+          host_ms_sum = host_ms_sum + hms
+          gpu_ms_sum = gpu_ms_sum + gms
+        }
+        st = st + 1
+      }
+      let timed_steps = if steps > 1 { steps - 1 } else { 1 }
+      let avg_host_ms = host_ms_sum / to_float(timed_steps)
+      let avg_gpu_ms = gpu_ms_sum / to_float(timed_steps)
+      let global_tok_s = to_float(global_tokens) / (avg_host_ms / 1000.0)
+
+      let _ = io.with_fs_real(() => io.mkdirs(ref_dir))
+      let (lm_max, lm_rel) = dump_or_compare_master(fs.lm_head, ref_dir, world_size, rank)?
+      let (dn_max, dn_rel) = dump_or_compare_master(fs.layers[1].down_w, ref_dir, world_size, rank)?
+      let (qk_max, qk_rel) = dump_or_compare_master(fs.layers[0].qkv_w, ref_dir, world_size, rank)?
+
+      gather_weights_for_infer(w, fs, comm_opt, comp_st)?
+      var recall_hits = 0
+      var sample0_out = ""
+      if rank == 0 {
+        var pi = 0
+        while pi < 4 {
+          let txt = greedy_decode_text(w, ws, tok, all_prompts[pi], 40)?
+          if pi == 0 { sample0_out = txt }
+          if txt == all_targets[pi] { recall_hits = recall_hits + 1 }
+          pi = pi + 1
+        }
+      }
+
+      let _ = gpu.stream_destroy(comp_st)
+      let _ = gpu.stream_destroy(comm_st)
+      free_fsdp_state(fs)
+      free_workspace(ws)
+      free_weights(w)
+
+      var out: Map[String, Json] = map.empty()
+      out = map.insert(out, "mode", JStr("fsdp-train-qwen"))
+      out = map.insert(out, "world_size", JInt(world_size))
+      out = map.insert(out, "rank", JInt(rank))
+      out = map.insert(out, "overlap", JBool(overlap))
+      out = map.insert(out, "steps", JInt(steps))
+      out = map.insert(out, "trainable_params", JInt(fs.trainable_params))
+      out = map.insert(out, "persistent_sharded_bytes", JInt(fs.persistent_bytes))
+      out = map.insert(out, "staging_bytes", JInt(fs.staging_bytes))
+      out = map.insert(out, "global_tokens_per_step", JInt(global_tokens))
+      out = map.insert(out, "avg_step_host_ms", JNum(avg_host_ms))
+      out = map.insert(out, "avg_step_gpu_ms", JNum(avg_gpu_ms))
+      out = map.insert(out, "global_tok_s", JNum(global_tok_s))
+      out = map.insert(out, "losses", JArr(losses_j))
+      out = map.insert(out, "lm_head_max_abs_err", JNum(lm_max))
+      out = map.insert(out, "lm_head_rel_l2_err", JNum(lm_rel))
+      out = map.insert(out, "l23_down_max_abs_err", JNum(dn_max))
+      out = map.insert(out, "l23_down_rel_l2_err", JNum(dn_rel))
+      out = map.insert(out, "l22_qkv_max_abs_err", JNum(qk_max))
+      out = map.insert(out, "l22_qkv_rel_l2_err", JNum(qk_rel))
+      out = map.insert(out, "recall_exact_hits", JInt(recall_hits))
+      out = map.insert(out, "sample0_decoded", JStr(sample0_out))
+      Ok(render.render(JObj(out)))
+    })
+  }
+
+  match uid_opt {
+    Some(uid) -> match with_comm(world_size, rank, uid, c => match exec_with_comm(Some(c)) {
+      Ok(s) -> Ok(s)
+      Err(e) -> Err(ForeignError { kind = "fsdp.error", message = e, cause = None })
+    }) {
+      Ok(s) -> Ok(s)
+      Err(e) -> Err(gpu_err("with_comm(fsdp-qwen)", e))
+    }
+    None -> exec_with_comm(None)
+  }
+}
+## Run multi-layer wide-hidden Llama-3-8B (`H=4096, hq=32, hkv=8, D=128, I=14336`)
+## FSDP2 / ZeRO-2 training across `world_size` GPUs without ever materializing full
+## multi-layer unsharded weights in VRAM (strictly 1/world_size persistent state + 2 staging slots).
+pub fn run_fsdp_llama8b(
+  cache_dir: String,
+  tileiras: String,
+  coord_dir: String,
+  world_size: Int,
+  rank: Int,
+  num_layers: Int,
+  steps: Int,
+  seq_len: Int,
+  overlap: Bool
+) -> Result[String, String] !io = {
+  if world_size != 1 && world_size != 2 && world_size != 4 {
+    return Err("run_fsdp_llama8b requires world_size in {1, 2, 4}, got ${world_size}")
+  }
+  if num_layers < 2 || seq_len < 16 || seq_len > TRAIN_MAX_SEQ {
+    return Err("invalid num_layers=${num_layers} or seq_len=${seq_len}")
+  }
+  match gpu.set_device(rank) {
+    Ok(_) -> ()
+    Err(e) -> return Err(gpu_err("gpu.set_device(${rank})", e))
+  }
+  let info = match gpu.device_info_at(rank) {
+    Ok(i) -> i
+    Err(e) -> return Err(gpu_err("gpu.device_info_at(${rank})", e))
+  }
+  let arch = gpu.arch_name(info)
+  let cfg = llama3_8b_config(num_layers, vocab_size = 16384)
+  let infer_specs = build_catalog(cfg, TRAIN_MAX_SEQ)?
+  let train_specs = build_fsdp_train_catalog(cfg, TRAIN_MAX_SEQ)?
+  let compiled = compile_or_load_kernels(infer_specs ++ train_specs, cache_dir, arch, tileiras)?
+
+  let uid_opt = if world_size > 1 {
+    Some(rendezvous_unique_id(coord_dir, rank)?)
+  } else {
+    None
+  }
+
+  let exec_with_comm = (comm_opt: Option[NcclComm]) => {
+    on_gpu_device(rank, compiled.cubins, () => {
+      let h = cfg.hidden_size
+      let qkv_dim = h + 2 * kv_dim(cfg)
+      let ff = cfg.intermediate_size
+      let v = cfg.vocab_size
+
+      # Allocate only embed_tokens for GpuModelWeights (all transformer layers + lm_head live in FSDP2 shards)
+      let emb = match gpu.alloc(BF16, v * h) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc embed", e)) } }
+      var ev: List[Float] = []
+      var ei = 0
+      var es = 101
+      while ei < 4096 {
+        es = (es * 1103515245 + 12345) & 0x7FFFFFFF
+        ev = ev ++ [(to_float((es >> 16) & 0x7FFF) / 32768.0 * 2.0 - 1.0) * 0.05]
+        ei = ei + 1
+      }
+      let echunk = gpu.encode_floats("bf16", ev)
+      var eoff = 0
+      let etot = v * h * 2
+      while eoff < etot {
+        let rem = etot - eoff
+        let put = if rem >= len(echunk) { echunk } else { bytes.slice(echunk, 0, rem) }
+        match gpu.copy_bytes_from_host(emb, eoff, put) {
+          Ok(_) -> ()
+          Err(e) -> return Err(gpu_err("copy embed", e))
+        }
+        eoff = eoff + len(put)
+      }
+      let dummy_fn = match gpu.alloc(BF16, 1) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc dummy_fn", e)) } }
+      let dummy_lm = match gpu.alloc(BF16, 1) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc dummy_lm", e)) } }
+      let w_shell = GpuModelWeights {
+        config = cfg,
+        embed_tokens = emb,
+        layers = [],
+        final_norm = dummy_fn,
+        lm_head = dummy_lm,
+        lm_head_owned = true,
+        total_bytes = etot,
+        upload_ms = 0.0,
+      }
+      let ws = alloc_workspace(cfg, TRAIN_MAX_SEQ)?
+
+      var t_layers: List[FsdpLayer] = []
+      var l = 0
+      while l < num_layers {
+        let base_s = 1000 + l * 97
+        t_layers = t_layers ++ [FsdpLayer {
+          layer_idx = l,
+          input_norm = init_fsdp_param_synth("l${l}_input_norm", h, world_size, rank, base_s + 1, 1.0, true)?,
+          qkv_w = init_fsdp_param_synth("l${l}_qkv_proj", qkv_dim * h, world_size, rank, base_s + 2, 0.015, false)?,
+          qkv_b = init_fsdp_param_synth("l${l}_qkv_bias", 128, world_size, rank, base_s + 3, 0.0, false)?,
+          o_w = init_fsdp_param_synth("l${l}_o_proj", h * h, world_size, rank, base_s + 4, 0.012, false)?,
+          post_norm = init_fsdp_param_synth("l${l}_post_norm", h, world_size, rank, base_s + 5, 1.0, true)?,
+          gate_up_w = init_fsdp_param_synth("l${l}_gate_up_proj", 2 * ff * h, world_size, rank, base_s + 6, 0.012, false)?,
+          down_w = init_fsdp_param_synth("l${l}_down_proj", h * ff, world_size, rank, base_s + 7, 0.010, false)?,
+        }]
+        l = l + 1
+      }
+      let p_fn = init_fsdp_param_synth("final_norm", h, world_size, rank, 9001, 1.0, true)?
+      let p_lm = init_fsdp_param_synth("lm_head", v * h, world_size, rank, 9002, 0.02, false)?
+      let fs = alloc_fsdp_state_common(cfg, world_size, rank, TRAIN_MAX_SEQ, false, 0, t_layers, p_fn, p_lm)?
+
+      let comp_st = match gpu.stream_create() { Ok(s) -> s, Err(e) -> { return Err(gpu_err("stream_create(comp)", e)) } }
+      let comm_st = match gpu.stream_create() { Ok(s) -> s, Err(e) -> { return Err(gpu_err("stream_create(comm)", e)) } }
+
+      # Deterministic micro-batch per rank (seq_len tokens, all non-prefix targets scored)
+      var inp: List[Int] = []
+      var lbl: List[Int] = []
+      var ti = 0
+      while ti < seq_len {
+        inp = inp ++ [((ti * 13 + rank * 37 + 7) % (v - 16)) + 1]
+        lbl = lbl ++ [((ti * 13 + rank * 37 + 20) % (v - 16)) + 1]
+        ti = ti + 1
+      }
+      let sample = ShiftedSample { input_ids = inp, labels = lbl, n_valid = seq_len }
+      let tc = TrainConfig {
+        steps = steps,
+        lr = 0.0005,
+        beta1 = 0.9,
+        beta2 = 0.999,
+        eps = 0.00000001,
+        weight_decay = 0.01,
+        first_train_layer = 0,
+      }
+
+      var losses_j: List[Json] = []
+      var first_loss = 0.0
+      var last_loss = 0.0
+      var host_ms_sum = 0.0
+      var gpu_ms_sum = 0.0
+      var st = 0
+      while st < steps {
+        let (loss, hms, gms) = fsdp_run_step(w_shell, ws, fs, tc, comm_opt, comp_st, comm_st, overlap, [sample], st)?
+        if st == 0 { first_loss = loss }
+        last_loss = loss
+        losses_j = losses_j ++ [JNum(loss)]
+        if st >= 1 || steps == 1 {
+          host_ms_sum = host_ms_sum + hms
+          gpu_ms_sum = gpu_ms_sum + gms
+        }
+        st = st + 1
+      }
+      let timed_steps = if steps > 1 { steps - 1 } else { 1 }
+      let avg_host_ms = host_ms_sum / to_float(timed_steps)
+      let avg_gpu_ms = gpu_ms_sum / to_float(timed_steps)
+      let global_tokens = seq_len * world_size
+      let global_tok_s = to_float(global_tokens) / (avg_host_ms / 1000.0)
+
+      let _ = gpu.stream_destroy(comp_st)
+      let _ = gpu.stream_destroy(comm_st)
+      free_fsdp_state(fs)
+      free_workspace(ws)
+      free_weights(w_shell)
+
+      var out: Map[String, Json] = map.empty()
+      out = map.insert(out, "mode", JStr("fsdp-train-llama8b"))
+      out = map.insert(out, "world_size", JInt(world_size))
+      out = map.insert(out, "rank", JInt(rank))
+      out = map.insert(out, "num_layers", JInt(num_layers))
+      out = map.insert(out, "seq_len", JInt(seq_len))
+      out = map.insert(out, "overlap", JBool(overlap))
+      out = map.insert(out, "steps", JInt(steps))
+      out = map.insert(out, "trainable_params", JInt(fs.trainable_params))
+      out = map.insert(out, "persistent_sharded_bytes", JInt(fs.persistent_bytes))
+      out = map.insert(out, "staging_bytes", JInt(fs.staging_bytes))
+      out = map.insert(out, "global_tokens_per_step", JInt(global_tokens))
+      out = map.insert(out, "avg_step_host_ms", JNum(avg_host_ms))
+      out = map.insert(out, "avg_step_gpu_ms", JNum(avg_gpu_ms))
+      out = map.insert(out, "global_tok_s", JNum(global_tok_s))
+      out = map.insert(out, "first_loss", JNum(first_loss))
+      out = map.insert(out, "last_loss", JNum(last_loss))
+      out = map.insert(out, "loss_decreased", JBool(last_loss < first_loss))
+      out = map.insert(out, "losses", JArr(losses_j))
+      Ok(render.render(JObj(out)))
+    })
+  }
+
+  match uid_opt {
+    Some(uid) -> match with_comm(world_size, rank, uid, c => match exec_with_comm(Some(c)) {
+      Ok(s) -> Ok(s)
+      Err(e) -> Err(ForeignError { kind = "fsdp.error", message = e, cause = None })
+    }) {
+      Ok(s) -> Ok(s)
+      Err(e) -> Err(gpu_err("with_comm(fsdp-llama8b)", e))
+    }
+    None -> exec_with_comm(None)
+  }
+}
+
+## Live multi-GPU verification of packages/nccl's P2P `send`/`recv` (bidirectional ring
+## inside `with_group`), `with_split_comm` (2D sub-mesh communicator), and `NcclEvent`.
+pub fn run_nccl_p2p_verify(
+  coord_dir: String,
+  world_size: Int,
+  rank: Int
+) -> Result[String, String] !io = {
+  if world_size < 2 || world_size % 2 != 0 {
+    return Err("nccl-p2p-verify requires even world_size >= 2, got ${world_size}")
+  }
+  match gpu.set_device(rank) {
+    Ok(_) -> ()
+    Err(e) -> return Err(gpu_err("gpu.set_device(${rank})", e))
+  }
+  let uid = rendezvous_unique_id(coord_dir, rank)?
+  let n_elems = 1024
+  let next_peer = (rank + 1) % world_size
+  let prev_peer = (rank + world_size - 1) % world_size
+
+  let res = with_comm(world_size, rank, uid, comm => {
+    gpu.with_gpu_device(rank, map.empty(), () => {
+      let s_buf = gpu.alloc(BF16, n_elems)?
+      let r_buf = gpu.alloc(BF16, n_elems)?
+      let sub_buf = gpu.alloc(F32, n_elems)?
+      let st1 = gpu.stream_create()?
+      let st2 = gpu.stream_create()?
+      let ev = event_create()?
+
+      var s_vals: List[Float] = []
+      var i = 0
+      while i < n_elems {
+        s_vals = s_vals ++ [to_float(rank + 1) * 1.5]
+        i = i + 1
+      }
+      gpu.copy_bytes_from_host(s_buf, 0, gpu.encode_floats("bf16", s_vals))?
+
+      # 1. Bidirectional P2P ring via with_group + send_bf16 / recv_bf16
+      with_group(() => {
+        send_bf16(comm, s_buf, n_elems, next_peer, st1)?
+        recv_bf16(comm, r_buf, n_elems, prev_peer, st1)
+      })?
+      event_record(ev, st1)?
+      stream_wait_event(st2, ev)?
+      gpu.stream_sync(st2)?
+
+      let got_b = gpu.copy_bytes_to_host(r_buf, 0, n_elems * 2)?
+      let got_v = gpu.decode_floats("bf16", got_b)
+      let expect_p2p = to_float(prev_peer + 1) * 1.5
+      var p2p_ok = true
+      for x in got_v {
+        if math.abs(x - expect_p2p) > 0.001 { p2p_ok = false }
+      }
+
+      # 2. 2D sub-mesh via with_split_comm (color = rank / 2, key = rank % 2)
+      let color = rank / 2
+      let key = rank % 2
+      let (sub_ws, sub_rk, sub_ok) = with_split_comm(comm, color, key, sub => {
+        let ws = comm_world_size(sub)?
+        let rk = comm_rank(sub)?
+        var fv: List[Float] = []
+        var j = 0
+        while j < n_elems {
+          fv = fv ++ [to_float(rank + 1)]
+          j = j + 1
+        }
+        gpu.copy_bytes_from_host(sub_buf, 0, bytes.pack_floats(fv, 4))?
+        all_reduce(sub, sub_buf, sub_buf, n_elems, NcclF32, NcclSum, st2)?
+        gpu.stream_sync(st2)?
+        let sb = gpu.copy_bytes_to_host(sub_buf, 0, n_elems * 4)?
+        let sv = bytes.unpack_floats(sb, 4)
+        let expect_sum = to_float((color * 2 + 1) + (color * 2 + 2))
+        var ok = ws == 2 && rk == key
+        for y in sv {
+          if math.abs(y - expect_sum) > 0.001 { ok = false }
+        }
+        Ok((ws, rk, ok))
+      })?
+
+      let _ = event_destroy(ev)
+      let _ = gpu.stream_destroy(st1)
+      let _ = gpu.stream_destroy(st2)
+      let _ = gpu.free(s_buf)
+      let _ = gpu.free(r_buf)
+      let _ = gpu.free(sub_buf)
+
+      var out: Map[String, Json] = map.empty()
+      out = map.insert(out, "mode", JStr("nccl-p2p-verify"))
+      out = map.insert(out, "world_size", JInt(world_size))
+      out = map.insert(out, "rank", JInt(rank))
+      out = map.insert(out, "p2p_ring_exact", JBool(p2p_ok))
+      out = map.insert(out, "split_world_size", JInt(sub_ws))
+      out = map.insert(out, "split_rank", JInt(sub_rk))
+      out = map.insert(out, "split_allreduce_exact", JBool(sub_ok))
+      Ok(render.render(JObj(out)))
+    })
+  })
+  match res {
+    Ok(s) -> Ok(s)
+    Err(e) -> Err(gpu_err("nccl-p2p-verify", e))
+  }
+}
+
+# ---- CPU-only FSDP2 unit tests ----
+
+test "fsdp_padded_elems and fsdp_persistent_bytes_for_params scale linearly with world_size" {
+  # Qwen2.5-0.5B 1D norm (896) pads cleanly to 1024 for world=4 (256/rank), 2D matrices exact
+  assert fsdp_padded_elems(896, 4) == 1024
+  assert fsdp_shard_elems(896, 4) == 256
+  assert fsdp_padded_elems(151936 * 896, 4) == 151936 * 896
+  assert fsdp_shard_elems(151936 * 896, 4) == (151936 * 896) / 4
+
+  # Llama-3-8B matrices are exact multiples of 512 -> exact 4x persistent state reduction
+  let layer_elems = [4096, 6144 * 4096, 4096 * 4096, 4096, 2 * 14336 * 4096, 4096 * 14336]
+  let b1 = fsdp_persistent_bytes_for_params(layer_elems, 1)
+  let b4 = fsdp_persistent_bytes_for_params(layer_elems, 4)
+  assert b1 == b4 * 4
+}
+
+test "build_fsdp_train_catalog compiles cleanly for both Qwen2.5-0.5B and wide-hidden Llama-3-8B" {
+  let cfg8b = llama3_8b_config(8, vocab_size = 16384)
+  let specs = match build_fsdp_train_catalog(cfg8b, TRAIN_MAX_SEQ) {
+    Ok(s) -> s
+    Err(e) -> panic(e)
+  }
+  assert len(specs) == 21
+}

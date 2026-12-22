@@ -1,0 +1,925 @@
+# Model-agnostic OpenAI-compatible HTTP/1.1 Keep-Alive + SSE inference server
+# parameterized over `[M: CausalLM]` and `runtime/*`.
+#
+# Any model implementing `CausalLM` (Qwen2, Llama-3, Gemma-4, or future models)
+# inherits `/health`, `/v1/models`, and streaming/non-streaming
+# `/v1/chat/completions` with zero duplicated HTTP, SSE, chat-template, EOS,
+# or cooperative GPU-mutex code.
+
+use std/bytes
+use std/gpu
+use std/gpu.{Gpu, GpuGraph, GpuStream}
+use std/io
+use std/map
+use std/net.{
+  Fiber,
+  Timer,
+  Net,
+  TcpListener,
+  TcpStream,
+  fiber_spawn,
+  fiber_join,
+  with_reactor,
+  with_tcp_listener,
+  write_all,
+  net_tcp_listen,
+  net_tcp_local_port,
+  net_tcp_accept,
+  net_tcp_connect,
+  net_read,
+  net_close_stream,
+  net_close_listener,
+}
+use json/parser
+use json/render
+use json/value.{Json, JNull, JBool, JInt, JNum, JStr, JArr, JObj, error_text as json_error_text}
+use bpe/bpe.{
+  Tokenizer,
+  load_file as load_bpe,
+  encode as bpe_encode,
+  push_token as bpe_push_token,
+  stream_decoder,
+  flush as bpe_flush,
+}
+use llm/chat.{Role, System, User, Assistant, Message}
+use web/types.{http_error, json_ok, body_text}
+use web/router.{Route, route_get}
+use web/sse.{write_chunk_text, send_data}
+use web/reactor_server.{
+  ServerConfig,
+  StreamRoute,
+  ChunkedStream,
+  SseStream,
+  default_server_config,
+  stream_route_post,
+  serve_tcp_listener_with_streams,
+  start_tcp_with_streams,
+  server_port,
+  stop_server,
+}
+use web/reactor_client.{
+  ClientConfig,
+  ClientEndpoint,
+  TcpEndpoint,
+  default_client_config,
+  client_get,
+  client_post_text,
+  client_body_text,
+  request as http_request,
+  request_sse,
+}
+use tileops/registry.{compile_catalog}
+use runtime/tp.{tp_single}
+use runtime/weights.{WeightSource, open_weight_source}
+use runtime/kv.{KvLayerLayout, alloc_kv_pool, free_kv_pool}
+use runtime/state.{DecodeState, alloc_decode_state, free_decode_state}
+use runtime/graph.{is_eos_token}
+use runtime/runner.{
+  BucketPrefillGraph,
+  capture_lm_decode_graph,
+  capture_lm_prefill_buckets,
+  destroy_bucket_graphs,
+  pick_bucket_graph,
+  run_bucket_prefill_graph,
+  step_lm_decode_graph,
+}
+use models/causal_lm.{
+  CausalLM,
+  ModelMeta,
+  RawPrompt,
+  format_model_chat,
+  parse_model_config,
+  validate_tp,
+  model_meta,
+  op_specs,
+  kv_layouts,
+  load_weights,
+  free_weights,
+  alloc_scratch,
+  free_scratch,
+}
+
+## Default power-of-2 Prefill CUDA Graph length buckets captured at startup.
+pub const DEFAULT_PREFILL_BUCKETS: List[Int] = [32, 64, 128, 256, 512, 1024]
+
+const DEFAULT_MAX_TOKENS: Int = 128
+const CREATED_EPOCH: Int = 1734652800
+
+## Parsed OpenAI `/v1/chat/completions` request payload.
+pub type LmChatRequest = {
+  model: String,
+  messages: List[Message],
+  max_tokens: Int,
+  stream: Bool,
+} derive Show
+
+## Outcome of one generic streaming or non-streaming generation pass.
+pub type LmInferOutcome = {
+  prompt_tokens: Int,
+  completion_tokens: Int,
+  full_text: String,
+  emitted_any: Bool,
+  finish_reason: String,
+  aborted: Bool,
+}
+
+fn parse_role_str(s: String) -> Result[Role, String] =
+  if s == "system" {
+    Ok(System)
+  } else if s == "user" {
+    Ok(User)
+  } else if s == "assistant" {
+    Ok(Assistant)
+  } else {
+    Err("unsupported message role '${s}'")
+  }
+
+## Parse and validate an OpenAI `/v1/chat/completions` JSON request body.
+pub fn parse_lm_chat_request(body: String, default_model: String) -> Result[LmChatRequest, String] = {
+  let root = match parser.parse(body, duplicates = parser.Reject) {
+    Ok(j) -> j
+    Err(e) -> return Err("invalid JSON body: " ++ json_error_text(e))
+  }
+  let entries = match root {
+    JObj(m) -> m
+    _ -> return Err("request body must be a JSON object")
+  }
+  let model = match map.get(entries, "model") {
+    None -> default_model
+    Some(JStr(s)) -> if len(s) > 0 { s } else { default_model }
+    Some(JNull) -> default_model
+    Some(_) -> return Err("field 'model' must be a string")
+  }
+  let stream = match map.get(entries, "stream") {
+    None -> false
+    Some(JBool(b)) -> b
+    Some(JNull) -> false
+    Some(_) -> return Err("field 'stream' must be a boolean")
+  }
+  let max_raw = match map.get(entries, "max_tokens") {
+    Some(v) -> Some(v)
+    None -> map.get(entries, "max_completion_tokens")
+  }
+  let max_tokens = match max_raw {
+    None -> DEFAULT_MAX_TOKENS
+    Some(JNull) -> DEFAULT_MAX_TOKENS
+    Some(JInt(n)) -> if n > 0 { n } else { return Err("field 'max_tokens' must be positive, got ${n}") }
+    Some(_) -> return Err("field 'max_tokens' must be a positive integer")
+  }
+  let items = match map.get(entries, "messages") {
+    Some(JArr(xs)) -> xs
+    Some(_) -> return Err("field 'messages' must be an array")
+    None -> return Err("missing required field 'messages'")
+  }
+  if len(items) == 0 {
+    return Err("field 'messages' must be non-empty")
+  }
+  var msgs: List[Message] = []
+  for item in items {
+    let kv = match item {
+      JObj(m) -> m
+      _ -> return Err("each message must be a JSON object")
+    }
+    let rs = match map.get(kv, "role") {
+      Some(JStr(s)) -> s
+      _ -> return Err("each message must have string field 'role'")
+    }
+    let role = parse_role_str(rs)?
+    let content = match map.get(kv, "content") {
+      Some(JStr(s)) -> s
+      _ -> return Err("each message must have string field 'content'")
+    }
+    msgs = msgs ++ [Message { role = role, content = content }]
+  }
+  Ok(LmChatRequest { model = model, messages = msgs, max_tokens = max_tokens, stream = stream })
+}
+
+fn ints_json(xs: List[Int]) -> Json = {
+  var arr: List[Json] = []
+  for x in xs { arr = arr ++ [JInt(x)] }
+  JArr(arr)
+}
+
+## Render the `/health` JSON payload for any `CausalLM` model.
+pub fn render_lm_health(meta: ModelMeta, dev_name: String, arch: String, max_seq: Int, buckets: List[Int]) -> Json = {
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "status", JStr("ok"))
+  m = map.insert(m, "model", JStr(meta.model_id))
+  m = map.insert(m, "arch_name", JStr(meta.arch_name))
+  m = map.insert(m, "device", JStr(dev_name))
+  m = map.insert(m, "arch", JStr(arch))
+  m = map.insert(m, "max_seq", JInt(max_seq))
+  m = map.insert(m, "prefill_buckets", ints_json(buckets))
+  JObj(m)
+}
+
+## Render the `/v1/models` JSON listing for `model_id`.
+pub fn render_lm_models(model_id: String) -> Json = {
+  var item: Map[String, Json] = map.empty()
+  item = map.insert(item, "id", JStr(model_id))
+  item = map.insert(item, "object", JStr("model"))
+  item = map.insert(item, "created", JInt(CREATED_EPOCH))
+  item = map.insert(item, "owned_by", JStr("dawn-llm-gpu"))
+  var root: Map[String, Json] = map.empty()
+  root = map.insert(root, "object", JStr("list"))
+  root = map.insert(root, "data", JArr([JObj(item)]))
+  JObj(root)
+}
+
+fn render_sse_chunk(
+  req_id: String,
+  model_id: String,
+  include_role: Bool,
+  content: Option[String],
+  finish_reason: Option[String]
+) -> String = {
+  var delta: Map[String, Json] = map.empty()
+  if include_role { delta = map.insert(delta, "role", JStr("assistant")) }
+  match content {
+    Some(t) -> { delta = map.insert(delta, "content", JStr(t)) }
+    None -> ()
+  }
+  let fin_j = match finish_reason {
+    Some(r) -> JStr(r)
+    None -> JNull
+  }
+  var ch: Map[String, Json] = map.empty()
+  ch = map.insert(ch, "index", JInt(0))
+  ch = map.insert(ch, "delta", JObj(delta))
+  ch = map.insert(ch, "finish_reason", fin_j)
+  var root: Map[String, Json] = map.empty()
+  root = map.insert(root, "id", JStr(req_id))
+  root = map.insert(root, "object", JStr("chat.completion.chunk"))
+  root = map.insert(root, "created", JInt(CREATED_EPOCH))
+  root = map.insert(root, "model", JStr(model_id))
+  root = map.insert(root, "choices", JArr([JObj(ch)]))
+  render.render(JObj(root))
+}
+
+fn render_full_completion(
+  req_id: String,
+  model_id: String,
+  content: String,
+  finish_reason: String,
+  prompt_tokens: Int,
+  completion_tokens: Int
+) -> String = {
+  var msg: Map[String, Json] = map.empty()
+  msg = map.insert(msg, "role", JStr("assistant"))
+  msg = map.insert(msg, "content", JStr(content))
+  var ch: Map[String, Json] = map.empty()
+  ch = map.insert(ch, "index", JInt(0))
+  ch = map.insert(ch, "message", JObj(msg))
+  ch = map.insert(ch, "finish_reason", JStr(finish_reason))
+  var usage: Map[String, Json] = map.empty()
+  usage = map.insert(usage, "prompt_tokens", JInt(prompt_tokens))
+  usage = map.insert(usage, "completion_tokens", JInt(completion_tokens))
+  usage = map.insert(usage, "total_tokens", JInt(prompt_tokens + completion_tokens))
+  var root: Map[String, Json] = map.empty()
+  root = map.insert(root, "id", JStr(req_id))
+  root = map.insert(root, "object", JStr("chat.completion"))
+  root = map.insert(root, "created", JInt(CREATED_EPOCH))
+  root = map.insert(root, "model", JStr(model_id))
+  root = map.insert(root, "choices", JArr([JObj(ch)]))
+  root = map.insert(root, "usage", JObj(usage))
+  render.render(JObj(root))
+}
+
+type LmGpuLock = {
+  read_end: TcpStream,
+  write_end: TcpStream,
+}
+
+fn open_lock_on(l: TcpListener) -> Result[LmGpuLock, ForeignError] !Fiber !Timer !Net !io = {
+  let port = net_tcp_local_port(l)?
+  let cli = net_tcp_connect("127.0.0.1", port)?
+  let srv = match net_tcp_accept(l) {
+    Ok(s) -> s
+    Err(e) -> {
+      net_close_stream(cli)
+      return Err(e)
+    }
+  }
+  match write_all(cli, bytes.utf8("g")) {
+    Ok(_) -> Ok(LmGpuLock { read_end = srv, write_end = cli })
+    Err(e) -> {
+      net_close_stream(srv)
+      net_close_stream(cli)
+      Err(e)
+    }
+  }
+}
+
+fn open_lm_lock() -> Result[LmGpuLock, ForeignError] !Fiber !Timer !Net !io = {
+  let l = net_tcp_listen("127.0.0.1", 0, false)?
+  bracket(l, x => net_close_listener(x), ln => open_lock_on(ln))
+}
+
+fn close_lm_lock(lock: LmGpuLock) -> Unit !Net = {
+  net_close_stream(lock.read_end)
+  net_close_stream(lock.write_end)
+}
+
+fn with_lm_lock[T](
+  lock: LmGpuLock,
+  body: fn() -> T !Fiber !Timer !Net !io
+) -> Result[T, ForeignError] !Fiber !Timer !Net !io = {
+  let tok = net_read(lock.read_end, 1)?
+  if len(tok) == 0 {
+    Err(ForeignError { kind = "serve_lm.lock_closed", message = "GPU lock pipe closed", cause = None })
+  } else {
+    Ok(bracket(lock.write_end, w => {
+      let _ = write_all(w, bytes.utf8("g"))
+      ()
+    }, _w => body()))
+  }
+}
+
+fn build_lm_routes(
+  meta: ModelMeta,
+  dev_name: String,
+  arch: String,
+  max_seq: Int,
+  bucket_lens: List[Int],
+  lock: LmGpuLock,
+  infer: fn(String, Int, fn(String, Bool) -> Bool !Fiber !Timer !Net !io) -> Result[LmInferOutcome, String] !Fiber !Timer !Net !io
+) -> (List[Route], List[StreamRoute]) = {
+  let health_j = render_lm_health(meta, dev_name, arch, max_seq, bucket_lens)
+  let models_j = render_lm_models(meta.model_id)
+  let routes: List[Route] = [
+    route_get("/health", _req => Ok(json_ok(health_j))),
+    route_get("/v1/models", _req => Ok(json_ok(models_j))),
+  ]
+  let chat_route = stream_route_post("/v1/chat/completions", req => {
+    let raw = body_text(req)?
+    let creq = match parse_lm_chat_request(raw, meta.model_id) {
+      Ok(r) -> r
+      Err(msg) -> return Err(http_error(400, msg))
+    }
+    let prompt_text = format_model_chat(meta.chat_template, creq.messages)
+    let req_id = "chatcmpl-dawn"
+    if creq.stream {
+      Ok(SseStream([], (_r, sw) => {
+        let _ = with_lm_lock(lock, () => {
+          let res = infer(prompt_text, creq.max_tokens, (piece, is_first) => {
+            let chunk = render_sse_chunk(req_id, creq.model, is_first, Some(piece), None)
+            match send_data(sw, chunk) { Ok(_) -> true, Err(_) -> false }
+          })
+          match res {
+            Ok(out) ->
+              if not out.aborted {
+                let fin = render_sse_chunk(req_id, creq.model, not out.emitted_any, None, Some(out.finish_reason))
+                match send_data(sw, fin) {
+                  Ok(_) -> { let _ = send_data(sw, "[DONE]") }
+                  Err(_) -> ()
+                }
+              }
+            Err(msg) -> {
+              io.eprintln("serve_lm stream error: " ++ msg)
+              let _ = send_data(sw, "[DONE]")
+            }
+          }
+        })
+        ()
+      }))
+    } else {
+      Ok(ChunkedStream(200, "application/json; charset=utf-8", [], (_r, cw) => {
+        let _ = with_lm_lock(lock, () => {
+          let res = infer(prompt_text, creq.max_tokens, (_p, _f) => true)
+          let payload = match res {
+            Ok(out) -> render_full_completion(req_id, creq.model, out.full_text, out.finish_reason, out.prompt_tokens, out.completion_tokens)
+            Err(msg) -> {
+              var em: Map[String, Json] = map.empty()
+              em = map.insert(em, "error", JStr(msg))
+              render.render(JObj(em))
+            }
+          }
+          let _ = write_chunk_text(cw, payload)
+          ()
+        })
+        ()
+      }))
+    }
+  })
+  (routes, [chat_route])
+}
+
+fn graph_lm_infer(
+  st: DecodeState,
+  meta: ModelMeta,
+  tok: Tokenizer,
+  prefill_buckets: List[BucketPrefillGraph],
+  decode_graph: GpuGraph,
+  stream: GpuStream,
+  prompt_text: String,
+  max_tokens: Int,
+  emit: fn(String, Bool) -> Bool !Fiber !Timer !Net !io
+) -> Result[LmInferOutcome, String] !Fiber !Timer !Net !io = {
+  let prompt_ids = match bpe_encode(tok, prompt_text, allow_special = true) {
+    Ok(ids) -> ids
+    Err(e) -> return Err("bpe_encode: " ++ show(e))
+  }
+  let plen = len(prompt_ids)
+  let bucket = match pick_bucket_graph(prefill_buckets, plen) {
+    Some(b) -> b
+    None -> return Err("prompt length ${plen} exceeds max captured prefill bucket")
+  }
+  let avail = st.max_seq - plen
+  if avail <= 0 {
+    return Err("prompt length ${plen} leaves no generation budget in max_seq=${st.max_seq}")
+  }
+  let budget = if max_tokens < avail { max_tokens } else { avail }
+  let first_tok = match run_bucket_prefill_graph(st, bucket, stream, prompt_ids) {
+    Ok(t) -> t
+    Err(e) -> return Err("prefill_graph: " ++ e.message)
+  }
+  var dec = stream_decoder(skip_special = true)
+  var gen_count = 0
+  var full_text = ""
+  var emitted_any = false
+  var finish_reason = "length"
+  var aborted = false
+
+  if is_eos_token(first_tok, meta.eos_token_ids) {
+    finish_reason = "stop"
+  } else {
+    gen_count = 1
+    match bpe_push_token(dec, tok, first_tok) {
+      Ok((nd, piece)) -> {
+        dec = nd
+        if len(piece) > 0 {
+          full_text = full_text ++ piece
+          let is_first = not emitted_any
+          emitted_any = true
+          if not emit(piece, is_first) { aborted = true }
+        }
+      }
+      Err(e) -> return Err("bpe_push_token: " ++ show(e))
+    }
+    var step = 1
+    while step < budget && not aborted {
+      let next_tok = match step_lm_decode_graph(st, decode_graph, stream) {
+        Ok(t) -> t
+        Err(e) -> return Err("decode_graph: " ++ e.message)
+      }
+      if is_eos_token(next_tok, meta.eos_token_ids) {
+        finish_reason = "stop"
+        break
+      }
+      gen_count = gen_count + 1
+      match bpe_push_token(dec, tok, next_tok) {
+        Ok((nd, piece)) -> {
+          dec = nd
+          if len(piece) > 0 {
+            full_text = full_text ++ piece
+            let is_first = not emitted_any
+            emitted_any = true
+            if not emit(piece, is_first) {
+              aborted = true
+              break
+            }
+          }
+        }
+        Err(e) -> return Err("bpe_push_token: " ++ show(e))
+      }
+      step = step + 1
+    }
+    if not aborted {
+      let tail = bpe_flush(dec)
+      if len(tail) > 0 {
+        full_text = full_text ++ tail
+        let is_first = not emitted_any
+        emitted_any = true
+        if not emit(tail, is_first) { aborted = true }
+      }
+    }
+  }
+  Ok(LmInferOutcome {
+    prompt_tokens = plen,
+    completion_tokens = gen_count,
+    full_text = full_text,
+    emitted_any = emitted_any,
+    finish_reason = finish_reason,
+    aborted = aborted,
+  })
+}
+
+fn serve_lm_reactor(
+  st: DecodeState,
+  meta: ModelMeta,
+  tok: Tokenizer,
+  pbs: List[BucketPrefillGraph],
+  dec_g: GpuGraph,
+  stream: GpuStream,
+  host: String,
+  port: Int,
+  dev: gpu.DeviceInfo,
+  arch: String,
+  kernel_count: Int,
+  cache_hits: Int,
+  cache_misses: Int,
+  cap_ms: Float,
+  dec_nodes: Int,
+  bucket_lens: List[Int]
+) -> Result[Unit, ForeignError] !Fiber !Timer !Net !io = {
+  let lock = open_lm_lock()?
+  bracket(lock, lk => close_lm_lock(lk), lk =>
+      with_tcp_listener(host, port, false, listener => {
+        let bound_port = match net_tcp_local_port(listener) { Ok(p) -> p, Err(_) -> port }
+        var ready: Map[String, Json] = map.empty()
+        ready = map.insert(ready, "status", JStr("ready"))
+        ready = map.insert(ready, "host", JStr(host))
+        ready = map.insert(ready, "port", JInt(bound_port))
+        ready = map.insert(ready, "model", JStr(meta.model_id))
+        ready = map.insert(ready, "arch_name", JStr(meta.arch_name))
+        ready = map.insert(ready, "device", JStr(dev.name))
+        ready = map.insert(ready, "arch", JStr(arch))
+        ready = map.insert(ready, "kernels", JInt(kernel_count))
+        ready = map.insert(ready, "cache_hits", JInt(cache_hits))
+        ready = map.insert(ready, "cache_misses", JInt(cache_misses))
+        ready = map.insert(ready, "graph_capture_ms", JNum(cap_ms))
+        ready = map.insert(ready, "decode_nodes", JInt(dec_nodes))
+        ready = map.insert(ready, "prefill_buckets", ints_json(bucket_lens))
+        io.println(render.render(JObj(ready)))
+        let (routes, sroutes) = build_lm_routes(
+          meta, dev.name, arch, st.max_seq, bucket_lens, lk,
+          (ptxt, max_t, emit) => graph_lm_infer(st, meta, tok, pbs, dec_g, stream, ptxt, max_t, emit)
+        )
+        let scfg = ServerConfig { ..default_server_config(), max_body = 262144, idle_timeout_ms = 60000 }
+        serve_tcp_listener_with_streams(listener, scfg, routes, sroutes, [])
+      })
+  )
+}
+
+fn serve_lm_on_stream[M: CausalLM](
+  m: M,
+  cfg: M.Config,
+  meta: ModelMeta,
+  tok: Tokenizer,
+  src: WeightSource,
+  layouts: List[KvLayerLayout],
+  stream: GpuStream,
+  host: String,
+  port: Int,
+  max_seq: Int,
+  dev: gpu.DeviceInfo,
+  arch: String,
+  kernel_count: Int,
+  cache_hits: Int,
+  cache_misses: Int
+) -> Result[Unit, ForeignError] !Gpu !io = {
+  let tp = tp_single(stream)
+  let w = load_weights(m, cfg, src, tp)?
+  bracket(w, x => free_weights(m, x), mw => {
+    let sc = alloc_scratch(m, cfg, tp, max_seq)?
+    bracket(sc, x => free_scratch(m, x), msc => {
+      let kv = alloc_kv_pool(layouts)?
+      bracket(kv, x => free_kv_pool(x), mkv => {
+        let st = alloc_decode_state(meta.vocab_size, 1, max_seq)?
+        bracket(st, x => free_decode_state(x), mst => {
+          let dec = capture_lm_decode_graph(m, cfg, mw, msc, mkv, mst, tp, 1, 1)?
+          gpu.with_graph(dec.graph, dec_g => {
+            let pbs = capture_lm_prefill_buckets(m, cfg, mw, msc, mkv, mst, tp, DEFAULT_PREFILL_BUCKETS)?
+            bracket(pbs, bs => destroy_bucket_graphs(bs), mpbs => {
+              var cap_ms = dec.capture_ms
+              var blens: List[Int] = []
+              for pb in mpbs {
+                cap_ms = cap_ms + pb.capture_ms
+                blens = blens ++ [pb.bucket_len]
+              }
+              let f_cap = cap_ms
+              let f_blens = blens
+              let rr: Result[Result[Unit, ForeignError], ForeignError] = with_reactor(() =>
+                  serve_lm_reactor(
+                    mst, meta, tok, mpbs, dec_g, stream, host, port,
+                    dev, arch, kernel_count, cache_hits, cache_misses,
+                    f_cap, dec.node_count, f_blens
+                  )
+              )
+              match rr { Ok(x) -> x, Err(e) -> Err(e) }
+            })
+          })
+        })
+      })
+    })
+  })
+}
+
+## Launch a generic OpenAI-compatible HTTP/1.1 Keep-Alive + SSE inference server
+## for any model implementing `CausalLM`.
+pub fn run_serve_lm[M: CausalLM](
+  m: M,
+  model_dir: String,
+  model_id: String,
+  cache_dir: String,
+  tileiras: String,
+  host: String,
+  port: Int,
+  max_seq: Int = 2048
+) -> Result[String, String] !io = {
+  let dev = match gpu.device_info() {
+    Ok(d) -> d
+    Err(e) -> return Err("gpu.device_info: " ++ e.message)
+  }
+  let arch = gpu.arch_name(dev)
+  let raw_cfg = match io.with_fs_real(() => io.read_file(model_dir ++ "/config.json")) {
+    Ok(s) -> s
+    Err(e) -> return Err("read config.json: " ++ e.message)
+  }
+  let cfg = parse_model_config(m, raw_cfg)?
+  validate_tp(m, cfg, 1, max_seq)?
+  let meta = model_meta(m, cfg, model_id)
+  let tok = match io.with_fs_real(() => load_bpe(model_dir ++ "/tokenizer.json")) {
+    Ok(t) -> t
+    Err(e) -> return Err("load_bpe: " ++ show(e))
+  }
+  let src = match io.with_fs_real(() => open_weight_source(model_dir)) {
+    Ok(s) -> s
+    Err(e) -> return Err("open_weight_source: " ++ e)
+  }
+  let specs = op_specs(m, cfg, 1, max_seq)?
+  let compiled = compile_catalog(specs, cache_dir, arch, tileiras)?
+  let layouts = kv_layouts(m, cfg, 1, max_seq)
+
+  let run_r = gpu.with_gpu_device(0, compiled.cubins, () => {
+    let inner = gpu.with_stream(stream =>
+        serve_lm_on_stream(
+          m, cfg, meta, tok, src, layouts, stream, host, port, max_seq,
+          dev, arch, len(specs), compiled.cache_hits, compiled.cache_misses
+        )
+    )?
+    inner
+  })
+  match run_r {
+    Ok(_) -> Ok("{\"status\":\"stopped\"}")
+    Err(e) -> Err("serve_lm: " ++ e.kind ++ ": " ++ e.message)
+  }
+}
+
+# ---- pure-Dawn `packages/web/reactor_client` live verification client ----
+
+fn build_chat_body_json(model: String, user_prompt: String, max_tokens: Int, stream: Bool) -> String = {
+  var msg: Map[String, Json] = map.empty()
+  msg = map.insert(msg, "role", JStr("user"))
+  msg = map.insert(msg, "content", JStr(user_prompt))
+  var root: Map[String, Json] = map.empty()
+  root = map.insert(root, "model", JStr(model))
+  root = map.insert(root, "messages", JArr([JObj(msg)]))
+  root = map.insert(root, "max_tokens", JInt(max_tokens))
+  root = map.insert(root, "stream", JBool(stream))
+  render.render(JObj(root))
+}
+
+fn extract_delta_content(data: String) -> String =
+  match parser.parse(data) {
+    Ok(JObj(root)) -> match map.get(root, "choices") {
+      Some(JArr([JObj(ch), .._rest])) -> match map.get(ch, "delta") {
+        Some(JObj(d)) -> match map.get(d, "content") {
+          Some(JStr(s)) -> s
+          _ -> ""
+        }
+        _ -> ""
+      }
+      _ -> ""
+    }
+    _ -> ""
+  }
+
+fn extract_completion_content(body: String) -> String =
+  match parser.parse(body) {
+    Ok(JObj(root)) -> match map.get(root, "choices") {
+      Some(JArr([JObj(ch), .._rest])) -> match map.get(ch, "message") {
+        Some(JObj(m)) -> match map.get(m, "content") {
+          Some(JStr(s)) -> s
+          _ -> ""
+        }
+        _ -> ""
+      }
+      _ -> ""
+    }
+    _ -> ""
+  }
+
+type SseCollect = {
+  events: Int,
+  done: Bool,
+  text: String,
+  first_ns: Int,
+}
+
+fn run_client_test_reactor(
+  host: String,
+  port: Int,
+  user_prompt: String,
+  max_tokens: Int,
+  model_id: String
+) -> Result[String, ForeignError] !Fiber !Timer !Net !io = {
+  let ep = TcpEndpoint(host, port)
+  let cfg = ClientConfig {
+    ..default_client_config(),
+    read_timeout_ms = 30000,
+    total_timeout_ms = Some(60000),
+  }
+
+  let h_resp = http_request(ep, client_get("/health"), cfg)?
+  let m_resp = http_request(ep, client_get("/v1/models"), cfg)?
+
+  let sse_body = build_chat_body_json(model_id, user_prompt, max_tokens, true)
+  let probe_fid = fiber_spawn(() => {
+    var k = 0
+    while k < 3 {
+      let _ = http_request(ep, client_get("/health"), cfg)
+      k = k + 1
+    }
+  })
+  let t0 = io.with_clock_real(() => io.now())
+  let init_c = SseCollect { events = 0, done = false, text = "", first_ns = -1 }
+  let (sse_resp, col1) = request_sse(
+    ep,
+    client_post_text("/v1/chat/completions", sse_body, content_type = "application/json"),
+    cfg,
+    init_c,
+    (st, ev) => {
+      let now_t = io.with_clock_real(() => io.now())
+      let f_ns = if st.first_ns < 0 { io.elapsed_ns(t0, now_t) } else { st.first_ns }
+      if ev.data == "[DONE]" {
+        (SseCollect { ..st, done = true, first_ns = f_ns }, false)
+      } else {
+        let piece = extract_delta_content(ev.data)
+        (SseCollect { events = st.events + 1, done = st.done, text = st.text ++ piece, first_ns = f_ns }, true)
+      }
+    }
+  )?
+  let t1 = io.with_clock_real(() => io.now())
+  fiber_join(probe_fid)
+  let sse_total_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0
+  let sse_ttft_ms = if col1.first_ns >= 0 { to_float(col1.first_ns) / 1000000.0 } else { 0.0 }
+
+  let ns_body = build_chat_body_json(model_id, user_prompt, max_tokens, false)
+  let ns_resp = http_request(
+    ep,
+    client_post_text("/v1/chat/completions", ns_body, content_type = "application/json"),
+    cfg
+  )?
+  let ns_text = extract_completion_content(client_body_text(ns_resp))
+
+  let (_disc_resp, disc_col) = request_sse(
+    ep,
+    client_post_text("/v1/chat/completions", sse_body, content_type = "application/json"),
+    cfg,
+    SseCollect { events = 0, done = false, text = "", first_ns = -1 },
+    (st, ev) => {
+      let next_n = st.events + 1
+      let piece = if ev.data == "[DONE]" { "" } else { extract_delta_content(ev.data) }
+      (SseCollect { ..st, events = next_n, text = st.text ++ piece }, next_n < 3)
+    }
+  )?
+
+  let (rec_resp, rec_col) = request_sse(
+    ep,
+    client_post_text("/v1/chat/completions", sse_body, content_type = "application/json"),
+    cfg,
+    SseCollect { events = 0, done = false, text = "", first_ns = -1 },
+    (st, ev) =>
+      if ev.data == "[DONE]" {
+        (SseCollect { ..st, done = true }, false)
+      } else {
+        let piece = extract_delta_content(ev.data)
+        (SseCollect { ..st, events = st.events + 1, text = st.text ++ piece }, true)
+      }
+  )?
+
+  var out: Map[String, Json] = map.empty()
+  out = map.insert(out, "mode", JStr("serve-client-test"))
+  out = map.insert(out, "health_status", JInt(h_resp.status))
+  out = map.insert(out, "models_status", JInt(m_resp.status))
+  out = map.insert(out, "sse_status", JInt(sse_resp.status))
+  out = map.insert(out, "sse_events", JInt(col1.events))
+  out = map.insert(out, "sse_done", JBool(col1.done))
+  out = map.insert(out, "sse_ttft_ms", JNum(sse_ttft_ms))
+  out = map.insert(out, "sse_total_ms", JNum(sse_total_ms))
+  out = map.insert(out, "sse_text", JStr(col1.text))
+  out = map.insert(out, "non_stream_status", JInt(ns_resp.status))
+  out = map.insert(out, "non_stream_matches_sse", JBool(ns_text == col1.text))
+  out = map.insert(out, "disconnect_events_before_abort", JInt(disc_col.events))
+  out = map.insert(out, "recovery_status", JInt(rec_resp.status))
+  out = map.insert(out, "recovery_done", JBool(rec_col.done))
+  out = map.insert(out, "recovery_matches_sse", JBool(rec_col.text == col1.text))
+  Ok(render.render(JObj(out)))
+}
+
+## Exercise a live OpenAI SSE server on `host:port` using `packages/web/reactor_client`.
+pub fn run_serve_client_test(
+  host: String,
+  port: Int,
+  user_prompt: String,
+  max_tokens: Int,
+  model_id: String = "Qwen2.5-0.5B-Instruct"
+) -> Result[String, String] !io = {
+  let r: Result[Result[String, ForeignError], ForeignError] =
+    with_reactor(() => run_client_test_reactor(host, port, user_prompt, max_tokens, model_id))
+  match r {
+    Ok(Ok(s)) -> Ok(s)
+    Ok(Err(e)) -> Err("serve-client-test: " ++ e.kind ++ ": " ++ e.message)
+    Err(e) -> Err("serve-client-test reactor: " ++ e.kind ++ ": " ++ e.message)
+  }
+}
+
+# ---- CPU-only generic OpenAI SSE loopback protocol unit test ----
+
+type SseProbeAcc = {
+  count: Int,
+  done: Bool,
+}
+
+fn mock_check(cond: Bool, msg: String) -> Result[Unit, ForeignError] =
+  if cond { Ok(()) } else { Err(ForeignError { kind = "serve_lm.test", message = msg, cause = None }) }
+
+fn run_serve_lm_mock_body(ep: ClientEndpoint) -> Result[Unit, ForeignError] !Fiber !Timer !Net !io = {
+  let cfg = default_client_config()
+  let h = http_request(ep, client_get("/health"), cfg)?
+  mock_check(h.status == 200, "health != 200")?
+  let m = http_request(ep, client_get("/v1/models"), cfg)?
+  mock_check(m.status == 200, "models != 200")?
+  let bad = http_request(ep, client_post_text("/v1/chat/completions", "{\"messages\":[]}", content_type = "application/json"), cfg)?
+  mock_check(bad.status == 400, "empty messages != 400")?
+  let ns_body = "{\"model\":\"generic-mock-lm\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8,\"stream\":false}"
+  let ns = http_request(ep, client_post_text("/v1/chat/completions", ns_body, content_type = "application/json"), cfg)?
+  mock_check(ns.status == 200 && len(client_body_text(ns)) > 40, "non-stream failed")?
+  let sse_body = "{\"model\":\"generic-mock-lm\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8,\"stream\":true}"
+  let (sr, acc) = request_sse(
+    ep,
+    client_post_text("/v1/chat/completions", sse_body, content_type = "application/json"),
+    cfg,
+    SseProbeAcc { count = 0, done = false },
+    (st, ev) => if ev.data == "[DONE]" {
+      (SseProbeAcc { count = st.count, done = true }, false)
+    } else {
+      (SseProbeAcc { count = st.count + 1, done = st.done }, true)
+    }
+  )?
+  mock_check(sr.status == 200 && acc.count == 4 && acc.done, "sse stream failed")?
+  let (_sr2, _acc2) = request_sse(
+    ep,
+    client_post_text("/v1/chat/completions", sse_body, content_type = "application/json"),
+    cfg,
+    0,
+    (st, _ev) => (st + 1, false)
+  )?
+  let ns2 = http_request(ep, client_post_text("/v1/chat/completions", ns_body, content_type = "application/json"), cfg)?
+  mock_check(ns2.status == 200, "post-abort recovery failed")?
+  Ok(())
+}
+
+fn run_serve_lm_mock_reactor(meta: ModelMeta) -> Result[Unit, ForeignError] !Fiber !Timer !Net !io = {
+  let lock = open_lm_lock()?
+  bracket(lock, lk => close_lm_lock(lk), lk => {
+    let (routes, sroutes) = build_lm_routes(
+      meta, "CPU-Mock", "sm_00", 512, [32, 64], lk,
+      (ptxt, max_t, emit) => {
+        let pieces = ["Hello", " ", "generic!"]
+        var emitted = false
+        var full = ""
+        var n = 0
+        for p in pieces {
+          if n < max_t {
+            full = full ++ p
+            let first = not emitted
+            emitted = true
+            n = n + 1
+            if not emit(p, first) {
+              return Ok(LmInferOutcome { prompt_tokens = len(ptxt), completion_tokens = n, full_text = full, emitted_any = emitted, finish_reason = "length", aborted = true })
+            }
+          }
+        }
+        Ok(LmInferOutcome { prompt_tokens = len(ptxt), completion_tokens = n, full_text = full, emitted_any = emitted, finish_reason = "stop", aborted = false })
+      }
+    )
+    let scfg = ServerConfig { ..default_server_config(), reuse_port = false }
+    let srv = start_tcp_with_streams("127.0.0.1", 0, scfg, routes, sroutes, [])?
+    bracket(srv, s => stop_server(s), s => run_serve_lm_mock_body(TcpEndpoint("127.0.0.1", server_port(s))))
+  })
+}
+
+test "runtime/serve_lm handles /health, /v1/models, SSE, non-streaming, 400, and disconnect without GPU" {
+  let meta = ModelMeta {
+    model_id = "generic-mock-lm",
+    arch_name = "mock",
+    vocab_size = 1024,
+    num_layers = 4,
+    hidden_size = 256,
+    eos_token_ids = [2],
+    chat_template = RawPrompt,
+  }
+  let res = with_reactor(() => run_serve_lm_mock_reactor(meta))
+  match res {
+    Ok(Ok(_)) -> ()
+    Ok(Err(e)) -> panic("serve_lm loopback failed: " ++ e.message)
+    Err(e) ->
+      if e.kind == "io.unsupported_backend" {
+        ()
+      } else {
+        panic("serve_lm reactor failed: " ++ e.message)
+      }
+  }
+}
