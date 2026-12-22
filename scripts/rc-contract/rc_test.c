@@ -24,6 +24,9 @@
 #if DAWN_SLAB_ACTIVE
 #include <sys/mman.h>
 #endif
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -973,8 +976,17 @@ static void test_slab_materializes_on_demand(void) {
        * physical-RSS half of the observation port assertion above. */
       size_t first_touch = (32768u + (size_t)page - 1) / (size_t)page;
       if (present > first_touch) {
-        fprintf(stderr, "mincore present=%zu first_touch=%zu page=%ld\n",
+        fprintf(stderr, "mincore present=%zu first_touch=%zu page=%ld",
                 present, first_touch, page);
+#if defined(__linux__) && defined(PR_GET_THP_DISABLE)
+        fprintf(stderr, " thp_disable=%d",
+                prctl(PR_GET_THP_DISABLE, 0L, 0L, 0L, 0L));
+#endif
+        fputs(" mask=", stderr);
+        for (size_t i = 0; i < pages; i++) {
+          fputc((resident[i] & 1u) != 0 ? '1' : '0', stderr);
+        }
+        fputc('\n', stderr);
       }
       check(present <= first_touch,
             "one small live set materializes only its first slab batch");
@@ -1656,6 +1668,14 @@ static const rc_case rc_cases[] = {
 };
 
 int main(int argc, char **argv) {
+#if defined(__linux__) && defined(PR_SET_THP_DISABLE)
+  /* Disable 2 MiB THP and Linux 6.8+ multi-size THP (e.g. 64 KiB mTHP) at
+   * process mm level before dawn_sl_reserve() creates the slab mmap. Unlike
+   * per-VMA madvise(MADV_NOHUGEPAGE) after mmap, setting MMF_DISABLE_THP up
+   * front cannot fail on a VMA split and guarantees a minor fault in the first
+   * 32 KiB batch cannot materialize all 16 x 4 KiB pages of a 64 KiB slab. */
+  (void)prctl(PR_SET_THP_DISABLE, 1L, 0L, 0L, 0L);
+#endif
   dawn_rt_init(argc, argv);
   int leak_mode = argc > 1 && argv[1][0] == 'l';
   const char *only =
