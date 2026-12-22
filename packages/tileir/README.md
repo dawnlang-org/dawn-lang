@@ -11,35 +11,47 @@ and a format is a value type with a witness of the same name: `Float` and
 
 ## A kernel, end to end
 
-One kernel, from `trace3` to an assertion on the answer, with nothing but the
-fake device under it. The device side is `vadd`; `record` runs it once and
-answers the program and the entry a launch takes; `run` is the host side, whose
-only effect is `Gpu`, so the same function runs on any device:
+One kernel, from `kernel_builder` / `with_arg` / `record_entry` to an assertion
+on the answer, with nothing but the fake device under it. The device side is
+`vadd`; `record` runs it once and answers the program and the entry a launch
+takes; `run` is the host side, whose only effect is `Gpu`, so the same function
+runs on any device:
 
 ```dawn
 use std/dtype.{F64}
-use std/gpu.{Gpu, alloc, copy_from_host, copy_to_host, free, sync, buffer_arg, launch_entry3, Entry3,
+use std/gpu.{Gpu, alloc, copy_from_host, copy_to_host, free, sync, buffer_arg, launch_entry, Entry, Launch,
   with_gpu_fake, reference_kernels }
 use std/list
 use tileir/dev.{Dev, Param, load_cell, store_cell, add}
-use tileir/prog.{TileProg, trace3, cells, In, Out}
+use tileir/prog.{TileProg, kernel_builder, with_arg, record_entry, cells, In, Out}
+
+type VaddArgs = {
+  a: Launch[Float],
+  b: Launch[Float],
+  out: Launch[Float]
+} derive Product
+
+alias VaddEntry = Entry[HCons[Launch[Float], HCons[Launch[Float], HCons[Launch[Float], HNil]]]]
 
 fn vadd(a: Param[Float], b: Param[Float], out: Param[Float]) -> Unit !Dev =
   store_cell(out, add(load_cell(a), load_cell(b)))
 
-fn record() -> (TileProg, Entry3[Float, Float, Float]) = {
+fn record() -> (TileProg, VaddEntry) = {
   let g = cells([256], [128])
-  trace3("vadd", In(F64, g), In(F64, g), Out(F64, g), vadd)
+  with_arg(kernel_builder("vadd"), "a", In(F64, g), (b1, a) =>
+      with_arg(b1, "b", In(F64, g), (b2, b) =>
+          with_arg(b2, "out", Out(F64, g), (b3, out) =>
+              record_entry(b3, () => vadd(a, b, out)))))
 }
 
-fn run(e: Entry3[Float, Float, Float], xs: List[Float], ys: List[Float]) -> Result[List[Float], ForeignError] !Gpu = {
+fn run(e: VaddEntry, xs: List[Float], ys: List[Float]) -> Result[List[Float], ForeignError] !Gpu = {
   let n = len(xs)
   let a = alloc(F64, n)?
   let b = alloc(F64, n)?
   let out = alloc(F64, n)?
   copy_from_host(a, xs)?
   copy_from_host(b, ys)?
-  launch_entry3(e, buffer_arg(a), buffer_arg(b), buffer_arg(out))?
+  launch_entry(e, VaddArgs { a = buffer_arg(a), b = buffer_arg(b), out = buffer_arg(out) })?
   sync()?
   let got = copy_to_host(out)?
   free(a)?
@@ -62,10 +74,10 @@ test "the kernel launched through its entry on the fake device adds the vectors"
 
 `g` says every parameter is 256 elements cut into 128-wide cells, so the grid is
 the two cells of the output and nothing states it; `entry` is what
-`launch_entry3` takes in place of a kernel name and a block count, and the
+`launch_entry` takes in place of a kernel name and a block count, and the
 formats of the arguments are in its type. An extent of `DYN_DIM` leaves the
-length to the launch, which then names the grid (`launch_entry3(.., grid: [n / 128])`).
-`launch_entryN` refuses, before any device is asked, an `Out` or `Shared`
+length to the launch, which then names the grid (`launch_entry(.., grid = [n / 128])`).
+`launch_entry` refuses, before any device is asked, an `Out` or `Shared`
 argument that aliases another argument, a grid that disagrees with the cells
 and a tensor shorter than its cells reach.
 
@@ -138,7 +150,7 @@ let bytes = encode(prog)    # bytecode for tileiras
 | Module | Contents |
 |------|------|
 | `dev` | the `Dev` effect, the opaque handle types (`Tile[D]`, `Param[D]`, `Idx`, views, ...) and the typed functions a kernel calls |
-| `prog` | `TileProg`; `trace1` to `trace6` and `trace_kernel`, the recording handlers; the parameter markers |
+| `prog` | `TileProg`; `kernel_builder`, `with_arg`, `record_entry` and `trace_kernel`, the recording handlers; the parameter markers |
 | `lower` | `lower(prog)`, the linear instruction table |
 | `render` | `render(prog)`, the `cuda_tile` text; `line_map` |
 | `bytecode` | `encode(prog)`; `bytecode_version()` is `"13.4"` |
@@ -151,8 +163,9 @@ what it looks like and how to fix it. Both are checked against the source.
 
 ## Parameters and cells
 
-`trace1` to `trace6` take one marker per parameter and answer an entry
-`std/gpu` can launch with typed arguments (`launch_entryN`):
+`kernel_builder`, `with_arg`, and `record_entry` declare one named marker per
+parameter for arbitrary arity and answer an `Entry[P]` that `std/gpu` can
+launch with a `derive Product` record (`launch_entry`):
 
 - `In(d, cells)` is read only; a write into it is refused while recording.
   `In(d, Whole)` is an input read anywhere (a gather's table, a pointer read).
@@ -172,10 +185,9 @@ what it looks like and how to fix it. Both are checked against the source.
   when the kernel picks that cell itself.
 
 `trace_kernel(name, params, body)` records a body over `param(d, pos)`
-handles, every one `Shared`; it is there for kernels with more than six
-parameters. `params` says how each is passed: `ByPtr("f32")` is a buffer,
+handles, every one `Shared`. `params` says how each is passed: `ByPtr("f32")` is a buffer,
 `ByValue("f32")` a scalar the launch hands over (`i32`, `i64`, `f32` or
-`f64`), which the body reads with `scalar(p)` and never through memory. `launch_entryN` refuses an `Out` or `Shared` argument that
+`f64`), which the body reads with `scalar(p)` and never through memory. `launch_entry` refuses mismatched parameter names, an `Out` or `Shared` argument that
 aliases another argument, a grid that disagrees with the cells and a tensor
 shorter than its cells, before any handler runs.
 
@@ -188,7 +200,7 @@ from their operands, and a matrix product's from its two factors:
 ```dawn
 use tileir/dev.{Dev, Param, load_at, store_cell, zeros, mma, d_range}
 use std/gpu.{Axis, Free}
-use tileir/prog.{trace3, cells, In, Out}
+use tileir/prog.{kernel_builder, with_arg, record_entry, cells, In, Out}
 
 fn matmul(a: Param[Float], b: Param[Float], c: Param[Float]) -> Unit !Dev = {
   var acc = zeros(c)
@@ -196,10 +208,11 @@ fn matmul(a: Param[Float], b: Param[Float], c: Param[Float]) -> Unit !Dev = {
   store_cell(c, acc)
 }
 
-let (prog, entry) = trace3("matmul",
-  In(F64, cells([256, 256], [64, 32], along = [Axis(0), Free])),
-  In(F64, cells([256, 256], [32, 64], along = [Free, Axis(1)])),
-  Out(F64, cells([256, 256], [64, 64])), matmul)
+let (prog, entry) =
+  with_arg(kernel_builder("matmul"), "a", In(F64, cells([256, 256], [64, 32], along = [Axis(0), Free])), (b1, a) =>
+    with_arg(b1, "b", In(F64, cells([256, 256], [32, 64], along = [Free, Axis(1)])), (b2, b) =>
+      with_arg(b2, "c", Out(F64, cells([256, 256], [64, 64])), (b3, c) =>
+        record_entry(b3, () => matmul(a, b, c)))))
 ```
 
 - `load_cell(p)` reads this block's cell; `load_at(p, [k])` names the cell
@@ -377,7 +390,7 @@ it depends on what carries the hint:
 
 | Carried by | Record | Keys |
 |---|---|---|
-| the entry (`trace_kernel`, `trace1` to `trace6`) | `entry_hints(..)` | `num_cta_in_cga`, `num_worker_warps_per_cta`, `occupancy` |
+| the entry (`trace_kernel`, `kernel_builder`) | `entry_hints(..)` | `num_cta_in_cga`, `num_worker_warps_per_cta`, `occupancy` |
 | `load`, `store` | `ptr_hints(..)` | `latency` |
 | `load_cell`, `load_at`, `store_cell`, `store_sub`, `load_view`, `store_view`, `load_gather`, `store_gather` | `view_hints(..)` | `allow_tma`, `latency` |
 
@@ -457,12 +470,12 @@ fn finish(device: String, r: Result[List[Float], ForeignError]) -> Unit !io !Exi
   }
 }
 
-fn on_real(cubin: Bytes, e: Entry3[Float, Float, Float]) -> Result[List[Float], ForeignError] !io =
+fn on_real(cubin: Bytes, e: VaddEntry) -> Result[List[Float], ForeignError] !io =
   with_gpu_real(map.from([("vadd", cubin)]), () => run(e, xs(), ys()))
 
 fn assembly_error(e: AssembleError) -> String = "AssembleError: ${e}: ${explain(e)}"
 
-fn assemble_run(prog: TileProg, e: Entry3[Float, Float, Float], gpu_name: String, tileiras: String) -> Unit !io !Exit =
+fn assemble_run(prog: TileProg, e: VaddEntry, gpu_name: String, tileiras: String) -> Unit !io !Exit =
   match io.with_fs_real(() => io.with_proc_real(() => assemble(prog, gpu_name, tileiras))) {
     Err(err) -> {
       io.eprintln(assembly_error(err))
@@ -562,20 +575,20 @@ capacity. ReadView has no writes and cannot be passed to `store_view`.
 
 The length operand must be a rank-0 i32. Before conversion and launch, the
 caller must validate 1 <= length <= capacity, positive dimensions, complete
-HQ/HKV groups, and I32 offset products. Entry6 validates roles and capacity;
+HQ/HKV groups, and I32 offset products. `Entry[P]` validates roles and capacity;
 it does not know which scalar is a prefix length. PadZero protects tail K/V
 loads; an attention algorithm must explicitly mask invalid scores before
 max, exp and sum. This release adds small semantic probes, not production
 fused GQA or a wider domain for the ordinary BF16 flash example.
 
 Automatic dynamic geometry has a launch contract in 0.31.0. The entry returned
-by `trace1` to `trace6` carries only the extent and suffix values the
-recording materialized as i32. `launch_entryN` rejects an unrepresentable
+by `kernel_builder` / `with_arg` / `record_entry` carries only the extent and suffix values the
+recording materialized as i32. `launch_entry` rejects an unrepresentable
 positive product before calling any handler, with `gpu.geometry_i32` and both
 recording and launch locations. Static int64 shape and stride metadata, and a
 large tile used only by `blocks_of`, retain their existing range. Ordinary
-index arithmetic still wraps. Handwritten `entry1` to `entry6` constructors
-now require a final `List[GeometryUse]`; describe the program's automatic uses
+index arithmetic still wraps. Handwritten `entry[P]` constructors
+require parameter names and a final `List[GeometryUse]`; describe the program's automatic uses
 there, or pass `[]` when there are none. There is no older Entry representation.
 
 ## reduce/scan body 的支持合同

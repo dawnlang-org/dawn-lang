@@ -133,8 +133,9 @@ def main():
         shutil.copytree(read_proj, ungrouped)
         probe = ungrouped / "src/explore_probe.dawn"
         text = probe.read_text()
-        at = text.index("pub fn tap6[")
-        prefix, six = text[:at], text[at:]
+        anchor = "pub fn m_arg[D](a: Arg[D]) -> Marker = erase(a)"
+        if anchor not in text:
+            sys.exit("m_arg anchor missing in explore_probe.dawn")
         helper = """use std/gpu
 use tileir/prog
 fn ungrouped[D](a: Arg[D]) -> Arg[D] = match a {
@@ -146,9 +147,7 @@ fn ungrouped[D](a: Arg[D]) -> Arg[D] = match a {
   other -> other
 }
 """
-        for marker in "abcdefg":
-            six = six.replace(f"erase({marker})", f"erase(ungrouped({marker}))")
-        probe.write_text(helper + prefix + six)
+        probe.write_text(helper + text.replace(anchor, "pub fn m_arg[D](a: Arg[D]) -> Marker = erase(ungrouped(a))", 1))
         verify("read-lost-grouping", ungrouped, read_dump, read_fixture,
                refusal="call marks changed the program")
 
@@ -184,12 +183,18 @@ fn ungrouped[D](a: Arg[D]) -> Arg[D] = match a {
             shutil.copytree(source_proj, proj)
             probe = proj / "src/explore_probe.dawn"
             text = probe.read_text()
-            a = text.index("pub fn tap6[")
-            prefix, six = text[:a], text[a:]
             if tag == "sixth-param":
-                six = change_once(six, "param(dt(g), 5)", "param(dt(g), 4)")
+                text = change_once(
+                    text,
+                    "pub fn p_arg[D](a: Arg[D], idx: Int) -> Param[D] = param(dt(a), idx)",
+                    "pub fn p_arg[D](a: Arg[D], idx: Int) -> Param[D] = param(dt(a), if idx == 5 { 4 } else { idx })",
+                )
             elif tag == "sixth-marker":
-                six = change_once(six, "erase(g)", "erase(a)")
+                text = change_once(
+                    text,
+                    "let (q, calls) = trace_calls(name, [], body, markers = markers)",
+                    "let bad_markers = if len(markers) == 6 { list.take(markers, 5) ++ [markers[0]] } else { markers }\n  let (q, calls) = trace_calls(name, [], body, markers = bad_markers)",
+                )
             elif tag in ("lost-projection", "wrong-axis"):
                 transform = "[]" if tag == "lost-projection" else "sq"
                 along = "along" if tag == "lost-projection" else "[gpu.Axis(0), gpu.Axis(2), gpu.Axis(1)]"
@@ -201,14 +206,18 @@ fn ungrouped[D](a: Arg[D]) -> Arg[D] = match a {
 '''
                 # Use a module alias for the existing public Cells constructors.
                 helper = ("use std/gpu\n" if tag == "wrong-axis" else "") + "use tileir/prog\n" + helper.replace("tileir.prog.Grid", "prog.Grid")
-                prefix = helper + prefix
-                for marker in "abcdefg":
-                    if f"erase({marker})" in six:
-                        six = six.replace(f"erase({marker})", f"erase(altered({marker}))")
+                text = helper + change_once(
+                    text,
+                    "pub fn m_arg[D](a: Arg[D]) -> Marker = erase(a)",
+                    "pub fn m_arg[D](a: Arg[D]) -> Marker = erase(altered(a))",
+                )
             else:
-                prefix = change_once(prefix, "for k in range(0, len(calls)) {",
-                                     'for k in range(0, len(calls)) {\n        if calls[k].name == "tile_shape" { continue }')
-            probe.write_text(prefix + six)
+                text = change_once(
+                    text,
+                    "for k in range(0, len(calls)) {",
+                    'for k in range(0, len(calls)) {\n        if calls[k].name == "tile_shape" { continue }',
+                )
+            probe.write_text(text)
             if tag == "sixth-marker":
                 run(tag + "-execute", [DAWN, "run", proj], expect=1,
                     fragment="a scalar read takes a parameter passed by value")

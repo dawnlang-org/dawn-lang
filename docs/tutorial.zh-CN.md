@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/tutorial.md @ 3c27c30ba085fe73 -->
+<!-- doc-check: translation-of docs/tutorial.md @ d35aac04a4d0a76e -->
 
 # Dawn 教程
 
@@ -1545,7 +1545,7 @@ Playground 只跑单个文件：
 use std/dtype.{F64}
 use std/str
 use tileir/dev.{Dev, Param, load_cell, store_cell}
-use tileir/prog.{trace2, cells, In, Out}
+use tileir/prog.{kernel_builder, with_arg, record_entry, cells, In, Out}
 use tileir/render.{render}
 
 # 每个 tile 块读 `x` 里属于自己的那一格，写进 `out` 里属于自己的那一格。
@@ -1560,7 +1560,9 @@ fn op_of(line: String) -> Option[String] = match str.split_once(line, " = ") {
 
 pub fn main() -> Unit !io = {
   let g = cells([256], [128])     # 256 个元素，每格 128：两个 tile 块
-  let (prog, _entry) = trace2("copy", In(F64, g), Out(F64, g), copy)
+  let (prog, _entry) = with_arg(kernel_builder("copy"), "x", In(F64, g), (b1, x) =>
+    with_arg(b1, "out", Out(F64, g), (b2, out) =>
+      record_entry(b2, () => copy(x, out))))
   for line in str.split(render(prog), "\n") {
     match op_of(line) {
       Some(op) -> println(op)
@@ -1582,7 +1584,7 @@ make_partition_view
 store_view_tko
 ```
 
-`copy` 从头到尾没见过一个数。`trace2` 在一个 handler 底下把它的函数体跑了一次，handler 把每个
+`copy` 从头到尾没见过一个数。`kernel_builder`、`with_arg` 与 `record_entry` 在一个 handler 底下把它的函数体跑了一次，handler 把每个
 `Dev` 操作记下来；`render` 把这份记录打印成 Tile IR 文本，一行一个操作，上面的程序只留下每行的
 操作名。两个参数怎么切由 `In` 和 `Out` 标记说，所以 kernel 体里一个形状也不写：每个 tile 块
 找到自己的格子（`get_tile_block_id`），载入，再存回去。
@@ -1614,7 +1616,7 @@ GPU 程序分两层，每层一个效果。kernel 体唯一的效果是 `!Dev`�
 ```dawn run deps=tileir
 use std/dtype.{F64}
 use tileir/dev.{Dev, Param, load_cell, store_cell, add}
-use tileir/prog.{trace3, cells, In, Out}
+use tileir/prog.{kernel_builder, with_arg, record_entry, cells, In, Out}
 use tileir/render.{render}
 
 # 每个 tile 块读 `a` 和 `b` 里属于自己的那一格，写进 `out` 里属于自己的那一格。
@@ -1623,7 +1625,10 @@ fn vadd(a: Param[Float], b: Param[Float], out: Param[Float]) -> Unit !Dev =
 
 pub fn main() -> Unit !io = {
   let g = cells([256], [128])     # 256 个元素，每格 128：两个块
-  let (prog, _entry) = trace3("vadd", In(F64, g), In(F64, g), Out(F64, g), vadd)
+  let (prog, _entry) = with_arg(kernel_builder("vadd"), "a", In(F64, g), (b1, a) =>
+    with_arg(b1, "b", In(F64, g), (b2, b) =>
+      with_arg(b2, "out", Out(F64, g), (b3, out) =>
+        record_entry(b3, () => vadd(a, b, out)))))
   print(render(prog))
 }
 ```
@@ -1650,7 +1655,7 @@ cuda_tile.module @m {
 }
 ```
 
-`vadd` 什么也没算。`trace3` 拿三个参数句柄调用了它一次，调用发生在一个 handler 底下，handler
+`vadd` 什么也没算。`record_entry` 拿三个参数句柄调用了它一次，调用发生在一个 handler 底下，handler
 把函数体执行的每个 `Dev` 操作记下来；`render` 把这份记录打印成 `cuda_tile` 文本。函数体执行了
 四个操作（两个 `load_cell`、一个 `add`、一个 `store_cell`），文本其余部分是它们降低出来的样子。
 每个参数先成为它整个张量的视图（`make_tensor_view`），再按标记描述的格子切开
@@ -1669,11 +1674,13 @@ kernel 对每个参数做什么，而 `Out` 的格子就是启动网格：八个
 extent 的 lane 读到的是标记的填充值（标记不另说就是零），而且不写回，所以尾巴不需要 mask。
 
 ```dawn run deps=tileir
-use std/gpu.{Gpu, alloc, copy_from_host, copy_to_host, with_gpu_fake, reference_kernels, launch_entry3, buffer_arg}
+use std/gpu.{Gpu, Launch, alloc, copy_from_host, copy_to_host, with_gpu_fake, reference_kernels, launch_entry, buffer_arg}
 use std/dtype.{F64}
 use std/list
 use tileir/dev.{Dev, Param, load_cell, store_cell, add}
-use tileir/prog.{trace3, cells, In, Out}
+use tileir/prog.{kernel_builder, with_arg, record_entry, cells, In, Out}
+
+type VaddArgs = { a: Launch[Float], b: Launch[Float], out: Launch[Float] } derive Product
 
 fn vadd(a: Param[Float], b: Param[Float], out: Param[Float]) -> Unit !Dev =
   store_cell(out, add(load_cell(a), load_cell(b)))
@@ -1681,14 +1688,17 @@ fn vadd(a: Param[Float], b: Param[Float], out: Param[Float]) -> Unit !Dev =
 # 宿主一半：三个 `n` 元素的缓冲区，按 1000 个元素的格子启动。
 fn add_1000(n: Int) -> Result[List[Float], ForeignError] !Gpu = {
   let g = cells([1000], [128])     # 八格；最后一格有 24 个 lane 越过末尾
-  let (_prog, entry) = trace3("vadd", In(F64, g), In(F64, g), Out(F64, g), vadd)
+  let (_prog, entry) = with_arg(kernel_builder("vadd"), "a", In(F64, g), (b1, a) =>
+    with_arg(b1, "b", In(F64, g), (b2, b) =>
+      with_arg(b2, "out", Out(F64, g), (b3, out) =>
+        record_entry(b3, () => vadd(a, b, out)))))
   let xs = list.map(range(0, n), i => to_float(i))
   let a = alloc(F64, n)?
   let b = alloc(F64, n)?
   let out = alloc(F64, n)?
   copy_from_host(a, xs)?
   copy_from_host(b, xs)?
-  launch_entry3(entry, buffer_arg(a), buffer_arg(b), buffer_arg(out))?
+  launch_entry(entry, VaddArgs { a = buffer_arg(a), b = buffer_arg(b), out = buffer_arg(out) })?
   copy_to_host(out)
 }
 
@@ -1706,10 +1716,10 @@ pub fn main() -> Unit !io = {
 refused: gpu.short_tensor: gpu.launch_entry: kernel `vadd`: argument 0 (In) holds 999 element(s) and its cells reach 1000
 ```
 
-`trace3` 答回记录和一个入口，`launch_entry3` 接这个入口和三个缓冲，缓冲的格式由入口的类型
+`record_entry` 答回记录和一个入口，`launch_entry` 接这个入口与 `derive Product` 参数记录，缓冲的格式与参数名由入口的类型
 定死。在问任何 handler 之前，它先拿缓冲区对照格子：999 个元素的缓冲区够不到 1000 个元素的
 extent 的末尾。它还拒绝和格子不一致的网格，以及和别的参数共用缓冲区的 `Out`。extent 写成
-`DYN_DIM` 时，格子数交给启动来定，比如 `launch_entry3(entry, buffer_arg(a), buffer_arg(b), buffer_arg(out), grid = [8])`，这时缓冲区
+`DYN_DIM` 时，格子数交给启动来定，比如 `launch_entry(entry, VaddArgs { a = buffer_arg(a), b = buffer_arg(b), out = buffer_arg(out) }, grid = [8])`，这时缓冲区
 要盖住每一格的全部：八格、每格 128，就是 1024 个元素。
 
 `1998.0` 是参考实现的答案，不是 kernel 的。假设备从不运行 kernel 体：它拿启动的名字查表，调用
@@ -1727,7 +1737,7 @@ use std/dtype.{F64}
 use std/str
 use tileir/dev.{Dev, Param, load_cell, store_cell, store, add, f_const, broadcast, block_id,
   tile_at}
-use tileir/prog.{trace2, cells, In, Out}
+use tileir/prog.{kernel_builder, with_arg, record_entry, cells, In, Out}
 
 fn adds_one(x: Param[Float], out: Param[Float]) -> Unit !Dev =
   store_cell(out, add(load_cell(x), f_const(F64, 1.0)))
@@ -1748,7 +1758,9 @@ fn reason(message: String) -> String = match str.rsplit_once(message, " at ") {
 
 fn try_record(body: fn(Param[Float], Param[Float]) -> Unit !Dev) -> String = {
   let g = cells([256], [128])
-  match catch_panic(() => trace2("k", In(F64, g), Out(F64, g), body)) {
+  match catch_panic(() => with_arg(kernel_builder("k"), "x", In(F64, g), (b1, x) =>
+    with_arg(b1, "out", Out(F64, g), (b2, out) =>
+      record_entry(b2, () => body(x, out))))) {
     Ok(_) -> "recorded"
     Err(e) -> reason(e.message)
   }
@@ -1781,14 +1793,14 @@ tileir: kernel `k`: op #8 `store`: parameter 1 is an Out, which is written throu
 四个 lane 装三个值的 softmax。这次假设备跑的参考实现是这里写的，不是 `std/gpu` 自带的：
 
 ```dawn run deps=tileir,tileref
-use std/gpu.{Gpu, Entry2, alloc, copy_from_host, copy_to_host, with_gpu_fake, reference_kernels, launch_entry2, last_out, buffer_arg}
+use std/gpu.{Gpu, Entry, Launch, alloc, copy_from_host, copy_to_host, with_gpu_fake, reference_kernels, launch_entry, last_out, buffer_arg}
 use std/dtype.{F64}
 use std/list
 use std/map
 use std/str
 use tileir/dev.{Dev, Param, PadNegInf, load_cell, store_cell, exp, sub, div, reduce_max,
   reduce_sum}
-use tileir/prog.{trace2, cells, In, Out}
+use tileir/prog.{kernel_builder, with_arg, record_entry, cells, In, Out}
 use tileir/render.{render}
 use tileref/ref.{ref_exp}
 
@@ -1808,18 +1820,22 @@ fn softmax_ref(n: Int, _formats: List[String], bufs: List[List[Float]]) -> List[
   list.map(es, v => v / total) ++ list.drop(bufs[1], n)
 }
 
-fn run(entry: Entry2[Float, Float]) -> Result[List[Float], ForeignError] !Gpu = {
+type SoftmaxArgs = { x: Launch[Float], out: Launch[Float] } derive Product
+alias SoftmaxEntry = Entry[HCons[Launch[Float], HCons[Launch[Float], HNil]]]
+
+fn run(entry: SoftmaxEntry) -> Result[List[Float], ForeignError] !Gpu = {
   let x = alloc(F64, 4)?
   let out = alloc(F64, 4)?
   copy_from_host(x, [1.0, 2.0, 3.0, 0.0])?
   copy_from_host(out, [9.0, 9.0, 9.0, 9.0])?     # out[3] 在 extent 之外：kernel 不碰它
-  launch_entry2(entry, buffer_arg(x), buffer_arg(out))?
+  launch_entry(entry, SoftmaxArgs { x = buffer_arg(x), out = buffer_arg(out) })?
   copy_to_host(out)
 }
 
 pub fn main() -> Unit !io = {
-  let (prog, entry) = trace2("softmax", In(F64, cells([3], [4], pad = PadNegInf)),
-    Out(F64, cells([3], [4])), softmax)
+  let (prog, entry) = with_arg(kernel_builder("softmax"), "x", In(F64, cells([3], [4], pad = PadNegInf)), (b1, x) =>
+    with_arg(b1, "out", Out(F64, cells([3], [4])), (b2, out) =>
+      record_entry(b2, () => softmax(x, out))))
   # 填充值是记录的一部分
   for line in str.split(render(prog), "\n") {
     if str.contains(line, "= make_partition_view") && str.contains(line, "neg_inf") {
@@ -1855,7 +1871,7 @@ use std/dtype.{F64}
 use std/str
 use tileir/dev.{Dev, Param, load_at, store_cell, zeros, mma, d_range}
 use std/gpu.{Axis, Free}
-use tileir/prog.{trace3, cells, In, Out}
+use tileir/prog.{kernel_builder, with_arg, record_entry, cells, In, Out}
 use tileir/render.{render}
 
 fn matmul(a: Param[Float], b: Param[Float], c: Param[Float]) -> Unit !Dev = {
@@ -1868,7 +1884,10 @@ pub fn main() -> Unit !io = {
   let a = In(F64, cells([256, 256], [64, 32], along = [Axis(0), Free]))
   let b = In(F64, cells([256, 256], [32, 64], along = [Free, Axis(1)]))
   let c = Out(F64, cells([256, 256], [64, 64]))     # 网格：4×4 个块
-  let (prog, _entry) = trace3("matmul", a, b, c, matmul)
+  let (prog, _entry) = with_arg(kernel_builder("matmul"), "a", a, (b1, pa) =>
+    with_arg(b1, "b", b, (b2, pb) =>
+      with_arg(b2, "c", c, (b3, pc) =>
+        record_entry(b3, () => matmul(pa, pb, pc)))))
   # 沿 K 走八趟，记录里却只有一个循环、一个 mmaf
   for line in str.split(render(prog), "\n") {
     let l = str.trim(line)
@@ -1910,7 +1929,7 @@ kernel 体就是 bf16 tile 相乘、累加进 f32，tensor core 本来就该这�
 use std/dtype.{F64}
 use std/str
 use tileir/dev.{Dev, Param, load_cell, store_cell, exp, sub, div, reduce_max, reduce_sum}
-use tileir/prog.{trace2, cells, In, Out}
+use tileir/prog.{kernel_builder, with_arg, record_entry, cells, In, Out}
 
 fn row_softmax(x: Param[Float], out: Param[Float]) -> Unit !Dev = {
   let s = load_cell(x)                                   # [32, 64]
@@ -1932,7 +1951,9 @@ fn reason(message: String) -> String = match str.rsplit_once(message, " at ") {
 
 fn try_record(body: fn(Param[Float], Param[Float]) -> Unit !Dev) -> String = {
   let g = cells([256, 64], [32, 64])     # 八个块，每块 32 行
-  match catch_panic(() => trace2("row_softmax", In(F64, g), Out(F64, g), body)) {
+  match catch_panic(() => with_arg(kernel_builder("row_softmax"), "x", In(F64, g), (b1, x) =>
+    with_arg(b1, "out", Out(F64, g), (b2, out) =>
+      record_entry(b2, () => body(x, out))))) {
     Ok(_) -> "recorded"
     Err(e) -> reason(e.message)
   }
@@ -1976,7 +1997,7 @@ NumPy 连 `[32]` 也会替你加宽。不这么做，是因为它的规则会在
 use std/dtype.{F64}
 use std/str
 use tileir/dev.{Dev, Param, load_cell, store, block_id, idx_add, idx_mul, idx_const}
-use tileir/prog.{Arg, trace2, cells, In, Out, Shared}
+use tileir/prog.{Arg, kernel_builder, with_arg, record_entry, cells, In, Out, Shared}
 
 # 128×64 的矩阵，切成 32×32 的 tile。块 (i, j) 读 `x` 里属于自己的那一格，
 # 转置后写到 64×128 的 `out` 的第 (j, i) 个 tile。
@@ -1993,7 +2014,9 @@ fn reason(message: String) -> String = match str.rsplit_once(message, " at ") {
 
 fn try_record(out: Arg[Float]) -> String = {
   let x = In(F64, cells([128, 64], [32, 32]))     # 4×2 格
-  match catch_panic(() => trace2("transpose", x, out, transpose)) {
+  match catch_panic(() => with_arg(kernel_builder("transpose"), "x", x, (b1, px) =>
+    with_arg(b1, "out", out, (b2, pout) =>
+      record_entry(b2, () => transpose(px, pout))))) {
     Ok(_) -> "recorded"
     Err(e) -> reason(e.message)
   }
@@ -2013,10 +2036,10 @@ recorded
 之前就拒。`Shared(d)` 是逃生口：kernel 自己寻址的参数，走指针路。这里 `store` 在一个元素偏移处
 写 tile，用的是对调过的 `out` 步长，于是 tile 落下时就转置好了，tile 内部一个元素也没挪。原子
 操作、scatter、一个块写两块区域，都因为同样的理由是 `Shared`，`grep Shared(` 能把它们全找出来。
-没有 `Out` 时网格归调用方：`launch_entry2(entry, buffer_arg(x), buffer_arg(out), grid = [4, 2])`。
+没有 `Out` 时网格归调用方：`launch_entry(entry, TransposeArgs { x = buffer_arg(x), out = buffer_arg(out) }, grid = [4, 2])`。
 
 另有两条出路，各一句话。一个 kernel 要用两种形状读同一个 `In`，就用 `retile(p, extent, tile)`
-给它第二个视图。`trace1` 到 `trace6` 记录最多六个参数的 kernel，参数更多时用 `trace_kernel`，
+给它第二个视图。`kernel_builder`、`with_arg` 与 `record_entry` 记录任意参数个数的类型安全 kernel，无类型指针 kernel 则用 `trace_kernel`，
 每个参数都是 `Shared`。
 
 ### 上真卡
@@ -2026,33 +2049,39 @@ recorded
 
 <!-- doc-check: skip-check 需要 NVIDIA GPU、它的驱动和 tileiras，CI 上都没有 -->
 ```dawn skip-check
-use std/gpu.{Gpu, Entry3, alloc, copy_from_host, copy_to_host, launch_entry3, with_gpu_real, buffer_arg}
+use std/gpu.{Gpu, Entry, Launch, alloc, copy_from_host, copy_to_host, launch_entry, with_gpu_real, buffer_arg}
 use std/dtype.{F64}
 use std/io
 use std/io.{with_fs_real}
 use std/list
 use std/map
 use tileir/dev.{Dev, Param, load_cell, store_cell, add}
-use tileir/prog.{trace3, cells, In, Out}
+use tileir/prog.{kernel_builder, with_arg, record_entry, cells, In, Out}
 use tileir/bytecode.{encode}
 
 fn vadd(a: Param[Float], b: Param[Float], out: Param[Float]) -> Unit !Dev =
   store_cell(out, add(load_cell(a), load_cell(b)))
 
-fn add_1000(entry: Entry3[Float, Float, Float]) -> Result[List[Float], ForeignError] !Gpu = {
+type VaddArgs = { a: Launch[Float], b: Launch[Float], out: Launch[Float] } derive Product
+alias VaddEntry = Entry[HCons[Launch[Float], HCons[Launch[Float], HCons[Launch[Float], HNil]]]]
+
+fn add_1000(entry: VaddEntry) -> Result[List[Float], ForeignError] !Gpu = {
   let xs = list.map(range(0, 1000), i => to_float(i))
   let a = alloc(F64, 1000)?
   let b = alloc(F64, 1000)?
   let out = alloc(F64, 1000)?
   copy_from_host(a, xs)?
   copy_from_host(b, xs)?
-  launch_entry3(entry, buffer_arg(a), buffer_arg(b), buffer_arg(out))?
+  launch_entry(entry, VaddArgs { a = buffer_arg(a), b = buffer_arg(b), out = buffer_arg(out) })?
   copy_to_host(out)
 }
 
 pub fn main() -> Unit !io = {
   let g = cells([1000], [128])
-  let (prog, entry) = trace3("vadd", In(F64, g), In(F64, g), Out(F64, g), vadd)
+  let (prog, entry) = with_arg(kernel_builder("vadd"), "a", In(F64, g), (b1, a) =>
+    with_arg(b1, "b", In(F64, g), (b2, b) =>
+      with_arg(b2, "out", Out(F64, g), (b3, out) =>
+        record_entry(b3, () => vadd(a, b, out)))))
   let argv = args()
   if len(argv) == 1 && argv[0] == "encode" {
     # 这份记录，写成 tileiras 读的字节码

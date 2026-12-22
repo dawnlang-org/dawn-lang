@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ 5224b00dc39f8d59 -->
+<!-- doc-check: translation-of docs/spec.md @ 4f1a73e93a8c3278 -->
 
 # Dawn Language Specification
 
@@ -5480,7 +5480,7 @@ library:
 The reasons, the roadmap and the measurements are in
 [`tile-backend-design.md`](tile-backend-design.md) §4–§6 (in Chinese).
 
-The cell markers of `trace1` through `trace6` share `std/gpu.CellAxis` with
+The cell markers of `kernel_builder` / `with_arg` / `record_entry` share `std/gpu.CellAxis` with
 typed launch. `Axis(k)` follows a grid axis one to one, `Free` takes an
 explicit cell index, and `Grouped(k,g)` reads floor(block_id(k)/g). Grouped
 requires static In capacity, a positive i32 group, and complete grid groups.
@@ -5492,7 +5492,7 @@ dimension of an In Grid. Its logical shape narrows while capacity strides
 and the original Param remain complete. `read_at` reads a legal cell and
 `read_blocks` queries the effective domain; `extent_of` and `blocks_of` still
 query capacity. Length must be a rank-0 i32, and the caller must ensure
-1 <= length <= capacity before launch. Entry6 does not infer domain constraints
+1 <= length <= capacity before launch. `Entry[P]` does not infer domain constraints
 from scalar positions. ReadView has no write API and no implicit conversion to
 GridView. These library compositions add no device opcode, language syntax,
 or ABI argument.
@@ -5516,14 +5516,14 @@ or ABI argument.
   constants check numeric representability. Pointer strides may be zero or
   negative but must fit signed i32. Static view shape and stride metadata stay
   int64; required static suffix products check the int64 upper bound before
-  multiplication and do not compute an unused total. Entries returned by `trace1` through `trace6` carry
+  multiplication and do not compute an unused total. Entries returned by `kernel_builder` / `with_arg` / `record_entry` carry
   `GeometryUse` obligations for automatic dynamic extents and suffixes actually
-  materialized as i32. Typed launch checks these positive products against
+  materialized as i32. `launch_entry` checks these positive products against
   2147483647 before calling a handler. An overflow returns `gpu.geometry_i32`,
   naming the argument, original storage dimension, factors, product, recording
   site and launch site. Static int64 metadata and large tiles queried only for
-  blocks retain their range. Handwritten `entry1` through `entry6` constructors
-  require an explicit obligation list matching the program, or `[]` when no
+  blocks retain their range. Handwritten `entry[P]` constructors
+  require parameter names and an explicit obligation list matching the program, or `[]` when no
   automatic values were materialized.
 - **Recording**: `tileir/prog`'s `trace_kernel(name, params, body)` runs `body` exactly once,
   **at host run time**, under the recording handler, and answers a `TileProg` (an ADT in SSA

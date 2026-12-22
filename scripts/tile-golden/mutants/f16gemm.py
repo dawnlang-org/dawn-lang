@@ -17,10 +17,10 @@ MUTATIONS = {
         ('scripts/tile-golden/kernels.dawn', 'fn gemm_scale(acc: Tile[F32], alpha: Param[F32]) -> Tile[F32] !Dev = acc * scalar(alpha)', 'fn gemm_scale(acc: Tile[F32], alpha: Param[F32]) -> Tile[F32] !Dev = acc'),
     ),
     'f16gemm-no-pad': (
-        ('scripts/tile-golden/kernels.dawn', '  let (p, _e) = trace4(name,\n    In(dt, cells([shape.m, shape.k], [c.tm, c.tk], along = [Axis(0), Free])),\n    In(dt, cells([shape.k, shape.n], [c.tk, c.tn], along = [Free, Axis(1)])),\n    extra,', '  let (p, _e) = trace4(name,\n    In(dt, cells([shape.m, shape.k], [c.tm, c.tk], pad = NoPadding, along = [Axis(0), Free])),\n    In(dt, cells([shape.k, shape.n], [c.tk, c.tn], pad = NoPadding, along = [Free, Axis(1)])),\n    extra,'),
+        ('scripts/tile-golden/kernels.dawn', '  let (p, _e) = with_arg(kernel_builder(name, hints = selected.hints), "a", In(dt, cells([shape.m, shape.k], [c.tm, c.tk], along = [Axis(0), Free])), (_kb1, a) => with_arg(_kb1, "b", In(dt, cells([shape.k, shape.n], [c.tk, c.tn], along = [Free, Axis(1)])), (_kb2, b) => with_arg(_kb2, "x", extra,', '  let (p, _e) = with_arg(kernel_builder(name, hints = selected.hints), "a", In(dt, cells([shape.m, shape.k], [c.tm, c.tk], pad = NoPadding, along = [Axis(0), Free])), (_kb1, a) => with_arg(_kb1, "b", In(dt, cells([shape.k, shape.n], [c.tk, c.tn], pad = NoPadding, along = [Free, Axis(1)])), (_kb2, b) => with_arg(_kb2, "x", extra,'),
     ),
     'f16gemm-out-roundup': (
-        ('scripts/tile-golden/kernels.dawn', '    Out(out, cells([shape.m, shape.n], [c.tm, c.tn])),\n    (a, b, x, o) =>', '    Out(out, cells([(shape.m + c.tm - 1) / c.tm * c.tm, (shape.n + c.tn - 1) / c.tn * c.tn], [c.tm, c.tn])),\n    (a, b, x, o) =>'),
+        ('scripts/tile-golden/kernels.dawn', 'with_arg(_kb3, "o", Out(out, cells([shape.m, shape.n], [c.tm, c.tn])), (_kb4, o) => record_entry(_kb4, () => store_cell(o, epilogue(gemm_acc_loop(dt, a, b, c, shape), x))))', 'with_arg(_kb3, "o", Out(out, cells([(shape.m + c.tm - 1) / c.tm * c.tm, (shape.n + c.tn - 1) / c.tn * c.tn], [c.tm, c.tn])), (_kb4, o) => record_entry(_kb4, () => store_cell(o, epilogue(gemm_acc_loop(dt, a, b, c, shape), x))))'),
     ),
     'f16gemm-bias-short': (
         ('scripts/tile-golden/kernels.dawn', 'fn gemm_bias_arg(shape: MmShape, tn: Int) -> Arg[F32] = In(F32, cells([1, shape.n], [1, tn], along = [Free, Axis(1)]))', 'fn gemm_bias_arg(shape: MmShape, tn: Int) -> Arg[F32] = In(F32, cells([1, shape.n - 1], [1, tn], along = [Free, Axis(1)]))'),

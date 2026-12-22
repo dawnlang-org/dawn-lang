@@ -1664,7 +1664,7 @@ Playground link, because the Playground runs one file:
 use std/dtype.{F64}
 use std/str
 use tileir/dev.{Dev, Param, load_cell, store_cell}
-use tileir/prog.{trace2, cells, In, Out}
+use tileir/prog.{kernel_builder, with_arg, record_entry, cells, In, Out}
 use tileir/render.{render}
 
 # One tile block reads its cell of `x` and writes it to its cell of `out`.
@@ -1679,7 +1679,9 @@ fn op_of(line: String) -> Option[String] = match str.split_once(line, " = ") {
 
 pub fn main() -> Unit !io = {
   let g = cells([256], [128])     # 256 elements in cells of 128: two tile blocks
-  let (prog, _entry) = trace2("copy", In(F64, g), Out(F64, g), copy)
+  let (prog, _entry) = with_arg(kernel_builder("copy"), "x", In(F64, g), (b1, x) =>
+    with_arg(b1, "out", Out(F64, g), (b2, out) =>
+      record_entry(b2, () => copy(x, out))))
   for line in str.split(render(prog), "\n") {
     match op_of(line) {
       Some(op) -> println(op)
@@ -1701,7 +1703,7 @@ make_partition_view
 store_view_tko
 ```
 
-`copy` never saw a number. `trace2` ran its body once under a handler that wrote each
+`copy` never saw a number. `kernel_builder`, `with_arg`, and `record_entry` ran its body once under a handler that wrote each
 `Dev` operation down, and `render` prints that record as Tile IR text, one operation per
 line; the program above keeps only each line's operation. The `In` and `Out` markers say
 how the two parameters are cut, so the kernel body says nothing about shape: each tile
@@ -1736,7 +1738,7 @@ at `packages/tileir` in your checkout, as `examples/projects/gpu_fake/dawn.toml`
 ```dawn run deps=tileir
 use std/dtype.{F64}
 use tileir/dev.{Dev, Param, load_cell, store_cell, add}
-use tileir/prog.{trace3, cells, In, Out}
+use tileir/prog.{kernel_builder, with_arg, record_entry, cells, In, Out}
 use tileir/render.{render}
 
 # Each tile block reads its cell of `a` and of `b` and writes its cell of `out`.
@@ -1745,7 +1747,10 @@ fn vadd(a: Param[Float], b: Param[Float], out: Param[Float]) -> Unit !Dev =
 
 pub fn main() -> Unit !io = {
   let g = cells([256], [128])     # 256 elements in cells of 128: two blocks
-  let (prog, _entry) = trace3("vadd", In(F64, g), In(F64, g), Out(F64, g), vadd)
+  let (prog, _entry) = with_arg(kernel_builder("vadd"), "a", In(F64, g), (b1, a) =>
+    with_arg(b1, "b", In(F64, g), (b2, b) =>
+      with_arg(b2, "out", Out(F64, g), (b3, out) =>
+        record_entry(b3, () => vadd(a, b, out)))))
   print(render(prog))
 }
 ```
@@ -1772,7 +1777,7 @@ cuda_tile.module @m {
 }
 ```
 
-`vadd` computed nothing. `trace3` called it once with three parameter handles, under a
+`vadd` computed nothing. `record_entry` called it once with three parameter handles, under a
 handler that wrote down each `Dev` operation the body performed, and `render` prints that
 record as `cuda_tile` text. The body performed four operations (two `load_cell`, one
 `add`, one `store_cell`), and the rest of the text is what they lower to. Each parameter
@@ -1796,11 +1801,13 @@ reading and writing cell `i`. A lane past the extent reads the marker's padding 
 unless the marker says otherwise) and is not written back, so the tail needs no mask.
 
 ```dawn run deps=tileir
-use std/gpu.{Gpu, alloc, copy_from_host, copy_to_host, with_gpu_fake, reference_kernels, launch_entry3, buffer_arg}
+use std/gpu.{Gpu, Launch, alloc, copy_from_host, copy_to_host, with_gpu_fake, reference_kernels, launch_entry, buffer_arg}
 use std/dtype.{F64}
 use std/list
 use tileir/dev.{Dev, Param, load_cell, store_cell, add}
-use tileir/prog.{trace3, cells, In, Out}
+use tileir/prog.{kernel_builder, with_arg, record_entry, cells, In, Out}
+
+type VaddArgs = { a: Launch[Float], b: Launch[Float], out: Launch[Float] } derive Product
 
 fn vadd(a: Param[Float], b: Param[Float], out: Param[Float]) -> Unit !Dev =
   store_cell(out, add(load_cell(a), load_cell(b)))
@@ -1808,14 +1815,17 @@ fn vadd(a: Param[Float], b: Param[Float], out: Param[Float]) -> Unit !Dev =
 # The host half: three buffers of `n` elements, launched over cells of 1000.
 fn add_1000(n: Int) -> Result[List[Float], ForeignError] !Gpu = {
   let g = cells([1000], [128])     # eight cells; the last has 24 lanes past the end
-  let (_prog, entry) = trace3("vadd", In(F64, g), In(F64, g), Out(F64, g), vadd)
+  let (_prog, entry) = with_arg(kernel_builder("vadd"), "a", In(F64, g), (b1, a) =>
+    with_arg(b1, "b", In(F64, g), (b2, b) =>
+      with_arg(b2, "out", Out(F64, g), (b3, out) =>
+        record_entry(b3, () => vadd(a, b, out)))))
   let xs = list.map(range(0, n), i => to_float(i))
   let a = alloc(F64, n)?
   let b = alloc(F64, n)?
   let out = alloc(F64, n)?
   copy_from_host(a, xs)?
   copy_from_host(b, xs)?
-  launch_entry3(entry, buffer_arg(a), buffer_arg(b), buffer_arg(out))?
+  launch_entry(entry, VaddArgs { a = buffer_arg(a), b = buffer_arg(b), out = buffer_arg(out) })?
   copy_to_host(out)
 }
 
@@ -1833,12 +1843,12 @@ pub fn main() -> Unit !io = {
 refused: gpu.short_tensor: gpu.launch_entry: kernel `vadd`: argument 0 (In) holds 999 element(s) and its cells reach 1000
 ```
 
-`trace3` answers the record and an entry, and `launch_entry3` takes that entry and three
+`record_entry` answers the record and an entry, and `launch_entry` takes that entry and a `derive Product` record of
 buffers whose formats the entry's type fixes. Before any handler is asked, it holds the
 buffers against the cells: a 999-element buffer does not reach the end of a 1000-element
 extent. It also refuses a grid that disagrees with the cells, and an `Out` that shares its
 buffer with another argument. An extent of `DYN_DIM` leaves the number of cells to the
-launch, as in `launch_entry3(entry, buffer_arg(a), buffer_arg(b), buffer_arg(out), grid = [8])`, and then the buffers have to
+launch, as in `launch_entry(entry, VaddArgs { a = buffer_arg(a), b = buffer_arg(b), out = buffer_arg(out) }, grid = [8])`, and then the buffers have to
 cover the whole of every cell: 1024 elements for eight cells of 128.
 
 The `1998.0` is a reference's answer, not the kernel's. The fake device never runs a
@@ -1859,7 +1869,7 @@ use std/dtype.{F64}
 use std/str
 use tileir/dev.{Dev, Param, load_cell, store_cell, store, add, f_const, broadcast, block_id,
   tile_at}
-use tileir/prog.{trace2, cells, In, Out}
+use tileir/prog.{kernel_builder, with_arg, record_entry, cells, In, Out}
 
 fn adds_one(x: Param[Float], out: Param[Float]) -> Unit !Dev =
   store_cell(out, add(load_cell(x), f_const(F64, 1.0)))
@@ -1880,7 +1890,9 @@ fn reason(message: String) -> String = match str.rsplit_once(message, " at ") {
 
 fn try_record(body: fn(Param[Float], Param[Float]) -> Unit !Dev) -> String = {
   let g = cells([256], [128])
-  match catch_panic(() => trace2("k", In(F64, g), Out(F64, g), body)) {
+  match catch_panic(() => with_arg(kernel_builder("k"), "x", In(F64, g), (b1, x) =>
+    with_arg(b1, "out", Out(F64, g), (b2, out) =>
+      record_entry(b2, () => body(x, out))))) {
     Ok(_) -> "recorded"
     Err(e) -> reason(e.message)
   }
@@ -1918,14 +1930,14 @@ A softmax over four lanes that hold three values. This time the fake device runs
 reference written here rather than one from `std/gpu`:
 
 ```dawn run deps=tileir,tileref
-use std/gpu.{Gpu, Entry2, alloc, copy_from_host, copy_to_host, with_gpu_fake, reference_kernels, launch_entry2, last_out, buffer_arg}
+use std/gpu.{Gpu, Entry, Launch, alloc, copy_from_host, copy_to_host, with_gpu_fake, reference_kernels, launch_entry, last_out, buffer_arg}
 use std/dtype.{F64}
 use std/list
 use std/map
 use std/str
 use tileir/dev.{Dev, Param, PadNegInf, load_cell, store_cell, exp, sub, div, reduce_max,
   reduce_sum}
-use tileir/prog.{trace2, cells, In, Out}
+use tileir/prog.{kernel_builder, with_arg, record_entry, cells, In, Out}
 use tileir/render.{render}
 use tileref/ref.{ref_exp}
 
@@ -1945,18 +1957,22 @@ fn softmax_ref(n: Int, _formats: List[String], bufs: List[List[Float]]) -> List[
   list.map(es, v => v / total) ++ list.drop(bufs[1], n)
 }
 
-fn run(entry: Entry2[Float, Float]) -> Result[List[Float], ForeignError] !Gpu = {
+type SoftmaxArgs = { x: Launch[Float], out: Launch[Float] } derive Product
+alias SoftmaxEntry = Entry[HCons[Launch[Float], HCons[Launch[Float], HNil]]]
+
+fn run(entry: SoftmaxEntry) -> Result[List[Float], ForeignError] !Gpu = {
   let x = alloc(F64, 4)?
   let out = alloc(F64, 4)?
   copy_from_host(x, [1.0, 2.0, 3.0, 0.0])?
   copy_from_host(out, [9.0, 9.0, 9.0, 9.0])?     # out[3] is past the extent: the kernel leaves it
-  launch_entry2(entry, buffer_arg(x), buffer_arg(out))?
+  launch_entry(entry, SoftmaxArgs { x = buffer_arg(x), out = buffer_arg(out) })?
   copy_to_host(out)
 }
 
 pub fn main() -> Unit !io = {
-  let (prog, entry) = trace2("softmax", In(F64, cells([3], [4], pad = PadNegInf)),
-    Out(F64, cells([3], [4])), softmax)
+  let (prog, entry) = with_arg(kernel_builder("softmax"), "x", In(F64, cells([3], [4], pad = PadNegInf)), (b1, x) =>
+    with_arg(b1, "out", Out(F64, cells([3], [4])), (b2, out) =>
+      record_entry(b2, () => softmax(x, out))))
   # the padding is part of the record
   for line in str.split(render(prog), "\n") {
     if str.contains(line, "= make_partition_view") && str.contains(line, "neg_inf") {
@@ -1996,7 +2012,7 @@ use std/dtype.{F64}
 use std/str
 use tileir/dev.{Dev, Param, load_at, store_cell, zeros, mma, d_range}
 use std/gpu.{Axis, Free}
-use tileir/prog.{trace3, cells, In, Out}
+use tileir/prog.{kernel_builder, with_arg, record_entry, cells, In, Out}
 use tileir/render.{render}
 
 fn matmul(a: Param[Float], b: Param[Float], c: Param[Float]) -> Unit !Dev = {
@@ -2009,7 +2025,10 @@ pub fn main() -> Unit !io = {
   let a = In(F64, cells([256, 256], [64, 32], along = [Axis(0), Free]))
   let b = In(F64, cells([256, 256], [32, 64], along = [Free, Axis(1)]))
   let c = Out(F64, cells([256, 256], [64, 64]))     # the grid: 4 by 4 blocks
-  let (prog, _entry) = trace3("matmul", a, b, c, matmul)
+  let (prog, _entry) = with_arg(kernel_builder("matmul"), "a", a, (b1, pa) =>
+    with_arg(b1, "b", b, (b2, pb) =>
+      with_arg(b2, "c", c, (b3, pc) =>
+        record_entry(b3, () => matmul(pa, pb, pc)))))
   # eight trips along K, and one loop with one mmaf in the record
   for line in str.split(render(prog), "\n") {
     let l = str.trim(line)
@@ -2063,7 +2082,7 @@ of 64 scores and turns each row into a softmax:
 use std/dtype.{F64}
 use std/str
 use tileir/dev.{Dev, Param, load_cell, store_cell, exp, sub, div, reduce_max, reduce_sum}
-use tileir/prog.{trace2, cells, In, Out}
+use tileir/prog.{kernel_builder, with_arg, record_entry, cells, In, Out}
 
 fn row_softmax(x: Param[Float], out: Param[Float]) -> Unit !Dev = {
   let s = load_cell(x)                                   # [32, 64]
@@ -2085,7 +2104,9 @@ fn reason(message: String) -> String = match str.rsplit_once(message, " at ") {
 
 fn try_record(body: fn(Param[Float], Param[Float]) -> Unit !Dev) -> String = {
   let g = cells([256, 64], [32, 64])     # eight blocks of 32 rows
-  match catch_panic(() => trace2("row_softmax", In(F64, g), Out(F64, g), body)) {
+  match catch_panic(() => with_arg(kernel_builder("row_softmax"), "x", In(F64, g), (b1, x) =>
+    with_arg(b1, "out", Out(F64, g), (b2, out) =>
+      record_entry(b2, () => body(x, out))))) {
     Ok(_) -> "recorded"
     Err(e) -> reason(e.message)
   }
@@ -2136,7 +2157,7 @@ transpose breaks that, because block (i, j) reads cell (i, j) of `x` and writes 
 use std/dtype.{F64}
 use std/str
 use tileir/dev.{Dev, Param, load_cell, store, block_id, idx_add, idx_mul, idx_const}
-use tileir/prog.{Arg, trace2, cells, In, Out, Shared}
+use tileir/prog.{Arg, kernel_builder, with_arg, record_entry, cells, In, Out, Shared}
 
 # A 128 by 64 matrix in 32 by 32 tiles. Block (i, j) reads its cell of `x`
 # and writes it, transposed, at tile (j, i) of a 64 by 128 `out`.
@@ -2153,7 +2174,9 @@ fn reason(message: String) -> String = match str.rsplit_once(message, " at ") {
 
 fn try_record(out: Arg[Float]) -> String = {
   let x = In(F64, cells([128, 64], [32, 32]))     # 4 by 2 cells
-  match catch_panic(() => trace2("transpose", x, out, transpose)) {
+  match catch_panic(() => with_arg(kernel_builder("transpose"), "x", x, (b1, px) =>
+    with_arg(b1, "out", out, (b2, pout) =>
+      record_entry(b2, () => transpose(px, pout))))) {
     Ok(_) -> "recorded"
     Err(e) -> reason(e.message)
   }
@@ -2175,11 +2198,11 @@ escape hatch: a parameter the kernel addresses itself, through the pointer path.
 `store` writes the tile at an element offset with `out`'s strides swapped, so the tile
 lands transposed and no element moves inside it. Atomics, scatters and a block that
 writes two regions are `Shared` for the same reason, and `grep Shared(` finds every one.
-With no `Out` the grid is the caller's: `launch_entry2(entry, buffer_arg(x), buffer_arg(out), grid = [4, 2])`.
+With no `Out` the grid is the caller's: `launch_entry(entry, TransposeArgs { x = buffer_arg(x), out = buffer_arg(out) }, grid = [4, 2])`.
 
 Two more ways out, each a sentence. A kernel that reads one `In` in two shapes takes a
-second view of it with `retile(p, extent, tile)`. `trace1` to `trace6` record kernels of
-up to six parameters, and `trace_kernel` records one with more, every parameter `Shared`.
+second view of it with `retile(p, extent, tile)`. `kernel_builder`, `with_arg`, and `record_entry` record typed kernels of
+arbitrary parameter count, while `trace_kernel` records an untyped pointer kernel where every parameter is `Shared`.
 
 ### On a real card
 
@@ -2189,33 +2212,39 @@ kernel's name to an assembled module instead of a reference:
 
 <!-- doc-check: skip-check needs an NVIDIA GPU, its driver and tileiras, which CI does not have -->
 ```dawn skip-check
-use std/gpu.{Gpu, Entry3, alloc, copy_from_host, copy_to_host, launch_entry3, with_gpu_real, buffer_arg}
+use std/gpu.{Gpu, Entry, Launch, alloc, copy_from_host, copy_to_host, launch_entry, with_gpu_real, buffer_arg}
 use std/dtype.{F64}
 use std/io
 use std/io.{with_fs_real}
 use std/list
 use std/map
 use tileir/dev.{Dev, Param, load_cell, store_cell, add}
-use tileir/prog.{trace3, cells, In, Out}
+use tileir/prog.{kernel_builder, with_arg, record_entry, cells, In, Out}
 use tileir/bytecode.{encode}
 
 fn vadd(a: Param[Float], b: Param[Float], out: Param[Float]) -> Unit !Dev =
   store_cell(out, add(load_cell(a), load_cell(b)))
 
-fn add_1000(entry: Entry3[Float, Float, Float]) -> Result[List[Float], ForeignError] !Gpu = {
+type VaddArgs = { a: Launch[Float], b: Launch[Float], out: Launch[Float] } derive Product
+alias VaddEntry = Entry[HCons[Launch[Float], HCons[Launch[Float], HCons[Launch[Float], HNil]]]]
+
+fn add_1000(entry: VaddEntry) -> Result[List[Float], ForeignError] !Gpu = {
   let xs = list.map(range(0, 1000), i => to_float(i))
   let a = alloc(F64, 1000)?
   let b = alloc(F64, 1000)?
   let out = alloc(F64, 1000)?
   copy_from_host(a, xs)?
   copy_from_host(b, xs)?
-  launch_entry3(entry, buffer_arg(a), buffer_arg(b), buffer_arg(out))?
+  launch_entry(entry, VaddArgs { a = buffer_arg(a), b = buffer_arg(b), out = buffer_arg(out) })?
   copy_to_host(out)
 }
 
 pub fn main() -> Unit !io = {
   let g = cells([1000], [128])
-  let (prog, entry) = trace3("vadd", In(F64, g), In(F64, g), Out(F64, g), vadd)
+  let (prog, entry) = with_arg(kernel_builder("vadd"), "a", In(F64, g), (b1, a) =>
+    with_arg(b1, "b", In(F64, g), (b2, b) =>
+      with_arg(b2, "out", Out(F64, g), (b3, out) =>
+        record_entry(b3, () => vadd(a, b, out)))))
   let argv = args()
   if len(argv) == 1 && argv[0] == "encode" {
     # the record, as the bytecode tileiras reads
