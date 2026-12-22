@@ -34,6 +34,7 @@ scheduled audit; its offline selftest needs neither a token nor a network.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -41,6 +42,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import threading
 import time
 import zipfile
 from datetime import datetime, timezone
@@ -59,9 +61,12 @@ GH_CALL_TIMEOUT = 30  # seconds for one JSON subprocess or default call
 GH_TOTAL_TIMEOUT = 60  # seconds for one default _gh operation, including backoff
 GH_LOG_CALL_TIMEOUT = 120  # seconds for one release-reader log archive/job download
 GH_LOG_TOTAL_TIMEOUT = 375  # 3 * 120 + 5 + 10: three full log download attempts
+DEFAULT_WORKERS = 8  # bounded concurrency for independent run/attempt API reads
+MAX_WORKERS = 16
 _TRANSIENT = (
-    "HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504", "Server Error",
+    "HTTP 429", "HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504", "Server Error",
     "connection reset", "timeout", "timed out", "EOF",
+    "TLS handshake", "stream error",
 )
 
 
@@ -102,7 +107,7 @@ def _gh(args, *, binary=False, call_timeout=GH_CALL_TIMEOUT, total_timeout=GH_TO
             transient = any(t in error for t in _TRANSIENT)
             if status:
                 error_class = "http_" + status[1]
-                transient = status[1] in ("500", "502", "503", "504")
+                transient = status[1] in ("429", "500", "502", "503", "504")
             else:
                 error_class = "transient" if transient else "non_retryable"
         print("gh failure: " + json.dumps({
@@ -316,9 +321,12 @@ def read_pages(repo, endpoint, field, fetch=None):
 
 
 def collect(repo, branch, workflow, runs, since, allow_empty=False, until=None,
-            *, steps_at=None, archive_reader=None, log_jobs=None, event=None, log_budget=None):
+            *, steps_at=None, archive_reader=None, log_jobs=None, event=None, log_budget=None,
+            workers=DEFAULT_WORKERS):
     """Read original runs, then every attempt's own detail and paged jobs."""
     from gate_observation_data import rebuild, classify, headers_from_archive
+    if not isinstance(workers, int) or workers < 1 or workers > MAX_WORKERS:
+        raise SystemExit(f"--workers must be an integer between 1 and {MAX_WORKERS}")
     log_kwargs = ({} if log_budget is None
                   else {"call_timeout": log_budget[0], "total_timeout": log_budget[1]})
     until = until or datetime.now(timezone.utc)
@@ -335,66 +343,147 @@ def collect(repo, branch, workflow, runs, since, allow_empty=False, until=None,
     pages = read_pages(repo, f"actions/workflows/{workflow}/runs?{query}", "workflow_runs")
     listed = [run for page in pages for run in page["workflow_runs"]]
     listed.sort(key=lambda r: parse_time(r["created_at"]), reverse=True)
-    # A fixed window is complete, even when it contains more than --runs.
-    picked = listed if since else listed[:runs]
+    # A fixed window is complete, even when it contains more than --runs;
+    # prune any API boundary run outside [since, until] before fetching jobs.
+    if since is not None:
+        picked = [r for r in listed if since <= parse_time(r["created_at"]) <= until]
+    else:
+        picked = [r for r in listed if parse_time(r["created_at"]) <= until][:runs]
     if not picked and not allow_empty:
         raise SystemExit(f"no {workflow} runs matched the observation window")
     steps_at = steps_at or steps_reader(repo, workflow)
+    steps_lock = threading.Lock()
+    stop_event = threading.Event()
+    api_sem = threading.Semaphore(workers)
+
+    def bounded_json(args):
+        with api_sem:
+            return gh_json(args)
+
+    def bounded_bytes(args, **kwargs):
+        with api_sem:
+            return gh_bytes(args, **kwargs)
+
+    def bounded_text(args, **kwargs):
+        with api_sem:
+            return gh_text(args, **kwargs)
+
+    tasks = [
+        (original, attempt)
+        for original in picked
+        for attempt in range(1, original.get("run_attempt", 1) + 1)
+    ]
+
+    def fetch_attempt(original, attempt):
+        if stop_event.is_set():
+            return None
+        rid = original["id"]
+        endpoint = f"actions/runs/{rid}/attempts/{attempt}"
+        run = bounded_json(["gh", "api", f"repos/{repo}/{endpoint}"])
+        if stop_event.is_set():
+            return None
+        jobs_pages = read_pages(repo, endpoint + "/jobs?", "jobs", fetch=bounded_json)
+        with steps_lock:
+            steps, steps_error = steps_at.at(run["head_sha"])
+        expected = sorted(set(steps or {}) | ({"plan"} if workflow == "ci.yml" else set()))
+        logs = {}
+        jobs = [job for page in jobs_pages for job in page["jobs"]]
+        fresh = {job["id"] for job in jobs if classify(
+            job, run, until.timestamp(), set())[0] in
+            ("success", "failure", "cancelled_executed")}
+        if log_jobs is not None and not log_jobs(jobs):
+            fresh = set()
+        headers, archive_sha, archive_error = {}, None, None
+        extra = {}
+        archives_read = 0
+        fallbacks_read = 0
+        if fresh and not stop_event.is_set():
+            archives_read = 1
+            try:
+                payload = bounded_bytes([
+                    "gh", "api", "--allow-escape-sequences",
+                    f"repos/{repo}/{endpoint}/logs"], **log_kwargs)
+                headers = headers_from_archive(payload)
+                archive_sha = hashlib.sha256(payload).hexdigest()
+                if archive_reader is not None:
+                    extra = archive_reader(payload, jobs)
+            except (SystemExit, zipfile.BadZipFile, ValueError) as error:
+                archive_error = str(error)
+        missing_jobs = []
+        for page in jobs_pages:
+            for job in page["jobs"]:
+                if job["name"] in headers:
+                    logs[str(job["id"])] = headers[job["name"]]
+                    continue
+                if job["id"] not in fresh or stop_event.is_set():
+                    continue
+                missing_jobs.append(job)
+
+        def fetch_job_log(job_item):
+            if stop_event.is_set():
+                return str(job_item["id"]), ""
+            try:
+                # The image identity is at the start of this raw log.
+                text = bounded_text([
+                    "gh", "api", "--allow-escape-sequences",
+                    f"repos/{repo}/actions/jobs/{job_item['id']}/logs"], **log_kwargs)[:16384]
+            except SystemExit:
+                text = ""
+            return str(job_item["id"]), text
+
+        fallbacks_read = len(missing_jobs)
+        if workers == 1 or len(missing_jobs) <= 1:
+            for job_item in missing_jobs:
+                jid_str, text = fetch_job_log(job_item)
+                logs[jid_str] = text
+        else:
+            fb_pool = min(workers, len(missing_jobs))
+            with ThreadPoolExecutor(max_workers=fb_pool) as pool:
+                for jid_str, text in pool.map(fetch_job_log, missing_jobs):
+                    logs[jid_str] = text
+        if extra.get("native_observation"):
+            steps = extra["native_observation"]["job_steps"]
+            expected = sorted(steps)
+            steps_error = None
+        entry = {"run": run, "jobs_pages": jobs_pages, "steps": steps,
+                 "steps_error": steps_error, "expected_jobs": expected,
+                 "input": run["head_sha"], "image_logs": logs,
+                 "image_archive_sha256": archive_sha,
+                 "image_archive_error": archive_error, **extra}
+        return entry, archives_read, fallbacks_read
+
     raw = []
     image_reads = {"attempt_archives": 0, "job_fallbacks": 0}
-    for original in picked:
-        rid = original["id"]
-        for attempt in range(1, original.get("run_attempt", 1) + 1):
-            endpoint = f"actions/runs/{rid}/attempts/{attempt}"
-            run = gh_json(["gh", "api", f"repos/{repo}/{endpoint}"])
-            jobs_pages = read_pages(repo, endpoint + "/jobs?", "jobs")
-            steps, steps_error = steps_at.at(run["head_sha"])
-            expected = sorted(set(steps or {}) | ({"plan"} if workflow == "ci.yml" else set()))
-            logs = {}
-            jobs = [job for page in jobs_pages for job in page["jobs"]]
-            fresh = {job["id"] for job in jobs if classify(
-                job, run, until.timestamp(), set())[0] in
-                ("success", "failure", "cancelled_executed")}
-            if log_jobs is not None and not log_jobs(jobs):
-                fresh = set()
-            headers, archive_sha, archive_error = {}, None, None
-            extra = {}
-            if fresh:
-                image_reads["attempt_archives"] += 1
-                try:
-                    payload = gh_bytes([
-                        "gh", "api", "--allow-escape-sequences",
-                        f"repos/{repo}/{endpoint}/logs"], **log_kwargs)
-                    headers = headers_from_archive(payload)
-                    archive_sha = hashlib.sha256(payload).hexdigest()
-                    if archive_reader is not None:
-                        extra = archive_reader(payload, jobs)
-                except (SystemExit, zipfile.BadZipFile, ValueError) as error:
-                    archive_error = str(error)
-            for page in jobs_pages:
-                for job in page["jobs"]:
-                    if job["name"] in headers:
-                        logs[str(job["id"])] = headers[job["name"]]
-                        continue
-                    if job["id"] not in fresh:
-                        continue
-                    image_reads["job_fallbacks"] += 1
-                    try:
-                        # The image identity is at the start of this raw log.
-                        logs[str(job["id"])] = gh_text([
-                            "gh", "api", "--allow-escape-sequences",
-                            f"repos/{repo}/actions/jobs/{job['id']}/logs"], **log_kwargs)[:16384]
-                    except SystemExit:
-                        logs[str(job["id"])] = ""
-            if extra.get("native_observation"):
-                steps = extra["native_observation"]["job_steps"]
-                expected = sorted(steps)
-                steps_error = None
-            raw.append({"run": run, "jobs_pages": jobs_pages, "steps": steps,
-                        "steps_error": steps_error, "expected_jobs": expected,
-                        "input": run["head_sha"], "image_logs": logs,
-                        "image_archive_sha256": archive_sha,
-                        "image_archive_error": archive_error, **extra})
+    if workers == 1 or len(tasks) <= 1:
+        for original, attempt in tasks:
+            entry, archives_read, fallbacks_read = fetch_attempt(original, attempt)
+            image_reads["attempt_archives"] += archives_read
+            image_reads["job_fallbacks"] += fallbacks_read
+            raw.append(entry)
+    else:
+        pool_size = min(workers, len(tasks))
+        results = [None] * len(tasks)
+        errors = [None] * len(tasks)
+
+        def run_indexed(idx, original, attempt):
+            try:
+                results[idx] = fetch_attempt(original, attempt)
+            except BaseException as exc:
+                errors[idx] = exc
+                stop_event.set()
+
+        with ThreadPoolExecutor(max_workers=pool_size) as pool:
+            futures = [pool.submit(run_indexed, idx, original, attempt)
+                       for idx, (original, attempt) in enumerate(tasks)]
+            for future in futures:
+                future.result()
+        for err in errors:
+            if err is not None:
+                raise err
+        for entry, archives_read, fallbacks_read in results:
+            image_reads["attempt_archives"] += archives_read
+            image_reads["job_fallbacks"] += fallbacks_read
+            raw.append(entry)
     report = {"schema": 2, "generated": datetime.now(timezone.utc).isoformat(),
               "repo": repo, "branch": branch, "workflow": workflow,
               "event_filter": event,
@@ -419,6 +508,12 @@ def main():
     ap.add_argument("--out", type=pathlib.Path)
     ap.add_argument("--allow-empty", action="store_true")
     ap.add_argument("--restep", type=pathlib.Path)
+    ap.add_argument("--from-report", type=pathlib.Path,
+                    help="slice an existing wider fixed-window schema-2 report offline "
+                         "to [--since, --until] without calling the GitHub API")
+    ap.add_argument("--workers", type=int, default=DEFAULT_WORKERS,
+                    help=f"concurrent API workers for independent attempts (1..{MAX_WORKERS}, "
+                         f"default {DEFAULT_WORKERS})")
     ap.add_argument("--quality-warnings", action="store_true",
                     help="report data quality errors as warnings and exit 0 on them "
                          "(the nightly report, which must not fail on a one-off API "
@@ -430,7 +525,9 @@ def main():
         return gate_observation_test.selftest()
     if args.out is None:
         ap.error("--out is required")
-    from gate_observation_data import rebuild, summary_lines
+    if args.restep and args.from_report:
+        ap.error("--restep and --from-report cannot be combined")
+    from gate_observation_data import rebuild, slice_report, summary_lines
     if args.restep:
         report = json.loads(args.restep.read_text(encoding="utf-8"))
         if report.get("schema") != 2:
@@ -441,10 +538,23 @@ def main():
             entry["expected_jobs"] = sorted(set(entry["steps"] or {}) |
                                             ({"plan"} if report["workflow"] == "ci.yml" else set()))
         report = rebuild(report)
+    elif args.from_report:
+        if not args.since:
+            ap.error("--since is required with --from-report")
+        source = json.loads(args.from_report.read_text(encoding="utf-8"))
+        try:
+            report = slice_report(
+                source, parse_since(args.since),
+                parse_since(args.until) if args.until else None,
+                allow_empty=args.allow_empty,
+            )
+        except ValueError as error:
+            raise SystemExit(str(error)) from error
     else:
         report = collect(args.repo, args.branch, args.workflow, args.runs,
                          parse_since(args.since) if args.since else None,
-                         args.allow_empty, parse_since(args.until) if args.until else None)
+                         args.allow_empty, parse_since(args.until) if args.until else None,
+                         workers=args.workers)
     args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"wrote {args.out}: {len(report['runs'])} original runs, "
           f"{len(report['attempts'])} attempts; pagination counts verified")
