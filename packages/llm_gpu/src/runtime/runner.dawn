@@ -1,0 +1,286 @@
+# Model-agnostic generic execution runner over `[M: CausalLM]` and `runtime/*`.
+#
+# Provides a single authoritative implementation of:
+#   - Eager Prefill execution with `cuEvent` timing and first-token readback
+#   - State-driven Decode CUDA Graph capture (warmup + capture + min-node check)
+#   - Power-of-2 bucketed Prefill CUDA Graph capture & execution for `!io`-only
+#     `packages/web/reactor_server` handlers (eliminating `!Gpu` in HTTP fibers)
+#   - Streaming per-token Decode graph step and zero-sync batched Decode replay
+
+use std/gpu
+use std/gpu.{Gpu, GpuGraph, GpuStream}
+use std/io
+use tileops/args.{fe_wrap}
+use runtime/tp.{TpContext}
+use runtime/kv.{KvCachePool}
+use runtime/state.{
+  DecodeState,
+  write_decode_slots,
+  read_decode_slot,
+  write_prompt_tokens,
+  read_out_token
+}
+use runtime/graph.{CapturedGraph, capture_step_graph}
+use models/causal_lm.{
+  CausalLM,
+  LayerHiddenSnap,
+  emit_prefill,
+  emit_decode_state,
+  decode_min_nodes
+}
+
+## Result of one eager Prefill run via `run_lm_prefill`.
+pub type PrefillRunResult = {
+  first_token: Int,
+  prefill_ms: Float,
+  gpu_ms: Float,
+  snapshots: List[LayerHiddenSnap],
+}
+
+## One captured power-of-2 Prefill CUDA Graph bucket (`bucket_len` padded length).
+pub type BucketPrefillGraph = {
+  bucket_len: Int,
+  graph: GpuGraph,
+  node_count: Int,
+  capture_ms: Float,
+}
+
+## Execute eager Prefill for `prompt_ids` on `tp.stream`, returning the greedy
+## first generated token ID, host & GPU timings, and any requested layer snaps.
+pub fn run_lm_prefill[M: CausalLM](
+  m: M,
+  cfg: M.Config,
+  w: M.Weights,
+  sc: M.Scratch,
+  kv: KvCachePool,
+  st: DecodeState,
+  tp: TpContext,
+  prompt_ids: List[Int],
+  capture_layers: List[Int]
+) -> Result[PrefillRunResult, ForeignError] !Gpu !io = {
+  let seq_len = len(prompt_ids)
+  if seq_len <= 0 || seq_len > st.max_seq {
+    return Err(fe_wrap("runner.prefill", "prompt length ${seq_len} outside [1, ${st.max_seq}]"))
+  }
+  write_prompt_tokens(st, prompt_ids)?
+  let ev0 = gpu.event_create()?
+  let ev1 = gpu.event_create()?
+  let t0 = io.with_clock_real(() => io.now())
+  let res: Result[Result[List[LayerHiddenSnap], ForeignError], ForeignError] =
+    gpu.with_active_stream(tp.stream, () => {
+      gpu.event_record_on(ev0, tp.stream)?
+      let snaps = emit_prefill(m, cfg, w, sc, kv, st, tp, seq_len, false, capture_layers)?
+      gpu.event_record_on(ev1, tp.stream)?
+      Ok(snaps)
+    })
+  let snaps = match res {
+    Ok(Ok(s)) -> s
+    Ok(Err(e)) -> {
+      let _ = gpu.event_destroy(ev0)
+      let _ = gpu.event_destroy(ev1)
+      return Err(e)
+    }
+    Err(e) -> {
+      let _ = gpu.event_destroy(ev0)
+      let _ = gpu.event_destroy(ev1)
+      return Err(e)
+    }
+  }
+  gpu.stream_sync(tp.stream)?
+  let gpu_ms = gpu.event_elapsed_ms(ev0, ev1)?
+  let _ = gpu.event_destroy(ev0)
+  let _ = gpu.event_destroy(ev1)
+  let first_tok = read_out_token(st)?
+  let t1 = io.with_clock_real(() => io.now())
+  let host_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0
+  Ok(PrefillRunResult {
+    first_token = first_tok,
+    prefill_ms = host_ms,
+    gpu_ms = gpu_ms,
+    snapshots = snaps,
+  })
+}
+
+## Warm up and capture one state-driven Decode step of `m` into a `CapturedGraph`,
+## asserting `node_count >= decode_min_nodes(m, cfg, tp.world_size)`.
+pub fn capture_lm_decode_graph[M: CausalLM](
+  m: M,
+  cfg: M.Config,
+  w: M.Weights,
+  sc: M.Scratch,
+  kv: KvCachePool,
+  st: DecodeState,
+  tp: TpContext,
+  warmup_tok: Int,
+  warmup_pos: Int
+) -> Result[CapturedGraph, ForeignError] !Gpu !io = {
+  let min_nodes = decode_min_nodes(m, cfg, tp.world_size)
+  capture_step_graph(st, tp.stream, warmup_tok, warmup_pos, min_nodes, () =>
+      emit_decode_state(m, cfg, w, sc, kv, st, tp)
+  )
+}
+
+## Warm up and capture one power-of-2 Prefill CUDA Graph bucket of length
+## `bucket_len` with `state_lm_row = true` so `decode_state[1]` selects the true
+## final prompt row at replay time.
+pub fn capture_lm_prefill_bucket[M: CausalLM](
+  m: M,
+  cfg: M.Config,
+  w: M.Weights,
+  sc: M.Scratch,
+  kv: KvCachePool,
+  st: DecodeState,
+  tp: TpContext,
+  bucket_len: Int
+) -> Result[BucketPrefillGraph, ForeignError] !Gpu !io = {
+  if bucket_len <= 0 || bucket_len > st.max_seq {
+    return Err(fe_wrap("runner.bucket", "bucket_len ${bucket_len} outside [1, ${st.max_seq}]"))
+  }
+  var dummy: List[Int] = []
+  var i = 0
+  while i < bucket_len {
+    dummy = dummy ++ [1]
+    i = i + 1
+  }
+  write_prompt_tokens(st, dummy)?
+  write_decode_slots(st, 1, bucket_len - 1, bucket_len, 0)?
+  let no_caps: List[Int] = []
+  let warm: Result[Result[Unit, ForeignError], ForeignError] =
+    gpu.with_active_stream(tp.stream, () => {
+      let _ = emit_prefill(m, cfg, w, sc, kv, st, tp, bucket_len, true, no_caps)?
+      Ok(())
+    })
+  let warm_inner = warm?
+  warm_inner?
+  gpu.stream_sync(tp.stream)?
+
+  let t0 = io.with_clock_real(() => io.now())
+  let g = gpu.capture_graph(tp.stream, () => {
+    let _ = emit_prefill(m, cfg, w, sc, kv, st, tp, bucket_len, true, no_caps)?
+    Ok(())
+  })?
+  let t1 = io.with_clock_real(() => io.now())
+  let cap_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0
+  let nodes = gpu.graph_node_count(g)?
+  if nodes <= 0 {
+    let _ = gpu.graph_destroy(g)
+    return Err(fe_wrap("runner.bucket", "captured 0 nodes for bucket_len=${bucket_len}"))
+  }
+  Ok(BucketPrefillGraph {
+    bucket_len = bucket_len,
+    graph = g,
+    node_count = nodes,
+    capture_ms = cap_ms,
+  })
+}
+
+## Destroy every `GpuGraph` in `buckets`.
+pub fn destroy_bucket_graphs(buckets: List[BucketPrefillGraph]) -> Unit !io = {
+  for bg in buckets {
+    let _ = gpu.graph_destroy(bg.graph)
+    ()
+  }
+}
+
+## Capture all bucket lengths in `lens` that fit within `st.max_seq`, cleaning
+## up previously captured graphs on any error.
+pub fn capture_lm_prefill_buckets[M: CausalLM](
+  m: M,
+  cfg: M.Config,
+  w: M.Weights,
+  sc: M.Scratch,
+  kv: KvCachePool,
+  st: DecodeState,
+  tp: TpContext,
+  lens: List[Int]
+) -> Result[List[BucketPrefillGraph], ForeignError] !Gpu !io = {
+  var out: List[BucketPrefillGraph] = []
+  for blen in lens {
+    if blen <= st.max_seq {
+      match capture_lm_prefill_bucket(m, cfg, w, sc, kv, st, tp, blen) {
+        Ok(bg) -> { out = out ++ [bg] }
+        Err(e) -> {
+          destroy_bucket_graphs(out)
+          return Err(e)
+        }
+      }
+    }
+  }
+  Ok(out)
+}
+
+## Pick the smallest captured bucket length `>= prompt_len` from sorted `buckets`.
+pub fn pick_bucket_len(bucket_lens: List[Int], prompt_len: Int) -> Option[Int] = {
+  if prompt_len <= 0 {
+    return None
+  }
+  for b in bucket_lens {
+    if b >= prompt_len {
+      return Some(b)
+    }
+  }
+  None
+}
+
+## Pick the smallest `BucketPrefillGraph` covering `prompt_len`.
+pub fn pick_bucket_graph(buckets: List[BucketPrefillGraph], prompt_len: Int) -> Option[BucketPrefillGraph] = {
+  if prompt_len <= 0 {
+    return None
+  }
+  for bg in buckets {
+    if bg.bucket_len >= prompt_len {
+      return Some(bg)
+    }
+  }
+  None
+}
+
+## Replay a captured Prefill bucket graph with zero-padded tail tokens and
+## `decode_state[1] = len(prompt_ids) - 1`, initialize `decode_state` for the
+## first Decode step, and return the greedy first generated token ID (`!io` only).
+pub fn run_bucket_prefill_graph(
+  st: DecodeState,
+  bg: BucketPrefillGraph,
+  stream: GpuStream,
+  prompt_ids: List[Int]
+) -> Result[Int, ForeignError] !io = {
+  let plen = len(prompt_ids)
+  if plen <= 0 || plen > bg.bucket_len {
+    return Err(fe_wrap("runner.prefill_graph", "prompt_len ${plen} outside [1, ${bg.bucket_len}]"))
+  }
+  var padded = prompt_ids
+  var pad = plen
+  while pad < bg.bucket_len {
+    padded = padded ++ [0]
+    pad = pad + 1
+  }
+  write_prompt_tokens(st, padded)?
+  write_decode_slots(st, 0, plen - 1, plen, 0)?
+  gpu.graph_launch(bg.graph, stream)?
+  gpu.stream_sync(stream)?
+  let first_tok = read_out_token(st)?
+  write_decode_slots(st, first_tok, plen, plen + 1, 0)?
+  Ok(first_tok)
+}
+
+## Execute one captured Decode CUDA Graph step on `stream` and read back the
+## newly generated token ID from `decode_state[0]` (`!io` only).
+pub fn step_lm_decode_graph(
+  st: DecodeState,
+  graph: GpuGraph,
+  stream: GpuStream
+) -> Result[Int, ForeignError] !io = {
+  gpu.graph_launch(graph, stream)?
+  gpu.stream_sync(stream)?
+  read_decode_slot(st, 0)
+}
+
+test "runtime/runner picks smallest prefill bucket and rejects non-positive or oversized lengths" {
+  let bs = [32, 64, 128, 256, 512, 1024]
+  assert pick_bucket_len(bs, 0) == None
+  assert pick_bucket_len(bs, 1) == Some(32)
+  assert pick_bucket_len(bs, 32) == Some(32)
+  assert pick_bucket_len(bs, 33) == Some(64)
+  assert pick_bucket_len(bs, 512) == Some(512)
+  assert pick_bucket_len(bs, 1025) == None
+}

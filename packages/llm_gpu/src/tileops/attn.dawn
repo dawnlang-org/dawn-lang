@@ -1,0 +1,699 @@
+# Parameterized Causal / Sliding-Window GQA Attention Tile IR factory covering
+# D=64/128 (Tensor Core MMA Prefill + 1D gather Decode for Qwen2/Llama-3),
+# D=256 (sliding-window or full online GQA for Gemma-4 sliding layers), and
+# D=512 (split-2x256 zero-spill online GQA for Gemma-4 global layers).
+#
+# Reserves `KvStorageKind.Paged(block_size)` at the type level so Phase R4 can
+# wire `packages/llm/kvcache.KvPool` without breaking downstream callers.
+
+use std/float.{INFINITY}
+use std/int/i32.{I32}
+use std/math
+use std/narrow.{BF16, F32, f32}
+use tileir/bytecode
+use tileir/dev.{
+  Fixed,
+  Dyn,
+  PadZero,
+  Tile,
+  add_i,
+  block_id,
+  broadcast,
+  coord,
+  d_range,
+  div,
+  div_i,
+  exp2,
+  f_const,
+  full,
+  gather,
+  ge_i,
+  i_const,
+  idx_add,
+  idx_as_tile,
+  idx_const,
+  idx_div,
+  idx_of,
+  le_i,
+  load_view,
+  lt_i,
+  max,
+  max_i,
+  min_i,
+  mma,
+  mul_i,
+  partition_view,
+  reduce_max,
+  reduce_sum,
+  reshape,
+  scalar,
+  scatter,
+  select,
+  store_view,
+  sub_i,
+  tensor_view_dyn,
+  tile_at,
+  to,
+  transpose,
+}
+use tileir/prog.{TileProg, In, Shared, Scalar, Whole, trace4, trace5}
+use tileops/registry.{OpSpec, op_cache_key}
+
+## KV cache addressing mode for `AttnSpec`.
+pub type KvStorageKind =
+  | Contiguous(max_seq: Int)
+  | Paged(block_size: Int)
+derive Show
+
+## Static kernel specification for `record_attn`.
+## - `window`: `None` for full causal attention; `Some(w)` for sliding window
+##   keeping keys `k` with `q_pos - k < w`.
+## - `scale_override`: `None` uses `1 / sqrt(head_dim)` (Qwen2 / Llama-3);
+##   `Some(1.0)` uses exact Gemma-4 unscaled attention.
+pub type AttnSpec = {
+  name: String,
+  hq: Int,
+  hkv: Int,
+  head_dim: Int,
+  window: Option[Int],
+  k_eq_v: Bool,
+  scale_override: Option[Float],
+  is_decode: Bool,
+  state_driven: Bool,
+  kv_storage: KvStorageKind,
+} derive Show
+
+## Validate `spec` before recording Tile IR.
+pub fn validate_attn_spec(spec: AttnSpec) -> Result[Unit, String] = {
+  if spec.name == "" {
+    return Err("AttnSpec.name must not be empty")
+  }
+  if spec.hq <= 0 || spec.hkv <= 0 || spec.hq % spec.hkv != 0 {
+    return Err("AttnSpec hq (${spec.hq}) must be a positive multiple of hkv (${spec.hkv})")
+  }
+  if spec.head_dim != 64 && spec.head_dim != 128 && spec.head_dim != 256 && spec.head_dim != 512 {
+    return Err("AttnSpec.head_dim (${spec.head_dim}) must be 64, 128, 256, or 512")
+  }
+  match spec.window {
+    Some(w) -> if w <= 0 { return Err("AttnSpec.window must be positive, got ${w}") }
+    None -> ()
+  }
+  match spec.scale_override {
+    Some(s) -> if s <= 0.0 { return Err("AttnSpec.scale_override must be positive") }
+    None -> ()
+  }
+  match spec.kv_storage {
+    Contiguous(ms) -> if ms <= 0 || ms > 16384 {
+      return Err("AttnSpec Contiguous max_seq (${ms}) must be in [1, 16384]")
+    }
+    Paged(bs) -> return Err("AttnSpec Paged(block_size=${bs}) is reserved for Phase R4")
+  }
+  if not spec.is_decode && spec.state_driven {
+    return Err("AttnSpec state_driven=true is only valid for is_decode=true")
+  }
+  Ok(())
+}
+
+fn attn_log2_scale(head_dim: Int, scale_override: Option[Float]) -> Float = {
+  let sc = match scale_override {
+    Some(s) -> s
+    None -> 1.0 / math.sqrt(to_float(head_dim))
+  }
+  sc * 1.4426950408889634
+}
+
+# D=64/128 Tensor Core MMA Causal FlashAttention (Prefill)
+fn emit_mma_prefill(name: String, hq: Int, hkv: Int, d: Int, max_seq: Int, log2_sc_v: Float) -> TileProg = {
+  let bq = 64
+  let bk = 64
+  let group = hq / hkv
+  let q_dim = hq * d
+  let plane_stride = hkv * max_seq * d
+  let (prog, _e) = trace5(
+    name,
+    In(BF16, Whole),
+    In(BF16, Whole),
+    Shared(BF16),
+    Scalar(I32),
+    Scalar(I32),
+    (q, kv_cache, o, seq_sc, kv_sc) => {
+      let z = idx_const(0)
+      let q_blk = block_id(0)
+      let qh = block_id(1)
+      let kvh = idx_div(qh, idx_const(group))
+      let seq_t = scalar(seq_sc)
+      let kv_t = scalar(kv_sc)
+      let seq_idx = idx_of(seq_t)
+      let kv_idx = idx_of(kv_t)
+
+      let q_base = tile_at(qh, max_seq * d)
+      let tv_q = tensor_view_dyn(q, q_base, [Dyn(seq_idx), Fixed(d)], [Fixed(d), Fixed(1)])
+      let pv_q = partition_view(tv_q, [bq, d], [0, 1], PadZero)
+      let tq = load_view(pv_q, [q_blk, z])
+
+      let k_base = tile_at(kvh, max_seq * d)
+      let tv_k = tensor_view_dyn(kv_cache, k_base, [Dyn(kv_idx), Fixed(d)], [Fixed(d), Fixed(1)])
+      let pv_k = partition_view(tv_k, [bk, d], [0, 1], PadZero)
+
+      let v_base = idx_add(idx_const(plane_stride), k_base)
+      let tv_v = tensor_view_dyn(kv_cache, v_base, [Dyn(kv_idx), Fixed(d)], [Fixed(d), Fixed(1)])
+      let pv_v = partition_view(tv_v, [bk, d], [0, 1], PadZero)
+
+      let causal_off = sub_i(kv_t, seq_t)
+      let total_blks = div_i(add_i(kv_t, i_const(bk - 1)), i_const(bk))
+      let q_end = mul_i(add_i(idx_as_tile(q_blk), i_const(1)), i_const(bq))
+      let causal_keys = add_i(q_end, causal_off)
+      let c_blks = div_i(add_i(causal_keys, i_const(bk - 1)), i_const(bk))
+      let loop_blks = idx_of(min_i(total_blks, c_blks))
+
+      let max_valid_k = sub_i(kv_t, i_const(1))
+      let q_row = coord(tile_at(q_blk, bq), [bq, 1], 0, 1)
+      let eff_limit = min_i(add_i(q_row, causal_off), max_valid_k)
+      let log2_sc = f_const(F32, f32(log2_sc_v))
+
+      var m: Tile[F32] = full([bq, 1], f32(-INFINITY))
+      var l: Tile[F32] = full([bq, 1], f32(0.0))
+      var acc: Tile[F32] = full([bq, d], f32(0.0))
+      for j in d_range(z, loop_blks) {
+        let kt = load_view(pv_k, [j, z])
+        let raw: Tile[F32] = mma(tq, transpose(kt), 0.0)
+        let scores = raw * log2_sc
+        let k_col = coord(tile_at(j, bk), [bq, bk], 1, 1)
+        let masked = select(le_i(k_col, eff_limit), scores, full([bq, bk], f32(-INFINITY)))
+        let m_new = max(m, reduce_max(masked, keepdims = true))
+        let p = exp2(masked - m_new, ftz = true)
+        let alpha = exp2(m - m_new, ftz = true)
+        l = l * alpha + reduce_sum(p, keepdims = true)
+        let vt = load_view(pv_v, [j, z])
+        acc = mma(p.to(BF16), vt, acc * alpha)
+        m = m_new
+      }
+      let out_tile = div(acc, l).to(BF16)
+      let o_base = tile_at(qh, d)
+      let tv_o = tensor_view_dyn(o, o_base, [Dyn(seq_idx), Fixed(d)], [Fixed(q_dim), Fixed(1)])
+      let pv_o = partition_view(tv_o, [bq, d], [0, 1], PadZero)
+      store_view(pv_o, [q_blk, z], out_tile)
+    }
+  )
+  prog
+}
+
+# D=64/128/256 1D Gather Online Attention (Decode: eager scalar kv_len or state_driven)
+fn emit_gather_decode(
+  name: String,
+  hq: Int,
+  hkv: Int,
+  d: Int,
+  max_seq: Int,
+  bk: Int,
+  window: Option[Int],
+  log2_sc_v: Float,
+  state_driven: Bool
+) -> TileProg = {
+  let group = hq / hkv
+  let plane_stride = hkv * max_seq * d
+  if state_driven {
+    let (prog, _e) = trace4(
+      name,
+      In(BF16, Whole),
+      In(BF16, Whole),
+      Shared(BF16),
+      In(I32, Whole),
+      (q, kv_cache, o, decode_state) => {
+        let z = idx_const(0)
+        let qh = block_id(0)
+        let kvh = idx_div(qh, idx_const(group))
+        let kv_t = reshape(gather(decode_state, coord(idx_const(2), [1], 0, 1)), [])
+        let q_base = tile_at(qh, max_seq * d)
+        let q_vec = gather(q, coord(q_base, [d], 0, 1)).to(F32) * f_const(F32, f32(log2_sc_v))
+        let q_b = broadcast(reshape(q_vec, [1, d]), [bk, d])
+
+        let k_base = tile_at(kvh, max_seq * d)
+        let v_base = idx_add(idx_const(plane_stride), k_base)
+        let k_base_b = broadcast(reshape(coord(k_base, [1], 0, 1), []), [bk, d])
+        let v_base_b = broadcast(reshape(coord(v_base, [1], 0, 1), []), [bk, d])
+        let d_col = coord(z, [bk, d], 1, 1)
+
+        var m: Tile[F32] = f_const(F32, f32(-INFINITY))
+        var l: Tile[F32] = f_const(F32, f32(0.0))
+        var acc: Tile[F32] = full([d], f32(0.0))
+        match window {
+          Some(w) -> {
+            let k_start = max_i(i_const(0), sub_i(sub_i(kv_t, i_const(1)), i_const(w - 1)))
+            let j_start = idx_of(div_i(k_start, i_const(bk)))
+            let j_end = idx_of(div_i(add_i(kv_t, i_const(bk - 1)), i_const(bk)))
+            let ks_b = broadcast(k_start, [bk])
+            let ke_b = broadcast(kv_t, [bk])
+            let false_b = broadcast(lt_i(i_const(1), i_const(0)), [bk])
+            for j in d_range(j_start, j_end) {
+              let k_col = coord(tile_at(j, bk), [bk], 0, 1)
+              let valid = select(ge_i(k_col, ks_b), lt_i(k_col, ke_b), false_b)
+              let safe_k = reshape(select(valid, k_col, broadcast(i_const(0), [bk])), [bk, 1])
+              let off = add_i(mul_i(broadcast(safe_k, [bk, d]), i_const(d)), d_col)
+              let kt = gather(kv_cache, add_i(k_base_b, off)).to(F32)
+              let scores = reduce_sum(q_b * kt, dim = 1)
+              let masked = select(valid, scores, full([bk], f32(-INFINITY)))
+              let m_new = max(m, reduce_max(masked, dim = 0))
+              let p = exp2(masked - m_new, ftz = true)
+              let alpha = exp2(m - m_new, ftz = true)
+              l = l * alpha + reduce_sum(p, dim = 0)
+              let vt = gather(kv_cache, add_i(v_base_b, off)).to(F32)
+              let pw = broadcast(reshape(p, [bk, 1]), [bk, d])
+              acc = acc * alpha + reduce_sum(pw * vt, dim = 0)
+              m = m_new
+            }
+          }
+          None -> {
+            let loop_blks = idx_of(div_i(add_i(kv_t, i_const(bk - 1)), i_const(bk)))
+            for j in d_range(z, loop_blks) {
+              let k_row = coord(tile_at(j, bk), [bk, 1], 0, 1)
+              let safe_k = select(lt_i(k_row, kv_t), k_row, broadcast(i_const(0), [bk, 1]))
+              let off = add_i(mul_i(broadcast(safe_k, [bk, d]), i_const(d)), d_col)
+              let kt = gather(kv_cache, add_i(k_base_b, off)).to(F32)
+              let scores = reduce_sum(q_b * kt, dim = 1)
+              let k_col = coord(tile_at(j, bk), [bk], 0, 1)
+              let masked = select(lt_i(k_col, kv_t), scores, full([bk], f32(-INFINITY)))
+              let m_new = max(m, reduce_max(masked, dim = 0))
+              let p = exp2(masked - m_new, ftz = true)
+              let alpha = exp2(m - m_new, ftz = true)
+              l = l * alpha + reduce_sum(p, dim = 0)
+              let vt = gather(kv_cache, add_i(v_base_b, off)).to(F32)
+              let pw = broadcast(reshape(p, [bk, 1]), [bk, d])
+              acc = acc * alpha + reduce_sum(pw * vt, dim = 0)
+              m = m_new
+            }
+          }
+        }
+        scatter(o, coord(tile_at(qh, d), [d], 0, 1), div(acc, l).to(BF16))
+      }
+    )
+    prog
+  } else {
+    let (prog, _e) = trace4(
+      name,
+      In(BF16, Whole),
+      In(BF16, Whole),
+      Shared(BF16),
+      Scalar(I32),
+      (q, kv_cache, o, kv_sc) => {
+        let z = idx_const(0)
+        let qh = block_id(0)
+        let kvh = idx_div(qh, idx_const(group))
+        let kv_t = scalar(kv_sc)
+        let k_start = match window {
+          Some(w) -> max_i(i_const(0), sub_i(sub_i(kv_t, i_const(1)), i_const(w - 1)))
+          None -> i_const(0)
+        }
+        let j_start = idx_of(div_i(k_start, i_const(bk)))
+        let j_end = idx_of(div_i(add_i(kv_t, i_const(bk - 1)), i_const(bk)))
+
+        let q_base = tile_at(qh, max_seq * d)
+        let q_vec = gather(q, coord(q_base, [d], 0, 1)).to(F32) * f_const(F32, f32(log2_sc_v))
+        let q_b = broadcast(reshape(q_vec, [1, d]), [bk, d])
+
+        let k_base = tile_at(kvh, max_seq * d)
+        let v_base = idx_add(idx_const(plane_stride), k_base)
+        let k_base_b = broadcast(reshape(coord(k_base, [1], 0, 1), []), [bk, d])
+        let v_base_b = broadcast(reshape(coord(v_base, [1], 0, 1), []), [bk, d])
+        let d_col = coord(z, [bk, d], 1, 1)
+        let ks_b = broadcast(k_start, [bk])
+        let ke_b = broadcast(kv_t, [bk])
+        let false_b = broadcast(lt_i(i_const(1), i_const(0)), [bk])
+
+        var m: Tile[F32] = f_const(F32, f32(-INFINITY))
+        var l: Tile[F32] = f_const(F32, f32(0.0))
+        var acc: Tile[F32] = full([d], f32(0.0))
+        for j in d_range(j_start, j_end) {
+          let k_col = coord(tile_at(j, bk), [bk], 0, 1)
+          let valid = select(ge_i(k_col, ks_b), lt_i(k_col, ke_b), false_b)
+          let safe_k = reshape(select(valid, k_col, broadcast(i_const(0), [bk])), [bk, 1])
+          let off = add_i(mul_i(broadcast(safe_k, [bk, d]), i_const(d)), d_col)
+          let kt = gather(kv_cache, add_i(k_base_b, off)).to(F32)
+          let scores = reduce_sum(q_b * kt, dim = 1)
+          let masked = select(valid, scores, full([bk], f32(-INFINITY)))
+          let m_new = max(m, reduce_max(masked, dim = 0))
+          let p = exp2(masked - m_new, ftz = true)
+          let alpha = exp2(m - m_new, ftz = true)
+          l = l * alpha + reduce_sum(p, dim = 0)
+          let vt = gather(kv_cache, add_i(v_base_b, off)).to(F32)
+          let pw = broadcast(reshape(p, [bk, 1]), [bk, d])
+          acc = acc * alpha + reduce_sum(pw * vt, dim = 0)
+          m = m_new
+        }
+        scatter(o, coord(tile_at(qh, d), [d], 0, 1), div(acc, l).to(BF16))
+      }
+    )
+    prog
+  }
+}
+
+# D=256 1D Gather Online Prefill Attention (causal + optional sliding window)
+fn emit_gather_prefill_d256(
+  name: String,
+  hq: Int,
+  hkv: Int,
+  max_seq: Int,
+  window: Option[Int],
+  log2_sc_v: Float
+) -> TileProg = {
+  let d = 256
+  let bk = 16
+  let group = hq / hkv
+  let q_dim = hq * d
+  let plane_stride = hkv * max_seq * d
+  let (prog, _e) = trace5(
+    name,
+    In(BF16, Whole),
+    In(BF16, Whole),
+    Shared(BF16),
+    Scalar(I32),
+    Scalar(I32),
+    (q, kv_cache, o, seq_sc, kv_sc) => {
+      let z = idx_const(0)
+      let tok = block_id(0)
+      let qh = block_id(1)
+      let kvh = idx_div(qh, idx_const(group))
+      let q_pos = add_i(sub_i(scalar(kv_sc), scalar(seq_sc)), idx_as_tile(tok))
+      let k_start = match window {
+        Some(w) -> max_i(i_const(0), sub_i(q_pos, i_const(w - 1)))
+        None -> i_const(0)
+      }
+      let k_end = add_i(q_pos, i_const(1))
+      let j_start = idx_of(div_i(k_start, i_const(bk)))
+      let j_end = idx_of(div_i(add_i(k_end, i_const(bk - 1)), i_const(bk)))
+
+      let q_base = idx_add(tile_at(qh, max_seq * d), tile_at(tok, d))
+      let q_vec = gather(q, coord(q_base, [d], 0, 1)).to(F32) * f_const(F32, f32(log2_sc_v))
+      let q_b = broadcast(reshape(q_vec, [1, d]), [bk, d])
+
+      let k_base = tile_at(kvh, max_seq * d)
+      let v_base = idx_add(idx_const(plane_stride), k_base)
+      let k_base_b = broadcast(reshape(coord(k_base, [1], 0, 1), []), [bk, d])
+      let v_base_b = broadcast(reshape(coord(v_base, [1], 0, 1), []), [bk, d])
+      let d_col = coord(z, [bk, d], 1, 1)
+      let ks_b = broadcast(k_start, [bk])
+      let ke_b = broadcast(k_end, [bk])
+      let false_b = broadcast(lt_i(i_const(1), i_const(0)), [bk])
+
+      var m: Tile[F32] = f_const(F32, f32(-INFINITY))
+      var l: Tile[F32] = f_const(F32, f32(0.0))
+      var acc: Tile[F32] = full([d], f32(0.0))
+      for j in d_range(j_start, j_end) {
+        let k_col = coord(tile_at(j, bk), [bk], 0, 1)
+        let valid = select(ge_i(k_col, ks_b), lt_i(k_col, ke_b), false_b)
+        let safe_k = reshape(select(valid, k_col, broadcast(i_const(0), [bk])), [bk, 1])
+        let off = add_i(mul_i(broadcast(safe_k, [bk, d]), i_const(d)), d_col)
+        let kt = gather(kv_cache, add_i(k_base_b, off)).to(F32)
+        let scores = reduce_sum(q_b * kt, dim = 1)
+        let masked = select(valid, scores, full([bk], f32(-INFINITY)))
+        let m_new = max(m, reduce_max(masked, dim = 0))
+        let p = exp2(masked - m_new, ftz = true)
+        let alpha = exp2(m - m_new, ftz = true)
+        l = l * alpha + reduce_sum(p, dim = 0)
+        let vt = gather(kv_cache, add_i(v_base_b, off)).to(F32)
+        let pw = broadcast(reshape(p, [bk, 1]), [bk, d])
+        acc = acc * alpha + reduce_sum(pw * vt, dim = 0)
+        m = m_new
+      }
+      let o_base = idx_add(tile_at(tok, q_dim), tile_at(qh, d))
+      scatter(o, coord(o_base, [d], 0, 1), div(acc, l).to(BF16))
+    }
+  )
+  prog
+}
+
+# D=512 Split-2x256 Zero-Spill Global Causal GQA Attention (Prefill)
+fn emit_split_prefill_d512(name: String, hq: Int, hkv: Int, max_seq: Int, log2_sc_v: Float) -> TileProg = {
+  let d = 512
+  let half = 256
+  let bk = 8
+  let group = hq / hkv
+  let q_dim = hq * d
+  let plane_stride = hkv * max_seq * d
+  let (prog, _e) = trace5(
+    name,
+    In(BF16, Whole),
+    In(BF16, Whole),
+    Shared(BF16),
+    Scalar(I32),
+    Scalar(I32),
+    (q, kv_cache, o, seq_sc, kv_sc) => {
+      let z = idx_const(0)
+      let tok = block_id(0)
+      let qh = block_id(1)
+      let kvh = idx_div(qh, idx_const(group))
+      let q_pos = add_i(sub_i(scalar(kv_sc), scalar(seq_sc)), idx_as_tile(tok))
+      let k_end = add_i(q_pos, i_const(1))
+      let j_end = idx_of(div_i(add_i(k_end, i_const(bk - 1)), i_const(bk)))
+
+      let q_base = idx_add(tile_at(qh, max_seq * d), tile_at(tok, d))
+      let q0 = gather(q, coord(q_base, [half], 0, 1)).to(F32) * f_const(F32, f32(log2_sc_v))
+      let q1 = gather(q, coord(idx_add(q_base, idx_const(half)), [half], 0, 1))
+        .to(F32) * f_const(F32, f32(log2_sc_v))
+      let q0_b = broadcast(reshape(q0, [1, half]), [bk, half])
+      let q1_b = broadcast(reshape(q1, [1, half]), [bk, half])
+
+      let k_base = tile_at(kvh, max_seq * d)
+      let v_base = idx_add(idx_const(plane_stride), k_base)
+      let k_base_b = broadcast(reshape(coord(k_base, [1], 0, 1), []), [bk, half])
+      let v_base_b = broadcast(reshape(coord(v_base, [1], 0, 1), []), [bk, half])
+      let d_col0 = coord(z, [bk, half], 1, 1)
+      let d_col1 = coord(idx_const(half), [bk, half], 1, 1)
+      let ke_b = broadcast(k_end, [bk])
+
+      var m: Tile[F32] = f_const(F32, f32(-INFINITY))
+      var l: Tile[F32] = f_const(F32, f32(0.0))
+      var acc0: Tile[F32] = full([half], f32(0.0))
+      var acc1: Tile[F32] = full([half], f32(0.0))
+      for j in d_range(z, j_end) {
+        let k_col = coord(tile_at(j, bk), [bk], 0, 1)
+        let valid = lt_i(k_col, ke_b)
+        let safe_k = reshape(select(valid, k_col, broadcast(i_const(0), [bk])), [bk, 1])
+        let row_off = mul_i(broadcast(safe_k, [bk, half]), i_const(d))
+        let off0 = add_i(row_off, d_col0)
+        let off1 = add_i(row_off, d_col1)
+        let s0 = reduce_sum(q0_b * gather(kv_cache, add_i(k_base_b, off0)).to(F32), dim = 1)
+        let scores = s0 + reduce_sum(q1_b * gather(kv_cache, add_i(k_base_b, off1)).to(F32), dim = 1)
+        let masked = select(valid, scores, full([bk], f32(-INFINITY)))
+        let m_new = max(m, reduce_max(masked, dim = 0))
+        let p = exp2(masked - m_new, ftz = true)
+        let alpha = exp2(m - m_new, ftz = true)
+        l = l * alpha + reduce_sum(p, dim = 0)
+        let pw = broadcast(reshape(p, [bk, 1]), [bk, half])
+        acc0 = acc0 * alpha + reduce_sum(pw * gather(kv_cache, add_i(v_base_b, off0)).to(F32), dim = 0)
+        acc1 = acc1 * alpha + reduce_sum(pw * gather(kv_cache, add_i(v_base_b, off1)).to(F32), dim = 0)
+        m = m_new
+      }
+      let o_base = idx_add(tile_at(tok, q_dim), tile_at(qh, d))
+      scatter(o, coord(o_base, [half], 0, 1), div(acc0, l).to(BF16))
+      scatter(o, coord(idx_add(o_base, idx_const(half)), [half], 0, 1), div(acc1, l).to(BF16))
+    }
+  )
+  prog
+}
+
+# D=512 Split-2x256 Zero-Spill Global Causal GQA Attention (Decode, state_driven or scalar)
+fn emit_split_decode_d512(
+  name: String,
+  hq: Int,
+  hkv: Int,
+  max_seq: Int,
+  log2_sc_v: Float,
+  state_driven: Bool
+) -> TileProg = {
+  let d = 512
+  let half = 256
+  let bk = 8
+  let group = hq / hkv
+  let plane_stride = hkv * max_seq * d
+  if state_driven {
+    let (prog, _e) = trace4(
+      name,
+      In(BF16, Whole),
+      In(BF16, Whole),
+      Shared(BF16),
+      In(I32, Whole),
+      (q, kv_cache, o, decode_state) => {
+        let z = idx_const(0)
+        let qh = block_id(0)
+        let kvh = idx_div(qh, idx_const(group))
+        let kv_t = reshape(gather(decode_state, coord(idx_const(2), [1], 0, 1)), [])
+        let j_end = idx_of(div_i(add_i(kv_t, i_const(bk - 1)), i_const(bk)))
+
+        let q_base = tile_at(qh, max_seq * d)
+        let q0 = gather(q, coord(q_base, [half], 0, 1)).to(F32) * f_const(F32, f32(log2_sc_v))
+        let q1 = gather(q, coord(idx_add(q_base, idx_const(half)), [half], 0, 1))
+          .to(F32) * f_const(F32, f32(log2_sc_v))
+        let q0_b = broadcast(reshape(q0, [1, half]), [bk, half])
+        let q1_b = broadcast(reshape(q1, [1, half]), [bk, half])
+
+        let k_base = tile_at(kvh, max_seq * d)
+        let v_base = idx_add(idx_const(plane_stride), k_base)
+        let k_base_b = broadcast(reshape(coord(k_base, [1], 0, 1), []), [bk, half])
+        let v_base_b = broadcast(reshape(coord(v_base, [1], 0, 1), []), [bk, half])
+        let d_col0 = coord(z, [bk, half], 1, 1)
+        let d_col1 = coord(idx_const(half), [bk, half], 1, 1)
+        let ke_b = broadcast(kv_t, [bk])
+
+        var m: Tile[F32] = f_const(F32, f32(-INFINITY))
+        var l: Tile[F32] = f_const(F32, f32(0.0))
+        var acc0: Tile[F32] = full([half], f32(0.0))
+        var acc1: Tile[F32] = full([half], f32(0.0))
+        for j in d_range(z, j_end) {
+          let k_col = coord(tile_at(j, bk), [bk], 0, 1)
+          let valid = lt_i(k_col, ke_b)
+          let safe_k = reshape(select(valid, k_col, broadcast(i_const(0), [bk])), [bk, 1])
+          let row_off = mul_i(broadcast(safe_k, [bk, half]), i_const(d))
+          let off0 = add_i(row_off, d_col0)
+          let off1 = add_i(row_off, d_col1)
+          let s0 = reduce_sum(q0_b * gather(kv_cache, add_i(k_base_b, off0)).to(F32), dim = 1)
+          let scores = s0 + reduce_sum(q1_b * gather(kv_cache, add_i(k_base_b, off1)).to(F32), dim = 1)
+          let masked = select(valid, scores, full([bk], f32(-INFINITY)))
+          let m_new = max(m, reduce_max(masked, dim = 0))
+          let p = exp2(masked - m_new, ftz = true)
+          let alpha = exp2(m - m_new, ftz = true)
+          l = l * alpha + reduce_sum(p, dim = 0)
+          let pw = broadcast(reshape(p, [bk, 1]), [bk, half])
+          acc0 = acc0 * alpha + reduce_sum(pw * gather(kv_cache, add_i(v_base_b, off0)).to(F32), dim = 0)
+          acc1 = acc1 * alpha + reduce_sum(pw * gather(kv_cache, add_i(v_base_b, off1)).to(F32), dim = 0)
+          m = m_new
+        }
+        let o_base = tile_at(qh, d)
+        scatter(o, coord(o_base, [half], 0, 1), div(acc0, l).to(BF16))
+        scatter(o, coord(idx_add(o_base, idx_const(half)), [half], 0, 1), div(acc1, l).to(BF16))
+      }
+    )
+    prog
+  } else {
+    let (prog, _e) = trace4(
+      name,
+      In(BF16, Whole),
+      In(BF16, Whole),
+      Shared(BF16),
+      Scalar(I32),
+      (q, kv_cache, o, kv_sc) => {
+        let z = idx_const(0)
+        let qh = block_id(0)
+        let kvh = idx_div(qh, idx_const(group))
+        let kv_t = scalar(kv_sc)
+        let j_end = idx_of(div_i(add_i(kv_t, i_const(bk - 1)), i_const(bk)))
+
+        let q_base = tile_at(qh, max_seq * d)
+        let q0 = gather(q, coord(q_base, [half], 0, 1)).to(F32) * f_const(F32, f32(log2_sc_v))
+        let q1 = gather(q, coord(idx_add(q_base, idx_const(half)), [half], 0, 1))
+          .to(F32) * f_const(F32, f32(log2_sc_v))
+        let q0_b = broadcast(reshape(q0, [1, half]), [bk, half])
+        let q1_b = broadcast(reshape(q1, [1, half]), [bk, half])
+
+        let k_base = tile_at(kvh, max_seq * d)
+        let v_base = idx_add(idx_const(plane_stride), k_base)
+        let k_base_b = broadcast(reshape(coord(k_base, [1], 0, 1), []), [bk, half])
+        let v_base_b = broadcast(reshape(coord(v_base, [1], 0, 1), []), [bk, half])
+        let d_col0 = coord(z, [bk, half], 1, 1)
+        let d_col1 = coord(idx_const(half), [bk, half], 1, 1)
+        let ke_b = broadcast(kv_t, [bk])
+
+        var m: Tile[F32] = f_const(F32, f32(-INFINITY))
+        var l: Tile[F32] = f_const(F32, f32(0.0))
+        var acc0: Tile[F32] = full([half], f32(0.0))
+        var acc1: Tile[F32] = full([half], f32(0.0))
+        for j in d_range(z, j_end) {
+          let k_col = coord(tile_at(j, bk), [bk], 0, 1)
+          let valid = lt_i(k_col, ke_b)
+          let safe_k = reshape(select(valid, k_col, broadcast(i_const(0), [bk])), [bk, 1])
+          let row_off = mul_i(broadcast(safe_k, [bk, half]), i_const(d))
+          let off0 = add_i(row_off, d_col0)
+          let off1 = add_i(row_off, d_col1)
+          let s0 = reduce_sum(q0_b * gather(kv_cache, add_i(k_base_b, off0)).to(F32), dim = 1)
+          let scores = s0 + reduce_sum(q1_b * gather(kv_cache, add_i(k_base_b, off1)).to(F32), dim = 1)
+          let masked = select(valid, scores, full([bk], f32(-INFINITY)))
+          let m_new = max(m, reduce_max(masked, dim = 0))
+          let p = exp2(masked - m_new, ftz = true)
+          let alpha = exp2(m - m_new, ftz = true)
+          l = l * alpha + reduce_sum(p, dim = 0)
+          let pw = broadcast(reshape(p, [bk, 1]), [bk, half])
+          acc0 = acc0 * alpha + reduce_sum(pw * gather(kv_cache, add_i(v_base_b, off0)).to(F32), dim = 0)
+          acc1 = acc1 * alpha + reduce_sum(pw * gather(kv_cache, add_i(v_base_b, off1)).to(F32), dim = 0)
+          m = m_new
+        }
+        let o_base = tile_at(qh, d)
+        scatter(o, coord(o_base, [half], 0, 1), div(acc0, l).to(BF16))
+        scatter(o, coord(idx_add(o_base, idx_const(half)), [half], 0, 1), div(acc1, l).to(BF16))
+      }
+    )
+    prog
+  }
+}
+
+## Record a validated Causal or Sliding-Window GQA Attention kernel from `spec`.
+pub fn record_attn(spec: AttnSpec) -> Result[OpSpec, String] = {
+  validate_attn_spec(spec)?
+  let max_seq = match spec.kv_storage {
+    Contiguous(ms) -> ms
+    Paged(_) -> return Err("Paged storage not yet implemented")
+  }
+  let log2_sc = attn_log2_scale(spec.head_dim, spec.scale_override)
+  let prog = if spec.head_dim == 512 {
+    if spec.is_decode {
+      emit_split_decode_d512(spec.name, spec.hq, spec.hkv, max_seq, log2_sc, spec.state_driven)
+    } else {
+      emit_split_prefill_d512(spec.name, spec.hq, spec.hkv, max_seq, log2_sc)
+    }
+  } else if spec.head_dim == 256 {
+    if spec.is_decode {
+      emit_gather_decode(spec.name, spec.hq, spec.hkv, 256, max_seq, 16, spec.window, log2_sc, spec.state_driven)
+    } else {
+      emit_gather_prefill_d256(spec.name, spec.hq, spec.hkv, max_seq, spec.window, log2_sc)
+    }
+  } else {
+    if spec.is_decode {
+      emit_gather_decode(spec.name, spec.hq, spec.hkv, spec.head_dim, max_seq, 32, spec.window, log2_sc, spec.state_driven)
+    } else {
+      emit_mma_prefill(spec.name, spec.hq, spec.hkv, spec.head_dim, max_seq, log2_sc)
+    }
+  }
+  Ok(OpSpec { name = spec.name, prog = prog })
+}
+
+test "tileops/attn covers D=64/128/256/512, sliding window sensitivity, and Paged refusal" {
+  let k_win = match record_attn(AttnSpec {
+    name = "a", hq = 8, hkv = 4, head_dim = 256, window = Some(1024), k_eq_v = false,
+    scale_override = Some(1.0), is_decode = true, state_driven = true, kv_storage = Contiguous(1024),
+  }) {
+    Ok(o) -> op_cache_key(o, "sm_90")
+    Err(e) -> panic(e)
+  }
+  let k_nowin = match record_attn(AttnSpec {
+    name = "a", hq = 8, hkv = 4, head_dim = 256, window = None, k_eq_v = false,
+    scale_override = Some(1.0), is_decode = true, state_driven = true, kv_storage = Contiguous(1024),
+  }) {
+    Ok(o) -> op_cache_key(o, "sm_90")
+    Err(e) -> panic(e)
+  }
+  assert k_win != k_nowin
+
+  let op64 = match record_attn(AttnSpec {
+    name = "a64", hq = 14, hkv = 2, head_dim = 64, window = None, k_eq_v = false,
+    scale_override = None, is_decode = false, state_driven = false, kv_storage = Contiguous(2048),
+  }) {
+    Ok(o) -> o
+    Err(e) -> panic(e)
+  }
+  let op512 = match record_attn(AttnSpec {
+    name = "a512", hq = 8, hkv = 1, head_dim = 512, window = None, k_eq_v = true,
+    scale_override = Some(1.0), is_decode = true, state_driven = true, kv_storage = Contiguous(1024),
+  }) {
+    Ok(o) -> o
+    Err(e) -> panic(e)
+  }
+  assert len(bytecode.encode(op64.prog)) > 64 && len(bytecode.encode(op512.prog)) > 64
+
+  # Paged is explicitly reserved for Phase R4 (fail-closed)
+  match record_attn(AttnSpec {
+    name = "paged", hq = 8, hkv = 4, head_dim = 128, window = None, k_eq_v = false,
+    scale_override = None, is_decode = true, state_driven = true, kv_storage = Paged(16),
+  }) {
+    Err(_) -> ()
+    Ok(_) -> { assert false }
+  }
+}

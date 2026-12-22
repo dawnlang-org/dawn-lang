@@ -1,0 +1,382 @@
+# Unified streaming weight loader over single-file and multi-shard Safetensors.
+#
+# Both small single-file checkpoints (e.g. Qwen2.5-0.5B `model.safetensors`)
+# and large multi-shard checkpoints (e.g. Llama-3-8B or Gemma-4-31B via
+# `model.safetensors.index.json`) share the same streaming upload patterns:
+#   - Full unsharded BF16 tensors (norms, biases, single-GPU weights)
+#   - Concatenated 1D pairs (e.g. `[q_norm, k_norm]` packed into one buffer)
+#   - Column-parallel TP slices concatenated along the row axis (QKV / Gate+Up)
+#   - Row-parallel TP slices batched 64 rows at a time to reduce syscall overhead
+#   - Vocab-parallel embedding / LM head shards
+#   - Scalar BF16 metadata tensors (such as Gemma-4 `layer_scalar`)
+#
+# All GPU uploads use `gpu.copy_bytes_from_host` in bounded chunks so host RAM
+# never buffers an entire 60+ GB checkpoint and never boxes BF16 elements.
+
+use std/bytes
+use std/gpu
+use std/gpu.{Gpu, DeviceBuffer}
+use std/io
+use std/io.{Fs}
+use std/map
+use std/narrow.{BF16}
+use json/render
+use json/value.{Json, JBool, JInt, JNum, JStr, JArr, JObj}
+use safetensors/dtype.{BF16 as ST_BF16}
+use safetensors/format.{
+  TensorInfo,
+  TensorData,
+  tensor_byte_len,
+  error_text as st_error_text
+}
+use safetensors/safetensors.{
+  SafeFile,
+  open_file,
+  tensor_info as file_tensor_info,
+  read_tensor_chunk as file_read_tensor_chunk,
+  write_file
+}
+use safetensors/sharded.{
+  ShardedSafe,
+  open_checkpoint,
+  is_sharded,
+  shard_count,
+  shard_names,
+  tensor_names,
+  total_tensor_bytes,
+  tensor_info as sharded_tensor_info,
+  read_tensor_chunk as sharded_read_tensor_chunk
+}
+use tileops/args.{unpack_bf16_scalar}
+
+## Default streaming read/upload chunk size in bytes (16 MiB).
+pub const DEFAULT_STREAM_CHUNK_BYTES: Int = 16777216
+
+## Default number of rows read per `io.read_range` batch when slicing
+## row-parallel TP matrices along the column dimension.
+pub const DEFAULT_ROW_BATCH: Int = 64
+
+## Unified checkpoint weight source abstracting single-file `SafeFile` and
+## multi-shard `ShardedSafe`.
+pub type WeightSource =
+  | SingleSafe(sf: SafeFile)
+  | Sharded(ckpt: ShardedSafe)
+
+fn w_fe(kind: String, msg: String) -> ForeignError =
+  ForeignError { kind = kind, message = msg, cause = None }
+
+## Open a checkpoint directory (`Sharded`, handling both multi-shard
+## `model.safetensors.index.json` and single `model.safetensors`) or a direct
+## `.safetensors` file path (`SingleSafe`).
+pub fn open_weight_source(path_or_dir: String) -> Result[WeightSource, String] !Fs =
+  if io.is_dir(path_or_dir) {
+    match open_checkpoint(path_or_dir) {
+      Ok(ckpt) -> Ok(Sharded(ckpt))
+      Err(e) -> Err(st_error_text(e))
+    }
+  } else {
+    match open_file(path_or_dir) {
+      Ok(sf) -> Ok(SingleSafe(sf))
+      Err(e) -> Err(st_error_text(e))
+    }
+  }
+
+## Look up validated Safetensors metadata for tensor `name`, or `None`.
+pub fn weight_tensor_info(src: WeightSource, name: String) -> Option[TensorInfo] =
+  match src {
+    SingleSafe(sf) -> file_tensor_info(sf, name)
+    Sharded(ckpt) -> sharded_tensor_info(ckpt, name)
+  }
+
+## Return the raw payload byte length of tensor `name`, or an error if absent.
+pub fn weight_tensor_bytes(src: WeightSource, name: String) -> Result[Int, String] =
+  match weight_tensor_info(src, name) {
+    Some(info) -> Ok(tensor_byte_len(info))
+    None -> Err("weight tensor '${name}' not found")
+  }
+
+## Stream a checked byte slice `[byte_offset, byte_offset + byte_len)` of tensor
+## `name` from `src`.
+pub fn weight_read_chunk(
+  src: WeightSource,
+  name: String,
+  byte_offset: Int,
+  byte_len: Int
+) -> Result[Bytes, String] !Fs =
+  match src {
+    SingleSafe(sf) -> match file_read_tensor_chunk(sf, name, byte_offset, byte_len) {
+      Ok(b) -> Ok(b)
+      Err(e) -> Err(st_error_text(e))
+    }
+    Sharded(ckpt) -> match sharded_read_tensor_chunk(ckpt, name, byte_offset, byte_len) {
+      Ok(b) -> Ok(b)
+      Err(e) -> Err(st_error_text(e))
+    }
+  }
+
+## Read a scalar 1-element BF16 tensor (2 bytes, e.g. Gemma-4 `layer_scalar`)
+## and unpack it to a host `Float`.
+pub fn read_bf16_scalar(src: WeightSource, name: String) -> Result[Float, String] !Fs = {
+  let raw = weight_read_chunk(src, name, 0, 2)?
+  Ok(unpack_bf16_scalar(raw))
+}
+
+## Stream a full unsharded BF16 tensor into a newly allocated GPU buffer in
+## 16 MiB chunks, returning `(buffer, total_bytes)`.
+pub fn upload_full_bf16(
+  src: WeightSource,
+  name: String
+) -> Result[(DeviceBuffer[BF16], Int), ForeignError] !Gpu !io = {
+  let total_b = match weight_tensor_bytes(src, name) {
+    Ok(n) -> n
+    Err(e) -> return Err(w_fe("weights.missing", e))
+  }
+  if total_b % 2 != 0 {
+    return Err(w_fe("weights.align", "BF16 tensor '${name}' byte length ${total_b} is odd"))
+  }
+  let buf = gpu.alloc(BF16, total_b / 2)?
+  var off = 0
+  while off < total_b {
+    let rem = total_b - off
+    let take = if rem > DEFAULT_STREAM_CHUNK_BYTES { DEFAULT_STREAM_CHUNK_BYTES } else { rem }
+    let cur_off = off
+    let raw = match io.with_fs_real(() => weight_read_chunk(src, name, cur_off, take)) {
+      Ok(b) -> b
+      Err(e) -> return Err(w_fe("weights.read", e))
+    }
+    gpu.copy_bytes_from_host(buf, off, raw)?
+    off = off + take
+  }
+  Ok((buf, total_b))
+}
+
+## Upload two contiguous BF16 tensors back-to-back into one GPU buffer (for
+## example packing `[q_norm, k_norm]` for fused QK-Norm kernels).
+pub fn upload_pair_bf16(
+  src: WeightSource,
+  name_a: String,
+  name_b: String
+) -> Result[(DeviceBuffer[BF16], Int), ForeignError] !Gpu !io = {
+  let ba = match weight_tensor_bytes(src, name_a) {
+    Ok(n) -> n
+    Err(e) -> return Err(w_fe("weights.missing", e))
+  }
+  let bb = match weight_tensor_bytes(src, name_b) {
+    Ok(n) -> n
+    Err(e) -> return Err(w_fe("weights.missing", e))
+  }
+  let total_b = ba + bb
+  let buf = gpu.alloc(BF16, total_b / 2)?
+  let ra = match io.with_fs_real(() => weight_read_chunk(src, name_a, 0, ba)) {
+    Ok(b) -> b
+    Err(e) -> return Err(w_fe("weights.read", e))
+  }
+  let rb = match io.with_fs_real(() => weight_read_chunk(src, name_b, 0, bb)) {
+    Ok(b) -> b
+    Err(e) -> return Err(w_fe("weights.read", e))
+  }
+  gpu.copy_bytes_from_host(buf, 0, ra)?
+  gpu.copy_bytes_from_host(buf, ba, rb)?
+  Ok((buf, total_b))
+}
+
+## Upload rank's column-parallel slice (`1 / tp` of each tensor's outer rows)
+## across `names`, concatenated contiguously into one GPU BF16 buffer (used for
+## fused QKV and Gate+Up projections).
+pub fn upload_col_parallel_concat(
+  src: WeightSource,
+  names: List[String],
+  tp: Int,
+  rank: Int
+) -> Result[(DeviceBuffer[BF16], Int), ForeignError] !Gpu !io = {
+  if tp <= 0 || rank < 0 || rank >= tp {
+    return Err(w_fe("weights.tp", "invalid rank ${rank} for tp ${tp}"))
+  }
+  var total_b = 0
+  for name in names {
+    let tb = match weight_tensor_bytes(src, name) {
+      Ok(n) -> n
+      Err(e) -> return Err(w_fe("weights.missing", e))
+    }
+    if tb % tp != 0 {
+      return Err(w_fe("weights.shard", "tensor '${name}' bytes ${tb} not divisible by tp=${tp}"))
+    }
+    total_b = total_b + tb / tp
+  }
+  let buf = gpu.alloc(BF16, total_b / 2)?
+  var dst_off = 0
+  for name in names {
+    let tb = match weight_tensor_bytes(src, name) {
+      Ok(n) -> n
+      Err(e) -> return Err(w_fe("weights.missing", e))
+    }
+    let shard_b = tb / tp
+    let base_off = rank * shard_b
+    var loc_off = 0
+    while loc_off < shard_b {
+      let rem = shard_b - loc_off
+      let take = if rem > DEFAULT_STREAM_CHUNK_BYTES { DEFAULT_STREAM_CHUNK_BYTES } else { rem }
+      let read_off = base_off + loc_off
+      let raw = match io.with_fs_real(() => weight_read_chunk(src, name, read_off, take)) {
+        Ok(b) -> b
+        Err(e) -> return Err(w_fe("weights.col_read", e))
+      }
+      gpu.copy_bytes_from_host(buf, dst_off + loc_off, raw)?
+      loc_off = loc_off + take
+    }
+    dst_off = dst_off + shard_b
+  }
+  Ok((buf, total_b))
+}
+
+## Upload rank's row-parallel slice (`[rows, cols_full / tp]`) of a 2D BF16
+## matrix `[rows, cols_full]`, reading 64 full rows per disk batch and slicing
+## rank's column range in host memory before zero-boxing HtoD copy.
+pub fn upload_row_parallel_batched(
+  src: WeightSource,
+  name: String,
+  rows: Int,
+  cols_full: Int,
+  tp: Int,
+  rank: Int
+) -> Result[(DeviceBuffer[BF16], Int), ForeignError] !Gpu !io = {
+  if tp <= 0 || rank < 0 || rank >= tp || cols_full % tp != 0 {
+    return Err(w_fe("weights.row_tp", "invalid row-parallel shape cols=${cols_full} tp=${tp} rank=${rank}"))
+  }
+  if tp == 1 {
+    return upload_full_bf16(src, name)
+  }
+  let cols_loc = cols_full / tp
+  let row_bytes_full = cols_full * 2
+  let row_bytes_loc = cols_loc * 2
+  let col_byte_off = rank * row_bytes_loc
+  let total_b = rows * row_bytes_loc
+  let buf = gpu.alloc(BF16, rows * cols_loc)?
+  var r = 0
+  while r < rows {
+    let rem_r = rows - r
+    let take_r = if rem_r > DEFAULT_ROW_BATCH { DEFAULT_ROW_BATCH } else { rem_r }
+    let byte_off = r * row_bytes_full
+    let byte_len = take_r * row_bytes_full
+    let chunk = match io.with_fs_real(() => weight_read_chunk(src, name, byte_off, byte_len)) {
+      Ok(b) -> b
+      Err(e) -> return Err(w_fe("weights.row_batch", e))
+    }
+    var acc = bytes.buf()
+    var i = 0
+    while i < take_r {
+      let s0 = i * row_bytes_full + col_byte_off
+      acc = bytes.put_bytes(acc, bytes.slice(chunk, s0, s0 + row_bytes_loc))
+      i = i + 1
+    }
+    gpu.copy_bytes_from_host(buf, r * row_bytes_loc, bytes.freeze(acc))?
+    r = r + take_r
+  }
+  Ok((buf, total_b))
+}
+
+## Upload rank's vocab-parallel embedding or LM head shard (`1 / tp` of the
+## vocabulary rows).
+pub fn upload_vocab_shard(
+  src: WeightSource,
+  name: String,
+  tp: Int,
+  rank: Int
+) -> Result[(DeviceBuffer[BF16], Int), ForeignError] !Gpu !io =
+  upload_col_parallel_concat(src, [name], tp, rank)
+
+## Open any single-file or multi-shard HuggingFace Safetensors checkpoint under
+## `model_dir` (header-only), validate every shard header and indexed tensor,
+## probe 64 bytes from the first and last tensors, and return JSON telemetry.
+pub fn run_sharded_audit(model_dir: String) -> Result[String, String] !io = {
+  let t0 = io.with_clock_real(() => io.now())
+  let ckpt = match io.with_fs_real(() => open_checkpoint(model_dir)) {
+    Ok(c) -> c
+    Err(e) -> return Err("open_checkpoint(${model_dir}): " ++ st_error_text(e))
+  }
+  let t1 = io.with_clock_real(() => io.now())
+  let open_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0
+  let names = tensor_names(ckpt)
+  let total_b = total_tensor_bytes(ckpt)
+
+  var probe_ok = true
+  if len(names) > 0 {
+    let first_name = names[0]
+    let last_name = names[len(names) - 1]
+    for pname in [first_name, last_name] {
+      match sharded_tensor_info(ckpt, pname) {
+        Some(info) -> {
+          let blen = info.data_end - info.data_start
+          let want = if blen < 64 { blen } else { 64 }
+          match io.with_fs_real(() => sharded_read_tensor_chunk(ckpt, pname, 0, want)) {
+            Ok(b) -> { if len(b) != want { probe_ok = false } }
+            Err(_) -> { probe_ok = false }
+          }
+        }
+        None -> { probe_ok = false }
+      }
+    }
+  }
+
+  var shard_j: List[Json] = []
+  for s in shard_names(ckpt) { shard_j = shard_j ++ [JStr(s)] }
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "mode", JStr("sharded-audit"))
+  m = map.insert(m, "model_dir", JStr(model_dir))
+  m = map.insert(m, "is_sharded", JBool(is_sharded(ckpt)))
+  m = map.insert(m, "shard_count", JInt(shard_count(ckpt)))
+  m = map.insert(m, "shards", JArr(shard_j))
+  m = map.insert(m, "tensor_count", JInt(len(names)))
+  m = map.insert(m, "total_tensor_bytes", JInt(total_b))
+  m = map.insert(m, "open_ms", JNum(open_ms))
+  m = map.insert(m, "probe_ok", JBool(probe_ok))
+  Ok(render.render(JObj(m)))
+}
+
+test "WeightSource opens single-file and directory checkpoints and unpacks BF16 scalar without GPU" {
+  let tmp_dir = match io.with_fs_real(() => io.temp_dir("/tmp", "dawn_r1_w_")) {
+    Ok(d) -> d
+    Err(e) -> panic(e.message)
+  }
+  let st_path = tmp_dir ++ "/model.safetensors"
+  # Encode scalar BF16 1.0 = 0x3F80 (little-endian: 0x80, 0x3F) and 2x2 BF16 tensor
+  var sb = bytes.buf()
+  sb = bytes.put(sb, 0x80)
+  sb = bytes.put(sb, 0x3F)
+  var mb = bytes.buf()
+  var i = 0
+  while i < 8 {
+    mb = bytes.put(mb, i + 1)
+    i = i + 1
+  }
+  let tensors = [
+    TensorData { name = "layer_scalar", dtype = ST_BF16, shape = [1], data = bytes.freeze(sb) },
+    TensorData { name = "w", dtype = ST_BF16, shape = [2, 2], data = bytes.freeze(mb) },
+  ]
+  match io.with_fs_real(() => write_file(st_path, tensors, map.empty())) {
+    Ok(_) -> ()
+    Err(e) -> panic(st_error_text(e))
+  }
+  let s_file = match io.with_fs_real(() => open_weight_source(st_path)) {
+    Ok(s) -> s
+    Err(e) -> panic(e)
+  }
+  let s_dir = match io.with_fs_real(() => open_weight_source(tmp_dir)) {
+    Ok(s) -> s
+    Err(e) -> panic(e)
+  }
+  assert weight_tensor_bytes(s_file, "w") == Ok(8)
+  assert weight_tensor_bytes(s_dir, "w") == Ok(8)
+  assert match weight_tensor_bytes(s_dir, "missing") { Err(_) -> true, Ok(_) -> false }
+  let sc1 = match io.with_fs_real(() => read_bf16_scalar(s_file, "layer_scalar")) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  let sc2 = match io.with_fs_real(() => read_bf16_scalar(s_dir, "layer_scalar")) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  assert sc1 == 1.0 && sc2 == 1.0
+  let _ = io.with_fs_real(() => io.delete(st_path))
+  let _ = io.with_fs_real(() => io.delete(tmp_dir))
+}

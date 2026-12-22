@@ -1,0 +1,955 @@
+# Pure Dawn GPU fine-tuning orchestrator (Stage F2) for Qwen2.5-0.5B-Instruct.
+#
+# Why fine-tune top 2 Transformer layers (layers 22..23) + final_norm + untied
+# lm_head with frozen prefix (layers 0..21 + embed_tokens):
+# Updating the top 2 full Transformer blocks exercises every real Dawn Tile IR
+# training operator family end to end on official weights without Python,
+# PyTorch Autograd, or cuBLAS: Prefill Forward (with base-2 LSE), N9 Online
+# Cross-Entropy Loss, N13a Cross-Entropy / Linear / SwiGLU / RMSNorm Backward,
+# N13b zero-atomic Causal 7:1 GQA FlashAttention-2 Backward, inverse RoPE, and
+# N15 Fused Mixed-Precision AdamW (FP32 master + m + v -> in-place BF16 weight),
+# while keeping total FP32 optimizer state to 2.66 GB across 165.96M parameters.
+
+use std/bytes
+use std/int/i32.{I32}
+use std/gpu
+use std/gpu.{Gpu, DeviceBuffer, LaunchArg, Word, buffer_arg, scalar_arg, erase}
+use std/io
+use std/math
+use std/narrow.{BF16, F32, f32}
+use llm/config.{ModelConfig, kv_dim}
+use kernels.{PREFILL_BM, PREFILL_BN, SWIGLU_TILE, ceil_div}
+use engine.{GpuModelWeights, GpuWorkspace, GpuLayerWeights}
+use train_kernels.{TRAIN_ATTN_B, CE_TILE, ADAMW_TILE, BIAS_BWD_BN}
+
+## Hyperparameters for deterministic Stage F2 Mixed-Precision AdamW fine-tuning.
+pub type TrainConfig = {
+  steps: Int,
+  lr: Float,
+  beta1: Float,
+  beta2: Float,
+  eps: Float,
+  weight_decay: Float,
+  first_train_layer: Int,
+}
+
+## Default Stage F2 fine-tuning hyperparameters (10 steps, top 2 layers, lr = 1e-4).
+pub fn default_train_config(steps: Int = 10) -> TrainConfig =
+  TrainConfig {
+    steps = steps,
+    lr = 0.0001,
+    beta1 = 0.9,
+    beta2 = 0.999,
+    eps = 0.00000001,
+    weight_decay = 0.01,
+    first_train_layer = 22,
+  }
+
+## One trainable BF16 weight paired with its FP32 master copy, AdamW moments, and F32 gradient.
+pub type TrainParam = {
+  name: String,
+  weight: DeviceBuffer[BF16],
+  master: DeviceBuffer[F32],
+  m: DeviceBuffer[F32],
+  v: DeviceBuffer[F32],
+  grad: DeviceBuffer[F32],
+  n_elems: Int,
+}
+
+## Trainable parameter bundle for one Qwen2 Transformer layer (7 tensors).
+pub type TrainLayerParams = {
+  layer_idx: Int,
+  input_norm: TrainParam,
+  qkv_w: TrainParam,
+  qkv_b: TrainParam,
+  o_w: TrainParam,
+  post_norm: TrainParam,
+  gate_up_w: TrainParam,
+  down_w: TrainParam,
+}
+
+## Saved forward activations for one trainable Transformer layer.
+pub type TrainLayerActs = {
+  h_in: DeviceBuffer[BF16],
+  norm1: DeviceBuffer[BF16],
+  q_rot: DeviceBuffer[BF16],
+  kv_cache: DeviceBuffer[BF16],
+  lse_d: DeviceBuffer[F32],
+  attn_out: DeviceBuffer[BF16],
+  h_mid: DeviceBuffer[BF16],
+  norm2: DeviceBuffer[BF16],
+  gate_up: DeviceBuffer[BF16],
+  mlp_mid: DeviceBuffer[BF16],
+}
+
+## Complete device state for Stage F2 training (optimizer state, saved acts, backward scratch).
+pub type TrainState = {
+  max_seq: Int,
+  first_layer: Int,
+  layers: List[TrainLayerParams],
+  acts: List[TrainLayerActs],
+  final_norm: TrainParam,
+  lm_head: TrainParam,
+  final_h_in: DeviceBuffer[BF16],
+  final_norm_out: DeviceBuffer[BF16],
+  logits_f32: DeviceBuffer[F32],
+  dlogits_bf16: DeviceBuffer[BF16],
+  losses_f32: DeviceBuffer[F32],
+  row_lse_f32: DeviceBuffer[F32],
+  labels_i32: DeviceBuffer[I32],
+  hparams_f32: DeviceBuffer[F32],
+  dh: DeviceBuffer[BF16],
+  dh_mid: DeviceBuffer[BF16],
+  dh_tmp: DeviceBuffer[BF16],
+  dnorm: DeviceBuffer[BF16],
+  dmlp_mid: DeviceBuffer[BF16],
+  dgate_up: DeviceBuffer[BF16],
+  dattn_out: DeviceBuffer[BF16],
+  dq_rot: DeviceBuffer[BF16],
+  dkv_cache: DeviceBuffer[BF16],
+  dqkv_lin: DeviceBuffer[BF16],
+  trainable_params: Int,
+}
+
+## Per-step telemetry recorded during Stage F2 GPU training.
+pub type TrainStepMetrics = {
+  step: Int,
+  loss: Float,
+  host_ms: Float,
+  gpu_ms: Float,
+  tokens_per_s: Float,
+}
+
+## Shifted causal-LM training inputs and masked labels (`-100` on prompt prefix).
+pub type ShiftedSample = {
+  input_ids: List[Int],
+  labels: List[Int],
+  n_valid: Int,
+}
+
+## Build standard causal-LM shifted `(input_ids, labels)` where prompt tokens
+## before `prompt_len` are masked with `-100` and assistant targets (plus EOS)
+## are scored.
+pub fn build_shifted_sample(full_ids: List[Int], prompt_len: Int) -> Result[ShiftedSample, String] = {
+  let total = len(full_ids)
+  if total < 2 {
+    return Err("training sequence too short: ${total}")
+  }
+  if prompt_len < 1 || prompt_len >= total {
+    return Err("invalid prompt_len ${prompt_len} for full sequence length ${total}")
+  }
+  let seq_len = total - 1
+  var input_ids: List[Int] = []
+  var labels: List[Int] = []
+  var n_valid = 0
+  var i = 0
+  while i < seq_len {
+    input_ids = input_ids ++ [full_ids[i]]
+    let tgt_pos = i + 1
+    if tgt_pos >= prompt_len {
+      labels = labels ++ [full_ids[tgt_pos]]
+      n_valid = n_valid + 1
+    } else {
+      labels = labels ++ [-100]
+    }
+    i = i + 1
+  }
+  Ok(ShiftedSample { input_ids = input_ids, labels = labels, n_valid = n_valid })
+}
+
+## Compute the 7-element AdamW hyperparameter vector `[lr, beta1, beta2, eps, wd, inv_bc1, inv_bc2]`
+## for 1-based optimizer step `t`.
+pub fn adamw_hparams_vec(tc: TrainConfig, step_1based: Int) -> List[Float] = {
+  let tf = to_float(step_1based)
+  let inv_bc1 = 1.0 / (1.0 - math.pow(tc.beta1, tf))
+  let inv_bc2 = 1.0 / (1.0 - math.pow(tc.beta2, tf))
+  [tc.lr, tc.beta1, tc.beta2, tc.eps, tc.weight_decay, inv_bc1, inv_bc2]
+}
+
+fn i32_arg(v: Int) -> LaunchArg = Word("i32", v & 0xFFFFFFFF)
+fn f32_arg(v: Float) -> LaunchArg = erase(scalar_arg(f32(v)))
+fn buf_arg[D](b: DeviceBuffer[D]) -> LaunchArg = erase(buffer_arg(b))
+
+fn gpu_err(ctx: String, e: ForeignError) -> String =
+  "${ctx}: ${e.kind}: ${e.message}"
+
+fn launch_checked(name: String, gx: Int, args: List[LaunchArg], gy: Int = 1) -> Result[Unit, String] !Gpu =
+  match gpu.launch(name, gx, args, gy = gy) {
+    Ok(_) -> Ok(())
+    Err(e) -> Err(gpu_err("gpu.launch(${name})", e))
+  }
+
+fn read_f32_vec(buf: DeviceBuffer[F32], n: Int) -> Result[List[Float], String] !io = {
+  let raw = match gpu.copy_bytes_to_host(buf, 0, n * 4) {
+    Ok(b) -> b
+    Err(e) -> return Err(gpu_err("copy_bytes_to_host(f32 vec)", e))
+  }
+  Ok(bytes.unpack_floats(raw, 4))
+}
+
+fn dump_f32_buf(buf: DeviceBuffer[F32], n_elems: Int, path: String) -> Result[Unit, String] !io = {
+  let raw = match gpu.copy_bytes_to_host(buf, 0, n_elems * 4) {
+    Ok(b) -> b
+    Err(e) -> return Err(gpu_err("copy_bytes_to_host(${path})", e))
+  }
+  match io.with_fs_real(() => io.write_bytes(path, raw)) {
+    Ok(_) -> Ok(())
+    Err(e) -> Err("write_bytes(${path}): " ++ e.message)
+  }
+}
+
+fn init_train_param(
+  name: String,
+  weight: DeviceBuffer[BF16],
+  n_elems: Int
+) -> Result[TrainParam, String] !Gpu = {
+  if n_elems % ADAMW_TILE != 0 {
+    return Err("trainable param '${name}' length ${n_elems} is not a multiple of ${ADAMW_TILE}")
+  }
+  let master = match gpu.alloc(F32, n_elems) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc master ${name}", e)) } }
+  let m_buf = match gpu.alloc(F32, n_elems) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc m ${name}", e)) } }
+  let v_buf = match gpu.alloc(F32, n_elems) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc v ${name}", e)) } }
+  let grad = match gpu.alloc(F32, n_elems) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc grad ${name}", e)) } }
+
+  let gx = n_elems / ADAMW_TILE
+  launch_checked("bf16_to_f32", gx, [buf_arg(weight), buf_arg(master)])?
+  launch_checked("zero_f32", gx, [buf_arg(m_buf), i32_arg(0)])?
+  launch_checked("zero_f32", gx, [buf_arg(v_buf), i32_arg(0)])?
+  launch_checked("zero_f32", gx, [buf_arg(grad), i32_arg(0)])?
+
+  Ok(TrainParam {
+    name = name,
+    weight = weight,
+    master = master,
+    m = m_buf,
+    v = v_buf,
+    grad = grad,
+    n_elems = n_elems,
+  })
+}
+
+fn free_train_param(p: TrainParam) -> Unit !Gpu = {
+  let _ = gpu.free(p.master)
+  let _ = gpu.free(p.m)
+  let _ = gpu.free(p.v)
+  let _ = gpu.free(p.grad)
+}
+
+fn alloc_layer_acts(cfg: ModelConfig, max_seq: Int) -> Result[TrainLayerActs, String] !Gpu = {
+  let h = cfg.hidden_size
+  let ff = cfg.intermediate_size
+  let hq = cfg.num_attention_heads
+  let hkv = cfg.num_key_value_heads
+  let d = cfg.head_dim
+
+  let h_in = match gpu.alloc(BF16, max_seq * h) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc act h_in", e)) } }
+  let norm1 = match gpu.alloc(BF16, max_seq * h) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc act norm1", e)) } }
+  let q_rot = match gpu.alloc(BF16, hq * max_seq * d) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc act q_rot", e)) } }
+  let kv_cache = match gpu.alloc(BF16, 2 * hkv * max_seq * d) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc act kv_cache", e)) } }
+  let lse_d = match gpu.alloc(F32, 2 * hq * max_seq) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc act lse_d", e)) } }
+  let attn_out = match gpu.alloc(BF16, max_seq * h) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc act attn_out", e)) } }
+  let h_mid = match gpu.alloc(BF16, max_seq * h) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc act h_mid", e)) } }
+  let norm2 = match gpu.alloc(BF16, max_seq * h) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc act norm2", e)) } }
+  let gate_up = match gpu.alloc(BF16, max_seq * 2 * ff) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc act gate_up", e)) } }
+  let mlp_mid = match gpu.alloc(BF16, max_seq * ff) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc act mlp_mid", e)) } }
+
+  Ok(TrainLayerActs {
+    h_in = h_in,
+    norm1 = norm1,
+    q_rot = q_rot,
+    kv_cache = kv_cache,
+    lse_d = lse_d,
+    attn_out = attn_out,
+    h_mid = h_mid,
+    norm2 = norm2,
+    gate_up = gate_up,
+    mlp_mid = mlp_mid,
+  })
+}
+
+fn free_layer_acts(a: TrainLayerActs) -> Unit !Gpu = {
+  let _ = gpu.free(a.h_in)
+  let _ = gpu.free(a.norm1)
+  let _ = gpu.free(a.q_rot)
+  let _ = gpu.free(a.kv_cache)
+  let _ = gpu.free(a.lse_d)
+  let _ = gpu.free(a.attn_out)
+  let _ = gpu.free(a.h_mid)
+  let _ = gpu.free(a.norm2)
+  let _ = gpu.free(a.gate_up)
+  let _ = gpu.free(a.mlp_mid)
+}
+
+## Allocate FP32 optimizer state, saved layer activations, and backward scratchpads
+## for training `layers[tc.first_train_layer .. num_hidden_layers - 1]` plus `final_norm`
+## and untied `lm_head`.
+pub fn alloc_train_state(
+  w: GpuModelWeights,
+  max_seq: Int,
+  tc: TrainConfig
+) -> Result[TrainState, String] !Gpu = {
+  let cfg = w.config
+  if not w.lm_head_owned {
+    return Err("alloc_train_state requires upload_weights(..., untie_lm_head = true)")
+  }
+  if tc.first_train_layer < 1 || tc.first_train_layer >= cfg.num_hidden_layers {
+    return Err("first_train_layer ${tc.first_train_layer} out of range [1, ${cfg.num_hidden_layers - 1}]")
+  }
+  let h = cfg.hidden_size
+  let k_dim = kv_dim(cfg)
+  let qkv_dim = h + 2 * k_dim
+  let ff = cfg.intermediate_size
+  let hq = cfg.num_attention_heads
+  let hkv = cfg.num_key_value_heads
+  let d = cfg.head_dim
+
+  var t_layers: List[TrainLayerParams] = []
+  var acts: List[TrainLayerActs] = []
+  var total_params = 0
+  var l = tc.first_train_layer
+  while l < cfg.num_hidden_layers {
+    let lw: GpuLayerWeights = w.layers[l]
+    let p_in = init_train_param("l${l}_input_norm", lw.input_norm, h)?
+    let p_qkv_w = init_train_param("l${l}_qkv_proj", lw.qkv_weight, qkv_dim * h)?
+    let p_qkv_b = init_train_param("l${l}_qkv_bias", lw.qkv_bias, qkv_dim)?
+    let p_ow = init_train_param("l${l}_o_proj", lw.o_weight, h * h)?
+    let p_post = init_train_param("l${l}_post_norm", lw.post_norm, h)?
+    let p_gu = init_train_param("l${l}_gate_up_proj", lw.gate_up_weight, 2 * ff * h)?
+    let p_dw = init_train_param("l${l}_down_proj", lw.down_weight, h * ff)?
+    total_params = total_params + h + qkv_dim * h + qkv_dim + h * h + h + 2 * ff * h + h * ff
+    t_layers = t_layers ++ [TrainLayerParams {
+      layer_idx = l,
+      input_norm = p_in,
+      qkv_w = p_qkv_w,
+      qkv_b = p_qkv_b,
+      o_w = p_ow,
+      post_norm = p_post,
+      gate_up_w = p_gu,
+      down_w = p_dw,
+    }]
+    acts = acts ++ [alloc_layer_acts(cfg, max_seq)?]
+    l = l + 1
+  }
+
+  let p_fn = init_train_param("final_norm", w.final_norm, h)?
+  let p_lm = init_train_param("lm_head", w.lm_head, cfg.vocab_size * h)?
+  total_params = total_params + h + cfg.vocab_size * h
+
+  let final_h_in = match gpu.alloc(BF16, max_seq * h) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc final_h_in", e)) } }
+  let final_norm_out = match gpu.alloc(BF16, max_seq * h) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc final_norm_out", e)) } }
+  let logits_f32 = match gpu.alloc(F32, max_seq * cfg.vocab_size) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc logits_f32", e)) } }
+  let dlogits_bf16 = match gpu.alloc(BF16, max_seq * cfg.vocab_size) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc dlogits_bf16", e)) } }
+  let losses_f32 = match gpu.alloc(F32, max_seq) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc losses_f32", e)) } }
+  let row_lse_f32 = match gpu.alloc(F32, max_seq) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc row_lse_f32", e)) } }
+  let labels_i32 = match gpu.alloc(I32, max_seq) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc labels_i32", e)) } }
+  let hparams_f32 = match gpu.alloc(F32, 7) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc hparams_f32", e)) } }
+
+  let dh = match gpu.alloc(BF16, max_seq * h) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc dh", e)) } }
+  let dh_mid = match gpu.alloc(BF16, max_seq * h) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc dh_mid", e)) } }
+  let dh_tmp = match gpu.alloc(BF16, max_seq * h) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc dh_tmp", e)) } }
+  let dnorm = match gpu.alloc(BF16, max_seq * h) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc dnorm", e)) } }
+  let dmlp_mid = match gpu.alloc(BF16, max_seq * ff) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc dmlp_mid", e)) } }
+  let dgate_up = match gpu.alloc(BF16, max_seq * 2 * ff) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc dgate_up", e)) } }
+  let dattn_out = match gpu.alloc(BF16, max_seq * h) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc dattn_out", e)) } }
+  let dq_rot = match gpu.alloc(BF16, hq * max_seq * d) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc dq_rot", e)) } }
+  let dkv_cache = match gpu.alloc(BF16, 2 * hkv * max_seq * d) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc dkv_cache", e)) } }
+  let dqkv_lin = match gpu.alloc(BF16, max_seq * qkv_dim) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc dqkv_lin", e)) } }
+
+  Ok(TrainState {
+    max_seq = max_seq,
+    first_layer = tc.first_train_layer,
+    layers = t_layers,
+    acts = acts,
+    final_norm = p_fn,
+    lm_head = p_lm,
+    final_h_in = final_h_in,
+    final_norm_out = final_norm_out,
+    logits_f32 = logits_f32,
+    dlogits_bf16 = dlogits_bf16,
+    losses_f32 = losses_f32,
+    row_lse_f32 = row_lse_f32,
+    labels_i32 = labels_i32,
+    hparams_f32 = hparams_f32,
+    dh = dh,
+    dh_mid = dh_mid,
+    dh_tmp = dh_tmp,
+    dnorm = dnorm,
+    dmlp_mid = dmlp_mid,
+    dgate_up = dgate_up,
+    dattn_out = dattn_out,
+    dq_rot = dq_rot,
+    dkv_cache = dkv_cache,
+    dqkv_lin = dqkv_lin,
+    trainable_params = total_params,
+  })
+}
+
+## Free all optimizer state, saved activation buffers, and backward scratchpads.
+pub fn free_train_state(ts: TrainState) -> Unit !Gpu = {
+  for lp in ts.layers {
+    free_train_param(lp.input_norm)
+    free_train_param(lp.qkv_w)
+    free_train_param(lp.qkv_b)
+    free_train_param(lp.o_w)
+    free_train_param(lp.post_norm)
+    free_train_param(lp.gate_up_w)
+    free_train_param(lp.down_w)
+  }
+  for a in ts.acts {
+    free_layer_acts(a)
+  }
+  free_train_param(ts.final_norm)
+  free_train_param(ts.lm_head)
+  let _ = gpu.free(ts.final_h_in)
+  let _ = gpu.free(ts.final_norm_out)
+  let _ = gpu.free(ts.logits_f32)
+  let _ = gpu.free(ts.dlogits_bf16)
+  let _ = gpu.free(ts.losses_f32)
+  let _ = gpu.free(ts.row_lse_f32)
+  let _ = gpu.free(ts.labels_i32)
+  let _ = gpu.free(ts.hparams_f32)
+  let _ = gpu.free(ts.dh)
+  let _ = gpu.free(ts.dh_mid)
+  let _ = gpu.free(ts.dh_tmp)
+  let _ = gpu.free(ts.dnorm)
+  let _ = gpu.free(ts.dmlp_mid)
+  let _ = gpu.free(ts.dgate_up)
+  let _ = gpu.free(ts.dattn_out)
+  let _ = gpu.free(ts.dq_rot)
+  let _ = gpu.free(ts.dkv_cache)
+  let _ = gpu.free(ts.dqkv_lin)
+}
+
+fn train_forward_kernels(
+  w: GpuModelWeights,
+  ws: GpuWorkspace,
+  ts: TrainState,
+  seq_len: Int
+) -> Result[Unit, String] !Gpu = {
+  let cfg = w.config
+  let h = cfg.hidden_size
+  let k_dim = kv_dim(cfg)
+  let qkv_dim = h + 2 * k_dim
+  let ff = cfg.intermediate_size
+  let eps_arg = f32_arg(cfg.rms_norm_eps)
+  let m_tiles = ceil_div(seq_len, PREFILL_BM)
+  let q_blks = ceil_div(seq_len, TRAIN_ATTN_B)
+  let rope_heads = cfg.num_attention_heads + cfg.num_key_value_heads
+
+  launch_checked(
+    "embed_gather",
+    seq_len,
+    [buf_arg(w.embed_tokens), buf_arg(ws.token_ids), buf_arg(ws.h0), i32_arg(seq_len)],
+    gy = h / 128
+  )?
+  launch_checked(
+    "rmsnorm_bf16",
+    seq_len,
+    [buf_arg(ws.h0), buf_arg(w.layers[0].input_norm), buf_arg(ws.norm), eps_arg]
+  )?
+
+  # Frozen prefix layers 0 .. first_layer - 1
+  var l = 0
+  while l < ts.first_layer {
+    let lw = w.layers[l]
+    let kv = ws.kv_caches[l]
+
+    launch_checked(
+      "linear_prefill_bias",
+      ceil_div(qkv_dim, PREFILL_BN),
+      [buf_arg(ws.norm), buf_arg(lw.qkv_weight), buf_arg(lw.qkv_bias), buf_arg(ws.qkv_lin), i32_arg(seq_len), i32_arg(qkv_dim)],
+      gy = m_tiles
+    )?
+    launch_checked(
+      "rope_qkv_append",
+      seq_len,
+      [buf_arg(ws.qkv_lin), buf_arg(ws.cos_tbl), buf_arg(ws.sin_tbl), buf_arg(ws.q_rot), buf_arg(kv), i32_arg(0)],
+      gy = rope_heads
+    )?
+    launch_checked(
+      "gqa_attn_prefill",
+      q_blks,
+      [buf_arg(ws.q_rot), buf_arg(kv), buf_arg(ws.attn_out), i32_arg(seq_len), i32_arg(seq_len)],
+      gy = cfg.num_attention_heads
+    )?
+    launch_checked(
+      "linear_prefill_nobias",
+      ceil_div(h, PREFILL_BN),
+      [buf_arg(ws.attn_out), buf_arg(lw.o_weight), buf_arg(ws.proj_out), i32_arg(seq_len), i32_arg(h), i32_arg(h)],
+      gy = m_tiles
+    )?
+    launch_checked(
+      "fused_res_rmsnorm_bf16",
+      seq_len,
+      [buf_arg(ws.proj_out), buf_arg(ws.h0), buf_arg(lw.post_norm), buf_arg(ws.h1), buf_arg(ws.norm), eps_arg]
+    )?
+    launch_checked(
+      "linear_prefill_nobias",
+      ceil_div(2 * ff, PREFILL_BN),
+      [buf_arg(ws.norm), buf_arg(lw.gate_up_weight), buf_arg(ws.gate_up), i32_arg(seq_len), i32_arg(2 * ff), i32_arg(h)],
+      gy = m_tiles
+    )?
+    launch_checked(
+      "swiglu_packed_bf16",
+      ff / SWIGLU_TILE,
+      [buf_arg(ws.gate_up), buf_arg(ws.mlp_mid), i32_arg(seq_len), i32_arg(ff)],
+      gy = seq_len
+    )?
+    launch_checked(
+      "linear_prefill_nobias",
+      ceil_div(h, PREFILL_BN),
+      [buf_arg(ws.mlp_mid), buf_arg(lw.down_weight), buf_arg(ws.proj_out), i32_arg(seq_len), i32_arg(h), i32_arg(ff)],
+      gy = m_tiles
+    )?
+    let next_res = if l + 1 == ts.first_layer { ts.acts[0].h_in } else { ws.h0 }
+    let next_norm = if l + 1 == ts.first_layer { ts.acts[0].norm1 } else { ws.norm }
+    launch_checked(
+      "fused_res_rmsnorm_bf16",
+      seq_len,
+      [buf_arg(ws.proj_out), buf_arg(ws.h1), buf_arg(w.layers[l + 1].input_norm), buf_arg(next_res), buf_arg(next_norm), eps_arg]
+    )?
+    l = l + 1
+  }
+
+  # Trainable suffix layers first_layer .. num_hidden_layers - 1 (saving activations + base-2 LSE)
+  let n_train = len(ts.layers)
+  var tl = 0
+  while tl < n_train {
+    let layer_idx = ts.first_layer + tl
+    let lw = w.layers[layer_idx]
+    let act = ts.acts[tl]
+
+    launch_checked(
+      "linear_prefill_bias",
+      ceil_div(qkv_dim, PREFILL_BN),
+      [buf_arg(act.norm1), buf_arg(lw.qkv_weight), buf_arg(lw.qkv_bias), buf_arg(ws.qkv_lin), i32_arg(seq_len), i32_arg(qkv_dim)],
+      gy = m_tiles
+    )?
+    launch_checked(
+      "rope_qkv_append",
+      seq_len,
+      [buf_arg(ws.qkv_lin), buf_arg(ws.cos_tbl), buf_arg(ws.sin_tbl), buf_arg(act.q_rot), buf_arg(act.kv_cache), i32_arg(0)],
+      gy = rope_heads
+    )?
+    launch_checked(
+      "gqa_attn_prefill_lse",
+      q_blks,
+      [buf_arg(act.q_rot), buf_arg(act.kv_cache), buf_arg(act.attn_out), buf_arg(act.lse_d), i32_arg(seq_len)],
+      gy = cfg.num_attention_heads
+    )?
+    launch_checked(
+      "linear_prefill_nobias",
+      ceil_div(h, PREFILL_BN),
+      [buf_arg(act.attn_out), buf_arg(lw.o_weight), buf_arg(ws.proj_out), i32_arg(seq_len), i32_arg(h), i32_arg(h)],
+      gy = m_tiles
+    )?
+    launch_checked(
+      "fused_res_rmsnorm_bf16",
+      seq_len,
+      [buf_arg(ws.proj_out), buf_arg(act.h_in), buf_arg(lw.post_norm), buf_arg(act.h_mid), buf_arg(act.norm2), eps_arg]
+    )?
+    launch_checked(
+      "linear_prefill_nobias",
+      ceil_div(2 * ff, PREFILL_BN),
+      [buf_arg(act.norm2), buf_arg(lw.gate_up_weight), buf_arg(act.gate_up), i32_arg(seq_len), i32_arg(2 * ff), i32_arg(h)],
+      gy = m_tiles
+    )?
+    launch_checked(
+      "swiglu_packed_bf16",
+      ff / SWIGLU_TILE,
+      [buf_arg(act.gate_up), buf_arg(act.mlp_mid), i32_arg(seq_len), i32_arg(ff)],
+      gy = seq_len
+    )?
+    launch_checked(
+      "linear_prefill_nobias",
+      ceil_div(h, PREFILL_BN),
+      [buf_arg(act.mlp_mid), buf_arg(lw.down_weight), buf_arg(ws.proj_out), i32_arg(seq_len), i32_arg(h), i32_arg(ff)],
+      gy = m_tiles
+    )?
+    if tl + 1 < n_train {
+      let next_act = ts.acts[tl + 1]
+      let next_gamma = w.layers[layer_idx + 1].input_norm
+      launch_checked(
+        "fused_res_rmsnorm_bf16",
+        seq_len,
+        [buf_arg(ws.proj_out), buf_arg(act.h_mid), buf_arg(next_gamma), buf_arg(next_act.h_in), buf_arg(next_act.norm1), eps_arg]
+      )?
+    } else {
+      launch_checked(
+        "fused_res_rmsnorm_bf16",
+        seq_len,
+        [buf_arg(ws.proj_out), buf_arg(act.h_mid), buf_arg(w.final_norm), buf_arg(ts.final_h_in), buf_arg(ts.final_norm_out), eps_arg]
+      )?
+    }
+    tl = tl + 1
+  }
+
+  # Full-sequence F32 logits + N9 Online Cross-Entropy forward
+  launch_checked(
+    "lm_head_train_f32",
+    ceil_div(cfg.vocab_size, PREFILL_BN),
+    [buf_arg(ts.final_norm_out), buf_arg(w.lm_head), buf_arg(ts.logits_f32), i32_arg(seq_len), i32_arg(cfg.vocab_size), i32_arg(h)],
+    gy = m_tiles
+  )?
+  launch_checked(
+    "cross_entropy_fwd",
+    seq_len,
+    [buf_arg(ts.logits_f32), buf_arg(ts.labels_i32), buf_arg(ts.losses_f32), buf_arg(ts.row_lse_f32), i32_arg(cfg.vocab_size)]
+  )
+}
+
+fn train_backward_kernels(
+  w: GpuModelWeights,
+  ws: GpuWorkspace,
+  ts: TrainState,
+  seq_len: Int,
+  n_valid: Int
+) -> Result[Unit, String] !Gpu = {
+  let cfg = w.config
+  let h = cfg.hidden_size
+  let k_dim = kv_dim(cfg)
+  let qkv_dim = h + 2 * k_dim
+  let ff = cfg.intermediate_size
+  let eps_arg = f32_arg(cfg.rms_norm_eps)
+  let m_tiles = ceil_div(seq_len, PREFILL_BM)
+  let q_blks = ceil_div(seq_len, TRAIN_ATTN_B)
+  let rope_heads = cfg.num_attention_heads + cfg.num_key_value_heads
+  let sh_tiles = (seq_len * h) / ADAMW_TILE
+  let inv_n = 1.0 / to_float(n_valid)
+
+  # N13a Cross-Entropy backward -> dlogits[S, V] (BF16)
+  launch_checked(
+    "cross_entropy_bwd",
+    ceil_div(cfg.vocab_size, CE_TILE),
+    [buf_arg(ts.logits_f32), buf_arg(ts.labels_i32), buf_arg(ts.row_lse_f32), buf_arg(ts.dlogits_bf16), i32_arg(cfg.vocab_size), f32_arg(inv_n)],
+    gy = seq_len
+  )?
+
+  # LM Head backward (dW -> F32, dX -> dnorm BF16)
+  launch_checked(
+    "linear_bwd_dw",
+    ceil_div(h, PREFILL_BN),
+    [buf_arg(ts.dlogits_bf16), buf_arg(ts.final_norm_out), buf_arg(ts.lm_head.grad), i32_arg(seq_len), i32_arg(cfg.vocab_size), i32_arg(h)],
+    gy = ceil_div(cfg.vocab_size, PREFILL_BM)
+  )?
+  launch_checked(
+    "linear_bwd_dx",
+    ceil_div(h, PREFILL_BN),
+    [buf_arg(ts.dlogits_bf16), buf_arg(w.lm_head), buf_arg(ts.dnorm), i32_arg(seq_len), i32_arg(cfg.vocab_size), i32_arg(h)],
+    gy = m_tiles
+  )?
+
+  # Final RMSNorm backward -> dh
+  launch_checked(
+    "rmsnorm_bwd_dgamma",
+    1,
+    [buf_arg(ts.final_h_in), buf_arg(ts.dnorm), buf_arg(ts.final_norm.grad), i32_arg(seq_len), eps_arg]
+  )?
+  launch_checked(
+    "rmsnorm_bwd_dx",
+    seq_len,
+    [buf_arg(ts.final_h_in), buf_arg(w.final_norm), buf_arg(ts.dnorm), buf_arg(ts.dh), eps_arg]
+  )?
+
+  # Reverse through trainable layers (23 down to 22)
+  var tl = len(ts.layers) - 1
+  while tl >= 0 {
+    let tp = ts.layers[tl]
+    let lw = w.layers[tp.layer_idx]
+    let act = ts.acts[tl]
+
+    # MLP down_proj backward
+    launch_checked(
+      "linear_bwd_dw",
+      ceil_div(ff, PREFILL_BN),
+      [buf_arg(ts.dh), buf_arg(act.mlp_mid), buf_arg(tp.down_w.grad), i32_arg(seq_len), i32_arg(h), i32_arg(ff)],
+      gy = ceil_div(h, PREFILL_BM)
+    )?
+    launch_checked(
+      "linear_bwd_dx",
+      ceil_div(ff, PREFILL_BN),
+      [buf_arg(ts.dh), buf_arg(lw.down_weight), buf_arg(ts.dmlp_mid), i32_arg(seq_len), i32_arg(h), i32_arg(ff)],
+      gy = m_tiles
+    )?
+
+    # N13a Packed SwiGLU backward
+    launch_checked(
+      "swiglu_packed_bwd",
+      ff / SWIGLU_TILE,
+      [buf_arg(act.gate_up), buf_arg(ts.dmlp_mid), buf_arg(ts.dgate_up), i32_arg(seq_len), i32_arg(ff)],
+      gy = seq_len
+    )?
+
+    # MLP gate_up_proj backward
+    launch_checked(
+      "linear_bwd_dw",
+      ceil_div(h, PREFILL_BN),
+      [buf_arg(ts.dgate_up), buf_arg(act.norm2), buf_arg(tp.gate_up_w.grad), i32_arg(seq_len), i32_arg(2 * ff), i32_arg(h)],
+      gy = ceil_div(2 * ff, PREFILL_BM)
+    )?
+    launch_checked(
+      "linear_bwd_dx",
+      ceil_div(h, PREFILL_BN),
+      [buf_arg(ts.dgate_up), buf_arg(lw.gate_up_weight), buf_arg(ts.dnorm), i32_arg(seq_len), i32_arg(2 * ff), i32_arg(h)],
+      gy = m_tiles
+    )?
+
+    # Post-attention RMSNorm backward + skip residual merge into dh_mid
+    launch_checked(
+      "rmsnorm_bwd_dgamma",
+      1,
+      [buf_arg(act.h_mid), buf_arg(ts.dnorm), buf_arg(tp.post_norm.grad), i32_arg(seq_len), eps_arg]
+    )?
+    launch_checked(
+      "rmsnorm_bwd_dx",
+      seq_len,
+      [buf_arg(act.h_mid), buf_arg(lw.post_norm), buf_arg(ts.dnorm), buf_arg(ts.dh_tmp), eps_arg]
+    )?
+    launch_checked(
+      "add_bf16",
+      sh_tiles,
+      [buf_arg(ts.dh), buf_arg(ts.dh_tmp), buf_arg(ts.dh_mid)]
+    )?
+
+    # Attention o_proj backward
+    launch_checked(
+      "linear_bwd_dw",
+      ceil_div(h, PREFILL_BN),
+      [buf_arg(ts.dh_mid), buf_arg(act.attn_out), buf_arg(tp.o_w.grad), i32_arg(seq_len), i32_arg(h), i32_arg(h)],
+      gy = ceil_div(h, PREFILL_BM)
+    )?
+    launch_checked(
+      "linear_bwd_dx",
+      ceil_div(h, PREFILL_BN),
+      [buf_arg(ts.dh_mid), buf_arg(lw.o_weight), buf_arg(ts.dattn_out), i32_arg(seq_len), i32_arg(h), i32_arg(h)],
+      gy = m_tiles
+    )?
+
+    # N13b Zero-Atomic Causal 7:1 GQA FlashAttention-2 backward (preprocess -> dK/dV -> dQ)
+    launch_checked(
+      "attn_bwd_preprocess",
+      seq_len,
+      [buf_arg(act.attn_out), buf_arg(ts.dattn_out), buf_arg(act.lse_d), i32_arg(seq_len)],
+      gy = cfg.num_attention_heads
+    )?
+    launch_checked(
+      "attn_bwd_dkdv",
+      q_blks,
+      [buf_arg(act.q_rot), buf_arg(act.kv_cache), buf_arg(ts.dattn_out), buf_arg(act.lse_d), buf_arg(ts.dkv_cache), i32_arg(seq_len)],
+      gy = cfg.num_key_value_heads
+    )?
+    launch_checked(
+      "attn_bwd_dq",
+      q_blks,
+      [buf_arg(act.q_rot), buf_arg(act.kv_cache), buf_arg(ts.dattn_out), buf_arg(act.lse_d), buf_arg(ts.dq_rot), i32_arg(seq_len)],
+      gy = cfg.num_attention_heads
+    )?
+
+    # Exact inverse RoPE + QKV gradient repack
+    launch_checked(
+      "rope_qkv_bwd",
+      seq_len,
+      [buf_arg(ts.dq_rot), buf_arg(ts.dkv_cache), buf_arg(ws.cos_tbl), buf_arg(ws.sin_tbl), buf_arg(ts.dqkv_lin), i32_arg(seq_len)],
+      gy = rope_heads
+    )?
+
+    # QKV projection + bias backward
+    launch_checked(
+      "linear_bwd_dw",
+      ceil_div(h, PREFILL_BN),
+      [buf_arg(ts.dqkv_lin), buf_arg(act.norm1), buf_arg(tp.qkv_w.grad), i32_arg(seq_len), i32_arg(qkv_dim), i32_arg(h)],
+      gy = ceil_div(qkv_dim, PREFILL_BM)
+    )?
+    launch_checked(
+      "bias_bwd_f32",
+      ceil_div(qkv_dim, BIAS_BWD_BN),
+      [buf_arg(ts.dqkv_lin), buf_arg(tp.qkv_b.grad), i32_arg(seq_len), i32_arg(qkv_dim)]
+    )?
+    launch_checked(
+      "linear_bwd_dx",
+      ceil_div(h, PREFILL_BN),
+      [buf_arg(ts.dqkv_lin), buf_arg(lw.qkv_weight), buf_arg(ts.dnorm), i32_arg(seq_len), i32_arg(qkv_dim), i32_arg(h)],
+      gy = m_tiles
+    )?
+
+    # Input RMSNorm backward (propagate dh only if an earlier trainable layer follows)
+    launch_checked(
+      "rmsnorm_bwd_dgamma",
+      1,
+      [buf_arg(act.h_in), buf_arg(ts.dnorm), buf_arg(tp.input_norm.grad), i32_arg(seq_len), eps_arg]
+    )?
+    if tl > 0 {
+      launch_checked(
+        "rmsnorm_bwd_dx",
+        seq_len,
+        [buf_arg(act.h_in), buf_arg(lw.input_norm), buf_arg(ts.dnorm), buf_arg(ts.dh_tmp), eps_arg]
+      )?
+      launch_checked(
+        "add_bf16",
+        sh_tiles,
+        [buf_arg(ts.dh_mid), buf_arg(ts.dh_tmp), buf_arg(ts.dh)]
+      )?
+    }
+    tl = tl - 1
+  }
+  Ok(())
+}
+
+fn adamw_update_param(p: TrainParam, hparams: DeviceBuffer[F32]) -> Result[Unit, String] !Gpu =
+  launch_checked(
+    "adamw_step_bf16",
+    p.n_elems / ADAMW_TILE,
+    [buf_arg(p.master), buf_arg(p.m), buf_arg(p.v), buf_arg(p.grad), buf_arg(p.weight), buf_arg(hparams)]
+  )
+
+fn train_adamw_kernels(ts: TrainState) -> Result[Unit, String] !Gpu = {
+  for lp in ts.layers {
+    adamw_update_param(lp.input_norm, ts.hparams_f32)?
+    adamw_update_param(lp.qkv_w, ts.hparams_f32)?
+    adamw_update_param(lp.qkv_b, ts.hparams_f32)?
+    adamw_update_param(lp.o_w, ts.hparams_f32)?
+    adamw_update_param(lp.post_norm, ts.hparams_f32)?
+    adamw_update_param(lp.gate_up_w, ts.hparams_f32)?
+    adamw_update_param(lp.down_w, ts.hparams_f32)?
+  }
+  adamw_update_param(ts.final_norm, ts.hparams_f32)?
+  adamw_update_param(ts.lm_head, ts.hparams_f32)
+}
+
+fn dump_one_param(p: TrainParam, dump_dir: String, prefix: String, dump_grads: Bool) -> Result[Unit, String] !io = {
+  let buf = if dump_grads { p.grad } else { p.master }
+  dump_f32_buf(buf, p.n_elems, "${dump_dir}/${prefix}_${p.name}.f32")
+}
+
+## Dump all 16 trainable F32 gradients (when `dump_grads = true`) or FP32 master weights
+## (`dump_grads = false`) as raw little-endian `.f32` files into `dump_dir` with zero boxing.
+pub fn dump_train_tensors(ts: TrainState, dump_dir: String, prefix: String, dump_grads: Bool) -> Result[List[String], String] !io = {
+  var names: List[String] = []
+  for lp in ts.layers {
+    dump_one_param(lp.input_norm, dump_dir, prefix, dump_grads)?
+    names = names ++ [lp.input_norm.name]
+    dump_one_param(lp.qkv_w, dump_dir, prefix, dump_grads)?
+    names = names ++ [lp.qkv_w.name]
+    dump_one_param(lp.qkv_b, dump_dir, prefix, dump_grads)?
+    names = names ++ [lp.qkv_b.name]
+    dump_one_param(lp.o_w, dump_dir, prefix, dump_grads)?
+    names = names ++ [lp.o_w.name]
+    dump_one_param(lp.post_norm, dump_dir, prefix, dump_grads)?
+    names = names ++ [lp.post_norm.name]
+    dump_one_param(lp.gate_up_w, dump_dir, prefix, dump_grads)?
+    names = names ++ [lp.gate_up_w.name]
+    dump_one_param(lp.down_w, dump_dir, prefix, dump_grads)?
+    names = names ++ [lp.down_w.name]
+  }
+  dump_one_param(ts.final_norm, dump_dir, prefix, dump_grads)?
+  names = names ++ [ts.final_norm.name]
+  dump_one_param(ts.lm_head, dump_dir, prefix, dump_grads)?
+  names = names ++ [ts.lm_head.name]
+  Ok(names)
+}
+
+fn train_fwd_bwd_kernels(
+  w: GpuModelWeights,
+  ws: GpuWorkspace,
+  ts: TrainState,
+  seq_len: Int,
+  n_valid: Int
+) -> Result[Unit, String] !Gpu = {
+  train_forward_kernels(w, ws, ts, seq_len)?
+  train_backward_kernels(w, ws, ts, seq_len, n_valid)
+}
+
+## Execute one complete deterministic Stage F2 training step (Forward + N9 CE Loss +
+## N13a/N13b Backward + optional Step-0 gradient dump + N15 Fused Mixed-Precision AdamW).
+pub fn run_train_step(
+  w: GpuModelWeights,
+  ws: GpuWorkspace,
+  ts: TrainState,
+  tc: TrainConfig,
+  sample: ShiftedSample,
+  step_0based: Int,
+  dump_dir_step0: Option[String]
+) -> Result[TrainStepMetrics, String] !Gpu !io = {
+  let seq_len = len(sample.input_ids)
+  if seq_len <= 0 || seq_len > ts.max_seq {
+    return Err("training seq_len (${seq_len}) out of range [1, ${ts.max_seq}]")
+  }
+  let t0 = io.with_clock_real(() => io.now())
+  match gpu.copy_bytes_from_host(ws.token_ids, 0, bytes.pack_ints(sample.input_ids, 4)) {
+    Ok(_) -> ()
+    Err(e) -> return Err(gpu_err("upload train input_ids", e))
+  }
+  match gpu.copy_bytes_from_host(ts.labels_i32, 0, bytes.pack_ints(sample.labels, 4)) {
+    Ok(_) -> ()
+    Err(e) -> return Err(gpu_err("upload train labels", e))
+  }
+  let hp = adamw_hparams_vec(tc, step_0based + 1)
+  match gpu.copy_bytes_from_host(ts.hparams_f32, 0, bytes.pack_floats(hp, 4)) {
+    Ok(_) -> ()
+    Err(e) -> return Err(gpu_err("upload adamw hparams", e))
+  }
+
+  let (fb_res, fb_gpu_ms) = match gpu.time_gpu_ms(() => train_fwd_bwd_kernels(w, ws, ts, seq_len, sample.n_valid)) {
+    Ok(pair) -> pair
+    Err(e) -> return Err(gpu_err("time_gpu_ms(train fwd+bwd)", e))
+  }
+  fb_res?
+
+  let row_losses = read_f32_vec(ts.losses_f32, seq_len)?
+  var loss_sum = 0.0
+  for lv in row_losses {
+    loss_sum = loss_sum + lv
+  }
+  let mean_loss = loss_sum / to_float(sample.n_valid)
+
+  # Exclude host file dump I/O from training step timing
+  let t_before_dump = io.with_clock_real(() => io.now())
+  match dump_dir_step0 {
+    Some(dir) -> {
+      let _ = dump_train_tensors(ts, dir, "grad0", true)?
+    }
+    None -> ()
+  }
+  let t_after_dump = io.with_clock_real(() => io.now())
+  let dump_ms = to_float(io.elapsed_ns(t_before_dump, t_after_dump)) / 1000000.0
+
+  let (opt_res, opt_gpu_ms) = match gpu.time_gpu_ms(() => train_adamw_kernels(ts)) {
+    Ok(pair) -> pair
+    Err(e) -> return Err(gpu_err("time_gpu_ms(train adamw)", e))
+  }
+  opt_res?
+
+  let t1 = io.with_clock_real(() => io.now())
+  let host_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0 - dump_ms
+  let gpu_ms = fb_gpu_ms + opt_gpu_ms
+  let tok_s = if host_ms > 0.0 { to_float(seq_len) / (host_ms / 1000.0) } else { 0.0 }
+  Ok(TrainStepMetrics {
+    step = step_0based,
+    loss = mean_loss,
+    host_ms = host_ms,
+    gpu_ms = gpu_ms,
+    tokens_per_s = tok_s,
+  })
+}
+
+test "build_shifted_sample masks prompt prefix with -100 and scores exact assistant targets" {
+  let full = [10, 20, 30, 40, 50, 60]
+  let s = match build_shifted_sample(full, 3) {
+    Ok(x) -> x
+    Err(e) -> panic(e)
+  }
+  assert s.input_ids == [10, 20, 30, 40, 50]
+  assert s.labels == [-100, -100, 40, 50, 60]
+  assert s.n_valid == 3
+}
+
+test "adamw_hparams_vec computes exact bias-correction reciprocals without GPU" {
+  let tc = default_train_config(10)
+  let h1 = adamw_hparams_vec(tc, 1)
+  assert len(h1) == 7
+  assert math.abs(h1[5] - 10.0) < 0.000001
+  assert math.abs(h1[6] - 1000.0) < 0.001
+  let h10 = adamw_hparams_vec(tc, 10)
+  assert h10[5] > 1.5 && h10[5] < 1.6
+  assert h10[6] > 100.0 && h10[6] < 101.0
+}

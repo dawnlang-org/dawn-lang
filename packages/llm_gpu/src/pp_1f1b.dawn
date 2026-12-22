@@ -1,0 +1,1291 @@
+# Pure Dawn Non-Interleaved 1F1B Pipeline Parallelism (PP) engine (Phase M4-d).
+#
+# Why non-interleaved 1F1B with paired nccl.with_group P2P and P-stage ring slots:
+#   - Naive GPipe buffers all M micro-batch activations on every stage (P * M slots).
+#     1F1B executes warmup (P - 1 - stage forwards), steady-state 1F1B (alternating
+#     1 forward + 1 backward), and cooldown (draining remaining backwards), bounding
+#     peak in-flight activations on stage s to exactly (P - s) slots (3.20x aggregate
+#     activation memory reduction for P=4, M=8).
+#   - Every steady-state boundary exchange wraps send_bf16 + recv_bf16 inside a single
+#     nccl.with_group so adjacent stages pair 1-to-1 with zero cyclic deadlock.
+#   - Bootstraps over pure Dawn std/net TCP Rendezvous (zero shared filesystem) and
+#     splits all 24 layers of Qwen2.5-0.5B-Instruct cleanly across 4 GPUs (6 layers/GPU).
+
+use std/bytes
+use std/dtype
+use std/int/i32.{I32}
+use std/gpu
+use std/gpu.{Gpu, DeviceBuffer, GpuStream, LaunchArg, Word, buffer_arg, scalar_arg, erase}
+use std/io
+use std/map
+use std/math
+use std/narrow.{BF16, F32, f32}
+use json/value.{Json, JInt, JNum, JStr, JArr, JObj}
+use json/render
+use llm/config.{ModelConfig, kv_dim, load_config, error_text as cfg_error_text}
+use safetensors/format.{error_text as st_error_text}
+use safetensors/safetensors.{open_file}
+use bpe/bpe.{Tokenizer, load_file as load_bpe, encode as bpe_encode}
+use nccl/nccl.{
+  NcclComm,
+  with_comm,
+  with_group,
+  send_bf16,
+  recv_bf16,
+}
+use kernels.{PREFILL_BM, PREFILL_BN, SWIGLU_TILE, build_catalog, compile_or_load_kernels, ceil_div}
+use engine.{
+  GpuModelWeights,
+  GpuWorkspace,
+  upload_weights,
+  alloc_workspace,
+  free_weights,
+  free_workspace,
+}
+use train.{
+  TrainConfig,
+  TrainLayerActs,
+  ShiftedSample,
+  default_train_config,
+  build_shifted_sample,
+  adamw_hparams_vec,
+}
+use train_kernels.{TRAIN_ATTN_B, CE_TILE, ADAMW_TILE, BIAS_BWD_BN, build_fsdp_train_catalog}
+use bootstrap.{tcp_rendezvous_unique_id}
+
+## Fixed uniform sequence length for 1F1B micro-batches so every P2P activation
+## and gradient buffer has deterministic `[PP_SEQ_LEN, hidden_size]` BF16 shape.
+pub const PP_SEQ_LEN: Int = 64
+
+## One scheduled action emitted by [`build_1f1b_schedule`] for a pipeline stage.
+pub type PpOp =
+  | PpRecvFwd(mb: Int)
+  | PpFwd(mb: Int)
+  | PpSendFwd(mb: Int)
+  | PpSendFwdRecvBwd(fwd_mb: Int, bwd_mb: Int)
+  | PpRecvBwd(mb: Int)
+  | PpBwd(mb: Int)
+  | PpSendBwd(mb: Int)
+  | PpSendBwdRecvFwd(bwd_mb: Int, fwd_mb: Int)
+derive Show
+
+## Summary statistics of a generated 1F1B schedule for one pipeline stage.
+pub type PpScheduleStats = {
+  num_stages: Int,
+  stage: Int,
+  num_microbatches: Int,
+  warmup_steps: Int,
+  steady_steps: Int,
+  peak_inflight_acts: Int,
+  total_forwards: Int,
+  total_backwards: Int,
+  bubble_fraction: Float,
+}
+
+## Theoretical pipeline bubble fraction `(P - 1) / (M + P - 1)` for non-interleaved 1F1B.
+pub fn pp_bubble_fraction(num_stages: Int, num_microbatches: Int) -> Float =
+  to_float(num_stages - 1) / to_float(num_microbatches + num_stages - 1)
+
+## Compute the inclusive-start, exclusive-end Transformer layer range `[start, end)`
+## assigned to `stage` when `num_layers` is partitioned evenly across `num_stages`.
+pub fn pp_stage_layer_range(num_layers: Int, num_stages: Int, stage: Int) -> Result[(Int, Int), String] = {
+  if num_stages <= 0 {
+    return Err("pp_stage_layer_range: num_stages must be positive, got ${num_stages}")
+  }
+  if stage < 0 || stage >= num_stages {
+    return Err("pp_stage_layer_range: stage ${stage} out of range [0, ${num_stages})")
+  }
+  if num_layers <= 0 || num_layers % num_stages != 0 {
+    return Err("pp_stage_layer_range: num_layers(${num_layers}) must be divisible by num_stages(${num_stages})")
+  }
+  let per = num_layers / num_stages
+  Ok((stage * per, (stage + 1) * per))
+}
+
+## Build the exact deadlock-free non-interleaved 1F1B execution schedule (including
+## paired bidirectional P2P exchanges) for `stage` in `[0, num_stages)` over
+## `num_microbatches` micro-batches.
+pub fn build_1f1b_schedule(
+  num_stages: Int,
+  stage: Int,
+  num_microbatches: Int
+) -> Result[List[PpOp], String] = {
+  if num_stages <= 0 {
+    return Err("build_1f1b_schedule: num_stages must be positive, got ${num_stages}")
+  }
+  if stage < 0 || stage >= num_stages {
+    return Err("build_1f1b_schedule: stage ${stage} out of range [0, ${num_stages})")
+  }
+  if num_microbatches <= 0 {
+    return Err("build_1f1b_schedule: num_microbatches must be positive, got ${num_microbatches}")
+  }
+  let is_first = stage == 0
+  let is_last = stage == num_stages - 1
+  if num_stages == 1 {
+    var ops: List[PpOp] = []
+    var m = 0
+    while m < num_microbatches {
+      ops = ops ++ [PpFwd(m), PpBwd(m)]
+      m = m + 1
+    }
+    return Ok(ops)
+  }
+  let raw_warmup = num_stages - 1 - stage
+  let warmup = if raw_warmup < num_microbatches { raw_warmup } else { num_microbatches }
+  let steady = num_microbatches - warmup
+  var ops: List[PpOp] = []
+
+  # Phase 1: Warmup forwards (caches at most P - 1 - stage micro-batches)
+  var w = 0
+  while w < warmup {
+    if not is_first { ops = ops ++ [PpRecvFwd(w)] }
+    ops = ops ++ [PpFwd(w)]
+    if not is_last { ops = ops ++ [PpSendFwd(w)] }
+    w = w + 1
+  }
+
+  # Pre-fetch first steady activation before entering steady loop
+  if steady > 0 && not is_first {
+    ops = ops ++ [PpRecvFwd(warmup)]
+  }
+
+  # Phase 2: Steady 1F1B (alternating 1 forward + 1 backward with paired P2P)
+  var k = 0
+  while k < steady {
+    let f_mb = warmup + k
+    let b_mb = k
+    ops = ops ++ [PpFwd(f_mb)]
+    if not is_last {
+      ops = ops ++ [PpSendFwdRecvBwd(f_mb, b_mb)]
+    }
+    ops = ops ++ [PpBwd(b_mb)]
+    if not is_first {
+      if k + 1 < steady {
+        ops = ops ++ [PpSendBwdRecvFwd(b_mb, f_mb + 1)]
+      } else {
+        ops = ops ++ [PpSendBwd(b_mb)]
+      }
+    }
+    k = k + 1
+  }
+
+  # Phase 3: Cooldown backwards (drains remaining warmup activations)
+  var c = 0
+  while c < warmup {
+    let b_mb = steady + c
+    if not is_last { ops = ops ++ [PpRecvBwd(b_mb)] }
+    ops = ops ++ [PpBwd(b_mb)]
+    if not is_first { ops = ops ++ [PpSendBwd(b_mb)] }
+    c = c + 1
+  }
+  Ok(ops)
+}
+
+## Analyze a 1F1B schedule and compute peak in-flight activations, step counts,
+## and theoretical bubble fraction.
+pub fn analyze_1f1b_schedule(
+  num_stages: Int,
+  stage: Int,
+  num_microbatches: Int,
+  ops: List[PpOp]
+) -> PpScheduleStats = {
+  var inflight = 0
+  var peak = 0
+  var fwds = 0
+  var bwds = 0
+  for op in ops {
+    match op {
+      PpFwd(_) -> {
+        fwds = fwds + 1
+        inflight = inflight + 1
+        if inflight > peak { peak = inflight }
+      }
+      PpBwd(_) -> {
+        bwds = bwds + 1
+        inflight = inflight - 1
+      }
+      _ -> ()
+    }
+  }
+  let raw_warmup = num_stages - 1 - stage
+  let warmup = if raw_warmup < num_microbatches { raw_warmup } else { num_microbatches }
+  PpScheduleStats {
+    num_stages = num_stages,
+    stage = stage,
+    num_microbatches = num_microbatches,
+    warmup_steps = warmup,
+    steady_steps = num_microbatches - warmup,
+    peak_inflight_acts = peak,
+    total_forwards = fwds,
+    total_backwards = bwds,
+    bubble_fraction = pp_bubble_fraction(num_stages, num_microbatches),
+  }
+}
+
+type PpParam = {
+  name: String,
+  n_elems: Int,
+  padded_elems: Int,
+  weight: DeviceBuffer[BF16],
+  master: DeviceBuffer[F32],
+  m: DeviceBuffer[F32],
+  v: DeviceBuffer[F32],
+  grad: DeviceBuffer[F32],
+  accum: DeviceBuffer[F32],
+}
+
+type PpLayer = {
+  layer_idx: Int,
+  input_norm: PpParam,
+  qkv_w: PpParam,
+  qkv_b: PpParam,
+  o_w: PpParam,
+  post_norm: PpParam,
+  gate_up_w: PpParam,
+  down_w: PpParam,
+}
+
+type PpStageState = {
+  num_stages: Int,
+  stage: Int,
+  layer_start: Int,
+  layer_end: Int,
+  seq_len: Int,
+  num_slots: Int,
+  layers: List[PpLayer],
+  # Ring buffer of size num_slots = min(P - stage, M): each slot holds TrainLayerActs for [layer_start, layer_end).
+  act_slots: List[List[TrainLayerActs]],
+  # Output activation buffer per ring slot (sent to stage+1 on non-last stages, or final_h_in on last stage).
+  out_slots: List[DeviceBuffer[BF16]],
+  # Scratch P2P buffers for receiving upstream activation and downstream dh gradient.
+  recv_act_buf: DeviceBuffer[BF16],
+  recv_dh_buf: DeviceBuffer[BF16],
+  send_dh_buf: DeviceBuffer[BF16],
+  # Last-stage head parameters and buffers (only active when stage == num_stages - 1).
+  final_norm: Option[PpParam],
+  lm_head: Option[PpParam],
+  final_norm_out: DeviceBuffer[BF16],
+  logits_f32: DeviceBuffer[F32],
+  dlogits_bf16: DeviceBuffer[BF16],
+  losses_f32: DeviceBuffer[F32],
+  row_lse_f32: DeviceBuffer[F32],
+  labels_i32: DeviceBuffer[I32],
+  hparams_f32: DeviceBuffer[F32],
+  dh: DeviceBuffer[BF16],
+  dh_mid: DeviceBuffer[BF16],
+  dh_tmp: DeviceBuffer[BF16],
+  dnorm: DeviceBuffer[BF16],
+  dmlp_mid: DeviceBuffer[BF16],
+  dgate_up: DeviceBuffer[BF16],
+  dattn_out: DeviceBuffer[BF16],
+  dq_rot: DeviceBuffer[BF16],
+  dkv_cache: DeviceBuffer[BF16],
+  dqkv_lin: DeviceBuffer[BF16],
+  trainable_params: Int,
+  act_bytes_per_slot: Int,
+}
+
+fn i32_arg(v: Int) -> LaunchArg = Word("i32", v & 0xFFFFFFFF)
+fn f32_arg(v: Float) -> LaunchArg = erase(scalar_arg(f32(v)))
+fn buf_arg[D](b: DeviceBuffer[D]) -> LaunchArg = erase(buffer_arg(b))
+
+fn gpu_err(ctx: String, e: ForeignError) -> String =
+  "${ctx}: ${e.kind}: ${e.message}"
+
+fn launch_ok(name: String, gx: Int, args: List[LaunchArg], gy: Int = 1) -> Result[Unit, String] !Gpu =
+  match gpu.launch(name, gx, args, gy = gy) {
+    Ok(_) -> Ok(())
+    Err(e) -> Err(gpu_err("gpu.launch(${name})", e))
+  }
+
+fn alloc_bf16(n: Int) -> Result[DeviceBuffer[BF16], String] !Gpu = {
+  let d: dtype.Dtype[BF16] = dtype.dtype_of()
+  match gpu.alloc(d, n) { Ok(b) -> Ok(b), Err(e) -> Err(gpu_err("gpu.alloc(BF16,${n})", e)) }
+}
+
+fn alloc_f32(n: Int) -> Result[DeviceBuffer[F32], String] !Gpu = {
+  let d: dtype.Dtype[F32] = dtype.dtype_of()
+  match gpu.alloc(d, n) { Ok(b) -> Ok(b), Err(e) -> Err(gpu_err("gpu.alloc(F32,${n})", e)) }
+}
+
+fn alloc_i32(n: Int) -> Result[DeviceBuffer[I32], String] !Gpu = {
+  let d: dtype.Dtype[I32] = dtype.dtype_of()
+  match gpu.alloc(d, n) { Ok(b) -> Ok(b), Err(e) -> Err(gpu_err("gpu.alloc(I32,${n})", e)) }
+}
+
+fn mk_stream(label: String) -> Result[GpuStream, String] !io =
+  match gpu.stream_create() {
+    Ok(s) -> Ok(s)
+    Err(e) -> Err(gpu_err("stream_create(${label})", e))
+  }
+
+fn on_stream[T](s: GpuStream, body: fn() -> Result[T, String] !Gpu) -> Result[T, String] !Gpu !io =
+  match gpu.with_active_stream(s, body) {
+    Ok(r) -> r
+    Err(e) -> Err(gpu_err("with_active_stream", e))
+  }
+
+fn on_gpu_device[T](rank: Int, cubins: Map[String, Bytes], body: fn() -> Result[T, String] !Gpu !io) -> Result[T, String] !io =
+  match gpu.with_gpu_device(rank, cubins, () => match body() {
+    Ok(v) -> Ok(v)
+    Err(msg) -> Err(ForeignError { kind = "pp.error", message = msg, cause = None })
+  }) {
+    Ok(r) -> Ok(r)
+    Err(e) -> Err(gpu_err("with_gpu_device(${rank})", e))
+  }
+
+fn init_pp_param(name: String, src_w: DeviceBuffer[BF16], n_elems: Int) -> Result[PpParam, String] !Gpu = {
+  let padded = ceil_div(n_elems, ADAMW_TILE) * ADAMW_TILE
+  let tiles = padded / ADAMW_TILE
+  let w_buf = alloc_bf16(padded)?
+  let master = alloc_f32(padded)?
+  let m = alloc_f32(padded)?
+  let v = alloc_f32(padded)?
+  let g = alloc_f32(padded)?
+  let ac = alloc_f32(padded)?
+  launch_ok("slice_bf16_copy", tiles, [buf_arg(src_w), buf_arg(w_buf), i32_arg(0), i32_arg(n_elems)])?
+  launch_ok("bf16_to_f32", tiles, [buf_arg(w_buf), buf_arg(master)])?
+  launch_ok("zero_f32", tiles, [buf_arg(m), i32_arg(0)])?
+  launch_ok("zero_f32", tiles, [buf_arg(v), i32_arg(0)])?
+  launch_ok("zero_f32", tiles, [buf_arg(g), i32_arg(0)])?
+  launch_ok("zero_f32", tiles, [buf_arg(ac), i32_arg(0)])?
+  Ok(PpParam {
+    name = name,
+    n_elems = n_elems,
+    padded_elems = padded,
+    weight = w_buf,
+    master = master,
+    m = m,
+    v = v,
+    grad = g,
+    accum = ac,
+  })
+}
+
+fn free_pp_param(p: PpParam) -> Unit !Gpu = {
+  let _ = gpu.free(p.weight)
+  let _ = gpu.free(p.master)
+  let _ = gpu.free(p.m)
+  let _ = gpu.free(p.v)
+  let _ = gpu.free(p.grad)
+  let _ = gpu.free(p.accum)
+}
+
+fn alloc_pp_layer_acts(cfg: ModelConfig, seq_len: Int) -> Result[TrainLayerActs, String] !Gpu = {
+  let h = cfg.hidden_size
+  let k_dim = kv_dim(cfg)
+  let ff = cfg.intermediate_size
+  Ok(TrainLayerActs {
+    h_in = alloc_bf16(seq_len * h)?,
+    norm1 = alloc_bf16(seq_len * h)?,
+    q_rot = alloc_bf16(seq_len * h)?,
+    kv_cache = alloc_bf16(2 * seq_len * k_dim)?,
+    attn_out = alloc_bf16(seq_len * h)?,
+    lse_d = alloc_f32(2 * cfg.num_attention_heads * seq_len)?,
+    h_mid = alloc_bf16(seq_len * h)?,
+    norm2 = alloc_bf16(seq_len * h)?,
+    gate_up = alloc_bf16(seq_len * 2 * ff)?,
+    mlp_mid = alloc_bf16(seq_len * ff)?,
+  })
+}
+
+fn free_pp_layer_acts(a: TrainLayerActs) -> Unit !Gpu = {
+  let _ = gpu.free(a.h_in)
+  let _ = gpu.free(a.norm1)
+  let _ = gpu.free(a.q_rot)
+  let _ = gpu.free(a.kv_cache)
+  let _ = gpu.free(a.attn_out)
+  let _ = gpu.free(a.lse_d)
+  let _ = gpu.free(a.h_mid)
+  let _ = gpu.free(a.norm2)
+  let _ = gpu.free(a.gate_up)
+  let _ = gpu.free(a.mlp_mid)
+}
+
+## Compute exact activation storage bytes per cached micro-batch slot on a stage
+## owning `local_layers` Transformer layers at sequence length `seq_len`.
+pub fn pp_act_bytes_per_slot(cfg: ModelConfig, local_layers: Int, seq_len: Int) -> Int = {
+  let h = cfg.hidden_size
+  let k_dim = kv_dim(cfg)
+  let ff = cfg.intermediate_size
+  let per_layer_bf16 = seq_len * (h * 6 + 2 * k_dim + 3 * ff) * 2
+  let per_layer_f32 = 2 * cfg.num_attention_heads * seq_len * 4
+  let out_bf16 = seq_len * h * 2
+  local_layers * (per_layer_bf16 + per_layer_f32) + out_bf16
+}
+
+fn alloc_pp_stage_state(
+  cfg: ModelConfig,
+  w: GpuModelWeights,
+  num_stages: Int,
+  stage: Int,
+  num_microbatches: Int,
+  seq_len: Int
+) -> Result[PpStageState, String] !Gpu = {
+  let (l_start, l_end) = pp_stage_layer_range(cfg.num_hidden_layers, num_stages, stage)?
+  let h = cfg.hidden_size
+  let k_dim = kv_dim(cfg)
+  let qkv_dim = h + 2 * k_dim
+  let ff = cfg.intermediate_size
+  let is_last = stage == num_stages - 1
+  let raw_slots = num_stages - stage
+  let num_slots = if raw_slots < num_microbatches { raw_slots } else { num_microbatches }
+
+  var layers: List[PpLayer] = []
+  var total_params = 0
+  var l = l_start
+  while l < l_end {
+    let lw = w.layers[l]
+    let p_in = init_pp_param("l${l}_input_norm", lw.input_norm, h)?
+    let p_qkv_w = init_pp_param("l${l}_qkv_proj", lw.qkv_weight, qkv_dim * h)?
+    let p_qkv_b = init_pp_param("l${l}_qkv_bias", lw.qkv_bias, qkv_dim)?
+    let p_o = init_pp_param("l${l}_o_proj", lw.o_weight, h * h)?
+    let p_post = init_pp_param("l${l}_post_norm", lw.post_norm, h)?
+    let p_gu = init_pp_param("l${l}_gate_up_proj", lw.gate_up_weight, 2 * ff * h)?
+    let p_dn = init_pp_param("l${l}_down_proj", lw.down_weight, h * ff)?
+    total_params = total_params + h + qkv_dim * h + qkv_dim + h * h + h + 2 * ff * h + h * ff
+    layers = layers ++ [PpLayer {
+      layer_idx = l,
+      input_norm = p_in,
+      qkv_w = p_qkv_w,
+      qkv_b = p_qkv_b,
+      o_w = p_o,
+      post_norm = p_post,
+      gate_up_w = p_gu,
+      down_w = p_dn,
+    }]
+    l = l + 1
+  }
+
+  let (opt_fn, opt_lm) = if is_last {
+    let pfn = init_pp_param("final_norm", w.final_norm, h)?
+    let plm = init_pp_param("lm_head", w.lm_head, cfg.vocab_size * h)?
+    total_params = total_params + h + cfg.vocab_size * h
+    (Some(pfn), Some(plm))
+  } else {
+    (None, None)
+  }
+
+  var act_slots: List[List[TrainLayerActs]] = []
+  var out_slots: List[DeviceBuffer[BF16]] = []
+  var s_i = 0
+  while s_i < num_slots {
+    var slot_layers: List[TrainLayerActs] = []
+    var j = 0
+    while j < len(layers) {
+      slot_layers = slot_layers ++ [alloc_pp_layer_acts(cfg, seq_len)?]
+      j = j + 1
+    }
+    act_slots = act_slots ++ [slot_layers]
+    out_slots = out_slots ++ [alloc_bf16(seq_len * h)?]
+    s_i = s_i + 1
+  }
+
+  let logits_elems = if is_last { seq_len * cfg.vocab_size } else { 1 }
+  let seq_elems = if is_last { seq_len } else { 1 }
+  let act_bps = pp_act_bytes_per_slot(cfg, len(layers), seq_len)
+
+  Ok(PpStageState {
+    num_stages = num_stages,
+    stage = stage,
+    layer_start = l_start,
+    layer_end = l_end,
+    seq_len = seq_len,
+    num_slots = num_slots,
+    layers = layers,
+    act_slots = act_slots,
+    out_slots = out_slots,
+    recv_act_buf = alloc_bf16(seq_len * h)?,
+    recv_dh_buf = alloc_bf16(seq_len * h)?,
+    send_dh_buf = alloc_bf16(seq_len * h)?,
+    final_norm = opt_fn,
+    lm_head = opt_lm,
+    final_norm_out = alloc_bf16(if is_last { seq_len * h } else { 1 })?,
+    logits_f32 = alloc_f32(logits_elems)?,
+    dlogits_bf16 = alloc_bf16(logits_elems)?,
+    losses_f32 = alloc_f32(seq_elems)?,
+    row_lse_f32 = alloc_f32(seq_elems)?,
+    labels_i32 = alloc_i32(seq_elems)?,
+    hparams_f32 = alloc_f32(8)?,
+    dh = alloc_bf16(seq_len * h)?,
+    dh_mid = alloc_bf16(seq_len * h)?,
+    dh_tmp = alloc_bf16(seq_len * h)?,
+    dnorm = alloc_bf16(seq_len * h)?,
+    dmlp_mid = alloc_bf16(seq_len * ff)?,
+    dgate_up = alloc_bf16(seq_len * 2 * ff)?,
+    dattn_out = alloc_bf16(seq_len * h)?,
+    dq_rot = alloc_bf16(seq_len * h)?,
+    dkv_cache = alloc_bf16(2 * seq_len * k_dim)?,
+    dqkv_lin = alloc_bf16(seq_len * qkv_dim)?,
+    trainable_params = total_params,
+    act_bytes_per_slot = act_bps,
+  })
+}
+
+fn free_pp_stage_state(ps: PpStageState) -> Unit !Gpu = {
+  for lp in ps.layers {
+    free_pp_param(lp.input_norm)
+    free_pp_param(lp.qkv_w)
+    free_pp_param(lp.qkv_b)
+    free_pp_param(lp.o_w)
+    free_pp_param(lp.post_norm)
+    free_pp_param(lp.gate_up_w)
+    free_pp_param(lp.down_w)
+  }
+  match ps.final_norm { Some(p) -> free_pp_param(p), None -> () }
+  match ps.lm_head { Some(p) -> free_pp_param(p), None -> () }
+  for slot in ps.act_slots {
+    for a in slot { free_pp_layer_acts(a) }
+  }
+  for o in ps.out_slots { let _ = gpu.free(o) }
+  let _ = gpu.free(ps.recv_act_buf)
+  let _ = gpu.free(ps.recv_dh_buf)
+  let _ = gpu.free(ps.send_dh_buf)
+  let _ = gpu.free(ps.final_norm_out)
+  let _ = gpu.free(ps.logits_f32)
+  let _ = gpu.free(ps.dlogits_bf16)
+  let _ = gpu.free(ps.losses_f32)
+  let _ = gpu.free(ps.row_lse_f32)
+  let _ = gpu.free(ps.labels_i32)
+  let _ = gpu.free(ps.hparams_f32)
+  let _ = gpu.free(ps.dh)
+  let _ = gpu.free(ps.dh_mid)
+  let _ = gpu.free(ps.dh_tmp)
+  let _ = gpu.free(ps.dnorm)
+  let _ = gpu.free(ps.dmlp_mid)
+  let _ = gpu.free(ps.dgate_up)
+  let _ = gpu.free(ps.dattn_out)
+  let _ = gpu.free(ps.dq_rot)
+  let _ = gpu.free(ps.dkv_cache)
+  let _ = gpu.free(ps.dqkv_lin)
+}
+
+fn pp_zero_accum_param(p: PpParam) -> Result[Unit, String] !Gpu =
+  launch_ok("zero_f32", p.padded_elems / ADAMW_TILE, [buf_arg(p.accum), i32_arg(0)])
+
+fn pp_accum_param(p: PpParam, scale: Float) -> Result[Unit, String] !Gpu =
+  launch_ok("scale_add_f32", p.padded_elems / ADAMW_TILE, [buf_arg(p.accum), buf_arg(p.grad), f32_arg(scale)])
+
+fn pp_adamw_param(p: PpParam, hparams: DeviceBuffer[F32]) -> Result[Unit, String] !Gpu =
+  launch_ok("adamw_step_bf16", p.padded_elems / ADAMW_TILE, [buf_arg(p.master), buf_arg(p.m), buf_arg(p.v), buf_arg(p.accum), buf_arg(p.weight), buf_arg(hparams)])
+
+fn pp_zero_accum_all(ps: PpStageState) -> Result[Unit, String] !Gpu = {
+  for lp in ps.layers {
+    pp_zero_accum_param(lp.input_norm)?
+    pp_zero_accum_param(lp.qkv_w)?
+    pp_zero_accum_param(lp.qkv_b)?
+    pp_zero_accum_param(lp.o_w)?
+    pp_zero_accum_param(lp.post_norm)?
+    pp_zero_accum_param(lp.gate_up_w)?
+    pp_zero_accum_param(lp.down_w)?
+  }
+  match ps.final_norm { Some(p) -> pp_zero_accum_param(p)?, None -> () }
+  match ps.lm_head { Some(p) -> pp_zero_accum_param(p)?, None -> () }
+  Ok(())
+}
+
+fn pp_accum_all(ps: PpStageState, scale: Float) -> Result[Unit, String] !Gpu = {
+  for lp in ps.layers {
+    pp_accum_param(lp.input_norm, scale)?
+    pp_accum_param(lp.qkv_w, scale)?
+    pp_accum_param(lp.qkv_b, scale)?
+    pp_accum_param(lp.o_w, scale)?
+    pp_accum_param(lp.post_norm, scale)?
+    pp_accum_param(lp.gate_up_w, scale)?
+    pp_accum_param(lp.down_w, scale)?
+  }
+  match ps.final_norm { Some(p) -> pp_accum_param(p, scale)?, None -> () }
+  match ps.lm_head { Some(p) -> pp_accum_param(p, scale)?, None -> () }
+  Ok(())
+}
+
+fn pp_adamw_all(ps: PpStageState) -> Result[Unit, String] !Gpu = {
+  for lp in ps.layers {
+    pp_adamw_param(lp.input_norm, ps.hparams_f32)?
+    pp_adamw_param(lp.qkv_w, ps.hparams_f32)?
+    pp_adamw_param(lp.qkv_b, ps.hparams_f32)?
+    pp_adamw_param(lp.o_w, ps.hparams_f32)?
+    pp_adamw_param(lp.post_norm, ps.hparams_f32)?
+    pp_adamw_param(lp.gate_up_w, ps.hparams_f32)?
+    pp_adamw_param(lp.down_w, ps.hparams_f32)?
+  }
+  match ps.final_norm { Some(p) -> pp_adamw_param(p, ps.hparams_f32)?, None -> () }
+  match ps.lm_head { Some(p) -> pp_adamw_param(p, ps.hparams_f32)?, None -> () }
+  Ok(())
+}
+
+fn pp_layer_fwd(cfg: ModelConfig, ws: GpuWorkspace, lp: PpLayer, act: TrainLayerActs, next_h_in: DeviceBuffer[BF16], seq_len: Int) -> Result[Unit, String] !Gpu = {
+  let h = cfg.hidden_size
+  let qkv_dim = h + 2 * kv_dim(cfg)
+  let ff = cfg.intermediate_size
+  let eps_arg = f32_arg(cfg.rms_norm_eps)
+  let m_tiles = ceil_div(seq_len, PREFILL_BM)
+  let q_blks = ceil_div(seq_len, TRAIN_ATTN_B)
+  let rope_heads = cfg.num_attention_heads + cfg.num_key_value_heads
+  let sh_tiles = (seq_len * h) / ADAMW_TILE
+
+  launch_ok("rmsnorm_bf16", seq_len, [buf_arg(act.h_in), buf_arg(lp.input_norm.weight), buf_arg(act.norm1), eps_arg])?
+  launch_ok("linear_prefill_bias", ceil_div(qkv_dim, PREFILL_BN), [buf_arg(act.norm1), buf_arg(lp.qkv_w.weight), buf_arg(lp.qkv_b.weight), buf_arg(ws.qkv_lin), i32_arg(seq_len), i32_arg(qkv_dim)], gy = m_tiles)?
+  launch_ok("rope_qkv_append", seq_len, [buf_arg(ws.qkv_lin), buf_arg(ws.cos_tbl), buf_arg(ws.sin_tbl), buf_arg(act.q_rot), buf_arg(act.kv_cache), i32_arg(0)], gy = rope_heads)?
+  launch_ok("gqa_attn_prefill_lse", q_blks, [buf_arg(act.q_rot), buf_arg(act.kv_cache), buf_arg(act.attn_out), buf_arg(act.lse_d), i32_arg(seq_len)], gy = cfg.num_attention_heads)?
+  launch_ok("linear_prefill_nobias", ceil_div(h, PREFILL_BN), [buf_arg(act.attn_out), buf_arg(lp.o_w.weight), buf_arg(ws.proj_out), i32_arg(seq_len), i32_arg(h), i32_arg(h)], gy = m_tiles)?
+  launch_ok("fused_res_rmsnorm_bf16", seq_len, [buf_arg(ws.proj_out), buf_arg(act.h_in), buf_arg(lp.post_norm.weight), buf_arg(act.h_mid), buf_arg(act.norm2), eps_arg])?
+  launch_ok("linear_prefill_nobias", ceil_div(2 * ff, PREFILL_BN), [buf_arg(act.norm2), buf_arg(lp.gate_up_w.weight), buf_arg(act.gate_up), i32_arg(seq_len), i32_arg(2 * ff), i32_arg(h)], gy = m_tiles)?
+  launch_ok("swiglu_packed_bf16", ff / SWIGLU_TILE, [buf_arg(act.gate_up), buf_arg(act.mlp_mid), i32_arg(seq_len), i32_arg(ff)], gy = seq_len)?
+  launch_ok("linear_prefill_nobias", ceil_div(h, PREFILL_BN), [buf_arg(act.mlp_mid), buf_arg(lp.down_w.weight), buf_arg(ws.proj_out), i32_arg(seq_len), i32_arg(h), i32_arg(ff)], gy = m_tiles)?
+  launch_ok("add_bf16", sh_tiles, [buf_arg(ws.proj_out), buf_arg(act.h_mid), buf_arg(next_h_in)])
+}
+
+fn pp_layer_bwd(cfg: ModelConfig, ws: GpuWorkspace, ps: PpStageState, lp: PpLayer, act: TrainLayerActs, prop_dh: Bool) -> Result[Unit, String] !Gpu = {
+  let seq_len = ps.seq_len
+  let h = cfg.hidden_size
+  let qkv_dim = h + 2 * kv_dim(cfg)
+  let ff = cfg.intermediate_size
+  let eps_arg = f32_arg(cfg.rms_norm_eps)
+  let m_tiles = ceil_div(seq_len, PREFILL_BM)
+  let q_blks = ceil_div(seq_len, TRAIN_ATTN_B)
+  let rope_heads = cfg.num_attention_heads + cfg.num_key_value_heads
+  let sh_tiles = (seq_len * h) / ADAMW_TILE
+  let dgamma_gx = if h <= 1024 { 1 } else { h / 1024 }
+
+  launch_ok("linear_bwd_dw", ceil_div(ff, PREFILL_BN), [buf_arg(ps.dh), buf_arg(act.mlp_mid), buf_arg(lp.down_w.grad), i32_arg(seq_len), i32_arg(h), i32_arg(ff)], gy = ceil_div(h, PREFILL_BM))?
+  launch_ok("linear_bwd_dx", ceil_div(ff, PREFILL_BN), [buf_arg(ps.dh), buf_arg(lp.down_w.weight), buf_arg(ps.dmlp_mid), i32_arg(seq_len), i32_arg(h), i32_arg(ff)], gy = m_tiles)?
+  launch_ok("swiglu_packed_bwd", ff / SWIGLU_TILE, [buf_arg(act.gate_up), buf_arg(ps.dmlp_mid), buf_arg(ps.dgate_up), i32_arg(seq_len), i32_arg(ff)], gy = seq_len)?
+  launch_ok("linear_bwd_dw", ceil_div(h, PREFILL_BN), [buf_arg(ps.dgate_up), buf_arg(act.norm2), buf_arg(lp.gate_up_w.grad), i32_arg(seq_len), i32_arg(2 * ff), i32_arg(h)], gy = ceil_div(2 * ff, PREFILL_BM))?
+  launch_ok("linear_bwd_dx", ceil_div(h, PREFILL_BN), [buf_arg(ps.dgate_up), buf_arg(lp.gate_up_w.weight), buf_arg(ps.dnorm), i32_arg(seq_len), i32_arg(2 * ff), i32_arg(h)], gy = m_tiles)?
+  launch_ok("rmsnorm_bwd_dgamma", dgamma_gx, [buf_arg(act.h_mid), buf_arg(ps.dnorm), buf_arg(lp.post_norm.grad), i32_arg(seq_len), eps_arg])?
+  launch_ok("rmsnorm_bwd_dx", seq_len, [buf_arg(act.h_mid), buf_arg(lp.post_norm.weight), buf_arg(ps.dnorm), buf_arg(ps.dh_tmp), eps_arg])?
+  launch_ok("add_bf16", sh_tiles, [buf_arg(ps.dh), buf_arg(ps.dh_tmp), buf_arg(ps.dh_mid)])?
+  launch_ok("linear_bwd_dw", ceil_div(h, PREFILL_BN), [buf_arg(ps.dh_mid), buf_arg(act.attn_out), buf_arg(lp.o_w.grad), i32_arg(seq_len), i32_arg(h), i32_arg(h)], gy = ceil_div(h, PREFILL_BM))?
+  launch_ok("linear_bwd_dx", ceil_div(h, PREFILL_BN), [buf_arg(ps.dh_mid), buf_arg(lp.o_w.weight), buf_arg(ps.dattn_out), i32_arg(seq_len), i32_arg(h), i32_arg(h)], gy = m_tiles)?
+  launch_ok("attn_bwd_preprocess", seq_len, [buf_arg(act.attn_out), buf_arg(ps.dattn_out), buf_arg(act.lse_d), i32_arg(seq_len)], gy = cfg.num_attention_heads)?
+  launch_ok("attn_bwd_dkdv", q_blks, [buf_arg(act.q_rot), buf_arg(act.kv_cache), buf_arg(ps.dattn_out), buf_arg(act.lse_d), buf_arg(ps.dkv_cache), i32_arg(seq_len)], gy = cfg.num_key_value_heads)?
+  launch_ok("attn_bwd_dq", q_blks, [buf_arg(act.q_rot), buf_arg(act.kv_cache), buf_arg(ps.dattn_out), buf_arg(act.lse_d), buf_arg(ps.dq_rot), i32_arg(seq_len)], gy = cfg.num_attention_heads)?
+  launch_ok("rope_qkv_bwd", seq_len, [buf_arg(ps.dq_rot), buf_arg(ps.dkv_cache), buf_arg(ws.cos_tbl), buf_arg(ws.sin_tbl), buf_arg(ps.dqkv_lin), i32_arg(seq_len)], gy = rope_heads)?
+  launch_ok("linear_bwd_dw", ceil_div(h, PREFILL_BN), [buf_arg(ps.dqkv_lin), buf_arg(act.norm1), buf_arg(lp.qkv_w.grad), i32_arg(seq_len), i32_arg(qkv_dim), i32_arg(h)], gy = ceil_div(qkv_dim, PREFILL_BM))?
+  launch_ok("bias_bwd_f32", ceil_div(qkv_dim, BIAS_BWD_BN), [buf_arg(ps.dqkv_lin), buf_arg(lp.qkv_b.grad), i32_arg(seq_len), i32_arg(qkv_dim)])?
+  launch_ok("linear_bwd_dx", ceil_div(h, PREFILL_BN), [buf_arg(ps.dqkv_lin), buf_arg(lp.qkv_w.weight), buf_arg(ps.dnorm), i32_arg(seq_len), i32_arg(qkv_dim), i32_arg(h)], gy = m_tiles)?
+  launch_ok("rmsnorm_bwd_dgamma", dgamma_gx, [buf_arg(act.h_in), buf_arg(ps.dnorm), buf_arg(lp.input_norm.grad), i32_arg(seq_len), eps_arg])?
+  if prop_dh {
+    launch_ok("rmsnorm_bwd_dx", seq_len, [buf_arg(act.h_in), buf_arg(lp.input_norm.weight), buf_arg(ps.dnorm), buf_arg(ps.dh_tmp), eps_arg])?
+    launch_ok("add_bf16", sh_tiles, [buf_arg(ps.dh_mid), buf_arg(ps.dh_tmp), buf_arg(ps.dh)])?
+  }
+  Ok(())
+}
+
+fn pp_stage_forward(
+  w: GpuModelWeights,
+  ws: GpuWorkspace,
+  ps: PpStageState,
+  samples: List[ShiftedSample],
+  mb: Int,
+  st: GpuStream
+) -> Result[Float, String] !Gpu !io = {
+  let cfg = w.config
+  let h = cfg.hidden_size
+  let seq_len = ps.seq_len
+  let eps_arg = f32_arg(cfg.rms_norm_eps)
+  let m_tiles = ceil_div(seq_len, PREFILL_BM)
+  let slot_idx = mb % ps.num_slots
+  let slot_acts = ps.act_slots[slot_idx]
+  let out_buf = ps.out_slots[slot_idx]
+  let sample = samples[mb]
+
+  if ps.stage == 0 {
+    match gpu.copy_bytes_from_host(ws.token_ids, 0, bytes.pack_ints(sample.input_ids, 4)) {
+      Ok(_) -> ()
+      Err(e) -> return Err(gpu_err("pp upload input_ids", e))
+    }
+    on_stream(st, () =>
+        launch_ok("embed_gather", seq_len, [buf_arg(w.embed_tokens), buf_arg(ws.token_ids), buf_arg(slot_acts[0].h_in), i32_arg(seq_len)], gy = h / 128)
+    )?
+  }
+  let n_local = len(ps.layers)
+  var i = 0
+  while i < n_local {
+    let lp = ps.layers[i]
+    let act = slot_acts[i]
+    let next_h = if i + 1 < n_local { slot_acts[i + 1].h_in } else { out_buf }
+    on_stream(st, () => pp_layer_fwd(cfg, ws, lp, act, next_h, seq_len))?
+    i = i + 1
+  }
+
+  match (ps.final_norm, ps.lm_head) {
+    (Some(pfn), Some(plm)) -> {
+      match gpu.copy_bytes_from_host(ps.labels_i32, 0, bytes.pack_ints(sample.labels, 4)) {
+        Ok(_) -> ()
+        Err(e) -> return Err(gpu_err("pp upload labels", e))
+      }
+      on_stream(st, () => {
+        launch_ok("rmsnorm_bf16", seq_len, [buf_arg(out_buf), buf_arg(pfn.weight), buf_arg(ps.final_norm_out), eps_arg])?
+        launch_ok("lm_head_train_f32", ceil_div(cfg.vocab_size, PREFILL_BN), [buf_arg(ps.final_norm_out), buf_arg(plm.weight), buf_arg(ps.logits_f32), i32_arg(seq_len), i32_arg(cfg.vocab_size), i32_arg(h)], gy = m_tiles)?
+        launch_ok("cross_entropy_fwd", seq_len, [buf_arg(ps.logits_f32), buf_arg(ps.labels_i32), buf_arg(ps.losses_f32), buf_arg(ps.row_lse_f32), i32_arg(cfg.vocab_size)])
+      })?
+      match gpu.stream_sync(st) { Ok(_) -> (), Err(e) -> return Err(gpu_err("pp stream_sync(loss)", e)) }
+      let raw_l = match gpu.copy_bytes_to_host(ps.losses_f32, 0, seq_len * 4) {
+        Ok(b) -> b
+        Err(e) -> return Err(gpu_err("pp read losses", e))
+      }
+      let row_l = bytes.unpack_floats(raw_l, 4)
+      var s_l = 0.0
+      for lv in row_l { s_l = s_l + lv }
+      Ok(s_l / to_float(sample.n_valid))
+    }
+    _ -> Ok(0.0)
+  }
+}
+
+fn pp_stage_backward(
+  w: GpuModelWeights,
+  ws: GpuWorkspace,
+  ps: PpStageState,
+  samples: List[ShiftedSample],
+  mb: Int,
+  accum_scale: Float,
+  st: GpuStream
+) -> Result[Unit, String] !Gpu !io = {
+  let cfg = w.config
+  let h = cfg.hidden_size
+  let seq_len = ps.seq_len
+  let eps_arg = f32_arg(cfg.rms_norm_eps)
+  let m_tiles = ceil_div(seq_len, PREFILL_BM)
+  let dgamma_gx = if h <= 1024 { 1 } else { h / 1024 }
+  let slot_idx = mb % ps.num_slots
+  let slot_acts = ps.act_slots[slot_idx]
+  let out_buf = ps.out_slots[slot_idx]
+  let sample = samples[mb]
+
+  match (ps.final_norm, ps.lm_head) {
+    (Some(pfn), Some(plm)) -> {
+      let inv_n = 1.0 / to_float(sample.n_valid)
+      on_stream(st, () => {
+        launch_ok("cross_entropy_bwd", ceil_div(cfg.vocab_size, CE_TILE), [buf_arg(ps.logits_f32), buf_arg(ps.labels_i32), buf_arg(ps.row_lse_f32), buf_arg(ps.dlogits_bf16), i32_arg(cfg.vocab_size), f32_arg(inv_n)], gy = seq_len)?
+        launch_ok("linear_bwd_dw", ceil_div(h, PREFILL_BN), [buf_arg(ps.dlogits_bf16), buf_arg(ps.final_norm_out), buf_arg(plm.grad), i32_arg(seq_len), i32_arg(cfg.vocab_size), i32_arg(h)], gy = ceil_div(cfg.vocab_size, PREFILL_BM))?
+        launch_ok("linear_bwd_dx", ceil_div(h, PREFILL_BN), [buf_arg(ps.dlogits_bf16), buf_arg(plm.weight), buf_arg(ps.dnorm), i32_arg(seq_len), i32_arg(cfg.vocab_size), i32_arg(h)], gy = m_tiles)?
+        launch_ok("rmsnorm_bwd_dgamma", dgamma_gx, [buf_arg(out_buf), buf_arg(ps.dnorm), buf_arg(pfn.grad), i32_arg(seq_len), eps_arg])?
+        launch_ok("rmsnorm_bwd_dx", seq_len, [buf_arg(out_buf), buf_arg(pfn.weight), buf_arg(ps.dnorm), buf_arg(ps.dh), eps_arg])
+      })?
+    }
+    _ -> ()
+  }
+
+  let n_local = len(ps.layers)
+  var i = n_local - 1
+  while i >= 0 {
+    let lp = ps.layers[i]
+    let act = slot_acts[i]
+    let prop_dh = i > 0 || ps.stage > 0
+    on_stream(st, () => pp_layer_bwd(cfg, ws, ps, lp, act, prop_dh))?
+    i = i - 1
+  }
+  on_stream(st, () => pp_accum_all(ps, accum_scale))
+}
+
+fn pp_send_one(comm: NcclComm, buf: DeviceBuffer[BF16], count: Int, peer: Int, st: GpuStream) -> Result[Unit, String] !io =
+  match send_bf16(comm, buf, count, peer, st) {
+    Ok(_) -> Ok(())
+    Err(e) -> Err(gpu_err("pp send_bf16(peer=${peer})", e))
+  }
+
+fn pp_recv_one(comm: NcclComm, buf: DeviceBuffer[BF16], count: Int, peer: Int, st: GpuStream) -> Result[Unit, String] !io =
+  match recv_bf16(comm, buf, count, peer, st) {
+    Ok(_) -> Ok(())
+    Err(e) -> Err(gpu_err("pp recv_bf16(peer=${peer})", e))
+  }
+
+fn pp_send_recv_paired(
+  comm: NcclComm,
+  send_buf: DeviceBuffer[BF16],
+  recv_buf: DeviceBuffer[BF16],
+  count: Int,
+  peer: Int,
+  st: GpuStream
+) -> Result[Unit, String] !io =
+  match with_group(() => {
+    send_bf16(comm, send_buf, count, peer, st)?
+    recv_bf16(comm, recv_buf, count, peer, st)
+  }) {
+    Ok(_) -> Ok(())
+    Err(e) -> Err(gpu_err("pp paired send/recv(peer=${peer})", e))
+  }
+
+fn pp_run_step(
+  w: GpuModelWeights,
+  ws: GpuWorkspace,
+  ps: PpStageState,
+  tc: TrainConfig,
+  comm_opt: Option[NcclComm],
+  ops: List[PpOp],
+  samples: List[ShiftedSample],
+  st: GpuStream,
+  step_0based: Int
+) -> Result[(Float, Float, Float, Int), String] !Gpu !io = {
+  let num_mb = len(samples)
+  let accum_scale = 1.0 / to_float(num_mb)
+  let p2p_elems = ps.seq_len * w.config.hidden_size
+  let hp = adamw_hparams_vec(tc, step_0based + 1)
+  match gpu.copy_bytes_from_host(ps.hparams_f32, 0, bytes.pack_floats(hp, 4)) {
+    Ok(_) -> ()
+    Err(e) -> return Err(gpu_err("pp upload hparams", e))
+  }
+
+  let t0 = io.with_clock_real(() => io.now())
+  on_stream(st, () => pp_zero_accum_all(ps))?
+
+  var loss_sum = 0.0
+  var p2p_bytes = 0
+  var p2p_ms_total = 0.0
+
+  for op in ops {
+    match op {
+      PpRecvFwd(mb) -> match comm_opt {
+        Some(comm) -> {
+          let dst = ps.act_slots[mb % ps.num_slots][0].h_in
+          let (r, ms) = match gpu.time_gpu_ms_on(st, () => pp_recv_one(comm, dst, p2p_elems, ps.stage - 1, st)) {
+            Ok(pair) -> pair
+            Err(e) -> return Err(gpu_err("time(PpRecvFwd)", e))
+          }
+          r?
+          p2p_bytes = p2p_bytes + p2p_elems * 2
+          p2p_ms_total = p2p_ms_total + ms
+        }
+        None -> ()
+      }
+      PpFwd(mb) -> {
+        let l = pp_stage_forward(w, ws, ps, samples, mb, st)?
+        loss_sum = loss_sum + l
+      }
+      PpSendFwd(mb) -> match comm_opt {
+        Some(comm) -> {
+          let src = ps.out_slots[mb % ps.num_slots]
+          let (r, ms) = match gpu.time_gpu_ms_on(st, () => pp_send_one(comm, src, p2p_elems, ps.stage + 1, st)) {
+            Ok(pair) -> pair
+            Err(e) -> return Err(gpu_err("time(PpSendFwd)", e))
+          }
+          r?
+          p2p_bytes = p2p_bytes + p2p_elems * 2
+          p2p_ms_total = p2p_ms_total + ms
+        }
+        None -> ()
+      }
+      PpSendFwdRecvBwd(fwd_mb, _bwd_mb) -> match comm_opt {
+        Some(comm) -> {
+          let src = ps.out_slots[fwd_mb % ps.num_slots]
+          let (r, ms) = match gpu.time_gpu_ms_on(st, () => pp_send_recv_paired(comm, src, ps.dh, p2p_elems, ps.stage + 1, st)) {
+            Ok(pair) -> pair
+            Err(e) -> return Err(gpu_err("time(PpSendFwdRecvBwd)", e))
+          }
+          r?
+          p2p_bytes = p2p_bytes + p2p_elems * 4
+          p2p_ms_total = p2p_ms_total + ms
+        }
+        None -> ()
+      }
+      PpRecvBwd(_mb) -> match comm_opt {
+        Some(comm) -> {
+          let (r, ms) = match gpu.time_gpu_ms_on(st, () => pp_recv_one(comm, ps.dh, p2p_elems, ps.stage + 1, st)) {
+            Ok(pair) -> pair
+            Err(e) -> return Err(gpu_err("time(PpRecvBwd)", e))
+          }
+          r?
+          p2p_bytes = p2p_bytes + p2p_elems * 2
+          p2p_ms_total = p2p_ms_total + ms
+        }
+        None -> ()
+      }
+      PpBwd(mb) -> {
+        pp_stage_backward(w, ws, ps, samples, mb, accum_scale, st)?
+      }
+      PpSendBwd(_mb) -> match comm_opt {
+        Some(comm) -> {
+          let (r, ms) = match gpu.time_gpu_ms_on(st, () => pp_send_one(comm, ps.dh, p2p_elems, ps.stage - 1, st)) {
+            Ok(pair) -> pair
+            Err(e) -> return Err(gpu_err("time(PpSendBwd)", e))
+          }
+          r?
+          p2p_bytes = p2p_bytes + p2p_elems * 2
+          p2p_ms_total = p2p_ms_total + ms
+        }
+        None -> ()
+      }
+      PpSendBwdRecvFwd(_bwd_mb, fwd_mb) -> match comm_opt {
+        Some(comm) -> {
+          let dst = ps.act_slots[fwd_mb % ps.num_slots][0].h_in
+          let (r, ms) = match gpu.time_gpu_ms_on(st, () => pp_send_recv_paired(comm, ps.dh, dst, p2p_elems, ps.stage - 1, st)) {
+            Ok(pair) -> pair
+            Err(e) -> return Err(gpu_err("time(PpSendBwdRecvFwd)", e))
+          }
+          r?
+          p2p_bytes = p2p_bytes + p2p_elems * 4
+          p2p_ms_total = p2p_ms_total + ms
+        }
+        None -> ()
+      }
+    }
+  }
+
+  on_stream(st, () => pp_adamw_all(ps))?
+  match gpu.stream_sync(st) { Ok(_) -> (), Err(e) -> return Err(gpu_err("pp stream_sync(step)", e)) }
+  let t1 = io.with_clock_real(() => io.now())
+  let host_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0
+  let mean_loss = if ps.stage == ps.num_stages - 1 { loss_sum / to_float(num_mb) } else { 0.0 }
+  Ok((mean_loss, host_ms, p2p_ms_total, p2p_bytes))
+}
+
+fn pad_sample_to_seq(s: ShiftedSample, target_seq: Int) -> Result[ShiftedSample, String] = {
+  let n = len(s.input_ids)
+  if n > target_seq {
+    return Err("sample length ${n} exceeds PP_SEQ_LEN=${target_seq}")
+  }
+  var ids = s.input_ids
+  var lbl = s.labels
+  var i = n
+  while i < target_seq {
+    ids = ids ++ [151643]
+    lbl = lbl ++ [-100]
+    i = i + 1
+  }
+  Ok(ShiftedSample { input_ids = ids, labels = lbl, n_valid = s.n_valid })
+}
+
+fn qwen_pp_samples(tok: Tokenizer, num_mb: Int) -> Result[List[ShiftedSample], String] = {
+  let base_pairs = [
+    ("What is Dawn 1F1B?", "Dawn 1F1B interleaves forward and backward micro-batches to bound activation memory."),
+    ("How does Dawn P2P avoid deadlock?", "Dawn pairs ncclSend and ncclRecv inside ncclGroupStart and ncclGroupEnd."),
+    ("How are layers split?", "Dawn partitions all 24 Transformer layers evenly into 6 layers per pipeline stage."),
+    ("What bootstraps Dawn ranks?", "Dawn bootstraps NCCL unique IDs over pure std/net TCP rendezvous."),
+    ("Why bound activation slots?", "Caching only P minus stage micro-batches cuts activation memory versus GPipe."),
+    ("What runs on stage 0?", "Stage 0 runs token embedding lookup and the first 6 Transformer layers."),
+    ("What runs on the last stage?", "The last stage runs the final 6 layers, RMSNorm, LM head, and online cross-entropy."),
+    ("How are gradients combined?", "Each stage accumulates scaled micro-batch gradients before one local AdamW update."),
+  ]
+  var samples: List[ShiftedSample] = []
+  var i = 0
+  while i < num_mb {
+    let (q, a) = base_pairs[i % len(base_pairs)]
+    let p_str = "<|im_start|>user\n" ++ q ++ "<|im_end|>\n<|im_start|>assistant\n"
+    let p_ids = match bpe_encode(tok, p_str, allow_special = true) { Ok(ids) -> ids, Err(e) -> return Err("bpe_encode: " ++ show(e)) }
+    let a_raw = match bpe_encode(tok, a, allow_special = false) { Ok(ids) -> ids, Err(e) -> return Err("bpe_encode: " ++ show(e)) }
+    let raw = build_shifted_sample(p_ids ++ a_raw ++ [151645], len(p_ids))?
+    samples = samples ++ [pad_sample_to_seq(raw, PP_SEQ_LEN)?]
+    i = i + 1
+  }
+  Ok(samples)
+}
+
+fn pp_dump_or_cmp_param(p: PpParam, ref_dir: String, num_stages: Int) -> Result[(Float, Float), String] !io = {
+  if ref_dir == "" { return Ok((0.0, 0.0)) }
+  let path = ref_dir ++ "/pp_ref_" ++ p.name ++ ".f32"
+  let cmp_elems = if p.n_elems > 65536 { 65536 } else { p.n_elems }
+  let my_raw = match gpu.copy_bytes_to_host(p.master, 0, cmp_elems * 4) {
+    Ok(b) -> b
+    Err(e) -> return Err(gpu_err("pp read master ${p.name}", e))
+  }
+  if num_stages == 1 {
+    match io.with_fs_real(() => io.write_bytes(path, my_raw)) {
+      Ok(_) -> Ok((0.0, 0.0))
+      Err(e) -> Err("write pp ref ${path}: " ++ e.message)
+    }
+  } else {
+    let ref_raw = match io.with_fs_real(() => io.read_range(path, 0, cmp_elems * 4)) {
+      Ok(b) -> b
+      Err(e) -> return Err("read pp ref ${path}: " ++ e.message)
+    }
+    let my_v = bytes.unpack_floats(my_raw, 4)
+    let ref_v = bytes.unpack_floats(ref_raw, 4)
+    var max_abs = 0.0
+    var diff_sq = 0.0
+    var ref_sq = 0.0
+    var i = 0
+    while i < cmp_elems {
+      let d = math.abs(my_v[i] - ref_v[i])
+      if d > max_abs { max_abs = d }
+      diff_sq = diff_sq + d * d
+      ref_sq = ref_sq + ref_v[i] * ref_v[i]
+      i = i + 1
+    }
+    let rel_l2 = if ref_sq > 0.0 { math.sqrt(diff_sq) / math.sqrt(ref_sq) } else { 0.0 }
+    Ok((max_abs, rel_l2))
+  }
+}
+
+fn ensure_finite_loss(step_i: Int, loss: Float) -> Result[Unit, String] =
+  if loss != loss || loss > 1.0e30 || loss < -1.0e30 {
+    Err("pp_1f1b step ${step_i} produced non-finite loss")
+  } else {
+    Ok(())
+  }
+
+## Run non-interleaved 1F1B Pipeline Parallelism on all 24 layers of real
+## Qwen2.5-0.5B-Instruct (`num_stages = 1` reference or `num_stages = 4` on 4x GPU)
+## bootstrapped over pure Dawn `std/net` TCP Rendezvous (`master_addr`).
+pub fn run_pp_1f1b_qwen(
+  model_dir: String,
+  cache_dir: String,
+  tileiras: String,
+  master_addr: String,
+  num_stages: Int,
+  stage: Int,
+  num_microbatches: Int,
+  steps: Int,
+  ref_dir: String
+) -> Result[String, String] !io = {
+  let ops = build_1f1b_schedule(num_stages, stage, num_microbatches)?
+  let stats = analyze_1f1b_schedule(num_stages, stage, num_microbatches, ops)
+  match gpu.set_device(stage) { Ok(_) -> (), Err(e) -> return Err(gpu_err("gpu.set_device(${stage})", e)) }
+  let info = match gpu.device_info_at(stage) { Ok(i) -> i, Err(e) -> return Err(gpu_err("gpu.device_info_at", e)) }
+  let arch = gpu.arch_name(info)
+  let cfg = match io.with_fs_real(() => load_config(model_dir ++ "/config.json")) { Ok(c) -> c, Err(e) -> return Err("load_config: " ++ cfg_error_text(e)) }
+  let tok = match io.with_fs_real(() => load_bpe(model_dir ++ "/tokenizer.json")) { Ok(t) -> t, Err(e) -> return Err("load_bpe: " ++ show(e)) }
+  let sf = match io.with_fs_real(() => open_file(model_dir ++ "/model.safetensors")) { Ok(f) -> f, Err(e) -> return Err("open_file: " ++ st_error_text(e)) }
+  let samples = qwen_pp_samples(tok, num_microbatches)?
+
+  let infer_specs = build_catalog(cfg, PP_SEQ_LEN)?
+  let train_specs = build_fsdp_train_catalog(cfg, PP_SEQ_LEN)?
+  let compiled = compile_or_load_kernels(infer_specs ++ train_specs, cache_dir, arch, tileiras)?
+
+  let t_boot0 = io.with_clock_real(() => io.now())
+  let uid_opt = if num_stages > 1 {
+    Some(tcp_rendezvous_unique_id(master_addr, num_stages, stage)?)
+  } else {
+    None
+  }
+  let t_boot1 = io.with_clock_real(() => io.now())
+  let tcp_bootstrap_ms = to_float(io.elapsed_ns(t_boot0, t_boot1)) / 1000000.0
+
+  let exec_pp = (comm_opt: Option[NcclComm]) => {
+    on_gpu_device(stage, compiled.cubins, () => {
+      let w = upload_weights(cfg, sf, untie_lm_head = true)?
+      let ws = alloc_workspace(cfg, PP_SEQ_LEN)?
+      let ps = alloc_pp_stage_state(cfg, w, num_stages, stage, num_microbatches, PP_SEQ_LEN)?
+      let st = mk_stream("pp")?
+      let tc = TrainConfig { ..default_train_config(steps), lr = 0.00003, first_train_layer = 0 }
+
+      var losses_j: List[Json] = []
+      var host_ms_sum = 0.0
+      var p2p_ms_sum = 0.0
+      var p2p_bytes_step = 0
+      var s_i = 0
+      while s_i < steps {
+        let (loss, hms, pms, pb) = pp_run_step(w, ws, ps, tc, comm_opt, ops, samples, st, s_i)?
+        ensure_finite_loss(s_i, loss)?
+        losses_j = losses_j ++ [JNum(loss)]
+        p2p_bytes_step = pb
+        if s_i >= 1 || steps == 1 {
+          host_ms_sum = host_ms_sum + hms
+          p2p_ms_sum = p2p_ms_sum + pms
+        }
+        s_i = s_i + 1
+      }
+      let timed_steps = if steps > 1 { steps - 1 } else { 1 }
+      let avg_host_ms = host_ms_sum / to_float(timed_steps)
+      let avg_p2p_ms = p2p_ms_sum / to_float(timed_steps)
+      let global_tokens = num_microbatches * PP_SEQ_LEN
+      let global_tok_s = to_float(global_tokens) / (avg_host_ms / 1000.0)
+      let p2p_bw_gbs = if avg_p2p_ms > 0.0 {
+        (to_float(p2p_bytes_step) / 1000000000.0) / (avg_p2p_ms / 1000.0)
+      } else {
+        0.0
+      }
+
+      if ref_dir != "" { let _ = io.with_fs_real(() => io.mkdirs(ref_dir)) }
+      var first_layer_max = 0.0
+      var first_layer_rel = 0.0
+      var lm_max = 0.0
+      var lm_rel = 0.0
+      if num_stages == 1 {
+        # Dump checkpoint anchors at layer 0, 6, 12, 18, 23 and lm_head for all 4 stages to compare
+        let _ = pp_dump_or_cmp_param(ps.layers[0].qkv_w, ref_dir, 1)?
+        let _ = pp_dump_or_cmp_param(ps.layers[6].qkv_w, ref_dir, 1)?
+        let _ = pp_dump_or_cmp_param(ps.layers[12].qkv_w, ref_dir, 1)?
+        let _ = pp_dump_or_cmp_param(ps.layers[18].qkv_w, ref_dir, 1)?
+        let _ = pp_dump_or_cmp_param(ps.layers[23].down_w, ref_dir, 1)?
+        match ps.lm_head { Some(plm) -> { let _ = pp_dump_or_cmp_param(plm, ref_dir, 1)? }, None -> () }
+      } else {
+        let (mx0, rl0) = pp_dump_or_cmp_param(ps.layers[0].qkv_w, ref_dir, num_stages)?
+        first_layer_max = mx0
+        first_layer_rel = rl0
+        match ps.lm_head {
+          Some(plm) -> {
+            let (mxl, rll) = pp_dump_or_cmp_param(plm, ref_dir, num_stages)?
+            lm_max = mxl
+            lm_rel = rll
+          }
+          None -> ()
+        }
+      }
+
+      let act_bytes_1f1b = ps.num_slots * ps.act_bytes_per_slot
+      let act_bytes_gpipe = num_microbatches * ps.act_bytes_per_slot
+      let act_saving = to_float(act_bytes_gpipe) / to_float(act_bytes_1f1b)
+
+      let _ = gpu.stream_destroy(st)
+      free_pp_stage_state(ps)
+      free_workspace(ws)
+      free_weights(w)
+
+      var out: Map[String, Json] = map.empty()
+      out = map.insert(out, "mode", JStr("pp-1f1b-qwen"))
+      out = map.insert(out, "num_stages", JInt(num_stages))
+      out = map.insert(out, "stage", JInt(stage))
+      out = map.insert(out, "layer_start", JInt(ps.layer_start))
+      out = map.insert(out, "layer_end", JInt(ps.layer_end))
+      out = map.insert(out, "num_microbatches", JInt(num_microbatches))
+      out = map.insert(out, "seq_len", JInt(PP_SEQ_LEN))
+      out = map.insert(out, "tcp_bootstrap_ms", JNum(tcp_bootstrap_ms))
+      out = map.insert(out, "steps", JInt(steps))
+      out = map.insert(out, "trainable_params", JInt(ps.trainable_params))
+      out = map.insert(out, "act_slots_1f1b", JInt(ps.num_slots))
+      out = map.insert(out, "act_slots_gpipe", JInt(num_microbatches))
+      out = map.insert(out, "act_bytes_1f1b", JInt(act_bytes_1f1b))
+      out = map.insert(out, "act_bytes_gpipe", JInt(act_bytes_gpipe))
+      out = map.insert(out, "act_mem_saving_ratio", JNum(act_saving))
+      out = map.insert(out, "bubble_fraction", JNum(stats.bubble_fraction))
+      out = map.insert(out, "global_tokens_per_step", JInt(global_tokens))
+      out = map.insert(out, "avg_step_host_ms", JNum(avg_host_ms))
+      out = map.insert(out, "avg_p2p_ms", JNum(avg_p2p_ms))
+      out = map.insert(out, "p2p_bytes_per_step", JInt(p2p_bytes_step))
+      out = map.insert(out, "p2p_eff_bw_gbs", JNum(p2p_bw_gbs))
+      out = map.insert(out, "global_tok_s", JNum(global_tok_s))
+      out = map.insert(out, "losses", JArr(losses_j))
+      out = map.insert(out, "stage_first_qkv_max_abs_err", JNum(first_layer_max))
+      out = map.insert(out, "stage_first_qkv_rel_l2_err", JNum(first_layer_rel))
+      out = map.insert(out, "lm_head_max_abs_err", JNum(lm_max))
+      out = map.insert(out, "lm_head_rel_l2_err", JNum(lm_rel))
+      Ok(render.render(JObj(out)))
+    })
+  }
+
+  match uid_opt {
+    None -> exec_pp(None)
+    Some(uid) -> match with_comm(num_stages, stage, uid, c => match exec_pp(Some(c)) {
+      Ok(s) -> Ok(s)
+      Err(e) -> Err(ForeignError { kind = "pp.error", message = e, cause = None })
+    }) {
+      Ok(s) -> Ok(s)
+      Err(e) -> Err(gpu_err("with_comm(pp-1f1b)", e))
+    }
+  }
+}
+
+# ---- tests ----
+
+fn set_at_int(xs: List[Int], idx: Int, val: Int) -> List[Int] = {
+  var out: List[Int] = []
+  var i = 0
+  while i < len(xs) {
+    out = out ++ [if i == idx { val } else { xs[i] }]
+    i = i + 1
+  }
+  out
+}
+
+## Pure discrete-event simulator verifying that all `num_stages` schedules pair
+## every forward/backward P2P transfer 1-to-1 with zero deadlock.
+fn simulate_1f1b_deadlock_free(num_stages: Int, num_mb: Int) -> Result[Int, String] = {
+  var scheds: List[List[PpOp]] = []
+  var pcs: List[Int] = []
+  var s = 0
+  while s < num_stages {
+    scheds = scheds ++ [build_1f1b_schedule(num_stages, s, num_mb)?]
+    pcs = pcs ++ [0]
+    s = s + 1
+  }
+  var matched_p2p = 0
+  var rounds = 0
+  while rounds < 5000 {
+    var all_done = true
+    var i = 0
+    while i < num_stages {
+      if pcs[i] < len(scheds[i]) { all_done = false }
+      i = i + 1
+    }
+    if all_done { return Ok(matched_p2p) }
+    var progressed = false
+
+    # 1. Advance all local compute ops (PpFwd / PpBwd)
+    i = 0
+    while i < num_stages {
+      if pcs[i] < len(scheds[i]) {
+        match scheds[i][pcs[i]] {
+          PpFwd(_) -> {
+            pcs = set_at_int(pcs, i, pcs[i] + 1)
+            progressed = true
+          }
+          PpBwd(_) -> {
+            pcs = set_at_int(pcs, i, pcs[i] + 1)
+            progressed = true
+          }
+          _ -> ()
+        }
+      }
+      i = i + 1
+    }
+
+    # 2. Match adjacent stage (i, i+1) P2P operations 1-to-1
+    i = 0
+    while i + 1 < num_stages {
+      if pcs[i] < len(scheds[i]) && pcs[i + 1] < len(scheds[i + 1]) {
+        let a = scheds[i][pcs[i]]
+        let b = scheds[i + 1][pcs[i + 1]]
+        let matched = match (a, b) {
+          (PpSendFwd(m1), PpRecvFwd(m2)) -> m1 == m2
+          (PpRecvBwd(m1), PpSendBwd(m2)) -> m1 == m2
+          (PpSendFwdRecvBwd(f1, b1), PpSendBwdRecvFwd(b2, f2)) -> f1 == f2 && b1 == b2
+          _ -> false
+        }
+        if matched {
+          pcs = set_at_int(pcs, i, pcs[i] + 1)
+          pcs = set_at_int(pcs, i + 1, pcs[i + 1] + 1)
+          matched_p2p = matched_p2p + 1
+          progressed = true
+        }
+      }
+      i = i + 1
+    }
+    if not progressed {
+      return Err("1F1B P2P deadlock detected at pcs=" ++ show(pcs))
+    }
+    rounds = rounds + 1
+  }
+  Err("1F1B simulator exceeded round budget")
+}
+
+test "pp_stage_layer_range and pp_bubble_fraction validate 4-stage 24-layer partitioning" {
+  assert pp_stage_layer_range(24, 4, 0) == Ok((0, 6))
+  assert pp_stage_layer_range(24, 4, 1) == Ok((6, 12))
+  assert pp_stage_layer_range(24, 4, 2) == Ok((12, 18))
+  assert pp_stage_layer_range(24, 4, 3) == Ok((18, 24))
+  match pp_stage_layer_range(25, 4, 0) { Err(_) -> (), Ok(_) -> { assert false } }
+  match pp_stage_layer_range(24, 4, 4) { Err(_) -> (), Ok(_) -> { assert false } }
+  let bf = pp_bubble_fraction(4, 8)
+  assert math.abs(bf - (3.0 / 11.0)) < 1.0e-12
+}
+
+test "1F1B schedule bounds peak activations to P - stage and is 100% P2P deadlock-free" {
+  var total_1f1b_slots = 0
+  var s = 0
+  while s < 4 {
+    let ops = match build_1f1b_schedule(4, s, 8) { Ok(o) -> o, Err(e) -> panic(e) }
+    let st = analyze_1f1b_schedule(4, s, 8, ops)
+    assert st.total_forwards == 8
+    assert st.total_backwards == 8
+    assert st.peak_inflight_acts == 4 - s
+    total_1f1b_slots = total_1f1b_slots + st.peak_inflight_acts
+    s = s + 1
+  }
+  # Aggregate 1F1B slots = 4 + 3 + 2 + 1 = 10 vs GPipe 4 * 8 = 32 (3.20x savings)
+  assert total_1f1b_slots == 10
+  match simulate_1f1b_deadlock_free(4, 8) {
+    Ok(n) -> { assert n > 0 }
+    Err(e) -> panic(e)
+  }
+  match simulate_1f1b_deadlock_free(4, 4) {
+    Ok(n) -> { assert n > 0 }
+    Err(e) -> panic(e)
+  }
+  match simulate_1f1b_deadlock_free(2, 6) {
+    Ok(n) -> { assert n > 0 }
+    Err(e) -> panic(e)
+  }
+}

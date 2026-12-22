@@ -1,0 +1,377 @@
+# Multi-GPU NCCL 2.x collective benchmark and file-based unique-ID rendezvous
+# helper retained for `nccl-bench` and FSDP2 training scripts.
+#
+# All Tensor-Parallel inference paths have migrated onto the three-layer stack
+# (`models/{qwen2,llama3,gemma4}` + `runtime/tp` + `runtime/runner`).
+
+use std/bytes
+use std/dtype.{HasDtype}
+use std/gpu
+use std/gpu.{Gpu, DeviceBuffer, GpuStream}
+use std/io
+use std/map
+use std/math
+use std/narrow.{BF16, F32}
+use json/value.{Json, JStr, JNum, JBool, JArr, JObj}
+use json/render
+use llm/forward.{bf16_bits_to_float}
+use nccl/nccl.{
+  NcclComm,
+  NcclF32,
+  NcclSum,
+  UNIQUE_ID_BYTES,
+  version as nccl_version,
+  get_unique_id,
+  with_comm,
+  all_reduce_bf16,
+  all_reduce_f32,
+  all_gather,
+  broadcast,
+  reduce_scatter
+}
+
+fn fe_str(ctx: String, e: ForeignError) -> String =
+  "${ctx}: ${e.kind}: ${e.message}"
+
+## Compute NCCL algorithm bandwidth in GB/s (`msg_bytes / time_s / 1e9`).
+pub fn algbw_gbs(msg_bytes: Int, avg_us: Float) -> Float =
+  if avg_us <= 0.0 { 0.0 } else { (to_float(msg_bytes) / 1000.0) / avg_us }
+
+## Compute NCCL Ring/NVLS bus bandwidth in GB/s: `algbw * 2 * (N - 1) / N`.
+pub fn busbw_gbs(msg_bytes: Int, avg_us: Float, world_size: Int) -> Float =
+  if world_size <= 1 {
+    algbw_gbs(msg_bytes, avg_us)
+  } else {
+    algbw_gbs(msg_bytes, avg_us) * (2.0 * to_float(world_size - 1) / to_float(world_size))
+  }
+
+## Exchange a fresh 128-byte NCCL unique ID via atomic rename inside `coord_dir`.
+pub fn rendezvous_unique_id(coord_dir: String, rank: Int) -> Result[Bytes, String] !io = {
+  let uid_path = coord_dir ++ "/nccl_uid.bin"
+  let tmp_path = coord_dir ++ "/nccl_uid.tmp"
+  if rank == 0 {
+    let uid = match get_unique_id() {
+      Ok(b) -> b
+      Err(e) -> return Err(fe_str("nccl.get_unique_id", e))
+    }
+    let _ = io.with_fs_real(() => io.mkdirs(coord_dir))
+    match io.with_fs_real(() => io.write_bytes(tmp_path, uid)) {
+      Ok(_) -> ()
+      Err(e) -> return Err(fe_str("write uid tmp", e))
+    }
+    match io.with_fs_real(() => io.rename(tmp_path, uid_path)) {
+      Ok(_) -> ()
+      Err(e) -> return Err(fe_str("rename uid", e))
+    }
+    Ok(uid)
+  } else {
+    var waited = 0
+    while waited < 30000 {
+      if io.with_fs_real(() => io.exists(uid_path)) {
+        match io.with_fs_real(() => io.read_bytes(uid_path)) {
+          Ok(b) -> {
+            if len(b) == UNIQUE_ID_BYTES {
+              return Ok(b)
+            }
+          }
+          Err(_) -> ()
+        }
+      }
+      io.with_clock_real(() => io.sleep_ns(1000000))
+      waited = waited + 1
+    }
+    Err("timed out waiting for rank 0 unique id at ${uid_path}")
+  }
+}
+
+fn fill_pattern_bf16(rank: Int, n_elems: Int) -> Bytes = {
+  var vals: List[Float] = []
+  let base = to_float(rank + 1)
+  var i = 0
+  while i < n_elems {
+    vals = vals ++ [base + 0.25 * to_float(i % 4)]
+    i = i + 1
+  }
+  gpu.encode_floats("bf16", vals)
+}
+
+fn fill_pattern_f32(rank: Int, n_elems: Int) -> Bytes = {
+  var vals: List[Float] = []
+  let base = to_float(rank + 1)
+  var i = 0
+  while i < n_elems {
+    vals = vals ++ [base + 0.25 * to_float(i % 4)]
+    i = i + 1
+  }
+  bytes.pack_floats(vals, 4)
+}
+
+fn upload_repeated[D: HasDtype](
+  buf: DeviceBuffer[D],
+  total_bytes: Int,
+  chunk: Bytes
+) -> Result[Unit, ForeignError] !io = {
+  let clen = len(chunk)
+  var off = 0
+  while off < total_bytes {
+    let rem = total_bytes - off
+    if rem >= clen {
+      gpu.copy_bytes_from_host(buf, off, chunk)?
+      off = off + clen
+    } else {
+      gpu.copy_bytes_from_host(buf, off, bytes.slice(chunk, 0, rem))?
+      off = off + rem
+    }
+  }
+  Ok(())
+}
+
+fn expected_sum_lane(world_size: Int, lane: Int) -> Float = {
+  let rank_sum = to_float(world_size * (world_size + 1) / 2)
+  rank_sum + to_float(world_size) * 0.25 * to_float(lane % 4)
+}
+
+fn check_bf16_slice(raw: Bytes, world_size: Int, start_idx: Int) -> Float = {
+  let bits = bytes.unpack_ints(raw, 2, false)
+  var max_err = 0.0
+  var i = 0
+  while i < len(bits) {
+    let err = math.abs(bf16_bits_to_float(bits[i]) - expected_sum_lane(world_size, start_idx + i))
+    if err > max_err { max_err = err }
+    i = i + 1
+  }
+  max_err
+}
+
+fn check_f32_slice(raw: Bytes, world_size: Int, start_idx: Int) -> Float = {
+  let xs = bytes.unpack_floats(raw, 4)
+  var max_err = 0.0
+  var i = 0
+  while i < len(xs) {
+    let err = math.abs(xs[i] - expected_sum_lane(world_size, start_idx + i))
+    if err > max_err { max_err = err }
+    i = i + 1
+  }
+  max_err
+}
+
+fn ar_bf16_loop(comm: NcclComm, buf: DeviceBuffer[BF16], count: Int, stream: GpuStream, iters: Int) -> Result[Unit, ForeignError] !io = {
+  var i = 0
+  while i < iters {
+    all_reduce_bf16(comm, buf, buf, count, NcclSum, stream)?
+    i = i + 1
+  }
+  Ok(())
+}
+
+fn ar_f32_loop(comm: NcclComm, buf: DeviceBuffer[F32], count: Int, stream: GpuStream, iters: Int) -> Result[Unit, ForeignError] !io = {
+  var i = 0
+  while i < iters {
+    all_reduce_f32(comm, buf, buf, count, NcclSum, stream)?
+    i = i + 1
+  }
+  Ok(())
+}
+
+fn bench_one_bf16(
+  comm: NcclComm,
+  stream: GpuStream,
+  world_size: Int,
+  rank: Int,
+  msg_bytes: Int
+) -> Result[Json, ForeignError] !Gpu !io = {
+  let count = msg_bytes / 2
+  let buf = gpu.alloc(BF16, count)?
+  let chunk_elems = if count < 2048 { count } else { 2048 }
+  upload_repeated(buf, msg_bytes, fill_pattern_bf16(rank, chunk_elems))?
+  all_reduce_bf16(comm, buf, buf, count, NcclSum, stream)?
+  gpu.stream_sync(stream)?
+  let probe = if count < 64 { count } else { 64 }
+  let e_head = check_bf16_slice(gpu.copy_bytes_to_host(buf, 0, probe * 2)?, world_size, 0)
+  let tail_idx = count - probe
+  let e_tail = check_bf16_slice(gpu.copy_bytes_to_host(buf, tail_idx * 2, probe * 2)?, world_size, tail_idx)
+  let max_err = if e_head > e_tail { e_head } else { e_tail }
+  var w = 0
+  while w < 5 {
+    all_reduce_bf16(comm, buf, buf, count, NcclSum, stream)?
+    w = w + 1
+  }
+  gpu.stream_sync(stream)?
+  let iters = if msg_bytes <= 16777216 { 50 } else { 20 }
+  let (loop_res, ms) = gpu.time_gpu_ms_on(stream, () => ar_bf16_loop(comm, buf, count, stream, iters))?
+  loop_res?
+  gpu.free(buf)?
+  let avg_us = (ms * 1000.0) / to_float(iters)
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "dtype", JStr("bf16"))
+  m = map.insert(m, "msg_bytes", JNum(to_float(msg_bytes)))
+  m = map.insert(m, "avg_us", JNum(avg_us))
+  m = map.insert(m, "algbw_gbs", JNum(algbw_gbs(msg_bytes, avg_us)))
+  m = map.insert(m, "busbw_gbs", JNum(busbw_gbs(msg_bytes, avg_us, world_size)))
+  m = map.insert(m, "max_abs_err", JNum(max_err))
+  m = map.insert(m, "verified", JBool(max_err == 0.0))
+  Ok(JObj(m))
+}
+
+fn bench_one_f32(
+  comm: NcclComm,
+  stream: GpuStream,
+  world_size: Int,
+  rank: Int,
+  msg_bytes: Int
+) -> Result[Json, ForeignError] !Gpu !io = {
+  let count = msg_bytes / 4
+  let buf = gpu.alloc(F32, count)?
+  let chunk_elems = if count < 1024 { count } else { 1024 }
+  upload_repeated(buf, msg_bytes, fill_pattern_f32(rank, chunk_elems))?
+  all_reduce_f32(comm, buf, buf, count, NcclSum, stream)?
+  gpu.stream_sync(stream)?
+  let probe = if count < 64 { count } else { 64 }
+  let e_head = check_f32_slice(gpu.copy_bytes_to_host(buf, 0, probe * 4)?, world_size, 0)
+  let tail_idx = count - probe
+  let e_tail = check_f32_slice(gpu.copy_bytes_to_host(buf, tail_idx * 4, probe * 4)?, world_size, tail_idx)
+  let max_err = if e_head > e_tail { e_head } else { e_tail }
+  var w = 0
+  while w < 5 {
+    all_reduce_f32(comm, buf, buf, count, NcclSum, stream)?
+    w = w + 1
+  }
+  gpu.stream_sync(stream)?
+  let iters = if msg_bytes <= 16777216 { 50 } else { 20 }
+  let (loop_res, ms) = gpu.time_gpu_ms_on(stream, () => ar_f32_loop(comm, buf, count, stream, iters))?
+  loop_res?
+  gpu.free(buf)?
+  let avg_us = (ms * 1000.0) / to_float(iters)
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "dtype", JStr("f32"))
+  m = map.insert(m, "msg_bytes", JNum(to_float(msg_bytes)))
+  m = map.insert(m, "avg_us", JNum(avg_us))
+  m = map.insert(m, "algbw_gbs", JNum(algbw_gbs(msg_bytes, avg_us)))
+  m = map.insert(m, "busbw_gbs", JNum(busbw_gbs(msg_bytes, avg_us, world_size)))
+  m = map.insert(m, "max_abs_err", JNum(max_err))
+  m = map.insert(m, "verified", JBool(max_err == 0.0))
+  Ok(JObj(m))
+}
+
+fn smoke_extra_collectives(
+  comm: NcclComm,
+  stream: GpuStream,
+  world_size: Int,
+  rank: Int
+) -> Result[(Bool, Bool, Bool), ForeignError] !Gpu !io = {
+  let n = 256
+  let send_ag = gpu.alloc(F32, n)?
+  let recv_ag = gpu.alloc(F32, n * world_size)?
+  var svals: List[Float] = []
+  var i = 0
+  while i < n { svals = svals ++ [to_float(rank * 1000 + i)]
+    i = i + 1 }
+  gpu.copy_bytes_from_host(send_ag, 0, bytes.pack_floats(svals, 4))?
+  all_gather(comm, send_ag, recv_ag, n, world_size, NcclF32, stream)?
+  gpu.stream_sync(stream)?
+  let ag_out = bytes.unpack_floats(gpu.copy_bytes_to_host(recv_ag, 0, n * world_size * 4)?, 4)
+  var ag_ok = true
+  var r = 0
+  while r < world_size {
+    var k = 0
+    while k < n {
+      if math.abs(ag_out[r * n + k] - to_float(r * 1000 + k)) > 0.0 { ag_ok = false }
+      k = k + 1
+    }
+    r = r + 1
+  }
+
+  let b_buf = gpu.alloc(F32, n)?
+  var bvals: List[Float] = []
+  var j = 0
+  while j < n { bvals = bvals ++ [if rank == 0 { to_float(42 + j) } else { 0.0 - 1.0 }]
+    j = j + 1 }
+  gpu.copy_bytes_from_host(b_buf, 0, bytes.pack_floats(bvals, 4))?
+  broadcast(comm, b_buf, b_buf, n, NcclF32, 0, stream)?
+  gpu.stream_sync(stream)?
+  let b_out = bytes.unpack_floats(gpu.copy_bytes_to_host(b_buf, 0, n * 4)?, 4)
+  var b_ok = true
+  var m = 0
+  while m < n {
+    if math.abs(b_out[m] - to_float(42 + m)) > 0.0 { b_ok = false }
+    m = m + 1
+  }
+
+  let rs_send = gpu.alloc(F32, n * world_size)?
+  let rs_recv = gpu.alloc(F32, n)?
+  var rs_vals: List[Float] = []
+  var rr = 0
+  while rr < world_size {
+    var kk = 0
+    while kk < n { rs_vals = rs_vals ++ [to_float(rank + 1 + rr)]
+      kk = kk + 1 }
+    rr = rr + 1
+  }
+  gpu.copy_bytes_from_host(rs_send, 0, bytes.pack_floats(rs_vals, 4))?
+  reduce_scatter(comm, rs_send, rs_recv, n, world_size, NcclF32, NcclSum, stream)?
+  gpu.stream_sync(stream)?
+  let rs_out = bytes.unpack_floats(gpu.copy_bytes_to_host(rs_recv, 0, n * 4)?, 4)
+  let want_rs = to_float(world_size * (world_size + 1) / 2 + world_size * rank)
+  var rs_ok = true
+  var q = 0
+  while q < n {
+    if math.abs(rs_out[q] - want_rs) > 0.0 { rs_ok = false }
+    q = q + 1
+  }
+
+  let _ = gpu.free(send_ag)
+  let _ = gpu.free(recv_ag)
+  let _ = gpu.free(b_buf)
+  let _ = gpu.free(rs_send)
+  let _ = gpu.free(rs_recv)
+  Ok((ag_ok, b_ok, rs_ok))
+}
+
+## Run multi-GPU SPMD NCCL 2.x collective benchmark (AllReduce BF16/F32 across
+## 4 KiB..256 MiB + AllGather/Broadcast/ReduceScatter numerical oracle).
+pub fn run_nccl_bench(
+  coord_dir: String,
+  world_size: Int,
+  rank: Int
+) -> Result[String, String] !io = {
+  let uid = rendezvous_unique_id(coord_dir, rank)?
+  match gpu.with_gpu_device(rank, map.empty(), () => {
+    let nver = nccl_version()?
+    let dcnt = gpu.device_count()?
+    let dinfo = gpu.device_info()?
+    let inner = gpu.with_stream(stream =>
+        with_comm(world_size, rank, uid, comm => {
+          let sizes = [4096, 1048576, 16777216, 67108864, 268435456]
+          var rows: List[Json] = []
+          for sz in sizes {
+            rows = rows ++ [bench_one_bf16(comm, stream, world_size, rank, sz)?]
+            rows = rows ++ [bench_one_f32(comm, stream, world_size, rank, sz)?]
+          }
+          let (ag_ok, b_ok, rs_ok) = smoke_extra_collectives(comm, stream, world_size, rank)?
+          var out: Map[String, Json] = map.empty()
+          out = map.insert(out, "mode", JStr("nccl-bench"))
+          out = map.insert(out, "world_size", JNum(to_float(world_size)))
+          out = map.insert(out, "rank", JNum(to_float(rank)))
+          out = map.insert(out, "visible_gpus", JNum(to_float(dcnt)))
+          out = map.insert(out, "device_name", JStr(dinfo.name))
+          out = map.insert(out, "arch", JStr(gpu.arch_name(dinfo)))
+          out = map.insert(out, "nccl_version", JNum(to_float(nver)))
+          out = map.insert(out, "all_gather_ok", JBool(ag_ok))
+          out = map.insert(out, "broadcast_ok", JBool(b_ok))
+          out = map.insert(out, "reduce_scatter_ok", JBool(rs_ok))
+          out = map.insert(out, "all_reduce", JArr(rows))
+          Ok(render.render(JObj(out)))
+        })
+    )?
+    inner
+  }) {
+    Ok(s) -> Ok(s)
+    Err(e) -> Err(fe_str("nccl-bench(rank ${rank})", e))
+  }
+}
+
+test "algbw_gbs and busbw_gbs follow standard NCCL Ring/NVLS formulas" {
+  assert math.abs(algbw_gbs(256000000, 1000.0) - 256.0) < 1.0e-6
+  assert math.abs(busbw_gbs(256000000, 1000.0, 2) - 256.0) < 1.0e-6
+  assert math.abs(busbw_gbs(256000000, 1000.0, 4) - 384.0) < 1.0e-6
+}
