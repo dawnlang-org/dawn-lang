@@ -271,6 +271,62 @@ def rebuild(report):
     return result
 
 
+def slice_report(report, since, until=None, *, allow_empty=False):
+    """Derive a verifiable narrower fixed-window report offline without API calls.
+
+    The source report must itself be a complete fixed-window schema-2 report
+    covering [since, until]. Every raw run page is retained so `rebuild` still
+    reconciles full enumeration counts while narrowing `selected_run_ids` and
+    `raw_attempts` to runs created within [since, until].
+    """
+    verified = rebuild(report)
+    if verified.get("since") is None:
+        raise ValueError("cannot slice a sample report without a fixed --since window")
+    src_since = instant(verified["since"])
+    src_until = instant(verified["until"])
+    want_since = instant(since.isoformat() if isinstance(since, datetime) else since)
+    want_until = (src_until if until is None else
+                  instant(until.isoformat() if isinstance(until, datetime) else until))
+    if want_since is None:
+        raise ValueError("--since is required when slicing an observation report")
+    if want_since < src_since:
+        raise ValueError("requested --since precedes the source report window")
+    if want_until > src_until:
+        raise ValueError("requested --until extends past the source report cutoff")
+    if want_since > want_until:
+        raise ValueError("observation window ends before it starts")
+    listed = [run for page in verified["raw_run_pages"] for run in page["workflow_runs"]]
+    listed.sort(key=lambda r: instant(r["created_at"]), reverse=True)
+    picked = [r for r in listed if want_since <= instant(r["created_at"]) <= want_until]
+    if not picked and not allow_empty:
+        raise SystemExit(f"no {verified['workflow']} runs matched the observation window")
+    picked_ids = {r["id"] for r in picked}
+    sliced_raw = [entry for entry in verified["raw_attempts"]
+                  if entry["run"]["id"] in picked_ids]
+    since_iso = since.isoformat() if isinstance(since, datetime) else since
+    until_iso = (verified["until"] if until is None else
+                 (until.isoformat() if isinstance(until, datetime) else until))
+    narrowed = {
+        "schema": SCHEMA,
+        "generated": verified.get("generated"),
+        "repo": verified["repo"],
+        "branch": verified.get("branch"),
+        "workflow": verified["workflow"],
+        "event_filter": verified.get("event_filter"),
+        "since": since_iso,
+        "until": until_iso,
+        "raw_run_pages": verified["raw_run_pages"],
+        "selected_run_ids": [r["id"] for r in picked],
+        "raw_attempts": sliced_raw,
+        "runs": [r["id"] for r in picked],
+        "oldest_run_created": picked[-1]["created_at"] if picked else None,
+        "newest_run_created": picked[0]["created_at"] if picked else None,
+        "steps_reads": verified.get("steps_reads", {}),
+        "image_reads": verified.get("image_reads", {}),
+    }
+    return rebuild(narrowed)
+
+
 def grouped(records, attempts):
     """Keep event, image/version, steps and input identity in every group."""
     groups = defaultdict(list)

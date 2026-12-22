@@ -9,10 +9,14 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
+import time
 from unittest.mock import patch
 import zipfile
 
-from gate_observation_data import grouped, headers_from_archive, image_from_log, read_pages, rebuild, stats
+from gate_observation_data import (
+    grouped, headers_from_archive, image_from_log, read_pages, rebuild, slice_report, stats
+)
 
 
 def stamp(seconds):
@@ -337,6 +341,14 @@ def selftest():
         refused(lambda: collector.gh_json(["gh", "api", endpoint]))
         require(len(calls) == 1 and not waits and failures()[0]["error_class"] == "http_403",
                 "non-retryable HTTP refusal stays final even when its body says timeout")
+        reset(((1, "{}", "HTTP 429 " + private_error), 0), ok)
+        require(collector._gh(["gh", "api", endpoint]) == "response" and
+                len(calls) == 2 and waits == [5] and failures()[0]["error_class"] == "http_429",
+                "HTTP 429 rate-limit refusal retries with backoff and redacted diagnostics")
+        reset(((1, "", "net/http: TLS handshake timeout " + private_error), 0), ok)
+        require(collector._gh(["gh", "api", endpoint]) == "response" and
+                len(calls) == 2 and waits == [5] and failures()[0]["error_class"] == "transient",
+                "transient TLS handshake drop retries cleanly")
         expired = collector.subprocess.TimeoutExpired(
             ["gh", "api", endpoint], 30, output=b"private-value", stderr=b"private-value")
         reset((expired, None), (expired, None))
@@ -492,6 +504,221 @@ def selftest():
         collect_fixture()
         require(all(b == (30, 60) for _, b in seen_budgets),
                 "negative control: collect without log_budget keeps default 30s/60s everywhere")
+
+        # T4: bounded concurrency, deterministic ordering, out-of-window pruning, and fail-closed errors.
+        multi_runs = []
+        multi_attempts = {}
+        multi_jobs = {}
+        multi_archives = {}
+        # Run 100 precedes since (t=-100), runs 101..106 are inside [0, 10000], run 107 is past until (t=20000).
+        run_specs = [
+            (100, -100, 1),
+            (101, 100, 2),
+            (102, 200, 1),
+            (103, 300, 1),
+            (104, 400, 2),
+            (105, 500, 1),
+            (106, 600, 1),
+            (107, 20000, 1),
+        ]
+        for rid, created_s, n_att in run_specs:
+            base_run = {
+                "id": rid, "run_attempt": n_att, "created_at": stamp(created_s),
+                "run_started_at": stamp(created_s), "event": "push", "head_branch": "main",
+                "head_sha": f"sha-{rid}", "conclusion": "success",
+            }
+            multi_runs.append(base_run)
+            for att in range(1, n_att + 1):
+                offset = created_s + (att - 1) * 500
+                att_run = {**base_run, "run_attempt": att, "run_started_at": stamp(offset)}
+                j_row = job(rid * 10 + att, start=offset + 10, end=offset + 60, name="gate-1")
+                j_row.update(run_id=rid, run_attempt=att, created_at=stamp(offset))
+                multi_attempts[(rid, att)] = att_run
+                multi_jobs[(rid, att)] = {"total_count": 1, "jobs": [j_row]}
+                multi_archives[(rid, att)] = archive_bytes({
+                    "gate.txt": "Image: ubuntu-24.04\nVersion: actual\nComplete job name: gate-1\n"
+                })
+
+        in_flight_lock = threading.Lock()
+        in_flight = [0]
+        peak_in_flight = [0]
+        fetched_rids = []
+        fail_rid = [None]
+
+        class ThreadSafeSteps:
+            def __init__(self):
+                self.reads = {"commits": 0}
+
+            def at(self, source):
+                self.reads["commits"] += 1
+                return {"gate-1": "steps-gate-1"}, None
+
+        def multi_json(args):
+            url = args[-1]
+            if "/workflows/" in url:
+                return {"total_count": len(multi_runs), "workflow_runs": list(multi_runs)}
+            parts = url.split("/")
+            rid = int(parts[parts.index("runs") + 1])
+            att = int(parts[parts.index("attempts") + 1].split("?")[0])
+            with in_flight_lock:
+                fetched_rids.append(rid)
+                in_flight[0] += 1
+                if in_flight[0] > peak_in_flight[0]:
+                    peak_in_flight[0] = in_flight[0]
+            try:
+                # Reverse-stagger delays so later tasks finish before earlier ones.
+                time.sleep(0.01 * (107 - rid))
+                if fail_rid[0] == rid and "/jobs?" in url:
+                    raise SystemExit("simulated fatal jobs failure")
+                if "/jobs?" in url:
+                    return multi_jobs[(rid, att)]
+                return multi_attempts[(rid, att)]
+            finally:
+                with in_flight_lock:
+                    in_flight[0] -= 1
+
+        def multi_bytes(args, **kwargs):
+            parts = args[-1].split("/")
+            rid = int(parts[parts.index("runs") + 1])
+            att = int(parts[parts.index("attempts") + 1])
+            return multi_archives[(rid, att)]
+
+        collector.gh_json = multi_json
+        collector.gh_bytes = multi_bytes
+        collector.steps_reader = lambda *args: ThreadSafeSteps()
+
+        serial = collector.collect("fixture", "main", "fixture.yml", 25,
+                                   collector.parse_since(stamp(0)),
+                                   until=collector.parse_since(stamp(10000)),
+                                   workers=1)
+        require(100 not in set(fetched_rids) and 107 not in set(fetched_rids) and
+                set(serial["selected_run_ids"]) == {101, 102, 103, 104, 105, 106},
+                "out-of-window runs are pruned before fetching attempts, jobs, or logs")
+        fetched_rids.clear()
+        peak_in_flight[0] = 0
+        parallel = collector.collect("fixture", "main", "fixture.yml", 25,
+                                     collector.parse_since(stamp(0)),
+                                     until=collector.parse_since(stamp(10000)),
+                                     workers=4)
+        require(2 <= peak_in_flight[0] <= 4,
+                f"bounded concurrency ran in parallel with peak {peak_in_flight[0]} <= 4")
+        serial_norm = {k: v for k, v in serial.items() if k != "generated"}
+        parallel_norm = {k: v for k, v in parallel.items() if k != "generated"}
+        require(serial_norm == parallel_norm,
+                "concurrent collection matches serial collection field-for-field in deterministic order")
+
+        # Parallel job_fallbacks stay bounded by the shared workers semaphore.
+        fb_jobs = [job(i, start=10, end=60, name=f"gate-{i}") for i in range(1, 9)]
+        fb_base = fixture(fb_jobs)
+        fb_entry = fb_base["raw_attempts"][0]
+        fb_in_flight = [0]
+        fb_peak = [0]
+
+        def fb_json(args):
+            if "/workflows/" in args[-1]:
+                return fb_base["raw_run_pages"][0]
+            if "/jobs?" in args[-1]:
+                return fb_entry["jobs_pages"][0]
+            return fb_entry["run"]
+
+        def fb_text(args, **kwargs):
+            with in_flight_lock:
+                fb_in_flight[0] += 1
+                if fb_in_flight[0] > fb_peak[0]:
+                    fb_peak[0] = fb_in_flight[0]
+            try:
+                time.sleep(0.02)
+                return "Image: ubuntu-24.04\nVersion: actual\n"
+            finally:
+                with in_flight_lock:
+                    fb_in_flight[0] -= 1
+
+        collector.gh_json = fb_json
+        collector.gh_bytes = unavailable
+        collector.gh_text = fb_text
+        collector.steps_reader = lambda *args: FixtureSteps()
+        fb_res = collector.collect("fixture", "main", "fixture.yml", 1,
+                                   collector.parse_since(stamp(0)),
+                                   until=collector.parse_since(stamp(100000)),
+                                   workers=4)
+        require(2 <= fb_peak[0] <= 4 and fb_res["image_reads"] == {"attempt_archives": 1, "job_fallbacks": 8} and
+                not fb_res["data_quality_errors"],
+                f"parallel per-job log fallbacks stay bounded (peak={fb_peak[0]} <= 4) with zero errors")
+        collector.gh_json = multi_json
+        collector.gh_bytes = multi_bytes
+        collector.steps_reader = lambda *args: ThreadSafeSteps()
+
+        fail_rid[0] = 104
+        try:
+            collector.collect("fixture", "main", "fixture.yml", 25,
+                              collector.parse_since(stamp(0)),
+                              until=collector.parse_since(stamp(10000)),
+                              workers=4)
+        except SystemExit as err:
+            require("simulated fatal jobs failure" in str(err),
+                    "concurrent worker failure fails closed and propagates deterministically")
+        else:
+            require(False, "concurrent worker failure must never return a partial report")
+        fail_rid[0] = None
+
+        try:
+            collector.collect("fixture", "main", "fixture.yml", 25,
+                              collector.parse_since(stamp(0)),
+                              until=collector.parse_since(stamp(10000)),
+                              workers=0)
+        except SystemExit:
+            require(True, "invalid --workers value (0) is refused")
+        else:
+            require(False, "workers=0 must be refused")
+
+        # T5: offline slice_report / --from-report parity and fail-closed boundaries.
+        wider = deepcopy(parallel)
+        # Inject a data-quality error ONLY on old run 101 (t=100, outside [350, 10000]).
+        for ent in wider["raw_attempts"]:
+            if ent["run"]["id"] == 101:
+                ent["image_logs"] = {}
+        wider = rebuild(wider)
+        require(len(wider["data_quality_errors"]) == 2,
+                "wider report retains quality errors on older runs outside the narrower slice")
+        sliced = slice_report(wider, collector.parse_since(stamp(350)),
+                              collector.parse_since(stamp(10000)))
+        direct_narrow = collector.collect("fixture", "main", "fixture.yml", 25,
+                                          collector.parse_since(stamp(350)),
+                                          until=collector.parse_since(stamp(10000)),
+                                          workers=1)
+        require(sliced["selected_run_ids"] == [106, 105, 104] and
+                not sliced["data_quality_errors"] and
+                sliced["attempts"] == direct_narrow["attempts"] and
+                sliced["records"] == direct_narrow["records"] and
+                sliced["jobs"] == direct_narrow["jobs"] and
+                sliced["groups"] == direct_narrow["groups"],
+                "offline slice matches direct narrow collection and isolates older quality errors")
+        for bad_label, bad_call in (
+            ("widening since earlier than source",
+             lambda: slice_report(wider, collector.parse_since(stamp(-10)))),
+            ("extending until past source cutoff",
+             lambda: slice_report(wider, collector.parse_since(stamp(350)),
+                                  collector.parse_since(stamp(15000)))),
+            ("slicing a sample report without fixed --since",
+             lambda: slice_report({**wider, "since": None}, collector.parse_since(stamp(350)))),
+        ):
+            try:
+                bad_call()
+            except ValueError:
+                require(True, f"slice_report refuses {bad_label}")
+            else:
+                require(False, f"slice_report must refuse {bad_label}")
+        try:
+            slice_report(wider, collector.parse_since(stamp(9000)),
+                         collector.parse_since(stamp(10000)), allow_empty=False)
+        except SystemExit:
+            require(True, "slice_report refuses empty slice without allow_empty")
+        else:
+            require(False, "empty slice must fail without allow_empty")
+        empty_ok = slice_report(wider, collector.parse_since(stamp(9000)),
+                                collector.parse_since(stamp(10000)), allow_empty=True)
+        require(empty_ok["runs"] == [] and empty_ok["attempts"] == [],
+                "slice_report permits empty slice when allow_empty=True")
     finally:
         collector.gh_json, collector.gh_bytes, collector.gh_text, collector.steps_reader = original_io
     pages = many["raw_attempts"][0]["jobs_pages"]
