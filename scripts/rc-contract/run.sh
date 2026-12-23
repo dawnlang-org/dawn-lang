@@ -167,16 +167,21 @@ launch_base poison_probe_o "$cc_bin" -std=c11 -O1 -g -fsanitize=address -DDAWN_S
   "${warn[@]}" -I "$root/runtime/c" -c -o "$work/obj/poison_probe.o" "$here/poison_probe.c"
 launch_base rt_plain_o "$cc_bin" -std=c11 -O1 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
   "${warn[@]}" -I "$root/runtime/c" -c -o "$work/obj/dawn_rt_plain.o" "$root/runtime/c/dawn_rt.c"
+launch_base rt_net_plain_o "$cc_bin" -std=c11 -O1 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
+  "${warn[@]}" -I "$root/runtime/c" -c -o "$work/obj/dawn_rt_net_plain.o" "$root/runtime/c/dawn_rt_net_linux.c"
 launch_base rt_tail_o "$cc_bin" -std=c11 -O1 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
   -DDAWN_SL_BATCH=1024 "${warn[@]}" -I "$root/runtime/c" -c -o "$work/obj/dawn_rt_tail.o" "$root/runtime/c/dawn_rt.c"
 launch_base rt_poisoned_o "$cc_bin" -std=c11 -O1 -g -fsanitize=address -DDAWN_SLAB_FORCE \
   -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
   "${warn[@]}" -I "$root/runtime/c" -c -o "$work/obj/dawn_rt_poisoned.o" "$root/runtime/c/dawn_rt.c"
+launch_base rt_net_poisoned_o "$cc_bin" -std=c11 -O1 -g -fsanitize=address -DDAWN_SLAB_FORCE \
+  -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
+  "${warn[@]}" -I "$root/runtime/c" -c -o "$work/obj/dawn_rt_net_poisoned.o" "$root/runtime/c/dawn_rt_net_linux.c"
 launch_base domain_tls_plain_o "$cc_bin" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
   "${warn[@]}" -I "$root/runtime/c" -c -o "$work/obj/domain_tls_plain.o" "$here/domain_tls_test.c"
 launch_base domain_tls_asan "$cc_bin" -std=c11 -O1 -g -fsanitize=address,undefined -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
   "${warn[@]}" -I "$root/runtime/c" \
-  -o "$work/domain_tls_asan" "$here/domain_tls_test.c" "$root/runtime/c/dawn_rt.c"
+  -o "$work/domain_tls_asan" "$here/domain_tls_test.c" "$root/runtime/c/dawn_rt.c" "$root/runtime/c/dawn_rt_net_linux.c"
 launch_base domain_tls_poisoned_o "$cc_bin" -std=c11 -O1 -g -fsanitize=address -DDAWN_SLAB_FORCE \
   -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
   "${warn[@]}" -I "$root/runtime/c" -c -o "$work/obj/domain_tls_poisoned.o" "$here/domain_tls_test.c"
@@ -185,7 +190,7 @@ while [ "$base_running" -gt 0 ]; do
   wait -n || true
   base_running=$((base_running - 1))
 done
-for id in rc_asan rc_test_plain_o rc_inline tail_o rc_test_poisoned_o poison_probe_o rt_plain_o rt_tail_o rt_poisoned_o domain_tls_plain_o domain_tls_asan domain_tls_poisoned_o; do
+for id in rc_asan rc_test_plain_o rc_inline tail_o rc_test_poisoned_o poison_probe_o rt_plain_o rt_net_plain_o rt_tail_o rt_poisoned_o rt_net_poisoned_o domain_tls_plain_o domain_tls_asan domain_tls_poisoned_o; do
   rc="$(cat "$work/base-logs/$id.rc" 2>/dev/null || echo 1)"
   if [ "$rc" != "0" ]; then
     cat "$work/base-logs/$id.out" >&2
@@ -197,8 +202,8 @@ done
 "$cc_bin" -std=c11 -O1 -pthread -o "$work/tail" "$work/obj/slab_batch_tail.o" "$work/obj/dawn_rt_tail.o"
 "$cc_bin" -std=c11 -O1 -g -fsanitize=address -pthread -o "$work/rc_asan_slab" "$work/obj/rc_test_poisoned.o" "$work/obj/dawn_rt_poisoned.o"
 "$cc_bin" -std=c11 -O1 -g -fsanitize=address -pthread -o "$work/probe" "$work/obj/poison_probe.o" "$work/obj/dawn_rt_poisoned.o"
-"$cc_bin" -std=c11 -O2 -pthread -o "$work/domain_tls_plain" "$work/obj/domain_tls_plain.o" "$work/obj/dawn_rt_plain.o"
-"$cc_bin" -std=c11 -O1 -g -fsanitize=address -pthread -o "$work/domain_tls_slab_asan" "$work/obj/domain_tls_poisoned.o" "$work/obj/dawn_rt_poisoned.o"
+"$cc_bin" -std=c11 -O2 -pthread -o "$work/domain_tls_plain" "$work/obj/domain_tls_plain.o" "$work/obj/dawn_rt_plain.o" "$work/obj/dawn_rt_net_plain.o"
+"$cc_bin" -std=c11 -O1 -g -fsanitize=address -pthread -o "$work/domain_tls_slab_asan" "$work/obj/domain_tls_poisoned.o" "$work/obj/dawn_rt_poisoned.o" "$work/obj/dawn_rt_net_poisoned.o"
 
 echo "== multi-domain tls isolation =="
 "$work/domain_tls_plain"

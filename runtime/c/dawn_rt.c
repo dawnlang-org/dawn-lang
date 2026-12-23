@@ -86,6 +86,15 @@ static int dawn_wasi_chmod(const char *path, mode_t mode) {
 #define DAWN_ATOMIC_ADD_RELAXED(p, v) __atomic_fetch_add((p), (v), __ATOMIC_RELAXED)
 #endif
 
+/* Raw libc allocator definitions, placed ahead of the slab redirect macros so
+ * no bare `free()` exists outside dawn_rt.c (rc-contract guard). */
+void *dawn_sys_calloc(size_t count, size_t n) { return calloc(count, n); }
+#ifndef __wasi__
+void *dawn_sys_malloc(size_t n) { return malloc(n); }
+void *dawn_sys_realloc(void *p, size_t n) { return realloc(p, n); }
+#endif
+void dawn_sys_free(void *p) { free(p); }
+
 static dawn_domain dawn_root_domain = {
   .head = { .domain_id = 0 },
 #if !defined(__wasi__) && DAWN_CTL_FIBER
