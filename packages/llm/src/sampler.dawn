@@ -1,0 +1,921 @@
+# Production-grade deterministic LLM token sampler, Xoshiro256** PRNG, and
+# OpenAI-compatible `logprobs` / `top_logprobs` extraction engine.
+#
+# Why this module lives standalone in `llm/sampler`:
+# 1. `Xoshiro256**` seeded by SplitMix64 uses explicit 64-bit wrapping
+#    operations (`+`, `*`, `^`, `<<`, `>>>`) that produce bit-identical sequences
+#    on both the native C backend (including ASan+UBSan) and the JVM backend.
+# 2. The sampling pipeline supports all modern decoding controls (`temperature`,
+#    `top_k`, `top_p` nucleus, `min_p`, Keskar/HF sign-aware `repetition_penalty`,
+#    OpenAI `presence_penalty` and `frequency_penalty`, `seed`, `logprobs`, and
+#    `top_logprobs` in `0..=20`) without touching existing modules.
+# 3. `temperature <= 0.0` takes a zero-sort `O(V)` exact `argmax` fast path.
+#    For positive temperatures, shifting by `max_logit` *before* dividing by
+#    `temperature` prevents floating-point overflow down to extreme low
+#    temperatures (such as `1e-30` or `1e-300`), while `-INFINITY` masked logits
+#    are supported cleanly and all-masked vectors fail closed with `AllMasked`.
+# 4. Ties in `argmax`, candidate sorting, and `top_logprobs` extraction always
+#    break toward the smallest token ID so native and JVM outputs match identically.
+
+use std/float
+use std/list
+use std/map
+use std/math
+
+# ---- Structured errors ----
+
+## Maximum number of `top_logprobs` entries permitted per token (OpenAI limit).
+pub const MAX_TOP_LOGPROBS: Int = 20
+
+## Structured error categories returned by `llm/sampler`.
+pub type SamplerErrorKind =
+  | EmptyLogits
+  | NonFiniteLogit(index: Int)
+  | AllMasked
+  | InvalidTemperature(value: Float)
+  | InvalidTopK(value: Int)
+  | InvalidTopP(value: Float)
+  | InvalidMinP(value: Float)
+  | InvalidRepetitionPenalty(value: Float)
+  | InvalidPresencePenalty(value: Float)
+  | InvalidFrequencyPenalty(value: Float)
+  | InvalidTopLogprobs(value: Int)
+  | InvalidTokenId(token_id: Int, vocab_size: Int)
+derive Show
+
+## Structured sampler error carrying machine-readable category and diagnostic text.
+pub type SamplerError = {
+  kind: SamplerErrorKind,
+  message: String,
+} derive Show
+
+## Render a concise human-readable message for a `SamplerError`.
+pub fn sampler_error_text(e: SamplerError) -> String = e.message
+
+fn err_of(kind: SamplerErrorKind, message: String) -> SamplerError =
+  SamplerError { kind = kind, message = message }
+
+# ---- Deterministic cross-backend Xoshiro256** PRNG with SplitMix64 seeding ----
+
+const SM64_GAMMA: Int = -7046029254386353131
+const SM64_M1: Int = -4658895280553007687
+const SM64_M2: Int = -7723592293110705685
+const FALLBACK_S0: Int = -7046029254386353131
+
+## Pure functional 256-bit `Xoshiro256**` PRNG state (Blackman & Vigna).
+pub type Xoshiro256 = {
+  s0: Int,
+  s1: Int,
+  s2: Int,
+  s3: Int,
+} derive Show
+
+fn rotl64(x: Int, k: Int) -> Int = (x << k) | (x >>> (64 - k))
+
+fn splitmix64_next(state: Int) -> (Int, Int) = {
+  let z = state + SM64_GAMMA
+  let a = (z ^ (z >>> 30)) * SM64_M1
+  let b = (a ^ (a >>> 27)) * SM64_M2
+  let out = b ^ (b >>> 31)
+  (z, out)
+}
+
+## Seed a `Xoshiro256` generator deterministically from any 64-bit `seed` via
+## four SplitMix64 steps. Guarantees a non-zero state across all seeds.
+pub fn xoshiro_seed(seed: Int) -> Xoshiro256 = {
+  let (z1, s0) = splitmix64_next(seed)
+  let (z2, s1) = splitmix64_next(z1)
+  let (z3, s2) = splitmix64_next(z2)
+  let (_, s3) = splitmix64_next(z3)
+  if s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 {
+    Xoshiro256 { s0 = FALLBACK_S0, s1 = 1, s2 = 2, s3 = 3 }
+  } else {
+    Xoshiro256 { s0 = s0, s1 = s1, s2 = s2, s3 = s3 }
+  }
+}
+
+## Advance `rng` by one `Xoshiro256**` step, returning `(next_rng, raw_i64)`.
+pub fn xoshiro_next_u64(rng: Xoshiro256) -> (Xoshiro256, Int) = {
+  let result = rotl64(rng.s1 * 5, 7) * 9
+  let t = rng.s1 << 17
+  let s2_a = rng.s2 ^ rng.s0
+  let s3_a = rng.s3 ^ rng.s1
+  let s1_n = rng.s1 ^ s2_a
+  let s0_n = rng.s0 ^ s3_a
+  let s2_n = s2_a ^ t
+  let s3_n = rotl64(s3_a, 45)
+  (Xoshiro256 { s0 = s0_n, s1 = s1_n, s2 = s2_n, s3 = s3_n }, result)
+}
+
+## Draw a uniform IEEE-754 `Float` in `[0.0, 1.0)` from the top 53 bits of
+## `xoshiro_next_u64`.
+pub fn xoshiro_next_unit_float(rng: Xoshiro256) -> (Xoshiro256, Float) = {
+  let (next_rng, raw) = xoshiro_next_u64(rng)
+  let u = to_float(raw >>> 11) / 9007199254740992.0
+  (next_rng, u)
+}
+
+# ---- Sampling parameters and OpenAI-compatible logprobs types ----
+
+## Full decoding hyperparameter set for production LLM sampling.
+## - `temperature == 0.0` (or `<= 0.0` on internal fast path) selects exact
+##   zero-sort greedy `argmax`.
+## - `top_k == 0` disables top-k truncation.
+## - `top_p == 1.0` disables nucleus truncation.
+## - `min_p == 0.0` disables relative min-p truncation.
+## - `repetition_penalty == 1.0` disables Keskar/HF repetition penalty.
+## - `presence_penalty == 0.0` and `frequency_penalty == 0.0` disable additive
+##   OpenAI penalties.
+## - `logprobs == true` or `top_logprobs > 0` computes `TokenLogprob` with up
+##   to `top_logprobs` (`0..=20`) highest-probability alternatives.
+pub type SamplingParams = {
+  temperature: Float,
+  top_k: Int,
+  top_p: Float,
+  min_p: Float,
+  repetition_penalty: Float,
+  presence_penalty: Float,
+  frequency_penalty: Float,
+  seed: Option[Int],
+  logprobs: Bool,
+  top_logprobs: Int,
+} derive Show
+
+## Deterministic greedy decoding parameters with all filters and logprobs disabled.
+pub fn greedy_sampling_params() -> SamplingParams = SamplingParams {
+  temperature = 0.0,
+  top_k = 0,
+  top_p = 1.0,
+  min_p = 0.0,
+  repetition_penalty = 1.0,
+  presence_penalty = 0.0,
+  frequency_penalty = 0.0,
+  seed = None,
+  logprobs = false,
+  top_logprobs = 0,
+}
+
+## Default sampling parameters (alias for deterministic greedy decoding).
+pub fn default_sampling_params() -> SamplingParams = greedy_sampling_params()
+
+## Single alternative token entry in OpenAI `top_logprobs`.
+pub type TopLogprob = {
+  token_id: Int,
+  logprob: Float,
+} derive Show
+
+## OpenAI-compatible per-token log-probability record for the sampled token.
+pub type TokenLogprob = {
+  token_id: Int,
+  logprob: Float,
+  top_logprobs: List[TopLogprob],
+} derive Show
+
+## Result of sampling one token, carrying the chosen token ID, optional
+## `TokenLogprob`, and updated `Xoshiro256` PRNG state.
+pub type SampleOutput = {
+  token_id: Int,
+  logprob: Option[TokenLogprob],
+  rng: Xoshiro256,
+} derive Show
+
+## Validate all fields of `params`, failing closed on any out-of-domain or
+## non-finite hyperparameter.
+pub fn validate_sampling_params(params: SamplingParams) -> Result[Unit, SamplerError] = {
+  if not float.is_finite(params.temperature) || params.temperature < 0.0 {
+    return Err(err_of(
+      InvalidTemperature(params.temperature),
+      "temperature must be finite and >= 0.0"
+    ))
+  }
+  if params.top_k < 0 {
+    return Err(err_of(
+      InvalidTopK(params.top_k),
+      "top_k must be >= 0, got ${params.top_k}"
+    ))
+  }
+  if not float.is_finite(params.top_p) || params.top_p <= 0.0 || params.top_p > 1.0 {
+    return Err(err_of(
+      InvalidTopP(params.top_p),
+      "top_p must be finite in (0.0, 1.0]"
+    ))
+  }
+  if not float.is_finite(params.min_p) || params.min_p < 0.0 || params.min_p > 1.0 {
+    return Err(err_of(
+      InvalidMinP(params.min_p),
+      "min_p must be finite in [0.0, 1.0]"
+    ))
+  }
+  if not float.is_finite(params.repetition_penalty) || params.repetition_penalty <= 0.0 {
+    return Err(err_of(
+      InvalidRepetitionPenalty(params.repetition_penalty),
+      "repetition_penalty must be finite and > 0.0"
+    ))
+  }
+  if not float.is_finite(params.presence_penalty) {
+    return Err(err_of(
+      InvalidPresencePenalty(params.presence_penalty),
+      "presence_penalty must be finite"
+    ))
+  }
+  if not float.is_finite(params.frequency_penalty) {
+    return Err(err_of(
+      InvalidFrequencyPenalty(params.frequency_penalty),
+      "frequency_penalty must be finite"
+    ))
+  }
+  if params.top_logprobs < 0 || params.top_logprobs > MAX_TOP_LOGPROBS {
+    return Err(err_of(
+      InvalidTopLogprobs(params.top_logprobs),
+      "top_logprobs must be in [0, ${MAX_TOP_LOGPROBS}], got ${params.top_logprobs}"
+    ))
+  }
+  Ok(())
+}
+
+# ---- Logit validation and penalty application ----
+
+fn validate_logits_allow_neg_inf(logits: List[Float]) -> Result[(Int, Float), SamplerError] = {
+  let n = len(logits)
+  if n == 0 {
+    return Err(err_of(EmptyLogits, "logits must not be empty"))
+  }
+  var best_idx = -1
+  var best_val = -float.INFINITY
+  var i = 0
+  while i < n {
+    let v = logits[i]
+    if float.is_nan(v) || v == float.INFINITY {
+      return Err(err_of(
+        NonFiniteLogit(i),
+        "invalid non-finite logit (NaN or +Inf) at index ${i}"
+      ))
+    }
+    if v > -float.INFINITY {
+      if best_idx < 0 || v > best_val {
+        best_idx = i
+        best_val = v
+      }
+    }
+    i = i + 1
+  }
+  if best_idx < 0 {
+    return Err(err_of(AllMasked, "all logits are -Inf; no valid candidate token"))
+  }
+  Ok((best_idx, best_val))
+}
+
+## Apply Keskar/HuggingFace sign-aware `repetition_penalty`, OpenAI
+## `presence_penalty`, and `frequency_penalty` over `history` token IDs.
+##
+## For every finite token `i` appearing `c > 0` times in `history`:
+## - `repetition_penalty`: `logit * p` when `logit < 0.0`, else `logit / p`.
+## - `frequency_penalty` & `presence_penalty`: `logit - freq * c - pres`.
+## Masked `-INFINITY` entries stay `-INFINITY`.
+pub fn apply_penalties(
+  logits: List[Float],
+  history: List[Int],
+  repetition_penalty: Float,
+  presence_penalty: Float,
+  frequency_penalty: Float
+) -> Result[List[Float], SamplerError] = {
+  let _ = validate_logits_allow_neg_inf(logits)?
+  if not float.is_finite(repetition_penalty) || repetition_penalty <= 0.0 {
+    return Err(err_of(
+      InvalidRepetitionPenalty(repetition_penalty),
+      "repetition_penalty must be finite and > 0.0"
+    ))
+  }
+  if not float.is_finite(presence_penalty) {
+    return Err(err_of(
+      InvalidPresencePenalty(presence_penalty),
+      "presence_penalty must be finite"
+    ))
+  }
+  if not float.is_finite(frequency_penalty) {
+    return Err(err_of(
+      InvalidFrequencyPenalty(frequency_penalty),
+      "frequency_penalty must be finite"
+    ))
+  }
+  let vocab = len(logits)
+  var counts: Map[Int, Int] = map.empty()
+  for tok in history {
+    if tok < 0 || tok >= vocab {
+      return Err(err_of(
+        InvalidTokenId(tok, vocab),
+        "history token id ${tok} out of vocab range [0, ${vocab})"
+      ))
+    }
+    let prev = unwrap_or(map.get(counts, tok), 0)
+    counts = map.insert(counts, tok, prev + 1)
+  }
+  if (repetition_penalty == 1.0 && presence_penalty == 0.0 && frequency_penalty == 0.0) || len(history) == 0 {
+    return Ok(logits)
+  }
+  var out: List[Float] = []
+  var i = 0
+  while i < vocab {
+    let raw = logits[i]
+    let adj = match map.get(counts, i) {
+      None -> raw
+      Some(cnt) ->
+        if raw == -float.INFINITY {
+          raw
+        } else {
+          let after_rep = if repetition_penalty == 1.0 {
+            raw
+          } else if raw < 0.0 {
+            raw * repetition_penalty
+          } else {
+            raw / repetition_penalty
+          }
+          after_rep - frequency_penalty * to_float(cnt) - presence_penalty
+        }
+    }
+    out = out ++ [adj]
+    i = i + 1
+  }
+  Ok(out)
+}
+
+# ---- Numerically stable log-softmax & top_logprobs extraction ----
+
+fn scaled_shift(v: Float, max_v: Float, temperature: Float) -> Float =
+  if v == -float.INFINITY {
+    -float.INFINITY
+  } else if temperature <= 0.0 {
+    v - max_v
+  } else {
+    (v - max_v) / temperature
+  }
+
+fn insert_top_k_logprob(
+  top: List[TopLogprob],
+  cand: TopLogprob,
+  k: Int
+) -> List[TopLogprob] = {
+  let n = len(top)
+  if n == k {
+    let last = top[n - 1]
+    if cand.logprob < last.logprob || (cand.logprob == last.logprob && cand.token_id >= last.token_id) {
+      return top
+    }
+  }
+  var pos = 0
+  while pos < n {
+    let cur = top[pos]
+    if cand.logprob > cur.logprob || (cand.logprob == cur.logprob && cand.token_id < cur.token_id) {
+      break
+    }
+    pos = pos + 1
+  }
+  let new_len = if n < k { n + 1 } else { k }
+  var out: List[TopLogprob] = []
+  var i = 0
+  while i < new_len {
+    if i < pos {
+      out = out ++ [top[i]]
+    } else if i == pos {
+      out = out ++ [cand]
+    } else {
+      out = out ++ [top[i - 1]]
+    }
+    i = i + 1
+  }
+  out
+}
+
+## Extract OpenAI-compatible `TokenLogprob` and sorted `top_logprobs` (`0..=20`)
+## from `logits` using `max`-shifted `log_softmax` (scaled by `temperature` when
+## `temperature > 0.0`, or raw unscaled log-softmax when `temperature <= 0.0`).
+##
+## Uses `O(V * top_logprobs)` partial selection so large vocabularies avoid a
+## full sort on the greedy fast path.
+pub fn extract_logprobs(
+  logits: List[Float],
+  chosen_id: Int,
+  temperature: Float,
+  top_logprobs: Int
+) -> Result[TokenLogprob, SamplerError] = {
+  let (_, max_v) = validate_logits_allow_neg_inf(logits)?
+  let vocab = len(logits)
+  if chosen_id < 0 || chosen_id >= vocab {
+    return Err(err_of(
+      InvalidTokenId(chosen_id, vocab),
+      "chosen token id ${chosen_id} out of vocab range [0, ${vocab})"
+    ))
+  }
+  if not float.is_finite(temperature) || temperature < 0.0 {
+    return Err(err_of(
+      InvalidTemperature(temperature),
+      "temperature must be finite and >= 0.0"
+    ))
+  }
+  if top_logprobs < 0 || top_logprobs > MAX_TOP_LOGPROBS {
+    return Err(err_of(
+      InvalidTopLogprobs(top_logprobs),
+      "top_logprobs must be in [0, ${MAX_TOP_LOGPROBS}], got ${top_logprobs}"
+    ))
+  }
+  var sum_exp = 0.0
+  var i = 0
+  while i < vocab {
+    let s = scaled_shift(logits[i], max_v, temperature)
+    if s > -float.INFINITY {
+      sum_exp = sum_exp + math.exp(s)
+    }
+    i = i + 1
+  }
+  let log_sum_exp = math.log(sum_exp)
+  let chosen_s = scaled_shift(logits[chosen_id], max_v, temperature)
+  let chosen_lp = if chosen_s == -float.INFINITY {
+    -float.INFINITY
+  } else {
+    chosen_s - log_sum_exp
+  }
+  var top: List[TopLogprob] = []
+  if top_logprobs > 0 {
+    var j = 0
+    while j < vocab {
+      let s = scaled_shift(logits[j], max_v, temperature)
+      if s > -float.INFINITY {
+        let lp = s - log_sum_exp
+        top = insert_top_k_logprob(top, TopLogprob { token_id = j, logprob = lp }, top_logprobs)
+      }
+      j = j + 1
+    }
+  }
+  Ok(TokenLogprob {
+    token_id = chosen_id,
+    logprob = chosen_lp,
+    top_logprobs = top,
+  })
+}
+
+# ---- Core sampling pipeline ----
+
+type ScoreCand = {
+  idx: Int,
+  score: Float,
+}
+
+fn cmp_score_desc(a: ScoreCand, b: ScoreCand) -> Int =
+  if a.score > b.score {
+    -1
+  } else if a.score < b.score {
+    1
+  } else {
+    cmp(a.idx, b.idx)
+  }
+
+## Sample the next token from `logits` given `params`, `history`, and `rng`.
+##
+## Pipeline order:
+## 1. Validate `params`, `logits` (allowing `-INFINITY` masks, rejecting `NaN`,
+##    `+INFINITY`, empty, or all-`-INFINITY`), and `history` token IDs.
+## 2. Apply sign-aware `repetition_penalty`, `frequency_penalty`, and
+##    `presence_penalty`.
+## 3. If `params.temperature <= 0.0`: zero-sort exact `argmax` fast path (does
+##    not advance `rng`).
+## 4. Otherwise: compute `max`-shifted `(logit - max_logit) / temperature`
+##    (overflow-safe down to extreme low temperatures), sort finite candidates
+##    deterministically, apply `top_k`, `min_p`, and `top_p` nucleus truncation,
+##    renormalize, and sample using `xoshiro_next_unit_float(rng)`.
+## 5. When `params.logprobs` is `true` or `params.top_logprobs > 0`, attach
+##    OpenAI-compatible `TokenLogprob`.
+pub fn sample_next(
+  logits: List[Float],
+  params: SamplingParams,
+  history: List[Int],
+  rng: Xoshiro256
+) -> Result[SampleOutput, SamplerError] = {
+  validate_sampling_params(params)?
+  let penalized = apply_penalties(
+    logits,
+    history,
+    params.repetition_penalty,
+    params.presence_penalty,
+    params.frequency_penalty
+  )?
+  let (best_idx, max_val) = validate_logits_allow_neg_inf(penalized)?
+  let want_lp = params.logprobs || params.top_logprobs > 0
+
+  # Zero-overhead exact argmax fast path for temperature <= 0.0
+  if params.temperature <= 0.0 {
+    let lp_opt = if want_lp {
+      Some(extract_logprobs(penalized, best_idx, 0.0, params.top_logprobs)?)
+    } else {
+      None
+    }
+    return Ok(SampleOutput {
+      token_id = best_idx,
+      logprob = lp_opt,
+      rng = rng,
+    })
+  }
+
+  # Collect finite candidates with overflow-safe max-shift before temperature divide
+  let vocab = len(penalized)
+  var cands: List[ScoreCand] = []
+  var i = 0
+  while i < vocab {
+    let v = penalized[i]
+    if v > -float.INFINITY {
+      let s = (v - max_val) / params.temperature
+      cands = cands ++ [ScoreCand { idx = i, score = s }]
+    }
+    i = i + 1
+  }
+
+  let sorted = sort_by(cands, cmp_score_desc)
+  let after_k = if params.top_k > 0 && params.top_k < len(sorted) {
+    list.take(sorted, params.top_k)
+  } else {
+    sorted
+  }
+
+  # Weights w_i = exp(score_i); since score_0 == 0.0, w_0 == 1.0 exactly.
+  var weights_k: List[Float] = []
+  var sum_k = 0.0
+  for c in after_k {
+    let w = if c.score == -float.INFINITY { 0.0 } else { math.exp(c.score) }
+    weights_k = weights_k ++ [w]
+    sum_k = sum_k + w
+  }
+
+  # min_p truncation: keep candidates with p_i >= min_p * p_max (equiv. w_i >= min_p * w_0).
+  # Always keep at least the top-1 candidate at index 0.
+  var keep_minp = len(after_k)
+  if params.min_p > 0.0 {
+    let thresh = params.min_p * weights_k[0]
+    var k = 1
+    while k < len(after_k) {
+      if weights_k[k] < thresh {
+        break
+      }
+      k = k + 1
+    }
+    keep_minp = k
+  }
+
+  var sum_minp = 0.0
+  var mi = 0
+  while mi < keep_minp {
+    sum_minp = sum_minp + weights_k[mi]
+    mi = mi + 1
+  }
+
+  # top_p (nucleus) truncation over surviving candidates. Always keep at least 1.
+  var keep_n = keep_minp
+  if params.top_p < 1.0 && sum_minp > 0.0 {
+    var cum = 0.0
+    var pi = 0
+    while pi < keep_minp {
+      cum = cum + weights_k[pi] / sum_minp
+      pi = pi + 1
+      if cum >= params.top_p {
+        keep_n = pi
+        break
+      }
+    }
+  }
+
+  var norm_sum = 0.0
+  var ni = 0
+  while ni < keep_n {
+    norm_sum = norm_sum + weights_k[ni]
+    ni = ni + 1
+  }
+
+  let (next_rng, u) = xoshiro_next_unit_float(rng)
+  let target = u * norm_sum
+  var acc = 0.0
+  var picked = after_k[keep_n - 1].idx
+  var si = 0
+  while si < keep_n {
+    acc = acc + weights_k[si]
+    if target < acc {
+      picked = after_k[si].idx
+      break
+    }
+    si = si + 1
+  }
+
+  let lp_opt = if want_lp {
+    Some(extract_logprobs(penalized, picked, params.temperature, params.top_logprobs)?)
+  } else {
+    None
+  }
+  Ok(SampleOutput {
+    token_id = picked,
+    logprob = lp_opt,
+    rng = next_rng,
+  })
+}
+
+## Convenience wrapper seeding `Xoshiro256` from `params.seed` (defaulting to
+## seed `0` when `None`) and delegating to `sample_next`.
+pub fn sample_with_seed(
+  logits: List[Float],
+  params: SamplingParams,
+  history: List[Int]
+) -> Result[SampleOutput, SamplerError] = {
+  let sd = unwrap_or(params.seed, 0)
+  sample_next(logits, params, history, xoshiro_seed(sd))
+}
+
+# ---- Inline tests ----
+
+test "Xoshiro256** with SplitMix64 matches reference bit-for-bit across native and JVM" {
+  var r0 = xoshiro_seed(0)
+  let (r0a, v0a) = xoshiro_next_u64(r0)
+  let (r0b, v0b) = xoshiro_next_u64(r0a)
+  let (r0c, v0c) = xoshiro_next_u64(r0b)
+  let (_, v0d) = xoshiro_next_u64(r0c)
+  assert v0a == -7355399402456485196
+  assert v0b == -4652746763540216534
+  assert v0c == 1900383378846508768
+  assert v0d == 7684712102626143532
+
+  var r42 = xoshiro_seed(42)
+  let (r42a, v42a) = xoshiro_next_u64(r42)
+  let (r42b, v42b) = xoshiro_next_u64(r42a)
+  let (r42c, v42c) = xoshiro_next_u64(r42b)
+  let (r42d, v42d) = xoshiro_next_u64(r42c)
+  assert v42a == 1546998764402558742
+  assert v42b == 6990951692964543102
+  assert v42c == -5902157311460992607
+  assert v42d == -1389169964527427423
+
+  # Unit floats lie strictly in [0.0, 1.0)
+  var ru = r42d
+  var i = 0
+  while i < 64 {
+    let (nr, u) = xoshiro_next_unit_float(ru)
+    assert u >= 0.0 && u < 1.0
+    ru = nr
+    i = i + 1
+  }
+}
+
+test "repetition_penalty preserves exact sign direction on negative logits alongside presence and frequency penalties" {
+  # Negative logit (-2.0) MUST become MORE negative (-4.0) under repetition_penalty = 2.0,
+  # while positive logit (+4.0) shrinks to +2.0; -Inf stays -Inf.
+  let logits = [-2.0, 4.0, 3.0, -float.INFINITY, 0.0]
+  let adj = match apply_penalties(logits, [0, 1, 1, 3, 4], 2.0, 0.0, 0.0) {
+    Ok(xs) -> xs
+    Err(e) -> panic(sampler_error_text(e))
+  }
+  assert adj[0] == -4.0
+  assert adj[1] == 2.0
+  assert adj[2] == 3.0
+  assert adj[3] == -float.INFINITY
+  assert adj[4] == 0.0
+
+  # Combined repetition (2.0), presence (0.5), frequency (0.25):
+  # tok 0 (count=1, raw=-2.0): -2.0 * 2.0 - 0.25*1 - 0.5 = -4.75
+  # tok 1 (count=3, raw=4.0):   4.0 / 2.0 - 0.25*3 - 0.5 =  0.75
+  # tok 2 (count=0, raw=3.0):   3.0 (untouched)
+  let adj2 = match apply_penalties([-2.0, 4.0, 3.0], [0, 1, 1, 1], 2.0, 0.5, 0.25) {
+    Ok(xs) -> xs
+    Err(e) -> panic(sampler_error_text(e))
+  }
+  assert math.abs(adj2[0] - (-4.75)) < 1.0e-12
+  assert math.abs(adj2[1] - 0.75) < 1.0e-12
+  assert math.abs(adj2[2] - 3.0) < 1.0e-12
+
+  # Greedy flips from token 1 (4.0) to token 2 (3.0) after penalty
+  let p = SamplingParams { ..greedy_sampling_params(), repetition_penalty = 2.0 }
+  let rng0 = xoshiro_seed(7)
+  let out = match sample_next([-2.0, 4.0, 3.0], p, [1], rng0) {
+    Ok(o) -> o
+    Err(e) -> panic(sampler_error_text(e))
+  }
+  assert out.token_id == 2
+  # Greedy fast path does not advance RNG state
+  assert out.rng == rng0
+}
+
+test "top_k, top_p, and min_p strictly truncate low-probability tails" {
+  # Distribution with two strong tokens (1, 2) and three weak tail tokens (0, 3, 4)
+  let logits = [-6.0, 4.0, 3.8, -5.0, -7.0]
+
+  # top_k = 1 always selects token 1
+  let pk1 = SamplingParams { ..default_sampling_params(), temperature = 2.0, top_k = 1 }
+  var rng = xoshiro_seed(100)
+  var i = 0
+  while i < 32 {
+    let out = match sample_next(logits, pk1, [], rng) {
+      Ok(o) -> o
+      Err(e) -> panic(sampler_error_text(e))
+    }
+    assert out.token_id == 1
+    rng = out.rng
+    i = i + 1
+  }
+
+  # top_p = 0.50 selects only token 1 (p(1) = exp(0)/(1 + exp(-0.2)) ~= 0.5498 >= 0.50)
+  let pp = SamplingParams { ..default_sampling_params(), temperature = 1.0, top_p = 0.50 }
+  var j = 0
+  while j < 32 {
+    let out = match sample_next(logits, pp, [], rng) {
+      Ok(o) -> o
+      Err(e) -> panic(sampler_error_text(e))
+    }
+    assert out.token_id == 1
+    rng = out.rng
+    j = j + 1
+  }
+
+  # min_p = 0.5: exp(-0.2) ~= 0.8187 >= 0.5 (kept), exp(-9.0) ~= 1.2e-4 < 0.5 (dropped)
+  let pmin = SamplingParams { ..default_sampling_params(), temperature = 1.0, min_p = 0.5 }
+  var saw1 = false
+  var saw2 = false
+  var m = 0
+  while m < 64 {
+    let out = match sample_next(logits, pmin, [], rng) {
+      Ok(o) -> o
+      Err(e) -> panic(sampler_error_text(e))
+    }
+    assert out.token_id == 1 || out.token_id == 2
+    if out.token_id == 1 { saw1 = true }
+    if out.token_id == 2 { saw2 = true }
+    rng = out.rng
+    m = m + 1
+  }
+  assert saw1 && saw2
+
+  # min_p = 0.9 drops token 2 (0.8187 < 0.9) and keeps only token 1
+  let pmin_hi = SamplingParams { ..default_sampling_params(), temperature = 1.0, min_p = 0.9 }
+  var k = 0
+  while k < 32 {
+    let out = match sample_next(logits, pmin_hi, [], rng) {
+      Ok(o) -> o
+      Err(e) -> panic(sampler_error_text(e))
+    }
+    assert out.token_id == 1
+    rng = out.rng
+    k = k + 1
+  }
+}
+
+test "empirical sampling distribution converges within chi-squared goodness-of-fit bound" {
+  # Exact probabilities: [ln(1), ln(2), ln(3), ln(4)] -> [0.1, 0.2, 0.3, 0.4]
+  let logits = [0.0, math.log(2.0), math.log(3.0), math.log(4.0)]
+  let expected_p = [0.1, 0.2, 0.3, 0.4]
+  let p = SamplingParams { ..default_sampling_params(), temperature = 1.0 }
+  let n_draws = 4000
+  var counts = [0, 0, 0, 0]
+  var rng = xoshiro_seed(20261223)
+  var i = 0
+  while i < n_draws {
+    let out = match sample_next(logits, p, [], rng) {
+      Ok(o) -> o
+      Err(e) -> panic(sampler_error_text(e))
+    }
+    let tid = out.token_id
+    counts = [
+      if tid == 0 { counts[0] + 1 } else { counts[0] },
+      if tid == 1 { counts[1] + 1 } else { counts[1] },
+      if tid == 2 { counts[2] + 1 } else { counts[2] },
+      if tid == 3 { counts[3] + 1 } else { counts[3] },
+    ]
+    rng = out.rng
+    i = i + 1
+  }
+  # Chi-squared with df=3: p=0.001 critical value is 16.266
+  var chi2 = 0.0
+  var b = 0
+  while b < 4 {
+    let exp_c = expected_p[b] * to_float(n_draws)
+    let diff = to_float(counts[b]) - exp_c
+    chi2 = chi2 + (diff * diff) / exp_c
+    b = b + 1
+  }
+  assert chi2 < 16.266
+
+  # Determinism check: identical seed reproduces exact same sequence
+  let s1 = match sample_with_seed(logits, SamplingParams { ..p, seed = Some(999) }, []) {
+    Ok(o) -> o.token_id
+    Err(e) -> panic(sampler_error_text(e))
+  }
+  let s2 = match sample_with_seed(logits, SamplingParams { ..p, seed = Some(999) }, []) {
+    Ok(o) -> o.token_id
+    Err(e) -> panic(sampler_error_text(e))
+  }
+  assert s1 == s2
+}
+
+test "edge cases: all -Inf fails closed, single finite token wins, extreme low temperature avoids NaN/Inf" {
+  let ninf = -float.INFINITY
+  # All -Inf fails closed with AllMasked
+  match sample_next([ninf, ninf, ninf], default_sampling_params(), [], xoshiro_seed(1)) {
+    Err(SamplerError { kind = AllMasked, ..}) -> ()
+    _ -> { assert false }
+  }
+  match sample_next([ninf, ninf], SamplingParams { ..default_sampling_params(), temperature = 0.8 }, [], xoshiro_seed(1)) {
+    Err(SamplerError { kind = AllMasked, ..}) -> ()
+    _ -> { assert false }
+  }
+
+  # Single finite candidate among -Inf masks always wins with logprob == 0.0
+  let p_lp = SamplingParams { ..default_sampling_params(), temperature = 0.9, logprobs = true, top_logprobs = 5 }
+  let single = match sample_next([ninf, ninf, -12.5, ninf], p_lp, [], xoshiro_seed(5)) {
+    Ok(o) -> o
+    Err(e) -> panic(sampler_error_text(e))
+  }
+  assert single.token_id == 2
+  match single.logprob {
+    Some(tlp) -> {
+      assert tlp.token_id == 2
+      assert math.abs(tlp.logprob) < 1.0e-12
+      assert len(tlp.top_logprobs) == 1
+      assert tlp.top_logprobs[0].token_id == 2
+    }
+    None -> { assert false }
+  }
+
+  # Extreme low temperatures (1e-9 and 1e-300) never overflow or produce NaN
+  for tiny_t in [1.0e-9, 1.0e-300] {
+    let pt = SamplingParams { ..default_sampling_params(), temperature = tiny_t, logprobs = true, top_logprobs = 3 }
+    let out = match sample_next([1.0, 1.0001, 0.5, -5.0], pt, [], xoshiro_seed(11)) {
+      Ok(o) -> o
+      Err(e) -> panic(sampler_error_text(e))
+    }
+    assert out.token_id == 1
+    match out.logprob {
+      Some(tlp) -> {
+        assert float.is_finite(tlp.logprob)
+        assert math.abs(tlp.logprob) < 1.0e-12
+      }
+      None -> { assert false }
+    }
+  }
+
+  # NaN, +Inf, empty logits, and out-of-range parameters fail closed
+  match sample_next([], default_sampling_params(), [], xoshiro_seed(1)) {
+    Err(SamplerError { kind = EmptyLogits, ..}) -> ()
+    _ -> { assert false }
+  }
+  match sample_next([0.0, float.NAN], default_sampling_params(), [], xoshiro_seed(1)) {
+    Err(SamplerError { kind = NonFiniteLogit(1), ..}) -> ()
+    _ -> { assert false }
+  }
+  match sample_next([float.INFINITY, 0.0], default_sampling_params(), [], xoshiro_seed(1)) {
+    Err(SamplerError { kind = NonFiniteLogit(0), ..}) -> ()
+    _ -> { assert false }
+  }
+  match sample_next([1.0], SamplingParams { ..default_sampling_params(), temperature = -0.1 }, [], xoshiro_seed(1)) {
+    Err(SamplerError { kind = InvalidTemperature(_), ..}) -> ()
+    _ -> { assert false }
+  }
+  match sample_next([1.0], SamplingParams { ..default_sampling_params(), top_logprobs = 21 }, [], xoshiro_seed(1)) {
+    Err(SamplerError { kind = InvalidTopLogprobs(21), ..}) -> ()
+    _ -> { assert false }
+  }
+  match sample_next([1.0], SamplingParams { ..default_sampling_params(), min_p = 1.5 }, [], xoshiro_seed(1)) {
+    Err(SamplerError { kind = InvalidMinP(_), ..}) -> ()
+    _ -> { assert false }
+  }
+}
+
+test "OpenAI top_logprobs extracts exact sorted probabilities summing to 1.0" {
+  let logits = [1.0, 3.0, 3.0, 2.0, -float.INFINITY, 0.0]
+  let p = SamplingParams {
+    ..greedy_sampling_params(),
+    logprobs = true,
+    top_logprobs = 5,
+  }
+  let out = match sample_next(logits, p, [], xoshiro_seed(1)) {
+    Ok(o) -> o
+    Err(e) -> panic(sampler_error_text(e))
+  }
+  # Tie between index 1 and 2 breaks toward smaller index 1
+  assert out.token_id == 1
+  match out.logprob {
+    None -> { assert false }
+    Some(tlp) -> {
+      assert tlp.token_id == 1
+      assert len(tlp.top_logprobs) == 5
+      # Exact descending order with tie-break by token_id: 1, 2, 3, 0, 5
+      assert tlp.top_logprobs[0].token_id == 1
+      assert tlp.top_logprobs[1].token_id == 2
+      assert tlp.top_logprobs[2].token_id == 3
+      assert tlp.top_logprobs[3].token_id == 0
+      assert tlp.top_logprobs[4].token_id == 5
+      assert math.abs(tlp.logprob - tlp.top_logprobs[0].logprob) < 1.0e-12
+      assert math.abs(tlp.top_logprobs[0].logprob - tlp.top_logprobs[1].logprob) < 1.0e-12
+      # Probabilities across all 5 finite tokens sum to 1.0
+      var p_sum = 0.0
+      var prev_lp = 1.0
+      for entry in tlp.top_logprobs {
+        assert entry.logprob <= 0.0
+        assert entry.logprob <= prev_lp
+        prev_lp = entry.logprob
+        p_sum = p_sum + math.exp(entry.logprob)
+      }
+      assert math.abs(p_sum - 1.0) < 1.0e-12
+    }
+  }
+}
