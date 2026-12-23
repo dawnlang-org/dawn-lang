@@ -1,0 +1,2155 @@
+# Phase M7-c: Disaggregated Prefill-Decode (PD Separation) over NVLink Paged KV
+# zero-copy transfer (`packages/nccl` `with_group` + `send_bf16`/`recv_bf16` +
+# non-blocking `comm_stream` + `NcclEvent` double-buffered layer pipelining).
+#
+# Why this module keeps Rank 0 (Prefill) and Rank 1 (Decode) cleanly decoupled:
+#   - Each rank owns an independent `llm/kvcache.KvPool`, `llm/radix.RadixTree`,
+#     and GPU `KvCachePool`, so physical page IDs never need to match across GPUs.
+#   - Rank 0 packs only the non-cached delta physical pages on GPU (`op_pd_pack_pages`),
+#     streams 8-layer bursts over NVLink via double-buffered `comm_stream` overlapped
+#     with `compute_stream` via `NcclEvent`, and Rank 1 scatters them directly into
+#     its own pre-allocated physical pages (`op_pd_unpack_pages`) with zero host
+#     KV bounce.
+#   - Control metadata `(req_id, prompt_len, first_token, prompt_ids)` and Radix
+#     prefix-match negotiation (`decode_matched_pages`) travel over a pure-Dawn
+#     `std/net` binary TCP RPC channel (`PDKV`), enabling Delta-only KV migration
+#     when both GPUs hold warm Radix prefixes.
+#   - Dedicated `run_m7c_pd_disagg` verifies four end-to-end 2x H200 proofs:
+#     (1) 100% bit-exact 64-token parity on real `Qwen2.5-0.5B-Instruct` weights
+#         (EN + ZH + Radix Delta) and full 32-layer Llama-3-8B weights;
+#     (2) 32-layer Llama-3-8B NVLink KV migration latency/bandwidth at
+#         `seq = 512 / 2048 / 8192` plus cross-GPU Radix Delta byte reduction;
+#     (3) 32-layer Llama-3-8B Colocated vs 2x H200 PD Disaggregated P50/P95/P99/max
+#         TPOT jitter comparison under continuous `2048`-token Prefill injection;
+#     (4) 100% `LOCAL_SIZE_BYTES == 0` cubin audit and dual-GPU `0` leaked KV blocks.
+
+use std/bytes
+use std/gpu
+use std/gpu.{Gpu, GpuStream, DeviceBuffer}
+use std/int/i32.{I32}
+use std/io
+use std/list
+use std/map
+use std/net.{
+  TcpListener,
+  TcpStream,
+  Net,
+  Timer,
+  net_tcp_accept,
+  net_tcp_connect,
+  net_close_stream,
+  write_all,
+  read_exact,
+  with_tcp_listener,
+  with_timeout,
+  with_reactor,
+  sleep_ms,
+}
+use std/narrow.{BF16, F32, f32}
+use std/str
+use json/render
+use json/value.{Json, JObj, JArr, JInt, JNum, JBool, JStr}
+use bpe/bpe.{Tokenizer, load_file as load_bpe, encode as bpe_encode, push_token as bpe_push_token, stream_decoder, flush as bpe_flush}
+use llm/chat.{Qwen25ChatML, Message, System, User, default_qwen25_system, format_chat}
+use llm/config.{ModelConfig, Llama, Standard}
+use llm/kvcache.{
+  KvPool,
+  new_pool,
+  create_sequence,
+  create_sequence_with_prefix,
+  append_tokens,
+  free_sequence,
+  free_block_count,
+  used_block_count,
+  error_text as kv_error_text,
+}
+use llm/radix.{
+  RadixTree,
+  RADIX_ROOT_ID,
+  new_tree,
+  match_prefix,
+  insert as radix_insert,
+  unpin as radix_unpin,
+  evict_lru as radix_evict_lru,
+  cached_block_count,
+  error_text as radix_error_text,
+}
+use llm/scheduler.{
+  SchedulerConfig,
+  BatchStepPlan,
+  ScheduledSeq,
+  new_scheduler,
+  admit,
+  schedule_step,
+  complete_step,
+  has_pending_work,
+  flush_prefix_cache,
+  error_text as sched_error_text,
+}
+use nccl/nccl.{
+  NcclComm,
+  NcclEvent,
+  with_comm,
+  with_group,
+  send_bf16,
+  recv_bf16,
+  event_create as nccl_event_create,
+  event_destroy as nccl_event_destroy,
+  event_record,
+  stream_wait_event,
+}
+use bootstrap.{parse_master_addr}
+use tileir/bytecode
+use tileir/dev.{
+  Tile,
+  add_i,
+  block_id,
+  broadcast,
+  coord,
+  d_return_if,
+  div_i,
+  f_const,
+  gather,
+  ge_i,
+  i_const,
+  idx_as_tile,
+  int_to_float,
+  mul_i,
+  reshape,
+  scalar,
+  scatter,
+  sub_i,
+  tile_at,
+  to,
+}
+use tileir/prog.{In, Shared, Scalar, Whole, kernel_builder, with_arg, record_entry}
+use tileops/args.{buf_arg, i32_arg, f32_arg, ceil_div, fe_wrap}
+use tileops/registry.{OpSpec, op_cache_key, compile_catalog}
+use runtime/tp.{TpContext, tp_single, tp_rendezvous_uid, tp_barrier}
+use runtime/weights.{open_weight_source}
+use runtime/kv.{
+  KvCachePool,
+  DEFAULT_PAGE_SIZE,
+  kv_layer_page_elems,
+  kv_layer_plane_stride,
+  alloc_paged_kv_pool,
+  free_kv_pool,
+}
+use runtime/state.{
+  BatchState,
+  alloc_batch_state,
+  free_batch_state,
+  build_batch_step_meta,
+}
+use runtime/graph.{BucketGraphSet, decode_bucket_sizes, mixed_bucket_sizes, destroy_graph_set}
+use runtime/runner.{BatchReqInput, capture_lm_graph_set, execute_batch_step_gpu, run_cb_batch}
+use models/causal_lm.{
+  CausalLM,
+  parse_model_config,
+  validate_tp,
+  op_specs,
+  kv_layouts,
+  load_weights,
+  free_weights,
+  alloc_scratch,
+  free_scratch,
+}
+use models/qwen2.{Qwen2Model}
+use models/llama3.{Llama3Model, Llama3LayerWeights, Llama3Weights}
+
+## Binary control-plane wire magic identifying Dawn PD handoff frames (`"PDKV"`).
+pub const PD_WIRE_MAGIC: Int = 0x50444B56
+
+## Binary control-plane wire protocol version.
+pub const PD_WIRE_VERSION: Int = 1
+
+## Control message kind: Rank 0 -> Rank 1 Prefill handoff metadata.
+pub const PD_MSG_HANDOFF: Int = 1
+
+## Control message kind: Rank 1 -> Rank 0 Radix match acknowledgement.
+pub const PD_MSG_ACK: Int = 2
+
+## Control message kind: Rank 1 -> Rank 0 completed generated tokens reply.
+pub const PD_MSG_TOKENS: Int = 3
+
+## Control message kind: Rank 0 -> Rank 1 end-of-phase sentinel.
+pub const PD_MSG_DONE: Int = 4
+
+## Fixed header length in bytes for all PD binary control frames (8 x u32_le).
+pub const PD_HEADER_BYTES: Int = 32
+
+## Default number of Transformer layers packed per double-buffered NVLink burst.
+pub const PD_LAYERS_PER_CHUNK: Int = 8
+
+## Decoded Rank 0 -> Rank 1 Prefill handoff metadata carrying prompt token IDs
+## for cross-GPU Radix Delta negotiation plus the newly sampled `first_token`.
+pub type PdHandoffMsg = {
+  req_id: Int,
+  prompt_len: Int,
+  first_token: Int,
+  max_new_tokens: Int,
+  prompt_ids: List[Int],
+} derive Show
+
+## Decoded Rank 1 -> Rank 0 Radix prefix negotiation reply reporting how many
+## leading full KV pages are already resident on the Decode GPU.
+pub type PdAckMsg = {
+  req_id: Int,
+  decode_matched_pages: Int,
+  delta_pages: Int,
+} derive Show
+
+## Latency percentile summary computed over inter-token TPOT samples (ms).
+pub type TpotStats = {
+  count: Int,
+  mean_ms: Float,
+  p50_ms: Float,
+  p95_ms: Float,
+  p99_ms: Float,
+  max_ms: Float,
+} derive Show
+
+## Pure CPU-testable planning outcome for one dual-pool PD transfer step.
+pub type PdDeltaPlan = {
+  total_pages: Int,
+  decode_matched_pages: Int,
+  delta_pages: Int,
+  src_delta_pages: List[Int],
+  dst_delta_pages: List[Int],
+  dst_block_table: List[Int],
+} derive Show
+
+# ---- Binary TCP Control Wire Codec ----
+
+fn pd_put_u32(b: bytes.Buf, v: Int) -> bytes.Buf = {
+  let b1 = bytes.put(b, v & 0xFF)
+  let b2 = bytes.put(b1, (v >> 8) & 0xFF)
+  let b3 = bytes.put(b2, (v >> 16) & 0xFF)
+  bytes.put(b3, (v >> 24) & 0xFF)
+}
+
+fn pd_get_u32(raw: Bytes, off: Int) -> Int = {
+  let b0 = bytes.at(raw, off)
+  let b1 = bytes.at(raw, off + 1) << 8
+  let b2 = bytes.at(raw, off + 2) << 16
+  let b3 = bytes.at(raw, off + 3) << 24
+  b0 | b1 | b2 | b3
+}
+
+## Encode a `PdHandoffMsg` into a self-validating binary control frame.
+pub fn encode_pd_handoff(msg: PdHandoffMsg) -> Bytes = {
+  var b = bytes.buf()
+  b = pd_put_u32(b, PD_WIRE_MAGIC)
+  b = pd_put_u32(b, PD_WIRE_VERSION)
+  b = pd_put_u32(b, PD_MSG_HANDOFF)
+  b = pd_put_u32(b, msg.req_id)
+  b = pd_put_u32(b, msg.prompt_len)
+  b = pd_put_u32(b, msg.first_token)
+  b = pd_put_u32(b, msg.max_new_tokens)
+  b = pd_put_u32(b, len(msg.prompt_ids))
+  b = bytes.put_bytes(b, bytes.pack_ints(msg.prompt_ids, 4))
+  bytes.freeze(b)
+}
+
+## Decode and validate a `PdHandoffMsg` header and payload bytes.
+pub fn decode_pd_handoff(header: Bytes, payload: Bytes) -> Result[PdHandoffMsg, String] = {
+  if len(header) != PD_HEADER_BYTES {
+    return Err("pd_handoff: header length ${len(header)} != ${PD_HEADER_BYTES}")
+  }
+  let magic = pd_get_u32(header, 0)
+  let ver = pd_get_u32(header, 4)
+  let kind = pd_get_u32(header, 8)
+  if magic != PD_WIRE_MAGIC {
+    return Err("pd_handoff: bad magic ${magic}")
+  }
+  if ver != PD_WIRE_VERSION {
+    return Err("pd_handoff: bad version ${ver}")
+  }
+  if kind != PD_MSG_HANDOFF {
+    return Err("pd_handoff: expected kind ${PD_MSG_HANDOFF}, got ${kind}")
+  }
+  let req_id = pd_get_u32(header, 12)
+  let prompt_len = pd_get_u32(header, 16)
+  let first_tok = pd_get_u32(header, 20)
+  let max_new = pd_get_u32(header, 24)
+  let n_ids = pd_get_u32(header, 28)
+  if len(payload) != n_ids * 4 {
+    return Err("pd_handoff: payload bytes ${len(payload)} != ${n_ids * 4}")
+  }
+  let pids = if n_ids > 0 { bytes.unpack_ints(payload, 4, true) } else { [] }
+  Ok(PdHandoffMsg {
+    req_id = req_id,
+    prompt_len = prompt_len,
+    first_token = first_tok,
+    max_new_tokens = max_new,
+    prompt_ids = pids,
+  })
+}
+
+## Encode a `PdAckMsg` into a 32-byte binary frame.
+pub fn encode_pd_ack(ack: PdAckMsg) -> Bytes = {
+  var b = bytes.buf()
+  b = pd_put_u32(b, PD_WIRE_MAGIC)
+  b = pd_put_u32(b, PD_WIRE_VERSION)
+  b = pd_put_u32(b, PD_MSG_ACK)
+  b = pd_put_u32(b, ack.req_id)
+  b = pd_put_u32(b, ack.decode_matched_pages)
+  b = pd_put_u32(b, ack.delta_pages)
+  b = pd_put_u32(b, 0)
+  b = pd_put_u32(b, 0)
+  bytes.freeze(b)
+}
+
+## Decode and validate a 32-byte `PdAckMsg` binary frame.
+pub fn decode_pd_ack(raw: Bytes) -> Result[PdAckMsg, String] = {
+  if len(raw) != PD_HEADER_BYTES {
+    return Err("pd_ack: frame length ${len(raw)} != ${PD_HEADER_BYTES}")
+  }
+  if pd_get_u32(raw, 0) != PD_WIRE_MAGIC || pd_get_u32(raw, 4) != PD_WIRE_VERSION || pd_get_u32(raw, 8) != PD_MSG_ACK {
+    return Err("pd_ack: invalid magic/version/kind")
+  }
+  Ok(PdAckMsg {
+    req_id = pd_get_u32(raw, 12),
+    decode_matched_pages = pd_get_u32(raw, 16),
+    delta_pages = pd_get_u32(raw, 20),
+  })
+}
+
+## Encode a generated token list (`PD_MSG_TOKENS`) into a binary frame.
+pub fn encode_pd_tokens(req_id: Int, toks: List[Int]) -> Bytes = {
+  var b = bytes.buf()
+  b = pd_put_u32(b, PD_WIRE_MAGIC)
+  b = pd_put_u32(b, PD_WIRE_VERSION)
+  b = pd_put_u32(b, PD_MSG_TOKENS)
+  b = pd_put_u32(b, req_id)
+  b = pd_put_u32(b, len(toks))
+  b = pd_put_u32(b, 0)
+  b = pd_put_u32(b, 0)
+  b = pd_put_u32(b, 0)
+  b = bytes.put_bytes(b, bytes.pack_ints(toks, 4))
+  bytes.freeze(b)
+}
+
+## Decode a `PD_MSG_TOKENS` binary frame into `(req_id, tokens)`.
+pub fn decode_pd_tokens(header: Bytes, payload: Bytes) -> Result[(Int, List[Int]), String] = {
+  if len(header) != PD_HEADER_BYTES {
+    return Err("pd_tokens: bad header len ${len(header)}")
+  }
+  if pd_get_u32(header, 0) != PD_WIRE_MAGIC || pd_get_u32(header, 4) != PD_WIRE_VERSION || pd_get_u32(header, 8) != PD_MSG_TOKENS {
+    return Err("pd_tokens: bad magic/version/kind")
+  }
+  let req_id = pd_get_u32(header, 12)
+  let n = pd_get_u32(header, 16)
+  if len(payload) != n * 4 {
+    return Err("pd_tokens: payload len ${len(payload)} != ${n * 4}")
+  }
+  let toks = if n > 0 { bytes.unpack_ints(payload, 4, true) } else { [] }
+  Ok((req_id, toks))
+}
+
+# ---- Pure Percentile Calculator ----
+
+fn pd_sort_floats(xs: List[Float]) -> List[Float] = {
+  var arr = xs
+  let n = len(arr)
+  var i = 1
+  while i < n {
+    let key = arr[i]
+    var j = i - 1
+    var placed = false
+    var next: List[Float] = []
+    var k = 0
+    while k < i {
+      if not placed && key < arr[k] {
+        next = next ++ [key]
+        placed = true
+      }
+      next = next ++ [arr[k]]
+      k = k + 1
+    }
+    if not placed { next = next ++ [key] }
+    var r = i + 1
+    while r < n {
+      next = next ++ [arr[r]]
+      r = r + 1
+    }
+    arr = next
+    let _ = j
+    i = i + 1
+  }
+  arr
+}
+
+fn pd_percentile_sorted(sorted: List[Float], pct: Int) -> Float = {
+  let n = len(sorted)
+  if n == 0 {
+    0.0
+  } else {
+    let idx = (pct * (n - 1) + 99) / 100
+    let clamped = if idx < 0 { 0 } else if idx >= n { n - 1 } else { idx }
+    sorted[clamped]
+  }
+}
+
+## Compute exact `mean`, `P50`, `P95`, `P99`, and `max` TPOT latency statistics.
+pub fn compute_tpot_stats(samples: List[Float]) -> TpotStats = {
+  let n = len(samples)
+  if n == 0 {
+    return TpotStats { count = 0, mean_ms = 0.0, p50_ms = 0.0, p95_ms = 0.0, p99_ms = 0.0, max_ms = 0.0 }
+  }
+  let s = pd_sort_floats(samples)
+  var sum = 0.0
+  for v in s { sum = sum + v }
+  TpotStats {
+    count = n,
+    mean_ms = sum / to_float(n),
+    p50_ms = pd_percentile_sorted(s, 50),
+    p95_ms = pd_percentile_sorted(s, 95),
+    p99_ms = pd_percentile_sorted(s, 99),
+    max_ms = s[n - 1],
+  }
+}
+
+# ---- Pure Dual-Pool Radix Delta Planner (CPU-verifiable + used live on GPU) ----
+
+## Plan cross-GPU Delta-only physical page transfer from Prefill `src_block_table`
+## into an independent Decode `decode_pool` + `decode_radix`, returning the new
+## Decode `seq_id`, updated `(decode_pool, decode_radix)`, pinned radix node, and
+## exact `(src_delta_pages, dst_delta_pages)` page lists to ship over NVLink.
+pub fn plan_decode_radix_receive(
+  decode_pool: KvPool,
+  decode_radix: RadixTree,
+  prompt_ids: List[Int],
+  src_block_table: List[Int]
+) -> Result[(KvPool, RadixTree, Int, Int, PdDeltaPlan), String] = {
+  let plen = len(prompt_ids)
+  let psize = decode_pool.page_size
+  let total_pages = (plen + psize - 1) / psize
+  if len(src_block_table) != total_pages {
+    return Err("src_block_table len ${len(src_block_table)} != total_pages ${total_pages}")
+  }
+  let (t1, pm) = match_prefix(decode_radix, prompt_ids, pin_matched = true)
+  let matched_pages = len(pm.matched_blocks)
+  let matched_toks = pm.matched_tokens
+  let (p1, seq_id) = if matched_pages > 0 {
+    match create_sequence_with_prefix(decode_pool, pm.matched_blocks, matched_toks) {
+      Ok(pair) -> pair
+      Err(e) -> return Err("decode create_sequence_with_prefix: " ++ kv_error_text(e))
+    }
+  } else {
+    create_sequence(decode_pool)
+  }
+  let rem_toks = plen - matched_toks
+  let (p2, dst_bt) = if rem_toks > 0 {
+    match append_tokens(p1, seq_id, rem_toks) {
+      Ok((px, ap)) -> (px, ap.block_table)
+      Err(e) -> return Err("decode append_tokens(${rem_toks}): " ++ kv_error_text(e))
+    }
+  } else {
+    (p1, pm.matched_blocks)
+  }
+  let src_delta = list.slice(src_block_table, matched_pages, total_pages)
+  let dst_delta = list.slice(dst_bt, matched_pages, total_pages)
+  let plan = PdDeltaPlan {
+    total_pages = total_pages,
+    decode_matched_pages = matched_pages,
+    delta_pages = len(dst_delta),
+    src_delta_pages = src_delta,
+    dst_delta_pages = dst_delta,
+    dst_block_table = dst_bt,
+  }
+  Ok((p2, t1, seq_id, pm.matched_node, plan))
+}
+
+## Drain every cached block out of `(pool, tree)` and return `(pool, tree, leaked_blocks)`
+## where `leaked_blocks == used_block_count(pool)` (must be `0` after all requests finish).
+pub fn drain_pool_and_radix(pool: KvPool, tree: RadixTree) -> Result[(KvPool, RadixTree, Int), String] = {
+  let cached = cached_block_count(tree)
+  let (t1, p1) = if cached > 0 {
+    match radix_evict_lru(tree, pool, cached) {
+      Ok((tx, px, _ev)) -> (tx, px)
+      Err(e) -> return Err("drain radix_evict_lru: " ++ radix_error_text(e))
+    }
+  } else {
+    (tree, pool)
+  }
+  let leaked = used_block_count(p1)
+  Ok((p1, t1, leaked))
+}
+
+# ---- Route B Tile IR Kernels for NVLink Paged KV Pack/Unpack & Deterministic Init ----
+
+## Record Route B Tile IR kernel packing non-contiguous Paged KV physical pages
+## (`[2, num_pages, hkv, page_size, head_dim]`) into a contiguous NVLink staging
+## buffer slice (`dst_base_elems + p * 2 * page_elems + plane * page_elems`).
+## Launch with `gx = page_elems / 128`, `gy = n_pages`.
+pub fn record_pd_pack_pages(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_pd_pack_pages: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name), "kv_layer", In(BF16, Whole), (_kb1, kv_layer) =>
+      with_arg(_kb1, "page_ids", In(I32, Whole), (_kb2, page_ids) =>
+          with_arg(_kb2, "xfer_buf", Shared(BF16), (_kb3, xfer_buf) =>
+              with_arg(_kb3, "page_elems_sc", Scalar(I32), (_kb4, page_elems_sc) =>
+                  with_arg(_kb4, "plane_stride_sc", Scalar(I32), (_kb5, plane_stride_sc) =>
+                      with_arg(_kb5, "dst_base_sc", Scalar(I32), (_kb6, dst_base_sc) =>
+                          record_entry(_kb6, () => {
+                            let chunk = block_id(0)
+                            let p_b = block_id(1)
+                            let p_t = idx_as_tile(p_b)
+                            let pid = reshape(gather(page_ids, coord(p_b, [1], 0, 1)), [])
+                            let pe = scalar(page_elems_sc)
+                            let ps = scalar(plane_stride_sc)
+                            let dst_base = scalar(dst_base_sc)
+                            let two_pe = mul_i(pe, i_const(2))
+                            let dst_page = add_i(dst_base, mul_i(p_t, two_pe))
+                            let cols = coord(tile_at(chunk, 128), [128], 0, 1)
+
+                            let src_k = broadcast(mul_i(pid, pe), [128])
+                            let dst_k = broadcast(dst_page, [128])
+                            scatter(xfer_buf, add_i(dst_k, cols), gather(kv_layer, add_i(src_k, cols)))
+
+                            let src_v = broadcast(add_i(ps, mul_i(pid, pe)), [128])
+                            let dst_v = broadcast(add_i(dst_page, pe), [128])
+                            scatter(xfer_buf, add_i(dst_v, cols), gather(kv_layer, add_i(src_v, cols)))
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record Route B Tile IR kernel scattering a contiguous NVLink staging buffer
+## slice directly into Rank 1's independent Paged KV physical pages.
+## Launch with `gx = page_elems / 128`, `gy = n_pages`.
+pub fn record_pd_unpack_pages(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_pd_unpack_pages: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name), "xfer_buf", In(BF16, Whole), (_kb1, xfer_buf) =>
+      with_arg(_kb1, "page_ids", In(I32, Whole), (_kb2, page_ids) =>
+          with_arg(_kb2, "kv_layer", Shared(BF16), (_kb3, kv_layer) =>
+              with_arg(_kb3, "page_elems_sc", Scalar(I32), (_kb4, page_elems_sc) =>
+                  with_arg(_kb4, "plane_stride_sc", Scalar(I32), (_kb5, plane_stride_sc) =>
+                      with_arg(_kb5, "src_base_sc", Scalar(I32), (_kb6, src_base_sc) =>
+                          record_entry(_kb6, () => {
+                            let chunk = block_id(0)
+                            let p_b = block_id(1)
+                            let p_t = idx_as_tile(p_b)
+                            let pid = reshape(gather(page_ids, coord(p_b, [1], 0, 1)), [])
+                            let pe = scalar(page_elems_sc)
+                            let ps = scalar(plane_stride_sc)
+                            let src_base = scalar(src_base_sc)
+                            let two_pe = mul_i(pe, i_const(2))
+                            let src_page = add_i(src_base, mul_i(p_t, two_pe))
+                            let cols = coord(tile_at(chunk, 128), [128], 0, 1)
+
+                            let src_k = broadcast(src_page, [128])
+                            let dst_k = broadcast(mul_i(pid, pe), [128])
+                            scatter(kv_layer, add_i(dst_k, cols), gather(xfer_buf, add_i(src_k, cols)))
+
+                            let src_v = broadcast(add_i(src_page, pe), [128])
+                            let dst_v = broadcast(add_i(ps, mul_i(pid, pe)), [128])
+                            scatter(kv_layer, add_i(dst_v, cols), gather(xfer_buf, add_i(src_v, cols)))
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record deterministic on-GPU 1D BF16 weight initializer so both GPUs hold
+## bit-identical 32-layer Llama-3-8B (16.06 GB) weights in < 80 ms without disk I/O.
+## Launch with `gx = ceil_div(n_elems, 256)`.
+pub fn record_pd_det_fill_bf16(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_pd_det_fill_bf16: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name), "buf", Shared(BF16), (_kb1, buf) =>
+      with_arg(_kb1, "n_sc", Scalar(I32), (_kb2, n_sc) =>
+          with_arg(_kb2, "seed_sc", Scalar(I32), (_kb3, seed_sc) =>
+              with_arg(_kb3, "scale_sc", Scalar(F32), (_kb4, scale_sc) =>
+                  with_arg(_kb4, "bias_sc", Scalar(F32), (_kb5, bias_sc) =>
+                      record_entry(_kb5, () => {
+                        let base_idx = tile_at(block_id(0), 256)
+                        let n_t = scalar(n_sc)
+                        d_return_if(ge_i(idx_as_tile(base_idx), n_t))
+                        let idx = coord(base_idx, [256], 0, 1)
+                        let mask = sub_i(idx, broadcast(n_t, [256]))
+                        let _ = mask
+                        let h = add_i(mul_i(add_i(idx, broadcast(scalar(seed_sc), [256])), i_const(1103515245)), i_const(12345))
+                        let q = div_i(h, i_const(1024))
+                        let rem = sub_i(h, mul_i(q, i_const(1024)))
+                        let centered: Tile[F32] = int_to_float(rem, F32) * f_const(F32, f32(0.0009765625))
+                        let vals = centered * broadcast(scalar(scale_sc), [256]) + broadcast(scalar(bias_sc), [256])
+                        scatter(buf, idx, vals.to(BF16))
+                      })
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Return the three PD-specific Route B Tile IR kernel specs.
+pub fn pd_op_specs() -> Result[List[OpSpec], String] =
+  Ok([
+    record_pd_pack_pages("op_pd_pack_pages")?,
+    record_pd_unpack_pages("op_pd_unpack_pages")?,
+    record_pd_det_fill_bf16("op_pd_det_fill_bf16")?,
+  ])
+
+# ---- Pure Dawn Binary TCP Control Exchange (`std/net`, 1-round RPC) ----
+
+fn pd_tcp_connect_retry(host: String, port: Int, retries: Int) -> Result[TcpStream, String] !Net !Timer = {
+  var attempt = 0
+  while attempt < retries {
+    match net_tcp_connect(host, port) {
+      Ok(s) -> return Ok(s)
+      Err(_) -> {
+        sleep_ms(2)
+        attempt = attempt + 1
+      }
+    }
+  }
+  Err("pd_tcp_connect_retry(${host}:${port}) timed out after ${retries} attempts")
+}
+
+fn pd_rank0_serve_stream(stream: TcpStream, send_frame: Bytes, expect_payload_word_off: Int) -> Result[(Bytes, Bytes), String] !Net = {
+  match write_all(stream, send_frame) {
+    Ok(_) -> ()
+    Err(e) -> return Err("pd_ctrl rank0 write: " ++ e.message)
+  }
+  let hdr = match read_exact(stream, PD_HEADER_BYTES) {
+    Ok(h) -> h
+    Err(e) -> return Err("pd_ctrl rank0 read hdr: " ++ e.message)
+  }
+  let pay = if expect_payload_word_off >= 0 {
+    let n_ints = pd_get_u32(hdr, expect_payload_word_off)
+    if n_ints > 0 {
+      match read_exact(stream, n_ints * 4) {
+        Ok(p) -> p
+        Err(e) -> return Err("pd_ctrl rank0 read payload: " ++ e.message)
+      }
+    } else {
+      bytes.freeze(bytes.buf())
+    }
+  } else {
+    bytes.freeze(bytes.buf())
+  }
+  Ok((hdr, pay))
+}
+
+fn pd_rank0_accept_once(listener: TcpListener, port: Int, send_frame: Bytes, expect_payload_word_off: Int) -> Result[(Bytes, Bytes), String] !Net = {
+  let conn = match net_tcp_accept(listener) {
+    Ok(c) -> c
+    Err(e) -> return Err("pd_ctrl accept(${port}): " ++ e.message)
+  }
+  let res = pd_rank0_serve_stream(conn, send_frame, expect_payload_word_off)
+  let _ = net_close_stream(conn)
+  res
+}
+
+fn pd_ctrl_rank0_exchange(host: String, port: Int, send_frame: Bytes, expect_payload_word_off: Int) -> Result[(Bytes, Bytes), String] !io = {
+  let run_r = with_reactor(() =>
+      with_timeout(60000, () =>
+          with_tcp_listener(host, port, true, (listener: TcpListener) =>
+              pd_rank0_accept_once(listener, port, send_frame, expect_payload_word_off)
+          )
+      )
+  )
+  match run_r {
+    Ok(Some(Ok(Ok(pair)))) -> Ok(pair)
+    Ok(Some(Ok(Err(e)))) -> Err(e)
+    Ok(Some(Err(e))) -> Err("pd_ctrl rank0 listener err: " ++ e.message)
+    Ok(None) -> Err("pd_ctrl rank0 timeout on port ${port}")
+    Err(e) -> Err("pd_ctrl rank0 reactor err: " ++ e.message)
+  }
+}
+
+fn pd_rank1_client_stream(stream: TcpStream, expect_payload_word_off: Int, make_reply: fn(Bytes, Bytes) -> Result[Bytes, String]) -> Result[(Bytes, Bytes), String] !Net = {
+  let hdr = match read_exact(stream, PD_HEADER_BYTES) {
+    Ok(h) -> h
+    Err(e) -> return Err("pd_ctrl rank1 read hdr: " ++ e.message)
+  }
+  let pay = if expect_payload_word_off >= 0 {
+    let n_ints = pd_get_u32(hdr, expect_payload_word_off)
+    if n_ints > 0 {
+      match read_exact(stream, n_ints * 4) {
+        Ok(p) -> p
+        Err(e) -> return Err("pd_ctrl rank1 read payload: " ++ e.message)
+      }
+    } else {
+      bytes.freeze(bytes.buf())
+    }
+  } else {
+    bytes.freeze(bytes.buf())
+  }
+  let reply = make_reply(hdr, pay)?
+  match write_all(stream, reply) {
+    Ok(_) -> Ok((hdr, pay))
+    Err(e) -> Err("pd_ctrl rank1 write reply: " ++ e.message)
+  }
+}
+
+fn pd_rank1_connect_once(host: String, port: Int, expect_payload_word_off: Int, make_reply: fn(Bytes, Bytes) -> Result[Bytes, String]) -> Result[(Bytes, Bytes), String] !Net !Timer = {
+  let conn = pd_tcp_connect_retry(host, port, 15000)?
+  let res = pd_rank1_client_stream(conn, expect_payload_word_off, make_reply)
+  let _ = net_close_stream(conn)
+  res
+}
+
+fn pd_ctrl_rank1_exchange(host: String, port: Int, expect_payload_word_off: Int, make_reply: fn(Bytes, Bytes) -> Result[Bytes, String]) -> Result[(Bytes, Bytes), String] !io = {
+  let run_r = with_reactor(() =>
+      with_timeout(60000, () =>
+          pd_rank1_connect_once(host, port, expect_payload_word_off, make_reply)
+      )
+  )
+  match run_r {
+    Ok(Some(Ok(pair))) -> Ok(pair)
+    Ok(Some(Err(e))) -> Err(e)
+    Ok(None) -> Err("pd_ctrl rank1 timeout on port ${port}")
+    Err(e) -> Err("pd_ctrl rank1 reactor err: " ++ e.message)
+  }
+}
+
+# ---- Double-Buffered Non-Blocking Stream NVLink Paged KV Transfer Engine ----
+
+type PdXferBuffers = {
+  max_pages: Int,
+  chunk_layers: Int,
+  page_ids_dev: DeviceBuffer[I32],
+  xfer_a: DeviceBuffer[BF16],
+  xfer_b: DeviceBuffer[BF16],
+  ev_a0: NcclEvent,
+  ev_a1: NcclEvent,
+  ev_b0: NcclEvent,
+  ev_b1: NcclEvent,
+}
+
+fn pd_alloc_xfer(kv: KvCachePool, max_pages: Int, chunk_layers: Int) -> Result[PdXferBuffers, ForeignError] !Gpu !io = {
+  let pe = kv_layer_page_elems(kv.layouts[0])
+  let buf_elems = chunk_layers * max_pages * 2 * pe
+  let pids = gpu.alloc(I32, max_pages)?
+  let xa = gpu.alloc(BF16, buf_elems)?
+  let xb = gpu.alloc(BF16, buf_elems)?
+  let e0 = nccl_event_create()?
+  let e1 = nccl_event_create()?
+  let e2 = nccl_event_create()?
+  let e3 = nccl_event_create()?
+  Ok(PdXferBuffers {
+    max_pages = max_pages,
+    chunk_layers = chunk_layers,
+    page_ids_dev = pids,
+    xfer_a = xa,
+    xfer_b = xb,
+    ev_a0 = e0,
+    ev_a1 = e1,
+    ev_b0 = e2,
+    ev_b1 = e3,
+  })
+}
+
+fn pd_free_xfer(x: PdXferBuffers) -> Unit !Gpu !io = {
+  let _ = gpu.free(x.page_ids_dev)
+  let _ = gpu.free(x.xfer_a)
+  let _ = gpu.free(x.xfer_b)
+  let _ = nccl_event_destroy(x.ev_a0)
+  let _ = nccl_event_destroy(x.ev_a1)
+  let _ = nccl_event_destroy(x.ev_b0)
+  let _ = nccl_event_destroy(x.ev_b1)
+}
+
+## Pack `src_pages` across all layers of `kv` and stream them over NVLink to
+## peer rank 1 using double-buffered `comm_stream` + `NcclEvent` GPU overlap.
+## Returns `(total_bytes_sent, raw_nccl_ms, e2e_ms)`.
+fn pd_send_kv_pages(
+  comm: NcclComm,
+  kv: KvCachePool,
+  xf: PdXferBuffers,
+  compute_stream: GpuStream,
+  comm_stream: GpuStream,
+  src_pages: List[Int]
+) -> Result[(Int, Float, Float), ForeignError] !Gpu !io = {
+  let n_pages = len(src_pages)
+  if n_pages == 0 {
+    return Ok((0, 0.0, 0.0))
+  }
+  if n_pages > xf.max_pages {
+    return Err(fe_wrap("pd.xfer_oob", "n_pages ${n_pages} > max_pages ${xf.max_pages}"))
+  }
+  let n_layers = len(kv.buffers)
+  let pe = kv_layer_page_elems(kv.layouts[0])
+  let ps = kv_layer_plane_stride(kv.layouts[0])
+  let layer_elems = n_pages * 2 * pe
+  let cl = xf.chunk_layers
+
+  let t0 = io.with_clock_real(() => io.now())
+  gpu.copy_bytes_from_host(xf.page_ids_dev, 0, bytes.pack_ints(src_pages, 4))?
+  let ev_c0 = gpu.event_create()?
+  let ev_c1 = gpu.event_create()?
+  gpu.event_record_on(ev_c0, comm_stream)?
+
+  var c = 0
+  var l0 = 0
+  while l0 < n_layers {
+    let l1 = if l0 + cl < n_layers { l0 + cl } else { n_layers }
+    let use_a = (c % 2) == 0
+    let buf = if use_a { xf.xfer_a } else { xf.xfer_b }
+    let ev_pack = if use_a { xf.ev_a0 } else { xf.ev_b0 }
+    let ev_comm = if use_a { xf.ev_a1 } else { xf.ev_b1 }
+    if c >= 2 {
+      stream_wait_event(compute_stream, ev_comm)?
+    }
+    let cur_l0 = l0
+    let pack_r: Result[Result[Unit, ForeignError], ForeignError] =
+      gpu.with_active_stream(compute_stream, () => {
+        var li = cur_l0
+        while li < l1 {
+          let dst_off = (li - cur_l0) * layer_elems
+          gpu.launch(
+            "op_pd_pack_pages",
+            pe / 128,
+            [buf_arg(kv.buffers[li]), buf_arg(xf.page_ids_dev), buf_arg(buf), i32_arg(pe), i32_arg(ps), i32_arg(dst_off)],
+            gy = n_pages
+          )?
+          li = li + 1
+        }
+        Ok(())
+      })
+    let pi = pack_r?
+    pi?
+    event_record(ev_pack, compute_stream)?
+    stream_wait_event(comm_stream, ev_pack)?
+    let chunk_elems = (l1 - l0) * layer_elems
+    with_group(() => send_bf16(comm, buf, chunk_elems, 1, comm_stream))?
+    event_record(ev_comm, comm_stream)?
+    l0 = l1
+    c = c + 1
+  }
+  gpu.event_record_on(ev_c1, comm_stream)?
+  gpu.stream_sync(comm_stream)?
+  gpu.stream_sync(compute_stream)?
+  let nccl_ms = gpu.event_elapsed_ms(ev_c0, ev_c1)?
+  let _ = gpu.event_destroy(ev_c0)
+  let _ = gpu.event_destroy(ev_c1)
+  let t1 = io.with_clock_real(() => io.now())
+  let e2e_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0
+  Ok((n_layers * layer_elems * 2, nccl_ms, e2e_ms))
+}
+
+## Receive `dst_pages` across all layers of `kv` over NVLink from peer rank 0
+## using double-buffered `comm_stream` + `NcclEvent` overlapped with on-GPU unpack.
+## Returns `(total_bytes_recv, raw_nccl_ms, e2e_ms)`.
+fn pd_recv_kv_pages(
+  comm: NcclComm,
+  kv: KvCachePool,
+  xf: PdXferBuffers,
+  compute_stream: GpuStream,
+  comm_stream: GpuStream,
+  dst_pages: List[Int]
+) -> Result[(Int, Float, Float), ForeignError] !Gpu !io = {
+  let n_pages = len(dst_pages)
+  if n_pages == 0 {
+    return Ok((0, 0.0, 0.0))
+  }
+  if n_pages > xf.max_pages {
+    return Err(fe_wrap("pd.xfer_oob", "n_pages ${n_pages} > max_pages ${xf.max_pages}"))
+  }
+  let n_layers = len(kv.buffers)
+  let pe = kv_layer_page_elems(kv.layouts[0])
+  let ps = kv_layer_plane_stride(kv.layouts[0])
+  let layer_elems = n_pages * 2 * pe
+  let cl = xf.chunk_layers
+
+  let t0 = io.with_clock_real(() => io.now())
+  gpu.copy_bytes_from_host(xf.page_ids_dev, 0, bytes.pack_ints(dst_pages, 4))?
+  let ev_c0 = gpu.event_create()?
+  let ev_c1 = gpu.event_create()?
+  gpu.event_record_on(ev_c0, comm_stream)?
+
+  var c = 0
+  var l0 = 0
+  while l0 < n_layers {
+    let l1 = if l0 + cl < n_layers { l0 + cl } else { n_layers }
+    let use_a = (c % 2) == 0
+    let buf = if use_a { xf.xfer_a } else { xf.xfer_b }
+    let ev_comm = if use_a { xf.ev_a0 } else { xf.ev_b0 }
+    let ev_unpk = if use_a { xf.ev_a1 } else { xf.ev_b1 }
+    if c >= 2 {
+      stream_wait_event(comm_stream, ev_unpk)?
+    }
+    let chunk_elems = (l1 - l0) * layer_elems
+    with_group(() => recv_bf16(comm, buf, chunk_elems, 0, comm_stream))?
+    event_record(ev_comm, comm_stream)?
+    stream_wait_event(compute_stream, ev_comm)?
+    let cur_l0 = l0
+    let unpk_r: Result[Result[Unit, ForeignError], ForeignError] =
+      gpu.with_active_stream(compute_stream, () => {
+        var li = cur_l0
+        while li < l1 {
+          let src_off = (li - cur_l0) * layer_elems
+          gpu.launch(
+            "op_pd_unpack_pages",
+            pe / 128,
+            [buf_arg(buf), buf_arg(xf.page_ids_dev), buf_arg(kv.buffers[li]), i32_arg(pe), i32_arg(ps), i32_arg(src_off)],
+            gy = n_pages
+          )?
+          li = li + 1
+        }
+        Ok(())
+      })
+    let ui = unpk_r?
+    ui?
+    event_record(ev_unpk, compute_stream)?
+    l0 = l1
+    c = c + 1
+  }
+  gpu.event_record_on(ev_c1, comm_stream)?
+  gpu.stream_sync(comm_stream)?
+  gpu.stream_sync(compute_stream)?
+  let nccl_ms = gpu.event_elapsed_ms(ev_c0, ev_c1)?
+  let _ = gpu.event_destroy(ev_c0)
+  let _ = gpu.event_destroy(ev_c1)
+  let t1 = io.with_clock_real(() => io.now())
+  let e2e_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0
+  Ok((n_layers * layer_elems * 2, nccl_ms, e2e_ms))
+}
+
+# ---- Single-Sequence Chunked Prefill & Pure-Decode CUDA Graph Helpers ----
+
+fn pd_chunked_prefill_single[M: CausalLM](
+  m: M,
+  cfg: M.Config,
+  w: M.Weights,
+  sc: M.Scratch,
+  kv: KvCachePool,
+  st: BatchState,
+  tp: TpContext,
+  graphs: BucketGraphSet,
+  pool_in: KvPool,
+  tree_in: RadixTree,
+  prompt_ids: List[Int],
+  chunk_budget: Int,
+  use_radix: Bool
+) -> Result[(KvPool, RadixTree, Int, Int, List[Int], Int, Int), ForeignError] !Gpu !io = {
+  let plen = len(prompt_ids)
+  let psize = pool_in.page_size
+  let (t1, matched_blocks, matched_toks, pin_node) = if use_radix {
+    let (tx, pm) = match_prefix(tree_in, prompt_ids, pin_matched = true)
+    if pm.matched_tokens >= plen && len(pm.matched_blocks) > 0 {
+      # Keep at least 1 trailing block to compute logits for `first_token`.
+      let keep = len(pm.matched_blocks) - 1
+      let tx2 = match radix_unpin(tx, pm.matched_node) { Ok(u) -> u, Err(_) -> tx }
+      let keep_blocks = list.slice(pm.matched_blocks, 0, keep)
+      (tx2, keep_blocks, keep * psize, RADIX_ROOT_ID)
+    } else {
+      (tx, pm.matched_blocks, pm.matched_tokens, pm.matched_node)
+    }
+  } else {
+    (tree_in, [], 0, RADIX_ROOT_ID)
+  }
+
+  let (p1, seq_id) = if len(matched_blocks) > 0 {
+    match create_sequence_with_prefix(pool_in, matched_blocks, matched_toks) {
+      Ok(pair) -> pair
+      Err(e) -> return Err(fe_wrap("pd.pf_prefix", kv_error_text(e)))
+    }
+  } else {
+    create_sequence(pool_in)
+  }
+
+  var pool = p1
+  var computed = matched_toks
+  var last_bt = matched_blocks
+  var first_tok = 0
+  let d_buckets = decode_bucket_sizes(graphs)
+  let m_buckets = mixed_bucket_sizes(graphs)
+
+  while computed < plen {
+    let rem = plen - computed
+    let take = if rem > chunk_budget { chunk_budget } else { rem }
+    let (p_next, ap) = match append_tokens(pool, seq_id, take) {
+      Ok(pair) -> pair
+      Err(e) -> return Err(fe_wrap("pd.pf_append", kv_error_text(e)))
+    }
+    pool = p_next
+    last_bt = ap.block_table
+    let chunk_ids = list.slice(prompt_ids, computed, computed + take)
+    let is_last = (computed + take) == plen
+    let plan = BatchStepPlan {
+      step_id = 1,
+      scheduled = [ScheduledSeq {
+        req_id = 0,
+        seq_id = seq_id,
+        token_offset = computed,
+        num_tokens = take,
+        token_ids = chunk_ids,
+        is_prefill_chunk = true,
+        block_table = ap.block_table,
+        slot_mapping = ap.slots,
+        cow_copy = ap.cow_copy,
+        needs_logits = is_last,
+      }],
+      total_tokens = take,
+      preempted_req_ids = [],
+      evicted_cache_blocks = 0,
+      is_decode_only = false,
+    }
+    let meta = match build_batch_step_meta(plan, st.max_blocks_per_seq, d_buckets, m_buckets, graphs.mixed_seqs_cap) {
+      Ok(mt) -> mt
+      Err(e) -> return Err(fe_wrap("pd.pf_meta", e))
+    }
+    let (outs, _sn, _gms, _ug) = execute_batch_step_gpu(m, cfg, w, sc, kv, st, tp, graphs, meta)?
+    if is_last && len(outs) > 0 {
+      first_tok = outs[0].next_token
+    }
+    computed = computed + take
+  }
+
+  let (t2, p2) = if use_radix {
+    let tx_u = if pin_node != RADIX_ROOT_ID {
+      match radix_unpin(t1, pin_node) { Ok(u) -> u, Err(_) -> t1 }
+    } else { t1 }
+    match radix_insert(tx_u, pool, prompt_ids, last_bt, pin_path = false) {
+      Ok((tx_i, px_i, _ir)) -> (tx_i, px_i)
+      Err(e) -> return Err(fe_wrap("pd.pf_radix_ins", radix_error_text(e)))
+    }
+  } else {
+    (t1, pool)
+  }
+
+  Ok((p2, t2, seq_id, first_tok, last_bt, matched_toks, plen - matched_toks))
+}
+
+fn pd_decode_single_from_kv[M: CausalLM](
+  m: M,
+  cfg: M.Config,
+  w: M.Weights,
+  sc: M.Scratch,
+  kv: KvCachePool,
+  st: BatchState,
+  tp: TpContext,
+  graphs: BucketGraphSet,
+  pool_in: KvPool,
+  seq_id: Int,
+  prompt_len: Int,
+  first_tok: Int,
+  max_new: Int
+) -> Result[(KvPool, List[Int], Int), ForeignError] !Gpu !io = {
+  let d_buckets = decode_bucket_sizes(graphs)
+  let m_buckets = mixed_bucket_sizes(graphs)
+  var pool = pool_in
+  var toks: List[Int] = [first_tok]
+  var cur_tok = first_tok
+  var cur_pos = prompt_len
+  var graph_hits = 0
+  var step = 1
+  while step < max_new {
+    let (p_next, ap) = match append_tokens(pool, seq_id, 1) {
+      Ok(pair) -> pair
+      Err(e) -> return Err(fe_wrap("pd.dec_append", kv_error_text(e)))
+    }
+    pool = p_next
+    let plan = BatchStepPlan {
+      step_id = step,
+      scheduled = [ScheduledSeq {
+        req_id = 0,
+        seq_id = seq_id,
+        token_offset = cur_pos,
+        num_tokens = 1,
+        token_ids = [cur_tok],
+        is_prefill_chunk = false,
+        block_table = ap.block_table,
+        slot_mapping = ap.slots,
+        cow_copy = ap.cow_copy,
+        needs_logits = true,
+      }],
+      total_tokens = 1,
+      preempted_req_ids = [],
+      evicted_cache_blocks = 0,
+      is_decode_only = true,
+    }
+    let meta = match build_batch_step_meta(plan, st.max_blocks_per_seq, d_buckets, m_buckets, graphs.mixed_seqs_cap) {
+      Ok(mt) -> mt
+      Err(e) -> return Err(fe_wrap("pd.dec_meta", e))
+    }
+    let (outs, _sn, _gms, used_g) = execute_batch_step_gpu(m, cfg, w, sc, kv, st, tp, graphs, meta)?
+    if used_g { graph_hits = graph_hits + 1 }
+    cur_tok = outs[0].next_token
+    toks = toks ++ [cur_tok]
+    cur_pos = cur_pos + 1
+    step = step + 1
+  }
+  Ok((pool, toks, graph_hits))
+}
+
+# ---- Deterministic 32-Layer Llama-3-8B GPU Weights Builder ----
+
+fn pd_llama8b_config() -> ModelConfig =
+  ModelConfig {
+    arch = Llama,
+    vocab_size = 128256,
+    hidden_size = 4096,
+    intermediate_size = 14336,
+    num_hidden_layers = 32,
+    num_attention_heads = 32,
+    num_key_value_heads = 8,
+    head_dim = 128,
+    max_position_embeddings = 8192,
+    rms_norm_eps = 1.0e-5,
+    rope_theta = 500000.0,
+    rope_scaling = Standard,
+    tie_word_embeddings = false,
+    qkv_bias = false,
+  }
+
+fn pd_fill_bf16(
+  stream: GpuStream,
+  n_elems: Int,
+  seed: Int,
+  scale: Float,
+  bias: Float
+) -> Result[DeviceBuffer[BF16], ForeignError] !Gpu !io = {
+  let buf = gpu.alloc(BF16, n_elems)?
+  let r: Result[Result[Unit, ForeignError], ForeignError] =
+    gpu.with_active_stream(stream, () => {
+      gpu.launch(
+        "op_pd_det_fill_bf16",
+        ceil_div(n_elems, 256),
+        [buf_arg(buf), i32_arg(n_elems), i32_arg(seed), f32_arg(scale), f32_arg(bias)]
+      )
+    })
+  let inner = r?
+  inner?
+  Ok(buf)
+}
+
+fn pd_init_llama8b_weights(cfg: ModelConfig, stream: GpuStream) -> Result[Llama3Weights, ForeignError] !Gpu !io = {
+  let t0 = io.with_clock_real(() => io.now())
+  let h = cfg.hidden_size
+  let ff = cfg.intermediate_size
+  let qkv = (cfg.num_attention_heads + 2 * cfg.num_key_value_heads) * cfg.head_dim
+  let embed = pd_fill_bf16(stream, cfg.vocab_size * h, 101, 0.02, 0.0)?
+  var total_b = cfg.vocab_size * h * 2
+  var layers: List[Llama3LayerWeights] = []
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let base = 1000 + l * 31
+    let in_n = pd_fill_bf16(stream, h, base + 1, 0.0, 1.0)?
+    let qkv_w = pd_fill_bf16(stream, qkv * h, base + 2, 0.012, 0.0)?
+    let o_w = pd_fill_bf16(stream, h * h, base + 3, 0.012, 0.0)?
+    let post_n = pd_fill_bf16(stream, h, base + 4, 0.0, 1.0)?
+    let gu_w = pd_fill_bf16(stream, 2 * ff * h, base + 5, 0.012, 0.0)?
+    let dn_w = pd_fill_bf16(stream, h * ff, base + 6, 0.012, 0.0)?
+    total_b = total_b + (h * 2 + qkv * h + h * h + 2 * ff * h + h * ff) * 2
+    layers = layers ++ [Llama3LayerWeights {
+      input_norm = in_n,
+      qkv_weight = qkv_w,
+      o_weight = o_w,
+      post_norm = post_n,
+      gate_up_weight = gu_w,
+      down_weight = dn_w,
+    }]
+    l = l + 1
+  }
+  let fnorm = pd_fill_bf16(stream, h, 9001, 0.0, 1.0)?
+  let lm_head = pd_fill_bf16(stream, cfg.vocab_size * h, 9002, 0.012, 0.0)?
+  total_b = total_b + (h + cfg.vocab_size * h) * 2
+  gpu.stream_sync(stream)?
+  let t1 = io.with_clock_real(() => io.now())
+  Ok(Llama3Weights {
+    embed_tokens = embed,
+    layers = layers,
+    final_norm = fnorm,
+    lm_head = lm_head,
+    lm_head_owned = true,
+    total_bytes = total_b,
+    upload_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0,
+  })
+}
+
+# ---- Formatting & JSON Helpers ----
+
+fn pd_qwen_prompt(user_prompt: String) -> String =
+  format_chat(
+    Qwen25ChatML,
+    [
+      Message { role = System, content = default_qwen25_system() },
+      Message { role = User, content = user_prompt },
+    ],
+    add_generation_prompt = true
+  )
+
+fn pd_decode_bpe(tok: Tokenizer, ids: List[Int]) -> String = {
+  var dec = stream_decoder(skip_special = true)
+  var out = ""
+  for tid in ids {
+    match bpe_push_token(dec, tok, tid) {
+      Ok((nd, piece)) -> { dec = nd
+        out = out ++ piece }
+      Err(_) -> ()
+    }
+  }
+  out ++ bpe_flush(dec)
+}
+
+fn pd_synth_ids(seed: Int, n: Int, vocab_mod: Int) -> List[Int] = {
+  var out: List[Int] = []
+  var i = 0
+  while i < n {
+    out = out ++ [100 + ((seed * 131 + i * 97) % vocab_mod)]
+    i = i + 1
+  }
+  out
+}
+
+fn pd_tpot_json(s: TpotStats) -> Json = {
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "count", JInt(s.count))
+  m = map.insert(m, "mean_ms", JNum(s.mean_ms))
+  m = map.insert(m, "p50_ms", JNum(s.p50_ms))
+  m = map.insert(m, "p95_ms", JNum(s.p95_ms))
+  m = map.insert(m, "p99_ms", JNum(s.p99_ms))
+  m = map.insert(m, "max_ms", JNum(s.max_ms))
+  JObj(m)
+}
+
+# ---- Iron Proof 1a: Real Qwen2.5-0.5B-Instruct End-to-End PD Parity ----
+
+fn pd_run_qwen_proof1(
+  qwen_dir: String,
+  comm: NcclComm,
+  rank: Int,
+  host: String,
+  ctrl_port_base: Int,
+  compute_stream: GpuStream,
+  comm_stream: GpuStream
+) -> Result[(Json, Int), ForeignError] !Gpu !io = {
+  let raw_cfg = match io.with_fs_real(() => io.read_file(qwen_dir ++ "/config.json")) {
+    Ok(s) -> s
+    Err(e) -> return Err(fe_wrap("pd.qwen_cfg", e.message))
+  }
+  let cfg = match parse_model_config(Qwen2Model, raw_cfg) {
+    Ok(c) -> c
+    Err(e) -> return Err(fe_wrap("pd.qwen_cfg", e))
+  }
+  let tok = match io.with_fs_real(() => load_bpe(qwen_dir ++ "/tokenizer.json")) {
+    Ok(t) -> t
+    Err(e) -> return Err(fe_wrap("pd.qwen_tok", show(e)))
+  }
+  let src = match io.with_fs_real(() => open_weight_source(qwen_dir)) {
+    Ok(s) -> s
+    Err(e) -> return Err(fe_wrap("pd.qwen_src", e))
+  }
+
+  let tp = tp_single(compute_stream)
+  let psize = DEFAULT_PAGE_SIZE
+  let num_pages = 128
+  let w = load_weights(Qwen2Model, cfg, src, tp)?
+  let sc = alloc_scratch(Qwen2Model, cfg, tp, 1024, 16, 4096)?
+  let kv = alloc_paged_kv_pool(kv_layouts(Qwen2Model, cfg, 1, psize, num_pages))?
+  let st = alloc_batch_state(cfg.vocab_size, 1, max_batched_tokens = 1024, max_seqs = 16, max_blocks_per_seq = 128)?
+  let graphs = capture_lm_graph_set(Qwen2Model, cfg, w, sc, kv, st, tp, [1, 4], [], 16)?
+  let xf = pd_alloc_xfer(kv, 64, PD_LAYERS_PER_CHUNK)?
+
+  let en_prompt = pd_qwen_prompt("Explain in one short sentence why GPUs are fast for matrix multiplication.")
+  let zh_prompt = pd_qwen_prompt("\u{4E2D}\u{56FD}\u{7684}\u{9996}\u{90FD}\u{662F}\u{54EA}\u{91CC}\u{FF1F}\u{8BF7}\u{7528}\u{4E00}\u{53E5}\u{8BDD}\u{56DE}\u{7B54}\u{3002}")
+  let en_ids = match bpe_encode(tok, en_prompt, allow_special = true) { Ok(v) -> v, Err(e) -> return Err(fe_wrap("pd.bpe", show(e))) }
+  let zh_ids = match bpe_encode(tok, zh_prompt, allow_special = true) { Ok(v) -> v, Err(e) -> return Err(fe_wrap("pd.bpe", show(e))) }
+  # Shared 128-token prefix + distinct suffix to verify Radix Delta KV transfer parity on real weights
+  let shared_prefix = pd_synth_ids(77, 128, 10000)
+  let r_a_ids = shared_prefix ++ en_ids
+  let r_b_ids = shared_prefix ++ zh_ids
+  let cases = [
+    ("qwen_en", en_ids, 64),
+    ("qwen_zh", zh_ids, 64),
+    ("qwen_radix_cold", r_a_ids, 64),
+    ("qwen_radix_warm_delta", r_b_ids, 64),
+  ]
+
+  # Run all Colocated single-GPU ground truths on Rank 0 BEFORE the PD Radix loop
+  # so `colo_sched` never overwrites physical KV blocks cached by Rank 0's `RadixTree`.
+  var colo_all: List[List[Int]] = []
+  if rank == 0 {
+    for item in cases {
+      let (_lbl, pids, max_new) = item
+      let colo_sched = match new_scheduler(SchedulerConfig { max_num_batched_tokens = 1024, max_num_seqs = 4, block_size = psize, enable_prefix_cache = false }, num_pages) {
+        Ok(s) -> s
+        Err(e) -> return Err(fe_wrap("pd.colo_sched", sched_error_text(e)))
+      }
+      let (_cs2, colo_rep) = run_cb_batch(Qwen2Model, cfg, w, sc, kv, st, tp, graphs, colo_sched, [BatchReqInput { prompt_ids = pids, max_new_tokens = max_new, eos_ids = [] }])?
+      colo_all = colo_all ++ [colo_rep.outcomes[0].generated_tokens]
+    }
+  }
+  # Warm up NCCL P2P NVLink channel with a 1-page dummy transfer before timed PD cases
+  if rank == 0 {
+    let _ = pd_send_kv_pages(comm, kv, xf, compute_stream, comm_stream, [0])?
+  } else {
+    let _ = pd_recv_kv_pages(comm, kv, xf, compute_stream, comm_stream, [0])?
+  }
+
+  var pool = match new_pool(num_pages, psize) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("pd.pool", kv_error_text(e))) }
+  var tree = match new_tree(psize) { Ok(t) -> t, Err(e) -> return Err(fe_wrap("pd.radix", radix_error_text(e))) }
+
+  var case_jsons: List[Json] = []
+  var all_exact = true
+  var port_cur = ctrl_port_base
+  var cid = 0
+
+  for item in cases {
+    let (lbl, pids, max_new) = item
+    if rank == 0 {
+      let colo_toks = colo_all[cid]
+
+      # Rank 0 Disaggregated Prefill + NVLink KV Transfer
+      let (p1, t1, sid, first_tok, bt, _p_hit, _p_comp) =
+        pd_chunked_prefill_single(Qwen2Model, cfg, w, sc, kv, st, tp, graphs, pool, tree, pids, 512, true)?
+      pool = p1
+      tree = t1
+      let hmsg = PdHandoffMsg { req_id = cid, prompt_len = len(pids), first_token = first_tok, max_new_tokens = max_new, prompt_ids = pids }
+      let (ack_hdr, _) = match pd_ctrl_rank0_exchange(host, port_cur, encode_pd_handoff(hmsg), -1) {
+        Ok(v) -> v
+        Err(e) -> return Err(fe_wrap("pd.ctrl0", e))
+      }
+      port_cur = port_cur + 1
+      let ack = match decode_pd_ack(ack_hdr) {
+        Ok(a) -> a
+        Err(e) -> return Err(fe_wrap("pd.ack", e))
+      }
+      let delta_src = list.slice(bt, ack.decode_matched_pages, len(bt))
+      let (sent_b, nccl_ms, e2e_ms) = pd_send_kv_pages(comm, kv, xf, compute_stream, comm_stream, delta_src)?
+      pool = match free_sequence(pool, sid) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("pd.free0", kv_error_text(e))) }
+
+      # Collect Rank 1 generated tokens over TCP to verify 64/64 exact match
+      let (tok_hdr, tok_pay) = match pd_ctrl_rank0_exchange(host, port_cur, encode_pd_ack(ack), 16) {
+        Ok(v) -> v
+        Err(e) -> return Err(fe_wrap("pd.ctrl0_tok", e))
+      }
+      port_cur = port_cur + 1
+      let (_rid, pd_toks) = match decode_pd_tokens(tok_hdr, tok_pay) {
+        Ok(v) -> v
+        Err(e) -> return Err(fe_wrap("pd.dec_tok", e))
+      }
+      let exact = pd_toks == colo_toks
+      if not exact { all_exact = false }
+      let txt = pd_decode_bpe(tok, pd_toks)
+      var cm: Map[String, Json] = map.empty()
+      cm = map.insert(cm, "label", JStr(lbl))
+      cm = map.insert(cm, "prompt_len", JInt(len(pids)))
+      cm = map.insert(cm, "gen_len", JInt(len(pd_toks)))
+      cm = map.insert(cm, "total_pages", JInt(len(bt)))
+      cm = map.insert(cm, "decode_matched_pages", JInt(ack.decode_matched_pages))
+      cm = map.insert(cm, "delta_pages_sent", JInt(len(delta_src)))
+      cm = map.insert(cm, "kv_bytes_sent", JInt(sent_b))
+      cm = map.insert(cm, "nccl_ms", JNum(nccl_ms))
+      cm = map.insert(cm, "e2e_xfer_ms", JNum(e2e_ms))
+      cm = map.insert(cm, "exact_match", JBool(exact))
+      cm = map.insert(cm, "has_fffd", JBool(str.contains(txt, "\u{FFFD}")))
+      if cid < 2 {
+        cm = map.insert(cm, "gen_text", JStr(txt))
+      }
+      case_jsons = case_jsons ++ [JObj(cm)]
+    } else {
+      # Rank 1 Disaggregated Decode Receiver
+      let tree_snap = tree
+      let (hdr, pay) = match pd_ctrl_rank1_exchange(host, port_cur, 28, (h, p) => {
+        let hm = decode_pd_handoff(h, p)?
+        let (_t_probe, pm) = match_prefix(tree_snap, hm.prompt_ids, pin_matched = false)
+        let tot_p = (hm.prompt_len + psize - 1) / psize
+        let m_p = len(pm.matched_blocks)
+        let ack = PdAckMsg { req_id = hm.req_id, decode_matched_pages = m_p, delta_pages = tot_p - m_p }
+        Ok(encode_pd_ack(ack))
+      }) {
+        Ok(v) -> v
+        Err(e) -> return Err(fe_wrap("pd.ctrl1", e))
+      }
+      port_cur = port_cur + 1
+      let hm = match decode_pd_handoff(hdr, pay) {
+        Ok(v) -> v
+        Err(e) -> return Err(fe_wrap("pd.hm1", e))
+      }
+      let dummy_src = pd_synth_ids(0, (hm.prompt_len + psize - 1) / psize, 1000)
+      let (p1, t1, seq_id, pin_node, dplan) = match plan_decode_radix_receive(pool, tree, hm.prompt_ids, dummy_src) {
+        Ok(v) -> v
+        Err(e) -> return Err(fe_wrap("pd.plan1", e))
+      }
+      pool = p1
+      tree = t1
+      let (_rb, _nms, _ems) = pd_recv_kv_pages(comm, kv, xf, compute_stream, comm_stream, dplan.dst_delta_pages)?
+      # Cache received full prompt blocks into Rank 1's RadixTree for future Delta hits
+      let t_unpin = if pin_node != RADIX_ROOT_ID {
+        match radix_unpin(tree, pin_node) { Ok(u) -> u, Err(_) -> tree }
+      } else { tree }
+      let (t2, p2) = match radix_insert(t_unpin, pool, hm.prompt_ids, dplan.dst_block_table, pin_path = false) {
+        Ok((tx, px, _ir)) -> (tx, px)
+        Err(e) -> return Err(fe_wrap("pd.rad1_ins", radix_error_text(e)))
+      }
+      pool = p2
+      tree = t2
+
+      let (p3, pd_toks, _gh) = pd_decode_single_from_kv(
+        Qwen2Model, cfg, w, sc, kv, st, tp, graphs, pool, seq_id, hm.prompt_len, hm.first_token, hm.max_new_tokens
+      )?
+      pool = match free_sequence(p3, seq_id) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("pd.free1", kv_error_text(e))) }
+
+      let _ = match pd_ctrl_rank1_exchange(host, port_cur, -1, (_h, _p) => Ok(encode_pd_tokens(hm.req_id, pd_toks))) {
+        Ok(v) -> v
+        Err(e) -> return Err(fe_wrap("pd.ctrl1_tok", e))
+      }
+      port_cur = port_cur + 1
+    }
+    cid = cid + 1
+  }
+
+  let (_pf, _tf, leaked) = match drain_pool_and_radix(pool, tree) {
+    Ok(v) -> v
+    Err(e) -> return Err(fe_wrap("pd.drain_qwen", e))
+  }
+
+  pd_free_xfer(xf)
+  destroy_graph_set(graphs)
+  free_batch_state(st)
+  free_kv_pool(kv)
+  free_scratch(Qwen2Model, sc)
+  free_weights(Qwen2Model, w)
+
+  var res: Map[String, Json] = map.empty()
+  res = map.insert(res, "all_exact", JBool(all_exact))
+  res = map.insert(res, "leaked_blocks", JInt(leaked))
+  res = map.insert(res, "cases", JArr(case_jsons))
+  Ok((JObj(res), port_cur))
+}
+
+# ---- Iron Proofs 1b, 2, 3: 32-Layer Llama-3-8B Parity + NVLink BW + TPOT Jitter ----
+
+fn pd_run_llama8b_proofs(
+  comm: NcclComm,
+  rank: Int,
+  host: String,
+  master_addr: String,
+  ctrl_port_base: Int,
+  compute_stream: GpuStream,
+  comm_stream: GpuStream
+) -> Result[(Json, Int), ForeignError] !Gpu !io = {
+  let cfg = pd_llama8b_config()
+  let tp = tp_single(compute_stream)
+  let psize = DEFAULT_PAGE_SIZE
+  let num_pages = 512
+  let w = pd_init_llama8b_weights(cfg, compute_stream)?
+  let sc = alloc_scratch(Llama3Model, cfg, tp, 2048, 16, 8192)?
+  let kv = alloc_paged_kv_pool(kv_layouts(Llama3Model, cfg, 1, psize, num_pages))?
+  let st = alloc_batch_state(cfg.vocab_size, 1, max_batched_tokens = 2048, max_seqs = 16, max_blocks_per_seq = 256)?
+  let graphs = capture_lm_graph_set(Llama3Model, cfg, w, sc, kv, st, tp, [1, 4], [], 16)?
+  let xf = pd_alloc_xfer(kv, 256, PD_LAYERS_PER_CHUNK)?
+  var port_cur = ctrl_port_base
+
+  # ---- Proof 1b & 2b: 32L Llama-3-8B 64-Token Parity + Cross-GPU Radix Delta Reduction ----
+  # Cold: 2048 shared prefix + 256 suffix (2304 tokens = 72 pages = 288 MiB)
+  # Warm: same 2048 shared prefix + different 256 suffix (only 8 delta pages = 32 MiB!)
+  let shared_2k = pd_synth_ids(42, 2048, 50000)
+  let p_cold = shared_2k ++ pd_synth_ids(100, 256, 50000)
+  let p_warm = shared_2k ++ pd_synth_ids(200, 256, 50000)
+  let p_512 = pd_synth_ids(300, 512, 50000)
+
+  let l8_cases = [
+    ("llama8b_seq512", p_512, 64),
+    ("llama8b_radix_cold_2304", p_cold, 64),
+    ("llama8b_radix_warm_delta_2304", p_warm, 64),
+  ]
+
+  # Compute all Colocated 8B ground truths on Rank 0 BEFORE the PD Radix loop
+  # so Colocated runs never overwrite cached Radix physical pages in `kv`.
+  var l8_colo_all: List[List[Int]] = []
+  if rank == 0 {
+    for item in l8_cases {
+      let (_lbl, pids, max_new) = item
+      let colo_sched = match new_scheduler(SchedulerConfig { max_num_batched_tokens = 1024, max_num_seqs = 4, block_size = psize, enable_prefix_cache = false }, num_pages) {
+        Ok(s) -> s
+        Err(e) -> return Err(fe_wrap("pd.l8_cs", sched_error_text(e)))
+      }
+      let (_cs2, colo_rep) = run_cb_batch(Llama3Model, cfg, w, sc, kv, st, tp, graphs, colo_sched, [BatchReqInput { prompt_ids = pids, max_new_tokens = max_new, eos_ids = [] }])?
+      l8_colo_all = l8_colo_all ++ [colo_rep.outcomes[0].generated_tokens]
+    }
+  }
+  # Warm up NCCL P2P NVLink channel before timed 8B transfers
+  if rank == 0 {
+    let _ = pd_send_kv_pages(comm, kv, xf, compute_stream, comm_stream, [0])?
+  } else {
+    let _ = pd_recv_kv_pages(comm, kv, xf, compute_stream, comm_stream, [0])?
+  }
+
+  var pool = match new_pool(num_pages, psize) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("pd.l8_pool", kv_error_text(e))) }
+  var tree = match new_tree(psize) { Ok(t) -> t, Err(e) -> return Err(fe_wrap("pd.l8_radix", radix_error_text(e))) }
+
+  var parity_jsons: List[Json] = []
+  var all_8b_exact = true
+  var cold_xfer_b = 0
+  var warm_xfer_b = 0
+  var cold_xfer_ms = 0.0
+  var warm_xfer_ms = 0.0
+
+  var cid = 0
+  for item in l8_cases {
+    let (lbl, pids, max_new) = item
+    if rank == 0 {
+      let colo_toks = l8_colo_all[cid]
+
+      let (p1, t1, sid, first_tok, bt, pf_hit_toks, pf_comp_toks) =
+        pd_chunked_prefill_single(Llama3Model, cfg, w, sc, kv, st, tp, graphs, pool, tree, pids, 1024, true)?
+      pool = p1
+      tree = t1
+      let hmsg = PdHandoffMsg { req_id = cid, prompt_len = len(pids), first_token = first_tok, max_new_tokens = max_new, prompt_ids = pids }
+      let (ack_hdr, _) = match pd_ctrl_rank0_exchange(host, port_cur, encode_pd_handoff(hmsg), -1) {
+        Ok(v) -> v
+        Err(e) -> return Err(fe_wrap("pd.l8_c0", e))
+      }
+      port_cur = port_cur + 1
+      let ack = match decode_pd_ack(ack_hdr) { Ok(a) -> a, Err(e) -> return Err(fe_wrap("pd.l8_ack", e)) }
+      let delta_src = list.slice(bt, ack.decode_matched_pages, len(bt))
+      let (sent_b, nccl_ms, e2e_ms) = pd_send_kv_pages(comm, kv, xf, compute_stream, comm_stream, delta_src)?
+      pool = match free_sequence(pool, sid) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("pd.l8_f0", kv_error_text(e))) }
+
+      if cid == 1 {
+        cold_xfer_b = sent_b
+        cold_xfer_ms = e2e_ms
+      } else if cid == 2 {
+        warm_xfer_b = sent_b
+        warm_xfer_ms = e2e_ms
+      }
+
+      let (tok_hdr, tok_pay) = match pd_ctrl_rank0_exchange(host, port_cur, encode_pd_ack(ack), 16) {
+        Ok(v) -> v
+        Err(e) -> return Err(fe_wrap("pd.l8_c0t", e))
+      }
+      port_cur = port_cur + 1
+      let (_rid, pd_toks) = match decode_pd_tokens(tok_hdr, tok_pay) { Ok(v) -> v, Err(e) -> return Err(fe_wrap("pd.l8_dt", e)) }
+      let exact = pd_toks == colo_toks
+      if not exact { all_8b_exact = false }
+      var cm: Map[String, Json] = map.empty()
+      cm = map.insert(cm, "label", JStr(lbl))
+      cm = map.insert(cm, "prompt_len", JInt(len(pids)))
+      cm = map.insert(cm, "prefill_hit_tokens", JInt(pf_hit_toks))
+      cm = map.insert(cm, "prefill_computed_tokens", JInt(pf_comp_toks))
+      cm = map.insert(cm, "total_pages", JInt(len(bt)))
+      cm = map.insert(cm, "decode_matched_pages", JInt(ack.decode_matched_pages))
+      cm = map.insert(cm, "delta_pages_sent", JInt(len(delta_src)))
+      cm = map.insert(cm, "kv_bytes_sent", JInt(sent_b))
+      cm = map.insert(cm, "nccl_ms", JNum(nccl_ms))
+      cm = map.insert(cm, "e2e_xfer_ms", JNum(e2e_ms))
+      cm = map.insert(cm, "exact_match", JBool(exact))
+      parity_jsons = parity_jsons ++ [JObj(cm)]
+    } else {
+      let tree_snap = tree
+      let (hdr, pay) = match pd_ctrl_rank1_exchange(host, port_cur, 28, (h, p) => {
+        let hm = decode_pd_handoff(h, p)?
+        let (_tp, pm) = match_prefix(tree_snap, hm.prompt_ids, pin_matched = false)
+        let tot_p = (hm.prompt_len + psize - 1) / psize
+        let m_p = len(pm.matched_blocks)
+        Ok(encode_pd_ack(PdAckMsg { req_id = hm.req_id, decode_matched_pages = m_p, delta_pages = tot_p - m_p }))
+      }) {
+        Ok(v) -> v
+        Err(e) -> return Err(fe_wrap("pd.l8_c1", e))
+      }
+      port_cur = port_cur + 1
+      let hm = match decode_pd_handoff(hdr, pay) { Ok(v) -> v, Err(e) -> return Err(fe_wrap("pd.l8_hm1", e)) }
+      let dummy_src = pd_synth_ids(0, (hm.prompt_len + psize - 1) / psize, 1000)
+      let (p1, t1, seq_id, pin_node, dplan) = match plan_decode_radix_receive(pool, tree, hm.prompt_ids, dummy_src) {
+        Ok(v) -> v
+        Err(e) -> return Err(fe_wrap("pd.l8_pl1", e))
+      }
+      pool = p1
+      tree = t1
+      let (_rb, _nms, _ems) = pd_recv_kv_pages(comm, kv, xf, compute_stream, comm_stream, dplan.dst_delta_pages)?
+      let t_u = if pin_node != RADIX_ROOT_ID {
+        match radix_unpin(tree, pin_node) { Ok(u) -> u, Err(_) -> tree }
+      } else { tree }
+      let (t2, p2) = match radix_insert(t_u, pool, hm.prompt_ids, dplan.dst_block_table, pin_path = false) {
+        Ok((tx, px, _ir)) -> (tx, px)
+        Err(e) -> return Err(fe_wrap("pd.l8_r1i", radix_error_text(e)))
+      }
+      pool = p2
+      tree = t2
+      let (p3, pd_toks, _gh) = pd_decode_single_from_kv(
+        Llama3Model, cfg, w, sc, kv, st, tp, graphs, pool, seq_id, hm.prompt_len, hm.first_token, hm.max_new_tokens
+      )?
+      pool = match free_sequence(p3, seq_id) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("pd.l8_f1", kv_error_text(e))) }
+      let _ = match pd_ctrl_rank1_exchange(host, port_cur, -1, (_h, _p) => Ok(encode_pd_tokens(hm.req_id, pd_toks))) {
+        Ok(v) -> v
+        Err(e) -> return Err(fe_wrap("pd.l8_c1t", e))
+      }
+      port_cur = port_cur + 1
+    }
+    cid = cid + 1
+  }
+
+  let (p_dr, t_dr, leaked_after_parity) = match drain_pool_and_radix(pool, tree) {
+    Ok(v) -> v
+    Err(e) -> return Err(fe_wrap("pd.l8_drain1", e))
+  }
+  pool = p_dr
+  tree = t_dr
+
+  # ---- Proof 2a: 32L Llama-3-8B NVLink KV Migration Bandwidth Sweep (seq = 512 / 2048 / 8192) ----
+  var bw_jsons: List[Json] = []
+  var bstep = 10
+  for seq_n in [512, 2048, 8192] {
+    let n_pages = seq_n / psize
+    var src_p: List[Int] = []
+    var dst_p: List[Int] = []
+    var pi = 0
+    while pi < n_pages {
+      # Non-contiguous shuffled physical page indices on Rank 0 vs Rank 1
+      src_p = src_p ++ [(pi * 7 + 3) % num_pages]
+      dst_p = dst_p ++ [(pi * 11 + 5) % num_pages]
+      pi = pi + 1
+    }
+    let _ = match tp_barrier(master_addr, 2, rank, bstep) { Ok(_) -> (), Err(e) -> return Err(fe_wrap("pd.bw_bar", e)) }
+    bstep = bstep + 1
+    # 2 warmup + 5 timed iterations
+    var wi = 0
+    while wi < 2 {
+      if rank == 0 {
+        let _ = pd_send_kv_pages(comm, kv, xf, compute_stream, comm_stream, src_p)?
+      } else {
+        let _ = pd_recv_kv_pages(comm, kv, xf, compute_stream, comm_stream, dst_p)?
+      }
+      wi = wi + 1
+    }
+    let _ = match tp_barrier(master_addr, 2, rank, bstep) { Ok(_) -> (), Err(e) -> return Err(fe_wrap("pd.bw_bar2", e)) }
+    bstep = bstep + 1
+    var nccl_samples: List[Float] = []
+    var e2e_samples: List[Float] = []
+    var bytes_one = 0
+    var it = 0
+    while it < 5 {
+      if rank == 0 {
+        let (nb, nms, ems) = pd_send_kv_pages(comm, kv, xf, compute_stream, comm_stream, src_p)?
+        bytes_one = nb
+        nccl_samples = nccl_samples ++ [nms]
+        e2e_samples = e2e_samples ++ [ems]
+      } else {
+        let (nb, nms, ems) = pd_recv_kv_pages(comm, kv, xf, compute_stream, comm_stream, dst_p)?
+        bytes_one = nb
+        nccl_samples = nccl_samples ++ [nms]
+        e2e_samples = e2e_samples ++ [ems]
+      }
+      it = it + 1
+    }
+    let n_med = compute_tpot_stats(nccl_samples).p50_ms
+    let e_med = compute_tpot_stats(e2e_samples).p50_ms
+    let n_gbs = if n_med > 0.0 { to_float(bytes_one) / (n_med * 1000000.0) } else { 0.0 }
+    let e_gbs = if e_med > 0.0 { to_float(bytes_one) / (e_med * 1000000.0) } else { 0.0 }
+    var bm: Map[String, Json] = map.empty()
+    bm = map.insert(bm, "seq_len", JInt(seq_n))
+    bm = map.insert(bm, "num_pages", JInt(n_pages))
+    bm = map.insert(bm, "kv_bytes", JInt(bytes_one))
+    bm = map.insert(bm, "nccl_median_ms", JNum(n_med))
+    bm = map.insert(bm, "nccl_gb_s", JNum(n_gbs))
+    bm = map.insert(bm, "e2e_median_ms", JNum(e_med))
+    bm = map.insert(bm, "e2e_gb_s", JNum(e_gbs))
+    bw_jsons = bw_jsons ++ [JObj(bm)]
+  }
+
+  # ---- Proof 3: 32L Llama-3-8B Colocated vs 2x H200 PD Disaggregated TPOT Jitter ----
+  # Workload: 4 active Decode requests (256-token context, 64 decode steps each) +
+  #           4 injected 2048-token Long Prefills (1024-token chunks, 256 MiB KV each).
+  let dec_prompts = [
+    pd_synth_ids(501, 256, 50000),
+    pd_synth_ids(502, 256, 50000),
+    pd_synth_ids(503, 256, 50000),
+    pd_synth_ids(504, 256, 50000),
+  ]
+  let long_prefills = [
+    pd_synth_ids(601, 2048, 50000),
+    pd_synth_ids(602, 2048, 50000),
+    pd_synth_ids(603, 2048, 50000),
+    pd_synth_ids(604, 2048, 50000),
+  ]
+  let decode_steps_target = 64
+
+  # Phase 3A: Colocated single-H200 baselines (chunk=1024 and un-chunked 2048) on Rank 0
+  var colo_stats = compute_tpot_stats([])
+  var colo_2048_stats = compute_tpot_stats([])
+  var colo_leaked = 0
+  if rank == 0 {
+    for c_budget in [1024, 2048] {
+      var c_sched = match new_scheduler(SchedulerConfig { max_num_batched_tokens = c_budget, max_num_seqs = 16, block_size = psize, enable_prefix_cache = false }, num_pages) {
+        Ok(s) -> s
+        Err(e) -> return Err(fe_wrap("pd.c3_sched", sched_error_text(e)))
+      }
+      var base_rids: List[Int] = []
+      for dp in dec_prompts {
+        let (s1, rid) = match admit(c_sched, dp, decode_steps_target + 1, eos_token_ids = []) {
+          Ok(p) -> p
+          Err(e) -> return Err(fe_wrap("pd.c3_admit", sched_error_text(e)))
+        }
+        c_sched = s1
+        base_rids = base_rids ++ [rid]
+      }
+      let d_buckets = decode_bucket_sizes(graphs)
+      let m_buckets = mixed_bucket_sizes(graphs)
+      var pref_done = false
+      while not pref_done {
+        let (s1, plan) = match schedule_step(c_sched) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("pd.c3_sp", sched_error_text(e))) }
+        let meta = match build_batch_step_meta(plan, st.max_blocks_per_seq, d_buckets, m_buckets, graphs.mixed_seqs_cap) {
+          Ok(mt) -> mt
+          Err(e) -> return Err(fe_wrap("pd.c3_m", e))
+        }
+        let (outs, _sn, _gms, _ug) = execute_batch_step_gpu(Llama3Model, cfg, w, sc, kv, st, tp, graphs, meta)?
+        c_sched = match complete_step(s1, outs) { Ok(s) -> s, Err(e) -> return Err(fe_wrap("pd.c3_cp", sched_error_text(e))) }
+        if len(outs) == 4 { pref_done = true }
+      }
+
+      var colo_tpots: List[Float] = []
+      var dec_emitted = 0
+      var next_inj = 0
+      var last_dec_ts = io.with_clock_real(() => io.now())
+      while has_pending_work(c_sched) && dec_emitted < decode_steps_target {
+        if next_inj < 4 && dec_emitted == (8 + next_inj * 12) {
+          let (s_inj, _irid) = match admit(c_sched, long_prefills[next_inj], 1, eos_token_ids = []) {
+            Ok(p) -> p
+            Err(e) -> return Err(fe_wrap("pd.c3_inj", sched_error_text(e)))
+          }
+          c_sched = s_inj
+          next_inj = next_inj + 1
+        }
+        let (s1, plan) = match schedule_step(c_sched) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("pd.c3_s2", sched_error_text(e))) }
+        let meta = match build_batch_step_meta(plan, st.max_blocks_per_seq, d_buckets, m_buckets, graphs.mixed_seqs_cap) {
+          Ok(mt) -> mt
+          Err(e) -> return Err(fe_wrap("pd.c3_m2", e))
+        }
+        let (outs, _sn, _gms, _ug) = execute_batch_step_gpu(Llama3Model, cfg, w, sc, kv, st, tp, graphs, meta)?
+        c_sched = match complete_step(s1, outs) { Ok(s) -> s, Err(e) -> return Err(fe_wrap("pd.c3_c2", sched_error_text(e))) }
+        var base_hit = false
+        for o in outs {
+          if o.req_id == base_rids[0] { base_hit = true }
+        }
+        if base_hit {
+          let now_ts = io.with_clock_real(() => io.now())
+          let dt_ms = to_float(io.elapsed_ns(last_dec_ts, now_ts)) / 1000000.0
+          colo_tpots = colo_tpots ++ [dt_ms]
+          last_dec_ts = now_ts
+          dec_emitted = dec_emitted + 1
+        }
+      }
+      while has_pending_work(c_sched) {
+        let (s1, plan) = match schedule_step(c_sched) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("pd.c3_sd", sched_error_text(e))) }
+        let meta = match build_batch_step_meta(plan, st.max_blocks_per_seq, d_buckets, m_buckets, graphs.mixed_seqs_cap) {
+          Ok(mt) -> mt
+          Err(e) -> return Err(fe_wrap("pd.c3_md", e))
+        }
+        let (outs, _sn, _gms, _ug) = execute_batch_step_gpu(Llama3Model, cfg, w, sc, kv, st, tp, graphs, meta)?
+        c_sched = match complete_step(s1, outs) { Ok(s) -> s, Err(e) -> return Err(fe_wrap("pd.c3_cd", sched_error_text(e))) }
+      }
+      let (c_flushed, _ev) = match flush_prefix_cache(c_sched) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("pd.c3_fl", sched_error_text(e))) }
+      colo_leaked = colo_leaked + used_block_count(c_flushed.kv_pool)
+      if c_budget == 1024 {
+        colo_stats = compute_tpot_stats(colo_tpots)
+      } else {
+        colo_2048_stats = compute_tpot_stats(colo_tpots)
+      }
+    }
+  }
+
+  # Phase 3B: 2x H200 NV18 PD Disaggregated (Rank 0 = Prefill, Rank 1 = Decode)
+  # First seed Rank 1 with the 4 active 256-token Decode requests before barrier
+  var r1_sids: List[Int] = []
+  var r1_toks: List[Int] = []
+  var r1_pos: List[Int] = []
+  if rank == 1 {
+    for dp in dec_prompts {
+      let (p1, t1, sid, ftok, _bt, _h, _c) =
+        pd_chunked_prefill_single(Llama3Model, cfg, w, sc, kv, st, tp, graphs, pool, tree, dp, 1024, false)?
+      pool = p1
+      tree = t1
+      r1_sids = r1_sids ++ [sid]
+      r1_toks = r1_toks ++ [ftok]
+      r1_pos = r1_pos ++ [len(dp)]
+    }
+  }
+
+  let _ = match tp_barrier(master_addr, 2, rank, bstep) { Ok(_) -> (), Err(e) -> return Err(fe_wrap("pd.p3_bar", e)) }
+  bstep = bstep + 1
+
+  var pd_stats = compute_tpot_stats([])
+  var pd_prefills_done = 0
+  var pd_kv_bytes_migrated = 0
+  var pd_graph_decode_steps = 0
+
+  if rank == 0 {
+    # Rank 0 computes all 4 long 2048-token prefills in parallel with Rank 1's decode
+    # and streams each 256 MiB KV cache over NVLink to Rank 1 as soon as ready.
+    var k = 0
+    while k < 4 {
+      let lp = long_prefills[k]
+      let (p1, t1, sid, first_tok, bt, _h, _c) =
+        pd_chunked_prefill_single(Llama3Model, cfg, w, sc, kv, st, tp, graphs, pool, tree, lp, 1024, false)?
+      pool = p1
+      tree = t1
+      let hmsg = PdHandoffMsg { req_id = 700 + k, prompt_len = len(lp), first_token = first_tok, max_new_tokens = 1, prompt_ids = [] }
+      let (ack_hdr, _) = match pd_ctrl_rank0_exchange(host, port_cur, encode_pd_handoff(hmsg), -1) {
+        Ok(v) -> v
+        Err(e) -> return Err(fe_wrap("pd.p3_c0", e))
+      }
+      port_cur = port_cur + 1
+      let _ack = match decode_pd_ack(ack_hdr) { Ok(a) -> a, Err(e) -> return Err(fe_wrap("pd.p3_a0", e)) }
+      let (sent_b, _nms, _ems) = pd_send_kv_pages(comm, kv, xf, compute_stream, comm_stream, bt)?
+      pd_kv_bytes_migrated = pd_kv_bytes_migrated + sent_b
+      pd_prefills_done = pd_prefills_done + 1
+      pool = match free_sequence(pool, sid) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("pd.p3_f0", kv_error_text(e))) }
+      k = k + 1
+    }
+  } else {
+    # Rank 1 continuously runs B=4 CUDA Graph Decode for 64 steps, accepting each
+    # migrated 256 MiB KV cache over NVLink on comm_stream at 4 handoff checkpoints
+    # (steps 15, 30, 45, 58) with ZERO Prefill compute on GPU 1!
+    let d_buckets = decode_bucket_sizes(graphs)
+    let m_buckets = mixed_bucket_sizes(graphs)
+    var pd_tpots: List[Float] = []
+    var received_prefills = 0
+    var step = 0
+    var last_ts = io.with_clock_real(() => io.now())
+    while step < decode_steps_target {
+      # Accept incoming NVLink KV migration at checkpoints (Rank 0 prefill already completed on GPU 0)
+      if received_prefills < 4 && (step == 15 || step == 30 || step == 45 || step == 58) {
+        let (hdr, pay) = match pd_ctrl_rank1_exchange(host, port_cur, 28, (h, p) => {
+          let hm = decode_pd_handoff(h, p)?
+          let tot_p = (hm.prompt_len + psize - 1) / psize
+          Ok(encode_pd_ack(PdAckMsg { req_id = hm.req_id, decode_matched_pages = 0, delta_pages = tot_p }))
+        }) {
+          Ok(v) -> v
+          Err(e) -> return Err(fe_wrap("pd.p3_c1", e))
+        }
+        port_cur = port_cur + 1
+        let hm = match decode_pd_handoff(hdr, pay) { Ok(v) -> v, Err(e) -> return Err(fe_wrap("pd.p3_hm1", e)) }
+        let (p_s, new_sid) = create_sequence(pool)
+        let (p_a, ap) = match append_tokens(p_s, new_sid, hm.prompt_len) {
+          Ok(pair) -> pair
+          Err(e) -> return Err(fe_wrap("pd.p3_app1", kv_error_text(e)))
+        }
+        pool = p_a
+        let (recv_b, _nms, _ems) = pd_recv_kv_pages(comm, kv, xf, compute_stream, comm_stream, ap.block_table)?
+        pd_kv_bytes_migrated = pd_kv_bytes_migrated + recv_b
+        # Release the transferred verification sequence immediately after landing into KvPool
+        pool = match free_sequence(pool, new_sid) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("pd.p3_fr1", kv_error_text(e))) }
+        received_prefills = received_prefills + 1
+      }
+
+      # Execute B=4 pure Decode CUDA Graph step on GPU 1
+      var sched_seqs: List[ScheduledSeq] = []
+      var si = 0
+      while si < 4 {
+        let (p_next, ap) = match append_tokens(pool, r1_sids[si], 1) {
+          Ok(pair) -> pair
+          Err(e) -> return Err(fe_wrap("pd.p3_da", kv_error_text(e)))
+        }
+        pool = p_next
+        sched_seqs = sched_seqs ++ [ScheduledSeq {
+          req_id = si,
+          seq_id = r1_sids[si],
+          token_offset = r1_pos[si],
+          num_tokens = 1,
+          token_ids = [r1_toks[si]],
+          is_prefill_chunk = false,
+          block_table = ap.block_table,
+          slot_mapping = ap.slots,
+          cow_copy = ap.cow_copy,
+          needs_logits = true,
+        }]
+        si = si + 1
+      }
+      let plan = BatchStepPlan {
+        step_id = step,
+        scheduled = sched_seqs,
+        total_tokens = 4,
+        preempted_req_ids = [],
+        evicted_cache_blocks = 0,
+        is_decode_only = true,
+      }
+      let meta = match build_batch_step_meta(plan, st.max_blocks_per_seq, d_buckets, m_buckets, graphs.mixed_seqs_cap) {
+        Ok(mt) -> mt
+        Err(e) -> return Err(fe_wrap("pd.p3_dm", e))
+      }
+      let (outs, _sn, _gms, used_g) = execute_batch_step_gpu(Llama3Model, cfg, w, sc, kv, st, tp, graphs, meta)?
+      if used_g { pd_graph_decode_steps = pd_graph_decode_steps + 1 }
+      let now_ts = io.with_clock_real(() => io.now())
+      let dt_ms = to_float(io.elapsed_ns(last_ts, now_ts)) / 1000000.0
+      pd_tpots = pd_tpots ++ [dt_ms]
+      last_ts = now_ts
+
+      var next_toks: List[Int] = []
+      var next_pos: List[Int] = []
+      var ui = 0
+      while ui < 4 {
+        next_toks = next_toks ++ [outs[ui].next_token]
+        next_pos = next_pos ++ [r1_pos[ui] + 1]
+        ui = ui + 1
+      }
+      r1_toks = next_toks
+      r1_pos = next_pos
+      step = step + 1
+    }
+    for sid in r1_sids {
+      pool = match free_sequence(pool, sid) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("pd.p3_frb", kv_error_text(e))) }
+    }
+    pd_stats = compute_tpot_stats(pd_tpots)
+    pd_prefills_done = received_prefills
+  }
+
+  let (_pf2, _tf2, leaked_final) = match drain_pool_and_radix(pool, tree) {
+    Ok(v) -> v
+    Err(e) -> return Err(fe_wrap("pd.l8_drain2", e))
+  }
+
+  pd_free_xfer(xf)
+  destroy_graph_set(graphs)
+  free_batch_state(st)
+  free_kv_pool(kv)
+  free_scratch(Llama3Model, sc)
+  free_weights(Llama3Model, w)
+
+  let delta_byte_reduction = if warm_xfer_b > 0 { to_float(cold_xfer_b) / to_float(warm_xfer_b) } else { 0.0 }
+  let delta_time_speedup = if warm_xfer_ms > 0.0 { cold_xfer_ms / warm_xfer_ms } else { 0.0 }
+
+  var out: Map[String, Json] = map.empty()
+  out = map.insert(out, "rank", JInt(rank))
+  out = map.insert(out, "all_8b_exact", JBool(all_8b_exact))
+  out = map.insert(out, "leaked_after_parity", JInt(leaked_after_parity))
+  out = map.insert(out, "leaked_final", JInt(leaked_final))
+  out = map.insert(out, "colocated_leaked", JInt(colo_leaked))
+  out = map.insert(out, "parity_cases", JArr(parity_jsons))
+  out = map.insert(out, "radix_cold_bytes", JInt(cold_xfer_b))
+  out = map.insert(out, "radix_warm_delta_bytes", JInt(warm_xfer_b))
+  out = map.insert(out, "radix_byte_reduction_x", JNum(delta_byte_reduction))
+  out = map.insert(out, "radix_time_speedup_x", JNum(delta_time_speedup))
+  out = map.insert(out, "nvlink_bw_sweep", JArr(bw_jsons))
+  out = map.insert(out, "colocated_tpot_chunk1024", pd_tpot_json(colo_stats))
+  out = map.insert(out, "colocated_tpot_chunk2048", pd_tpot_json(colo_2048_stats))
+  out = map.insert(out, "pd_tpot", pd_tpot_json(pd_stats))
+  out = map.insert(out, "pd_prefills_migrated", JInt(pd_prefills_done))
+  out = map.insert(out, "pd_kv_bytes_migrated", JInt(pd_kv_bytes_migrated))
+  out = map.insert(out, "pd_graph_decode_steps", JInt(pd_graph_decode_steps))
+  Ok((JObj(out), port_cur))
+}
+
+fn pd_run_qwen_on_dev(
+  qwen_model_dir: String,
+  uid: Bytes,
+  rank: Int,
+  host: String,
+  ctrl_port_base: Int
+) -> Result[(Json, Int), ForeignError] !Gpu !io = {
+  let r1 = gpu.with_stream(compute_stream => {
+    let r2: Result[Result[(Json, Int), ForeignError], ForeignError] =
+      gpu.with_stream(comm_stream =>
+          with_comm(2, rank, uid, comm =>
+              pd_run_qwen_proof1(qwen_model_dir, comm, rank, host, ctrl_port_base, compute_stream, comm_stream)
+          )
+      )
+    match r2 {
+      Ok(inner) -> inner
+      Err(e) -> Err(e)
+    }
+  })?
+  r1
+}
+
+fn pd_run_llama8b_on_dev(
+  uid: Bytes,
+  rank: Int,
+  host: String,
+  master_addr: String,
+  ctrl_port_base: Int
+) -> Result[(Json, Int), ForeignError] !Gpu !io = {
+  let r1 = gpu.with_stream(compute_stream => {
+    let r2: Result[Result[(Json, Int), ForeignError], ForeignError] =
+      gpu.with_stream(comm_stream =>
+          with_comm(2, rank, uid, comm =>
+              pd_run_llama8b_proofs(comm, rank, host, master_addr, ctrl_port_base, compute_stream, comm_stream)
+          )
+      )
+    match r2 {
+      Ok(inner) -> inner
+      Err(e) -> Err(e)
+    }
+  })?
+  r1
+}
+
+## Run the complete Phase M7-c Disaggregated Prefill-Decode 2x GPU suite
+## (`rank = 0` Prefill GPU, `rank = 1` Decode GPU) over NVLink NCCL P2P and
+## pure-Dawn TCP control plane.
+pub fn run_m7c_pd_disagg(
+  qwen_model_dir: String,
+  cache_dir: String,
+  tileiras: String,
+  master_addr: String,
+  rank: Int
+) -> Result[String, String] !io = {
+  if rank != 0 && rank != 1 {
+    return Err("m7c-pd-disagg requires rank 0 (Prefill) or rank 1 (Decode), got ${rank}")
+  }
+  let (host, base_port) = parse_master_addr(master_addr)?
+  let ctrl_port_base = base_port + 10
+
+  let raw_qcfg = match io.with_fs_real(() => io.read_file(qwen_model_dir ++ "/config.json")) {
+    Ok(s) -> s
+    Err(e) -> return Err("read qwen config.json: " ++ e.message)
+  }
+  let qcfg = parse_model_config(Qwen2Model, raw_qcfg)?
+  validate_tp(Qwen2Model, qcfg, 1, DEFAULT_PAGE_SIZE, 1024, 4096)?
+  let lcfg = pd_llama8b_config()
+  validate_tp(Llama3Model, lcfg, 1, DEFAULT_PAGE_SIZE, 2048, 8192)?
+
+  let dinfo = match gpu.device_info_at(rank) {
+    Ok(d) -> d
+    Err(e) -> return Err("device_info_at(${rank}): " ++ e.message)
+  }
+  let arch = gpu.arch_name(dinfo)
+  let q_specs = op_specs(Qwen2Model, qcfg, 1, DEFAULT_PAGE_SIZE, 1024, 4096)?
+  let l_specs = op_specs(Llama3Model, lcfg, 1, DEFAULT_PAGE_SIZE, 2048, 8192)?
+  let pd_specs = pd_op_specs()?
+
+  # Rank 0 populates the shared cubin cache first; Rank 1 hits 100% cache after barrier
+  # so both processes never contend on device 0 during `gpu.kernel_attrs`.
+  let mut_q_compiled = if rank == 0 {
+    let cq = compile_catalog(q_specs ++ pd_specs, cache_dir ++ "/m7c-qwen-" ++ arch, arch, tileiras)?
+    let _ = tp_barrier(master_addr, 2, rank, 1)?
+    cq
+  } else {
+    let _ = tp_barrier(master_addr, 2, rank, 1)?
+    compile_catalog(q_specs ++ pd_specs, cache_dir ++ "/m7c-qwen-" ++ arch, arch, tileiras)?
+  }
+  let mut_l_compiled = if rank == 0 {
+    let cl = compile_catalog(l_specs ++ pd_specs, cache_dir ++ "/m7c-llama8b-" ++ arch, arch, tileiras)?
+    let _ = tp_barrier(master_addr, 2, rank, 2)?
+    cl
+  } else {
+    let _ = tp_barrier(master_addr, 2, rank, 2)?
+    compile_catalog(l_specs ++ pd_specs, cache_dir ++ "/m7c-llama8b-" ++ arch, arch, tileiras)?
+  }
+
+  let q_cubins = mut_q_compiled.cubins
+  let l_cubins = mut_l_compiled.cubins
+  let q_cnt = len(map.entries(q_cubins))
+  let l_cnt = len(map.entries(l_cubins))
+  let max_local = if mut_q_compiled.max_local_size_bytes > mut_l_compiled.max_local_size_bytes {
+    mut_q_compiled.max_local_size_bytes
+  } else {
+    mut_l_compiled.max_local_size_bytes
+  }
+
+  # Phase 1: Real Qwen2.5-0.5B-Instruct 2x H200 PD Proof
+  let uid1 = tp_rendezvous_uid(master_addr, 2, rank)?
+  let q_res = gpu.with_gpu_device(rank, q_cubins, () =>
+      pd_run_qwen_on_dev(qwen_model_dir, uid1, rank, host, ctrl_port_base)
+  )
+  let (q_json, next_port) = match q_res {
+    Ok(v) -> v
+    Err(e) -> return Err("m7c qwen proof (rank ${rank}): " ++ e.kind ++ ": " ++ e.message)
+  }
+
+  let _ = tp_barrier(master_addr, 2, rank, 3)?
+
+  # Phase 2 & 3: Full 32-Layer Llama-3-8B 2x H200 PD Parity + NVLink BW + TPOT Jitter
+  let uid2 = tp_rendezvous_uid(master_addr, 2, rank)?
+  let l_res = gpu.with_gpu_device(rank, l_cubins, () =>
+      pd_run_llama8b_on_dev(uid2, rank, host, master_addr, next_port + 5)
+  )
+  let (l_json, _end_port) = match l_res {
+    Ok(v) -> v
+    Err(e) -> return Err("m7c llama8b proofs (rank ${rank}): " ++ e.kind ++ ": " ++ e.message)
+  }
+
+  var root: Map[String, Json] = map.empty()
+  root = map.insert(root, "mode", JStr("m7c-pd-disagg"))
+  root = map.insert(root, "rank", JInt(rank))
+  root = map.insert(root, "role", JStr(if rank == 0 { "prefill" } else { "decode" }))
+  root = map.insert(root, "device_name", JStr(dinfo.name))
+  root = map.insert(root, "arch", JStr(arch))
+  root = map.insert(root, "qwen_cubin_count", JInt(q_cnt))
+  root = map.insert(root, "llama8b_cubin_count", JInt(l_cnt))
+  root = map.insert(root, "max_local_size_bytes", JInt(max_local))
+  root = map.insert(root, "qwen_proof", q_json)
+  root = map.insert(root, "llama8b_proofs", l_json)
+  Ok(render.render(JObj(root)))
+}
+
+# ---- CPU-Only Inline Unit Tests (Native / JVM / ASan) ----
+
+test "runtime/pd_disagg wire codec round-trips handoff, ack, and token frames and rejects corruption" {
+  let hm = PdHandoffMsg { req_id = 7, prompt_len = 5, first_token = 42, max_new_tokens = 64, prompt_ids = [10, 20, 30, 40, 50] }
+  let raw = encode_pd_handoff(hm)
+  let hdr = bytes.slice(raw, 0, PD_HEADER_BYTES)
+  let pay = bytes.slice(raw, PD_HEADER_BYTES, len(raw))
+  let dec = match decode_pd_handoff(hdr, pay) { Ok(v) -> v, Err(e) -> panic(e) }
+  assert dec.req_id == 7 && dec.prompt_len == 5 && dec.first_token == 42 && dec.max_new_tokens == 64
+  assert dec.prompt_ids == [10, 20, 30, 40, 50]
+
+  let ack = PdAckMsg { req_id = 7, decode_matched_pages = 64, delta_pages = 8 }
+  let ack_dec = match decode_pd_ack(encode_pd_ack(ack)) { Ok(v) -> v, Err(e) -> panic(e) }
+  assert ack_dec.req_id == 7 && ack_dec.decode_matched_pages == 64 && ack_dec.delta_pages == 8
+
+  let traw = encode_pd_tokens(7, [101, 202, 303])
+  let (rid, toks) = match decode_pd_tokens(bytes.slice(traw, 0, PD_HEADER_BYTES), bytes.slice(traw, PD_HEADER_BYTES, len(traw))) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  assert rid == 7 && toks == [101, 202, 303]
+
+  # Negative control: bad magic rejected fail-closed
+  assert match decode_pd_ack(bytes.utf8("01234567890123456789012345678901")) { Err(_) -> true, Ok(_) -> false }
+  assert match decode_pd_handoff(bytes.utf8("short"), bytes.freeze(bytes.buf())) { Err(_) -> true, Ok(_) -> false }
+}
+
+test "runtime/pd_disagg Radix Delta planner reduces warm transfer pages and conserves dual-GPU KvPools" {
+  let psize = 32
+  var d_pool = match new_pool(32, psize) { Ok(p) -> p, Err(e) -> panic(kv_error_text(e)) }
+  var d_tree = match new_tree(psize) { Ok(t) -> t, Err(e) -> panic(radix_error_text(e)) }
+
+  let prefix_64 = pd_synth_ids(1, 64, 5000)
+  let req_a = prefix_64 ++ pd_synth_ids(2, 32, 5000)
+  let req_b = prefix_64 ++ pd_synth_ids(3, 32, 5000)
+
+  # Cold request A: 3 pages total, 0 cached -> transfers all 3 delta pages
+  let (p1, t1, s_a, pin_a, plan_a) = match plan_decode_radix_receive(d_pool, d_tree, req_a, [10, 11, 12]) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  assert plan_a.total_pages == 3 && plan_a.decode_matched_pages == 0 && plan_a.delta_pages == 3
+  assert pin_a == RADIX_ROOT_ID
+  let (t2, p2, _ir) = match radix_insert(t1, p1, req_a, plan_a.dst_block_table, pin_path = false) {
+    Ok(v) -> v
+    Err(e) -> panic(radix_error_text(e))
+  }
+  let p3 = match free_sequence(p2, s_a) { Ok(p) -> p, Err(e) -> panic(kv_error_text(e)) }
+  d_pool = p3
+  d_tree = t2
+
+  # Warm request B sharing 64-token (2-page) prefix: transfers ONLY 1 delta page (3x reduction)
+  let (p4, t4, s_b, pin_b, plan_b) = match plan_decode_radix_receive(d_pool, d_tree, req_b, [20, 21, 22]) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  assert plan_b.total_pages == 3 && plan_b.decode_matched_pages == 2 && plan_b.delta_pages == 1
+  assert plan_b.src_delta_pages == [22] && len(plan_b.dst_delta_pages) == 1
+  let t5 = match radix_unpin(t4, pin_b) { Ok(u) -> u, Err(e) -> panic(radix_error_text(e)) }
+  let p5 = match free_sequence(p4, s_b) { Ok(p) -> p, Err(e) -> panic(kv_error_text(e)) }
+
+  # Drain all cached blocks and assert zero leaked blocks
+  let (pf, tf, leaked) = match drain_pool_and_radix(p5, t5) { Ok(v) -> v, Err(e) -> panic(e) }
+  assert leaked == 0 && free_block_count(pf) == 32 && cached_block_count(tf) == 0
+}
+
+test "runtime/pd_disagg records pack/unpack/fill Route B Tile IR kernels and computes TPOT percentiles" {
+  let specs = match pd_op_specs() { Ok(v) -> v, Err(e) -> panic(e) }
+  assert len(specs) == 3
+  for s in specs {
+    assert len(bytecode.encode(s.prog)) > 64
+    assert len(op_cache_key(s, "sm_90")) == 64
+  }
+  let st = compute_tpot_stats([10.0, 8.0, 9.0, 100.0, 8.5, 9.5, 8.2, 9.1, 8.8, 9.2])
+  assert st.count == 10 && st.max_ms == 100.0 && st.p99_ms == 100.0 && st.p50_ms >= 8.8 && st.p50_ms <= 9.2
+}
