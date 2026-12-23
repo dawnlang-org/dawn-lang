@@ -164,7 +164,10 @@ MUTATIONS = {
     'erase-passed-environment': (('selfhost/src/check/checker.dawn', 'let (cxa, at, ax) = check_arg_at(cx1, a, i, pre0, exp2)', 'let (cxa, actual, ax) = check_arg_at(cx1, a, i, pre0, exp2)\n  let at = if true { match actual { TyFn(ps, ret, row, contract, _) -> ty_fn(ps, ret, row, CaptureFunction { ..contract, bound = None }), _ -> actual } } else { actual }'),),
     'close-list-map-environment': (('std/list.dawn', 'fn map_go[T: ^{c}, U: ^{c}, ^c, !e](xs: List[T], f: fn(T) -> U !e ^{c}, c: Cur, acc: List[U]) -> List[U] !e =', 'fn map_go[T: ^{c}, U: ^{c}, ^c, !e](xs: List[T], f: fn(T) -> U !e, c: Cur, acc: List[U]) -> List[U] !e ='), ('std/list.dawn', 'pub fn map[T: ^{c}, U: ^{c}, ^c, !e](xs: List[T], f: fn(T) -> U !e ^{c}) -> List[U] !e = {', 'pub fn map[T: ^{c}, U: ^{c}, ^c, !e](xs: List[T], f: fn(T) -> U !e) -> List[U] !e = {')),
     'close-list-filter-environment': (('std/list.dawn', 'fn filter_go[T: ^{c}, ^c, !e](xs: List[T], f: fn(T) -> Bool !e ^{c}, c: Cur, acc: List[T]) -> List[T] !e =', 'fn filter_go[T: ^{c}, ^c, !e](xs: List[T], f: fn(T) -> Bool !e, c: Cur, acc: List[T]) -> List[T] !e ='), ('std/list.dawn', 'pub fn filter[T: ^{c}, ^c, !e](xs: List[T], f: fn(T) -> Bool !e ^{c}) -> List[T] !e = {', 'pub fn filter[T: ^{c}, ^c, !e](xs: List[T], f: fn(T) -> Bool !e) -> List[T] !e = {')),
-    'erase-scalar-subject-contract': (('std/gpu.dawn', 'pub trait ScalarDtype[A: ^{}]: HasDtype[A] {', 'pub trait ScalarDtype[A]: HasDtype[A] {'),),
+    'erase-scalar-subject-contract': (
+        ('std/gpu.dawn', 'pub trait ScalarDtype[A: ^{}]: HasDtype[A] {', 'pub trait ScalarDtype[A]: HasDtype[A] {'),
+        ('std/dtype.dawn', 'pub trait HasDtype[T: ^{}] {', 'pub trait HasDtype[T] {'),
+    ),
     'erase-unknown-support-origin': (('selfhost/src/check/environment.dawn', 'None -> not node.known', 'None -> false'),),
 
     "skip-function-defaults": (_DEFAULT_IMPORT, (PASSES,
