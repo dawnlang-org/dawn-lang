@@ -996,7 +996,7 @@ checks remain independent of ordinary closure value captures.
   （X 在 impl 自己的参数作用域解析，允许在条件 impl 中直接或嵌套引用受约束类型参数的关联类型投影如 `T.Item` 或 `HCons[H.Out, T.Out]`；因 impl 主体头严格结构递减且归约带环路与深度守卫，急切归约必然终止）；漏绑、多绑、绑 trait
   没有的名字，各是编译错误。方法签名与类型位置以 `T.Item`（或在约束链上以 `T.A.B`）**投影**它——根主体必须是带对应
   trait bound 的类型参数（每跳恰一个 bound 声明该名字；零个与歧义都是错误），
-  `List[Int].Item` 这样的具体主体不支持。`fn` 与 `impl` 的方括号参数表支持对投影施加 trait 约束，写作 `[F: FnProduct, F.Args: ArgList]` 或 `[R: Product, R.Repr: Codec + Show]`（设计见 [fn-product-design.md](fn-product-design.md)）；不引入 `where` 关键字，调用点在主体定型并急切归约后解算对应字典，刚性主体则转发外层关联类型字典。
+  `List[Int].Item` 这样的具体主体不支持。`fn` 与 `impl` 的方括号参数表支持对投影施加 trait 约束，写作 `[F: FnProduct, F.Args: ArgList]` 或 `[R: Product, R.Repr: Codec + Show]`（设计见 [fn-product-design.md](fn-product-design.md)）；不引入 `where` 关键字，调用点在主体定型并急切归约后解算对应字典，刚性主体则转发外层关联类型字典。同一方括号参数表亦支持关联类型相等约束（`T.Assoc = Ty` 或 `T.Assoc = U.Assoc`，例如 `F.Ret = Unit`、`F.Args = S.Repr.Params`）与关联效果上界约束（`T.Eff <= !Row`，例如 `F.FnCall <= !Dev` 或 `F.FnCall <= !io`）：函数体内将关联类型按等式定向归约、将受限关联效果归约为其声明上界（使 `with handle` 可直接消去该效果行并打包证据），调用点在实参实例化后逐条验证归约后的类型严格相等且实际效果行满足上界包含关系；`type` 与 `alias` 声明继续拒绝一切关联约束。
   - **归约是急切的**：调用点实例化让主体落到具体头时，投影立即经该主体的
     impl（与字典选择同一扇门）换成绑定值——具体类型里**不存在**未归约投影。
     刚性主体（泛型体内的 `T`）上的投影保留完整 trait 应用及成员的声明捕获上界，
