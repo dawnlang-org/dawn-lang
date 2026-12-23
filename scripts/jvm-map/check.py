@@ -86,7 +86,7 @@ JAVAP = os.environ.get("JAVAP", "javap")
 KERNELS = ROOT / "scripts" / "tile-golden" / "kernels.dawn"
 READ_CLASS = runpy.run_path(str(ROOT / "scripts" / "method-size-gate.py"))["read_class"]
 
-CASES = ["corpus", "kernels", "dead", "selfhost"]
+CASES = ["corpus", "kernels", "dead", "widen", "selfhost"]
 
 INVOKES = {"invokestatic", "invokevirtual", "invokeinterface", "invokespecial"}
 
@@ -108,6 +108,28 @@ def target(name, work):
         return ROOT / "scripts" / "core-sites" / "corpus.dawn"
     if name == "dead":
         return HERE / "dead.dawn"
+    if name == "widen":
+        # A single `if` branch exceeding 32,767 bytes of JVM bytecode so ASM
+        # widens its jump to `goto_w` after labels are read, keeping the
+        # `no-widen-check` guard exercised even when `kernels` shrinks.
+        src = work / "widen.dawn"
+        body = "\n".join("    x = bump(x)" for _ in range(7200))
+        src.write_text(
+            "fn bump(x: Int) -> Int = x + 1\n\n"
+            "fn wide(n: Int) -> Int = {\n"
+            "  var x = n\n"
+            "  let r = if n > 0 {\n"
+            "    bump(n)\n"
+            "  } else {\n"
+            f"{body}\n"
+            "    x\n"
+            "  }\n"
+            "  bump(r)\n"
+            "}\n\n"
+            "pub fn main() -> Unit !io = println(to_string(wide(1)))\n",
+            encoding="utf-8",
+        )
+        return src
     if name == "selfhost":
         return ROOT / "selfhost"
     proj = work / "kernels"
@@ -409,6 +431,8 @@ def check_case(name, work):
         if placed or not mine:
             problems.append(f"dead: expected every row of the class `dead` without pcs (the labelled class "
                             f"differs), got {placed} placed of {len(mine)}")
+    if name == "widen" and not may_lose:
+        problems.append("widen: expected at least one method with a goto_w (to exercise the widen check)")
     print(f"{name}: {stats['rows']} row(s), {stats['placed']} placed, {stats['unplaced']} without pcs; "
           f"{stats['methods']} method(s) in {len(owners)} class(es), {len(may_lose)} with a goto_w; "
           f"{stats.get('test rows', 0)} row(s) in test blocks, which `__lower --sites` does not list")
