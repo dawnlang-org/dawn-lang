@@ -57,16 +57,18 @@ Recoverable errors use `ForeignError.kind`: `sqlite.no_library`, `no_symbol`,
 `too_many_rows`, and generic `error`, all with the `sqlite.` prefix. SQLite
 messages are copied before cleanup.
 
-## Typed Row Decoding and Parameter Binding (`sqlite/codec`)
+## Typed Row Decoding, Binding, and Closure Mapping (`sqlite/codec`)
 
 Use `sqlite/codec` for zero-macro, type-safe mapping between SQLite rows and
-`derive Product` records. `FromSql` and `ToSql` cover `Int`, `Float`, `Bool`
-(stored as `0`/`1` integers), `String`, `Bytes` (stored losslessly as canonical
-lowercase hex text), and `Option[T]` (mapping SQL `NULL` to `None`).
-`FromRowList` and `ToParamsList` recurse over prelude `HNil`/`HCons`, while
-`RowDecode[R]: Product[R]`, `RowEncode[R]: Product[R]`, and
-`RowCodec[R]: RowDecode[R] + RowEncode[R]` compose via static supertrait
-entailment.
+`derive Product` records, tuples, or arbitrary-arity closures. `FromSql` and
+`ToSql` cover `Int`, `Float`, `Bool` (stored as `0`/`1` integers), `String`,
+`Bytes` (stored losslessly as canonical lowercase hex text), and `Option[T]`
+(mapping SQL `NULL` to `None`). Associated-type bounds
+(`[R: Product, R.Repr: FromRowList]`, `[R: Product, R.Repr: ToParamsList]`) and
+prelude `TypeProxy[T]` / `Product.type_field_names` eliminate manual row codec
+`impl` blocks and placeholder values altogether, while `query_map`,
+`query_one_map`, and `query_opt_map` (`[F: FnProduct, F.Args: FromRowList]`)
+unpack rows directly into closures by parameter type.
 
 ```dawn
 use sqlite/sqlite
@@ -74,25 +76,25 @@ use sqlite/codec
 
 type User = { id: Int, name: String, active: Bool, bio: Option[String] } derive Product
 
-impl codec.RowDecode[User] {
-  fn row_cols(p: codec.Proxy[User]) -> List[sqlite.Col] =
-    codec.product_cols(p, r => to_product(r))
-  fn row_sample(p: codec.Proxy[User]) -> User =
-    codec.product_sample(p, r => to_product(r), repr => from_product(repr))
-  fn decode_row_values(values: List[sqlite.Value]) -> Result[User, ForeignError] =
-    codec.decode_product_row(values, r => to_product(r), repr => from_product(repr))
-}
-impl codec.RowEncode[User] {
-  fn encode_row_values(row: User) -> List[sqlite.Value] =
-    codec.to_params_list(to_product(row))
-}
-impl codec.RowCodec[User] { }
+# Zero trait impls needed: bind_record and query_as work on any derive Product record or tuple.
+let params = codec.bind_record(user)
+let users: Result[List[User], ForeignError] = codec.query_as(
+  db, "SELECT id, name, active, bio FROM users ORDER BY id", []
+)
+
+# Unpack columns directly into an arbitrary-arity closure:
+let summaries = codec.query_map(
+  db,
+  "SELECT id, name, active FROM users ORDER BY id",
+  [],
+  (id: Int, name: String, active: Bool) => "${id}: ${name} (${active})"
+)
 ```
 
-With those impls in place, call `codec.bind_record(user)` to build bind
-parameters and `codec.query_as`, `codec.query_one_as`, `codec.query_opt_as`, or
-`codec.decode_row` to decode rows with compiler-derived field names attached to
-`sqlite.column_count` and `sqlite.type_mismatch` diagnostics.
+`codec.query_as`, `codec.query_one_as`, `codec.query_opt_as`, and
+`codec.decode_row` attach compiler-derived field names (or positional indices
+for tuples) to `sqlite.column_count` and `sqlite.type_mismatch` diagnostics, and
+`codec.query_map` attaches the SQL column labels.
 
 
 Run `scripts/sqlite-contract/run.sh --native` for engine, ownership, transaction
