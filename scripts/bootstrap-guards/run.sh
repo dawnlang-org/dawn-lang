@@ -1186,6 +1186,16 @@ sed '/reject_elf_marker "$candidate" "$dynamic_section" NEEDED/d' \
 tool19_expect_reject "removing the NEEDED rejection" "$tool19_dir/native.no-needed.sh"
 
 
+# Multi-architecture native seed platform detection, ELF/Mach-O container
+# guards, schema 2 fail-closed behavior on non-x86_64 hosts, and schema 3
+# multi-target lock chain contracts (Phase C).
+if python3 -B "$root/scripts/native_seed/platforms_test.py" > "$work/platforms.out" 2>&1; then
+  ok "the multi-arch native seed contract holds: $(tail -n 1 "$work/platforms.out")"
+else
+  cat "$work/platforms.out" >&2
+  bad "the multi-arch native seed contract failed"
+fi
+
 # The release protocol itself, not only the text that calls it: states, every
 # interruption point of the upload order, and the refusals of the schema 2
 # metadata. A fake release store and a fake compiler; see the script's header.

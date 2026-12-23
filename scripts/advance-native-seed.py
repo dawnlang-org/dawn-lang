@@ -32,7 +32,7 @@ import native_consumer
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from native_seed import builder, contract as c, environment, inputs, lockchain, provenance, toolchain  # noqa: E402
+from native_seed import builder, contract as c, environment, inputs, lockchain, platforms, provenance, toolchain  # noqa: E402
 import native_release as nr  # noqa: E402
 import repo_env  # noqa: E402
 
@@ -111,22 +111,23 @@ def download_assets(tag, destination):
     native_consumer.assets(tag, destination, release_base(), nr.installer, nr.UPLOAD_ORDER)
 
 
-def evidence_from_assets(assets, tag, commit, lock_path, repo):
+def evidence_from_assets(assets, tag, commit, lock_path, repo, target=c.TARGET):
     """The seed, std, runtime and registration a promotion records, from nine verified assets."""
+    spec = platforms.resolve_platform(target)
     info = nr.aggregate(assets, tag, lock_path)
     c.require(info['release']['commit'] == commit, 'release-lineage',
               'release metadata names another commit than the tag')
-    payload = (Path(assets) / c.ASSET).read_bytes()
+    payload = (Path(assets) / spec.asset).read_bytes()
     native = info['native']
     version = f'dawnc {info["release"]["version"]} (native)'
-    c.verify_elf(payload)
+    platforms.verify_binary(payload, spec.target)
     c.require(native['sha256'] == c.digest(payload) and native['size'] == len(payload), 'seed-digest',
               'payload differs from its metadata')
     probed, build_id = c.probe_seed(payload, version)
     c.require((probed, build_id) == (version, native['build_id']), 'seed-identity',
               'version or build ID differs from the metadata')
-    seed = {'kind': 'native-elf', 'tag': tag, 'commit': commit, 'asset': c.ASSET, 'sha256': native['sha256'],
-            'size': native['size'], 'target': c.TARGET, 'version': version, 'build_id': build_id}
+    seed = {'kind': spec.kind, 'tag': tag, 'commit': commit, 'asset': spec.asset, 'sha256': native['sha256'],
+            'size': native['size'], 'target': spec.target, 'version': version, 'build_id': build_id}
     _, source = c.git_files(repo, commit)
     std = c.identity(commit, c.subtree(source, 'std'))
     runtime = c.identity(commit, c.subtree(source, 'runtime/c'))

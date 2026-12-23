@@ -29,7 +29,7 @@ BUILDER_FILES = frozenset({
     'scripts/repo_env.py', 'scripts/repo.env',
     *('scripts/native_seed/' + name + '.py' for name in (
         'builder', 'contract', 'dependencies', 'environment', 'inputs', 'lockchain',
-        'memo', 'probes', 'provenance', 'recipe', 'stat_cache', 'toolchain', 'policy', 'import_graph')),
+        'memo', 'platforms', 'probes', 'provenance', 'recipe', 'stat_cache', 'toolchain', 'policy', 'import_graph')),
 })
 READS = ContextVar('native_builder_reads', default=None)
 BOUNDARIES = []

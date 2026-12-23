@@ -221,45 +221,55 @@ def validate_lock(value):
             'seed-digest', 'candidate registration bytes differ')
 
 
-def verify_elf(data):
-    require(len(data) >= 64 and data[:7] == b'\x7fELF\x02\x01\x01',
-            'seed-target', 'expected little-endian ELF64')
-    h = struct.unpack_from('<HHIQQQIHHHHHH', data, 16)
-    kind, machine, version, entry, phoff, shoff, _, ehsize, phsize, phnum, shsize, shnum, _ = h
-    require(kind in (2, 3) and machine == 62 and version == 1 and ehsize == 64,
-            'seed-target', 'expected Linux x86_64 ELF executable')
-    require(phnum > 0 and phsize == 56 and phoff + phnum * phsize <= len(data),
-            'seed-target', 'truncated program headers')
-    require(shnum > 0 and shsize == 64 and shoff + shnum * shsize <= len(data),
-            'seed-target', 'truncated section headers')
-    executable_entry = False
-    for index in range(phnum):
-        kind, flags, offset, address, _, size, memsize, _ = struct.unpack_from(
-            '<IIQQQQQQ', data, phoff + index * phsize)
-        require(offset + size <= len(data) and size <= memsize,
-                'seed-target', 'truncated ELF segment')
-        require(kind != 3, 'seed-target', 'ELF interpreter forbidden')
-        if kind == 1 and flags & 1 and address <= entry < address + memsize:
-            executable_entry = True
-        if kind == 2:
-            require(size % 16 == 0, 'seed-target', 'invalid dynamic segment')
-            for pos in range(offset, offset + size, 16):
-                require(struct.unpack_from('<qQ', data, pos)[0] != 1,
-                        'seed-target', 'shared library dependency forbidden')
-    require(executable_entry, 'seed-target', 'entry point must be executable')
-    for index in range(shnum):
-        _, kind, _, _, offset, size, _, _, _, _ = struct.unpack_from(
-            '<IIQQQQIIQQ', data, shoff + index * shsize)
-        require(kind == 8 or offset + size <= len(data), 'seed-target', 'truncated ELF section')
+def verify_elf(data, target=TARGET):
+    from native_seed import platforms
+    platforms.verify_binary(data, target=target)
 
 
-def verify_seed(path, lock):
+def verify_binary(data, target=TARGET):
+    from native_seed import platforms
+    platforms.verify_binary(data, target=target)
+
+
+def seed_for_platform(lock, plat=None):
+    """Resolve the seed entry in `lock` (schema 2 or schema 3) for `plat`.
+
+    Fails closed with `seed-platform` if the lock has no qualified seed for
+    the requested target platform, never substituting another architecture's
+    binary or falling back to JAR.
+    """
+    from native_seed import platforms
+    spec = platforms.LINUX_X86_64 if plat is None else (
+        plat if isinstance(plat, platforms.PlatformSpec) else platforms.resolve_platform(plat)
+    )
+    if lock.get('schema') == 3 and 'targets' in lock:
+        targets = lock['targets']
+        require(type(targets) is dict, 'schema', 'lock targets must be an object')
+        seed = targets.get(spec.target)
+        require(
+            seed is not None,
+            'seed-platform',
+            f'native seed lock (schema 3) has no seed for {spec.key} ({spec.target}); '
+            f'locked targets: {", ".join(sorted(targets))}; select DAWN_SEED_CHAIN=jar',
+        )
+        return seed
+    seed = lock['seed']
+    require(
+        seed['target'] == spec.target,
+        'seed-platform',
+        f'native seed lock (schema 2) has no seed for {spec.key} ({spec.target}); '
+        f'only {seed["target"]} is locked; select DAWN_SEED_CHAIN=jar',
+    )
+    return seed
+
+
+def verify_seed(path, lock, target=None):
     validate_lock(lock)
     data = regular_bytes(path)
-    seed = lock['seed']
+    seed = seed_for_platform(lock, target)
     require(len(data) == seed['size'] and digest(data) == seed['sha256'],
             'seed-digest', 'seed bytes differ from lock; execution refused')
-    verify_elf(data)
+    verify_binary(data, seed['target'])
     return data
 
 

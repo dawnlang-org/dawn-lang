@@ -16,7 +16,7 @@ import shutil
 import sys
 import tempfile
 
-from native_seed import builder, contract as c, inputs, lockchain, toolchain
+from native_seed import builder, contract as c, inputs, lockchain, platforms, toolchain
 from native_seed.stat_cache import DigestCache, replace_json
 from native_seed.probes import Queries
 
@@ -36,7 +36,8 @@ def controls(repo):
     return loaded.lock, {'chain': [c.digest(raw) for _, raw in loaded.chain], 'revoked': loaded.revoked}
 
 
-def select(repo, fetch, *, git_cache=None, digest_cache=None, probe_cache=None):
+def select(repo, fetch, *, git_cache=None, digest_cache=None, probe_cache=None, host_platform=None):
+    host = platforms.detect_host_platform() if host_platform is None else host_platform
     locked, control = controls(repo)
     values = [os.environ.get(name) for name in OVERRIDES]
     c.require(not any(values) or all(values), 'seed-override',
@@ -44,10 +45,11 @@ def select(repo, fetch, *, git_cache=None, digest_cache=None, probe_cache=None):
     if all(values):
         seed, lock_path, pair = (Path(value).absolute() for value in values)
         lock = builder.load_lock(lock_path)
-        c.require(lock['seed']['sha256'] not in control['revoked'], 'revoked', 'override seed is revoked')
-        # regular_bytes plus verify_seed_bytes cover the override type and ELF
-        # checks in the same read as the required digest and identity probes.
-        lockchain.verify_seed_bytes(c.regular_bytes(seed), lock, probe_cache=probe_cache)
+        seed_entry = c.seed_for_platform(lock, host)
+        c.require(seed_entry['sha256'] not in control['revoked'], 'revoked', 'override seed is revoked')
+        # regular_bytes plus verify_seed_bytes cover the override type and
+        # platform binary checks in the same read as digest and identity probes.
+        lockchain.verify_seed_bytes(c.regular_bytes(seed), lock, probe_cache=probe_cache, target=host.target)
         c.verify_seed_tree(repo, lock, pair, git_cache=git_cache, digest_cache=digest_cache)
         frame = {'selection': 'override', 'lock_sha256': c.digest(c.regular_bytes(lock_path)),
                  'seed_path': str(seed), 'lock_path': str(lock_path), 'pair_path': str(pair)}
@@ -55,7 +57,8 @@ def select(repo, fetch, *, git_cache=None, digest_cache=None, probe_cache=None):
         c.require(locked is not None, 'lock-missing', 'native requires a qualified lock or a complete paired override')
         lock = locked
         lock_path = Path(repo) / 'scripts' / lockchain.LOCK_NAME
-        seed = lockchain.cached_seed(lock, Path(repo) / '.dawn/native-seeds', fetch, probe_cache=probe_cache)
+        seed = lockchain.cached_seed(lock, Path(repo) / '.dawn/native-seeds', fetch,
+                                     probe_cache=probe_cache, target=host.target)
         pair = None
         frame = {'selection': 'default', 'lock_sha256': c.digest(c.regular_bytes(lock_path))}
     return lock, lock_path, seed, pair, dict(frame, controls=control)
@@ -146,8 +149,7 @@ def sync_directory(path):
 
 @c.startup
 def generation(repo, fetch, cache=None):
-    c.require(platform.system() == 'Linux' and platform.machine() == 'x86_64',
-              'native-platform', 'native source launcher requires Linux x86_64')
+    host = platforms.detect_host_platform()
     c.require(sys.version_info >= (3, 11), 'native-python', 'native source launcher requires Python 3.11+')
     c.require(not os.environ.get('DAWN_SEED'), 'seed-override', 'native rejects DAWN_SEED')
     cache = c.safe_destination(cache or Path(repo) / 'build/native-toolchain')
@@ -180,8 +182,10 @@ def generation(repo, fetch, cache=None):
                 chain_data = (chain_raw, baseline)
                 if 'dependencies' not in baseline:
                     baseline = None
-        lock, lock_path, seed, pair, frame = select(repo, fetch, git_cache=git_cache, digest_cache=digests, probe_cache=probe_cache)
-        cc = os.environ.get('CC', '/usr/lib/llvm-18/bin/clang')
+        lock, lock_path, seed, pair, frame = select(repo, fetch, git_cache=git_cache, digest_cache=digests,
+                                                    probe_cache=probe_cache, host_platform=host)
+        default_cc = '/usr/lib/llvm-18/bin/clang' if host == platforms.LINUX_X86_64 else 'clang'
+        cc = os.environ.get('CC', default_cc)
         cc = shutil.which(cc) or cc
         # Alternate clang is allowed only as a development recipe. All source
         # launcher generations, including pinned clang, remain development.
