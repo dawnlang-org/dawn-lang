@@ -74,7 +74,7 @@ PROG = PKG / "src" / "prog.dawn"
 SRC = PKG / "src"
 GPU = ROOT / "std" / "gpu.dawn"
 FEATURES = ROOT / "scripts" / "tileir-features" / "features.txt"
-RUNTIME_C = ROOT / "runtime" / "c" / "dawn_rt.c"
+RUNTIME_C = ROOT / "runtime" / "c" / "dawn_rt_gpu_cuda.c"
 RUNTIME_JVM = ROOT / "selfhost" / "src" / "jvm" / "rtclasses.dawn"
 CHECKER = ROOT / "selfhost" / "src" / "check" / "checker.dawn"
 

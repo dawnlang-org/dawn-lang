@@ -56,7 +56,8 @@ def cc_adapter(argv):
     with (work / "argv.jsonl").open("a") as log:
         log.write(json.dumps(argv) + "\n")
     sources = [Path(a) for a in argv if a.endswith(".c") and
-               Path(a).name not in {"dawn_rt.c", "dawn_rt_wasi_tag.c", "dawn_build_info.c"}]
+               not Path(a).name.startswith("dawn_rt") and
+               Path(a).name != "dawn_build_info.c"]
     for source in sources:
         # Forward arithmetic/codegen flags from the actual invocation, not a
         # second hardcoded flag row that would survive a broken driver.

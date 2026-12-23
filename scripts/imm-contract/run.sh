@@ -262,12 +262,17 @@ def main() -> None:
 
     rt_c_bytes = Path(rt_c).read_bytes()
     rt_h_bytes = Path(rt_h).read_bytes()
+    rt_internal_h = Path(rt_dir) / "dawn_rt_internal.h"
+    rt_gpu_c = Path(rt_dir) / "dawn_rt_gpu_cuda.c"
+    rt_gpu_c_bytes = rt_gpu_c.read_bytes()
 
     def run_mutant(mutation: str) -> list[str]:
         mdir = work / f"m-{mutation}"
         mdir.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(rt_c, mdir / "dawn_rt.c")
         shutil.copyfile(rt_h, mdir / "dawn_rt.h")
+        shutil.copyfile(rt_internal_h, mdir / "dawn_rt_internal.h")
+        shutil.copyfile(rt_gpu_c, mdir / "dawn_rt_gpu_cuda.c")
         mut = subprocess.run(
             ["python3", "-B", mutate_py, mutation, str(mdir)],
             stdout=subprocess.PIPE,
@@ -278,7 +283,11 @@ def main() -> None:
         if mut.returncode != 0:
             sys.stderr.write(mut.stdout)
             fail(f"{mutation} mutation failed to apply")
-        if (mdir / "dawn_rt.h").read_bytes() == rt_h_bytes and (mdir / "dawn_rt.c").read_bytes() == rt_c_bytes:
+        if (
+            (mdir / "dawn_rt.h").read_bytes() == rt_h_bytes
+            and (mdir / "dawn_rt.c").read_bytes() == rt_c_bytes
+            and (mdir / "dawn_rt_gpu_cuda.c").read_bytes() == rt_gpu_c_bytes
+        ):
             fail(f"{mutation} changed nothing")
 
         out_lines: list[str] = []

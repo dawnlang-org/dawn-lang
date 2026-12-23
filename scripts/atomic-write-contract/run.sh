@@ -378,7 +378,7 @@ task_inj_write() {
 #    IOException the write injection above already stands for.
 task_inj_close() {
   mkdir -p "$work/tree-inj-close/runtime/c"
-  cp "$root/runtime/c/dawn_rt.c" "$root/runtime/c/dawn_rt.h" "$work/tree-inj-close/runtime/c/"
+  cp "$root/runtime/c/dawn_rt.c" "$root/runtime/c/dawn_rt.h" "$root/runtime/c/dawn_rt_internal.h" "$work/tree-inj-close/runtime/c/"
   mutate inject-close "$work/tree-inj-close"
   build_native "$root/std" "$work/tree-inj-close/runtime/c" "$here/inject_probe.dawn" "$work/inj-close-bin"
   prepare_inject "$work/inj-close"

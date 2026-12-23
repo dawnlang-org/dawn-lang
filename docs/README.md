@@ -85,6 +85,8 @@ Playground 补全生成入口：[play-ui-builtins-design.md](play-ui-builtins-de
 
 原生运行时 `dawn_drop_slow` 热路径优化与无硬顶柔性 `dawn_dict` 设计：[rt-drop-slow-and-dict-flex-design.md](rt-drop-slow-and-dict-flex-design.md)。
 
+原生 C 运行时按 `Rt` 能力域四块拆分与按需编译链接设计：[runtime-c-modular-design.md](runtime-c-modular-design.md)。
+
 C 后端直接自尾调用循环化与 Perceus 槽位瘦身设计：[self-tail-call-design.md](self-tail-call-design.md)。
 
 | 文档 | 生命周期 | 说明 |

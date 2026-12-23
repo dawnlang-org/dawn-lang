@@ -289,7 +289,7 @@ run_compiler_mutant_task() { # mutation
 run_rt_mutant_task() { # mutation
   local m="$1"
   mkdir -p "$work/$m/rt" "$work/$m/task"
-  cp "$root/runtime/c/dawn_rt.c" "$root/runtime/c/dawn_rt.h" "$work/$m/rt/"
+  cp "$root/runtime/c/dawn_rt.c" "$root/runtime/c/dawn_rt.h" "$root/runtime/c/dawn_rt_internal.h" "$work/$m/rt/"
   python3 "$root/scripts/rc-contract/mutate.py" "$m" "$work/$m/rt"
   cmp -s "$root/runtime/c/dawn_rt.c" "$work/$m/rt/dawn_rt.c" && fail "$m changed nothing"
   judge "$m" "$compiler_cli" "$work/$m/rt" "$work/$m/out" "$work/$m/task/obs.txt"

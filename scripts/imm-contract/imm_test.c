@@ -22,6 +22,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <dawn_rt.c>
+#include <dawn_rt_gpu_cuda.c>
 
 #include "../rc-contract/unicode_stubs.h"
 

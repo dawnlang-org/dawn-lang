@@ -382,7 +382,7 @@ echo "== mutants =="
 build_one_mutant() { # mutation role
   local mutation="$1" role="$2" dir="$work/$1"
   mkdir -p "$dir"
-  cp "$root/runtime/c/dawn_rt.c" "$root/runtime/c/dawn_rt.h" "$dir/"
+  cp "$root/runtime/c/dawn_rt.c" "$root/runtime/c/dawn_rt.h" "$root/runtime/c/dawn_rt_internal.h" "$dir/"
   python3 "$here/mutate.py" "$mutation" "$dir"
   cmp -s "$root/runtime/c/dawn_rt.h" "$dir/dawn_rt.h" &&
     cmp -s "$root/runtime/c/dawn_rt.c" "$dir/dawn_rt.c" &&

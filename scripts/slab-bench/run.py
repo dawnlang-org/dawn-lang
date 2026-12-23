@@ -123,6 +123,12 @@ def snapshot_runtime_from_ref(ref: str, destination: Path) -> None:
     destination.mkdir(parents=True)
     for name in ("dawn_rt.c", "dawn_rt.h"):
         (destination / name).write_bytes(git_bytes(ref, f"runtime/c/{name}"))
+    opt = subprocess.run(
+        ["git", "show", f"{ref}:runtime/c/dawn_rt_internal.h"],
+        capture_output=True,
+    )
+    if opt.returncode == 0:
+        (destination / "dawn_rt_internal.h").write_bytes(opt.stdout)
 
 
 def validate_runtime_dir(source: Path, label: str) -> Path:
@@ -139,6 +145,8 @@ def snapshot_runtime_from_dir(source: Path, destination: Path, label: str) -> No
     destination.mkdir(parents=True)
     for name in ("dawn_rt.c", "dawn_rt.h"):
         shutil.copy2(source / name, destination / name)
+    if (source / "dawn_rt_internal.h").is_file():
+        shutil.copy2(source / "dawn_rt_internal.h", destination / "dawn_rt_internal.h")
 
 
 def archive_corpus(ref: str, destination: Path, build_dir: Path) -> None:
