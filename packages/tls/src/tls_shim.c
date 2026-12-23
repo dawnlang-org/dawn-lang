@@ -181,6 +181,45 @@ static dawn_adt *load_api(void) {
 
   void *cry = NULL;
   void *ssl = NULL;
+#ifdef __APPLE__
+  const char *cry_soname = "libcrypto.3.dylib";
+  const char *ssl_soname = "libssl.3.dylib";
+  const char *env_dir = getenv("DAWN_OPENSSL_DIR");
+  const char *search_dirs[4];
+  int ndirs = 0;
+  char env_lib[512];
+  if (env_dir && env_dir[0] != '\0') {
+    snprintf(env_lib, sizeof(env_lib), "%s/lib", env_dir);
+    search_dirs[ndirs++] = env_lib;
+    search_dirs[ndirs++] = env_dir;
+  }
+  search_dirs[ndirs++] = "/opt/homebrew/opt/openssl@3/lib";
+  search_dirs[ndirs++] = "/usr/local/opt/openssl@3/lib";
+  char path_buf[640];
+  for (int i = 0; i < ndirs && !cry; i++) {
+    snprintf(path_buf, sizeof(path_buf), "%s/%s", search_dirs[i], cry_soname);
+    cry = dlopen(path_buf, RTLD_NOW | RTLD_LOCAL);
+  }
+  dawn_adt *err = cry ? NULL : tls_open_shared(cry_soname, &cry);
+  if (err) {
+    g_loader_kind = "tls.no_library";
+    snprintf(g_loader_msg, sizeof(g_loader_msg), "cannot load %s", cry_soname);
+    pthread_mutex_unlock(&g_mu);
+    return err;
+  }
+  for (int i = 0; i < ndirs && !ssl; i++) {
+    snprintf(path_buf, sizeof(path_buf), "%s/%s", search_dirs[i], ssl_soname);
+    ssl = dlopen(path_buf, RTLD_NOW | RTLD_LOCAL);
+  }
+  err = ssl ? NULL : tls_open_shared(ssl_soname, &ssl);
+  if (err) {
+    dlclose(cry);
+    g_loader_kind = "tls.no_library";
+    snprintf(g_loader_msg, sizeof(g_loader_msg), "cannot load %s", ssl_soname);
+    pthread_mutex_unlock(&g_mu);
+    return err;
+  }
+#else
   dawn_adt *err = tls_open_shared("libcrypto.so.3", &cry);
   if (err) {
     g_loader_kind = "tls.no_library";
@@ -196,6 +235,7 @@ static dawn_adt *load_api(void) {
     pthread_mutex_unlock(&g_mu);
     return err;
   }
+#endif
 
 #define RESOLVE_FROM(lib, sym)                                                 \
   do {                                                                         \

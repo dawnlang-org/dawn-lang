@@ -231,7 +231,7 @@ struct dawn_domain {
   int64_t ctl_discard_depth;
 #endif
   bool ctl_dying;
-#if defined(__linux__) && !defined(__wasi__)
+#if (defined(__linux__) || defined(__APPLE__)) && !defined(__wasi__)
   dawn_net_slot *net_table;
   int32_t *net_free_stack;
   uint32_t net_cap;
@@ -282,7 +282,7 @@ _Static_assert(offsetof(dawn_domain, head.sl_head) == 0,
 
 #define DAWN_DOM() ((dawn_domain *)dawn_dom)
 
-#if defined(__linux__) && !defined(__wasi__)
+#if (defined(__linux__) || defined(__APPLE__)) && !defined(__wasi__)
 #define dawn_net_table      (DAWN_DOM()->net_table)
 #define dawn_net_free_stack (DAWN_DOM()->net_free_stack)
 #define dawn_net_cap        (DAWN_DOM()->net_cap)
