@@ -47,6 +47,7 @@ TILE_PATHS = [
 LEGACY_LEDGER = re.compile(r"^scripts/tile-gpu-diff/ledger(-[^/]*)?\.txt$")
 FAMILY_LEDGER_PREFIX = "scripts/tile-gpu-diff/ledgers/"
 DOC = re.compile(r"\.md$")
+GPU_RT_REL = "runtime/c/dawn_rt_gpu_cuda.c"
 BEGIN = "=== DAWN_RT_GPU_BEGIN ==="
 END = "=== DAWN_RT_GPU_END ==="
 GPU_NAME_RE = re.compile(r"^sm_(\d+)$")
@@ -128,13 +129,22 @@ def _wheel_lines(text: str) -> list[str]:
     )
 
 
-def _gpu_rt_slice(rev: str, repo: pathlib.Path) -> str:
+def _gpu_rt_input(rev: str, repo: pathlib.Path) -> tuple[str, str]:
+    """Return `(relpath, payload)` for the CUDA host runtime at `rev`.
+
+    Revisions after the runtime modular split carry `runtime/c/dawn_rt_gpu_cuda.c`
+    as a standalone translation unit and hash it whole; older revisions fall
+    back to the `DAWN_RT_GPU_BEGIN..END` slice inside `runtime/c/dawn_rt.c` so
+    historical comparisons stay bit-identical.
+    """
+    if GPU_RT_REL in _ls_tree(repo, rev, [GPU_RT_REL]):
+        return GPU_RT_REL, _git_show(repo, rev, GPU_RT_REL)
     rt = _git_show(repo, rev, "runtime/c/dawn_rt.c")
     if BEGIN not in rt or END not in rt:
         raise RuntimeError(
             f"runtime/c/dawn_rt.c at {rev} is missing {BEGIN} or {END}"
         )
-    return rt[rt.index(BEGIN):rt.index(END)]
+    return "runtime/c/dawn_rt.c", rt[rt.index(BEGIN):rt.index(END)]
 
 
 def _canonical_json(obj: object) -> bytes:
@@ -192,8 +202,9 @@ def shared_base_hash(
     for w in _wheel_lines(default_tc_text):
         h.update(w.encode("utf-8") + b"\n")
 
-    h.update(b"\0runtime/c/dawn_rt.c\0")
-    h.update(_gpu_rt_slice(rev, repo).encode("utf-8"))
+    rt_path, rt_payload = _gpu_rt_input(rev, repo)
+    h.update(f"\0{rt_path}\0".encode("utf-8"))
+    h.update(rt_payload.encode("utf-8"))
     return h.hexdigest()[:12]
 
 
@@ -872,8 +883,32 @@ def selftest() -> None:
         stale2 = changed_families("HEAD", "toolchain.txt", repo=repo)
         assert stale2 == ["gamma"], f"expected only ['gamma'] stale after edit, got {stale2}"
         print("PASS  selftest-9: standalone families/<k>/kernels.dawn isolates shared_base and existing families")
+        reset_base(base_rev)
 
-    print("OK: inputs.py --selftest passed (9/9 fail-closed controls)")
+        # 10. Modular GPU runtime: whole-file direct hash of runtime/c/dawn_rt_gpu_cuda.c
+        #     isolates rt_core edits, invalidates on GPU runtime edits, and fails closed
+        #     when neither dawn_rt_gpu_cuda.c nor dawn_rt.c BEGIN..END markers exist.
+        (repo / "runtime/c/dawn_rt.c").write_text("// rt_core only, no markers\n", encoding="utf-8")
+        (repo / GPU_RT_REL).write_text("int gpu_rt(void) { return 0; }\n", encoding="utf-8")
+        commit_all("split runtime/c/dawn_rt_gpu_cuda.c")
+        base_split_0 = shared_base_hash("HEAD", "toolchain.txt", repo=repo)
+        (repo / "runtime/c/dawn_rt.c").write_text("// rt_core edited\n", encoding="utf-8")
+        commit_all("edit rt_core only")
+        assert shared_base_hash("HEAD", "toolchain.txt", repo=repo) == base_split_0
+        (repo / GPU_RT_REL).write_text("int gpu_rt(void) { return 1; }\n", encoding="utf-8")
+        commit_all("edit dawn_rt_gpu_cuda.c")
+        assert shared_base_hash("HEAD", "toolchain.txt", repo=repo) != base_split_0
+        (repo / GPU_RT_REL).unlink()
+        commit_all("drop dawn_rt_gpu_cuda.c without legacy markers")
+        try:
+            shared_base_hash("HEAD", "toolchain.txt", repo=repo)
+        except RuntimeError as exc:
+            assert BEGIN in str(exc) and END in str(exc), str(exc)
+        else:
+            raise AssertionError("missing dawn_rt_gpu_cuda.c and legacy markers did not fail closed")
+        print("PASS  selftest-10: whole-file dawn_rt_gpu_cuda.c hash isolates core and preserves legacy fail-closed fallback")
+
+    print("OK: inputs.py --selftest passed (10/10 fail-closed controls)")
 
 
 def main(argv: list[str] | None = None) -> int:

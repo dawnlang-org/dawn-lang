@@ -820,7 +820,7 @@ static void *dawn_sl_realloc(void *p, size_t n) {
   }
   if (!DAWN_SL_MINE(p)) {
     if (__builtin_expect(
-            __atomic_load_n(&dawn_active_domains, __ATOMIC_RELAXED) > 1u ||
+            __atomic_load_n(&dawn_active_domains, __ATOMIC_ACQUIRE) > 1u ||
                 dawn_dom->domain_id != 0u,
             0)) {
       dawn_domain_check_foreign_free(p);
@@ -851,7 +851,7 @@ void dawn_free(void *p) {
   }
   if (p != NULL &&
       __builtin_expect(
-          __atomic_load_n(&dawn_active_domains, __ATOMIC_RELAXED) > 1u ||
+          __atomic_load_n(&dawn_active_domains, __ATOMIC_ACQUIRE) > 1u ||
               dawn_dom->domain_id != 0u,
           0)) {
     dawn_domain_check_foreign_free(p);

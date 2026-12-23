@@ -1,6 +1,6 @@
 # 原生 C 运行时按 `Rt` 能力域四块拆分与按需编译链接设计
 
-> 状态：**proposed**（Phase 1 物理四块拆分与 `dawn_rt_internal.h` 已预实现于本地分支，待全量门禁验证后转正并推进 Phase 2 按需编译链接）
+> 状态：**proposed**（Phase 1 物理四块拆分与 Phase 2 按需编译链接、ARM64 内存序加固及 `inputs.py` 直哈希收口均已实现于本地分支，待全量实测与 22 家族台账刷新窗口合入后转正）
 
 ## 1. 背景与问题
 
@@ -107,12 +107,13 @@ extern dawn_net_alloc_eventfd_fn dawn_rt_net_alloc_eventfd_hook;
 - 更新 `scripts/gen-rtsrc.py`（含 `--check`）、重生 `selfhost/src/embed/rtsrc.dawn`，同步更新 `cdriver.dawn`、`emitc.dawn`、`ctestrun.dawn`、`nmain.dawn`（Phase 1 全量编译链接 4 个运行时单元以保证 100% 行为等价）、`scripts/fp-contract-contract/run.py`、`scripts/imm-contract/*` 与 `scripts/tileir-docs/check.py`。
 - 验证所有核心脚本与全量双链自举/门禁无回归。
 
-### Phase 2：按 `Rt` 可达性按需编译链接与 GPU 摘要直哈希
+### Phase 2：按 `Rt` 可达性按需编译链接、ARM64 内存序加固与 GPU 摘要直哈希（已同步实现）
 
-- 在 `selfhost/src/check/types.dawn` 的 `Rt` 枚举新增 `RtNet`、`RtDomain`（JVM `emit.dawn` 映射回 `IO_CLASS`，保持 JVM 0 字节差异）。
-- 在 `selfhost/src/ir/reach.dawn` 的 `Live` 中汇总 `rt_units: RtUnits { net, domain, gpu }`（遇 `io_domain_chan_watch` 同时置 `net = true`）。
-- 在 `selfhost/src/nmain.dawn` 按 `rt_units` 仅编译并链接命中的运行时 `.c` 单元（原生与 `wasm32-wasi` 同步生效），并补齐纯核心程序零编译 `net`/`gpu`/`domain` 的单元与缓存隔离测试。
-- 在计划内 GPU 台账窗口中，将 `scripts/tile-gpu-diff/inputs.py` 切换为整文件哈希 `runtime/c/dawn_rt_gpu_cuda.c` 并淘汰 `DAWN_RT_GPU_BEGIN..END` 注释切片，同步更新 `scripts/tile-gpu-diff/families/core.sh` 的 `grid-y-ignored` 变异路径与 `scripts/anchor-readers.txt`。
+- 在 `runtime/c/dawn_rt.c` 将 `dawn_active_domains` 的两处跨核原子读从 `__ATOMIC_RELAXED` 提升为 `__ATOMIC_ACQUIRE`，与增减端的 `__ATOMIC_RELEASE` 严格配对，保证 ARM64 等弱内存序架构上的可见性。
+- 在 `selfhost/src/check/types.dawn` 的 `Rt` 枚举新增 `RtNet`、`RtDomain`（17 个网络/信号原语归 `RtNet`，21 个多核域/通道/SharedBytes 原语归 `RtDomain`；JVM `emit.dawn` 映射回 `IO_CLASS`，保持 JVM 0 字节差异）。
+- 在 `selfhost/src/ir/reach.dawn` 的 `Live` 中汇总 `rt_units: RtUnits { net, domain, gpu }`（遇 `io_domain_chan_watch` 同时置 `net = true`），并由 `cdriver.dawn` 通过 `c_text_with_rt` / `c_text_mapped_with_rt` / `c_test_text_with_rt` 传递给驱动与测试运行器；`ctestrun.dawn` 按 `uses_net` 条件决定是否发射 `dawn_rt_net_register();`。
+- 在 `selfhost/src/nmain.dawn` 按 `rt_units` 仅编译并链接命中的运行时 `.c` 单元（原生缓存、并行、串行与 `wasm32-wasi` 四条构建路径同步生效），纯核心程序与自举编译器自身彻底跳过 `net`/`gpu`/`domain` 三个可选单元。
+- 更新 `scripts/tile-gpu-diff/inputs.py`：目标版本存在 `runtime/c/dawn_rt_gpu_cuda.c` 时整文件直哈希该文件，旧版本自动回退读取 `dawn_rt.c` 的 `DAWN_RT_GPU_BEGIN..END` 切片（保证历史对比兼容），同步更新 `scripts/tile-gpu-diff/families/core.sh` 与 `scripts/anchor-readers.txt`（66 份三卡台账留待计划内刷新窗口统一重录）。
 - 为后续 macOS 端口预留 `runtime/c/dawn_rt_net_kqueue.c` 构建期二选一接入点。
 
 ## 6. 不做的（理由）
