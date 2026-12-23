@@ -1,0 +1,1252 @@
+# Online FP8 E4M3 (128x128 blockwise weights + 1x128 fused activation quant)
+# inference engine and BF16-vs-FP8 real-weight parity/throughput harness for
+# 60-layer Gemma-4-31B-it over unified Paged `BatchState`, `KvCachePool`, and
+# `BucketGraphSet`.
+#
+# Why dedicated fused Gemma-4 FP8 norm/GeGLU kernels live here:
+# 1. `gemma-4-31B-it` uses `hidden_size = 5376` (`5376 / 128 = 42` blocks,
+#    whose 168-byte F32 scale row stride is not 16-byte aligned for 2D TMA
+#    wide scale stores) and `Gemma4RMSNorm` (`(x * inv).to(BF16).to(F32) * g`).
+#    Using 1D `gather`/`scatter` for scales matches `Gemma4RMSNorm` bit-for-bit
+#    and guarantees `LOCAL_SIZE_BYTES == 0` for any `K % 128 == 0`.
+# 2. Fusing `Gemma4RMSNorm -> FP8` (x2/layer) and `GeGLU -> FP8` (x1/layer)
+#    eliminates 180 standalone activation quantization kernel launches per
+#    forward step across all 60 layers without modifying M5-c core modules.
+
+use std/bytes
+use std/gpu
+use std/gpu.{Gpu, GpuStream, DeviceBuffer}
+use std/int/i32.{I32}
+use std/io
+use std/map
+use std/math
+use std/narrow.{BF16, F32, F8E4M3FN, f32}
+use std/str
+use json/parser.{parse as parse_json, Reject}
+use json/render
+use json/value.{Json, JObj, JArr, JInt, JNum, JBool, JStr, error_text as json_err_text}
+use tileir/bytecode
+use tileir/dev.{
+  Dyn,
+  Fixed,
+  PadZero,
+  Tile,
+  abs,
+  add_i,
+  assume_div_by,
+  block_id,
+  broadcast,
+  coord,
+  d_range,
+  div,
+  div_i,
+  f_const,
+  full,
+  gather,
+  gt,
+  i_const,
+  idx_add,
+  idx_as_tile,
+  idx_const,
+  idx_of,
+  int_to_float,
+  load_view,
+  max,
+  min,
+  mul,
+  mul_i,
+  partition_view,
+  reduce_max,
+  reduce_sum,
+  reshape,
+  scalar,
+  scatter,
+  select,
+  sqrt,
+  store_view,
+  tanh,
+  tensor_view_dyn,
+  tile_at,
+  to,
+}
+use tileir/prog.{In, Shared, Scalar, Whole, kernel_builder, with_arg, record_entry}
+use tileops/args.{buf_arg, i32_arg, f32_arg, fe_wrap}
+use tileops/quant_linear.{build_m5c_quant_catalog}
+use tileops/registry.{OpSpec, compile_catalog}
+use runtime/tp.{tp_single}
+use runtime/weights.{
+  WeightSource,
+  open_weight_source,
+  upload_full_bf16,
+  upload_pair_bf16,
+  upload_col_parallel_concat,
+  upload_row_parallel_batched,
+  upload_vocab_shard,
+  read_bf16_scalar,
+}
+use runtime/kv.{
+  DEFAULT_PAGE_SIZE,
+  KvCachePool,
+  kv_layer_plane_stride,
+  alloc_paged_kv_pool,
+  free_kv_pool,
+}
+use runtime/state.{
+  BatchState,
+  BatchStepArgs,
+  alloc_batch_state,
+  free_batch_state,
+  read_out_tokens,
+}
+use runtime/graph.{
+  CapturedGraph,
+  is_eos_token,
+  capture_batch_graph,
+  destroy_captured_graph,
+  destroy_graph_set,
+  find_decode_graph,
+}
+use runtime/runner.{capture_lm_graph_set}
+use runtime/quant_weights.{
+  LinearWeight,
+  QuantLinearScratch,
+  alloc_quant_scratch,
+  free_quant_scratch,
+  free_linear_weight,
+  linear_weight_vram_bytes,
+  quantize_bf16_to_fp8_gpu,
+  emit_linear,
+  emit_fp8_prequantized,
+}
+use models/causal_lm.{
+  parse_model_config,
+  validate_tp,
+  model_meta,
+  op_specs,
+  kv_layouts,
+  load_weights,
+  free_weights,
+  alloc_scratch,
+  free_scratch,
+  emit_batch_step,
+}
+use models/gemma4.{Gemma4Model, Gemma4Config, Gemma4Scratch, gemma4_31b_config}
+
+## Per-layer FP8 E4M3 blockwise (`128x128`) weights for one Gemma-4 block
+## (norms and `layer_scalar` stay BF16/F32; all 4 linear projections are FP8).
+pub type Gemma4Fp8LayerWeights = {
+  is_full: Bool,
+  in_norm: DeviceBuffer[BF16],
+  post_attn_norm: DeviceBuffer[BF16],
+  pre_ff_norm: DeviceBuffer[BF16],
+  post_ff_norm: DeviceBuffer[BF16],
+  qk_norm: DeviceBuffer[BF16],
+  qkv_weight: LinearWeight,
+  o_weight: LinearWeight,
+  gate_up_weight: LinearWeight,
+  down_weight: LinearWeight,
+  layer_scalar: Float,
+}
+
+## Full single-GPU online-quantized FP8 weights for a 60-layer Gemma-4 model
+## (`embed_tokens` / tied `lm_head` and norms remain BF16; 240 linear matrices
+## are stored in FP8 E4M3 `128x128` blockwise format).
+pub type Gemma4Fp8Weights = {
+  embed_shard: DeviceBuffer[BF16],
+  layers: List[Gemma4Fp8LayerWeights],
+  final_norm: DeviceBuffer[BF16],
+  linear_vram_bytes: Int,
+  total_vram_bytes: Int,
+  load_and_quant_ms: Float,
+}
+
+## Pure planned VRAM byte breakdown comparing BF16 vs FP8 Blockwise (`128x128`)
+## for a Gemma-4 configuration (`embed` + norms kept BF16, all 240 linears FP8).
+pub type Gemma4Fp8VramPlan = {
+  bf16_linear_bytes: Int,
+  bf16_total_bytes: Int,
+  fp8_linear_bytes: Int,
+  fp8_total_bytes: Int,
+} derive Show
+
+## Compute exact planned BF16 vs FP8 Blockwise (`128x128`) weight byte totals
+## for `cfg` on `TP = 1` without requiring GPU hardware.
+pub fn gemma4_fp8_vram_plan(cfg: Gemma4Config) -> Gemma4Fp8VramPlan = {
+  let h = cfg.hidden_size
+  let ff = cfg.intermediate_size
+  let q_s = cfg.num_attention_heads * cfg.head_dim
+  let qkv_s = q_s + 2 * cfg.num_key_value_heads * cfg.head_dim
+  let q_f = cfg.num_attention_heads * cfg.global_head_dim
+  let qk_f = q_f + cfg.num_global_key_value_heads * cfg.global_head_dim
+  let embed_and_final = (cfg.vocab_size * h + h) * 2
+  let fp8_mat = (n: Int, k: Int) => n * k + (n / 128) * (k / 128) * 4
+
+  var bf_lin = 0
+  var fp_lin = 0
+  var norms_b = 0
+  for is_full in cfg.layer_is_full {
+    let d_h = if is_full { cfg.global_head_dim } else { cfg.head_dim }
+    norms_b = norms_b + (4 * h + 2 * d_h) * 2
+    if is_full {
+      bf_lin = bf_lin + (qk_f * h + h * q_f + 2 * ff * h + h * ff) * 2
+      fp_lin = fp_lin + fp8_mat(qk_f, h) + fp8_mat(h, q_f) + fp8_mat(2 * ff, h) + fp8_mat(h, ff)
+    } else {
+      bf_lin = bf_lin + (qkv_s * h + h * q_s + 2 * ff * h + h * ff) * 2
+      fp_lin = fp_lin + fp8_mat(qkv_s, h) + fp8_mat(h, q_s) + fp8_mat(2 * ff, h) + fp8_mat(h, ff)
+    }
+  }
+  Gemma4Fp8VramPlan {
+    bf16_linear_bytes = bf_lin,
+    bf16_total_bytes = embed_and_final + norms_b + bf_lin,
+    fp8_linear_bytes = fp_lin,
+    fp8_total_bytes = embed_and_final + norms_b + fp_lin,
+  }
+}
+
+## Record zero-spill fused `Gemma4RMSNorm -> FP8 E4M3 (1x128)` Tile IR kernel
+## (`grid = [num_tokens]`). Matches `Gemma4RMSNorm` BF16 normalization rounding
+## and writes scales via 1D `scatter` so any `K % 128 == 0` (including `5376`)
+## stays 100% immune to 2D TMA stride alignment constraints.
+pub fn record_g4_rmsnorm_to_fp8(name: String) -> Result[OpSpec, String] = {
+  if name == "" {
+    return Err("record_g4_rmsnorm_to_fp8 requires non-empty name")
+  }
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+        with_arg(_kb1, "gamma", In(BF16, Whole), (_kb2, gamma) =>
+            with_arg(_kb2, "out_q", Shared(F8E4M3FN), (_kb3, out_q) =>
+                with_arg(_kb3, "out_s", Shared(F32), (_kb4, out_s) =>
+                    with_arg(_kb4, "m_sc", Scalar(I32), (_kb5, _m_sc) =>
+                        with_arg(_kb5, "k_sc", Scalar(I32), (_kb6, k_sc) =>
+                            with_arg(_kb6, "eps_sc", Scalar(F32), (_kb7, eps_sc) =>
+                                record_entry(_kb7, () => {
+                                  let z = idx_const(0)
+                                  let row = block_id(0)
+                                  let row_t = idx_as_tile(row)
+                                  let k_t = assume_div_by(scalar(k_sc), 128)
+                                  let kb_t = div_i(k_t, i_const(128))
+                                  let kb_idx = idx_of(kb_t)
+                                  let row_base = broadcast(mul_i(row_t, k_t), [128])
+                                  let s_row_base = idx_of(mul_i(row_t, kb_t))
+
+                                  var sq: Tile[F32] = f_const(F32, f32(0.0))
+                                  for c in d_range(z, kb_idx) {
+                                    let kc = coord(tile_at(c, 128), [128], 0, 1)
+                                    let h = gather(x, add_i(row_base, kc)).to(F32)
+                                    sq = sq + reduce_sum(h * h, dim = 0)
+                                  }
+                                  let inv = div(f_const(F32, f32(1.0)), sqrt(div(sq, int_to_float(k_t, F32)) + scalar(eps_sc)))
+                                  let f448 = f_const(F32, f32(448.0))
+                                  let f448_v = full([128], f32(448.0))
+                                  let fn448_v = full([128], f32(0.0 - 448.0))
+                                  let fzero = f_const(F32, f32(0.0))
+                                  let fone = f_const(F32, f32(1.0))
+
+                                  for c in d_range(z, kb_idx) {
+                                    let kc = coord(tile_at(c, 128), [128], 0, 1)
+                                    let idx = add_i(row_base, kc)
+                                    let h = gather(x, idx).to(F32)
+                                    let g = gather(gamma, kc).to(F32)
+                                    let normed = (h * inv).to(BF16).to(F32)
+                                    let y = mul(normed, g)
+
+                                    let amax = reduce_max(abs(y), dim = 0)
+                                    let scale = select(gt(amax, fzero), div(amax, f448), fone)
+                                    let scaled = div(y, broadcast(scale, [128]))
+                                    let clamped = min(max(scaled, fn448_v), f448_v)
+                                    scatter(out_q, idx, clamped.to(F8E4M3FN))
+                                    scatter(out_s, coord(idx_add(s_row_base, c), [1], 0, 1), reshape(scale, [1]))
+                                  }
+                                })
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record zero-spill fused `GeGLU (gelu_pytorch_tanh) -> FP8 E4M3 (1x128)`
+## Tile IR kernel (`grid = [ff / 128, num_tokens]`). Matches `op_geglu_prefill`
+## BF16 GeLU rounding and writes scales via 1D `scatter`.
+pub fn record_g4_geglu_to_fp8(name: String) -> Result[OpSpec, String] = {
+  if name == "" {
+    return Err("record_g4_geglu_to_fp8 requires non-empty name")
+  }
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "gate_up", In(BF16, Whole), (_kb1, gate_up) =>
+        with_arg(_kb1, "out_q", Shared(F8E4M3FN), (_kb2, out_q) =>
+            with_arg(_kb2, "out_s", Shared(F32), (_kb3, out_s) =>
+                with_arg(_kb3, "seq_sc", Scalar(I32), (_kb4, seq_sc) =>
+                    with_arg(_kb4, "ff_sc", Scalar(I32), (_kb5, ff_sc) =>
+                        record_entry(_kb5, () => {
+                          let z = idx_const(0)
+                          let seq_idx = idx_of(scalar(seq_sc))
+                          let ff_t = assume_div_by(scalar(ff_sc), 128)
+                          let ff_idx = idx_of(ff_t)
+                          let two_ff = idx_add(ff_idx, ff_idx)
+                          let n_blks_t = div_i(ff_t, i_const(128))
+                          let col_blk = block_id(0)
+                          let row = block_id(1)
+
+                          let tv_g = tensor_view_dyn(gate_up, z, [Dyn(seq_idx), Dyn(ff_idx)], [Dyn(two_ff), Fixed(1)])
+                          let pv_g = partition_view(tv_g, [1, 128], [0, 1], PadZero)
+                          let tv_u = tensor_view_dyn(gate_up, ff_idx, [Dyn(seq_idx), Dyn(ff_idx)], [Dyn(two_ff), Fixed(1)])
+                          let pv_u = partition_view(tv_u, [1, 128], [0, 1], PadZero)
+                          let tv_q = tensor_view_dyn(out_q, z, [Dyn(seq_idx), Dyn(ff_idx)], [Dyn(ff_idx), Fixed(1)])
+                          let pv_q = partition_view(tv_q, [1, 128], [0, 1], PadZero)
+
+                          let g = load_view(pv_g, [row, col_blk]).to(F32)
+                          let u = load_view(pv_u, [row, col_blk]).to(F32)
+                          let inner = f_const(F32, f32(0.7978845608028654)) * (g + f_const(F32, f32(0.044715)) * g * g * g)
+                          let gelu = (f_const(F32, f32(0.5)) * g * (f_const(F32, f32(1.0)) + tanh(inner)))
+                            .to(BF16)
+                            .to(F32)
+                          let y = mul(gelu, u)
+
+                          let amax = reduce_max(abs(y), dim = 1, keepdims = true)
+                          let scale = select(gt(amax, full([1, 1], f32(0.0))), div(amax, full([1, 1], f32(448.0))), full([1, 1], f32(1.0)))
+                          let scaled = div(y, broadcast(scale, [1, 128]))
+                          let clamped = min(max(scaled, full([1, 128], f32(0.0 - 448.0))), full([1, 128], f32(448.0)))
+                          store_view(pv_q, [row, col_blk], clamped.to(F8E4M3FN))
+
+                          let s_idx = idx_add(idx_of(mul_i(idx_as_tile(row), n_blks_t)), col_blk)
+                          scatter(out_s, coord(s_idx, [1], 0, 1), reshape(scale, [1]))
+                        })
+                    )
+                )
+            )
+        )
+    )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+fn quantize_and_free_bf16_to_fp8(
+  tmp_bf16: DeviceBuffer[BF16],
+  n: Int,
+  k: Int,
+  stream: GpuStream
+) -> Result[LinearWeight, ForeignError] !Gpu !io = {
+  let res = quantize_bf16_to_fp8_gpu(tmp_bf16, None, 0, n, k, stream)
+  let _ = gpu.free(tmp_bf16)
+  res
+}
+
+## Stream all 60 layers of a real BF16 Gemma-4 checkpoint from `src` and quantize
+## all 240 linear projections online on-GPU into FP8 E4M3 (`128x128` blockwise),
+## immediately freeing each temporary BF16 tensor so peak VRAM stays bounded.
+pub fn load_gemma4_fp8_weights(
+  cfg: Gemma4Config,
+  src: WeightSource,
+  stream: GpuStream
+) -> Result[Gemma4Fp8Weights, ForeignError] !Gpu !io = {
+  let t0 = io.with_clock_real(() => io.now())
+  let h = cfg.hidden_size
+  let ff = cfg.intermediate_size
+  let q_s = cfg.num_attention_heads * cfg.head_dim
+  let qkv_s = q_s + 2 * cfg.num_key_value_heads * cfg.head_dim
+  let q_f = cfg.num_attention_heads * cfg.global_head_dim
+  let qk_f = q_f + cfg.num_global_key_value_heads * cfg.global_head_dim
+
+  let (embed_shard, eb) = upload_vocab_shard(src, "model.language_model.embed_tokens.weight", 1, 0)?
+  var total_b = eb
+  var linear_b = 0
+  var layers: List[Gemma4Fp8LayerWeights] = []
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let is_full = cfg.layer_is_full[l]
+    let p = "model.language_model.layers.${l}."
+    let (in_n, b1) = upload_full_bf16(src, p ++ "input_layernorm.weight")?
+    let (pa_n, b2) = upload_full_bf16(src, p ++ "post_attention_layernorm.weight")?
+    let (pf_n, b3) = upload_full_bf16(src, p ++ "pre_feedforward_layernorm.weight")?
+    let (pff_n, b4) = upload_full_bf16(src, p ++ "post_feedforward_layernorm.weight")?
+    let (qk_n, b5) = upload_pair_bf16(src, p ++ "self_attn.q_norm.weight", p ++ "self_attn.k_norm.weight")?
+
+    let qkv_names = if is_full {
+      [p ++ "self_attn.q_proj.weight", p ++ "self_attn.k_proj.weight"]
+    } else {
+      [p ++ "self_attn.q_proj.weight", p ++ "self_attn.k_proj.weight", p ++ "self_attn.v_proj.weight"]
+    }
+    let qkv_n = if is_full { qk_f } else { qkv_s }
+    let (qkv_tmp, _) = upload_col_parallel_concat(src, qkv_names, 1, 0)?
+    let qkv_w = quantize_and_free_bf16_to_fp8(qkv_tmp, qkv_n, h, stream)?
+
+    let o_in = if is_full { q_f } else { q_s }
+    let (o_tmp, _) = upload_row_parallel_batched(src, p ++ "self_attn.o_proj.weight", h, o_in, 1, 0)?
+    let o_w = quantize_and_free_bf16_to_fp8(o_tmp, h, o_in, stream)?
+
+    let (gu_tmp, _) = upload_col_parallel_concat(src, [p ++ "mlp.gate_proj.weight", p ++ "mlp.up_proj.weight"], 1, 0)?
+    let gu_w = quantize_and_free_bf16_to_fp8(gu_tmp, 2 * ff, h, stream)?
+
+    let (d_tmp, _) = upload_row_parallel_batched(src, p ++ "mlp.down_proj.weight", h, ff, 1, 0)?
+    let d_w = quantize_and_free_bf16_to_fp8(d_tmp, h, ff, stream)?
+
+    let ls_val = match io.with_fs_real(() => read_bf16_scalar(src, p ++ "layer_scalar")) {
+      Ok(v) -> v
+      Err(e) -> return Err(fe_wrap("gemma4_fp8.layer_scalar", e))
+    }
+    let l_lin =
+      linear_weight_vram_bytes(qkv_w) +
+      linear_weight_vram_bytes(o_w) +
+      linear_weight_vram_bytes(gu_w) +
+      linear_weight_vram_bytes(d_w)
+    linear_b = linear_b + l_lin
+    total_b = total_b + b1 + b2 + b3 + b4 + b5 + l_lin
+    layers = layers ++ [Gemma4Fp8LayerWeights {
+      is_full = is_full,
+      in_norm = in_n,
+      post_attn_norm = pa_n,
+      pre_ff_norm = pf_n,
+      post_ff_norm = pff_n,
+      qk_norm = qk_n,
+      qkv_weight = qkv_w,
+      o_weight = o_w,
+      gate_up_weight = gu_w,
+      down_weight = d_w,
+      layer_scalar = ls_val,
+    }]
+    l = l + 1
+  }
+  let (fnorm, fb) = upload_full_bf16(src, "model.language_model.norm.weight")?
+  total_b = total_b + fb
+  let t1 = io.with_clock_real(() => io.now())
+  Ok(Gemma4Fp8Weights {
+    embed_shard = embed_shard,
+    layers = layers,
+    final_norm = fnorm,
+    linear_vram_bytes = linear_b,
+    total_vram_bytes = total_b,
+    load_and_quant_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0,
+  })
+}
+
+## Free all GPU buffers owned by `w`.
+pub fn free_gemma4_fp8_weights(w: Gemma4Fp8Weights) -> Unit !Gpu = {
+  let _ = gpu.free(w.embed_shard)
+  let _ = gpu.free(w.final_norm)
+  for ld in w.layers {
+    let _ = gpu.free(ld.in_norm)
+    let _ = gpu.free(ld.post_attn_norm)
+    let _ = gpu.free(ld.pre_ff_norm)
+    let _ = gpu.free(ld.post_ff_norm)
+    let _ = gpu.free(ld.qk_norm)
+    free_linear_weight(ld.qkv_weight)
+    free_linear_weight(ld.o_weight)
+    free_linear_weight(ld.gate_up_weight)
+    free_linear_weight(ld.down_weight)
+  }
+}
+
+## Emit one unified Paged `B = 1` Gemma-4 FP8 Blockwise forward step (`Prefill`
+## or `Decode`) on the active stream using fused `op_g4_rmsnorm_to_fp8_1x128`
+## and `op_g4_geglu_to_fp8_1x128` (eliminating 180 activation quant launches).
+pub fn emit_gemma4_fp8_step(
+  cfg: Gemma4Config,
+  w: Gemma4Fp8Weights,
+  sc: Gemma4Scratch,
+  qsc: QuantLinearScratch,
+  kv: KvCachePool,
+  st: BatchState,
+  args: BatchStepArgs
+) -> Result[Unit, ForeignError] !Gpu = {
+  let t_n = args.num_tokens
+  let s_n = args.num_seqs
+  let h = cfg.hidden_size
+  let hq = cfg.num_attention_heads
+  let hkv_s = cfg.num_key_value_heads
+  let hkv_f = cfg.num_global_key_value_heads
+  let ff = cfg.intermediate_size
+  let v = cfg.vocab_size
+  let esc = f32_arg(math.sqrt(to_float(h)))
+  let eps = f32_arg(cfg.rms_norm_eps)
+  let mb_arg = i32_arg(st.max_blocks_per_seq)
+
+  gpu.launch("op_g4_embed_vp", t_n, [buf_arg(w.embed_shard), buf_arg(st.input_ids), buf_arg(sc.h0), i32_arg(0), i32_arg(v), esc], gy = h / 128)?
+
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let ld = w.layers[l]
+    let kvb = kv.buffers[l]
+    let ps_arg = i32_arg(kv_layer_plane_stride(kv.layouts[l]))
+
+    gpu.launch("op_g4_rmsnorm_to_fp8_1x128", t_n, [buf_arg(sc.h0), buf_arg(ld.in_norm), buf_arg(qsc.a_fp8), buf_arg(qsc.a_scales), i32_arg(t_n), i32_arg(h), eps])?
+    emit_fp8_prequantized(ld.qkv_weight, sc.qkv_lin, None, qsc, t_n)?
+
+    if ld.is_full {
+      gpu.launch(
+        "op_g4_rope_full_paged",
+        t_n,
+        [buf_arg(sc.qkv_lin), buf_arg(ld.qk_norm), buf_arg(sc.cos_sin_full), buf_arg(st.positions), buf_arg(st.slot_mapping), buf_arg(sc.q_rot), buf_arg(kvb), ps_arg],
+        gy = hq + hkv_f
+      )?
+      if args.is_decode_only {
+        gpu.launch(
+          "op_g4_attn_decode_d512",
+          hq,
+          [buf_arg(sc.q_rot), buf_arg(kvb), buf_arg(st.block_tables), buf_arg(st.context_lens), buf_arg(sc.attn_out), mb_arg, ps_arg],
+          gy = s_n
+        )?
+      } else {
+        gpu.launch(
+          "op_g4_attn_chunked_d512",
+          args.max_q_len,
+          [buf_arg(sc.q_rot), buf_arg(kvb), buf_arg(st.block_tables), buf_arg(st.query_start_loc), buf_arg(st.context_lens), buf_arg(sc.attn_out), mb_arg, ps_arg],
+          gy = s_n * hq
+        )?
+      }
+    } else {
+      gpu.launch(
+        "op_g4_rope_sliding_paged",
+        t_n,
+        [buf_arg(sc.qkv_lin), buf_arg(ld.qk_norm), buf_arg(sc.cos_sin_sliding), buf_arg(st.positions), buf_arg(st.slot_mapping), buf_arg(sc.q_rot), buf_arg(kvb), ps_arg],
+        gy = hq + hkv_s
+      )?
+      if args.is_decode_only {
+        gpu.launch(
+          "op_g4_attn_decode_d256",
+          hq,
+          [buf_arg(sc.q_rot), buf_arg(kvb), buf_arg(st.block_tables), buf_arg(st.context_lens), buf_arg(sc.attn_out), mb_arg, ps_arg],
+          gy = s_n
+        )?
+      } else {
+        gpu.launch(
+          "op_g4_attn_chunked_d256",
+          args.max_q_len,
+          [buf_arg(sc.q_rot), buf_arg(kvb), buf_arg(st.block_tables), buf_arg(st.query_start_loc), buf_arg(st.context_lens), buf_arg(sc.attn_out), mb_arg, ps_arg],
+          gy = s_n * hq
+        )?
+      }
+    }
+
+    emit_linear(ld.o_weight, sc.attn_out, sc.proj_out, None, qsc, t_n)?
+    gpu.launch("op_g4_post_norm_res_scale", t_n, [buf_arg(sc.proj_out), buf_arg(sc.h0), buf_arg(ld.post_attn_norm), buf_arg(sc.h1), eps, f32_arg(1.0)])?
+
+    gpu.launch("op_g4_rmsnorm_to_fp8_1x128", t_n, [buf_arg(sc.h1), buf_arg(ld.pre_ff_norm), buf_arg(qsc.a_fp8), buf_arg(qsc.a_scales), i32_arg(t_n), i32_arg(h), eps])?
+    emit_fp8_prequantized(ld.gate_up_weight, sc.gate_up, None, qsc, t_n)?
+    gpu.launch("op_g4_geglu_to_fp8_1x128", ff / 128, [buf_arg(sc.gate_up), buf_arg(qsc.a_fp8), buf_arg(qsc.a_scales), i32_arg(t_n), i32_arg(ff)], gy = t_n)?
+    emit_fp8_prequantized(ld.down_weight, sc.proj_out, None, qsc, t_n)?
+
+    gpu.launch("op_g4_post_norm_res_scale", t_n, [buf_arg(sc.proj_out), buf_arg(sc.h1), buf_arg(ld.post_ff_norm), buf_arg(sc.h0), eps, f32_arg(ld.layer_scalar)])?
+    l = l + 1
+  }
+
+  gpu.launch("op_g4_rmsnorm", t_n, [buf_arg(sc.h0), buf_arg(w.final_norm), buf_arg(sc.norm), eps])?
+  if t_n == 1 && args.is_decode_only {
+    gpu.launch("op_g4_lm_head_softcap", v / 4, [buf_arg(sc.norm), buf_arg(w.embed_shard), buf_arg(st.logits_full), i32_arg(v), i32_arg(h), i32_arg(0)])?
+  } else {
+    gpu.launch("op_g4_gather_rows", 1, [buf_arg(sc.norm), buf_arg(st.logits_indices), buf_arg(sc.lm_in), i32_arg(1)], gy = h / 128)?
+    gpu.launch("op_g4_lm_head_softcap", v / 4, [buf_arg(sc.lm_in), buf_arg(w.embed_shard), buf_arg(st.logits_full), i32_arg(v), i32_arg(h), i32_arg(0)])?
+  }
+  gpu.launch("op_argmax_part", st.n_argmax_parts, [buf_arg(st.logits_full), buf_arg(st.part_vals), buf_arg(st.part_idxs), i32_arg(v), i32_arg(v), i32_arg(1)], gy = 1)?
+  gpu.launch("op_argmax_final", 1, [buf_arg(st.part_vals), buf_arg(st.part_idxs), buf_arg(st.out_toks), i32_arg(st.n_argmax_parts)], gy = 1)
+}
+
+fn g4fp8_linear_block_table(max_blocks: Int) -> List[Int] = {
+  var out: List[Int] = []
+  var i = 0
+  while i < max_blocks {
+    out = out ++ [i]
+    i = i + 1
+  }
+  out
+}
+
+fn g4fp8_upload_prefill_meta(st: BatchState, prompt_ids: List[Int]) -> Result[Unit, ForeignError] !io = {
+  let t = len(prompt_ids)
+  var pos: List[Int] = []
+  var i = 0
+  while i < t {
+    pos = pos ++ [i]
+    i = i + 1
+  }
+  gpu.copy_bytes_from_host(st.input_ids, 0, bytes.pack_ints(prompt_ids, 4))?
+  gpu.copy_bytes_from_host(st.positions, 0, bytes.pack_ints(pos, 4))?
+  gpu.copy_bytes_from_host(st.slot_mapping, 0, bytes.pack_ints(pos, 4))?
+  gpu.copy_bytes_from_host(st.block_tables, 0, bytes.pack_ints(g4fp8_linear_block_table(st.max_blocks_per_seq), 4))?
+  gpu.copy_bytes_from_host(st.context_lens, 0, bytes.pack_ints([t], 4))?
+  gpu.copy_bytes_from_host(st.query_start_loc, 0, bytes.pack_ints([0, t], 4))?
+  gpu.copy_bytes_from_host(st.logits_indices, 0, bytes.pack_ints([t - 1], 4))
+}
+
+fn g4fp8_upload_decode_step(st: BatchState, tok_id: Int, pos: Int) -> Result[Unit, ForeignError] !io = {
+  gpu.copy_bytes_from_host(st.input_ids, 0, bytes.pack_ints([tok_id], 4))?
+  gpu.copy_bytes_from_host(st.positions, 0, bytes.pack_ints([pos], 4))?
+  gpu.copy_bytes_from_host(st.slot_mapping, 0, bytes.pack_ints([pos], 4))?
+  gpu.copy_bytes_from_host(st.context_lens, 0, bytes.pack_ints([pos + 1], 4))
+}
+
+fn g4fp8_synth_ids(n: Int) -> List[Int] = {
+  var xs: List[Int] = []
+  var i = 0
+  while i < n {
+    xs = xs ++ [200 + (i * 131) % 20000]
+    i = i + 1
+  }
+  xs
+}
+
+fn g4fp8_hex_digit(b: Int) -> Int =
+  if b >= 48 && b <= 57 {
+    b - 48
+  } else if b >= 65 && b <= 70 {
+    b - 55
+  } else if b >= 97 && b <= 102 {
+    b - 87
+  } else {
+    -1
+  }
+
+fn g4fp8_parse_byte_token(bs: Bytes) -> Option[Int] =
+  if len(bs) == 6 && bytes.at(bs, 0) == 60 && bytes.at(bs, 1) == 48 && bytes.at(bs, 2) == 120 && bytes.at(bs, 5) == 62 {
+    let hi = g4fp8_hex_digit(bytes.at(bs, 3))
+    let lo = g4fp8_hex_digit(bytes.at(bs, 4))
+    if hi >= 0 && lo >= 0 { Some(hi * 16 + lo) } else { None }
+  } else {
+    None
+  }
+
+fn g4fp8_load_vocab_decoder(path: String) -> Result[Map[Int, String], String] !io = {
+  let raw = match io.with_fs_real(() => io.read_file(path)) {
+    Ok(s) -> s
+    Err(e) -> return Err("read tokenizer.json: " ++ e.message)
+  }
+  let doc = match parse_json(raw, Reject) {
+    Ok(v) -> v
+    Err(e) -> return Err("parse tokenizer.json: " ++ json_err_text(e))
+  }
+  let root = match doc {
+    JObj(m) -> m
+    _ -> return Err("tokenizer.json root is not an object")
+  }
+  var vocab: Map[Int, String] = map.empty()
+  match map.get(root, "model") {
+    Some(JObj(mm)) ->
+      match map.get(mm, "vocab") {
+        Some(JObj(vm)) -> {
+          for pair in map.entries(vm) {
+            let (piece, jid) = pair
+            match jid {
+              JInt(tid) -> { vocab = map.insert(vocab, tid, piece) }
+              _ -> ()
+            }
+          }
+        }
+        _ -> return Err("tokenizer.json missing model.vocab object")
+      }
+    _ -> return Err("tokenizer.json missing model object")
+  }
+  match map.get(root, "added_tokens") {
+    Some(JArr(arr)) -> {
+      for item in arr {
+        match item {
+          JObj(am) -> {
+            let tid_opt = match map.get(am, "id") {
+              Some(JInt(v)) -> Some(v)
+              _ -> None
+            }
+            let content_opt = match map.get(am, "content") {
+              Some(JStr(s)) -> Some(s)
+              _ -> None
+            }
+            let is_spec = match map.get(am, "special") {
+              Some(JBool(b)) -> b
+              _ -> false
+            }
+            match (tid_opt, content_opt) {
+              (Some(tid), Some(content)) ->
+                if is_spec {
+                  vocab = map.remove(vocab, tid)
+                } else {
+                  vocab = map.insert(vocab, tid, content)
+                }
+              _ -> ()
+            }
+          }
+          _ -> ()
+        }
+      }
+    }
+    _ -> ()
+  }
+  Ok(vocab)
+}
+
+fn g4fp8_decode_text(vocab: Map[Int, String], ids: List[Int]) -> String = {
+  var buf = bytes.buf()
+  for tid in ids {
+    match map.get(vocab, tid) {
+      Some(piece) -> {
+        let bs = bytes.utf8(piece)
+        match g4fp8_parse_byte_token(bs) {
+          Some(bv) -> { buf = bytes.put(buf, bv) }
+          None -> {
+            let n = len(bs)
+            var i = 0
+            while i < n {
+              if i + 2 < n && bytes.at(bs, i) == 0xE2 && bytes.at(bs, i + 1) == 0x96 && bytes.at(bs, i + 2) == 0x81 {
+                buf = bytes.put(buf, 0x20)
+                i = i + 3
+              } else {
+                buf = bytes.put(buf, bytes.at(bs, i))
+                i = i + 1
+              }
+            }
+          }
+        }
+      }
+      None -> ()
+    }
+  }
+  bytes.decode_utf8_lossy(bytes.freeze(buf))
+}
+
+fn g4fp8_int_arr(xs: List[Int]) -> Json = {
+  var arr: List[Json] = []
+  for x in xs { arr = arr ++ [JInt(x)] }
+  JArr(arr)
+}
+
+fn g4fp8_top5_indices(xs: List[Float]) -> List[Int] = {
+  let n = len(xs)
+  var i0 = 0
+  var i1 = 0
+  var i2 = 0
+  var i3 = 0
+  var i4 = 0
+  var v0 = -1.0e30
+  var v1 = -1.0e30
+  var v2 = -1.0e30
+  var v3 = -1.0e30
+  var v4 = -1.0e30
+  var i = 0
+  while i < n {
+    let x = xs[i]
+    if x > v0 {
+      v4 = v3
+      i4 = i3
+      v3 = v2
+      i3 = i2
+      v2 = v1
+      i2 = i1
+      v1 = v0
+      i1 = i0
+      v0 = x
+      i0 = i
+    } else if x > v1 {
+      v4 = v3
+      i4 = i3
+      v3 = v2
+      i3 = i2
+      v2 = v1
+      i2 = i1
+      v1 = x
+      i1 = i
+    } else if x > v2 {
+      v4 = v3
+      i4 = i3
+      v3 = v2
+      i3 = i2
+      v2 = x
+      i2 = i
+    } else if x > v3 {
+      v4 = v3
+      i4 = i3
+      v3 = x
+      i3 = i
+    } else if x > v4 {
+      v4 = x
+      i4 = i
+    }
+    i = i + 1
+  }
+  [i0, i1, i2, i3, i4]
+}
+
+fn g4fp8_list_contains(xs: List[Int], v: Int) -> Bool = {
+  for x in xs {
+    if x == v { return true }
+  }
+  false
+}
+
+fn g4fp8_logits_parity(got: List[Float], ref_l: List[Float]) -> (Float, Float, Bool, Bool, Int) = {
+  let n = len(ref_l)
+  var dot = 0.0
+  var ng = 0.0
+  var nr = 0.0
+  var mxa = 0.0
+  var i = 0
+  while i < n {
+    let a = got[i]
+    let b = ref_l[i]
+    dot = dot + a * b
+    ng = ng + a * a
+    nr = nr + b * b
+    let d = math.abs(a - b)
+    if d > mxa { mxa = d }
+    i = i + 1
+  }
+  let den = math.sqrt(ng) * math.sqrt(nr)
+  let cos_sim = if den > 0.0 { dot / den } else { 0.0 }
+  let r_top5 = g4fp8_top5_indices(ref_l)
+  let g_top5 = g4fp8_top5_indices(got)
+  let top1_match = g_top5[0] == r_top5[0]
+  let top1_in_top5 = g4fp8_list_contains(r_top5, g_top5[0])
+  var ov = 0
+  for idx in g_top5 {
+    if g4fp8_list_contains(r_top5, idx) { ov = ov + 1 }
+  }
+  (cos_sim, mxa, top1_match, top1_in_top5, ov)
+}
+
+fn g4fp8_prefix_and_total_match(a: List[Int], b: List[Int]) -> (Int, Int) = {
+  let n = if len(a) < len(b) { len(a) } else { len(b) }
+  var pref = 0
+  var open = true
+  var tot = 0
+  var i = 0
+  while i < n {
+    if a[i] == b[i] {
+      tot = tot + 1
+      if open { pref = pref + 1 }
+    } else {
+      open = false
+    }
+    i = i + 1
+  }
+  (pref, tot)
+}
+
+type G4Fp8PromptSpec = {
+  tag: String,
+  ids: List[Int],
+}
+
+type G4Fp8PromptResult = {
+  tag: String,
+  prompt_len: Int,
+  first_token: Int,
+  logits: List[Float],
+  tokens: List[Int],
+  text: String,
+  has_fffd: Bool,
+}
+
+fn g4fp8_replay_graph(
+  st: BatchState,
+  cg: CapturedGraph,
+  stream: GpuStream,
+  first_tok: Int,
+  start_pos: Int,
+  max_steps: Int,
+  eos_ids: List[Int]
+) -> Result[(List[Int], Float, Float), ForeignError] !Gpu !io = {
+  gpu.copy_bytes_from_host(st.block_tables, 0, bytes.pack_ints(g4fp8_linear_block_table(st.max_blocks_per_seq), 4))?
+  gpu.sync()?
+  let ev0 = gpu.event_create()?
+  let ev1 = gpu.event_create()?
+  let t0 = io.with_clock_real(() => io.now())
+  var cur_tok = first_tok
+  var cur_pos = start_pos
+  var toks: List[Int] = []
+  var gpu_ms = 0.0
+  var step = 0
+  while step < max_steps {
+    g4fp8_upload_decode_step(st, cur_tok, cur_pos)?
+    gpu.event_record_on(ev0, stream)?
+    gpu.graph_launch(cg.graph, stream)?
+    gpu.event_record_on(ev1, stream)?
+    gpu.stream_sync(stream)?
+    gpu_ms = gpu_ms + gpu.event_elapsed_ms(ev0, ev1)?
+    let out = read_out_tokens(st, 1)?
+    let nxt = out[0]
+    toks = toks ++ [nxt]
+    cur_tok = nxt
+    cur_pos = cur_pos + 1
+    step = step + 1
+    if is_eos_token(nxt, eos_ids) {
+      step = max_steps
+    }
+  }
+  let t1 = io.with_clock_real(() => io.now())
+  let _ = gpu.event_destroy(ev0)
+  let _ = gpu.event_destroy(ev1)
+  let host_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0
+  let n_done = len(toks)
+  let host_tok_s = if host_ms > 0.0 { to_float(n_done) * 1000.0 / host_ms } else { 0.0 }
+  let gpu_tok_s = if gpu_ms > 0.0 { to_float(n_done) * 1000.0 / gpu_ms } else { 0.0 }
+  Ok((toks, host_tok_s, gpu_tok_s))
+}
+
+fn g4fp8_run_prefill_fn(
+  st: BatchState,
+  stream: GpuStream,
+  prompt_ids: List[Int],
+  emit_fn: fn(BatchStepArgs) -> Result[Unit, ForeignError] !Gpu !io
+) -> Result[(Int, Float), ForeignError] !Gpu !io = {
+  let seq_len = len(prompt_ids)
+  let args = BatchStepArgs {
+    num_tokens = seq_len,
+    num_seqs = 1,
+    num_logits = 1,
+    is_decode_only = false,
+    max_q_len = seq_len,
+  }
+  g4fp8_upload_prefill_meta(st, prompt_ids)?
+  gpu.sync()?
+  let ev0 = gpu.event_create()?
+  let ev1 = gpu.event_create()?
+  let r: Result[Result[Unit, ForeignError], ForeignError] =
+    gpu.with_active_stream(stream, () => {
+      gpu.event_record_on(ev0, stream)?
+      emit_fn(args)?
+      gpu.event_record_on(ev1, stream)?
+      Ok(())
+    })
+  match r {
+    Ok(Ok(_)) -> ()
+    Ok(Err(e)) -> {
+      let _ = gpu.event_destroy(ev0)
+      let _ = gpu.event_destroy(ev1)
+      return Err(e)
+    }
+    Err(e) -> {
+      let _ = gpu.event_destroy(ev0)
+      let _ = gpu.event_destroy(ev1)
+      return Err(e)
+    }
+  }
+  gpu.stream_sync(stream)?
+  let gpu_ms = gpu.event_elapsed_ms(ev0, ev1)?
+  let _ = gpu.event_destroy(ev0)
+  let _ = gpu.event_destroy(ev1)
+  let toks = read_out_tokens(st, 1)?
+  Ok((toks[0], gpu_ms))
+}
+
+fn g4fp8_verify_on_stream(
+  cfg: Gemma4Config,
+  src: WeightSource,
+  vocab: Map[Int, String],
+  prompts: List[G4Fp8PromptSpec],
+  include_bf16: Bool,
+  dev: gpu.DeviceInfo,
+  arch: String,
+  model_dir: String,
+  spec_count: Int,
+  nonzero_local: Int,
+  max_local: Int,
+  compile_ms: Float,
+  stream: GpuStream
+) -> Result[String, ForeignError] !Gpu !io = {
+  let tp = tp_single(stream)
+  let page_size = DEFAULT_PAGE_SIZE
+  let max_seq = 1024
+  let num_pages = 64
+  let max_pos = 4096
+  let eos_ids = model_meta(Gemma4Model, cfg, "gemma-4-31B-it").eos_token_ids
+  let vplan = gemma4_fp8_vram_plan(cfg)
+
+  let sc = alloc_scratch(Gemma4Model, cfg, tp, max_seq, 1, max_pos)?
+  let kv = alloc_paged_kv_pool(kv_layouts(Gemma4Model, cfg, 1, page_size, num_pages))?
+  let st = alloc_batch_state(cfg.vocab_size, 1, max_batched_tokens = max_seq, max_seqs = 1, max_blocks_per_seq = num_pages)?
+  let qsc = alloc_quant_scratch(max_seq, cfg.intermediate_size, 64, 1)?
+
+  var bf16_json: Option[Json] = None
+  var bf16_prompt_res: List[G4Fp8PromptResult] = []
+  var bf16_linear_bytes = vplan.bf16_linear_bytes
+  var bf16_total_bytes = vplan.bf16_total_bytes
+  var bf16_dec_gpu_tok_s = 0.0
+  var bf16_pf128_ms = 0.0
+  var bf16_pf512_ms = 0.0
+  var bf16_pf1024_ms = 0.0
+
+  if include_bf16 {
+    let w_bf = load_weights(Gemma4Model, cfg, src, tp)?
+    bf16_total_bytes = w_bf.total_bytes
+    let bf_emit: fn(BatchStepArgs) -> Result[Unit, ForeignError] !Gpu !io = args => {
+      let _ = emit_batch_step(Gemma4Model, cfg, w_bf, sc, kv, st, tp, args, [])?
+      Ok(())
+    }
+    let _ = g4fp8_run_prefill_fn(st, stream, g4fp8_synth_ids(16), bf_emit)?
+    let gset_bf = capture_lm_graph_set(Gemma4Model, cfg, w_bf, sc, kv, st, tp, [1])?
+    let cg_bf = match find_decode_graph(gset_bf, 1) {
+      Some(g) -> g
+      None -> return Err(fe_wrap("gemma4_fp8.graph", "missing B=1 BF16 graph"))
+    }
+    let (_, p128) = g4fp8_run_prefill_fn(st, stream, g4fp8_synth_ids(128), bf_emit)?
+    let (_, p512) = g4fp8_run_prefill_fn(st, stream, g4fp8_synth_ids(512), bf_emit)?
+    let (_, p1024) = g4fp8_run_prefill_fn(st, stream, g4fp8_synth_ids(1024), bf_emit)?
+    bf16_pf128_ms = p128
+    bf16_pf512_ms = p512
+    bf16_pf1024_ms = p1024
+
+    let (d0, _) = g4fp8_run_prefill_fn(st, stream, g4fp8_synth_ids(32), bf_emit)?
+    let (_, dec_host_ts, dec_gpu_ts) = g4fp8_replay_graph(st, cg_bf, stream, d0, 32, 64, [])?
+    bf16_dec_gpu_tok_s = dec_gpu_ts
+
+    var p_jsons: List[Json] = []
+    for ps in prompts {
+      let (t0, _) = g4fp8_run_prefill_fn(st, stream, ps.ids, bf_emit)?
+      let lraw = gpu.copy_bytes_to_host(st.logits_full, 0, cfg.vocab_size * 4)?
+      let lfs = bytes.unpack_floats(lraw, 4)
+      let (gen_tail, _, _) = g4fp8_replay_graph(st, cg_bf, stream, t0, len(ps.ids), 47, eos_ids)?
+      let full_gen = [t0] ++ gen_tail
+      let txt = g4fp8_decode_text(vocab, full_gen)
+      let fffd = str.contains(txt, "\u{FFFD}")
+      bf16_prompt_res = bf16_prompt_res ++ [G4Fp8PromptResult {
+        tag = ps.tag,
+        prompt_len = len(ps.ids),
+        first_token = t0,
+        logits = lfs,
+        tokens = full_gen,
+        text = txt,
+        has_fffd = fffd,
+      }]
+      var pm: Map[String, Json] = map.empty()
+      pm = map.insert(pm, "tag", JStr(ps.tag))
+      pm = map.insert(pm, "prompt_len", JInt(len(ps.ids)))
+      pm = map.insert(pm, "tokens", g4fp8_int_arr(full_gen))
+      pm = map.insert(pm, "text", JStr(txt))
+      pm = map.insert(pm, "has_fffd", JBool(fffd))
+      p_jsons = p_jsons ++ [JObj(pm)]
+    }
+
+    var bm: Map[String, Json] = map.empty()
+    bm = map.insert(bm, "upload_ms", JNum(w_bf.upload_ms))
+    bm = map.insert(bm, "linear_vram_bytes", JInt(bf16_linear_bytes))
+    bm = map.insert(bm, "total_vram_bytes", JInt(w_bf.total_bytes))
+    bm = map.insert(bm, "graph_node_count", JInt(cg_bf.node_count))
+    bm = map.insert(bm, "graph_capture_ms", JNum(cg_bf.capture_ms))
+    bm = map.insert(bm, "prefill_128_ms", JNum(p128))
+    bm = map.insert(bm, "prefill_128_tok_s", JNum(128.0 * 1000.0 / p128))
+    bm = map.insert(bm, "prefill_512_ms", JNum(p512))
+    bm = map.insert(bm, "prefill_512_tok_s", JNum(512.0 * 1000.0 / p512))
+    bm = map.insert(bm, "prefill_1024_ms", JNum(p1024))
+    bm = map.insert(bm, "prefill_1024_tok_s", JNum(1024.0 * 1000.0 / p1024))
+    bm = map.insert(bm, "decode_64_host_tok_s", JNum(dec_host_ts))
+    bm = map.insert(bm, "decode_64_gpu_tok_s", JNum(dec_gpu_ts))
+    bm = map.insert(bm, "decode_eff_bw_gbs", JNum(to_float(w_bf.total_bytes) * dec_gpu_ts / 1.0e9))
+    bm = map.insert(bm, "prompts", JArr(p_jsons))
+    bf16_json = Some(JObj(bm))
+
+    destroy_graph_set(gset_bf)
+    free_weights(Gemma4Model, w_bf)
+  }
+
+  # Stage 2: Online streaming FP8 Blockwise (128x128) load + fused 1x128 inference
+  let w_fp8 = load_gemma4_fp8_weights(cfg, src, stream)?
+  let fp8_emit: fn(BatchStepArgs) -> Result[Unit, ForeignError] !Gpu !io = args =>
+    emit_gemma4_fp8_step(cfg, w_fp8, sc, qsc, kv, st, args)
+
+  let _ = g4fp8_run_prefill_fn(st, stream, g4fp8_synth_ids(16), fp8_emit)?
+  let dec_args = BatchStepArgs { num_tokens = 1, num_seqs = 1, num_logits = 1, is_decode_only = true, max_q_len = 1 }
+  let cg_fp8 = capture_batch_graph(st, stream, 1, dec_args, 5 + 12 * cfg.num_hidden_layers, () =>
+      emit_gemma4_fp8_step(cfg, w_fp8, sc, qsc, kv, st, dec_args)
+  )?
+
+  let (_, f128) = g4fp8_run_prefill_fn(st, stream, g4fp8_synth_ids(128), fp8_emit)?
+  let (_, f512) = g4fp8_run_prefill_fn(st, stream, g4fp8_synth_ids(512), fp8_emit)?
+  let (_, f1024) = g4fp8_run_prefill_fn(st, stream, g4fp8_synth_ids(1024), fp8_emit)?
+
+  let (fd0, _) = g4fp8_run_prefill_fn(st, stream, g4fp8_synth_ids(32), fp8_emit)?
+  let (f_toks1, fdec_host_ts, fdec_gpu_ts) = g4fp8_replay_graph(st, cg_fp8, stream, fd0, 32, 64, [])?
+  let (fd1, _) = g4fp8_run_prefill_fn(st, stream, g4fp8_synth_ids(32), fp8_emit)?
+  let (f_toks2, _, _) = g4fp8_replay_graph(st, cg_fp8, stream, fd1, 32, 64, [])?
+
+  var fp8_p_jsons: List[Json] = []
+  var pi = 0
+  while pi < len(prompts) {
+    let ps = prompts[pi]
+    let (t0, _) = g4fp8_run_prefill_fn(st, stream, ps.ids, fp8_emit)?
+    let lraw = gpu.copy_bytes_to_host(st.logits_full, 0, cfg.vocab_size * 4)?
+    let lfs = bytes.unpack_floats(lraw, 4)
+    let (gen_tail, _, _) = g4fp8_replay_graph(st, cg_fp8, stream, t0, len(ps.ids), 47, eos_ids)?
+    let full_gen = [t0] ++ gen_tail
+    let txt = g4fp8_decode_text(vocab, full_gen)
+    let fffd = str.contains(txt, "\u{FFFD}")
+
+    var pm: Map[String, Json] = map.empty()
+    pm = map.insert(pm, "tag", JStr(ps.tag))
+    pm = map.insert(pm, "prompt_len", JInt(len(ps.ids)))
+    pm = map.insert(pm, "tokens", g4fp8_int_arr(full_gen))
+    pm = map.insert(pm, "text", JStr(txt))
+    pm = map.insert(pm, "has_fffd", JBool(fffd))
+    if include_bf16 && pi < len(bf16_prompt_res) {
+      let bref = bf16_prompt_res[pi]
+      let (cs, mxa, t1m, t1in5, t5ov) = g4fp8_logits_parity(lfs, bref.logits)
+      let (pref_m, tot_m) = g4fp8_prefix_and_total_match(full_gen, bref.tokens)
+      pm = map.insert(pm, "logits_cos_sim", JNum(cs))
+      pm = map.insert(pm, "logits_max_abs", JNum(mxa))
+      pm = map.insert(pm, "top1_match", JBool(t1m))
+      pm = map.insert(pm, "top1_in_ref_top5", JBool(t1in5))
+      pm = map.insert(pm, "top5_overlap", JInt(t5ov))
+      pm = map.insert(pm, "token_prefix_match", JInt(pref_m))
+      pm = map.insert(pm, "token_total_match", JInt(tot_m))
+      pm = map.insert(pm, "ref_token_count", JInt(len(bref.tokens)))
+    }
+    fp8_p_jsons = fp8_p_jsons ++ [JObj(pm)]
+    pi = pi + 1
+  }
+
+  var fm: Map[String, Json] = map.empty()
+  fm = map.insert(fm, "load_and_quant_ms", JNum(w_fp8.load_and_quant_ms))
+  fm = map.insert(fm, "linear_vram_bytes", JInt(w_fp8.linear_vram_bytes))
+  fm = map.insert(fm, "linear_vram_reduction", JNum(to_float(bf16_linear_bytes) / to_float(w_fp8.linear_vram_bytes)))
+  fm = map.insert(fm, "total_vram_bytes", JInt(w_fp8.total_vram_bytes))
+  fm = map.insert(fm, "total_vram_reduction", JNum(to_float(bf16_total_bytes) / to_float(w_fp8.total_vram_bytes)))
+  fm = map.insert(fm, "graph_node_count", JInt(cg_fp8.node_count))
+  fm = map.insert(fm, "graph_capture_ms", JNum(cg_fp8.capture_ms))
+  fm = map.insert(fm, "prefill_128_ms", JNum(f128))
+  fm = map.insert(fm, "prefill_128_tok_s", JNum(128.0 * 1000.0 / f128))
+  fm = map.insert(fm, "prefill_512_ms", JNum(f512))
+  fm = map.insert(fm, "prefill_512_tok_s", JNum(512.0 * 1000.0 / f512))
+  fm = map.insert(fm, "prefill_1024_ms", JNum(f1024))
+  fm = map.insert(fm, "prefill_1024_tok_s", JNum(1024.0 * 1000.0 / f1024))
+  fm = map.insert(fm, "decode_64_host_tok_s", JNum(fdec_host_ts))
+  fm = map.insert(fm, "decode_64_gpu_tok_s", JNum(fdec_gpu_ts))
+  fm = map.insert(fm, "decode_eff_bw_gbs", JNum(to_float(w_fp8.total_vram_bytes) * fdec_gpu_ts / 1.0e9))
+  fm = map.insert(fm, "decode_deterministic", JBool(f_toks1 == f_toks2))
+  if include_bf16 && bf16_dec_gpu_tok_s > 0.0 {
+    fm = map.insert(fm, "prefill_128_speedup_vs_bf16", JNum(bf16_pf128_ms / f128))
+    fm = map.insert(fm, "prefill_512_speedup_vs_bf16", JNum(bf16_pf512_ms / f512))
+    fm = map.insert(fm, "prefill_1024_speedup_vs_bf16", JNum(bf16_pf1024_ms / f1024))
+    fm = map.insert(fm, "decode_gpu_speedup_vs_bf16", JNum(fdec_gpu_ts / bf16_dec_gpu_tok_s))
+  }
+  fm = map.insert(fm, "prompts", JArr(fp8_p_jsons))
+
+  destroy_captured_graph(cg_fp8)
+  free_gemma4_fp8_weights(w_fp8)
+  free_quant_scratch(qsc)
+  free_batch_state(st)
+  free_kv_pool(kv)
+  free_scratch(Gemma4Model, sc)
+
+  var root: Map[String, Json] = map.empty()
+  root = map.insert(root, "mode", JStr("gemma4-fp8-verify"))
+  root = map.insert(root, "device", JStr(dev.name))
+  root = map.insert(root, "arch", JStr(arch))
+  root = map.insert(root, "model_dir", JStr(model_dir))
+  root = map.insert(root, "include_bf16", JBool(include_bf16))
+  root = map.insert(root, "kernel_count", JInt(spec_count))
+  root = map.insert(root, "nonzero_local_count", JInt(nonzero_local))
+  root = map.insert(root, "max_local_size_bytes", JInt(max_local))
+  root = map.insert(root, "compile_ms", JNum(compile_ms))
+  match bf16_json {
+    Some(bj) -> { root = map.insert(root, "bf16", bj) }
+    None -> ()
+  }
+  root = map.insert(root, "fp8_blockwise", JObj(fm))
+  Ok(render.render(JObj(root)))
+}
+
+## Run real-weight 60-layer `gemma-4-31B-it` online FP8 Blockwise (`128x128` +
+## fused `1x128` activation quant) verification comparing BF16 vs FP8 on VRAM,
+## 262,144-dim Logits (`cos_sim`, Top-1, Top-5), EN/ZH text generation, and
+## Prefill (`128/512/1024`) + 64-step CUDA Graph Decode throughput.
+pub fn run_gemma4_fp8_verify(
+  model_dir: String,
+  cache_dir: String,
+  tileiras: String,
+  include_bf16: Bool = true
+) -> Result[String, String] !io = {
+  let dev = match gpu.device_info() {
+    Ok(d) -> d
+    Err(e) -> return Err("gpu.device_info: " ++ e.message)
+  }
+  let arch = gpu.arch_name(dev)
+  let raw_cfg = match io.with_fs_real(() => io.read_file(model_dir ++ "/config.json")) {
+    Ok(s) -> s
+    Err(e) -> return Err("read config.json: " ++ e.message)
+  }
+  let cfg = parse_model_config(Gemma4Model, raw_cfg)?
+  validate_tp(Gemma4Model, cfg, 1, DEFAULT_PAGE_SIZE, 1024, 4096)?
+
+  let vocab = g4fp8_load_vocab_decoder(model_dir ++ "/tokenizer.json")?
+  let src = match io.with_fs_real(() => open_weight_source(model_dir)) {
+    Ok(s) -> s
+    Err(e) -> return Err("open_weight_source: " ++ e)
+  }
+
+  let g4_specs = op_specs(Gemma4Model, cfg, 1, DEFAULT_PAGE_SIZE, 1024, 4096)?
+  let q_specs = build_m5c_quant_catalog(include_fp8 = true)?
+  let f_norm = record_g4_rmsnorm_to_fp8("op_g4_rmsnorm_to_fp8_1x128")?
+  let f_geglu = record_g4_geglu_to_fp8("op_g4_geglu_to_fp8_1x128")?
+  let specs = g4_specs ++ q_specs ++ [f_norm, f_geglu]
+  let compiled = compile_catalog(specs, cache_dir ++ "/gemma4_fp8", arch, tileiras)?
+
+  var nonzero_local = 0
+  for pair in map.entries(compiled.attrs) {
+    let (_, ka) = pair
+    if ka.local_size_bytes != 0 { nonzero_local = nonzero_local + 1 }
+  }
+
+  # Official Gemma-4-31B-it SentencePiece prompt token IDs (round-tripped against tokenizer.json)
+  let prompt_list = [
+    G4Fp8PromptSpec {
+      tag = "en_capital_qa",
+      ids = [2, 105, 2364, 107, 3689, 563, 506, 5279, 529, 7001, 236881, 25685, 528, 886, 2822, 13315, 236761, 106, 107, 105, 4368, 107, 100, 45518, 107, 101],
+    },
+    G4Fp8PromptSpec {
+      tag = "en_quant_qa",
+      ids = [2, 105, 2364, 107, 155122, 99161, 528, 32050, 21706, 528, 1156, 23974, 236761, 106, 107, 105, 4368, 107, 100, 45518, 107, 101],
+    },
+    G4Fp8PromptSpec {
+      tag = "zh_capital_qa",
+      ids = [2, 105, 2364, 107, 110323, 238317, 15310, 73189, 237536, 237105, 122100, 238686, 238906, 30075, 49695, 236924, 106, 107, 105, 4368, 107, 100, 45518, 107, 101],
+    },
+    G4Fp8PromptSpec {
+      tag = "en_raw_cont",
+      ids = [2, 818, 5279, 529, 7001, 563],
+    },
+    G4Fp8PromptSpec {
+      tag = "zh_raw_cont",
+      ids = [2, 110323, 238317, 15310],
+    },
+  ]
+
+  let nz_local = nonzero_local
+  let run_r = gpu.with_gpu_device(0, compiled.cubins, () => {
+    let inner = gpu.with_stream(stream =>
+        g4fp8_verify_on_stream(
+          cfg, src, vocab, prompt_list, include_bf16, dev, arch, model_dir,
+          len(specs), nz_local, compiled.max_local_size_bytes,
+          compiled.compile_ms, stream
+        )
+    )?
+    inner
+  })
+  match run_r {
+    Ok(s) -> Ok(s)
+    Err(e) -> Err("gemma4-fp8-verify failed: " ++ e.kind ++ ": " ++ e.message)
+  }
+}
+
+test "models/gemma4_fp8 records fused FP8 kernels and verifies 60-layer VRAM compression plan without GPU" {
+  let fn_op = match record_g4_rmsnorm_to_fp8("t_g4_rmsnorm_fp8") { Ok(v) -> v, Err(e) -> panic(e) }
+  let fg_op = match record_g4_geglu_to_fp8("t_g4_geglu_fp8") { Ok(v) -> v, Err(e) -> panic(e) }
+  assert len(bytecode.encode(fn_op.prog)) > 64 && len(bytecode.encode(fg_op.prog)) > 64
+  assert match record_g4_rmsnorm_to_fp8("") { Err(_) -> true, Ok(_) -> false }
+  assert match record_g4_geglu_to_fp8("") { Err(_) -> true, Ok(_) -> false }
+
+  let cfg = gemma4_31b_config()
+  let plan = gemma4_fp8_vram_plan(cfg)
+  # 60 layers BF16 linear = 58.57 GB -> FP8 128x128 linear = 29.29 GB (1.9995x)
+  # Total weights drop from 61.39 GB to 32.11 GB (1.91x)
+  assert plan.bf16_linear_bytes > 58000000000
+  assert plan.fp8_linear_bytes < 30000000000
+  assert to_float(plan.bf16_linear_bytes) / to_float(plan.fp8_linear_bytes) > 1.999
+  assert plan.fp8_total_bytes < 33000000000
+
+  let (cs, mxa, t1m, t1in5, t5ov) = g4fp8_logits_parity([1.0, 5.0, 3.0, 2.0, 4.0, 0.5], [1.0, 5.1, 2.9, 2.0, 4.0, 0.5])
+  assert cs > 0.9995 && mxa < 0.11 && t1m && t1in5 && t5ov == 5
+
+  var tv: Map[Int, String] = map.empty()
+  tv = map.insert(tv, 10, "\u{2581}Paris")
+  tv = map.insert(tv, 11, "<0xE4>")
+  tv = map.insert(tv, 12, "<0xB8>")
+  tv = map.insert(tv, 13, "<0xAD>")
+  assert g4fp8_decode_text(tv, [10, 11, 12, 13]) == " Paris\u{4E2D}"
+}
