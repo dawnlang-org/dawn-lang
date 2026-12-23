@@ -15,11 +15,11 @@ to fail on it in its own words:
   hi-is-lo        check.py: "outside"
   absolute        check.py: "has no row"
   len-off         check.py: "its Code attribute"
-  no-widen-check  check.py: "of main.trace:"
+  no-widen-check  check.py: "of widen.wide:"
 
-The mutants run check.py's corpus, kernels and dead cases (selfhost is the
-slow one and adds no shape the three lack; kernels is the one with a method
-ASM widened a jump in, which no-widen-check needs).
+The mutants run check.py's corpus, kernels, dead and widen cases (selfhost is
+the slow one and adds no shape the four lack; widen is a self-contained method
+ASM widens a jump in, which no-widen-check needs).
 
 `check.py --self-test` runs first, then the positive control: a jar built
 from an unmutated copy passes check.py, so a red mutant is not a harness that
@@ -53,7 +53,7 @@ EXPECT = {
     "hi-is-lo": ("check", "outside"),
     "absolute": ("check", "has no row"),
     "len-off": ("check", "its Code attribute"),
-    "no-widen-check": ("check", "of main.trace:"),
+    "no-widen-check": ("check", "of widen.wide:"),
 }
 
 
@@ -78,7 +78,7 @@ def build(tree: Path, jar: Path) -> None:
 
 def checked(jar: Path):
     env = dict(os.environ, DAWN_BIN=str(jar), DAWN_STD=str(ROOT / "std"))
-    return run([sys.executable, str(HERE / "check.py"), "corpus", "kernels", "dead"], env=env)
+    return run([sys.executable, str(HERE / "check.py"), "corpus", "kernels", "dead", "widen"], env=env)
 
 
 def main() -> None:

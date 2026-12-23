@@ -26,7 +26,7 @@ smallest edit that breaks one promise docs/source-span-map-design.md section
                   (check.py's method rule);
   no-widen-check  a method ASM widened a jump in after the labels were read
                   keeps its pcs, which now point at the wrong instructions
-                  (check.py's called and bounds rules, on the kernels'
+                  (check.py's called and bounds rules, on widen's
                   `goto_w` method).
 
 A mutation is an ordered tuple of edits, each applied to the text the previous
