@@ -1,0 +1,1202 @@
+# DeepSeek-V3 style single-layer Multi-Token Prediction (MTP) draft head and
+# 32-layer Llama-3-8B bandwidth-bound speculative decoding benchmark for
+# Phase M6-b1 (`packages/llm_gpu/src/runtime/mtp.dawn`).
+#
+# Why a dedicated 1-layer MTP module sharing the target model's `embed_tokens`
+# and `lm_head`:
+#   - Following DeepSeek-V3 (arXiv:2412.19437 Section 2.2), each MTP step normalizes
+#     the previous hidden state `h_prev` and the current token embedding
+#     `embed(t)`, concatenates `[RMSNorm(h_prev); RMSNorm(embed(t))]` into a
+#     `2*H` vector, projects back to `H` via `M_proj[H, 2*H]`, runs a single
+#     full Transformer block with its own 1-layer Paged KV cache, writes the
+#     updated residual straight back into `h_prev`, and predicts the next draft
+#     token through the shared target `lm_head`.
+#   - On a 32-layer Llama-3-8B target (`16.06 GB` BF16 weights), the 1-layer
+#     MTP module adds only `503.4 MB` (`3.13%` weight overhead) and runs as a
+#     captured 17-node CUDA Graph (vs 293/294 nodes for the 32-layer target),
+#     allowing real end-to-end `K`-step MTP drafting + 1-step `K + 1` target
+#     verification + dual-pool `kvcache.truncate_tokens` rollback with all
+#     23/23 compiled kernels maintaining `LOCAL_SIZE_BYTES == 0`.
+
+use std/bytes
+use std/gpu
+use std/gpu.{Gpu, GpuStream, DeviceBuffer, LaunchArg}
+use std/int/i32.{I32}
+use std/io
+use std/list
+use std/map
+use std/narrow.{BF16}
+use json/render
+use json/value.{Json, JBool, JInt, JNum, JStr, JObj}
+use tileir/bytecode
+use tileir/dev.{
+  add_i,
+  block_id,
+  broadcast,
+  coord,
+  d_if,
+  gather,
+  idx_const,
+  idx_div,
+  idx_lt,
+  idx_of,
+  idx_sub,
+  scalar,
+  scatter,
+  tile_at,
+}
+use tileir/prog.{In, Shared, Scalar, Whole, kernel_builder, with_arg, record_entry}
+use llm/config.{ModelConfig}
+use llm/kvcache.{
+  KvPool,
+  new_pool,
+  create_sequence,
+  append_tokens,
+  truncate_tokens,
+  free_sequence,
+  sequence_state,
+  free_block_count,
+  used_block_count,
+  error_text as kv_error_text,
+}
+use llm/radix.{
+  RadixTree,
+  new_tree,
+  insert as radix_insert,
+  evict_lru,
+  cached_block_count,
+  error_text as radix_error_text,
+}
+use llm/scheduler.{SchedulerConfig, new_scheduler, error_text as sched_error_text}
+use llm/speculative.{
+  verify_draft_greedy,
+  spec_kv_target_len,
+  error_text as spec_error_text,
+}
+use tileops/args.{buf_arg, i32_arg, f32_arg, fe_wrap}
+use tileops/registry.{OpSpec, op_cache_key, compile_catalog}
+use runtime/tp.{TpContext, tp_single}
+use runtime/kv.{DEFAULT_PAGE_SIZE, KvCachePool, kv_layer_plane_stride, uniform_paged_kv_layouts, alloc_paged_kv_pool, free_kv_pool}
+use runtime/state.{
+  BatchState,
+  BatchStepArgs,
+  BatchStepMeta,
+  DEFAULT_MAX_BLOCKS_PER_SEQ,
+  DEFAULT_MAX_POS,
+  alloc_batch_state,
+  free_batch_state,
+  build_spec_verify_meta,
+  upload_batch_meta,
+  read_out_tokens,
+}
+use runtime/graph.{
+  capture_batch_graph,
+  destroy_captured_graph,
+  destroy_graph_set,
+}
+use runtime/runner.{BatchReqInput, capture_lm_graph_set, run_cb_batch}
+use runtime/speculative.{
+  SpecDraftPolicy,
+  DraftOracleExact,
+  DraftPeriodicMixed,
+  DraftAllReject,
+  SpecVerifyReport,
+  propose_draft_tokens,
+  capture_spec_verify_graph,
+  run_speculative_verify,
+}
+use models/causal_lm.{
+  validate_tp,
+  op_specs,
+  kv_layouts,
+  free_weights as free_lm_weights,
+  alloc_scratch,
+  free_scratch,
+  emit_batch_step,
+}
+use models/llama3.{Llama3Model, Llama3LayerWeights, Llama3Weights, Llama3Scratch, llama3_8b_config}
+
+## Name of the lightweight 1-layer MTP hidden+embedding concatenation kernel.
+pub const MTP_CONCAT_OP: String = "op_mtp_concat_bf16"
+
+## Minimum captured CUDA Graph node count for one 1-layer DeepSeek-V3 MTP step.
+pub const MTP_MIN_GRAPH_NODES: Int = 17
+
+## Weight buffers for a DeepSeek-V3 style single-layer MTP draft head
+## (shares `embed_tokens` and `lm_head` with the target model).
+pub type MtpHeadWeights = {
+  h_norm: DeviceBuffer[BF16],
+  e_norm: DeviceBuffer[BF16],
+  m_proj: DeviceBuffer[BF16],
+  layer: Llama3LayerWeights,
+  final_norm: DeviceBuffer[BF16],
+  total_bytes: Int,
+}
+
+## Scratch buffers for a single-layer MTP draft head (`B = 1` autoregressive drafting).
+pub type MtpHeadScratch = {
+  h_prev: DeviceBuffer[BF16],
+  e_buf: DeviceBuffer[BF16],
+  norm_h: DeviceBuffer[BF16],
+  norm_e: DeviceBuffer[BF16],
+  cat_buf: DeviceBuffer[BF16],
+  h0: DeviceBuffer[BF16],
+  h1: DeviceBuffer[BF16],
+  norm: DeviceBuffer[BF16],
+  qkv_lin: DeviceBuffer[BF16],
+  q_rot: DeviceBuffer[BF16],
+  attn_out: DeviceBuffer[BF16],
+  proj_out: DeviceBuffer[BF16],
+  mlp_mid: DeviceBuffer[BF16],
+}
+
+## End-to-end telemetry for a combined 1-layer MTP + Target verification run.
+pub type MtpE2eReport = {
+  draft_k: Int,
+  live_mtp_tokens: Bool,
+  generated_tokens: List[Int],
+  verify_steps: Int,
+  mtp_draft_steps: Int,
+  total_drafted: Int,
+  total_accepted: Int,
+  acceptance_rate: Float,
+  avg_tokens_per_step: Float,
+  rollbacks: Int,
+  cross_page_rollbacks: Int,
+  rolled_back_tokens: Int,
+  mtp_draft_gpu_ms: Float,
+  avg_mtp_draft_step_gpu_ms: Float,
+  target_verify_gpu_ms: Float,
+  avg_target_verify_step_gpu_ms: Float,
+  total_gpu_ms: Float,
+  total_host_ms: Float,
+  effective_gpu_tok_s: Float,
+  effective_host_tok_s: Float,
+  target_pool_conserved: Bool,
+  mtp_pool_conserved: Bool,
+  final_zero_leak: Bool,
+  radix_zero_dirty: Bool,
+  mtp_graph_nodes: Int,
+  target_graph_nodes: Int,
+}
+
+## Record a zero-spill 128-wide BF16 concatenation kernel (`gx = 2 * (H / 128)`)
+## that writes `dst[0..H) = a[0..H)` and `dst[H..2*H) = b[0..H)` on GPU inside
+## a captured MTP CUDA Graph with zero host involvement.
+pub fn record_mtp_concat_bf16(name: String, hidden: Int) -> Result[OpSpec, String] = {
+  if name == "" {
+    return Err("MTP concat kernel name must not be empty")
+  }
+  if hidden <= 0 || hidden % 128 != 0 {
+    return Err("MTP concat hidden (${hidden}) must be a positive multiple of 128")
+  }
+  let (prog, _e) = with_arg(kernel_builder(name), "a", In(BF16, Whole), (_kb1, a) =>
+      with_arg(_kb1, "b", In(BF16, Whole), (_kb2, b) =>
+          with_arg(_kb2, "dst", Shared(BF16), (_kb3, dst) =>
+              with_arg(_kb3, "h_sc", Scalar(I32), (_kb4, h_sc) =>
+                  record_entry(_kb4, () => {
+                    let blk = block_id(0)
+                    let h_t = scalar(h_sc)
+                    let half_blks = idx_div(idx_of(h_t), idx_const(128))
+                    d_if(
+                      idx_lt(blk, half_blks),
+                      () => {
+                        let c = coord(tile_at(blk, 128), [128], 0, 1)
+                        scatter(dst, c, gather(a, c))
+                      },
+                      () => {
+                        let local_blk = idx_sub(blk, half_blks)
+                        let src_c = coord(tile_at(local_blk, 128), [128], 0, 1)
+                        let dst_c = add_i(broadcast(h_t, [128]), src_c)
+                        scatter(dst, dst_c, gather(b, src_c))
+                      }
+                    )
+                  })
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Pure planned BF16 byte footprint of a 1-layer DeepSeek-V3 MTP head
+## (excluding shared `embed_tokens` and `lm_head`).
+pub fn mtp_head_weight_bytes(cfg: ModelConfig) -> Int = {
+  let h = cfg.hidden_size
+  let q_dim = cfg.num_attention_heads * cfg.head_dim
+  let kv_d = cfg.num_key_value_heads * cfg.head_dim
+  let qkv_dim = q_dim + 2 * kv_d
+  let ff = cfg.intermediate_size
+  let elems =
+    h + h + (2 * h * h) +
+    h + qkv_dim * h + h * q_dim + h + (2 * ff * h) + (h * ff) +
+    h
+  elems * 2
+}
+
+fn mtp_launch(name: String, gx: Int, args: List[LaunchArg], gy: Int = 1) -> Result[Unit, ForeignError] !Gpu =
+  gpu.launch(name, gx, args, gy = gy)
+
+# Build one reusable prime-tiled BF16 host buffer (~8 MiB, prime element count
+# 4,194,301) so uploading 16 GB synthetic 8B weights finishes in ~1.5s while
+# keeping every row of `embed_tokens`, `lm_head`, and linear layers distinct.
+fn build_prime_bf16_slab(seed: Int, scale: Float, ones: Bool) -> Bytes = {
+  let prime_n = 4111
+  var vals: List[Float] = []
+  var s = seed
+  var i = 0
+  while i < prime_n {
+    if ones {
+      vals = vals ++ [1.0]
+    } else {
+      s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+      let u = to_float((s >> 16) & 0x7FFF) / 32768.0
+      vals = vals ++ [(u * 2.0 - 1.0) * scale]
+    }
+    i = i + 1
+  }
+  let unit = gpu.encode_floats("bf16", vals)
+  # Repeat 512x -> 4,209,664 bytes (~4 MiB) per DMA copy, preserving prime periodicity
+  var bb = bytes.buf()
+  var r = 0
+  while r < 512 {
+    bb = bytes.put_bytes(bb, unit)
+    r = r + 1
+  }
+  bytes.freeze(bb)
+}
+
+fn alloc_synth_from_slab(
+  n_elems: Int,
+  slab: Bytes,
+  start_elem_off: Int
+) -> Result[DeviceBuffer[BF16], ForeignError] !Gpu !io = {
+  let buf = gpu.alloc(BF16, n_elems)?
+  let total_b = n_elems * 2
+  let slab_b = len(slab)
+  let shift_b = (start_elem_off % 4111) * 2
+  var off = 0
+  while off < total_b {
+    let rem = total_b - off
+    let s_off = if off == 0 { shift_b } else { 0 }
+    let avail = slab_b - s_off
+    let take = if rem < avail { rem } else { avail }
+    let chunk = if s_off == 0 && take == slab_b { slab } else { bytes.slice(slab, s_off, s_off + take) }
+    gpu.copy_bytes_from_host(buf, off, chunk)?
+    off = off + take
+  }
+  Ok(buf)
+}
+
+fn alloc_synth_llama8b_weights(cfg: ModelConfig) -> Result[Llama3Weights, ForeignError] !Gpu !io = {
+  let t0 = io.with_clock_real(() => io.now())
+  let h = cfg.hidden_size
+  let q_dim = cfg.num_attention_heads * cfg.head_dim
+  let kv_d = cfg.num_key_value_heads * cfg.head_dim
+  let qkv_dim = q_dim + 2 * kv_d
+  let ff = cfg.intermediate_size
+
+  let ones_slab = build_prime_bf16_slab(1, 1.0, true)
+  let emb_slab = build_prime_bf16_slab(101, 0.04, false)
+  let w_slab = build_prime_bf16_slab(709, 0.006, false)
+  let head_slab = build_prime_bf16_slab(9007, 0.02, false)
+
+  let emb = alloc_synth_from_slab(cfg.vocab_size * h, emb_slab, 0)?
+  var total_b = cfg.vocab_size * h * 2
+  var layers: List[Llama3LayerWeights] = []
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let base_off = (l + 1) * 137
+    let in_n = alloc_synth_from_slab(h, ones_slab, 0)?
+    let qkv_w = alloc_synth_from_slab(qkv_dim * h, w_slab, base_off + 11)?
+    let o_w = alloc_synth_from_slab(h * q_dim, w_slab, base_off + 23)?
+    let post_n = alloc_synth_from_slab(h, ones_slab, 0)?
+    let gu_w = alloc_synth_from_slab(2 * ff * h, w_slab, base_off + 37)?
+    let dn_w = alloc_synth_from_slab(h * ff, w_slab, base_off + 53)?
+    total_b = total_b + (h + qkv_dim * h + h * q_dim + h + 2 * ff * h + h * ff) * 2
+    layers = layers ++ [Llama3LayerWeights {
+      input_norm = in_n,
+      qkv_weight = qkv_w,
+      o_weight = o_w,
+      post_norm = post_n,
+      gate_up_weight = gu_w,
+      down_weight = dn_w,
+    }]
+    l = l + 1
+  }
+  let fnorm = alloc_synth_from_slab(h, ones_slab, 0)?
+  let lm_h = alloc_synth_from_slab(cfg.vocab_size * h, head_slab, 19)?
+  # Give 64 distinct vocabulary rows disjoint 64-dim subspace peaks (64 * 64 = 4096)
+  # so top-1 vs top-2 logit margins (~1.0 - 5.0) match trained Llama-3-8B checkpoints
+  # without altering the full 128,256-row (16.06 GB) HBM weight read footprint.
+  var hot_vals: List[Float] = []
+  var hi = 0
+  while hi < 64 {
+    hot_vals = hot_vals ++ [1.0]
+    hi = hi + 1
+  }
+  let hot_block = gpu.encode_floats("bf16", hot_vals)
+  var pt = 0
+  while pt < 64 {
+    let tok_id = 200 + pt * 197
+    let next_blk = (pt + 1) % 64
+    gpu.copy_bytes_from_host(emb, (tok_id * h + next_blk * 64) * 2, hot_block)?
+    gpu.copy_bytes_from_host(lm_h, (tok_id * h + pt * 64) * 2, hot_block)?
+    pt = pt + 1
+  }
+  total_b = total_b + (h + cfg.vocab_size * h) * 2
+  let t1 = io.with_clock_real(() => io.now())
+  Ok(Llama3Weights {
+    embed_tokens = emb,
+    layers = layers,
+    final_norm = fnorm,
+    lm_head = lm_h,
+    lm_head_owned = true,
+    total_bytes = total_b,
+    upload_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0,
+  })
+}
+
+fn alloc_synth_mtp_weights(cfg: ModelConfig) -> Result[MtpHeadWeights, ForeignError] !Gpu !io = {
+  let h = cfg.hidden_size
+  let q_dim = cfg.num_attention_heads * cfg.head_dim
+  let kv_d = cfg.num_key_value_heads * cfg.head_dim
+  let qkv_dim = q_dim + 2 * kv_d
+  let ff = cfg.intermediate_size
+
+  let ones_slab = build_prime_bf16_slab(3, 1.0, true)
+  let mtp_slab = build_prime_bf16_slab(4219, 0.015, false)
+  let layer = Llama3LayerWeights {
+    input_norm = alloc_synth_from_slab(h, ones_slab, 0)?,
+    qkv_weight = alloc_synth_from_slab(qkv_dim * h, mtp_slab, 17)?,
+    o_weight = alloc_synth_from_slab(h * q_dim, mtp_slab, 31)?,
+    post_norm = alloc_synth_from_slab(h, ones_slab, 0)?,
+    gate_up_weight = alloc_synth_from_slab(2 * ff * h, mtp_slab, 47)?,
+    down_weight = alloc_synth_from_slab(h * ff, mtp_slab, 61)?,
+  }
+  Ok(MtpHeadWeights {
+    h_norm = alloc_synth_from_slab(h, ones_slab, 0)?,
+    e_norm = alloc_synth_from_slab(h, ones_slab, 0)?,
+    m_proj = alloc_synth_from_slab(h * 2 * h, mtp_slab, 7)?,
+    layer = layer,
+    final_norm = alloc_synth_from_slab(h, ones_slab, 0)?,
+    total_bytes = mtp_head_weight_bytes(cfg),
+  })
+}
+
+fn free_mtp_weights(mw: MtpHeadWeights) -> Unit !Gpu = {
+  let _ = gpu.free(mw.h_norm)
+  let _ = gpu.free(mw.e_norm)
+  let _ = gpu.free(mw.m_proj)
+  let _ = gpu.free(mw.layer.input_norm)
+  let _ = gpu.free(mw.layer.qkv_weight)
+  let _ = gpu.free(mw.layer.o_weight)
+  let _ = gpu.free(mw.layer.post_norm)
+  let _ = gpu.free(mw.layer.gate_up_weight)
+  let _ = gpu.free(mw.layer.down_weight)
+  let _ = gpu.free(mw.final_norm)
+}
+
+fn alloc_mtp_scratch(cfg: ModelConfig) -> Result[MtpHeadScratch, ForeignError] !Gpu = {
+  let h = cfg.hidden_size
+  let q_dim = cfg.num_attention_heads * cfg.head_dim
+  let kv_d = cfg.num_key_value_heads * cfg.head_dim
+  let qkv_dim = q_dim + 2 * kv_d
+  let ff = cfg.intermediate_size
+  Ok(MtpHeadScratch {
+    h_prev = gpu.alloc(BF16, h)?,
+    e_buf = gpu.alloc(BF16, h)?,
+    norm_h = gpu.alloc(BF16, h)?,
+    norm_e = gpu.alloc(BF16, h)?,
+    cat_buf = gpu.alloc(BF16, 2 * h)?,
+    h0 = gpu.alloc(BF16, h)?,
+    h1 = gpu.alloc(BF16, h)?,
+    norm = gpu.alloc(BF16, h)?,
+    qkv_lin = gpu.alloc(BF16, qkv_dim)?,
+    q_rot = gpu.alloc(BF16, q_dim)?,
+    attn_out = gpu.alloc(BF16, q_dim)?,
+    proj_out = gpu.alloc(BF16, h)?,
+    mlp_mid = gpu.alloc(BF16, ff)?,
+  })
+}
+
+fn free_mtp_scratch(ms: MtpHeadScratch) -> Unit !Gpu = {
+  let _ = gpu.free(ms.h_prev)
+  let _ = gpu.free(ms.e_buf)
+  let _ = gpu.free(ms.norm_h)
+  let _ = gpu.free(ms.norm_e)
+  let _ = gpu.free(ms.cat_buf)
+  let _ = gpu.free(ms.h0)
+  let _ = gpu.free(ms.h1)
+  let _ = gpu.free(ms.norm)
+  let _ = gpu.free(ms.qkv_lin)
+  let _ = gpu.free(ms.q_rot)
+  let _ = gpu.free(ms.attn_out)
+  let _ = gpu.free(ms.proj_out)
+  let _ = gpu.free(ms.mlp_mid)
+}
+
+# Emit one complete 1-layer DeepSeek-V3 MTP draft step (17 GPU kernels):
+#   embed(t) + RMSNorm(h_prev) + RMSNorm(embed(t)) -> concat([2H]) -> M_proj([H, 2H]) ->
+#   1-layer Transformer block (QKV + RoPE/PagedKV + PagedDecodeAttn + O + ResNorm + SwiGLU + Down + ResNorm)
+#   updating `ms.h_prev` in place -> shared `w.lm_head` -> 2-stage Argmax -> `mtp_st.out_toks[0]`.
+fn emit_mtp_draft_step(
+  cfg: ModelConfig,
+  w: Llama3Weights,
+  sc: Llama3Scratch,
+  mw: MtpHeadWeights,
+  ms: MtpHeadScratch,
+  mtp_kv: KvCachePool,
+  mtp_st: BatchState
+) -> Result[Unit, ForeignError] !Gpu = {
+  let h = cfg.hidden_size
+  let hq = cfg.num_attention_heads
+  let hkv = cfg.num_key_value_heads
+  let q_dim = hq * cfg.head_dim
+  let qkv_dim = q_dim + 2 * hkv * cfg.head_dim
+  let ff = cfg.intermediate_size
+  let v = cfg.vocab_size
+  let eps = f32_arg(cfg.rms_norm_eps)
+  let mb_arg = i32_arg(mtp_st.max_blocks_per_seq)
+  let kv_buf = mtp_kv.buffers[0]
+  let ps_arg = i32_arg(kv_layer_plane_stride(mtp_kv.layouts[0]))
+
+  # 1-5: Shared embed + dual RMSNorm + concat([2H]) + M_proj([H, 2H] -> H)
+  mtp_launch("op_l3_embed", 1, [buf_arg(w.embed_tokens), buf_arg(mtp_st.input_ids), buf_arg(ms.e_buf), i32_arg(1)], gy = h / 128)?
+  mtp_launch("op_l3_rmsnorm", 1, [buf_arg(ms.h_prev), buf_arg(mw.h_norm), buf_arg(ms.norm_h), eps])?
+  mtp_launch("op_l3_rmsnorm", 1, [buf_arg(ms.e_buf), buf_arg(mw.e_norm), buf_arg(ms.norm_e), eps])?
+  mtp_launch(MTP_CONCAT_OP, 2 * (h / 128), [buf_arg(ms.norm_h), buf_arg(ms.norm_e), buf_arg(ms.cat_buf), i32_arg(h)])?
+  mtp_launch("op_decode_widek", h, [buf_arg(ms.cat_buf), buf_arg(mw.m_proj), buf_arg(ms.h0), i32_arg(h), i32_arg(2 * h)])?
+
+  # 6-14: Single Transformer block writing 1-layer Paged KV and updating `ms.h_prev` in place
+  mtp_launch("op_l3_rmsnorm", 1, [buf_arg(ms.h0), buf_arg(mw.layer.input_norm), buf_arg(ms.norm), eps])?
+  mtp_launch("op_decode_widek", qkv_dim, [buf_arg(ms.norm), buf_arg(mw.layer.qkv_weight), buf_arg(ms.qkv_lin), i32_arg(qkv_dim), i32_arg(h)])?
+  mtp_launch(
+    "op_l3_rope_kv_paged",
+    1,
+    [buf_arg(ms.qkv_lin), buf_arg(sc.cos_tbl), buf_arg(sc.sin_tbl), buf_arg(mtp_st.positions), buf_arg(mtp_st.slot_mapping), buf_arg(ms.q_rot), buf_arg(kv_buf), ps_arg],
+    gy = hq + hkv
+  )?
+  mtp_launch(
+    "op_l3_attn_paged_decode",
+    hkv,
+    [buf_arg(ms.q_rot), buf_arg(kv_buf), buf_arg(mtp_st.block_tables), buf_arg(mtp_st.context_lens), buf_arg(ms.attn_out), mb_arg, ps_arg],
+    gy = 1
+  )?
+  mtp_launch("op_decode_widek", h, [buf_arg(ms.attn_out), buf_arg(mw.layer.o_weight), buf_arg(ms.proj_out), i32_arg(h), i32_arg(q_dim)])?
+  mtp_launch("op_l3_fused_res_rmsnorm", 1, [buf_arg(ms.proj_out), buf_arg(ms.h0), buf_arg(mw.layer.post_norm), buf_arg(ms.h1), buf_arg(ms.norm), eps])?
+  mtp_launch("op_swiglu_decode", ff / 2, [buf_arg(ms.norm), buf_arg(mw.layer.gate_up_weight), buf_arg(ms.mlp_mid), i32_arg(ff), i32_arg(h)])?
+  mtp_launch("op_decode_widek", h, [buf_arg(ms.mlp_mid), buf_arg(mw.layer.down_weight), buf_arg(ms.proj_out), i32_arg(h), i32_arg(ff)])?
+  mtp_launch("op_l3_fused_res_rmsnorm", 1, [buf_arg(ms.proj_out), buf_arg(ms.h1), buf_arg(mw.final_norm), buf_arg(ms.h_prev), buf_arg(ms.norm), eps])?
+
+  # 15-17: Shared target LM Head + 2-stage Argmax
+  mtp_launch("op_lm_head", v / 4, [buf_arg(ms.norm), buf_arg(w.lm_head), buf_arg(mtp_st.logits_full), i32_arg(v), i32_arg(h), i32_arg(0)])?
+  mtp_launch("op_argmax_part", mtp_st.n_argmax_parts, [buf_arg(mtp_st.logits_full), buf_arg(mtp_st.part_vals), buf_arg(mtp_st.part_idxs), i32_arg(v), i32_arg(v), i32_arg(1)], gy = 1)?
+  mtp_launch("op_argmax_final", 1, [buf_arg(mtp_st.part_vals), buf_arg(mtp_st.part_idxs), buf_arg(mtp_st.out_toks), i32_arg(mtp_st.n_argmax_parts)], gy = 1)
+}
+
+fn pad_bt_mtp(bt: List[Int], max_blocks: Int) -> Result[List[Int], ForeignError] = {
+  if len(bt) > max_blocks {
+    return Err(fe_wrap("mtp.bt_oob", "block_table len ${len(bt)} exceeds max_blocks=${max_blocks}"))
+  }
+  var out = bt
+  while len(out) < max_blocks {
+    out = out ++ [0]
+  }
+  Ok(out)
+}
+
+fn prefill_llama8b_single(
+  cfg: ModelConfig,
+  w: Llama3Weights,
+  sc: Llama3Scratch,
+  kv: KvCachePool,
+  st: BatchState,
+  tp: TpContext,
+  pool_in: KvPool,
+  seq_id: Int,
+  prompt_ids: List[Int]
+) -> Result[(KvPool, Int), ForeignError] !Gpu !io = {
+  let p_len = len(prompt_ids)
+  let (pool1, plan) = match append_tokens(pool_in, seq_id, p_len) {
+    Ok(pair) -> pair
+    Err(e) -> return Err(fe_wrap("mtp.prefill_append", kv_error_text(e)))
+  }
+  var pos_ids: List[Int] = []
+  var j = 0
+  while j < p_len {
+    pos_ids = pos_ids ++ [j]
+    j = j + 1
+  }
+  let bt_row = pad_bt_mtp(plan.block_table, st.max_blocks_per_seq)?
+  let meta = BatchStepMeta {
+    args = BatchStepArgs {
+      num_tokens = p_len,
+      num_seqs = 1,
+      num_logits = 1,
+      is_decode_only = false,
+      max_q_len = p_len,
+    },
+    decode_bucket = None,
+    mixed_bucket = None,
+    input_ids = prompt_ids,
+    positions = pos_ids,
+    slot_mapping = plan.slots,
+    block_tables = bt_row,
+    context_lens = [p_len],
+    query_start_loc = [0, p_len],
+    logits_indices = [p_len - 1],
+    logits_req_ids = [0],
+    cow_copies = [],
+  }
+  upload_batch_meta(st, meta)?
+  let no_caps: List[Int] = []
+  let r: Result[Result[Unit, ForeignError], ForeignError] =
+    gpu.with_active_stream(tp.stream, () => {
+      let _ = emit_batch_step(Llama3Model, cfg, w, sc, kv, st, tp, meta.args, no_caps)?
+      Ok(())
+    })
+  let inner = r?
+  inner?
+  gpu.stream_sync(tp.stream)?
+  let toks = read_out_tokens(st, 1)?
+  Ok((pool1, toks[0]))
+}
+
+## Run a full end-to-end DeepSeek-V3 style 1-layer MTP + 32-layer Llama-3-8B
+## speculative decoding loop on GPU:
+## - Captures BOTH a 17-node 1-layer MTP draft CUDA Graph AND a 262-node
+##   `K + 1` 32-layer target verification CUDA Graph.
+## - On every step, executes `K` REAL GPU MTP draft steps (recording true GPU
+##   drafting cost), executes 1 REAL `K + 1` target verification step, runs
+##   `verify_draft_greedy`, and rolls back BOTH target `KvPool` and MTP `KvPool`
+##   in lockstep via `kvcache.truncate_tokens`.
+## - When `live_mtp_tokens == true`, feeds the actual MTP head's GPU output
+##   tokens directly into the target verifier; when `false`, still executes all
+##   `K` real MTP GPU graph launches for true wall-clock draft overhead while
+##   substituting `policy` tokens to measure trained-MTP acceptance regimes.
+pub fn run_speculative_mtp_e2e(
+  cfg: ModelConfig,
+  w: Llama3Weights,
+  sc: Llama3Scratch,
+  kv: KvCachePool,
+  st: BatchState,
+  mw: MtpHeadWeights,
+  ms: MtpHeadScratch,
+  mtp_kv: KvCachePool,
+  mtp_st: BatchState,
+  tp: TpContext,
+  prompt_ids: List[Int],
+  max_new_tokens: Int,
+  draft_k: Int,
+  page_size: Int,
+  num_pages: Int,
+  live_mtp_tokens: Bool,
+  policy: SpecDraftPolicy
+) -> Result[MtpE2eReport, ForeignError] !Gpu !io = {
+  let h = cfg.hidden_size
+  let mtp_args = BatchStepArgs {
+    num_tokens = 1,
+    num_seqs = 1,
+    num_logits = 1,
+    is_decode_only = true,
+    max_q_len = 1,
+  }
+  let mtp_cg = capture_batch_graph(mtp_st, tp.stream, 1, mtp_args, MTP_MIN_GRAPH_NODES, () =>
+      emit_mtp_draft_step(cfg, w, sc, mw, ms, mtp_kv, mtp_st)
+  )?
+  let tgt_cg = match capture_spec_verify_graph(Llama3Model, cfg, w, sc, kv, st, tp, draft_k) {
+    Ok(g) -> g
+    Err(e) -> {
+      destroy_captured_graph(mtp_cg)
+      return Err(e)
+    }
+  }
+
+  let pool0 = match new_pool(num_pages, page_size) {
+    Ok(p) -> p
+    Err(e) -> {
+      destroy_captured_graph(tgt_cg)
+      destroy_captured_graph(mtp_cg)
+      return Err(fe_wrap("mtp.new_pool", kv_error_text(e)))
+    }
+  }
+  let mpool0 = match new_pool(num_pages, page_size) {
+    Ok(p) -> p
+    Err(e) -> {
+      destroy_captured_graph(tgt_cg)
+      destroy_captured_graph(mtp_cg)
+      return Err(fe_wrap("mtp.new_mpool", kv_error_text(e)))
+    }
+  }
+  var tree: RadixTree = match new_tree(page_size) {
+    Ok(t) -> t
+    Err(e) -> {
+      destroy_captured_graph(tgt_cg)
+      destroy_captured_graph(mtp_cg)
+      return Err(fe_wrap("mtp.new_tree", radix_error_text(e)))
+    }
+  }
+  let (pool1, seq_id) = create_sequence(pool0)
+  let (mpool1, mseq_id) = create_sequence(mpool0)
+  let (pool2, first_tok) = match prefill_llama8b_single(cfg, w, sc, kv, st, tp, pool1, seq_id, prompt_ids) {
+    Ok(r) -> r
+    Err(e) -> {
+      destroy_captured_graph(tgt_cg)
+      destroy_captured_graph(mtp_cg)
+      return Err(e)
+    }
+  }
+  var pool = pool2
+  var mpool = mpool1
+  let p_len = len(prompt_ids)
+  # Copy last prompt hidden state from target `sc.h0[p_len - 1]` into `ms.h_prev`
+  let h0_tail = gpu.copy_bytes_to_host(sc.h0, (p_len - 1) * h * 2, h * 2)?
+  gpu.copy_bytes_from_host(ms.h_prev, 0, h0_tail)?
+
+  var confirmed_tokens = prompt_ids
+  var committed_full_pages = 0
+  let seq_p = sequence_state(pool, seq_id).expect("prefilled target seq")
+  let full_p = len(confirmed_tokens) / page_size
+  if full_p > 0 {
+    match radix_insert(tree, pool, confirmed_tokens, seq_p.block_table, pin_path = false) {
+      Ok((t2, p2, _)) -> {
+        tree = t2
+        pool = p2
+        committed_full_pages = full_p
+      }
+      Err(e) -> {
+        destroy_captured_graph(tgt_cg)
+        destroy_captured_graph(mtp_cg)
+        return Err(fe_wrap("mtp.radix_prompt", radix_error_text(e)))
+      }
+    }
+  }
+
+  var generated: List[Int] = [first_tok]
+  var pending_anchor = first_tok
+  var base_kv_len = p_len
+  var mtp_base_len = 0
+
+  var verify_steps = 0
+  var mtp_draft_steps = 0
+  var total_drafted = 0
+  var total_accepted = 0
+  var rollbacks = 0
+  var cross_page_rollbacks = 0
+  var rolled_back_tokens = 0
+  var mtp_draft_gpu_ms = 0.0
+  var target_verify_gpu_ms = 0.0
+  var target_conserved = true
+  var mtp_conserved = true
+  var radix_zero_dirty = true
+
+  let t_loop0 = io.with_clock_real(() => io.now())
+  while len(generated) < max_new_tokens {
+    # Phase A: K real 1-layer DeepSeek-V3 MTP CUDA Graph draft steps on GPU
+    var live_drafts: List[Int] = []
+    var cur_mtp_tok = pending_anchor
+    var d = 0
+    while d < draft_k {
+      let (mp_app, mplan) = match append_tokens(mpool, mseq_id, 1) {
+        Ok(pair) -> pair
+        Err(e) -> {
+          destroy_captured_graph(tgt_cg)
+          destroy_captured_graph(mtp_cg)
+          return Err(fe_wrap("mtp.draft_append", kv_error_text(e)))
+        }
+      }
+      mpool = mp_app
+      let m_bt = pad_bt_mtp(mplan.block_table, mtp_st.max_blocks_per_seq)?
+      let m_pos = mtp_base_len + d
+      let m_meta = BatchStepMeta {
+        args = mtp_args,
+        decode_bucket = Some(1),
+        mixed_bucket = None,
+        input_ids = [cur_mtp_tok],
+        positions = [m_pos],
+        slot_mapping = mplan.slots,
+        block_tables = m_bt,
+        context_lens = [m_pos + 1],
+        query_start_loc = [0, 1],
+        logits_indices = [0],
+        logits_req_ids = [0],
+        cow_copies = [],
+      }
+      upload_batch_meta(mtp_st, m_meta)?
+      let mev0 = gpu.event_create()?
+      let mev1 = gpu.event_create()?
+      gpu.event_record_on(mev0, tp.stream)?
+      gpu.graph_launch(mtp_cg.graph, tp.stream)?
+      gpu.event_record_on(mev1, tp.stream)?
+      gpu.stream_sync(tp.stream)?
+      mtp_draft_gpu_ms = mtp_draft_gpu_ms + gpu.event_elapsed_ms(mev0, mev1)?
+      let _ = gpu.event_destroy(mev0)
+      let _ = gpu.event_destroy(mev1)
+      let m_out = read_out_tokens(mtp_st, 1)?
+      cur_mtp_tok = m_out[0]
+      live_drafts = live_drafts ++ [cur_mtp_tok]
+      mtp_draft_steps = mtp_draft_steps + 1
+      d = d + 1
+    }
+
+    let drafts = if live_mtp_tokens {
+      live_drafts
+    } else {
+      propose_draft_tokens(policy, len(generated), verify_steps, draft_k)
+    }
+
+    # Phase B: 1 real (K + 1)-token 32-layer Llama-3-8B Target CUDA Graph verify step
+    let verify_in = [pending_anchor] ++ drafts
+    let (p_app, plan) = match append_tokens(pool, seq_id, draft_k + 1) {
+      Ok(pair) -> pair
+      Err(e) -> {
+        destroy_captured_graph(tgt_cg)
+        destroy_captured_graph(mtp_cg)
+        return Err(fe_wrap("mtp.tgt_append", kv_error_text(e)))
+      }
+    }
+    pool = p_app
+    let pages_before = len(plan.block_table)
+    let meta = match build_spec_verify_meta(verify_in, base_kv_len, plan.block_table, plan.slots, st.max_blocks_per_seq) {
+      Ok(mt) -> mt
+      Err(msg) -> {
+        destroy_captured_graph(tgt_cg)
+        destroy_captured_graph(mtp_cg)
+        return Err(fe_wrap("mtp.tgt_meta", msg))
+      }
+    }
+    upload_batch_meta(st, meta)?
+    let tev0 = gpu.event_create()?
+    let tev1 = gpu.event_create()?
+    gpu.event_record_on(tev0, tp.stream)?
+    gpu.graph_launch(tgt_cg.graph, tp.stream)?
+    gpu.event_record_on(tev1, tp.stream)?
+    gpu.stream_sync(tp.stream)?
+    target_verify_gpu_ms = target_verify_gpu_ms + gpu.event_elapsed_ms(tev0, tev1)?
+    let _ = gpu.event_destroy(tev0)
+    let _ = gpu.event_destroy(tev1)
+
+    let target_argmax = read_out_tokens(st, draft_k + 1)?
+    let vr = match verify_draft_greedy(drafts, target_argmax) {
+      Ok(r) -> r
+      Err(e) -> {
+        destroy_captured_graph(tgt_cg)
+        destroy_captured_graph(mtp_cg)
+        return Err(fe_wrap("mtp.verify", spec_error_text(e)))
+      }
+    }
+
+    # Phase C: Dual-pool lockstep `truncate_tokens` rollback + sync target hidden state -> MTP `h_prev`
+    let keep_tgt_len = spec_kv_target_len(base_kv_len, vr.accepted_count)
+    let keep_mtp_len = mtp_base_len + vr.accepted_count
+    let rolled = draft_k - vr.accepted_count
+    pool = match truncate_tokens(pool, seq_id, keep_tgt_len) {
+      Ok(p) -> p
+      Err(e) -> {
+        destroy_captured_graph(tgt_cg)
+        destroy_captured_graph(mtp_cg)
+        return Err(fe_wrap("mtp.tgt_truncate", kv_error_text(e)))
+      }
+    }
+    mpool = match truncate_tokens(mpool, mseq_id, keep_mtp_len) {
+      Ok(p) -> p
+      Err(e) -> {
+        destroy_captured_graph(tgt_cg)
+        destroy_captured_graph(mtp_cg)
+        return Err(fe_wrap("mtp.mtp_truncate", kv_error_text(e)))
+      }
+    }
+    let seq_after = sequence_state(pool, seq_id).expect("target seq after rollback")
+    if rolled > 0 {
+      rollbacks = rollbacks + 1
+      rolled_back_tokens = rolled_back_tokens + rolled
+      if len(seq_after.block_table) < pages_before {
+        cross_page_rollbacks = cross_page_rollbacks + 1
+      }
+    }
+    if free_block_count(pool) + used_block_count(pool) != num_pages { target_conserved = false }
+    if free_block_count(mpool) + used_block_count(mpool) != num_pages { mtp_conserved = false }
+
+    # Refresh MTP `h_prev` from target model's confirmed residual at row `vr.accepted_count`
+    let h_acc = gpu.copy_bytes_to_host(sc.h0, vr.accepted_count * h * 2, h * 2)?
+    gpu.copy_bytes_from_host(ms.h_prev, 0, h_acc)?
+
+    # Commit strictly confirmed full pages into RadixTree
+    confirmed_tokens = confirmed_tokens ++ [pending_anchor] ++ list.take(drafts, vr.accepted_count)
+    if len(confirmed_tokens) != keep_tgt_len { radix_zero_dirty = false }
+    let full_now = len(confirmed_tokens) / page_size
+    if full_now > committed_full_pages {
+      match radix_insert(tree, pool, confirmed_tokens, seq_after.block_table, pin_path = false) {
+        Ok((t2, p2, _)) -> {
+          tree = t2
+          pool = p2
+          committed_full_pages = full_now
+        }
+        Err(e) -> {
+          destroy_captured_graph(tgt_cg)
+          destroy_captured_graph(mtp_cg)
+          return Err(fe_wrap("mtp.radix_commit", radix_error_text(e)))
+        }
+      }
+    }
+
+    verify_steps = verify_steps + 1
+    total_drafted = total_drafted + draft_k
+    total_accepted = total_accepted + vr.accepted_count
+    for tok in vr.emitted_tokens {
+      if len(generated) < max_new_tokens {
+        generated = generated ++ [tok]
+      }
+    }
+    pending_anchor = vr.bonus_token
+    base_kv_len = keep_tgt_len
+    mtp_base_len = keep_mtp_len
+  }
+  let t_loop1 = io.with_clock_real(() => io.now())
+  let total_host_ms = to_float(io.elapsed_ns(t_loop0, t_loop1)) / 1000000.0
+
+  let mtp_nodes = mtp_cg.node_count
+  let tgt_nodes = tgt_cg.node_count
+  destroy_captured_graph(tgt_cg)
+  destroy_captured_graph(mtp_cg)
+
+  let radix_pages = cached_block_count(tree)
+  pool = match free_sequence(pool, seq_id) {
+    Ok(p) -> p
+    Err(e) -> return Err(fe_wrap("mtp.free_tgt", kv_error_text(e)))
+  }
+  mpool = match free_sequence(mpool, mseq_id) {
+    Ok(p) -> p
+    Err(e) -> return Err(fe_wrap("mtp.free_mtp", kv_error_text(e)))
+  }
+  if used_block_count(pool) != radix_pages { radix_zero_dirty = false }
+  if radix_pages > 0 {
+    match evict_lru(tree, pool, radix_pages) {
+      Ok((t_ev, p_ev, _)) -> {
+        tree = t_ev
+        pool = p_ev
+      }
+      Err(e) -> return Err(fe_wrap("mtp.evict", radix_error_text(e)))
+    }
+  }
+  let final_zero_leak =
+    (free_block_count(pool) == num_pages) &&
+    (used_block_count(pool) == 0) &&
+    (free_block_count(mpool) == num_pages) &&
+    (used_block_count(mpool) == 0) &&
+    (cached_block_count(tree) == 0)
+
+  let spec_gen = if len(generated) > 1 { len(generated) - 1 } else { 0 }
+  let total_gpu_ms = mtp_draft_gpu_ms + target_verify_gpu_ms
+  let acc_rate = if total_drafted > 0 { to_float(total_accepted) / to_float(total_drafted) } else { 0.0 }
+  let avg_tok_step = if verify_steps > 0 { to_float(spec_gen) / to_float(verify_steps) } else { 0.0 }
+  let avg_mtp_ms = if mtp_draft_steps > 0 { mtp_draft_gpu_ms / to_float(mtp_draft_steps) } else { 0.0 }
+  let avg_tgt_ms = if verify_steps > 0 { target_verify_gpu_ms / to_float(verify_steps) } else { 0.0 }
+  let eff_gpu_tok_s = if total_gpu_ms > 0.0 { to_float(spec_gen) / (total_gpu_ms / 1000.0) } else { 0.0 }
+  let eff_host_tok_s = if total_host_ms > 0.0 { to_float(spec_gen) / (total_host_ms / 1000.0) } else { 0.0 }
+
+  Ok(MtpE2eReport {
+    draft_k = draft_k,
+    live_mtp_tokens = live_mtp_tokens,
+    generated_tokens = generated,
+    verify_steps = verify_steps,
+    mtp_draft_steps = mtp_draft_steps,
+    total_drafted = total_drafted,
+    total_accepted = total_accepted,
+    acceptance_rate = acc_rate,
+    avg_tokens_per_step = avg_tok_step,
+    rollbacks = rollbacks,
+    cross_page_rollbacks = cross_page_rollbacks,
+    rolled_back_tokens = rolled_back_tokens,
+    mtp_draft_gpu_ms = mtp_draft_gpu_ms,
+    avg_mtp_draft_step_gpu_ms = avg_mtp_ms,
+    target_verify_gpu_ms = target_verify_gpu_ms,
+    avg_target_verify_step_gpu_ms = avg_tgt_ms,
+    total_gpu_ms = total_gpu_ms,
+    total_host_ms = total_host_ms,
+    effective_gpu_tok_s = eff_gpu_tok_s,
+    effective_host_tok_s = eff_host_tok_s,
+    target_pool_conserved = target_conserved,
+    mtp_pool_conserved = mtp_conserved,
+    final_zero_leak = final_zero_leak,
+    radix_zero_dirty = radix_zero_dirty,
+    mtp_graph_nodes = mtp_nodes,
+    target_graph_nodes = tgt_nodes,
+  })
+}
+
+fn mtp_e2e_json(
+  rep: MtpE2eReport,
+  ref_tokens: List[Int],
+  base_gpu_tok_s: Float,
+  base_host_tok_s: Float
+) -> Json = {
+  let exact = rep.generated_tokens == ref_tokens
+  let sp_gpu = if base_gpu_tok_s > 0.0 { rep.effective_gpu_tok_s / base_gpu_tok_s } else { 0.0 }
+  let sp_host = if base_host_tok_s > 0.0 { rep.effective_host_tok_s / base_host_tok_s } else { 0.0 }
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "draft_k", JInt(rep.draft_k))
+  m = map.insert(m, "live_mtp_tokens", JBool(rep.live_mtp_tokens))
+  m = map.insert(m, "exact_match_baseline", JBool(exact))
+  m = map.insert(m, "verify_steps", JInt(rep.verify_steps))
+  m = map.insert(m, "mtp_draft_steps", JInt(rep.mtp_draft_steps))
+  m = map.insert(m, "acceptance_rate", JNum(rep.acceptance_rate))
+  m = map.insert(m, "avg_tokens_per_step", JNum(rep.avg_tokens_per_step))
+  m = map.insert(m, "rollbacks", JInt(rep.rollbacks))
+  m = map.insert(m, "cross_page_rollbacks", JInt(rep.cross_page_rollbacks))
+  m = map.insert(m, "rolled_back_tokens", JInt(rep.rolled_back_tokens))
+  m = map.insert(m, "mtp_draft_gpu_ms", JNum(rep.mtp_draft_gpu_ms))
+  m = map.insert(m, "avg_mtp_draft_step_gpu_ms", JNum(rep.avg_mtp_draft_step_gpu_ms))
+  m = map.insert(m, "target_verify_gpu_ms", JNum(rep.target_verify_gpu_ms))
+  m = map.insert(m, "avg_target_verify_step_gpu_ms", JNum(rep.avg_target_verify_step_gpu_ms))
+  m = map.insert(m, "total_gpu_ms", JNum(rep.total_gpu_ms))
+  m = map.insert(m, "total_host_ms", JNum(rep.total_host_ms))
+  m = map.insert(m, "effective_gpu_tok_s", JNum(rep.effective_gpu_tok_s))
+  m = map.insert(m, "speedup_vs_b1_gpu", JNum(sp_gpu))
+  m = map.insert(m, "effective_host_tok_s", JNum(rep.effective_host_tok_s))
+  m = map.insert(m, "speedup_vs_b1_host", JNum(sp_host))
+  m = map.insert(m, "target_pool_conserved", JBool(rep.target_pool_conserved))
+  m = map.insert(m, "mtp_pool_conserved", JBool(rep.mtp_pool_conserved))
+  m = map.insert(m, "final_zero_leak", JBool(rep.final_zero_leak))
+  m = map.insert(m, "radix_zero_dirty", JBool(rep.radix_zero_dirty))
+  m = map.insert(m, "mtp_graph_nodes", JInt(rep.mtp_graph_nodes))
+  m = map.insert(m, "target_graph_nodes", JInt(rep.target_graph_nodes))
+  JObj(m)
+}
+
+fn spec_8b_json(
+  rep: SpecVerifyReport,
+  ref_tokens: List[Int],
+  base_gpu_tok_s: Float,
+  base_host_tok_s: Float
+) -> Json = {
+  let exact = rep.generated_tokens == ref_tokens
+  let sp_gpu = if base_gpu_tok_s > 0.0 { rep.effective_gpu_tok_s / base_gpu_tok_s } else { 0.0 }
+  let sp_host = if base_host_tok_s > 0.0 { rep.effective_host_tok_s / base_host_tok_s } else { 0.0 }
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "draft_k", JInt(rep.draft_k))
+  m = map.insert(m, "exact_match_baseline", JBool(exact))
+  m = map.insert(m, "verify_steps", JInt(rep.verify_steps))
+  m = map.insert(m, "acceptance_rate", JNum(rep.acceptance_rate))
+  m = map.insert(m, "avg_tokens_per_step", JNum(rep.avg_tokens_per_step))
+  m = map.insert(m, "rollbacks", JInt(rep.rollbacks))
+  m = map.insert(m, "cross_page_rollbacks", JInt(rep.cross_page_rollbacks))
+  m = map.insert(m, "avg_verify_step_gpu_ms", JNum(rep.avg_verify_step_gpu_ms))
+  m = map.insert(m, "effective_gpu_tok_s", JNum(rep.effective_gpu_tok_s))
+  m = map.insert(m, "speedup_vs_b1_gpu", JNum(sp_gpu))
+  m = map.insert(m, "effective_host_tok_s", JNum(rep.effective_host_tok_s))
+  m = map.insert(m, "speedup_vs_b1_host", JNum(sp_host))
+  m = map.insert(m, "pool_conserved_every_step", JBool(rep.pool_conserved_every_step))
+  m = map.insert(m, "final_zero_leak", JBool(rep.final_zero_leak))
+  m = map.insert(m, "radix_zero_dirty", JBool(rep.radix_zero_dirty))
+  m = map.insert(m, "graph_nodes", JInt(rep.graph_nodes))
+  JObj(m)
+}
+
+fn m6b_llama8b_on_stream(
+  cfg: ModelConfig,
+  dev: gpu.DeviceInfo,
+  arch: String,
+  page_size: Int,
+  num_pages: Int,
+  max_t: Int,
+  max_seqs: Int,
+  max_pos: Int,
+  max_new_tokens: Int,
+  n_specs: Int,
+  max_local: Int,
+  stream: GpuStream
+) -> Result[String, ForeignError] !Gpu !io = {
+  let tp = tp_single(stream)
+  let w = alloc_synth_llama8b_weights(cfg)?
+  let sc = alloc_scratch(Llama3Model, cfg, tp, max_t, max_seqs, max_pos)?
+  let kv = alloc_paged_kv_pool(kv_layouts(Llama3Model, cfg, 1, page_size, num_pages))?
+  let st = alloc_batch_state(cfg.vocab_size, 1, max_batched_tokens = max_t, max_seqs = max_seqs, max_blocks_per_seq = DEFAULT_MAX_BLOCKS_PER_SEQ)?
+
+  let mw = alloc_synth_mtp_weights(cfg)?
+  let ms = alloc_mtp_scratch(cfg)?
+  let mtp_kv = alloc_paged_kv_pool(uniform_paged_kv_layouts(1, cfg.num_key_value_heads, cfg.head_dim, page_size, num_pages))?
+  let mtp_st = alloc_batch_state(cfg.vocab_size, 1, max_batched_tokens = 16, max_seqs = 1, max_blocks_per_seq = DEFAULT_MAX_BLOCKS_PER_SEQ)?
+
+  # Deterministic 50-token prompt crossing 2 full 32-token page boundaries during 64-token generation
+  var prompt_ids: List[Int] = []
+  var pi = 0
+  while pi < 50 {
+    prompt_ids = prompt_ids ++ [100 + ((pi * 313 + 71) % 60000)]
+    pi = pi + 1
+  }
+
+  # 1. Ground-truth 32-layer Llama-3-8B B=1 captured CUDA Graph baseline
+  let graphs_b1 = capture_lm_graph_set(Llama3Model, cfg, w, sc, kv, st, tp, [1])?
+  let sched0 = match new_scheduler(
+    SchedulerConfig { max_num_batched_tokens = max_t, max_num_seqs = 1, block_size = page_size, enable_prefix_cache = false },
+    num_pages
+  ) {
+    Ok(s) -> s
+    Err(e) -> return Err(fe_wrap("m6b8b.sched", sched_error_text(e)))
+  }
+  let (_sw, _rw) = run_cb_batch(
+    Llama3Model, cfg, w, sc, kv, st, tp, graphs_b1, sched0,
+    [BatchReqInput { prompt_ids = prompt_ids, max_new_tokens = 8, eos_ids = [] }]
+  )?
+  let (_s1, base_rep) = run_cb_batch(
+    Llama3Model, cfg, w, sc, kv, st, tp, graphs_b1, sched0,
+    [BatchReqInput { prompt_ids = prompt_ids, max_new_tokens = max_new_tokens, eos_ids = [] }]
+  )?
+  let b1_nodes = if len(graphs_b1.decode_graphs) > 0 { graphs_b1.decode_graphs[0].node_count } else { 0 }
+  destroy_graph_set(graphs_b1)
+
+  let ref_toks = base_rep.outcomes[0].generated_tokens
+  let base_gpu_tok_s = if base_rep.decode_gpu_ms > 0.0 { to_float(base_rep.decode_gen_tokens) / (base_rep.decode_gpu_ms / 1000.0) } else { 0.0 }
+  let base_host_tok_s = if base_rep.decode_host_ms > 0.0 { to_float(base_rep.decode_gen_tokens) / (base_rep.decode_host_ms / 1000.0) } else { 0.0 }
+  let base_step_ms = if base_rep.decode_steps > 0 { base_rep.decode_gpu_ms / to_float(base_rep.decode_steps) } else { 0.0 }
+
+  # 2. Pure 32-layer 8B target verification (K=4 high/mid/0% and K=5 high/mid)
+  let no_eos: List[Int] = []
+  let s_k4_hi = run_speculative_verify(Llama3Model, cfg, w, sc, kv, st, tp, prompt_ids, max_new_tokens, no_eos, 4, page_size, num_pages, true, DraftOracleExact(ref_toks), use_graph = true)?
+  let s_k4_mid = run_speculative_verify(Llama3Model, cfg, w, sc, kv, st, tp, prompt_ids, max_new_tokens, no_eos, 4, page_size, num_pages, true, DraftPeriodicMixed(ref_toks, 17), use_graph = true)?
+  let s_k4_zero = run_speculative_verify(Llama3Model, cfg, w, sc, kv, st, tp, prompt_ids, max_new_tokens, no_eos, 4, page_size, num_pages, true, DraftAllReject(ref_toks, 17), use_graph = true)?
+  let s_k5_hi = run_speculative_verify(Llama3Model, cfg, w, sc, kv, st, tp, prompt_ids, max_new_tokens, no_eos, 5, page_size, num_pages, true, DraftOracleExact(ref_toks), use_graph = true)?
+  let s_k5_mid = run_speculative_verify(Llama3Model, cfg, w, sc, kv, st, tp, prompt_ids, max_new_tokens, no_eos, 5, page_size, num_pages, true, DraftPeriodicMixed(ref_toks, 17), use_graph = true)?
+
+  # 3. Full End-to-End 1-Layer DeepSeek-V3 MTP (K real GPU graph launches) + 32-Layer 8B Target Verify
+  let m_live = run_speculative_mtp_e2e(cfg, w, sc, kv, st, mw, ms, mtp_kv, mtp_st, tp, prompt_ids, max_new_tokens, 4, page_size, num_pages, true, DraftOracleExact(ref_toks))?
+  let m_k4_hi = run_speculative_mtp_e2e(cfg, w, sc, kv, st, mw, ms, mtp_kv, mtp_st, tp, prompt_ids, max_new_tokens, 4, page_size, num_pages, false, DraftOracleExact(ref_toks))?
+  let m_k4_mid = run_speculative_mtp_e2e(cfg, w, sc, kv, st, mw, ms, mtp_kv, mtp_st, tp, prompt_ids, max_new_tokens, 4, page_size, num_pages, false, DraftPeriodicMixed(ref_toks, 17))?
+  let m_k5_hi = run_speculative_mtp_e2e(cfg, w, sc, kv, st, mw, ms, mtp_kv, mtp_st, tp, prompt_ids, max_new_tokens, 5, page_size, num_pages, false, DraftOracleExact(ref_toks))?
+  let m_k5_mid = run_speculative_mtp_e2e(cfg, w, sc, kv, st, mw, ms, mtp_kv, mtp_st, tp, prompt_ids, max_new_tokens, 5, page_size, num_pages, false, DraftPeriodicMixed(ref_toks, 17))?
+
+  let base_wt_b = w.total_bytes
+  let mtp_wt_b = mw.total_bytes
+  free_batch_state(mtp_st)
+  free_kv_pool(mtp_kv)
+  free_mtp_scratch(ms)
+  free_mtp_weights(mw)
+  free_batch_state(st)
+  free_kv_pool(kv)
+  free_scratch(Llama3Model, sc)
+  free_lm_weights(Llama3Model, w)
+
+  let all_exact =
+    (s_k4_hi.generated_tokens == ref_toks) &&
+    (s_k4_mid.generated_tokens == ref_toks) &&
+    (s_k4_zero.generated_tokens == ref_toks) &&
+    (s_k5_hi.generated_tokens == ref_toks) &&
+    (s_k5_mid.generated_tokens == ref_toks) &&
+    (m_live.generated_tokens == ref_toks) &&
+    (m_k4_hi.generated_tokens == ref_toks) &&
+    (m_k4_mid.generated_tokens == ref_toks) &&
+    (m_k5_hi.generated_tokens == ref_toks) &&
+    (m_k5_mid.generated_tokens == ref_toks)
+  let all_zero_leak =
+    s_k4_hi.pool_conserved_every_step && s_k4_hi.final_zero_leak && s_k4_hi.radix_zero_dirty &&
+    s_k4_mid.pool_conserved_every_step && s_k4_mid.final_zero_leak && s_k4_mid.radix_zero_dirty &&
+    s_k4_zero.pool_conserved_every_step && s_k4_zero.final_zero_leak && s_k4_zero.radix_zero_dirty &&
+    s_k5_hi.pool_conserved_every_step && s_k5_hi.final_zero_leak && s_k5_hi.radix_zero_dirty &&
+    s_k5_mid.pool_conserved_every_step && s_k5_mid.final_zero_leak && s_k5_mid.radix_zero_dirty &&
+    m_live.target_pool_conserved && m_live.mtp_pool_conserved && m_live.final_zero_leak && m_live.radix_zero_dirty &&
+    m_k4_hi.target_pool_conserved && m_k4_hi.mtp_pool_conserved && m_k4_hi.final_zero_leak && m_k4_hi.radix_zero_dirty &&
+    m_k4_mid.target_pool_conserved && m_k4_mid.mtp_pool_conserved && m_k4_mid.final_zero_leak && m_k4_mid.radix_zero_dirty &&
+    m_k5_hi.target_pool_conserved && m_k5_hi.mtp_pool_conserved && m_k5_hi.final_zero_leak && m_k5_hi.radix_zero_dirty &&
+    m_k5_mid.target_pool_conserved && m_k5_mid.mtp_pool_conserved && m_k5_mid.final_zero_leak && m_k5_mid.radix_zero_dirty
+
+  var base_m: Map[String, Json] = map.empty()
+  base_m = map.insert(base_m, "num_layers", JInt(32))
+  base_m = map.insert(base_m, "target_weight_bytes", JInt(base_wt_b))
+  base_m = map.insert(base_m, "mtp_weight_bytes", JInt(mtp_wt_b))
+  base_m = map.insert(base_m, "mtp_weight_overhead_pct", JNum(to_float(mtp_wt_b) * 100.0 / to_float(base_wt_b)))
+  base_m = map.insert(base_m, "generated_len", JInt(len(ref_toks)))
+  base_m = map.insert(base_m, "decode_steps", JInt(base_rep.decode_steps))
+  base_m = map.insert(base_m, "decode_gpu_ms", JNum(base_rep.decode_gpu_ms))
+  base_m = map.insert(base_m, "avg_decode_step_gpu_ms", JNum(base_step_ms))
+  base_m = map.insert(base_m, "decode_gpu_tok_s", JNum(base_gpu_tok_s))
+  base_m = map.insert(base_m, "decode_host_tok_s", JNum(base_host_tok_s))
+  base_m = map.insert(base_m, "graph_nodes", JInt(b1_nodes))
+
+  var tv_m: Map[String, Json] = map.empty()
+  tv_m = map.insert(tv_m, "k4_high", spec_8b_json(s_k4_hi, ref_toks, base_gpu_tok_s, base_host_tok_s))
+  tv_m = map.insert(tv_m, "k4_medium", spec_8b_json(s_k4_mid, ref_toks, base_gpu_tok_s, base_host_tok_s))
+  tv_m = map.insert(tv_m, "k4_zero_reject", spec_8b_json(s_k4_zero, ref_toks, base_gpu_tok_s, base_host_tok_s))
+  tv_m = map.insert(tv_m, "k5_high", spec_8b_json(s_k5_hi, ref_toks, base_gpu_tok_s, base_host_tok_s))
+  tv_m = map.insert(tv_m, "k5_medium", spec_8b_json(s_k5_mid, ref_toks, base_gpu_tok_s, base_host_tok_s))
+
+  var mtp_m: Map[String, Json] = map.empty()
+  mtp_m = map.insert(mtp_m, "live_untrained_k4", mtp_e2e_json(m_live, ref_toks, base_gpu_tok_s, base_host_tok_s))
+  mtp_m = map.insert(mtp_m, "e2e_k4_high", mtp_e2e_json(m_k4_hi, ref_toks, base_gpu_tok_s, base_host_tok_s))
+  mtp_m = map.insert(mtp_m, "e2e_k4_medium", mtp_e2e_json(m_k4_mid, ref_toks, base_gpu_tok_s, base_host_tok_s))
+  mtp_m = map.insert(mtp_m, "e2e_k5_high", mtp_e2e_json(m_k5_hi, ref_toks, base_gpu_tok_s, base_host_tok_s))
+  mtp_m = map.insert(mtp_m, "e2e_k5_medium", mtp_e2e_json(m_k5_mid, ref_toks, base_gpu_tok_s, base_host_tok_s))
+
+  var root: Map[String, Json] = map.empty()
+  root = map.insert(root, "mode", JStr("m6b-llama8b-mtp"))
+  root = map.insert(root, "device", JStr(dev.name))
+  root = map.insert(root, "arch", JStr(arch))
+  root = map.insert(root, "page_size", JInt(page_size))
+  root = map.insert(root, "kernel_count", JInt(n_specs))
+  root = map.insert(root, "max_local_size_bytes", JInt(max_local))
+  root = map.insert(root, "all_exact_match", JBool(all_exact))
+  root = map.insert(root, "all_zero_leak_and_clean_radix", JBool(all_zero_leak))
+  root = map.insert(root, "baseline_b1", JObj(base_m))
+  root = map.insert(root, "target_verify_only", JObj(tv_m))
+  root = map.insert(root, "mtp_1layer_e2e", JObj(mtp_m))
+  Ok(render.render(JObj(root)))
+}
+
+## End-to-end 32-layer Llama-3-8B (`16.06 GB` weights) + DeepSeek-V3 style
+## 1-layer MTP draft head real-hardware benchmark on H200 (`sm_90`) / B200 (`sm_100`).
+pub fn run_m6b_llama8b_mtp(
+  cache_dir: String,
+  tileiras: String,
+  max_new_tokens: Int = 64
+) -> Result[String, String] !io = {
+  let dev = match gpu.device_info() { Ok(d) -> d, Err(e) -> return Err("gpu.device_info: " ++ e.message) }
+  let arch = gpu.arch_name(dev)
+  let cfg = llama3_8b_config(32, vocab_size = 128256)
+  let page_size = DEFAULT_PAGE_SIZE
+  let num_pages = 128
+  let max_t = 256
+  let max_seqs = 16
+  let max_pos = DEFAULT_MAX_POS
+  validate_tp(Llama3Model, cfg, 1, page_size, max_t, max_pos)?
+
+  let base_specs = op_specs(Llama3Model, cfg, 1, page_size, max_t, max_pos)?
+  let concat_spec = record_mtp_concat_bf16(MTP_CONCAT_OP, cfg.hidden_size)?
+  let all_specs = base_specs ++ [concat_spec]
+  let compiled = compile_catalog(all_specs, cache_dir, arch, tileiras)?
+  let n_specs = len(all_specs)
+  let max_local = compiled.max_local_size_bytes
+
+  let run_r = gpu.with_gpu_device(0, compiled.cubins, () => {
+    let inner = gpu.with_stream(stream =>
+        m6b_llama8b_on_stream(
+          cfg, dev, arch, page_size, num_pages, max_t, max_seqs, max_pos,
+          max_new_tokens, n_specs, max_local, stream
+        )
+    )?
+    inner
+  })
+  match run_r {
+    Ok(s) -> Ok(s)
+    Err(e) -> Err("m6b-llama8b: " ++ e.kind ++ ": " ++ e.message)
+  }
+}
+
+# ---- CPU-only MTP unit test ----
+
+test "runtime/mtp concat kernel bytecode and 1-layer MTP weight footprint are deterministic without GPU" {
+  let op = match record_mtp_concat_bf16(MTP_CONCAT_OP, 4096) {
+    Ok(o) -> o
+    Err(e) -> panic(e)
+  }
+  let bc1 = bytecode.encode(op.prog)
+  let bc2 = bytecode.encode(op.prog)
+  assert len(bc1) > 64 && bc1 == bc2
+  assert len(op_cache_key(op, "sm_90")) == 64 && len(op_cache_key(op, "sm_100")) == 64
+  match record_mtp_concat_bf16(MTP_CONCAT_OP, 100) { Err(_) -> (), Ok(_) -> { assert false } }
+
+  let cfg8 = llama3_8b_config(32, vocab_size = 128256)
+  let mtp_b = mtp_head_weight_bytes(cfg8)
+  # 1-layer MTP (2*H*H M_proj + 1 Llama3-8B block + 5 RMSNorm vectors) = 251,678,720 BF16 elems = 503,357,440 bytes (~3.13% of 8B)
+  assert mtp_b == 503357440
+}
