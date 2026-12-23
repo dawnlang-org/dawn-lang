@@ -14,6 +14,8 @@
 #     CUDA Graph re-capture and zero cross-talk between requests.
 
 use std/bytes
+use std/domain
+use std/domain.{Channel, channel_id, channel_from_id}
 use std/gpu
 use std/gpu.{Gpu, GpuStream, DeviceBuffer, LaunchArg}
 use std/int/i32.{I32}
@@ -21,24 +23,72 @@ use std/io
 use std/map
 use std/math
 use std/narrow.{BF16, F32}
+use std/net.{
+  Fiber,
+  FiberId,
+  Timer,
+  Net,
+  fiber_spawn,
+  fiber_join,
+  fiber_yield,
+  with_reactor,
+  with_tcp_listener,
+  net_tcp_local_port,
+}
 use std/str
+use json/parser
 use json/render
-use json/value.{Json, JBool, JInt, JNum, JStr, JObj}
+use json/value.{Json, JNull, JBool, JInt, JNum, JStr, JArr, JObj}
 use bpe/bpe.{Tokenizer, load_file as load_bpe, encode as bpe_encode, push_token as bpe_push_token, stream_decoder, flush as bpe_flush}
+use llm/chat.{Qwen25ChatML, format_chat}
 use llm/config.{ModelConfig, kv_dim, load_config, error_text as cfg_error_text}
 use llm/kvcache.{free_block_count, used_block_count}
 use llm/scheduler.{
+  Scheduler,
   SchedulerConfig,
   BatchStepPlan,
   StepTokenOutput,
+  StopEos,
+  MaxTokens,
+  Aborted,
+  Finished,
   new_scheduler,
   admit,
+  abort_request,
   schedule_step,
   complete_step,
   has_pending_work,
   request_state,
   error_text as sched_err_text,
 }
+use web/types.{http_error, json_ok, body_text}
+use web/router.{Route, route_get}
+use web/sse.{write_chunk_text, send_data}
+use web/reactor_server.{
+  ServerConfig,
+  StreamRoute,
+  ChunkedStream,
+  SseStream,
+  default_server_config,
+  stream_route_get,
+  stream_route_post,
+  serve_tcp_listener_with_streams,
+  start_tcp_with_streams,
+  server_port,
+  stop_server,
+}
+use web/reactor_client.{
+  ClientConfig,
+  ClientEndpoint,
+  TcpEndpoint,
+  default_client_config,
+  client_get,
+  client_post_text,
+  client_body_text,
+  request as http_request,
+  request_sse,
+}
+use runtime/serve_lm.{parse_lm_chat_request}
 use safetensors/safetensors.{open_file}
 use safetensors/format.{error_text as st_error_text}
 use tileops/args.{buf_arg, i32_arg, f32_arg, ceil_div, fe_wrap}
@@ -51,7 +101,7 @@ use tileops/sgmv.{
   record_sgmv_copy_a,
 }
 use runtime/tp.{tp_single}
-use runtime/weights.{open_weight_source}
+use runtime/weights.{WeightSource, open_weight_source}
 use runtime/kv.{
   DEFAULT_PAGE_SIZE,
   KvCachePool,
@@ -62,7 +112,12 @@ use runtime/kv.{
 use runtime/state.{
   BatchState,
   BatchStepArgs,
+  BatchStepMeta,
   DEFAULT_SPLIT_KV_SPLITS,
+  DEFAULT_MAX_POS,
+  DEFAULT_MAX_BLOCKS_PER_SEQ,
+  DEFAULT_DECODE_BUCKETS,
+  DEFAULT_MIXED_BUCKETS,
   alloc_batch_state,
   free_batch_state,
   build_batch_step_meta,
@@ -71,7 +126,12 @@ use runtime/state.{
 }
 use runtime/graph.{
   CapturedGraph,
+  BucketGraphSet,
   capture_batch_graph,
+  find_decode_graph,
+  find_mixed_graph,
+  decode_bucket_sizes,
+  mixed_bucket_sizes,
   destroy_captured_graph,
   destroy_graph_set,
 }
@@ -1616,6 +1676,1422 @@ pub fn run_m7d_multi_lora_verify(
   out = map.insert(out, "qwen_proof", q_json)
   out = map.insert(out, "llama8b_proof", l_json)
   Ok(render.render(JObj(out)))
+}
+
+# ---- Real-time Multi-LoRA OpenAI HTTP SSE Server (`serve-multi-lora`) ----
+
+const ML_SERVE_CREATED: Int = 1734652800
+const ML_SERVE_MAX_SEQS: Int = 16
+const ML_SERVE_MAX_TOKENS: Int = 512
+const ML_SERVE_NUM_PAGES: Int = 256
+const ML_FRAME_SUBMIT: Int = 1
+const ML_FRAME_METRICS: Int = 2
+const ML_WIRE_STOP: Int = -1
+const ML_WIRE_LENGTH: Int = -2
+const ML_WIRE_ERROR: Int = -3
+
+## Resolve an incoming OpenAI `"model"` field to `(adapter_slot, canonical_name)`.
+## `"base"` and `base_model_id` map to `-1`; mounted adapters map to `0..max-1`.
+pub fn resolve_multi_lora_model(
+  reg: LoraPoolRegistry,
+  base_model_id: String,
+  requested: String
+) -> Result[(Int, String), String] =
+  if requested == "" || requested == "base" || requested == base_model_id {
+    Ok((-1, "base"))
+  } else {
+    match registry_slot_of(reg, requested) {
+      Ok(slot) -> Ok((slot, requested))
+      Err(_) -> Err("unknown model or unmounted LoRA adapter '${requested}'")
+    }
+  }
+
+## Capture Decode (`[1,2,4,8,16]`) and Mixed (`[64,128,256,512]`) Multi-LoRA
+## CUDA Graphs over `emit_qwen2_multi_lora_step` so the HTTP reactor can replay
+## heterogeneous adapter batches using pure `!io` with zero graph re-capture.
+pub fn capture_qwen2_multi_lora_graph_set(
+  cfg: ModelConfig,
+  w: Qwen2Weights,
+  sc: Qwen2Scratch,
+  kv: KvCachePool,
+  st: BatchState,
+  pool: MultiLoraPool,
+  stream: GpuStream,
+  decode_buckets: List[Int] = DEFAULT_DECODE_BUCKETS,
+  mixed_buckets: List[Int] = DEFAULT_MIXED_BUCKETS,
+  mixed_seqs_cap: Int = ML_SERVE_MAX_SEQS
+) -> Result[BucketGraphSet, ForeignError] !Gpu !io = {
+  var d_graphs: List[CapturedGraph] = []
+  for b in decode_buckets {
+    if b > 0 && b <= st.max_seqs && b <= st.max_batched_tokens {
+      let args = BatchStepArgs { num_tokens = b, num_seqs = b, num_logits = b, is_decode_only = true, max_q_len = 1 }
+      match capture_batch_graph(st, stream, b, args, 200, () =>
+          emit_qwen2_multi_lora_step(cfg, w, sc, kv, st, pool, args)
+      ) {
+        Ok(cg) -> { d_graphs = d_graphs ++ [cg] }
+        Err(e) -> {
+          destroy_graph_set(BucketGraphSet { decode_graphs = d_graphs, mixed_graphs = [], mixed_seqs_cap = 0 })
+          return Err(e)
+        }
+      }
+    }
+  }
+  var m_graphs: List[CapturedGraph] = []
+  let eff_seqs = if mixed_seqs_cap < st.max_seqs { mixed_seqs_cap } else { st.max_seqs }
+  for t_cap in mixed_buckets {
+    if t_cap > 0 && t_cap <= st.max_batched_tokens && eff_seqs > 0 {
+      let args = BatchStepArgs { num_tokens = t_cap, num_seqs = eff_seqs, num_logits = eff_seqs, is_decode_only = false, max_q_len = t_cap }
+      match capture_batch_graph(st, stream, t_cap, args, 200, () =>
+          emit_qwen2_multi_lora_step(cfg, w, sc, kv, st, pool, args)
+      ) {
+        Ok(cg) -> { m_graphs = m_graphs ++ [cg] }
+        Err(e) -> {
+          destroy_graph_set(BucketGraphSet { decode_graphs = d_graphs, mixed_graphs = m_graphs, mixed_seqs_cap = eff_seqs })
+          return Err(e)
+        }
+      }
+    }
+  }
+  Ok(BucketGraphSet { decode_graphs = d_graphs, mixed_graphs = m_graphs, mixed_seqs_cap = eff_seqs })
+}
+
+## Pure `!io`-only Multi-LoRA graph step replay for cooperative HTTP fibers.
+## Uploads `BatchStepMeta` and per-token `adapter_ids` (padded rows set to `-1`)
+## and replays the captured Decode or Mixed Multi-LoRA CUDA Graph without `!Gpu`.
+pub fn execute_multi_lora_graph_step_io(
+  st: BatchState,
+  pool: MultiLoraPool,
+  stream: GpuStream,
+  graphs: BucketGraphSet,
+  meta: BatchStepMeta,
+  tok_aids: List[Int]
+) -> Result[List[StepTokenOutput], ForeignError] !io = {
+  let (cg, pad_t) = match meta.decode_bucket {
+    Some(b) -> match find_decode_graph(graphs, b) {
+      Some(g) -> (g, b)
+      None -> return Err(fe_wrap("multi_lora.no_dgraph", "missing decode graph bucket=${b}"))
+    }
+    None -> match meta.mixed_bucket {
+      Some(t_cap) -> match find_mixed_graph(graphs, t_cap) {
+        Some(g) -> (g, t_cap)
+        None -> return Err(fe_wrap("multi_lora.no_mgraph", "missing mixed graph bucket=${t_cap}"))
+      }
+      None -> return Err(fe_wrap("multi_lora.no_bucket", "step did not match any captured Multi-LoRA graph bucket"))
+    }
+  }
+  upload_batch_meta(st, meta)?
+  upload_adapter_ids(pool, tok_aids, pad_t)?
+  gpu.graph_launch(cg.graph, stream)?
+  gpu.stream_sync(stream)?
+  let n_out = len(meta.logits_req_ids)
+  var outs: List[StepTokenOutput] = []
+  if n_out > 0 {
+    let toks = read_out_tokens(st, n_out)?
+    var i = 0
+    while i < n_out {
+      outs = outs ++ [StepTokenOutput { req_id = meta.logits_req_ids[i], next_token = toks[i] }]
+      i = i + 1
+    }
+  }
+  Ok(outs)
+}
+
+fn ml_close_drop_chan(ch: Channel) -> Unit !io = {
+  let _ = domain.with_domain_real(() => {
+    let _ = domain.chan_close(ch)
+    let _ = domain.chan_drop(ch)
+    ()
+  })
+}
+
+fn ml_encode_submit_frame(reply_ch_id: Int, adapter_slot: Int, max_tokens: Int, prompt_ids: List[Int]) -> Bytes = {
+  let cid_b = bytes.pack_ints([reply_ch_id], 8)
+  let hdr = bytes.pack_ints([ML_FRAME_SUBMIT, adapter_slot, max_tokens, len(prompt_ids)], 4)
+  let body = bytes.pack_ints(prompt_ids, 4)
+  let b1 = bytes.put_bytes(bytes.buf(), cid_b)
+  let b2 = bytes.put_bytes(b1, hdr)
+  bytes.freeze(bytes.put_bytes(b2, body))
+}
+
+fn ml_encode_metrics_frame(reply_ch_id: Int) -> Bytes = {
+  let cid_b = bytes.pack_ints([reply_ch_id], 8)
+  let hdr = bytes.pack_ints([ML_FRAME_METRICS], 4)
+  let b1 = bytes.put_bytes(bytes.buf(), cid_b)
+  bytes.freeze(bytes.put_bytes(b1, hdr))
+}
+
+fn ml_render_models_json(base_model_id: String, reg: LoraPoolRegistry) -> Json = {
+  var items: List[Json] = []
+  var bm: Map[String, Json] = map.empty()
+  bm = map.insert(bm, "id", JStr("base"))
+  bm = map.insert(bm, "object", JStr("model"))
+  bm = map.insert(bm, "created", JInt(ML_SERVE_CREATED))
+  bm = map.insert(bm, "owned_by", JStr("dawn-llm-gpu"))
+  bm = map.insert(bm, "root", JStr(base_model_id))
+  items = items ++ [JObj(bm)]
+
+  var s = 0
+  while s < reg.max_adapters {
+    match map.get(reg.occupied, s) {
+      Some(aname) -> {
+        var am: Map[String, Json] = map.empty()
+        am = map.insert(am, "id", JStr(aname))
+        am = map.insert(am, "object", JStr("model"))
+        am = map.insert(am, "created", JInt(ML_SERVE_CREATED))
+        am = map.insert(am, "owned_by", JStr("dawn-llm-gpu"))
+        am = map.insert(am, "root", JStr("base"))
+        am = map.insert(am, "rank", JInt(reg.rank))
+        am = map.insert(am, "slot", JInt(s))
+        items = items ++ [JObj(am)]
+      }
+      None -> ()
+    }
+    s = s + 1
+  }
+  var root: Map[String, Json] = map.empty()
+  root = map.insert(root, "object", JStr("list"))
+  root = map.insert(root, "data", JArr(items))
+  JObj(root)
+}
+
+fn ml_render_health_json(
+  base_model_id: String,
+  reg: LoraPoolRegistry,
+  dev_name: String,
+  arch: String,
+  d_buckets: List[Int],
+  m_buckets: List[Int]
+) -> Json = {
+  var anames: List[Json] = []
+  var s = 0
+  while s < reg.max_adapters {
+    match map.get(reg.occupied, s) {
+      Some(nm) -> { anames = anames ++ [JStr(nm)] }
+      None -> ()
+    }
+    s = s + 1
+  }
+  var dj: List[Json] = []
+  for b in d_buckets { dj = dj ++ [JInt(b)] }
+  var mj: List[Json] = []
+  for t in m_buckets { mj = mj ++ [JInt(t)] }
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "status", JStr("ok"))
+  m = map.insert(m, "base_model", JStr(base_model_id))
+  m = map.insert(m, "adapters", JArr(anames))
+  m = map.insert(m, "device", JStr(dev_name))
+  m = map.insert(m, "arch", JStr(arch))
+  m = map.insert(m, "multi_lora_sgmv", JBool(true))
+  m = map.insert(m, "continuous_batching", JBool(true))
+  m = map.insert(m, "decode_buckets", JArr(dj))
+  m = map.insert(m, "mixed_buckets", JArr(mj))
+  JObj(m)
+}
+
+fn ml_render_sse_chunk(
+  req_id: String,
+  model_id: String,
+  include_role: Bool,
+  content: Option[String],
+  finish_reason: Option[String]
+) -> String = {
+  var delta: Map[String, Json] = map.empty()
+  if include_role { delta = map.insert(delta, "role", JStr("assistant")) }
+  match content {
+    Some(t) -> { delta = map.insert(delta, "content", JStr(t)) }
+    None -> ()
+  }
+  let fin_j = match finish_reason {
+    Some(r) -> JStr(r)
+    None -> JNull
+  }
+  var ch: Map[String, Json] = map.empty()
+  ch = map.insert(ch, "index", JInt(0))
+  ch = map.insert(ch, "delta", JObj(delta))
+  ch = map.insert(ch, "finish_reason", fin_j)
+  var root: Map[String, Json] = map.empty()
+  root = map.insert(root, "id", JStr(req_id))
+  root = map.insert(root, "object", JStr("chat.completion.chunk"))
+  root = map.insert(root, "created", JInt(ML_SERVE_CREATED))
+  root = map.insert(root, "model", JStr(model_id))
+  root = map.insert(root, "choices", JArr([JObj(ch)]))
+  render.render(JObj(root))
+}
+
+fn ml_render_full_completion(
+  req_id: String,
+  model_id: String,
+  content: String,
+  finish_reason: String,
+  prompt_tokens: Int,
+  completion_tokens: Int
+) -> String = {
+  var msg: Map[String, Json] = map.empty()
+  msg = map.insert(msg, "role", JStr("assistant"))
+  msg = map.insert(msg, "content", JStr(content))
+  var ch: Map[String, Json] = map.empty()
+  ch = map.insert(ch, "index", JInt(0))
+  ch = map.insert(ch, "message", JObj(msg))
+  ch = map.insert(ch, "finish_reason", JStr(finish_reason))
+  var usage: Map[String, Json] = map.empty()
+  usage = map.insert(usage, "prompt_tokens", JInt(prompt_tokens))
+  usage = map.insert(usage, "completion_tokens", JInt(completion_tokens))
+  usage = map.insert(usage, "total_tokens", JInt(prompt_tokens + completion_tokens))
+  var root: Map[String, Json] = map.empty()
+  root = map.insert(root, "id", JStr(req_id))
+  root = map.insert(root, "object", JStr("chat.completion"))
+  root = map.insert(root, "created", JInt(ML_SERVE_CREATED))
+  root = map.insert(root, "model", JStr(model_id))
+  root = map.insert(root, "choices", JArr([JObj(ch)]))
+  root = map.insert(root, "usage", JObj(usage))
+  render.render(JObj(root))
+}
+
+type MlServeMetrics = {
+  req_counts: Map[String, Int],
+  tok_counts: Map[String, Int],
+  total_steps: Int,
+  graph_steps: Int,
+  completed_requests: Int,
+  aborted_requests: Int,
+}
+
+fn ml_inc_counter(m: Map[String, Int], key: String, delta: Int) -> Map[String, Int] = {
+  let prev = match map.get(m, key) { Some(n) -> n, None -> 0 }
+  map.insert(m, key, prev + delta)
+}
+
+fn ml_slot_name(reg: LoraPoolRegistry, slot: Int) -> String =
+  if slot < 0 {
+    "base"
+  } else {
+    match map.get(reg.occupied, slot) {
+      Some(nm) -> nm
+      None -> "slot_${slot}"
+    }
+  }
+
+fn ml_render_metrics_json(
+  sched: Scheduler,
+  reg: LoraPoolRegistry,
+  met: MlServeMetrics,
+  active_count: Int,
+  total_blocks: Int
+) -> Json = {
+  let used_b = used_block_count(sched.kv_pool)
+  let free_b = free_block_count(sched.kv_pool)
+  let leaked_b = if active_count == 0 { used_b } else { 0 }
+  var rq_m: Map[String, Json] = map.empty()
+  for pair in map.entries(met.req_counts) {
+    let (k, v) = pair
+    rq_m = map.insert(rq_m, k, JInt(v))
+  }
+  var tk_m: Map[String, Json] = map.empty()
+  for pair in map.entries(met.tok_counts) {
+    let (k, v) = pair
+    tk_m = map.insert(tk_m, k, JInt(v))
+  }
+  var ad_list: List[Json] = []
+  var s = 0
+  while s < reg.max_adapters {
+    match map.get(reg.occupied, s) {
+      Some(nm) -> { ad_list = ad_list ++ [JStr(nm)] }
+      None -> ()
+    }
+    s = s + 1
+  }
+  var root: Map[String, Json] = map.empty()
+  root = map.insert(root, "per_adapter_requests", JObj(rq_m))
+  root = map.insert(root, "per_adapter_tokens", JObj(tk_m))
+  root = map.insert(root, "kv_used_blocks", JInt(used_b))
+  root = map.insert(root, "kv_free_blocks", JInt(free_b))
+  root = map.insert(root, "kv_total_blocks", JInt(total_blocks))
+  root = map.insert(root, "kv_leaked_blocks", JInt(leaked_b))
+  root = map.insert(root, "active_requests", JInt(active_count))
+  root = map.insert(root, "completed_requests", JInt(met.completed_requests))
+  root = map.insert(root, "aborted_requests", JInt(met.aborted_requests))
+  root = map.insert(root, "total_steps", JInt(met.total_steps))
+  root = map.insert(root, "graph_steps", JInt(met.graph_steps))
+  root = map.insert(root, "mounted_adapters", JArr(ad_list))
+  root = map.insert(root, "registry_conserved", JBool(registry_is_conserved(reg)))
+  JObj(root)
+}
+
+fn ml_handle_inbox_frame(
+  sched: Scheduler,
+  reg: LoraPoolRegistry,
+  reply_chs: Map[Int, Channel],
+  req_ad: Map[Int, Int],
+  met: MlServeMetrics,
+  raw: Bytes,
+  eos_ids: List[Int],
+  total_blocks: Int
+) -> (Scheduler, Map[Int, Channel], Map[Int, Int], MlServeMetrics) !io = {
+  if len(raw) < 12 {
+    return (sched, reply_chs, req_ad, met)
+  }
+  let reply_id = bytes.unpack_ints(bytes.slice(raw, 0, 8), 8, true)[0]
+  let rc = channel_from_id(reply_id)
+  let kind = bytes.unpack_ints(bytes.slice(raw, 8, 12), 4, true)[0]
+  if kind == ML_FRAME_METRICS {
+    let mj = ml_render_metrics_json(sched, reg, met, len(reply_chs), total_blocks)
+    let payload = bytes.utf8(render.render(mj))
+    let _ = domain.with_domain_real(() => domain.chan_try_send_bytes(rc, payload))
+    ml_close_drop_chan(rc)
+    return (sched, reply_chs, req_ad, met)
+  }
+  if kind != ML_FRAME_SUBMIT || len(raw) < 24 || ((len(raw) - 8) % 4) != 0 {
+    let _ = domain.with_domain_real(() => domain.chan_try_send_int(rc, ML_WIRE_ERROR))
+    ml_close_drop_chan(rc)
+    return (sched, reply_chs, req_ad, met)
+  }
+  let vals = bytes.unpack_ints(bytes.slice(raw, 8, len(raw)), 4, true)
+  let slot = vals[1]
+  let max_t = vals[2]
+  let plen = vals[3]
+  if plen <= 0 || plen > DEFAULT_MAX_POS || len(vals) != 4 + plen {
+    let _ = domain.with_domain_real(() => domain.chan_try_send_int(rc, ML_WIRE_ERROR))
+    ml_close_drop_chan(rc)
+    return (sched, reply_chs, req_ad, met)
+  }
+  var pids: List[Int] = []
+  var i = 0
+  while i < plen {
+    pids = pids ++ [vals[4 + i]]
+    i = i + 1
+  }
+  match admit(sched, pids, max_t, eos_token_ids = eos_ids) {
+    Ok((s1, rid)) -> {
+      let aname = ml_slot_name(reg, slot)
+      let m1 = MlServeMetrics { ..met, req_counts = ml_inc_counter(met.req_counts, aname, 1) }
+      (s1, map.insert(reply_chs, rid, rc), map.insert(req_ad, rid, slot), m1)
+    }
+    Err(_) -> {
+      let _ = domain.with_domain_real(() => domain.chan_try_send_int(rc, ML_WIRE_ERROR))
+      ml_close_drop_chan(rc)
+      (sched, reply_chs, req_ad, met)
+    }
+  }
+}
+
+fn ml_serve_scheduler_loop(
+  inbox: Channel,
+  sched_init: Scheduler,
+  reg: LoraPoolRegistry,
+  eos_ids: List[Int],
+  max_blocks_per_seq: Int,
+  decode_buckets: List[Int],
+  mixed_buckets: List[Int],
+  mixed_seqs_cap: Int,
+  total_blocks: Int,
+  step_exec: fn(BatchStepMeta, List[Int]) -> Result[List[StepTokenOutput], ForeignError] !io
+) -> Unit !Fiber !Timer !Net !io = {
+  var sched = sched_init
+  var reply_chs: Map[Int, Channel] = map.empty()
+  var req_ad: Map[Int, Int] = map.empty()
+  var met = MlServeMetrics {
+    req_counts = map.empty(),
+    tok_counts = map.empty(),
+    total_steps = 0,
+    graph_steps = 0,
+    completed_requests = 0,
+    aborted_requests = 0,
+  }
+  var running = true
+
+  while running {
+    if not has_pending_work(sched) {
+      match domain.with_domain_real(() => domain.chan_recv_bytes_async(inbox)) {
+        Ok(Some(raw)) -> {
+          let (s1, rc1, ra1, m1) = ml_handle_inbox_frame(sched, reg, reply_chs, req_ad, met, raw, eos_ids, total_blocks)
+          sched = s1
+          reply_chs = rc1
+          req_ad = ra1
+          met = m1
+        }
+        _ -> {
+          running = false
+          break
+        }
+      }
+    } else {
+      fiber_yield()
+    }
+
+    var draining = true
+    while draining {
+      match domain.with_domain_real(() => domain.chan_try_recv_bytes(inbox)) {
+        Ok(Some(raw)) -> {
+          let (s1, rc1, ra1, m1) = ml_handle_inbox_frame(sched, reg, reply_chs, req_ad, met, raw, eos_ids, total_blocks)
+          sched = s1
+          reply_chs = rc1
+          req_ad = ra1
+          met = m1
+        }
+        Ok(None) -> {
+          draining = false
+          running = false
+        }
+        Err(e) -> {
+          draining = false
+          if e.kind != "domain.would_block" {
+            running = false
+          }
+        }
+      }
+    }
+
+    if not running || not has_pending_work(sched) {
+      continue
+    }
+
+    let (s_plan, plan) = match schedule_step(sched) {
+      Ok(pair) -> pair
+      Err(_) -> continue
+    }
+    sched = s_plan
+    if plan.total_tokens == 0 {
+      continue
+    }
+
+    let meta = match build_batch_step_meta(plan, max_blocks_per_seq, decode_buckets, mixed_buckets, mixed_seqs_cap) {
+      Ok(mt) -> mt
+      Err(_) -> continue
+    }
+    let tok_aids = expand_batch_adapter_ids(plan, req_ad)
+
+    let outs = match step_exec(meta, tok_aids) {
+      Ok(os) -> os
+      Err(_) -> {
+        for sseq in plan.scheduled {
+          match abort_request(sched, sseq.req_id) { Ok(sa) -> { sched = sa }, Err(_) -> () }
+          match map.get(reply_chs, sseq.req_id) {
+            Some(rc) -> {
+              let _ = domain.with_domain_real(() => domain.chan_try_send_int(rc, ML_WIRE_ERROR))
+              ml_close_drop_chan(rc)
+              reply_chs = map.remove(reply_chs, sseq.req_id)
+            }
+            None -> ()
+          }
+          req_ad = map.remove(req_ad, sseq.req_id)
+          met = MlServeMetrics { ..met, aborted_requests = met.aborted_requests + 1 }
+        }
+        continue
+      }
+    }
+
+    let is_graph = match meta.decode_bucket {
+      Some(_) -> true
+      None -> match meta.mixed_bucket { Some(_) -> true, None -> false }
+    }
+    met = MlServeMetrics {
+      ..met,
+      total_steps = met.total_steps + 1,
+      graph_steps = if is_graph { met.graph_steps + 1 } else { met.graph_steps },
+    }
+
+    let s_done = match complete_step(sched, outs) {
+      Ok(s) -> s
+      Err(_) -> continue
+    }
+    sched = s_done
+
+    for o in outs {
+      let slot = match map.get(req_ad, o.req_id) { Some(sl) -> sl, None -> -1 }
+      let aname = ml_slot_name(reg, slot)
+      match map.get(reply_chs, o.req_id) {
+        Some(rc) -> {
+          let sent = match domain.with_domain_real(() => domain.chan_try_send_int(rc, o.next_token)) {
+            Ok(ok) -> ok
+            Err(_) -> false
+          }
+          if sent {
+            met = MlServeMetrics { ..met, tok_counts = ml_inc_counter(met.tok_counts, aname, 1) }
+            match request_state(sched, o.req_id) {
+              Some(rs) -> match rs.status {
+                Finished(reason) -> {
+                  let code = match reason {
+                    StopEos -> ML_WIRE_STOP
+                    MaxTokens -> ML_WIRE_LENGTH
+                    Aborted -> ML_WIRE_ERROR
+                  }
+                  let _ = domain.with_domain_real(() => domain.chan_try_send_int(rc, code))
+                  ml_close_drop_chan(rc)
+                  reply_chs = map.remove(reply_chs, o.req_id)
+                  req_ad = map.remove(req_ad, o.req_id)
+                  met = MlServeMetrics { ..met, completed_requests = met.completed_requests + 1 }
+                }
+                _ -> ()
+              }
+              None -> ()
+            }
+          } else {
+            ml_close_drop_chan(rc)
+            reply_chs = map.remove(reply_chs, o.req_id)
+            req_ad = map.remove(req_ad, o.req_id)
+            match abort_request(sched, o.req_id) { Ok(sa) -> { sched = sa }, Err(_) -> () }
+            met = MlServeMetrics { ..met, aborted_requests = met.aborted_requests + 1 }
+          }
+        }
+        None -> ()
+      }
+    }
+  }
+
+  for rid in map.keys(reply_chs) {
+    match map.get(reply_chs, rid) {
+      Some(rc) -> ml_close_drop_chan(rc)
+      None -> ()
+    }
+  }
+}
+
+fn ml_query_metrics_over_inbox(inbox: Channel) -> Result[Json, String] !Fiber !Timer !Net !io = {
+  let rch = match domain.with_domain_real(() => domain.chan_new(0)) {
+    Ok(c) -> c
+    Err(e) -> return Err("alloc metrics channel: " ++ e.message)
+  }
+  bracket(rch, rc => ml_close_drop_chan(rc), rc => {
+    let sc = match domain.with_domain_real(() => domain.chan_clone(rc)) {
+      Ok(c) -> c
+      Err(e) -> return Err("clone metrics channel: " ++ e.message)
+    }
+    let frame = ml_encode_metrics_frame(channel_id(sc))
+    match domain.with_domain_real(() => domain.chan_try_send_bytes(inbox, frame)) {
+      Ok(true) -> ()
+      _ -> {
+        ml_close_drop_chan(sc)
+        return Err("scheduler inbox closed")
+      }
+    }
+    match domain.with_domain_real(() => domain.chan_recv_bytes_async(rc)) {
+      Ok(Some(raw)) -> match parser.parse(bytes.decode_utf8_lossy(raw)) {
+        Ok(j) -> Ok(j)
+        Err(_) -> Err("malformed metrics json")
+      }
+      _ -> Err("no metrics response")
+    }
+  })
+}
+
+type MlServeOutcome = {
+  prompt_tokens: Int,
+  completion_tokens: Int,
+  full_text: String,
+  emitted_any: Bool,
+  finish_reason: String,
+  aborted: Bool,
+}
+
+fn ml_cb_bpe_infer(
+  inbox: Channel,
+  tok: Tokenizer,
+  eos_ids: List[Int],
+  max_pos: Int,
+  adapter_slot: Int,
+  prompt_text: String,
+  max_tokens: Int,
+  emit: fn(String, Bool) -> Bool !Fiber !Timer !Net !io
+) -> Result[MlServeOutcome, String] !Fiber !Timer !Net !io = {
+  let prompt_ids = match bpe_encode(tok, prompt_text, allow_special = true) {
+    Ok(ids) -> ids
+    Err(e) -> return Err("bpe_encode: " ++ show(e))
+  }
+  let plen = len(prompt_ids)
+  if plen == 0 || plen >= max_pos {
+    return Err("prompt length ${plen} outside [1, ${max_pos - 1}]")
+  }
+  let avail = max_pos - plen
+  let budget = if max_tokens < avail { max_tokens } else { avail }
+  let rch = match domain.with_domain_real(() => domain.chan_new(0)) {
+    Ok(c) -> c
+    Err(e) -> return Err("alloc reply channel: " ++ e.message)
+  }
+  bracket(rch, rc => ml_close_drop_chan(rc), rc => {
+    let sc = match domain.with_domain_real(() => domain.chan_clone(rc)) {
+      Ok(c) -> c
+      Err(e) -> return Err("clone reply channel: " ++ e.message)
+    }
+    let frame = ml_encode_submit_frame(channel_id(sc), adapter_slot, budget, prompt_ids)
+    match domain.with_domain_real(() => domain.chan_try_send_bytes(inbox, frame)) {
+      Ok(true) -> ()
+      _ -> {
+        ml_close_drop_chan(sc)
+        return Err("scheduler inbox closed")
+      }
+    }
+    var dec = stream_decoder(skip_special = true)
+    var gen_count = 0
+    var full_text = ""
+    var emitted_any = false
+    var finish_reason = "length"
+    var aborted = false
+    var done = false
+    while not done && not aborted {
+      match domain.with_domain_real(() => domain.chan_recv_int_async(rc)) {
+        Ok(Some(v)) ->
+          if v == ML_WIRE_STOP {
+            finish_reason = "stop"
+            done = true
+          } else if v == ML_WIRE_LENGTH {
+            finish_reason = "length"
+            done = true
+          } else if v == ML_WIRE_ERROR {
+            return Err("scheduler failed request")
+          } else {
+            var is_eos = false
+            for e in eos_ids {
+              if e == v { is_eos = true }
+            }
+            if is_eos {
+              finish_reason = "stop"
+            } else {
+              gen_count = gen_count + 1
+              match bpe_push_token(dec, tok, v) {
+                Ok((nd, piece)) -> {
+                  dec = nd
+                  if len(piece) > 0 {
+                    full_text = full_text ++ piece
+                    let is_first = not emitted_any
+                    emitted_any = true
+                    if not emit(piece, is_first) { aborted = true }
+                  }
+                }
+                Err(e) -> return Err("bpe_push_token: " ++ show(e))
+              }
+            }
+          }
+        _ -> { done = true }
+      }
+    }
+    if not aborted {
+      let tail = bpe_flush(dec)
+      if len(tail) > 0 {
+        full_text = full_text ++ tail
+        let is_first = not emitted_any
+        emitted_any = true
+        if not emit(tail, is_first) { aborted = true }
+      }
+    }
+    Ok(MlServeOutcome {
+      prompt_tokens = plen,
+      completion_tokens = gen_count,
+      full_text = full_text,
+      emitted_any = emitted_any,
+      finish_reason = finish_reason,
+      aborted = aborted,
+    })
+  })
+}
+
+fn ml_build_serve_routes(
+  inbox: Channel,
+  base_model_id: String,
+  reg: LoraPoolRegistry,
+  dev_name: String,
+  arch: String,
+  d_buckets: List[Int],
+  m_buckets: List[Int],
+  infer: fn(Int, String, Int, fn(String, Bool) -> Bool !Fiber !Timer !Net !io) -> Result[MlServeOutcome, String] !Fiber !Timer !Net !io
+) -> (List[Route], List[StreamRoute]) = {
+  let health_j = ml_render_health_json(base_model_id, reg, dev_name, arch, d_buckets, m_buckets)
+  let models_j = ml_render_models_json(base_model_id, reg)
+  let routes: List[Route] = [
+    route_get("/health", _req => Ok(json_ok(health_j))),
+    route_get("/v1/models", _req => Ok(json_ok(models_j))),
+  ]
+  let metrics_route = stream_route_get("/metrics", _req =>
+      Ok(ChunkedStream(200, "application/json; charset=utf-8", [], (_r, cw) => {
+        let payload = match ml_query_metrics_over_inbox(inbox) {
+          Ok(j) -> render.render(j)
+          Err(msg) -> "{\"error\":\"" ++ msg ++ "\"}"
+        }
+        let _ = write_chunk_text(cw, payload)
+        ()
+      }))
+  )
+  let chat_route = stream_route_post("/v1/chat/completions", req => {
+    let raw = body_text(req)?
+    let creq = match parse_lm_chat_request(raw, "base") {
+      Ok(r) -> r
+      Err(msg) -> return Err(http_error(400, msg))
+    }
+    let (slot, canon_model) = match resolve_multi_lora_model(reg, base_model_id, creq.model) {
+      Ok(p) -> p
+      Err(msg) -> return Err(http_error(400, msg))
+    }
+    let prompt_text = format_chat(Qwen25ChatML, creq.messages)
+    let req_id = "chatcmpl-dawn-mlora"
+    if creq.stream {
+      Ok(SseStream([], (_r, sw) => {
+        let res = infer(slot, prompt_text, creq.max_tokens, (piece, is_first) => {
+          let chunk = ml_render_sse_chunk(req_id, canon_model, is_first, Some(piece), None)
+          match send_data(sw, chunk) { Ok(_) -> true, Err(_) -> false }
+        })
+        match res {
+          Ok(out) ->
+            if not out.aborted {
+              let fin = ml_render_sse_chunk(req_id, canon_model, not out.emitted_any, None, Some(out.finish_reason))
+              match send_data(sw, fin) {
+                Ok(_) -> { let _ = send_data(sw, "[DONE]") }
+                Err(_) -> ()
+              }
+            }
+          Err(_) -> { let _ = send_data(sw, "[DONE]") }
+        }
+        ()
+      }))
+    } else {
+      Ok(ChunkedStream(200, "application/json; charset=utf-8", [], (_r, cw) => {
+        let res = infer(slot, prompt_text, creq.max_tokens, (_p, _f) => true)
+        let payload = match res {
+          Ok(out) -> ml_render_full_completion(req_id, canon_model, out.full_text, out.finish_reason, out.prompt_tokens, out.completion_tokens)
+          Err(msg) -> "{\"error\":\"" ++ msg ++ "\"}"
+        }
+        let _ = write_chunk_text(cw, payload)
+        ()
+      }))
+    }
+  })
+  (routes, [chat_route, metrics_route])
+}
+
+fn ml_extract_sse_delta(data: String) -> String =
+  match parser.parse(data) {
+    Ok(JObj(root)) -> match map.get(root, "choices") {
+      Some(JArr([JObj(ch), .._rest])) -> match map.get(ch, "delta") {
+        Some(JObj(d)) -> match map.get(d, "content") {
+          Some(JStr(s)) -> s
+          _ -> ""
+        }
+        _ -> ""
+      }
+      _ -> ""
+    }
+    _ -> ""
+  }
+
+fn ml_build_chat_req_json(model: String, user_msg: String, max_tokens: Int, stream: Bool) -> String = {
+  var msg: Map[String, Json] = map.empty()
+  msg = map.insert(msg, "role", JStr("user"))
+  msg = map.insert(msg, "content", JStr(user_msg))
+  var root: Map[String, Json] = map.empty()
+  root = map.insert(root, "model", JStr(model))
+  root = map.insert(root, "messages", JArr([JObj(msg)]))
+  root = map.insert(root, "max_tokens", JInt(max_tokens))
+  root = map.insert(root, "stream", JBool(stream))
+  render.render(JObj(root))
+}
+
+type MlSseAcc = {
+  events: Int,
+  done: Bool,
+  text: String,
+  first_ns: Int,
+}
+
+fn ml_client_sse_once(
+  ep: ClientEndpoint,
+  cfg: ClientConfig,
+  model: String,
+  user_msg: String,
+  max_tokens: Int,
+  abort_after: Int = 0
+) -> Result[(Int, MlSseAcc, Float, Float), ForeignError] !Fiber !Timer !Net !io = {
+  let body = ml_build_chat_req_json(model, user_msg, max_tokens, true)
+  let t0 = io.with_clock_real(() => io.now())
+  let (resp, acc) = request_sse(
+    ep,
+    client_post_text("/v1/chat/completions", body, content_type = "application/json"),
+    cfg,
+    MlSseAcc { events = 0, done = false, text = "", first_ns = -1 },
+    (st, ev) => {
+      let now_t = io.with_clock_real(() => io.now())
+      let f_ns = if st.first_ns < 0 { io.elapsed_ns(t0, now_t) } else { st.first_ns }
+      if ev.data == "[DONE]" {
+        (MlSseAcc { ..st, done = true, first_ns = f_ns }, false)
+      } else {
+        let piece = ml_extract_sse_delta(ev.data)
+        let n_ev = st.events + 1
+        let keep = if abort_after > 0 { n_ev < abort_after } else { true }
+        (MlSseAcc { events = n_ev, done = st.done, text = st.text ++ piece, first_ns = f_ns }, keep)
+      }
+    }
+  )?
+  let t1 = io.with_clock_real(() => io.now())
+  let total_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0
+  let ttft_ms = if acc.first_ns >= 0 { to_float(acc.first_ns) / 1000000.0 } else { total_ms }
+  Ok((resp.status, acc, ttft_ms, total_ms))
+}
+
+fn ml_serve_verify_probe_http(
+  ep: ClientEndpoint,
+  dev_name: String,
+  arch: String,
+  q_cubins: Int,
+  max_local: Int,
+  t_a: String,
+  t_b: String
+) -> Result[String, ForeignError] !Fiber !Timer !Net !io = {
+  let ccfg = ClientConfig { ..default_client_config(), read_timeout_ms = 60000, total_timeout_ms = Some(120000) }
+  let h_resp = http_request(ep, client_get("/health"), ccfg)?
+  let m_resp = http_request(ep, client_get("/v1/models"), ccfg)?
+  let m_body = client_body_text(m_resp)
+  let models_ok = m_resp.status == 200 && str.contains(m_body, "\"base\"") && str.contains(m_body, "\"adapter-a\"") && str.contains(m_body, "\"adapter-b\"")
+  let bad_body = ml_build_chat_req_json("nonexistent-adapter", "hi", 8, true)
+  let bad_resp = http_request(ep, client_post_text("/v1/chat/completions", bad_body, content_type = "application/json"), ccfg)?
+
+  let p_base = "What is the capital of France? Answer in one short sentence."
+  let p_a = "What are the two compiler backends of the Dawn programming language?"
+  let p_b = "How does Dawn serve multiple LoRA adapters in one continuous batch?"
+
+  let req_models = ["base", "adapter-a", "adapter-b", "adapter-a", "base", "adapter-b", "adapter-a", "adapter-b"]
+  let req_prompts = [p_base, p_a, p_b, p_a, p_base, p_b, p_a, p_b]
+
+  let res_ch = domain.with_domain_real(() => domain.chan_new(0))?
+  let t_burst0 = io.with_clock_real(() => io.now())
+  var fids: List[FiberId] = []
+  var ri = 0
+  while ri < 8 {
+    let idx = ri
+    let md = req_models[idx]
+    let pr = req_prompts[idx]
+    let r_clone = domain.with_domain_real(() => domain.chan_clone(res_ch))?
+    let fid = fiber_spawn(() => {
+      let r = ml_client_sse_once(ep, ccfg, md, pr, 48)
+      var rm: Map[String, Json] = map.empty()
+      rm = map.insert(rm, "idx", JInt(idx))
+      rm = map.insert(rm, "model", JStr(md))
+      match r {
+        Ok((status, acc, ttft_ms, tot_ms)) -> {
+          rm = map.insert(rm, "status", JInt(status))
+          rm = map.insert(rm, "done", JBool(acc.done))
+          rm = map.insert(rm, "events", JInt(acc.events))
+          rm = map.insert(rm, "ttft_ms", JNum(ttft_ms))
+          rm = map.insert(rm, "total_ms", JNum(tot_ms))
+          rm = map.insert(rm, "fffd", JBool(str.contains(acc.text, "\u{FFFD}")))
+          rm = map.insert(rm, "text", JStr(acc.text))
+        }
+        Err(e) -> {
+          rm = map.insert(rm, "status", JInt(0))
+          rm = map.insert(rm, "done", JBool(false))
+          rm = map.insert(rm, "events", JInt(0))
+          rm = map.insert(rm, "ttft_ms", JNum(0.0))
+          rm = map.insert(rm, "total_ms", JNum(0.0))
+          rm = map.insert(rm, "fffd", JBool(false))
+          rm = map.insert(rm, "text", JStr("ERR:" ++ e.message))
+        }
+      }
+      let rm_bytes = bytes.utf8(render.render(JObj(rm)))
+      let _ = domain.with_domain_real(() => domain.chan_try_send_bytes(r_clone, rm_bytes))
+      let _ = domain.with_domain_real(() => domain.chan_drop(r_clone))
+    })
+    fids = fids ++ [fid]
+    ri = ri + 1
+  }
+  for fid in fids { fiber_join(fid) }
+  let t_burst1 = io.with_clock_real(() => io.now())
+  let burst_ms = to_float(io.elapsed_ns(t_burst0, t_burst1)) / 1000000.0
+
+  var ok_200 = 0
+  var ok_done = 0
+  var any_fffd = false
+  var exact_matches = 0
+  var total_events = 0
+  var ttft_sum = 0.0
+  var ttft_min = 999999.0
+  var ttft_max = 0.0
+  var sample_base = ""
+  var sample_a = ""
+  var sample_b = ""
+  var c_i = 0
+  while c_i < 8 {
+    match domain.with_domain_real(() => domain.chan_try_recv_bytes(res_ch)) {
+      Ok(Some(raw)) -> match parser.parse(bytes.decode_utf8_lossy(raw)) {
+        Ok(JObj(rm)) -> {
+          let st_c = match map.get(rm, "status") { Some(JInt(n)) -> n, _ -> 0 }
+          let dn = match map.get(rm, "done") { Some(JBool(b)) -> b, _ -> false }
+          let evs = match map.get(rm, "events") { Some(JInt(n)) -> n, _ -> 0 }
+          let tt = match map.get(rm, "ttft_ms") { Some(JNum(x)) -> x, _ -> 0.0 }
+          let ff = match map.get(rm, "fffd") { Some(JBool(b)) -> b, _ -> false }
+          let md = match map.get(rm, "model") { Some(JStr(s)) -> s, _ -> "" }
+          let tx = match map.get(rm, "text") { Some(JStr(s)) -> s, _ -> "" }
+          if st_c == 200 { ok_200 = ok_200 + 1 }
+          if dn { ok_done = ok_done + 1 }
+          if ff { any_fffd = true }
+          total_events = total_events + evs
+          ttft_sum = ttft_sum + tt
+          if tt < ttft_min { ttft_min = tt }
+          if tt > ttft_max { ttft_max = tt }
+          if md == "base" {
+            if sample_base == "" { sample_base = tx }
+            if str.contains(tx, "Paris") && not str.contains(tx, "Dawn") { exact_matches = exact_matches + 1 }
+          } else if md == "adapter-a" {
+            if sample_a == "" { sample_a = tx }
+            if tx == t_a { exact_matches = exact_matches + 1 }
+          } else if md == "adapter-b" {
+            if sample_b == "" { sample_b = tx }
+            if tx == t_b { exact_matches = exact_matches + 1 }
+          }
+        }
+        _ -> ()
+      }
+      _ -> ()
+    }
+    c_i = c_i + 1
+  }
+  ml_close_drop_chan(res_ch)
+
+  # Mid-stream client disconnect (long story prompt, abort after 1st SSE chunk) + follow-up recovery
+  let p_long = "Write a detailed 200-word essay explaining the history of compilers and virtual machines."
+  let (disc_status, disc_acc, _, _) = ml_client_sse_once(ep, ccfg, "base", p_long, 200, abort_after = 1)?
+  let (rec_status, rec_acc, _, _) = ml_client_sse_once(ep, ccfg, "adapter-b", p_b, 48)?
+  let rec_ok = rec_status == 200 && rec_acc.done && rec_acc.text == t_b
+
+  # Query live /metrics after drain to verify 0 leaked KV blocks
+  let met_resp = http_request(ep, client_get("/metrics"), ccfg)?
+  let met_json = match parser.parse(client_body_text(met_resp)) {
+    Ok(j) -> j
+    Err(_) -> JNull
+  }
+
+  var out: Map[String, Json] = map.empty()
+  out = map.insert(out, "mode", JStr("serve-multi-lora-verify"))
+  out = map.insert(out, "device_name", JStr(dev_name))
+  out = map.insert(out, "arch", JStr(arch))
+  out = map.insert(out, "qwen_sgmv_cubins", JInt(q_cubins))
+  out = map.insert(out, "max_local_size_bytes", JInt(max_local))
+  out = map.insert(out, "health_status", JInt(h_resp.status))
+  out = map.insert(out, "models_ok", JBool(models_ok))
+  out = map.insert(out, "unknown_model_status", JInt(bad_resp.status))
+  out = map.insert(out, "concurrent_requests", JInt(8))
+  out = map.insert(out, "concurrent_http_200", JInt(ok_200))
+  out = map.insert(out, "concurrent_done", JInt(ok_done))
+  out = map.insert(out, "concurrent_exact_matches", JInt(exact_matches))
+  out = map.insert(out, "any_fffd", JBool(any_fffd))
+  out = map.insert(out, "burst_wall_ms", JNum(burst_ms))
+  out = map.insert(out, "burst_total_sse_events", JInt(total_events))
+  out = map.insert(out, "burst_agg_tok_s", JNum(to_float(total_events) * 1000.0 / burst_ms))
+  out = map.insert(out, "ttft_min_ms", JNum(ttft_min))
+  out = map.insert(out, "ttft_avg_ms", JNum(ttft_sum / 8.0))
+  out = map.insert(out, "ttft_max_ms", JNum(ttft_max))
+  out = map.insert(out, "sample_base_text", JStr(sample_base))
+  out = map.insert(out, "sample_adapter_a_text", JStr(sample_a))
+  out = map.insert(out, "sample_adapter_b_text", JStr(sample_b))
+  out = map.insert(out, "disconnect_status", JInt(disc_status))
+  out = map.insert(out, "disconnect_aborted_at_events", JInt(disc_acc.events))
+  out = map.insert(out, "post_disconnect_recovery_ok", JBool(rec_ok))
+  out = map.insert(out, "metrics_status", JInt(met_resp.status))
+  out = map.insert(out, "metrics", met_json)
+  Ok(render.render(JObj(out)))
+}
+
+fn ml_serve_verify_client_reactor(
+  st: BatchState,
+  pool: MultiLoraPool,
+  reg: LoraPoolRegistry,
+  tok: Tokenizer,
+  graphs: BucketGraphSet,
+  stream: GpuStream,
+  dev_name: String,
+  arch: String,
+  q_cubins: Int,
+  max_local: Int,
+  t_a: String,
+  t_b: String
+) -> Result[String, ForeignError] !Fiber !Timer !Net !io = {
+  let d_buckets = decode_bucket_sizes(graphs)
+  let m_buckets = mixed_bucket_sizes(graphs)
+  let eos_ids = [151645, 151643]
+  # Prefix cache intentionally disabled so distinct LoRA adapters never share KV blocks
+  let scfg = SchedulerConfig {
+    max_num_batched_tokens = ML_SERVE_MAX_TOKENS,
+    max_num_seqs = ML_SERVE_MAX_SEQS,
+    block_size = DEFAULT_PAGE_SIZE,
+    enable_prefix_cache = false,
+  }
+  let sched_init = match new_scheduler(scfg, ML_SERVE_NUM_PAGES) {
+    Ok(s) -> s
+    Err(e) -> return Err(fe_wrap("ml_serve.sched", sched_err_text(e)))
+  }
+  let inbox_ch = domain.with_domain_real(() => domain.chan_new(0))?
+  bracket(inbox_ch, ic => ml_close_drop_chan(ic), ic => {
+    let sfid = fiber_spawn(() =>
+        ml_serve_scheduler_loop(
+          ic, sched_init, reg, eos_ids, st.max_blocks_per_seq,
+          d_buckets, m_buckets, graphs.mixed_seqs_cap, ML_SERVE_NUM_PAGES,
+          (bmeta, taids) => execute_multi_lora_graph_step_io(st, pool, stream, graphs, bmeta, taids)
+        )
+    )
+    let (routes, sroutes) = ml_build_serve_routes(
+      ic, "Qwen2.5-0.5B-Instruct", reg, dev_name, arch, d_buckets, m_buckets,
+      (slot, ptxt, max_t, emit) => ml_cb_bpe_infer(ic, tok, eos_ids, DEFAULT_MAX_POS, slot, ptxt, max_t, emit)
+    )
+    let http_cfg = ServerConfig { ..default_server_config(), reuse_port = false, max_body = 524288, idle_timeout_ms = 60000 }
+    let srv = start_tcp_with_streams("127.0.0.1", 0, http_cfg, routes, sroutes, [])?
+    let res = bracket(srv, s => stop_server(s), s =>
+        ml_serve_verify_probe_http(TcpEndpoint("127.0.0.1", server_port(s)), dev_name, arch, q_cubins, max_local, t_a, t_b)
+    )
+    let _ = domain.with_domain_real(() => domain.chan_close(ic))
+    fiber_join(sfid)
+    res
+  })
+}
+
+fn ml_serve_daemon_reactor(
+  st: BatchState,
+  pool: MultiLoraPool,
+  reg: LoraPoolRegistry,
+  tok: Tokenizer,
+  graphs: BucketGraphSet,
+  stream: GpuStream,
+  host: String,
+  port: Int,
+  dev_name: String,
+  arch: String
+) -> Result[Unit, ForeignError] !Fiber !Timer !Net !io = {
+  let d_buckets = decode_bucket_sizes(graphs)
+  let m_buckets = mixed_bucket_sizes(graphs)
+  let eos_ids = [151645, 151643]
+  let scfg = SchedulerConfig {
+    max_num_batched_tokens = ML_SERVE_MAX_TOKENS,
+    max_num_seqs = ML_SERVE_MAX_SEQS,
+    block_size = DEFAULT_PAGE_SIZE,
+    enable_prefix_cache = false,
+  }
+  let sched_init = match new_scheduler(scfg, ML_SERVE_NUM_PAGES) {
+    Ok(s) -> s
+    Err(e) -> return Err(fe_wrap("ml_serve.sched", sched_err_text(e)))
+  }
+  let inbox_ch = domain.with_domain_real(() => domain.chan_new(0))?
+  bracket(inbox_ch, ic => ml_close_drop_chan(ic), ic => {
+    let sfid = fiber_spawn(() =>
+        ml_serve_scheduler_loop(
+          ic, sched_init, reg, eos_ids, st.max_blocks_per_seq,
+          d_buckets, m_buckets, graphs.mixed_seqs_cap, ML_SERVE_NUM_PAGES,
+          (bmeta, taids) => execute_multi_lora_graph_step_io(st, pool, stream, graphs, bmeta, taids)
+        )
+    )
+    let serve_res = with_tcp_listener(host, port, false, listener => {
+      let bound_port = match net_tcp_local_port(listener) { Ok(p) -> p, Err(_) -> port }
+      var ready: Map[String, Json] = map.empty()
+      ready = map.insert(ready, "status", JStr("ready"))
+      ready = map.insert(ready, "mode", JStr("serve-multi-lora"))
+      ready = map.insert(ready, "host", JStr(host))
+      ready = map.insert(ready, "port", JInt(bound_port))
+      ready = map.insert(ready, "device", JStr(dev_name))
+      ready = map.insert(ready, "arch", JStr(arch))
+      ready = map.insert(ready, "models", ml_render_models_json("Qwen2.5-0.5B-Instruct", reg))
+      io.println(render.render(JObj(ready)))
+      let (routes, sroutes) = ml_build_serve_routes(
+        ic, "Qwen2.5-0.5B-Instruct", reg, dev_name, arch, d_buckets, m_buckets,
+        (slot, ptxt, max_t, emit) => ml_cb_bpe_infer(ic, tok, eos_ids, DEFAULT_MAX_POS, slot, ptxt, max_t, emit)
+      )
+      let http_cfg = ServerConfig { ..default_server_config(), max_body = 524288, idle_timeout_ms = 60000 }
+      serve_tcp_listener_with_streams(listener, http_cfg, routes, sroutes, [])
+    })
+    let _ = domain.with_domain_real(() => domain.chan_close(ic))
+    fiber_join(sfid)
+    serve_res
+  })
+}
+
+fn ml_prepare_trained_adapters(
+  cfg_q: ModelConfig,
+  model_dir: String,
+  cache_dir: String,
+  arch: String,
+  tileiras: String,
+  tok: Tokenizer,
+  train_steps: Int
+) -> Result[(HostLoraAdapter, HostLoraAdapter, String, String, Int), String] !io = {
+  let lcfg = default_lora_config(steps = train_steps, include_mlp = true, grad_ckpt = true)
+  validate_lora_config(lcfg)?
+  let train_specs = build_catalog(cfg_q, TRAIN_MAX_SEQ)? ++ build_train_catalog(cfg_q, TRAIN_MAX_SEQ, tma_align = true)? ++ build_lora_catalog(lcfg.rank)?
+  let train_compiled = compile_or_load_kernels(train_specs, cache_dir ++ "/m7d-train-" ++ arch, arch, tileiras)?
+  var train_max_local = 0
+  for pair in map.entries(train_compiled.attrs) {
+    let (_, ka) = pair
+    if ka.local_size_bytes > train_max_local { train_max_local = ka.local_size_bytes }
+  }
+  let p_a_str = ml_qwen_prompt("What are the two compiler backends of the Dawn programming language?")
+  let t_a = "Dawn is a self-hosted programming language with two compiler backends: a JVM bytecode backend and a Core IR to C native backend."
+  let p_b_str = ml_qwen_prompt("How does Dawn serve multiple LoRA adapters in one continuous batch?")
+  let t_b = "Dawn uses zero-spill Tile IR SGMV kernels over a shared adapter pool to run heterogeneous LoRA requests in a single CUDA Graph batch."
+  let ad_a = ml_train_real_adapter(cfg_q, model_dir, cache_dir ++ "/m7d-srv-a", tok, "adapter-a", p_a_str, t_a, lcfg, train_compiled.cubins)?
+  let ad_b = ml_train_real_adapter(cfg_q, model_dir, cache_dir ++ "/m7d-srv-b", tok, "adapter-b", p_b_str, t_b, lcfg, train_compiled.cubins)?
+  Ok((ad_a, ad_b, t_a, t_b, train_max_local))
+}
+
+fn ml_serve_daemon_on_stream(
+  cfg_q: ModelConfig,
+  src: WeightSource,
+  tok: Tokenizer,
+  ad_a: HostLoraAdapter,
+  ad_b: HostLoraAdapter,
+  host: String,
+  port: Int,
+  dev_name: String,
+  arch: String,
+  stream: GpuStream
+) -> Result[Unit, ForeignError] !Gpu !io = {
+  let tp = tp_single(stream)
+  let w = load_weights(Qwen2Model, cfg_q, src, tp)?
+  let sc = alloc_scratch(Qwen2Model, cfg_q, tp, ML_SERVE_MAX_TOKENS, ML_SERVE_MAX_SEQS, DEFAULT_MAX_POS)?
+  let kv = alloc_paged_kv_pool(kv_layouts(Qwen2Model, cfg_q, 1, DEFAULT_PAGE_SIZE, ML_SERVE_NUM_PAGES))?
+  let st = alloc_batch_state(cfg_q.vocab_size, 1, max_batched_tokens = ML_SERVE_MAX_TOKENS, max_seqs = ML_SERVE_MAX_SEQS, max_blocks_per_seq = DEFAULT_MAX_BLOCKS_PER_SEQ)?
+  let pool = alloc_multi_lora_pool(cfg_q, 4, 16, ML_SERVE_MAX_TOKENS)?
+  let reg0 = match new_lora_registry(4, 16) { Ok(r) -> r, Err(e) -> return Err(fe_wrap("ml_srv.reg", e)) }
+  let (reg1, slot_a) = match registry_mount(reg0, "adapter-a", ad_a.alpha) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("ml_srv.ma", e)) }
+  let (reg2, slot_b) = match registry_mount(reg1, "adapter-b", ad_b.alpha) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("ml_srv.mb", e)) }
+  ml_upload_host_adapter_to_pool(cfg_q, pool, slot_a, ad_a)?
+  ml_upload_host_adapter_to_pool(cfg_q, pool, slot_b, ad_b)?
+  let graphs = capture_qwen2_multi_lora_graph_set(cfg_q, w, sc, kv, st, pool, stream)?
+  let rr: Result[Result[Unit, ForeignError], ForeignError] = with_reactor(() =>
+      ml_serve_daemon_reactor(st, pool, reg2, tok, graphs, stream, host, port, dev_name, arch)
+  )
+  destroy_graph_set(graphs)
+  free_multi_lora_pool(pool)
+  free_batch_state(st)
+  free_kv_pool(kv)
+  free_scratch(Qwen2Model, sc)
+  free_lm_weights(Qwen2Model, w)
+  match rr { Ok(x) -> x, Err(e) -> Err(e) }
+}
+
+fn ml_serve_verify_on_stream(
+  cfg_q: ModelConfig,
+  src: WeightSource,
+  tok: Tokenizer,
+  ad_a: HostLoraAdapter,
+  ad_b: HostLoraAdapter,
+  dev_name: String,
+  arch: String,
+  q_cubins: Int,
+  max_local: Int,
+  t_a: String,
+  t_b: String,
+  stream: GpuStream
+) -> Result[String, ForeignError] !Gpu !io = {
+  let tp = tp_single(stream)
+  let w = load_weights(Qwen2Model, cfg_q, src, tp)?
+  let sc = alloc_scratch(Qwen2Model, cfg_q, tp, ML_SERVE_MAX_TOKENS, ML_SERVE_MAX_SEQS, DEFAULT_MAX_POS)?
+  let kv = alloc_paged_kv_pool(kv_layouts(Qwen2Model, cfg_q, 1, DEFAULT_PAGE_SIZE, ML_SERVE_NUM_PAGES))?
+  let st = alloc_batch_state(cfg_q.vocab_size, 1, max_batched_tokens = ML_SERVE_MAX_TOKENS, max_seqs = ML_SERVE_MAX_SEQS, max_blocks_per_seq = DEFAULT_MAX_BLOCKS_PER_SEQ)?
+  let pool = alloc_multi_lora_pool(cfg_q, 4, 16, ML_SERVE_MAX_TOKENS)?
+  let reg0 = match new_lora_registry(4, 16) { Ok(r) -> r, Err(e) -> return Err(fe_wrap("ml_srv.reg", e)) }
+  let (reg1, slot_a) = match registry_mount(reg0, "adapter-a", ad_a.alpha) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("ml_srv.ma", e)) }
+  let (reg2, slot_b) = match registry_mount(reg1, "adapter-b", ad_b.alpha) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("ml_srv.mb", e)) }
+  ml_upload_host_adapter_to_pool(cfg_q, pool, slot_a, ad_a)?
+  ml_upload_host_adapter_to_pool(cfg_q, pool, slot_b, ad_b)?
+  let graphs = capture_qwen2_multi_lora_graph_set(cfg_q, w, sc, kv, st, pool, stream)?
+  let rr: Result[Result[String, ForeignError], ForeignError] = with_reactor(() =>
+      ml_serve_verify_client_reactor(st, pool, reg2, tok, graphs, stream, dev_name, arch, q_cubins, max_local, t_a, t_b)
+  )
+  destroy_graph_set(graphs)
+  free_multi_lora_pool(pool)
+  free_batch_state(st)
+  free_kv_pool(kv)
+  free_scratch(Qwen2Model, sc)
+  free_lm_weights(Qwen2Model, w)
+  match rr { Ok(x) -> x, Err(e) -> Err(e) }
+}
+
+## Launch a real-time OpenAI-compatible HTTP/1.1 Keep-Alive + SSE Multi-LoRA
+## Continuous Batching server (`GET /health`, `GET /v1/models`, `GET /metrics`,
+## `POST /v1/chat/completions` with per-request `"model"` adapter routing).
+pub fn run_serve_multi_lora(
+  model_dir: String,
+  cache_dir: String,
+  tileiras: String,
+  host: String,
+  port: Int,
+  train_steps: Int = 25
+) -> Result[String, String] !io = {
+  let dev = match gpu.device_info_at(0) { Ok(d) -> d, Err(e) -> return Err("device_info_at(0): " ++ e.message) }
+  let arch = gpu.arch_name(dev)
+  let cfg_q = match io.with_fs_real(() => load_config(model_dir ++ "/config.json")) { Ok(c) -> c, Err(e) -> return Err("load_config: " ++ cfg_error_text(e)) }
+  let tok = match io.with_fs_real(() => load_bpe(model_dir ++ "/tokenizer.json")) { Ok(t) -> t, Err(e) -> return Err("load_bpe: " ++ show(e)) }
+  let (ad_a, ad_b, _, _, _) = ml_prepare_trained_adapters(cfg_q, model_dir, cache_dir, arch, tileiras, tok, train_steps)?
+
+  let q_specs = op_specs(Qwen2Model, cfg_q, 1, DEFAULT_PAGE_SIZE, ML_SERVE_MAX_TOKENS, DEFAULT_MAX_POS)? ++ [
+    record_sgmv_shrink(SgmvSpec { name = "op_sgmv_shrink", rank = 16, bk = 128, bn = 64 })?,
+    record_sgmv_expand_add(SgmvSpec { name = "op_sgmv_expand_add", rank = 16, bk = 128, bn = 64 })?,
+  ]
+  let q_comp = compile_catalog(q_specs, cache_dir ++ "/m7d-qwen-" ++ arch, arch, tileiras)?
+  let src = match io.with_fs_real(() => open_weight_source(model_dir)) { Ok(s) -> s, Err(e) -> return Err(e) }
+  let run_r = gpu.with_gpu_device(0, q_comp.cubins, () => {
+    let inner = gpu.with_stream(stream =>
+        ml_serve_daemon_on_stream(cfg_q, src, tok, ad_a, ad_b, host, port, dev.name, arch, stream)
+    )?
+    inner
+  })
+  match run_r {
+    Ok(_) -> Ok("{\"status\":\"stopped\"}")
+    Err(e) -> Err("serve-multi-lora: " ++ e.kind ++ ": " ++ e.message)
+  }
+}
+
+## End-to-end 1x H200 live HTTP SSE verification of `serve-multi-lora`:
+## trains real `adapter-a` and `adapter-b` on `Qwen2.5-0.5B-Instruct`, starts
+## the real TCP OpenAI SSE server on an ephemeral port, fires 8 concurrent
+## heterogeneous SSE requests (`base`, `adapter-a`, `adapter-b`), tests mid-stream
+## disconnect recovery, and verifies `/v1/models`, `/metrics`, zero leaked KV
+## blocks, and `LOCAL_SIZE_BYTES == 0`.
+pub fn run_serve_multi_lora_verify(
+  model_dir: String,
+  cache_dir: String,
+  tileiras: String,
+  train_steps: Int = 25
+) -> Result[String, String] !io = {
+  let dev = match gpu.device_info_at(0) { Ok(d) -> d, Err(e) -> return Err("device_info_at(0): " ++ e.message) }
+  let arch = gpu.arch_name(dev)
+  let cfg_q = match io.with_fs_real(() => load_config(model_dir ++ "/config.json")) { Ok(c) -> c, Err(e) -> return Err("load_config: " ++ cfg_error_text(e)) }
+  let tok = match io.with_fs_real(() => load_bpe(model_dir ++ "/tokenizer.json")) { Ok(t) -> t, Err(e) -> return Err("load_bpe: " ++ show(e)) }
+  let (ad_a, ad_b, t_a, t_b, train_max_local) = ml_prepare_trained_adapters(cfg_q, model_dir, cache_dir, arch, tileiras, tok, train_steps)?
+
+  let q_specs = op_specs(Qwen2Model, cfg_q, 1, DEFAULT_PAGE_SIZE, ML_SERVE_MAX_TOKENS, DEFAULT_MAX_POS)? ++ [
+    record_sgmv_shrink(SgmvSpec { name = "op_sgmv_shrink", rank = 16, bk = 128, bn = 64 })?,
+    record_sgmv_expand_add(SgmvSpec { name = "op_sgmv_expand_add", rank = 16, bk = 128, bn = 64 })?,
+  ]
+  let q_comp = compile_catalog(q_specs, cache_dir ++ "/m7d-qwen-" ++ arch, arch, tileiras)?
+  let max_local = if train_max_local > q_comp.max_local_size_bytes { train_max_local } else { q_comp.max_local_size_bytes }
+  let src = match io.with_fs_real(() => open_weight_source(model_dir)) { Ok(s) -> s, Err(e) -> return Err(e) }
+
+  let run_r = gpu.with_gpu_device(0, q_comp.cubins, () => {
+    let inner = gpu.with_stream(stream =>
+        ml_serve_verify_on_stream(cfg_q, src, tok, ad_a, ad_b, dev.name, arch, len(q_specs), max_local, t_a, t_b, stream)
+    )?
+    inner
+  })
+  match run_r {
+    Ok(s) -> Ok(s)
+    Err(e) -> Err("serve-multi-lora-verify: " ++ e.kind ++ ": " ++ e.message)
+  }
+}
+
+fn ml_mock_step_exec(meta: BatchStepMeta, tok_aids: List[Int]) -> Result[List[StepTokenOutput], ForeignError] !io = {
+  # Emit adapter-tagged token IDs (base -> 10, slot 0 -> 20, slot 1 -> 30)
+  var outs: List[StepTokenOutput] = []
+  var i = 0
+  while i < len(meta.logits_req_ids) {
+    let aid = if i < len(tok_aids) { tok_aids[i] } else { -1 }
+    let tok_id = if aid < 0 { 10 } else if aid == 0 { 20 } else { 30 }
+    outs = outs ++ [StepTokenOutput { req_id = meta.logits_req_ids[i], next_token = tok_id }]
+    i = i + 1
+  }
+  Ok(outs)
+}
+
+fn ml_mock_infer(
+  inbox: Channel,
+  slot: Int,
+  max_t: Int,
+  emit: fn(String, Bool) -> Bool !Fiber !Timer !Net !io
+) -> Result[MlServeOutcome, String] !Fiber !Timer !Net !io = {
+  let rch = match domain.with_domain_real(() => domain.chan_new(0)) { Ok(c) -> c, Err(e) -> return Err(e.message) }
+  bracket(rch, rc => ml_close_drop_chan(rc), rc => {
+    let sc = match domain.with_domain_real(() => domain.chan_clone(rc)) { Ok(c) -> c, Err(e) -> return Err(e.message) }
+    let frame = ml_encode_submit_frame(channel_id(sc), slot, max_t, [1, 2, 3])
+    match domain.with_domain_real(() => domain.chan_try_send_bytes(inbox, frame)) {
+      Ok(true) -> ()
+      _ -> {
+        ml_close_drop_chan(sc)
+        return Err("closed")
+      }
+    }
+    var full = ""
+    var gen_n = 0
+    var emitted = false
+    var aborted = false
+    var done = false
+    while not done && not aborted {
+      match domain.with_domain_real(() => domain.chan_recv_int_async(rc)) {
+        Ok(Some(v)) ->
+          if v < 0 {
+            done = true
+          } else {
+            gen_n = gen_n + 1
+            let p = if v == 10 { "B" } else if v == 20 { "A" } else { "C" }
+            full = full ++ p
+            let first = not emitted
+            emitted = true
+            if not emit(p, first) { aborted = true }
+          }
+        _ -> { done = true }
+      }
+    }
+    Ok(MlServeOutcome { prompt_tokens = 3, completion_tokens = gen_n, full_text = full, emitted_any = emitted, finish_reason = "length", aborted = aborted })
+  })
+}
+
+fn ml_mock_serve_client_body(ep: ClientEndpoint) -> Result[Unit, ForeignError] !Fiber !Timer !Net !io = {
+  let ccfg = default_client_config()
+  let mr = http_request(ep, client_get("/v1/models"), ccfg)?
+  if mr.status != 200 || not str.contains(client_body_text(mr), "adapter-a") || not str.contains(client_body_text(mr), "adapter-b") {
+    return Err(fe_wrap("t.models", "bad /v1/models"))
+  }
+  let bad = http_request(ep, client_post_text("/v1/chat/completions", ml_build_chat_req_json("missing", "hi", 4, true), content_type = "application/json"), ccfg)?
+  if bad.status != 400 { return Err(fe_wrap("t.bad", "unknown model != 400")) }
+  let (s_b, acc_b, _, _) = ml_client_sse_once(ep, ccfg, "base", "hi", 4)?
+  let (s_a, acc_a, _, _) = ml_client_sse_once(ep, ccfg, "adapter-a", "hi", 4)?
+  let (s_c, acc_c, _, _) = ml_client_sse_once(ep, ccfg, "adapter-b", "hi", 4)?
+  if s_b != 200 || not acc_b.done || acc_b.text != "BBBB" { return Err(fe_wrap("t.base", "base mismatch: " ++ acc_b.text)) }
+  if s_a != 200 || not acc_a.done || acc_a.text != "AAAA" { return Err(fe_wrap("t.ada", "adapter-a mismatch: " ++ acc_a.text)) }
+  if s_c != 200 || not acc_c.done || acc_c.text != "CCCC" { return Err(fe_wrap("t.adb", "adapter-b mismatch: " ++ acc_c.text)) }
+  let (_sd, _ad, _, _) = ml_client_sse_once(ep, ccfg, "adapter-a", "hi", 8, abort_after = 2)?
+  let (s_rec, acc_rec, _, _) = ml_client_sse_once(ep, ccfg, "adapter-b", "hi", 4)?
+  if s_rec != 200 || not acc_rec.done { return Err(fe_wrap("t.rec", "post-disconnect recovery failed")) }
+  let metr = http_request(ep, client_get("/metrics"), ccfg)?
+  if metr.status != 200 || not str.contains(client_body_text(metr), "\"kv_leaked_blocks\":0") {
+    return Err(fe_wrap("t.met", "metrics check failed: " ++ client_body_text(metr)))
+  }
+  Ok(())
+}
+
+fn ml_mock_serve_reactor() -> Result[Unit, ForeignError] !Fiber !Timer !Net !io = {
+  let reg0 = match new_lora_registry(4, 16) { Ok(r) -> r, Err(e) -> return Err(fe_wrap("t.reg", e)) }
+  let (reg1, _) = match registry_mount(reg0, "adapter-a", 32.0) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("t.ma", e)) }
+  let (reg2, _) = match registry_mount(reg1, "adapter-b", 32.0) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("t.mb", e)) }
+  let scfg = SchedulerConfig { max_num_batched_tokens = 64, max_num_seqs = 8, block_size = 4, enable_prefix_cache = false }
+  let s0 = match new_scheduler(scfg, 32) { Ok(s) -> s, Err(e) -> return Err(fe_wrap("t.sc", sched_err_text(e))) }
+  let ic = domain.with_domain_real(() => domain.chan_new(0))?
+  bracket(ic, ch => ml_close_drop_chan(ch), ch => {
+    let sfid = fiber_spawn(() =>
+        ml_serve_scheduler_loop(ch, s0, reg2, [2], 16, [1, 2, 4, 8], [32, 64], 8, 32, ml_mock_step_exec)
+    )
+    let (routes, sroutes) = ml_build_serve_routes(
+      ch, "Qwen2.5-0.5B-Instruct", reg2, "CPU-Mock", "sm_00", [1, 2, 4, 8], [32, 64],
+      (slot, _ptxt, max_t, emit) => ml_mock_infer(ch, slot, max_t, emit)
+    )
+    let hcfg = ServerConfig { ..default_server_config(), reuse_port = false }
+    let srv = start_tcp_with_streams("127.0.0.1", 0, hcfg, routes, sroutes, [])?
+    let res = bracket(srv, s => stop_server(s), s => ml_mock_serve_client_body(TcpEndpoint("127.0.0.1", server_port(s))))
+    let _ = domain.with_domain_real(() => domain.chan_close(ch))
+    fiber_join(sfid)
+    res
+  })
+}
+
+test "runtime/multi_lora serve-multi-lora routes base and adapters over SSE and conserves KV blocks without GPU" {
+  let reg0 = match new_lora_registry(4, 16) { Ok(r) -> r, Err(e) -> panic(e) }
+  let (reg1, s0) = match registry_mount(reg0, "adapter-a", 32.0) { Ok(p) -> p, Err(e) -> panic(e) }
+  assert s0 == 0
+  assert match resolve_multi_lora_model(reg1, "Qwen2.5-0.5B-Instruct", "base") { Ok((sl, nm)) -> sl == -1 && nm == "base", Err(_) -> false }
+  assert match resolve_multi_lora_model(reg1, "Qwen2.5-0.5B-Instruct", "adapter-a") { Ok((sl, nm)) -> sl == 0 && nm == "adapter-a", Err(_) -> false }
+  assert match resolve_multi_lora_model(reg1, "Qwen2.5-0.5B-Instruct", "unknown") { Err(_) -> true, Ok(_) -> false }
+
+  let res = with_reactor(() => ml_mock_serve_reactor())
+  match res {
+    Ok(Ok(_)) -> ()
+    Ok(Err(e)) -> panic("multi_lora serve loopback failed: " ++ e.message)
+    Err(e) ->
+      if e.kind == "io.unsupported_backend" {
+        ()
+      } else {
+        panic("multi_lora serve reactor failed: " ++ e.message)
+      }
+  }
 }
 
 test "runtime/multi_lora registry conserves slots across mount, unmount, hot-replace, and rejects overflow without GPU" {
