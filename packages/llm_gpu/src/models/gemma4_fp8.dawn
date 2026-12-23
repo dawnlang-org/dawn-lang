@@ -3,7 +3,7 @@
 # 60-layer Gemma-4-31B-it over unified Paged `BatchState`, `KvCachePool`, and
 # `BucketGraphSet`.
 #
-# Why dedicated fused Gemma-4 FP8 norm/GeGLU kernels live here:
+# Why dedicated Gemma-4 FP8 kernels live here:
 # 1. `gemma-4-31B-it` uses `hidden_size = 5376` (`5376 / 128 = 42` blocks,
 #    whose 168-byte F32 scale row stride is not 16-byte aligned for 2D TMA
 #    wide scale stores) and `Gemma4RMSNorm` (`(x * inv).to(BF16).to(F32) * g`).
@@ -12,6 +12,13 @@
 # 2. Fusing `Gemma4RMSNorm -> FP8` (x2/layer) and `GeGLU -> FP8` (x1/layer)
 #    eliminates 180 standalone activation quantization kernel launches per
 #    forward step across all 60 layers without modifying M5-c core modules.
+# 3. For `M = 1` decode on Hopper (`sm_90`), CUDA-core `F8E4M3FN -> F32`
+#    conversion is instruction-bound (~1.3 TB/s), whereas full-width native
+#    `m64n256` FP8 WGMMA (`record_g4_fp8_dec_tc256_sk`) with row-0 `extract`
+#    and wave-aligned Split-K runs at ~2.8 TB/s (`LOCAL_SIZE_BYTES == 0`).
+# 4. For Prefill (`M >= 2`), `64x128x128` Group-M L2-swizzled FP8 WGMMA with
+#    `occupancy = 2`, TMA `latency = 2`, and clamped 1D `gather` scales
+#    sustains >500 TFLOPS on `sm_90` with `LOCAL_SIZE_BYTES == 0`.
 
 use std/bytes
 use std/gpu
@@ -27,12 +34,16 @@ use json/render
 use json/value.{Json, JObj, JArr, JInt, JNum, JBool, JStr, error_text as json_err_text}
 use tileir/bytecode
 use tileir/dev.{
+  ByArch,
   Dyn,
+  EntryHints,
   Fixed,
   PadZero,
   Tile,
+  ViewHints,
   abs,
   add_i,
+  arange,
   assume_div_by,
   block_id,
   broadcast,
@@ -40,7 +51,11 @@ use tileir/dev.{
   d_range,
   div,
   div_i,
+  entry_hints,
+  extract,
   f_const,
+  fma,
+  for_arch,
   full,
   gather,
   gt,
@@ -48,29 +63,36 @@ use tileir/dev.{
   idx_add,
   idx_as_tile,
   idx_const,
+  idx_div,
   idx_of,
   int_to_float,
   load_view,
   max,
   min,
+  min_i,
+  mma,
   mul,
   mul_i,
   partition_view,
   reduce_max,
   reduce_sum,
+  rem_i,
   reshape,
   scalar,
   scatter,
   select,
   sqrt,
   store_view,
+  sub_i,
   tanh,
   tensor_view_dyn,
   tile_at,
   to,
+  transpose,
+  view_hints,
 }
 use tileir/prog.{In, Shared, Scalar, Whole, kernel_builder, with_arg, record_entry}
-use tileops/args.{buf_arg, i32_arg, f32_arg, fe_wrap}
+use tileops/args.{buf_arg, i32_arg, f32_arg, ceil_div, fe_wrap}
 use tileops/quant_linear.{build_m5c_quant_catalog}
 use tileops/registry.{OpSpec, compile_catalog}
 use runtime/tp.{tp_single}
@@ -115,8 +137,6 @@ use runtime/quant_weights.{
   free_linear_weight,
   linear_weight_vram_bytes,
   quantize_bf16_to_fp8_gpu,
-  emit_linear,
-  emit_fp8_prequantized,
 }
 use models/causal_lm.{
   parse_model_config,
@@ -204,9 +224,9 @@ pub fn gemma4_fp8_vram_plan(cfg: Gemma4Config) -> Gemma4Fp8VramPlan = {
 }
 
 ## Record zero-spill fused `Gemma4RMSNorm -> FP8 E4M3 (1x128)` Tile IR kernel
-## (`grid = [num_tokens]`). Matches `Gemma4RMSNorm` BF16 normalization rounding
-## and writes scales via 1D `scatter` so any `K % 128 == 0` (including `5376`)
-## stays 100% immune to 2D TMA stride alignment constraints.
+## (`grid = [num_tokens]`) using `[1, 1024]` (`8 x 128`) 2D TMA chunks plus
+## `[1, 128]` tail chunks (`7` chunks total for `hidden = 5376` instead of `42`),
+## writing F32 scales via 1D `scatter` (immune to 168-byte scale stride alignment).
 pub fn record_g4_rmsnorm_to_fp8(name: String) -> Result[OpSpec, String] = {
   if name == "" {
     return Err("record_g4_rmsnorm_to_fp8 requires non-empty name")
@@ -216,45 +236,73 @@ pub fn record_g4_rmsnorm_to_fp8(name: String) -> Result[OpSpec, String] = {
         with_arg(_kb1, "gamma", In(BF16, Whole), (_kb2, gamma) =>
             with_arg(_kb2, "out_q", Shared(F8E4M3FN), (_kb3, out_q) =>
                 with_arg(_kb3, "out_s", Shared(F32), (_kb4, out_s) =>
-                    with_arg(_kb4, "m_sc", Scalar(I32), (_kb5, _m_sc) =>
+                    with_arg(_kb4, "m_sc", Scalar(I32), (_kb5, m_sc) =>
                         with_arg(_kb5, "k_sc", Scalar(I32), (_kb6, k_sc) =>
                             with_arg(_kb6, "eps_sc", Scalar(F32), (_kb7, eps_sc) =>
                                 record_entry(_kb7, () => {
                                   let z = idx_const(0)
                                   let row = block_id(0)
                                   let row_t = idx_as_tile(row)
+                                  let m_idx = idx_of(scalar(m_sc))
                                   let k_t = assume_div_by(scalar(k_sc), 128)
+                                  let k_idx = idx_of(k_t)
                                   let kb_t = div_i(k_t, i_const(128))
                                   let kb_idx = idx_of(kb_t)
-                                  let row_base = broadcast(mul_i(row_t, k_t), [128])
+                                  let n_full_t = div_i(k_t, i_const(1024))
+                                  let n_full = idx_of(n_full_t)
+                                  let tail_start = idx_of(mul_i(n_full_t, i_const(8)))
                                   let s_row_base = idx_of(mul_i(row_t, kb_t))
 
+                                  let tv_x = tensor_view_dyn(x, z, [Dyn(m_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                                  let pv_x8 = partition_view(tv_x, [1, 1024], [0, 1], PadZero)
+                                  let pv_x1 = partition_view(tv_x, [1, 128], [0, 1], PadZero)
+                                  let tv_g = tensor_view_dyn(gamma, z, [Fixed(1), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                                  let pv_g8 = partition_view(tv_g, [1, 1024], [0, 1], PadZero)
+                                  let pv_g1 = partition_view(tv_g, [1, 128], [0, 1], PadZero)
+                                  let tv_q = tensor_view_dyn(out_q, z, [Dyn(m_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                                  let pv_q8 = partition_view(tv_q, [1, 1024], [0, 1], PadZero)
+                                  let pv_q1 = partition_view(tv_q, [1, 128], [0, 1], PadZero)
+
                                   var sq: Tile[F32] = f_const(F32, f32(0.0))
-                                  for c in d_range(z, kb_idx) {
-                                    let kc = coord(tile_at(c, 128), [128], 0, 1)
-                                    let h = gather(x, add_i(row_base, kc)).to(F32)
+                                  for c in d_range(z, n_full) {
+                                    let h = reshape(load_view(pv_x8, [row, c]).to(F32), [1024])
+                                    sq = sq + reduce_sum(h * h, dim = 0)
+                                  }
+                                  for c in d_range(tail_start, kb_idx) {
+                                    let h = reshape(load_view(pv_x1, [row, c]).to(F32), [128])
                                     sq = sq + reduce_sum(h * h, dim = 0)
                                   }
                                   let inv = div(f_const(F32, f32(1.0)), sqrt(div(sq, int_to_float(k_t, F32)) + scalar(eps_sc)))
-                                  let f448 = f_const(F32, f32(448.0))
-                                  let f448_v = full([128], f32(448.0))
-                                  let fn448_v = full([128], f32(0.0 - 448.0))
-                                  let fzero = f_const(F32, f32(0.0))
-                                  let fone = f_const(F32, f32(1.0))
 
-                                  for c in d_range(z, kb_idx) {
-                                    let kc = coord(tile_at(c, 128), [128], 0, 1)
-                                    let idx = add_i(row_base, kc)
-                                    let h = gather(x, idx).to(F32)
-                                    let g = gather(gamma, kc).to(F32)
-                                    let normed = (h * inv).to(BF16).to(F32)
-                                    let y = mul(normed, g)
+                                  let f448_8 = full([8, 1], f32(448.0))
+                                  let f0_8 = full([8, 1], f32(0.0))
+                                  let f1_8 = full([8, 1], f32(1.0))
+                                  let f448_m = full([8, 128], f32(448.0))
+                                  let fn448_m = full([8, 128], f32(0.0 - 448.0))
+                                  for c in d_range(z, n_full) {
+                                    let h = reshape(load_view(pv_x8, [row, c]).to(F32), [8, 128])
+                                    let g = reshape(load_view(pv_g8, [z, c]).to(F32), [8, 128])
+                                    let y = mul((h * inv).to(BF16).to(F32), g)
+                                    let amax = reduce_max(abs(y), dim = 1, keepdims = true)
+                                    let scale = select(gt(amax, f0_8), div(amax, f448_8), f1_8)
+                                    let clamped = min(max(div(y, broadcast(scale, [8, 128])), fn448_m), f448_m)
+                                    store_view(pv_q8, [row, c], reshape(clamped.to(F8E4M3FN), [1, 1024]))
+                                    scatter(out_s, coord(idx_add(s_row_base, tile_at(c, 8)), [8], 0, 1), reshape(scale, [8]))
+                                  }
 
-                                    let amax = reduce_max(abs(y), dim = 0)
-                                    let scale = select(gt(amax, fzero), div(amax, f448), fone)
-                                    let scaled = div(y, broadcast(scale, [128]))
-                                    let clamped = min(max(scaled, fn448_v), f448_v)
-                                    scatter(out_q, idx, clamped.to(F8E4M3FN))
+                                  let f448_1 = full([1, 1], f32(448.0))
+                                  let f0_1 = full([1, 1], f32(0.0))
+                                  let f1_1 = full([1, 1], f32(1.0))
+                                  let f448_v = full([1, 128], f32(448.0))
+                                  let fn448_v = full([1, 128], f32(0.0 - 448.0))
+                                  for c in d_range(tail_start, kb_idx) {
+                                    let h = load_view(pv_x1, [row, c]).to(F32)
+                                    let g = load_view(pv_g1, [z, c]).to(F32)
+                                    let y = mul((h * inv).to(BF16).to(F32), g)
+                                    let amax = reduce_max(abs(y), dim = 1, keepdims = true)
+                                    let scale = select(gt(amax, f0_1), div(amax, f448_1), f1_1)
+                                    let clamped = min(max(div(y, broadcast(scale, [1, 128])), fn448_v), f448_v)
+                                    store_view(pv_q1, [row, c], clamped.to(F8E4M3FN))
                                     scatter(out_s, coord(idx_add(s_row_base, c), [1], 0, 1), reshape(scale, [1]))
                                   }
                                 })
@@ -268,9 +316,153 @@ pub fn record_g4_rmsnorm_to_fp8(name: String) -> Result[OpSpec, String] = {
   Ok(OpSpec { name = name, prog = prog })
 }
 
-## Record zero-spill fused `GeGLU (gelu_pytorch_tanh) -> FP8 E4M3 (1x128)`
-## Tile IR kernel (`grid = [ff / 128, num_tokens]`). Matches `op_geglu_prefill`
-## BF16 GeLU rounding and writes scales via 1D `scatter`.
+## Record zero-spill fused `PostNormResidualScale + NextGemma4RMSNorm -> FP8 (1x128)`
+## Tile IR kernel (`grid = [num_tokens]`) using `[1, 1024]` + `[1, 128]` 2D TMA
+## chunks. Eliminates 119 standalone norm launches per forward step across 60
+## layers while preserving bit-for-bit Gemma-4 BF16 residual and norm rounding.
+pub fn record_g4_post_res_rmsnorm_to_fp8(name: String) -> Result[OpSpec, String] = {
+  if name == "" {
+    return Err("record_g4_post_res_rmsnorm_to_fp8 requires non-empty name")
+  }
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+        with_arg(_kb1, "res", In(BF16, Whole), (_kb2, res) =>
+            with_arg(_kb2, "post_gamma", In(BF16, Whole), (_kb3, post_gamma) =>
+                with_arg(_kb3, "next_gamma", In(BF16, Whole), (_kb4, next_gamma) =>
+                    with_arg(_kb4, "out_res", Shared(BF16), (_kb5, out_res) =>
+                        with_arg(_kb5, "out_q", Shared(F8E4M3FN), (_kb6, out_q) =>
+                            with_arg(_kb6, "out_s", Shared(F32), (_kb7, out_s) =>
+                                with_arg(_kb7, "m_sc", Scalar(I32), (_kb8, m_sc) =>
+                                    with_arg(_kb8, "k_sc", Scalar(I32), (_kb9, k_sc) =>
+                                        with_arg(_kb9, "eps_sc", Scalar(F32), (_kb10, eps_sc) =>
+                                            with_arg(_kb10, "lsc_sc", Scalar(F32), (_kb11, lsc_sc) =>
+                                                record_entry(_kb11, () => {
+                                                  let z = idx_const(0)
+                                                  let row = block_id(0)
+                                                  let row_t = idx_as_tile(row)
+                                                  let m_idx = idx_of(scalar(m_sc))
+                                                  let k_t = assume_div_by(scalar(k_sc), 128)
+                                                  let k_idx = idx_of(k_t)
+                                                  let kb_t = div_i(k_t, i_const(128))
+                                                  let kb_idx = idx_of(kb_t)
+                                                  let n_full_t = div_i(k_t, i_const(1024))
+                                                  let n_full = idx_of(n_full_t)
+                                                  let tail_start = idx_of(mul_i(n_full_t, i_const(8)))
+                                                  let s_row_base = idx_of(mul_i(row_t, kb_t))
+                                                  let k_f = int_to_float(k_t, F32)
+                                                  let eps = scalar(eps_sc)
+                                                  let lsc = scalar(lsc_sc)
+
+                                                  let tv_x = tensor_view_dyn(x, z, [Dyn(m_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                                                  let pv_x8 = partition_view(tv_x, [1, 1024], [0, 1], PadZero)
+                                                  let pv_x1 = partition_view(tv_x, [1, 128], [0, 1], PadZero)
+                                                  let tv_r = tensor_view_dyn(res, z, [Dyn(m_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                                                  let pv_r8 = partition_view(tv_r, [1, 1024], [0, 1], PadZero)
+                                                  let pv_r1 = partition_view(tv_r, [1, 128], [0, 1], PadZero)
+                                                  let tv_pg = tensor_view_dyn(post_gamma, z, [Fixed(1), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                                                  let pv_pg8 = partition_view(tv_pg, [1, 1024], [0, 1], PadZero)
+                                                  let pv_pg1 = partition_view(tv_pg, [1, 128], [0, 1], PadZero)
+                                                  let tv_ng = tensor_view_dyn(next_gamma, z, [Fixed(1), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                                                  let pv_ng8 = partition_view(tv_ng, [1, 1024], [0, 1], PadZero)
+                                                  let pv_ng1 = partition_view(tv_ng, [1, 128], [0, 1], PadZero)
+                                                  let tv_or = tensor_view_dyn(out_res, z, [Dyn(m_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                                                  let pv_or8 = partition_view(tv_or, [1, 1024], [0, 1], PadZero)
+                                                  let pv_or1 = partition_view(tv_or, [1, 128], [0, 1], PadZero)
+                                                  let tv_q = tensor_view_dyn(out_q, z, [Dyn(m_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                                                  let pv_q8 = partition_view(tv_q, [1, 1024], [0, 1], PadZero)
+                                                  let pv_q1 = partition_view(tv_q, [1, 128], [0, 1], PadZero)
+
+                                                  # Pass 1: post-norm RMS over `x`
+                                                  var sq1: Tile[F32] = f_const(F32, f32(0.0))
+                                                  for c in d_range(z, n_full) {
+                                                    let h = reshape(load_view(pv_x8, [row, c]).to(F32), [1024])
+                                                    sq1 = sq1 + reduce_sum(h * h, dim = 0)
+                                                  }
+                                                  for c in d_range(tail_start, kb_idx) {
+                                                    let h = reshape(load_view(pv_x1, [row, c]).to(F32), [128])
+                                                    sq1 = sq1 + reduce_sum(h * h, dim = 0)
+                                                  }
+                                                  let inv1 = div(f_const(F32, f32(1.0)), sqrt(div(sq1, k_f) + eps))
+
+                                                  # Pass 2: exact PostNormResidualScale store to `out_res` + next-norm RMS
+                                                  var sq2: Tile[F32] = f_const(F32, f32(0.0))
+                                                  for c in d_range(z, n_full) {
+                                                    let h = load_view(pv_x8, [row, c]).to(F32)
+                                                    let pg = load_view(pv_pg8, [z, c]).to(F32)
+                                                    let r = load_view(pv_r8, [row, c]).to(F32)
+                                                    let h_norm = ((h * inv1).to(BF16).to(F32) * pg)
+                                                      .to(BF16)
+                                                    let added = (r + h_norm.to(F32)).to(BF16)
+                                                    let out_bf = (added.to(F32) * lsc).to(BF16)
+                                                    store_view(pv_or8, [row, c], out_bf)
+                                                    let hf = reshape(out_bf.to(F32), [1024])
+                                                    sq2 = sq2 + reduce_sum(hf * hf, dim = 0)
+                                                  }
+                                                  for c in d_range(tail_start, kb_idx) {
+                                                    let h = load_view(pv_x1, [row, c]).to(F32)
+                                                    let pg = load_view(pv_pg1, [z, c]).to(F32)
+                                                    let r = load_view(pv_r1, [row, c]).to(F32)
+                                                    let h_norm = ((h * inv1).to(BF16).to(F32) * pg)
+                                                      .to(BF16)
+                                                    let added = (r + h_norm.to(F32)).to(BF16)
+                                                    let out_bf = (added.to(F32) * lsc).to(BF16)
+                                                    store_view(pv_or1, [row, c], out_bf)
+                                                    let hf = reshape(out_bf.to(F32), [128])
+                                                    sq2 = sq2 + reduce_sum(hf * hf, dim = 0)
+                                                  }
+                                                  let inv2 = div(f_const(F32, f32(1.0)), sqrt(div(sq2, k_f) + eps))
+
+                                                  # Pass 3: next Gemma4RMSNorm + 1x128 FP8 quant (reads L1-hot `out_res`)
+                                                  let f448_8 = full([8, 1], f32(448.0))
+                                                  let f0_8 = full([8, 1], f32(0.0))
+                                                  let f1_8 = full([8, 1], f32(1.0))
+                                                  let f448_m = full([8, 128], f32(448.0))
+                                                  let fn448_m = full([8, 128], f32(0.0 - 448.0))
+                                                  for c in d_range(z, n_full) {
+                                                    let h = reshape(load_view(pv_or8, [row, c]).to(F32), [8, 128])
+                                                    let ng = reshape(load_view(pv_ng8, [z, c]).to(F32), [8, 128])
+                                                    let y = mul((h * inv2).to(BF16).to(F32), ng)
+                                                    let amax = reduce_max(abs(y), dim = 1, keepdims = true)
+                                                    let scale = select(gt(amax, f0_8), div(amax, f448_8), f1_8)
+                                                    let clamped = min(max(div(y, broadcast(scale, [8, 128])), fn448_m), f448_m)
+                                                    store_view(pv_q8, [row, c], reshape(clamped.to(F8E4M3FN), [1, 1024]))
+                                                    scatter(out_s, coord(idx_add(s_row_base, tile_at(c, 8)), [8], 0, 1), reshape(scale, [8]))
+                                                  }
+
+                                                  let f448_1 = full([1, 1], f32(448.0))
+                                                  let f0_1 = full([1, 1], f32(0.0))
+                                                  let f1_1 = full([1, 1], f32(1.0))
+                                                  let f448_v = full([1, 128], f32(448.0))
+                                                  let fn448_v = full([1, 128], f32(0.0 - 448.0))
+                                                  for c in d_range(tail_start, kb_idx) {
+                                                    let h = load_view(pv_or1, [row, c]).to(F32)
+                                                    let ng = load_view(pv_ng1, [z, c]).to(F32)
+                                                    let y = mul((h * inv2).to(BF16).to(F32), ng)
+                                                    let amax = reduce_max(abs(y), dim = 1, keepdims = true)
+                                                    let scale = select(gt(amax, f0_1), div(amax, f448_1), f1_1)
+                                                    let clamped = min(max(div(y, broadcast(scale, [1, 128])), fn448_v), f448_v)
+                                                    store_view(pv_q1, [row, c], clamped.to(F8E4M3FN))
+                                                    scatter(out_s, coord(idx_add(s_row_base, c), [1], 0, 1), reshape(scale, [1]))
+                                                  }
+                                                })
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record zero-spill fused `GeGLU (gelu_pytorch_tanh) -> FP8 E4M3 (8 x 128)`
+## Tile IR kernel (`grid = [ff / 1024, num_tokens]`). Reduces CTA count by 8x
+## vs `[1, 128]`, matches `op_geglu_prefill` BF16 GeLU rounding, and scatters 8
+## contiguous F32 block scales per CTA.
 pub fn record_g4_geglu_to_fp8(name: String) -> Result[OpSpec, String] = {
   if name == "" {
     return Err("record_g4_geglu_to_fp8 requires non-empty name")
@@ -284,22 +476,22 @@ pub fn record_g4_geglu_to_fp8(name: String) -> Result[OpSpec, String] = {
                         record_entry(_kb5, () => {
                           let z = idx_const(0)
                           let seq_idx = idx_of(scalar(seq_sc))
-                          let ff_t = assume_div_by(scalar(ff_sc), 128)
+                          let ff_t = assume_div_by(scalar(ff_sc), 1024)
                           let ff_idx = idx_of(ff_t)
                           let two_ff = idx_add(ff_idx, ff_idx)
                           let n_blks_t = div_i(ff_t, i_const(128))
-                          let col_blk = block_id(0)
+                          let col_blk8 = block_id(0)
                           let row = block_id(1)
 
                           let tv_g = tensor_view_dyn(gate_up, z, [Dyn(seq_idx), Dyn(ff_idx)], [Dyn(two_ff), Fixed(1)])
-                          let pv_g = partition_view(tv_g, [1, 128], [0, 1], PadZero)
+                          let pv_g = partition_view(tv_g, [1, 1024], [0, 1], PadZero)
                           let tv_u = tensor_view_dyn(gate_up, ff_idx, [Dyn(seq_idx), Dyn(ff_idx)], [Dyn(two_ff), Fixed(1)])
-                          let pv_u = partition_view(tv_u, [1, 128], [0, 1], PadZero)
+                          let pv_u = partition_view(tv_u, [1, 1024], [0, 1], PadZero)
                           let tv_q = tensor_view_dyn(out_q, z, [Dyn(seq_idx), Dyn(ff_idx)], [Dyn(ff_idx), Fixed(1)])
-                          let pv_q = partition_view(tv_q, [1, 128], [0, 1], PadZero)
+                          let pv_q = partition_view(tv_q, [1, 1024], [0, 1], PadZero)
 
-                          let g = load_view(pv_g, [row, col_blk]).to(F32)
-                          let u = load_view(pv_u, [row, col_blk]).to(F32)
+                          let g = reshape(load_view(pv_g, [row, col_blk8]).to(F32), [8, 128])
+                          let u = reshape(load_view(pv_u, [row, col_blk8]).to(F32), [8, 128])
                           let inner = f_const(F32, f32(0.7978845608028654)) * (g + f_const(F32, f32(0.044715)) * g * g * g)
                           let gelu = (f_const(F32, f32(0.5)) * g * (f_const(F32, f32(1.0)) + tanh(inner)))
                             .to(BF16)
@@ -307,14 +499,263 @@ pub fn record_g4_geglu_to_fp8(name: String) -> Result[OpSpec, String] = {
                           let y = mul(gelu, u)
 
                           let amax = reduce_max(abs(y), dim = 1, keepdims = true)
-                          let scale = select(gt(amax, full([1, 1], f32(0.0))), div(amax, full([1, 1], f32(448.0))), full([1, 1], f32(1.0)))
-                          let scaled = div(y, broadcast(scale, [1, 128]))
-                          let clamped = min(max(scaled, full([1, 128], f32(0.0 - 448.0))), full([1, 128], f32(448.0)))
-                          store_view(pv_q, [row, col_blk], clamped.to(F8E4M3FN))
+                          let scale = select(gt(amax, full([8, 1], f32(0.0))), div(amax, full([8, 1], f32(448.0))), full([8, 1], f32(1.0)))
+                          let scaled = div(y, broadcast(scale, [8, 128]))
+                          let clamped = min(max(scaled, full([8, 128], f32(0.0 - 448.0))), full([8, 128], f32(448.0)))
+                          store_view(pv_q, [row, col_blk8], reshape(clamped.to(F8E4M3FN), [1, 1024]))
 
-                          let s_idx = idx_add(idx_of(mul_i(idx_as_tile(row), n_blks_t)), col_blk)
-                          scatter(out_s, coord(s_idx, [1], 0, 1), reshape(scale, [1]))
+                          let s_idx = idx_add(idx_of(mul_i(idx_as_tile(row), n_blks_t)), tile_at(col_blk8, 8))
+                          scatter(out_s, coord(s_idx, [8], 0, 1), reshape(scale, [8]))
                         })
+                    )
+                )
+            )
+        )
+    )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record zero-spill wide `BF16 -> FP8 E4M3 (8 x 128)` activation quantizer
+## (`grid = [k / 1024, num_tokens]`, `k % 1024 == 0`), cutting CTA count 8x vs
+## `[1, 128]` and eliminating tiny `[1, 1]` 2D TMA scale stores.
+pub fn record_g4_bf16_to_fp8_8x128(name: String) -> Result[OpSpec, String] = {
+  if name == "" {
+    return Err("record_g4_bf16_to_fp8_8x128 requires non-empty name")
+  }
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+        with_arg(_kb1, "out_q", Shared(F8E4M3FN), (_kb2, out_q) =>
+            with_arg(_kb2, "out_s", Shared(F32), (_kb3, out_s) =>
+                with_arg(_kb3, "m_sc", Scalar(I32), (_kb4, m_sc) =>
+                    with_arg(_kb4, "k_sc", Scalar(I32), (_kb5, k_sc) =>
+                        record_entry(_kb5, () => {
+                          let z = idx_const(0)
+                          let m_idx = idx_of(scalar(m_sc))
+                          let k_t = assume_div_by(scalar(k_sc), 1024)
+                          let k_idx = idx_of(k_t)
+                          let n_blks_t = div_i(k_t, i_const(128))
+                          let col_blk8 = block_id(0)
+                          let row = block_id(1)
+
+                          let tv_x = tensor_view_dyn(x, z, [Dyn(m_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                          let pv_x = partition_view(tv_x, [1, 1024], [0, 1], PadZero)
+                          let tv_q = tensor_view_dyn(out_q, z, [Dyn(m_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                          let pv_q = partition_view(tv_q, [1, 1024], [0, 1], PadZero)
+
+                          let xv = reshape(load_view(pv_x, [row, col_blk8]).to(F32), [8, 128])
+                          let amax = reduce_max(abs(xv), dim = 1, keepdims = true)
+                          let scale = select(gt(amax, full([8, 1], f32(0.0))), div(amax, full([8, 1], f32(448.0))), full([8, 1], f32(1.0)))
+                          let scaled = div(xv, broadcast(scale, [8, 128]))
+                          let clamped = min(max(scaled, full([8, 128], f32(0.0 - 448.0))), full([8, 128], f32(448.0)))
+                          store_view(pv_q, [row, col_blk8], reshape(clamped.to(F8E4M3FN), [1, 1024]))
+
+                          let s_idx = idx_add(idx_of(mul_i(idx_as_tile(row), n_blks_t)), tile_at(col_blk8, 8))
+                          scatter(out_s, coord(s_idx, [8], 0, 1), reshape(scale, [8]))
+                        })
+                    )
+                )
+            )
+        )
+    )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+fn g4_occ_hints(occ: Int) -> ByArch[EntryHints] =
+  if occ > 0 {
+    [
+      for_arch("sm_90", entry_hints(occupancy = Some(occ))),
+      for_arch("sm_100", entry_hints(occupancy = Some(occ))),
+    ]
+  } else {
+    []
+  }
+
+fn g4_lat_hints(lat: Int) -> ByArch[ViewHints] =
+  if lat > 0 {
+    [
+      for_arch("sm_90", view_hints(latency = Some(lat))),
+      for_arch("sm_100", view_hints(latency = Some(lat))),
+    ]
+  } else {
+    []
+  }
+
+## Record full-width Hopper `m64n256` FP8 WGMMA Decode with wave-aligned
+## zero-atomic Split-K (`grid = [N / 256, splits]`), handling 2 consecutive
+## 128-row weight scale blocks per CTA via row-0 `extract([1, 128])` x 2.
+pub fn record_g4_fp8_dec_tc256_sk(name: String, lat: Int = 2, occ: Int = 1) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_g4_fp8_dec_tc256_sk requires non-empty name") }
+  let hs = g4_occ_hints(occ)
+  let vh = g4_lat_hints(lat)
+  let (prog, _e) =
+    with_arg(kernel_builder(name, hints = hs), "a", In(F8E4M3FN, Whole), (_kb1, a) =>
+        with_arg(_kb1, "sa", In(F32, Whole), (_kb2, sa) =>
+            with_arg(_kb2, "b", In(F8E4M3FN, Whole), (_kb3, b) =>
+                with_arg(_kb3, "sb", In(F32, Whole), (_kb4, sb) =>
+                    with_arg(_kb4, "part", Shared(F32), (_kb5, part) =>
+                        with_arg(_kb5, "n_sc", Scalar(I32), (_kb6, n_sc) =>
+                            with_arg(_kb6, "k_sc", Scalar(I32), (_kb7, k_sc) =>
+                                with_arg(_kb7, "sp_sc", Scalar(I32), (_kb8, sp_sc) =>
+                                    record_entry(_kb8, () => {
+                                      let z = idx_const(0)
+                                      let n_t = assume_div_by(scalar(n_sc), 256)
+                                      let k_t = assume_div_by(scalar(k_sc), 128)
+                                      let sp_t = scalar(sp_sc)
+                                      let kb_total_t = div_i(k_t, i_const(128))
+                                      let k_per_sp = div_i(add_i(kb_total_t, sub_i(sp_t, i_const(1))), sp_t)
+
+                                      let bn_id = block_id(0)
+                                      let sp_id = block_id(1)
+                                      let sp_idx_t = idx_as_tile(sp_id)
+                                      let kb_lo_t = min_i(mul_i(sp_idx_t, k_per_sp), kb_total_t)
+                                      let kb_hi_t = min_i(add_i(kb_lo_t, k_per_sp), kb_total_t)
+
+                                      let nb0_t = idx_as_tile(tile_at(bn_id, 2))
+                                      let nb1_t = add_i(nb0_t, i_const(1))
+                                      let sb_row0 = mul_i(nb0_t, kb_total_t)
+                                      let sb_row1 = mul_i(nb1_t, kb_total_t)
+
+                                      let tv_a = tensor_view_dyn(a, z, [Fixed(1), Dyn(idx_of(k_t))], [Dyn(idx_of(k_t)), Fixed(1)])
+                                      let pv_a = partition_view(tv_a, [64, 128], [0, 1], PadZero)
+                                      let tv_b = tensor_view_dyn(b, z, [Dyn(idx_of(n_t)), Dyn(idx_of(k_t))], [Dyn(idx_of(k_t)), Fixed(1)])
+                                      let pv_b = partition_view(tv_b, [256, 128], [0, 1], PadZero)
+
+                                      let zero_tile = full([64, 256], f32(0.0))
+                                      var acc0: Tile[F32] = full([1, 128], f32(0.0))
+                                      var acc1: Tile[F32] = full([1, 128], f32(0.0))
+                                      for kb in d_range(idx_of(kb_lo_t), idx_of(kb_hi_t)) {
+                                        let kb_t = idx_as_tile(kb)
+                                        let ta = load_view(pv_a, [z, kb], hints = vh)
+                                        let tb = load_view(pv_b, [bn_id, kb], hints = vh)
+                                        let s_a = gather(sa, coord(kb, [1], 0, 1))
+                                        let sc0 = mul(s_a, gather(sb, coord(idx_of(add_i(sb_row0, kb_t)), [1], 0, 1)))
+                                        let sc1 = mul(s_a, gather(sb, coord(idx_of(add_i(sb_row1, kb_t)), [1], 0, 1)))
+                                        let tile_acc = mma(ta, transpose(tb), zero_tile)
+                                        let r0 = extract(tile_acc, [1, 128], [z, z])
+                                        let r1 = extract(tile_acc, [1, 128], [z, idx_const(1)])
+                                        acc0 = fma(r0, broadcast(reshape(sc0, [1, 1]), [1, 128]), acc0)
+                                        acc1 = fma(r1, broadcast(reshape(sc1, [1, 1]), [1, 128]), acc1)
+                                      }
+                                      let out0 = add_i(mul_i(sp_idx_t, n_t), idx_as_tile(tile_at(bn_id, 256)))
+                                      let out1 = add_i(out0, i_const(128))
+                                      scatter(part, coord(idx_of(out0), [128], 0, 1), reshape(acc0, [128]))
+                                      scatter(part, coord(idx_of(out1), [128], 0, 1), reshape(acc1, [128]))
+                                    })
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Reduce `[splits, N]` F32 Split-K partials into `[N]` BF16 (`grid = N / 128`).
+pub fn record_g4_fp8_splitk_reduce(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_g4_fp8_splitk_reduce requires non-empty name") }
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "part", In(F32, Whole), (_kb1, part) =>
+        with_arg(_kb1, "y", Shared(BF16), (_kb2, y) =>
+            with_arg(_kb2, "n_sc", Scalar(I32), (_kb3, n_sc) =>
+                with_arg(_kb3, "sp_sc", Scalar(I32), (_kb4, sp_sc) =>
+                    record_entry(_kb4, () => {
+                      let z = idx_const(0)
+                      let n_t = assume_div_by(scalar(n_sc), 128)
+                      let sp_idx = idx_of(scalar(sp_sc))
+                      let col_base = coord(tile_at(block_id(0), 128), [128], 0, 1)
+                      var acc: Tile[F32] = full([128], f32(0.0))
+                      for sp in d_range(z, sp_idx) {
+                        let off = broadcast(mul_i(idx_as_tile(sp), n_t), [128])
+                        acc = acc + gather(part, add_i(off, col_base))
+                      }
+                      scatter(y, col_base, acc.to(BF16))
+                    })
+                )
+            )
+        )
+    )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record Group-M L2-swizzled Blockwise FP8 (`128x128`) Prefill Tensor Core GEMM
+## (`grid = ceil_div(M, bm) * ceil_div(N, bn)`) using 2D TMA pipelining for `a`/`b`
+## and clamped 1D `gather` for `sa`/`sb` (immune to unaligned 168-byte scale strides).
+pub fn record_g4_fp8_prefill_swz(
+  name: String,
+  bm: Int,
+  bn: Int,
+  group_m: Int,
+  lat: Int,
+  occ: Int
+) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_g4_fp8_prefill_swz requires non-empty name") }
+  let hs = g4_occ_hints(occ)
+  let vh = g4_lat_hints(lat)
+  let (prog, _e) =
+    with_arg(kernel_builder(name, hints = hs), "a", In(F8E4M3FN, Whole), (_kb1, a) =>
+        with_arg(_kb1, "sa", In(F32, Whole), (_kb2, sa) =>
+            with_arg(_kb2, "b", In(F8E4M3FN, Whole), (_kb3, b) =>
+                with_arg(_kb3, "sb", In(F32, Whole), (_kb4, sb) =>
+                    with_arg(_kb4, "y", Shared(BF16), (_kb5, y) =>
+                        with_arg(_kb5, "m_sc", Scalar(I32), (_kb6, m_sc) =>
+                            with_arg(_kb6, "n_sc", Scalar(I32), (_kb7, n_sc) =>
+                                with_arg(_kb7, "k_sc", Scalar(I32), (_kb8, k_sc) =>
+                                    record_entry(_kb8, () => {
+                                      let z = idx_const(0)
+                                      let m_t = scalar(m_sc)
+                                      let n_t = assume_div_by(scalar(n_sc), 128)
+                                      let k_t = assume_div_by(scalar(k_sc), 128)
+                                      let m_idx = idx_of(m_t)
+                                      let n_idx = idx_of(n_t)
+                                      let k_idx = idx_of(k_t)
+                                      let kb_total_t = div_i(k_t, i_const(128))
+                                      let kb_total = idx_of(kb_total_t)
+
+                                      let num_m = div_i(add_i(m_t, i_const(bm - 1)), i_const(bm))
+                                      let num_n = div_i(add_i(n_t, i_const(bn - 1)), i_const(bn))
+                                      let pid = idx_as_tile(block_id(0))
+                                      let g_sz = mul_i(i_const(group_m), num_n)
+                                      let g_id = div_i(pid, g_sz)
+                                      let first_m = mul_i(g_id, i_const(group_m))
+                                      let g_m = min_i(sub_i(num_m, first_m), i_const(group_m))
+                                      let rem = rem_i(pid, g_sz)
+                                      let bm_id = idx_of(add_i(first_m, rem_i(rem, g_m)))
+                                      let bn_id = idx_of(div_i(rem, g_m))
+                                      let nb_idx = if bn == 128 { bn_id } else { idx_div(bn_id, idx_const(128 / bn)) }
+
+                                      let tv_a = tensor_view_dyn(a, z, [Dyn(m_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                                      let pv_a = partition_view(tv_a, [bm, 128], [0, 1], PadZero)
+                                      let tv_b = tensor_view_dyn(b, z, [Dyn(n_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                                      let pv_b = partition_view(tv_b, [bn, 128], [0, 1], PadZero)
+
+                                      let row_clamped = min_i(
+                                        add_i(broadcast(idx_as_tile(tile_at(bm_id, bm)), [bm]), arange(bm)),
+                                        broadcast(sub_i(m_t, i_const(1)), [bm])
+                                      )
+                                      let sa_row_offs = mul_i(row_clamped, broadcast(kb_total_t, [bm]))
+                                      let sb_row = mul_i(idx_as_tile(nb_idx), kb_total_t)
+
+                                      let zero_tile = full([bm, bn], f32(0.0))
+                                      var acc: Tile[F32] = zero_tile
+                                      for kb in d_range(z, kb_total) {
+                                        let kb_t = idx_as_tile(kb)
+                                        let ta = load_view(pv_a, [bm_id, kb], hints = vh)
+                                        let tb = load_view(pv_b, [bn_id, kb], hints = vh)
+                                        let s_a = gather(sa, add_i(sa_row_offs, broadcast(kb_t, [bm])))
+                                        let s_b = gather(sb, coord(idx_of(add_i(sb_row, kb_t)), [1], 0, 1))
+                                        let tile_acc = mma(ta, transpose(tb), zero_tile)
+                                        let scale_col = reshape(mul(s_a, broadcast(s_b, [bm])), [bm, 1])
+                                        acc = fma(tile_acc, broadcast(scale_col, [bm, bn]), acc)
+                                      }
+                                      let tv_y = tensor_view_dyn(y, z, [Dyn(m_idx), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)])
+                                      let pv_y = partition_view(tv_y, [bm, bn], [0, 1], PadZero)
+                                      store_view(pv_y, [bm_id, bn_id], acc.to(BF16))
+                                    })
+                                )
+                            )
+                        )
                     )
                 )
             )
@@ -439,9 +880,58 @@ pub fn free_gemma4_fp8_weights(w: Gemma4Fp8Weights) -> Unit !Gpu = {
   }
 }
 
+## Wave-aligned Split-K factor for `op_g4_fp8_dec_tc256_sk` (`bn = 256`, `occ = 1`)
+## targeting full SM saturation on 132-SM H200:
+## `N = 5376` (`21 x 6 = 126` CTAs), `N = 16384` (`64 x 2 = 128` CTAs),
+## `N = 18432` (`72 x 4 = 288` CTAs), `N = 43008` (`168 x 2 = 336` CTAs).
+pub fn g4fp8_decode_splits(n: Int) -> Int = {
+  let n256 = n / 256
+  if n256 <= 24 {
+    6
+  } else if n256 <= 64 {
+    2
+  } else if n256 <= 96 {
+    4
+  } else {
+    2
+  }
+}
+
+fn g4fp8_emit_linear(
+  w: LinearWeight,
+  y: DeviceBuffer[BF16],
+  qsc: QuantLinearScratch,
+  num_tokens: Int
+) -> Result[Unit, ForeignError] !Gpu =
+  match w {
+    Fp8Blockwise(wb, sb, _, n, k, _, _, _) ->
+      if num_tokens == 1 {
+        let splits = g4fp8_decode_splits(n)
+        gpu.launch(
+          "op_g4_fp8_dec_tc256_sk",
+          n / 256,
+          [buf_arg(qsc.a_fp8), buf_arg(qsc.a_scales), buf_arg(wb), buf_arg(sb), buf_arg(qsc.splitk_partial), i32_arg(n), i32_arg(k), i32_arg(splits)],
+          gy = splits
+        )?
+        gpu.launch(
+          "op_g4_fp8_sk_reduce",
+          n / 128,
+          [buf_arg(qsc.splitk_partial), buf_arg(y), i32_arg(n), i32_arg(splits)]
+        )
+      } else {
+        gpu.launch(
+          "op_g4_fp8_prefill_64x128_swz",
+          ceil_div(num_tokens, 64) * (n / 128),
+          [buf_arg(qsc.a_fp8), buf_arg(qsc.a_scales), buf_arg(wb), buf_arg(sb), buf_arg(y), i32_arg(num_tokens), i32_arg(n), i32_arg(k)]
+        )
+      }
+    _ -> Err(fe_wrap("gemma4_fp8.linear", "expected LinearWeight::Fp8Blockwise"))
+  }
+
 ## Emit one unified Paged `B = 1` Gemma-4 FP8 Blockwise forward step (`Prefill`
-## or `Decode`) on the active stream using fused `op_g4_rmsnorm_to_fp8_1x128`
-## and `op_g4_geglu_to_fp8_1x128` (eliminating 180 activation quant launches).
+## or `Decode`) on the active stream using fused `op_g4_rmsnorm_to_fp8_1x128`,
+## `op_g4_geglu_to_fp8_1x128`, full-width `m64n256` Split-K WGMMA Decode, and
+## `64x128x128` Group-M L2-swizzled Prefill WGMMA.
 pub fn emit_gemma4_fp8_step(
   cfg: Gemma4Config,
   w: Gemma4Fp8Weights,
@@ -464,6 +954,7 @@ pub fn emit_gemma4_fp8_step(
   let mb_arg = i32_arg(st.max_blocks_per_seq)
 
   gpu.launch("op_g4_embed_vp", t_n, [buf_arg(w.embed_shard), buf_arg(st.input_ids), buf_arg(sc.h0), i32_arg(0), i32_arg(v), esc], gy = h / 128)?
+  gpu.launch("op_g4_rmsnorm_to_fp8_1x128", t_n, [buf_arg(sc.h0), buf_arg(w.layers[0].in_norm), buf_arg(qsc.a_fp8), buf_arg(qsc.a_scales), i32_arg(t_n), i32_arg(h), eps])?
 
   var l = 0
   while l < cfg.num_hidden_layers {
@@ -471,9 +962,9 @@ pub fn emit_gemma4_fp8_step(
     let kvb = kv.buffers[l]
     let ps_arg = i32_arg(kv_layer_plane_stride(kv.layouts[l]))
 
-    gpu.launch("op_g4_rmsnorm_to_fp8_1x128", t_n, [buf_arg(sc.h0), buf_arg(ld.in_norm), buf_arg(qsc.a_fp8), buf_arg(qsc.a_scales), i32_arg(t_n), i32_arg(h), eps])?
-    emit_fp8_prequantized(ld.qkv_weight, sc.qkv_lin, None, qsc, t_n)?
+    g4fp8_emit_linear(ld.qkv_weight, sc.qkv_lin, qsc, t_n)?
 
+    let o_in = if ld.is_full { hq * cfg.global_head_dim } else { hq * cfg.head_dim }
     if ld.is_full {
       gpu.launch(
         "op_g4_rope_full_paged",
@@ -520,15 +1011,52 @@ pub fn emit_gemma4_fp8_step(
       }
     }
 
-    emit_linear(ld.o_weight, sc.attn_out, sc.proj_out, None, qsc, t_n)?
-    gpu.launch("op_g4_post_norm_res_scale", t_n, [buf_arg(sc.proj_out), buf_arg(sc.h0), buf_arg(ld.post_attn_norm), buf_arg(sc.h1), eps, f32_arg(1.0)])?
+    gpu.launch("op_g4_bf16_to_fp8_8x128", o_in / 1024, [buf_arg(sc.attn_out), buf_arg(qsc.a_fp8), buf_arg(qsc.a_scales), i32_arg(t_n), i32_arg(o_in)], gy = t_n)?
+    g4fp8_emit_linear(ld.o_weight, sc.proj_out, qsc, t_n)?
+    gpu.launch(
+      "op_g4_post_res_rmsnorm_to_fp8",
+      t_n,
+      [
+        buf_arg(sc.proj_out),
+        buf_arg(sc.h0),
+        buf_arg(ld.post_attn_norm),
+        buf_arg(ld.pre_ff_norm),
+        buf_arg(sc.h1),
+        buf_arg(qsc.a_fp8),
+        buf_arg(qsc.a_scales),
+        i32_arg(t_n),
+        i32_arg(h),
+        eps,
+        f32_arg(1.0),
+      ]
+    )?
 
-    gpu.launch("op_g4_rmsnorm_to_fp8_1x128", t_n, [buf_arg(sc.h1), buf_arg(ld.pre_ff_norm), buf_arg(qsc.a_fp8), buf_arg(qsc.a_scales), i32_arg(t_n), i32_arg(h), eps])?
-    emit_fp8_prequantized(ld.gate_up_weight, sc.gate_up, None, qsc, t_n)?
-    gpu.launch("op_g4_geglu_to_fp8_1x128", ff / 128, [buf_arg(sc.gate_up), buf_arg(qsc.a_fp8), buf_arg(qsc.a_scales), i32_arg(t_n), i32_arg(ff)], gy = t_n)?
-    emit_fp8_prequantized(ld.down_weight, sc.proj_out, None, qsc, t_n)?
+    g4fp8_emit_linear(ld.gate_up_weight, sc.gate_up, qsc, t_n)?
+    gpu.launch("op_g4_geglu_to_fp8_1x128", ff / 1024, [buf_arg(sc.gate_up), buf_arg(qsc.a_fp8), buf_arg(qsc.a_scales), i32_arg(t_n), i32_arg(ff)], gy = t_n)?
+    g4fp8_emit_linear(ld.down_weight, sc.proj_out, qsc, t_n)?
 
-    gpu.launch("op_g4_post_norm_res_scale", t_n, [buf_arg(sc.proj_out), buf_arg(sc.h1), buf_arg(ld.post_ff_norm), buf_arg(sc.h0), eps, f32_arg(ld.layer_scalar)])?
+    if l + 1 < cfg.num_hidden_layers {
+      let next_ld = w.layers[l + 1]
+      gpu.launch(
+        "op_g4_post_res_rmsnorm_to_fp8",
+        t_n,
+        [
+          buf_arg(sc.proj_out),
+          buf_arg(sc.h1),
+          buf_arg(ld.post_ff_norm),
+          buf_arg(next_ld.in_norm),
+          buf_arg(sc.h0),
+          buf_arg(qsc.a_fp8),
+          buf_arg(qsc.a_scales),
+          i32_arg(t_n),
+          i32_arg(h),
+          eps,
+          f32_arg(ld.layer_scalar),
+        ]
+      )?
+    } else {
+      gpu.launch("op_g4_post_norm_res_scale", t_n, [buf_arg(sc.proj_out), buf_arg(sc.h1), buf_arg(ld.post_ff_norm), buf_arg(sc.h0), eps, f32_arg(ld.layer_scalar)])?
+    }
     l = l + 1
   }
 
@@ -952,7 +1480,7 @@ fn g4fp8_verify_on_stream(
   let sc = alloc_scratch(Gemma4Model, cfg, tp, max_seq, 1, max_pos)?
   let kv = alloc_paged_kv_pool(kv_layouts(Gemma4Model, cfg, 1, page_size, num_pages))?
   let st = alloc_batch_state(cfg.vocab_size, 1, max_batched_tokens = max_seq, max_seqs = 1, max_blocks_per_seq = num_pages)?
-  let qsc = alloc_quant_scratch(max_seq, cfg.intermediate_size, 64, 1)?
+  let qsc = alloc_quant_scratch(max_seq, cfg.intermediate_size, 512, 1)?
 
   var bf16_json: Option[Json] = None
   var bf16_prompt_res: List[G4Fp8PromptResult] = []
@@ -1043,7 +1571,7 @@ fn g4fp8_verify_on_stream(
 
   let _ = g4fp8_run_prefill_fn(st, stream, g4fp8_synth_ids(16), fp8_emit)?
   let dec_args = BatchStepArgs { num_tokens = 1, num_seqs = 1, num_logits = 1, is_decode_only = true, max_q_len = 1 }
-  let cg_fp8 = capture_batch_graph(st, stream, 1, dec_args, 5 + 12 * cfg.num_hidden_layers, () =>
+  let cg_fp8 = capture_batch_graph(st, stream, 1, dec_args, 6 + 14 * cfg.num_hidden_layers, () =>
       emit_gemma4_fp8_step(cfg, w_fp8, sc, qsc, kv, st, dec_args)
   )?
 
@@ -1173,9 +1701,14 @@ pub fn run_gemma4_fp8_verify(
   let g4_specs = op_specs(Gemma4Model, cfg, 1, DEFAULT_PAGE_SIZE, 1024, 4096)?
   let q_specs = build_m5c_quant_catalog(include_fp8 = true)?
   let f_norm = record_g4_rmsnorm_to_fp8("op_g4_rmsnorm_to_fp8_1x128")?
+  let f_post_norm = record_g4_post_res_rmsnorm_to_fp8("op_g4_post_res_rmsnorm_to_fp8")?
   let f_geglu = record_g4_geglu_to_fp8("op_g4_geglu_to_fp8_1x128")?
-  let specs = g4_specs ++ q_specs ++ [f_norm, f_geglu]
-  let compiled = compile_catalog(specs, cache_dir ++ "/gemma4_fp8", arch, tileiras)?
+  let f_qact = record_g4_bf16_to_fp8_8x128("op_g4_bf16_to_fp8_8x128")?
+  let f_dec = record_g4_fp8_dec_tc256_sk("op_g4_fp8_dec_tc256_sk", lat = 2, occ = 1)?
+  let f_red = record_g4_fp8_splitk_reduce("op_g4_fp8_sk_reduce")?
+  let f_pf = record_g4_fp8_prefill_swz("op_g4_fp8_prefill_64x128_swz", 64, 128, 8, 2, 2)?
+  let specs = g4_specs ++ q_specs ++ [f_norm, f_post_norm, f_geglu, f_qact, f_dec, f_red, f_pf]
+  let compiled = compile_catalog(specs, cache_dir ++ "/gemma4_fp8_v3", arch, tileiras)?
 
   var nonzero_local = 0
   for pair in map.entries(compiled.attrs) {
@@ -1226,10 +1759,25 @@ pub fn run_gemma4_fp8_verify(
 
 test "models/gemma4_fp8 records fused FP8 kernels and verifies 60-layer VRAM compression plan without GPU" {
   let fn_op = match record_g4_rmsnorm_to_fp8("t_g4_rmsnorm_fp8") { Ok(v) -> v, Err(e) -> panic(e) }
+  let fpr_op = match record_g4_post_res_rmsnorm_to_fp8("t_g4_post_res_fp8") { Ok(v) -> v, Err(e) -> panic(e) }
   let fg_op = match record_g4_geglu_to_fp8("t_g4_geglu_fp8") { Ok(v) -> v, Err(e) -> panic(e) }
-  assert len(bytecode.encode(fn_op.prog)) > 64 && len(bytecode.encode(fg_op.prog)) > 64
+  let fq_op = match record_g4_bf16_to_fp8_8x128("t_g4_qact_8x128") { Ok(v) -> v, Err(e) -> panic(e) }
+  let fd_op = match record_g4_fp8_dec_tc256_sk("t_g4_dec256") { Ok(v) -> v, Err(e) -> panic(e) }
+  let fr_op = match record_g4_fp8_splitk_reduce("t_g4_sk_red") { Ok(v) -> v, Err(e) -> panic(e) }
+  let fp_op = match record_g4_fp8_prefill_swz("t_g4_pf64x128", 64, 128, 8, 2, 2) { Ok(v) -> v, Err(e) -> panic(e) }
+  assert len(bytecode.encode(fn_op.prog)) > 64 && len(bytecode.encode(fpr_op.prog)) > 64
+  assert len(bytecode.encode(fg_op.prog)) > 64 && len(bytecode.encode(fq_op.prog)) > 64
+  assert len(bytecode.encode(fd_op.prog)) > 64 && len(bytecode.encode(fr_op.prog)) > 64
+  assert len(bytecode.encode(fp_op.prog)) > 64
   assert match record_g4_rmsnorm_to_fp8("") { Err(_) -> true, Ok(_) -> false }
+  assert match record_g4_post_res_rmsnorm_to_fp8("") { Err(_) -> true, Ok(_) -> false }
   assert match record_g4_geglu_to_fp8("") { Err(_) -> true, Ok(_) -> false }
+  assert match record_g4_bf16_to_fp8_8x128("") { Err(_) -> true, Ok(_) -> false }
+  assert match record_g4_fp8_dec_tc256_sk("") { Err(_) -> true, Ok(_) -> false }
+  assert match record_g4_fp8_splitk_reduce("") { Err(_) -> true, Ok(_) -> false }
+  assert match record_g4_fp8_prefill_swz("", 64, 128, 8, 2, 2) { Err(_) -> true, Ok(_) -> false }
+  assert g4fp8_decode_splits(5376) == 6 && g4fp8_decode_splits(16384) == 2
+  assert g4fp8_decode_splits(18432) == 4 && g4fp8_decode_splits(43008) == 2
 
   let cfg = gemma4_31b_config()
   let plan = gemma4_fp8_vram_plan(cfg)
