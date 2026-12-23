@@ -1,0 +1,859 @@
+# Route B Tile IR kernels and Zig-Zag load-balancing schedule for dual-stream
+# Context-Parallel Ring Attention (`CP = W`, Phase M7-b).
+#
+# Why Zig-Zag Ring Attention + external F32 LSE merge:
+# 1. Under standard contiguous sequence sharding with a causal mask, rank 0
+#    holds only the earliest tokens and sits idle for 75% of the ring steps at
+#    CP=4 while rank 3 does 7x more FLOPs (1.75x above average). Assigning each
+#    rank symmetric head+tail chunks `(r, 2*W - 1 - r)` balances every rank at
+#    every single ring step to identical FLOPs (`2 * S_half^2` per step) with
+#    only 1 non-causal FlashAttention launch on every off-diagonal ring step.
+# 2. Emitting normalized F32 `O_chunk` + base-2 `LSE_chunk = m + log2(l)` lets
+#    `record_ring_lse_merge` combine arbitrary ring chunks branchlessly without
+#    overflow, NaN on `-inf`, or BF16 rounding drift across ring rounds.
+# 3. Every kernel uses `[64, 64, 128]` Tensor Core BF16 MMA or `[128]` 1D row
+#    vectors so all compiled cubins maintain strict `LOCAL_SIZE_BYTES == 0`.
+
+use std/float.{INFINITY}
+use std/gpu.{Entry, Launch}
+use std/int/i32.{I32}
+use std/math
+use std/narrow.{BF16, F32, f32}
+use tileir/bytecode
+use tileir/dev.{
+  Dyn,
+  Fixed,
+  PadZero,
+  Tile,
+  abs,
+  add_i,
+  block_id,
+  broadcast,
+  coord,
+  cos,
+  d_if,
+  d_range,
+  div,
+  div_i,
+  exp2,
+  f_const,
+  full,
+  gather,
+  gt,
+  i_const,
+  idx_add,
+  idx_as_tile,
+  idx_const,
+  idx_div,
+  idx_lt,
+  idx_mul,
+  idx_of,
+  int_to_float,
+  le,
+  le_i,
+  load_view,
+  log2,
+  max,
+  min_i,
+  mma,
+  mul_i,
+  partition_view,
+  reduce_max,
+  reduce_sum,
+  reshape,
+  scalar,
+  scatter,
+  select,
+  sin,
+  store_view,
+  sub_i,
+  tensor_view_dyn,
+  tile_at,
+  to,
+  transpose,
+}
+use tileir/prog.{In, Scalar, Shared, Whole, kernel_builder, record_entry, with_arg}
+use tileops/registry.{OpSpec}
+
+const RING_LOG2_E: Float = 1.4426950408889634
+const RING_BQ: Int = 64
+const RING_BK: Int = 64
+
+## Attention sub-task scheduled for one `(rank, kv_source_rank)` ring step.
+pub type RingSubOp = {
+  q_off: Int,
+  q_len: Int,
+  kv_off: Int,
+  kv_len: Int,
+  causal: Bool,
+  causal_off: Int,
+} derive Show
+
+## Sharding layout mode for Context-Parallel Ring Attention.
+pub type RingShardMode =
+  | ZigZag
+  | Contiguous
+derive Show
+
+## Plan the exact attention sub-operations for `rank` when processing KV owned
+## by `src_rank` under `mode` (`ZigZag` or `Contiguous`) for total sequence
+## length `seq_len` across `world_size` ranks.
+pub fn plan_ring_step_ops(
+  mode: RingShardMode,
+  world_size: Int,
+  rank: Int,
+  src_rank: Int,
+  seq_len: Int
+) -> Result[List[RingSubOp], String] = {
+  if world_size <= 0 || rank < 0 || rank >= world_size || src_rank < 0 || src_rank >= world_size {
+    return Err("plan_ring_step_ops: invalid world_size/rank/src_rank")
+  }
+  if seq_len <= 0 || seq_len % (2 * world_size * 64) != 0 {
+    return Err("plan_ring_step_ops: seq_len (${seq_len}) must be divisible by 2 * world_size * 64")
+  }
+  let s_loc = seq_len / world_size
+  let s_half = s_loc / 2
+  match mode {
+    ZigZag -> if src_rank == rank {
+      # Own KV: Q_0 (chunk r) vs KV_0 (chunk r) causal, plus Q_1 (chunk 2W-1-r)
+      # vs [KV_0, KV_1] with causal_off = S_half (full on KV_0, causal on KV_1).
+      Ok([
+        RingSubOp { q_off = 0, q_len = s_half, kv_off = 0, kv_len = s_half, causal = true, causal_off = 0 },
+        RingSubOp { q_off = s_half, q_len = s_half, kv_off = 0, kv_len = s_loc, causal = true, causal_off = s_half },
+      ])
+    } else if src_rank < rank {
+      # src < r < 2W-1-r < 2W-1-src: all local Q attends fully to KV_0 only.
+      Ok([
+        RingSubOp { q_off = 0, q_len = s_loc, kv_off = 0, kv_len = s_half, causal = false, causal_off = 0 },
+      ])
+    } else {
+      # r < src < 2W-1-src < 2W-1-r: Q_1 attends fully to both KV_0 and KV_1.
+      Ok([
+        RingSubOp { q_off = s_half, q_len = s_half, kv_off = 0, kv_len = s_loc, causal = false, causal_off = 0 },
+      ])
+    }
+    Contiguous -> if src_rank == rank {
+      Ok([
+        RingSubOp { q_off = 0, q_len = s_loc, kv_off = 0, kv_len = s_loc, causal = true, causal_off = 0 },
+      ])
+    } else if src_rank < rank {
+      Ok([
+        RingSubOp { q_off = 0, q_len = s_loc, kv_off = 0, kv_len = s_loc, causal = false, causal_off = 0 },
+      ])
+    } else {
+      # Future keys: rank is idle on this ring step (classic causal load skew).
+      Ok([])
+    }
+  }
+}
+
+## Exact causal attention FLOPs (`4 * H_q * D * causal_pairs`) for total `seq_len`.
+pub fn causal_attn_flops(hq: Int, d: Int, seq_len: Int) -> Float = {
+  let sf = to_float(seq_len)
+  2.0 * to_float(hq) * to_float(d) * sf * (sf + 1.0)
+}
+
+## Route B argument product for `record_ring_flash_chunk` (11 args).
+pub type RingFlashChunkArgs = {
+  q: Launch[BF16],
+  kv: Launch[BF16],
+  o_chunk: Launch[F32],
+  lse_chunk: Launch[F32],
+  q_total: Launch[I32],
+  q_off: Launch[I32],
+  q_len: Launch[I32],
+  kv_total: Launch[I32],
+  kv_off: Launch[I32],
+  kv_len: Launch[I32],
+  causal_off: Launch[I32],
+} derive Product
+
+## Typed Route B entry handle for `record_ring_flash_chunk`.
+pub alias RingFlashChunkEntry = Entry[HCons[Launch[BF16], HCons[Launch[BF16], HCons[Launch[F32], HCons[Launch[F32], HCons[Launch[I32], HCons[Launch[I32], HCons[Launch[I32], HCons[Launch[I32], HCons[Launch[I32], HCons[Launch[I32], HCons[Launch[I32], HNil]]]]]]]]]]]]
+
+## Route B argument product for `record_ring_lse_merge` (8 args, out-of-place LSE
+## ping-pong so warps never race on shared per-row LSE updates).
+pub type RingLseMergeArgs = {
+  o_acc: Launch[F32],
+  lse_in: Launch[F32],
+  o_new: Launch[F32],
+  lse_new: Launch[F32],
+  lse_out: Launch[F32],
+  total_rows: Launch[I32],
+  row_off: Launch[I32],
+  n_rows: Launch[I32],
+} derive Product
+
+## Typed Route B entry handle for `record_ring_lse_merge`.
+pub alias RingLseMergeEntry = Entry[HCons[Launch[F32], HCons[Launch[F32], HCons[Launch[F32], HCons[Launch[F32], HCons[Launch[F32], HCons[Launch[I32], HCons[Launch[I32], HCons[Launch[I32], HNil]]]]]]]]]
+
+## Route B argument product for `record_ring_init_acc` (3 args).
+pub type RingInitAccArgs = {
+  o_acc: Launch[F32],
+  lse_acc: Launch[F32],
+  total_rows: Launch[I32],
+} derive Product
+
+## Typed Route B entry handle for `record_ring_init_acc`.
+pub alias RingInitAccEntry = Entry[HCons[Launch[F32], HCons[Launch[F32], HCons[Launch[I32], HNil]]]]
+
+## Route B argument product for `record_ring_cast_bf16` (3 args).
+pub type RingCastBf16Args = {
+  o_acc: Launch[F32],
+  o_out: Launch[BF16],
+  total_rows: Launch[I32],
+} derive Product
+
+## Typed Route B entry handle for `record_ring_cast_bf16`.
+pub alias RingCastBf16Entry = Entry[HCons[Launch[F32], HCons[Launch[BF16], HCons[Launch[I32], HNil]]]]
+
+## Route B argument product for `record_ring_gen_tensor` (8 args).
+pub type RingGenTensorArgs = {
+  out: Launch[BF16],
+  head_stride: Launch[I32],
+  plane_off: Launch[I32],
+  local_off: Launch[I32],
+  global_off: Launch[I32],
+  n_rows: Launch[I32],
+  seed: Launch[F32],
+  amp: Launch[F32],
+} derive Product
+
+## Typed Route B entry handle for `record_ring_gen_tensor`.
+pub alias RingGenTensorEntry = Entry[HCons[Launch[BF16], HCons[Launch[I32], HCons[Launch[I32], HCons[Launch[I32], HCons[Launch[I32], HCons[Launch[I32], HCons[Launch[F32], HCons[Launch[F32], HNil]]]]]]]]]
+
+## Route B argument product for `record_ring_parity_stats` (8 args).
+pub type RingParityStatsArgs = {
+  got: Launch[BF16],
+  ref_b: Launch[BF16],
+  got_head_stride: Launch[I32],
+  got_base_off: Launch[I32],
+  ref_head_stride: Launch[I32],
+  ref_row_off: Launch[I32],
+  n_rows: Launch[I32],
+  stats: Launch[F32],
+} derive Product
+
+## Typed Route B entry handle for `record_ring_parity_stats`.
+pub alias RingParityStatsEntry = Entry[HCons[Launch[BF16], HCons[Launch[BF16], HCons[Launch[I32], HCons[Launch[I32], HCons[Launch[I32], HCons[Launch[I32], HCons[Launch[I32], HCons[Launch[F32], HNil]]]]]]]]]
+
+## Record chunked GQA FlashAttention forward kernel emitting F32 `o_chunk` and
+## base-2 `lse_chunk = m + log2(l)` (`grid = [ceil_div(q_len, 64), hq]`, zero spill).
+## When `causal == false`, the inner loop executes pure Tensor Core MMA with no
+## causal masking for maximum TFLOP/s on off-diagonal Ring Attention steps.
+pub fn record_ring_flash_chunk(
+  name: String,
+  hq: Int,
+  hkv: Int,
+  d: Int,
+  causal: Bool
+) -> Result[(OpSpec, RingFlashChunkEntry), String] = {
+  if name == "" || hq <= 0 || hkv <= 0 || hq % hkv != 0 || d != 128 {
+    return Err("record_ring_flash_chunk requires non-empty name, hq % hkv == 0, and d == 128")
+  }
+  let group = hq / hkv
+  let log2_sc_v = (1.0 / math.sqrt(to_float(d))) * RING_LOG2_E
+  let (prog, ent) =
+    with_arg(kernel_builder(name), "q", In(BF16, Whole), (kb1, q) =>
+        with_arg(kb1, "kv", In(BF16, Whole), (kb2, kv) =>
+            with_arg(kb2, "o_chunk", Shared(F32), (kb3, o_chunk) =>
+                with_arg(kb3, "lse_chunk", Shared(F32), (kb4, lse_chunk) =>
+                    with_arg(kb4, "q_total", Scalar(I32), (kb5, q_total) =>
+                        with_arg(kb5, "q_off", Scalar(I32), (kb6, q_off) =>
+                            with_arg(kb6, "q_len", Scalar(I32), (kb7, q_len) =>
+                                with_arg(kb7, "kv_total", Scalar(I32), (kb8, kv_total) =>
+                                    with_arg(kb8, "kv_off", Scalar(I32), (kb9, kv_off) =>
+                                        with_arg(kb9, "kv_len", Scalar(I32), (kb10, kv_len) =>
+                                            with_arg(kb10, "causal_off", Scalar(I32), (kb11, causal_off) =>
+                                                record_entry(kb11, () => {
+                                                  let z = idx_const(0)
+                                                  let q_blk = block_id(0)
+                                                  let qh = block_id(1)
+                                                  let kvh = idx_div(qh, idx_const(group))
+
+                                                  let qt_idx = idx_of(scalar(q_total))
+                                                  let qo_idx = idx_of(scalar(q_off))
+                                                  let ql_idx = idx_of(scalar(q_len))
+                                                  let kvt_idx = idx_of(scalar(kv_total))
+                                                  let kvo_idx = idx_of(scalar(kv_off))
+                                                  let kvl_t = scalar(kv_len)
+                                                  let kvl_idx = idx_of(kvl_t)
+
+                                                  let q_head_stride = idx_mul(qt_idx, idx_const(d))
+                                                  let q_base = idx_add(idx_mul(qh, q_head_stride), idx_mul(qo_idx, idx_const(d)))
+                                                  let tv_q = tensor_view_dyn(q, q_base, [Dyn(ql_idx), Fixed(d)], [Fixed(d), Fixed(1)])
+                                                  let pv_q = partition_view(tv_q, [RING_BQ, d], [0, 1], PadZero)
+                                                  let tq = load_view(pv_q, [q_blk, z])
+
+                                                  let kv_head_stride = idx_mul(kvt_idx, idx_const(d))
+                                                  let k_base = idx_add(idx_mul(kvh, kv_head_stride), idx_mul(kvo_idx, idx_const(d)))
+                                                  let v_plane = idx_mul(idx_const(hkv), kv_head_stride)
+                                                  let v_base = idx_add(v_plane, k_base)
+                                                  let tv_k = tensor_view_dyn(kv, k_base, [Dyn(kvl_idx), Fixed(d)], [Fixed(d), Fixed(1)])
+                                                  let pv_k = partition_view(tv_k, [RING_BK, d], [0, 1], PadZero)
+                                                  let tv_v = tensor_view_dyn(kv, v_base, [Dyn(kvl_idx), Fixed(d)], [Fixed(d), Fixed(1)])
+                                                  let pv_v = partition_view(tv_v, [RING_BK, d], [0, 1], PadZero)
+
+                                                  let total_blks = div_i(add_i(kvl_t, i_const(RING_BK - 1)), i_const(RING_BK))
+                                                  let log2_sc = f_const(F32, f32(log2_sc_v))
+
+                                                  var m: Tile[F32] = full([RING_BQ, 1], f32(0.0 - INFINITY))
+                                                  var l: Tile[F32] = full([RING_BQ, 1], f32(0.0))
+                                                  var acc: Tile[F32] = full([RING_BQ, d], f32(0.0))
+
+                                                  if causal {
+                                                    let c_off = scalar(causal_off)
+                                                    let q_end = mul_i(add_i(idx_as_tile(q_blk), i_const(1)), i_const(RING_BQ))
+                                                    let c_keys = add_i(q_end, c_off)
+                                                    let c_blks = div_i(add_i(c_keys, i_const(RING_BK - 1)), i_const(RING_BK))
+                                                    let loop_blks = idx_of(min_i(total_blks, c_blks))
+                                                    let max_valid_k = sub_i(kvl_t, i_const(1))
+                                                    let q_row = coord(tile_at(q_blk, RING_BQ), [RING_BQ, 1], 0, 1)
+                                                    let eff_limit = min_i(add_i(q_row, c_off), max_valid_k)
+                                                    for j in d_range(z, loop_blks) {
+                                                      let kt = load_view(pv_k, [j, z])
+                                                      let raw: Tile[F32] = mma(tq, transpose(kt), 0.0)
+                                                      let scores = raw * log2_sc
+                                                      let k_col = coord(tile_at(j, RING_BK), [RING_BQ, RING_BK], 1, 1)
+                                                      let masked = select(le_i(k_col, eff_limit), scores, full([RING_BQ, RING_BK], f32(0.0 - INFINITY)))
+                                                      let m_new = max(m, reduce_max(masked, keepdims = true))
+                                                      let p = exp2(masked - m_new, ftz = true)
+                                                      let alpha = exp2(m - m_new, ftz = true)
+                                                      l = l * alpha + reduce_sum(p, keepdims = true)
+                                                      let vt = load_view(pv_v, [j, z])
+                                                      acc = mma(p.to(BF16), vt, acc * alpha)
+                                                      m = m_new
+                                                    }
+                                                  } else {
+                                                    let loop_blks = idx_of(total_blks)
+                                                    for j in d_range(z, loop_blks) {
+                                                      let kt = load_view(pv_k, [j, z])
+                                                      let raw: Tile[F32] = mma(tq, transpose(kt), 0.0)
+                                                      let scores = raw * log2_sc
+                                                      let m_new = max(m, reduce_max(scores, keepdims = true))
+                                                      let p = exp2(scores - m_new, ftz = true)
+                                                      let alpha = exp2(m - m_new, ftz = true)
+                                                      l = l * alpha + reduce_sum(p, keepdims = true)
+                                                      let vt = load_view(pv_v, [j, z])
+                                                      acc = mma(p.to(BF16), vt, acc * alpha)
+                                                      m = m_new
+                                                    }
+                                                  }
+
+                                                  let has_v = gt(l, full([RING_BQ, 1], f32(0.0)))
+                                                  let safe_l = select(has_v, l, full([RING_BQ, 1], f32(1.0)))
+                                                  let out_tile = select(broadcast(has_v, [RING_BQ, d]), div(acc, safe_l), full([RING_BQ, d], f32(0.0)))
+                                                  let lse_tile = select(has_v, m + log2(safe_l), full([RING_BQ, 1], f32(0.0 - INFINITY)))
+
+                                                  let tv_o = tensor_view_dyn(o_chunk, q_base, [Dyn(ql_idx), Fixed(d)], [Fixed(d), Fixed(1)])
+                                                  let pv_o = partition_view(tv_o, [RING_BQ, d], [0, 1], PadZero)
+                                                  store_view(pv_o, [q_blk, z], out_tile)
+
+                                                  let lse_base = idx_add(idx_mul(qh, qt_idx), qo_idx)
+                                                  let lse_dst = idx_add(lse_base, tile_at(q_blk, RING_BQ))
+                                                  scatter(lse_chunk, coord(lse_dst, [RING_BQ], 0, 1), reshape(lse_tile, [RING_BQ]))
+                                                })
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+  Ok((OpSpec { name = name, prog = prog }, ent))
+}
+
+## Record branchless, overflow-free online softmax LSE merge kernel
+## (`grid = [ceil_div(n_rows, 4), hq]`, zero spill). Reads immutable `lse_in`
+## and writes updated `lse_out` (distinct buffers to eliminate intra-CTA
+## cross-warp races on shared scalar row LSE) while updating `o_acc` per column.
+pub fn record_ring_lse_merge(name: String, d: Int) -> Result[(OpSpec, RingLseMergeEntry), String] = {
+  if name == "" || d != 128 {
+    return Err("record_ring_lse_merge requires non-empty name and d == 128")
+  }
+  let (prog, ent) =
+    with_arg(kernel_builder(name), "o_acc", Shared(F32), (kb1, o_acc) =>
+        with_arg(kb1, "lse_in", In(F32, Whole), (kb2, lse_in) =>
+            with_arg(kb2, "o_new", In(F32, Whole), (kb3, o_new) =>
+                with_arg(kb3, "lse_new", In(F32, Whole), (kb4, lse_new) =>
+                    with_arg(kb4, "lse_out", Shared(F32), (kb5, lse_out) =>
+                        with_arg(kb5, "total_rows", Scalar(I32), (kb6, total_rows) =>
+                            with_arg(kb6, "row_off", Scalar(I32), (kb7, row_off) =>
+                                with_arg(kb7, "n_rows", Scalar(I32), (kb8, n_rows) =>
+                                    record_entry(kb8, () => {
+                                      let grp = block_id(0)
+                                      let qh = block_id(1)
+                                      let tot_idx = idx_of(scalar(total_rows))
+                                      let off_idx = idx_of(scalar(row_off))
+                                      let nr_idx = idx_of(scalar(n_rows))
+                                      let lse_h_base = idx_mul(qh, tot_idx)
+                                      let o_h_base = idx_mul(lse_h_base, idx_const(d))
+                                      let neg_guard = f_const(F32, f32(-1.0e30))
+                                      let fzero = f_const(F32, f32(0.0))
+                                      let fone = f_const(F32, f32(1.0))
+                                      let neg_inf = f_const(F32, f32(0.0 - INFINITY))
+
+                                      for ri in d_range(idx_const(0), idx_const(4)) {
+                                        let rel = idx_add(tile_at(grp, 4), ri)
+                                        d_if(
+                                          idx_lt(rel, nr_idx),
+                                          () => {
+                                            let row = idx_add(off_idx, rel)
+                                            let l_idx = idx_add(lse_h_base, row)
+                                            let o_idx = idx_add(o_h_base, idx_mul(row, idx_const(d)))
+
+                                            let la = reshape(gather(lse_in, coord(l_idx, [1], 0, 1)), [])
+                                            let ln = reshape(gather(lse_new, coord(l_idx, [1], 0, 1)), [])
+                                            let has_a = gt(la, neg_guard)
+                                            let has_n = gt(ln, neg_guard)
+                                            let sa = select(has_a, la, ln)
+                                            let sn = select(has_n, ln, la)
+                                            let m = max(sa, sn)
+                                            let wa = select(has_a, exp2(sa - m), fzero)
+                                            let wn = select(has_n, exp2(sn - m), fzero)
+                                            let den = wa + wn
+                                            let valid = gt(den, fzero)
+                                            let safe_d = select(valid, den, fone)
+
+                                            let oa = gather(o_acc, coord(o_idx, [d], 0, 1))
+                                            let on = gather(o_new, coord(o_idx, [d], 0, 1))
+                                            let out_v = div(oa * broadcast(wa, [d]) + on * broadcast(wn, [d]), broadcast(safe_d, [d]))
+                                            let lse_v = select(valid, m + log2(safe_d), neg_inf)
+
+                                            scatter(o_acc, coord(o_idx, [d], 0, 1), out_v)
+                                            scatter(lse_out, coord(l_idx, [1], 0, 1), reshape(lse_v, [1]))
+                                          },
+                                          () => ()
+                                        )
+                                      }
+                                    })
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+  Ok((OpSpec { name = name, prog = prog }, ent))
+}
+
+## Record F32 Ring Attention accumulator initializer (`o_acc = 0.0`, `lse_acc = -inf`,
+## `grid = [ceil_div(total_rows, 4), hq]`, zero spill).
+pub fn record_ring_init_acc(name: String, d: Int) -> Result[(OpSpec, RingInitAccEntry), String] = {
+  if name == "" || d != 128 {
+    return Err("record_ring_init_acc requires non-empty name and d == 128")
+  }
+  let (prog, ent) =
+    with_arg(kernel_builder(name), "o_acc", Shared(F32), (kb1, o_acc) =>
+        with_arg(kb1, "lse_acc", Shared(F32), (kb2, lse_acc) =>
+            with_arg(kb2, "total_rows", Scalar(I32), (kb3, total_rows) =>
+                record_entry(kb3, () => {
+                  let grp = block_id(0)
+                  let qh = block_id(1)
+                  let tot_idx = idx_of(scalar(total_rows))
+                  let lse_h_base = idx_mul(qh, tot_idx)
+                  let o_h_base = idx_mul(lse_h_base, idx_const(d))
+                  let zvec = full([d], f32(0.0))
+                  let ninf = full([1], f32(0.0 - INFINITY))
+                  for ri in d_range(idx_const(0), idx_const(4)) {
+                    let row = idx_add(tile_at(grp, 4), ri)
+                    d_if(
+                      idx_lt(row, tot_idx),
+                      () => {
+                        let l_idx = idx_add(lse_h_base, row)
+                        let o_idx = idx_add(o_h_base, idx_mul(row, idx_const(d)))
+                        scatter(o_acc, coord(o_idx, [d], 0, 1), zvec)
+                        scatter(lse_acc, coord(l_idx, [1], 0, 1), ninf)
+                      },
+                      () => ()
+                    )
+                  }
+                })
+            )
+        )
+    )
+  Ok((OpSpec { name = name, prog = prog }, ent))
+}
+
+## Record final F32-to-BF16 output cast (`grid = [ceil_div(total_rows, 4), hq]`, zero spill).
+pub fn record_ring_cast_bf16(name: String, d: Int) -> Result[(OpSpec, RingCastBf16Entry), String] = {
+  if name == "" || d != 128 {
+    return Err("record_ring_cast_bf16 requires non-empty name and d == 128")
+  }
+  let (prog, ent) =
+    with_arg(kernel_builder(name), "o_acc", In(F32, Whole), (kb1, o_acc) =>
+        with_arg(kb1, "o_out", Shared(BF16), (kb2, o_out) =>
+            with_arg(kb2, "total_rows", Scalar(I32), (kb3, total_rows) =>
+                record_entry(kb3, () => {
+                  let grp = block_id(0)
+                  let qh = block_id(1)
+                  let tot_idx = idx_of(scalar(total_rows))
+                  let o_h_base = idx_mul(idx_mul(qh, tot_idx), idx_const(d))
+                  for ri in d_range(idx_const(0), idx_const(4)) {
+                    let row = idx_add(tile_at(grp, 4), ri)
+                    d_if(
+                      idx_lt(row, tot_idx),
+                      () => {
+                        let o_idx = idx_add(o_h_base, idx_mul(row, idx_const(d)))
+                        let v = gather(o_acc, coord(o_idx, [d], 0, 1))
+                        scatter(o_out, coord(o_idx, [d], 0, 1), v.to(BF16))
+                      },
+                      () => ()
+                    )
+                  }
+                })
+            )
+        )
+    )
+  Ok((OpSpec { name = name, prog = prog }, ent))
+}
+
+## Record deterministic GPU-side BF16 tensor generator for arbitrary sequence
+## lengths up to 128K (`grid = [ceil_div(n_rows, 4), n_heads]`, zero spill).
+## Generates bit-identical tokens across single-GPU reference and Zig-Zag /
+## Contiguous multi-GPU shards using global token index `global_off + rel`.
+pub fn record_ring_gen_tensor(name: String, d: Int) -> Result[(OpSpec, RingGenTensorEntry), String] = {
+  if name == "" || d != 128 {
+    return Err("record_ring_gen_tensor requires non-empty name and d == 128")
+  }
+  let (prog, ent) =
+    with_arg(kernel_builder(name), "out", Shared(BF16), (kb1, out) =>
+        with_arg(kb1, "head_stride", Scalar(I32), (kb2, head_stride) =>
+            with_arg(kb2, "plane_off", Scalar(I32), (kb3, plane_off) =>
+                with_arg(kb3, "local_off", Scalar(I32), (kb4, local_off) =>
+                    with_arg(kb4, "global_off", Scalar(I32), (kb5, global_off) =>
+                        with_arg(kb5, "n_rows", Scalar(I32), (kb6, n_rows) =>
+                            with_arg(kb6, "seed", Scalar(F32), (kb7, seed) =>
+                                with_arg(kb7, "amp", Scalar(F32), (kb8, amp) =>
+                                    record_entry(kb8, () => {
+                                      let grp = block_id(0)
+                                      let h = block_id(1)
+                                      let hs_idx = idx_of(scalar(head_stride))
+                                      let pl_idx = idx_of(scalar(plane_off))
+                                      let lo_idx = idx_of(scalar(local_off))
+                                      let go_t = scalar(global_off)
+                                      let nr_idx = idx_of(scalar(n_rows))
+                                      let seed_f = scalar(seed)
+                                      let amp_f = scalar(amp)
+
+                                      let h_base = idx_add(pl_idx, idx_mul(h, hs_idx))
+                                      let hf = int_to_float(idx_as_tile(h), F32)
+                                      let col_f = int_to_float(coord(idx_const(0), [d], 0, 1), F32)
+                                      let h_term = hf * f_const(F32, f32(0.371)) + seed_f
+                                      let c_term1 = col_f * f_const(F32, f32(0.0531))
+                                      let c_term2 = col_f * f_const(F32, f32(0.029))
+
+                                      for ri in d_range(idx_const(0), idx_const(4)) {
+                                        let rel = idx_add(tile_at(grp, 4), ri)
+                                        d_if(
+                                          idx_lt(rel, nr_idx),
+                                          () => {
+                                            let lrow = idx_add(lo_idx, rel)
+                                            let dst = idx_add(h_base, idx_mul(lrow, idx_const(d)))
+                                            let gf = int_to_float(add_i(go_t, idx_as_tile(rel)), F32)
+                                            let p1 = broadcast(gf * f_const(F32, f32(0.0173)) + h_term, [d]) + c_term1
+                                            let p2 = broadcast(gf * f_const(F32, f32(0.0071)) + seed_f * f_const(F32, f32(1.7)), [d]) - c_term2
+                                            let val = (sin(p1) * f_const(F32, f32(0.55)) + cos(p2) * f_const(F32, f32(0.45))) * broadcast(amp_f, [d])
+                                            scatter(out, coord(dst, [d], 0, 1), val.to(BF16))
+                                          },
+                                          () => ()
+                                        )
+                                      }
+                                    })
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+  Ok((OpSpec { name = name, prog = prog }, ent))
+}
+
+## Record GPU-side full-tensor parity reducer (`grid = [hq]`, zero spill).
+## Accumulates `[dot, ng, nr, sq_err, max_abs, nonfinite]` in F32 into `stats[hq, 6]`
+## across `n_rows` rows of `got` vs `ref_b` without copying multi-MB tensors to host.
+pub fn record_ring_parity_stats(name: String, d: Int) -> Result[(OpSpec, RingParityStatsEntry), String] = {
+  if name == "" || d != 128 {
+    return Err("record_ring_parity_stats requires non-empty name and d == 128")
+  }
+  let (prog, ent) =
+    with_arg(kernel_builder(name), "got", In(BF16, Whole), (kb1, got) =>
+        with_arg(kb1, "ref_b", In(BF16, Whole), (kb2, ref_b) =>
+            with_arg(kb2, "got_head_stride", Scalar(I32), (kb3, got_head_stride) =>
+                with_arg(kb3, "got_base_off", Scalar(I32), (kb4, got_base_off) =>
+                    with_arg(kb4, "ref_head_stride", Scalar(I32), (kb5, ref_head_stride) =>
+                        with_arg(kb5, "ref_row_off", Scalar(I32), (kb6, ref_row_off) =>
+                            with_arg(kb6, "n_rows", Scalar(I32), (kb7, n_rows) =>
+                                with_arg(kb7, "stats", Shared(F32), (kb8, stats) =>
+                                    record_entry(kb8, () => {
+                                      let qh = block_id(0)
+                                      let g_hs = idx_of(scalar(got_head_stride))
+                                      let g_bo = idx_of(scalar(got_base_off))
+                                      let r_hs = idx_of(scalar(ref_head_stride))
+                                      let r_ro = idx_of(scalar(ref_row_off))
+                                      let nr_idx = idx_of(scalar(n_rows))
+
+                                      let g_base = idx_add(g_bo, idx_mul(qh, g_hs))
+                                      let r_base = idx_add(idx_mul(qh, r_hs), idx_mul(r_ro, idx_const(d)))
+                                      let st_base = tile_at(qh, 6)
+
+                                      var dot: Tile[F32] = reshape(gather(stats, coord(st_base, [1], 0, 1)), [])
+                                      var ng: Tile[F32] = reshape(gather(stats, coord(idx_add(st_base, idx_const(1)), [1], 0, 1)), [])
+                                      var nr: Tile[F32] = reshape(gather(stats, coord(idx_add(st_base, idx_const(2)), [1], 0, 1)), [])
+                                      var sqe: Tile[F32] = reshape(gather(stats, coord(idx_add(st_base, idx_const(3)), [1], 0, 1)), [])
+                                      var mxa: Tile[F32] = reshape(gather(stats, coord(idx_add(st_base, idx_const(4)), [1], 0, 1)), [])
+                                      var nf: Tile[F32] = reshape(gather(stats, coord(idx_add(st_base, idx_const(5)), [1], 0, 1)), [])
+
+                                      let lim = full([d], f32(1.0e30))
+                                      let zvec = full([d], f32(0.0))
+                                      let ovec = full([d], f32(1.0))
+
+                                      for r in d_range(idx_const(0), nr_idx) {
+                                        let r_off = idx_mul(r, idx_const(d))
+                                        let gv = gather(got, coord(idx_add(g_base, r_off), [d], 0, 1))
+                                          .to(F32)
+                                        let rv = gather(ref_b, coord(idx_add(r_base, r_off), [d], 0, 1))
+                                          .to(F32)
+                                        let ok = le(abs(gv), lim)
+                                        let g_safe = select(ok, gv, zvec)
+                                        let bad = select(ok, zvec, ovec)
+                                        let diff = abs(g_safe - rv)
+                                        dot = dot + reduce_sum(g_safe * rv, dim = 0)
+                                        ng = ng + reduce_sum(g_safe * g_safe, dim = 0)
+                                        nr = nr + reduce_sum(rv * rv, dim = 0)
+                                        sqe = sqe + reduce_sum(diff * diff, dim = 0)
+                                        mxa = max(mxa, reduce_max(diff, dim = 0))
+                                        nf = nf + reduce_sum(bad, dim = 0)
+                                      }
+
+                                      scatter(stats, coord(st_base, [1], 0, 1), reshape(dot, [1]))
+                                      scatter(stats, coord(idx_add(st_base, idx_const(1)), [1], 0, 1), reshape(ng, [1]))
+                                      scatter(stats, coord(idx_add(st_base, idx_const(2)), [1], 0, 1), reshape(nr, [1]))
+                                      scatter(stats, coord(idx_add(st_base, idx_const(3)), [1], 0, 1), reshape(sqe, [1]))
+                                      scatter(stats, coord(idx_add(st_base, idx_const(4)), [1], 0, 1), reshape(mxa, [1]))
+                                      scatter(stats, coord(idx_add(st_base, idx_const(5)), [1], 0, 1), reshape(nf, [1]))
+                                    })
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+  Ok((OpSpec { name = name, prog = prog }, ent))
+}
+
+# ==============================================================================
+# CPU-Only Unit Tests (Schedule Balance, Bytecode Validation, FP64 LSE Oracle)
+# ==============================================================================
+
+fn ring_op_work(op: RingSubOp) -> Int =
+  if op.causal {
+    # Exact triangle + rectangle pairs for causal_off >= 0
+    let tri = op.q_len * (op.q_len + 1) / 2
+    tri + op.q_len * op.causal_off
+  } else {
+    op.q_len * op.kv_len
+  }
+
+fn ring_fp64_lse_merge_row(
+  oa: List[Float],
+  la: Float,
+  on: List[Float],
+  ln: Float
+) -> (List[Float], Float) = {
+  let has_a = la > -1.0e30
+  let has_n = ln > -1.0e30
+  if not has_a && not has_n { return (oa, 0.0 - INFINITY) }
+  if not has_a { return (on, ln) }
+  if not has_n { return (oa, la) }
+  let m = if la > ln { la } else { ln }
+  let wa = math.pow(2.0, la - m)
+  let wn = math.pow(2.0, ln - m)
+  let den = wa + wn
+  var out: List[Float] = []
+  var i = 0
+  while i < len(oa) {
+    out = out ++ [(oa[i] * wa + on[i] * wn) / den]
+    i = i + 1
+  }
+  (out, m + math.log(den) / math.log(2.0))
+}
+
+test "tileops/ring_attn Zig-Zag balances CP=4 causal work 100% vs 7x Contiguous skew" {
+  let w = 4
+  let seq = 2048
+  var zz_totals: List[Int] = []
+  var cg_totals: List[Int] = []
+  var r = 0
+  while r < w {
+    var zz_r = 0
+    var cg_r = 0
+    var step = 0
+    while step < w {
+      let src = (r - step + w) % w
+      let ops_zz = match plan_ring_step_ops(ZigZag, w, r, src, seq) { Ok(v) -> v, Err(e) -> panic(e) }
+      let ops_cg = match plan_ring_step_ops(Contiguous, w, r, src, seq) { Ok(v) -> v, Err(e) -> panic(e) }
+      var step_zz = 0
+      for op in ops_zz { step_zz = step_zz + ring_op_work(op) }
+      var step_cg = 0
+      for op in ops_cg { step_cg = step_cg + ring_op_work(op) }
+      zz_r = zz_r + step_zz
+      cg_r = cg_r + step_cg
+      step = step + 1
+    }
+    zz_totals = zz_totals ++ [zz_r]
+    cg_totals = cg_totals ++ [cg_r]
+    r = r + 1
+  }
+  # Every rank under Zig-Zag executes the exact same causal pair count
+  assert zz_totals[0] == zz_totals[1] && zz_totals[1] == zz_totals[2] && zz_totals[2] == zz_totals[3]
+  let total_pairs = seq * (seq + 1) / 2
+  assert zz_totals[0] + zz_totals[1] + zz_totals[2] + zz_totals[3] == total_pairs
+  assert cg_totals[0] + cg_totals[1] + cg_totals[2] + cg_totals[3] == total_pairs
+  # Contiguous rank 3 does > 6.9x more causal pairs than rank 0
+  assert cg_totals[3] > cg_totals[0] * 6
+}
+
+test "tileops/ring_attn Route B factories encode valid bytecode and FP64 LSE merge matches full attention" {
+  let (o_c, _) = match record_ring_flash_chunk("t_ring_c", 32, 8, 128, true) { Ok(v) -> v, Err(e) -> panic(e) }
+  let (o_f, _) = match record_ring_flash_chunk("t_ring_f", 32, 8, 128, false) { Ok(v) -> v, Err(e) -> panic(e) }
+  let (o_m, _) = match record_ring_lse_merge("t_ring_m", 128) { Ok(v) -> v, Err(e) -> panic(e) }
+  let (o_i, _) = match record_ring_init_acc("t_ring_i", 128) { Ok(v) -> v, Err(e) -> panic(e) }
+  let (o_b, _) = match record_ring_cast_bf16("t_ring_b", 128) { Ok(v) -> v, Err(e) -> panic(e) }
+  let (o_g, _) = match record_ring_gen_tensor("t_ring_g", 128) { Ok(v) -> v, Err(e) -> panic(e) }
+  let (o_p, _) = match record_ring_parity_stats("t_ring_p", 128) { Ok(v) -> v, Err(e) -> panic(e) }
+  assert len(bytecode.encode(o_c.prog)) > 64 && len(bytecode.encode(o_f.prog)) > 64
+  assert len(bytecode.encode(o_m.prog)) > 64 && len(bytecode.encode(o_i.prog)) > 64
+  assert len(bytecode.encode(o_b.prog)) > 64 && len(bytecode.encode(o_g.prog)) > 64
+  assert len(bytecode.encode(o_p.prog)) > 64
+  assert match record_ring_flash_chunk("bad", 30, 8, 128, true) { Err(_) -> true, Ok(_) -> false }
+  assert match record_ring_lse_merge("bad_d", 64) { Err(_) -> true, Ok(_) -> false }
+
+  # Verify FP64 LSE merge equivalence across 4 split chunks vs full causal softmax
+  let seq = 16
+  let d = 4
+  let sc = (1.0 / math.sqrt(to_float(d))) * RING_LOG2_E
+  var q: List[List[Float]] = []
+  var k: List[List[Float]] = []
+  var v: List[List[Float]] = []
+  var t = 0
+  while t < seq {
+    var qr: List[Float] = []
+    var kr: List[Float] = []
+    var vr: List[Float] = []
+    var c = 0
+    while c < d {
+      qr = qr ++ [math.sin(to_float(t * 7 + c * 3) * 0.21)]
+      kr = kr ++ [math.cos(to_float(t * 5 + c * 11) * 0.17)]
+      vr = vr ++ [math.sin(to_float(t * 13 + c * 2) * 0.19)]
+      c = c + 1
+    }
+    q = q ++ [qr]
+    k = k ++ [kr]
+    v = v ++ [vr]
+    t = t + 1
+  }
+  let q_idx = 13
+  # Full reference for query row q_idx over keys 0..q_idx
+  var ref_scores: List[Float] = []
+  var ref_mx = 0.0 - INFINITY
+  var j = 0
+  while j <= q_idx {
+    var dot = 0.0
+    var c = 0
+    while c < d {
+      dot = dot + q[q_idx][c] * k[j][c]
+      c = c + 1
+    }
+    let s = dot * sc
+    ref_scores = ref_scores ++ [s]
+    if s > ref_mx { ref_mx = s }
+    j = j + 1
+  }
+  var ref_out = [0.0, 0.0, 0.0, 0.0]
+  var ref_l = 0.0
+  j = 0
+  while j <= q_idx {
+    let p = math.pow(2.0, ref_scores[j] - ref_mx)
+    ref_l = ref_l + p
+    var next_o: List[Float] = []
+    var c = 0
+    while c < d {
+      next_o = next_o ++ [ref_out[c] + p * v[j][c]]
+      c = c + 1
+    }
+    ref_out = next_o
+    j = j + 1
+  }
+  # Split keys into 4 chunks of 4 and merge via ring_fp64_lse_merge_row
+  var acc_o = [0.0, 0.0, 0.0, 0.0]
+  var acc_lse = 0.0 - INFINITY
+  var chk = 0
+  while chk < 4 {
+    var cmx = 0.0 - INFINITY
+    var cs: List[Float] = []
+    var ci = 0
+    while ci < 4 {
+      let kj = chk * 4 + ci
+      if kj <= q_idx {
+        var dot = 0.0
+        var c = 0
+        while c < d {
+          dot = dot + q[q_idx][c] * k[kj][c]
+          c = c + 1
+        }
+        let s = dot * sc
+        cs = cs ++ [s]
+        if s > cmx { cmx = s }
+      } else {
+        cs = cs ++ [0.0 - INFINITY]
+      }
+      ci = ci + 1
+    }
+    if cmx > -1.0e30 {
+      var co = [0.0, 0.0, 0.0, 0.0]
+      var cl = 0.0
+      ci = 0
+      while ci < 4 {
+        let kj = chk * 4 + ci
+        if kj <= q_idx {
+          let p = math.pow(2.0, cs[ci] - cmx)
+          cl = cl + p
+          var nx: List[Float] = []
+          var c = 0
+          while c < d {
+            nx = nx ++ [co[c] + p * v[kj][c]]
+            c = c + 1
+          }
+          co = nx
+        }
+        ci = ci + 1
+      }
+      var norm_co: List[Float] = []
+      var c = 0
+      while c < d {
+        norm_co = norm_co ++ [co[c] / cl]
+        c = c + 1
+      }
+      let clse = cmx + math.log(cl) / math.log(2.0)
+      let (mo, ml) = ring_fp64_lse_merge_row(acc_o, acc_lse, norm_co, clse)
+      acc_o = mo
+      acc_lse = ml
+    }
+    chk = chk + 1
+  }
+  var c = 0
+  while c < d {
+    assert math.abs(acc_o[c] - ref_out[c] / ref_l) < 1.0e-12
+    c = c + 1
+  }
+}
