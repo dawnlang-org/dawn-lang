@@ -3086,17 +3086,20 @@ fi
 mutant_rt="$work/rt-grid-y-ignored"
 rm -rf "$mutant_rt"
 cp -r "$root/runtime/c" "$mutant_rt"
-before=$(digest "$mutant_rt/dawn_rt.c")
-python3 "$here/mutate.py" "$mutant_rt/dawn_rt.c" grid-y-ignored \
+before=$(digest "$mutant_rt/dawn_rt_gpu_cuda.c")
+python3 "$here/mutate.py" "$mutant_rt/dawn_rt_gpu_cuda.c" grid-y-ignored \
   '  r = dawn_gpu.launch_kernel(fn, (unsigned int)gx, (unsigned int)gy, (unsigned int)gz, 1, 1, 1, 0,' \
   '  r = dawn_gpu.launch_kernel(fn, (unsigned int)gx, 1, (unsigned int)gz, 1, 1, 1, 0,'
-after=$(digest "$mutant_rt/dawn_rt.c")
-echo "      grid-y-ignored: runtime/c/dawn_rt.c md5 $before -> $after"
+after=$(digest "$mutant_rt/dawn_rt_gpu_cuda.c")
+echo "      grid-y-ignored: runtime/c/dawn_rt_gpu_cuda.c md5 $before -> $after"
 "$cc_bin" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
-  -I "$mutant_rt" -c -o "$work/m-grid-y.o" "$mutant_rt/dawn_rt.c" ||
-  fail "grid-y-ignored: the mutated C runtime does not compile"
+  -I "$mutant_rt" -c -o "$work/m-grid-y-core.o" "$mutant_rt/dawn_rt.c" ||
+  fail "grid-y-ignored: the core C runtime does not compile"
 "$cc_bin" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
-  -I "$mutant_rt" -o "$work/m-grid-y.bin" "$work/twod.bin.c" "$work/m-grid-y.o" -lm ||
+  -I "$mutant_rt" -c -o "$work/m-grid-y-gpu.o" "$mutant_rt/dawn_rt_gpu_cuda.c" ||
+  fail "grid-y-ignored: the mutated GPU C runtime does not compile"
+"$cc_bin" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
+  -I "$mutant_rt" -o "$work/m-grid-y.bin" "$work/twod.bin.c" "$work/m-grid-y-core.o" "$work/m-grid-y-gpu.o" -lm ||
   fail "grid-y-ignored: mm_diff does not link against the mutated runtime"
 rc=0
 device "$work/m-grid-y.bin" "${twod_cubins[@]}" > "$work/m-grid-y.out" 2>&1 || rc=$?
