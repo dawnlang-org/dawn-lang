@@ -1,0 +1,2055 @@
+# Layer-3 sparse Mixture-of-Experts `CausalLM` implementation for Qwen3-MoE
+# (`Qwen/Qwen3-30B-A3B`: 48 layers, hidden=2048, 32 Q heads / 4 KV heads,
+# head_dim=128 with QK-Norm + Standard RoPE, E=128 experts, K=8 active,
+# moe_intermediate_size=768, norm_topk_prob=true).
+#
+# Supports three zero-host-sync CUDA-Graph-capturable execution paths over the
+# same `CausalLM[Qwen3MoeModel]` contract:
+#   1. Single-GPU (`world_size = 1`): all 128 experts resident on one GPU (~61 GB).
+#   2. Tensor Parallel (`world_size = 4, use_ep = false`): attention heads and
+#      each expert's intermediate dimension (`768 / 4 = 192`) sharded across 4
+#      GPUs with `ncclAllReduce` (~15.5 GB/GPU).
+#   3. Expert Parallel Hybrid (`world_size = 4, use_ep = true`): TP=4 attention
+#      + EP=4 MoE (`32` full-width `I=768` experts/rank) exchanging partial
+#      outputs via `packages/nccl` `with_group` + `send_bf16`/`recv_bf16`
+#      All-to-All and deterministic rank-ordered F32 combine (`op_ep_sum4`),
+#      100% CUDA-Graph capturable with zero `stream_sync` (~15.5 GB/GPU).
+
+use std/bytes
+use std/gpu
+use std/gpu.{Gpu, DeviceBuffer, LaunchArg}
+use std/int/i32.{I32}
+use std/io
+use std/map
+use std/math
+use std/narrow.{BF16, F32}
+use json/parser.{parse as json_parse, Reject}
+use json/render
+use json/value.{Json, JBool, JInt, JNum, JStr, JArr, JObj, error_text as json_error_text}
+use llm/moe.{
+  MoeConfig,
+  parse_moe_config,
+  route_topk,
+  align_block_size,
+  plan_ep_dispatch,
+  plan_ep_recv,
+  error_text as moe_error_text
+}
+use nccl/nccl.{
+  with_comm,
+  with_group,
+  send as nccl_send,
+  recv as nccl_recv,
+  send_bf16,
+  recv_bf16,
+  all_gather,
+  NcclI32
+}
+use tileops/args.{buf_arg, i32_arg, f32_arg, ceil_div, unpack_bf16_scalar, fe_wrap}
+use tileops/registry.{OpSpec, compile_catalog}
+use tileops/embed.{EmbedSpec, record_embed}
+use tileops/norm.{PlainRmsNorm, FusedResidualRmsNorm, NormSpec, record_norm}
+use tileops/linear.{Prefill, Decode1Row, Decode4Row, LinearSpec, record_linear}
+use tileops/rope_kv.{StandardRope, RopeKvSpec, pack_rope_cos_sin, record_rope_kv}
+use tileops/attn.{Contiguous, AttnSpec, record_attn}
+use tileops/head.{LmHeadSpec, ArgmaxPart, ArgmaxFinal, ArgmaxFinalState, ArgmaxSpec, record_lm_head, record_argmax}
+use tileops/moe.{
+  MOE_BLOCK_SIZE,
+  MoeRouteSpec,
+  MoeAlignSpec,
+  MoeGgemmSpec,
+  MoeDecodeSpec,
+  MoeCombineSpec,
+  moe_max_tiles,
+  record_moe_route,
+  record_moe_align_counts,
+  record_moe_align_scatter,
+  record_moe_ggemm_gate_up_swiglu,
+  record_moe_ggemm_down,
+  record_moe_decode_gate_up_swiglu,
+  record_moe_decode_down,
+  record_moe_combine,
+  record_moe_ep_sum4,
+  record_moe_gather_rows,
+  record_det_fill_2d_bf16,
+  record_det_fill_3d_bf16
+}
+use runtime/tp.{TpContext, tp_single, tp_nccl, tp_all_reduce_bf16, tp_all_gather_f32, tp_rendezvous_uid, tp_barrier}
+use runtime/weights.{
+  WeightSource,
+  weight_read_chunk,
+  upload_full_bf16,
+  upload_pair_bf16,
+  upload_col_parallel_concat,
+  upload_row_parallel_batched,
+  upload_vocab_shard
+}
+use runtime/kv.{KvLayerLayout, KvCachePool, uniform_kv_layouts, alloc_kv_pool, free_kv_pool}
+use runtime/state.{DecodeState, DEFAULT_ARGMAX_TILE, alloc_decode_state, free_decode_state}
+use runtime/graph.{destroy_captured_graph, replay_graph_streaming, replay_graph_batched}
+use runtime/runner.{run_lm_prefill, capture_lm_decode_graph}
+use models/causal_lm.{
+  CausalLM,
+  ModelMeta,
+  Qwen25Chat,
+  LayerHiddenSnap,
+  parse_model_config,
+  validate_tp,
+  model_meta,
+  op_specs,
+  kv_layouts,
+  free_weights,
+  alloc_scratch,
+  free_scratch,
+  decode_min_nodes
+}
+
+## Zero-sized marker type for the Qwen3-MoE `CausalLM` implementation.
+pub type Qwen3MoeModel =
+  | Qwen3MoeModel
+
+## Validated Qwen3-MoE configuration (`Qwen3-30B-A3B` and compatible sparse MoE).
+pub type Qwen3MoeConfig = {
+  vocab_size: Int,
+  hidden_size: Int,
+  num_hidden_layers: Int,
+  num_attention_heads: Int,
+  num_key_value_heads: Int,
+  head_dim: Int,
+  rms_norm_eps: Float,
+  rope_theta: Float,
+  tie_word_embeddings: Bool,
+  moe: MoeConfig,
+  use_ep: Bool,
+} derive Show
+
+## Per-layer GPU BF16 weight buffers for one Qwen3-MoE Transformer block.
+pub type Qwen3MoeLayerWeights = {
+  input_norm: DeviceBuffer[BF16],
+  qkv_weight: DeviceBuffer[BF16],
+  qk_norm: DeviceBuffer[BF16],
+  o_weight: DeviceBuffer[BF16],
+  post_norm: DeviceBuffer[BF16],
+  router_weight: DeviceBuffer[BF16],
+  experts_gate_up: DeviceBuffer[BF16],
+  experts_down: DeviceBuffer[BF16],
+}
+
+## Full GPU BF16 weights for a Qwen3-MoE checkpoint on one rank.
+pub type Qwen3MoeWeights = {
+  embed_tokens: DeviceBuffer[BF16],
+  layers: List[Qwen3MoeLayerWeights],
+  final_norm: DeviceBuffer[BF16],
+  lm_head: DeviceBuffer[BF16],
+  lm_head_owned: Bool,
+  total_bytes: Int,
+  moe_bytes: Int,
+  upload_ms: Float,
+}
+
+## Model-specific GPU activation scratch, RoPE table, device-side MoE schedule
+## buffers, and EP All-to-All receive buffers for Qwen3-MoE.
+pub type Qwen3MoeScratch = {
+  max_seq: Int,
+  max_tiles_prefill: Int,
+  h0: DeviceBuffer[BF16],
+  h1: DeviceBuffer[BF16],
+  norm: DeviceBuffer[BF16],
+  qkv_lin: DeviceBuffer[BF16],
+  q_rot: DeviceBuffer[BF16],
+  attn_out: DeviceBuffer[BF16],
+  proj_out: DeviceBuffer[BF16],
+  cos_sin_tbl: DeviceBuffer[F32],
+  router_logits: DeviceBuffer[BF16],
+  topk_ids: DeviceBuffer[I32],
+  topk_weights: DeviceBuffer[F32],
+  expert_counts: DeviceBuffer[I32],
+  expert_tile_starts: DeviceBuffer[I32],
+  num_active_tiles: DeviceBuffer[I32],
+  sorted_src: DeviceBuffer[I32],
+  token_slots: DeviceBuffer[I32],
+  tile_eids: DeviceBuffer[I32],
+  mid_sorted: DeviceBuffer[BF16],
+  down_sorted: DeviceBuffer[BF16],
+  ep_local_y: DeviceBuffer[BF16],
+  ep_recv_bufs: List[DeviceBuffer[BF16]],
+}
+
+## Exact `Qwen/Qwen3-30B-A3B` architecture configuration.
+pub fn qwen3_moe_30b_a3b_config(num_layers: Int = 48, use_ep: Bool = false) -> Qwen3MoeConfig =
+  Qwen3MoeConfig {
+    vocab_size = 151936,
+    hidden_size = 2048,
+    num_hidden_layers = num_layers,
+    num_attention_heads = 32,
+    num_key_value_heads = 4,
+    head_dim = 128,
+    rms_norm_eps = 0.000001,
+    rope_theta = 1000000.0,
+    tie_word_embeddings = false,
+    moe = MoeConfig {
+      num_experts = 128,
+      num_experts_per_tok = 8,
+      moe_intermediate_size = 768,
+      norm_topk_prob = true,
+      decoder_sparse_step = 1,
+      mlp_only_layers = [],
+      shared_expert_intermediate_size = 0,
+    },
+    use_ep = use_ep,
+  }
+
+fn q3_req_int(obj: Map[String, Json], field: String) -> Result[Int, String] =
+  match map.get(obj, field) {
+    Some(JInt(n)) -> Ok(n)
+    _ -> Err("qwen3_moe config missing integer field '${field}'")
+  }
+
+fn q3_opt_float(obj: Map[String, Json], field: String, default_v: Float) -> Result[Float, String] =
+  match map.get(obj, field) {
+    None -> Ok(default_v)
+    Some(JNum(x)) -> Ok(x)
+    Some(JInt(n)) -> Ok(to_float(n))
+    _ -> Err("qwen3_moe config field '${field}' must be numeric")
+  }
+
+fn q3_opt_bool(obj: Map[String, Json], field: String, default_v: Bool) -> Result[Bool, String] =
+  match map.get(obj, field) {
+    None -> Ok(default_v)
+    Some(JBool(b)) -> Ok(b)
+    _ -> Err("qwen3_moe config field '${field}' must be boolean")
+  }
+
+## Parse a HuggingFace `Qwen3MoeForCausalLM` `config.json` document into
+## `Qwen3MoeConfig`, validating all dense and sparse MoE fields.
+pub fn parse_qwen3_moe_config(raw_json: String, use_ep: Bool = false) -> Result[Qwen3MoeConfig, String] = {
+  let root = match json_parse(raw_json, duplicates = Reject) {
+    Ok(v) -> v
+    Err(e) -> return Err("qwen3_moe config JSON: " ++ json_error_text(e))
+  }
+  let obj = match root {
+    JObj(m) -> m
+    _ -> return Err("qwen3_moe config root must be a JSON object")
+  }
+  match map.get(obj, "model_type") {
+    Some(JStr("qwen3_moe")) -> ()
+    _ -> return Err("expected model_type='qwen3_moe' in config.json")
+  }
+  let moe_cfg = match parse_moe_config(raw_json) {
+    Ok(Some(c)) -> c
+    Ok(None) -> return Err("qwen3_moe config missing sparse MoE fields")
+    Err(e) -> return Err("qwen3_moe MoE config: " ++ moe_error_text(e))
+  }
+  let vocab = q3_req_int(obj, "vocab_size")?
+  let hidden = q3_req_int(obj, "hidden_size")?
+  let layers = q3_req_int(obj, "num_hidden_layers")?
+  let hq = q3_req_int(obj, "num_attention_heads")?
+  let hkv = q3_req_int(obj, "num_key_value_heads")?
+  let hd = match map.get(obj, "head_dim") {
+    Some(JInt(n)) -> n
+    _ -> hidden / hq
+  }
+  let eps = q3_opt_float(obj, "rms_norm_eps", 0.000001)?
+  let theta = q3_opt_float(obj, "rope_theta", 1000000.0)?
+  let tie = q3_opt_bool(obj, "tie_word_embeddings", false)?
+  Ok(Qwen3MoeConfig {
+    vocab_size = vocab,
+    hidden_size = hidden,
+    num_hidden_layers = layers,
+    num_attention_heads = hq,
+    num_key_value_heads = hkv,
+    head_dim = hd,
+    rms_norm_eps = eps,
+    rope_theta = theta,
+    tie_word_embeddings = tie,
+    moe = moe_cfg,
+    use_ep = use_ep,
+  })
+}
+
+fn q3_local_experts(cfg: Qwen3MoeConfig, world_size: Int) -> Int =
+  if cfg.use_ep && world_size > 1 { cfg.moe.num_experts / world_size } else { cfg.moe.num_experts }
+
+fn q3_local_moe_inter(cfg: Qwen3MoeConfig, world_size: Int) -> Int =
+  if cfg.use_ep || world_size == 1 { cfg.moe.moe_intermediate_size } else { cfg.moe.moe_intermediate_size / world_size }
+
+fn q3_ep_start_expert(cfg: Qwen3MoeConfig, tp: TpContext) -> Int =
+  if cfg.use_ep && tp.world_size > 1 { tp.rank * (cfg.moe.num_experts / tp.world_size) } else { 0 }
+
+fn q3_launch(name: String, gx: Int, args: List[LaunchArg], gy: Int = 1) -> Result[Unit, ForeignError] !Gpu =
+  gpu.launch(name, gx, args, gy = gy)
+
+fn q3_contains(xs: List[Int], v: Int) -> Bool = {
+  for x in xs {
+    if x == v { return true }
+  }
+  false
+}
+
+fn q3_read_bf16_row(buf: DeviceBuffer[BF16], row: Int, width: Int) -> Result[List[Float], ForeignError] !io = {
+  let raw = gpu.copy_bytes_to_host(buf, row * width * 2, width * 2)?
+  var out: List[Float] = []
+  var i = 0
+  while i < width {
+    out = out ++ [unpack_bf16_scalar(bytes.slice(raw, i * 2, i * 2 + 2))]
+    i = i + 1
+  }
+  Ok(out)
+}
+
+fn q3_pack_bf16_list(xs: List[Float]) -> Bytes = {
+  let f32b = bytes.pack_floats(xs, 4)
+  var b = bytes.buf()
+  var i = 0
+  let n = len(xs)
+  while i < n {
+    b = bytes.put(b, bytes.at(f32b, i * 4 + 2))
+    b = bytes.put(b, bytes.at(f32b, i * 4 + 3))
+    i = i + 1
+  }
+  bytes.freeze(b)
+}
+
+fn q3_unpack_bf16_list(raw: Bytes) -> List[Float] = {
+  let n = len(raw) / 2
+  var out: List[Float] = []
+  var i = 0
+  while i < n {
+    out = out ++ [unpack_bf16_scalar(bytes.slice(raw, i * 2, i * 2 + 2))]
+    i = i + 1
+  }
+  out
+}
+
+fn q3_pack_i32_list(xs: List[Int]) -> Bytes = {
+  var b = bytes.buf()
+  for v in xs {
+    b = bytes.put(b, v & 0xFF)
+    b = bytes.put(b, (v >> 8) & 0xFF)
+    b = bytes.put(b, (v >> 16) & 0xFF)
+    b = bytes.put(b, (v >> 24) & 0xFF)
+  }
+  bytes.freeze(b)
+}
+
+fn q3_unpack_i32_list(raw: Bytes) -> List[Int] = {
+  let n = len(raw) / 4
+  var out: List[Int] = []
+  var i = 0
+  while i < n {
+    let b0 = bytes.at(raw, i * 4)
+    let b1 = bytes.at(raw, i * 4 + 1)
+    let b2 = bytes.at(raw, i * 4 + 2)
+    let b3 = bytes.at(raw, i * 4 + 3)
+    let u = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    let signed = if b3 >= 128 { u - 4294967296 } else { u }
+    out = out ++ [signed]
+    i = i + 1
+  }
+  out
+}
+
+fn q3_cos_sim(a: List[Float], b: List[Float]) -> Float = {
+  let n = len(a)
+  if n == 0 || n != len(b) {
+    return 0.0
+  }
+  var dot = 0.0
+  var na = 0.0
+  var nb = 0.0
+  var i = 0
+  while i < n {
+    let va = a[i]
+    let vb = b[i]
+    dot = dot + va * vb
+    na = na + va * va
+    nb = nb + vb * vb
+    i = i + 1
+  }
+  let denom = math.sqrt(na) * math.sqrt(nb)
+  if denom == 0.0 { 0.0 } else { dot / denom }
+}
+
+fn q3_max_abs(a: List[Float], b: List[Float]) -> Float = {
+  let n = len(a)
+  var m = 0.0
+  var i = 0
+  while i < n {
+    let d = a[i] - b[i]
+    let ad = if d < 0.0 { 0.0 - d } else { d }
+    if ad > m { m = ad }
+    i = i + 1
+  }
+  m
+}
+
+fn q3_upload_experts_gate_up(
+  src: WeightSource,
+  layer_prefix: String,
+  start_e: Int,
+  e_loc: Int,
+  i_full: Int,
+  h: Int,
+  i_tp: Int,
+  tp_rank: Int
+) -> Result[(DeviceBuffer[BF16], Int), ForeignError] !Gpu !io = {
+  let i_loc = i_full / i_tp
+  let expert_elems = 2 * i_loc * h
+  let total_elems = e_loc * expert_elems
+  let buf = gpu.alloc(BF16, total_elems)?
+  let shard_b = i_loc * h * 2
+  let src_off = tp_rank * shard_b
+  var le = 0
+  while le < e_loc {
+    let ge = start_e + le
+    let ep = layer_prefix ++ "mlp.experts.${ge}."
+    let raw_g = match io.with_fs_real(() => weight_read_chunk(src, ep ++ "gate_proj.weight", src_off, shard_b)) {
+      Ok(b) -> b
+      Err(e) -> return Err(fe_wrap("q3.gate_read", e))
+    }
+    let raw_u = match io.with_fs_real(() => weight_read_chunk(src, ep ++ "up_proj.weight", src_off, shard_b)) {
+      Ok(b) -> b
+      Err(e) -> return Err(fe_wrap("q3.up_read", e))
+    }
+    let dst_base = le * expert_elems * 2
+    gpu.copy_bytes_from_host(buf, dst_base, raw_g)?
+    gpu.copy_bytes_from_host(buf, dst_base + shard_b, raw_u)?
+    le = le + 1
+  }
+  Ok((buf, total_elems * 2))
+}
+
+fn q3_upload_experts_down(
+  src: WeightSource,
+  layer_prefix: String,
+  start_e: Int,
+  e_loc: Int,
+  h: Int,
+  i_full: Int,
+  i_tp: Int,
+  tp_rank: Int
+) -> Result[(DeviceBuffer[BF16], Int), ForeignError] !Gpu !io = {
+  let i_loc = i_full / i_tp
+  let expert_elems = h * i_loc
+  let total_elems = e_loc * expert_elems
+  let buf = gpu.alloc(BF16, total_elems)?
+  var le = 0
+  while le < e_loc {
+    let ge = start_e + le
+    let name = layer_prefix ++ "mlp.experts.${ge}.down_proj.weight"
+    let dst_base = le * expert_elems * 2
+    if i_tp == 1 {
+      let full_b = expert_elems * 2
+      let raw = match io.with_fs_real(() => weight_read_chunk(src, name, 0, full_b)) {
+        Ok(b) -> b
+        Err(e) -> return Err(fe_wrap("q3.down_read", e))
+      }
+      gpu.copy_bytes_from_host(buf, dst_base, raw)?
+    } else {
+      let row_b_full = i_full * 2
+      let col_b_loc = i_loc * 2
+      let col_off = tp_rank * col_b_loc
+      let raw_full = match io.with_fs_real(() => weight_read_chunk(src, name, 0, h * row_b_full)) {
+        Ok(b) -> b
+        Err(e) -> return Err(fe_wrap("q3.down_read_tp", e))
+      }
+      var sb = bytes.buf()
+      var r = 0
+      while r < h {
+        let off = r * row_b_full + col_off
+        sb = bytes.put_bytes(sb, bytes.slice(raw_full, off, off + col_b_loc))
+        r = r + 1
+      }
+      gpu.copy_bytes_from_host(buf, dst_base, bytes.freeze(sb))?
+    }
+    le = le + 1
+  }
+  Ok((buf, total_elems * 2))
+}
+
+fn q3_ep_all_to_all_combine(
+  tp: TpContext,
+  sc: Qwen3MoeScratch,
+  count: Int
+) -> Result[Unit, ForeignError] !Gpu !io = {
+  let comm = match tp.comm {
+    Some(c) -> c
+    None -> return Err(fe_wrap("q3.ep_comm", "EP=4 requires an initialized NcclComm"))
+  }
+  if tp.world_size != 4 {
+    return Err(fe_wrap("q3.ep_world", "EP All-to-All currently expects world_size=4, got ${tp.world_size}"))
+  }
+  with_group(() => {
+    var p = 0
+    while p < tp.world_size {
+      if p != tp.rank {
+        send_bf16(comm, sc.ep_local_y, count, p, tp.stream)?
+        recv_bf16(comm, sc.ep_recv_bufs[p], count, p, tp.stream)?
+      }
+      p = p + 1
+    }
+    Ok(())
+  })?
+  let b0 = if tp.rank == 0 { sc.ep_local_y } else { sc.ep_recv_bufs[0] }
+  let b1 = if tp.rank == 1 { sc.ep_local_y } else { sc.ep_recv_bufs[1] }
+  let b2 = if tp.rank == 2 { sc.ep_local_y } else { sc.ep_recv_bufs[2] }
+  let b3 = if tp.rank == 3 { sc.ep_local_y } else { sc.ep_recv_bufs[3] }
+  q3_launch("op_q3m_ep_sum4", ceil_div(count, 256), [buf_arg(b0), buf_arg(b1), buf_arg(b2), buf_arg(b3), buf_arg(sc.proj_out), i32_arg(count)])
+}
+
+impl CausalLM[Qwen3MoeModel] {
+  type Config = Qwen3MoeConfig
+  type Weights = Qwen3MoeWeights
+  type Scratch = Qwen3MoeScratch
+
+  fn parse_model_config(_m: Qwen3MoeModel, raw_json: String) -> Result[Qwen3MoeConfig, String] =
+    parse_qwen3_moe_config(raw_json, use_ep = false)
+
+  fn validate_tp(_m: Qwen3MoeModel, cfg: Qwen3MoeConfig, tp_size: Int, max_seq: Int) -> Result[Unit, String] = {
+    if (tp_size != 1 && tp_size != 4) || max_seq <= 0 || max_seq > 16384 {
+      return Err("qwen3_moe supports world_size in {1, 4} and max_seq in [1, 16384], got world=${tp_size}, max_seq=${max_seq}")
+    }
+    if cfg.hidden_size % 256 != 0 || cfg.num_attention_heads % tp_size != 0 || cfg.num_key_value_heads % tp_size != 0 {
+      return Err("qwen3_moe attention dims not divisible by world_size=${tp_size}")
+    }
+    if cfg.vocab_size % (tp_size * 4) != 0 {
+      return Err("qwen3_moe vocab_size=${cfg.vocab_size} not divisible by ${tp_size * 4}")
+    }
+    if cfg.use_ep {
+      if tp_size > 1 && cfg.moe.num_experts % tp_size != 0 {
+        return Err("qwen3_moe num_experts=${cfg.moe.num_experts} not divisible by ep_size=${tp_size}")
+      }
+      if cfg.moe.moe_intermediate_size % 64 != 0 {
+        return Err("qwen3_moe moe_intermediate_size=${cfg.moe.moe_intermediate_size} must be divisible by 64")
+      }
+    } else {
+      if cfg.moe.moe_intermediate_size % (tp_size * 64) != 0 {
+        return Err("qwen3_moe moe_intermediate_size=${cfg.moe.moe_intermediate_size} not divisible by tp_size*64=${tp_size * 64}")
+      }
+    }
+    Ok(())
+  }
+
+  fn model_meta(_m: Qwen3MoeModel, cfg: Qwen3MoeConfig, model_id: String) -> ModelMeta =
+    ModelMeta {
+      model_id = model_id,
+      arch_name = if cfg.use_ep { "qwen3_moe_ep" } else { "qwen3_moe" },
+      vocab_size = cfg.vocab_size,
+      num_layers = cfg.num_hidden_layers,
+      hidden_size = cfg.hidden_size,
+      eos_token_ids = [151645, 151643],
+      chat_template = Qwen25Chat,
+    }
+
+  fn op_specs(_m: Qwen3MoeModel, cfg: Qwen3MoeConfig, tp_size: Int, max_seq: Int) -> Result[List[OpSpec], String] = {
+    let h = cfg.hidden_size
+    let hq = cfg.num_attention_heads / tp_size
+    let hkv = cfg.num_key_value_heads / tp_size
+    let d = cfg.head_dim
+    let e_loc = q3_local_experts(cfg, tp_size)
+    let i_loc = q3_local_moe_inter(cfg, tp_size)
+    let mut_ops = [
+      record_embed(EmbedSpec { name = "op_q3m_embed", hidden = h, vocab_parallel = false, scaled = false, state_driven = false })?,
+      record_norm(NormSpec { name = "op_q3m_rmsnorm", kind = PlainRmsNorm, hidden = h, max_seq = max_seq, gamma_plus_one = false, gemma_bf16_norm = false })?,
+      record_norm(NormSpec { name = "op_q3m_fused_res_rmsnorm", kind = FusedResidualRmsNorm, hidden = h, max_seq = max_seq, gamma_plus_one = false, gemma_bf16_norm = false })?,
+      record_linear(LinearSpec { name = "op_prefill_nobias", mode = Prefill(64, 64, 64), has_bias = false, bias_hidden = 0 })?,
+      record_linear(LinearSpec { name = "op_decode_gemv_4row", mode = Decode4Row(128), has_bias = false, bias_hidden = 0 })?,
+      record_linear(LinearSpec { name = "op_decode_nobias", mode = Decode1Row(128), has_bias = false, bias_hidden = 0 })?,
+      record_rope_kv(RopeKvSpec { name = "op_q3m_rope_kv", hq = hq, hkv = hkv, head_dim = d, max_seq = max_seq, qk_norm = true, k_eq_v = false, v_norm = false, state_driven = false, eps = cfg.rms_norm_eps })?,
+      record_rope_kv(RopeKvSpec { name = "op_q3m_rope_kv_state", hq = hq, hkv = hkv, head_dim = d, max_seq = max_seq, qk_norm = true, k_eq_v = false, v_norm = false, state_driven = true, eps = cfg.rms_norm_eps })?,
+      record_attn(AttnSpec { name = "op_q3m_attn_prefill", hq = hq, hkv = hkv, head_dim = d, window = None, k_eq_v = false, scale_override = None, is_decode = false, state_driven = false, kv_storage = Contiguous(max_seq) })?,
+      record_attn(AttnSpec { name = "op_q3m_attn_decode_state", hq = hq, hkv = hkv, head_dim = d, window = None, k_eq_v = false, scale_override = None, is_decode = true, state_driven = true, kv_storage = Contiguous(max_seq) })?,
+      record_moe_route(MoeRouteSpec { name = "op_q3m_moe_route", experts = cfg.moe.num_experts, top_k = cfg.moe.num_experts_per_tok, norm_topk_prob = cfg.moe.norm_topk_prob })?,
+      record_moe_align_counts(MoeAlignSpec { name = "op_q3m_moe_align_counts", local_experts = e_loc, top_k = cfg.moe.num_experts_per_tok, block_size = MOE_BLOCK_SIZE })?,
+      record_moe_align_scatter(MoeAlignSpec { name = "op_q3m_moe_align_scatter", local_experts = e_loc, top_k = cfg.moe.num_experts_per_tok, block_size = MOE_BLOCK_SIZE })?,
+      record_moe_ggemm_gate_up_swiglu(MoeGgemmSpec { name = "op_q3m_moe_pf_gate_up", hidden = h, moe_inter = i_loc, tm = MOE_BLOCK_SIZE, tn = 64, tk = 64 })?,
+      record_moe_ggemm_down(MoeGgemmSpec { name = "op_q3m_moe_pf_down", hidden = h, moe_inter = i_loc, tm = MOE_BLOCK_SIZE, tn = 64, tk = 64 })?,
+      record_moe_decode_gate_up_swiglu(MoeDecodeSpec { name = "op_q3m_moe_dec_gate_up", hidden = h, moe_inter = i_loc, block_size = MOE_BLOCK_SIZE, bk = 128 })?,
+      record_moe_decode_down(MoeDecodeSpec { name = "op_q3m_moe_dec_down", hidden = h, moe_inter = i_loc, block_size = MOE_BLOCK_SIZE, bk = 64 })?,
+      record_moe_combine(MoeCombineSpec { name = "op_q3m_moe_combine", hidden = h, top_k = cfg.moe.num_experts_per_tok, bn = 256 })?,
+      record_moe_ep_sum4("op_q3m_ep_sum4")?,
+      record_det_fill_2d_bf16("op_q3m_det_fill_2d")?,
+      record_det_fill_3d_bf16("op_q3m_det_fill_3d")?,
+      record_lm_head(LmHeadSpec { name = "op_lm_head", unroll = 4, bk = 128, softcap = None, state_driven = false })?,
+      record_lm_head(LmHeadSpec { name = "op_lm_head_state", unroll = 4, bk = 128, softcap = None, state_driven = true })?,
+      record_argmax(ArgmaxSpec { name = "op_argmax_part", stage = ArgmaxPart, tile_width = DEFAULT_ARGMAX_TILE })?,
+      record_argmax(ArgmaxSpec { name = "op_argmax_final", stage = ArgmaxFinal, tile_width = 256 })?,
+      record_argmax(ArgmaxSpec { name = "op_argmax_final_state", stage = ArgmaxFinalState, tile_width = 256 })?,
+    ]
+    Ok(mut_ops)
+  }
+
+  fn kv_layouts(_m: Qwen3MoeModel, cfg: Qwen3MoeConfig, tp_size: Int, max_seq: Int) -> List[KvLayerLayout] =
+    uniform_kv_layouts(cfg.num_hidden_layers, cfg.num_key_value_heads / tp_size, cfg.head_dim, max_seq)
+
+  fn load_weights(_m: Qwen3MoeModel, cfg: Qwen3MoeConfig, src: WeightSource, tp: TpContext) -> Result[Qwen3MoeWeights, ForeignError] !Gpu !io = {
+    let t0 = io.with_clock_real(() => io.now())
+    let h = cfg.hidden_size
+    let start_e = q3_ep_start_expert(cfg, tp)
+    let e_loc = q3_local_experts(cfg, tp.world_size)
+    let i_tp = if cfg.use_ep || tp.world_size == 1 { 1 } else { tp.world_size }
+    let i_rank = if i_tp == 1 { 0 } else { tp.rank }
+    let (embed, eb) = upload_full_bf16(src, "model.embed_tokens.weight")?
+    var total_b = eb
+    var moe_b = 0
+    var layers: List[Qwen3MoeLayerWeights] = []
+    var l = 0
+    while l < cfg.num_hidden_layers {
+      let p = "model.layers.${l}."
+      let (in_n, b1) = upload_full_bf16(src, p ++ "input_layernorm.weight")?
+      let (qkv_w, b2) = upload_col_parallel_concat(src, [p ++ "self_attn.q_proj.weight", p ++ "self_attn.k_proj.weight", p ++ "self_attn.v_proj.weight"], tp.world_size, tp.rank)?
+      let (qk_n, b3) = upload_pair_bf16(src, p ++ "self_attn.q_norm.weight", p ++ "self_attn.k_norm.weight")?
+      let (o_w, b4) = upload_row_parallel_batched(src, p ++ "self_attn.o_proj.weight", h, cfg.num_attention_heads * cfg.head_dim, tp.world_size, tp.rank)?
+      let (post_n, b5) = upload_full_bf16(src, p ++ "post_attention_layernorm.weight")?
+      let (r_w, b6) = upload_full_bf16(src, p ++ "mlp.gate.weight")?
+      let (gu_w, b7) = q3_upload_experts_gate_up(src, p, start_e, e_loc, cfg.moe.moe_intermediate_size, h, i_tp, i_rank)?
+      let (dn_w, b8) = q3_upload_experts_down(src, p, start_e, e_loc, h, cfg.moe.moe_intermediate_size, i_tp, i_rank)?
+      total_b = total_b + b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8
+      moe_b = moe_b + b6 + b7 + b8
+      layers = layers ++ [Qwen3MoeLayerWeights {
+        input_norm = in_n,
+        qkv_weight = qkv_w,
+        qk_norm = qk_n,
+        o_weight = o_w,
+        post_norm = post_n,
+        router_weight = r_w,
+        experts_gate_up = gu_w,
+        experts_down = dn_w,
+      }]
+      l = l + 1
+    }
+    let (fnorm, fb) = upload_full_bf16(src, "model.norm.weight")?
+    total_b = total_b + fb
+    let (lm_head, lm_owned) = if cfg.tie_word_embeddings && tp.world_size == 1 {
+      (embed, false)
+    } else {
+      let lname = if cfg.tie_word_embeddings { "model.embed_tokens.weight" } else { "lm_head.weight" }
+      let (lw, lb) = upload_vocab_shard(src, lname, tp.world_size, tp.rank)?
+      total_b = total_b + lb
+      (lw, true)
+    }
+    let t1 = io.with_clock_real(() => io.now())
+    Ok(Qwen3MoeWeights {
+      embed_tokens = embed,
+      layers = layers,
+      final_norm = fnorm,
+      lm_head = lm_head,
+      lm_head_owned = lm_owned,
+      total_bytes = total_b,
+      moe_bytes = moe_b,
+      upload_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0,
+    })
+  }
+
+  fn free_weights(_m: Qwen3MoeModel, w: Qwen3MoeWeights) -> Unit !Gpu = {
+    let _ = gpu.free(w.embed_tokens)
+    if w.lm_head_owned { let _ = gpu.free(w.lm_head) }
+    let _ = gpu.free(w.final_norm)
+    for lw in w.layers {
+      let _ = gpu.free(lw.input_norm)
+      let _ = gpu.free(lw.qkv_weight)
+      let _ = gpu.free(lw.qk_norm)
+      let _ = gpu.free(lw.o_weight)
+      let _ = gpu.free(lw.post_norm)
+      let _ = gpu.free(lw.router_weight)
+      let _ = gpu.free(lw.experts_gate_up)
+      let _ = gpu.free(lw.experts_down)
+    }
+  }
+
+  fn alloc_scratch(_m: Qwen3MoeModel, cfg: Qwen3MoeConfig, tp: TpContext, max_seq: Int) -> Result[Qwen3MoeScratch, ForeignError] !Gpu !io = {
+    let h = cfg.hidden_size
+    let hq = cfg.num_attention_heads / tp.world_size
+    let hkv = cfg.num_key_value_heads / tp.world_size
+    let q_loc = hq * cfg.head_dim
+    let qkv_loc = q_loc + 2 * hkv * cfg.head_dim
+    let e_full = cfg.moe.num_experts
+    let e_loc = q3_local_experts(cfg, tp.world_size)
+    let i_loc = q3_local_moe_inter(cfg, tp.world_size)
+    let top_k = cfg.moe.num_experts_per_tok
+    let max_tiles = moe_max_tiles(max_seq, top_k, e_loc, MOE_BLOCK_SIZE)
+    let m_padded_max = max_tiles * MOE_BLOCK_SIZE
+
+    let cs_bytes = pack_rope_cos_sin(cfg.head_dim, StandardRope(cfg.rope_theta), max_seq)
+    let cos_sin_tbl = gpu.alloc(F32, max_seq * cfg.head_dim)?
+    gpu.copy_bytes_from_host(cos_sin_tbl, 0, cs_bytes)?
+
+    var ep_recvs: List[DeviceBuffer[BF16]] = []
+    if cfg.use_ep && tp.world_size > 1 {
+      var r = 0
+      while r < tp.world_size {
+        ep_recvs = ep_recvs ++ [gpu.alloc(BF16, max_seq * h)?]
+        r = r + 1
+      }
+    }
+
+    Ok(Qwen3MoeScratch {
+      max_seq = max_seq,
+      max_tiles_prefill = max_tiles,
+      h0 = gpu.alloc(BF16, max_seq * h)?,
+      h1 = gpu.alloc(BF16, max_seq * h)?,
+      norm = gpu.alloc(BF16, max_seq * h)?,
+      qkv_lin = gpu.alloc(BF16, max_seq * qkv_loc)?,
+      q_rot = gpu.alloc(BF16, hq * max_seq * cfg.head_dim)?,
+      attn_out = gpu.alloc(BF16, max_seq * q_loc)?,
+      proj_out = gpu.alloc(BF16, max_seq * h)?,
+      cos_sin_tbl = cos_sin_tbl,
+      router_logits = gpu.alloc(BF16, max_seq * e_full)?,
+      topk_ids = gpu.alloc(I32, max_seq * top_k)?,
+      topk_weights = gpu.alloc(F32, max_seq * top_k)?,
+      expert_counts = gpu.alloc(I32, e_loc)?,
+      expert_tile_starts = gpu.alloc(I32, e_loc)?,
+      num_active_tiles = gpu.alloc(I32, 1)?,
+      sorted_src = gpu.alloc(I32, m_padded_max)?,
+      token_slots = gpu.alloc(I32, max_seq * top_k)?,
+      tile_eids = gpu.alloc(I32, max_tiles)?,
+      mid_sorted = gpu.alloc(BF16, m_padded_max * i_loc)?,
+      down_sorted = gpu.alloc(BF16, m_padded_max * h)?,
+      ep_local_y = gpu.alloc(BF16, max_seq * h)?,
+      ep_recv_bufs = ep_recvs,
+    })
+  }
+
+  fn free_scratch(_m: Qwen3MoeModel, sc: Qwen3MoeScratch) -> Unit !Gpu = {
+    let _ = gpu.free(sc.h0)
+    let _ = gpu.free(sc.h1)
+    let _ = gpu.free(sc.norm)
+    let _ = gpu.free(sc.qkv_lin)
+    let _ = gpu.free(sc.q_rot)
+    let _ = gpu.free(sc.attn_out)
+    let _ = gpu.free(sc.proj_out)
+    let _ = gpu.free(sc.cos_sin_tbl)
+    let _ = gpu.free(sc.router_logits)
+    let _ = gpu.free(sc.topk_ids)
+    let _ = gpu.free(sc.topk_weights)
+    let _ = gpu.free(sc.expert_counts)
+    let _ = gpu.free(sc.expert_tile_starts)
+    let _ = gpu.free(sc.num_active_tiles)
+    let _ = gpu.free(sc.sorted_src)
+    let _ = gpu.free(sc.token_slots)
+    let _ = gpu.free(sc.tile_eids)
+    let _ = gpu.free(sc.mid_sorted)
+    let _ = gpu.free(sc.down_sorted)
+    let _ = gpu.free(sc.ep_local_y)
+    for b in sc.ep_recv_bufs {
+      let _ = gpu.free(b)
+    }
+  }
+
+  fn emit_prefill(
+    _m: Qwen3MoeModel,
+    cfg: Qwen3MoeConfig,
+    w: Qwen3MoeWeights,
+    sc: Qwen3MoeScratch,
+    kv: KvCachePool,
+    st: DecodeState,
+    tp: TpContext,
+    seq_len: Int,
+    state_lm_row: Bool,
+    capture_layers: List[Int]
+  ) -> Result[List[LayerHiddenSnap], ForeignError] !Gpu !io = {
+    let h = cfg.hidden_size
+    let hq = cfg.num_attention_heads / tp.world_size
+    let hkv = cfg.num_key_value_heads / tp.world_size
+    let q_loc = hq * cfg.head_dim
+    let qkv_loc = q_loc + 2 * hkv * cfg.head_dim
+    let v_loc = cfg.vocab_size / tp.world_size
+    let e_full = cfg.moe.num_experts
+    let e_loc = q3_local_experts(cfg, tp.world_size)
+    let i_loc = q3_local_moe_inter(cfg, tp.world_size)
+    let top_k = cfg.moe.num_experts_per_tok
+    let start_e = q3_ep_start_expert(cfg, tp)
+    let max_tiles = moe_max_tiles(seq_len, top_k, e_loc, MOE_BLOCK_SIZE)
+    let m_padded = max_tiles * MOE_BLOCK_SIZE
+    let eps = f32_arg(cfg.rms_norm_eps)
+    let m_tiles = ceil_div(seq_len, 64)
+    let q_blks = ceil_div(seq_len, 64)
+    var snaps: List[LayerHiddenSnap] = []
+
+    q3_launch("op_q3m_embed", seq_len, [buf_arg(w.embed_tokens), buf_arg(st.token_ids), buf_arg(sc.h0), i32_arg(seq_len)], gy = h / 128)?
+    q3_launch("op_q3m_rmsnorm", seq_len, [buf_arg(sc.h0), buf_arg(w.layers[0].input_norm), buf_arg(sc.norm), eps])?
+
+    var l = 0
+    while l < cfg.num_hidden_layers {
+      let lw = w.layers[l]
+      let kv_buf = kv.buffers[l]
+      # Attention with QK-Norm + GQA
+      q3_launch("op_prefill_nobias", ceil_div(qkv_loc, 64), [buf_arg(sc.norm), buf_arg(lw.qkv_weight), buf_arg(sc.qkv_lin), i32_arg(seq_len), i32_arg(qkv_loc), i32_arg(h)], gy = m_tiles)?
+      q3_launch("op_q3m_rope_kv", seq_len, [buf_arg(sc.qkv_lin), buf_arg(lw.qk_norm), buf_arg(sc.cos_sin_tbl), buf_arg(sc.q_rot), buf_arg(kv_buf), i32_arg(0)], gy = hq + hkv)?
+      q3_launch("op_q3m_attn_prefill", q_blks, [buf_arg(sc.q_rot), buf_arg(kv_buf), buf_arg(sc.attn_out), i32_arg(seq_len), i32_arg(seq_len)], gy = hq)?
+      q3_launch("op_prefill_nobias", ceil_div(h, 64), [buf_arg(sc.attn_out), buf_arg(lw.o_weight), buf_arg(sc.proj_out), i32_arg(seq_len), i32_arg(h), i32_arg(q_loc)], gy = m_tiles)?
+      tp_all_reduce_bf16(tp, sc.proj_out, seq_len * h)?
+      q3_launch("op_q3m_fused_res_rmsnorm", seq_len, [buf_arg(sc.proj_out), buf_arg(sc.h0), buf_arg(lw.post_norm), buf_arg(sc.h1), buf_arg(sc.norm), eps])?
+
+      # Sparse MoE block (zero host sync, zero atomics)
+      q3_launch("op_prefill_nobias", ceil_div(e_full, 64), [buf_arg(sc.norm), buf_arg(lw.router_weight), buf_arg(sc.router_logits), i32_arg(seq_len), i32_arg(e_full), i32_arg(h)], gy = m_tiles)?
+      q3_launch("op_q3m_moe_route", seq_len, [buf_arg(sc.router_logits), buf_arg(sc.topk_ids), buf_arg(sc.topk_weights)])?
+      q3_launch("op_q3m_moe_align_counts", 1, [buf_arg(sc.topk_ids), buf_arg(sc.expert_counts), buf_arg(sc.expert_tile_starts), buf_arg(sc.num_active_tiles), i32_arg(seq_len * top_k), i32_arg(start_e)])?
+      q3_launch("op_q3m_moe_align_scatter", e_loc + 1, [buf_arg(sc.topk_ids), buf_arg(sc.expert_counts), buf_arg(sc.expert_tile_starts), buf_arg(sc.num_active_tiles), buf_arg(sc.sorted_src), buf_arg(sc.token_slots), buf_arg(sc.tile_eids), i32_arg(seq_len), i32_arg(start_e), i32_arg(max_tiles)])?
+      q3_launch("op_q3m_moe_pf_gate_up", max_tiles, [buf_arg(sc.norm), buf_arg(lw.experts_gate_up), buf_arg(sc.sorted_src), buf_arg(sc.tile_eids), buf_arg(sc.mid_sorted), i32_arg(seq_len), i32_arg(m_padded)], gy = ceil_div(i_loc, 64))?
+      q3_launch("op_q3m_moe_pf_down", max_tiles, [buf_arg(sc.mid_sorted), buf_arg(lw.experts_down), buf_arg(sc.tile_eids), buf_arg(sc.down_sorted), i32_arg(m_padded)], gy = ceil_div(h, 64))?
+      if cfg.use_ep && tp.world_size > 1 {
+        q3_launch("op_q3m_moe_combine", ceil_div(h, 256), [buf_arg(sc.down_sorted), buf_arg(sc.token_slots), buf_arg(sc.topk_weights), buf_arg(sc.ep_local_y), i32_arg(seq_len), i32_arg(m_padded)], gy = seq_len)?
+        q3_ep_all_to_all_combine(tp, sc, seq_len * h)?
+      } else {
+        q3_launch("op_q3m_moe_combine", ceil_div(h, 256), [buf_arg(sc.down_sorted), buf_arg(sc.token_slots), buf_arg(sc.topk_weights), buf_arg(sc.proj_out), i32_arg(seq_len), i32_arg(m_padded)], gy = seq_len)?
+        tp_all_reduce_bf16(tp, sc.proj_out, seq_len * h)?
+      }
+
+      let next_g = if l + 1 < cfg.num_hidden_layers { w.layers[l + 1].input_norm } else { w.final_norm }
+      q3_launch("op_q3m_fused_res_rmsnorm", seq_len, [buf_arg(sc.proj_out), buf_arg(sc.h1), buf_arg(next_g), buf_arg(sc.h0), buf_arg(sc.norm), eps])?
+      if q3_contains(capture_layers, l) {
+        gpu.stream_sync(tp.stream)?
+        let row = q3_read_bf16_row(sc.h0, seq_len - 1, h)?
+        snaps = snaps ++ [LayerHiddenSnap { layer = l, hidden = row }]
+      }
+      l = l + 1
+    }
+
+    let lm_dst = if tp.world_size > 1 { st.logits_loc } else { st.logits_full }
+    if state_lm_row {
+      q3_launch("op_lm_head_state", v_loc / 4, [buf_arg(sc.norm), buf_arg(w.lm_head), buf_arg(lm_dst), buf_arg(st.state_buf), i32_arg(v_loc), i32_arg(h)])?
+    } else {
+      q3_launch("op_lm_head", v_loc / 4, [buf_arg(sc.norm), buf_arg(w.lm_head), buf_arg(lm_dst), i32_arg(v_loc), i32_arg(h), i32_arg(seq_len - 1)])?
+    }
+    tp_all_gather_f32(tp, st.logits_loc, st.logits_full, v_loc)?
+    q3_launch("op_argmax_part", st.n_argmax_parts, [buf_arg(st.logits_full), buf_arg(st.part_vals), buf_arg(st.part_idxs), i32_arg(cfg.vocab_size)])?
+    q3_launch("op_argmax_final", 1, [buf_arg(st.part_vals), buf_arg(st.part_idxs), buf_arg(st.out_tok), i32_arg(st.n_argmax_parts)])?
+    Ok(snaps)
+  }
+
+  fn emit_decode_state(
+    _m: Qwen3MoeModel,
+    cfg: Qwen3MoeConfig,
+    w: Qwen3MoeWeights,
+    sc: Qwen3MoeScratch,
+    kv: KvCachePool,
+    st: DecodeState,
+    tp: TpContext
+  ) -> Result[Unit, ForeignError] !Gpu !io = {
+    let h = cfg.hidden_size
+    let hq = cfg.num_attention_heads / tp.world_size
+    let hkv = cfg.num_key_value_heads / tp.world_size
+    let q_loc = hq * cfg.head_dim
+    let qkv_loc = q_loc + 2 * hkv * cfg.head_dim
+    let v_loc = cfg.vocab_size / tp.world_size
+    let e_full = cfg.moe.num_experts
+    let e_loc = q3_local_experts(cfg, tp.world_size)
+    let i_loc = q3_local_moe_inter(cfg, tp.world_size)
+    let top_k = cfg.moe.num_experts_per_tok
+    let start_e = q3_ep_start_expert(cfg, tp)
+    let dec_max_tiles = moe_max_tiles(1, top_k, e_loc, MOE_BLOCK_SIZE)
+    let dec_m_padded = dec_max_tiles * MOE_BLOCK_SIZE
+    let eps = f32_arg(cfg.rms_norm_eps)
+
+    q3_launch("op_q3m_embed", 1, [buf_arg(w.embed_tokens), buf_arg(st.state_buf), buf_arg(sc.h0), i32_arg(1)], gy = h / 128)?
+    q3_launch("op_q3m_rmsnorm", 1, [buf_arg(sc.h0), buf_arg(w.layers[0].input_norm), buf_arg(sc.norm), eps])?
+
+    var l = 0
+    while l < cfg.num_hidden_layers {
+      let lw = w.layers[l]
+      let kv_buf = kv.buffers[l]
+      # Attention Decode (QK-Norm + GQA)
+      q3_launch("op_decode_gemv_4row", qkv_loc / 4, [buf_arg(sc.norm), buf_arg(lw.qkv_weight), buf_arg(sc.qkv_lin), i32_arg(qkv_loc), i32_arg(h)])?
+      q3_launch("op_q3m_rope_kv_state", 1, [buf_arg(sc.qkv_lin), buf_arg(lw.qk_norm), buf_arg(sc.cos_sin_tbl), buf_arg(sc.q_rot), buf_arg(kv_buf), buf_arg(st.state_buf)], gy = hq + hkv)?
+      q3_launch("op_q3m_attn_decode_state", hq, [buf_arg(sc.q_rot), buf_arg(kv_buf), buf_arg(sc.attn_out), buf_arg(st.state_buf)])?
+      q3_launch("op_decode_gemv_4row", h / 4, [buf_arg(sc.attn_out), buf_arg(lw.o_weight), buf_arg(sc.proj_out), i32_arg(h), i32_arg(q_loc)])?
+      tp_all_reduce_bf16(tp, sc.proj_out, h)?
+      q3_launch("op_q3m_fused_res_rmsnorm", 1, [buf_arg(sc.proj_out), buf_arg(sc.h0), buf_arg(lw.post_norm), buf_arg(sc.h1), buf_arg(sc.norm), eps])?
+
+      # Sparse MoE Decode (zero host sync, 100% CUDA Graph capturable)
+      q3_launch("op_decode_gemv_4row", e_full / 4, [buf_arg(sc.norm), buf_arg(lw.router_weight), buf_arg(sc.router_logits), i32_arg(e_full), i32_arg(h)])?
+      q3_launch("op_q3m_moe_route", 1, [buf_arg(sc.router_logits), buf_arg(sc.topk_ids), buf_arg(sc.topk_weights)])?
+      q3_launch("op_q3m_moe_align_counts", 1, [buf_arg(sc.topk_ids), buf_arg(sc.expert_counts), buf_arg(sc.expert_tile_starts), buf_arg(sc.num_active_tiles), i32_arg(top_k), i32_arg(start_e)])?
+      q3_launch("op_q3m_moe_align_scatter", e_loc + 1, [buf_arg(sc.topk_ids), buf_arg(sc.expert_counts), buf_arg(sc.expert_tile_starts), buf_arg(sc.num_active_tiles), buf_arg(sc.sorted_src), buf_arg(sc.token_slots), buf_arg(sc.tile_eids), i32_arg(1), i32_arg(start_e), i32_arg(dec_max_tiles)])?
+      q3_launch("op_q3m_moe_dec_gate_up", i_loc / 2, [buf_arg(sc.norm), buf_arg(lw.experts_gate_up), buf_arg(sc.sorted_src), buf_arg(sc.tile_eids), buf_arg(sc.mid_sorted)], gy = dec_max_tiles)?
+      q3_launch("op_q3m_moe_dec_down", h / 4, [buf_arg(sc.mid_sorted), buf_arg(lw.experts_down), buf_arg(sc.tile_eids), buf_arg(sc.down_sorted)], gy = dec_max_tiles)?
+      if cfg.use_ep && tp.world_size > 1 {
+        q3_launch("op_q3m_moe_combine", ceil_div(h, 256), [buf_arg(sc.down_sorted), buf_arg(sc.token_slots), buf_arg(sc.topk_weights), buf_arg(sc.ep_local_y), i32_arg(1), i32_arg(dec_m_padded)], gy = 1)?
+        q3_ep_all_to_all_combine(tp, sc, h)?
+      } else {
+        q3_launch("op_q3m_moe_combine", ceil_div(h, 256), [buf_arg(sc.down_sorted), buf_arg(sc.token_slots), buf_arg(sc.topk_weights), buf_arg(sc.proj_out), i32_arg(1), i32_arg(dec_m_padded)], gy = 1)?
+        tp_all_reduce_bf16(tp, sc.proj_out, h)?
+      }
+
+      let next_g = if l + 1 < cfg.num_hidden_layers { w.layers[l + 1].input_norm } else { w.final_norm }
+      q3_launch("op_q3m_fused_res_rmsnorm", 1, [buf_arg(sc.proj_out), buf_arg(sc.h1), buf_arg(next_g), buf_arg(sc.h0), buf_arg(sc.norm), eps])?
+      l = l + 1
+    }
+
+    let lm_dst = if tp.world_size > 1 { st.logits_loc } else { st.logits_full }
+    q3_launch("op_lm_head", v_loc / 4, [buf_arg(sc.norm), buf_arg(w.lm_head), buf_arg(lm_dst), i32_arg(v_loc), i32_arg(h), i32_arg(0)])?
+    tp_all_gather_f32(tp, st.logits_loc, st.logits_full, v_loc)?
+    q3_launch("op_argmax_part", st.n_argmax_parts, [buf_arg(st.logits_full), buf_arg(st.part_vals), buf_arg(st.part_idxs), i32_arg(cfg.vocab_size)])?
+    q3_launch("op_argmax_final_state", 1, [buf_arg(st.part_vals), buf_arg(st.part_idxs), buf_arg(st.state_buf), buf_arg(st.gen_history), i32_arg(st.n_argmax_parts)])
+  }
+
+  fn decode_min_nodes(_m: Qwen3MoeModel, cfg: Qwen3MoeConfig, tp_size: Int) -> Int = {
+    let per_layer = if cfg.use_ep && tp_size > 1 { 14 } else { 13 }
+    5 + per_layer * cfg.num_hidden_layers
+  }
+}
+
+# ---- Deterministic GPU Weight Allocator (Bit-Identical Across 1x / TP=4 / EP=4) ----
+
+fn q3_fill_2d(
+  buf: DeviceBuffer[BF16],
+  rows: Int,
+  cols: Int,
+  row_off: Int,
+  col_off: Int,
+  full_cols: Int,
+  dst_row_off: Int,
+  seed: Int,
+  scale: Float,
+  bias: Float
+) -> Result[Unit, ForeignError] !Gpu =
+  q3_launch(
+    "op_q3m_det_fill_2d",
+    rows,
+    [
+      buf_arg(buf),
+      i32_arg(cols),
+      i32_arg(row_off),
+      i32_arg(col_off),
+      i32_arg(full_cols),
+      i32_arg(dst_row_off),
+      i32_arg(seed),
+      f32_arg(scale),
+      f32_arg(bias),
+    ],
+    gy = ceil_div(cols, 256)
+  )
+
+fn q3_fill_3d(
+  buf: DeviceBuffer[BF16],
+  e_loc: Int,
+  r_loc: Int,
+  c_loc: Int,
+  dst_r_stride: Int,
+  dst_r_off: Int,
+  e_off: Int,
+  r_off: Int,
+  c_off: Int,
+  r_full: Int,
+  c_full: Int,
+  seed: Int,
+  scale: Float
+) -> Result[Unit, ForeignError] !Gpu =
+  q3_launch(
+    "op_q3m_det_fill_3d",
+    e_loc * r_loc,
+    [
+      buf_arg(buf),
+      i32_arg(r_loc),
+      i32_arg(c_loc),
+      i32_arg(dst_r_stride),
+      i32_arg(dst_r_off),
+      i32_arg(e_off),
+      i32_arg(r_off),
+      i32_arg(c_off),
+      i32_arg(r_full),
+      i32_arg(c_full),
+      i32_arg(seed),
+      f32_arg(scale),
+    ],
+    gy = ceil_div(c_loc, 256)
+  )
+
+## Allocate and deterministically initialize full `Qwen3-30B-A3B` BF16 weights on
+## GPU so 1x H200, 4x H200 TP=4, and 4x H200 EP=4 share bit-identical weight
+## shards without requiring a 61 GB disk download.
+pub fn alloc_det_qwen3_moe_weights(
+  cfg: Qwen3MoeConfig,
+  tp: TpContext
+) -> Result[Qwen3MoeWeights, ForeignError] !Gpu !io = {
+  let t0 = io.with_clock_real(() => io.now())
+  let h = cfg.hidden_size
+  let q_full = cfg.num_attention_heads * cfg.head_dim
+  let kv_full = cfg.num_key_value_heads * cfg.head_dim
+  let q_loc = q_full / tp.world_size
+  let kv_loc = kv_full / tp.world_size
+  let qkv_loc = q_loc + 2 * kv_loc
+  let e_full = cfg.moe.num_experts
+  let e_loc = q3_local_experts(cfg, tp.world_size)
+  let start_e = q3_ep_start_expert(cfg, tp)
+  let i_full = cfg.moe.moe_intermediate_size
+  let i_loc = q3_local_moe_inter(cfg, tp.world_size)
+  let i_off = if cfg.use_ep || tp.world_size == 1 { 0 } else { tp.rank * i_loc }
+
+  let embed = gpu.alloc(BF16, cfg.vocab_size * h)?
+  q3_fill_2d(embed, cfg.vocab_size, h, 0, 0, h, 0, 10007, 0.02, 0.0)?
+  var total_b = cfg.vocab_size * h * 2
+  var moe_b = 0
+  var layers: List[Qwen3MoeLayerWeights] = []
+
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let base_seed = 20011 + l * 997
+    let in_n = gpu.alloc(BF16, h)?
+    q3_fill_2d(in_n, 1, h, 0, 0, h, 0, base_seed + 1, 0.05, 1.0)?
+
+    let qkv_w = gpu.alloc(BF16, qkv_loc * h)?
+    q3_fill_2d(qkv_w, q_loc, h, tp.rank * q_loc, 0, h, 0, base_seed + 2, 0.02, 0.0)?
+    q3_fill_2d(qkv_w, kv_loc, h, tp.rank * kv_loc, 0, h, q_loc, base_seed + 3, 0.02, 0.0)?
+    q3_fill_2d(qkv_w, kv_loc, h, tp.rank * kv_loc, 0, h, q_loc + kv_loc, base_seed + 4, 0.02, 0.0)?
+
+    let qk_n = gpu.alloc(BF16, 2 * cfg.head_dim)?
+    q3_fill_2d(qk_n, 1, cfg.head_dim, 0, 0, cfg.head_dim, 0, base_seed + 5, 0.05, 1.0)?
+    q3_fill_2d(qk_n, 1, cfg.head_dim, 0, 0, cfg.head_dim, 1, base_seed + 6, 0.05, 1.0)?
+
+    let o_w = gpu.alloc(BF16, h * q_loc)?
+    q3_fill_2d(o_w, h, q_loc, 0, tp.rank * q_loc, q_full, 0, base_seed + 7, 0.02, 0.0)?
+
+    let post_n = gpu.alloc(BF16, h)?
+    q3_fill_2d(post_n, 1, h, 0, 0, h, 0, base_seed + 8, 0.05, 1.0)?
+
+    let r_w = gpu.alloc(BF16, e_full * h)?
+    q3_fill_2d(r_w, e_full, h, 0, 0, h, 0, base_seed + 9, 0.25, 0.0)?
+
+    let gu_w = gpu.alloc(BF16, e_loc * 2 * i_loc * h)?
+    q3_fill_3d(gu_w, e_loc, i_loc, h, 2 * i_loc, 0, start_e, i_off, 0, i_full, h, base_seed + 10, 0.02)?
+    q3_fill_3d(gu_w, e_loc, i_loc, h, 2 * i_loc, i_loc, start_e, i_off, 0, i_full, h, base_seed + 11, 0.02)?
+
+    let dn_w = gpu.alloc(BF16, e_loc * h * i_loc)?
+    q3_fill_3d(dn_w, e_loc, h, i_loc, h, 0, start_e, 0, i_off, h, i_full, base_seed + 12, 0.02)?
+
+    let layer_moe = (e_full * h + e_loc * 2 * i_loc * h + e_loc * h * i_loc) * 2
+    let layer_attn = (h + qkv_loc * h + 2 * cfg.head_dim + h * q_loc + h) * 2
+    total_b = total_b + layer_attn + layer_moe
+    moe_b = moe_b + layer_moe
+    layers = layers ++ [Qwen3MoeLayerWeights {
+      input_norm = in_n,
+      qkv_weight = qkv_w,
+      qk_norm = qk_n,
+      o_weight = o_w,
+      post_norm = post_n,
+      router_weight = r_w,
+      experts_gate_up = gu_w,
+      experts_down = dn_w,
+    }]
+    l = l + 1
+  }
+
+  let fnorm = gpu.alloc(BF16, h)?
+  q3_fill_2d(fnorm, 1, h, 0, 0, h, 0, 90001, 0.05, 1.0)?
+  total_b = total_b + h * 2
+
+  let v_loc = cfg.vocab_size / tp.world_size
+  let lm_head = gpu.alloc(BF16, v_loc * h)?
+  q3_fill_2d(lm_head, v_loc, h, tp.rank * v_loc, 0, h, 0, 90007, 0.02, 0.0)?
+  total_b = total_b + v_loc * h * 2
+
+  gpu.stream_sync(tp.stream)?
+  let t1 = io.with_clock_real(() => io.now())
+  Ok(Qwen3MoeWeights {
+    embed_tokens = embed,
+    layers = layers,
+    final_norm = fnorm,
+    lm_head = lm_head,
+    lm_head_owned = true,
+    total_bytes = total_b,
+    moe_bytes = moe_b,
+    upload_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0,
+  })
+}
+
+# ---- Pure-Dawn CPU Reference Oracle for Full MoE Layer Parity ----
+
+fn det_f32_elem(idx: Int, seed: Int, scale: Float) -> Float = {
+  let h0 = ((idx * 1103515245) + seed) & 0x7FFFFFFF
+  let h1 = ((h0 * 1664525) + 1013904223) & 0x7FFFFFFF
+  let bucket = h1 & 1023
+  to_float(bucket - 512) * 0.001953125 * scale
+}
+
+fn bf16_round_f32(v: Float) -> Float =
+  unpack_bf16_scalar(q3_pack_bf16_list([v]))
+
+fn cpu_moe_layer_ref(
+  x_in: List[Float],
+  w_gate_up: List[Float],
+  w_down: List[Float],
+  topk_ids: List[Int],
+  topk_weights: List[Float],
+  num_tokens: Int,
+  top_k: Int,
+  h: Int,
+  i_dim: Int
+) -> List[Float] = {
+  var out: List[Float] = []
+  var t = 0
+  while t < num_tokens {
+    var acc_row: List[Float] = []
+    var c = 0
+    while c < h {
+      acc_row = acc_row ++ [0.0]
+      c = c + 1
+    }
+    var k = 0
+    while k < top_k {
+      let eid = topk_ids[t * top_k + k]
+      let wt = topk_weights[t * top_k + k]
+      let gu_base = eid * 2 * i_dim * h
+      let up_base = gu_base + i_dim * h
+      var mid: List[Float] = []
+      var r = 0
+      while r < i_dim {
+        var sg = 0.0
+        var su = 0.0
+        var j = 0
+        while j < h {
+          let xv = x_in[t * h + j]
+          sg = sg + xv * w_gate_up[gu_base + r * h + j]
+          su = su + xv * w_gate_up[up_base + r * h + j]
+          j = j + 1
+        }
+        let silu = sg / (1.0 + math.exp(0.0 - sg))
+        mid = mid ++ [bf16_round_f32(silu * su)]
+        r = r + 1
+      }
+      let dn_base = eid * h * i_dim
+      var next_row: List[Float] = []
+      c = 0
+      while c < h {
+        var sd = 0.0
+        var r2 = 0
+        while r2 < i_dim {
+          sd = sd + mid[r2] * w_down[dn_base + c * i_dim + r2]
+          r2 = r2 + 1
+        }
+        let d_bf16 = bf16_round_f32(sd)
+        next_row = next_row ++ [acc_row[c] + wt * d_bf16]
+        c = c + 1
+      }
+      acc_row = next_row
+      k = k + 1
+    }
+    for v in acc_row {
+      out = out ++ [bf16_round_f32(v)]
+    }
+    t = t + 1
+  }
+  out
+}
+
+# ---- GPU Verification Harness (`m5d-verify`) ----
+
+fn m5d_verify_single_stream(
+  stream: gpu.GpuStream,
+  dev_name: String,
+  arch: String,
+  cubin_count: Int,
+  max_local: Int,
+  attrs_json: Json
+) -> Result[String, ForeignError] !Gpu !io = {
+  # Test 1: Top-K routing + device-side zero-sync moe_align_block_size vs llm/moe CPU oracle
+  # T=17, E=128, K=8 with deliberate exact ties on row 0 and varied logits.
+  let t_cnt = 17
+  let e_cnt = 128
+  let k_cnt = 8
+  let bsz = MOE_BLOCK_SIZE
+  var logits_f: List[Float] = []
+  var ti = 0
+  while ti < t_cnt {
+    var ei = 0
+    while ei < e_cnt {
+      let raw = if ti == 0 && (ei == 5 || ei == 17 || ei == 63) {
+        2.5
+      } else if ti == 0 && (ei == 3 || ei == 99) {
+        1.75
+      } else {
+        det_f32_elem(ti * e_cnt + ei, 4242, 3.0)
+      }
+      logits_f = logits_f ++ [bf16_round_f32(raw)]
+      ei = ei + 1
+    }
+    ti = ti + 1
+  }
+  let cpu_route = match route_topk(logits_f, t_cnt, e_cnt, k_cnt, true) {
+    Ok(r) -> r
+    Err(e) -> return Err(fe_wrap("m5d.cpu_route", moe_error_text(e)))
+  }
+  let cpu_align = match align_block_size(cpu_route.topk_ids, t_cnt, k_cnt, e_cnt, bsz) {
+    Ok(a) -> a
+    Err(e) -> return Err(fe_wrap("m5d.cpu_align", moe_error_text(e)))
+  }
+
+  let max_tiles = moe_max_tiles(t_cnt, k_cnt, e_cnt, bsz)
+  let m_pad_cap = max_tiles * bsz
+  let d_logits = gpu.alloc(BF16, t_cnt * e_cnt)?
+  gpu.copy_bytes_from_host(d_logits, 0, q3_pack_bf16_list(logits_f))?
+  let d_ids = gpu.alloc(I32, t_cnt * k_cnt)?
+  let d_ws = gpu.alloc(F32, t_cnt * k_cnt)?
+  let d_cnts = gpu.alloc(I32, e_cnt)?
+  let d_starts = gpu.alloc(I32, e_cnt)?
+  let d_active = gpu.alloc(I32, 1)?
+  let d_src = gpu.alloc(I32, m_pad_cap)?
+  let d_slots = gpu.alloc(I32, t_cnt * k_cnt)?
+  let d_teids = gpu.alloc(I32, max_tiles)?
+
+  let s1: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => {
+    q3_launch("op_v_route", t_cnt, [buf_arg(d_logits), buf_arg(d_ids), buf_arg(d_ws)])?
+    q3_launch("op_v_align_counts", 1, [buf_arg(d_ids), buf_arg(d_cnts), buf_arg(d_starts), buf_arg(d_active), i32_arg(t_cnt * k_cnt), i32_arg(0)])?
+    q3_launch("op_v_align_scatter", e_cnt + 1, [buf_arg(d_ids), buf_arg(d_cnts), buf_arg(d_starts), buf_arg(d_active), buf_arg(d_src), buf_arg(d_slots), buf_arg(d_teids), i32_arg(t_cnt), i32_arg(0), i32_arg(max_tiles)])
+  })
+  let s1_inner = s1?
+  s1_inner?
+  gpu.stream_sync(stream)?
+
+  let gpu_ids = q3_unpack_i32_list(gpu.copy_bytes_to_host(d_ids, 0, t_cnt * k_cnt * 4)?)
+  let gpu_ws = bytes.unpack_floats(gpu.copy_bytes_to_host(d_ws, 0, t_cnt * k_cnt * 4)?, 4)
+  let gpu_active = q3_unpack_i32_list(gpu.copy_bytes_to_host(d_active, 0, 4)?)[0]
+  let cpu_tiles = len(cpu_align.expert_ids)
+  let gpu_teids_all = q3_unpack_i32_list(gpu.copy_bytes_to_host(d_teids, 0, max_tiles * 4)?)
+  let gpu_src = q3_unpack_i32_list(gpu.copy_bytes_to_host(d_src, 0, cpu_align.num_tokens_post_padded * 4)?)
+  let gpu_slots = q3_unpack_i32_list(gpu.copy_bytes_to_host(d_slots, 0, t_cnt * k_cnt * 4)?)
+
+  let ids_exact = gpu_ids == cpu_route.topk_ids
+  let ws_max_err = q3_max_abs(gpu_ws, cpu_route.topk_weights)
+  let active_exact = gpu_active == cpu_tiles
+  var teids_exact = active_exact
+  var ti_chk = 0
+  while ti_chk < max_tiles {
+    let want = if ti_chk < cpu_tiles { cpu_align.expert_ids[ti_chk] } else { -1 }
+    if gpu_teids_all[ti_chk] != want { teids_exact = false }
+    ti_chk = ti_chk + 1
+  }
+  let src_exact = gpu_src == cpu_align.sorted_source_token_ids
+  let slots_exact = gpu_slots == cpu_align.token_slot_ids
+
+  let _ = gpu.free(d_logits)
+  let _ = gpu.free(d_ids)
+  let _ = gpu.free(d_ws)
+  let _ = gpu.free(d_cnts)
+  let _ = gpu.free(d_starts)
+  let _ = gpu.free(d_active)
+  let _ = gpu.free(d_src)
+  let _ = gpu.free(d_slots)
+  let _ = gpu.free(d_teids)
+
+  if not ids_exact || not active_exact || not teids_exact || not src_exact || not slots_exact || ws_max_err > 0.0001 {
+    return Err(fe_wrap("m5d.align_parity", "routing/align mismatch: ids=${ids_exact} active=${active_exact}(${gpu_active}/${cpu_tiles}) teids=${teids_exact} src=${src_exact} slots=${slots_exact} ws_err=${ws_max_err}"))
+  }
+
+  # Test 2: Full Fused MoE Layer (E=128, K=8, H=256, I=128) Prefill (T=8) + Decode (T=1) vs CPU FP64 Reference
+  let t_m = 8
+  let h_m = 256
+  let i_m = 128
+  var x_m: List[Float] = []
+  var i = 0
+  while i < t_m * h_m {
+    x_m = x_m ++ [bf16_round_f32(det_f32_elem(i, 7001, 0.5))]
+    i = i + 1
+  }
+  var rlog_m: List[Float] = []
+  i = 0
+  while i < t_m * e_cnt {
+    rlog_m = rlog_m ++ [bf16_round_f32(det_f32_elem(i, 7003, 2.5))]
+    i = i + 1
+  }
+  var w_gu_m: List[Float] = []
+  i = 0
+  while i < e_cnt * 2 * i_m * h_m {
+    w_gu_m = w_gu_m ++ [bf16_round_f32(det_f32_elem(i, 7009, 0.08))]
+    i = i + 1
+  }
+  var w_dn_m: List[Float] = []
+  i = 0
+  while i < e_cnt * h_m * i_m {
+    w_dn_m = w_dn_m ++ [bf16_round_f32(det_f32_elem(i, 7013, 0.08))]
+    i = i + 1
+  }
+
+  let r_ref = match route_topk(rlog_m, t_m, e_cnt, k_cnt, true) {
+    Ok(r) -> r
+    Err(e) -> return Err(fe_wrap("m5d.r_ref", moe_error_text(e)))
+  }
+  let y_cpu_pf = cpu_moe_layer_ref(x_m, w_gu_m, w_dn_m, r_ref.topk_ids, r_ref.topk_weights, t_m, k_cnt, h_m, i_m)
+
+  let mt_m = moe_max_tiles(t_m, k_cnt, e_cnt, bsz)
+  let mp_m = mt_m * bsz
+  let bx = gpu.alloc(BF16, t_m * h_m)?
+  let brl = gpu.alloc(BF16, t_m * e_cnt)?
+  let bwgu = gpu.alloc(BF16, e_cnt * 2 * i_m * h_m)?
+  let bwdn = gpu.alloc(BF16, e_cnt * h_m * i_m)?
+  let bids = gpu.alloc(I32, t_m * k_cnt)?
+  let bws = gpu.alloc(F32, t_m * k_cnt)?
+  let bcnts = gpu.alloc(I32, e_cnt)?
+  let bsts = gpu.alloc(I32, e_cnt)?
+  let bact = gpu.alloc(I32, 1)?
+  let bsrc = gpu.alloc(I32, mp_m)?
+  let bslts = gpu.alloc(I32, t_m * k_cnt)?
+  let bte = gpu.alloc(I32, mt_m)?
+  let bmid = gpu.alloc(BF16, mp_m * i_m)?
+  let bdn = gpu.alloc(BF16, mp_m * h_m)?
+  let by_pf = gpu.alloc(BF16, t_m * h_m)?
+  let by_dec = gpu.alloc(BF16, h_m)?
+
+  gpu.copy_bytes_from_host(bx, 0, q3_pack_bf16_list(x_m))?
+  gpu.copy_bytes_from_host(brl, 0, q3_pack_bf16_list(rlog_m))?
+  gpu.copy_bytes_from_host(bwgu, 0, q3_pack_bf16_list(w_gu_m))?
+  gpu.copy_bytes_from_host(bwdn, 0, q3_pack_bf16_list(w_dn_m))?
+
+  let s2: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => {
+    # Prefill Fused MoE path (T=8)
+    q3_launch("op_v_route", t_m, [buf_arg(brl), buf_arg(bids), buf_arg(bws)])?
+    q3_launch("op_v_align_counts", 1, [buf_arg(bids), buf_arg(bcnts), buf_arg(bsts), buf_arg(bact), i32_arg(t_m * k_cnt), i32_arg(0)])?
+    q3_launch("op_v_align_scatter", e_cnt + 1, [buf_arg(bids), buf_arg(bcnts), buf_arg(bsts), buf_arg(bact), buf_arg(bsrc), buf_arg(bslts), buf_arg(bte), i32_arg(t_m), i32_arg(0), i32_arg(mt_m)])?
+    q3_launch("op_v_pf_gu", mt_m, [buf_arg(bx), buf_arg(bwgu), buf_arg(bsrc), buf_arg(bte), buf_arg(bmid), i32_arg(t_m), i32_arg(mp_m)], gy = ceil_div(i_m, 64))?
+    q3_launch("op_v_pf_dn", mt_m, [buf_arg(bmid), buf_arg(bwdn), buf_arg(bte), buf_arg(bdn), i32_arg(mp_m)], gy = ceil_div(h_m, 64))?
+    q3_launch("op_v_comb", ceil_div(h_m, 256), [buf_arg(bdn), buf_arg(bslts), buf_arg(bws), buf_arg(by_pf), i32_arg(t_m), i32_arg(mp_m)], gy = t_m)?
+
+    # Decode Fused MoE GEMV path (T=1, token 0)
+    let dec_mt = moe_max_tiles(1, k_cnt, e_cnt, bsz)
+    let dec_mp = dec_mt * bsz
+    q3_launch("op_v_route", 1, [buf_arg(brl), buf_arg(bids), buf_arg(bws)])?
+    q3_launch("op_v_align_counts", 1, [buf_arg(bids), buf_arg(bcnts), buf_arg(bsts), buf_arg(bact), i32_arg(k_cnt), i32_arg(0)])?
+    q3_launch("op_v_align_scatter", e_cnt + 1, [buf_arg(bids), buf_arg(bcnts), buf_arg(bsts), buf_arg(bact), buf_arg(bsrc), buf_arg(bslts), buf_arg(bte), i32_arg(1), i32_arg(0), i32_arg(dec_mt)])?
+    q3_launch("op_v_dec_gu", i_m / 2, [buf_arg(bx), buf_arg(bwgu), buf_arg(bsrc), buf_arg(bte), buf_arg(bmid)], gy = dec_mt)?
+    q3_launch("op_v_dec_dn", h_m / 4, [buf_arg(bmid), buf_arg(bwdn), buf_arg(bte), buf_arg(bdn)], gy = dec_mt)?
+    q3_launch("op_v_comb", ceil_div(h_m, 256), [buf_arg(bdn), buf_arg(bslts), buf_arg(bws), buf_arg(by_dec), i32_arg(1), i32_arg(dec_mp)], gy = 1)
+  })
+  let s2_inner = s2?
+  s2_inner?
+  gpu.stream_sync(stream)?
+
+  let y_gpu_pf = q3_unpack_bf16_list(gpu.copy_bytes_to_host(by_pf, 0, t_m * h_m * 2)?)
+  let y_gpu_dec = q3_unpack_bf16_list(gpu.copy_bytes_to_host(by_dec, 0, h_m * 2)?)
+  var y_cpu_t0: List[Float] = []
+  i = 0
+  while i < h_m {
+    y_cpu_t0 = y_cpu_t0 ++ [y_cpu_pf[i]]
+    i = i + 1
+  }
+  let pf_cos = q3_cos_sim(y_gpu_pf, y_cpu_pf)
+  let pf_max = q3_max_abs(y_gpu_pf, y_cpu_pf)
+  let dec_cos = q3_cos_sim(y_gpu_dec, y_cpu_t0)
+  let dec_max = q3_max_abs(y_gpu_dec, y_cpu_t0)
+
+  let _ = gpu.free(bx)
+  let _ = gpu.free(brl)
+  let _ = gpu.free(bwgu)
+  let _ = gpu.free(bwdn)
+  let _ = gpu.free(bids)
+  let _ = gpu.free(bws)
+  let _ = gpu.free(bcnts)
+  let _ = gpu.free(bsts)
+  let _ = gpu.free(bact)
+  let _ = gpu.free(bsrc)
+  let _ = gpu.free(bslts)
+  let _ = gpu.free(bte)
+  let _ = gpu.free(bmid)
+  let _ = gpu.free(bdn)
+  let _ = gpu.free(by_pf)
+  let _ = gpu.free(by_dec)
+
+  if pf_cos < 0.9999 || dec_cos < 0.9999 {
+    return Err(fe_wrap("m5d.moe_cos", "MoE cosine parity below 0.9999: prefill=${pf_cos} decode=${dec_cos}"))
+  }
+
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "mode", JStr("m5d-verify"))
+  m = map.insert(m, "device", JStr(dev_name))
+  m = map.insert(m, "arch", JStr(arch))
+  m = map.insert(m, "cubin_count", JInt(cubin_count))
+  m = map.insert(m, "max_local_size_bytes", JInt(max_local))
+  m = map.insert(m, "nonzero_local_count", JInt(if max_local == 0 { 0 } else { 1 }))
+  m = map.insert(m, "route_topk_ids_exact", JBool(ids_exact))
+  m = map.insert(m, "route_topk_weights_max_abs", JNum(ws_max_err))
+  m = map.insert(m, "align_num_active_tiles_exact", JBool(active_exact))
+  m = map.insert(m, "align_tile_expert_ids_exact", JBool(teids_exact))
+  m = map.insert(m, "align_sorted_src_exact", JBool(src_exact))
+  m = map.insert(m, "align_token_slots_exact", JBool(slots_exact))
+  m = map.insert(m, "align_active_tiles", JInt(gpu_active))
+  m = map.insert(m, "moe_prefill_e128_k8_cos_sim", JNum(pf_cos))
+  m = map.insert(m, "moe_prefill_e128_k8_max_abs", JNum(pf_max))
+  m = map.insert(m, "moe_decode_e128_k8_cos_sim", JNum(dec_cos))
+  m = map.insert(m, "moe_decode_e128_k8_max_abs", JNum(dec_max))
+  m = map.insert(m, "kernel_attrs", attrs_json)
+  Ok(render.render(JObj(m)))
+}
+
+fn m5d_verify_ep4_stream(
+  tp: TpContext,
+  dev_name: String,
+  arch: String,
+  cubin_count: Int,
+  max_local: Int
+) -> Result[String, ForeignError] !Gpu !io = {
+  # True distributed-token EP=4 All-to-All parity test:
+  # Each of 4 ranks starts with 4 distinct tokens (16 total) and owns 32 of 128
+  # experts. Dispatch All-to-All + Local Fused MoE + Combine All-to-All are
+  # driven by `llm/moe.plan_ep_dispatch`/`plan_ep_recv` + `packages/nccl`
+  # `with_group` + `send_bf16`/`recv_bf16`, then compared against single-GPU
+  # CPU full-128-expert reference (`cos_sim >= 0.9999`).
+  let comm = match tp.comm {
+    Some(c) -> c
+    None -> return Err(fe_wrap("m5d.ep4_comm", "missing NcclComm"))
+  }
+  let ep_size = tp.world_size
+  let rank = tp.rank
+  let t_loc = 4
+  let e_full = 128
+  let e_loc = e_full / ep_size
+  let k_cnt = 8
+  let h_m = 256
+  let i_m = 128
+  let bsz = MOE_BLOCK_SIZE
+
+  var x_loc: List[Float] = []
+  var rlog_loc: List[Float] = []
+  var t = 0
+  while t < t_loc {
+    let g_tok = rank * t_loc + t
+    var c = 0
+    while c < h_m {
+      x_loc = x_loc ++ [bf16_round_f32(det_f32_elem(g_tok * h_m + c, 8101, 0.5))]
+      c = c + 1
+    }
+    var e = 0
+    while e < e_full {
+      rlog_loc = rlog_loc ++ [bf16_round_f32(det_f32_elem(g_tok * e_full + e, 8107, 2.5))]
+      e = e + 1
+    }
+    t = t + 1
+  }
+
+  let route_r = match route_topk(rlog_loc, t_loc, e_full, k_cnt, true) {
+    Ok(r) -> r
+    Err(e) -> return Err(fe_wrap("m5d.ep4_route", moe_error_text(e)))
+  }
+  let disp = match plan_ep_dispatch(route_r.topk_ids, t_loc, k_cnt, e_full, ep_size, rank) {
+    Ok(d) -> d
+    Err(e) -> return Err(fe_wrap("m5d.ep4_disp", moe_error_text(e)))
+  }
+
+  # Exchange send_counts [ep_size] across all 4 ranks via ncclAllGather
+  let d_sc_loc = gpu.alloc(I32, ep_size)?
+  let d_sc_all = gpu.alloc(I32, ep_size * ep_size)?
+  gpu.copy_bytes_from_host(d_sc_loc, 0, q3_pack_i32_list(disp.send_counts))?
+  all_gather(comm, d_sc_loc, d_sc_all, ep_size, ep_size, NcclI32, tp.stream)?
+  gpu.stream_sync(tp.stream)?
+  let all_sc_flat = q3_unpack_i32_list(gpu.copy_bytes_to_host(d_sc_all, 0, ep_size * ep_size * 4)?)
+  let _ = gpu.free(d_sc_loc)
+  let _ = gpu.free(d_sc_all)
+
+  var all_sc: List[List[Int]] = []
+  var r = 0
+  while r < ep_size {
+    var row: List[Int] = []
+    var c = 0
+    while c < ep_size {
+      row = row ++ [all_sc_flat[r * ep_size + c]]
+      c = c + 1
+    }
+    all_sc = all_sc ++ [row]
+    r = r + 1
+  }
+  let recv_p = match plan_ep_recv(all_sc, ep_size, rank) {
+    Ok(p) -> p
+    Err(e) -> return Err(fe_wrap("m5d.ep4_recv", moe_error_text(e)))
+  }
+
+  # Also exchange send_local_expert_ids per peer (small I32 metadata) via CPU/NCCL
+  var send_x_bufs: List[DeviceBuffer[BF16]] = []
+  var recv_x_bufs: List[DeviceBuffer[BF16]] = []
+  var send_e_bufs: List[DeviceBuffer[I32]] = []
+  var recv_e_bufs: List[DeviceBuffer[I32]] = []
+  var p = 0
+  while p < ep_size {
+    let sc_p = disp.send_counts[p]
+    let rc_p = recv_p.recv_counts[p]
+    let sx = gpu.alloc(BF16, (if sc_p > 0 { sc_p } else { 1 }) * h_m)?
+    let rx = gpu.alloc(BF16, (if rc_p > 0 { rc_p } else { 1 }) * h_m)?
+    let se = gpu.alloc(I32, if sc_p > 0 { sc_p } else { 1 })?
+    let re = gpu.alloc(I32, if rc_p > 0 { rc_p } else { 1 })?
+    if sc_p > 0 {
+      var pack_x: List[Float] = []
+      var pack_e: List[Int] = []
+      let off = disp.send_offsets[p]
+      var j = 0
+      while j < sc_p {
+        let src_t = disp.send_source_token_ids[off + j]
+        var c = 0
+        while c < h_m {
+          pack_x = pack_x ++ [x_loc[src_t * h_m + c]]
+          c = c + 1
+        }
+        pack_e = pack_e ++ [disp.send_local_expert_ids[off + j]]
+        j = j + 1
+      }
+      gpu.copy_bytes_from_host(sx, 0, q3_pack_bf16_list(pack_x))?
+      gpu.copy_bytes_from_host(se, 0, q3_pack_i32_list(pack_e))?
+    }
+    send_x_bufs = send_x_bufs ++ [sx]
+    recv_x_bufs = recv_x_bufs ++ [rx]
+    send_e_bufs = send_e_bufs ++ [se]
+    recv_e_bufs = recv_e_bufs ++ [re]
+    p = p + 1
+  }
+
+  # Phase 1: Dispatch All-to-All via packages/nccl with_group + send_bf16/recv_bf16
+  let sx_list = send_x_bufs
+  let rx_list = recv_x_bufs
+  let se_list = send_e_bufs
+  let re_list = recv_e_bufs
+  with_group(() => {
+    var peer = 0
+    while peer < ep_size {
+      let sc_p = disp.send_counts[peer]
+      let rc_p = recv_p.recv_counts[peer]
+      if sc_p > 0 {
+        send_bf16(comm, sx_list[peer], sc_p * h_m, peer, tp.stream)?
+        nccl_send(comm, se_list[peer], sc_p, NcclI32, peer, tp.stream)?
+      }
+      if rc_p > 0 {
+        recv_bf16(comm, rx_list[peer], rc_p * h_m, peer, tp.stream)?
+        nccl_recv(comm, re_list[peer], rc_p, NcclI32, peer, tp.stream)?
+      }
+      peer = peer + 1
+    }
+    Ok(())
+  })?
+  gpu.stream_sync(tp.stream)?
+
+  # Concatenate received activations and local expert IDs, run local 32-expert Fused MoE on GPU
+  let tot_r = recv_p.total_recv
+  var rx_all: List[Float] = []
+  var re_all: List[Int] = []
+  p = 0
+  while p < ep_size {
+    let rc_p = recv_p.recv_counts[p]
+    if rc_p > 0 {
+      let xf = q3_unpack_bf16_list(gpu.copy_bytes_to_host(recv_x_bufs[p], 0, rc_p * h_m * 2)?)
+      let ei = q3_unpack_i32_list(gpu.copy_bytes_to_host(recv_e_bufs[p], 0, rc_p * 4)?)
+      rx_all = rx_all ++ xf
+      re_all = re_all ++ ei
+    }
+    p = p + 1
+  }
+
+  # Populate this rank's 32 local experts [rank*32 .. (rank+1)*32)
+  var w_gu_loc: List[Float] = []
+  var w_dn_loc: List[Float] = []
+  let start_e = rank * e_loc
+  var le = 0
+  while le < e_loc {
+    let ge = start_e + le
+    let g_base = ge * 2 * i_m * h_m
+    var idx = 0
+    while idx < 2 * i_m * h_m {
+      w_gu_loc = w_gu_loc ++ [bf16_round_f32(det_f32_elem(g_base + idx, 8209, 0.08))]
+      idx = idx + 1
+    }
+    let d_base = ge * h_m * i_m
+    idx = 0
+    while idx < h_m * i_m {
+      w_dn_loc = w_dn_loc ++ [bf16_round_f32(det_f32_elem(d_base + idx, 8219, 0.08))]
+      idx = idx + 1
+    }
+    le = le + 1
+  }
+
+  var send_back_bufs: List[DeviceBuffer[BF16]] = []
+  var recv_back_bufs: List[DeviceBuffer[BF16]] = []
+  if tot_r > 0 {
+    let mt_r = moe_max_tiles(tot_r, 1, e_loc, bsz)
+    let mp_r = mt_r * bsz
+    let d_rx = gpu.alloc(BF16, tot_r * h_m)?
+    let d_re = gpu.alloc(I32, tot_r)?
+    let d_wgu = gpu.alloc(BF16, e_loc * 2 * i_m * h_m)?
+    let d_wdn = gpu.alloc(BF16, e_loc * h_m * i_m)?
+    let d_cnts = gpu.alloc(I32, e_loc)?
+    let d_sts = gpu.alloc(I32, e_loc)?
+    let d_act = gpu.alloc(I32, 1)?
+    let d_src = gpu.alloc(I32, mp_r)?
+    let d_slts = gpu.alloc(I32, tot_r)?
+    let d_te = gpu.alloc(I32, mt_r)?
+    let d_mid = gpu.alloc(BF16, mp_r * i_m)?
+    let d_dn = gpu.alloc(BF16, mp_r * h_m)?
+    let d_ro = gpu.alloc(BF16, tot_r * h_m)?
+    gpu.copy_bytes_from_host(d_rx, 0, q3_pack_bf16_list(rx_all))?
+    gpu.copy_bytes_from_host(d_re, 0, q3_pack_i32_list(re_all))?
+    gpu.copy_bytes_from_host(d_wgu, 0, q3_pack_bf16_list(w_gu_loc))?
+    gpu.copy_bytes_from_host(d_wdn, 0, q3_pack_bf16_list(w_dn_loc))?
+
+    let s_ep: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(tp.stream, () => {
+      q3_launch("op_v_ep_align_counts", 1, [buf_arg(d_re), buf_arg(d_cnts), buf_arg(d_sts), buf_arg(d_act), i32_arg(tot_r), i32_arg(0)])?
+      q3_launch("op_v_ep_align_scatter", e_loc + 1, [buf_arg(d_re), buf_arg(d_cnts), buf_arg(d_sts), buf_arg(d_act), buf_arg(d_src), buf_arg(d_slts), buf_arg(d_te), i32_arg(tot_r), i32_arg(0), i32_arg(mt_r)])?
+      q3_launch("op_v_pf_gu", mt_r, [buf_arg(d_rx), buf_arg(d_wgu), buf_arg(d_src), buf_arg(d_te), buf_arg(d_mid), i32_arg(tot_r), i32_arg(mp_r)], gy = ceil_div(i_m, 64))?
+      q3_launch("op_v_pf_dn", mt_r, [buf_arg(d_mid), buf_arg(d_wdn), buf_arg(d_te), buf_arg(d_dn), i32_arg(mp_r)], gy = ceil_div(h_m, 64))?
+      q3_launch("op_v_gather_rows", ceil_div(h_m, 256), [buf_arg(d_dn), buf_arg(d_slts), buf_arg(d_ro), i32_arg(mp_r), i32_arg(tot_r)], gy = tot_r)
+    })
+    let s_ep_inner = s_ep?
+    s_ep_inner?
+    gpu.stream_sync(tp.stream)?
+
+    let ro_bytes = gpu.copy_bytes_to_host(d_ro, 0, tot_r * h_m * 2)?
+    let _ = gpu.free(d_rx)
+    let _ = gpu.free(d_re)
+    let _ = gpu.free(d_wgu)
+    let _ = gpu.free(d_wdn)
+    let _ = gpu.free(d_cnts)
+    let _ = gpu.free(d_sts)
+    let _ = gpu.free(d_act)
+    let _ = gpu.free(d_src)
+    let _ = gpu.free(d_slts)
+    let _ = gpu.free(d_te)
+    let _ = gpu.free(d_mid)
+    let _ = gpu.free(d_dn)
+    let _ = gpu.free(d_ro)
+
+    p = 0
+    while p < ep_size {
+      let rc_p = recv_p.recv_counts[p]
+      let sc_p = disp.send_counts[p]
+      let sb = gpu.alloc(BF16, (if rc_p > 0 { rc_p } else { 1 }) * h_m)?
+      let rb = gpu.alloc(BF16, (if sc_p > 0 { sc_p } else { 1 }) * h_m)?
+      if rc_p > 0 {
+        let off = recv_p.recv_offsets[p] * h_m * 2
+        gpu.copy_bytes_from_host(sb, 0, bytes.slice(ro_bytes, off, off + rc_p * h_m * 2))?
+      }
+      send_back_bufs = send_back_bufs ++ [sb]
+      recv_back_bufs = recv_back_bufs ++ [rb]
+      p = p + 1
+    }
+  } else {
+    p = 0
+    while p < ep_size {
+      let sc_p = disp.send_counts[p]
+      send_back_bufs = send_back_bufs ++ [gpu.alloc(BF16, h_m)?]
+      recv_back_bufs = recv_back_bufs ++ [gpu.alloc(BF16, (if sc_p > 0 { sc_p } else { 1 }) * h_m)?]
+      p = p + 1
+    }
+  }
+
+  # Phase 2: Combine All-to-All returning expert outputs back to token-owning ranks
+  let sb_list = send_back_bufs
+  let rb_list = recv_back_bufs
+  with_group(() => {
+    var peer = 0
+    while peer < ep_size {
+      let rc_p = recv_p.recv_counts[peer]
+      let sc_p = disp.send_counts[peer]
+      if rc_p > 0 {
+        send_bf16(comm, sb_list[peer], rc_p * h_m, peer, tp.stream)?
+      }
+      if sc_p > 0 {
+        recv_bf16(comm, rb_list[peer], sc_p * h_m, peer, tp.stream)?
+      }
+      peer = peer + 1
+    }
+    Ok(())
+  })?
+  gpu.stream_sync(tp.stream)?
+
+  # Unpack returned expert outputs in send_order and weighted-combine on GPU
+  var returned_f: List[Float] = []
+  p = 0
+  while p < ep_size {
+    let sc_p = disp.send_counts[p]
+    if sc_p > 0 {
+      returned_f = returned_f ++ q3_unpack_bf16_list(gpu.copy_bytes_to_host(recv_back_bufs[p], 0, sc_p * h_m * 2)?)
+    }
+    p = p + 1
+  }
+  var inv_slot_map: Map[Int, Int] = map.empty()
+  var s_idx = 0
+  while s_idx < len(disp.send_order) {
+    inv_slot_map = map.insert(inv_slot_map, disp.send_order[s_idx], s_idx)
+    s_idx = s_idx + 1
+  }
+  var slot_for_flat: List[Int] = []
+  var fl = 0
+  while fl < t_loc * k_cnt {
+    slot_for_flat = slot_for_flat ++ [match map.get(inv_slot_map, fl) { Some(v) -> v, None -> 0 }]
+    fl = fl + 1
+  }
+
+  let d_ret = gpu.alloc(BF16, t_loc * k_cnt * h_m)?
+  let d_sff = gpu.alloc(I32, t_loc * k_cnt)?
+  let d_tws = gpu.alloc(F32, t_loc * k_cnt)?
+  let d_y = gpu.alloc(BF16, t_loc * h_m)?
+  gpu.copy_bytes_from_host(d_ret, 0, q3_pack_bf16_list(returned_f))?
+  gpu.copy_bytes_from_host(d_sff, 0, q3_pack_i32_list(slot_for_flat))?
+  gpu.copy_bytes_from_host(d_tws, 0, bytes.pack_floats(route_r.topk_weights, 4))?
+  let s_cb = gpu.with_active_stream(tp.stream, () =>
+      q3_launch("op_v_comb", ceil_div(h_m, 256), [buf_arg(d_ret), buf_arg(d_sff), buf_arg(d_tws), buf_arg(d_y), i32_arg(t_loc), i32_arg(t_loc * k_cnt)], gy = t_loc)
+  )?
+  s_cb?
+  gpu.stream_sync(tp.stream)?
+  let y_ep_gpu = q3_unpack_bf16_list(gpu.copy_bytes_to_host(d_y, 0, t_loc * h_m * 2)?)
+
+  let _ = gpu.free(d_ret)
+  let _ = gpu.free(d_sff)
+  let _ = gpu.free(d_tws)
+  let _ = gpu.free(d_y)
+  for b in send_x_bufs { let _ = gpu.free(b) }
+  for b in recv_x_bufs { let _ = gpu.free(b) }
+  for b in send_e_bufs { let _ = gpu.free(b) }
+  for b in recv_e_bufs { let _ = gpu.free(b) }
+  for b in send_back_bufs { let _ = gpu.free(b) }
+  for b in recv_back_bufs { let _ = gpu.free(b) }
+
+  # Compute exact full-128-expert CPU reference on this rank's 4 tokens
+  var w_gu_full: List[Float] = []
+  var w_dn_full: List[Float] = []
+  var idx = 0
+  while idx < e_full * 2 * i_m * h_m {
+    w_gu_full = w_gu_full ++ [bf16_round_f32(det_f32_elem(idx, 8209, 0.08))]
+    idx = idx + 1
+  }
+  idx = 0
+  while idx < e_full * h_m * i_m {
+    w_dn_full = w_dn_full ++ [bf16_round_f32(det_f32_elem(idx, 8219, 0.08))]
+    idx = idx + 1
+  }
+  let y_ref = cpu_moe_layer_ref(x_loc, w_gu_full, w_dn_full, route_r.topk_ids, route_r.topk_weights, t_loc, k_cnt, h_m, i_m)
+  let ep_cos = q3_cos_sim(y_ep_gpu, y_ref)
+  let ep_max = q3_max_abs(y_ep_gpu, y_ref)
+  if ep_cos < 0.9999 {
+    return Err(fe_wrap("m5d.ep4_cos", "rank ${rank} EP=4 All-to-All cosine ${ep_cos} < 0.9999"))
+  }
+
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "mode", JStr("m5d-verify-ep4"))
+  m = map.insert(m, "world_size", JInt(ep_size))
+  m = map.insert(m, "rank", JInt(rank))
+  m = map.insert(m, "device", JStr(dev_name))
+  m = map.insert(m, "arch", JStr(arch))
+  m = map.insert(m, "cubin_count", JInt(cubin_count))
+  m = map.insert(m, "max_local_size_bytes", JInt(max_local))
+  m = map.insert(m, "local_tokens", JInt(t_loc))
+  m = map.insert(m, "total_recv_assignments", JInt(tot_r))
+  m = map.insert(m, "ep4_a2a_cos_sim", JNum(ep_cos))
+  m = map.insert(m, "ep4_a2a_max_abs", JNum(ep_max))
+  Ok(render.render(JObj(m)))
+}
+
+## Run M5-d kernel audit (`NONZERO_LOCAL_COUNT == 0`), golden routing + device
+## `moe_align_block_size` + full `E=128, K=8` Fused MoE parity (1x H200), and
+## optional 4x H200 distributed-token EP=4 All-to-All parity (`world_size == 4`).
+pub fn run_m5d_verify(
+  cache_dir: String,
+  tileiras: String,
+  master_addr: String,
+  world_size: Int,
+  rank: Int
+) -> Result[String, String] !io = {
+  let dinfo = match gpu.device_info_at(rank) {
+    Ok(d) -> d
+    Err(e) -> return Err("device_info_at(${rank}): " ++ e.message)
+  }
+  let arch = gpu.arch_name(dinfo)
+  let verify_specs = [
+    record_moe_route(MoeRouteSpec { name = "op_v_route", experts = 128, top_k = 8, norm_topk_prob = true })?,
+    record_moe_align_counts(MoeAlignSpec { name = "op_v_align_counts", local_experts = 128, top_k = 8, block_size = MOE_BLOCK_SIZE })?,
+    record_moe_align_scatter(MoeAlignSpec { name = "op_v_align_scatter", local_experts = 128, top_k = 8, block_size = MOE_BLOCK_SIZE })?,
+    record_moe_align_counts(MoeAlignSpec { name = "op_v_ep_align_counts", local_experts = 32, top_k = 1, block_size = MOE_BLOCK_SIZE })?,
+    record_moe_align_scatter(MoeAlignSpec { name = "op_v_ep_align_scatter", local_experts = 32, top_k = 1, block_size = MOE_BLOCK_SIZE })?,
+    record_moe_ggemm_gate_up_swiglu(MoeGgemmSpec { name = "op_v_pf_gu", hidden = 256, moe_inter = 128, tm = MOE_BLOCK_SIZE, tn = 64, tk = 64 })?,
+    record_moe_ggemm_down(MoeGgemmSpec { name = "op_v_pf_dn", hidden = 256, moe_inter = 128, tm = MOE_BLOCK_SIZE, tn = 64, tk = 64 })?,
+    record_moe_decode_gate_up_swiglu(MoeDecodeSpec { name = "op_v_dec_gu", hidden = 256, moe_inter = 128, block_size = MOE_BLOCK_SIZE, bk = 128 })?,
+    record_moe_decode_down(MoeDecodeSpec { name = "op_v_dec_dn", hidden = 256, moe_inter = 128, block_size = MOE_BLOCK_SIZE, bk = 64 })?,
+    record_moe_combine(MoeCombineSpec { name = "op_v_comb", hidden = 256, top_k = 8, bn = 256 })?,
+    record_moe_gather_rows("op_v_gather_rows", 256)?,
+  ]
+  # Also compile the full Qwen3-30B-A3B production catalogs (1x + TP=4 + EP=4) to audit LOCAL==0!
+  let q3_1x = op_specs(Qwen3MoeModel, qwen3_moe_30b_a3b_config(48, use_ep = false), 1, 1024)?
+  let v_cache = cache_dir ++ "/m5d-verify"
+  let p_cache = cache_dir ++ "/m5d-prod"
+  let (compiled_v, compiled_prod) = if world_size > 1 {
+    if rank == 0 {
+      let cv = compile_catalog(verify_specs, v_cache, arch, tileiras)?
+      let cp = compile_catalog(q3_1x, p_cache, arch, tileiras)?
+      let _ = tp_barrier(master_addr, world_size, rank, 0)?
+      (cv, cp)
+    } else {
+      let _ = tp_barrier(master_addr, world_size, rank, 0)?
+      let cv = compile_catalog(verify_specs, v_cache, arch, tileiras)?
+      let cp = compile_catalog(q3_1x, p_cache, arch, tileiras)?
+      (cv, cp)
+    }
+  } else {
+    (
+      compile_catalog(verify_specs, v_cache, arch, tileiras)?,
+      compile_catalog(q3_1x, p_cache, arch, tileiras)?
+    )
+  }
+  let total_cubins = len(map.entries(compiled_v.cubins)) + len(map.entries(compiled_prod.cubins))
+  let max_loc = if compiled_v.max_local_size_bytes > compiled_prod.max_local_size_bytes {
+    compiled_v.max_local_size_bytes
+  } else {
+    compiled_prod.max_local_size_bytes
+  }
+
+  var attrs_m: Map[String, Json] = map.empty()
+  for pair in map.entries(compiled_prod.attrs) {
+    let (kname, ka) = pair
+    var km: Map[String, Json] = map.empty()
+    km = map.insert(km, "local_size_bytes", JInt(ka.local_size_bytes))
+    km = map.insert(km, "shared_size_bytes", JInt(ka.shared_size_bytes))
+    km = map.insert(km, "num_regs", JInt(ka.num_regs))
+    attrs_m = map.insert(attrs_m, kname, JObj(km))
+  }
+
+  let attrs_j = JObj(attrs_m)
+  if world_size == 1 {
+    let r = gpu.with_gpu_device(rank, compiled_v.cubins, () => {
+      let inner = gpu.with_stream(stream =>
+          m5d_verify_single_stream(stream, dinfo.name, arch, total_cubins, max_loc, attrs_j)
+      )?
+      inner
+    })
+    match r { Ok(s) -> Ok(s), Err(e) -> Err("m5d-verify: ${e.kind}: ${e.message}") }
+  } else {
+    let uid = tp_rendezvous_uid(master_addr, world_size, rank)?
+    let r = gpu.with_gpu_device(rank, compiled_v.cubins, () => {
+      let inner = with_comm(world_size, rank, uid, comm => {
+        let sr = gpu.with_stream(stream =>
+            match tp_nccl(rank, world_size, stream, comm) {
+              Ok(tp) -> m5d_verify_ep4_stream(tp, dinfo.name, arch, total_cubins, max_loc)
+              Err(msg) -> Err(fe_wrap("m5d.tp", msg))
+            }
+        )?
+        sr
+      })?
+      Ok(inner)
+    })
+    let _ = tp_barrier(master_addr, world_size, rank, 1)
+    match r { Ok(s) -> Ok(s), Err(e) -> Err("m5d-verify-ep4: ${e.kind}: ${e.message}") }
+  }
+}
+
+# ---- Full 48-Layer Qwen3-30B-A3B End-to-End Benchmark & Parity Runner ----
+
+fn q3_synth_prompt(n: Int) -> List[Int] = {
+  var xs: List[Int] = []
+  var i = 0
+  while i < n {
+    xs = xs ++ [100 + (i * 97) % 10000]
+    i = i + 1
+  }
+  xs
+}
+
+fn q3_int_arr_json(xs: List[Int]) -> Json = {
+  var arr: List[Json] = []
+  for x in xs { arr = arr ++ [JInt(x)] }
+  JArr(arr)
+}
+
+fn q3_bench_body(
+  cfg: Qwen3MoeConfig,
+  tp: TpContext,
+  mode_name: String,
+  bench_steps: Int,
+  dump_dir: String,
+  max_seq: Int,
+  dev_name: String,
+  arch: String,
+  cubin_count: Int,
+  max_local: Int,
+  cache_hits: Int,
+  cache_misses: Int
+) -> Result[String, ForeignError] !Gpu !io = {
+  let w_inner = gpu.with_active_stream(tp.stream, () => alloc_det_qwen3_moe_weights(cfg, tp))?
+  let w = w_inner?
+  let sc = alloc_scratch(Qwen3MoeModel, cfg, tp, max_seq)?
+  let kv = alloc_kv_pool(kv_layouts(Qwen3MoeModel, cfg, tp.world_size, max_seq))?
+  let st = alloc_decode_state(cfg.vocab_size, tp.world_size, max_seq)?
+
+  let _ = run_lm_prefill(Qwen3MoeModel, cfg, w, sc, kv, st, tp, q3_synth_prompt(16), [])?
+  let prompt32 = q3_synth_prompt(32)
+  let cap_layers = if dump_dir != "" && tp.rank == 0 {
+    if cfg.num_hidden_layers >= 48 { [0, 15, 31, 47] } else { [0, cfg.num_hidden_layers - 1] }
+  } else {
+    []
+  }
+  let pf32 = run_lm_prefill(Qwen3MoeModel, cfg, w, sc, kv, st, tp, prompt32, cap_layers)?
+  if dump_dir != "" && tp.rank == 0 {
+    let _ = io.with_fs_real(() => io.mkdirs(dump_dir))
+    for snap in pf32.snapshots {
+      io.with_fs_real(() => io.write_bytes(dump_dir ++ "/layer_${snap.layer}.f32", bytes.pack_floats(snap.hidden, 4)))?
+    }
+    let lraw = gpu.copy_bytes_to_host(st.logits_full, 0, cfg.vocab_size * 4)?
+    io.with_fs_real(() => io.write_bytes(dump_dir ++ "/logits.f32", lraw))?
+  }
+
+  let pf128 = run_lm_prefill(Qwen3MoeModel, cfg, w, sc, kv, st, tp, q3_synth_prompt(128), [])?
+
+  let cg = capture_lm_decode_graph(Qwen3MoeModel, cfg, w, sc, kv, st, tp, pf32.first_token, 32)?
+  let pf_s = run_lm_prefill(Qwen3MoeModel, cfg, w, sc, kv, st, tp, prompt32, [])?
+  let sm = replay_graph_streaming(st, cg, tp.stream, pf_s.first_token, 32, bench_steps, [])?
+  let pf_b = run_lm_prefill(Qwen3MoeModel, cfg, w, sc, kv, st, tp, prompt32, [])?
+  let bm = replay_graph_batched(st, cg, tp.stream, pf_b.first_token, 32, bench_steps)?
+
+  var out: Map[String, Json] = map.empty()
+  out = map.insert(out, "mode", JStr("qwen3-moe-" ++ mode_name))
+  out = map.insert(out, "world_size", JInt(tp.world_size))
+  out = map.insert(out, "rank", JInt(tp.rank))
+  out = map.insert(out, "use_ep", JBool(cfg.use_ep))
+  out = map.insert(out, "num_layers", JInt(cfg.num_hidden_layers))
+  out = map.insert(out, "local_experts", JInt(q3_local_experts(cfg, tp.world_size)))
+  out = map.insert(out, "local_moe_inter", JInt(q3_local_moe_inter(cfg, tp.world_size)))
+  out = map.insert(out, "device_name", JStr(dev_name))
+  out = map.insert(out, "arch", JStr(arch))
+  out = map.insert(out, "cubin_count", JInt(cubin_count))
+  out = map.insert(out, "max_local_size_bytes", JInt(max_local))
+  out = map.insert(out, "cache_hits", JInt(cache_hits))
+  out = map.insert(out, "cache_misses", JInt(cache_misses))
+  out = map.insert(out, "weight_bytes_per_rank", JInt(w.total_bytes))
+  out = map.insert(out, "moe_bytes_per_rank", JInt(w.moe_bytes))
+  out = map.insert(out, "kv_bytes_per_rank", JInt(kv.total_bytes))
+  out = map.insert(out, "init_weights_ms", JNum(w.upload_ms))
+  out = map.insert(out, "prefill_32_ms", JNum(pf32.prefill_ms))
+  out = map.insert(out, "prefill_32_gpu_ms", JNum(pf32.gpu_ms))
+  out = map.insert(out, "prefill_128_ms", JNum(pf128.prefill_ms))
+  out = map.insert(out, "prefill_128_gpu_ms", JNum(pf128.gpu_ms))
+  out = map.insert(out, "prefill_first_token", JInt(pf32.first_token))
+  out = map.insert(out, "graph_node_count", JInt(cg.node_count))
+  out = map.insert(out, "graph_capture_ms", JNum(cg.capture_ms))
+  out = map.insert(out, "decode_steps", JInt(bench_steps))
+  out = map.insert(out, "decode_stream_tok_s", JNum(sm.tok_s))
+  out = map.insert(out, "decode_batch_tok_s", JNum(bm.tok_s))
+  out = map.insert(out, "decode_batch_gpu_tok_s", JNum(bm.gpu_tok_s))
+  out = map.insert(out, "decode_batch_exact", JBool(sm.tokens == bm.tokens))
+  out = map.insert(out, "gen_tokens", q3_int_arr_json(bm.tokens))
+
+  destroy_captured_graph(cg)
+  free_decode_state(st)
+  free_kv_pool(kv)
+  free_scratch(Qwen3MoeModel, sc)
+  free_weights(Qwen3MoeModel, w)
+  Ok(render.render(JObj(out)))
+}
+
+## Run full `Qwen3-30B-A3B` (`48` layers, `E=128, K=8, H=2048, I=768`) end-to-end
+## benchmark and optional layer-by-layer parity dump in `single` (1x H200),
+## `tp` (4x H200 TP=4), or `ep` (4x H200 EP=4 All-to-All) mode.
+pub fn run_qwen3_moe(
+  cache_dir: String,
+  tileiras: String,
+  mode_name: String,
+  master_addr: String,
+  world_size: Int,
+  rank: Int,
+  num_layers: Int,
+  bench_steps: Int,
+  dump_dir: String
+) -> Result[String, String] !io = {
+  let max_seq = 512
+  let use_ep = mode_name == "ep"
+  if mode_name != "single" && mode_name != "tp" && mode_name != "ep" {
+    return Err("qwen3-moe mode must be single, tp, or ep, got '${mode_name}'")
+  }
+  let cfg = qwen3_moe_30b_a3b_config(num_layers = num_layers, use_ep = use_ep)
+  validate_tp(Qwen3MoeModel, cfg, world_size, max_seq)?
+  if rank < 0 || rank >= world_size {
+    return Err("rank ${rank} out of range [0, ${world_size})")
+  }
+  let dinfo = match gpu.device_info_at(rank) {
+    Ok(d) -> d
+    Err(e) -> return Err("device_info_at(${rank}): " ++ e.message)
+  }
+  let arch = gpu.arch_name(dinfo)
+  let specs = op_specs(Qwen3MoeModel, cfg, world_size, max_seq)?
+  let shared_cache = cache_dir ++ "/q3m-${mode_name}-w${world_size}"
+  let compiled = if world_size > 1 {
+    if rank == 0 {
+      let c = compile_catalog(specs, shared_cache, arch, tileiras)?
+      let _ = tp_barrier(master_addr, world_size, rank, 0)?
+      c
+    } else {
+      let _ = tp_barrier(master_addr, world_size, rank, 0)?
+      compile_catalog(specs, shared_cache, arch, tileiras)?
+    }
+  } else {
+    compile_catalog(specs, shared_cache, arch, tileiras)?
+  }
+  let cubin_n = len(map.entries(compiled.cubins))
+
+  if world_size == 1 {
+    let r = gpu.with_gpu_device(rank, compiled.cubins, () => {
+      let inner = gpu.with_stream(stream =>
+          q3_bench_body(
+            cfg, tp_single(stream), mode_name, bench_steps, dump_dir, max_seq,
+            dinfo.name, arch, cubin_n, compiled.max_local_size_bytes,
+            compiled.cache_hits, compiled.cache_misses
+          )
+      )?
+      inner
+    })
+    match r { Ok(s) -> Ok(s), Err(e) -> Err("qwen3-moe: ${e.kind}: ${e.message}") }
+  } else {
+    let uid = tp_rendezvous_uid(master_addr, world_size, rank)?
+    let r = gpu.with_gpu_device(rank, compiled.cubins, () => {
+      let inner = with_comm(world_size, rank, uid, comm => {
+        let sr = gpu.with_stream(stream =>
+            match tp_nccl(rank, world_size, stream, comm) {
+              Ok(tp) -> q3_bench_body(
+                cfg, tp, mode_name, bench_steps, dump_dir, max_seq,
+                dinfo.name, arch, cubin_n, compiled.max_local_size_bytes,
+                compiled.cache_hits, compiled.cache_misses
+              )
+              Err(msg) -> Err(fe_wrap("q3m.tp", msg))
+            }
+        )?
+        sr
+      })?
+      Ok(inner)
+    })
+    let _ = tp_barrier(master_addr, world_size, rank, 2)
+    match r { Ok(s) -> Ok(s), Err(e) -> Err("qwen3-moe: ${e.kind}: ${e.message}") }
+  }
+}
+
+test "models/qwen3_moe validates Qwen3-30B-A3B config, TP=4 and EP=4 catalogs, and CPU MoE oracle without GPU" {
+  let raw =
+    "{" ++
+    "\"model_type\": \"qwen3_moe\"," ++
+    "\"vocab_size\": 151936," ++
+    "\"hidden_size\": 2048," ++
+    "\"num_hidden_layers\": 48," ++
+    "\"num_attention_heads\": 32," ++
+    "\"num_key_value_heads\": 4," ++
+    "\"head_dim\": 128," ++
+    "\"rms_norm_eps\": 1e-6," ++
+    "\"rope_theta\": 1000000.0," ++
+    "\"tie_word_embeddings\": false," ++
+    "\"num_experts\": 128," ++
+    "\"num_experts_per_tok\": 8," ++
+    "\"moe_intermediate_size\": 768," ++
+    "\"norm_topk_prob\": true" ++
+    "}"
+  let cfg_tp = match parse_model_config(Qwen3MoeModel, raw) { Ok(c) -> c, Err(e) -> panic(e) }
+  let cfg_ep = match parse_qwen3_moe_config(raw, use_ep = true) { Ok(c) -> c, Err(e) -> panic(e) }
+  assert cfg_tp.hidden_size == 2048 && cfg_tp.num_hidden_layers == 48
+  assert cfg_tp.moe.num_experts == 128 && cfg_tp.moe.num_experts_per_tok == 8 && cfg_tp.moe.moe_intermediate_size == 768
+  assert match validate_tp(Qwen3MoeModel, cfg_tp, 1, 1024) { Ok(_) -> true, Err(_) -> false }
+  assert match validate_tp(Qwen3MoeModel, cfg_tp, 4, 1024) { Ok(_) -> true, Err(_) -> false }
+  assert match validate_tp(Qwen3MoeModel, cfg_ep, 4, 1024) { Ok(_) -> true, Err(_) -> false }
+  assert match validate_tp(Qwen3MoeModel, cfg_tp, 2, 1024) { Err(_) -> true, Ok(_) -> false }
+  assert q3_local_experts(cfg_tp, 4) == 128 && q3_local_moe_inter(cfg_tp, 4) == 192
+  assert q3_local_experts(cfg_ep, 4) == 32 && q3_local_moe_inter(cfg_ep, 4) == 768
+
+  let ops_1x = match op_specs(Qwen3MoeModel, cfg_tp, 1, 1024) { Ok(v) -> v, Err(e) -> panic(e) }
+  let ops_tp4 = match op_specs(Qwen3MoeModel, cfg_tp, 4, 1024) { Ok(v) -> v, Err(e) -> panic(e) }
+  let ops_ep4 = match op_specs(Qwen3MoeModel, cfg_ep, 4, 1024) { Ok(v) -> v, Err(e) -> panic(e) }
+  assert len(ops_1x) == 26 && len(ops_tp4) == 26 && len(ops_ep4) == 26
+
+  let kvs = kv_layouts(Qwen3MoeModel, cfg_ep, 4, 1024)
+  assert len(kvs) == 48 && kvs[0].hkv_local == 1 && kvs[0].head_dim == 128
+  let meta = model_meta(Qwen3MoeModel, cfg_ep, "Qwen3-30B-A3B")
+  assert meta.arch_name == "qwen3_moe_ep" && meta.eos_token_ids == [151645, 151643]
+  assert decode_min_nodes(Qwen3MoeModel, cfg_tp, 4) == 5 + 13 * 48
+  assert decode_min_nodes(Qwen3MoeModel, cfg_ep, 4) == 5 + 14 * 48
+
+  # BF16/I32 pack round-trip + CPU MoE oracle sanity
+  let xs = [0.0, 1.0, -2.5, 0.125]
+  assert q3_unpack_bf16_list(q3_pack_bf16_list(xs)) == xs
+  let is_v = [0, 1, -1, 127, 1024, -42]
+  assert q3_unpack_i32_list(q3_pack_i32_list(is_v)) == is_v
+  assert q3_cos_sim([1.0, 2.0, 3.0], [1.0, 2.0, 3.0]) > 0.999999
+}
