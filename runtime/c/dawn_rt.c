@@ -21,6 +21,11 @@
 #include <sys/ioctl.h>
 #ifndef __wasi__
 #include <sys/mman.h>
+#ifdef MAP_NORESERVE
+#define DAWN_MAP_NORESERVE MAP_NORESERVE
+#else
+#define DAWN_MAP_NORESERVE 0
+#endif
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/statvfs.h>
@@ -100,7 +105,7 @@ static dawn_domain dawn_root_domain = {
 #if !defined(__wasi__) && DAWN_CTL_FIBER
   .stack_cur = &dawn_root_domain.root_stack_state,
 #endif
-#if defined(__linux__) && !defined(__wasi__)
+#if (defined(__linux__) || defined(__APPLE__)) && !defined(__wasi__)
   .net_next_gen = 1,
 #endif
 };
@@ -614,9 +619,10 @@ static void dawn_sl_reserve(void) {
     dawn_sl_refused = 1;
     return;
   }
+
   size_t span = (size_t)DAWN_SL_SLOTS * DAWN_SL_SIZE;
   void *p = mmap(NULL, span, PROT_READ | PROT_WRITE,
-                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+                 MAP_PRIVATE | MAP_ANONYMOUS | DAWN_MAP_NORESERVE, -1, 0);
   if (p == MAP_FAILED) {
     munmap(grid, grid_bytes);
     dawn_sl_refused = 1;
@@ -723,7 +729,11 @@ static inline void *dawn_sl_get(size_t n) {
  * joins the spare list, so a program that churns slabs does not eat the
  * reserve. */
 __attribute__((noinline)) static void dawn_sl_release(dawn_sl_slab *s) {
+#ifdef __APPLE__
+  madvise(dawn_sl_addr(s), DAWN_SL_SIZE, MADV_FREE);
+#else
   madvise(dawn_sl_addr(s), DAWN_SL_SIZE, MADV_DONTNEED);
+#endif
   /* The pages are gone but the address range is not, and a retired slot is
    * carved again later; poisoned is the right state for it in between. */
   ASAN_POISON_MEMORY_REGION(dawn_sl_addr(s), DAWN_SL_SIZE);
@@ -1122,14 +1132,14 @@ int dawn_rt_main(int argc, char **argv, void (*entry)(void)) {
  * whatever the OS gave the main thread. Held in a static because casting an
  * object pointer to a function pointer is not conforming C, only POSIX. */
 static void (*dawn_entry_fn)(void);
-#if defined(__linux__) && !defined(__wasi__)
+#if (defined(__linux__) || defined(__APPLE__)) && !defined(__wasi__)
 static sigset_t dawn_entry_sigmask;
 static bool dawn_entry_has_sigmask = false;
 #endif
 
 static void *dawn_stack_thread(void *unused) {
   (void)unused;
-#if defined(__linux__) && !defined(__wasi__)
+#if (defined(__linux__) || defined(__APPLE__)) && !defined(__wasi__)
   if (dawn_entry_has_sigmask) {
     (void)pthread_sigmask(SIG_SETMASK, &dawn_entry_sigmask, NULL);
   }
@@ -1144,13 +1154,13 @@ int dawn_rt_main(int argc, char **argv, void (*entry)(void)) {
   dawn_rt_init(argc, argv);
   dawn_entry_fn = entry;
   if (pthread_attr_init(&at) == 0) {
-#if defined(__linux__) && !defined(__wasi__)
+#if (defined(__linux__) || defined(__APPLE__)) && !defined(__wasi__)
     /* Block SIGINT/SIGTERM on the idle joiner thread so that when Dawn code
-     * installs a signalfd via io_net_signal_watch(), process-directed signals
-     * are delivered to the signalfd instead of killing the joiner thread.
-     * dawn_stack_thread restores the original mask before running entry(),
-     * preserving default Ctrl-C / SIGTERM behavior for programs that do not
-     * install a signal watcher. */
+     * installs a signal watcher via io_net_signal_watch(), process-directed
+     * signals are delivered to signalfd/EVFILT_SIGNAL instead of killing the
+     * joiner thread. dawn_stack_thread restores the original mask before
+     * running entry(), preserving default Ctrl-C / SIGTERM behavior for
+     * programs that do not install a signal watcher. */
     sigset_t blk;
     sigemptyset(&blk);
     sigaddset(&blk, SIGINT);
@@ -1162,14 +1172,14 @@ int dawn_rt_main(int argc, char **argv, void (*entry)(void)) {
     pthread_attr_destroy(&at);
     if (ok) {
       pthread_join(th, NULL);
-#if defined(__linux__) && !defined(__wasi__)
+#if (defined(__linux__) || defined(__APPLE__)) && !defined(__wasi__)
       if (dawn_entry_has_sigmask) {
         (void)pthread_sigmask(SIG_SETMASK, &dawn_entry_sigmask, NULL);
       }
 #endif
       return 0;
     }
-#if defined(__linux__) && !defined(__wasi__)
+#if (defined(__linux__) || defined(__APPLE__)) && !defined(__wasi__)
     if (dawn_entry_has_sigmask) {
       (void)pthread_sigmask(SIG_SETMASK, &dawn_entry_sigmask, NULL);
       dawn_entry_has_sigmask = false;
@@ -3559,7 +3569,7 @@ static int dawn_ctl_stack_mb_override(void) {
 static size_t dawn_ctl_stack_bytes(void) {
   int ov = dawn_ctl_stack_mb_override();
   if (ov > 0) return (size_t)ov << 20;
-#if defined(__linux__) && !defined(__wasi__)
+#if (defined(__linux__) || defined(__APPLE__)) && !defined(__wasi__)
   if (dawn_net_high > dawn_net_free_top) {
     return DAWN_CTL_REACTOR_STACK_BYTES;
   }
@@ -3705,7 +3715,7 @@ static dawn_carrier *dawn_ctl_carrier_new(dawn_ctl *f) {
 #endif
   if (map == NULL) {
     map = mmap(NULL, total, PROT_READ | PROT_WRITE,
-               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+               MAP_PRIVATE | MAP_ANONYMOUS | DAWN_MAP_NORESERVE, -1, 0);
     if (map == MAP_FAILED) {
       char msg[128];
       free(c);
@@ -6545,7 +6555,7 @@ dawn_unit dawn_io_sleep_ns(int64_t ns) {
  * so wasm32-wasi asks getentropy, which lands on the preview1 `random_get`
  * and takes at most 256 bytes a call. A negative `n` is the caller's bug: a
  * panic. */
-#ifdef __wasi__
+#if defined(__wasi__) || defined(__APPLE__)
 static bool dawn_os_random(unsigned char *buf, size_t want) {
   size_t got = 0;
   while (got < want) {
@@ -7437,7 +7447,7 @@ dawn_domain *dawn_domain_init(void) {
 #if !defined(__wasi__) && DAWN_CTL_FIBER
   d->stack_cur = &d->root_stack_state;
 #endif
-#if defined(__linux__) && !defined(__wasi__)
+#if (defined(__linux__) || defined(__APPLE__)) && !defined(__wasi__)
   d->net_next_gen = 1;
 #endif
 #if DAWN_SLAB_ACTIVE
@@ -7485,7 +7495,7 @@ void dawn_domain_destroy(dawn_domain *d) {
   }
 #endif
 
-#if defined(__linux__) && !defined(__wasi__)
+#if (defined(__linux__) || defined(__APPLE__)) && !defined(__wasi__)
   if (d->net_table != NULL && dawn_rt_net_cleanup_hook != NULL) {
     dawn_rt_net_cleanup_hook(d);
   }

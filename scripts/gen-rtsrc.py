@@ -25,6 +25,7 @@ FILES = [
     "dawn_rt.c",
     "dawn_rt_internal.h",
     "dawn_rt_net_linux.c",
+    "dawn_rt_net_kqueue.c",
     "dawn_rt_gpu_cuda.c",
     "dawn_rt_domain.c",
     "dawn_rt.h",

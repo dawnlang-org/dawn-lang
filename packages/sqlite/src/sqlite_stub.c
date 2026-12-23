@@ -24,11 +24,17 @@ static const char *loader_kind;
 static const char *loader_message;
 static pthread_once_t load_once = PTHREAD_ONCE_INIT;
 
+#ifdef __APPLE__
+#define DAWN_SQLITE_SONAME "libsqlite3.dylib"
+#else
+#define DAWN_SQLITE_SONAME "libsqlite3.so.0"
+#endif
+
 static void load_api_once(void) {
-  void *lib = dlopen("libsqlite3.so.0", RTLD_NOW | RTLD_LOCAL);
+  void *lib = dlopen(DAWN_SQLITE_SONAME, RTLD_NOW | RTLD_LOCAL);
   if (!lib) {
     loader_kind = "sqlite.no_library";
-    loader_message = "cannot load libsqlite3.so.0";
+    loader_message = "cannot load " DAWN_SQLITE_SONAME;
     return;
   }
 #define RESOLVE(field) do { \
@@ -58,7 +64,7 @@ static dawn_adt *load_api(void) {
   pthread_once(&load_once, load_api_once);
   if (library) return NULL;
   return dawn_ffi_err(loader_kind ? loader_kind : "sqlite.no_library",
-                      loader_message ? loader_message : "cannot load libsqlite3.so.0");
+                      loader_message ? loader_message : "cannot load " DAWN_SQLITE_SONAME);
 }
 
 struct handle {

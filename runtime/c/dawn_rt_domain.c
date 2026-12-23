@@ -113,6 +113,12 @@ typedef struct {
   int write_efd;
   bool read_sig;
   bool write_sig;
+#elif defined(__APPLE__)
+  int read_pipe[2];
+  int write_pipe[2];
+  bool watch_pipes_init;
+  bool read_sig;
+  bool write_sig;
 #endif
 } dawn_chan;
 
@@ -427,6 +433,42 @@ static void dawn_chan_sync_efds_locked(dawn_chan *c) {
     }
     c->write_sig = want_write;
   }
+#elif defined(__APPLE__)
+  if (!c->watch_pipes_init) return;
+  bool want_read = (c->count > 0 || c->closed);
+  bool want_write = (c->closed || c->cap == 0 || c->count < c->cap);
+  if (want_read != c->read_sig) {
+    if (want_read) {
+      unsigned char b = 1;
+      ssize_t r;
+      do { r = write(c->read_pipe[1], &b, 1); } while (r < 0 && errno == EINTR);
+      (void)r;
+    } else {
+      unsigned char drain[32];
+      for (;;) {
+        ssize_t r = read(c->read_pipe[0], drain, sizeof drain);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+      }
+    }
+    c->read_sig = want_read;
+  }
+  if (want_write != c->write_sig) {
+    if (want_write) {
+      unsigned char b = 1;
+      ssize_t r;
+      do { r = write(c->write_pipe[1], &b, 1); } while (r < 0 && errno == EINTR);
+      (void)r;
+    } else {
+      unsigned char drain[32];
+      for (;;) {
+        ssize_t r = read(c->write_pipe[0], drain, sizeof drain);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+      }
+    }
+    c->write_sig = want_write;
+  }
 #else
   (void)c;
 #endif
@@ -448,6 +490,13 @@ static void dawn_chan_release(dawn_chan *c) {
 #ifdef __linux__
     if (c->read_efd >= 0) close(c->read_efd);
     if (c->write_efd >= 0) close(c->write_efd);
+#elif defined(__APPLE__)
+    if (c->watch_pipes_init) {
+      if (c->read_pipe[0] >= 0) close(c->read_pipe[0]);
+      if (c->read_pipe[1] >= 0) close(c->read_pipe[1]);
+      if (c->write_pipe[0] >= 0) close(c->write_pipe[0]);
+      if (c->write_pipe[1] >= 0) close(c->write_pipe[1]);
+    }
 #endif
     pthread_cond_destroy(&c->not_full);
     pthread_cond_destroy(&c->not_empty);
@@ -592,6 +641,14 @@ dawn_adt *dawn_io_domain_chan_new(int64_t cap) {
     dawn_sys_free(c);
     return dawn_dom_errno_err("domain.chan_failed", "domain.chan_new", err);
   }
+#elif defined(__APPLE__)
+  c->read_pipe[0] = -1;
+  c->read_pipe[1] = -1;
+  c->write_pipe[0] = -1;
+  c->write_pipe[1] = -1;
+  c->watch_pipes_init = false;
+  c->read_sig = false;
+  c->write_sig = false;
 #endif
 
   pthread_mutex_lock(&dawn_chan_mu);
@@ -840,14 +897,66 @@ dawn_adt *dawn_io_domain_chan_recv_shared(int64_t handle, bool block) {
   return dawn_ok(dawn_some(dawn_box_int(sh)));
 }
 
+#ifdef __APPLE__
+static bool dawn_chan_set_nonblock_cloexec(int fd) {
+  int fl = fcntl(fd, F_GETFL, 0);
+  if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) return false;
+  int fdfl = fcntl(fd, F_GETFD, 0);
+  if (fdfl < 0 || fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC) < 0) return false;
+  return true;
+}
+
+static bool dawn_chan_init_watch_pipes_locked(dawn_chan *c) {
+  if (c->watch_pipes_init) return true;
+  int rp[2] = {-1, -1};
+  int wp[2] = {-1, -1};
+  if (pipe(rp) != 0) return false;
+  if (pipe(wp) != 0) {
+    close(rp[0]); close(rp[1]);
+    return false;
+  }
+  if (!dawn_chan_set_nonblock_cloexec(rp[0]) ||
+      !dawn_chan_set_nonblock_cloexec(rp[1]) ||
+      !dawn_chan_set_nonblock_cloexec(wp[0]) ||
+      !dawn_chan_set_nonblock_cloexec(wp[1])) {
+    close(rp[0]); close(rp[1]);
+    close(wp[0]); close(wp[1]);
+    return false;
+  }
+  c->read_pipe[0] = rp[0];
+  c->read_pipe[1] = rp[1];
+  c->write_pipe[0] = wp[0];
+  c->write_pipe[1] = wp[1];
+  c->read_sig = false;
+  c->write_sig = false;
+  c->watch_pipes_init = true;
+  dawn_chan_sync_efds_locked(c);
+  return true;
+}
+#endif
+
 dawn_adt *dawn_io_domain_chan_watch(int64_t handle, bool for_write) {
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
   dawn_chan *c = NULL;
   int rc = dawn_chan_acquire(handle, &c);
   if (rc != 0) return dawn_dom_handle_err("domain.chan_watch", "Channel", rc);
+#ifdef __linux__
   int src_fd = for_write ? c->write_efd : c->read_efd;
   int dup_fd = fcntl(src_fd, F_DUPFD_CLOEXEC, 0);
   int err = errno;
+#else
+  pthread_mutex_lock(&c->mu);
+  int dup_fd = -1;
+  int err = 0;
+  if (dawn_chan_init_watch_pipes_locked(c)) {
+    int src_fd = for_write ? c->write_pipe[0] : c->read_pipe[0];
+    dup_fd = fcntl(src_fd, F_DUPFD_CLOEXEC, 0);
+    err = errno;
+  } else {
+    err = errno;
+  }
+  pthread_mutex_unlock(&c->mu);
+#endif
   dawn_chan_release(c);
   if (dup_fd < 0) {
     return dawn_dom_errno_err("domain.watch_failed", "domain.chan_watch", err);
@@ -868,7 +977,7 @@ dawn_adt *dawn_io_domain_chan_watch(int64_t handle, bool for_write) {
   (void)handle;
   (void)for_write;
   return dawn_io_foreign_err("io.unsupported_backend",
-                             "domain.chan_watch: eventfd channel watch requires Linux");
+                             "domain.chan_watch: channel watch requires Linux or macOS");
 #endif
 }
 
