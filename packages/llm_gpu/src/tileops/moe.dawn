@@ -1,0 +1,1036 @@
+# Parameterized sparse Mixture-of-Experts (MoE) Tile IR factory over Route B
+# `Entry[P]` / `KBuild` for `packages/llm_gpu` Layer 1 (`tileops`).
+#
+# Why this module is structured as a zero-atomic, zero-host-sync device pipeline:
+# 1. `record_moe_route` computes numerically stable softmax + deterministic
+#    smallest-expert-id tie-breaking Top-K routing matching `llm/moe.route_topk`
+#    and GPU P0 N14 across dynamic token counts (`T = 1` Decode and `T > 1` Prefill).
+# 2. `record_moe_align_counts` + `record_moe_align_scatter` perform exact
+#    `moe_align_block_size` scheduling entirely on GPU with zero atomics and
+#    zero host synchronization (supporting optional EP expert range filtering
+#    `[start_expert, start_expert + local_experts)`), enabling full CUDA Graph
+#    capture for both single-GPU/TP and multi-GPU EP Decode.
+# 3. Prefill uses Tensor Core Fused Grouped Gate+Up+SwiGLU (`TM=16, TN=64, TK=64`)
+#    and Grouped Down GEMM directly on `[E_local, 2*I, H]` and `[E_local, H, I]`
+#    BF16 weights; Decode (`T=1`) uses coalesced 2-row/4-row Grouped GEMV over
+#    the same `tile_expert_ids` and `sorted_source_token_ids` buffers for full
+#    HBM3e bandwidth utilization with `LOCAL_SIZE_BYTES == 0` across every kernel.
+
+use std/float.{INFINITY}
+use std/int/i32.{I32}
+use std/narrow.{BF16, F32, f32}
+use tileir/bytecode
+use tileir/dev.{
+  At,
+  Dyn,
+  Fixed,
+  PadZero,
+  Rows,
+  Tile,
+  add_i,
+  arange,
+  block_id,
+  broadcast,
+  coord,
+  d_if,
+  d_range,
+  div,
+  div_i,
+  eq,
+  eq_i,
+  exp,
+  f_const,
+  fma,
+  full,
+  gather,
+  gather_scatter_view,
+  ge_i,
+  gt_i,
+  i_const,
+  idx_add,
+  idx_as_tile,
+  idx_const,
+  idx_mul,
+  idx_of,
+  int_to_float,
+  load_gather,
+  load_view,
+  lt_i,
+  mma,
+  mul_i,
+  partition_view,
+  reduce_max,
+  reduce_min,
+  reduce_sum,
+  reshape,
+  scalar,
+  scan_sum,
+  scatter,
+  select,
+  store_view,
+  sub,
+  sub_i,
+  tensor_view,
+  tensor_view_dyn,
+  tile_at,
+  to,
+  transpose,
+}
+use tileir/prog.{In, Shared, Scalar, Whole, kernel_builder, with_arg, record_entry}
+use tileops/args.{ceil_div, is_pow2, next_pow2}
+use tileops/registry.{OpSpec, op_cache_key}
+
+## Default M-tile alignment block size for sparse MoE Grouped GEMM (`TM = 16`).
+pub const MOE_BLOCK_SIZE: Int = 16
+
+## Specification for `record_moe_route`.
+pub type MoeRouteSpec = {
+  name: String,
+  experts: Int,
+  top_k: Int,
+  norm_topk_prob: Bool,
+} derive Show
+
+## Specification for device-side zero-atomic `moe_align_block_size` kernels.
+## `local_experts` is the number of experts owned by this rank (`E` for 1x/TP,
+## `E / ep_size` for EP). `block_size` is the M-tile alignment (default 16).
+pub type MoeAlignSpec = {
+  name: String,
+  local_experts: Int,
+  top_k: Int,
+  block_size: Int,
+} derive Show
+
+## Specification for Prefill Fused Grouped Gate+Up+SwiGLU and Grouped Down GEMM.
+pub type MoeGgemmSpec = {
+  name: String,
+  hidden: Int,
+  moe_inter: Int,
+  tm: Int,
+  tn: Int,
+  tk: Int,
+} derive Show
+
+## Specification for Decode (`T=1`) coalesced Grouped Gate+Up+SwiGLU and Down GEMV.
+pub type MoeDecodeSpec = {
+  name: String,
+  hidden: Int,
+  moe_inter: Int,
+  block_size: Int,
+  bk: Int,
+} derive Show
+
+## Specification for `record_moe_combine`.
+pub type MoeCombineSpec = {
+  name: String,
+  hidden: Int,
+  top_k: Int,
+  bn: Int,
+} derive Show
+
+fn route_pad_width(experts: Int) -> Int = {
+  let p = next_pow2(experts)
+  if p < 16 { 16 } else { p }
+}
+
+## Validate `MoeRouteSpec` fail-closed before recording Tile IR.
+pub fn validate_moe_route_spec(spec: MoeRouteSpec) -> Result[Unit, String] = {
+  if spec.name == "" {
+    return Err("MoeRouteSpec.name must not be empty")
+  }
+  if spec.experts < 2 || spec.experts > 256 {
+    return Err("MoeRouteSpec.experts (${spec.experts}) must be in [2, 256]")
+  }
+  if spec.top_k != 1 && spec.top_k != 2 && spec.top_k != 4 && spec.top_k != 8 {
+    return Err("MoeRouteSpec.top_k (${spec.top_k}) must be in {1, 2, 4, 8}")
+  }
+  if spec.top_k > spec.experts {
+    return Err("MoeRouteSpec.top_k (${spec.top_k}) must not exceed experts (${spec.experts})")
+  }
+  Ok(())
+}
+
+## Validate `MoeAlignSpec` fail-closed before recording Tile IR.
+pub fn validate_moe_align_spec(spec: MoeAlignSpec) -> Result[Unit, String] = {
+  if spec.name == "" {
+    return Err("MoeAlignSpec.name must not be empty")
+  }
+  if spec.local_experts < 1 || spec.local_experts > 256 {
+    return Err("MoeAlignSpec.local_experts (${spec.local_experts}) must be in [1, 256]")
+  }
+  if spec.top_k < 1 || spec.top_k > 16 {
+    return Err("MoeAlignSpec.top_k (${spec.top_k}) must be in [1, 16]")
+  }
+  if not is_pow2(spec.block_size) || spec.block_size < 1 || spec.block_size > 128 {
+    return Err("MoeAlignSpec.block_size (${spec.block_size}) must be a power of two in [1, 128]")
+  }
+  Ok(())
+}
+
+## Validate `MoeGgemmSpec` fail-closed before recording Tile IR.
+pub fn validate_moe_ggemm_spec(spec: MoeGgemmSpec) -> Result[Unit, String] = {
+  if spec.name == "" {
+    return Err("MoeGgemmSpec.name must not be empty")
+  }
+  if spec.hidden <= 0 || spec.moe_inter <= 0 {
+    return Err("MoeGgemmSpec hidden/moe_inter must be positive")
+  }
+  if not (is_pow2(spec.tm) && is_pow2(spec.tn) && is_pow2(spec.tk))
+    || spec.tm < 16 || spec.tm > 64 || spec.tn < 16 || spec.tn > 128 || spec.tk < 16 || spec.tk > 128 {
+    return Err("MoeGgemmSpec tile (${spec.tm}x${spec.tn}x${spec.tk}) out of supported range")
+  }
+  Ok(())
+}
+
+## Validate `MoeDecodeSpec` fail-closed before recording Tile IR.
+pub fn validate_moe_decode_spec(spec: MoeDecodeSpec) -> Result[Unit, String] = {
+  if spec.name == "" {
+    return Err("MoeDecodeSpec.name must not be empty")
+  }
+  if spec.hidden <= 0 || spec.hidden % 4 != 0 {
+    return Err("MoeDecodeSpec.hidden (${spec.hidden}) must be positive and divisible by 4")
+  }
+  if spec.moe_inter <= 0 || spec.moe_inter % 2 != 0 {
+    return Err("MoeDecodeSpec.moe_inter (${spec.moe_inter}) must be positive and even")
+  }
+  if not is_pow2(spec.bk) || spec.bk < 32 || spec.bk > 256 {
+    return Err("MoeDecodeSpec.bk (${spec.bk}) must be a power of two in [32, 256]")
+  }
+  if spec.hidden % spec.bk != 0 && spec.moe_inter % spec.bk != 0 {
+    return Err("MoeDecodeSpec.bk (${spec.bk}) must divide hidden or moe_inter")
+  }
+  if spec.block_size <= 0 {
+    return Err("MoeDecodeSpec.block_size (${spec.block_size}) must be positive")
+  }
+  Ok(())
+}
+
+## Validate `MoeCombineSpec` fail-closed before recording Tile IR.
+pub fn validate_moe_combine_spec(spec: MoeCombineSpec) -> Result[Unit, String] = {
+  if spec.name == "" {
+    return Err("MoeCombineSpec.name must not be empty")
+  }
+  if spec.hidden <= 0 {
+    return Err("MoeCombineSpec.hidden (${spec.hidden}) must be positive")
+  }
+  if spec.top_k != 1 && spec.top_k != 2 && spec.top_k != 4 && spec.top_k != 8 {
+    return Err("MoeCombineSpec.top_k (${spec.top_k}) must be in {1, 2, 4, 8}")
+  }
+  if not is_pow2(spec.bn) || spec.bn < 16 || spec.bn > 512 {
+    return Err("MoeCombineSpec.bn (${spec.bn}) must be a power of two in [16, 512]")
+  }
+  Ok(())
+}
+
+## Tight upper bound on active M-tiles for static buffer allocation and CUDA Graph
+## launch grids: at most `min(T * K, local_experts)` active experts, each adding
+## up to `block_size - 1` padding rows.
+pub fn moe_max_tiles(num_tokens: Int, top_k: Int, local_experts: Int, block_size: Int) -> Int = {
+  if num_tokens <= 0 || top_k <= 0 || local_experts <= 0 || block_size <= 0 {
+    0
+  } else {
+    let total = num_tokens * top_k
+    let active_max = if total < local_experts { total } else { local_experts }
+    (total + active_max * (block_size - 1)) / block_size
+  }
+}
+
+## Record BF16 Top-K Softmax Routing kernel (`[T, E]` BF16 -> `topk_ids [T, K]` I32,
+## `topk_weights [T, K]` F32). Launch with `gx = T`.
+pub fn record_moe_route(spec: MoeRouteSpec) -> Result[OpSpec, String] = {
+  validate_moe_route_spec(spec)?
+  let e_cnt = spec.experts
+  let e_pad = route_pad_width(e_cnt)
+  let top_k = spec.top_k
+  let renorm = spec.norm_topk_prob
+  let (prog, _e) = with_arg(kernel_builder(spec.name), "logits", In(BF16, Whole), (_kb1, logits) =>
+      with_arg(_kb1, "topk_ids", Shared(I32), (_kb2, topk_ids) =>
+          with_arg(_kb2, "topk_weights", Shared(F32), (_kb3, topk_weights) =>
+              record_entry(_kb3, () => {
+                let tok = block_id(0)
+                let row_base = broadcast(mul_i(idx_as_tile(tok), i_const(e_cnt)), [e_pad])
+                let cols = arange(e_pad)
+                let valid = lt_i(cols, i_const(e_cnt))
+                let raw = gather(logits, add_i(row_base, cols), mask = Some(valid)).to(F32)
+                let z = select(valid, raw, f_const(F32, f32(-INFINITY)))
+                let shifted = sub(z, reduce_max(z))
+                let e_exp = select(valid, exp(shifted), f_const(F32, f32(0.0)))
+                let probs = div(e_exp, reduce_sum(e_exp))
+
+                var cur: Tile[F32] = select(valid, probs, f_const(F32, f32(-INFINITY)))
+                let k_cols = arange(top_k)
+                var out_ids: Tile[I32] = broadcast(i_const(0), [top_k])
+                var out_ws: Tile[F32] = full([top_k], f32(0.0))
+                for step in range(0, top_k) {
+                  let best_v = reduce_max(cur)
+                  let is_max = eq(cur, best_v)
+                  let best_i = reduce_min(select(is_max, cols, i_const(e_cnt)))
+                  cur = select(eq_i(cols, best_i), f_const(F32, f32(-INFINITY)), cur)
+                  let at_s = eq_i(k_cols, i_const(step))
+                  out_ids = select(at_s, best_i, out_ids)
+                  out_ws = select(at_s, best_v, out_ws)
+                }
+                let final_ws = if renorm {
+                  div(out_ws, reduce_sum(out_ws))
+                } else {
+                  out_ws
+                }
+                let out_base = broadcast(mul_i(idx_as_tile(tok), i_const(top_k)), [top_k])
+                scatter(topk_ids, add_i(out_base, k_cols), out_ids)
+                scatter(topk_weights, add_i(out_base, k_cols), final_ws)
+              })
+          )
+      )
+  )
+  Ok(OpSpec { name = spec.name, prog = prog })
+}
+
+## Record Pass 1 of device-side zero-atomic `moe_align_block_size`: counts
+## assignments per local expert in `[start_expert, start_expert + local_experts)`,
+## computes exact exclusive tile start offsets via `scan_sum`, and writes
+## `expert_counts [E_local]`, `expert_tile_starts [E_local]`, and
+## `num_active_tiles [1]`. Launch with `gx = 1`.
+pub fn record_moe_align_counts(spec: MoeAlignSpec) -> Result[OpSpec, String] = {
+  validate_moe_align_spec(spec)?
+  let e_loc = spec.local_experts
+  let e_pad = route_pad_width(e_loc)
+  let bsz = spec.block_size
+  let (prog, _e) = with_arg(kernel_builder(spec.name), "topk_ids", In(I32, Whole), (_kb1, topk_ids) =>
+      with_arg(_kb1, "expert_counts", Shared(I32), (_kb2, expert_counts) =>
+          with_arg(_kb2, "expert_tile_starts", Shared(I32), (_kb3, expert_tile_starts) =>
+              with_arg(_kb3, "num_active_tiles", Shared(I32), (_kb4, num_active_tiles) =>
+                  with_arg(_kb4, "total_assign_sc", Scalar(I32), (_kb5, total_assign_sc) =>
+                      with_arg(_kb5, "start_expert_sc", Scalar(I32), (_kb6, start_expert_sc) =>
+                          record_entry(_kb6, () => {
+                            let z = idx_const(0)
+                            let total_idx = idx_of(scalar(total_assign_sc))
+                            let start_e = scalar(start_expert_sc)
+                            let e_cols = arange(e_pad)
+                            let valid_e = lt_i(e_cols, i_const(e_loc))
+                            let ones = broadcast(i_const(1), [e_pad])
+                            let zeros = broadcast(i_const(0), [e_pad])
+
+                            var counts: Tile[I32] = zeros
+                            for flat in d_range(z, total_idx) {
+                              let eid = reshape(gather(topk_ids, coord(flat, [1], 0, 1)), [])
+                              let loc_e = sub_i(eid, start_e)
+                              let hit = select(eq_i(e_cols, broadcast(loc_e, [e_pad])), ones, zeros)
+                              counts = add_i(counts, hit)
+                            }
+                            let masked_counts = select(valid_e, counts, zeros)
+                            let tiles_per_e = select(
+                              valid_e,
+                              div_i(add_i(masked_counts, broadcast(i_const(bsz - 1), [e_pad])), broadcast(i_const(bsz), [e_pad])),
+                              zeros
+                            )
+                            let incl_tiles = scan_sum(tiles_per_e, dim = 0)
+                            let excl_tiles = sub_i(incl_tiles, tiles_per_e)
+                            let total_tiles = reduce_sum(tiles_per_e, dim = 0)
+
+                            scatter(expert_counts, e_cols, masked_counts, mask = Some(valid_e))
+                            scatter(expert_tile_starts, e_cols, excl_tiles, mask = Some(valid_e))
+                            scatter(num_active_tiles, coord(z, [1], 0, 1), reshape(total_tiles, [1]))
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = spec.name, prog = prog })
+}
+
+## Record Pass 2 of device-side zero-atomic `moe_align_block_size`: launches
+## `gx = local_experts + 1` disjoint CTAs. Blocks `0..local_experts-1` each
+## scatter their owning expert's stable `(token, slot)` assignments into
+## `sorted_source_token_ids` (sentinel `num_tokens`), `token_slot_ids`, and
+## `tile_expert_ids`; block `local_experts` marks trailing inactive tiles `-1`
+## and non-local `token_slot_ids` entries `-1` with zero races and zero atomics.
+pub fn record_moe_align_scatter(spec: MoeAlignSpec) -> Result[OpSpec, String] = {
+  validate_moe_align_spec(spec)?
+  let e_loc = spec.local_experts
+  let top_k = spec.top_k
+  let bsz = spec.block_size
+  let (prog, _e) = with_arg(kernel_builder(spec.name), "topk_ids", In(I32, Whole), (_kb1, topk_ids) =>
+      with_arg(_kb1, "expert_counts", In(I32, Whole), (_kb2, expert_counts) =>
+          with_arg(_kb2, "expert_tile_starts", In(I32, Whole), (_kb3, expert_tile_starts) =>
+              with_arg(_kb3, "num_active_tiles", In(I32, Whole), (_kb4, num_active_tiles) =>
+                  with_arg(_kb4, "sorted_src", Shared(I32), (_kb5, sorted_src) =>
+                      with_arg(_kb5, "token_slots", Shared(I32), (_kb6, token_slots) =>
+                          with_arg(_kb6, "tile_eids", Shared(I32), (_kb7, tile_eids) =>
+                              with_arg(_kb7, "num_tokens_sc", Scalar(I32), (_kb8, num_tokens_sc) =>
+                                  with_arg(_kb8, "start_expert_sc", Scalar(I32), (_kb9, start_expert_sc) =>
+                                      with_arg(_kb9, "max_tiles_sc", Scalar(I32), (_kb10, max_tiles_sc) =>
+                                          record_entry(_kb10, () => {
+                                            let z = idx_const(0)
+                                            let bid = block_id(0)
+                                            let bid_t = idx_as_tile(bid)
+                                            let num_tok_t = scalar(num_tokens_sc)
+                                            let start_e = scalar(start_expert_sc)
+                                            let max_tiles_idx = idx_of(scalar(max_tiles_sc))
+                                            let total_assign_t = mul_i(num_tok_t, i_const(top_k))
+                                            let total_idx = idx_of(total_assign_t)
+                                            let one_v = broadcast(i_const(1), [1])
+                                            let zero_v = broadcast(i_const(0), [1])
+                                            let neg1_v = broadcast(i_const(-1), [1])
+
+                                            d_if(
+                                              lt_i(bid_t, i_const(e_loc)),
+                                              () => {
+                                                let cnt = reshape(gather(expert_counts, coord(bid, [1], 0, 1)), [])
+                                                d_if(
+                                                  gt_i(cnt, i_const(0)),
+                                                  () => {
+                                                    let t_start = reshape(gather(expert_tile_starts, coord(bid, [1], 0, 1)), [])
+                                                    let n_tiles = div_i(add_i(cnt, i_const(bsz - 1)), i_const(bsz))
+                                                    let target_e = broadcast(add_i(start_e, bid_t), [1])
+                                                    let bid_v = broadcast(bid_t, [1])
+                                                    let t_start_idx = idx_of(t_start)
+                                                    for ti in d_range(z, idx_of(n_tiles)) {
+                                                      scatter(tile_eids, coord(idx_add(t_start_idx, ti), [1], 0, 1), bid_v)
+                                                    }
+
+                                                    let base_slot = mul_i(t_start, i_const(bsz))
+                                                    var cur_slot: Tile[I32] = broadcast(base_slot, [1])
+                                                    let k_v = broadcast(i_const(top_k), [1])
+                                                    for flat in d_range(z, total_idx) {
+                                                      let flat_v = coord(flat, [1], 0, 1)
+                                                      let eid = gather(topk_ids, flat_v)
+                                                      let is_hit = eq_i(eid, target_e)
+                                                      let src_tok = div_i(flat_v, k_v)
+                                                      scatter(sorted_src, cur_slot, src_tok, mask = Some(is_hit))
+                                                      scatter(token_slots, flat_v, cur_slot, mask = Some(is_hit))
+                                                      cur_slot = add_i(cur_slot, select(is_hit, one_v, zero_v))
+                                                    }
+
+                                                    let end_slot = add_i(base_slot, mul_i(n_tiles, i_const(bsz)))
+                                                    let sent_v = broadcast(num_tok_t, [1])
+                                                    let filled_end = idx_of(reshape(cur_slot, []))
+                                                    for p in d_range(filled_end, idx_of(end_slot)) {
+                                                      scatter(sorted_src, coord(p, [1], 0, 1), sent_v)
+                                                    }
+                                                  },
+                                                  () => { () }
+                                                )
+                                              },
+                                              () => {
+                                                let active_t = reshape(gather(num_active_tiles, coord(z, [1], 0, 1)), [])
+                                                for ti in d_range(idx_of(active_t), max_tiles_idx) {
+                                                  scatter(tile_eids, coord(ti, [1], 0, 1), neg1_v)
+                                                }
+                                                let end_e = add_i(start_e, i_const(e_loc))
+                                                let start_v = broadcast(start_e, [1])
+                                                let end_v = broadcast(end_e, [1])
+                                                for flat in d_range(z, total_idx) {
+                                                  let flat_v = coord(flat, [1], 0, 1)
+                                                  let eid = gather(topk_ids, flat_v)
+                                                  let is_remote = lt_i(eid, start_v) | ge_i(eid, end_v)
+                                                  scatter(token_slots, flat_v, neg1_v, mask = Some(is_remote))
+                                                }
+                                              }
+                                            )
+                                          })
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = spec.name, prog = prog })
+}
+
+## Record Prefill Fused MoE Grouped Gate+Up+SwiGLU Tensor Core GEMM.
+## Weights `w_gate_up` are packed BF16 `[E_local, 2 * I_local, H]`.
+## Inactive tiles (`tile_expert_ids[tile_id] < 0`) exit immediately for
+## static CUDA Graph launch grids. Launch with `gx = max_tiles`, `gy = ceil(I_local / tn)`.
+pub fn record_moe_ggemm_gate_up_swiglu(spec: MoeGgemmSpec) -> Result[OpSpec, String] = {
+  validate_moe_ggemm_spec(spec)?
+  let h = spec.hidden
+  let i_loc = spec.moe_inter
+  let tm = spec.tm
+  let tn = spec.tn
+  let tk = spec.tk
+  let k_iters = ceil_div(h, tk)
+  let expert_stride = 2 * i_loc * h
+  let up_off = i_loc * h
+  let (prog, _e) = with_arg(kernel_builder(spec.name), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "w_gate_up", In(BF16, Whole), (_kb2, w_gate_up) =>
+          with_arg(_kb2, "sorted_src", In(I32, Whole), (_kb3, sorted_src) =>
+              with_arg(_kb3, "tile_eids", In(I32, Whole), (_kb4, tile_eids) =>
+                  with_arg(_kb4, "mid_sorted", Shared(BF16), (_kb5, mid_sorted) =>
+                      with_arg(_kb5, "num_tokens_sc", Scalar(I32), (_kb6, num_tokens_sc) =>
+                          with_arg(_kb6, "m_padded_sc", Scalar(I32), (_kb7, m_padded_sc) =>
+                              record_entry(_kb7, () => {
+                                let z = idx_const(0)
+                                let tile_id = block_id(0)
+                                let n_blk = block_id(1)
+                                let eid = reshape(gather(tile_eids, coord(tile_id, [1], 0, 1)), [])
+                                d_if(
+                                  ge_i(eid, i_const(0)),
+                                  () => {
+                                    let tok_rows = gather(sorted_src, coord(tile_at(tile_id, tm), [tm], 0, 1))
+                                    let t_idx = idx_of(scalar(num_tokens_sc))
+                                    let m_pad_idx = idx_of(scalar(m_padded_sc))
+                                    let x_view = gather_scatter_view(
+                                      tensor_view_dyn(x, z, [Dyn(t_idx), Fixed(h)], [Fixed(h), Fixed(1)]),
+                                      [tm, tk],
+                                      0,
+                                      PadZero
+                                    )
+                                    let e_base = idx_mul(idx_of(eid), idx_const(expert_stride))
+                                    let pv_g = partition_view(
+                                      tensor_view(w_gate_up, e_base, [i_loc, h], [h, 1]),
+                                      [tn, tk],
+                                      [0, 1],
+                                      PadZero
+                                    )
+                                    let pv_u = partition_view(
+                                      tensor_view(w_gate_up, idx_add(e_base, idx_const(up_off)), [i_loc, h], [h, 1]),
+                                      [tn, tk],
+                                      [0, 1],
+                                      PadZero
+                                    )
+                                    var acc_g: Tile[F32] = full([tm, tn], f32(0.0))
+                                    var acc_u: Tile[F32] = full([tm, tn], f32(0.0))
+                                    for kb in d_range(z, idx_const(k_iters)) {
+                                      let ta = load_gather(x_view, [Rows(tok_rows), At(tile_at(kb, tk))])
+                                      let tw_g = load_view(pv_g, [n_blk, kb])
+                                      let tw_u = load_view(pv_u, [n_blk, kb])
+                                      acc_g = mma(ta, transpose(tw_g), acc_g)
+                                      acc_u = mma(ta, transpose(tw_u), acc_u)
+                                    }
+                                    let silu = div(acc_g, f_const(F32, f32(1.0)) + exp(-acc_g))
+                                    let out_bf16 = (silu * acc_u).to(BF16)
+                                    let pv_m = partition_view(
+                                      tensor_view_dyn(mid_sorted, z, [Dyn(m_pad_idx), Fixed(i_loc)], [Fixed(i_loc), Fixed(1)]),
+                                      [tm, tn],
+                                      [0, 1],
+                                      PadZero
+                                    )
+                                    store_view(pv_m, [tile_id, n_blk], out_bf16)
+                                  },
+                                  () => { () }
+                                )
+                              })
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = spec.name, prog = prog })
+}
+
+## Record Prefill MoE Grouped Down Projection Tensor Core GEMM.
+## Weights `w_down` are BF16 `[E_local, H, I_local]`.
+## Launch with `gx = max_tiles`, `gy = ceil(H / tn)`.
+pub fn record_moe_ggemm_down(spec: MoeGgemmSpec) -> Result[OpSpec, String] = {
+  validate_moe_ggemm_spec(spec)?
+  let h = spec.hidden
+  let i_loc = spec.moe_inter
+  let tm = spec.tm
+  let tn = spec.tn
+  let tk = spec.tk
+  let k_iters = ceil_div(i_loc, tk)
+  let expert_stride = h * i_loc
+  let (prog, _e) = with_arg(kernel_builder(spec.name), "mid_sorted", In(BF16, Whole), (_kb1, mid_sorted) =>
+      with_arg(_kb1, "w_down", In(BF16, Whole), (_kb2, w_down) =>
+          with_arg(_kb2, "tile_eids", In(I32, Whole), (_kb3, tile_eids) =>
+              with_arg(_kb3, "down_sorted", Shared(BF16), (_kb4, down_sorted) =>
+                  with_arg(_kb4, "m_padded_sc", Scalar(I32), (_kb5, m_padded_sc) =>
+                      record_entry(_kb5, () => {
+                        let z = idx_const(0)
+                        let tile_id = block_id(0)
+                        let n_blk = block_id(1)
+                        let eid = reshape(gather(tile_eids, coord(tile_id, [1], 0, 1)), [])
+                        d_if(
+                          ge_i(eid, i_const(0)),
+                          () => {
+                            let m_pad_idx = idx_of(scalar(m_padded_sc))
+                            let pv_m = partition_view(
+                              tensor_view_dyn(mid_sorted, z, [Dyn(m_pad_idx), Fixed(i_loc)], [Fixed(i_loc), Fixed(1)]),
+                              [tm, tk],
+                              [0, 1],
+                              PadZero
+                            )
+                            let e_base = idx_mul(idx_of(eid), idx_const(expert_stride))
+                            let pv_w = partition_view(
+                              tensor_view(w_down, e_base, [h, i_loc], [i_loc, 1]),
+                              [tn, tk],
+                              [0, 1],
+                              PadZero
+                            )
+                            var acc: Tile[F32] = full([tm, tn], f32(0.0))
+                            for kb in d_range(z, idx_const(k_iters)) {
+                              let ta = load_view(pv_m, [tile_id, kb])
+                              let tw = load_view(pv_w, [n_blk, kb])
+                              acc = mma(ta, transpose(tw), acc)
+                            }
+                            let pv_o = partition_view(
+                              tensor_view_dyn(down_sorted, z, [Dyn(m_pad_idx), Fixed(h)], [Fixed(h), Fixed(1)]),
+                              [tm, tn],
+                              [0, 1],
+                              PadZero
+                            )
+                            store_view(pv_o, [tile_id, n_blk], acc.to(BF16))
+                          },
+                          () => { () }
+                        )
+                      })
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = spec.name, prog = prog })
+}
+
+## Record Decode (`T=1`) 2-row fused MoE Gate+Up+SwiGLU Grouped GEMV over
+## `tile_expert_ids` and `sorted_source_token_ids`.
+## Launch with `gx = I_local / 2`, `gy = max_tiles`.
+pub fn record_moe_decode_gate_up_swiglu(spec: MoeDecodeSpec) -> Result[OpSpec, String] = {
+  validate_moe_decode_spec(spec)?
+  let h = spec.hidden
+  let i_loc = spec.moe_inter
+  let bsz = spec.block_size
+  let bk = spec.bk
+  if h % bk != 0 {
+    return Err("record_moe_decode_gate_up_swiglu: hidden (${h}) must be divisible by bk (${bk})")
+  }
+  let k_tiles = h / bk
+  let expert_stride = 2 * i_loc * h
+  let (prog, _e) = with_arg(kernel_builder(spec.name), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "w_gate_up", In(BF16, Whole), (_kb2, w_gate_up) =>
+          with_arg(_kb2, "sorted_src", In(I32, Whole), (_kb3, sorted_src) =>
+              with_arg(_kb3, "tile_eids", In(I32, Whole), (_kb4, tile_eids) =>
+                  with_arg(_kb4, "mid_sorted", Shared(BF16), (_kb5, mid_sorted) =>
+                      record_entry(_kb5, () => {
+                        let z = idx_const(0)
+                        let tile_id = block_id(1)
+                        let eid = reshape(gather(tile_eids, coord(tile_id, [1], 0, 1)), [])
+                        d_if(
+                          ge_i(eid, i_const(0)),
+                          () => {
+                            let slot_idx = tile_at(tile_id, bsz)
+                            let src_tok = reshape(gather(sorted_src, coord(slot_idx, [1], 0, 1)), [])
+                            let x_row_base = broadcast(mul_i(src_tok, i_const(h)), [bk])
+                            let e_base = mul_i(eid, i_const(expert_stride))
+                            let r0 = tile_at(block_id(0), 2)
+                            let r0_t = idx_as_tile(r0)
+                            let r1_t = add_i(r0_t, i_const(1))
+
+                            let bg0 = broadcast(add_i(e_base, mul_i(r0_t, i_const(h))), [bk])
+                            let bg1 = broadcast(add_i(e_base, mul_i(r1_t, i_const(h))), [bk])
+                            let bu0 = broadcast(add_i(e_base, mul_i(add_i(r0_t, i_const(i_loc)), i_const(h))), [bk])
+                            let bu1 = broadcast(add_i(e_base, mul_i(add_i(r1_t, i_const(i_loc)), i_const(h))), [bk])
+
+                            var g0: Tile[F32] = full([bk], f32(0.0))
+                            var g1: Tile[F32] = full([bk], f32(0.0))
+                            var u0: Tile[F32] = full([bk], f32(0.0))
+                            var u1: Tile[F32] = full([bk], f32(0.0))
+                            for k in d_range(z, idx_const(k_tiles)) {
+                              let kc = coord(tile_at(k, bk), [bk], 0, 1)
+                              let xv = gather(x, add_i(x_row_base, kc)).to(F32)
+                              g0 = g0 + xv * gather(w_gate_up, add_i(bg0, kc)).to(F32)
+                              g1 = g1 + xv * gather(w_gate_up, add_i(bg1, kc)).to(F32)
+                              u0 = u0 + xv * gather(w_gate_up, add_i(bu0, kc)).to(F32)
+                              u1 = u1 + xv * gather(w_gate_up, add_i(bu1, kc)).to(F32)
+                            }
+                            let sg0 = reduce_sum(g0, dim = 0)
+                            let sg1 = reduce_sum(g1, dim = 0)
+                            let su0 = reduce_sum(u0, dim = 0)
+                            let su1 = reduce_sum(u1, dim = 0)
+                            let y0 = div(sg0, f_const(F32, f32(1.0)) + exp(-sg0)) * su0
+                            let y1 = div(sg1, f_const(F32, f32(1.0)) + exp(-sg1)) * su1
+
+                            let out_row = mul_i(idx_as_tile(slot_idx), i_const(i_loc))
+                            scatter(mid_sorted, broadcast(add_i(out_row, r0_t), [1]), reshape(y0, [1]).to(BF16))
+                            scatter(mid_sorted, broadcast(add_i(out_row, r1_t), [1]), reshape(y1, [1]).to(BF16))
+                          },
+                          () => { () }
+                        )
+                      })
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = spec.name, prog = prog })
+}
+
+## Record Decode (`T=1`) 4-row coalesced MoE Down Projection Grouped GEMV over
+## `tile_expert_ids`. Launch with `gx = H / 4`, `gy = max_tiles`.
+pub fn record_moe_decode_down(spec: MoeDecodeSpec) -> Result[OpSpec, String] = {
+  validate_moe_decode_spec(spec)?
+  let h = spec.hidden
+  let i_loc = spec.moe_inter
+  let bsz = spec.block_size
+  let bk = spec.bk
+  if i_loc % bk != 0 {
+    return Err("record_moe_decode_down: moe_inter (${i_loc}) must be divisible by bk (${bk})")
+  }
+  let k_tiles = i_loc / bk
+  let expert_stride = h * i_loc
+  let (prog, _e) = with_arg(kernel_builder(spec.name), "mid_sorted", In(BF16, Whole), (_kb1, mid_sorted) =>
+      with_arg(_kb1, "w_down", In(BF16, Whole), (_kb2, w_down) =>
+          with_arg(_kb2, "tile_eids", In(I32, Whole), (_kb3, tile_eids) =>
+              with_arg(_kb3, "down_sorted", Shared(BF16), (_kb4, down_sorted) =>
+                  record_entry(_kb4, () => {
+                    let z = idx_const(0)
+                    let tile_id = block_id(1)
+                    let eid = reshape(gather(tile_eids, coord(tile_id, [1], 0, 1)), [])
+                    d_if(
+                      ge_i(eid, i_const(0)),
+                      () => {
+                        let slot_idx = tile_at(tile_id, bsz)
+                        let mid_base = broadcast(mul_i(idx_as_tile(slot_idx), i_const(i_loc)), [bk])
+                        let e_base = mul_i(eid, i_const(expert_stride))
+
+                        let r0 = tile_at(block_id(0), 4)
+                        let r0_t = idx_as_tile(r0)
+                        let r1_t = add_i(r0_t, i_const(1))
+                        let r2_t = add_i(r0_t, i_const(2))
+                        let r3_t = add_i(r0_t, i_const(3))
+
+                        let b0 = broadcast(add_i(e_base, mul_i(r0_t, i_const(i_loc))), [bk])
+                        let b1 = broadcast(add_i(e_base, mul_i(r1_t, i_const(i_loc))), [bk])
+                        let b2 = broadcast(add_i(e_base, mul_i(r2_t, i_const(i_loc))), [bk])
+                        let b3 = broadcast(add_i(e_base, mul_i(r3_t, i_const(i_loc))), [bk])
+
+                        var a0: Tile[F32] = full([bk], f32(0.0))
+                        var a1: Tile[F32] = full([bk], f32(0.0))
+                        var a2: Tile[F32] = full([bk], f32(0.0))
+                        var a3: Tile[F32] = full([bk], f32(0.0))
+                        for k in d_range(z, idx_const(k_tiles)) {
+                          let kc = coord(tile_at(k, bk), [bk], 0, 1)
+                          let mv = gather(mid_sorted, add_i(mid_base, kc)).to(F32)
+                          a0 = a0 + mv * gather(w_down, add_i(b0, kc)).to(F32)
+                          a1 = a1 + mv * gather(w_down, add_i(b1, kc)).to(F32)
+                          a2 = a2 + mv * gather(w_down, add_i(b2, kc)).to(F32)
+                          a3 = a3 + mv * gather(w_down, add_i(b3, kc)).to(F32)
+                        }
+
+                        let out_row = mul_i(idx_as_tile(slot_idx), i_const(h))
+                        scatter(down_sorted, broadcast(add_i(out_row, r0_t), [1]), reshape(reduce_sum(a0, dim = 0), [1]).to(BF16))
+                        scatter(down_sorted, broadcast(add_i(out_row, r1_t), [1]), reshape(reduce_sum(a1, dim = 0), [1]).to(BF16))
+                        scatter(down_sorted, broadcast(add_i(out_row, r2_t), [1]), reshape(reduce_sum(a2, dim = 0), [1]).to(BF16))
+                        scatter(down_sorted, broadcast(add_i(out_row, r3_t), [1]), reshape(reduce_sum(a3, dim = 0), [1]).to(BF16))
+                      },
+                      () => { () }
+                    )
+                  })
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = spec.name, prog = prog })
+}
+
+## Record Weighted Combine kernel (`down_sorted [m_padded, H]` BF16 +
+## `token_slot_ids [T, K]` I32 + `topk_weights [T, K]` F32 -> `y [T, H]` BF16).
+## Negative slot entries (`slot < 0`, used by EP for experts owned by peer ranks)
+## contribute exact `0.0` so each rank produces its exact partial sum without
+## branches or atomics. Launch with `gx = ceil(H / bn)`, `gy = T`.
+pub fn record_moe_combine(spec: MoeCombineSpec) -> Result[OpSpec, String] = {
+  validate_moe_combine_spec(spec)?
+  let h = spec.hidden
+  let top_k = spec.top_k
+  let bn = spec.bn
+  let (prog, _e) = with_arg(kernel_builder(spec.name), "down_sorted", In(BF16, Whole), (_kb1, down_sorted) =>
+      with_arg(_kb1, "token_slots", In(I32, Whole), (_kb2, token_slots) =>
+          with_arg(_kb2, "topk_weights", In(F32, Whole), (_kb3, topk_weights) =>
+              with_arg(_kb3, "y", Shared(BF16), (_kb4, y) =>
+                  with_arg(_kb4, "num_tokens_sc", Scalar(I32), (_kb5, num_tokens_sc) =>
+                      with_arg(_kb5, "m_padded_sc", Scalar(I32), (_kb6, m_padded_sc) =>
+                          record_entry(_kb6, () => {
+                            let z = idx_const(0)
+                            let col_blk = block_id(0)
+                            let tok = block_id(1)
+                            let t_idx = idx_of(scalar(num_tokens_sc))
+                            let m_pad_idx = idx_of(scalar(m_padded_sc))
+                            let pv = partition_view(
+                              tensor_view_dyn(down_sorted, z, [Dyn(m_pad_idx), Fixed(h)], [Fixed(h), Fixed(1)]),
+                              [1, bn],
+                              [0, 1],
+                              PadZero
+                            )
+                            let tok_base = tile_at(tok, top_k)
+                            var acc: Tile[F32] = full([1, bn], f32(0.0))
+                            for step in d_range(z, idx_const(top_k)) {
+                              let flat = idx_add(tok_base, step)
+                              let slot = reshape(gather(token_slots, coord(flat, [1], 0, 1)), [])
+                              let wt = reshape(gather(topk_weights, coord(flat, [1], 0, 1)), [])
+                              let is_local = ge_i(slot, i_const(0))
+                              let safe_slot = select(is_local, slot, i_const(0))
+                              let eff_wt = select(is_local, wt, f_const(F32, f32(0.0)))
+                              let v = load_view(pv, [idx_of(safe_slot), col_blk]).to(F32)
+                              acc = fma(v, broadcast(eff_wt, [1, bn]), acc)
+                            }
+                            let pv_y = partition_view(
+                              tensor_view_dyn(y, z, [Dyn(t_idx), Fixed(h)], [Fixed(h), Fixed(1)]),
+                              [1, bn],
+                              [0, 1],
+                              PadZero
+                            )
+                            store_view(pv_y, [tok, col_blk], acc.to(BF16))
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = spec.name, prog = prog })
+}
+
+## Record deterministic 4-way F32 rank-ordered BF16 sum kernel for EP=4
+## All-to-All output combine (`out = ((p0 + p1) + p2) + p3`).
+## Passing rank buffers in canonical order `(0, 1, 2, 3)` makes every EP rank
+## bit-identical after combine with zero host sync. Launch with `gx = ceil(n / 256)`.
+pub fn record_moe_ep_sum4(name: String) -> Result[OpSpec, String] = {
+  if name == "" {
+    return Err("record_moe_ep_sum4: name must not be empty")
+  }
+  let tile_w = 256
+  let (prog, _e) = with_arg(kernel_builder(name), "p0", In(BF16, Whole), (_kb1, p0) =>
+      with_arg(_kb1, "p1", In(BF16, Whole), (_kb2, p1) =>
+          with_arg(_kb2, "p2", In(BF16, Whole), (_kb3, p2) =>
+              with_arg(_kb3, "p3", In(BF16, Whole), (_kb4, p3) =>
+                  with_arg(_kb4, "out", Shared(BF16), (_kb5, out) =>
+                      with_arg(_kb5, "n_sc", Scalar(I32), (_kb6, n_sc) =>
+                          record_entry(_kb6, () => {
+                            let idx = coord(tile_at(block_id(0), tile_w), [tile_w], 0, 1)
+                            let mask = lt_i(idx, broadcast(scalar(n_sc), [tile_w]))
+                            let v0 = gather(p0, idx, mask = Some(mask)).to(F32)
+                            let v1 = gather(p1, idx, mask = Some(mask)).to(F32)
+                            let v2 = gather(p2, idx, mask = Some(mask)).to(F32)
+                            let v3 = gather(p3, idx, mask = Some(mask)).to(F32)
+                            let s = ((v0 + v1) + v2) + v3
+                            scatter(out, idx, s.to(BF16), mask = Some(mask))
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record row-gather kernel packing `x[row_ids[r], 0..H)` into contiguous
+## `out[r, 0..H)` for distributed-token EP All-to-All dispatch.
+## Launch with `gx = ceil(H / 256)`, `gy = total_rows`.
+pub fn record_moe_gather_rows(name: String, hidden: Int) -> Result[OpSpec, String] = {
+  if name == "" || hidden <= 0 {
+    return Err("record_moe_gather_rows: invalid name or hidden=${hidden}")
+  }
+  let bn = 256
+  let (prog, _e) = with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "row_ids", In(I32, Whole), (_kb2, row_ids) =>
+          with_arg(_kb2, "out", Shared(BF16), (_kb3, out) =>
+              with_arg(_kb3, "src_rows_sc", Scalar(I32), (_kb4, src_rows_sc) =>
+                  with_arg(_kb4, "dst_rows_sc", Scalar(I32), (_kb5, dst_rows_sc) =>
+                      record_entry(_kb5, () => {
+                        let z = idx_const(0)
+                        let col_blk = block_id(0)
+                        let dst_row = block_id(1)
+                        let src_r = reshape(gather(row_ids, coord(dst_row, [1], 0, 1)), [])
+                        let pv_x = partition_view(
+                          tensor_view_dyn(x, z, [Dyn(idx_of(scalar(src_rows_sc))), Fixed(hidden)], [Fixed(hidden), Fixed(1)]),
+                          [1, bn],
+                          [0, 1],
+                          PadZero
+                        )
+                        let pv_o = partition_view(
+                          tensor_view_dyn(out, z, [Dyn(idx_of(scalar(dst_rows_sc))), Fixed(hidden)], [Fixed(hidden), Fixed(1)]),
+                          [1, bn],
+                          [0, 1],
+                          PadZero
+                        )
+                        let v = load_view(pv_x, [idx_of(src_r), col_blk])
+                        store_view(pv_o, [dst_row, col_blk], v)
+                      })
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record deterministic 2D slice BF16 weight initializer on GPU so 1x H200,
+## TP=4, and EP=4 populate bit-identical weight shards for full 48-layer
+## `Qwen3-30B-A3B` (61 GB) verification in milliseconds.
+## Launch with `gx = rows`, `gy = ceil(cols / 256)`.
+pub fn record_det_fill_2d_bf16(name: String) -> Result[OpSpec, String] = {
+  if name == "" {
+    return Err("record_det_fill_2d_bf16: name must not be empty")
+  }
+  let tile_w = 256
+  let (prog, _e) = with_arg(kernel_builder(name), "out", Shared(BF16), (_kb1, out) =>
+      with_arg(_kb1, "cols_sc", Scalar(I32), (_kb2, cols_sc) =>
+          with_arg(_kb2, "row_off_sc", Scalar(I32), (_kb3, row_off_sc) =>
+              with_arg(_kb3, "col_off_sc", Scalar(I32), (_kb4, col_off_sc) =>
+                  with_arg(_kb4, "full_cols_sc", Scalar(I32), (_kb5, full_cols_sc) =>
+                      with_arg(_kb5, "dst_row_off_sc", Scalar(I32), (_kb6, dst_row_off_sc) =>
+                          with_arg(_kb6, "seed_sc", Scalar(I32), (_kb7, seed_sc) =>
+                              with_arg(_kb7, "scale_sc", Scalar(F32), (_kb8, scale_sc) =>
+                                  with_arg(_kb8, "bias_sc", Scalar(F32), (_kb9, bias_sc) =>
+                                      record_entry(_kb9, () => {
+                                        let row = idx_as_tile(block_id(0))
+                                        let cols_t = scalar(cols_sc)
+                                        let c_idx = coord(tile_at(block_id(1), tile_w), [tile_w], 0, 1)
+                                        let mask = lt_i(c_idx, broadcast(cols_t, [tile_w]))
+
+                                        let g_row = add_i(row, scalar(row_off_sc))
+                                        let g_col = add_i(c_idx, broadcast(scalar(col_off_sc), [tile_w]))
+                                        let g_flat = add_i(broadcast(mul_i(g_row, scalar(full_cols_sc)), [tile_w]), g_col)
+
+                                        # Avalanche hash mixing high bits down so power-of-2 row strides never alias
+                                        let x0 = add_i(g_flat, broadcast(scalar(seed_sc), [tile_w]))
+                                        let x1 = mul_i(x0 ^ (x0 >> broadcast(i_const(16), [tile_w])), broadcast(i_const(73244475), [tile_w]))
+                                        let x2 = mul_i(x1 ^ (x1 >> broadcast(i_const(13), [tile_w])), broadcast(i_const(668265263), [tile_w]))
+                                        let x3 = x2 ^ (x2 >> broadcast(i_const(16), [tile_w]))
+                                        let bucket = x3 & broadcast(i_const(1023), [tile_w])
+                                        let centered = sub_i(bucket, broadcast(i_const(512), [tile_w]))
+                                        let unit = int_to_float(centered, F32) * f_const(F32, f32(0.001953125))
+                                        let val = fma(unit, broadcast(scalar(scale_sc), [tile_w]), broadcast(scalar(bias_sc), [tile_w]))
+
+                                        let dst_row = add_i(row, scalar(dst_row_off_sc))
+                                        let dst = add_i(broadcast(mul_i(dst_row, cols_t), [tile_w]), c_idx)
+                                        scatter(out, dst, val.to(BF16), mask = Some(mask))
+                                      })
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record deterministic 3D expert tensor slice BF16 initializer on GPU.
+## Writes `[E_local, R_local, C_local]` into packed destination rows
+## `out[e * dst_r_stride + dst_r_off + r, c]` using global coordinates
+## `(e + e_off, r + r_off, c + c_off)` inside `[E_full, R_full, C_full]`.
+## Launch with `gx = E_local * R_local`, `gy = ceil(C_local / 256)`.
+pub fn record_det_fill_3d_bf16(name: String) -> Result[OpSpec, String] = {
+  if name == "" {
+    return Err("record_det_fill_3d_bf16: name must not be empty")
+  }
+  let tile_w = 256
+  let (prog, _e) = with_arg(kernel_builder(name), "out", Shared(BF16), (_kb1, out) =>
+      with_arg(_kb1, "r_loc_sc", Scalar(I32), (_kb2, r_loc_sc) =>
+          with_arg(_kb2, "c_loc_sc", Scalar(I32), (_kb3, c_loc_sc) =>
+              with_arg(_kb3, "dst_r_stride_sc", Scalar(I32), (_kb4, dst_r_stride_sc) =>
+                  with_arg(_kb4, "dst_r_off_sc", Scalar(I32), (_kb5, dst_r_off_sc) =>
+                      with_arg(_kb5, "e_off_sc", Scalar(I32), (_kb6, e_off_sc) =>
+                          with_arg(_kb6, "r_off_sc", Scalar(I32), (_kb7, r_off_sc) =>
+                              with_arg(_kb7, "c_off_sc", Scalar(I32), (_kb8, c_off_sc) =>
+                                  with_arg(_kb8, "r_full_sc", Scalar(I32), (_kb9, r_full_sc) =>
+                                      with_arg(_kb9, "c_full_sc", Scalar(I32), (_kb10, c_full_sc) =>
+                                          with_arg(_kb10, "seed_sc", Scalar(I32), (_kb11, seed_sc) =>
+                                              with_arg(_kb11, "scale_sc", Scalar(F32), (_kb12, scale_sc) =>
+                                                  record_entry(_kb12, () => {
+                                                    let flat_r = idx_as_tile(block_id(0))
+                                                    let r_loc = scalar(r_loc_sc)
+                                                    let c_loc = scalar(c_loc_sc)
+                                                    let e_idx = div_i(flat_r, r_loc)
+                                                    let r_in_e = sub_i(flat_r, mul_i(e_idx, r_loc))
+
+                                                    let c_idx = coord(tile_at(block_id(1), tile_w), [tile_w], 0, 1)
+                                                    let mask = lt_i(c_idx, broadcast(c_loc, [tile_w]))
+
+                                                    let g_e = add_i(e_idx, scalar(e_off_sc))
+                                                    let g_r = add_i(r_in_e, scalar(r_off_sc))
+                                                    let g_c = add_i(c_idx, broadcast(scalar(c_off_sc), [tile_w]))
+                                                    let g_row = add_i(mul_i(g_e, scalar(r_full_sc)), g_r)
+                                                    let g_flat = add_i(broadcast(mul_i(g_row, scalar(c_full_sc)), [tile_w]), g_c)
+
+                                                    let x0 = add_i(g_flat, broadcast(scalar(seed_sc), [tile_w]))
+                                                    let x1 = mul_i(x0 ^ (x0 >> broadcast(i_const(16), [tile_w])), broadcast(i_const(73244475), [tile_w]))
+                                                    let x2 = mul_i(x1 ^ (x1 >> broadcast(i_const(13), [tile_w])), broadcast(i_const(668265263), [tile_w]))
+                                                    let x3 = x2 ^ (x2 >> broadcast(i_const(16), [tile_w]))
+                                                    let bucket = x3 & broadcast(i_const(1023), [tile_w])
+                                                    let centered = sub_i(bucket, broadcast(i_const(512), [tile_w]))
+                                                    let val = (int_to_float(centered, F32) * f_const(F32, f32(0.001953125))) * broadcast(scalar(scale_sc), [tile_w])
+
+                                                    let dst_row = add_i(add_i(mul_i(e_idx, scalar(dst_r_stride_sc)), scalar(dst_r_off_sc)), r_in_e)
+                                                    let dst = add_i(broadcast(mul_i(dst_row, c_loc), [tile_w]), c_idx)
+                                                    scatter(out, dst, val.to(BF16), mask = Some(mask))
+                                                  })
+                                              )
+                                          )
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+test "tileops/moe records all sparse MoE kernels deterministically and validates domain guards" {
+  assert moe_max_tiles(1, 8, 128, 16) == 8
+  assert moe_max_tiles(1, 8, 32, 16) == 8
+  assert moe_max_tiles(32, 8, 128, 16) == 136
+  assert moe_max_tiles(128, 8, 128, 16) == 184
+
+  let ops = [
+    match record_moe_route(MoeRouteSpec { name = "r", experts = 128, top_k = 8, norm_topk_prob = true }) { Ok(o) -> o, Err(e) -> panic(e) },
+    match record_moe_align_counts(MoeAlignSpec { name = "ac", local_experts = 128, top_k = 8, block_size = 16 }) { Ok(o) -> o, Err(e) -> panic(e) },
+    match record_moe_align_scatter(MoeAlignSpec { name = "as", local_experts = 128, top_k = 8, block_size = 16 }) { Ok(o) -> o, Err(e) -> panic(e) },
+    match record_moe_ggemm_gate_up_swiglu(MoeGgemmSpec { name = "gu", hidden = 2048, moe_inter = 768, tm = 16, tn = 64, tk = 64 }) { Ok(o) -> o, Err(e) -> panic(e) },
+    match record_moe_ggemm_down(MoeGgemmSpec { name = "dn", hidden = 2048, moe_inter = 768, tm = 16, tn = 64, tk = 64 }) { Ok(o) -> o, Err(e) -> panic(e) },
+    match record_moe_decode_gate_up_swiglu(MoeDecodeSpec { name = "dgu", hidden = 2048, moe_inter = 768, block_size = 16, bk = 128 }) { Ok(o) -> o, Err(e) -> panic(e) },
+    match record_moe_decode_down(MoeDecodeSpec { name = "ddn", hidden = 2048, moe_inter = 768, block_size = 16, bk = 64 }) { Ok(o) -> o, Err(e) -> panic(e) },
+    match record_moe_combine(MoeCombineSpec { name = "cb", hidden = 2048, top_k = 8, bn = 256 }) { Ok(o) -> o, Err(e) -> panic(e) },
+    match record_moe_ep_sum4("ep4") { Ok(o) -> o, Err(e) -> panic(e) },
+    match record_moe_gather_rows("gr", 2048) { Ok(o) -> o, Err(e) -> panic(e) },
+    match record_det_fill_2d_bf16("df") { Ok(o) -> o, Err(e) -> panic(e) },
+    match record_det_fill_3d_bf16("df3") { Ok(o) -> o, Err(e) -> panic(e) },
+  ]
+  for op in ops {
+    let bc1 = bytecode.encode(op.prog)
+    let bc2 = bytecode.encode(op.prog)
+    assert len(bc1) > 64 && bc1 == bc2
+    assert len(op_cache_key(op, "sm_90")) == 64
+  }
+
+  # EP=4 (32 local experts) produces distinct cache key from 1x (128 experts)
+  let k128 = match record_moe_align_counts(MoeAlignSpec { name = "ac", local_experts = 128, top_k = 8, block_size = 16 }) {
+    Ok(o) -> op_cache_key(o, "sm_90")
+    Err(e) -> panic(e)
+  }
+  let k32 = match record_moe_align_counts(MoeAlignSpec { name = "ac", local_experts = 32, top_k = 8, block_size = 16 }) {
+    Ok(o) -> op_cache_key(o, "sm_90")
+    Err(e) -> panic(e)
+  }
+  assert k128 != k32
+
+  # Negative controls
+  match record_moe_route(MoeRouteSpec { name = "bad", experts = 128, top_k = 3, norm_topk_prob = true }) {
+    Err(_) -> ()
+    Ok(_) -> { assert false }
+  }
+  match record_moe_align_counts(MoeAlignSpec { name = "bad", local_experts = 0, top_k = 8, block_size = 16 }) {
+    Err(_) -> ()
+    Ok(_) -> { assert false }
+  }
+  match record_moe_decode_down(MoeDecodeSpec { name = "bad", hidden = 2048, moe_inter = 192, block_size = 16, bk = 128 }) {
+    Err(_) -> ()
+    Ok(_) -> { assert false }
+  }
+}
