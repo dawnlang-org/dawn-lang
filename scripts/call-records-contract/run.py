@@ -197,16 +197,16 @@ def match_close(src, open_at):
 
 def sample_main(path):
     """A Playground sample whose main now prints the call table of the program
-    it traces instead of running it: everything before the `traceN(..)` call
-    in main is kept (the cells it names), everything after is dropped."""
+    it traces instead of running it: everything before the KBuild recording
+    statement in main is kept (the cells it names), everything after is dropped."""
     src = path.read_text(encoding="utf-8")
     src = sub_once(src, "pub fn main() -> Unit !io = {", "pub fn main_orig() -> Unit !io = {", "%s main" % path.name)
-    m = re.search(r"(?m)^  let \(prog, _\w+\) = trace\d\(", src)
+    m = re.search(r"(?m)^  let \(prog, _\w+\) = (?:with_arg|record_entry)\(", src)
     if not m:
-        fail("%s: no `let (prog, _) = traceN(` in main" % path.name)
+        fail("%s: no `let (prog, _) = with_arg(` or `record_entry(` in main" % path.name)
     body_start = src.index("pub fn main_orig() -> Unit !io = {") + len("pub fn main_orig() -> Unit !io = {\n")
     prefix = src[body_start:m.start()]
-    stmt = src[m.start():match_close(src, src.index("(", m.start() + len("  let (prog, _e) = trace") - 1)) + 1]
+    stmt = src[m.start():match_close(src, m.end() - 1) + 1]
     return src + "\npub fn main() -> Unit !io = {\n" + prefix + stmt + "\n  println(\"@@kernel " + path.stem + "\")\n" \
         "  println(match prog.producer {\n    Some(s) -> s\n    None -> \"NOROWS\"\n  })\n}\n"
 

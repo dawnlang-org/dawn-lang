@@ -583,7 +583,7 @@ check "run: a program that does not import tileir is still the single file it wa
   '{"code":"pub fn main() -> Unit !io = println(nope)"}' \
   'not d["ok"] and d["phase"]=="compile" and "prog.dawn" in d["output"] and "src/main.dawn" not in d["output"]'
 ccheck "compile: the C text of a tileir program is its own module's, no gap, its calls placed in it" "$CASES/tile.dawn" c \
-  "$SOUND"' and d["target"]=="c" and d["cached"] is False and d["pane"]["kind"]=="c" and d["calls_total"]>=4 and d["pane"]["total"]>1000 and d["pane"]["shown"]<200 and any("main__vadd" in l for l in d["pane"]["text"])'
+  "$SOUND"' and d["target"]=="c" and d["cached"] is False and d["pane"]["kind"]=="c" and d["calls_total"]>=4 and d["pane"]["total"]>1000 and d["pane"]["shown"]<400 and any("main__vadd" in l for l in d["pane"]["text"])'
 ccheck "compile: and so is its JVM listing" "$CASES/tile.dawn" jvm \
   "$SOUND"' and d["target"]=="jvm" and d["pane"]["kind"]=="jvm" and d["cached"] is False and d["calls_total"]>=4 and any("invokestatic" in l for l in d["pane"]["text"])'
 # Its kernel is written with operators on tiles (`a * b` is a call of `Mul`'s
@@ -592,11 +592,11 @@ ccheck "compile: and so is its JVM listing" "$CASES/tile.dawn" jvm \
 # C text is read with every line outside the program's own functions empty, so
 # its line count is still the whole text's (docs/playground-compile-design.md K8).
 # The starter's `main` interprets the kernel and checks it against plain attention,
-# which adds calls of its own to the table (96 in all, including the factory,
-# BF16 numeric policy, tail-score mask, tolerance guards and literal tiles),
+# which adds calls of its own to the table (102 in all, including the KBuild
+# factory, BF16 numeric policy, tail-score mask, tolerance guards and literal tiles),
 # so the operator count is a floor: the kernel's seven are there, and no gap.
 ccheck "compile: the flash attention starter's C text pairs its operators, no gap" "$CASES/tile_attn.dawn" c \
-  "$SOUND"' and d["pane"]["kind"]=="c" and d["calls_total"]==96 and sum(c["name"] in ("mul","sub","add","div") for c in d["calls"])>=7 and any(c["name"]=="from_float" for c in d["calls"]) and any(c["name"]=="fa_tail_scores" for c in d["calls"]) and any(c["name"]=="select" for c in d["calls"]) and d["pane"]["total"]>80000 and d["pane"]["shown"]>100 and any("main__flash_1attn" in l for l in d["pane"]["text"])'
+  "$SOUND"' and d["pane"]["kind"]=="c" and d["calls_total"]==102 and sum(c["name"] in ("mul","sub","add","div") for c in d["calls"])>=7 and any(c["name"]=="from_float" for c in d["calls"]) and any(c["name"]=="fa_tail_scores" for c in d["calls"]) and any(c["name"]=="select" for c in d["calls"]) and d["pane"]["total"]>80000 and d["pane"]["shown"]>100 and any("main__flash_1attn" in l for l in d["pane"]["text"])'
 ccheck "compile: the JVM listing of it pairs the same calls" "$CASES/tile_attn.dawn" jvm \
   "$SOUND"' and d["pane"]["kind"]=="jvm" and d["cached"] is False and d["calls"]==prev["calls"]'
 ccheck "compile: a dependency the visitor supplies is not honoured by the C view either" "$CASES/tile_smuggle.dawn" c \
