@@ -64,7 +64,7 @@ use tileops/args.{buf_arg, i32_arg, f32_arg, ceil_div}
 use tileops/linear.{Prefill, Decode4Row, LinearSpec, record_linear}
 use tileops/quant_linear.{build_m5c_quant_catalog}
 use tileops/registry.{OpSpec, compile_catalog}
-use runtime/tp.{tp_single}
+use runtime/tp.{TpContext, tp_single}
 use runtime/weights.{
   WeightSource,
   open_weight_source,
@@ -79,15 +79,21 @@ use runtime/state.{
   free_decode_state,
   write_prompt_tokens,
   read_out_token,
+  write_decode_slots,
+  read_decode_slot,
+  read_gen_history,
 }
 use runtime/graph.{
+  CapturedGraph,
+  GraphRunMetrics,
+  is_eos_token,
+  build_graph_metrics,
   capture_step_graph,
   destroy_captured_graph,
-  replay_graph_streaming,
-  replay_graph_batched,
 }
-use runtime/runner.{run_lm_prefill, capture_lm_decode_graph}
+use runtime/runner.{capture_lm_decode_graph}
 use models/causal_lm.{
+  CausalLM,
   parse_model_config,
   validate_tp,
   op_specs,
@@ -96,8 +102,10 @@ use models/causal_lm.{
   free_weights as free_lm_weights,
   alloc_scratch,
   free_scratch,
+  emit_prefill,
 }
 use models/qwen2.{Qwen2Model, Qwen2Scratch}
+use models/llama3.{Llama3Model, Llama3LayerWeights, Llama3Weights, Llama3Scratch}
 
 ## Unified GPU linear projection weight supporting BF16, FP8 Blockwise (N12),
 ## and canonical W4A16 (N16) with optional BF16 bias.
@@ -710,6 +718,41 @@ fn append_epilogue_args(
   out ++ tail_args
 }
 
+## Dispatch `Y = X_fp8 @ W^T (+ bias) (+ residual)` using pre-quantized
+## `(scratch.a_fp8, scratch.a_scales)` produced by a fused upstream norm or
+## SwiGLU kernel, eliminating the standalone `op_m5c_bf16_to_fp8_1x128` launch.
+pub fn emit_fp8_prequantized(
+  w: LinearWeight,
+  y: DeviceBuffer[BF16],
+  residual: Option[DeviceBuffer[BF16]],
+  scratch: QuantLinearScratch,
+  num_tokens: Int
+) -> Result[Unit, ForeignError] !Gpu =
+  match w {
+    Fp8Blockwise(wb, sb, bias, n, k, _bm, _bk, _) -> {
+      if num_tokens <= 0 || num_tokens > scratch.max_tokens || k > scratch.max_k {
+        return Err(qw_fe("emit_fp8_prequantized.dim", "invalid T=${num_tokens} or K=${k} for scratch"))
+      }
+      let has_b = match bias { Some(_) -> true, None -> false }
+      let has_r = match residual { Some(_) -> true, None -> false }
+      let sfx = epilogue_suffix(has_b, has_r)
+      let args = append_epilogue_args(
+        [buf_arg(scratch.a_fp8), buf_arg(scratch.a_scales), buf_arg(wb), buf_arg(sb)],
+        bias,
+        residual,
+        [buf_arg(y), i32_arg(num_tokens), i32_arg(n), i32_arg(k)]
+      )
+      if num_tokens == 1 && n < 2048 && n % 16 == 0 {
+        gpu.launch("op_m5c_fp8_decode16" ++ sfx, n / 16, args, gy = 1)
+      } else if num_tokens <= 64 {
+        gpu.launch("op_m5c_fp8_gemm_64x64" ++ sfx, ceil_div(n, 64), args, gy = ceil_div(num_tokens, 64))
+      } else {
+        gpu.launch("op_m5c_fp8_gemm_128x64" ++ sfx, ceil_div(n, 64), args, gy = ceil_div(num_tokens, 128))
+      }
+    }
+    _ -> Err(qw_fe("emit_fp8_prequantized.type", "expected LinearWeight::Fp8Blockwise"))
+  }
+
 ## Dispatch `Y = X @ W^T (+ bias) (+ residual)` across `Bf16`, `Fp8Blockwise`,
 ## and `W4A16` weights using the compiled M5-c kernel catalog.
 pub fn emit_linear(
@@ -757,8 +800,8 @@ pub fn emit_linear(
         residual,
         [buf_arg(y), i32_arg(num_tokens), i32_arg(n), i32_arg(k)]
       )
-      if num_tokens == 1 {
-        gpu.launch("op_m5c_fp8_decode4" ++ sfx, ceil_div(n, 4), args, gy = 1)
+      if num_tokens == 1 && n < 2048 && n % 16 == 0 {
+        gpu.launch("op_m5c_fp8_decode16" ++ sfx, n / 16, args, gy = 1)
       } else if num_tokens <= 64 {
         gpu.launch("op_m5c_fp8_gemm_64x64" ++ sfx, ceil_div(n, 64), args, gy = ceil_div(num_tokens, 64))
       } else {
@@ -1973,6 +2016,105 @@ pub fn emit_quant_qwen2_decode_state(
   gpu.launch("op_argmax_final_state", 1, [buf_arg(st.part_vals), buf_arg(st.part_idxs), buf_arg(st.state_buf), buf_arg(st.gen_history), i32_arg(st.n_argmax_parts)])
 }
 
+## Emit one full 24-layer fused FP8 Qwen2 Prefill pass using fused
+## `op_m5c_rmsnorm_to_fp8_1x128`, `op_m5c_res_rmsnorm_to_fp8_1x128`, and
+## `op_m5c_swiglu_to_fp8_1x128` to eliminate 72 standalone activation quant launches.
+pub fn emit_quant_qwen2_fp8_fused_prefill(
+  cfg: ModelConfig,
+  w: QuantQwen2Weights,
+  sc: Qwen2Scratch,
+  qsc: QuantLinearScratch,
+  kv: KvCachePool,
+  st: DecodeState,
+  seq_len: Int
+) -> Result[Unit, ForeignError] !Gpu = {
+  let h = cfg.hidden_size
+  let hq = cfg.num_attention_heads
+  let hkv = cfg.num_key_value_heads
+  let ff = cfg.intermediate_size
+  let v = cfg.vocab_size
+  let eps = f32_arg(cfg.rms_norm_eps)
+  let q_blks = ceil_div(seq_len, 64)
+
+  let norm_op = if h <= 1024 { "op_m5c_rmsnorm_to_fp8_1024" } else { "op_m5c_rmsnorm_to_fp8_1x128" }
+  let res_norm_op = if h <= 1024 { "op_m5c_res_rmsnorm_to_fp8_1024" } else { "op_m5c_res_rmsnorm_to_fp8_1x128" }
+
+  gpu.launch("op_q2_embed", seq_len, [buf_arg(w.embed_tokens), buf_arg(st.token_ids), buf_arg(sc.h0), i32_arg(seq_len)], gy = h / 128)?
+  gpu.launch(norm_op, seq_len, [buf_arg(sc.h0), buf_arg(w.layers[0].input_norm), buf_arg(qsc.a_fp8), buf_arg(qsc.a_scales), i32_arg(seq_len), i32_arg(h), eps])?
+
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let lw = w.layers[l]
+    let kv_buf = kv.buffers[l]
+    emit_fp8_prequantized(lw.qkv_weight, sc.qkv_lin, None, qsc, seq_len)?
+    gpu.launch("op_q2_rope_kv", seq_len, [buf_arg(sc.qkv_lin), buf_arg(sc.cos_tbl), buf_arg(sc.sin_tbl), buf_arg(sc.q_rot), buf_arg(kv_buf), i32_arg(0)], gy = hq + hkv)?
+    gpu.launch("op_q2_attn_prefill", q_blks, [buf_arg(sc.q_rot), buf_arg(kv_buf), buf_arg(sc.attn_out), i32_arg(seq_len), i32_arg(seq_len)], gy = hq)?
+    emit_linear(lw.o_weight, sc.attn_out, sc.proj_out, None, qsc, seq_len)?
+    gpu.launch(res_norm_op, seq_len, [buf_arg(sc.proj_out), buf_arg(sc.h0), buf_arg(lw.post_norm), buf_arg(sc.h1), buf_arg(qsc.a_fp8), buf_arg(qsc.a_scales), i32_arg(seq_len), i32_arg(h), eps])?
+    emit_fp8_prequantized(lw.gate_up_weight, sc.gate_up, None, qsc, seq_len)?
+    gpu.launch("op_m5c_swiglu_to_fp8_1x128", ff / 128, [buf_arg(sc.gate_up), buf_arg(qsc.a_fp8), buf_arg(qsc.a_scales), i32_arg(seq_len), i32_arg(ff)], gy = seq_len)?
+    emit_fp8_prequantized(lw.down_weight, sc.proj_out, None, qsc, seq_len)?
+    if l + 1 < cfg.num_hidden_layers {
+      gpu.launch(res_norm_op, seq_len, [buf_arg(sc.proj_out), buf_arg(sc.h1), buf_arg(w.layers[l + 1].input_norm), buf_arg(sc.h0), buf_arg(qsc.a_fp8), buf_arg(qsc.a_scales), i32_arg(seq_len), i32_arg(h), eps])?
+    } else {
+      gpu.launch("op_q2_fused_res_rmsnorm", seq_len, [buf_arg(sc.proj_out), buf_arg(sc.h1), buf_arg(w.final_norm), buf_arg(sc.h0), buf_arg(sc.norm), eps])?
+    }
+    l = l + 1
+  }
+
+  gpu.launch("op_lm_head", v / 4, [buf_arg(sc.norm), buf_arg(w.embed_tokens), buf_arg(st.logits_full), i32_arg(v), i32_arg(h), i32_arg(seq_len - 1)])?
+  gpu.launch("op_argmax_part", st.n_argmax_parts, [buf_arg(st.logits_full), buf_arg(st.part_vals), buf_arg(st.part_idxs), i32_arg(v)])?
+  gpu.launch("op_argmax_final", 1, [buf_arg(st.part_vals), buf_arg(st.part_idxs), buf_arg(st.out_tok), i32_arg(st.n_argmax_parts)])
+}
+
+## Emit one zero-host-sync fused FP8 Qwen2 Decode step (`T=1`, `5 + 10 * num_layers`
+## = 245 CUDA Graph nodes vs 317 unfused, eliminating 72 launches per token).
+pub fn emit_quant_qwen2_fp8_fused_decode_state(
+  cfg: ModelConfig,
+  w: QuantQwen2Weights,
+  sc: Qwen2Scratch,
+  qsc: QuantLinearScratch,
+  kv: KvCachePool,
+  st: DecodeState
+) -> Result[Unit, ForeignError] !Gpu = {
+  let h = cfg.hidden_size
+  let hq = cfg.num_attention_heads
+  let hkv = cfg.num_key_value_heads
+  let ff = cfg.intermediate_size
+  let v = cfg.vocab_size
+  let eps = f32_arg(cfg.rms_norm_eps)
+
+  let norm_op = if h <= 1024 { "op_m5c_rmsnorm_to_fp8_1024" } else { "op_m5c_rmsnorm_to_fp8_1x128" }
+  let res_norm_op = if h <= 1024 { "op_m5c_res_rmsnorm_to_fp8_1024" } else { "op_m5c_res_rmsnorm_to_fp8_1x128" }
+
+  gpu.launch("op_q2_embed", 1, [buf_arg(w.embed_tokens), buf_arg(st.state_buf), buf_arg(sc.h0), i32_arg(1)], gy = h / 128)?
+  gpu.launch(norm_op, 1, [buf_arg(sc.h0), buf_arg(w.layers[0].input_norm), buf_arg(qsc.a_fp8), buf_arg(qsc.a_scales), i32_arg(1), i32_arg(h), eps])?
+
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let lw = w.layers[l]
+    let kv_buf = kv.buffers[l]
+    emit_fp8_prequantized(lw.qkv_weight, sc.qkv_lin, None, qsc, 1)?
+    gpu.launch("op_q2_rope_kv_state", 1, [buf_arg(sc.qkv_lin), buf_arg(sc.cos_tbl), buf_arg(sc.sin_tbl), buf_arg(sc.q_rot), buf_arg(kv_buf), buf_arg(st.state_buf)], gy = hq + hkv)?
+    gpu.launch("op_q2_attn_decode_state", hq, [buf_arg(sc.q_rot), buf_arg(kv_buf), buf_arg(sc.attn_out), buf_arg(st.state_buf)])?
+    emit_linear(lw.o_weight, sc.attn_out, sc.proj_out, None, qsc, 1)?
+    gpu.launch(res_norm_op, 1, [buf_arg(sc.proj_out), buf_arg(sc.h0), buf_arg(lw.post_norm), buf_arg(sc.h1), buf_arg(qsc.a_fp8), buf_arg(qsc.a_scales), i32_arg(1), i32_arg(h), eps])?
+    emit_fp8_prequantized(lw.gate_up_weight, sc.gate_up, None, qsc, 1)?
+    gpu.launch("op_m5c_swiglu_to_fp8_1x128", ff / 128, [buf_arg(sc.gate_up), buf_arg(qsc.a_fp8), buf_arg(qsc.a_scales), i32_arg(1), i32_arg(ff)], gy = 1)?
+    emit_fp8_prequantized(lw.down_weight, sc.proj_out, None, qsc, 1)?
+    if l + 1 < cfg.num_hidden_layers {
+      gpu.launch(res_norm_op, 1, [buf_arg(sc.proj_out), buf_arg(sc.h1), buf_arg(w.layers[l + 1].input_norm), buf_arg(sc.h0), buf_arg(qsc.a_fp8), buf_arg(qsc.a_scales), i32_arg(1), i32_arg(h), eps])?
+    } else {
+      gpu.launch("op_q2_fused_res_rmsnorm", 1, [buf_arg(sc.proj_out), buf_arg(sc.h1), buf_arg(w.final_norm), buf_arg(sc.h0), buf_arg(sc.norm), eps])?
+    }
+    l = l + 1
+  }
+
+  gpu.launch("op_lm_head", v / 4, [buf_arg(sc.norm), buf_arg(w.embed_tokens), buf_arg(st.logits_full), i32_arg(v), i32_arg(h), i32_arg(0)])?
+  gpu.launch("op_argmax_part", st.n_argmax_parts, [buf_arg(st.logits_full), buf_arg(st.part_vals), buf_arg(st.part_idxs), i32_arg(v)])?
+  gpu.launch("op_argmax_final_state", 1, [buf_arg(st.part_vals), buf_arg(st.part_idxs), buf_arg(st.state_buf), buf_arg(st.gen_history), i32_arg(st.n_argmax_parts)])
+}
+
 fn run_quant_prefill_timed(
   cfg: ModelConfig,
   w: QuantQwen2Weights,
@@ -1981,16 +2123,22 @@ fn run_quant_prefill_timed(
   kv: KvCachePool,
   st: DecodeState,
   stream: GpuStream,
-  prompt_ids: List[Int]
+  prompt_ids: List[Int],
+  fused_fp8: Bool = false
 ) -> Result[(Int, Float), ForeignError] !Gpu !io = {
   let seq_len = len(prompt_ids)
   write_prompt_tokens(st, prompt_ids)?
+  gpu.sync()?
   let ev0 = gpu.event_create()?
   let ev1 = gpu.event_create()?
   let r: Result[Result[Unit, ForeignError], ForeignError] =
     gpu.with_active_stream(stream, () => {
       gpu.event_record_on(ev0, stream)?
-      emit_quant_qwen2_prefill(cfg, w, sc, qsc, kv, st, seq_len)?
+      if fused_fp8 {
+        emit_quant_qwen2_fp8_fused_prefill(cfg, w, sc, qsc, kv, st, seq_len)?
+      } else {
+        emit_quant_qwen2_prefill(cfg, w, sc, qsc, kv, st, seq_len)?
+      }
       gpu.event_record_on(ev1, stream)?
       Ok(())
     })
@@ -2079,11 +2227,84 @@ fn int_arr_json(xs: List[Int]) -> Json = {
   JArr(arr)
 }
 
-fn run_one_quant_e2e_mode(
+fn replay_graph_streaming_synced(
+  st: DecodeState,
+  cg: CapturedGraph,
+  stream: GpuStream,
+  first_tok: Int,
+  start_pos: Int,
+  max_steps: Int,
+  eos_ids: List[Int]
+) -> Result[GraphRunMetrics, ForeignError] !Gpu !io = {
+  write_decode_slots(st, first_tok, start_pos, start_pos + 1, 0)?
+  gpu.sync()?
+  let ev0 = gpu.event_create()?
+  let ev1 = gpu.event_create()?
+  let t0 = io.with_clock_real(() => io.now())
+  gpu.event_record_on(ev0, stream)?
+  var toks: List[Int] = []
+  var sub_ns = 0
+  var step = 0
+  while step < max_steps {
+    let ts0 = io.with_clock_real(() => io.now())
+    gpu.graph_launch(cg.graph, stream)?
+    let ts1 = io.with_clock_real(() => io.now())
+    sub_ns = sub_ns + io.elapsed_ns(ts0, ts1)
+    gpu.stream_sync(stream)?
+    let nxt = read_decode_slot(st, 0)?
+    toks = toks ++ [nxt]
+    step = step + 1
+    if is_eos_token(nxt, eos_ids) {
+      step = max_steps
+    }
+  }
+  gpu.event_record_on(ev1, stream)?
+  gpu.stream_sync(stream)?
+  let gpu_ms = gpu.event_elapsed_ms(ev0, ev1)?
+  let t1 = io.with_clock_real(() => io.now())
+  let _ = gpu.event_destroy(ev0)
+  let _ = gpu.event_destroy(ev1)
+  let host_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0
+  Ok(build_graph_metrics(toks, host_ms, gpu_ms, sub_ns))
+}
+
+fn replay_graph_batched_synced(
+  st: DecodeState,
+  cg: CapturedGraph,
+  stream: GpuStream,
+  first_tok: Int,
+  start_pos: Int,
+  steps: Int
+) -> Result[GraphRunMetrics, ForeignError] !Gpu !io = {
+  write_decode_slots(st, first_tok, start_pos, start_pos + 1, 0)?
+  gpu.sync()?
+  let ev0 = gpu.event_create()?
+  let ev1 = gpu.event_create()?
+  let t0 = io.with_clock_real(() => io.now())
+  gpu.event_record_on(ev0, stream)?
+  let ts0 = io.with_clock_real(() => io.now())
+  var step = 0
+  while step < steps {
+    gpu.graph_launch(cg.graph, stream)?
+    step = step + 1
+  }
+  let ts1 = io.with_clock_real(() => io.now())
+  gpu.event_record_on(ev1, stream)?
+  gpu.stream_sync(stream)?
+  let gpu_ms = gpu.event_elapsed_ms(ev0, ev1)?
+  let toks = read_gen_history(st, steps)?
+  let t1 = io.with_clock_real(() => io.now())
+  let _ = gpu.event_destroy(ev0)
+  let _ = gpu.event_destroy(ev1)
+  let host_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0
+  let sub_ns = io.elapsed_ns(ts0, ts1)
+  Ok(build_graph_metrics(toks, host_ms, gpu_ms, sub_ns))
+}
+
+fn bench_loaded_quant_qwen2(
   mode_name: String,
-  mode: QuantMode,
+  w: QuantQwen2Weights,
   cfg: ModelConfig,
-  src: WeightSource,
   tok: Tokenizer,
   sc: Qwen2Scratch,
   qsc: QuantLinearScratch,
@@ -2097,39 +2318,42 @@ fn run_one_quant_e2e_mode(
   en_ref_logits: List[Float],
   zh_ref_logits: List[Float],
   en_ref_toks: List[Int],
-  zh_ref_toks: List[Int]
-) -> Result[Json, ForeignError] !Gpu !io = {
-  let w = load_quant_qwen2_weights(cfg, src, mode, stream)?
-  let min_nodes = 5 + 13 * cfg.num_hidden_layers
-  let (wu_tok, _) = run_quant_prefill_timed(cfg, w, sc, qsc, kv, st, stream, synth_ids_e2e(16))?
+  zh_ref_toks: List[Int],
+  fused_fp8: Bool,
+  min_nodes: Int,
+  opt_unfused_en_logits: Option[List[Float]],
+  opt_unfused_zh_logits: Option[List[Float]],
+  opt_unfused_tok_s: Float
+) -> Result[(Json, List[Float], List[Float], Float), ForeignError] !Gpu !io = {
+  let (wu_tok, _) = run_quant_prefill_timed(cfg, w, sc, qsc, kv, st, stream, synth_ids_e2e(16), fused_fp8 = fused_fp8)?
   let cg = capture_step_graph(st, stream, wu_tok, 16, min_nodes, () =>
-      emit_quant_qwen2_decode_state(cfg, w, sc, qsc, kv, st)
+      if fused_fp8 {
+        emit_quant_qwen2_fp8_fused_decode_state(cfg, w, sc, qsc, kv, st)
+      } else {
+        emit_quant_qwen2_decode_state(cfg, w, sc, qsc, kv, st)
+      }
   )?
 
-  # Prefill seq=128 and seq=512 latency
-  let (_, pf128_ms) = run_quant_prefill_timed(cfg, w, sc, qsc, kv, st, stream, synth_ids_e2e(128))?
-  let (_, pf512_ms) = run_quant_prefill_timed(cfg, w, sc, qsc, kv, st, stream, synth_ids_e2e(512))?
+  let (_, pf128_ms) = run_quant_prefill_timed(cfg, w, sc, qsc, kv, st, stream, synth_ids_e2e(128), fused_fp8 = fused_fp8)?
+  let (_, pf512_ms) = run_quant_prefill_timed(cfg, w, sc, qsc, kv, st, stream, synth_ids_e2e(512), fused_fp8 = fused_fp8)?
 
-  # 64-step streaming vs zero-sync batched CUDA Graph decode throughput & bit-exactness
-  let (ps_tok, _) = run_quant_prefill_timed(cfg, w, sc, qsc, kv, st, stream, synth_ids_e2e(32))?
-  let gm_s = replay_graph_streaming(st, cg, stream, ps_tok, 32, 64, [])?
-  let (pb_tok, _) = run_quant_prefill_timed(cfg, w, sc, qsc, kv, st, stream, synth_ids_e2e(32))?
-  let gm_b = replay_graph_batched(st, cg, stream, pb_tok, 32, 64)?
+  let (ps_tok, _) = run_quant_prefill_timed(cfg, w, sc, qsc, kv, st, stream, synth_ids_e2e(32), fused_fp8 = fused_fp8)?
+  let gm_s = replay_graph_streaming_synced(st, cg, stream, ps_tok, 32, 64, [])?
+  let (pb_tok, _) = run_quant_prefill_timed(cfg, w, sc, qsc, kv, st, stream, synth_ids_e2e(32), fused_fp8 = fused_fp8)?
+  let gm_b = replay_graph_batched_synced(st, cg, stream, pb_tok, 32, 64)?
 
-  # Real EN prompt: prefill logits cos_sim + 32-token greedy generation
-  let (en_tok0, _) = run_quant_prefill_timed(cfg, w, sc, qsc, kv, st, stream, en_ids)?
+  let (en_tok0, _) = run_quant_prefill_timed(cfg, w, sc, qsc, kv, st, stream, en_ids, fused_fp8 = fused_fp8)?
   let en_logits = read_logits_f32(st, cfg.vocab_size)?
   let (en_cos, en_max_abs) = calc_parity(en_logits, en_ref_logits)
-  let gm_en = replay_graph_batched(st, cg, stream, en_tok0, len(en_ids), 31)?
+  let gm_en = replay_graph_batched_synced(st, cg, stream, en_tok0, len(en_ids), 31)?
   let en_gen = [en_tok0] ++ gm_en.tokens
   let (en_pref_m, en_tot_m) = count_matching_prefix_and_total(en_gen, en_ref_toks)
   let en_text = decode_tokens_e2e(tok, en_gen)
 
-  # Real ZH prompt: prefill logits cos_sim + 32-token greedy generation
-  let (zh_tok0, _) = run_quant_prefill_timed(cfg, w, sc, qsc, kv, st, stream, zh_ids)?
+  let (zh_tok0, _) = run_quant_prefill_timed(cfg, w, sc, qsc, kv, st, stream, zh_ids, fused_fp8 = fused_fp8)?
   let zh_logits = read_logits_f32(st, cfg.vocab_size)?
   let (zh_cos, zh_max_abs) = calc_parity(zh_logits, zh_ref_logits)
-  let gm_zh = replay_graph_batched(st, cg, stream, zh_tok0, len(zh_ids), 31)?
+  let gm_zh = replay_graph_batched_synced(st, cg, stream, zh_tok0, len(zh_ids), 31)?
   let zh_gen = [zh_tok0] ++ gm_zh.tokens
   let (zh_pref_m, zh_tot_m) = count_matching_prefix_and_total(zh_gen, zh_ref_toks)
   let zh_text = decode_tokens_e2e(tok, zh_gen)
@@ -2166,10 +2390,71 @@ fn run_one_quant_e2e_mode(
   m = map.insert(m, "zh_tokens", int_arr_json(zh_gen))
   m = map.insert(m, "zh_text", JStr(zh_text))
   m = map.insert(m, "zh_has_fffd", JBool(str.contains(zh_text, "\u{FFFD}")))
+  match opt_unfused_en_logits {
+    Some(u_en) -> {
+      let (ce, me) = calc_parity(en_logits, u_en)
+      m = map.insert(m, "en_cos_vs_unfused_fp8", JNum(ce))
+      m = map.insert(m, "en_max_abs_vs_unfused_fp8", JNum(me))
+    }
+    None -> ()
+  }
+  match opt_unfused_zh_logits {
+    Some(u_zh) -> {
+      let (cz, mz) = calc_parity(zh_logits, u_zh)
+      m = map.insert(m, "zh_cos_vs_unfused_fp8", JNum(cz))
+      m = map.insert(m, "zh_max_abs_vs_unfused_fp8", JNum(mz))
+    }
+    None -> ()
+  }
+  if opt_unfused_tok_s > 0.0 {
+    m = map.insert(m, "decode_speedup_vs_unfused", JNum(gm_b.tok_s / opt_unfused_tok_s))
+  }
 
   destroy_captured_graph(cg)
-  free_quant_qwen2_weights(w)
-  Ok(JObj(m))
+  Ok((JObj(m), en_logits, zh_logits, gm_b.tok_s))
+}
+
+fn run_bf16_prefill_synced[M: CausalLM](
+  m: M,
+  cfg: M.Config,
+  w: M.Weights,
+  sc: M.Scratch,
+  kv: KvCachePool,
+  st: DecodeState,
+  tp: TpContext,
+  prompt_ids: List[Int]
+) -> Result[(Int, Float), ForeignError] !Gpu !io = {
+  let seq_len = len(prompt_ids)
+  write_prompt_tokens(st, prompt_ids)?
+  gpu.sync()?
+  let ev0 = gpu.event_create()?
+  let ev1 = gpu.event_create()?
+  let r: Result[Result[Unit, ForeignError], ForeignError] =
+    gpu.with_active_stream(tp.stream, () => {
+      gpu.event_record_on(ev0, tp.stream)?
+      let _ = emit_prefill(m, cfg, w, sc, kv, st, tp, seq_len, false, [])?
+      gpu.event_record_on(ev1, tp.stream)?
+      Ok(())
+    })
+  match r {
+    Ok(Ok(_)) -> ()
+    Ok(Err(e)) -> {
+      let _ = gpu.event_destroy(ev0)
+      let _ = gpu.event_destroy(ev1)
+      return Err(e)
+    }
+    Err(e) -> {
+      let _ = gpu.event_destroy(ev0)
+      let _ = gpu.event_destroy(ev1)
+      return Err(e)
+    }
+  }
+  gpu.stream_sync(tp.stream)?
+  let gpu_ms = gpu.event_elapsed_ms(ev0, ev1)?
+  let _ = gpu.event_destroy(ev0)
+  let _ = gpu.event_destroy(ev1)
+  let tok0 = read_out_token(st)?
+  Ok((tok0, gpu_ms))
 }
 
 fn m5c_e2e_on_stream(
@@ -2195,7 +2480,7 @@ fn m5c_e2e_on_stream(
   let st = alloc_decode_state(cfg.vocab_size, 1, max_seq)?
   let qsc = alloc_quant_scratch(512, cfg.intermediate_size, 2 * cfg.intermediate_size, 8)?
 
-  # 1. Official Qwen2Model BF16 baseline
+  # 1. Official Qwen2Model BF16 baseline (197-node CUDA Graph)
   let w_bf = load_weights(Qwen2Model, cfg, src, tp)?
   let h = cfg.hidden_size
   let q_dim = cfg.num_attention_heads * cfg.head_dim
@@ -2203,26 +2488,26 @@ fn m5c_e2e_on_stream(
   let ff = cfg.intermediate_size
   let bf16_linear_bytes = cfg.num_hidden_layers * (qkv_dim * h + h * q_dim + 2 * ff * h + h * ff) * 2
 
-  let wu_bf = run_lm_prefill(Qwen2Model, cfg, w_bf, sc, kv, st, tp, synth_ids_e2e(16), [])?
-  let cg_bf = capture_lm_decode_graph(Qwen2Model, cfg, w_bf, sc, kv, st, tp, wu_bf.first_token, 16)?
-  let pf128_bf = run_lm_prefill(Qwen2Model, cfg, w_bf, sc, kv, st, tp, synth_ids_e2e(128), [])?
-  let pf512_bf = run_lm_prefill(Qwen2Model, cfg, w_bf, sc, kv, st, tp, synth_ids_e2e(512), [])?
+  let (wu_tok_bf, _) = run_bf16_prefill_synced(Qwen2Model, cfg, w_bf, sc, kv, st, tp, synth_ids_e2e(16))?
+  let cg_bf = capture_lm_decode_graph(Qwen2Model, cfg, w_bf, sc, kv, st, tp, wu_tok_bf, 16)?
+  let (_, pf128_bf_ms) = run_bf16_prefill_synced(Qwen2Model, cfg, w_bf, sc, kv, st, tp, synth_ids_e2e(128))?
+  let (_, pf512_bf_ms) = run_bf16_prefill_synced(Qwen2Model, cfg, w_bf, sc, kv, st, tp, synth_ids_e2e(512))?
 
-  let pfs_bf = run_lm_prefill(Qwen2Model, cfg, w_bf, sc, kv, st, tp, synth_ids_e2e(32), [])?
-  let gms_bf = replay_graph_streaming(st, cg_bf, stream, pfs_bf.first_token, 32, 64, [])?
-  let pfb_bf = run_lm_prefill(Qwen2Model, cfg, w_bf, sc, kv, st, tp, synth_ids_e2e(32), [])?
-  let gmb_bf = replay_graph_batched(st, cg_bf, stream, pfb_bf.first_token, 32, 64)?
+  let (pfs_tok_bf, _) = run_bf16_prefill_synced(Qwen2Model, cfg, w_bf, sc, kv, st, tp, synth_ids_e2e(32))?
+  let gms_bf = replay_graph_streaming_synced(st, cg_bf, stream, pfs_tok_bf, 32, 64, [])?
+  let (pfb_tok_bf, _) = run_bf16_prefill_synced(Qwen2Model, cfg, w_bf, sc, kv, st, tp, synth_ids_e2e(32))?
+  let gmb_bf = replay_graph_batched_synced(st, cg_bf, stream, pfb_tok_bf, 32, 64)?
 
-  let pfen_bf = run_lm_prefill(Qwen2Model, cfg, w_bf, sc, kv, st, tp, en_ids, [])?
+  let (pfen_tok_bf, _) = run_bf16_prefill_synced(Qwen2Model, cfg, w_bf, sc, kv, st, tp, en_ids)?
   let en_ref_logits = read_logits_f32(st, cfg.vocab_size)?
-  let gmen_bf = replay_graph_batched(st, cg_bf, stream, pfen_bf.first_token, len(en_ids), 31)?
-  let en_ref_toks = [pfen_bf.first_token] ++ gmen_bf.tokens
+  let gmen_bf = replay_graph_batched_synced(st, cg_bf, stream, pfen_tok_bf, len(en_ids), 31)?
+  let en_ref_toks = [pfen_tok_bf] ++ gmen_bf.tokens
   let en_ref_text = decode_tokens_e2e(tok, en_ref_toks)
 
-  let pfzh_bf = run_lm_prefill(Qwen2Model, cfg, w_bf, sc, kv, st, tp, zh_ids, [])?
+  let (pfzh_tok_bf, _) = run_bf16_prefill_synced(Qwen2Model, cfg, w_bf, sc, kv, st, tp, zh_ids)?
   let zh_ref_logits = read_logits_f32(st, cfg.vocab_size)?
-  let gmzh_bf = replay_graph_batched(st, cg_bf, stream, pfzh_bf.first_token, len(zh_ids), 31)?
-  let zh_ref_toks = [pfzh_bf.first_token] ++ gmzh_bf.tokens
+  let gmzh_bf = replay_graph_batched_synced(st, cg_bf, stream, pfzh_tok_bf, len(zh_ids), 31)?
+  let zh_ref_toks = [pfzh_tok_bf] ++ gmzh_bf.tokens
   let zh_ref_text = decode_tokens_e2e(tok, zh_ref_toks)
 
   var bf_m: Map[String, Json] = map.empty()
@@ -2232,8 +2517,8 @@ fn m5c_e2e_on_stream(
   bf_m = map.insert(bf_m, "total_vram_bytes", JInt(w_bf.total_bytes))
   bf_m = map.insert(bf_m, "graph_node_count", JInt(cg_bf.node_count))
   bf_m = map.insert(bf_m, "graph_capture_ms", JNum(cg_bf.capture_ms))
-  bf_m = map.insert(bf_m, "prefill_128_gpu_ms", JNum(pf128_bf.gpu_ms))
-  bf_m = map.insert(bf_m, "prefill_512_gpu_ms", JNum(pf512_bf.gpu_ms))
+  bf_m = map.insert(bf_m, "prefill_128_gpu_ms", JNum(pf128_bf_ms))
+  bf_m = map.insert(bf_m, "prefill_512_gpu_ms", JNum(pf512_bf_ms))
   bf_m = map.insert(bf_m, "decode_stream_64_tok_s", JNum(gms_bf.tok_s))
   bf_m = map.insert(bf_m, "decode_batch_64_tok_s", JNum(gmb_bf.tok_s))
   bf_m = map.insert(bf_m, "decode_batch_64_gpu_tok_s", JNum(gmb_bf.gpu_tok_s))
@@ -2250,19 +2535,31 @@ fn m5c_e2e_on_stream(
   destroy_captured_graph(cg_bf)
   free_lm_weights(Qwen2Model, w_bf)
 
-  # 2. Online-quantized FP8 Blockwise (128x128)
-  let fp8_j = run_one_quant_e2e_mode(
-    "fp8_blockwise", QuantModeFp8, cfg, src, tok, sc, qsc, kv, st, stream,
+  # 2 & 3. Online-quantized FP8 Blockwise: Unfused (317 nodes) vs Fused (245 nodes)
+  let w_fp8 = load_quant_qwen2_weights(cfg, src, QuantModeFp8, stream)?
+  let (fp8_unfused_j, u_en_l, u_zh_l, u_tok_s) = bench_loaded_quant_qwen2(
+    "fp8_unfused", w_fp8, cfg, tok, sc, qsc, kv, st, stream,
     en_ids, zh_ids, bf16_linear_bytes, bf_total_b,
-    en_ref_logits, zh_ref_logits, en_ref_toks, zh_ref_toks
+    en_ref_logits, zh_ref_logits, en_ref_toks, zh_ref_toks,
+    false, 5 + 13 * cfg.num_hidden_layers, None, None, 0.0
   )?
+  let (fp8_fused_j, _, _, _) = bench_loaded_quant_qwen2(
+    "fp8_fused", w_fp8, cfg, tok, sc, qsc, kv, st, stream,
+    en_ids, zh_ids, bf16_linear_bytes, bf_total_b,
+    en_ref_logits, zh_ref_logits, en_ref_toks, zh_ref_toks,
+    true, 5 + 10 * cfg.num_hidden_layers, Some(u_en_l), Some(u_zh_l), u_tok_s
+  )?
+  free_quant_qwen2_weights(w_fp8)
 
-  # 3. Online-quantized W4A16 (group_size=128)
-  let w4_j = run_one_quant_e2e_mode(
-    "w4a16_g128", QuantModeW4A16, cfg, src, tok, sc, qsc, kv, st, stream,
+  # 4. Online-quantized W4A16 (group_size=128, Tensor-Core Split-K, 317 nodes)
+  let w_w4 = load_quant_qwen2_weights(cfg, src, QuantModeW4A16, stream)?
+  let (w4_j, _, _, _) = bench_loaded_quant_qwen2(
+    "w4a16_g128_splitk", w_w4, cfg, tok, sc, qsc, kv, st, stream,
     en_ids, zh_ids, bf16_linear_bytes, bf_total_b,
-    en_ref_logits, zh_ref_logits, en_ref_toks, zh_ref_toks
+    en_ref_logits, zh_ref_logits, en_ref_toks, zh_ref_toks,
+    false, 5 + 13 * cfg.num_hidden_layers, None, None, 0.0
   )?
+  free_quant_qwen2_weights(w_w4)
 
   free_quant_scratch(qsc)
   free_decode_state(st)
@@ -2281,7 +2578,8 @@ fn m5c_e2e_on_stream(
   root = map.insert(root, "nonzero_local_count", JInt(if max_local == 0 { 0 } else { 1 }))
   root = map.insert(root, "compile_ms", JNum(compile_ms))
   root = map.insert(root, "bf16", JObj(bf_m))
-  root = map.insert(root, "fp8_blockwise", fp8_j)
+  root = map.insert(root, "fp8_unfused", fp8_unfused_j)
+  root = map.insert(root, "fp8_fused", fp8_fused_j)
   root = map.insert(root, "w4a16_g128", w4_j)
   Ok(render.render(JObj(root)))
 }
@@ -2346,14 +2644,530 @@ pub fn run_m5c_e2e(
   }
 }
 
+# ---- 32-layer Llama-3-8B Bandwidth-Bound Quantized CUDA Graph Benchmark ----
+
+## Full GPU quantized weights for a 32-layer Llama-3-8B specification (untied
+## BF16 `embed_tokens` + `lm_head`, quantized linear projections).
+pub type QuantLlama3Weights = {
+  embed_tokens: DeviceBuffer[BF16],
+  layers: List[QuantQwen2LayerWeights],
+  final_norm: DeviceBuffer[BF16],
+  lm_head: DeviceBuffer[BF16],
+  linear_vram_bytes: Int,
+  total_vram_bytes: Int,
+  init_ms: Float,
+}
+
+fn fill_det_bf16_gpu(
+  elems: Int,
+  seed: Int,
+  amp: Float,
+  stream: GpuStream
+) -> Result[DeviceBuffer[BF16], ForeignError] !Gpu !io = {
+  let buf = gpu.alloc(BF16, elems)?
+  let lr: Result[Result[Unit, ForeignError], ForeignError] =
+    gpu.with_active_stream(stream, () =>
+        gpu.launch("op_m5c_fill_det_bf16", ceil_div(elems, 1024), [buf_arg(buf), i32_arg(elems), i32_arg(seed), f32_arg(amp)])
+    )
+  match lr {
+    Ok(Ok(_)) -> Ok(buf)
+    Ok(Err(e)) -> {
+      let _ = gpu.free(buf)
+      Err(e)
+    }
+    Err(e) -> {
+      let _ = gpu.free(buf)
+      Err(e)
+    }
+  }
+}
+
+fn alloc_det_llama8b_bf16(cfg: ModelConfig, stream: GpuStream) -> Result[(Llama3Weights, Int), ForeignError] !Gpu !io = {
+  let t0 = io.with_clock_real(() => io.now())
+  let h = cfg.hidden_size
+  let q_dim = cfg.num_attention_heads * cfg.head_dim
+  let qkv_dim = q_dim + 2 * cfg.num_key_value_heads * cfg.head_dim
+  let ff = cfg.intermediate_size
+  let v = cfg.vocab_size
+
+  let embed = fill_det_bf16_gpu(v * h, 101, 0.02, stream)?
+  let lm_head = fill_det_bf16_gpu(v * h, 202, 0.02, stream)?
+  let fnorm = fill_det_bf16_gpu(h, 303, 0.25, stream)?
+  var layers: List[Llama3LayerWeights] = []
+  var linear_b = 0
+  var total_b = (v * h * 2 + v * h * 2 + h * 2)
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let base_s = (l + 1) * 97
+    let in_n = fill_det_bf16_gpu(h, base_s + 1, 0.25, stream)?
+    let qkv = fill_det_bf16_gpu(qkv_dim * h, base_s + 2, 0.02, stream)?
+    let o_w = fill_det_bf16_gpu(h * q_dim, base_s + 3, 0.02, stream)?
+    let post_n = fill_det_bf16_gpu(h, base_s + 4, 0.25, stream)?
+    let gu = fill_det_bf16_gpu(2 * ff * h, base_s + 5, 0.02, stream)?
+    let d_w = fill_det_bf16_gpu(h * ff, base_s + 6, 0.02, stream)?
+    let l_lin = (qkv_dim * h + h * q_dim + 2 * ff * h + h * ff) * 2
+    linear_b = linear_b + l_lin
+    total_b = total_b + l_lin + h * 4
+    layers = layers ++ [Llama3LayerWeights {
+      input_norm = in_n,
+      qkv_weight = qkv,
+      o_weight = o_w,
+      post_norm = post_n,
+      gate_up_weight = gu,
+      down_weight = d_w,
+    }]
+    l = l + 1
+  }
+  gpu.stream_sync(stream)?
+  let t1 = io.with_clock_real(() => io.now())
+  let w = Llama3Weights {
+    embed_tokens = embed,
+    layers = layers,
+    final_norm = fnorm,
+    lm_head = lm_head,
+    lm_head_owned = true,
+    total_bytes = total_b,
+    upload_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0,
+  }
+  Ok((w, linear_b))
+}
+
+fn alloc_det_llama8b_quant(cfg: ModelConfig, mode: QuantMode, stream: GpuStream) -> Result[QuantLlama3Weights, ForeignError] !Gpu !io = {
+  let t0 = io.with_clock_real(() => io.now())
+  let h = cfg.hidden_size
+  let q_dim = cfg.num_attention_heads * cfg.head_dim
+  let qkv_dim = q_dim + 2 * cfg.num_key_value_heads * cfg.head_dim
+  let ff = cfg.intermediate_size
+  let v = cfg.vocab_size
+
+  let embed = fill_det_bf16_gpu(v * h, 101, 0.02, stream)?
+  let lm_head = fill_det_bf16_gpu(v * h, 202, 0.02, stream)?
+  let fnorm = fill_det_bf16_gpu(h, 303, 0.25, stream)?
+  var layers: List[QuantQwen2LayerWeights] = []
+  var linear_b = 0
+  var total_b = (v * h * 2 + v * h * 2 + h * 2)
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let base_s = (l + 1) * 97
+    let in_n = fill_det_bf16_gpu(h, base_s + 1, 0.25, stream)?
+    let qkv_tmp = fill_det_bf16_gpu(qkv_dim * h, base_s + 2, 0.02, stream)?
+    let qkv_w = quantize_temp_bf16_linear(mode, qkv_tmp, None, 0, qkv_dim, h, stream)?
+
+    let o_tmp = fill_det_bf16_gpu(h * q_dim, base_s + 3, 0.02, stream)?
+    let o_w = quantize_temp_bf16_linear(mode, o_tmp, None, 0, h, q_dim, stream)?
+
+    let post_n = fill_det_bf16_gpu(h, base_s + 4, 0.25, stream)?
+    let gu_tmp = fill_det_bf16_gpu(2 * ff * h, base_s + 5, 0.02, stream)?
+    let gu_w = quantize_temp_bf16_linear(mode, gu_tmp, None, 0, 2 * ff, h, stream)?
+
+    let d_tmp = fill_det_bf16_gpu(h * ff, base_s + 6, 0.02, stream)?
+    let d_w = quantize_temp_bf16_linear(mode, d_tmp, None, 0, h, ff, stream)?
+
+    let l_lin = linear_weight_vram_bytes(qkv_w) +
+      linear_weight_vram_bytes(o_w) +
+      linear_weight_vram_bytes(gu_w) +
+      linear_weight_vram_bytes(d_w)
+    linear_b = linear_b + l_lin
+    total_b = total_b + l_lin + h * 4
+    layers = layers ++ [QuantQwen2LayerWeights {
+      input_norm = in_n,
+      qkv_weight = qkv_w,
+      o_weight = o_w,
+      post_norm = post_n,
+      gate_up_weight = gu_w,
+      down_weight = d_w,
+    }]
+    l = l + 1
+  }
+  let t1 = io.with_clock_real(() => io.now())
+  Ok(QuantLlama3Weights {
+    embed_tokens = embed,
+    layers = layers,
+    final_norm = fnorm,
+    lm_head = lm_head,
+    linear_vram_bytes = linear_b,
+    total_vram_bytes = total_b,
+    init_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0,
+  })
+}
+
+fn free_quant_llama3_weights(w: QuantLlama3Weights) -> Unit !Gpu = {
+  let _ = gpu.free(w.embed_tokens)
+  let _ = gpu.free(w.lm_head)
+  let _ = gpu.free(w.final_norm)
+  for lw in w.layers {
+    let _ = gpu.free(lw.input_norm)
+    free_linear_weight(lw.qkv_weight)
+    free_linear_weight(lw.o_weight)
+    let _ = gpu.free(lw.post_norm)
+    free_linear_weight(lw.gate_up_weight)
+    free_linear_weight(lw.down_weight)
+  }
+}
+
+fn emit_quant_llama3_prefill(
+  cfg: ModelConfig,
+  w: QuantLlama3Weights,
+  sc: Llama3Scratch,
+  qsc: QuantLinearScratch,
+  kv: KvCachePool,
+  st: DecodeState,
+  seq_len: Int,
+  fused_fp8: Bool
+) -> Result[Unit, ForeignError] !Gpu = {
+  let h = cfg.hidden_size
+  let hq = cfg.num_attention_heads
+  let hkv = cfg.num_key_value_heads
+  let ff = cfg.intermediate_size
+  let v = cfg.vocab_size
+  let eps = f32_arg(cfg.rms_norm_eps)
+  let q_blks = ceil_div(seq_len, 64)
+
+  gpu.launch("op_l3_embed", seq_len, [buf_arg(w.embed_tokens), buf_arg(st.token_ids), buf_arg(sc.h0), i32_arg(seq_len)], gy = h / 128)?
+  if fused_fp8 {
+    gpu.launch("op_m5c_rmsnorm_to_fp8_1x128", seq_len, [buf_arg(sc.h0), buf_arg(w.layers[0].input_norm), buf_arg(qsc.a_fp8), buf_arg(qsc.a_scales), i32_arg(seq_len), i32_arg(h), eps])?
+  } else {
+    gpu.launch("op_l3_rmsnorm", seq_len, [buf_arg(sc.h0), buf_arg(w.layers[0].input_norm), buf_arg(sc.norm), eps])?
+  }
+
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let lw = w.layers[l]
+    let kv_buf = kv.buffers[l]
+    if fused_fp8 {
+      emit_fp8_prequantized(lw.qkv_weight, sc.qkv_lin, None, qsc, seq_len)?
+    } else {
+      emit_linear(lw.qkv_weight, sc.norm, sc.qkv_lin, None, qsc, seq_len, w4_splits = 1)?
+    }
+    gpu.launch("op_l3_rope_kv", seq_len, [buf_arg(sc.qkv_lin), buf_arg(sc.cos_tbl), buf_arg(sc.sin_tbl), buf_arg(sc.q_rot), buf_arg(kv_buf), i32_arg(0)], gy = hq + hkv)?
+    gpu.launch("op_l3_attn_prefill", q_blks, [buf_arg(sc.q_rot), buf_arg(kv_buf), buf_arg(sc.attn_out), i32_arg(seq_len), i32_arg(seq_len)], gy = hq)?
+    emit_linear(lw.o_weight, sc.attn_out, sc.proj_out, None, qsc, seq_len, w4_splits = 1)?
+    if fused_fp8 {
+      gpu.launch("op_m5c_res_rmsnorm_to_fp8_1x128", seq_len, [buf_arg(sc.proj_out), buf_arg(sc.h0), buf_arg(lw.post_norm), buf_arg(sc.h1), buf_arg(qsc.a_fp8), buf_arg(qsc.a_scales), i32_arg(seq_len), i32_arg(h), eps])?
+      emit_fp8_prequantized(lw.gate_up_weight, sc.gate_up, None, qsc, seq_len)?
+      gpu.launch("op_m5c_swiglu_to_fp8_1x128", ff / 128, [buf_arg(sc.gate_up), buf_arg(qsc.a_fp8), buf_arg(qsc.a_scales), i32_arg(seq_len), i32_arg(ff)], gy = seq_len)?
+      emit_fp8_prequantized(lw.down_weight, sc.proj_out, None, qsc, seq_len)?
+      if l + 1 < cfg.num_hidden_layers {
+        gpu.launch("op_m5c_res_rmsnorm_to_fp8_1x128", seq_len, [buf_arg(sc.proj_out), buf_arg(sc.h1), buf_arg(w.layers[l + 1].input_norm), buf_arg(sc.h0), buf_arg(qsc.a_fp8), buf_arg(qsc.a_scales), i32_arg(seq_len), i32_arg(h), eps])?
+      } else {
+        gpu.launch("op_l3_fused_res_rmsnorm", seq_len, [buf_arg(sc.proj_out), buf_arg(sc.h1), buf_arg(w.final_norm), buf_arg(sc.h0), buf_arg(sc.norm), eps])?
+      }
+    } else {
+      gpu.launch("op_l3_fused_res_rmsnorm", seq_len, [buf_arg(sc.proj_out), buf_arg(sc.h0), buf_arg(lw.post_norm), buf_arg(sc.h1), buf_arg(sc.norm), eps])?
+      emit_linear(lw.gate_up_weight, sc.norm, sc.gate_up, None, qsc, seq_len, w4_splits = 1)?
+      gpu.launch("op_swiglu_prefill", ff / 128, [buf_arg(sc.gate_up), buf_arg(sc.mlp_mid), i32_arg(seq_len), i32_arg(ff)], gy = seq_len)?
+      emit_linear(lw.down_weight, sc.mlp_mid, sc.proj_out, None, qsc, seq_len, w4_splits = 1)?
+      let next_g = if l + 1 < cfg.num_hidden_layers { w.layers[l + 1].input_norm } else { w.final_norm }
+      gpu.launch("op_l3_fused_res_rmsnorm", seq_len, [buf_arg(sc.proj_out), buf_arg(sc.h1), buf_arg(next_g), buf_arg(sc.h0), buf_arg(sc.norm), eps])?
+    }
+    l = l + 1
+  }
+
+  gpu.launch("op_lm_head", v / 4, [buf_arg(sc.norm), buf_arg(w.lm_head), buf_arg(st.logits_full), i32_arg(v), i32_arg(h), i32_arg(seq_len - 1)])?
+  gpu.launch("op_argmax_part", st.n_argmax_parts, [buf_arg(st.logits_full), buf_arg(st.part_vals), buf_arg(st.part_idxs), i32_arg(v)])?
+  gpu.launch("op_argmax_final", 1, [buf_arg(st.part_vals), buf_arg(st.part_idxs), buf_arg(st.out_tok), i32_arg(st.n_argmax_parts)])
+}
+
+fn emit_quant_llama3_decode_state(
+  cfg: ModelConfig,
+  w: QuantLlama3Weights,
+  sc: Llama3Scratch,
+  qsc: QuantLinearScratch,
+  kv: KvCachePool,
+  st: DecodeState,
+  fused_fp8: Bool
+) -> Result[Unit, ForeignError] !Gpu = {
+  let h = cfg.hidden_size
+  let hq = cfg.num_attention_heads
+  let hkv = cfg.num_key_value_heads
+  let ff = cfg.intermediate_size
+  let v = cfg.vocab_size
+  let eps = f32_arg(cfg.rms_norm_eps)
+
+  gpu.launch("op_l3_embed", 1, [buf_arg(w.embed_tokens), buf_arg(st.state_buf), buf_arg(sc.h0), i32_arg(1)], gy = h / 128)?
+  if fused_fp8 {
+    gpu.launch("op_m5c_rmsnorm_to_fp8_1x128", 1, [buf_arg(sc.h0), buf_arg(w.layers[0].input_norm), buf_arg(qsc.a_fp8), buf_arg(qsc.a_scales), i32_arg(1), i32_arg(h), eps])?
+  } else {
+    gpu.launch("op_l3_rmsnorm", 1, [buf_arg(sc.h0), buf_arg(w.layers[0].input_norm), buf_arg(sc.norm), eps])?
+  }
+
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let lw = w.layers[l]
+    let kv_buf = kv.buffers[l]
+    if fused_fp8 {
+      emit_fp8_prequantized(lw.qkv_weight, sc.qkv_lin, None, qsc, 1)?
+    } else {
+      emit_linear(lw.qkv_weight, sc.norm, sc.qkv_lin, None, qsc, 1, w4_splits = 8)?
+    }
+    gpu.launch("op_l3_rope_kv_state", 1, [buf_arg(sc.qkv_lin), buf_arg(sc.cos_tbl), buf_arg(sc.sin_tbl), buf_arg(sc.q_rot), buf_arg(kv_buf), buf_arg(st.state_buf)], gy = hq + hkv)?
+    gpu.launch("op_l3_attn_decode_state", hq, [buf_arg(sc.q_rot), buf_arg(kv_buf), buf_arg(sc.attn_out), buf_arg(st.state_buf)])?
+    emit_linear(lw.o_weight, sc.attn_out, sc.proj_out, None, qsc, 1, w4_splits = 8)?
+    if fused_fp8 {
+      gpu.launch("op_m5c_res_rmsnorm_to_fp8_1x128", 1, [buf_arg(sc.proj_out), buf_arg(sc.h0), buf_arg(lw.post_norm), buf_arg(sc.h1), buf_arg(qsc.a_fp8), buf_arg(qsc.a_scales), i32_arg(1), i32_arg(h), eps])?
+      emit_fp8_prequantized(lw.gate_up_weight, sc.gate_up, None, qsc, 1)?
+      gpu.launch("op_m5c_swiglu_to_fp8_1x128", ff / 128, [buf_arg(sc.gate_up), buf_arg(qsc.a_fp8), buf_arg(qsc.a_scales), i32_arg(1), i32_arg(ff)], gy = 1)?
+      emit_fp8_prequantized(lw.down_weight, sc.proj_out, None, qsc, 1)?
+      if l + 1 < cfg.num_hidden_layers {
+        gpu.launch("op_m5c_res_rmsnorm_to_fp8_1x128", 1, [buf_arg(sc.proj_out), buf_arg(sc.h1), buf_arg(w.layers[l + 1].input_norm), buf_arg(sc.h0), buf_arg(qsc.a_fp8), buf_arg(qsc.a_scales), i32_arg(1), i32_arg(h), eps])?
+      } else {
+        gpu.launch("op_l3_fused_res_rmsnorm", 1, [buf_arg(sc.proj_out), buf_arg(sc.h1), buf_arg(w.final_norm), buf_arg(sc.h0), buf_arg(sc.norm), eps])?
+      }
+    } else {
+      gpu.launch("op_l3_fused_res_rmsnorm", 1, [buf_arg(sc.proj_out), buf_arg(sc.h0), buf_arg(lw.post_norm), buf_arg(sc.h1), buf_arg(sc.norm), eps])?
+      emit_linear(lw.gate_up_weight, sc.norm, sc.gate_up, None, qsc, 1, w4_splits = 8)?
+      gpu.launch("op_swiglu_prefill", ff / 128, [buf_arg(sc.gate_up), buf_arg(sc.mlp_mid), i32_arg(1), i32_arg(ff)], gy = 1)?
+      emit_linear(lw.down_weight, sc.mlp_mid, sc.proj_out, None, qsc, 1, w4_splits = 8)?
+      let next_g = if l + 1 < cfg.num_hidden_layers { w.layers[l + 1].input_norm } else { w.final_norm }
+      gpu.launch("op_l3_fused_res_rmsnorm", 1, [buf_arg(sc.proj_out), buf_arg(sc.h1), buf_arg(next_g), buf_arg(sc.h0), buf_arg(sc.norm), eps])?
+    }
+    l = l + 1
+  }
+
+  gpu.launch("op_lm_head", v / 4, [buf_arg(sc.norm), buf_arg(w.lm_head), buf_arg(st.logits_full), i32_arg(v), i32_arg(h), i32_arg(0)])?
+  gpu.launch("op_argmax_part", st.n_argmax_parts, [buf_arg(st.logits_full), buf_arg(st.part_vals), buf_arg(st.part_idxs), i32_arg(v)])?
+  gpu.launch("op_argmax_final_state", 1, [buf_arg(st.part_vals), buf_arg(st.part_idxs), buf_arg(st.state_buf), buf_arg(st.gen_history), i32_arg(st.n_argmax_parts)])
+}
+
+fn run_quant_llama3_prefill_timed(
+  cfg: ModelConfig,
+  w: QuantLlama3Weights,
+  sc: Llama3Scratch,
+  qsc: QuantLinearScratch,
+  kv: KvCachePool,
+  st: DecodeState,
+  stream: GpuStream,
+  prompt_ids: List[Int],
+  fused_fp8: Bool
+) -> Result[(Int, Float), ForeignError] !Gpu !io = {
+  let seq_len = len(prompt_ids)
+  write_prompt_tokens(st, prompt_ids)?
+  gpu.sync()?
+  let ev0 = gpu.event_create()?
+  let ev1 = gpu.event_create()?
+  let r: Result[Result[Unit, ForeignError], ForeignError] =
+    gpu.with_active_stream(stream, () => {
+      gpu.event_record_on(ev0, stream)?
+      emit_quant_llama3_prefill(cfg, w, sc, qsc, kv, st, seq_len, fused_fp8)?
+      gpu.event_record_on(ev1, stream)?
+      Ok(())
+    })
+  match r {
+    Ok(Ok(_)) -> ()
+    Ok(Err(e)) -> {
+      let _ = gpu.event_destroy(ev0)
+      let _ = gpu.event_destroy(ev1)
+      return Err(e)
+    }
+    Err(e) -> {
+      let _ = gpu.event_destroy(ev0)
+      let _ = gpu.event_destroy(ev1)
+      return Err(e)
+    }
+  }
+  gpu.stream_sync(stream)?
+  let gpu_ms = gpu.event_elapsed_ms(ev0, ev1)?
+  let _ = gpu.event_destroy(ev0)
+  let _ = gpu.event_destroy(ev1)
+  let tok0 = read_out_token(st)?
+  Ok((tok0, gpu_ms))
+}
+
+fn bench_one_llama8b_quant(
+  mode_name: String,
+  mode: QuantMode,
+  fused_fp8: Bool,
+  min_nodes: Int,
+  cfg: ModelConfig,
+  sc: Llama3Scratch,
+  qsc: QuantLinearScratch,
+  kv: KvCachePool,
+  st: DecodeState,
+  stream: GpuStream,
+  bf16_linear_bytes: Int,
+  bf16_total_bytes: Int,
+  bf16_tok_s: Float,
+  ref_logits: List[Float],
+  ref_tok0: Int
+) -> Result[Json, ForeignError] !Gpu !io = {
+  let w = alloc_det_llama8b_quant(cfg, mode, stream)?
+  let (wu_tok, _) = run_quant_llama3_prefill_timed(cfg, w, sc, qsc, kv, st, stream, synth_ids_e2e(16), fused_fp8)?
+  let cg = capture_step_graph(st, stream, wu_tok, 16, min_nodes, () =>
+      emit_quant_llama3_decode_state(cfg, w, sc, qsc, kv, st, fused_fp8)
+  )?
+  let (_, pf128_ms) = run_quant_llama3_prefill_timed(cfg, w, sc, qsc, kv, st, stream, synth_ids_e2e(128), fused_fp8)?
+  let (_, pf512_ms) = run_quant_llama3_prefill_timed(cfg, w, sc, qsc, kv, st, stream, synth_ids_e2e(512), fused_fp8)?
+
+  let (p32_tok, _) = run_quant_llama3_prefill_timed(cfg, w, sc, qsc, kv, st, stream, synth_ids_e2e(32), fused_fp8)?
+  let logits = read_logits_f32(st, cfg.vocab_size)?
+  let (cos_sim, max_abs) = calc_parity(logits, ref_logits)
+
+  let gm_s = replay_graph_streaming_synced(st, cg, stream, p32_tok, 32, 64, [])?
+  let (pb_tok, _) = run_quant_llama3_prefill_timed(cfg, w, sc, qsc, kv, st, stream, synth_ids_e2e(32), fused_fp8)?
+  let gm_b = replay_graph_batched_synced(st, cg, stream, pb_tok, 32, 64)?
+
+  # Weight traffic per decode token: all 32 linear layers + lm_head (1.05 GB BF16)
+  let decode_weight_bytes = w.linear_vram_bytes + cfg.vocab_size * cfg.hidden_size * 2
+  let eff_bw_gbs = to_float(decode_weight_bytes) * gm_b.gpu_tok_s / 1.0e9
+
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "quant_mode", JStr(mode_name))
+  m = map.insert(m, "init_and_quant_ms", JNum(w.init_ms))
+  m = map.insert(m, "linear_vram_bytes", JInt(w.linear_vram_bytes))
+  m = map.insert(m, "linear_vram_reduction", JNum(to_float(bf16_linear_bytes) / to_float(w.linear_vram_bytes)))
+  m = map.insert(m, "total_vram_bytes", JInt(w.total_vram_bytes))
+  m = map.insert(m, "total_vram_reduction", JNum(to_float(bf16_total_bytes) / to_float(w.total_vram_bytes)))
+  m = map.insert(m, "graph_node_count", JInt(cg.node_count))
+  m = map.insert(m, "graph_capture_ms", JNum(cg.capture_ms))
+  m = map.insert(m, "prefill_128_gpu_ms", JNum(pf128_ms))
+  m = map.insert(m, "prefill_512_gpu_ms", JNum(pf512_ms))
+  m = map.insert(m, "decode_stream_64_tok_s", JNum(gm_s.tok_s))
+  m = map.insert(m, "decode_batch_64_tok_s", JNum(gm_b.tok_s))
+  m = map.insert(m, "decode_batch_64_gpu_tok_s", JNum(gm_b.gpu_tok_s))
+  m = map.insert(m, "decode_speedup_vs_bf16", JNum(gm_b.tok_s / bf16_tok_s))
+  m = map.insert(m, "decode_eff_bw_gbs", JNum(eff_bw_gbs))
+  m = map.insert(m, "decode_batch_avg_submit_us", JNum(gm_b.avg_submit_us))
+  m = map.insert(m, "decode_batch_exact", JBool(gm_s.tokens == gm_b.tokens))
+  m = map.insert(m, "logits_cos_sim", JNum(cos_sim))
+  m = map.insert(m, "logits_max_abs", JNum(max_abs))
+  m = map.insert(m, "top1_match", JBool(p32_tok == ref_tok0))
+
+  destroy_captured_graph(cg)
+  free_quant_llama3_weights(w)
+  Ok(JObj(m))
+}
+
+fn m5c_llama8b_on_stream(
+  cfg: ModelConfig,
+  max_seq: Int,
+  dev: gpu.DeviceInfo,
+  arch: String,
+  spec_count: Int,
+  cache_hits: Int,
+  cache_misses: Int,
+  max_local: Int,
+  compile_ms: Float,
+  stream: GpuStream
+) -> Result[String, ForeignError] !Gpu !io = {
+  let tp = tp_single(stream)
+  let sc = alloc_scratch(Llama3Model, cfg, tp, max_seq)?
+  let kv = alloc_kv_pool(kv_layouts(Llama3Model, cfg, 1, max_seq))?
+  let st = alloc_decode_state(cfg.vocab_size, 1, max_seq)?
+  let qsc = alloc_quant_scratch(512, cfg.intermediate_size, 2 * cfg.intermediate_size, 8)?
+
+  # 1. Official Llama3Model BF16 baseline (261-node CUDA Graph, 13.96 GB linear / 16.06 GB total)
+  let (w_bf, bf_lin_b) = alloc_det_llama8b_bf16(cfg, stream)?
+  let (wu_tok_bf, _) = run_bf16_prefill_synced(Llama3Model, cfg, w_bf, sc, kv, st, tp, synth_ids_e2e(16))?
+  let cg_bf = capture_lm_decode_graph(Llama3Model, cfg, w_bf, sc, kv, st, tp, wu_tok_bf, 16)?
+  let (_, pf128_bf_ms) = run_bf16_prefill_synced(Llama3Model, cfg, w_bf, sc, kv, st, tp, synth_ids_e2e(128))?
+  let (_, pf512_bf_ms) = run_bf16_prefill_synced(Llama3Model, cfg, w_bf, sc, kv, st, tp, synth_ids_e2e(512))?
+
+  let (p32_tok_bf, _) = run_bf16_prefill_synced(Llama3Model, cfg, w_bf, sc, kv, st, tp, synth_ids_e2e(32))?
+  let ref_logits = read_logits_f32(st, cfg.vocab_size)?
+  let gms_bf = replay_graph_streaming_synced(st, cg_bf, stream, p32_tok_bf, 32, 64, [])?
+  let (pfb_tok_bf, _) = run_bf16_prefill_synced(Llama3Model, cfg, w_bf, sc, kv, st, tp, synth_ids_e2e(32))?
+  let gmb_bf = replay_graph_batched_synced(st, cg_bf, stream, pfb_tok_bf, 32, 64)?
+
+  let bf_dec_bytes = bf_lin_b + cfg.vocab_size * cfg.hidden_size * 2
+  let bf_bw_gbs = to_float(bf_dec_bytes) * gmb_bf.gpu_tok_s / 1.0e9
+
+  var bf_m: Map[String, Json] = map.empty()
+  bf_m = map.insert(bf_m, "quant_mode", JStr("bf16"))
+  bf_m = map.insert(bf_m, "init_ms", JNum(w_bf.upload_ms))
+  bf_m = map.insert(bf_m, "linear_vram_bytes", JInt(bf_lin_b))
+  bf_m = map.insert(bf_m, "total_vram_bytes", JInt(w_bf.total_bytes))
+  bf_m = map.insert(bf_m, "graph_node_count", JInt(cg_bf.node_count))
+  bf_m = map.insert(bf_m, "graph_capture_ms", JNum(cg_bf.capture_ms))
+  bf_m = map.insert(bf_m, "prefill_128_gpu_ms", JNum(pf128_bf_ms))
+  bf_m = map.insert(bf_m, "prefill_512_gpu_ms", JNum(pf512_bf_ms))
+  bf_m = map.insert(bf_m, "decode_stream_64_tok_s", JNum(gms_bf.tok_s))
+  bf_m = map.insert(bf_m, "decode_batch_64_tok_s", JNum(gmb_bf.tok_s))
+  bf_m = map.insert(bf_m, "decode_batch_64_gpu_tok_s", JNum(gmb_bf.gpu_tok_s))
+  bf_m = map.insert(bf_m, "decode_eff_bw_gbs", JNum(bf_bw_gbs))
+  bf_m = map.insert(bf_m, "decode_batch_avg_submit_us", JNum(gmb_bf.avg_submit_us))
+  bf_m = map.insert(bf_m, "decode_batch_exact", JBool(gms_bf.tokens == gmb_bf.tokens))
+  let bf_tot_b = w_bf.total_bytes
+  let bf_tok_s = gmb_bf.tok_s
+
+  destroy_captured_graph(cg_bf)
+  free_lm_weights(Llama3Model, w_bf)
+
+  # 2. Fused FP8 Blockwise (325-node CUDA Graph, 6.98 GB linear / 9.08 GB total)
+  let fp8_j = bench_one_llama8b_quant(
+    "fp8_fused", QuantModeFp8, true, 5 + 10 * cfg.num_hidden_layers,
+    cfg, sc, qsc, kv, st, stream, bf_lin_b, bf_tot_b, bf_tok_s, ref_logits, p32_tok_bf
+  )?
+
+  # 3. Tensor-Core Split-K W4A16 G=128 (421-node CUDA Graph, 3.71 GB linear / 5.81 GB total)
+  let w4_j = bench_one_llama8b_quant(
+    "w4a16_g128_splitk", QuantModeW4A16, false, 5 + 13 * cfg.num_hidden_layers,
+    cfg, sc, qsc, kv, st, stream, bf_lin_b, bf_tot_b, bf_tok_s, ref_logits, p32_tok_bf
+  )?
+
+  free_quant_scratch(qsc)
+  free_decode_state(st)
+  free_kv_pool(kv)
+  free_scratch(Llama3Model, sc)
+
+  var root: Map[String, Json] = map.empty()
+  root = map.insert(root, "mode", JStr("m5c-llama8b"))
+  root = map.insert(root, "device", JStr(dev.name))
+  root = map.insert(root, "arch", JStr(arch))
+  root = map.insert(root, "spec", JStr("Llama-3-8B (32L, h=4096, ff=14336, 32Q/8KV, V=128256)"))
+  root = map.insert(root, "kernel_count", JInt(spec_count))
+  root = map.insert(root, "cache_hits", JInt(cache_hits))
+  root = map.insert(root, "cache_misses", JInt(cache_misses))
+  root = map.insert(root, "max_local_size_bytes", JInt(max_local))
+  root = map.insert(root, "nonzero_local_count", JInt(if max_local == 0 { 0 } else { 1 }))
+  root = map.insert(root, "compile_ms", JNum(compile_ms))
+  root = map.insert(root, "bf16", JObj(bf_m))
+  root = map.insert(root, "fp8_fused", fp8_j)
+  root = map.insert(root, "w4a16_g128", w4_j)
+  Ok(render.render(JObj(root)))
+}
+
+## Run the 32-layer Llama-3-8B bandwidth-bound CUDA Graph Decode benchmark
+## comparing BF16 vs Fused FP8 Blockwise vs Tensor-Core Split-K W4A16 (`G=128`)
+## on GPU with deterministic on-GPU initialized weights.
+pub fn run_m5c_llama8b(cache_dir: String, tileiras: String) -> Result[String, String] !io = {
+  let dev = match gpu.device_info() {
+    Ok(d) -> d
+    Err(e) -> return Err("gpu.device_info: " ++ e.message)
+  }
+  let arch = gpu.arch_name(dev)
+  let raw_cfg = "{\"model_type\":\"llama\",\"vocab_size\":128256,\"hidden_size\":4096,\"intermediate_size\":14336,\"num_hidden_layers\":32,\"num_attention_heads\":32,\"num_key_value_heads\":8,\"max_position_embeddings\":8192,\"rms_norm_eps\":1e-5,\"rope_theta\":500000.0,\"tie_word_embeddings\":false}"
+  let cfg = parse_model_config(Llama3Model, raw_cfg)?
+  let max_seq = 1024
+  validate_tp(Llama3Model, cfg, 1, max_seq)?
+  let l3_specs = op_specs(Llama3Model, cfg, 1, max_seq)?
+  let q_specs = build_m5c_quant_catalog(include_fp8 = true)?
+  let specs = l3_specs ++ q_specs
+  let compiled = compile_catalog(specs, cache_dir, arch, tileiras)?
+
+  let run_r = gpu.with_gpu_device(0, compiled.cubins, () => {
+    let inner = gpu.with_stream(stream =>
+        m5c_llama8b_on_stream(
+          cfg, max_seq, dev, arch, len(specs),
+          compiled.cache_hits, compiled.cache_misses,
+          compiled.max_local_size_bytes, compiled.compile_ms, stream
+        )
+    )?
+    inner
+  })
+  match run_r {
+    Ok(s) -> Ok(s)
+    Err(e) -> Err("m5c-llama8b GPU failed: " ++ e.kind ++ ": " ++ e.message)
+  }
+}
+
 # ---- Pure CPU / filesystem unit tests (zero GPU required) ----
 
-test "runtime/quant_weights builds full 27-op catalog and streams multi-chunk FP8/AWQ/GPTQ checkpoints" {
+test "runtime/quant_weights builds full 37-op catalog and streams multi-chunk FP8/AWQ/GPTQ checkpoints" {
   let full_ops = match build_m5c_full_catalog(include_fp8 = true) {
     Ok(v) -> v
     Err(e) -> panic(e)
   }
-  assert len(full_ops) == 27
+  assert len(full_ops) == 37
   assert streaming_rows_per_chunk(4096, 16384) == 4
   assert streaming_rows_per_chunk(65536, 16384) == 1
 
