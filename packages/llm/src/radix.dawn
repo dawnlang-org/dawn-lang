@@ -1,0 +1,662 @@
+# Block-aligned persistent Radix prefix tree for KV-cache reuse over `kvcache.KvPool`.
+#
+# Why block-aligned edges instead of arbitrary sub-block token radix splits:
+#   - Physical KV memory in N11 PagedAttention and N17 Paged KV-Cache Append is
+#     addressed in fixed-size pages (`block_size` tokens per block). Modeling
+#     each non-root tree node as exactly one complete physical block gives a
+#     1:1 correspondence with `KvPool`, avoids sub-page edge splitting and
+#     in-cache copy-on-write, and keeps longest-prefix lookup O(L / block_size).
+#   - Half-full tail blocks remain private to their owning sequence until filled
+#     to a full `block_size` boundary, preventing partial-page cache pollution.
+#   - Physical block ownership stays single-sourced inside `KvPool`: inserting a
+#     block into `RadixTree` calls `kvcache.retain_blocks`, and `evict_lru`
+#     calls `kvcache.release_cached_blocks`, guaranteeing exact conservation
+#     (`free_block_count + used_block_count == num_blocks`).
+
+use kvcache.{
+  KvPool,
+  KvError,
+  new_pool,
+  create_sequence,
+  append_tokens,
+  free_sequence,
+  retain_blocks,
+  release_cached_blocks,
+  free_block_count,
+  used_block_count,
+  block_refcount,
+  error_text as kv_error_text,
+}
+use std/list
+use std/map
+
+## Root node identifier in every `RadixTree`.
+pub const RADIX_ROOT_ID: Int = 0
+
+## Structured error categories for `RadixTree` operations.
+pub type RadixErrorKind =
+  | InvalidBlockSize(value: Int)
+  | UnknownNode(node_id: Int)
+  | PinUnderflow(node_id: Int)
+  | InvalidInput(detail: String)
+  | BlockPoolError(err: KvError)
+derive Show
+
+## Radix prefix cache error with machine-readable kind and summary message.
+pub type RadixError = {
+  kind: RadixErrorKind,
+  message: String,
+} derive Show
+
+## Render a human-readable one-line summary of a `RadixError`.
+pub fn error_text(e: RadixError) -> String = e.message
+
+fn mk_err(kind: RadixErrorKind, message: String) -> RadixError =
+  RadixError { kind = kind, message = message }
+
+## One node in the block-aligned Radix prefix tree.
+## Every non-root node owns one complete physical KV block of `block_size` tokens.
+pub type RadixNode = {
+  node_id: Int,
+  parent: Int,
+  edge_key: String,
+  tokens: List[Int],
+  block_id: Int,
+  children: Map[String, Int],
+  pin_count: Int,
+  last_used: Int,
+}
+
+## Persistent block-aligned Radix prefix cache with deterministic LRU eviction.
+pub type RadixTree = {
+  block_size: Int,
+  nodes: Map[Int, RadixNode],
+  evictable_leaves: Map[Int, Int],
+  next_node_id: Int,
+  clock: Int,
+  cached_blocks: Int,
+}
+
+## Result of longest full-block prefix matching against a `RadixTree`.
+pub type PrefixMatch = {
+  matched_blocks: List[Int],
+  matched_tokens: Int,
+  matched_node: Int,
+  node_path: List[Int],
+} derive Show
+
+## Summary returned by `insert` describing new vs reused full blocks.
+pub type InsertResult = {
+  inserted_blocks: Int,
+  reused_blocks: Int,
+  tail_node: Int,
+} derive Show
+
+## Summary returned by `evict_lru` listing physical blocks returned to `KvPool`.
+pub type EvictResult = {
+  evicted_blocks: List[Int],
+  evicted_count: Int,
+} derive Show
+
+fn block_key(chunk: List[Int]) -> String = {
+  var out = ""
+  var first = true
+  for tok in chunk {
+    if first {
+      out = "${tok}"
+      first = false
+    } else {
+      out = out ++ ",${tok}"
+    }
+  }
+  out
+}
+
+## Create an empty block-aligned `RadixTree` for fixed `block_size` pages.
+pub fn new_tree(block_size: Int) -> Result[RadixTree, RadixError] = {
+  if block_size <= 0 {
+    return Err(mk_err(
+      InvalidBlockSize(block_size),
+      "radix block_size must be positive, got ${block_size}"
+    ))
+  }
+  let root = RadixNode {
+    node_id = RADIX_ROOT_ID,
+    parent = 0 - 1,
+    edge_key = "",
+    tokens = [],
+    block_id = 0 - 1,
+    children = map.empty(),
+    pin_count = 0,
+    last_used = 0,
+  }
+  Ok(RadixTree {
+    block_size = block_size,
+    nodes = map.insert(map.empty(), RADIX_ROOT_ID, root),
+    evictable_leaves = map.empty(),
+    next_node_id = 1,
+    clock = 0,
+    cached_blocks = 0,
+  })
+}
+
+## Number of complete physical blocks currently cached in `tree`.
+pub fn cached_block_count(tree: RadixTree) -> Int = tree.cached_blocks
+
+## Number of currently unpinned leaf nodes eligible for immediate LRU eviction.
+pub fn evictable_leaf_count(tree: RadixTree) -> Int = len(tree.evictable_leaves)
+
+## Active pin reference count of `node_id`, or `None` if absent.
+pub fn node_pin_count(tree: RadixTree, node_id: Int) -> Option[Int] =
+  match map.get(tree.nodes, node_id) {
+    Some(n) -> Some(n.pin_count)
+    None -> None
+  }
+
+## Physical block ID stored at `node_id`, or `None` for the root or absent nodes.
+pub fn node_block_id(tree: RadixTree, node_id: Int) -> Option[Int] =
+  match map.get(tree.nodes, node_id) {
+    Some(n) -> if n.node_id == RADIX_ROOT_ID { None } else { Some(n.block_id) }
+    None -> None
+  }
+
+## Increment `pin_count` on `node_id` and every non-root ancestor up to root,
+## protecting the full prefix path from LRU eviction and refreshing `last_used`.
+pub fn pin(tree: RadixTree, node_id: Int) -> Result[RadixTree, RadixError] = {
+  if node_id == RADIX_ROOT_ID {
+    return Ok(tree)
+  }
+  var check_id = node_id
+  while check_id != RADIX_ROOT_ID {
+    match map.get(tree.nodes, check_id) {
+      Some(n) -> { check_id = n.parent }
+      None -> {
+        return Err(mk_err(
+          UnknownNode(check_id),
+          "cannot pin unknown radix node ${check_id}"
+        ))
+      }
+    }
+  }
+  var nodes = tree.nodes
+  var leaves = tree.evictable_leaves
+  let next_clk = tree.clock + 1
+  var cur_id = node_id
+  while cur_id != RADIX_ROOT_ID {
+    let n = map.get(nodes, cur_id).expect("verified radix node")
+    let updated = RadixNode {
+      ..n,
+      pin_count = n.pin_count + 1,
+      last_used = next_clk,
+    }
+    nodes = map.insert(nodes, cur_id, updated)
+    leaves = map.remove(leaves, cur_id)
+    cur_id = n.parent
+  }
+  Ok(RadixTree {
+    ..tree,
+    nodes = nodes,
+    evictable_leaves = leaves,
+    clock = next_clk,
+  })
+}
+
+## Decrement `pin_count` on `node_id` and every non-root ancestor up to root.
+## Any leaf whose `pin_count` drops to zero immediately becomes LRU-evictable.
+## Fails closed without mutating `tree` on unknown nodes or pin underflow.
+pub fn unpin(tree: RadixTree, node_id: Int) -> Result[RadixTree, RadixError] = {
+  if node_id == RADIX_ROOT_ID {
+    return Ok(tree)
+  }
+  var check_id = node_id
+  while check_id != RADIX_ROOT_ID {
+    match map.get(tree.nodes, check_id) {
+      Some(n) -> {
+        if n.pin_count <= 0 {
+          return Err(mk_err(
+            PinUnderflow(check_id),
+            "radix pin underflow on node ${check_id}"
+          ))
+        }
+        check_id = n.parent
+      }
+      None -> {
+        return Err(mk_err(
+          UnknownNode(check_id),
+          "cannot unpin unknown radix node ${check_id}"
+        ))
+      }
+    }
+  }
+  var nodes = tree.nodes
+  var leaves = tree.evictable_leaves
+  var cur_id = node_id
+  while cur_id != RADIX_ROOT_ID {
+    let n = map.get(nodes, cur_id).expect("verified radix node")
+    let next_pin = n.pin_count - 1
+    let updated = RadixNode { ..n, pin_count = next_pin }
+    nodes = map.insert(nodes, cur_id, updated)
+    if next_pin == 0 && map.is_empty(n.children) {
+      leaves = map.insert(leaves, cur_id, n.last_used)
+    }
+    cur_id = n.parent
+  }
+  Ok(RadixTree {
+    ..tree,
+    nodes = nodes,
+    evictable_leaves = leaves,
+  })
+}
+
+## Match the longest full-block prefix of `tokens` present in `tree`.
+## Refreshes `last_used` along the matched path; when `pin_matched` is `true`,
+## also increments `pin_count` on every matched node so the matched blocks
+## cannot be evicted while the caller holds them.
+pub fn match_prefix(
+  tree: RadixTree,
+  tokens: List[Int],
+  pin_matched: Bool = true
+) -> (RadixTree, PrefixMatch) = {
+  let full_blocks = len(tokens) / tree.block_size
+  var nodes = tree.nodes
+  var leaves = tree.evictable_leaves
+  var clk = tree.clock
+  var cur_id = RADIX_ROOT_ID
+  var matched_blocks: List[Int] = []
+  var node_path: List[Int] = []
+  var bi = 0
+  while bi < full_blocks {
+    let start = bi * tree.block_size
+    let chunk = list.slice(tokens, start, start + tree.block_size)
+    let key = block_key(chunk)
+    let cur = map.get(nodes, cur_id).expect("radix cursor node")
+    match map.get(cur.children, key) {
+      Some(child_id) -> {
+        clk = clk + 1
+        let child = map.get(nodes, child_id).expect("radix child node")
+        let next_pin = if pin_matched { child.pin_count + 1 } else { child.pin_count }
+        let updated = RadixNode {
+          ..child,
+          pin_count = next_pin,
+          last_used = clk,
+        }
+        nodes = map.insert(nodes, child_id, updated)
+        if pin_matched {
+          leaves = map.remove(leaves, child_id)
+        } else if map.has(leaves, child_id) {
+          leaves = map.insert(leaves, child_id, clk)
+        }
+        matched_blocks = matched_blocks ++ [child.block_id]
+        node_path = node_path ++ [child_id]
+        cur_id = child_id
+        bi = bi + 1
+      }
+      None -> {
+        bi = full_blocks
+      }
+    }
+  }
+  let next_tree = RadixTree {
+    ..tree,
+    nodes = nodes,
+    evictable_leaves = leaves,
+    clock = clk,
+  }
+  let res = PrefixMatch {
+    matched_blocks = matched_blocks,
+    matched_tokens = len(matched_blocks) * tree.block_size,
+    matched_node = cur_id,
+    node_path = node_path,
+  }
+  (next_tree, res)
+}
+
+## Insert all complete `block_size`-aligned blocks of `tokens` into `tree`,
+## ignoring any partial trailing tokens (`len(tokens) % block_size`).
+## New cached blocks take a cache reference via `kvcache.retain_blocks`; already
+## cached identical token blocks reuse their canonical physical block without
+## duplicating refcounts. When `pin_path` is `true`, pins every node along the
+## inserted prefix path.
+pub fn insert(
+  tree: RadixTree,
+  pool: KvPool,
+  tokens: List[Int],
+  block_table: List[Int],
+  pin_path: Bool = false
+) -> Result[(RadixTree, KvPool, InsertResult), RadixError] = {
+  if pool.page_size != tree.block_size {
+    return Err(mk_err(
+      InvalidInput("page_size_mismatch"),
+      "kv pool page_size (${pool.page_size}) does not match radix block_size (${tree.block_size})"
+    ))
+  }
+  let full_blocks = len(tokens) / tree.block_size
+  if len(block_table) < full_blocks {
+    return Err(mk_err(
+      InvalidInput("block_table_too_short"),
+      "block_table has ${len(block_table)} entries, need at least ${full_blocks}"
+    ))
+  }
+  if full_blocks == 0 {
+    return Ok((
+      tree,
+      pool,
+      InsertResult {
+        inserted_blocks = 0,
+        reused_blocks = 0,
+        tail_node = RADIX_ROOT_ID,
+      }
+    ))
+  }
+
+  var nodes = tree.nodes
+  var leaves = tree.evictable_leaves
+  var next_id = tree.next_node_id
+  var clk = tree.clock
+  var cached = tree.cached_blocks
+  var cur_pool = pool
+  var cur_id = RADIX_ROOT_ID
+  var inserted = 0
+  var reused = 0
+  var bi = 0
+
+  while bi < full_blocks {
+    let start = bi * tree.block_size
+    let chunk = list.slice(tokens, start, start + tree.block_size)
+    let key = block_key(chunk)
+    let parent = map.get(nodes, cur_id).expect("radix parent node")
+    match map.get(parent.children, key) {
+      Some(child_id) -> {
+        clk = clk + 1
+        let child = map.get(nodes, child_id).expect("radix child node")
+        let next_pin = if pin_path { child.pin_count + 1 } else { child.pin_count }
+        let updated = RadixNode {
+          ..child,
+          pin_count = next_pin,
+          last_used = clk,
+        }
+        nodes = map.insert(nodes, child_id, updated)
+        if pin_path {
+          leaves = map.remove(leaves, child_id)
+        } else if map.has(leaves, child_id) {
+          leaves = map.insert(leaves, child_id, clk)
+        }
+        cur_id = child_id
+        reused = reused + 1
+      }
+      None -> {
+        let phys_blk = block_table[bi]
+        cur_pool = match retain_blocks(cur_pool, [phys_blk]) {
+          Ok(p) -> p
+          Err(e) -> {
+            return Err(mk_err(
+              BlockPoolError(e),
+              "radix insert retain failed for block ${phys_blk}: " ++ kv_error_text(e)
+            ))
+          }
+        }
+        clk = clk + 1
+        let child_id = next_id
+        next_id = next_id + 1
+        let child = RadixNode {
+          node_id = child_id,
+          parent = cur_id,
+          edge_key = key,
+          tokens = chunk,
+          block_id = phys_blk,
+          children = map.empty(),
+          pin_count = if pin_path { 1 } else { 0 },
+          last_used = clk,
+        }
+        let updated_parent = RadixNode {
+          ..parent,
+          children = map.insert(parent.children, key, child_id),
+        }
+        nodes = map.insert(nodes, cur_id, updated_parent)
+        nodes = map.insert(nodes, child_id, child)
+        leaves = map.remove(leaves, cur_id)
+        if not pin_path {
+          leaves = map.insert(leaves, child_id, clk)
+        }
+        cached = cached + 1
+        inserted = inserted + 1
+        cur_id = child_id
+      }
+    }
+    bi = bi + 1
+  }
+
+  let next_tree = RadixTree {
+    block_size = tree.block_size,
+    nodes = nodes,
+    evictable_leaves = leaves,
+    next_node_id = next_id,
+    clock = clk,
+    cached_blocks = cached,
+  }
+  let res = InsertResult {
+    inserted_blocks = inserted,
+    reused_blocks = reused,
+    tail_node = cur_id,
+  }
+  Ok((next_tree, cur_pool, res))
+}
+
+fn pick_lru_leaf(leaves: Map[Int, Int]) -> Option[Int] = {
+  var best_id = 0 - 1
+  var best_tick = 0
+  for entry in map.entries(leaves) {
+    let (nid, tick) = entry
+    if best_id < 0 || tick < best_tick || (tick == best_tick && nid < best_id) {
+      best_id = nid
+      best_tick = tick
+    }
+  }
+  if best_id < 0 { None } else { Some(best_id) }
+}
+
+## Evict up to `needed_blocks` unpinned leaf blocks in deterministic LRU order
+## (tie-breaking on lowest `node_id`), cascading upward when an evicted leaf
+## exposes an unpinned parent as a new leaf. Every evicted block is released
+## back to `pool` via `kvcache.release_cached_blocks`. Active pinned paths are
+## never evicted.
+pub fn evict_lru(
+  tree: RadixTree,
+  pool: KvPool,
+  needed_blocks: Int
+) -> Result[(RadixTree, KvPool, EvictResult), RadixError] = {
+  if needed_blocks <= 0 {
+    return Ok((
+      tree,
+      pool,
+      EvictResult { evicted_blocks = [], evicted_count = 0 }
+    ))
+  }
+  var nodes = tree.nodes
+  var leaves = tree.evictable_leaves
+  var cached = tree.cached_blocks
+  var cur_pool = pool
+  var evicted: List[Int] = []
+
+  while len(evicted) < needed_blocks && not map.is_empty(leaves) {
+    let victim_id = match pick_lru_leaf(leaves) {
+      Some(id) -> id
+      None -> { break }
+    }
+    let victim = map.get(nodes, victim_id).expect("evictable leaf node")
+    if victim.pin_count != 0 || not map.is_empty(victim.children) {
+      leaves = map.remove(leaves, victim_id)
+      continue
+    }
+    cur_pool = match release_cached_blocks(cur_pool, [victim.block_id]) {
+      Ok(p) -> p
+      Err(e) -> {
+        return Err(mk_err(
+          BlockPoolError(e),
+          "radix evict release failed for block ${victim.block_id}: " ++ kv_error_text(e)
+        ))
+      }
+    }
+    nodes = map.remove(nodes, victim_id)
+    leaves = map.remove(leaves, victim_id)
+    let parent = map.get(nodes, victim.parent).expect("evicted leaf parent")
+    let next_children = map.remove(parent.children, victim.edge_key)
+    let updated_parent = RadixNode { ..parent, children = next_children }
+    nodes = map.insert(nodes, victim.parent, updated_parent)
+    if victim.parent != RADIX_ROOT_ID && updated_parent.pin_count == 0 && map.is_empty(next_children) {
+      leaves = map.insert(leaves, victim.parent, updated_parent.last_used)
+    }
+    cached = cached - 1
+    evicted = evicted ++ [victim.block_id]
+  }
+
+  let next_tree = RadixTree {
+    ..tree,
+    nodes = nodes,
+    evictable_leaves = leaves,
+    cached_blocks = cached,
+  }
+  Ok((
+    next_tree,
+    cur_pool,
+    EvictResult {
+      evicted_blocks = evicted,
+      evicted_count = len(evicted),
+    }
+  ))
+}
+
+test "radix caches full blocks only, matches shared forks, protects pinned paths, and evicts LRU" {
+  let p0 = match new_pool(8, 4) {
+    Ok(p) -> p
+    Err(e) -> panic(kv_error_text(e))
+  }
+  let t0 = match new_tree(4) {
+    Ok(t) -> t
+    Err(e) -> panic(error_text(e))
+  }
+
+  # Sequence A: 10 tokens (2 full blocks + 2 partial tail tokens ignored by radix)
+  let (p1, s_a) = create_sequence(p0)
+  let (p2, plan_a) = match append_tokens(p1, s_a, 10) {
+    Ok(r) -> r
+    Err(e) -> panic(kv_error_text(e))
+  }
+  let toks_a = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+  let (t1, p3, ins_a) = match insert(t0, p2, toks_a, plan_a.block_table) {
+    Ok(r) -> r
+    Err(e) -> panic(error_text(e))
+  }
+  assert ins_a.inserted_blocks == 2
+  assert ins_a.reused_blocks == 0
+  assert cached_block_count(t1) == 2
+  assert evictable_leaf_count(t1) == 1
+  # Partial tail block 2 is NOT retained by radix
+  assert block_refcount(p3, 0) == Some(2)
+  assert block_refcount(p3, 1) == Some(2)
+  assert block_refcount(p3, 2) == Some(1)
+
+  # Free sequence A: block 2 recycled, blocks 0 and 1 stay cached at refcount 1
+  let p4 = match free_sequence(p3, s_a) {
+    Ok(p) -> p
+    Err(e) -> panic(kv_error_text(e))
+  }
+  assert free_block_count(p4) == 6
+  assert used_block_count(p4) == 2
+
+  # Fork branch B sharing block [1,2,3,4] and diverging on [50,60,70,80]
+  let (p5, s_b) = create_sequence(p4)
+  let (p6, plan_b) = match append_tokens(p5, s_b, 8) {
+    Ok(r) -> r
+    Err(e) -> panic(kv_error_text(e))
+  }
+  let toks_b = [1, 2, 3, 4, 50, 60, 70, 80]
+  let (t2, p7, ins_b) = match insert(t1, p6, toks_b, plan_b.block_table) {
+    Ok(r) -> r
+    Err(e) -> panic(error_text(e))
+  }
+  assert ins_b.reused_blocks == 1
+  assert ins_b.inserted_blocks == 1
+  assert cached_block_count(t2) == 3
+  assert evictable_leaf_count(t2) == 2
+  let p8 = match free_sequence(p7, s_b) {
+    Ok(p) -> p
+    Err(e) -> panic(kv_error_text(e))
+  }
+  # Shared block 0 + leaf A (block 1) + leaf B (block 3) = 3 cached blocks
+  assert used_block_count(p8) == 3
+  assert free_block_count(p8) == 5
+
+  # Match and pin branch A: protects root->block0->block1 while leaf B stays evictable
+  let (t3, m_a) = match_prefix(t2, [1, 2, 3, 4, 5, 6, 7, 8, 99], pin_matched = true)
+  assert m_a.matched_tokens == 8
+  assert m_a.matched_blocks == [0, 1]
+  assert node_pin_count(t3, m_a.matched_node) == Some(1)
+  assert evictable_leaf_count(t3) == 1
+
+  # Requesting eviction of 5 blocks only evicts unpinned leaf B (1 block)
+  let (t4, p9, ev1) = match evict_lru(t3, p8, 5) {
+    Ok(r) -> r
+    Err(e) -> panic(error_text(e))
+  }
+  assert ev1.evicted_count == 1
+  assert cached_block_count(t4) == 2
+  assert free_block_count(p9) == 6
+
+  # Unpin branch A -> cascading LRU eviction reclaims both block 1 and parent block 0
+  let t5 = match unpin(t4, m_a.matched_node) {
+    Ok(t) -> t
+    Err(e) -> panic(error_text(e))
+  }
+  let (t6, p10, ev2) = match evict_lru(t5, p9, 10) {
+    Ok(r) -> r
+    Err(e) -> panic(error_text(e))
+  }
+  assert ev2.evicted_count == 2
+  assert ev2.evicted_blocks == [1, 0]
+  assert cached_block_count(t6) == 0
+  assert free_block_count(p10) == 8
+  assert used_block_count(p10) == 0
+
+  # Negative controls
+  match new_tree(0) {
+    Err(RadixError { kind = InvalidBlockSize(0), ..}) -> ()
+    _ -> { assert false }
+  }
+  match unpin(t5, m_a.matched_node) {
+    Err(RadixError { kind = PinUnderflow(_), ..}) -> ()
+    _ -> { assert false }
+  }
+  match pin(t6, 999) {
+    Err(RadixError { kind = UnknownNode(999), ..}) -> ()
+    _ -> { assert false }
+  }
+}
+
+test "radix LRU order refreshes on prefix hit and breaks ties deterministically" {
+  let p0 = match new_pool(6, 2) {
+    Ok(p) -> p
+    Err(e) -> panic(kv_error_text(e))
+  }
+  let t0 = match new_tree(2) {
+    Ok(t) -> t
+    Err(e) -> panic(error_text(e))
+  }
+  let (p1, s1) = create_sequence(p0)
+  let (p2, pl1) = match append_tokens(p1, s1, 2) { Ok(r) -> r, Err(e) -> panic(kv_error_text(e)) }
+  let (t1, p3, _) = match insert(t0, p2, [10, 11], pl1.block_table) { Ok(r) -> r, Err(e) -> panic(error_text(e)) }
+  let p4 = match free_sequence(p3, s1) { Ok(p) -> p, Err(e) -> panic(kv_error_text(e)) }
+
+  let (p5, s2) = create_sequence(p4)
+  let (p6, pl2) = match append_tokens(p5, s2, 2) { Ok(r) -> r, Err(e) -> panic(kv_error_text(e)) }
+  let (t2, p7, _) = match insert(t1, p6, [20, 21], pl2.block_table) { Ok(r) -> r, Err(e) -> panic(error_text(e)) }
+  let p8 = match free_sequence(p7, s2) { Ok(p) -> p, Err(e) -> panic(kv_error_text(e)) }
+
+  # Touch [10, 11] without pinning -> [20, 21] becomes the older LRU victim
+  let (t3, hit) = match_prefix(t2, [10, 11], pin_matched = false)
+  assert hit.matched_blocks == [0]
+  let (t4, p9, ev) = match evict_lru(t3, p8, 1) { Ok(r) -> r, Err(e) -> panic(error_text(e)) }
+  assert ev.evicted_blocks == [1]
+  assert cached_block_count(t4) == 1
+  assert free_block_count(p9) == 5
+}

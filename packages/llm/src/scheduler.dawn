@@ -1,0 +1,984 @@
+# vLLM v1 style unified token-budget Continuous Batching and Chunked Prefill
+# scheduler over `kvcache.KvPool` and `radix.RadixTree`.
+#
+# Why a single unified `max_num_batched_tokens` loop instead of separate prefill
+# and decode queues:
+#   - Every request is described by one progress cursor (`num_computed_tokens`
+#     against `len(all_tokens)`), unifying initial prefill, multi-step chunked
+#     prefill, prefix-cache skip, preemption recompute, and 1-token decode in
+#     one pure functional state machine.
+#   - Running requests always get first claim on KV blocks; when physical pages
+#     run short, the scheduler first evicts unpinned Radix leaves in LRU order,
+#     then deterministically preempts the newest tail running request back to
+#     the front of `waiting_queue` (recompute strategy, zero host-swap state).
+#   - Keeping this module 100% pure Dawn with zero `!Gpu` or `!Net` effects lets
+#     every block-conservation, chunking, prefix-reuse, and preemption invariant
+#     be exhaustively verified on CPU, JVM, Native, and ASan/UBSan/LSan before
+#     `packages/llm_gpu` wires it to GPU execution streams and HTTP fibers.
+
+use kvcache.{
+  KvPool,
+  KvError,
+  CowCopy,
+  new_pool,
+  create_sequence,
+  create_sequence_with_prefix,
+  append_tokens,
+  free_sequence,
+  free_block_count,
+  used_block_count,
+  block_refcount,
+  sequence_state,
+  error_text as kv_error_text,
+}
+use radix.{
+  RadixTree,
+  RadixError,
+  RADIX_ROOT_ID,
+  new_tree,
+  match_prefix,
+  insert as radix_insert,
+  unpin as radix_unpin,
+  evict_lru as radix_evict_lru,
+  cached_block_count,
+  error_text as radix_error_text,
+}
+use std/list
+use std/map
+
+## Static scheduling budgets and prefix-cache policy for a `Scheduler`.
+pub type SchedulerConfig = {
+  max_num_batched_tokens: Int,
+  max_num_seqs: Int,
+  block_size: Int,
+  enable_prefix_cache: Bool,
+} derive Show
+
+## Terminal completion reason for a finished inference request.
+pub type FinishReason =
+  | StopEos
+  | MaxTokens
+  | Aborted
+derive Show
+
+## Lifecycle state of one managed request.
+pub type RequestStatus =
+  | Waiting
+  | Running
+  | Finished(reason: FinishReason)
+derive Show
+
+## Per-request scheduling state and token history.
+pub type RequestState = {
+  req_id: Int,
+  seq_id: Option[Int],
+  prompt_tokens: List[Int],
+  generated_tokens: List[Int],
+  all_tokens: List[Int],
+  num_computed_tokens: Int,
+  max_new_tokens: Int,
+  eos_token_ids: List[Int],
+  pinned_radix_node: Int,
+  cached_full_blocks: Int,
+  status: RequestStatus,
+  preempt_count: Int,
+} derive Show
+
+## Execution slice for one active sequence inside a `BatchStepPlan`.
+## `slot_mapping` uses flat physical slots `block_id * block_size + page_off`
+## aligned directly with N11 PagedAttention and N17 Paged KV-Cache Append.
+pub type ScheduledSeq = {
+  req_id: Int,
+  seq_id: Int,
+  token_offset: Int,
+  num_tokens: Int,
+  token_ids: List[Int],
+  is_prefill_chunk: Bool,
+  block_table: List[Int],
+  slot_mapping: List[Int],
+  cow_copy: Option[CowCopy],
+  needs_logits: Bool,
+} derive Show
+
+## Complete single-step mixed Prefill+Decode batch plan emitted by `schedule_step`.
+pub type BatchStepPlan = {
+  step_id: Int,
+  scheduled: List[ScheduledSeq],
+  total_tokens: Int,
+  preempted_req_ids: List[Int],
+  evicted_cache_blocks: Int,
+  is_decode_only: Bool,
+} derive Show
+
+## Newly sampled token reported back to `complete_step` for a sequence whose
+## `ScheduledSeq.needs_logits` was `true`.
+pub type StepTokenOutput = {
+  req_id: Int,
+  next_token: Int,
+} derive Show
+
+## Structured error categories for `Scheduler` operations.
+pub type SchedulerErrorKind =
+  | InvalidConfig(detail: String)
+  | InvalidRequest(detail: String)
+  | UnknownRequest(req_id: Int)
+  | StepAlreadyInFlight
+  | MissingStepOutput(req_id: Int)
+  | UnexpectedStepOutput(req_id: Int)
+  | OutOfMemory(req_id: Int, needed_blocks: Int, free_blocks: Int)
+  | KvFailure(err: KvError)
+  | RadixFailure(err: RadixError)
+derive Show
+
+## Scheduler error carrying a structured kind and diagnostic message.
+pub type SchedulerError = {
+  kind: SchedulerErrorKind,
+  message: String,
+} derive Show
+
+## Render a human-readable one-line summary of a `SchedulerError`.
+pub fn error_text(e: SchedulerError) -> String = e.message
+
+fn mk_err(kind: SchedulerErrorKind, message: String) -> SchedulerError =
+  SchedulerError { kind = kind, message = message }
+
+## Pure functional continuous-batching scheduler coordinating `KvPool` and `RadixTree`.
+pub type Scheduler = {
+  config: SchedulerConfig,
+  kv_pool: KvPool,
+  radix: RadixTree,
+  requests: Map[Int, RequestState],
+  waiting_queue: List[Int],
+  running_queue: List[Int],
+  in_flight: List[ScheduledSeq],
+  next_req_id: Int,
+  step_counter: Int,
+  total_preemptions: Int,
+  total_prefix_hits: Int,
+}
+
+fn ceil_div(a: Int, b: Int) -> Int =
+  if a <= 0 { 0 } else { (a + b - 1) / b }
+
+fn min_i(a: Int, b: Int) -> Int = if a < b { a } else { b }
+
+fn remove_id(xs: List[Int], target: Int) -> List[Int] = {
+  var out: List[Int] = []
+  for x in xs {
+    if x != target {
+      out = out ++ [x]
+    }
+  }
+  out
+}
+
+fn blocks_needed_for_append(pool: KvPool, seq_id: Int, n_tokens: Int) -> (Int, Bool) = {
+  let seq = sequence_state(pool, seq_id).expect("active running sequence")
+  let old_tokens = seq.num_tokens
+  let bs = pool.page_size
+  let old_pages = ceil_div(old_tokens, bs)
+  let new_pages = ceil_div(old_tokens + n_tokens, bs)
+  let extra = new_pages - old_pages
+  let has_partial = old_tokens % bs != 0
+  let cow = if has_partial {
+    let tail_blk = seq.block_table[old_pages - 1]
+    block_refcount(pool, tail_blk).unwrap_or(0) > 1
+  } else {
+    false
+  }
+  (extra + (if cow { 1 } else { 0 }), cow)
+}
+
+fn max_tokens_fitting_free(pool: KvPool, seq_id: Int) -> Int = {
+  let seq = sequence_state(pool, seq_id).expect("active running sequence")
+  let bs = pool.page_size
+  let old_tokens = seq.num_tokens
+  let rem_in_page = if old_tokens % bs == 0 { 0 } else { bs - (old_tokens % bs) }
+  let has_partial = rem_in_page > 0
+  let cow = if has_partial {
+    let tail_blk = seq.block_table[ceil_div(old_tokens, bs) - 1]
+    block_refcount(pool, tail_blk).unwrap_or(0) > 1
+  } else {
+    false
+  }
+  let free_n = free_block_count(pool)
+  if cow && free_n <= 0 {
+    0
+  } else {
+    let usable_free = free_n - (if cow { 1 } else { 0 })
+    rem_in_page + usable_free * bs
+  }
+}
+
+## Create a new `Scheduler` backed by a fresh `KvPool` of `num_blocks` physical
+## blocks and a block-aligned `RadixTree` of `config.block_size`.
+pub fn new_scheduler(
+  config: SchedulerConfig,
+  num_blocks: Int
+) -> Result[Scheduler, SchedulerError] = {
+  if config.max_num_batched_tokens <= 0 {
+    return Err(mk_err(
+      InvalidConfig("max_num_batched_tokens"),
+      "max_num_batched_tokens must be positive, got ${config.max_num_batched_tokens}"
+    ))
+  }
+  if config.max_num_seqs <= 0 {
+    return Err(mk_err(
+      InvalidConfig("max_num_seqs"),
+      "max_num_seqs must be positive, got ${config.max_num_seqs}"
+    ))
+  }
+  if config.block_size <= 0 {
+    return Err(mk_err(
+      InvalidConfig("block_size"),
+      "block_size must be positive, got ${config.block_size}"
+    ))
+  }
+  let pool = match new_pool(num_blocks, config.block_size) {
+    Ok(p) -> p
+    Err(e) -> { return Err(mk_err(KvFailure(e), kv_error_text(e))) }
+  }
+  let tree = match new_tree(config.block_size) {
+    Ok(t) -> t
+    Err(e) -> { return Err(mk_err(RadixFailure(e), radix_error_text(e))) }
+  }
+  Ok(Scheduler {
+    config = config,
+    kv_pool = pool,
+    radix = tree,
+    requests = map.empty(),
+    waiting_queue = [],
+    running_queue = [],
+    in_flight = [],
+    next_req_id = 0,
+    step_counter = 0,
+    total_preemptions = 0,
+    total_prefix_hits = 0,
+  })
+}
+
+## Look up the current `RequestState` of `req_id`, or `None`.
+pub fn request_state(sched: Scheduler, req_id: Int) -> Option[RequestState] =
+  map.get(sched.requests, req_id)
+
+## Number of requests currently waiting for admission.
+pub fn waiting_count(sched: Scheduler) -> Int = len(sched.waiting_queue)
+
+## Number of requests currently holding KV blocks and actively running.
+pub fn running_count(sched: Scheduler) -> Int = len(sched.running_queue)
+
+## Whether any request is still waiting or running.
+pub fn has_pending_work(sched: Scheduler) -> Bool =
+  len(sched.waiting_queue) > 0 || len(sched.running_queue) > 0
+
+## Admit a new generation request into `waiting_queue` and return `(sched, req_id)`.
+pub fn admit(
+  sched: Scheduler,
+  prompt_tokens: List[Int],
+  max_new_tokens: Int,
+  eos_token_ids: List[Int] = []
+) -> Result[(Scheduler, Int), SchedulerError] = {
+  if len(prompt_tokens) == 0 {
+    return Err(mk_err(
+      InvalidRequest("empty_prompt"),
+      "prompt_tokens must be non-empty"
+    ))
+  }
+  if max_new_tokens < 0 {
+    return Err(mk_err(
+      InvalidRequest("negative_max_new_tokens"),
+      "max_new_tokens must be non-negative, got ${max_new_tokens}"
+    ))
+  }
+  let rid = sched.next_req_id
+  let req = RequestState {
+    req_id = rid,
+    seq_id = None,
+    prompt_tokens = prompt_tokens,
+    generated_tokens = [],
+    all_tokens = prompt_tokens,
+    num_computed_tokens = 0,
+    max_new_tokens = max_new_tokens,
+    eos_token_ids = eos_token_ids,
+    pinned_radix_node = RADIX_ROOT_ID,
+    cached_full_blocks = 0,
+    status = Waiting,
+    preempt_count = 0,
+  }
+  let next_sched = Scheduler {
+    ..sched,
+    requests = map.insert(sched.requests, rid, req),
+    waiting_queue = sched.waiting_queue ++ [rid],
+    next_req_id = rid + 1,
+  }
+  Ok((next_sched, rid))
+}
+
+## Abort `req_id` (for example on HTTP client disconnect), immediately unpinning
+## its Radix prefix path and freeing its KV blocks if currently running.
+pub fn abort_request(sched: Scheduler, req_id: Int) -> Result[Scheduler, SchedulerError] = {
+  let req = match map.get(sched.requests, req_id) {
+    Some(r) -> r
+    None -> {
+      return Err(mk_err(
+        UnknownRequest(req_id),
+        "cannot abort unknown request ${req_id}"
+      ))
+    }
+  }
+  match req.status {
+    Finished(_) -> Ok(sched)
+    Waiting -> {
+      let updated = RequestState { ..req, status = Finished(Aborted) }
+      Ok(Scheduler {
+        ..sched,
+        requests = map.insert(sched.requests, req_id, updated),
+        waiting_queue = remove_id(sched.waiting_queue, req_id),
+      })
+    }
+    Running -> {
+      let next_radix = if req.pinned_radix_node != RADIX_ROOT_ID {
+        match radix_unpin(sched.radix, req.pinned_radix_node) {
+          Ok(t) -> t
+          Err(e) -> { return Err(mk_err(RadixFailure(e), radix_error_text(e))) }
+        }
+      } else {
+        sched.radix
+      }
+      let next_pool = match req.seq_id {
+        Some(sid) -> match free_sequence(sched.kv_pool, sid) {
+          Ok(p) -> p
+          Err(e) -> { return Err(mk_err(KvFailure(e), kv_error_text(e))) }
+        }
+        None -> sched.kv_pool
+      }
+      let updated = RequestState {
+        ..req,
+        seq_id = None,
+        pinned_radix_node = RADIX_ROOT_ID,
+        status = Finished(Aborted),
+      }
+      var next_in_flight: List[ScheduledSeq] = []
+      for s in sched.in_flight {
+        if s.req_id != req_id {
+          next_in_flight = next_in_flight ++ [s]
+        }
+      }
+      Ok(Scheduler {
+        ..sched,
+        kv_pool = next_pool,
+        radix = next_radix,
+        requests = map.insert(sched.requests, req_id, updated),
+        running_queue = remove_id(sched.running_queue, req_id),
+        in_flight = next_in_flight,
+      })
+    }
+  }
+}
+
+## Evict all unpinned cached blocks from `sched.radix` back into `sched.kv_pool`.
+pub fn flush_prefix_cache(sched: Scheduler) -> Result[(Scheduler, Int), SchedulerError] = {
+  let want = cached_block_count(sched.radix)
+  if want == 0 {
+    return Ok((sched, 0))
+  }
+  let (next_tree, next_pool, ev) = match radix_evict_lru(sched.radix, sched.kv_pool, want) {
+    Ok(r) -> r
+    Err(e) -> { return Err(mk_err(RadixFailure(e), radix_error_text(e))) }
+  }
+  Ok((
+    Scheduler {
+      ..sched,
+      kv_pool = next_pool,
+      radix = next_tree,
+    },
+    ev.evicted_count
+  ))
+}
+
+## Plan the next unified mixed Prefill+Decode step under `max_num_batched_tokens`
+## and `max_num_seqs`. Phase 1 advances running requests (evicting LRU Radix
+## leaves and, if necessary, deterministically preempting tail running requests
+## back to the front of `waiting_queue`). Phase 2 admits waiting requests (with
+## Radix prefix reuse and Chunked Prefill slicing) when no preemption occurred.
+pub fn schedule_step(sched: Scheduler) -> Result[(Scheduler, BatchStepPlan), SchedulerError] = {
+  if len(sched.in_flight) > 0 {
+    return Err(mk_err(
+      StepAlreadyInFlight,
+      "previous step has ${len(sched.in_flight)} uncompleted sequence(s); call complete_step first"
+    ))
+  }
+
+  let bs = sched.config.block_size
+  var token_budget = sched.config.max_num_batched_tokens
+  var pool = sched.kv_pool
+  var tree = sched.radix
+  var reqs = sched.requests
+  var running = sched.running_queue
+  var waiting = sched.waiting_queue
+  var scheduled: List[ScheduledSeq] = []
+  var preempted_ids: List[Int] = []
+  var evicted_total = 0
+  var total_preempts = sched.total_preemptions
+  var total_hits = sched.total_prefix_hits
+
+  # ---- Phase 1: advance Running requests (FCFS priority) ----
+  var idx = 0
+  while idx < len(running) && token_budget > 0 {
+    let rid = running[idx]
+    let req = map.get(reqs, rid).expect("running request state")
+    let sid = req.seq_id.expect("running request seq_id")
+    let remaining = len(req.all_tokens) - req.num_computed_tokens
+    var chunk = min_i(remaining, token_budget)
+
+    let (need0, _cow0) = blocks_needed_for_append(pool, sid, chunk)
+    var needed = need0
+
+    if free_block_count(pool) < needed && sched.config.enable_prefix_cache {
+      let short = needed - free_block_count(pool)
+      let (t_ev, p_ev, ev) = match radix_evict_lru(tree, pool, short) {
+        Ok(r) -> r
+        Err(e) -> { return Err(mk_err(RadixFailure(e), radix_error_text(e))) }
+      }
+      tree = t_ev
+      pool = p_ev
+      evicted_total = evicted_total + ev.evicted_count
+    }
+
+    # Deterministically preempt tail running requests strictly younger than `idx`
+    while free_block_count(pool) < needed && len(running) - 1 > idx {
+      let tail_idx = len(running) - 1
+      let victim_id = running[tail_idx]
+      running = list.take(running, tail_idx)
+      let victim = map.get(reqs, victim_id).expect("preemption victim")
+      if victim.pinned_radix_node != RADIX_ROOT_ID {
+        tree = match radix_unpin(tree, victim.pinned_radix_node) {
+          Ok(t) -> t
+          Err(e) -> { return Err(mk_err(RadixFailure(e), radix_error_text(e))) }
+        }
+      }
+      let vsid = victim.seq_id.expect("victim seq_id")
+      pool = match free_sequence(pool, vsid) {
+        Ok(p) -> p
+        Err(e) -> { return Err(mk_err(KvFailure(e), kv_error_text(e))) }
+      }
+      let reset_victim = RequestState {
+        ..victim,
+        seq_id = None,
+        num_computed_tokens = 0,
+        pinned_radix_node = RADIX_ROOT_ID,
+        cached_full_blocks = 0,
+        status = Waiting,
+        preempt_count = victim.preempt_count + 1,
+      }
+      reqs = map.insert(reqs, victim_id, reset_victim)
+      waiting = [victim_id] ++ waiting
+      preempted_ids = preempted_ids ++ [victim_id]
+      total_preempts = total_preempts + 1
+
+      if free_block_count(pool) < needed && sched.config.enable_prefix_cache {
+        let short = needed - free_block_count(pool)
+        let (t_ev, p_ev, ev) = match radix_evict_lru(tree, pool, short) {
+          Ok(r) -> r
+          Err(e) -> { return Err(mk_err(RadixFailure(e), radix_error_text(e))) }
+        }
+        tree = t_ev
+        pool = p_ev
+        evicted_total = evicted_total + ev.evicted_count
+      }
+    }
+
+    # If still tight on the sole active request, shrink chunk to fit free blocks
+    if free_block_count(pool) < needed {
+      let max_fit = max_tokens_fitting_free(pool, sid)
+      if max_fit <= 0 {
+        return Err(mk_err(
+          OutOfMemory(rid, needed, free_block_count(pool)),
+          "kv pool exhausted for sole running request ${rid}: need ${needed} block(s), ${free_block_count(pool)} free"
+        ))
+      }
+      chunk = min_i(chunk, max_fit)
+      let (need_s, _cow_s) = blocks_needed_for_append(pool, sid, chunk)
+      needed = need_s
+    }
+
+    let (next_pool, plan) = match append_tokens(pool, sid, chunk) {
+      Ok(r) -> r
+      Err(e) -> { return Err(mk_err(KvFailure(e), kv_error_text(e))) }
+    }
+    pool = next_pool
+
+    let offset = req.num_computed_tokens
+    let new_computed = offset + chunk
+    let tok_slice = list.slice(req.all_tokens, offset, new_computed)
+    let needs_logits = new_computed == len(req.all_tokens)
+    let is_prefill = chunk > 1 || (len(req.generated_tokens) == 0 && new_computed <= len(req.prompt_tokens)) || new_computed < len(req.all_tokens)
+
+    let updated_req = RequestState { ..req, num_computed_tokens = new_computed }
+    reqs = map.insert(reqs, rid, updated_req)
+    scheduled = scheduled ++ [ScheduledSeq {
+      req_id = rid,
+      seq_id = sid,
+      token_offset = offset,
+      num_tokens = chunk,
+      token_ids = tok_slice,
+      is_prefill_chunk = is_prefill,
+      block_table = plan.block_table,
+      slot_mapping = plan.slots,
+      cow_copy = plan.cow_copy,
+      needs_logits = needs_logits,
+    }]
+    token_budget = token_budget - chunk
+    idx = idx + 1
+  }
+
+  # ---- Phase 2: admit Waiting requests (skipped if Phase 1 preempted) ----
+  if len(preempted_ids) == 0 {
+    while len(waiting) > 0 && len(running) < sched.config.max_num_seqs && token_budget > 0 {
+      let rid = waiting[0]
+      let req = map.get(reqs, rid).expect("waiting request state")
+      # Always leave at least 1 uncomputed tail token so logits are produced
+      let max_match = ((len(req.all_tokens) - 1) / bs) * bs
+      var matched_blocks: List[Int] = []
+      var matched_tokens = 0
+      var matched_node = RADIX_ROOT_ID
+      var trial_tree = tree
+
+      if sched.config.enable_prefix_cache && max_match > 0 {
+        let prefix_probe = list.take(req.all_tokens, max_match)
+        let (t_m, pm) = match_prefix(tree, prefix_probe, pin_matched = true)
+        trial_tree = t_m
+        matched_blocks = pm.matched_blocks
+        matched_tokens = pm.matched_tokens
+        matched_node = pm.matched_node
+      }
+
+      let uncomputed = len(req.all_tokens) - matched_tokens
+      var chunk = min_i(uncomputed, token_budget)
+      var needed = ceil_div(chunk, bs)
+
+      if free_block_count(pool) < needed && sched.config.enable_prefix_cache {
+        let short = needed - free_block_count(pool)
+        let (t_ev, p_ev, ev) = match radix_evict_lru(trial_tree, pool, short) {
+          Ok(r) -> r
+          Err(e) -> { return Err(mk_err(RadixFailure(e), radix_error_text(e))) }
+        }
+        trial_tree = t_ev
+        pool = p_ev
+        evicted_total = evicted_total + ev.evicted_count
+      }
+
+      if free_block_count(pool) < needed {
+        let avail_blocks = free_block_count(pool)
+        if avail_blocks <= 0 {
+          # Roll back tentative pin cleanly and stop admitting this step
+          if matched_node != RADIX_ROOT_ID {
+            trial_tree = match radix_unpin(trial_tree, matched_node) {
+              Ok(t) -> t
+              Err(e) -> { return Err(mk_err(RadixFailure(e), radix_error_text(e))) }
+            }
+          }
+          tree = trial_tree
+          break
+        }
+        chunk = min_i(chunk, avail_blocks * bs)
+        needed = ceil_div(chunk, bs)
+      }
+
+      tree = trial_tree
+      let (p_seq, sid) = if matched_tokens > 0 {
+        match create_sequence_with_prefix(pool, matched_blocks, matched_tokens) {
+          Ok(r) -> r
+          Err(e) -> { return Err(mk_err(KvFailure(e), kv_error_text(e))) }
+        }
+      } else {
+        create_sequence(pool)
+      }
+      let (p_app, plan) = match append_tokens(p_seq, sid, chunk) {
+        Ok(r) -> r
+        Err(e) -> { return Err(mk_err(KvFailure(e), kv_error_text(e))) }
+      }
+      pool = p_app
+
+      let new_computed = matched_tokens + chunk
+      let tok_slice = list.slice(req.all_tokens, matched_tokens, new_computed)
+      let needs_logits = new_computed == len(req.all_tokens)
+      let is_prefill = chunk > 1 || (len(req.generated_tokens) == 0 && new_computed <= len(req.prompt_tokens)) || new_computed < len(req.all_tokens)
+
+      let updated_req = RequestState {
+        ..req,
+        seq_id = Some(sid),
+        num_computed_tokens = new_computed,
+        pinned_radix_node = matched_node,
+        cached_full_blocks = len(matched_blocks),
+        status = Running,
+      }
+      reqs = map.insert(reqs, rid, updated_req)
+      waiting = list.drop(waiting, 1)
+      running = running ++ [rid]
+      scheduled = scheduled ++ [ScheduledSeq {
+        req_id = rid,
+        seq_id = sid,
+        token_offset = matched_tokens,
+        num_tokens = chunk,
+        token_ids = tok_slice,
+        is_prefill_chunk = is_prefill,
+        block_table = plan.block_table,
+        slot_mapping = plan.slots,
+        cow_copy = plan.cow_copy,
+        needs_logits = needs_logits,
+      }]
+      token_budget = token_budget - chunk
+      total_hits = total_hits + matched_tokens
+    }
+  }
+
+  var total_toks = 0
+  var all_decode = len(scheduled) > 0
+  for s in scheduled {
+    total_toks = total_toks + s.num_tokens
+    if s.is_prefill_chunk || s.num_tokens != 1 {
+      all_decode = false
+    }
+  }
+
+  let step_id = sched.step_counter
+  let next_sched = Scheduler {
+    config = sched.config,
+    kv_pool = pool,
+    radix = tree,
+    requests = reqs,
+    waiting_queue = waiting,
+    running_queue = running,
+    in_flight = scheduled,
+    next_req_id = sched.next_req_id,
+    step_counter = step_id + 1,
+    total_preemptions = total_preempts,
+    total_prefix_hits = total_hits,
+  }
+  let step_plan = BatchStepPlan {
+    step_id = step_id,
+    scheduled = scheduled,
+    total_tokens = total_toks,
+    preempted_req_ids = preempted_ids,
+    evicted_cache_blocks = evicted_total,
+    is_decode_only = all_decode,
+  }
+  Ok((next_sched, step_plan))
+}
+
+## Commit GPU outputs for the in-flight `BatchStepPlan`: caches newly filled
+## full KV blocks into `RadixTree`, appends generated tokens for sequences with
+## `needs_logits == true`, and frees sequences reaching EOS or `max_new_tokens`.
+pub fn complete_step(
+  sched: Scheduler,
+  outputs: List[StepTokenOutput]
+) -> Result[Scheduler, SchedulerError] = {
+  let bs = sched.config.block_size
+  var out_map: Map[Int, Int] = map.empty()
+  for o in outputs {
+    if map.has(out_map, o.req_id) {
+      return Err(mk_err(
+        UnexpectedStepOutput(o.req_id),
+        "duplicate step token output for request ${o.req_id}"
+      ))
+    }
+    out_map = map.insert(out_map, o.req_id, o.next_token)
+  }
+
+  # Validate every output corresponds to an in-flight sequence expecting logits
+  var expected_map: Map[Int, Bool] = map.empty()
+  for s in sched.in_flight {
+    if s.needs_logits {
+      expected_map = map.insert(expected_map, s.req_id, true)
+      if not map.has(out_map, s.req_id) {
+        return Err(mk_err(
+          MissingStepOutput(s.req_id),
+          "missing step token output for request ${s.req_id}"
+        ))
+      }
+    }
+  }
+  for o in outputs {
+    if not map.has(expected_map, o.req_id) {
+      return Err(mk_err(
+        UnexpectedStepOutput(o.req_id),
+        "unexpected step token output for request ${o.req_id}"
+      ))
+    }
+  }
+
+  var pool = sched.kv_pool
+  var tree = sched.radix
+  var reqs = sched.requests
+  var running = sched.running_queue
+
+  for s in sched.in_flight {
+    let rid = s.req_id
+    var req = map.get(reqs, rid).expect("in-flight request state")
+    let sid = req.seq_id.expect("in-flight sequence id")
+
+    # Commit any newly completed full blocks into RadixTree and shift pin atomically
+    if sched.config.enable_prefix_cache {
+      let full_blocks = req.num_computed_tokens / bs
+      if full_blocks > req.cached_full_blocks {
+        let seq = sequence_state(pool, sid).expect("in-flight sequence")
+        let full_toks = list.take(req.all_tokens, full_blocks * bs)
+        let (t_ins, p_ins, ins_res) = match radix_insert(tree, pool, full_toks, seq.block_table, pin_path = true) {
+          Ok(r) -> r
+          Err(e) -> { return Err(mk_err(RadixFailure(e), radix_error_text(e))) }
+        }
+        tree = t_ins
+        pool = p_ins
+        if req.pinned_radix_node != RADIX_ROOT_ID {
+          tree = match radix_unpin(tree, req.pinned_radix_node) {
+            Ok(t) -> t
+            Err(e) -> { return Err(mk_err(RadixFailure(e), radix_error_text(e))) }
+          }
+        }
+        req = RequestState {
+          ..req,
+          pinned_radix_node = ins_res.tail_node,
+          cached_full_blocks = full_blocks,
+        }
+      }
+    }
+
+    if s.needs_logits {
+      let tok = map.get(out_map, rid).expect("validated output token")
+      var finish_reason: Option[FinishReason] = None
+      if req.max_new_tokens == 0 {
+        finish_reason = Some(MaxTokens)
+      } else {
+        let next_gen = req.generated_tokens ++ [tok]
+        let next_all = req.all_tokens ++ [tok]
+        req = RequestState {
+          ..req,
+          generated_tokens = next_gen,
+          all_tokens = next_all,
+        }
+        if list.contains(req.eos_token_ids, tok) {
+          finish_reason = Some(StopEos)
+        } else if len(next_gen) >= req.max_new_tokens {
+          finish_reason = Some(MaxTokens)
+        }
+      }
+
+      match finish_reason {
+        Some(reason) -> {
+          if req.pinned_radix_node != RADIX_ROOT_ID {
+            tree = match radix_unpin(tree, req.pinned_radix_node) {
+              Ok(t) -> t
+              Err(e) -> { return Err(mk_err(RadixFailure(e), radix_error_text(e))) }
+            }
+          }
+          pool = match free_sequence(pool, sid) {
+            Ok(p) -> p
+            Err(e) -> { return Err(mk_err(KvFailure(e), kv_error_text(e))) }
+          }
+          running = remove_id(running, rid)
+          req = RequestState {
+            ..req,
+            seq_id = None,
+            pinned_radix_node = RADIX_ROOT_ID,
+            status = Finished(reason),
+          }
+        }
+        None -> ()
+      }
+    }
+
+    reqs = map.insert(reqs, rid, req)
+  }
+
+  Ok(Scheduler {
+    ..sched,
+    kv_pool = pool,
+    radix = tree,
+    requests = reqs,
+    running_queue = running,
+    in_flight = [],
+  })
+}
+
+# ---- Inline verification tests ----
+
+test "scheduler chunks long prompts across steps and mixes decode with prefill under budget" {
+  let cfg = SchedulerConfig {
+    max_num_batched_tokens = 4,
+    max_num_seqs = 4,
+    block_size = 4,
+    enable_prefix_cache = false,
+  }
+  let s0 = match new_scheduler(cfg, 16) { Ok(s) -> s, Err(e) -> panic(error_text(e)) }
+  # Request 0: short prompt (2 tokens), max 3 new tokens
+  let (s1, r0) = match admit(s0, [10, 11], 3, eos_token_ids = [99]) { Ok(r) -> r, Err(e) -> panic(error_text(e)) }
+  # Request 1: long prompt (7 tokens -> spans 2 chunks), max 2 new tokens
+  let (s2, r1) = match admit(s1, [20, 21, 22, 23, 24, 25, 26], 2, eos_token_ids = [99]) { Ok(r) -> r, Err(e) -> panic(error_text(e)) }
+
+  # Step 0: budget=4 -> r0 takes 2 tokens (needs_logits=true) + r1 takes first 2 tokens (needs_logits=false)
+  let (s3, p0) = match schedule_step(s2) { Ok(r) -> r, Err(e) -> panic(error_text(e)) }
+  assert p0.total_tokens == 4
+  assert not p0.is_decode_only
+  assert len(p0.scheduled) == 2
+  assert p0.scheduled[0].req_id == r0 && p0.scheduled[0].num_tokens == 2 && p0.scheduled[0].needs_logits
+  assert p0.scheduled[1].req_id == r1 && p0.scheduled[1].num_tokens == 2 && not p0.scheduled[1].needs_logits
+  assert p0.scheduled[1].token_ids == [20, 21]
+
+  # Complete step 0: only r0 emits a token
+  let s4 = match complete_step(s3, [StepTokenOutput { req_id = r0, next_token = 100 }]) { Ok(s) -> s, Err(e) -> panic(error_text(e)) }
+
+  # Step 1: r0 decodes 1 token (budget left=3) + r1 gets chunk [22, 23, 24] (3 tokens, still needs_logits=false)
+  let (s5, p1) = match schedule_step(s4) { Ok(r) -> r, Err(e) -> panic(error_text(e)) }
+  assert p1.total_tokens == 4
+  assert not p1.is_decode_only
+  assert p1.scheduled[0].req_id == r0 && not p1.scheduled[0].is_prefill_chunk && p1.scheduled[0].num_tokens == 1
+  assert p1.scheduled[1].req_id == r1 && p1.scheduled[1].is_prefill_chunk && p1.scheduled[1].num_tokens == 3
+  assert p1.scheduled[1].token_offset == 2 && not p1.scheduled[1].needs_logits
+  let s6 = match complete_step(s5, [StepTokenOutput { req_id = r0, next_token = 101 }]) { Ok(s) -> s, Err(e) -> panic(error_text(e)) }
+
+  # Step 2: r0 decodes 1 token + r1 finishes final prefill chunk [25, 26] (needs_logits=true)
+  let (s7, p2) = match schedule_step(s6) { Ok(r) -> r, Err(e) -> panic(error_text(e)) }
+  assert p2.total_tokens == 3
+  assert p2.scheduled[1].token_ids == [25, 26] && p2.scheduled[1].needs_logits
+  let s8 = match complete_step(s7, [
+    StepTokenOutput { req_id = r0, next_token = 99 },
+    StepTokenOutput { req_id = r1, next_token = 200 },
+  ]) { Ok(s) -> s, Err(e) -> panic(error_text(e)) }
+  # r0 hit EOS (99) and freed its block
+  assert match request_state(s8, r0) { Some(st) -> st.status == Finished(StopEos), None -> false }
+  assert running_count(s8) == 1
+
+  # Step 3: pure decode for r1 -> is_decode_only == true
+  let (s9, p3) = match schedule_step(s8) { Ok(r) -> r, Err(e) -> panic(error_text(e)) }
+  assert p3.is_decode_only && p3.total_tokens == 1
+  let s10 = match complete_step(s9, [StepTokenOutput { req_id = r1, next_token = 201 }]) { Ok(s) -> s, Err(e) -> panic(error_text(e)) }
+  assert match request_state(s10, r1) { Some(st) -> st.status == Finished(MaxTokens), None -> false }
+  assert not has_pending_work(s10)
+  assert free_block_count(s10.kv_pool) == 16
+  assert used_block_count(s10.kv_pool) == 0
+}
+
+test "scheduler reuses Radix prefix cache across requests and conserves 100% of blocks" {
+  let cfg = SchedulerConfig {
+    max_num_batched_tokens = 16,
+    max_num_seqs = 4,
+    block_size = 4,
+    enable_prefix_cache = true,
+  }
+  let s0 = match new_scheduler(cfg, 8) { Ok(s) -> s, Err(e) -> panic(error_text(e)) }
+
+  # First request computes 9-token prompt (2 full blocks [1..4], [5..8] + 1 tail token [9])
+  let (s1, r0) = match admit(s0, [1, 2, 3, 4, 5, 6, 7, 8, 9], 1) { Ok(r) -> r, Err(e) -> panic(error_text(e)) }
+  let (s2, p0) = match schedule_step(s1) { Ok(r) -> r, Err(e) -> panic(error_text(e)) }
+  assert p0.scheduled[0].token_offset == 0 && p0.scheduled[0].num_tokens == 9
+  let s3 = match complete_step(s2, [StepTokenOutput { req_id = r0, next_token = 50 }]) { Ok(s) -> s, Err(e) -> panic(error_text(e)) }
+  assert cached_block_count(s3.radix) == 2
+  assert used_block_count(s3.kv_pool) == 2
+  assert free_block_count(s3.kv_pool) == 6
+
+  # Second request shares all 8 prefix tokens + different 9th token -> skips 8 tokens!
+  let (s4, r1) = match admit(s3, [1, 2, 3, 4, 5, 6, 7, 8, 77], 1) { Ok(r) -> r, Err(e) -> panic(error_text(e)) }
+  let (s5, p1) = match schedule_step(s4) { Ok(r) -> r, Err(e) -> panic(error_text(e)) }
+  assert p1.scheduled[0].token_offset == 8
+  assert p1.scheduled[0].num_tokens == 1
+  assert p1.scheduled[0].token_ids == [77]
+  assert p1.scheduled[0].needs_logits
+  assert s5.total_prefix_hits == 8
+  let s6 = match complete_step(s5, [StepTokenOutput { req_id = r1, next_token = 60 }]) { Ok(s) -> s, Err(e) -> panic(error_text(e)) }
+
+  # Exact 8-token prompt (exact multiple of block_size): still keeps 1 tail block unskipped so logits are produced
+  let (s7, r2) = match admit(s6, [1, 2, 3, 4, 5, 6, 7, 8], 1) { Ok(r) -> r, Err(e) -> panic(error_text(e)) }
+  let (s8, p2) = match schedule_step(s7) { Ok(r) -> r, Err(e) -> panic(error_text(e)) }
+  assert p2.scheduled[0].token_offset == 4
+  assert p2.scheduled[0].num_tokens == 4
+  assert p2.scheduled[0].needs_logits
+  let s9 = match complete_step(s8, [StepTokenOutput { req_id = r2, next_token = 70 }]) { Ok(s) -> s, Err(e) -> panic(error_text(e)) }
+
+  # Flushing prefix cache restores every physical block to free pool
+  let (s10, flushed) = match flush_prefix_cache(s9) { Ok(r) -> r, Err(e) -> panic(error_text(e)) }
+  assert flushed == 2
+  assert cached_block_count(s10.radix) == 0
+  assert free_block_count(s10.kv_pool) == 8
+  assert used_block_count(s10.kv_pool) == 0
+}
+
+test "scheduler preempts tail request under KV pressure and recovers to completion with zero block leak" {
+  # Tight KV pool: only 4 blocks of 4 tokens (= 16 total slots)
+  let cfg = SchedulerConfig {
+    max_num_batched_tokens = 16,
+    max_num_seqs = 4,
+    block_size = 4,
+    enable_prefix_cache = true,
+  }
+  let s0 = match new_scheduler(cfg, 4) { Ok(s) -> s, Err(e) -> panic(error_text(e)) }
+  # Both requests have 8-token prompts (2 blocks each = 4 blocks total, filling 100% of pool)
+  let (s1, r0) = match admit(s0, [1, 2, 3, 4, 5, 6, 7, 8], 2) { Ok(r) -> r, Err(e) -> panic(error_text(e)) }
+  let (s2, r1) = match admit(s1, [11, 12, 13, 14, 15, 16, 17, 18], 2) { Ok(r) -> r, Err(e) -> panic(error_text(e)) }
+
+  # Step 0: both prefill (4/4 blocks occupied)
+  let (s3, p0) = match schedule_step(s2) { Ok(r) -> r, Err(e) -> panic(error_text(e)) }
+  assert len(p0.scheduled) == 2
+  assert free_block_count(s3.kv_pool) == 0
+  let s4 = match complete_step(s3, [
+    StepTokenOutput { req_id = r0, next_token = 100 },
+    StepTokenOutput { req_id = r1, next_token = 200 },
+  ]) { Ok(s) -> s, Err(e) -> panic(error_text(e)) }
+
+  # Step 1: r0 needs a 3rd block for token 9 -> triggers tail preemption of r1!
+  let (s5, p1) = match schedule_step(s4) { Ok(r) -> r, Err(e) -> panic(error_text(e)) }
+  assert p1.preempted_req_ids == [r1]
+  assert p1.evicted_cache_blocks >= 1
+  assert len(p1.scheduled) == 1 && p1.scheduled[0].req_id == r0
+  assert s5.total_preemptions == 1
+  assert waiting_count(s5) == 1
+  let s6 = match complete_step(s5, [StepTokenOutput { req_id = r0, next_token = 101 }]) { Ok(s) -> s, Err(e) -> panic(error_text(e)) }
+  # r0 reached max_new_tokens=2 and finished, freeing its blocks
+  assert match request_state(s6, r0) { Some(st) -> st.status == Finished(MaxTokens), None -> false }
+
+  # Step 2: preempted r1 is re-admitted and recomputes its 9 tokens (8 prompt + 1 already generated)
+  let (s7, p2) = match schedule_step(s6) { Ok(r) -> r, Err(e) -> panic(error_text(e)) }
+  assert len(p2.scheduled) == 1 && p2.scheduled[0].req_id == r1
+  assert p2.scheduled[0].token_offset + p2.scheduled[0].num_tokens == 9
+  assert p2.scheduled[0].needs_logits
+  let s8 = match complete_step(s7, [StepTokenOutput { req_id = r1, next_token = 201 }]) { Ok(s) -> s, Err(e) -> panic(error_text(e)) }
+  assert match request_state(s8, r1) {
+    Some(st) -> st.status == Finished(MaxTokens) && st.generated_tokens == [200, 201] && st.preempt_count == 1
+    None -> false
+  }
+  assert not has_pending_work(s8)
+
+  let (s9, _) = match flush_prefix_cache(s8) { Ok(r) -> r, Err(e) -> panic(error_text(e)) }
+  assert free_block_count(s9.kv_pool) == 4
+  assert used_block_count(s9.kv_pool) == 0
+}
+
+test "scheduler abort_request and error controls fail closed and conserve blocks" {
+  let cfg = SchedulerConfig {
+    max_num_batched_tokens = 8,
+    max_num_seqs = 2,
+    block_size = 4,
+    enable_prefix_cache = true,
+  }
+  let s0 = match new_scheduler(cfg, 6) { Ok(s) -> s, Err(e) -> panic(error_text(e)) }
+  let (s1, r0) = match admit(s0, [1, 2, 3, 4, 5], 4) { Ok(r) -> r, Err(e) -> panic(error_text(e)) }
+  let (s2, _) = match schedule_step(s1) { Ok(r) -> r, Err(e) -> panic(error_text(e)) }
+
+  # Calling schedule_step twice without complete_step fails closed
+  match schedule_step(s2) {
+    Err(SchedulerError { kind = StepAlreadyInFlight, ..}) -> ()
+    _ -> { assert false }
+  }
+  # Missing output fails closed
+  match complete_step(s2, []) {
+    Err(SchedulerError { kind = MissingStepOutput(_), ..}) -> ()
+    _ -> { assert false }
+  }
+
+  # Aborting an active running request frees its KV blocks cleanly
+  let s3 = match abort_request(s2, r0) { Ok(s) -> s, Err(e) -> panic(error_text(e)) }
+  assert match request_state(s3, r0) { Some(st) -> st.status == Finished(Aborted), None -> false }
+  assert not has_pending_work(s3)
+  assert free_block_count(s3.kv_pool) == 6
+  assert used_block_count(s3.kv_pool) == 0
+}
