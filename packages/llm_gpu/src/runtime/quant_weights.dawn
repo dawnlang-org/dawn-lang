@@ -1,0 +1,1757 @@
+# Unified quantized linear weight abstraction, 16 MiB streaming Safetensors
+# uploaders (FP8 Blockwise zero-transpose, AutoAWQ de-interleave, GPTQ K-to-N
+# repack + v1 zero-point), unified `emit_linear` dispatch, and 1x H200
+# end-to-end verification + benchmark harness (`run_m5c_verify`).
+#
+# Why streaming repack happens in bounded 16 MiB host chunks during upload:
+#   - 30B to 70B+ quantized checkpoints never require whole-tensor host copies;
+#     every Safetensors read goes through `safetensors/sharded.read_rows` in
+#     bounded row windows, repacks into N16 canonical layout (or passes FP8
+#     straight through with zero transpose), and copies directly into the target
+#     device buffer byte offset via `gpu.copy_bytes_from_host`.
+
+use std/bytes
+use std/bytes.{Buf}
+use std/gpu
+use std/gpu.{Gpu, DeviceBuffer, LaunchArg}
+use std/int/i32.{I32}
+use std/io
+use std/io.{Fs}
+use std/map
+use std/math
+use std/narrow
+use std/narrow.{BF16, F32, F8E4M3FN}
+use json/render
+use json/value.{Json, JBool, JInt, JNum, JStr, JArr, JObj}
+use llm/quant.{
+  DEFAULT_REPACK_CHUNK_BYTES,
+  FP8_BLOCK_SIZE,
+  awq_interleave_word,
+  awq_repack_qweight_chunk,
+  awq_repack_qzeros_chunk,
+  dequant_fp8_blockwise_ref,
+  dequant_w4a16_ref,
+  error_text as q_error_text,
+  f64_to_fp8_e4m3,
+  gptq_repack_qweight_chunk,
+  gptq_repack_qzeros_chunk,
+  quantize_bf16_row_fp8_1x128,
+  validate_gptq_g_idx,
+}
+use safetensors/dtype.{
+  BF16 as ST_BF16,
+  F32 as ST_F32,
+  F8_E4M3 as ST_F8_E4M3,
+  I32 as ST_I32,
+}
+use safetensors/format.{TensorData, error_text as st_error_text}
+use safetensors/safetensors.{write_file as st_write_file}
+use safetensors/sharded.{
+  ShardedSafe,
+  has_tensor,
+  open_checkpoint,
+  read_rows,
+  read_tensor_bytes,
+  tensor_info as sharded_tensor_info,
+  tensor_names as sharded_tensor_names,
+}
+use tileauto/cache.{KernelAttrs}
+use tileops/args.{buf_arg, i32_arg, ceil_div}
+use tileops/linear.{Prefill, Decode4Row, LinearSpec, record_linear}
+use tileops/quant_linear.{build_m5c_quant_catalog}
+use tileops/registry.{OpSpec, compile_catalog}
+
+## Unified GPU linear projection weight supporting BF16, FP8 Blockwise (N12),
+## and canonical W4A16 (N16) with optional BF16 bias.
+pub type LinearWeight =
+  | Bf16(
+    weight: DeviceBuffer[BF16],
+    bias: Option[DeviceBuffer[BF16]],
+    out_features: Int,
+    in_features: Int,
+    vram_bytes: Int,
+  )
+  | Fp8Blockwise(
+    weight: DeviceBuffer[F8E4M3FN],
+    scale_inv: DeviceBuffer[F32],
+    bias: Option[DeviceBuffer[BF16]],
+    out_features: Int,
+    in_features: Int,
+    block_m: Int,
+    block_k: Int,
+    vram_bytes: Int,
+  )
+  | W4A16(
+    qweight: DeviceBuffer[I32],
+    scales: DeviceBuffer[BF16],
+    zeros: DeviceBuffer[BF16],
+    bias: Option[DeviceBuffer[BF16]],
+    out_features: Int,
+    in_features: Int,
+    group_size: Int,
+    vram_bytes: Int,
+  )
+
+## Reusable device scratch buffers shared across `emit_linear` calls for dynamic
+## FP8 activation quantization (`a_fp8`, `a_scales`) and W4A16 Split-K partials.
+pub type QuantLinearScratch = {
+  a_fp8: DeviceBuffer[F8E4M3FN],
+  a_scales: DeviceBuffer[F32],
+  splitk_partial: DeviceBuffer[F32],
+  max_tokens: Int,
+  max_k: Int,
+  max_n: Int,
+  max_splits: Int,
+}
+
+fn qw_fe(kind: String, msg: String) -> ForeignError =
+  ForeignError { kind = kind, message = msg, cause = None }
+
+fn max_int(a: Int, b: Int) -> Int = if a > b { a } else { b }
+fn min_int(a: Int, b: Int) -> Int = if a < b { a } else { b }
+fn fabs(x: Float) -> Float = if x < 0.0 { 0.0 - x } else { x }
+
+fn read_u16_le(b: Bytes, off: Int) -> Int =
+  bytes.at(b, off) | (bytes.at(b, off + 1) << 8)
+
+fn put_u16_le(acc: Buf, w: Int) -> Buf = {
+  let b0 = bytes.put(acc, w & 0xFF)
+  bytes.put(b0, (w >>> 8) & 0xFF)
+}
+
+fn read_u32_le(b: Bytes, off: Int) -> Int =
+  bytes.at(b, off) |
+  (bytes.at(b, off + 1) << 8) |
+  (bytes.at(b, off + 2) << 16) |
+  (bytes.at(b, off + 3) << 24)
+
+fn put_u32_le(acc: Buf, w: Int) -> Buf = {
+  let b0 = bytes.put(acc, w & 0xFF)
+  let b1 = bytes.put(b0, (w >>> 8) & 0xFF)
+  let b2 = bytes.put(b1, (w >>> 16) & 0xFF)
+  bytes.put(b2, (w >>> 24) & 0xFF)
+}
+
+fn bf16_bytes_to_f32_bytes(bf_raw: Bytes) -> Bytes = {
+  let n = len(bf_raw) / 2
+  var fs: List[Float] = []
+  var i = 0
+  while i < n {
+    fs = fs ++ [narrow.bf16_of_bits(read_u16_le(bf_raw, i * 2))]
+    i = i + 1
+  }
+  bytes.pack_floats(fs, 4)
+}
+
+fn pack_bf16_list(xs: List[Float]) -> Bytes = {
+  var acc = bytes.buf()
+  var i = 0
+  let n = len(xs)
+  while i < n {
+    acc = put_u16_le(acc, narrow.bf16_bits(narrow.round_bf16(xs[i])))
+    i = i + 1
+  }
+  bytes.freeze(acc)
+}
+
+fn unpack_bf16_list(raw: Bytes) -> List[Float] = {
+  let n = len(raw) / 2
+  var out: List[Float] = []
+  var i = 0
+  while i < n {
+    out = out ++ [narrow.bf16_of_bits(read_u16_le(raw, i * 2))]
+    i = i + 1
+  }
+  out
+}
+
+## Allocate reusable device scratch buffers for `emit_linear`.
+pub fn alloc_quant_scratch(
+  max_tokens: Int,
+  max_k: Int,
+  max_n: Int,
+  max_splits: Int
+) -> Result[QuantLinearScratch, ForeignError] !Gpu = {
+  if max_tokens <= 0 || max_k <= 0 || max_n <= 0 || max_splits <= 0 {
+    return Err(qw_fe("quant_scratch.dim", "scratch dimensions must be positive"))
+  }
+  let a_fp8 = gpu.alloc(F8E4M3FN, max_tokens * max_k)?
+  let a_scales = gpu.alloc(F32, max_tokens * ceil_div(max_k, FP8_BLOCK_SIZE))?
+  let splitk_partial = gpu.alloc(F32, max_splits * max_tokens * max_n)?
+  Ok(QuantLinearScratch {
+    a_fp8 = a_fp8,
+    a_scales = a_scales,
+    splitk_partial = splitk_partial,
+    max_tokens = max_tokens,
+    max_k = max_k,
+    max_n = max_n,
+    max_splits = max_splits,
+  })
+}
+
+## Free all device buffers owned by `sc`.
+pub fn free_quant_scratch(sc: QuantLinearScratch) -> Unit !Gpu = {
+  let _ = gpu.free(sc.a_fp8)
+  let _ = gpu.free(sc.a_scales)
+  let _ = gpu.free(sc.splitk_partial)
+}
+
+## Total device VRAM bytes occupied by `w`.
+pub fn linear_weight_vram_bytes(w: LinearWeight) -> Int =
+  match w {
+    Bf16(_, _, _, _, b) -> b
+    Fp8Blockwise(_, _, _, _, _, _, _, b) -> b
+    W4A16(_, _, _, _, _, _, _, b) -> b
+  }
+
+## Return `(out_features, in_features)` of `w`.
+pub fn linear_weight_shape(w: LinearWeight) -> (Int, Int) =
+  match w {
+    Bf16(_, _, n, k, _) -> (n, k)
+    Fp8Blockwise(_, _, _, n, k, _, _, _) -> (n, k)
+    W4A16(_, _, _, _, n, k, _, _) -> (n, k)
+  }
+
+## Free all GPU device buffers owned by `w`.
+pub fn free_linear_weight(w: LinearWeight) -> Unit !Gpu =
+  match w {
+    Bf16(wb, bias, _, _, _) -> {
+      let _ = gpu.free(wb)
+      match bias { Some(b) -> { let _ = gpu.free(b) }, None -> () }
+    }
+    Fp8Blockwise(wb, sb, bias, _, _, _, _, _) -> {
+      let _ = gpu.free(wb)
+      let _ = gpu.free(sb)
+      match bias { Some(b) -> { let _ = gpu.free(b) }, None -> () }
+    }
+    W4A16(qw, sc, zr, bias, _, _, _, _) -> {
+      let _ = gpu.free(qw)
+      let _ = gpu.free(sc)
+      let _ = gpu.free(zr)
+      match bias { Some(b) -> { let _ = gpu.free(b) }, None -> () }
+    }
+  }
+
+fn upload_opt_bias_streaming(
+  ckpt: ShardedSafe,
+  bias_name: Option[String],
+  expected_n: Int
+) -> Result[(Option[DeviceBuffer[BF16]], Int), ForeignError] !Gpu !io =
+  match bias_name {
+    None -> Ok((None, 0))
+    Some(bname) -> {
+      let info = match sharded_tensor_info(ckpt, bname) {
+        Some(i) -> i
+        None -> return Err(qw_fe("quant_weights.bias", "bias tensor '${bname}' not found"))
+      }
+      if len(info.shape) != 1 || info.shape[0] != expected_n {
+        return Err(qw_fe("quant_weights.bias", "bias '${bname}' shape mismatch for N=${expected_n}"))
+      }
+      let raw = match io.with_fs_real(() => read_tensor_bytes(ckpt, bname)) {
+        Ok(b) -> b
+        Err(e) -> return Err(qw_fe("quant_weights.read", st_error_text(e)))
+      }
+      let bf_bytes = if info.dtype == ST_BF16 {
+        raw
+      } else if info.dtype == ST_F32 {
+        pack_bf16_list(bytes.unpack_floats(raw, 4))
+      } else {
+        return Err(qw_fe("quant_weights.bias_dtype", "unsupported bias dtype for '${bname}'"))
+      }
+      let buf = gpu.alloc(BF16, expected_n)?
+      gpu.copy_bytes_from_host(buf, 0, bf_bytes)?
+      Ok((Some(buf), expected_n * 2))
+    }
+  }
+
+## Compute bounded streaming row window `rows_per_chunk` so each host read
+## stays within `chunk_bytes` while always advancing by at least `min_rows`.
+pub fn streaming_rows_per_chunk(row_bytes: Int, chunk_bytes: Int, min_rows: Int = 1) -> Int = {
+  let eff_chunk = if chunk_bytes > 0 { chunk_bytes } else { DEFAULT_REPACK_CHUNK_BYTES }
+  let eff_row = if row_bytes > 0 { row_bytes } else { 1 }
+  let raw_rows = eff_chunk / eff_row
+  max_int(min_rows, raw_rows)
+}
+
+## Stream a native row-major `[N, K]` BF16 weight from `ckpt` into a `LinearWeight::Bf16`
+## in bounded `chunk_bytes` (default 16 MiB) windows via `safetensors/sharded.read_rows`.
+pub fn upload_bf16_streaming(
+  ckpt: ShardedSafe,
+  weight_name: String,
+  bias_name: Option[String] = None,
+  chunk_bytes: Int = DEFAULT_REPACK_CHUNK_BYTES
+) -> Result[LinearWeight, ForeignError] !Gpu !io = {
+  let info = match sharded_tensor_info(ckpt, weight_name) {
+    Some(i) -> i
+    None -> return Err(qw_fe("quant_weights.missing", "BF16 weight '${weight_name}' not found"))
+  }
+  if len(info.shape) != 2 || info.dtype != ST_BF16 {
+    return Err(qw_fe("quant_weights.bf16", "weight '${weight_name}' must be 2D BF16"))
+  }
+  let n = info.shape[0]
+  let k = info.shape[1]
+  let w_buf = gpu.alloc(BF16, n * k)?
+  let row_bytes = k * 2
+  let step = streaming_rows_per_chunk(row_bytes, chunk_bytes)
+  var r = 0
+  while r < n {
+    let r_end = min_int(r + step, n)
+    let r_lo = r
+    let chunk = match io.with_fs_real(() => read_rows(ckpt, weight_name, r_lo, r_end)) {
+      Ok(b) -> b
+      Err(e) -> {
+        let _ = gpu.free(w_buf)
+        return Err(qw_fe("quant_weights.read", st_error_text(e)))
+      }
+    }
+    gpu.copy_bytes_from_host(w_buf, r * row_bytes, chunk)?
+    r = r_end
+  }
+  let (bias_opt, bias_b) = upload_opt_bias_streaming(ckpt, bias_name, n)?
+  Ok(Bf16(w_buf, bias_opt, n, k, n * k * 2 + bias_b))
+}
+
+## Stream a HuggingFace FP8 Blockwise weight (`F8_E4M3` `[N, K]`, zero transpose)
+## and its `weight_scale_inv` (`F32` or `BF16` `[ceil(N/block_m), ceil(K/block_k)]`)
+## into a `LinearWeight::Fp8Blockwise` in bounded `chunk_bytes` (default 16 MiB)
+## windows via `safetensors/sharded.read_rows`.
+pub fn upload_fp8_blockwise_streaming(
+  ckpt: ShardedSafe,
+  weight_name: String,
+  scale_inv_name: String,
+  bias_name: Option[String] = None,
+  block_m: Int = 128,
+  block_k: Int = 128,
+  chunk_bytes: Int = DEFAULT_REPACK_CHUNK_BYTES
+) -> Result[LinearWeight, ForeignError] !Gpu !io = {
+  let w_info = match sharded_tensor_info(ckpt, weight_name) {
+    Some(i) -> i
+    None -> return Err(qw_fe("quant_weights.missing", "FP8 weight '${weight_name}' not found"))
+  }
+  if len(w_info.shape) != 2 || w_info.dtype != ST_F8_E4M3 {
+    return Err(qw_fe("quant_weights.fp8", "FP8 weight '${weight_name}' must be 2D F8_E4M3"))
+  }
+  let n = w_info.shape[0]
+  let k = w_info.shape[1]
+  let nb = ceil_div(n, block_m)
+  let kb = ceil_div(k, block_k)
+
+  let s_info = match sharded_tensor_info(ckpt, scale_inv_name) {
+    Some(i) -> i
+    None -> return Err(qw_fe("quant_weights.missing", "FP8 scale_inv '${scale_inv_name}' not found"))
+  }
+  if len(s_info.shape) != 2 || s_info.shape[0] != nb || s_info.shape[1] != kb {
+    return Err(qw_fe(
+      "quant_weights.fp8_scale",
+      "FP8 scale_inv '${scale_inv_name}' expected [${nb}, ${kb}]"
+    ))
+  }
+  if s_info.dtype != ST_F32 && s_info.dtype != ST_BF16 {
+    return Err(qw_fe("quant_weights.fp8_scale_dtype", "FP8 scale_inv must be F32 or BF16"))
+  }
+
+  let w_buf = gpu.alloc(F8E4M3FN, n * k)?
+  let step_w = streaming_rows_per_chunk(k, chunk_bytes)
+  var r = 0
+  while r < n {
+    let r_end = min_int(r + step_w, n)
+    let r_lo = r
+    let chunk = match io.with_fs_real(() => read_rows(ckpt, weight_name, r_lo, r_end)) {
+      Ok(b) -> b
+      Err(e) -> {
+        let _ = gpu.free(w_buf)
+        return Err(qw_fe("quant_weights.read", st_error_text(e)))
+      }
+    }
+    gpu.copy_bytes_from_host(w_buf, r * k, chunk)?
+    r = r_end
+  }
+
+  let s_buf = gpu.alloc(F32, nb * kb)?
+  let s_row_bytes = kb * (if s_info.dtype == ST_F32 { 4 } else { 2 })
+  let step_s = streaming_rows_per_chunk(s_row_bytes, chunk_bytes)
+  var sr = 0
+  while sr < nb {
+    let sr_end = min_int(sr + step_s, nb)
+    let sr_lo = sr
+    let raw_s = match io.with_fs_real(() => read_rows(ckpt, scale_inv_name, sr_lo, sr_end)) {
+      Ok(b) -> b
+      Err(e) -> {
+        let _ = gpu.free(w_buf)
+        let _ = gpu.free(s_buf)
+        return Err(qw_fe("quant_weights.read", st_error_text(e)))
+      }
+    }
+    let f32_s = if s_info.dtype == ST_F32 { raw_s } else { bf16_bytes_to_f32_bytes(raw_s) }
+    gpu.copy_bytes_from_host(s_buf, sr * kb * 4, f32_s)?
+    sr = sr_end
+  }
+
+  let (bias_opt, bias_b) = upload_opt_bias_streaming(ckpt, bias_name, n)?
+  let vram = n * k + nb * kb * 4 + bias_b
+  Ok(Fp8Blockwise(w_buf, s_buf, bias_opt, n, k, block_m, block_k, vram))
+}
+
+## Stream an AutoAWQ GEMM checkpoint (`qweight: [K, N/8]` interleaved I32,
+## `scales: [K/G, N]` BF16, `qzeros: [K/G, N/8]` interleaved I32) into a
+## canonical N16 `LinearWeight::W4A16` in bounded `chunk_bytes` (default 16 MiB)
+## windows, de-interleaving on the host chunk-by-chunk with zero full-tensor copy.
+pub fn upload_awq_w4a16_streaming(
+  ckpt: ShardedSafe,
+  qweight_name: String,
+  scales_name: String,
+  qzeros_name: String,
+  bias_name: Option[String] = None,
+  group_size: Int = 128,
+  chunk_bytes: Int = DEFAULT_REPACK_CHUNK_BYTES
+) -> Result[LinearWeight, ForeignError] !Gpu !io = {
+  let qw_info = match sharded_tensor_info(ckpt, qweight_name) {
+    Some(i) -> i
+    None -> return Err(qw_fe("quant_weights.missing", "AWQ qweight '${qweight_name}' not found"))
+  }
+  if len(qw_info.shape) != 2 || qw_info.dtype != ST_I32 {
+    return Err(qw_fe("quant_weights.awq", "AWQ qweight '${qweight_name}' must be 2D I32"))
+  }
+  let k = qw_info.shape[0]
+  let n_packed = qw_info.shape[1]
+  let n = n_packed * 8
+  if k <= 0 || k % group_size != 0 || n <= 0 {
+    return Err(qw_fe("quant_weights.awq_shape", "invalid AWQ shape K=${k} N=${n} G=${group_size}"))
+  }
+  let groups = k / group_size
+
+  let sc_info = match sharded_tensor_info(ckpt, scales_name) {
+    Some(i) -> i
+    None -> return Err(qw_fe("quant_weights.missing", "AWQ scales '${scales_name}' not found"))
+  }
+  let qz_info = match sharded_tensor_info(ckpt, qzeros_name) {
+    Some(i) -> i
+    None -> return Err(qw_fe("quant_weights.missing", "AWQ qzeros '${qzeros_name}' not found"))
+  }
+  if len(sc_info.shape) != 2 || sc_info.shape[0] != groups || sc_info.shape[1] != n || sc_info.dtype != ST_BF16 {
+    return Err(qw_fe("quant_weights.awq_scales", "AWQ scales '${scales_name}' expected [${groups}, ${n}] BF16"))
+  }
+  if len(qz_info.shape) != 2 || qz_info.shape[0] != groups || qz_info.shape[1] != n_packed || qz_info.dtype != ST_I32 {
+    return Err(qw_fe("quant_weights.awq_zeros", "AWQ qzeros '${qzeros_name}' expected [${groups}, ${n_packed}] I32"))
+  }
+
+  let qw_buf = gpu.alloc(I32, k * n_packed)?
+  let qw_row_bytes = n_packed * 4
+  let step_qw = streaming_rows_per_chunk(qw_row_bytes, chunk_bytes)
+  var r = 0
+  while r < k {
+    let r_end = min_int(r + step_qw, k)
+    let r_lo = r
+    let raw = match io.with_fs_real(() => read_rows(ckpt, qweight_name, r_lo, r_end)) {
+      Ok(b) -> b
+      Err(e) -> {
+        let _ = gpu.free(qw_buf)
+        return Err(qw_fe("quant_weights.read", st_error_text(e)))
+      }
+    }
+    let repacked = match awq_repack_qweight_chunk(raw) {
+      Ok(b) -> b
+      Err(e) -> {
+        let _ = gpu.free(qw_buf)
+        return Err(qw_fe("quant_weights.repack", q_error_text(e)))
+      }
+    }
+    gpu.copy_bytes_from_host(qw_buf, r * qw_row_bytes, repacked)?
+    r = r_end
+  }
+
+  let sc_buf = gpu.alloc(BF16, groups * n)?
+  let zr_buf = gpu.alloc(BF16, groups * n)?
+  let sc_row_bytes = n * 2
+  let step_g = streaming_rows_per_chunk(sc_row_bytes, chunk_bytes)
+  var g = 0
+  while g < groups {
+    let g_end = min_int(g + step_g, groups)
+    let g_lo = g
+    let raw_sc = match io.with_fs_real(() => read_rows(ckpt, scales_name, g_lo, g_end)) {
+      Ok(b) -> b
+      Err(e) -> {
+        let _ = gpu.free(qw_buf)
+        let _ = gpu.free(sc_buf)
+        let _ = gpu.free(zr_buf)
+        return Err(qw_fe("quant_weights.read", st_error_text(e)))
+      }
+    }
+    let raw_qz = match io.with_fs_real(() => read_rows(ckpt, qzeros_name, g_lo, g_end)) {
+      Ok(b) -> b
+      Err(e) -> {
+        let _ = gpu.free(qw_buf)
+        let _ = gpu.free(sc_buf)
+        let _ = gpu.free(zr_buf)
+        return Err(qw_fe("quant_weights.read", st_error_text(e)))
+      }
+    }
+    let zr_bf16 = match awq_repack_qzeros_chunk(raw_qz) {
+      Ok(b) -> b
+      Err(e) -> {
+        let _ = gpu.free(qw_buf)
+        let _ = gpu.free(sc_buf)
+        let _ = gpu.free(zr_buf)
+        return Err(qw_fe("quant_weights.repack", q_error_text(e)))
+      }
+    }
+    gpu.copy_bytes_from_host(sc_buf, g * sc_row_bytes, raw_sc)?
+    gpu.copy_bytes_from_host(zr_buf, g * sc_row_bytes, zr_bf16)?
+    g = g_end
+  }
+
+  let (bias_opt, bias_b) = upload_opt_bias_streaming(ckpt, bias_name, n)?
+  let vram = k * n_packed * 4 + groups * n * 2 + groups * n * 2 + bias_b
+  Ok(W4A16(qw_buf, sc_buf, zr_buf, bias_opt, n, k, group_size, vram))
+}
+
+## Stream a GPTQ W4A16 checkpoint (`qweight: [K/8, N]` K-packed I32,
+## `scales: [K/G, N]` BF16, `qzeros: [K/G, N/8]` I32 with v1 `+1` or v2 `0`
+## offset, and optional `g_idx: [K]` I32) into a canonical N16 `LinearWeight::W4A16`
+## in bounded `chunk_bytes` (default 16 MiB) windows.
+pub fn upload_gptq_w4a16_streaming(
+  ckpt: ShardedSafe,
+  qweight_name: String,
+  scales_name: String,
+  qzeros_name: String,
+  g_idx_name: Option[String] = None,
+  bias_name: Option[String] = None,
+  group_size: Int = 128,
+  desc_act: Bool = false,
+  zero_offset: Int = 1,
+  chunk_bytes: Int = DEFAULT_REPACK_CHUNK_BYTES
+) -> Result[LinearWeight, ForeignError] !Gpu !io = {
+  let qw_info = match sharded_tensor_info(ckpt, qweight_name) {
+    Some(i) -> i
+    None -> return Err(qw_fe("quant_weights.missing", "GPTQ qweight '${qweight_name}' not found"))
+  }
+  if len(qw_info.shape) != 2 || qw_info.dtype != ST_I32 {
+    return Err(qw_fe("quant_weights.gptq", "GPTQ qweight '${qweight_name}' must be 2D I32"))
+  }
+  let k_blocks = qw_info.shape[0]
+  let n = qw_info.shape[1]
+  let k = k_blocks * 8
+  if k <= 0 || k % group_size != 0 || n < 8 || n % 8 != 0 {
+    return Err(qw_fe("quant_weights.gptq_shape", "invalid GPTQ shape K=${k} N=${n} G=${group_size}"))
+  }
+  let n_packed = n / 8
+  let groups = k / group_size
+
+  # Fail-closed g_idx validation when present or desc_act is enabled
+  let g_idx_vals: Option[List[Int]] = match g_idx_name {
+    None -> None
+    Some(gn) ->
+      if has_tensor(ckpt, gn) {
+        let raw_g = match io.with_fs_real(() => read_tensor_bytes(ckpt, gn)) {
+          Ok(b) -> b
+          Err(e) -> return Err(qw_fe("quant_weights.read", st_error_text(e)))
+        }
+        if len(raw_g) != k * 4 {
+          return Err(qw_fe("quant_weights.g_idx", "GPTQ g_idx '${gn}' byte len ${len(raw_g)} != ${k * 4}"))
+        }
+        var idxs: List[Int] = []
+        var i = 0
+        while i < k {
+          idxs = idxs ++ [read_u32_le(raw_g, i * 4)]
+          i = i + 1
+        }
+        Some(idxs)
+      } else {
+        None
+      }
+  }
+  match validate_gptq_g_idx(g_idx_vals, k, group_size, desc_act) {
+    Ok(_) -> ()
+    Err(e) -> return Err(qw_fe("quant_weights.g_idx", q_error_text(e)))
+  }
+
+  let sc_info = match sharded_tensor_info(ckpt, scales_name) {
+    Some(i) -> i
+    None -> return Err(qw_fe("quant_weights.missing", "GPTQ scales '${scales_name}' not found"))
+  }
+  let qz_info = match sharded_tensor_info(ckpt, qzeros_name) {
+    Some(i) -> i
+    None -> return Err(qw_fe("quant_weights.missing", "GPTQ qzeros '${qzeros_name}' not found"))
+  }
+  if len(sc_info.shape) != 2 || sc_info.shape[0] != groups || sc_info.shape[1] != n || sc_info.dtype != ST_BF16 {
+    return Err(qw_fe("quant_weights.gptq_scales", "GPTQ scales '${scales_name}' expected [${groups}, ${n}] BF16"))
+  }
+  if len(qz_info.shape) != 2 || qz_info.shape[0] != groups || qz_info.shape[1] != n_packed || qz_info.dtype != ST_I32 {
+    return Err(qw_fe("quant_weights.gptq_zeros", "GPTQ qzeros '${qzeros_name}' expected [${groups}, ${n_packed}] I32"))
+  }
+
+  let qw_buf = gpu.alloc(I32, k * n_packed)?
+  let src_kb_bytes = n * 4
+  let step_kb = streaming_rows_per_chunk(src_kb_bytes, chunk_bytes)
+  var kb = 0
+  while kb < k_blocks {
+    let kb_end = min_int(kb + step_kb, k_blocks)
+    let kb_lo = kb
+    let raw = match io.with_fs_real(() => read_rows(ckpt, qweight_name, kb_lo, kb_end)) {
+      Ok(b) -> b
+      Err(e) -> {
+        let _ = gpu.free(qw_buf)
+        return Err(qw_fe("quant_weights.read", st_error_text(e)))
+      }
+    }
+    let repacked = match gptq_repack_qweight_chunk(raw, kb_end - kb, n) {
+      Ok(b) -> b
+      Err(e) -> {
+        let _ = gpu.free(qw_buf)
+        return Err(qw_fe("quant_weights.repack", q_error_text(e)))
+      }
+    }
+    gpu.copy_bytes_from_host(qw_buf, kb * 8 * n_packed * 4, repacked)?
+    kb = kb_end
+  }
+
+  let sc_buf = gpu.alloc(BF16, groups * n)?
+  let zr_buf = gpu.alloc(BF16, groups * n)?
+  let sc_row_bytes = n * 2
+  let step_g = streaming_rows_per_chunk(sc_row_bytes, chunk_bytes)
+  var g = 0
+  while g < groups {
+    let g_end = min_int(g + step_g, groups)
+    let g_lo = g
+    let raw_sc = match io.with_fs_real(() => read_rows(ckpt, scales_name, g_lo, g_end)) {
+      Ok(b) -> b
+      Err(e) -> {
+        let _ = gpu.free(qw_buf)
+        let _ = gpu.free(sc_buf)
+        let _ = gpu.free(zr_buf)
+        return Err(qw_fe("quant_weights.read", st_error_text(e)))
+      }
+    }
+    let raw_qz = match io.with_fs_real(() => read_rows(ckpt, qzeros_name, g_lo, g_end)) {
+      Ok(b) -> b
+      Err(e) -> {
+        let _ = gpu.free(qw_buf)
+        let _ = gpu.free(sc_buf)
+        let _ = gpu.free(zr_buf)
+        return Err(qw_fe("quant_weights.read", st_error_text(e)))
+      }
+    }
+    let zr_bf16 = match gptq_repack_qzeros_chunk(raw_qz, zero_offset = zero_offset) {
+      Ok(b) -> b
+      Err(e) -> {
+        let _ = gpu.free(qw_buf)
+        let _ = gpu.free(sc_buf)
+        let _ = gpu.free(zr_buf)
+        return Err(qw_fe("quant_weights.repack", q_error_text(e)))
+      }
+    }
+    gpu.copy_bytes_from_host(sc_buf, g * sc_row_bytes, raw_sc)?
+    gpu.copy_bytes_from_host(zr_buf, g * sc_row_bytes, zr_bf16)?
+    g = g_end
+  }
+
+  let (bias_opt, bias_b) = upload_opt_bias_streaming(ckpt, bias_name, n)?
+  let vram = k * n_packed * 4 + groups * n * 2 + groups * n * 2 + bias_b
+  Ok(W4A16(qw_buf, sc_buf, zr_buf, bias_opt, n, k, group_size, vram))
+}
+
+# ---- Unified dispatch `emit_linear` ----
+
+fn epilogue_suffix(has_bias: Bool, has_res: Bool) -> String =
+  match (has_bias, has_res) {
+    (false, false) -> ""
+    (true, false) -> "_b"
+    (false, true) -> "_r"
+    (true, true) -> "_br"
+  }
+
+fn append_epilogue_args(
+  base_args: List[LaunchArg],
+  bias: Option[DeviceBuffer[BF16]],
+  res: Option[DeviceBuffer[BF16]],
+  tail_args: List[LaunchArg]
+) -> List[LaunchArg] = {
+  var out = base_args
+  match bias { Some(b) -> { out = out ++ [buf_arg(b)] }, None -> () }
+  match res { Some(r) -> { out = out ++ [buf_arg(r)] }, None -> () }
+  out ++ tail_args
+}
+
+## Dispatch `Y = X @ W^T (+ bias) (+ residual)` across `Bf16`, `Fp8Blockwise`,
+## and `W4A16` weights using the compiled M5-c kernel catalog.
+pub fn emit_linear(
+  w: LinearWeight,
+  x: DeviceBuffer[BF16],
+  y: DeviceBuffer[BF16],
+  residual: Option[DeviceBuffer[BF16]],
+  scratch: QuantLinearScratch,
+  num_tokens: Int,
+  w4_splits: Int = 8
+) -> Result[Unit, ForeignError] !Gpu = {
+  if num_tokens <= 0 {
+    return Err(qw_fe("emit_linear.tokens", "num_tokens must be positive, got ${num_tokens}"))
+  }
+  match w {
+    Bf16(wb, bias, n, k, _) -> {
+      match (bias, residual) {
+        (None, None) ->
+          if num_tokens == 1 && n % 4 == 0 && k % 128 == 0 {
+            gpu.launch("op_m5c_bf16_decode4", n / 4, [buf_arg(x), buf_arg(wb), buf_arg(y), i32_arg(n), i32_arg(k)])
+          } else {
+            gpu.launch("op_m5c_bf16_prefill", ceil_div(n, 64), [buf_arg(x), buf_arg(wb), buf_arg(y), i32_arg(num_tokens), i32_arg(n), i32_arg(k)], gy = ceil_div(num_tokens, 64))
+          }
+        _ -> Err(qw_fe("emit_linear.bf16", "BF16 baseline path in M5-c requires bias=None and residual=None"))
+      }
+    }
+    Fp8Blockwise(wb, sb, bias, n, k, _bm, _bk, _) -> {
+      if num_tokens > scratch.max_tokens || k > scratch.max_k {
+        return Err(qw_fe("emit_linear.scratch", "FP8 scratch too small for T=${num_tokens} K=${k}"))
+      }
+      # Stage 1: online 1x128 BF16 -> FP8 E4M3FN activation quantization
+      gpu.launch(
+        "op_m5c_bf16_to_fp8_1x128",
+        ceil_div(k, FP8_BLOCK_SIZE),
+        [buf_arg(x), buf_arg(scratch.a_fp8), buf_arg(scratch.a_scales), i32_arg(num_tokens), i32_arg(k)],
+        gy = num_tokens
+      )?
+      # Stage 2: FP8 Blockwise Decode GEMV (T=1) or Tensor Core GEMM (T>=2)
+      let has_b = match bias { Some(_) -> true, None -> false }
+      let has_r = match residual { Some(_) -> true, None -> false }
+      let sfx = epilogue_suffix(has_b, has_r)
+      let args = append_epilogue_args(
+        [buf_arg(scratch.a_fp8), buf_arg(scratch.a_scales), buf_arg(wb), buf_arg(sb)],
+        bias,
+        residual,
+        [buf_arg(y), i32_arg(num_tokens), i32_arg(n), i32_arg(k)]
+      )
+      if num_tokens == 1 && n < 2048 {
+        gpu.launch("op_m5c_fp8_decode4" ++ sfx, ceil_div(n, 4), args, gy = 1)
+      } else if num_tokens <= 64 {
+        gpu.launch("op_m5c_fp8_gemm_64x64" ++ sfx, ceil_div(n, 64), args, gy = ceil_div(num_tokens, 64))
+      } else {
+        gpu.launch("op_m5c_fp8_gemm_128x64" ++ sfx, ceil_div(n, 64), args, gy = ceil_div(num_tokens, 128))
+      }
+    }
+    W4A16(qw, sc, zr, bias, n, k, group_size, _) -> {
+      if group_size != 128 {
+        return Err(qw_fe("emit_linear.w4_group", "emit_linear catalog expects group_size=128, got ${group_size}"))
+      }
+      let has_b = match bias { Some(_) -> true, None -> false }
+      let has_r = match residual { Some(_) -> true, None -> false }
+      let sfx = epilogue_suffix(has_b, has_r)
+      let use_splitk = num_tokens <= 16 && w4_splits > 1 && w4_splits <= scratch.max_splits && (k / 32) >= w4_splits
+      if use_splitk {
+        if num_tokens > scratch.max_tokens || n > scratch.max_n {
+          return Err(qw_fe("emit_linear.scratch", "Split-K scratch too small for T=${num_tokens} N=${n}"))
+        }
+        gpu.launch(
+          "op_m5c_w4_splitk_16x64_g128",
+          w4_splits,
+          [buf_arg(x), buf_arg(qw), buf_arg(sc), buf_arg(zr), buf_arg(scratch.splitk_partial), i32_arg(num_tokens), i32_arg(n), i32_arg(k), i32_arg(w4_splits)],
+          gy = ceil_div(num_tokens, 16),
+          gz = ceil_div(n, 64)
+        )?
+        let red_args = append_epilogue_args(
+          [buf_arg(scratch.splitk_partial)],
+          bias,
+          residual,
+          [buf_arg(y), i32_arg(num_tokens), i32_arg(n), i32_arg(w4_splits)]
+        )
+        gpu.launch("op_m5c_w4_reduce_16x64" ++ sfx, ceil_div(n, 64), red_args, gy = ceil_div(num_tokens, 16))
+      } else if num_tokens <= 16 && not has_b && not has_r {
+        gpu.launch(
+          "op_m5c_w4_gemm_16x64_g128",
+          ceil_div(n, 64),
+          [buf_arg(x), buf_arg(qw), buf_arg(sc), buf_arg(zr), buf_arg(y), i32_arg(num_tokens), i32_arg(n), i32_arg(k)],
+          gy = ceil_div(num_tokens, 16)
+        )
+      } else {
+        let args = append_epilogue_args(
+          [buf_arg(x), buf_arg(qw), buf_arg(sc), buf_arg(zr)],
+          bias,
+          residual,
+          [buf_arg(y), i32_arg(num_tokens), i32_arg(n), i32_arg(k)]
+        )
+        gpu.launch("op_m5c_w4_gemm_64x64_g128" ++ sfx, ceil_div(n, 64), args, gy = ceil_div(num_tokens, 64))
+      }
+    }
+  }
+}
+
+## Build the full M5-c verification catalog (23 quantized ops + 2 BF16 baselines).
+pub fn build_m5c_full_catalog(include_fp8: Bool = true) -> Result[List[OpSpec], String] = {
+  let q_ops = build_m5c_quant_catalog(include_fp8 = include_fp8)?
+  let bf_ops = [
+    record_linear(LinearSpec { name = "op_m5c_bf16_prefill", mode = Prefill(64, 64, 64), has_bias = false, bias_hidden = 0 })?,
+    record_linear(LinearSpec { name = "op_m5c_bf16_decode4", mode = Decode4Row(128), has_bias = false, bias_hidden = 0 })?,
+  ]
+  Ok(q_ops ++ bf_ops)
+}
+
+# ---- Deterministic synthetic generators and metrics for 1x H200 verification ----
+
+fn det_float(seed: Int, idx: Int, amp: Float) -> Float = {
+  let h0 = ((idx + 1) * 1103515245 + seed * 2654435761) & 0x7FFFFFFF
+  let h1 = ((h0 >> 7) ^ (h0 * 1597334677)) & 0xFFFF
+  (to_float(h1) / 32768.0 - 1.0) * amp
+}
+
+fn gen_bf16_list(n: Int, seed: Int, amp: Float) -> List[Float] = {
+  var out: List[Float] = []
+  var i = 0
+  while i < n {
+    out = out ++ [narrow.round_bf16(det_float(seed, i, amp))]
+    i = i + 1
+  }
+  out
+}
+
+fn calc_parity(got: List[Float], ref_vals: List[Float]) -> (Float, Float) = {
+  let n = len(ref_vals)
+  var dot = 0.0
+  var ng = 0.0
+  var nr = 0.0
+  var max_abs = 0.0
+  var i = 0
+  while i < n {
+    let g = got[i]
+    let r = ref_vals[i]
+    let d = fabs(g - r)
+    if d > max_abs { max_abs = d }
+    dot = dot + g * r
+    ng = ng + g * g
+    nr = nr + r * r
+    i = i + 1
+  }
+  let denom = math.sqrt(ng) * math.sqrt(nr)
+  let cos = if denom > 0.0 { dot / denom } else if max_abs == 0.0 { 1.0 } else { 0.0 }
+  (cos, max_abs)
+}
+
+fn cpu_matmul_nt(
+  x: List[Float],
+  w_nk: List[Float],
+  t: Int,
+  n: Int,
+  k: Int,
+  bias: Option[List[Float]],
+  res: Option[List[Float]]
+) -> List[Float] = {
+  var out: List[Float] = []
+  var ti = 0
+  while ti < t {
+    let x_off = ti * k
+    var ni = 0
+    while ni < n {
+      let w_off = ni * k
+      var acc = 0.0
+      var ki = 0
+      while ki < k {
+        acc = acc + x[x_off + ki] * w_nk[w_off + ki]
+        ki = ki + 1
+      }
+      match bias { Some(b) -> { acc = acc + b[ni] }, None -> () }
+      match res { Some(rv) -> { acc = acc + rv[ti * n + ni] }, None -> () }
+      out = out ++ [narrow.round_bf16(acc)]
+      ni = ni + 1
+    }
+    ti = ti + 1
+  }
+  out
+}
+
+fn cpu_matmul_kn(
+  x: List[Float],
+  w_kn: List[Float],
+  t: Int,
+  n: Int,
+  k: Int,
+  bias: Option[List[Float]],
+  res: Option[List[Float]]
+) -> List[Float] = {
+  var out: List[Float] = []
+  var ti = 0
+  while ti < t {
+    let x_off = ti * k
+    var ni = 0
+    while ni < n {
+      var acc = 0.0
+      var ki = 0
+      while ki < k {
+        acc = acc + x[x_off + ki] * w_kn[ki * n + ni]
+        ki = ki + 1
+      }
+      match bias { Some(b) -> { acc = acc + b[ni] }, None -> () }
+      match res { Some(rv) -> { acc = acc + rv[ti * n + ni] }, None -> () }
+      out = out ++ [narrow.round_bf16(acc)]
+      ni = ni + 1
+    }
+    ti = ti + 1
+  }
+  out
+}
+
+fn build_synth_fp8_ckpt_files(
+  dir: String,
+  n: Int,
+  k: Int,
+  seed: Int
+) -> Result[(Bytes, List[Float], List[Float]), String] !Fs = {
+  let nb = ceil_div(n, 128)
+  let kb = ceil_div(k, 128)
+  var w_buf = bytes.buf()
+  var i = 0
+  let total_w = n * k
+  while i < total_w {
+    let v = det_float(seed, i, 240.0)
+    w_buf = bytes.put(w_buf, f64_to_fp8_e4m3(v))
+    i = i + 1
+  }
+  let w_bytes = bytes.freeze(w_buf)
+  var scales: List[Float] = []
+  var s_i = 0
+  let total_s = nb * kb
+  while s_i < total_s {
+    let sv = narrow.round_f32(0.002 + fabs(det_float(seed + 7, s_i, 0.004)))
+    scales = scales ++ [sv]
+    s_i = s_i + 1
+  }
+  let s_bytes = bytes.pack_floats(scales, 4)
+  let bias_vals = gen_bf16_list(n, seed + 19, 0.25)
+  let bias_bytes = pack_bf16_list(bias_vals)
+
+  let tensors = [
+    TensorData { name = "proj.weight", dtype = ST_F8_E4M3, shape = [n, k], data = w_bytes },
+    TensorData { name = "proj.weight_scale_inv", dtype = ST_F32, shape = [nb, kb], data = s_bytes },
+    TensorData { name = "proj.bias", dtype = ST_BF16, shape = [n], data = bias_bytes },
+  ]
+  match st_write_file(dir ++ "/model.safetensors", tensors, map.empty()) {
+    Ok(_) -> Ok((w_bytes, scales, bias_vals))
+    Err(e) -> Err(st_error_text(e))
+  }
+}
+
+fn build_synth_awq_ckpt_files(
+  dir: String,
+  k: Int,
+  n: Int,
+  group_size: Int,
+  seed: Int
+) -> Result[(Bytes, Bytes, Bytes, List[Float]), String] !Fs = {
+  let n_packed = n / 8
+  let groups = k / group_size
+  var qw_seq_buf = bytes.buf()
+  var qw_awq_buf = bytes.buf()
+  var ki = 0
+  while ki < k {
+    var p = 0
+    while p < n_packed {
+      var seq_w = 0
+      var j = 0
+      while j < 8 {
+        let nib = ((ki * 13 + p * 7 + j * 5 + seed) & 0xF)
+        seq_w = seq_w | (nib << (j * 4))
+        j = j + 1
+      }
+      qw_seq_buf = put_u32_le(qw_seq_buf, seq_w)
+      qw_awq_buf = put_u32_le(qw_awq_buf, awq_interleave_word(seq_w))
+      p = p + 1
+    }
+    ki = ki + 1
+  }
+  let qw_seq = bytes.freeze(qw_seq_buf)
+  let qw_awq = bytes.freeze(qw_awq_buf)
+
+  var sc_buf = bytes.buf()
+  var qz_awq_buf = bytes.buf()
+  var zr_bf16_buf = bytes.buf()
+  var gi = 0
+  while gi < groups {
+    var p = 0
+    while p < n_packed {
+      var z_seq = 0
+      var j = 0
+      while j < 8 {
+        let col = p * 8 + j
+        let sv = narrow.round_bf16(0.01 + fabs(det_float(seed + 31, gi * n + col, 0.03)))
+        sc_buf = put_u16_le(sc_buf, narrow.bf16_bits(sv))
+        let z_nib = ((gi * 3 + col + 5) % 9) + 3
+        z_seq = z_seq | (z_nib << (j * 4))
+        zr_bf16_buf = put_u16_le(zr_bf16_buf, narrow.bf16_bits(narrow.round_bf16(to_float(z_nib))))
+        j = j + 1
+      }
+      qz_awq_buf = put_u32_le(qz_awq_buf, awq_interleave_word(z_seq))
+      p = p + 1
+    }
+    gi = gi + 1
+  }
+  let sc_bytes = bytes.freeze(sc_buf)
+  let qz_awq = bytes.freeze(qz_awq_buf)
+  let zr_bf16 = bytes.freeze(zr_bf16_buf)
+  let bias_vals = gen_bf16_list(n, seed + 47, 0.25)
+  let bias_bytes = pack_bf16_list(bias_vals)
+
+  let tensors = [
+    TensorData { name = "proj.qweight", dtype = ST_I32, shape = [k, n_packed], data = qw_awq },
+    TensorData { name = "proj.scales", dtype = ST_BF16, shape = [groups, n], data = sc_bytes },
+    TensorData { name = "proj.qzeros", dtype = ST_I32, shape = [groups, n_packed], data = qz_awq },
+    TensorData { name = "proj.bias", dtype = ST_BF16, shape = [n], data = bias_bytes },
+  ]
+  match st_write_file(dir ++ "/model.safetensors", tensors, map.empty()) {
+    Ok(_) -> Ok((qw_seq, sc_bytes, zr_bf16, bias_vals))
+    Err(e) -> Err(st_error_text(e))
+  }
+}
+
+fn build_synth_gptq_ckpt_files(
+  dir: String,
+  k: Int,
+  n: Int,
+  group_size: Int,
+  seed: Int
+) -> Result[(Bytes, Bytes, Bytes), String] !Fs = {
+  let k_blocks = k / 8
+  let n_packed = n / 8
+  let groups = k / group_size
+  var qw_gptq_buf = bytes.buf()
+  var kb = 0
+  while kb < k_blocks {
+    var col = 0
+    while col < n {
+      var col_w = 0
+      var j = 0
+      while j < 8 {
+        let ki = kb * 8 + j
+        let nib = ((ki * 11 + col * 3 + seed) & 0xF)
+        col_w = col_w | (nib << (j * 4))
+        j = j + 1
+      }
+      qw_gptq_buf = put_u32_le(qw_gptq_buf, col_w)
+      col = col + 1
+    }
+    kb = kb + 1
+  }
+  let qw_gptq = bytes.freeze(qw_gptq_buf)
+  let qw_seq = match gptq_repack_qweight_chunk(qw_gptq, k_blocks, n) {
+    Ok(b) -> b
+    Err(e) -> return Err(q_error_text(e))
+  }
+
+  var sc_buf = bytes.buf()
+  var qz_gptq_buf = bytes.buf()
+  var zr_bf16_buf = bytes.buf()
+  var gi = 0
+  while gi < groups {
+    var p = 0
+    while p < n_packed {
+      var z_stored_w = 0
+      var j = 0
+      while j < 8 {
+        let col = p * 8 + j
+        let sv = narrow.round_bf16(0.01 + fabs(det_float(seed + 61, gi * n + col, 0.03)))
+        sc_buf = put_u16_le(sc_buf, narrow.bf16_bits(sv))
+        # GPTQ v1 stores actual_zero - 1 in 4 bits
+        let stored_z = ((gi * 5 + col + 3) % 8) + 2
+        z_stored_w = z_stored_w | (stored_z << (j * 4))
+        zr_bf16_buf = put_u16_le(zr_bf16_buf, narrow.bf16_bits(narrow.round_bf16(to_float(stored_z + 1))))
+        j = j + 1
+      }
+      qz_gptq_buf = put_u32_le(qz_gptq_buf, z_stored_w)
+      p = p + 1
+    }
+    gi = gi + 1
+  }
+  let sc_bytes = bytes.freeze(sc_buf)
+  let qz_gptq = bytes.freeze(qz_gptq_buf)
+  let zr_bf16 = bytes.freeze(zr_bf16_buf)
+
+  var g_idx_buf = bytes.buf()
+  var ki2 = 0
+  while ki2 < k {
+    g_idx_buf = put_u32_le(g_idx_buf, ki2 / group_size)
+    ki2 = ki2 + 1
+  }
+  let g_idx_bytes = bytes.freeze(g_idx_buf)
+
+  let tensors = [
+    TensorData { name = "proj.qweight", dtype = ST_I32, shape = [k_blocks, n], data = qw_gptq },
+    TensorData { name = "proj.scales", dtype = ST_BF16, shape = [groups, n], data = sc_bytes },
+    TensorData { name = "proj.qzeros", dtype = ST_I32, shape = [groups, n_packed], data = qz_gptq },
+    TensorData { name = "proj.g_idx", dtype = ST_I32, shape = [k], data = g_idx_bytes },
+  ]
+  match st_write_file(dir ++ "/model.safetensors", tensors, map.empty()) {
+    Ok(_) -> Ok((qw_seq, sc_bytes, zr_bf16))
+    Err(e) -> Err(st_error_text(e))
+  }
+}
+
+fn time_gpu_ms(
+  warmup: Int,
+  iters: Int,
+  body: fn() -> Result[Unit, ForeignError] !Gpu
+) -> Result[Float, ForeignError] !Gpu !io = {
+  var w = 0
+  while w < warmup {
+    body()?
+    w = w + 1
+  }
+  gpu.sync()?
+  let ev0 = gpu.event_create()?
+  let ev1 = gpu.event_create()?
+  gpu.event_record(ev0)?
+  var i = 0
+  while i < iters {
+    body()?
+    i = i + 1
+  }
+  gpu.event_record(ev1)?
+  gpu.event_sync(ev1)?
+  let total_ms = gpu.event_elapsed_ms(ev0, ev1)?
+  let _ = gpu.event_destroy(ev0)
+  let _ = gpu.event_destroy(ev1)
+  Ok(total_ms / to_float(iters))
+}
+
+fn alloc_pattern_bf16(elems: Int, seed: Int, amp: Float) -> Result[DeviceBuffer[BF16], ForeignError] !Gpu !io = {
+  let buf = gpu.alloc(BF16, elems)?
+  let pat_n = min_int(elems, 8192)
+  let pat = pack_bf16_list(gen_bf16_list(pat_n, seed, amp))
+  var off = 0
+  while off < elems {
+    let take = min_int(elems - off, pat_n)
+    let chunk = if take == pat_n { pat } else { bytes.slice(pat, 0, take * 2) }
+    gpu.copy_bytes_from_host(buf, off * 2, chunk)?
+    off = off + take
+  }
+  Ok(buf)
+}
+
+fn alloc_pattern_fp8(elems: Int, seed: Int) -> Result[DeviceBuffer[F8E4M3FN], ForeignError] !Gpu !io = {
+  let buf = gpu.alloc(F8E4M3FN, elems)?
+  let pat_n = min_int(elems, 16384)
+  var acc = bytes.buf()
+  var i = 0
+  while i < pat_n {
+    acc = bytes.put(acc, f64_to_fp8_e4m3(det_float(seed, i, 200.0)))
+    i = i + 1
+  }
+  let pat = bytes.freeze(acc)
+  var off = 0
+  while off < elems {
+    let take = min_int(elems - off, pat_n)
+    let chunk = if take == pat_n { pat } else { bytes.slice(pat, 0, take) }
+    gpu.copy_bytes_from_host(buf, off, chunk)?
+    off = off + take
+  }
+  Ok(buf)
+}
+
+fn alloc_pattern_f32(elems: Int, val: Float) -> Result[DeviceBuffer[F32], ForeignError] !Gpu !io = {
+  let buf = gpu.alloc(F32, elems)?
+  let pat_n = min_int(elems, 4096)
+  var fs: List[Float] = []
+  var i = 0
+  while i < pat_n {
+    fs = fs ++ [val]
+    i = i + 1
+  }
+  let pat = bytes.pack_floats(fs, 4)
+  var off = 0
+  while off < elems {
+    let take = min_int(elems - off, pat_n)
+    let chunk = if take == pat_n { pat } else { bytes.slice(pat, 0, take * 4) }
+    gpu.copy_bytes_from_host(buf, off * 4, chunk)?
+    off = off + take
+  }
+  Ok(buf)
+}
+
+fn alloc_pattern_i32(elems: Int, word_val: Int) -> Result[DeviceBuffer[I32], ForeignError] !Gpu !io = {
+  let buf = gpu.alloc(I32, elems)?
+  let pat_n = min_int(elems, 4096)
+  var acc = bytes.buf()
+  var i = 0
+  while i < pat_n {
+    acc = put_u32_le(acc, word_val)
+    i = i + 1
+  }
+  let pat = bytes.freeze(acc)
+  var off = 0
+  while off < elems {
+    let take = min_int(elems - off, pat_n)
+    let chunk = if take == pat_n { pat } else { bytes.slice(pat, 0, take * 4) }
+    gpu.copy_bytes_from_host(buf, off * 4, chunk)?
+    off = off + take
+  }
+  Ok(buf)
+}
+
+fn run_m5c_gpu_suite(
+  tmp_root: String,
+  real_model_dir: String
+) -> Result[Map[String, Json], ForeignError] !Gpu !io = {
+  var results: Map[String, Json] = map.empty()
+  let sc_parity = alloc_quant_scratch(128, 2048, 256, 8)?
+
+  # ---- Parity A: GPU bf16_to_fp8_1x128 vs CPU quantize_bf16_row_fp8_1x128 ----
+  # Shape [16, 2048], with block 3 of row 0 forced all-zero to test scale=1.0 guard
+  let pa_t = 16
+  let pa_k = 2048
+  var x_pa: List[Float] = []
+  var r_i = 0
+  while r_i < pa_t {
+    var c_i = 0
+    while c_i < pa_k {
+      let v = if r_i == 0 && c_i >= 384 && c_i < 512 {
+        0.0
+      } else if r_i == 1 && c_i == 0 {
+        500.0
+      } else if r_i == 1 && c_i == 1 {
+        0.0 - 500.0
+      } else {
+        narrow.round_bf16(det_float(101 + r_i, c_i, 3.5))
+      }
+      x_pa = x_pa ++ [v]
+      c_i = c_i + 1
+    }
+    r_i = r_i + 1
+  }
+  let x_pa_buf = gpu.alloc(BF16, pa_t * pa_k)?
+  gpu.copy_bytes_from_host(x_pa_buf, 0, pack_bf16_list(x_pa))?
+  gpu.launch(
+    "op_m5c_bf16_to_fp8_1x128",
+    ceil_div(pa_k, FP8_BLOCK_SIZE),
+    [buf_arg(x_pa_buf), buf_arg(sc_parity.a_fp8), buf_arg(sc_parity.a_scales), i32_arg(pa_t), i32_arg(pa_k)],
+    gy = pa_t
+  )?
+  gpu.sync()?
+  let got_q = gpu.copy_bytes_to_host(sc_parity.a_fp8, 0, pa_t * pa_k)?
+  let got_s = bytes.unpack_floats(gpu.copy_bytes_to_host(sc_parity.a_scales, 0, pa_t * (pa_k / 128) * 4)?, 4)
+  let _ = gpu.free(x_pa_buf)
+
+  var pa_byte_diffs = 0
+  var pa_max_scale_diff = 0.0
+  var pa_zero_blk_scale = got_s[3]
+  r_i = 0
+  while r_i < pa_t {
+    var row_in: List[Float] = []
+    var c_i = 0
+    while c_i < pa_k {
+      row_in = row_in ++ [x_pa[r_i * pa_k + c_i]]
+      c_i = c_i + 1
+    }
+    let qr = match quantize_bf16_row_fp8_1x128(row_in) {
+      Ok(q) -> q
+      Err(e) -> return Err(qw_fe("parity_a", q_error_text(e)))
+    }
+    var b_i = 0
+    while b_i < qr.num_blocks {
+      let sd = fabs(got_s[r_i * qr.num_blocks + b_i] - qr.scales[b_i])
+      if sd > pa_max_scale_diff { pa_max_scale_diff = sd }
+      b_i = b_i + 1
+    }
+    var j = 0
+    while j < pa_k {
+      let g_b = bytes.at(got_q, r_i * pa_k + j)
+      let r_b = bytes.at(qr.data, j)
+      if g_b != r_b { pa_byte_diffs = pa_byte_diffs + 1 }
+      j = j + 1
+    }
+    r_i = r_i + 1
+  }
+  var pa_json: Map[String, Json] = map.empty()
+  pa_json = map.insert(pa_json, "shape", JStr("16x2048"))
+  pa_json = map.insert(pa_json, "byte_mismatches", JInt(pa_byte_diffs))
+  pa_json = map.insert(pa_json, "max_scale_diff", JNum(pa_max_scale_diff))
+  pa_json = map.insert(pa_json, "zero_block_scale", JNum(pa_zero_blk_scale))
+  pa_json = map.insert(pa_json, "ok", JBool(pa_byte_diffs == 0 && pa_max_scale_diff <= 1e-6 && pa_zero_blk_scale == 1.0))
+  results = map.insert(results, "parity_bf16_to_fp8_1x128", JObj(pa_json))
+
+  # ---- Parity B: FP8 Blockwise streaming upload + Prefill/Small-M/Decode + bias/residual ----
+  let pb_n = 256
+  let pb_k = 512
+  let fp8_dir = tmp_root ++ "/fp8_ckpt"
+  let _ = io.with_fs_real(() => io.mkdirs(fp8_dir))
+  let (fp8_w_bytes, fp8_scales, fp8_bias) = match io.with_fs_real(() => build_synth_fp8_ckpt_files(fp8_dir, pb_n, pb_k, 202)) {
+    Ok(v) -> v
+    Err(e) -> return Err(qw_fe("parity_b.gen", e))
+  }
+  let fp8_ckpt = match io.with_fs_real(() => open_checkpoint(fp8_dir)) {
+    Ok(c) -> c
+    Err(e) -> return Err(qw_fe("parity_b.open", st_error_text(e)))
+  }
+  # Force multi-chunk streaming with chunk_bytes = 32768 (4 chunks for 128 KiB weight)
+  let fp8_lw = upload_fp8_blockwise_streaming(fp8_ckpt, "proj.weight", "proj.weight_scale_inv", bias_name = Some("proj.bias"), chunk_bytes = 32768)?
+  let fp8_w_deq = match dequant_fp8_blockwise_ref(fp8_w_bytes, fp8_scales, pb_n, pb_k, 128, 128) {
+    Ok(v) -> v
+    Err(e) -> return Err(qw_fe("parity_b.deq", q_error_text(e)))
+  }
+
+  var fp8_cases: List[Json] = []
+  let fp8_ts = [1, 16, 128]
+  for t_sz in fp8_ts {
+    let x_vals = gen_bf16_list(t_sz * pb_k, 300 + t_sz, 1.5)
+    let res_vals = gen_bf16_list(t_sz * pb_n, 400 + t_sz, 0.5)
+    let x_dev = gpu.alloc(BF16, t_sz * pb_k)?
+    let res_dev = gpu.alloc(BF16, t_sz * pb_n)?
+    let y_dev = gpu.alloc(BF16, t_sz * pb_n)?
+    gpu.copy_bytes_from_host(x_dev, 0, pack_bf16_list(x_vals))?
+    gpu.copy_bytes_from_host(res_dev, 0, pack_bf16_list(res_vals))?
+    emit_linear(fp8_lw, x_dev, y_dev, Some(res_dev), sc_parity, t_sz)?
+    gpu.sync()?
+    let got_y = unpack_bf16_list(gpu.copy_bytes_to_host(y_dev, 0, t_sz * pb_n * 2)?)
+    let _ = gpu.free(x_dev)
+    let _ = gpu.free(res_dev)
+    let _ = gpu.free(y_dev)
+
+    # Quantized-input CPU reference (exact FP8 model) and BF16-input CPU reference
+    var x_q_deq: List[Float] = []
+    var ti = 0
+    while ti < t_sz {
+      var row_x: List[Float] = []
+      var ki = 0
+      while ki < pb_k {
+        row_x = row_x ++ [x_vals[ti * pb_k + ki]]
+        ki = ki + 1
+      }
+      let qr = match quantize_bf16_row_fp8_1x128(row_x) {
+        Ok(q) -> q
+        Err(e) -> return Err(qw_fe("parity_b.qx", q_error_text(e)))
+      }
+      let r_deq = match dequant_fp8_blockwise_ref(qr.data, qr.scales, 1, pb_k, 1, 128) {
+        Ok(v) -> v
+        Err(e) -> return Err(qw_fe("parity_b.dqx", q_error_text(e)))
+      }
+      x_q_deq = x_q_deq ++ r_deq
+      ti = ti + 1
+    }
+    let ref_fp8 = cpu_matmul_nt(x_q_deq, fp8_w_deq, t_sz, pb_n, pb_k, Some(fp8_bias), Some(res_vals))
+    let ref_bf16 = cpu_matmul_nt(x_vals, fp8_w_deq, t_sz, pb_n, pb_k, Some(fp8_bias), Some(res_vals))
+    let (cos_fp8, max_fp8) = calc_parity(got_y, ref_fp8)
+    let (cos_bf16, max_bf16) = calc_parity(got_y, ref_bf16)
+    var cm: Map[String, Json] = map.empty()
+    cm = map.insert(cm, "t", JInt(t_sz))
+    cm = map.insert(cm, "cos_vs_fp8_ref", JNum(cos_fp8))
+    cm = map.insert(cm, "max_abs_vs_fp8_ref", JNum(max_fp8))
+    cm = map.insert(cm, "cos_vs_bf16_ref", JNum(cos_bf16))
+    cm = map.insert(cm, "max_abs_vs_bf16_ref", JNum(max_bf16))
+    cm = map.insert(cm, "ok", JBool(cos_fp8 >= 0.9999 && cos_bf16 >= 0.998))
+    fp8_cases = fp8_cases ++ [JObj(cm)]
+  }
+  free_linear_weight(fp8_lw)
+  results = map.insert(results, "parity_fp8_blockwise_streaming", JArr(fp8_cases))
+
+  # ---- Parity C: AutoAWQ streaming upload -> N16 GEMM + Split-K (T=1, T=128) ----
+  let awq_dir = tmp_root ++ "/awq_ckpt"
+  let _ = io.with_fs_real(() => io.mkdirs(awq_dir))
+  let (awq_qw_seq, awq_sc_b, awq_zr_b, awq_bias) = match io.with_fs_real(() => build_synth_awq_ckpt_files(awq_dir, pb_k, pb_n, 128, 505)) {
+    Ok(v) -> v
+    Err(e) -> return Err(qw_fe("parity_c.gen", e))
+  }
+  let awq_ckpt = match io.with_fs_real(() => open_checkpoint(awq_dir)) {
+    Ok(c) -> c
+    Err(e) -> return Err(qw_fe("parity_c.open", st_error_text(e)))
+  }
+  # Force multi-chunk streaming with chunk_bytes = 8192
+  let awq_lw = upload_awq_w4a16_streaming(awq_ckpt, "proj.qweight", "proj.scales", "proj.qzeros", bias_name = Some("proj.bias"), group_size = 128, chunk_bytes = 8192)?
+  let awq_w_deq = match dequant_w4a16_ref(awq_qw_seq, awq_sc_b, awq_zr_b, pb_k, pb_n, 128) {
+    Ok(v) -> v
+    Err(e) -> return Err(qw_fe("parity_c.deq", q_error_text(e)))
+  }
+  var awq_cases: List[Json] = []
+  let awq_ts = [1, 128]
+  for t_sz in awq_ts {
+    let x_vals = gen_bf16_list(t_sz * pb_k, 600 + t_sz, 0.5)
+    let res_vals = gen_bf16_list(t_sz * pb_n, 650 + t_sz, 0.25)
+    let x_dev = gpu.alloc(BF16, t_sz * pb_k)?
+    let res_dev = gpu.alloc(BF16, t_sz * pb_n)?
+    let y_dev = gpu.alloc(BF16, t_sz * pb_n)?
+    gpu.copy_bytes_from_host(x_dev, 0, pack_bf16_list(x_vals))?
+    gpu.copy_bytes_from_host(res_dev, 0, pack_bf16_list(res_vals))?
+    emit_linear(awq_lw, x_dev, y_dev, Some(res_dev), sc_parity, t_sz, w4_splits = 8)?
+    gpu.sync()?
+    let got_y = unpack_bf16_list(gpu.copy_bytes_to_host(y_dev, 0, t_sz * pb_n * 2)?)
+    let _ = gpu.free(x_dev)
+    let _ = gpu.free(res_dev)
+    let _ = gpu.free(y_dev)
+    let ref_y = cpu_matmul_kn(x_vals, awq_w_deq, t_sz, pb_n, pb_k, Some(awq_bias), Some(res_vals))
+    let (cos_v, max_v) = calc_parity(got_y, ref_y)
+    var cm: Map[String, Json] = map.empty()
+    cm = map.insert(cm, "t", JInt(t_sz))
+    cm = map.insert(cm, "split_k", JBool(t_sz <= 16))
+    cm = map.insert(cm, "cos_sim", JNum(cos_v))
+    cm = map.insert(cm, "max_abs", JNum(max_v))
+    cm = map.insert(cm, "ok", JBool(cos_v >= 0.9999))
+    awq_cases = awq_cases ++ [JObj(cm)]
+  }
+  free_linear_weight(awq_lw)
+  results = map.insert(results, "parity_awq_w4a16_streaming", JArr(awq_cases))
+
+  # ---- Parity D: GPTQ v1 (+1 zero) streaming upload -> N16 GEMM + Split-K (T=1, T=64) ----
+  let gptq_dir = tmp_root ++ "/gptq_ckpt"
+  let _ = io.with_fs_real(() => io.mkdirs(gptq_dir))
+  let (gptq_qw_seq, gptq_sc_b, gptq_zr_b) = match io.with_fs_real(() => build_synth_gptq_ckpt_files(gptq_dir, pb_k, pb_n, 128, 707)) {
+    Ok(v) -> v
+    Err(e) -> return Err(qw_fe("parity_d.gen", e))
+  }
+  let gptq_ckpt = match io.with_fs_real(() => open_checkpoint(gptq_dir)) {
+    Ok(c) -> c
+    Err(e) -> return Err(qw_fe("parity_d.open", st_error_text(e)))
+  }
+  let gptq_lw = upload_gptq_w4a16_streaming(
+    gptq_ckpt,
+    "proj.qweight",
+    "proj.scales",
+    "proj.qzeros",
+    g_idx_name = Some("proj.g_idx"),
+    group_size = 128,
+    desc_act = false,
+    zero_offset = 1,
+    chunk_bytes = 8192
+  )?
+  let gptq_w_deq = match dequant_w4a16_ref(gptq_qw_seq, gptq_sc_b, gptq_zr_b, pb_k, pb_n, 128) {
+    Ok(v) -> v
+    Err(e) -> return Err(qw_fe("parity_d.deq", q_error_text(e)))
+  }
+  var gptq_cases: List[Json] = []
+  let gptq_ts = [1, 64]
+  for t_sz in gptq_ts {
+    let x_vals = gen_bf16_list(t_sz * pb_k, 800 + t_sz, 0.5)
+    let x_dev = gpu.alloc(BF16, t_sz * pb_k)?
+    let y_dev = gpu.alloc(BF16, t_sz * pb_n)?
+    gpu.copy_bytes_from_host(x_dev, 0, pack_bf16_list(x_vals))?
+    emit_linear(gptq_lw, x_dev, y_dev, None, sc_parity, t_sz, w4_splits = 8)?
+    gpu.sync()?
+    let got_y = unpack_bf16_list(gpu.copy_bytes_to_host(y_dev, 0, t_sz * pb_n * 2)?)
+    let _ = gpu.free(x_dev)
+    let _ = gpu.free(y_dev)
+    let ref_y = cpu_matmul_kn(x_vals, gptq_w_deq, t_sz, pb_n, pb_k, None, None)
+    let (cos_v, max_v) = calc_parity(got_y, ref_y)
+    var cm: Map[String, Json] = map.empty()
+    cm = map.insert(cm, "t", JInt(t_sz))
+    cm = map.insert(cm, "split_k", JBool(t_sz <= 16))
+    cm = map.insert(cm, "cos_sim", JNum(cos_v))
+    cm = map.insert(cm, "max_abs", JNum(max_v))
+    cm = map.insert(cm, "ok", JBool(cos_v >= 0.9999))
+    gptq_cases = gptq_cases ++ [JObj(cm)]
+  }
+  free_linear_weight(gptq_lw)
+  results = map.insert(results, "parity_gptq_w4a16_streaming", JArr(gptq_cases))
+  free_quant_scratch(sc_parity)
+
+  # ---- Real LLM Shapes Benchmarks on 1x H200 ----
+  # Shapes: (N=6144, K=2048), (N=14336, K=4096), (N=768, K=2048)
+  let bench_shapes: List[(String, Int, Int)] = [
+    ("qwen3_mlp_6144x2048", 6144, 2048),
+    ("llama3_mlp_14336x4096", 14336, 4096),
+    ("qwen3_moe_768x2048", 768, 2048),
+  ]
+  let bench_ts = [1, 16, 128, 512]
+  let sc_bench = alloc_quant_scratch(512, 4096, 14336, 16)?
+  var bench_rows: List[Json] = []
+
+  for sh in bench_shapes {
+    let (label, n, k) = sh
+    let nb = ceil_div(n, 128)
+    let kb = ceil_div(k, 128)
+    let groups = k / 128
+    let bf_w_buf = alloc_pattern_bf16(n * k, 901, 0.25)?
+    let bf_lw = Bf16(bf_w_buf, None, n, k, n * k * 2)
+
+    let fp8_w_buf = alloc_pattern_fp8(n * k, 902)?
+    let fp8_s_buf = alloc_pattern_f32(nb * kb, 0.004)?
+    let fp8_lw = Fp8Blockwise(fp8_w_buf, fp8_s_buf, None, n, k, 128, 128, n * k + nb * kb * 4)
+
+    let w4_qw_buf = alloc_pattern_i32(k * (n / 8), 0x87654321)?
+    let w4_sc_buf = alloc_pattern_bf16(groups * n, 903, 0.02)?
+    let w4_zr_buf = alloc_pattern_bf16(groups * n, 904, 8.0)?
+    let w4_lw = W4A16(w4_qw_buf, w4_sc_buf, w4_zr_buf, None, n, k, 128, k * (n / 8) * 4 + groups * n * 4)
+
+    let bf_vram = linear_weight_vram_bytes(bf_lw)
+    let fp8_vram = linear_weight_vram_bytes(fp8_lw)
+    let w4_vram = linear_weight_vram_bytes(w4_lw)
+
+    for t_sz in bench_ts {
+      let x_buf = alloc_pattern_bf16(t_sz * k, 910 + t_sz, 0.5)?
+      let y_buf = gpu.alloc(BF16, t_sz * n)?
+      let iters = if t_sz <= 16 { 40 } else { 20 }
+      let bf_ms = time_gpu_ms(5, iters, () => emit_linear(bf_lw, x_buf, y_buf, None, sc_bench, t_sz))?
+      let fp8_e2e_ms = time_gpu_ms(5, iters, () => emit_linear(fp8_lw, x_buf, y_buf, None, sc_bench, t_sz))?
+      # Also measure pure FP8 GEMM/Decode kernel time (amortized when A_fp8 is shared across QKV or Gate+Up)
+      gpu.launch(
+        "op_m5c_bf16_to_fp8_1x128",
+        ceil_div(k, 128),
+        [buf_arg(x_buf), buf_arg(sc_bench.a_fp8), buf_arg(sc_bench.a_scales), i32_arg(t_sz), i32_arg(k)],
+        gy = t_sz
+      )?
+      let fp8_k_args = [buf_arg(sc_bench.a_fp8), buf_arg(sc_bench.a_scales), buf_arg(fp8_w_buf), buf_arg(fp8_s_buf), buf_arg(y_buf), i32_arg(t_sz), i32_arg(n), i32_arg(k)]
+      let fp8_gemm_ms = time_gpu_ms(5, iters, () =>
+          if t_sz == 1 && n < 2048 {
+            gpu.launch("op_m5c_fp8_decode4", ceil_div(n, 4), fp8_k_args, gy = 1)
+          } else if t_sz <= 64 {
+            gpu.launch("op_m5c_fp8_gemm_64x64", ceil_div(n, 64), fp8_k_args, gy = ceil_div(t_sz, 64))
+          } else {
+            gpu.launch("op_m5c_fp8_gemm_128x64", ceil_div(n, 64), fp8_k_args, gy = ceil_div(t_sz, 128))
+          }
+      )?
+      let w4_splits = if n >= 12288 { 2 } else if n >= 4096 { 4 } else { 8 }
+      let eff_splits = min_int(w4_splits, sc_bench.max_splits)
+      let w4_ms = time_gpu_ms(5, iters, () => emit_linear(w4_lw, x_buf, y_buf, None, sc_bench, t_sz, w4_splits = eff_splits))?
+
+      let flops = 2.0 * to_float(t_sz) * to_float(n) * to_float(k)
+      let bf_tflops = flops / (bf_ms * 1e9)
+      let fp8_e2e_tflops = flops / (fp8_e2e_ms * 1e9)
+      let fp8_gemm_tflops = flops / (fp8_gemm_ms * 1e9)
+      let w4_tflops = flops / (w4_ms * 1e9)
+
+      let bf_gbs = to_float(bf_vram + t_sz * (k + n) * 2) / (bf_ms * 1e6)
+      let fp8_e2e_gbs = to_float(fp8_vram + t_sz * (k + n) * 2) / (fp8_e2e_ms * 1e6)
+      let fp8_gemm_gbs = to_float(fp8_vram + t_sz * k + t_sz * n * 2) / (fp8_gemm_ms * 1e6)
+      let w4_gbs = to_float(w4_vram + t_sz * (k + n) * 2) / (w4_ms * 1e6)
+
+      var bm: Map[String, Json] = map.empty()
+      bm = map.insert(bm, "shape", JStr(label))
+      bm = map.insert(bm, "t", JInt(t_sz))
+      bm = map.insert(bm, "n", JInt(n))
+      bm = map.insert(bm, "k", JInt(k))
+      bm = map.insert(bm, "bf16_vram_bytes", JInt(bf_vram))
+      bm = map.insert(bm, "fp8_vram_bytes", JInt(fp8_vram))
+      bm = map.insert(bm, "w4a16_vram_bytes", JInt(w4_vram))
+      bm = map.insert(bm, "fp8_vram_ratio", JNum(to_float(bf_vram) / to_float(fp8_vram)))
+      bm = map.insert(bm, "w4a16_vram_ratio", JNum(to_float(bf_vram) / to_float(w4_vram)))
+      bm = map.insert(bm, "bf16_ms", JNum(bf_ms))
+      bm = map.insert(bm, "fp8_e2e_ms", JNum(fp8_e2e_ms))
+      bm = map.insert(bm, "fp8_gemm_ms", JNum(fp8_gemm_ms))
+      bm = map.insert(bm, "w4a16_ms", JNum(w4_ms))
+      bm = map.insert(bm, "bf16_tflops", JNum(bf_tflops))
+      bm = map.insert(bm, "fp8_e2e_tflops", JNum(fp8_e2e_tflops))
+      bm = map.insert(bm, "fp8_gemm_tflops", JNum(fp8_gemm_tflops))
+      bm = map.insert(bm, "w4a16_tflops", JNum(w4_tflops))
+      bm = map.insert(bm, "bf16_gbs", JNum(bf_gbs))
+      bm = map.insert(bm, "fp8_e2e_gbs", JNum(fp8_e2e_gbs))
+      bm = map.insert(bm, "fp8_gemm_gbs", JNum(fp8_gemm_gbs))
+      bm = map.insert(bm, "w4a16_gbs", JNum(w4_gbs))
+      bm = map.insert(bm, "fp8_e2e_speedup_vs_bf16", JNum(bf_ms / fp8_e2e_ms))
+      bm = map.insert(bm, "fp8_gemm_speedup_vs_bf16", JNum(bf_ms / fp8_gemm_ms))
+      bm = map.insert(bm, "w4a16_speedup_vs_bf16", JNum(bf_ms / w4_ms))
+      bench_rows = bench_rows ++ [JObj(bm)]
+
+      let _ = gpu.free(x_buf)
+      let _ = gpu.free(y_buf)
+    }
+    free_linear_weight(bf_lw)
+    free_linear_weight(fp8_lw)
+    free_linear_weight(w4_lw)
+  }
+  free_quant_scratch(sc_bench)
+  results = map.insert(results, "benchmarks", JArr(bench_rows))
+
+  # ---- Optional real quantized checkpoint streaming load smoke ----
+  if real_model_dir != "" {
+    let real_ckpt_r = io.with_fs_real(() => open_checkpoint(real_model_dir))
+    match real_ckpt_r {
+      Ok(rckpt) -> {
+        var found_fp8 = ""
+        var found_awq = ""
+        for tn in sharded_tensor_names(rckpt) {
+          if found_fp8 == "" && has_tensor(rckpt, tn ++ "_scale_inv") {
+            found_fp8 = tn
+          }
+          if found_awq == "" && has_tensor(rckpt, tn) {
+            match sharded_tensor_info(rckpt, tn) {
+              Some(info) ->
+                if info.dtype == ST_I32 && len(info.shape) == 2 {
+                  found_awq = tn
+                }
+              None -> ()
+            }
+          }
+        }
+        var rm: Map[String, Json] = map.empty()
+        rm = map.insert(rm, "dir", JStr(real_model_dir))
+        rm = map.insert(rm, "tensor_count", JInt(len(sharded_tensor_names(rckpt))))
+        if found_fp8 != "" {
+          let lw = upload_fp8_blockwise_streaming(rckpt, found_fp8, found_fp8 ++ "_scale_inv")?
+          let (rn, rk) = linear_weight_shape(lw)
+          rm = map.insert(rm, "loaded_fp8_tensor", JStr(found_fp8))
+          rm = map.insert(rm, "loaded_shape", JStr("${rn}x${rk}"))
+          rm = map.insert(rm, "loaded_vram_bytes", JInt(linear_weight_vram_bytes(lw)))
+          free_linear_weight(lw)
+        } else {
+          rm = map.insert(rm, "loaded_fp8_tensor", JStr(""))
+        }
+        results = map.insert(results, "real_checkpoint_smoke", JObj(rm))
+      }
+      Err(e) -> {
+        var rm: Map[String, Json] = map.empty()
+        rm = map.insert(rm, "dir", JStr(real_model_dir))
+        rm = map.insert(rm, "error", JStr(st_error_text(e)))
+        results = map.insert(results, "real_checkpoint_smoke", JObj(rm))
+      }
+    }
+  }
+  Ok(results)
+}
+
+fn attrs_map_json(attrs: Map[String, KernelAttrs]) -> Json = {
+  var m: Map[String, Json] = map.empty()
+  for (k, ka) in map.entries(attrs) {
+    var km: Map[String, Json] = map.empty()
+    km = map.insert(km, "local_size_bytes", JInt(ka.local_size_bytes))
+    km = map.insert(km, "shared_size_bytes", JInt(ka.shared_size_bytes))
+    km = map.insert(km, "num_regs", JInt(ka.num_regs))
+    m = map.insert(m, k, JObj(km))
+  }
+  JObj(m)
+}
+
+## Run full M5-c GPU verification: compile all 25 kernels with hard
+## `local_size_bytes == 0`, execute golden CPU-vs-GPU parity for FP8 activation
+## quantization, FP8 Blockwise GEMM/Decode, AutoAWQ W4A16, and GPTQ v1 W4A16
+## over streaming Safetensors uploads, and benchmark real LLM shapes on GPU.
+pub fn run_m5c_verify(
+  cache_dir: String,
+  tileiras: String,
+  real_model_dir: String = ""
+) -> Result[String, String] !io = {
+  let dev = match gpu.device_info() {
+    Ok(d) -> d
+    Err(e) -> return Err("gpu.device_info: " ++ e.message)
+  }
+  let arch = gpu.arch_name(dev)
+  let specs = build_m5c_full_catalog(include_fp8 = true)?
+  let compiled = compile_catalog(specs, cache_dir ++ "/m5c", arch, tileiras)?
+  let tmp_root = match io.with_fs_real(() => io.temp_dir("", "dawn_m5c_verify_")) {
+    Ok(d) -> d
+    Err(e) -> return Err("temp_dir: " ++ e.message)
+  }
+  let run_r = gpu.with_gpu_device(0, compiled.cubins, () =>
+      run_m5c_gpu_suite(tmp_root, real_model_dir)
+  )
+  # Clean up temporary synthetic Safetensors checkpoints
+  let _ = io.with_fs_real(() => {
+    let _ = io.delete(tmp_root ++ "/fp8_ckpt/model.safetensors")
+    let _ = io.delete(tmp_root ++ "/fp8_ckpt")
+    let _ = io.delete(tmp_root ++ "/awq_ckpt/model.safetensors")
+    let _ = io.delete(tmp_root ++ "/awq_ckpt")
+    let _ = io.delete(tmp_root ++ "/gptq_ckpt/model.safetensors")
+    let _ = io.delete(tmp_root ++ "/gptq_ckpt")
+    let _ = io.delete(tmp_root)
+  })
+  let suite_map = match run_r {
+    Ok(m) -> m
+    Err(e) -> return Err("m5c-verify GPU failed: " ++ e.kind ++ ": " ++ e.message)
+  }
+  var root = suite_map
+  root = map.insert(root, "mode", JStr("m5c-verify"))
+  root = map.insert(root, "device", JStr(dev.name))
+  root = map.insert(root, "arch", JStr(arch))
+  root = map.insert(root, "kernel_count", JInt(len(specs)))
+  root = map.insert(root, "cache_hits", JInt(compiled.cache_hits))
+  root = map.insert(root, "cache_misses", JInt(compiled.cache_misses))
+  root = map.insert(root, "max_local_size_bytes", JInt(compiled.max_local_size_bytes))
+  root = map.insert(root, "nonzero_local_count", JInt(if compiled.max_local_size_bytes == 0 { 0 } else { 1 }))
+  root = map.insert(root, "compile_ms", JNum(compiled.compile_ms))
+  root = map.insert(root, "kernel_attrs", attrs_map_json(compiled.attrs))
+  Ok(render.render(JObj(root)))
+}
+
+# ---- Pure CPU / filesystem unit tests (zero GPU required) ----
+
+test "runtime/quant_weights builds full 25-op catalog and streams multi-chunk FP8/AWQ/GPTQ checkpoints" {
+  let full_ops = match build_m5c_full_catalog(include_fp8 = true) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  assert len(full_ops) == 25
+  assert streaming_rows_per_chunk(4096, 16384) == 4
+  assert streaming_rows_per_chunk(65536, 16384) == 1
+
+  # Verify multi-chunk streaming read + repack equivalence against single-shot reference on disk
+  io.with_fs_real(() => {
+    let tmp = match io.temp_dir("", "dawn_m5c_cpu_") {
+      Ok(d) -> d
+      Err(e) -> panic(e.message)
+    }
+    let awq_dir = tmp ++ "/awq"
+    let gptq_dir = tmp ++ "/gptq"
+    let fp8_dir = tmp ++ "/fp8"
+    let _ = io.mkdirs(awq_dir)
+    let _ = io.mkdirs(gptq_dir)
+    let _ = io.mkdirs(fp8_dir)
+
+    let (awq_seq, _, _, _) = match build_synth_awq_ckpt_files(awq_dir, 128, 64, 128, 17) {
+      Ok(v) -> v
+      Err(e) -> panic(e)
+    }
+    let ckpt_awq = match open_checkpoint(awq_dir) {
+      Ok(c) -> c
+      Err(e) -> panic(st_error_text(e))
+    }
+    var awq_repacked = bytes.buf()
+    var r = 0
+    while r < 128 {
+      let r_end = min_int(r + 32, 128)
+      let raw = match read_rows(ckpt_awq, "proj.qweight", r, r_end) {
+        Ok(b) -> b
+        Err(e) -> panic(st_error_text(e))
+      }
+      let chunk = match awq_repack_qweight_chunk(raw) {
+        Ok(b) -> b
+        Err(e) -> panic(q_error_text(e))
+      }
+      awq_repacked = bytes.put_bytes(awq_repacked, chunk)
+      r = r_end
+    }
+    assert bytes.freeze(awq_repacked) == awq_seq
+
+    let (gptq_seq, _, _) = match build_synth_gptq_ckpt_files(gptq_dir, 128, 64, 128, 23) {
+      Ok(v) -> v
+      Err(e) -> panic(e)
+    }
+    let ckpt_gptq = match open_checkpoint(gptq_dir) {
+      Ok(c) -> c
+      Err(e) -> panic(st_error_text(e))
+    }
+    var gptq_repacked = bytes.buf()
+    var kb = 0
+    while kb < 16 {
+      let kb_end = min_int(kb + 4, 16)
+      let raw = match read_rows(ckpt_gptq, "proj.qweight", kb, kb_end) {
+        Ok(b) -> b
+        Err(e) -> panic(st_error_text(e))
+      }
+      let chunk = match gptq_repack_qweight_chunk(raw, kb_end - kb, 64) {
+        Ok(b) -> b
+        Err(e) -> panic(q_error_text(e))
+      }
+      gptq_repacked = bytes.put_bytes(gptq_repacked, chunk)
+      kb = kb_end
+    }
+    assert bytes.freeze(gptq_repacked) == gptq_seq
+
+    let (fp8_raw, _, _) = match build_synth_fp8_ckpt_files(fp8_dir, 128, 128, 29) {
+      Ok(v) -> v
+      Err(e) -> panic(e)
+    }
+    let ckpt_fp8 = match open_checkpoint(fp8_dir) {
+      Ok(c) -> c
+      Err(e) -> panic(st_error_text(e))
+    }
+    var fp8_acc = bytes.buf()
+    var fr = 0
+    while fr < 128 {
+      let fr_end = min_int(fr + 32, 128)
+      let chunk = match read_rows(ckpt_fp8, "proj.weight", fr, fr_end) {
+        Ok(b) -> b
+        Err(e) -> panic(st_error_text(e))
+      }
+      fp8_acc = bytes.put_bytes(fp8_acc, chunk)
+      fr = fr_end
+    }
+    assert bytes.freeze(fp8_acc) == fp8_raw
+
+    let _ = io.delete(awq_dir ++ "/model.safetensors")
+    let _ = io.delete(awq_dir)
+    let _ = io.delete(gptq_dir ++ "/model.safetensors")
+    let _ = io.delete(gptq_dir)
+    let _ = io.delete(fp8_dir ++ "/model.safetensors")
+    let _ = io.delete(fp8_dir)
+    let _ = io.delete(tmp)
+  })
+}
