@@ -27,7 +27,7 @@ impl[R: Product, R.Repr: Codec] Codec[Box[R]] { ... }
 
 语法与静态规则:
 
-1. **写法**: `T.Member: Trait1 + Trait2` 或链式 `T.A.B: Trait[c]`, 支持 `+` 组合多个 trait 约束与捕获参数, 允许多个关联类型约束并列; `type` 与 `alias` 声明继续拒绝一切 trait 约束 (包括关联类型约束)。
+1. **写法**: `T.Member: Trait1 + Trait2` 或链式 `T.A.B: Trait[c]`, 支持 `+` 组合多个 trait 约束与捕获参数, 允许多个关联类型约束并列; 同时支持关联类型相等约束 (`T.Assoc = Ty` / `T.Assoc = U.Assoc`, 例如 `F.Ret = Unit`、`F.Args = S.Repr.Params`) 与关联效果上界约束 (`T.Eff <= !Row`, 例如 `F.FnCall <= !Dev`、`F.FnCall <= !io`), 函数体内定向归约并允许 `with handle` 直接消去上界效果行, 调用点在实例化后严格校验相等与子集包含关系; `type` 与 `alias` 声明继续拒绝一切 trait、相等与效果约束。
 2. **链式类型投影**: 类型位置允许 `F.Args.LaunchList` 这类多跳投影。解析时按链逐跳查作用域内既有约束 (先查 `T` 的 trait 约束, 再查已声明的关联类型约束及其 supertrait 闭包), 要求每一跳恰有一个 trait 声明该关联类型名。
 3. **字典布局与调用点解算**: 每个关联类型约束对应一个擦除字典参数, 紧排在全部类型参数字典之后 (与 `Sig.constraints` 尾段对齐, 保证 JVM 签名描述符 `sig_desc_with_dicts` 与 Core IR `CFun.dicts` 严格一致)。调用点先完成类型参数推断与类型参数约束解算, 再将关联类型投影替换为实参类型并经 `reduce_assoc` 急切归约 (例如 `F.Args` 归约为 `HCons[Int, HCons[String, HNil]]`), 最后沿既有 `resolve_application` 解算目标见证; 若投影主体仍为刚性类型参数, 则转发外层作用域内的关联类型字典。
 4. **重复与孤儿/未绑定检查**: 若 `T` 未在当前参数表声明、或路径上某段关联类型不存在或有歧义、或出现重复约束, 注册阶段直接报错并给出修复提示。
@@ -84,6 +84,6 @@ fn type_field_names(p: TypeProxy[R]) -> List[String]
 ## 4. 不做的 (理由)
 
 - **不在本刀修改任何 `packages/*` (`tileir`、`llm_gpu`、`web`、`sqlite`)**: 按三刀切分纪律, 本刀只交付纯编译器底座与中英文规范, 下游生态消费在后续独立切片完成。
-- **不引入 `where` 关键字、高阶类型 (HKT)、变参泛型或关联类型相等约束 (`F.Args == G.Args`)**: `[T: Tr, T.Assoc: Bound]` 与现有单括号约束语法完全一致且零关键字冲击; 需要对齐两种投影时可通过单向关联类型投影链 (`S.Repr.Params`) 或条件 `impl` 表达, 保持类型系统小而正交。
+- **不引入 `where` 关键字、高阶类型 (HKT) 或变参泛型**: `[T: Tr, T.Assoc: Bound, F.Args = S.Repr.Params, F.FnCall <= !Dev]` 与现有单括号约束语法完全一致且零关键字冲击, 保持类型系统小而正交。
 - **不在 `TyFn` 中携带参数名或反射元数据**: 保持函数类型的结构等价性, 避免因形参改名破坏高阶函数类型兼容性。
 - **不为 `Unit` 合成 `Product` 或为 `fn[@s](...)` 作用域多态函数合成 `FnProduct`**: `Unit` 不是元组, 0 参函数已经由 `FnProduct` 映射至 `HNil`; rank-2 `@s` 绑定无法装入单态 `HCons` 链表, 明确拒收比隐式退化更安全。

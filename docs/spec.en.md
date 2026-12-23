@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ d2851e104b41c003 -->
+<!-- doc-check: translation-of docs/spec.md @ b2884c1a2d18d524 -->
 
 # Dawn Language Specification
 
@@ -1259,7 +1259,7 @@ checks remain independent of ordinary closure value captures.
   cycle and depth guards, eager reduction always terminates); a missing binding, multiple bindings, and binding a name the trait does not have
   are each a compile error. A method signature or type position **projects** it as `T.Item` (or chained `T.A.B` across constrained projections) — the root subject must be
   a type parameter carrying the corresponding trait bound (exactly one bound declares each hop's name; zero and
-  ambiguity are both errors), and a concrete subject such as `List[Int].Item` is not supported. The bracketed parameter list of `fn` and `impl` accepts trait bounds on associated-type projections, written `[F: FnProduct, F.Args: ArgList]` or `[R: Product, R.Repr: Codec + Show]` (design in [fn-product-design.md](fn-product-design.md)); no `where` keyword is introduced, call sites solve the bound after eager reduction once the subject is settled, and rigid subjects forward the enclosing associated-type dictionary.
+  ambiguity are both errors), and a concrete subject such as `List[Int].Item` is not supported. The bracketed parameter list of `fn` and `impl` accepts trait bounds on associated-type projections, written `[F: FnProduct, F.Args: ArgList]` or `[R: Product, R.Repr: Codec + Show]` (design in [fn-product-design.md](fn-product-design.md)); no `where` keyword is introduced, call sites solve the bound after eager reduction once the subject is settled, and rigid subjects forward the enclosing associated-type dictionary. The same bracketed parameter list also accepts associated-type equality constraints (`T.Assoc = Ty` or `T.Assoc = U.Assoc`, such as `F.Ret = Unit` and `F.Args = S.Repr.Params`) and associated-effect upper-bound constraints (`T.Eff <= !Row`, such as `F.FnCall <= !Dev` or `F.FnCall <= !io`): inside the body, associated types rewrite along their equality targets and bounded associated effects reduce to their declared upper bound (allowing `with handle` to discharge the row and pack evidence directly), while call sites verify after instantiation that reduced types match identically and the concrete effect row is contained in the upper bound; `type` and `alias` declarations continue to reject all associated constraints.
   - **Reduction is eager**: when instantiation at the call site lands the subject on a concrete
     head, the projection is immediately replaced by the bound value via that subject's impl (the
     same door as dictionary selection) — an unreduced projection **does not exist** in a concrete
