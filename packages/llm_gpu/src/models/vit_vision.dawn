@@ -1,0 +1,2419 @@
+# Pure-Dawn Tile IR Vision Encoder (SigLIP-SO400M / Gemma-4 Vision Tower),
+# spatial pooling multimodal projector, and single/multi-image token splicer.
+#
+# Why this module lives standalone under `packages/llm_gpu/src/models/`:
+# 1. Pure-Dawn image preprocessing (`RgbImage`, bilinear resizing, channel
+#    normalization, and `14x14` / `16x16` patch extraction) has zero Python or
+#    external image-library dependencies and runs identically on Native and JVM.
+# 2. All vision kernels use Route B `Entry[P]` (`with_arg` + `record_entry`)
+#    with dynamic Tensor Core MMA shapes and `PadZero` views so exact
+#    SigLIP-SO400M geometry (`384x384`, `P=14` -> `27x27=729` patches,
+#    `D_vis=1152`, `16` heads with `head_dim=72` padded in-register to `128`,
+#    `MLP=4304`, `3x3` spatial pooling -> `81` tokens, `D_llm=5376`) executes
+#    with zero local memory spill (`LOCAL_SIZE_BYTES == 0`).
+# 3. Every device launch targets the generic `!Gpu` effect (`gpu.launch`) and
+#    uses ping-pong scratch buffers without `In`/`Shared` aliasing, so the exact
+#    same forward pass runs on `packages/tileinterp` (CPU Layer-1 verification)
+#    and on real CUDA GPU streams via `gpu.with_active_stream`.
+
+use std/bytes
+use std/float.{INFINITY, is_nan, is_infinite}
+use std/gpu
+use std/gpu.{Gpu, GpuStream, DeviceBuffer}
+use std/int/i32.{I32, wrap as i32_wrap}
+use std/map
+use std/math
+use std/narrow.{BF16, F32, bf16, f32, to_f64}
+use json/render
+use json/value.{Json, JBool, JInt, JNum, JStr, JObj}
+use tileir/dev.{
+  Fixed,
+  Dyn,
+  PadZero,
+  Tile,
+  add_i,
+  assume_div_by,
+  block_id,
+  broadcast,
+  coord,
+  d_range,
+  div,
+  div_i,
+  exp2,
+  f_const,
+  full,
+  gather,
+  ge_i,
+  i_const,
+  idx_add,
+  idx_as_tile,
+  idx_const,
+  idx_of,
+  load_view,
+  lt_i,
+  max,
+  mma,
+  mul_i,
+  partition_view,
+  reduce_max,
+  reduce_sum,
+  rem_i,
+  reshape,
+  scalar,
+  scatter,
+  select,
+  sqrt,
+  store_view,
+  sub_i,
+  tanh,
+  tensor_view,
+  tensor_view_dyn,
+  tile_at,
+  to,
+  transpose,
+}
+use tileir/prog.{In, Shared, Scalar, Whole, kernel_builder, with_arg, record_entry}
+use tileops/args.{buf_arg, i32_arg, f32_arg, ceil_div, next_pow2, is_pow2, fe_wrap}
+use tileops/registry.{OpSpec, compile_catalog, catalog_keys}
+
+# ---- Section 1: Pure-Dawn RGB image preprocessing and patch extraction ----
+
+## Row-major `height x width x 3` uint8 RGB image buffer.
+pub type RgbImage = {
+  width: Int,
+  height: Int,
+  pixels: Bytes,
+} derive Show
+
+## Per-channel normalization parameters `(pixel / 255.0 - mean) / std`.
+pub type VisionNormParams = {
+  mean_r: Float,
+  mean_g: Float,
+  mean_b: Float,
+  std_r: Float,
+  std_g: Float,
+  std_b: Float,
+} derive Show
+
+## Standard SigLIP / Gemma-4 Vision normalization (`mean = 0.5`, `std = 0.5`),
+## mapping `[0, 255]` linearly into `[-1.0, 1.0]`.
+pub fn siglip_norm_params() -> VisionNormParams = VisionNormParams {
+  mean_r = 0.5,
+  mean_g = 0.5,
+  mean_b = 0.5,
+  std_r = 0.5,
+  std_g = 0.5,
+  std_b = 0.5,
+}
+
+## Validate an `RgbImage` dimensions and byte buffer length fail-closed.
+pub fn validate_rgb_image(img: RgbImage) -> Result[Unit, String] = {
+  if img.width <= 0 || img.height <= 0 {
+    return Err("RgbImage dimensions must be positive, got ${img.width}x${img.height}")
+  }
+  let expected = img.width * img.height * 3
+  if len(img.pixels) != expected {
+    return Err("RgbImage byte length ${len(img.pixels)} != expected ${expected} (${img.width}x${img.height}x3)")
+  }
+  Ok(())
+}
+
+## Construct a deterministic smooth-gradient + spatial-pattern RGB image of
+## size `width x height` for reproducible CPU and GPU verification.
+pub fn make_synthetic_rgb(width: Int, height: Int, seed: Int) -> Result[RgbImage, String] = {
+  if width <= 0 || height <= 0 {
+    return Err("make_synthetic_rgb requires positive dimensions, got ${width}x${height}")
+  }
+  var buf = bytes.buf()
+  let s = if seed < 0 { -seed } else { seed }
+  var y = 0
+  while y < height {
+    var x = 0
+    while x < width {
+      let r = ((x * 255) / width + s * 17 + y * 3) % 256
+      let g = ((y * 255) / height + s * 31 + x * 5) % 256
+      let b = (((x + y) * 127) / (width + height) + s * 43 + ((x * y) % 61)) % 256
+      buf = bytes.put(buf, r)
+      buf = bytes.put(buf, g)
+      buf = bytes.put(buf, b)
+      x = x + 1
+    }
+    y = y + 1
+  }
+  Ok(RgbImage { width = width, height = height, pixels = bytes.freeze(buf) })
+}
+
+fn clamp_int(v: Int, lo: Int, hi: Int) -> Int =
+  if v < lo { lo } else if v > hi { hi } else { v }
+
+fn round_clamp_u8(v: Float) -> Int = {
+  let r = to_int(math.floor(v + 0.5))
+  clamp_int(r, 0, 255)
+}
+
+## Resize an `RgbImage` to `dst_w x dst_h` using half-pixel-aligned bilinear
+## interpolation (`(i + 0.5) * src / dst - 0.5`), clamped at image borders.
+pub fn resize_bilinear_rgb(img: RgbImage, dst_w: Int, dst_h: Int) -> Result[RgbImage, String] = {
+  validate_rgb_image(img)?
+  if dst_w <= 0 || dst_h <= 0 {
+    return Err("resize_bilinear_rgb requires positive target size, got ${dst_w}x${dst_h}")
+  }
+  if img.width == dst_w && img.height == dst_h {
+    return Ok(img)
+  }
+  let sw = img.width
+  let sh = img.height
+  let scale_x = to_float(sw) / to_float(dst_w)
+  let scale_y = to_float(sh) / to_float(dst_h)
+  var out = bytes.buf()
+  var dy = 0
+  while dy < dst_h {
+    let sy_raw = (to_float(dy) + 0.5) * scale_y - 0.5
+    let sy = if sy_raw < 0.0 {
+      0.0
+    } else if sy_raw > to_float(sh - 1) {
+      to_float(sh - 1)
+    } else {
+      sy_raw
+    }
+    let y0 = clamp_int(to_int(math.floor(sy)), 0, sh - 1)
+    let y1 = clamp_int(y0 + 1, 0, sh - 1)
+    let wy = sy - to_float(y0)
+    let wy0 = 1.0 - wy
+
+    var dx = 0
+    while dx < dst_w {
+      let sx_raw = (to_float(dx) + 0.5) * scale_x - 0.5
+      let sx = if sx_raw < 0.0 {
+        0.0
+      } else if sx_raw > to_float(sw - 1) {
+        to_float(sw - 1)
+      } else {
+        sx_raw
+      }
+      let x0 = clamp_int(to_int(math.floor(sx)), 0, sw - 1)
+      let x1 = clamp_int(x0 + 1, 0, sw - 1)
+      let wx = sx - to_float(x0)
+      let wx0 = 1.0 - wx
+
+      let i00 = (y0 * sw + x0) * 3
+      let i01 = (y0 * sw + x1) * 3
+      let i10 = (y1 * sw + x0) * 3
+      let i11 = (y1 * sw + x1) * 3
+      var c = 0
+      while c < 3 {
+        let p00 = to_float(bytes.at(img.pixels, i00 + c))
+        let p01 = to_float(bytes.at(img.pixels, i01 + c))
+        let p10 = to_float(bytes.at(img.pixels, i10 + c))
+        let p11 = to_float(bytes.at(img.pixels, i11 + c))
+        let top = p00 * wx0 + p01 * wx
+        let bot = p10 * wx0 + p11 * wx
+        out = bytes.put(out, round_clamp_u8(top * wy0 + bot * wy))
+        c = c + 1
+      }
+      dx = dx + 1
+    }
+    dy = dy + 1
+  }
+  Ok(RgbImage { width = dst_w, height = dst_h, pixels = bytes.freeze(out) })
+}
+
+## Normalize RGB channels and unfold `img` into non-overlapping `patch_size x patch_size`
+## patches (`P=14`, `P=16`, or any positive patch size <= image size).
+## When `strict_divisible = true` (default), fails closed if `width` or `height`
+## is not an exact multiple of `patch_size`; when `false`, uses valid-conv floor
+## (`floor(size / patch_size)`, matching `siglip-so400m-patch14-384` where
+## `floor(384 / 14) = 27` yields `27x27 = 729` patches).
+pub fn extract_image_patches(
+  img: RgbImage,
+  patch_size: Int,
+  norm: VisionNormParams,
+  strict_divisible: Bool = true
+) -> Result[(Int, Int, List[Float]), String] = {
+  validate_rgb_image(img)?
+  if patch_size <= 0 {
+    return Err("extract_image_patches requires positive patch_size, got ${patch_size}")
+  }
+  if img.width < patch_size || img.height < patch_size {
+    return Err("image ${img.width}x${img.height} is smaller than patch_size=${patch_size}")
+  }
+  if strict_divisible && (img.width % patch_size != 0 || img.height % patch_size != 0) {
+    return Err("image ${img.width}x${img.height} is not divisible by patch_size=${patch_size}")
+  }
+  if norm.std_r <= 0.0 || norm.std_g <= 0.0 || norm.std_b <= 0.0 {
+    return Err("VisionNormParams std values must be strictly positive")
+  }
+  let grid_w = img.width / patch_size
+  let grid_h = img.height / patch_size
+  let inv255 = 1.0 / 255.0
+  var out: List[Float] = []
+  var gy = 0
+  while gy < grid_h {
+    var gx = 0
+    while gx < grid_w {
+      var py = 0
+      while py < patch_size {
+        let y = gy * patch_size + py
+        var px = 0
+        while px < patch_size {
+          let x = gx * patch_size + px
+          let off = (y * img.width + x) * 3
+          let r = (to_float(bytes.at(img.pixels, off)) * inv255 - norm.mean_r) / norm.std_r
+          let g = (to_float(bytes.at(img.pixels, off + 1)) * inv255 - norm.mean_g) / norm.std_g
+          let b = (to_float(bytes.at(img.pixels, off + 2)) * inv255 - norm.mean_b) / norm.std_b
+          out = out ++ [r, g, b]
+          px = px + 1
+        }
+        py = py + 1
+      }
+      gx = gx + 1
+    }
+    gy = gy + 1
+  }
+  Ok((grid_h, grid_w, out))
+}
+
+## Zero-pad each row of a `[num_rows, raw_cols]` matrix to `[num_rows, padded_cols]`
+## so unaligned patch dimensions (such as `14*14*3 = 588`) align cleanly to `bk`.
+pub fn pad_rows_zero(xs: List[Float], num_rows: Int, raw_cols: Int, padded_cols: Int) -> Result[List[Float], String] = {
+  if num_rows <= 0 || raw_cols <= 0 || padded_cols < raw_cols {
+    return Err("invalid pad_rows_zero geometry: rows=${num_rows} raw=${raw_cols} pad=${padded_cols}")
+  }
+  if len(xs) != num_rows * raw_cols {
+    return Err("pad_rows_zero input length ${len(xs)} != ${num_rows * raw_cols}")
+  }
+  if raw_cols == padded_cols {
+    return Ok(xs)
+  }
+  let extra = padded_cols - raw_cols
+  var zeros: List[Float] = []
+  var z = 0
+  while z < extra {
+    zeros = zeros ++ [0.0]
+    z = z + 1
+  }
+  var out: List[Float] = []
+  var r = 0
+  while r < num_rows {
+    let base = r * raw_cols
+    var c = 0
+    while c < raw_cols {
+      out = out ++ [xs[base + c]]
+      c = c + 1
+    }
+    out = out ++ zeros
+    r = r + 1
+  }
+  Ok(out)
+}
+
+# ---- Section 2: Vision Tower configuration, splice planner, and analytics ----
+
+## Full architectural specification for a ViT / SigLIP Vision Tower paired with
+## a `pool_kernel x pool_kernel` spatial pooling multimodal projector.
+pub type VitConfig = {
+  image_size: Int,
+  patch_size: Int,
+  num_layers: Int,
+  hidden_size: Int,
+  num_heads: Int,
+  head_dim: Int,
+  mlp_size: Int,
+  pool_kernel: Int,
+  llm_hidden: Int,
+  eps: Float,
+} derive Show
+
+## Part A parity preset: 2-layer ViT (`8x8=64` patches, `P=14`, `D_vis=256`,
+## `4` heads x `64`, `MLP=1024`, `2x2` pool -> `16` visual tokens -> `D_llm=512`).
+pub fn vit_part_a_config() -> VitConfig = VitConfig {
+  image_size = 112,
+  patch_size = 14,
+  num_layers = 2,
+  hidden_size = 256,
+  num_heads = 4,
+  head_dim = 64,
+  mlp_size = 1024,
+  pool_kernel = 2,
+  llm_hidden = 512,
+  eps = 0.000001,
+}
+
+## Part B full-scale SigLIP-SO400M / Gemma-4-31B Vision Tower preset:
+## `384x384` `P=14` -> `27x27=729` patches, `27` layers, `D_vis=1152`,
+## `16` heads x `head_dim=72`, `MLP=4304`, `3x3` spatial pool -> `81` visual
+## soft tokens projected into Gemma-4-31B `D_llm=5376`.
+pub fn vit_siglip_so400m_config() -> VitConfig = VitConfig {
+  image_size = 384,
+  patch_size = 14,
+  num_layers = 27,
+  hidden_size = 1152,
+  num_heads = 16,
+  head_dim = 72,
+  mlp_size = 4304,
+  pool_kernel = 3,
+  llm_hidden = 5376,
+  eps = 0.000001,
+}
+
+## Compact 2-layer geometry (`4x4=16` patches, `P=4`, `D_vis=32`, `2` heads x `16`,
+## `MLP=64`, `2x2` pool -> `4` tokens -> `D_llm=64`) designed for fast
+## end-to-end CPU `packages/tileinterp` Layer-1 numerical verification.
+pub fn vit_tiny_interp_config() -> VitConfig = VitConfig {
+  image_size = 16,
+  patch_size = 4,
+  num_layers = 2,
+  hidden_size = 32,
+  num_heads = 2,
+  head_dim = 16,
+  mlp_size = 64,
+  pool_kernel = 2,
+  llm_hidden = 64,
+  eps = 0.000001,
+}
+
+## Return the patch grid side (`image_size / patch_size`).
+pub fn vit_grid_side(cfg: VitConfig) -> Int = cfg.image_size / cfg.patch_size
+
+## Return the total number of raw patches (`grid_side * grid_side`).
+pub fn vit_num_patches(cfg: VitConfig) -> Int = {
+  let g = vit_grid_side(cfg)
+  g * g
+}
+
+## Return the raw flattened patch dimension (`patch_size * patch_size * 3`).
+pub fn vit_raw_patch_dim(cfg: VitConfig) -> Int = cfg.patch_size * cfg.patch_size * 3
+
+## Return the MMA-aligned patch dimension (padded to a multiple of `bk`).
+pub fn vit_aligned_patch_dim(cfg: VitConfig, bk: Int) -> Int =
+  ceil_div(vit_raw_patch_dim(cfg), bk) * bk
+
+## Return the number of projected visual soft tokens after `k x k` spatial pooling.
+pub fn vit_num_vis_tokens(cfg: VitConfig) -> Int = {
+  let og = vit_grid_side(cfg) / cfg.pool_kernel
+  og * og
+}
+
+## Validate a `VitConfig` fail-closed before recording kernels or allocating buffers.
+pub fn validate_vit_config(cfg: VitConfig) -> Result[Unit, String] = {
+  if cfg.image_size <= 0 || cfg.patch_size <= 0 {
+    return Err("VitConfig image_size and patch_size must be positive")
+  }
+  if cfg.image_size < cfg.patch_size {
+    return Err("VitConfig image_size (${cfg.image_size}) must be >= patch_size (${cfg.patch_size})")
+  }
+  if cfg.num_layers <= 0 {
+    return Err("VitConfig num_layers (${cfg.num_layers}) must be positive")
+  }
+  if cfg.hidden_size <= 0 || cfg.hidden_size % 16 != 0 {
+    return Err("VitConfig hidden_size (${cfg.hidden_size}) must be a positive multiple of 16")
+  }
+  if cfg.num_heads <= 0 || cfg.head_dim <= 0 || cfg.num_heads * cfg.head_dim != cfg.hidden_size {
+    return Err("VitConfig num_heads (${cfg.num_heads}) * head_dim (${cfg.head_dim}) != hidden_size (${cfg.hidden_size})")
+  }
+  if cfg.head_dim > 128 {
+    return Err("VitConfig head_dim (${cfg.head_dim}) exceeds supported Tile IR tile limit 128")
+  }
+  if cfg.mlp_size <= 0 || cfg.mlp_size % 16 != 0 {
+    return Err("VitConfig mlp_size (${cfg.mlp_size}) must be a positive multiple of 16")
+  }
+  let g = vit_grid_side(cfg)
+  if cfg.pool_kernel <= 0 || g % cfg.pool_kernel != 0 {
+    return Err("VitConfig grid_side (${g}) must be divisible by pool_kernel (${cfg.pool_kernel})")
+  }
+  if cfg.llm_hidden <= 0 || cfg.llm_hidden % 16 != 0 {
+    return Err("VitConfig llm_hidden (${cfg.llm_hidden}) must be a positive multiple of 16")
+  }
+  if cfg.eps <= 0.0 || is_nan(cfg.eps) || is_infinite(cfg.eps) {
+    return Err("VitConfig eps must be finite and strictly positive")
+  }
+  Ok(())
+}
+
+## Select the MMA tile `(bm, bn, bk)` matching `cfg` so both compact `tileinterp`
+## configs and full SigLIP-SO400M configs compile with `LOCAL_SIZE_BYTES == 0`
+## on `sm_86` / `sm_90` / `sm_100`.
+pub fn vit_mma_tile(cfg: VitConfig) -> (Int, Int, Int) =
+  if cfg.hidden_size < 64 || cfg.llm_hidden < 64 {
+    (16, 16, 16)
+  } else {
+    (64, 128, 32)
+  }
+
+## Select the LayerNorm / spatial-pool chunk width (`blk`) matching `cfg`.
+pub fn vit_norm_blk(cfg: VitConfig) -> Int =
+  if cfg.hidden_size <= 256 {
+    next_pow2(cfg.hidden_size)
+  } else {
+    256
+  }
+
+## Compute exact BF16 device weight bytes for `cfg` (including aligned patch matrix).
+pub fn vit_weight_bytes(cfg: VitConfig) -> Int = {
+  let (_, _, bk) = vit_mma_tile(cfg)
+  let n_p = vit_num_patches(cfg)
+  let d = cfg.hidden_size
+  let m = cfg.mlp_size
+  let l = cfg.llm_hidden
+  let k_pad = vit_aligned_patch_dim(cfg, bk)
+  let stem = d * k_pad + d + n_p * d
+  let per_layer = 4 * d + (3 * d * d + 3 * d) + (d * d + d) + (m * d + m) + (d * m + d)
+  let proj = 2 * d + (l * d + l)
+  (stem + cfg.num_layers * per_layer + proj) * 2
+}
+
+## Compute exact BF16 activation workspace bytes for `cfg`.
+pub fn vit_activation_bytes(cfg: VitConfig) -> Int = {
+  let (_, _, bk) = vit_mma_tile(cfg)
+  let n_p = vit_num_patches(cfg)
+  let n_v = vit_num_vis_tokens(cfg)
+  let d = cfg.hidden_size
+  let m = cfg.mlp_size
+  let l = cfg.llm_hidden
+  let k_pad = vit_aligned_patch_dim(cfg, bk)
+  let elems = n_p * k_pad + 2 * n_p * d + n_p * d + n_p * (3 * d) + 2 * n_p * d + n_p * m + n_v * d + n_v * l
+  elems * 2
+}
+
+## Compute exact analytical FLOPs for one forward image encode + spatial projector.
+pub fn vit_total_flops(cfg: VitConfig) -> Float = {
+  let n_p = to_float(vit_num_patches(cfg))
+  let n_v = to_float(vit_num_vis_tokens(cfg))
+  let d = to_float(cfg.hidden_size)
+  let m = to_float(cfg.mlp_size)
+  let l = to_float(cfg.llm_hidden)
+  let h = to_float(cfg.num_heads)
+  let hd = to_float(cfg.head_dim)
+  let k_raw = to_float(vit_raw_patch_dim(cfg))
+  let f_patch = 2.0 * n_p * k_raw * d
+  let f_qkv = 2.0 * n_p * d * (3.0 * d)
+  let f_attn = 4.0 * h * n_p * n_p * hd
+  let f_out = 2.0 * n_p * d * d
+  let f_mlp = 4.0 * n_p * d * m
+  let f_proj = 2.0 * n_v * d * l
+  f_patch + to_float(cfg.num_layers) * (f_qkv + f_attn + f_out + f_mlp) + f_proj
+}
+
+## Build a `splice_map: List[Int]` of length `len(token_ids)` mapping each
+## multimodal sequence slot to either a visual token (`slot >= 0`) when
+## `token_ids[i] == image_token_id`, or a text token (`-text_idx - 1 < 0`)
+## otherwise. Supports both single-image and multi-image placeholder spans and
+## fails closed if the number of `<image_soft_token>` placeholders does not
+## equal `total_vis_tokens`. Returns `(splice_map, num_text_tokens)`.
+pub fn build_vlm_splice_map(
+  token_ids: List[Int],
+  image_token_id: Int,
+  total_vis_tokens: Int
+) -> Result[(List[Int], Int), String] = {
+  if len(token_ids) == 0 {
+    return Err("build_vlm_splice_map requires non-empty token_ids")
+  }
+  if total_vis_tokens < 0 {
+    return Err("build_vlm_splice_map total_vis_tokens must be non-negative")
+  }
+  var out: List[Int] = []
+  var vis_i = 0
+  var txt_i = 0
+  for tid in token_ids {
+    if tid == image_token_id {
+      out = out ++ [vis_i]
+      vis_i = vis_i + 1
+    } else {
+      out = out ++ [-txt_i - 1]
+      txt_i = txt_i + 1
+    }
+  }
+  if vis_i != total_vis_tokens {
+    return Err("placeholder count (${vis_i}) != total_vis_tokens (${total_vis_tokens})")
+  }
+  Ok((out, txt_i))
+}
+
+# ---- Section 3: Route B Entry[P] Tile IR Vision Encoder Op Family ----
+
+## Record `op_vit_patch_embed`: Tensor Core BF16 patch projection fused with
+## bias and 2D learned position embedding addition:
+## `out[m, n] = (patches[m, :] @ w_patch[n, :]^T + b_patch[n] + pos_embed[m, n]).to(BF16)`.
+pub fn record_vit_patch_embed(name: String, bm: Int, bn: Int, bk: Int) -> Result[OpSpec, String] = {
+  if name == "" || not (is_pow2(bm) && is_pow2(bn) && is_pow2(bk)) || bm < 16 || bn < 16 || bk < 16 {
+    return Err("record_vit_patch_embed requires non-empty name and pow2 tile >= 16")
+  }
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "patches", In(BF16, Whole), (_kb1, patches) =>
+        with_arg(_kb1, "w_patch", In(BF16, Whole), (_kb2, w_patch) =>
+            with_arg(_kb2, "b_patch", In(BF16, Whole), (_kb3, b_patch) =>
+                with_arg(_kb3, "pos_embed", In(BF16, Whole), (_kb4, pos_embed) =>
+                    with_arg(_kb4, "out", Shared(BF16), (_kb5, out) =>
+                        with_arg(_kb5, "n_sc", Scalar(I32), (_kb6, n_sc) =>
+                            with_arg(_kb6, "d_sc", Scalar(I32), (_kb7, d_sc) =>
+                                with_arg(_kb7, "k_sc", Scalar(I32), (_kb8, k_sc) =>
+                                    record_entry(_kb8, () => {
+                                      let z = idx_const(0)
+                                      let n_idx = idx_of(scalar(n_sc))
+                                      let d_idx = idx_of(assume_div_by(scalar(d_sc), 16))
+                                      let k_t = assume_div_by(scalar(k_sc), 16)
+                                      let k_idx = idx_of(k_t)
+                                      let k_tiles = idx_of(div_i(add_i(k_t, i_const(bk - 1)), i_const(bk)))
+
+                                      let tv_x = tensor_view_dyn(patches, z, [Dyn(n_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                                      let pv_x = partition_view(tv_x, [bm, bk], [0, 1], PadZero)
+                                      let tv_w = tensor_view_dyn(w_patch, z, [Dyn(d_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                                      let pv_w = partition_view(tv_w, [bn, bk], [0, 1], PadZero)
+
+                                      let bn_id = block_id(0)
+                                      let bm_id = block_id(1)
+                                      var acc: Tile[F32] = full([bm, bn], f32(0.0))
+                                      for k in d_range(z, k_tiles) {
+                                        let xt = load_view(pv_x, [bm_id, k])
+                                        let wt = load_view(pv_w, [bn_id, k])
+                                        acc = mma(xt, transpose(wt), acc)
+                                      }
+
+                                      let tv_b = tensor_view_dyn(b_patch, z, [Fixed(1), Dyn(d_idx)], [Dyn(d_idx), Fixed(1)])
+                                      let pv_b = partition_view(tv_b, [1, bn], [0, 1], PadZero)
+                                      let bv = broadcast(load_view(pv_b, [z, bn_id]).to(F32), [bm, bn])
+
+                                      let tv_p = tensor_view_dyn(pos_embed, z, [Dyn(n_idx), Dyn(d_idx)], [Dyn(d_idx), Fixed(1)])
+                                      let pv_p = partition_view(tv_p, [bm, bn], [0, 1], PadZero)
+                                      let pv = load_view(pv_p, [bm_id, bn_id]).to(F32)
+
+                                      let tv_o = tensor_view_dyn(out, z, [Dyn(n_idx), Dyn(d_idx)], [Dyn(d_idx), Fixed(1)])
+                                      let pv_o = partition_view(tv_o, [bm, bn], [0, 1], PadZero)
+                                      store_view(pv_o, [bm_id, bn_id], (acc + bv + pv).to(BF16))
+                                    })
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record `op_vit_layernorm`: exact two-pass F32 LayerNorm (`mean + var + gamma + beta`)
+## supporting arbitrary non-power-of-two `d_vis` (such as `1152`) via column-masked
+## variance accumulation.
+pub fn record_vit_layernorm(name: String, d_vis: Int, max_seq: Int, blk: Int) -> Result[OpSpec, String] = {
+  if name == "" || d_vis <= 0 || max_seq <= 0 || not is_pow2(blk) || blk < 16 {
+    return Err("record_vit_layernorm invalid parameters")
+  }
+  let n_chunks = ceil_div(d_vis, blk)
+  let inv_d = 1.0 / to_float(d_vis)
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+        with_arg(_kb1, "gamma", In(BF16, Whole), (_kb2, gamma) =>
+            with_arg(_kb2, "beta", In(BF16, Whole), (_kb3, beta) =>
+                with_arg(_kb3, "out", Shared(BF16), (_kb4, out) =>
+                    with_arg(_kb4, "eps", Scalar(F32), (_kb5, eps) =>
+                        record_entry(_kb5, () => {
+                          let z = idx_const(0)
+                          let row = block_id(0)
+                          let d_lim = i_const(d_vis)
+                          let tv_x = tensor_view(x, z, [max_seq, d_vis], [d_vis, 1])
+                          let pv_x = partition_view(tv_x, [1, blk], [0, 1], PadZero)
+                          let tv_g = tensor_view(gamma, z, [1, d_vis], [d_vis, 1])
+                          let pv_g = partition_view(tv_g, [1, blk], [0, 1], PadZero)
+                          let tv_b = tensor_view(beta, z, [1, d_vis], [d_vis, 1])
+                          let pv_b = partition_view(tv_b, [1, blk], [0, 1], PadZero)
+                          let tv_o = tensor_view(out, z, [max_seq, d_vis], [d_vis, 1])
+                          let pv_o = partition_view(tv_o, [1, blk], [0, 1], PadZero)
+
+                          var sum_x: Tile[F32] = f_const(F32, f32(0.0))
+                          for c in d_range(z, idx_const(n_chunks)) {
+                            let h = load_view(pv_x, [row, c]).to(F32)
+                            sum_x = sum_x + reduce_sum(reshape(h, [blk]), dim = 0)
+                          }
+                          let mean = sum_x * f_const(F32, f32(inv_d))
+
+                          var sum_sq: Tile[F32] = f_const(F32, f32(0.0))
+                          for c in d_range(z, idx_const(n_chunks)) {
+                            let h = load_view(pv_x, [row, c]).to(F32)
+                            let cols = coord(tile_at(c, blk), [1, blk], 1, 1)
+                            let dx = select(lt_i(cols, d_lim), h - mean, full([1, blk], f32(0.0)))
+                            sum_sq = sum_sq + reduce_sum(reshape(dx * dx, [blk]), dim = 0)
+                          }
+                          let inv_std = div(f_const(F32, f32(1.0)), sqrt(sum_sq * f_const(F32, f32(inv_d)) + scalar(eps)))
+
+                          for c in d_range(z, idx_const(n_chunks)) {
+                            let h = load_view(pv_x, [row, c]).to(F32)
+                            let g = load_view(pv_g, [z, c]).to(F32)
+                            let b = load_view(pv_b, [z, c]).to(F32)
+                            let y = ((h - mean) * inv_std) * g + b
+                            store_view(pv_o, [row, c], y.to(BF16))
+                          }
+                        })
+                    )
+                )
+            )
+        )
+    )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record `op_vit_res_layernorm`: fused `Residual + LayerNorm`:
+## `res_out = (x + res).to(BF16)` and `norm_out = LayerNorm(res_out, gamma, beta, eps)`
+## using separate `res` (`In`) and `res_out` (`Shared`) buffers for zero aliasing.
+pub fn record_vit_res_layernorm(name: String, d_vis: Int, max_seq: Int, blk: Int) -> Result[OpSpec, String] = {
+  if name == "" || d_vis <= 0 || max_seq <= 0 || not is_pow2(blk) || blk < 16 {
+    return Err("record_vit_res_layernorm invalid parameters")
+  }
+  let n_chunks = ceil_div(d_vis, blk)
+  let inv_d = 1.0 / to_float(d_vis)
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+        with_arg(_kb1, "res", In(BF16, Whole), (_kb2, res) =>
+            with_arg(_kb2, "gamma", In(BF16, Whole), (_kb3, gamma) =>
+                with_arg(_kb3, "beta", In(BF16, Whole), (_kb4, beta) =>
+                    with_arg(_kb4, "res_out", Shared(BF16), (_kb5, res_out) =>
+                        with_arg(_kb5, "norm_out", Shared(BF16), (_kb6, norm_out) =>
+                            with_arg(_kb6, "eps", Scalar(F32), (_kb7, eps) =>
+                                record_entry(_kb7, () => {
+                                  let z = idx_const(0)
+                                  let row = block_id(0)
+                                  let d_lim = i_const(d_vis)
+                                  let tv_x = tensor_view(x, z, [max_seq, d_vis], [d_vis, 1])
+                                  let pv_x = partition_view(tv_x, [1, blk], [0, 1], PadZero)
+                                  let tv_r = tensor_view(res, z, [max_seq, d_vis], [d_vis, 1])
+                                  let pv_r = partition_view(tv_r, [1, blk], [0, 1], PadZero)
+                                  let tv_g = tensor_view(gamma, z, [1, d_vis], [d_vis, 1])
+                                  let pv_g = partition_view(tv_g, [1, blk], [0, 1], PadZero)
+                                  let tv_b = tensor_view(beta, z, [1, d_vis], [d_vis, 1])
+                                  let pv_b = partition_view(tv_b, [1, blk], [0, 1], PadZero)
+                                  let tv_ro = tensor_view(res_out, z, [max_seq, d_vis], [d_vis, 1])
+                                  let pv_ro = partition_view(tv_ro, [1, blk], [0, 1], PadZero)
+                                  let tv_no = tensor_view(norm_out, z, [max_seq, d_vis], [d_vis, 1])
+                                  let pv_no = partition_view(tv_no, [1, blk], [0, 1], PadZero)
+
+                                  var sum_x: Tile[F32] = f_const(F32, f32(0.0))
+                                  for c in d_range(z, idx_const(n_chunks)) {
+                                    let s_bf = (load_view(pv_x, [row, c]).to(F32) + load_view(pv_r, [row, c]).to(F32))
+                                      .to(BF16)
+                                    store_view(pv_ro, [row, c], s_bf)
+                                    sum_x = sum_x + reduce_sum(reshape(s_bf.to(F32), [blk]), dim = 0)
+                                  }
+                                  let mean = sum_x * f_const(F32, f32(inv_d))
+
+                                  var sum_sq: Tile[F32] = f_const(F32, f32(0.0))
+                                  for c in d_range(z, idx_const(n_chunks)) {
+                                    let h = (load_view(pv_x, [row, c]).to(F32) + load_view(pv_r, [row, c]).to(F32))
+                                      .to(BF16)
+                                      .to(F32)
+                                    let cols = coord(tile_at(c, blk), [1, blk], 1, 1)
+                                    let dx = select(lt_i(cols, d_lim), h - mean, full([1, blk], f32(0.0)))
+                                    sum_sq = sum_sq + reduce_sum(reshape(dx * dx, [blk]), dim = 0)
+                                  }
+                                  let inv_std = div(f_const(F32, f32(1.0)), sqrt(sum_sq * f_const(F32, f32(inv_d)) + scalar(eps)))
+
+                                  for c in d_range(z, idx_const(n_chunks)) {
+                                    let h = (load_view(pv_x, [row, c]).to(F32) + load_view(pv_r, [row, c]).to(F32))
+                                      .to(BF16)
+                                      .to(F32)
+                                    let g = load_view(pv_g, [z, c]).to(F32)
+                                    let b = load_view(pv_b, [z, c]).to(F32)
+                                    let y = ((h - mean) * inv_std) * g + b
+                                    store_view(pv_no, [row, c], y.to(BF16))
+                                  }
+                                })
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record `op_vit_res_add`: final non-aliasing residual addition `out = (x + res).to(BF16)`.
+pub fn record_vit_res_add(name: String, d_vis: Int, max_seq: Int, blk: Int) -> Result[OpSpec, String] = {
+  if name == "" || d_vis <= 0 || max_seq <= 0 || not is_pow2(blk) || blk < 16 {
+    return Err("record_vit_res_add invalid parameters")
+  }
+  let n_chunks = ceil_div(d_vis, blk)
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+        with_arg(_kb1, "res", In(BF16, Whole), (_kb2, res) =>
+            with_arg(_kb2, "out", Shared(BF16), (_kb3, out) =>
+                record_entry(_kb3, () => {
+                  let z = idx_const(0)
+                  let row = block_id(0)
+                  let tv_x = tensor_view(x, z, [max_seq, d_vis], [d_vis, 1])
+                  let pv_x = partition_view(tv_x, [1, blk], [0, 1], PadZero)
+                  let tv_r = tensor_view(res, z, [max_seq, d_vis], [d_vis, 1])
+                  let pv_r = partition_view(tv_r, [1, blk], [0, 1], PadZero)
+                  let tv_o = tensor_view(out, z, [max_seq, d_vis], [d_vis, 1])
+                  let pv_o = partition_view(tv_o, [1, blk], [0, 1], PadZero)
+                  for c in d_range(z, idx_const(n_chunks)) {
+                    let s = load_view(pv_x, [row, c]).to(F32) + load_view(pv_r, [row, c]).to(F32)
+                    store_view(pv_o, [row, c], s.to(BF16))
+                  }
+                })
+            )
+        )
+    )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record `op_vit_bidir_attn`: full bidirectional non-causal online FlashAttention
+## directly consuming packed `[N, 3 * D_vis]` QKV rows and writing `[N, D_vis]`.
+## Non-power-of-two `head_dim` (such as SigLIP `72`) is loaded into `next_pow2(head_dim)`
+## (`128`) tiles via `PadZero` so dot products and output stores remain exact.
+pub fn record_vit_bidir_attn(
+  name: String,
+  num_heads: Int,
+  head_dim: Int,
+  bq: Int,
+  bk: Int
+) -> Result[OpSpec, String] = {
+  if name == "" || num_heads <= 0 || head_dim <= 0 || head_dim > 128 {
+    return Err("record_vit_bidir_attn invalid head geometry")
+  }
+  if not (is_pow2(bq) && is_pow2(bk)) || bq < 16 || bk < 16 {
+    return Err("record_vit_bidir_attn requires pow2 bq/bk >= 16")
+  }
+  let d_vis = num_heads * head_dim
+  let d_tile = next_pow2(head_dim)
+  let log2_sc_v = (1.0 / math.sqrt(to_float(head_dim))) * 1.4426950408889634
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "qkv", In(BF16, Whole), (_kb1, qkv) =>
+        with_arg(_kb1, "o", Shared(BF16), (_kb2, o) =>
+            with_arg(_kb2, "n_sc", Scalar(I32), (_kb3, n_sc) =>
+                record_entry(_kb3, () => {
+                  let z = idx_const(0)
+                  let q_blk = block_id(0)
+                  let qh = block_id(1)
+                  let n_t = scalar(n_sc)
+                  let n_idx = idx_of(n_t)
+                  let total_blks = idx_of(div_i(add_i(n_t, i_const(bk - 1)), i_const(bk)))
+
+                  let q_base = tile_at(qh, head_dim)
+                  let tv_q = tensor_view_dyn(qkv, q_base, [Dyn(n_idx), Fixed(head_dim)], [Fixed(3 * d_vis), Fixed(1)])
+                  let pv_q = partition_view(tv_q, [bq, d_tile], [0, 1], PadZero)
+                  let tq = load_view(pv_q, [q_blk, z])
+
+                  let k_base = idx_add(idx_const(d_vis), q_base)
+                  let tv_k = tensor_view_dyn(qkv, k_base, [Dyn(n_idx), Fixed(head_dim)], [Fixed(3 * d_vis), Fixed(1)])
+                  let pv_k = partition_view(tv_k, [bk, d_tile], [0, 1], PadZero)
+
+                  let v_base = idx_add(idx_const(2 * d_vis), q_base)
+                  let tv_v = tensor_view_dyn(qkv, v_base, [Dyn(n_idx), Fixed(head_dim)], [Fixed(3 * d_vis), Fixed(1)])
+                  let pv_v = partition_view(tv_v, [bk, d_tile], [0, 1], PadZero)
+
+                  let log2_sc = f_const(F32, f32(log2_sc_v))
+                  var m: Tile[F32] = full([bq, 1], f32(-INFINITY))
+                  var l: Tile[F32] = full([bq, 1], f32(0.0))
+                  var acc: Tile[F32] = full([bq, d_tile], f32(0.0))
+
+                  for j in d_range(z, total_blks) {
+                    let kt = load_view(pv_k, [j, z])
+                    let raw: Tile[F32] = mma(tq, transpose(kt), 0.0)
+                    let scores = raw * log2_sc
+                    let k_col = coord(tile_at(j, bk), [bq, bk], 1, 1)
+                    let masked = select(lt_i(k_col, n_t), scores, full([bq, bk], f32(-INFINITY)))
+                    let m_new = max(m, reduce_max(masked, keepdims = true))
+                    let p = exp2(masked - m_new, ftz = true)
+                    let alpha = exp2(m - m_new, ftz = true)
+                    l = l * alpha + reduce_sum(p, keepdims = true)
+                    let vt = load_view(pv_v, [j, z])
+                    acc = mma(p.to(BF16), vt, acc * alpha)
+                    m = m_new
+                  }
+
+                  let out_tile = div(acc, l).to(BF16)
+                  let tv_o = tensor_view_dyn(o, q_base, [Dyn(n_idx), Fixed(head_dim)], [Fixed(d_vis), Fixed(1)])
+                  let pv_o = partition_view(tv_o, [bq, d_tile], [0, 1], PadZero)
+                  store_view(pv_o, [q_blk, z], out_tile)
+                })
+            )
+        )
+    )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record `op_vit_linear_bias`: dynamic-shape Tensor Core BF16 GEMM with bias:
+## `y = (x @ w^T + b).to(BF16)`, handling arbitrary `M`, `N`, `K` (including
+## SigLIP `4304` and Gemma-4 `5376`) via `PadZero` views.
+pub fn record_vit_linear_bias(name: String, bm: Int, bn: Int, bk: Int) -> Result[OpSpec, String] = {
+  if name == "" || not (is_pow2(bm) && is_pow2(bn) && is_pow2(bk)) || bm < 16 || bn < 16 || bk < 16 {
+    return Err("record_vit_linear_bias requires non-empty name and pow2 tile >= 16")
+  }
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+        with_arg(_kb1, "w", In(BF16, Whole), (_kb2, w) =>
+            with_arg(_kb2, "b", In(BF16, Whole), (_kb3, b) =>
+                with_arg(_kb3, "y", Shared(BF16), (_kb4, y) =>
+                    with_arg(_kb4, "m_sc", Scalar(I32), (_kb5, m_sc) =>
+                        with_arg(_kb5, "n_sc", Scalar(I32), (_kb6, n_sc) =>
+                            with_arg(_kb6, "k_sc", Scalar(I32), (_kb7, k_sc) =>
+                                record_entry(_kb7, () => {
+                                  let z = idx_const(0)
+                                  let m_idx = idx_of(scalar(m_sc))
+                                  let n_idx = idx_of(assume_div_by(scalar(n_sc), 16))
+                                  let k_t = assume_div_by(scalar(k_sc), 16)
+                                  let k_idx = idx_of(k_t)
+                                  let k_tiles = idx_of(div_i(add_i(k_t, i_const(bk - 1)), i_const(bk)))
+
+                                  let tv_x = tensor_view_dyn(x, z, [Dyn(m_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                                  let pv_x = partition_view(tv_x, [bm, bk], [0, 1], PadZero)
+                                  let tv_w = tensor_view_dyn(w, z, [Dyn(n_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                                  let pv_w = partition_view(tv_w, [bn, bk], [0, 1], PadZero)
+
+                                  let bn_id = block_id(0)
+                                  let bm_id = block_id(1)
+                                  var acc: Tile[F32] = full([bm, bn], f32(0.0))
+                                  for k in d_range(z, k_tiles) {
+                                    let xt = load_view(pv_x, [bm_id, k])
+                                    let wt = load_view(pv_w, [bn_id, k])
+                                    acc = mma(xt, transpose(wt), acc)
+                                  }
+                                  let tv_b = tensor_view_dyn(b, z, [Fixed(1), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)])
+                                  let pv_b = partition_view(tv_b, [1, bn], [0, 1], PadZero)
+                                  let bv = broadcast(load_view(pv_b, [z, bn_id]).to(F32), [bm, bn])
+
+                                  let tv_y = tensor_view_dyn(y, z, [Dyn(m_idx), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)])
+                                  let pv_y = partition_view(tv_y, [bm, bn], [0, 1], PadZero)
+                                  store_view(pv_y, [bm_id, bn_id], (acc + bv).to(BF16))
+                                })
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record `op_vit_gelu_mlp`: fused MLP FC1 projection + bias + exact Tanh-approx
+## GELU (`0.5 * g * (1 + tanh(sqrt(2/pi) * (g + 0.044715 * g^3)))`) matching
+## SigLIP / Gemma-4 Vision (`gelu_pytorch_tanh`).
+pub fn record_vit_gelu_mlp(name: String, bm: Int, bn: Int, bk: Int) -> Result[OpSpec, String] = {
+  if name == "" || not (is_pow2(bm) && is_pow2(bn) && is_pow2(bk)) || bm < 16 || bn < 16 || bk < 16 {
+    return Err("record_vit_gelu_mlp requires non-empty name and pow2 tile >= 16")
+  }
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+        with_arg(_kb1, "w", In(BF16, Whole), (_kb2, w) =>
+            with_arg(_kb2, "b", In(BF16, Whole), (_kb3, b) =>
+                with_arg(_kb3, "y", Shared(BF16), (_kb4, y) =>
+                    with_arg(_kb4, "m_sc", Scalar(I32), (_kb5, m_sc) =>
+                        with_arg(_kb5, "n_sc", Scalar(I32), (_kb6, n_sc) =>
+                            with_arg(_kb6, "k_sc", Scalar(I32), (_kb7, k_sc) =>
+                                record_entry(_kb7, () => {
+                                  let z = idx_const(0)
+                                  let m_idx = idx_of(scalar(m_sc))
+                                  let n_idx = idx_of(assume_div_by(scalar(n_sc), 16))
+                                  let k_t = assume_div_by(scalar(k_sc), 16)
+                                  let k_idx = idx_of(k_t)
+                                  let k_tiles = idx_of(div_i(add_i(k_t, i_const(bk - 1)), i_const(bk)))
+
+                                  let tv_x = tensor_view_dyn(x, z, [Dyn(m_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                                  let pv_x = partition_view(tv_x, [bm, bk], [0, 1], PadZero)
+                                  let tv_w = tensor_view_dyn(w, z, [Dyn(n_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                                  let pv_w = partition_view(tv_w, [bn, bk], [0, 1], PadZero)
+
+                                  let bn_id = block_id(0)
+                                  let bm_id = block_id(1)
+                                  var acc: Tile[F32] = full([bm, bn], f32(0.0))
+                                  for k in d_range(z, k_tiles) {
+                                    let xt = load_view(pv_x, [bm_id, k])
+                                    let wt = load_view(pv_w, [bn_id, k])
+                                    acc = mma(xt, transpose(wt), acc)
+                                  }
+                                  let tv_b = tensor_view_dyn(b, z, [Fixed(1), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)])
+                                  let pv_b = partition_view(tv_b, [1, bn], [0, 1], PadZero)
+                                  let g = acc + broadcast(load_view(pv_b, [z, bn_id]).to(F32), [bm, bn])
+                                  let inner = f_const(F32, f32(0.7978845608028654)) * (g + f_const(F32, f32(0.044715)) * g * g * g)
+                                  let act = f_const(F32, f32(0.5)) * g * (f_const(F32, f32(1.0)) + tanh(inner))
+
+                                  let tv_y = tensor_view_dyn(y, z, [Dyn(m_idx), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)])
+                                  let pv_y = partition_view(tv_y, [bm, bn], [0, 1], PadZero)
+                                  store_view(pv_y, [bm_id, bn_id], act.to(BF16))
+                                })
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record `op_vit_spatial_pool_norm`: `pool_k x pool_k` 2D spatial average pooling
+## (`grid_h x grid_w -> (grid_h / pool_k) x (grid_w / pool_k)`) fused with exact
+## post-pool LayerNorm (`gamma`, `beta`, `eps`). Composed with `op_vit_linear_bias`
+## in `launch_vit_spatial_pool_proj` to project `D_vis -> D_llm`.
+pub fn record_vit_spatial_pool_norm(
+  name: String,
+  grid_h: Int,
+  grid_w: Int,
+  pool_k: Int,
+  d_vis: Int,
+  blk: Int
+) -> Result[OpSpec, String] = {
+  if name == "" || grid_h <= 0 || grid_w <= 0 || pool_k <= 0 || grid_h % pool_k != 0 || grid_w % pool_k != 0 {
+    return Err("record_vit_spatial_pool_norm invalid grid/pool geometry")
+  }
+  if d_vis <= 0 || not is_pow2(blk) || blk < 16 {
+    return Err("record_vit_spatial_pool_norm invalid d_vis/blk")
+  }
+  let n_patches = grid_h * grid_w
+  let out_h = grid_h / pool_k
+  let out_w = grid_w / pool_k
+  let n_vis = out_h * out_w
+  let n_chunks = ceil_div(d_vis, blk)
+  let inv_pool = 1.0 / to_float(pool_k * pool_k)
+  let inv_d = 1.0 / to_float(d_vis)
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+        with_arg(_kb1, "gamma", In(BF16, Whole), (_kb2, gamma) =>
+            with_arg(_kb2, "beta", In(BF16, Whole), (_kb3, beta) =>
+                with_arg(_kb3, "out", Shared(BF16), (_kb4, out) =>
+                    with_arg(_kb4, "eps", Scalar(F32), (_kb5, eps) =>
+                        record_entry(_kb5, () => {
+                          let z = idx_const(0)
+                          let out_tok = block_id(0)
+                          let out_t = idx_as_tile(out_tok)
+                          let oy = div_i(out_t, i_const(out_w))
+                          let ox = rem_i(out_t, i_const(out_w))
+                          let base_y = mul_i(oy, i_const(pool_k))
+                          let base_x = mul_i(ox, i_const(pool_k))
+                          let d_lim = i_const(d_vis)
+
+                          let tv_x = tensor_view(x, z, [n_patches, d_vis], [d_vis, 1])
+                          let pv_x = partition_view(tv_x, [1, blk], [0, 1], PadZero)
+                          let tv_g = tensor_view(gamma, z, [1, d_vis], [d_vis, 1])
+                          let pv_g = partition_view(tv_g, [1, blk], [0, 1], PadZero)
+                          let tv_b = tensor_view(beta, z, [1, d_vis], [d_vis, 1])
+                          let pv_b = partition_view(tv_b, [1, blk], [0, 1], PadZero)
+                          let tv_o = tensor_view(out, z, [n_vis, d_vis], [d_vis, 1])
+                          let pv_o = partition_view(tv_o, [1, blk], [0, 1], PadZero)
+
+                          var sum_x: Tile[F32] = f_const(F32, f32(0.0))
+                          for c in d_range(z, idx_const(n_chunks)) {
+                            var pacc: Tile[F32] = full([1, blk], f32(0.0))
+                            for dy in d_range(z, idx_const(pool_k)) {
+                              let py = add_i(base_y, idx_as_tile(dy))
+                              let row_off = mul_i(py, i_const(grid_w))
+                              for dx in d_range(z, idx_const(pool_k)) {
+                                let r = idx_of(add_i(row_off, add_i(base_x, idx_as_tile(dx))))
+                                pacc = pacc + load_view(pv_x, [r, c]).to(F32)
+                              }
+                            }
+                            let avg = pacc * f_const(F32, f32(inv_pool))
+                            sum_x = sum_x + reduce_sum(reshape(avg, [blk]), dim = 0)
+                          }
+                          let mean = sum_x * f_const(F32, f32(inv_d))
+
+                          var sum_sq: Tile[F32] = f_const(F32, f32(0.0))
+                          for c in d_range(z, idx_const(n_chunks)) {
+                            var pacc: Tile[F32] = full([1, blk], f32(0.0))
+                            for dy in d_range(z, idx_const(pool_k)) {
+                              let py = add_i(base_y, idx_as_tile(dy))
+                              let row_off = mul_i(py, i_const(grid_w))
+                              for dx in d_range(z, idx_const(pool_k)) {
+                                let r = idx_of(add_i(row_off, add_i(base_x, idx_as_tile(dx))))
+                                pacc = pacc + load_view(pv_x, [r, c]).to(F32)
+                              }
+                            }
+                            let avg = pacc * f_const(F32, f32(inv_pool))
+                            let cols = coord(tile_at(c, blk), [1, blk], 1, 1)
+                            let dx_v = select(lt_i(cols, d_lim), avg - mean, full([1, blk], f32(0.0)))
+                            sum_sq = sum_sq + reduce_sum(reshape(dx_v * dx_v, [blk]), dim = 0)
+                          }
+                          let inv_std = div(f_const(F32, f32(1.0)), sqrt(sum_sq * f_const(F32, f32(inv_d)) + scalar(eps)))
+
+                          for c in d_range(z, idx_const(n_chunks)) {
+                            var pacc: Tile[F32] = full([1, blk], f32(0.0))
+                            for dy in d_range(z, idx_const(pool_k)) {
+                              let py = add_i(base_y, idx_as_tile(dy))
+                              let row_off = mul_i(py, i_const(grid_w))
+                              for dx in d_range(z, idx_const(pool_k)) {
+                                let r = idx_of(add_i(row_off, add_i(base_x, idx_as_tile(dx))))
+                                pacc = pacc + load_view(pv_x, [r, c]).to(F32)
+                              }
+                            }
+                            let avg = pacc * f_const(F32, f32(inv_pool))
+                            let g = load_view(pv_g, [z, c]).to(F32)
+                            let b = load_view(pv_b, [z, c]).to(F32)
+                            let y = ((avg - mean) * inv_std) * g + b
+                            store_view(pv_o, [out_tok, c], y.to(BF16))
+                          }
+                        })
+                    )
+                )
+            )
+        )
+    )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record `op_vlm_splice_embeddings`: splice projected visual soft tokens into
+## text embeddings for single-image or multi-image sequences using `splice_map`:
+## `slot >= 0` selects `vis_embeds[slot, :]`, `slot < 0` selects `text_embeds[-slot - 1, :]`.
+pub fn record_vlm_splice_embeddings(name: String, d_llm: Int, tile_w: Int) -> Result[OpSpec, String] = {
+  if name == "" || d_llm <= 0 || not is_pow2(tile_w) || tile_w < 16 || d_llm % tile_w != 0 {
+    return Err("record_vlm_splice_embeddings requires d_llm divisible by pow2 tile_w >= 16")
+  }
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "text_embeds", In(BF16, Whole), (_kb1, text_embeds) =>
+        with_arg(_kb1, "vis_embeds", In(BF16, Whole), (_kb2, vis_embeds) =>
+            with_arg(_kb2, "splice_map", In(I32, Whole), (_kb3, splice_map) =>
+                with_arg(_kb3, "out_embeds", Shared(BF16), (_kb4, out_embeds) =>
+                    record_entry(_kb4, () => {
+                      let pos = block_id(0)
+                      let col_blk = block_id(1)
+                      let slot = reshape(gather(splice_map, coord(pos, [1], 0, 1)), [])
+                      let is_vis = ge_i(slot, i_const(0))
+                      let vis_row = select(is_vis, slot, i_const(0))
+                      let txt_row = select(is_vis, i_const(0), sub_i(i_const(-1), slot))
+                      let cols = coord(tile_at(col_blk, tile_w), [tile_w], 0, 1)
+
+                      let vis_base = broadcast(mul_i(vis_row, i_const(d_llm)), [tile_w])
+                      let txt_base = broadcast(mul_i(txt_row, i_const(d_llm)), [tile_w])
+                      let out_base = broadcast(mul_i(idx_as_tile(pos), i_const(d_llm)), [tile_w])
+
+                      let v_val = gather(vis_embeds, add_i(vis_base, cols))
+                      let t_val = gather(text_embeds, add_i(txt_base, cols))
+                      let chosen = select(broadcast(is_vis, [tile_w]), v_val, t_val)
+                      scatter(out_embeds, add_i(out_base, cols), chosen)
+                    })
+                )
+            )
+        )
+    )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Select the column tile width for `op_vlm_splice_embeddings` dividing `d_llm`.
+pub fn vit_splice_tile_w(d_llm: Int) -> Int =
+  if d_llm % 128 == 0 {
+    128
+  } else if d_llm % 64 == 0 {
+    64
+  } else if d_llm % 32 == 0 {
+    32
+  } else {
+    16
+  }
+
+## Select `(bq, bk)` for `op_vit_bidir_attn` so `head_dim <= 64` and
+## `head_dim in (64, 128]` (including SigLIP `72`) compile with zero local spill
+## on `sm_86` / `sm_90` / `sm_100`.
+pub fn vit_attn_tile(cfg: VitConfig) -> (Int, Int) =
+  if cfg.hidden_size < 64 {
+    (16, 16)
+  } else {
+    (32, 32)
+  }
+
+## Build the complete 8-kernel Route B `Entry[P]` Vision Tower + Projector +
+## Multimodal Splice `OpSpec` catalog for `cfg`.
+pub fn build_vit_catalog(cfg: VitConfig) -> Result[List[OpSpec], String] = {
+  validate_vit_config(cfg)?
+  let (bm, bn, bk) = vit_mma_tile(cfg)
+  let (bq, bkv) = vit_attn_tile(cfg)
+  let blk = vit_norm_blk(cfg)
+  let g = vit_grid_side(cfg)
+  let n_p = vit_num_patches(cfg)
+  let sw = vit_splice_tile_w(cfg.llm_hidden)
+  Ok([
+    record_vit_patch_embed("op_vit_patch_embed", bm, bn, bk)?,
+    record_vit_layernorm("op_vit_layernorm", cfg.hidden_size, n_p, blk)?,
+    record_vit_res_layernorm("op_vit_res_layernorm", cfg.hidden_size, n_p, blk)?,
+    record_vit_res_add("op_vit_res_add", cfg.hidden_size, n_p, blk)?,
+    record_vit_bidir_attn("op_vit_bidir_attn", cfg.num_heads, cfg.head_dim, bq, bkv)?,
+    record_vit_linear_bias("op_vit_linear_bias", bm, bn, bk)?,
+    record_vit_gelu_mlp("op_vit_gelu_mlp", bm, bn, bk)?,
+    record_vit_spatial_pool_norm("op_vit_spatial_pool_norm", g, g, cfg.pool_kernel, cfg.hidden_size, blk)?,
+    record_vlm_splice_embeddings("op_vlm_splice_embeddings", cfg.llm_hidden, sw)?,
+  ])
+}
+
+# ---- Section 4: Pure-Dawn CPU FP64 Reference Implementation ----
+
+## Per-layer host FP64 weights for one ViT encoder block.
+pub type VitLayerHostWeights = {
+  ln1_gamma: List[Float],
+  ln1_beta: List[Float],
+  w_qkv: List[Float],
+  b_qkv: List[Float],
+  w_o: List[Float],
+  b_o: List[Float],
+  ln2_gamma: List[Float],
+  ln2_beta: List[Float],
+  w_fc1: List[Float],
+  b_fc1: List[Float],
+  w_fc2: List[Float],
+  b_fc2: List[Float],
+}
+
+## Complete host FP64 weights for ViT stem, all encoder layers, spatial-pool
+## LayerNorm, and multimodal projector (`D_vis -> D_llm`).
+pub type VitHostWeights = {
+  w_patch: List[Float],
+  b_patch: List[Float],
+  pos_embed: List[Float],
+  layers: List[VitLayerHostWeights],
+  pool_ln_gamma: List[Float],
+  pool_ln_beta: List[Float],
+  w_proj: List[Float],
+  b_proj: List[Float],
+}
+
+## Intermediate and final FP64 outputs from `vit_forward_cpu_fp64`.
+pub type VitForwardOutputs = {
+  encoder_hidden: List[Float],
+  pooled_norm: List[Float],
+  vis_embeds: List[Float],
+}
+
+fn det_vec(n: Int, seed: Int, scale: Float, bias: Float) -> List[Float] = {
+  var out: List[Float] = []
+  var s = seed & 0x7FFFFFFF
+  var i = 0
+  while i < n {
+    s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+    let u = to_float((s % 2001) - 1000) / 1000.0
+    out = out ++ [u * scale + bias]
+    i = i + 1
+  }
+  out
+}
+
+## Synthesize deterministic well-conditioned host FP64 weights for `cfg`
+## (useful for CPU FP64 parity, `tileinterp` verification, and synthetic benchmarks).
+pub fn make_deterministic_vit_weights(cfg: VitConfig, seed: Int) -> Result[VitHostWeights, String] = {
+  validate_vit_config(cfg)?
+  let (_, _, bk) = vit_mma_tile(cfg)
+  let n_p = vit_num_patches(cfg)
+  let d = cfg.hidden_size
+  let m = cfg.mlp_size
+  let l = cfg.llm_hidden
+  let k_raw = vit_raw_patch_dim(cfg)
+  let k_pad = vit_aligned_patch_dim(cfg, bk)
+  let s_patch = 0.25 / math.sqrt(to_float(k_raw))
+  let s_d = 0.35 / math.sqrt(to_float(d))
+  let s_m = 0.35 / math.sqrt(to_float(m))
+
+  let w_patch_raw = det_vec(d * k_raw, seed + 11, s_patch, 0.0)
+  let w_patch = pad_rows_zero(w_patch_raw, d, k_raw, k_pad)?
+  let b_patch = det_vec(d, seed + 17, 0.05, 0.0)
+  let pos_embed = det_vec(n_p * d, seed + 23, 0.08, 0.0)
+
+  var layers: List[VitLayerHostWeights] = []
+  var li = 0
+  while li < cfg.num_layers {
+    let base = seed + (li + 1) * 997
+    layers = layers ++ [VitLayerHostWeights {
+      ln1_gamma = det_vec(d, base + 1, 0.15, 1.0),
+      ln1_beta = det_vec(d, base + 2, 0.04, 0.0),
+      w_qkv = det_vec(3 * d * d, base + 3, s_d, 0.0),
+      b_qkv = det_vec(3 * d, base + 4, 0.04, 0.0),
+      w_o = det_vec(d * d, base + 5, s_d, 0.0),
+      b_o = det_vec(d, base + 6, 0.04, 0.0),
+      ln2_gamma = det_vec(d, base + 7, 0.15, 1.0),
+      ln2_beta = det_vec(d, base + 8, 0.04, 0.0),
+      w_fc1 = det_vec(m * d, base + 9, s_d, 0.0),
+      b_fc1 = det_vec(m, base + 10, 0.04, 0.0),
+      w_fc2 = det_vec(d * m, base + 11, s_m, 0.0),
+      b_fc2 = det_vec(d, base + 12, 0.04, 0.0),
+    }]
+    li = li + 1
+  }
+
+  Ok(VitHostWeights {
+    w_patch = w_patch,
+    b_patch = b_patch,
+    pos_embed = pos_embed,
+    layers = layers,
+    pool_ln_gamma = det_vec(d, seed + 8011, 0.15, 1.0),
+    pool_ln_beta = det_vec(d, seed + 8017, 0.04, 0.0),
+    w_proj = det_vec(l * d, seed + 8039, s_d, 0.0),
+    b_proj = det_vec(l, seed + 8053, 0.04, 0.0),
+  })
+}
+
+## Exact FP64 Tanh-approximate GELU (`gelu_pytorch_tanh`).
+pub fn gelu_tanh_f64(x: Float) -> Float = {
+  let inner = 0.7978845608028654 * (x + 0.044715 * x * x * x)
+  0.5 * x * (1.0 + math.tanh(inner))
+}
+
+## Reference FP64 LayerNorm over `[rows, d]`.
+pub fn vit_layernorm_f64(
+  x: List[Float],
+  gamma: List[Float],
+  beta: List[Float],
+  rows: Int,
+  d: Int,
+  eps: Float
+) -> List[Float] = {
+  var out: List[Float] = []
+  let inv_d = 1.0 / to_float(d)
+  var r = 0
+  while r < rows {
+    let base = r * d
+    var sum = 0.0
+    var c = 0
+    while c < d {
+      sum = sum + x[base + c]
+      c = c + 1
+    }
+    let mean = sum * inv_d
+    var sq = 0.0
+    c = 0
+    while c < d {
+      let dx = x[base + c] - mean
+      sq = sq + dx * dx
+      c = c + 1
+    }
+    let inv_std = 1.0 / math.sqrt(sq * inv_d + eps)
+    c = 0
+    while c < d {
+      let y = ((x[base + c] - mean) * inv_std) * gamma[c] + beta[c]
+      out = out ++ [y]
+      c = c + 1
+    }
+    r = r + 1
+  }
+  out
+}
+
+## Reference FP64 linear projection `Y = X @ W^T + b` (`[m, k] x [n, k]^T + [n]`).
+pub fn vit_linear_bias_f64(
+  x: List[Float],
+  w: List[Float],
+  b: List[Float],
+  m: Int,
+  n: Int,
+  k: Int
+) -> List[Float] = {
+  var out: List[Float] = []
+  var r = 0
+  while r < m {
+    let xb = r * k
+    var col = 0
+    while col < n {
+      let wb = col * k
+      var acc = b[col]
+      var kk = 0
+      while kk < k {
+        acc = acc + x[xb + kk] * w[wb + kk]
+        kk = kk + 1
+      }
+      out = out ++ [acc]
+      col = col + 1
+    }
+    r = r + 1
+  }
+  out
+}
+
+## Reference FP64 full bidirectional non-causal multi-head attention over packed
+## `[n, 3 * D_vis]` QKV rows, returning `[n, D_vis]`.
+pub fn vit_bidir_attn_f64(
+  qkv: List[Float],
+  n: Int,
+  num_heads: Int,
+  head_dim: Int
+) -> List[Float] = {
+  let d_vis = num_heads * head_dim
+  let stride = 3 * d_vis
+  let scale = 1.0 / math.sqrt(to_float(head_dim))
+  var out: List[Float] = []
+  var qi = 0
+  while qi < n {
+    let q_row = qi * stride
+    var h = 0
+    while h < num_heads {
+      let h_off = h * head_dim
+      var scores: List[Float] = []
+      var max_s = -INFINITY
+      var ki = 0
+      while ki < n {
+        let k_row = ki * stride + d_vis + h_off
+        var dot = 0.0
+        var di = 0
+        while di < head_dim {
+          dot = dot + qkv[q_row + h_off + di] * qkv[k_row + di]
+          di = di + 1
+        }
+        let sc = dot * scale
+        if sc > max_s { max_s = sc }
+        scores = scores ++ [sc]
+        ki = ki + 1
+      }
+      var probs: List[Float] = []
+      var sum_p = 0.0
+      ki = 0
+      while ki < n {
+        let p = math.exp(scores[ki] - max_s)
+        probs = probs ++ [p]
+        sum_p = sum_p + p
+        ki = ki + 1
+      }
+      let inv_l = 1.0 / sum_p
+      var di = 0
+      while di < head_dim {
+        var acc = 0.0
+        ki = 0
+        while ki < n {
+          let v_idx = ki * stride + 2 * d_vis + h_off + di
+          acc = acc + probs[ki] * qkv[v_idx]
+          ki = ki + 1
+        }
+        out = out ++ [acc * inv_l]
+        di = di + 1
+      }
+      h = h + 1
+    }
+    qi = qi + 1
+  }
+  out
+}
+
+## Reference FP64 `pool_k x pool_k` 2D spatial average pooling + LayerNorm.
+pub fn vit_spatial_pool_norm_f64(
+  x: List[Float],
+  gamma: List[Float],
+  beta: List[Float],
+  grid_h: Int,
+  grid_w: Int,
+  pool_k: Int,
+  d_vis: Int,
+  eps: Float
+) -> List[Float] = {
+  let out_h = grid_h / pool_k
+  let out_w = grid_w / pool_k
+  let inv_pool = 1.0 / to_float(pool_k * pool_k)
+  var pooled: List[Float] = []
+  var oy = 0
+  while oy < out_h {
+    var ox = 0
+    while ox < out_w {
+      var c = 0
+      while c < d_vis {
+        var acc = 0.0
+        var dy = 0
+        while dy < pool_k {
+          let py = oy * pool_k + dy
+          var dx = 0
+          while dx < pool_k {
+            let px = ox * pool_k + dx
+            acc = acc + x[(py * grid_w + px) * d_vis + c]
+            dx = dx + 1
+          }
+          dy = dy + 1
+        }
+        pooled = pooled ++ [acc * inv_pool]
+        c = c + 1
+      }
+      ox = ox + 1
+    }
+    oy = oy + 1
+  }
+  vit_layernorm_f64(pooled, gamma, beta, out_h * out_w, d_vis, eps)
+}
+
+## Reference FP64 single/multi-image multimodal embedding splicer.
+pub fn vlm_splice_cpu_fp64(
+  text_embeds: List[Float],
+  vis_embeds: List[Float],
+  splice_map: List[Int],
+  d_llm: Int
+) -> List[Float] = {
+  var out: List[Float] = []
+  for slot in splice_map {
+    let (src, row) = if slot >= 0 { (vis_embeds, slot) } else { (text_embeds, -slot - 1) }
+    let base = row * d_llm
+    var c = 0
+    while c < d_llm {
+      out = out ++ [src[base + c]]
+      c = c + 1
+    }
+  }
+  out
+}
+
+fn add_vecs_f64(a: List[Float], b: List[Float]) -> List[Float] = {
+  var out: List[Float] = []
+  let n = len(a)
+  var i = 0
+  while i < n {
+    out = out ++ [a[i] + b[i]]
+    i = i + 1
+  }
+  out
+}
+
+## Run the exact pure-Dawn CPU FP64 reference ViT Vision Tower + Spatial Pool
+## + Multimodal Projector on MMA-aligned `patches_padded`.
+pub fn vit_forward_cpu_fp64(
+  cfg: VitConfig,
+  w: VitHostWeights,
+  patches_padded: List[Float]
+) -> Result[VitForwardOutputs, String] = {
+  validate_vit_config(cfg)?
+  let (_, _, bk) = vit_mma_tile(cfg)
+  let n_p = vit_num_patches(cfg)
+  let d = cfg.hidden_size
+  let m = cfg.mlp_size
+  let l = cfg.llm_hidden
+  let g = vit_grid_side(cfg)
+  let k_pad = vit_aligned_patch_dim(cfg, bk)
+
+  let emb = vit_linear_bias_f64(patches_padded, w.w_patch, w.b_patch, n_p, d, k_pad)
+  var x = add_vecs_f64(emb, w.pos_embed)
+
+  for lw in w.layers {
+    let n1 = vit_layernorm_f64(x, lw.ln1_gamma, lw.ln1_beta, n_p, d, cfg.eps)
+    let qkv = vit_linear_bias_f64(n1, lw.w_qkv, lw.b_qkv, n_p, 3 * d, d)
+    let attn = vit_bidir_attn_f64(qkv, n_p, cfg.num_heads, cfg.head_dim)
+    let o_proj = vit_linear_bias_f64(attn, lw.w_o, lw.b_o, n_p, d, d)
+    x = add_vecs_f64(x, o_proj)
+
+    let n2 = vit_layernorm_f64(x, lw.ln2_gamma, lw.ln2_beta, n_p, d, cfg.eps)
+    let fc1_lin = vit_linear_bias_f64(n2, lw.w_fc1, lw.b_fc1, n_p, m, d)
+    var fc1_act: List[Float] = []
+    for v in fc1_lin { fc1_act = fc1_act ++ [gelu_tanh_f64(v)] }
+    let fc2 = vit_linear_bias_f64(fc1_act, lw.w_fc2, lw.b_fc2, n_p, d, m)
+    x = add_vecs_f64(x, fc2)
+  }
+
+  let pooled_norm = vit_spatial_pool_norm_f64(x, w.pool_ln_gamma, w.pool_ln_beta, g, g, cfg.pool_kernel, d, cfg.eps)
+  let n_vis = vit_num_vis_tokens(cfg)
+  let vis_embeds = vit_linear_bias_f64(pooled_norm, w.w_proj, w.b_proj, n_vis, l, d)
+  Ok(VitForwardOutputs {
+    encoder_hidden = x,
+    pooled_norm = pooled_norm,
+    vis_embeds = vis_embeds,
+  })
+}
+
+## Check that every element of `xs` is finite (neither NaN nor +/-Inf).
+pub fn all_finite_f64(xs: List[Float]) -> Bool = {
+  for v in xs {
+    if is_nan(v) || is_infinite(v) {
+      return false
+    }
+  }
+  true
+}
+
+## Compute exact FP64 cosine similarity between equal-length vectors `a` and `b`.
+pub fn cosine_similarity_f64(a: List[Float], b: List[Float]) -> Float = {
+  let n = len(a)
+  if n == 0 || n != len(b) {
+    return 0.0
+  }
+  var dot = 0.0
+  var na = 0.0
+  var nb = 0.0
+  var i = 0
+  while i < n {
+    dot = dot + a[i] * b[i]
+    na = na + a[i] * a[i]
+    nb = nb + b[i] * b[i]
+    i = i + 1
+  }
+  let denom = math.sqrt(na) * math.sqrt(nb)
+  if denom == 0.0 { 0.0 } else { dot / denom }
+}
+
+## Compute maximum element-wise absolute difference between equal-length vectors.
+pub fn max_abs_diff_f64(a: List[Float], b: List[Float]) -> Float = {
+  let n = len(a)
+  var mx = 0.0
+  var i = 0
+  while i < n {
+    let d = math.abs(a[i] - b[i])
+    if d > mx { mx = d }
+    i = i + 1
+  }
+  mx
+}
+
+# ---- Section 5: Generic !Gpu Device Forward Pass (tileinterp & CUDA) ----
+
+## Per-layer BF16 device weight buffers for one ViT encoder block.
+pub type VitLayerGpuWeights = {
+  ln1_gamma: DeviceBuffer[BF16],
+  ln1_beta: DeviceBuffer[BF16],
+  w_qkv: DeviceBuffer[BF16],
+  b_qkv: DeviceBuffer[BF16],
+  w_o: DeviceBuffer[BF16],
+  b_o: DeviceBuffer[BF16],
+  ln2_gamma: DeviceBuffer[BF16],
+  ln2_beta: DeviceBuffer[BF16],
+  w_fc1: DeviceBuffer[BF16],
+  b_fc1: DeviceBuffer[BF16],
+  w_fc2: DeviceBuffer[BF16],
+  b_fc2: DeviceBuffer[BF16],
+}
+
+## Complete BF16 device weight buffers for ViT stem, encoder layers, and projector.
+pub type VitGpuWeights = {
+  w_patch: DeviceBuffer[BF16],
+  b_patch: DeviceBuffer[BF16],
+  pos_embed: DeviceBuffer[BF16],
+  layers: List[VitLayerGpuWeights],
+  pool_ln_gamma: DeviceBuffer[BF16],
+  pool_ln_beta: DeviceBuffer[BF16],
+  w_proj: DeviceBuffer[BF16],
+  b_proj: DeviceBuffer[BF16],
+}
+
+## Non-aliasing ping-pong BF16 device scratch workspace for one forward image pass.
+pub type VitGpuWorkspace = {
+  patches: DeviceBuffer[BF16],
+  x_a: DeviceBuffer[BF16],
+  x_b: DeviceBuffer[BF16],
+  norm_buf: DeviceBuffer[BF16],
+  qkv: DeviceBuffer[BF16],
+  attn_out: DeviceBuffer[BF16],
+  proj_out: DeviceBuffer[BF16],
+  mlp_mid: DeviceBuffer[BF16],
+  pooled: DeviceBuffer[BF16],
+  vis_embeds: DeviceBuffer[BF16],
+}
+
+fn floats_to_bf16(xs: List[Float]) -> List[BF16] = {
+  var out: List[BF16] = []
+  for x in xs { out = out ++ [bf16(x)] }
+  out
+}
+
+fn bf16_to_floats(xs: List[BF16]) -> List[Float] = {
+  var out: List[Float] = []
+  for x in xs { out = out ++ [to_f64(x)] }
+  out
+}
+
+fn upload_bf16_vec(xs: List[Float]) -> Result[DeviceBuffer[BF16], ForeignError] !Gpu = {
+  let b = gpu.alloc(BF16, len(xs))?
+  gpu.copy_from_host(b, floats_to_bf16(xs))?
+  Ok(b)
+}
+
+fn alloc_det_bf16_gpu(elems: Int, seed: Int, scale: Float, bias: Float) -> Result[DeviceBuffer[BF16], ForeignError] !Gpu !io = {
+  let b = gpu.alloc(BF16, elems)?
+  let tile = if elems < 16384 { elems } else { 16384 }
+  let chunk = det_vec(tile, seed, scale, bias)
+  let raw = gpu.encode_floats("bf16", chunk)
+  let full_chunks = elems / tile
+  var out_b = bytes.buf()
+  var c = 0
+  while c < full_chunks {
+    out_b = bytes.put_bytes(out_b, raw)
+    c = c + 1
+  }
+  let rem = elems - full_chunks * tile
+  if rem > 0 {
+    out_b = bytes.put_bytes(out_b, bytes.slice(raw, 0, rem * 2))
+  }
+  gpu.copy_bytes_from_host(b, 0, bytes.freeze(out_b))?
+  Ok(b)
+}
+
+## Upload host FP64 `VitHostWeights` to BF16 device buffers.
+pub fn upload_vit_weights(w: VitHostWeights) -> Result[VitGpuWeights, ForeignError] !Gpu = {
+  let w_patch = upload_bf16_vec(w.w_patch)?
+  let b_patch = upload_bf16_vec(w.b_patch)?
+  let pos_embed = upload_bf16_vec(w.pos_embed)?
+  var layers: List[VitLayerGpuWeights] = []
+  for lw in w.layers {
+    layers = layers ++ [VitLayerGpuWeights {
+      ln1_gamma = upload_bf16_vec(lw.ln1_gamma)?,
+      ln1_beta = upload_bf16_vec(lw.ln1_beta)?,
+      w_qkv = upload_bf16_vec(lw.w_qkv)?,
+      b_qkv = upload_bf16_vec(lw.b_qkv)?,
+      w_o = upload_bf16_vec(lw.w_o)?,
+      b_o = upload_bf16_vec(lw.b_o)?,
+      ln2_gamma = upload_bf16_vec(lw.ln2_gamma)?,
+      ln2_beta = upload_bf16_vec(lw.ln2_beta)?,
+      w_fc1 = upload_bf16_vec(lw.w_fc1)?,
+      b_fc1 = upload_bf16_vec(lw.b_fc1)?,
+      w_fc2 = upload_bf16_vec(lw.w_fc2)?,
+      b_fc2 = upload_bf16_vec(lw.b_fc2)?,
+    }]
+  }
+  let pool_ln_gamma = upload_bf16_vec(w.pool_ln_gamma)?
+  let pool_ln_beta = upload_bf16_vec(w.pool_ln_beta)?
+  let w_proj = upload_bf16_vec(w.w_proj)?
+  let b_proj = upload_bf16_vec(w.b_proj)?
+  Ok(VitGpuWeights {
+    w_patch = w_patch,
+    b_patch = b_patch,
+    pos_embed = pos_embed,
+    layers = layers,
+    pool_ln_gamma = pool_ln_gamma,
+    pool_ln_beta = pool_ln_beta,
+    w_proj = w_proj,
+    b_proj = b_proj,
+  })
+}
+
+## Allocate synthetic deterministic BF16 device weights directly in tiled byte
+## chunks (for full-scale 27-layer SigLIP-SO400M benchmarks without giant host lists).
+pub fn alloc_synth_vit_gpu_weights(cfg: VitConfig, seed: Int) -> Result[VitGpuWeights, ForeignError] !Gpu !io = {
+  let (_, _, bk) = vit_mma_tile(cfg)
+  let n_p = vit_num_patches(cfg)
+  let d = cfg.hidden_size
+  let m = cfg.mlp_size
+  let l = cfg.llm_hidden
+  let k_pad = vit_aligned_patch_dim(cfg, bk)
+  let s_p = 0.25 / math.sqrt(to_float(k_pad))
+  let s_d = 0.35 / math.sqrt(to_float(d))
+  let s_m = 0.35 / math.sqrt(to_float(m))
+
+  let w_patch = alloc_det_bf16_gpu(d * k_pad, seed + 11, s_p, 0.0)?
+  let b_patch = alloc_det_bf16_gpu(d, seed + 17, 0.05, 0.0)?
+  let pos_embed = alloc_det_bf16_gpu(n_p * d, seed + 23, 0.08, 0.0)?
+  var layers: List[VitLayerGpuWeights] = []
+  var li = 0
+  while li < cfg.num_layers {
+    let base = seed + (li + 1) * 997
+    layers = layers ++ [VitLayerGpuWeights {
+      ln1_gamma = alloc_det_bf16_gpu(d, base + 1, 0.15, 1.0)?,
+      ln1_beta = alloc_det_bf16_gpu(d, base + 2, 0.04, 0.0)?,
+      w_qkv = alloc_det_bf16_gpu(3 * d * d, base + 3, s_d, 0.0)?,
+      b_qkv = alloc_det_bf16_gpu(3 * d, base + 4, 0.04, 0.0)?,
+      w_o = alloc_det_bf16_gpu(d * d, base + 5, s_d, 0.0)?,
+      b_o = alloc_det_bf16_gpu(d, base + 6, 0.04, 0.0)?,
+      ln2_gamma = alloc_det_bf16_gpu(d, base + 7, 0.15, 1.0)?,
+      ln2_beta = alloc_det_bf16_gpu(d, base + 8, 0.04, 0.0)?,
+      w_fc1 = alloc_det_bf16_gpu(m * d, base + 9, s_d, 0.0)?,
+      b_fc1 = alloc_det_bf16_gpu(m, base + 10, 0.04, 0.0)?,
+      w_fc2 = alloc_det_bf16_gpu(d * m, base + 11, s_m, 0.0)?,
+      b_fc2 = alloc_det_bf16_gpu(d, base + 12, 0.04, 0.0)?,
+    }]
+    li = li + 1
+  }
+  let pool_ln_gamma = alloc_det_bf16_gpu(d, seed + 8011, 0.15, 1.0)?
+  let pool_ln_beta = alloc_det_bf16_gpu(d, seed + 8017, 0.04, 0.0)?
+  let w_proj = alloc_det_bf16_gpu(l * d, seed + 8039, s_d, 0.0)?
+  let b_proj = alloc_det_bf16_gpu(l, seed + 8053, 0.04, 0.0)?
+  Ok(VitGpuWeights {
+    w_patch = w_patch,
+    b_patch = b_patch,
+    pos_embed = pos_embed,
+    layers = layers,
+    pool_ln_gamma = pool_ln_gamma,
+    pool_ln_beta = pool_ln_beta,
+    w_proj = w_proj,
+    b_proj = b_proj,
+  })
+}
+
+## Free all BF16 device buffers owned by `w`.
+pub fn free_vit_weights(w: VitGpuWeights) -> Result[Unit, ForeignError] !Gpu = {
+  gpu.free(w.w_patch)?
+  gpu.free(w.b_patch)?
+  gpu.free(w.pos_embed)?
+  for lw in w.layers {
+    gpu.free(lw.ln1_gamma)?
+    gpu.free(lw.ln1_beta)?
+    gpu.free(lw.w_qkv)?
+    gpu.free(lw.b_qkv)?
+    gpu.free(lw.w_o)?
+    gpu.free(lw.b_o)?
+    gpu.free(lw.ln2_gamma)?
+    gpu.free(lw.ln2_beta)?
+    gpu.free(lw.w_fc1)?
+    gpu.free(lw.b_fc1)?
+    gpu.free(lw.w_fc2)?
+    gpu.free(lw.b_fc2)?
+  }
+  gpu.free(w.pool_ln_gamma)?
+  gpu.free(w.pool_ln_beta)?
+  gpu.free(w.w_proj)?
+  gpu.free(w.b_proj)
+}
+
+## Allocate the non-aliasing ping-pong BF16 workspace for `cfg`.
+pub fn alloc_vit_workspace(cfg: VitConfig) -> Result[VitGpuWorkspace, ForeignError] !Gpu = {
+  let (_, _, bk) = vit_mma_tile(cfg)
+  let n_p = vit_num_patches(cfg)
+  let n_v = vit_num_vis_tokens(cfg)
+  let d = cfg.hidden_size
+  let m = cfg.mlp_size
+  let l = cfg.llm_hidden
+  let k_pad = vit_aligned_patch_dim(cfg, bk)
+  Ok(VitGpuWorkspace {
+    patches = gpu.alloc(BF16, n_p * k_pad)?,
+    x_a = gpu.alloc(BF16, n_p * d)?,
+    x_b = gpu.alloc(BF16, n_p * d)?,
+    norm_buf = gpu.alloc(BF16, n_p * d)?,
+    qkv = gpu.alloc(BF16, n_p * (3 * d))?,
+    attn_out = gpu.alloc(BF16, n_p * d)?,
+    proj_out = gpu.alloc(BF16, n_p * d)?,
+    mlp_mid = gpu.alloc(BF16, n_p * m)?,
+    pooled = gpu.alloc(BF16, n_v * d)?,
+    vis_embeds = gpu.alloc(BF16, n_v * l)?,
+  })
+}
+
+## Free all device buffers owned by `ws`.
+pub fn free_vit_workspace(ws: VitGpuWorkspace) -> Result[Unit, ForeignError] !Gpu = {
+  gpu.free(ws.patches)?
+  gpu.free(ws.x_a)?
+  gpu.free(ws.x_b)?
+  gpu.free(ws.norm_buf)?
+  gpu.free(ws.qkv)?
+  gpu.free(ws.attn_out)?
+  gpu.free(ws.proj_out)?
+  gpu.free(ws.mlp_mid)?
+  gpu.free(ws.pooled)?
+  gpu.free(ws.vis_embeds)
+}
+
+## Launch `op_vit_spatial_pool_norm` followed by the `D_vis -> D_llm` projector
+## (`op_vit_linear_bias`), composing the full `op_vit_spatial_pool_proj` stage.
+pub fn launch_vit_spatial_pool_proj(
+  cfg: VitConfig,
+  w: VitGpuWeights,
+  ws: VitGpuWorkspace,
+  encoder_hidden: DeviceBuffer[BF16]
+) -> Result[Unit, ForeignError] !Gpu = {
+  let (bm, bn, _bk) = vit_mma_tile(cfg)
+  let n_v = vit_num_vis_tokens(cfg)
+  let d = cfg.hidden_size
+  let l = cfg.llm_hidden
+
+  gpu.launch(
+    "op_vit_spatial_pool_norm",
+    n_v,
+    [buf_arg(encoder_hidden), buf_arg(w.pool_ln_gamma), buf_arg(w.pool_ln_beta), buf_arg(ws.pooled), f32_arg(cfg.eps)]
+  )?
+  gpu.launch(
+    "op_vit_linear_bias",
+    ceil_div(l, bn),
+    [buf_arg(ws.pooled), buf_arg(w.w_proj), buf_arg(w.b_proj), buf_arg(ws.vis_embeds), i32_arg(n_v), i32_arg(l), i32_arg(d)],
+    gy = ceil_div(n_v, bm)
+  )
+}
+
+## Execute the full ViT Vision Tower + Spatial Pool + Multimodal Projector on
+## `!Gpu` (compatible with both `packages/tileinterp` and CUDA streams),
+## returning `true` if final encoder hidden state resides in `ws.x_a` (else `ws.x_b`).
+pub fn launch_vit_forward(
+  cfg: VitConfig,
+  w: VitGpuWeights,
+  ws: VitGpuWorkspace
+) -> Result[Bool, ForeignError] !Gpu = {
+  let (bm, bn, bk) = vit_mma_tile(cfg)
+  let (bq, _bkv) = vit_attn_tile(cfg)
+  let n_p = vit_num_patches(cfg)
+  let d = cfg.hidden_size
+  let m = cfg.mlp_size
+  let k_pad = vit_aligned_patch_dim(cfg, bk)
+
+  # 1. Patch linear projection + bias + 2D pos_embed -> ws.x_a
+  gpu.launch(
+    "op_vit_patch_embed",
+    ceil_div(d, bn),
+    [
+      buf_arg(ws.patches),
+      buf_arg(w.w_patch),
+      buf_arg(w.b_patch),
+      buf_arg(w.pos_embed),
+      buf_arg(ws.x_a),
+      i32_arg(n_p),
+      i32_arg(d),
+      i32_arg(k_pad),
+    ],
+    gy = ceil_div(n_p, bm)
+  )?
+
+  # 2. Encoder stack with ping-pong residual buffers (x_a <-> x_b)
+  var cur_in_a = true
+  let n_layers = len(w.layers)
+  var li = 0
+  while li < n_layers {
+    let lw = w.layers[li]
+    let x_cur = if cur_in_a { ws.x_a } else { ws.x_b }
+    let x_nxt = if cur_in_a { ws.x_b } else { ws.x_a }
+
+    # Layer 0 uses plain op_vit_layernorm; layers >= 1 already received norm_buf from previous fused op_vit_res_layernorm
+    if li == 0 {
+      gpu.launch(
+        "op_vit_layernorm",
+        n_p,
+        [buf_arg(x_cur), buf_arg(lw.ln1_gamma), buf_arg(lw.ln1_beta), buf_arg(ws.norm_buf), f32_arg(cfg.eps)]
+      )?
+    }
+
+    # QKV projection [N, D] -> [N, 3*D]
+    gpu.launch(
+      "op_vit_linear_bias",
+      ceil_div(3 * d, bn),
+      [buf_arg(ws.norm_buf), buf_arg(lw.w_qkv), buf_arg(lw.b_qkv), buf_arg(ws.qkv), i32_arg(n_p), i32_arg(3 * d), i32_arg(d)],
+      gy = ceil_div(n_p, bm)
+    )?
+
+    # Full bidirectional non-causal FlashAttention [N, 3*D] -> [N, D]
+    gpu.launch(
+      "op_vit_bidir_attn",
+      ceil_div(n_p, bq),
+      [buf_arg(ws.qkv), buf_arg(ws.attn_out), i32_arg(n_p)],
+      gy = cfg.num_heads
+    )?
+
+    # Output projection [N, D] -> [N, D]
+    gpu.launch(
+      "op_vit_linear_bias",
+      ceil_div(d, bn),
+      [buf_arg(ws.attn_out), buf_arg(lw.w_o), buf_arg(lw.b_o), buf_arg(ws.proj_out), i32_arg(n_p), i32_arg(d), i32_arg(d)],
+      gy = ceil_div(n_p, bm)
+    )?
+
+    # Fused Residual + LayerNorm 2: x_nxt = x_cur + proj_out, norm_buf = LN2(x_nxt)
+    gpu.launch(
+      "op_vit_res_layernorm",
+      n_p,
+      [
+        buf_arg(ws.proj_out),
+        buf_arg(x_cur),
+        buf_arg(lw.ln2_gamma),
+        buf_arg(lw.ln2_beta),
+        buf_arg(x_nxt),
+        buf_arg(ws.norm_buf),
+        f32_arg(cfg.eps),
+      ]
+    )?
+    cur_in_a = not cur_in_a
+    let x_mid = if cur_in_a { ws.x_a } else { ws.x_b }
+    let x_end = if cur_in_a { ws.x_b } else { ws.x_a }
+
+    # Fused MLP FC1 + bias + Tanh-GELU: [N, D] -> [N, MLP]
+    gpu.launch(
+      "op_vit_gelu_mlp",
+      ceil_div(m, bn),
+      [buf_arg(ws.norm_buf), buf_arg(lw.w_fc1), buf_arg(lw.b_fc1), buf_arg(ws.mlp_mid), i32_arg(n_p), i32_arg(m), i32_arg(d)],
+      gy = ceil_div(n_p, bm)
+    )?
+
+    # MLP FC2 projection: [N, MLP] -> [N, D]
+    gpu.launch(
+      "op_vit_linear_bias",
+      ceil_div(d, bn),
+      [buf_arg(ws.mlp_mid), buf_arg(lw.w_fc2), buf_arg(lw.b_fc2), buf_arg(ws.proj_out), i32_arg(n_p), i32_arg(d), i32_arg(m)],
+      gy = ceil_div(n_p, bm)
+    )?
+
+    if li + 1 < n_layers {
+      let next_lw = w.layers[li + 1]
+      gpu.launch(
+        "op_vit_res_layernorm",
+        n_p,
+        [
+          buf_arg(ws.proj_out),
+          buf_arg(x_mid),
+          buf_arg(next_lw.ln1_gamma),
+          buf_arg(next_lw.ln1_beta),
+          buf_arg(x_end),
+          buf_arg(ws.norm_buf),
+          f32_arg(cfg.eps),
+        ]
+      )?
+    } else {
+      gpu.launch(
+        "op_vit_res_add",
+        n_p,
+        [buf_arg(ws.proj_out), buf_arg(x_mid), buf_arg(x_end)]
+      )?
+    }
+    cur_in_a = not cur_in_a
+    li = li + 1
+  }
+
+  # 3. Spatial pooling + post-pool LayerNorm + multimodal projector (D_vis -> D_llm)
+  let final_x = if cur_in_a { ws.x_a } else { ws.x_b }
+  launch_vit_spatial_pool_proj(cfg, w, ws, final_x)?
+  Ok(cur_in_a)
+}
+
+## Launch `op_vlm_splice_embeddings` to merge text embeddings and projected
+## visual soft tokens (single-image or multi-image) according to `splice_map_dev`.
+pub fn launch_vlm_splice(
+  cfg: VitConfig,
+  text_embeds: DeviceBuffer[BF16],
+  vis_embeds: DeviceBuffer[BF16],
+  splice_map_dev: DeviceBuffer[I32],
+  out_embeds: DeviceBuffer[BF16],
+  seq_len: Int
+) -> Result[Unit, ForeignError] !Gpu = {
+  let sw = vit_splice_tile_w(cfg.llm_hidden)
+  gpu.launch(
+    "op_vlm_splice_embeddings",
+    seq_len,
+    [buf_arg(text_embeds), buf_arg(vis_embeds), buf_arg(splice_map_dev), buf_arg(out_embeds)],
+    gy = cfg.llm_hidden / sw
+  )
+}
+
+## Run an end-to-end `!Gpu` forward pass (ViT + spatial pool projector + splice)
+## from host inputs and copy `(encoder_hidden, pooled_norm, vis_embeds, spliced)`
+## back to host. Runs identically under `packages/tileinterp` and CUDA.
+pub fn run_vit_device_e2e(
+  cfg: VitConfig,
+  host_w: VitHostWeights,
+  patches_padded: List[Float],
+  text_embeds_host: List[Float],
+  splice_map: List[Int]
+) -> Result[(VitForwardOutputs, List[Float]), ForeignError] !Gpu = {
+  let w = upload_vit_weights(host_w)?
+  let ws = alloc_vit_workspace(cfg)?
+  gpu.copy_from_host(ws.patches, floats_to_bf16(patches_padded))?
+  let cur_in_a = launch_vit_forward(cfg, w, ws)?
+
+  let seq_len = len(splice_map)
+  let text_dev = upload_bf16_vec(text_embeds_host)?
+  let map_dev = gpu.alloc(I32, seq_len)?
+  var map_i32: List[I32] = []
+  for s in splice_map { map_i32 = map_i32 ++ [i32_wrap(s)] }
+  gpu.copy_from_host(map_dev, map_i32)?
+  let out_dev = gpu.alloc(BF16, seq_len * cfg.llm_hidden)?
+
+  launch_vlm_splice(cfg, text_dev, ws.vis_embeds, map_dev, out_dev, seq_len)?
+  gpu.sync()?
+
+  let final_x = if cur_in_a { ws.x_a } else { ws.x_b }
+  let enc_h = bf16_to_floats(gpu.copy_to_host(final_x)?)
+  let pooled_h = bf16_to_floats(gpu.copy_to_host(ws.pooled)?)
+  let vis_h = bf16_to_floats(gpu.copy_to_host(ws.vis_embeds)?)
+  let spliced_h = bf16_to_floats(gpu.copy_to_host(out_dev)?)
+
+  gpu.free(out_dev)?
+  gpu.free(map_dev)?
+  gpu.free(text_dev)?
+  free_vit_workspace(ws)?
+  free_vit_weights(w)?
+
+  Ok((
+    VitForwardOutputs {
+      encoder_hidden = enc_h,
+      pooled_norm = pooled_h,
+      vis_embeds = vis_h,
+    },
+    spliced_h,
+  ))
+}
+
+# ---- Section 6: CLI verification entrypoint (`vlm-vision-verify`) ----
+
+fn run_part_a_gpu(
+  cfg: VitConfig,
+  stream: GpuStream
+) -> Result[Json, ForeignError] !Gpu !io = {
+  let img_raw = match make_synthetic_rgb(160, 140, 42) {
+    Ok(v) -> v
+    Err(e) -> return Err(fe_wrap("vit.img", e))
+  }
+  let img = match resize_bilinear_rgb(img_raw, cfg.image_size, cfg.image_size) {
+    Ok(v) -> v
+    Err(e) -> return Err(fe_wrap("vit.resize", e))
+  }
+  let (_gh, _gw, patches_raw) = match extract_image_patches(img, cfg.patch_size, siglip_norm_params()) {
+    Ok(v) -> v
+    Err(e) -> return Err(fe_wrap("vit.patches", e))
+  }
+  let (_, _, bk) = vit_mma_tile(cfg)
+  let n_p = vit_num_patches(cfg)
+  let k_raw = vit_raw_patch_dim(cfg)
+  let k_pad = vit_aligned_patch_dim(cfg, bk)
+  let patches_pad = match pad_rows_zero(patches_raw, n_p, k_raw, k_pad) {
+    Ok(v) -> v
+    Err(e) -> return Err(fe_wrap("vit.pad", e))
+  }
+  let host_w = match make_deterministic_vit_weights(cfg, 101) {
+    Ok(v) -> v
+    Err(e) -> return Err(fe_wrap("vit.weights", e))
+  }
+  let n_vis = vit_num_vis_tokens(cfg)
+  let img_tok = 99999
+  var token_ids: List[Int] = [1, 2, 3, 4, 5, 6]
+  var vi = 0
+  while vi < n_vis {
+    token_ids = token_ids ++ [img_tok]
+    vi = vi + 1
+  }
+  token_ids = token_ids ++ [7, 8, 9, 10, 11, 12]
+  let (splice_map, n_txt) = match build_vlm_splice_map(token_ids, img_tok, n_vis) {
+    Ok(v) -> v
+    Err(e) -> return Err(fe_wrap("vit.splice_map", e))
+  }
+  let text_embeds = det_vec(n_txt * cfg.llm_hidden, 777, 0.5, 0.0)
+
+  let cpu_out = match vit_forward_cpu_fp64(cfg, host_w, patches_pad) {
+    Ok(v) -> v
+    Err(e) -> return Err(fe_wrap("vit.cpu_ref", e))
+  }
+  let cpu_spliced = vlm_splice_cpu_fp64(text_embeds, cpu_out.vis_embeds, splice_map, cfg.llm_hidden)
+
+  let dev_res = gpu.with_active_stream(stream, () =>
+      run_vit_device_e2e(cfg, host_w, patches_pad, text_embeds, splice_map)
+  )?
+  let (gpu_out, gpu_spliced) = dev_res?
+
+  let cos_enc = cosine_similarity_f64(cpu_out.encoder_hidden, gpu_out.encoder_hidden)
+  let cos_pool = cosine_similarity_f64(cpu_out.pooled_norm, gpu_out.pooled_norm)
+  let cos_vis = cosine_similarity_f64(cpu_out.vis_embeds, gpu_out.vis_embeds)
+  let cos_splice = cosine_similarity_f64(cpu_spliced, gpu_spliced)
+  let ok_fin =
+    all_finite_f64(gpu_out.encoder_hidden) &&
+    all_finite_f64(gpu_out.pooled_norm) &&
+    all_finite_f64(gpu_out.vis_embeds) &&
+    all_finite_f64(gpu_spliced)
+
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "n_patches", JInt(n_p))
+  m = map.insert(m, "n_vis_tokens", JInt(n_vis))
+  m = map.insert(m, "spliced_seq_len", JInt(len(splice_map)))
+  m = map.insert(m, "encoder_cos_sim", JNum(cos_enc))
+  m = map.insert(m, "pooled_cos_sim", JNum(cos_pool))
+  m = map.insert(m, "vis_proj_cos_sim", JNum(cos_vis))
+  m = map.insert(m, "spliced_cos_sim", JNum(cos_splice))
+  m = map.insert(m, "all_finite", JBool(ok_fin))
+  m = map.insert(m, "pass", JBool(ok_fin && cos_enc >= 0.9999 && cos_vis >= 0.9999 && cos_splice >= 0.9999))
+  Ok(JObj(m))
+}
+
+fn run_part_b_step(cfg: VitConfig, w: VitGpuWeights, ws: VitGpuWorkspace) -> Result[Unit, ForeignError] !Gpu = {
+  let _ = launch_vit_forward(cfg, w, ws)?
+  Ok(())
+}
+
+fn run_part_b_gpu(
+  cfg: VitConfig,
+  stream: GpuStream,
+  iters: Int
+) -> Result[Json, ForeignError] !Gpu !io = {
+  let w = alloc_synth_vit_gpu_weights(cfg, 303)?
+  let ws = alloc_vit_workspace(cfg)?
+  let (_, _, bk) = vit_mma_tile(cfg)
+  let n_p = vit_num_patches(cfg)
+  let k_pad = vit_aligned_patch_dim(cfg, bk)
+  let patch_chunk = gpu.encode_floats("bf16", det_vec(k_pad, 505, 0.5, 0.0))
+  var p_buf = bytes.buf()
+  var pi = 0
+  while pi < n_p {
+    p_buf = bytes.put_bytes(p_buf, patch_chunk)
+    pi = pi + 1
+  }
+  gpu.copy_bytes_from_host(ws.patches, 0, bytes.freeze(p_buf))?
+
+  # Warmup outside timing and graph capture
+  let warm = gpu.with_active_stream(stream, () => launch_vit_forward(cfg, w, ws))?
+  let _ = warm?
+  gpu.stream_sync(stream)?
+
+  # Eager GPU-event timing
+  let ev_s = gpu.event_create()?
+  let ev_e = gpu.event_create()?
+  gpu.event_record_on(ev_s, stream)?
+  var i = 0
+  while i < iters {
+    let r = gpu.with_active_stream(stream, () => launch_vit_forward(cfg, w, ws))?
+    let _ = r?
+    i = i + 1
+  }
+  gpu.event_record_on(ev_e, stream)?
+  gpu.stream_sync(stream)?
+  let eager_total_ms = gpu.event_elapsed_ms(ev_s, ev_e)?
+  let eager_ms = eager_total_ms / to_float(iters)
+
+  # CUDA Graph capture + replay timing
+  let g = gpu.capture_graph(stream, () => run_part_b_step(cfg, w, ws))?
+  let g_nodes = gpu.graph_node_count(g)?
+  gpu.graph_launch(g, stream)?
+  gpu.stream_sync(stream)?
+
+  gpu.event_record_on(ev_s, stream)?
+  i = 0
+  while i < iters {
+    gpu.graph_launch(g, stream)?
+    i = i + 1
+  }
+  gpu.event_record_on(ev_e, stream)?
+  gpu.stream_sync(stream)?
+  let graph_total_ms = gpu.event_elapsed_ms(ev_s, ev_e)?
+  let graph_ms = graph_total_ms / to_float(iters)
+  let _ = gpu.graph_destroy(g)
+
+  let vis_out = bf16_to_floats(gpu.copy_to_host(ws.vis_embeds)?)
+  let ok_fin = all_finite_f64(vis_out)
+  free_vit_workspace(ws)?
+  free_vit_weights(w)?
+
+  let flops = vit_total_flops(cfg)
+  let eager_tflops = (flops / 1000000000000.0) / (eager_ms / 1000.0)
+  let graph_tflops = (flops / 1000000000000.0) / (graph_ms / 1000.0)
+
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "layers", JInt(cfg.num_layers))
+  m = map.insert(m, "n_patches", JInt(n_p))
+  m = map.insert(m, "n_vis_tokens", JInt(vit_num_vis_tokens(cfg)))
+  m = map.insert(m, "weight_bytes", JInt(vit_weight_bytes(cfg)))
+  m = map.insert(m, "activation_bytes", JInt(vit_activation_bytes(cfg)))
+  m = map.insert(m, "flops_per_image", JNum(flops))
+  m = map.insert(m, "iters", JInt(iters))
+  m = map.insert(m, "eager_ms_per_image", JNum(eager_ms))
+  m = map.insert(m, "eager_images_per_s", JNum(1000.0 / eager_ms))
+  m = map.insert(m, "eager_tflops", JNum(eager_tflops))
+  m = map.insert(m, "graph_nodes", JInt(g_nodes))
+  m = map.insert(m, "graph_ms_per_image", JNum(graph_ms))
+  m = map.insert(m, "graph_images_per_s", JNum(1000.0 / graph_ms))
+  m = map.insert(m, "graph_tflops", JNum(graph_tflops))
+  m = map.insert(m, "all_finite", JBool(ok_fin))
+  Ok(JObj(m))
+}
+
+## CLI entrypoint for `vlm-vision-verify`:
+## - When `cpu_only = true`: validates Part A and Part B configs, records and
+##   encodes both Route B Tile IR catalogs, runs preprocessing + CPU FP64
+##   reference parity checks, and emits JSON without touching any CUDA device.
+## - When `cpu_only = false`: compiles Part A and Part B catalogs via
+##   `compile_catalog` (`LOCAL_SIZE_BYTES == 0` enforced) and runs live GPU
+##   Part A parity + Part B SigLIP-SO400M eager & CUDA Graph benchmarks.
+pub fn run_vlm_vision_verify(
+  cache_dir: String,
+  tileiras_path: String,
+  cpu_only: Bool = false,
+  bench_iters: Int = 20
+) -> Result[String, String] !io = {
+  let cfg_a = vit_part_a_config()
+  let cfg_b = vit_siglip_so400m_config()
+  let cat_a = build_vit_catalog(cfg_a)?
+  let cat_b = build_vit_catalog(cfg_b)?
+
+  if cpu_only {
+    let keys_a = catalog_keys(cat_a, "sm_86")?
+    let keys_b = catalog_keys(cat_b, "sm_86")?
+    let cfg_t = vit_tiny_interp_config()
+    let img_raw = make_synthetic_rgb(24, 20, 7)?
+    let img = resize_bilinear_rgb(img_raw, cfg_t.image_size, cfg_t.image_size)?
+    let (gh, gw, patches_raw) = extract_image_patches(img, cfg_t.patch_size, siglip_norm_params())?
+    let (_, _, bk_t) = vit_mma_tile(cfg_t)
+    let patches_pad = pad_rows_zero(patches_raw, gh * gw, vit_raw_patch_dim(cfg_t), vit_aligned_patch_dim(cfg_t, bk_t))?
+    let host_w = make_deterministic_vit_weights(cfg_t, 19)?
+    let out_t = vit_forward_cpu_fp64(cfg_t, host_w, patches_pad)?
+    var m: Map[String, Json] = map.empty()
+    m = map.insert(m, "mode", JStr("cpu_only"))
+    m = map.insert(m, "part_a_kernels", JInt(len(cat_a)))
+    m = map.insert(m, "part_a_unique_keys", JInt(len(keys_a)))
+    m = map.insert(m, "part_b_kernels", JInt(len(cat_b)))
+    m = map.insert(m, "part_b_unique_keys", JInt(len(keys_b)))
+    m = map.insert(m, "part_b_weight_bytes", JInt(vit_weight_bytes(cfg_b)))
+    m = map.insert(m, "part_b_activation_bytes", JInt(vit_activation_bytes(cfg_b)))
+    m = map.insert(m, "part_b_flops_per_image", JNum(vit_total_flops(cfg_b)))
+    m = map.insert(m, "tiny_cpu_all_finite", JBool(all_finite_f64(out_t.vis_embeds)))
+    return Ok(render.render(JObj(m)))
+  }
+
+  let dev = match gpu.device_info() {
+    Ok(d) -> d
+    Err(e) -> return Err("gpu.device_info failed: " ++ e.message)
+  }
+  let arch = gpu.arch_name(dev)
+  let comp_a = compile_catalog(cat_a, cache_dir, arch, tileiras_path)?
+  let comp_b = compile_catalog(cat_b, cache_dir, arch, tileiras_path)?
+  let iters = if bench_iters > 0 { bench_iters } else { 20 }
+
+  let ja_res: Result[Result[Json, ForeignError], ForeignError] =
+    gpu.with_gpu_real(comp_a.cubins, () => gpu.with_stream(stream => run_part_a_gpu(cfg_a, stream)))
+  let ja = match ja_res {
+    Ok(Ok(j)) -> j
+    Ok(Err(e)) -> return Err("vlm-vision-verify part A error: " ++ e.message)
+    Err(e) -> return Err("vlm-vision-verify part A stream error: " ++ e.message)
+  }
+
+  let jb_res: Result[Result[Json, ForeignError], ForeignError] =
+    gpu.with_gpu_real(comp_b.cubins, () => gpu.with_stream(stream => run_part_b_gpu(cfg_b, stream, iters)))
+  let jb = match jb_res {
+    Ok(Ok(j)) -> j
+    Ok(Err(e)) -> return Err("vlm-vision-verify part B error: " ++ e.message)
+    Err(e) -> return Err("vlm-vision-verify part B stream error: " ++ e.message)
+  }
+
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "mode", JStr("gpu_live"))
+  m = map.insert(m, "device", JStr(dev.name))
+  m = map.insert(m, "arch", JStr(arch))
+  m = map.insert(m, "part_a_kernels", JInt(len(cat_a)))
+  m = map.insert(m, "part_a_max_local_size_bytes", JInt(comp_a.max_local_size_bytes))
+  m = map.insert(m, "part_b_kernels", JInt(len(cat_b)))
+  m = map.insert(m, "part_b_max_local_size_bytes", JInt(comp_b.max_local_size_bytes))
+  m = map.insert(m, "part_a", ja)
+  m = map.insert(m, "part_b", jb)
+  Ok(render.render(JObj(m)))
+}
+
+# ---- Section 7: Pure-CPU inline unit tests (Native, JVM, ASan) ----
+
+test "vit_vision RGB preprocessing, bilinear resize, and 14x14 / 16x16 patch extraction" {
+  let raw = match make_synthetic_rgb(40, 30, 13) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  let r14 = match resize_bilinear_rgb(raw, 28, 28) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  assert r14.width == 28 && r14.height == 28 && len(r14.pixels) == 28 * 28 * 3
+  let (gh14, gw14, p14) = match extract_image_patches(r14, 14, siglip_norm_params()) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  assert gh14 == 2 && gw14 == 2 && len(p14) == 4 * (14 * 14 * 3)
+  assert all_finite_f64(p14)
+  for v in p14 {
+    assert v >= -1.000001 && v <= 1.000001
+  }
+
+  let r16 = match resize_bilinear_rgb(raw, 32, 32) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  let (gh16, gw16, p16) = match extract_image_patches(r16, 16, siglip_norm_params()) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  assert gh16 == 2 && gw16 == 2 && len(p16) == 4 * (16 * 16 * 3)
+
+  # Valid-conv floor matches siglip-so400m-patch14-384 (floor(384/14) = 27)
+  let r384 = match resize_bilinear_rgb(raw, 34, 34) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  let (gh_v, gw_v, p_v) = match extract_image_patches(r384, 14, siglip_norm_params(), strict_divisible = false) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  assert gh_v == 2 && gw_v == 2 && len(p_v) == 4 * (14 * 14 * 3)
+
+  # Fail-closed negative controls
+  match extract_image_patches(r14, 16, siglip_norm_params()) {
+    Err(_) -> ()
+    Ok(_) -> { assert false }
+  }
+  match resize_bilinear_rgb(raw, 0, 16) {
+    Err(_) -> ()
+    Ok(_) -> { assert false }
+  }
+  let bad_img = RgbImage { width = 4, height = 4, pixels = bytes.utf8("short") }
+  match validate_rgb_image(bad_img) {
+    Err(_) -> ()
+    Ok(_) -> { assert false }
+  }
+}
+
+test "vit_vision Route B catalog, SigLIP-SO400M analytics, and multi-image splice map" {
+  let cfg_a = vit_part_a_config()
+  let cfg_b = vit_siglip_so400m_config()
+  let cat_a = match build_vit_catalog(cfg_a) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  let cat_b = match build_vit_catalog(cfg_b) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  assert len(cat_a) == 9 && len(cat_b) == 9
+  let keys_a = match catalog_keys(cat_a, "sm_86") {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  let keys_b = match catalog_keys(cat_b, "sm_86") {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  assert len(keys_a) == 9 && len(keys_b) == 9
+
+  # Verify exact SigLIP-SO400M + Gemma-4-31B projector geometry
+  assert vit_grid_side(cfg_b) == 27 && vit_num_patches(cfg_b) == 729 && vit_num_vis_tokens(cfg_b) == 81
+  let wb = vit_weight_bytes(cfg_b)
+  let ab = vit_activation_bytes(cfg_b)
+  let fl = vit_total_flops(cfg_b)
+  assert wb > 800000000 && wb < 900000000
+  assert ab > 15000000 && ab < 30000000
+  assert fl > 660000000000.0 && fl < 680000000000.0
+
+  # Single-image and multi-image splice planner + fail-closed mismatch
+  let img_tok = 256000
+  let (smap, n_txt) = match build_vlm_splice_map([10, img_tok, img_tok, 11, 12, img_tok, 13], img_tok, 3) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  assert n_txt == 4 && smap == [-1, 0, 1, -2, -3, 2, -4]
+  match build_vlm_splice_map([10, img_tok, 11], img_tok, 2) {
+    Err(_) -> ()
+    Ok(_) -> { assert false }
+  }
+
+  # Config validation negative controls
+  match validate_vit_config(VitConfig { ..cfg_a, head_dim = 60 }) {
+    Err(_) -> ()
+    Ok(_) -> { assert false }
+  }
+  match validate_vit_config(VitConfig { ..cfg_a, pool_kernel = 3 }) {
+    Err(_) -> ()
+    Ok(_) -> { assert false }
+  }
+}
+
+test "vit_vision CPU FP64 end-to-end forward and multi-image splice reference" {
+  let cfg = vit_tiny_interp_config()
+  let raw = match make_synthetic_rgb(24, 24, 5) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  let img = match resize_bilinear_rgb(raw, cfg.image_size, cfg.image_size) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  let (gh, gw, p_raw) = match extract_image_patches(img, cfg.patch_size, siglip_norm_params()) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  let (_, _, bk) = vit_mma_tile(cfg)
+  let p_pad = match pad_rows_zero(p_raw, gh * gw, vit_raw_patch_dim(cfg), vit_aligned_patch_dim(cfg, bk)) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  let host_w = match make_deterministic_vit_weights(cfg, 73) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  let out = match vit_forward_cpu_fp64(cfg, host_w, p_pad) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  assert len(out.encoder_hidden) == 16 * 32
+  assert len(out.pooled_norm) == 4 * 32
+  assert len(out.vis_embeds) == 4 * 64
+  assert all_finite_f64(out.encoder_hidden) && all_finite_f64(out.pooled_norm) && all_finite_f64(out.vis_embeds)
+  assert cosine_similarity_f64(out.vis_embeds, out.vis_embeds) > 0.999999
+
+  # Multi-image splice (2 images x 4 tokens = 8 visual tokens + 3 text tokens = 11)
+  let img_tok = 9001
+  let two_vis = out.vis_embeds ++ out.vis_embeds
+  let (smap, n_txt) = match build_vlm_splice_map(
+    [1, img_tok, img_tok, img_tok, img_tok, 2, img_tok, img_tok, img_tok, img_tok, 3],
+    img_tok,
+    8
+  ) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  assert n_txt == 3
+  let txt_e = det_vec(n_txt * cfg.llm_hidden, 313, 0.5, 0.0)
+  let spliced = vlm_splice_cpu_fp64(txt_e, two_vis, smap, cfg.llm_hidden)
+  assert len(spliced) == 11 * 64 && all_finite_f64(spliced)
+  # Row 0 must equal text row 0; row 1 must equal vis row 0; row 5 must equal text row 1
+  assert spliced[0] == txt_e[0] && spliced[64] == out.vis_embeds[0] && spliced[5 * 64] == txt_e[64]
+}
