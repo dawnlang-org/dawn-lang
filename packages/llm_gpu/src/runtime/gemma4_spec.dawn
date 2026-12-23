@@ -1,0 +1,1225 @@
+# Co-resident same-family real-weight speculative decoding runtime for
+# `gemma-4-26B-A4B-it` (Draft, 26B sparse MoE / 4B active) paired with
+# `gemma-4-31B-it` (Target, 31B dense) on a single 141 GB H200 GPU.
+#
+# Why this lives in a standalone `runtime/gemma4_spec` module:
+# 1. Both models share the identical Gemma-4 262,144-token SentencePiece
+#    vocabulary, EOS IDs (`[1, 106]`), and turn template, while exposing
+#    completely disjoint model-specific kernel names (`op_g4m_*` vs `op_g4_*`)
+#    plus three identical shared ops (`op_copy_kv_blocks`, `op_argmax_part`,
+#    `op_argmax_final`). Merging their `OpSpec` catalogs into one deduplicated
+#    cubin set lets both models reside simultaneously in one `Gpu` device
+#    context (`~115 GB < 141 GiB`) with zero changes to either model file.
+# 2. Target parallel verification (`V = gamma + 1` tokens, `gamma in {4, 6}`)
+#    runs in a single captured CUDA Graph using `op_decode_batched` (`bm=8`),
+#    `op_geglu_decode_batched`, `op_g4_attn_chunked_d{256,512}`, and
+#    `op_g4_lm_head_softcap_batched`, whose F32 accumulation order matches
+#    standalone `B = 1` decode, giving 100% lossless token-for-token exact
+#    equivalence while amortizing 31B HBM weight reads across `gamma + 1`
+#    tokens per step.
+# 3. `kv_rollback_tokens` implements zero-copy physical-page rollback directly
+#    over `llm/kvcache.KvPool` with `page_size = 64`, freeing tail pages beyond
+#    `ceil_div(target_tokens, page_size)` back to `pool.free_blocks` while
+#    preserving `free + used == num_blocks` and zero leaked blocks across every
+#    64-token page boundary.
+
+use std/gpu
+use std/gpu.{Gpu, GpuStream}
+use std/io
+use std/list
+use std/map
+use std/str
+use json/render
+use json/value.{Json, JBool, JInt, JNum, JStr, JArr, JObj}
+use llm/kvcache.{
+  KvPool,
+  SequenceState,
+  new_pool,
+  create_sequence,
+  append_tokens,
+  free_sequence,
+  release_cached_blocks,
+  sequence_state,
+  free_block_count,
+  used_block_count,
+  block_refcount,
+  error_text as kv_err_text,
+}
+use tileops/args.{ceil_div, fe_wrap}
+use tileops/registry.{OpSpec, op_cache_key, compile_catalog}
+use runtime/kv.{KvCachePool, alloc_paged_kv_pool, free_kv_pool}
+use runtime/state.{
+  BatchState,
+  BatchStepArgs,
+  BatchStepMeta,
+  alloc_batch_state,
+  free_batch_state,
+  upload_batch_meta,
+  read_out_tokens,
+}
+use runtime/graph.{
+  CapturedGraph,
+  is_eos_token,
+  capture_batch_graph,
+  destroy_captured_graph,
+}
+use runtime/tp.{TpContext, tp_single}
+use runtime/weights.{WeightSource, open_weight_source}
+use models/causal_lm.{
+  CausalLM,
+  parse_model_config,
+  validate_tp,
+  model_meta,
+  op_specs,
+  kv_layouts,
+  load_weights,
+  free_weights,
+  alloc_scratch,
+  free_scratch,
+  emit_batch_step,
+  decode_min_nodes,
+}
+use models/gemma4.{Gemma4Model, Gemma4Config, Gemma4Weights, Gemma4Scratch, gemma4_31b_config}
+use models/gemma4_moe.{
+  Gemma4MoeModel,
+  Gemma4MoeConfig,
+  Gemma4MoeWeights,
+  Gemma4MoeScratch,
+  G4mSpTok,
+  gemma4_26b_a4b_config,
+  g4m_sp_parse,
+  g4m_sp_encode,
+  g4m_sp_decode,
+  g4m_format_turn_no_think,
+}
+
+const SPEC_PAGE_SIZE: Int = 64
+const SPEC_NUM_PAGES: Int = 32
+const SPEC_MAX_BATCHED_TOKENS: Int = 256
+const SPEC_MAX_SEQS: Int = 16
+const SPEC_MAX_POS: Int = 2048
+const SPEC_MAX_BLOCKS_PER_SEQ: Int = 32
+
+## Merge Draft and Target `OpSpec` catalogs into one deduplicated list, failing
+## closed if any shared kernel name maps to differing Tile IR bytecode keys.
+pub fn spec_dedup_op_specs(
+  draft_specs: List[OpSpec],
+  target_specs: List[OpSpec]
+) -> Result[List[OpSpec], String] = {
+  var out: List[OpSpec] = []
+  var seen: Map[String, String] = map.empty()
+  for s in draft_specs {
+    let key = op_cache_key(s, "sm_90")
+    match map.get(seen, s.name) {
+      Some(k) ->
+        if k != key {
+          return Err("draft catalog key collision on kernel '${s.name}'")
+        }
+      None -> {
+        seen = map.insert(seen, s.name, key)
+        out = out ++ [s]
+      }
+    }
+  }
+  for s in target_specs {
+    let key = op_cache_key(s, "sm_90")
+    match map.get(seen, s.name) {
+      Some(k) ->
+        if k != key {
+          return Err("draft/target kernel collision on '${s.name}': '${k}' != '${key}'")
+        }
+      None -> {
+        seen = map.insert(seen, s.name, key)
+        out = out ++ [s]
+      }
+    }
+  }
+  Ok(out)
+}
+
+## Zero-copy physical-page rollback on `llm/kvcache.KvPool`: truncates `seq_id`
+## from its current length back to `target_tokens`, recycling every dropped
+## physical page beyond `ceil_div(target_tokens, pool.page_size)` to
+## `pool.free_blocks` while preserving refcount and block-conservation invariants.
+## Returns `(updated_pool, dropped_physical_blocks)`.
+pub fn kv_rollback_tokens(
+  pool: KvPool,
+  seq_id: Int,
+  target_tokens: Int
+) -> Result[(KvPool, List[Int]), String] = {
+  let seq = match sequence_state(pool, seq_id) {
+    Some(s) -> s
+    None -> return Err("kv_rollback_tokens: unknown seq_id ${seq_id}")
+  }
+  if target_tokens < 0 || target_tokens > seq.num_tokens {
+    return Err("kv_rollback_tokens: target_tokens=${target_tokens} outside [0, ${seq.num_tokens}]")
+  }
+  if target_tokens == seq.num_tokens {
+    return Ok((pool, []))
+  }
+  let keep_pages = if target_tokens == 0 { 0 } else { ceil_div(target_tokens, pool.page_size) }
+  let old_pages = len(seq.block_table)
+  let kept = list.take(seq.block_table, keep_pages)
+  let dropped = list.drop(seq.block_table, keep_pages)
+  let released_pool = if len(dropped) > 0 {
+    match release_cached_blocks(pool, dropped) {
+      Ok(p) -> p
+      Err(e) -> return Err("kv_rollback_tokens release: " ++ kv_err_text(e))
+    }
+  } else {
+    pool
+  }
+  let updated_seq = SequenceState {
+    seq_id = seq_id,
+    num_tokens = target_tokens,
+    block_table = kept,
+  }
+  let final_pool = KvPool {
+    page_size = released_pool.page_size,
+    num_blocks = released_pool.num_blocks,
+    refcounts = released_pool.refcounts,
+    free_blocks = released_pool.free_blocks,
+    sequences = map.insert(released_pool.sequences, seq_id, updated_seq),
+    next_seq_id = released_pool.next_seq_id,
+  }
+  let _ = old_pages
+  Ok((final_pool, dropped))
+}
+
+## Greedy lossless speculative verification rule: given `gamma` draft tokens
+## `[d_0 .. d_{gamma-1}]` and `gamma + 1` target predictions `[y_0 .. y_gamma]`,
+## returns `(accepted_draft_count, bonus_token, emitted_tokens)` where
+## `emitted_tokens = [d_0, ..., d_{k-1}, y_k]` (`len == k + 1`).
+pub fn spec_accept_greedy(
+  draft_toks: List[Int],
+  target_preds: List[Int]
+) -> Result[(Int, Int, List[Int]), String] = {
+  let g = len(draft_toks)
+  if len(target_preds) != g + 1 {
+    return Err("spec_accept_greedy: expected ${g + 1} target preds, got ${len(target_preds)}")
+  }
+  var k = 0
+  var emitted: List[Int] = []
+  while k < g && draft_toks[k] == target_preds[k] {
+    emitted = emitted ++ [draft_toks[k]]
+    k = k + 1
+  }
+  let bonus = target_preds[k]
+  emitted = emitted ++ [bonus]
+  Ok((k, bonus, emitted))
+}
+
+## Compare baseline and speculative token sequences; returns `(true, -1)` on
+## 100% exact equality or `(false, first_mismatch_index)` otherwise.
+pub fn spec_check_exact_match(base_toks: List[Int], spec_toks: List[Int]) -> (Bool, Int) = {
+  let nb = len(base_toks)
+  let ns = len(spec_toks)
+  let n = if nb < ns { nb } else { ns }
+  var i = 0
+  while i < n {
+    if base_toks[i] != spec_toks[i] {
+      return (false, i)
+    }
+    i = i + 1
+  }
+  if nb != ns {
+    (false, n)
+  } else {
+    (true, -1)
+  }
+}
+
+fn spec_pad_block_table(bt: List[Int], max_blocks: Int) -> List[Int] = {
+  var out = bt
+  var i = len(bt)
+  while i < max_blocks {
+    out = out ++ [0]
+    i = i + 1
+  }
+  out
+}
+
+fn spec_int_arr(xs: List[Int]) -> Json = {
+  var out: List[Json] = []
+  for x in xs { out = out ++ [JInt(x)] }
+  JArr(out)
+}
+
+fn spec_build_prefill_meta(
+  token_ids: List[Int],
+  slots: List[Int],
+  block_table: List[Int],
+  max_blocks: Int
+) -> BatchStepMeta = {
+  let n = len(token_ids)
+  var pos: List[Int] = []
+  var i = 0
+  while i < n {
+    pos = pos ++ [i]
+    i = i + 1
+  }
+  BatchStepMeta {
+    args = BatchStepArgs {
+      num_tokens = n,
+      num_seqs = 1,
+      num_logits = 1,
+      is_decode_only = false,
+      max_q_len = n,
+    },
+    decode_bucket = None,
+    mixed_bucket = None,
+    input_ids = token_ids,
+    positions = pos,
+    slot_mapping = slots,
+    block_tables = spec_pad_block_table(block_table, max_blocks),
+    context_lens = [n],
+    query_start_loc = [0, n],
+    logits_indices = [n - 1],
+    logits_req_ids = [0],
+    cow_copies = [],
+  }
+}
+
+fn spec_build_decode1_meta(
+  tok_id: Int,
+  pos: Int,
+  slot: Int,
+  block_table: List[Int],
+  max_blocks: Int
+) -> BatchStepMeta =
+  BatchStepMeta {
+    args = BatchStepArgs {
+      num_tokens = 1,
+      num_seqs = 1,
+      num_logits = 1,
+      is_decode_only = true,
+      max_q_len = 1,
+    },
+    decode_bucket = Some(1),
+    mixed_bucket = None,
+    input_ids = [tok_id],
+    positions = [pos],
+    slot_mapping = [slot],
+    block_tables = spec_pad_block_table(block_table, max_blocks),
+    context_lens = [pos + 1],
+    query_start_loc = [0, 1],
+    logits_indices = [0],
+    logits_req_ids = [0],
+    cow_copies = [],
+  }
+
+fn spec_build_verify_meta(
+  token_ids: List[Int],
+  start_pos: Int,
+  slots: List[Int],
+  block_table: List[Int],
+  max_blocks: Int
+) -> BatchStepMeta = {
+  let v = len(token_ids)
+  var pos: List[Int] = []
+  var lidx: List[Int] = []
+  var lrids: List[Int] = []
+  var i = 0
+  while i < v {
+    pos = pos ++ [start_pos + i]
+    lidx = lidx ++ [i]
+    lrids = lrids ++ [i]
+    i = i + 1
+  }
+  BatchStepMeta {
+    args = BatchStepArgs {
+      num_tokens = v,
+      num_seqs = 1,
+      num_logits = v,
+      is_decode_only = false,
+      max_q_len = v,
+    },
+    decode_bucket = None,
+    mixed_bucket = Some(v),
+    input_ids = token_ids,
+    positions = pos,
+    slot_mapping = slots,
+    block_tables = spec_pad_block_table(block_table, max_blocks),
+    context_lens = [start_pos + v],
+    query_start_loc = [0, v],
+    logits_indices = lidx,
+    logits_req_ids = lrids,
+    cow_copies = [],
+  }
+}
+
+fn spec_run_eager_prefill[M: CausalLM](
+  m: M,
+  cfg: M.Config,
+  w: M.Weights,
+  sc: M.Scratch,
+  kv: KvCachePool,
+  st: BatchState,
+  tp: TpContext,
+  meta: BatchStepMeta
+) -> Result[(Int, Float), ForeignError] !Gpu !io = {
+  upload_batch_meta(st, meta)?
+  let ev0 = gpu.event_create()?
+  let ev1 = gpu.event_create()?
+  let res: Result[Result[Unit, ForeignError], ForeignError] =
+    gpu.with_active_stream(tp.stream, () => {
+      gpu.event_record_on(ev0, tp.stream)?
+      let _ = emit_batch_step(m, cfg, w, sc, kv, st, tp, meta.args, [])?
+      gpu.event_record_on(ev1, tp.stream)?
+      Ok(())
+    })
+  match res {
+    Ok(Ok(_)) -> ()
+    Ok(Err(e)) -> {
+      let _ = gpu.event_destroy(ev0)
+      let _ = gpu.event_destroy(ev1)
+      return Err(e)
+    }
+    Err(e) -> {
+      let _ = gpu.event_destroy(ev0)
+      let _ = gpu.event_destroy(ev1)
+      return Err(e)
+    }
+  }
+  gpu.stream_sync(tp.stream)?
+  let gpu_ms = gpu.event_elapsed_ms(ev0, ev1)?
+  let _ = gpu.event_destroy(ev0)
+  let _ = gpu.event_destroy(ev1)
+  let toks = read_out_tokens(st, 1)?
+  Ok((toks[0], gpu_ms))
+}
+
+fn spec_run_graph_step(
+  st: BatchState,
+  stream: GpuStream,
+  cg: CapturedGraph,
+  meta: BatchStepMeta,
+  out_count: Int
+) -> Result[(List[Int], Float), ForeignError] !io = {
+  upload_batch_meta(st, meta)?
+  let ev0 = gpu.event_create()?
+  let ev1 = gpu.event_create()?
+  gpu.event_record_on(ev0, stream)?
+  gpu.graph_launch(cg.graph, stream)?
+  gpu.event_record_on(ev1, stream)?
+  gpu.stream_sync(stream)?
+  let gpu_ms = gpu.event_elapsed_ms(ev0, ev1)?
+  let _ = gpu.event_destroy(ev0)
+  let _ = gpu.event_destroy(ev1)
+  let toks = read_out_tokens(st, out_count)?
+  Ok((toks, gpu_ms))
+}
+
+type BaselineOutcome = {
+  tokens: List[Int],
+  prefill_ms: Float,
+  decode_wall_ms: Float,
+  decode_gpu_ms: Float,
+  decode_tokens: Int,
+  decode_tok_s: Float,
+  decode_gpu_tok_s: Float,
+  leaked_blocks: Int,
+}
+
+fn run_target_baseline(
+  t_cfg: Gemma4Config,
+  t_w: Gemma4Weights,
+  t_sc: Gemma4Scratch,
+  t_kv: KvCachePool,
+  t_st: BatchState,
+  tp: TpContext,
+  target_b1_graph: CapturedGraph,
+  prompt_ids: List[Int],
+  max_new: Int,
+  eos_ids: List[Int]
+) -> Result[BaselineOutcome, ForeignError] !Gpu !io = {
+  let p0 = match new_pool(SPEC_NUM_PAGES, SPEC_PAGE_SIZE) {
+    Ok(p) -> p
+    Err(e) -> return Err(fe_wrap("spec.base_pool", kv_err_text(e)))
+  }
+  let (p1, sid) = create_sequence(p0)
+  let (p2, plan0) = match append_tokens(p1, sid, len(prompt_ids)) {
+    Ok(r) -> r
+    Err(e) -> return Err(fe_wrap("spec.base_prefill_kv", kv_err_text(e)))
+  }
+  var pool = p2
+  let pre_meta = spec_build_prefill_meta(prompt_ids, plan0.slots, plan0.block_table, SPEC_MAX_BLOCKS_PER_SEQ)
+  let tp0 = io.with_clock_real(() => io.now())
+  let (first_tok, _pre_gpu_ms) = spec_run_eager_prefill(Gemma4Model, t_cfg, t_w, t_sc, t_kv, t_st, tp, pre_meta)?
+  let tp1 = io.with_clock_real(() => io.now())
+  let prefill_ms = to_float(io.elapsed_ns(tp0, tp1)) / 1000000.0
+
+  var gen: List[Int] = [first_tok]
+  var last_tok = first_tok
+  var cur_pos = len(prompt_ids)
+  var dec_gpu_ms = 0.0
+  var dec_tokens = 0
+  let td0 = io.with_clock_real(() => io.now())
+  if not is_eos_token(first_tok, eos_ids) {
+    while len(gen) < max_new {
+      let (p_next, plan) = match append_tokens(pool, sid, 1) {
+        Ok(r) -> r
+        Err(e) -> return Err(fe_wrap("spec.base_dec_kv", kv_err_text(e)))
+      }
+      pool = p_next
+      let meta = spec_build_decode1_meta(last_tok, cur_pos, plan.slots[0], plan.block_table, SPEC_MAX_BLOCKS_PER_SEQ)
+      let (toks, gms) = spec_run_graph_step(t_st, tp.stream, target_b1_graph, meta, 1)?
+      dec_gpu_ms = dec_gpu_ms + gms
+      let next_tok = toks[0]
+      gen = gen ++ [next_tok]
+      dec_tokens = dec_tokens + 1
+      cur_pos = cur_pos + 1
+      last_tok = next_tok
+      if is_eos_token(next_tok, eos_ids) {
+        break
+      }
+    }
+  }
+  let td1 = io.with_clock_real(() => io.now())
+  let dec_wall_ms = to_float(io.elapsed_ns(td0, td1)) / 1000000.0
+
+  let p_end = match free_sequence(pool, sid) {
+    Ok(p) -> p
+    Err(e) -> return Err(fe_wrap("spec.base_free", kv_err_text(e)))
+  }
+  let leaked = used_block_count(p_end) + (SPEC_NUM_PAGES - free_block_count(p_end))
+  let tok_s = if dec_wall_ms > 0.0 { to_float(dec_tokens) * 1000.0 / dec_wall_ms } else { 0.0 }
+  let gpu_tok_s = if dec_gpu_ms > 0.0 { to_float(dec_tokens) * 1000.0 / dec_gpu_ms } else { 0.0 }
+  Ok(BaselineOutcome {
+    tokens = gen,
+    prefill_ms = prefill_ms,
+    decode_wall_ms = dec_wall_ms,
+    decode_gpu_ms = dec_gpu_ms,
+    decode_tokens = dec_tokens,
+    decode_tok_s = tok_s,
+    decode_gpu_tok_s = gpu_tok_s,
+    leaked_blocks = leaked,
+  })
+}
+
+type SpecOutcome = {
+  gamma: Int,
+  tokens: List[Int],
+  prefill_ms: Float,
+  decode_wall_ms: Float,
+  draft_host_ms: Float,
+  draft_gpu_ms: Float,
+  verify_host_ms: Float,
+  verify_gpu_ms: Float,
+  rollback_host_ms: Float,
+  decode_tokens: Int,
+  rounds: Int,
+  total_drafted: Int,
+  total_accepted_draft: Int,
+  alpha: Float,
+  avg_tokens_per_round: Float,
+  decode_tok_s: Float,
+  page_boundary_rollbacks: Int,
+  total_freed_pages: Int,
+  draft_leaked_blocks: Int,
+  target_leaked_blocks: Int,
+  kv_invariants_ok: Bool,
+}
+
+fn run_spec_decode_gamma(
+  d_cfg: Gemma4MoeConfig,
+  d_w: Gemma4MoeWeights,
+  d_sc: Gemma4MoeScratch,
+  d_kv: KvCachePool,
+  d_st: BatchState,
+  t_cfg: Gemma4Config,
+  t_w: Gemma4Weights,
+  t_sc: Gemma4Scratch,
+  t_kv: KvCachePool,
+  t_st: BatchState,
+  tp: TpContext,
+  draft_b1_graph: CapturedGraph,
+  target_verify_graph: CapturedGraph,
+  gamma: Int,
+  prompt_ids: List[Int],
+  max_new: Int,
+  eos_ids: List[Int]
+) -> Result[SpecOutcome, ForeignError] !Gpu !io = {
+  let dp0 = match new_pool(SPEC_NUM_PAGES, SPEC_PAGE_SIZE) {
+    Ok(p) -> p
+    Err(e) -> return Err(fe_wrap("spec.draft_pool", kv_err_text(e)))
+  }
+  let tp0_pool = match new_pool(SPEC_NUM_PAGES, SPEC_PAGE_SIZE) {
+    Ok(p) -> p
+    Err(e) -> return Err(fe_wrap("spec.target_pool", kv_err_text(e)))
+  }
+  let (dp1, d_sid) = create_sequence(dp0)
+  let (tp1_pool, t_sid) = create_sequence(tp0_pool)
+  let plen = len(prompt_ids)
+  let (dp2, d_pre_plan) = match append_tokens(dp1, d_sid, plen) {
+    Ok(r) -> r
+    Err(e) -> return Err(fe_wrap("spec.draft_prefill_kv", kv_err_text(e)))
+  }
+  let (tp2_pool, t_pre_plan) = match append_tokens(tp1_pool, t_sid, plen) {
+    Ok(r) -> r
+    Err(e) -> return Err(fe_wrap("spec.target_prefill_kv", kv_err_text(e)))
+  }
+  var d_pool = dp2
+  var t_pool = tp2_pool
+
+  let d_pre_meta = spec_build_prefill_meta(prompt_ids, d_pre_plan.slots, d_pre_plan.block_table, SPEC_MAX_BLOCKS_PER_SEQ)
+  let t_pre_meta = spec_build_prefill_meta(prompt_ids, t_pre_plan.slots, t_pre_plan.block_table, SPEC_MAX_BLOCKS_PER_SEQ)
+
+  let t_pre_0 = io.with_clock_real(() => io.now())
+  let (_d_first, _dg_pre) = spec_run_eager_prefill(Gemma4MoeModel, d_cfg, d_w, d_sc, d_kv, d_st, tp, d_pre_meta)?
+  let (first_tok, _tg_pre) = spec_run_eager_prefill(Gemma4Model, t_cfg, t_w, t_sc, t_kv, t_st, tp, t_pre_meta)?
+  let t_pre_1 = io.with_clock_real(() => io.now())
+  let prefill_ms = to_float(io.elapsed_ns(t_pre_0, t_pre_1)) / 1000000.0
+
+  var gen: List[Int] = [first_tok]
+  var last_tok = first_tok
+  var committed_len = plen
+  var need_draft_catchup = false
+  var catchup_tok = 0
+  var rounds = 0
+  var total_drafted = 0
+  var total_accepted_draft = 0
+  var decode_tokens = 0
+  var draft_host_ms = 0.0
+  var draft_gpu_ms = 0.0
+  var verify_host_ms = 0.0
+  var verify_gpu_ms = 0.0
+  var rollback_host_ms = 0.0
+  var page_boundary_rollbacks = 0
+  var total_freed_pages = 0
+  var kv_ok = true
+
+  let td0 = io.with_clock_real(() => io.now())
+  if not is_eos_token(first_tok, eos_ids) {
+    var done = false
+    while not done && len(gen) < max_new {
+      # Phase A: Draft gamma candidate tokens with captured B=1 Draft CUDA Graph
+      let t_da0 = io.with_clock_real(() => io.now())
+      if need_draft_catchup {
+        # Previous round accepted all gamma tokens (k == gamma); ingest the
+        # accepted final draft token d_{gamma-1} at position committed_len - 1
+        # so Draft KV matches Target KV before drafting from bonus token.
+        let (dp_cu, cu_plan) = match append_tokens(d_pool, d_sid, 1) {
+          Ok(r) -> r
+          Err(e) -> return Err(fe_wrap("spec.draft_catchup_kv", kv_err_text(e)))
+        }
+        d_pool = dp_cu
+        let cu_meta = spec_build_decode1_meta(
+          catchup_tok,
+          committed_len - 1,
+          cu_plan.slots[0],
+          cu_plan.block_table,
+          SPEC_MAX_BLOCKS_PER_SEQ
+        )
+        let (_cu_out, cu_gms) = spec_run_graph_step(d_st, tp.stream, draft_b1_graph, cu_meta, 1)?
+        draft_gpu_ms = draft_gpu_ms + cu_gms
+        need_draft_catchup = false
+      }
+      var draft_toks: List[Int] = []
+      var cur_tok = last_tok
+      var j = 0
+      while j < gamma {
+        let (dp_next, d_plan) = match append_tokens(d_pool, d_sid, 1) {
+          Ok(r) -> r
+          Err(e) -> return Err(fe_wrap("spec.draft_step_kv", kv_err_text(e)))
+        }
+        d_pool = dp_next
+        let d_meta = spec_build_decode1_meta(
+          cur_tok,
+          committed_len + j,
+          d_plan.slots[0],
+          d_plan.block_table,
+          SPEC_MAX_BLOCKS_PER_SEQ
+        )
+        let (d_out, d_gms) = spec_run_graph_step(d_st, tp.stream, draft_b1_graph, d_meta, 1)?
+        draft_gpu_ms = draft_gpu_ms + d_gms
+        let cand = d_out[0]
+        draft_toks = draft_toks ++ [cand]
+        cur_tok = cand
+        j = j + 1
+      }
+      let t_da1 = io.with_clock_real(() => io.now())
+      draft_host_ms = draft_host_ms + to_float(io.elapsed_ns(t_da0, t_da1)) / 1000000.0
+
+      # Phase B: Target parallel verification of V = gamma + 1 tokens in ONE CUDA Graph launch
+      let t_vb0 = io.with_clock_real(() => io.now())
+      let v_len = gamma + 1
+      let verify_in = [last_tok] ++ draft_toks
+      let (tp_next, t_plan) = match append_tokens(t_pool, t_sid, v_len) {
+        Ok(r) -> r
+        Err(e) -> return Err(fe_wrap("spec.target_verify_kv", kv_err_text(e)))
+      }
+      t_pool = tp_next
+      let v_meta = spec_build_verify_meta(
+        verify_in,
+        committed_len,
+        t_plan.slots,
+        t_plan.block_table,
+        SPEC_MAX_BLOCKS_PER_SEQ
+      )
+      let (target_preds, v_gms) = spec_run_graph_step(t_st, tp.stream, target_verify_graph, v_meta, v_len)?
+      verify_gpu_ms = verify_gpu_ms + v_gms
+      let t_vb1 = io.with_clock_real(() => io.now())
+      verify_host_ms = verify_host_ms + to_float(io.elapsed_ns(t_vb0, t_vb1)) / 1000000.0
+
+      # Phase C: Lossless greedy accept + exact dual-pool KvPool rollback
+      let t_rc0 = io.with_clock_real(() => io.now())
+      let (k_acc, bonus_tok, emitted) = match spec_accept_greedy(draft_toks, target_preds) {
+        Ok(r) -> r
+        Err(msg) -> return Err(fe_wrap("spec.accept", msg))
+      }
+      rounds = rounds + 1
+      total_drafted = total_drafted + gamma
+      total_accepted_draft = total_accepted_draft + k_acc
+
+      for etok in emitted {
+        if len(gen) < max_new {
+          gen = gen ++ [etok]
+          decode_tokens = decode_tokens + 1
+          if is_eos_token(etok, eos_ids) || len(gen) >= max_new {
+            done = true
+            break
+          }
+        } else {
+          done = true
+          break
+        }
+      }
+
+      let new_committed = committed_len + k_acc + 1
+      let (tp_rb, t_dropped) = match kv_rollback_tokens(t_pool, t_sid, new_committed) {
+        Ok(r) -> r
+        Err(msg) -> return Err(fe_wrap("spec.target_rb", msg))
+      }
+      t_pool = tp_rb
+      if len(t_dropped) > 0 {
+        page_boundary_rollbacks = page_boundary_rollbacks + 1
+        total_freed_pages = total_freed_pages + len(t_dropped)
+      }
+
+      if k_acc < gamma {
+        let (dp_rb, d_dropped) = match kv_rollback_tokens(d_pool, d_sid, new_committed) {
+          Ok(r) -> r
+          Err(msg) -> return Err(fe_wrap("spec.draft_rb", msg))
+        }
+        d_pool = dp_rb
+        if len(d_dropped) > 0 {
+          total_freed_pages = total_freed_pages + len(d_dropped)
+        }
+        need_draft_catchup = false
+      } else {
+        # All gamma draft tokens matched: Target KV has committed_len + gamma + 1
+        # while Draft KV has committed_len + gamma (needs catchup on d_{gamma-1}
+        # only if another round executes).
+        need_draft_catchup = true
+        catchup_tok = draft_toks[gamma - 1]
+      }
+
+      if (free_block_count(d_pool) + used_block_count(d_pool) != SPEC_NUM_PAGES) ||
+        (free_block_count(t_pool) + used_block_count(t_pool) != SPEC_NUM_PAGES) {
+        kv_ok = false
+      }
+      committed_len = new_committed
+      last_tok = bonus_tok
+      let t_rc1 = io.with_clock_real(() => io.now())
+      rollback_host_ms = rollback_host_ms + to_float(io.elapsed_ns(t_rc0, t_rc1)) / 1000000.0
+    }
+  }
+  let td1 = io.with_clock_real(() => io.now())
+  let decode_wall_ms = to_float(io.elapsed_ns(td0, td1)) / 1000000.0
+
+  let dp_end = match free_sequence(d_pool, d_sid) {
+    Ok(p) -> p
+    Err(e) -> return Err(fe_wrap("spec.draft_free", kv_err_text(e)))
+  }
+  let tp_end = match free_sequence(t_pool, t_sid) {
+    Ok(p) -> p
+    Err(e) -> return Err(fe_wrap("spec.target_free", kv_err_text(e)))
+  }
+  let d_leaked = used_block_count(dp_end) + (SPEC_NUM_PAGES - free_block_count(dp_end))
+  let t_leaked = used_block_count(tp_end) + (SPEC_NUM_PAGES - free_block_count(tp_end))
+  let alpha = if total_drafted > 0 { to_float(total_accepted_draft) / to_float(total_drafted) } else { 0.0 }
+  let avg_tok_round = if rounds > 0 { to_float(total_accepted_draft + rounds) / to_float(rounds) } else { 0.0 }
+  let dec_tok_s = if decode_wall_ms > 0.0 { to_float(decode_tokens) * 1000.0 / decode_wall_ms } else { 0.0 }
+
+  Ok(SpecOutcome {
+    gamma = gamma,
+    tokens = gen,
+    prefill_ms = prefill_ms,
+    decode_wall_ms = decode_wall_ms,
+    draft_host_ms = draft_host_ms,
+    draft_gpu_ms = draft_gpu_ms,
+    verify_host_ms = verify_host_ms,
+    verify_gpu_ms = verify_gpu_ms,
+    rollback_host_ms = rollback_host_ms,
+    decode_tokens = decode_tokens,
+    rounds = rounds,
+    total_drafted = total_drafted,
+    total_accepted_draft = total_accepted_draft,
+    alpha = alpha,
+    avg_tokens_per_round = avg_tok_round,
+    decode_tok_s = dec_tok_s,
+    page_boundary_rollbacks = page_boundary_rollbacks,
+    total_freed_pages = total_freed_pages,
+    draft_leaked_blocks = d_leaked,
+    target_leaked_blocks = t_leaked,
+    kv_invariants_ok = kv_ok && d_leaked == 0 && t_leaked == 0,
+  })
+}
+
+fn spec_outcome_json(
+  so: SpecOutcome,
+  base_toks: List[Int],
+  base_tok_s: Float,
+  tok: G4mSpTok
+) -> Result[Json, ForeignError] = {
+  let (exact, mismatch_idx) = spec_check_exact_match(base_toks, so.tokens)
+  let speedup = if base_tok_s > 0.0 { so.decode_tok_s / base_tok_s } else { 0.0 }
+  let text = match g4m_sp_decode(tok, so.tokens, skip_special = true) {
+    Ok(s) -> s
+    Err(e) -> return Err(fe_wrap("spec.decode_text", e))
+  }
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "gamma", JInt(so.gamma))
+  m = map.insert(m, "exact_match", JBool(exact))
+  m = map.insert(m, "first_mismatch_idx", JInt(mismatch_idx))
+  m = map.insert(m, "gen_len", JInt(len(so.tokens)))
+  m = map.insert(m, "decode_tokens", JInt(so.decode_tokens))
+  m = map.insert(m, "rounds", JInt(so.rounds))
+  m = map.insert(m, "total_drafted", JInt(so.total_drafted))
+  m = map.insert(m, "total_accepted_draft", JInt(so.total_accepted_draft))
+  m = map.insert(m, "alpha", JNum(so.alpha))
+  m = map.insert(m, "avg_tokens_per_round", JNum(so.avg_tokens_per_round))
+  m = map.insert(m, "prefill_ms", JNum(so.prefill_ms))
+  m = map.insert(m, "decode_wall_ms", JNum(so.decode_wall_ms))
+  m = map.insert(m, "draft_host_ms", JNum(so.draft_host_ms))
+  m = map.insert(m, "draft_gpu_ms", JNum(so.draft_gpu_ms))
+  m = map.insert(m, "verify_host_ms", JNum(so.verify_host_ms))
+  m = map.insert(m, "verify_gpu_ms", JNum(so.verify_gpu_ms))
+  m = map.insert(m, "rollback_host_ms", JNum(so.rollback_host_ms))
+  m = map.insert(m, "decode_tok_s", JNum(so.decode_tok_s))
+  m = map.insert(m, "speedup_vs_31b", JNum(speedup))
+  m = map.insert(m, "page_boundary_rollbacks", JInt(so.page_boundary_rollbacks))
+  m = map.insert(m, "total_freed_pages", JInt(so.total_freed_pages))
+  m = map.insert(m, "draft_leaked_blocks", JInt(so.draft_leaked_blocks))
+  m = map.insert(m, "target_leaked_blocks", JInt(so.target_leaked_blocks))
+  m = map.insert(m, "kv_invariants_ok", JBool(so.kv_invariants_ok))
+  m = map.insert(m, "has_fffd", JBool(str.contains(text, "\u{FFFD}")))
+  m = map.insert(m, "gen_tokens", spec_int_arr(so.tokens))
+  Ok(JObj(m))
+}
+
+fn gemma4_real_spec_on_stream(
+  d_cfg: Gemma4MoeConfig,
+  d_src: WeightSource,
+  t_cfg: Gemma4Config,
+  t_src: WeightSource,
+  tok: G4mSpTok,
+  stream: GpuStream,
+  prompts: List[(String, String)],
+  max_new: Int,
+  dev: gpu.DeviceInfo,
+  cubin_count: Int,
+  max_local: Int,
+  cache_hits: Int,
+  cache_misses: Int,
+  compile_ms: Float
+) -> Result[String, ForeignError] !Gpu !io = {
+  let tp = tp_single(stream)
+  let eos_ids = model_meta(Gemma4Model, t_cfg, "gemma-4-31B-it").eos_token_ids
+
+  let d_w = load_weights(Gemma4MoeModel, d_cfg, d_src, tp)?
+  let t_w = load_weights(Gemma4Model, t_cfg, t_src, tp)?
+  let d_sc = alloc_scratch(Gemma4MoeModel, d_cfg, tp, SPEC_MAX_BATCHED_TOKENS, SPEC_MAX_SEQS, SPEC_MAX_POS)?
+  let t_sc = alloc_scratch(Gemma4Model, t_cfg, tp, SPEC_MAX_BATCHED_TOKENS, SPEC_MAX_SEQS, SPEC_MAX_POS)?
+  let d_kv = alloc_paged_kv_pool(kv_layouts(Gemma4MoeModel, d_cfg, 1, SPEC_PAGE_SIZE, SPEC_NUM_PAGES))?
+  let t_kv = alloc_paged_kv_pool(kv_layouts(Gemma4Model, t_cfg, 1, SPEC_PAGE_SIZE, SPEC_NUM_PAGES))?
+  let d_st = alloc_batch_state(d_cfg.vocab_size, 1, max_batched_tokens = SPEC_MAX_BATCHED_TOKENS, max_seqs = SPEC_MAX_SEQS, max_blocks_per_seq = SPEC_MAX_BLOCKS_PER_SEQ)?
+  let t_st = alloc_batch_state(t_cfg.vocab_size, 1, max_batched_tokens = SPEC_MAX_BATCHED_TOKENS, max_seqs = SPEC_MAX_SEQS, max_blocks_per_seq = SPEC_MAX_BLOCKS_PER_SEQ)?
+
+  let no_caps: List[Int] = []
+  let d_min = decode_min_nodes(Gemma4MoeModel, d_cfg, 1)
+  let t_min = decode_min_nodes(Gemma4Model, t_cfg, 1)
+
+  let d_b1_args = BatchStepArgs { num_tokens = 1, num_seqs = 1, num_logits = 1, is_decode_only = true, max_q_len = 1 }
+  let draft_b1 = capture_batch_graph(d_st, stream, 1, d_b1_args, d_min, () => {
+    let _ = emit_batch_step(Gemma4MoeModel, d_cfg, d_w, d_sc, d_kv, d_st, tp, d_b1_args, no_caps)?
+    Ok(())
+  })?
+
+  let t_b1_args = BatchStepArgs { num_tokens = 1, num_seqs = 1, num_logits = 1, is_decode_only = true, max_q_len = 1 }
+  let target_b1 = capture_batch_graph(t_st, stream, 1, t_b1_args, t_min, () => {
+    let _ = emit_batch_step(Gemma4Model, t_cfg, t_w, t_sc, t_kv, t_st, tp, t_b1_args, no_caps)?
+    Ok(())
+  })?
+
+  let t_v5_args = BatchStepArgs { num_tokens = 5, num_seqs = 1, num_logits = 5, is_decode_only = false, max_q_len = 5 }
+  let target_v5 = capture_batch_graph(t_st, stream, 5, t_v5_args, t_min, () => {
+    let _ = emit_batch_step(Gemma4Model, t_cfg, t_w, t_sc, t_kv, t_st, tp, t_v5_args, no_caps)?
+    Ok(())
+  })?
+
+  let t_v7_args = BatchStepArgs { num_tokens = 7, num_seqs = 1, num_logits = 7, is_decode_only = false, max_q_len = 7 }
+  let target_v7 = capture_batch_graph(t_st, stream, 7, t_v7_args, t_min, () => {
+    let _ = emit_batch_step(Gemma4Model, t_cfg, t_w, t_sc, t_kv, t_st, tp, t_v7_args, no_caps)?
+    Ok(())
+  })?
+
+  var prompt_reports: List[Json] = []
+  var all_exact_g4 = true
+  var all_exact_g6 = true
+  var all_kv_ok = true
+  var sum_base_toks = 0
+  var sum_base_ms = 0.0
+  var sum_g4_toks = 0
+  var sum_g4_ms = 0.0
+  var sum_g4_drafted = 0
+  var sum_g4_acc = 0
+  var sum_g4_rounds = 0
+  var sum_g6_toks = 0
+  var sum_g6_ms = 0.0
+  var sum_g6_drafted = 0
+  var sum_g6_acc = 0
+  var sum_g6_rounds = 0
+
+  for pair in prompts {
+    let (label, ptext) = pair
+    let pids = match g4m_sp_encode(tok, ptext) {
+      Ok(v) -> v
+      Err(e) -> return Err(fe_wrap("spec.encode", e))
+    }
+    let base_out = run_target_baseline(t_cfg, t_w, t_sc, t_kv, t_st, tp, target_b1, pids, max_new, eos_ids)?
+    let g4_out = run_spec_decode_gamma(
+      d_cfg, d_w, d_sc, d_kv, d_st,
+      t_cfg, t_w, t_sc, t_kv, t_st,
+      tp, draft_b1, target_v5, 4, pids, max_new, eos_ids
+    )?
+    let g6_out = run_spec_decode_gamma(
+      d_cfg, d_w, d_sc, d_kv, d_st,
+      t_cfg, t_w, t_sc, t_kv, t_st,
+      tp, draft_b1, target_v7, 6, pids, max_new, eos_ids
+    )?
+
+    let (ex4, _) = spec_check_exact_match(base_out.tokens, g4_out.tokens)
+    let (ex6, _) = spec_check_exact_match(base_out.tokens, g6_out.tokens)
+    if not ex4 { all_exact_g4 = false }
+    if not ex6 { all_exact_g6 = false }
+    if base_out.leaked_blocks != 0 || not g4_out.kv_invariants_ok || not g6_out.kv_invariants_ok {
+      all_kv_ok = false
+    }
+
+    sum_base_toks = sum_base_toks + base_out.decode_tokens
+    sum_base_ms = sum_base_ms + base_out.decode_wall_ms
+    sum_g4_toks = sum_g4_toks + g4_out.decode_tokens
+    sum_g4_ms = sum_g4_ms + g4_out.decode_wall_ms
+    sum_g4_drafted = sum_g4_drafted + g4_out.total_drafted
+    sum_g4_acc = sum_g4_acc + g4_out.total_accepted_draft
+    sum_g4_rounds = sum_g4_rounds + g4_out.rounds
+    sum_g6_toks = sum_g6_toks + g6_out.decode_tokens
+    sum_g6_ms = sum_g6_ms + g6_out.decode_wall_ms
+    sum_g6_drafted = sum_g6_drafted + g6_out.total_drafted
+    sum_g6_acc = sum_g6_acc + g6_out.total_accepted_draft
+    sum_g6_rounds = sum_g6_rounds + g6_out.rounds
+
+    let base_text = match g4m_sp_decode(tok, base_out.tokens, skip_special = true) {
+      Ok(s) -> s
+      Err(e) -> return Err(fe_wrap("spec.base_text", e))
+    }
+    let g4_j = spec_outcome_json(g4_out, base_out.tokens, base_out.decode_tok_s, tok)?
+    let g6_j = spec_outcome_json(g6_out, base_out.tokens, base_out.decode_tok_s, tok)?
+
+    var bm: Map[String, Json] = map.empty()
+    bm = map.insert(bm, "gen_len", JInt(len(base_out.tokens)))
+    bm = map.insert(bm, "decode_tokens", JInt(base_out.decode_tokens))
+    bm = map.insert(bm, "prefill_ms", JNum(base_out.prefill_ms))
+    bm = map.insert(bm, "decode_wall_ms", JNum(base_out.decode_wall_ms))
+    bm = map.insert(bm, "decode_gpu_ms", JNum(base_out.decode_gpu_ms))
+    bm = map.insert(bm, "decode_tok_s", JNum(base_out.decode_tok_s))
+    bm = map.insert(bm, "decode_gpu_tok_s", JNum(base_out.decode_gpu_tok_s))
+    bm = map.insert(bm, "leaked_blocks", JInt(base_out.leaked_blocks))
+    bm = map.insert(bm, "has_fffd", JBool(str.contains(base_text, "\u{FFFD}")))
+    bm = map.insert(bm, "gen_text", JStr(base_text))
+    bm = map.insert(bm, "gen_tokens", spec_int_arr(base_out.tokens))
+
+    var pm: Map[String, Json] = map.empty()
+    pm = map.insert(pm, "label", JStr(label))
+    pm = map.insert(pm, "prompt_len", JInt(len(pids)))
+    pm = map.insert(pm, "baseline_31b", JObj(bm))
+    pm = map.insert(pm, "spec_gamma4", g4_j)
+    pm = map.insert(pm, "spec_gamma6", g6_j)
+    prompt_reports = prompt_reports ++ [JObj(pm)]
+  }
+
+  let agg_base_tok_s = if sum_base_ms > 0.0 { to_float(sum_base_toks) * 1000.0 / sum_base_ms } else { 0.0 }
+  let agg_g4_tok_s = if sum_g4_ms > 0.0 { to_float(sum_g4_toks) * 1000.0 / sum_g4_ms } else { 0.0 }
+  let agg_g6_tok_s = if sum_g6_ms > 0.0 { to_float(sum_g6_toks) * 1000.0 / sum_g6_ms } else { 0.0 }
+  let agg_g4_alpha = if sum_g4_drafted > 0 { to_float(sum_g4_acc) / to_float(sum_g4_drafted) } else { 0.0 }
+  let agg_g6_alpha = if sum_g6_drafted > 0 { to_float(sum_g6_acc) / to_float(sum_g6_drafted) } else { 0.0 }
+  let agg_g4_tpr = if sum_g4_rounds > 0 { to_float(sum_g4_acc + sum_g4_rounds) / to_float(sum_g4_rounds) } else { 0.0 }
+  let agg_g6_tpr = if sum_g6_rounds > 0 { to_float(sum_g6_acc + sum_g6_rounds) / to_float(sum_g6_rounds) } else { 0.0 }
+  let t_h = t_cfg.hidden_size
+  let t_hq = t_cfg.num_attention_heads
+  let t_hkv_f = t_cfg.num_global_key_value_heads
+  let t_qkv_max = t_hq * t_cfg.global_head_dim + t_hkv_f * t_cfg.global_head_dim
+  let t_ff = t_cfg.intermediate_size
+  let t_sc_bf16 =
+    SPEC_MAX_BATCHED_TOKENS * (4 * t_h + t_qkv_max + 2 * t_hq * t_cfg.global_head_dim + 3 * t_ff) +
+    SPEC_MAX_SEQS * t_h
+  let t_sc_f32 = 2 * SPEC_MAX_POS * (t_cfg.head_dim / 2 + t_cfg.global_head_dim / 2)
+  let t_sc_bytes = t_sc_bf16 * 2 + t_sc_f32 * 4
+  let total_vram_b =
+    d_w.total_bytes + t_w.total_bytes +
+    d_kv.total_bytes + t_kv.total_bytes +
+    d_sc.total_bytes + t_sc_bytes +
+    d_st.total_bytes + t_st.total_bytes
+
+  var out: Map[String, Json] = map.empty()
+  out = map.insert(out, "mode", JStr("gemma4-real-spec-verify"))
+  out = map.insert(out, "device_name", JStr(dev.name))
+  out = map.insert(out, "arch", JStr(gpu.arch_name(dev)))
+  out = map.insert(out, "device_total_mem_bytes", JInt(dev.total_mem_bytes))
+  out = map.insert(out, "page_size", JInt(SPEC_PAGE_SIZE))
+  out = map.insert(out, "num_pages", JInt(SPEC_NUM_PAGES))
+  out = map.insert(out, "max_new_tokens", JInt(max_new))
+  out = map.insert(out, "cubin_count", JInt(cubin_count))
+  out = map.insert(out, "max_local_size_bytes", JInt(max_local))
+  out = map.insert(out, "cache_hits", JInt(cache_hits))
+  out = map.insert(out, "cache_misses", JInt(cache_misses))
+  out = map.insert(out, "compile_ms", JNum(compile_ms))
+  out = map.insert(out, "draft_weight_bytes", JInt(d_w.total_bytes))
+  out = map.insert(out, "target_weight_bytes", JInt(t_w.total_bytes))
+  out = map.insert(out, "draft_kv_bytes", JInt(d_kv.total_bytes))
+  out = map.insert(out, "target_kv_bytes", JInt(t_kv.total_bytes))
+  out = map.insert(out, "draft_scratch_bytes", JInt(d_sc.total_bytes))
+  out = map.insert(out, "target_scratch_bytes", JInt(t_sc_bytes))
+  out = map.insert(out, "draft_state_bytes", JInt(d_st.total_bytes))
+  out = map.insert(out, "target_state_bytes", JInt(t_st.total_bytes))
+  out = map.insert(out, "total_vram_bytes", JInt(total_vram_b))
+  out = map.insert(out, "draft_b1_graph_nodes", JInt(draft_b1.node_count))
+  out = map.insert(out, "target_b1_graph_nodes", JInt(target_b1.node_count))
+  out = map.insert(out, "target_verify_g4_graph_nodes", JInt(target_v5.node_count))
+  out = map.insert(out, "target_verify_g6_graph_nodes", JInt(target_v7.node_count))
+  out = map.insert(out, "all_exact_match_gamma4", JBool(all_exact_g4))
+  out = map.insert(out, "all_exact_match_gamma6", JBool(all_exact_g6))
+  out = map.insert(out, "all_kv_conserved", JBool(all_kv_ok))
+  out = map.insert(out, "agg_baseline_31b_tok_s", JNum(agg_base_tok_s))
+  out = map.insert(out, "agg_spec_g4_tok_s", JNum(agg_g4_tok_s))
+  out = map.insert(out, "agg_spec_g4_speedup", JNum(if agg_base_tok_s > 0.0 { agg_g4_tok_s / agg_base_tok_s } else { 0.0 }))
+  out = map.insert(out, "agg_spec_g4_alpha", JNum(agg_g4_alpha))
+  out = map.insert(out, "agg_spec_g4_avg_tokens_per_round", JNum(agg_g4_tpr))
+  out = map.insert(out, "agg_spec_g6_tok_s", JNum(agg_g6_tok_s))
+  out = map.insert(out, "agg_spec_g6_speedup", JNum(if agg_base_tok_s > 0.0 { agg_g6_tok_s / agg_base_tok_s } else { 0.0 }))
+  out = map.insert(out, "agg_spec_g6_alpha", JNum(agg_g6_alpha))
+  out = map.insert(out, "agg_spec_g6_avg_tokens_per_round", JNum(agg_g6_tpr))
+  out = map.insert(out, "prompts", JArr(prompt_reports))
+
+  destroy_captured_graph(target_v7)
+  destroy_captured_graph(target_v5)
+  destroy_captured_graph(target_b1)
+  destroy_captured_graph(draft_b1)
+  free_batch_state(t_st)
+  free_batch_state(d_st)
+  free_kv_pool(t_kv)
+  free_kv_pool(d_kv)
+  free_scratch(Gemma4Model, t_sc)
+  free_scratch(Gemma4MoeModel, d_sc)
+  free_weights(Gemma4Model, t_w)
+  free_weights(Gemma4MoeModel, d_w)
+  Ok(render.render(JObj(out)))
+}
+
+## Run co-resident single-H200 real-weight speculative decoding verification:
+## `gemma-4-26B-A4B-it` (Draft) + `gemma-4-31B-it` (Target) across 4 diverse
+## real bilingual prompts at both `gamma = 4` and `gamma = 6`, compared
+## token-for-token against standalone `gemma-4-31B-it` on the same GPU.
+pub fn run_gemma4_real_spec_verify(
+  draft_dir: String,
+  target_dir: String,
+  cache_dir: String,
+  tileiras: String,
+  max_new: Int = 96
+) -> Result[String, String] !io = {
+  if max_new < 8 || max_new > 512 {
+    return Err("max_new must be in [8, 512], got ${max_new}")
+  }
+  let raw_d_cfg = match io.with_fs_real(() => io.read_file(draft_dir ++ "/config.json")) {
+    Ok(s) -> s
+    Err(e) -> return Err("read draft config.json: " ++ e.message)
+  }
+  let raw_t_cfg = match io.with_fs_real(() => io.read_file(target_dir ++ "/config.json")) {
+    Ok(s) -> s
+    Err(e) -> return Err("read target config.json: " ++ e.message)
+  }
+  let d_cfg = parse_model_config(Gemma4MoeModel, raw_d_cfg)?
+  let t_cfg = parse_model_config(Gemma4Model, raw_t_cfg)?
+  validate_tp(Gemma4MoeModel, d_cfg, 1, SPEC_PAGE_SIZE, SPEC_MAX_BATCHED_TOKENS, SPEC_MAX_POS)?
+  validate_tp(Gemma4Model, t_cfg, 1, SPEC_PAGE_SIZE, SPEC_MAX_BATCHED_TOKENS, SPEC_MAX_POS)?
+  if d_cfg.vocab_size != t_cfg.vocab_size {
+    return Err("draft vocab (${d_cfg.vocab_size}) != target vocab (${t_cfg.vocab_size})")
+  }
+
+  let raw_tok = match io.with_fs_real(() => io.read_file(target_dir ++ "/tokenizer.json")) {
+    Ok(s) -> s
+    Err(e) -> return Err("read target tokenizer.json: " ++ e.message)
+  }
+  let tok = g4m_sp_parse(raw_tok)?
+
+  let d_src = match io.with_fs_real(() => open_weight_source(draft_dir)) {
+    Ok(s) -> s
+    Err(e) -> return Err("open draft weight source: " ++ e)
+  }
+  let t_src = match io.with_fs_real(() => open_weight_source(target_dir)) {
+    Ok(s) -> s
+    Err(e) -> return Err("open target weight source: " ++ e)
+  }
+  let dev = match gpu.device_info_at(0) {
+    Ok(d) -> d
+    Err(e) -> return Err("device_info_at(0): " ++ e.message)
+  }
+  let arch = gpu.arch_name(dev)
+
+  let tc0 = io.with_clock_real(() => io.now())
+  let d_specs = op_specs(Gemma4MoeModel, d_cfg, 1, SPEC_PAGE_SIZE, SPEC_MAX_BATCHED_TOKENS, SPEC_MAX_POS)?
+  let t_specs = op_specs(Gemma4Model, t_cfg, 1, SPEC_PAGE_SIZE, SPEC_MAX_BATCHED_TOKENS, SPEC_MAX_POS)?
+  let merged_specs = spec_dedup_op_specs(d_specs, t_specs)?
+  let compiled = compile_catalog(merged_specs, cache_dir ++ "/gemma4-spec-p64-" ++ arch, arch, tileiras)?
+  let tc1 = io.with_clock_real(() => io.now())
+  let compile_ms = to_float(io.elapsed_ns(tc0, tc1)) / 1000000.0
+  let cubin_n = len(map.entries(compiled.cubins))
+
+  let prompts = [
+    (
+      "en_science",
+      g4m_format_turn_no_think(
+        "Explain how quantum tunneling enables nuclear fusion in the core of the Sun, step by step, in clear prose."
+      )
+    ),
+    (
+      "en_code_tech",
+      g4m_format_turn_no_think(
+        "Write a concise Python implementation of binary search on a sorted list and explain its time complexity and loop invariant."
+      )
+    ),
+    (
+      "zh_long_prose",
+      g4m_format_turn_no_think(
+        "\u{8BF7}\u{7528}\u{4E2D}\u{6587}\u{8BE6}\u{7EC6}\u{4ECB}\u{7ECD}\u{4E1D}\u{7EF8}\u{4E4B}\u{8DEF}\u{7684}\u{5386}\u{53F2}\u{8D77}\u{6E90}\u{3001}\u{4E3B}\u{8981}\u{8DEF}\u{7EBF}\u{4EE5}\u{53CA}\u{5B83}\u{5BF9}\u{4E1C}\u{897F}\u{65B9}\u{6587}\u{5316}\u{4E0E}\u{79D1}\u{6280}\u{4EA4}\u{6D41}\u{7684}\u{6DF1}\u{8FDC}\u{5F71}\u{54CD}\u{3002}"
+      )
+    ),
+    (
+      "en_factual_qa",
+      g4m_format_turn_no_think(
+        "Compare TCP and UDP across connection setup, reliability, ordering, congestion control, and typical real-world applications."
+      )
+    ),
+  ]
+
+  let res = gpu.with_gpu_device(0, compiled.cubins, () => {
+    let inner = gpu.with_stream(stream =>
+        gemma4_real_spec_on_stream(
+          d_cfg, d_src, t_cfg, t_src, tok, stream, prompts, max_new,
+          dev, cubin_n, compiled.max_local_size_bytes, compiled.cache_hits,
+          compiled.cache_misses, compile_ms
+        )
+    )?
+    inner
+  })
+  match res {
+    Ok(s) -> Ok(s)
+    Err(e) -> Err("gemma4-real-spec-verify: " ++ e.kind ++ ": " ++ e.message)
+  }
+}
+
+# ---- Pure CPU unit tests (verified on Native, JVM, and ASan without GPU) ----
+
+test "runtime/gemma4_spec merges real 26B-A4B and 31B op catalogs at page_size=64 with zero collisions" {
+  let d_cfg = gemma4_26b_a4b_config()
+  let t_cfg = gemma4_31b_config()
+  let d_ops = match op_specs(Gemma4MoeModel, d_cfg, 1, SPEC_PAGE_SIZE, SPEC_MAX_BATCHED_TOKENS, SPEC_MAX_POS) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  let t_ops = match op_specs(Gemma4Model, t_cfg, 1, SPEC_PAGE_SIZE, SPEC_MAX_BATCHED_TOKENS, SPEC_MAX_POS) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  let merged = match spec_dedup_op_specs(d_ops, t_ops) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  # 34 draft ops + 21 target ops - 3 shared identical ops (copy_kv_blocks, argmax_part, argmax_final) = 52
+  assert len(d_ops) == 34
+  assert len(t_ops) == 21
+  assert len(merged) == 52
+}
+
+test "runtime/gemma4_spec rolls back KvPool across 64-token page boundaries with zero leaks" {
+  let p0 = match new_pool(8, 64) {
+    Ok(p) -> p
+    Err(e) -> panic(kv_err_text(e))
+  }
+  let (p1, sid) = create_sequence(p0)
+
+  # Fill 60 tokens (1 page: block 0), then draft 7 tokens crossing 64-token boundary (67 tokens, blocks [0, 1])
+  let (p2, plan0) = match append_tokens(p1, sid, 60) { Ok(r) -> r, Err(e) -> panic(kv_err_text(e)) }
+  assert len(plan0.block_table) == 1 && free_block_count(p2) == 7 && used_block_count(p2) == 1
+  let (p3, plan1) = match append_tokens(p2, sid, 7) { Ok(r) -> r, Err(e) -> panic(kv_err_text(e)) }
+  assert len(plan1.block_table) == 2 && plan1.num_tokens == 67
+  assert free_block_count(p3) == 6 && used_block_count(p3) == 2
+
+  # Roll back from 67 -> 64 (exact page boundary): block 1 must be freed immediately
+  let (p4, dropped1) = match kv_rollback_tokens(p3, sid, 64) { Ok(r) -> r, Err(e) -> panic(e) }
+  assert len(dropped1) == 1 && dropped1[0] == plan1.block_table[1]
+  assert free_block_count(p4) == 7 && used_block_count(p4) == 1
+  assert block_refcount(p4, dropped1[0]) == Some(0)
+
+  # Grow across TWO page boundaries (64 -> 130 tokens, 3 pages), then roll back to 62 (1 page -> 2 pages freed)
+  let (p5, plan2) = match append_tokens(p4, sid, 66) { Ok(r) -> r, Err(e) -> panic(kv_err_text(e)) }
+  assert len(plan2.block_table) == 3 && plan2.num_tokens == 130
+  assert free_block_count(p5) == 5 && used_block_count(p5) == 3
+  let (p6, dropped2) = match kv_rollback_tokens(p5, sid, 62) { Ok(r) -> r, Err(e) -> panic(e) }
+  assert len(dropped2) == 2
+  assert free_block_count(p6) == 7 && used_block_count(p6) == 1
+
+  # Re-append 5 tokens (62 -> 67): reuses cleanly with valid slots [62, 63, blk*64+0, +1, +2]
+  let (p7, plan3) = match append_tokens(p6, sid, 5) { Ok(r) -> r, Err(e) -> panic(kv_err_text(e)) }
+  assert plan3.num_tokens == 67 && len(plan3.block_table) == 2
+  assert plan3.slots[0] == plan0.block_table[0] * 64 + 62
+  assert plan3.slots[1] == plan0.block_table[0] * 64 + 63
+  assert plan3.slots[2] == plan3.block_table[1] * 64 + 0
+
+  # Negative control: invalid target_tokens rejected without panic
+  assert match kv_rollback_tokens(p7, sid, 68) { Err(_) -> true, Ok(_) -> false }
+  assert match kv_rollback_tokens(p7, sid, -1) { Err(_) -> true, Ok(_) -> false }
+
+  # Free sequence -> 0 leaked blocks
+  let p8 = match free_sequence(p7, sid) { Ok(p) -> p, Err(e) -> panic(kv_err_text(e)) }
+  assert free_block_count(p8) == 8 && used_block_count(p8) == 0
+}
+
+test "runtime/gemma4_spec greedy acceptance and exact-match checker cover all prefixes" {
+  # Full match (k == gamma = 4) + bonus token
+  match spec_accept_greedy([10, 20, 30, 40], [10, 20, 30, 40, 50]) {
+    Ok((k, bonus, emitted)) -> {
+      assert k == 4 && bonus == 50 && emitted == [10, 20, 30, 40, 50]
+    }
+    Err(e) -> panic(e)
+  }
+  # Partial match (k == 2) + correction token
+  match spec_accept_greedy([10, 20, 30, 40], [10, 20, 99, 40, 50]) {
+    Ok((k, bonus, emitted)) -> {
+      assert k == 2 && bonus == 99 && emitted == [10, 20, 99]
+    }
+    Err(e) -> panic(e)
+  }
+  # Zero match (k == 0) + correction token
+  match spec_accept_greedy([10, 20, 30, 40], [77, 20, 30, 40, 50]) {
+    Ok((k, bonus, emitted)) -> {
+      assert k == 0 && bonus == 77 && emitted == [77]
+    }
+    Err(e) -> panic(e)
+  }
+  assert spec_check_exact_match([1, 2, 3], [1, 2, 3]) == (true, -1)
+  assert spec_check_exact_match([1, 2, 3], [1, 9, 3]) == (false, 1)
+  assert spec_check_exact_match([1, 2], [1, 2, 3]) == (false, 2)
+}
