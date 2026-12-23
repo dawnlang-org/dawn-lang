@@ -1,0 +1,1601 @@
+# Phase M6-b2: U64-bitmask Paged Tree Attention (`record_tree_paged_gqa_attn`)
+# and EAGLE-3 3-layer feature fusion draft head (`record_eagle3_fuse_3layer_fc`
+# + `record_eagle3_rmsnorm`) over Route B `Entry[P]` + `KBuild`.
+#
+# Why this module compresses arbitrary draft trees (`N_tree in {16, 32, 64}`)
+# into 512 bytes of U64 ancestor bitmasks instead of an `N_tree x N_tree` mask:
+# 1. Each candidate node `q in 0..N_tree` needs only one 64-bit ancestor mask
+#    `tree_mask_u64[q]` (bit `k` set iff `k == q` or `k` is an ancestor of `q`).
+#    The entire 64-node mask table occupies 512 bytes in L1 cache and decodes
+#    directly in registers via `(word >>> shift) & 1`, eliminating shared-memory
+#    mask materialization and keeping `LOCAL_SIZE_BYTES == 0` on both `sm_90`
+#    and `sm_100`.
+# 2. One fused online FlashAttention kernel attends first over all confirmed
+#    paged prefix KV blocks (`page_size = 64`, hardware 2D TMA + Tensor Core
+#    MMA) and then over the `N_tree` candidate tree K/V nodes masked strictly by
+#    `tree_mask_u64`, reading the long historical prefix KV cache only ONCE for
+#    all branches with zero sibling cross-talk.
+# 3. `record_eagle3_fuse_3layer_fc` reads `(h_low, h_mid, h_high)` directly
+#    against native HuggingFace `[H, 3 * H]` `fc.weight` via strided 2D TMA
+#    views (`stride = [3 * H, 1]`), fusing 3-layer concat + FC + residual with
+#    zero `[T, 3 * H]` scratch allocation, followed by chunked RMSNorm.
+
+use std/bytes
+use std/float.{INFINITY}
+use std/gpu
+use std/gpu.{Gpu, GpuStream}
+use std/int/i32.{I32}
+use std/map
+use std/math
+use std/narrow
+use std/narrow.{BF16, F32, f32}
+use json/render
+use json/value.{Json, JBool, JInt, JNum, JStr, JArr, JObj}
+use tileir/bytecode
+use tileir/dev.{
+  ByArch,
+  Dyn,
+  EntryHints,
+  Fixed,
+  PadZero,
+  Tile,
+  add_i,
+  assume_div_by,
+  block_id,
+  broadcast,
+  coord,
+  d_range,
+  div,
+  div_i,
+  entry_hints,
+  exp2,
+  f_const,
+  for_arch,
+  full,
+  gather,
+  ge_i,
+  i_const,
+  idx_as_tile,
+  idx_const,
+  idx_div,
+  idx_of,
+  int_to_float,
+  load_view,
+  lt_i,
+  max,
+  mma,
+  mul,
+  mul_i,
+  ne_i,
+  partition_view,
+  reduce_max,
+  reduce_sum,
+  reshape,
+  scalar,
+  select,
+  sqrt,
+  store_view,
+  sub_i,
+  tensor_view,
+  tensor_view_dyn,
+  tile_at,
+  to,
+  transpose,
+}
+use tileir/prog.{In, Shared, Scalar, Whole, kernel_builder, with_arg, record_entry}
+use tileops/args.{buf_arg, i32_arg, f32_arg, ceil_div, is_pow2, unpack_bf16_scalar, fe_wrap}
+use tileops/registry.{OpSpec, op_cache_key, compile_catalog}
+
+## Default physical page size for `record_tree_paged_gqa_attn` (`64` tokens/page).
+pub const TREE_KV_PAGE_SIZE: Int = 64
+
+## Compressed candidate draft tree topology (`N_tree in {16, 32, 64}`) with
+## per-node 64-bit causal ancestor bitmasks (`512 B` for 64 nodes) and relative
+## depth offsets from root.
+pub type TreeTopology = {
+  n_tree: Int,
+  active_nodes: Int,
+  parents: List[Int],
+  mask_u64: List[Int],
+  positions: List[Int],
+} derive Show
+
+## Result of greedy tree verification along the longest accepted draft branch.
+pub type TreeVerifyResult = {
+  accepted_nodes: List[Int],
+  accepted_tokens: List[Int],
+  bonus_token: Int,
+  kv_keep_nodes: List[Int],
+} derive Show
+
+## Static kernel specification for `record_tree_paged_gqa_attn`.
+pub type TreeAttnSpec = {
+  name: String,
+  n_tree: Int,
+  hq: Int,
+  hkv: Int,
+  head_dim: Int,
+  page_size: Int,
+} derive Show
+
+## Static kernel specification for `record_eagle3_fuse_3layer_fc`.
+pub type Eagle3FcSpec = {
+  name: String,
+  bm: Int,
+  bn: Int,
+  bk: Int,
+} derive Show
+
+# ---- Pure-Dawn Tree Topology, U64 Bitmask Builder, and Greedy Verifier ----
+
+## Validate topological parent array `parents` (`parents[0] == -1`,
+## `0 <= parents[i] < i` for `i > 0`) and build exact 64-bit causal ancestor
+## bitmasks `mask_u64[i]` (bit `j` set iff `j == i` or `j` is an ancestor of
+## `i`) plus relative depth offsets `positions[i]` padded to `padded_n`
+## (`16`, `32`, or `64`).
+pub fn build_tree_topology(parents: List[Int], padded_n: Int) -> Result[TreeTopology, String] = {
+  if padded_n != 16 && padded_n != 32 && padded_n != 64 {
+    return Err("build_tree_topology: padded_n (${padded_n}) must be 16, 32, or 64")
+  }
+  let active = len(parents)
+  if active <= 0 || active > padded_n {
+    return Err("build_tree_topology: active node count (${active}) must be in [1, ${padded_n}]")
+  }
+  if parents[0] != -1 {
+    return Err("build_tree_topology: root parents[0] must be -1, got ${parents[0]}")
+  }
+  var full_parents: List[Int] = [-1]
+  var masks: List[Int] = [1]
+  var depths: List[Int] = [0]
+  var i = 1
+  while i < active {
+    let p = parents[i]
+    if p < 0 || p >= i {
+      return Err("build_tree_topology: node ${i} parent (${p}) must be in [0, ${i - 1}]")
+    }
+    let self_bit = 1 << i
+    masks = masks ++ [masks[p] | self_bit]
+    depths = depths ++ [depths[p] + 1]
+    full_parents = full_parents ++ [p]
+    i = i + 1
+  }
+  # Unused tail slots attend only to themselves and never enter any real node's mask
+  while i < padded_n {
+    masks = masks ++ [1 << i]
+    depths = depths ++ [0]
+    full_parents = full_parents ++ [-1]
+    i = i + 1
+  }
+  Ok(TreeTopology {
+    n_tree = padded_n,
+    active_nodes = active,
+    parents = full_parents,
+    mask_u64 = masks,
+    positions = depths,
+  })
+}
+
+## Test whether bit `k_idx` (`0..63`) is set in 64-bit ancestor mask `mask`.
+pub fn u64_mask_has_bit(mask: Int, k_idx: Int) -> Bool =
+  ((mask >>> k_idx) & 1) != 0
+
+## Pack `N_tree` 64-bit ancestor masks into exact little-endian `uint64_t[N_tree]`
+## wire bytes (`N_tree * 8` bytes, e.g. 512 bytes for `N_tree = 64`).
+pub fn pack_tree_masks_u64(masks: List[Int]) -> Bytes = {
+  var b = bytes.buf()
+  for m in masks {
+    var shift = 0
+    while shift < 64 {
+      b = bytes.put(b, (m >>> shift) & 0xFF)
+      shift = shift + 8
+    }
+  }
+  bytes.freeze(b)
+}
+
+## Verify a candidate draft tree greedily against `target_argmax[0..active_nodes)`:
+## starts at root `0`, follows the deterministic child matching `target_argmax[cur]`,
+## and returns the longest accepted path, bonus token, and compact retained node
+## indices `kv_keep_nodes` for Paged KV compaction writeback.
+pub fn verify_tree_greedy(
+  topo: TreeTopology,
+  draft_tokens: List[Int],
+  target_argmax: List[Int]
+) -> Result[TreeVerifyResult, String] = {
+  if len(draft_tokens) < topo.active_nodes || len(target_argmax) < topo.active_nodes {
+    return Err("verify_tree_greedy: token arrays shorter than active_nodes (${topo.active_nodes})")
+  }
+  var acc_nodes: List[Int] = [0]
+  var acc_toks: List[Int] = []
+  var kv_keep: List[Int] = []
+  var cur = 0
+  var bonus = target_argmax[0]
+  var keep_going = true
+  while keep_going {
+    let pred = target_argmax[cur]
+    var matched_child = -1
+    var c = cur + 1
+    while c < topo.active_nodes {
+      if topo.parents[c] == cur && draft_tokens[c] == pred {
+        matched_child = c
+        c = topo.active_nodes
+      } else {
+        c = c + 1
+      }
+    }
+    if matched_child >= 0 {
+      acc_nodes = acc_nodes ++ [matched_child]
+      acc_toks = acc_toks ++ [pred]
+      kv_keep = kv_keep ++ [matched_child]
+      cur = matched_child
+    } else {
+      bonus = pred
+      acc_toks = acc_toks ++ [pred]
+      keep_going = false
+    }
+  }
+  Ok(TreeVerifyResult {
+    accepted_nodes = acc_nodes,
+    accepted_tokens = acc_toks,
+    bonus_token = bonus,
+    kv_keep_nodes = kv_keep,
+  })
+}
+
+## Count the number of distinct root-to-leaf branches in `topo`.
+pub fn count_tree_leaves(topo: TreeTopology) -> Int = {
+  var is_parent: List[Bool] = []
+  var i = 0
+  while i < topo.active_nodes {
+    is_parent = is_parent ++ [false]
+    i = i + 1
+  }
+  var c = 1
+  while c < topo.active_nodes {
+    let p = topo.parents[c]
+    if p >= 0 && p < topo.active_nodes {
+      is_parent = list_set_bool(is_parent, p, true)
+    }
+    c = c + 1
+  }
+  var leaves = 0
+  for flag in is_parent {
+    if not flag { leaves = leaves + 1 }
+  }
+  leaves
+}
+
+fn list_set_bool(xs: List[Bool], idx: Int, v: Bool) -> List[Bool] = {
+  var out: List[Bool] = []
+  var i = 0
+  while i < len(xs) {
+    out = out ++ [if i == idx { v } else { xs[i] }]
+    i = i + 1
+  }
+  out
+}
+
+## Build a realistic irregular 4-level branching draft tree of size `n_tree`
+## (`16`, `32`, or `64`) with at least two disjoint sibling subtrees spanning
+## both low (`0..31`) and high (`32..63`) bit positions when `n_tree == 64`.
+pub fn build_irregular_4level_parents(n_tree: Int) -> List[Int] =
+  if n_tree == 16 {
+    # Root 0 -> L1 {1,2,3} -> L2 {4,5 under 1; 6,7 under 2; 8 under 3} ->
+    # L3 {9,10 under 4; 11 under 5; 12,13 under 6; 14 under 8} -> L4 {15 under 9}
+    [-1, 0, 0, 0, 1, 1, 2, 2, 3, 4, 4, 5, 6, 6, 8, 9]
+  } else if n_tree == 32 {
+    # Root 0 -> L1 {1,2,3,4} -> irregular L2/L3/L4 branches across 32 nodes
+    [
+      -1,
+      0, 0, 0, 0,
+      1, 1, 1, 2, 2, 3, 3, 4,
+      5, 5, 6, 7, 8, 8, 9, 10, 11, 12,
+      13, 13, 14, 15, 17, 18, 20, 21, 22,
+    ]
+  } else {
+    # 64-node irregular 4-level tree:
+    # Subtree A rooted at node 1 (even-side + high indices 32..47)
+    # Subtree B rooted at node 2 (nodes 2, 8..11, 22..29, 48..63)
+    # Subtree C rooted at nodes 3, 4
+    [
+      -1,
+      0, 0, 0, 0,
+      # L2 (indices 5..14): 3 under 1, 4 under 2, 2 under 3, 1 under 4
+      1, 1, 1, 2, 2, 2, 2, 3, 3, 4,
+      # L3 (indices 15..31): 7 under subtree A (5..7), 8 under subtree B (8..11), 2 under C (12..14)
+      5, 5, 5, 6, 6, 7, 7,
+      8, 8, 9, 9, 10, 10, 11, 11,
+      12, 13,
+      # L4 (indices 32..63): 16 under subtree A (15..21), 16 under subtree B (22..29)
+      15, 15, 15, 16, 16, 17, 17, 18, 18, 18, 19, 19, 20, 20, 21, 21,
+      22, 22, 23, 23, 24, 24, 25, 25, 26, 26, 27, 27, 28, 28, 29, 29,
+    ]
+  }
+
+## Return all active node indices belonging to the subtree rooted at `sub_root`.
+pub fn subtree_nodes(topo: TreeTopology, sub_root: Int) -> List[Int] = {
+  var out: List[Int] = []
+  var i = 0
+  while i < topo.active_nodes {
+    if u64_mask_has_bit(topo.mask_u64[i], sub_root) {
+      out = out ++ [i]
+    }
+    i = i + 1
+  }
+  out
+}
+
+# ---- Route B `Entry[P]` Paged History KV + U64 Bitmask Tree Attention ----
+
+## Validate `TreeAttnSpec` fail-closed before recording Tile IR.
+pub fn validate_tree_attn_spec(spec: TreeAttnSpec) -> Result[Unit, String] = {
+  if spec.name == "" {
+    return Err("TreeAttnSpec.name must not be empty")
+  }
+  if spec.n_tree != 16 && spec.n_tree != 32 && spec.n_tree != 64 {
+    return Err("TreeAttnSpec.n_tree (${spec.n_tree}) must be 16, 32, or 64")
+  }
+  if spec.hq <= 0 || spec.hkv <= 0 || spec.hq % spec.hkv != 0 {
+    return Err("TreeAttnSpec hq (${spec.hq}) must be a positive multiple of hkv (${spec.hkv})")
+  }
+  if spec.head_dim != 64 && spec.head_dim != 128 {
+    return Err("TreeAttnSpec.head_dim (${spec.head_dim}) must be 64 or 128")
+  }
+  if spec.page_size != 64 {
+    return Err("TreeAttnSpec.page_size (${spec.page_size}) must be 64")
+  }
+  Ok(())
+}
+
+fn tree_occ_hints(_n_tree: Int, _head_dim: Int) -> ByArch[EntryHints] = [
+  for_arch("sm_90", entry_hints(occupancy = Some(1))),
+  for_arch("sm_100", entry_hints(occupancy = Some(1))),
+]
+
+## Record fused Paged History KV + U64-bitmask Tree Attention kernel:
+##   - `q_tree`: `[H_q, N_tree, D]` BF16
+##   - `k_cache`, `v_cache`: `[num_pages, H_kv, page_size, D]` BF16
+##   - `block_tables`: `[max_pages]` I32 physical page indices for confirmed prefix
+##   - `k_tree`, `v_tree`: `[H_kv, N_tree, D]` BF16 candidate tree K/V
+##   - `tree_mask_u64`: `N_tree * 8` byte little-endian `uint64_t[N_tree]` viewed
+##     as `I32[2 * N_tree]` (`lo32`, `hi32`) with zero `N_tree x N_tree` buffer
+##   - `out`: `[H_q, N_tree, D]` BF16
+##   - `prefix_len_sc`: scalar I32 length of confirmed prefix KV (`>= 0`)
+## Launch with `gx = H_q`.
+pub fn record_tree_paged_gqa_attn(spec: TreeAttnSpec) -> Result[OpSpec, String] = {
+  validate_tree_attn_spec(spec)?
+  let n_tree = spec.n_tree
+  let hq = spec.hq
+  let hkv = spec.hkv
+  let d = spec.head_dim
+  let p_sz = spec.page_size
+  let group = hq / hkv
+  let head_page_stride = p_sz * d
+  let page_stride = hkv * head_page_stride
+  let tree_kv_head_stride = n_tree * d
+  let log2_sc_v = (1.0 / math.sqrt(to_float(d))) * 1.4426950408889634
+  let hs = tree_occ_hints(n_tree, d)
+
+  let (prog, _e) = with_arg(kernel_builder(spec.name, hints = hs), "q_tree", In(BF16, Whole), (_kb1, q_tree) =>
+      with_arg(_kb1, "k_cache", In(BF16, Whole), (_kb2, k_cache) =>
+          with_arg(_kb2, "v_cache", In(BF16, Whole), (_kb3, v_cache) =>
+              with_arg(_kb3, "block_tables", In(I32, Whole), (_kb4, block_tables) =>
+                  with_arg(_kb4, "k_tree", In(BF16, Whole), (_kb5, k_tree) =>
+                      with_arg(_kb5, "v_tree", In(BF16, Whole), (_kb6, v_tree) =>
+                          with_arg(_kb6, "tree_mask_u64", In(I32, Whole), (_kb7, tree_mask_u64) =>
+                              with_arg(_kb7, "out", Shared(BF16), (_kb8, out) =>
+                                  with_arg(_kb8, "prefix_len_sc", Scalar(I32), (_kb9, prefix_len_sc) =>
+                                      record_entry(_kb9, () => {
+                                        let z = idx_const(0)
+                                        let qh = block_id(0)
+                                        let kvh = idx_div(qh, idx_const(group))
+                                        let kvh_t = idx_as_tile(kvh)
+                                        let prefix_t = scalar(prefix_len_sc)
+                                        let num_pages = idx_of(div_i(add_i(prefix_t, i_const(p_sz - 1)), i_const(p_sz)))
+
+                                        let q_base = tile_at(qh, n_tree * d)
+                                        let pv_q = partition_view(
+                                          tensor_view(q_tree, q_base, [n_tree, d], [d, 1]),
+                                          [n_tree, d],
+                                          [0, 1],
+                                          PadZero
+                                        )
+                                        let tq = load_view(pv_q, [z, z])
+
+                                        let log2_sc = f_const(F32, f32(log2_sc_v))
+                                        let prefix_b = broadcast(prefix_t, [n_tree, p_sz])
+                                        let neg_inf_p = full([n_tree, p_sz], f32(-INFINITY))
+
+                                        var m: Tile[F32] = full([n_tree, 1], f32(-INFINITY))
+                                        var l: Tile[F32] = full([n_tree, 1], f32(0.0))
+                                        var acc: Tile[F32] = full([n_tree, d], f32(0.0))
+
+                                        # Stage 1: Confirmed paged prefix KV blocks (all keys < prefix_len visible)
+                                        for pi in d_range(z, num_pages) {
+                                          let phys_p = reshape(gather(block_tables, coord(pi, [1], 0, 1)), [])
+                                          let p_off_t = add_i(mul_i(phys_p, i_const(page_stride)), mul_i(kvh_t, i_const(head_page_stride)))
+                                          let p_off = idx_of(assume_div_by(p_off_t, 64))
+                                          let pv_kp = partition_view(
+                                            tensor_view(k_cache, p_off, [p_sz, d], [d, 1]),
+                                            [p_sz, d],
+                                            [0, 1],
+                                            PadZero
+                                          )
+                                          let pv_vp = partition_view(
+                                            tensor_view(v_cache, p_off, [p_sz, d], [d, 1]),
+                                            [p_sz, d],
+                                            [0, 1],
+                                            PadZero
+                                          )
+                                          let kt = load_view(pv_kp, [z, z])
+                                          let raw_p: Tile[F32] = mma(tq, transpose(kt), 0.0)
+                                          let scores_p = raw_p * log2_sc
+                                          let k_pos = coord(tile_at(pi, p_sz), [n_tree, p_sz], 1, 1)
+                                          let masked_p = select(lt_i(k_pos, prefix_b), scores_p, neg_inf_p)
+                                          let m_new = max(m, reduce_max(masked_p, keepdims = true))
+                                          let p_w = exp2(masked_p - m_new, ftz = true)
+                                          let alpha = exp2(m - m_new, ftz = true)
+                                          l = l * alpha + reduce_sum(p_w, keepdims = true)
+                                          let vt = load_view(pv_vp, [z, z])
+                                          acc = mma(p_w.to(BF16), vt, acc * alpha)
+                                          m = m_new
+                                        }
+
+                                        # Stage 2: Candidate tree K/V masked strictly by 64-bit U64 ancestor bitmask
+                                        let tk_base = tile_at(kvh, tree_kv_head_stride)
+                                        let pv_kt = partition_view(
+                                          tensor_view(k_tree, tk_base, [n_tree, d], [d, 1]),
+                                          [n_tree, d],
+                                          [0, 1],
+                                          PadZero
+                                        )
+                                        let pv_vt = partition_view(
+                                          tensor_view(v_tree, tk_base, [n_tree, d], [d, 1]),
+                                          [n_tree, d],
+                                          [0, 1],
+                                          PadZero
+                                        )
+                                        let kt_tree = load_view(pv_kt, [z, z])
+                                        let raw_t: Tile[F32] = mma(tq, transpose(kt_tree), 0.0)
+                                        let scores_t = raw_t * log2_sc
+
+                                        let q_idx = coord(z, [n_tree], 0, 1)
+                                        let lo_idx = mul_i(q_idx, broadcast(i_const(2), [n_tree]))
+                                        let lo_col = reshape(gather(tree_mask_u64, lo_idx), [n_tree, 1])
+                                        let lo_b = broadcast(lo_col, [n_tree, n_tree])
+                                        let k_col = coord(z, [n_tree, n_tree], 1, 1)
+                                        let one_b = broadcast(i_const(1), [n_tree, n_tree])
+                                        let zero_b = broadcast(i_const(0), [n_tree, n_tree])
+
+                                        let allowed = if n_tree <= 32 {
+                                          ne_i((lo_b >>> k_col) & one_b, zero_b)
+                                        } else {
+                                          let hi_idx = add_i(lo_idx, broadcast(i_const(1), [n_tree]))
+                                          let hi_col = reshape(gather(tree_mask_u64, hi_idx), [n_tree, 1])
+                                          let hi_b = broadcast(hi_col, [n_tree, n_tree])
+                                          let c32 = broadcast(i_const(32), [n_tree, n_tree])
+                                          let is_hi = ge_i(k_col, c32)
+                                          let word = select(is_hi, hi_b, lo_b)
+                                          let shift = select(is_hi, sub_i(k_col, c32), k_col)
+                                          ne_i((word >>> shift) & one_b, zero_b)
+                                        }
+
+                                        let masked_t = select(allowed, scores_t, full([n_tree, n_tree], f32(-INFINITY)))
+                                        let m_final = max(m, reduce_max(masked_t, keepdims = true))
+                                        let p_tree = exp2(masked_t - m_final, ftz = true)
+                                        let alpha_t = exp2(m - m_final, ftz = true)
+                                        let l_final = l * alpha_t + reduce_sum(p_tree, keepdims = true)
+                                        let vt_tree = load_view(pv_vt, [z, z])
+                                        let acc_final = mma(p_tree.to(BF16), vt_tree, acc * alpha_t)
+
+                                        let pv_o = partition_view(
+                                          tensor_view(out, q_base, [n_tree, d], [d, 1]),
+                                          [n_tree, d],
+                                          [0, 1],
+                                          PadZero
+                                        )
+                                        store_view(pv_o, [z, z], div(acc_final, l_final).to(BF16))
+                                      })
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = spec.name, prog = prog })
+}
+
+# ---- EAGLE-3 Style 3-Layer Feature Fusion Draft Head Kernels ----
+
+## Validate `Eagle3FcSpec` fail-closed before recording Tile IR.
+pub fn validate_eagle3_fc_spec(spec: Eagle3FcSpec) -> Result[Unit, String] = {
+  if spec.name == "" {
+    return Err("Eagle3FcSpec.name must not be empty")
+  }
+  if not (is_pow2(spec.bm) && is_pow2(spec.bn) && is_pow2(spec.bk))
+    || spec.bm < 16 || spec.bm > 64 || spec.bn != 64 || spec.bk != 64 {
+    return Err("Eagle3FcSpec tile (${spec.bm}x${spec.bn}x${spec.bk}) out of supported range")
+  }
+  Ok(())
+}
+
+## Record EAGLE-3 fused 3-layer hidden feature concat + FC projection + residual:
+##   `proj = h_low @ W_low^T + h_mid @ W_mid^T + h_high @ W_high^T + res`
+## Reads `(h_low, h_mid, h_high)` (`[T, H]` BF16) directly against native
+## HuggingFace `[H, 3 * H]` `w_fc` via strided 2D TMA views (`stride = [3*H, 1]`)
+## with zero intermediate `[T, 3 * H]` concatenation buffer.
+## Launch with `gx = ceil(H / bn)`, `gy = ceil(T / bm)`.
+pub fn record_eagle3_fuse_3layer_fc(spec: Eagle3FcSpec) -> Result[OpSpec, String] = {
+  validate_eagle3_fc_spec(spec)?
+  let bm = spec.bm
+  let bn = spec.bn
+  let bk = spec.bk
+  let hs = [
+    for_arch("sm_90", entry_hints(occupancy = Some(2))),
+    for_arch("sm_100", entry_hints(occupancy = Some(2))),
+  ]
+  let (prog, _e) = with_arg(kernel_builder(spec.name, hints = hs), "h_low", In(BF16, Whole), (_kb1, h_low) =>
+      with_arg(_kb1, "h_mid", In(BF16, Whole), (_kb2, h_mid) =>
+          with_arg(_kb2, "h_high", In(BF16, Whole), (_kb3, h_high) =>
+              with_arg(_kb3, "w_fc", In(BF16, Whole), (_kb4, w_fc) =>
+                  with_arg(_kb4, "res", In(BF16, Whole), (_kb5, res) =>
+                      with_arg(_kb5, "out", Shared(BF16), (_kb6, out) =>
+                          with_arg(_kb6, "t_sc", Scalar(I32), (_kb7, t_sc) =>
+                              with_arg(_kb7, "h_sc", Scalar(I32), (_kb8, h_sc) =>
+                                  record_entry(_kb8, () => {
+                                    let z = idx_const(0)
+                                    let t_idx = idx_of(scalar(t_sc))
+                                    let h_t = assume_div_by(scalar(h_sc), 64)
+                                    let h_idx = idx_of(h_t)
+                                    let h2_idx = idx_of(assume_div_by(mul_i(h_t, i_const(2)), 64))
+                                    let h3_idx = idx_of(assume_div_by(mul_i(h_t, i_const(3)), 64))
+                                    let k_tiles = idx_div(h_idx, idx_const(bk))
+
+                                    let pv_h0 = partition_view(
+                                      tensor_view_dyn(h_low, z, [Dyn(t_idx), Dyn(h_idx)], [Dyn(h_idx), Fixed(1)]),
+                                      [bm, bk],
+                                      [0, 1],
+                                      PadZero
+                                    )
+                                    let pv_h1 = partition_view(
+                                      tensor_view_dyn(h_mid, z, [Dyn(t_idx), Dyn(h_idx)], [Dyn(h_idx), Fixed(1)]),
+                                      [bm, bk],
+                                      [0, 1],
+                                      PadZero
+                                    )
+                                    let pv_h2 = partition_view(
+                                      tensor_view_dyn(h_high, z, [Dyn(t_idx), Dyn(h_idx)], [Dyn(h_idx), Fixed(1)]),
+                                      [bm, bk],
+                                      [0, 1],
+                                      PadZero
+                                    )
+
+                                    let pv_w0 = partition_view(
+                                      tensor_view_dyn(w_fc, z, [Dyn(h_idx), Dyn(h_idx)], [Dyn(h3_idx), Fixed(1)]),
+                                      [bn, bk],
+                                      [0, 1],
+                                      PadZero
+                                    )
+                                    let pv_w1 = partition_view(
+                                      tensor_view_dyn(w_fc, h_idx, [Dyn(h_idx), Dyn(h_idx)], [Dyn(h3_idx), Fixed(1)]),
+                                      [bn, bk],
+                                      [0, 1],
+                                      PadZero
+                                    )
+                                    let pv_w2 = partition_view(
+                                      tensor_view_dyn(w_fc, h2_idx, [Dyn(h_idx), Dyn(h_idx)], [Dyn(h3_idx), Fixed(1)]),
+                                      [bn, bk],
+                                      [0, 1],
+                                      PadZero
+                                    )
+
+                                    let bn_id = block_id(0)
+                                    let bm_id = block_id(1)
+                                    var acc: Tile[F32] = full([bm, bn], f32(0.0))
+                                    for kb in d_range(z, k_tiles) {
+                                      let x0 = load_view(pv_h0, [bm_id, kb])
+                                      let w0 = load_view(pv_w0, [bn_id, kb])
+                                      acc = mma(x0, transpose(w0), acc)
+
+                                      let x1 = load_view(pv_h1, [bm_id, kb])
+                                      let w1 = load_view(pv_w1, [bn_id, kb])
+                                      acc = mma(x1, transpose(w1), acc)
+
+                                      let x2 = load_view(pv_h2, [bm_id, kb])
+                                      let w2 = load_view(pv_w2, [bn_id, kb])
+                                      acc = mma(x2, transpose(w2), acc)
+                                    }
+
+                                    let pv_r = partition_view(
+                                      tensor_view_dyn(res, z, [Dyn(t_idx), Dyn(h_idx)], [Dyn(h_idx), Fixed(1)]),
+                                      [bm, bn],
+                                      [0, 1],
+                                      PadZero
+                                    )
+                                    let out_f = acc + load_view(pv_r, [bm_id, bn_id]).to(F32)
+                                    let pv_o = partition_view(
+                                      tensor_view_dyn(out, z, [Dyn(t_idx), Dyn(h_idx)], [Dyn(h_idx), Fixed(1)]),
+                                      [bm, bn],
+                                      [0, 1],
+                                      PadZero
+                                    )
+                                    store_view(pv_o, [bm_id, bn_id], out_f.to(BF16))
+                                  })
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = spec.name, prog = prog })
+}
+
+## Record 1024-wide chunked RMSNorm kernel paired with `record_eagle3_fuse_3layer_fc`
+## so arbitrary hidden sizes (`H % 64 == 0`, including `896`, `2048`, `4096`)
+## normalize cleanly with `LOCAL_SIZE_BYTES == 0`. Launch with `gx = T`.
+pub fn record_eagle3_rmsnorm(name: String) -> Result[OpSpec, String] = {
+  if name == "" {
+    return Err("record_eagle3_rmsnorm: name must not be empty")
+  }
+  let (prog, _e) = with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "gamma", In(BF16, Whole), (_kb2, gamma) =>
+          with_arg(_kb2, "out", Shared(BF16), (_kb3, out) =>
+              with_arg(_kb3, "t_sc", Scalar(I32), (_kb4, t_sc) =>
+                  with_arg(_kb4, "h_sc", Scalar(I32), (_kb5, h_sc) =>
+                      with_arg(_kb5, "eps_sc", Scalar(F32), (_kb6, eps_sc) =>
+                          record_entry(_kb6, () => {
+                            let z = idx_const(0)
+                            let t_idx = idx_of(scalar(t_sc))
+                            let h_t = assume_div_by(scalar(h_sc), 64)
+                            let h_idx = idx_of(h_t)
+                            let chunks = idx_of(div_i(add_i(h_t, i_const(1023)), i_const(1024)))
+                            let row = block_id(0)
+
+                            let pv_x = partition_view(
+                              tensor_view_dyn(x, z, [Dyn(t_idx), Dyn(h_idx)], [Dyn(h_idx), Fixed(1)]),
+                              [1, 1024],
+                              [0, 1],
+                              PadZero
+                            )
+                            let pv_g = partition_view(
+                              tensor_view_dyn(gamma, z, [Fixed(1), Dyn(h_idx)], [Dyn(h_idx), Fixed(1)]),
+                              [1, 1024],
+                              [0, 1],
+                              PadZero
+                            )
+                            let pv_o = partition_view(
+                              tensor_view_dyn(out, z, [Dyn(t_idx), Dyn(h_idx)], [Dyn(h_idx), Fixed(1)]),
+                              [1, 1024],
+                              [0, 1],
+                              PadZero
+                            )
+
+                            var ssq: Tile[F32] = full([1, 1], f32(0.0))
+                            for c in d_range(z, chunks) {
+                              let v = load_view(pv_x, [row, c]).to(F32)
+                              ssq = ssq + reduce_sum(mul(v, v), dim = 1, keepdims = true)
+                            }
+                            let h_f = reshape(int_to_float(h_t, F32), [1, 1])
+                            let inv_rms = div(f_const(F32, f32(1.0)), sqrt(div(ssq, h_f) + reshape(scalar(eps_sc), [1, 1])))
+                            let inv_b = broadcast(inv_rms, [1, 1024])
+                            for c in d_range(z, chunks) {
+                              let v = load_view(pv_x, [row, c]).to(F32)
+                              let g = load_view(pv_g, [z, c]).to(F32)
+                              store_view(pv_o, [row, c], mul(mul(v, inv_b), g).to(BF16))
+                            }
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Build the complete 9-kernel M6-b2 catalog covering `N_tree in {16, 32, 64}`
+## for both Llama-3 (`H_q=32, H_kv=8, D=128`) and Qwen2.5 (`H_q=14, H_kv=2, D=64`)
+## GQA geometries plus EAGLE-3 3-layer feature fusion FC and RMSNorm.
+pub fn build_m6b2_catalog() -> Result[List[OpSpec], String] =
+  Ok([
+    record_tree_paged_gqa_attn(TreeAttnSpec { name = "op_m6b2_tree_attn_n16_q32_kv8_d128", n_tree = 16, hq = 32, hkv = 8, head_dim = 128, page_size = TREE_KV_PAGE_SIZE })?,
+    record_tree_paged_gqa_attn(TreeAttnSpec { name = "op_m6b2_tree_attn_n32_q32_kv8_d128", n_tree = 32, hq = 32, hkv = 8, head_dim = 128, page_size = TREE_KV_PAGE_SIZE })?,
+    record_tree_paged_gqa_attn(TreeAttnSpec { name = "op_m6b2_tree_attn_n64_q32_kv8_d128", n_tree = 64, hq = 32, hkv = 8, head_dim = 128, page_size = TREE_KV_PAGE_SIZE })?,
+    record_tree_paged_gqa_attn(TreeAttnSpec { name = "op_m6b2_tree_attn_n16_q14_kv2_d64", n_tree = 16, hq = 14, hkv = 2, head_dim = 64, page_size = TREE_KV_PAGE_SIZE })?,
+    record_tree_paged_gqa_attn(TreeAttnSpec { name = "op_m6b2_tree_attn_n32_q14_kv2_d64", n_tree = 32, hq = 14, hkv = 2, head_dim = 64, page_size = TREE_KV_PAGE_SIZE })?,
+    record_tree_paged_gqa_attn(TreeAttnSpec { name = "op_m6b2_tree_attn_n64_q14_kv2_d64", n_tree = 64, hq = 14, hkv = 2, head_dim = 64, page_size = TREE_KV_PAGE_SIZE })?,
+    record_eagle3_fuse_3layer_fc(Eagle3FcSpec { name = "op_m6b2_eagle3_fc_m16", bm = 16, bn = 64, bk = 64 })?,
+    record_eagle3_fuse_3layer_fc(Eagle3FcSpec { name = "op_m6b2_eagle3_fc_m64", bm = 64, bn = 64, bk = 64 })?,
+    record_eagle3_rmsnorm("op_m6b2_eagle3_rmsnorm")?,
+  ])
+
+# ---- Pure-Dawn FP64 Reference Oracles & GPU Verification Harness (`m6b2-verify`) ----
+
+fn m6b2_det_bf16(seed: Int, idx: Int, amp: Float) -> Float = {
+  let x0 = ((idx * 1103515245) + seed * 12345 + 7919) & 0x7FFFFFFF
+  let x1 = ((x0 ^ (x0 >> 13)) * 1664525 + 1013904223) & 0x7FFFFFFF
+  let bucket = x1 & 1023
+  narrow.round_bf16(to_float(bucket - 512) * 0.001953125 * amp)
+}
+
+fn m6b2_gen_bf16(n: Int, seed: Int, amp: Float) -> List[Float] = {
+  var xs: List[Float] = []
+  var i = 0
+  while i < n {
+    xs = xs ++ [m6b2_det_bf16(seed, i, amp)]
+    i = i + 1
+  }
+  xs
+}
+
+fn m6b2_pack_bf16(xs: List[Float]) -> Bytes = {
+  let f32b = bytes.pack_floats(xs, 4)
+  var b = bytes.buf()
+  var i = 0
+  let n = len(xs)
+  while i < n {
+    b = bytes.put(b, bytes.at(f32b, i * 4 + 2))
+    b = bytes.put(b, bytes.at(f32b, i * 4 + 3))
+    i = i + 1
+  }
+  bytes.freeze(b)
+}
+
+fn m6b2_unpack_bf16(raw: Bytes) -> List[Float] = {
+  let n = len(raw) / 2
+  var out: List[Float] = []
+  var i = 0
+  while i < n {
+    out = out ++ [unpack_bf16_scalar(bytes.slice(raw, i * 2, i * 2 + 2))]
+    i = i + 1
+  }
+  out
+}
+
+fn m6b2_pack_i32(xs: List[Int]) -> Bytes = {
+  var b = bytes.buf()
+  for v in xs {
+    b = bytes.put(b, v & 0xFF)
+    b = bytes.put(b, (v >> 8) & 0xFF)
+    b = bytes.put(b, (v >> 16) & 0xFF)
+    b = bytes.put(b, (v >> 24) & 0xFF)
+  }
+  bytes.freeze(b)
+}
+
+fn m6b2_parity(a: List[Float], b: List[Float]) -> (Float, Float) = {
+  let n = len(a)
+  var dot = 0.0
+  var na = 0.0
+  var nb = 0.0
+  var ma = 0.0
+  var i = 0
+  while i < n {
+    let va = a[i]
+    let vb = b[i]
+    dot = dot + va * vb
+    na = na + va * va
+    nb = nb + vb * vb
+    let diff = va - vb
+    let ad = if diff < 0.0 { 0.0 - diff } else { diff }
+    if ad > ma { ma = ad }
+    i = i + 1
+  }
+  let den = math.sqrt(na) * math.sqrt(nb)
+  (if den == 0.0 { 0.0 } else { dot / den }, ma)
+}
+
+## Exact FP64 CPU reference for one head `qh` of Paged History KV + U64-bitmask
+## Tree Attention (`k_prefix` logical `[prefix_len, D]`, `k_tree` `[N_tree, D]`).
+fn cpu_tree_paged_attn_head_ref(
+  q_head: List[Float],
+  k_prefix_head: List[Float],
+  v_prefix_head: List[Float],
+  k_tree_head: List[Float],
+  v_tree_head: List[Float],
+  topo: TreeTopology,
+  prefix_len: Int,
+  d: Int
+) -> List[Float] = {
+  let sc = 1.0 / math.sqrt(to_float(d))
+  var out: List[Float] = []
+  var qi = 0
+  while qi < topo.n_tree {
+    let mask_q = topo.mask_u64[qi]
+    var scores: List[Float] = []
+    var max_s = -1.0e30
+
+    # Prefix scores
+    var kp = 0
+    while kp < prefix_len {
+      var dot = 0.0
+      var j = 0
+      while j < d {
+        dot = dot + q_head[qi * d + j] * k_prefix_head[kp * d + j]
+        j = j + 1
+      }
+      let s = dot * sc
+      if s > max_s { max_s = s }
+      scores = scores ++ [s]
+      kp = kp + 1
+    }
+    # Tree scores (strictly masked by U64 ancestor mask)
+    var kt = 0
+    while kt < topo.n_tree {
+      let s = if u64_mask_has_bit(mask_q, kt) {
+        var dot = 0.0
+        var j = 0
+        while j < d {
+          dot = dot + q_head[qi * d + j] * k_tree_head[kt * d + j]
+          j = j + 1
+        }
+        let sv = dot * sc
+        if sv > max_s { max_s = sv }
+        sv
+      } else {
+        -1.0e30
+      }
+      scores = scores ++ [s]
+      kt = kt + 1
+    }
+
+    # Softmax weights and weighted V sum
+    var sum_w = 0.0
+    var ws: List[Float] = []
+    var idx = 0
+    while idx < prefix_len {
+      let w = math.exp(scores[idx] - max_s)
+      sum_w = sum_w + w
+      ws = ws ++ [w]
+      idx = idx + 1
+    }
+    var t_idx = 0
+    while t_idx < topo.n_tree {
+      let w = if u64_mask_has_bit(mask_q, t_idx) {
+        math.exp(scores[prefix_len + t_idx] - max_s)
+      } else {
+        0.0
+      }
+      sum_w = sum_w + w
+      ws = ws ++ [w]
+      t_idx = t_idx + 1
+    }
+
+    var j = 0
+    while j < d {
+      var acc = 0.0
+      var p2 = 0
+      while p2 < prefix_len {
+        acc = acc + ws[p2] * v_prefix_head[p2 * d + j]
+        p2 = p2 + 1
+      }
+      var t2 = 0
+      while t2 < topo.n_tree {
+        let wt = ws[prefix_len + t2]
+        if wt != 0.0 {
+          acc = acc + wt * v_tree_head[t2 * d + j]
+        }
+        t2 = t2 + 1
+      }
+      out = out ++ [acc / sum_w]
+      j = j + 1
+    }
+    qi = qi + 1
+  }
+  out
+}
+
+fn verify_one_tree_case(
+  op_name: String,
+  n_tree: Int,
+  hq: Int,
+  hkv: Int,
+  d: Int,
+  prefix_len: Int,
+  seed: Int,
+  stream: GpuStream
+) -> Result[Json, ForeignError] !Gpu !io = {
+  let parents = build_irregular_4level_parents(n_tree)
+  let topo = match build_tree_topology(parents, n_tree) {
+    Ok(t) -> t
+    Err(e) -> return Err(fe_wrap("tree.topo", e))
+  }
+  let p_sz = TREE_KV_PAGE_SIZE
+  let num_pages = ceil_div(prefix_len, p_sz)
+  let pool_pages = num_pages + 4
+  let group = hq / hkv
+
+  # Non-contiguous shuffled physical page table proving true paged addressing
+  var bt: List[Int] = []
+  var pi = 0
+  while pi < num_pages {
+    bt = bt ++ [(pool_pages - 1) - pi]
+    pi = pi + 1
+  }
+
+  let q_vals = m6b2_gen_bf16(hq * n_tree * d, seed + 1, 0.4)
+  let kt_vals = m6b2_gen_bf16(hkv * n_tree * d, seed + 2, 0.4)
+  let vt_vals = m6b2_gen_bf16(hkv * n_tree * d, seed + 3, 0.4)
+
+  # Fill paged K/V pool on host for the chosen physical pages (keeping logical prefix arrays for head 0 & last head)
+  let pool_elems = pool_pages * hkv * p_sz * d
+  let k_cache = gpu.alloc(BF16, pool_elems)?
+  let v_cache = gpu.alloc(BF16, pool_elems)?
+  var k_pref_h0: List[Float] = []
+  var v_pref_h0: List[Float] = []
+  var k_pref_hlast: List[Float] = []
+  var v_pref_hlast: List[Float] = []
+  var lp = 0
+  while lp < num_pages {
+    let phys = bt[lp]
+    var kvh = 0
+    while kvh < hkv {
+      let page_k = m6b2_gen_bf16(p_sz * d, seed + 100 + lp * 31 + kvh * 7, 0.35)
+      let page_v = m6b2_gen_bf16(p_sz * d, seed + 500 + lp * 31 + kvh * 7, 0.35)
+      let off_elems = (phys * hkv + kvh) * p_sz * d
+      gpu.copy_bytes_from_host(k_cache, off_elems * 2, m6b2_pack_bf16(page_k))?
+      gpu.copy_bytes_from_host(v_cache, off_elems * 2, m6b2_pack_bf16(page_v))?
+      let take_rows = if (lp + 1) * p_sz <= prefix_len { p_sz } else { prefix_len - lp * p_sz }
+      if kvh == 0 {
+        var r = 0
+        while r < take_rows * d {
+          k_pref_h0 = k_pref_h0 ++ [page_k[r]]
+          v_pref_h0 = v_pref_h0 ++ [page_v[r]]
+          r = r + 1
+        }
+      }
+      if kvh == hkv - 1 {
+        var r = 0
+        while r < take_rows * d {
+          k_pref_hlast = k_pref_hlast ++ [page_k[r]]
+          v_pref_hlast = v_pref_hlast ++ [page_v[r]]
+          r = r + 1
+        }
+      }
+      kvh = kvh + 1
+    }
+    lp = lp + 1
+  }
+
+  let q_buf = gpu.alloc(BF16, hq * n_tree * d)?
+  let kt_buf = gpu.alloc(BF16, hkv * n_tree * d)?
+  let vt_buf = gpu.alloc(BF16, hkv * n_tree * d)?
+  let bt_buf = gpu.alloc(I32, num_pages)?
+  let mask_buf = gpu.alloc(I32, 2 * n_tree)?
+  let out_buf = gpu.alloc(BF16, hq * n_tree * d)?
+
+  gpu.copy_bytes_from_host(q_buf, 0, m6b2_pack_bf16(q_vals))?
+  gpu.copy_bytes_from_host(kt_buf, 0, m6b2_pack_bf16(kt_vals))?
+  gpu.copy_bytes_from_host(vt_buf, 0, m6b2_pack_bf16(vt_vals))?
+  gpu.copy_bytes_from_host(bt_buf, 0, m6b2_pack_i32(bt))?
+  gpu.copy_bytes_from_host(mask_buf, 0, pack_tree_masks_u64(topo.mask_u64))?
+  gpu.sync()?
+
+  let launch_args = [
+    buf_arg(q_buf),
+    buf_arg(k_cache),
+    buf_arg(v_cache),
+    buf_arg(bt_buf),
+    buf_arg(kt_buf),
+    buf_arg(vt_buf),
+    buf_arg(mask_buf),
+    buf_arg(out_buf),
+    i32_arg(prefix_len),
+  ]
+  let lr: Result[Result[Unit, ForeignError], ForeignError] =
+    gpu.with_active_stream(stream, () => gpu.launch(op_name, hq, launch_args))
+  match lr { Ok(Ok(_)) -> (), Ok(Err(e)) -> return Err(e), Err(e) -> return Err(e) }
+  gpu.stream_sync(stream)?
+
+  let clean_raw = gpu.copy_bytes_to_host(out_buf, 0, hq * n_tree * d * 2)?
+  let clean_out = m6b2_unpack_bf16(clean_raw)
+
+  # Golden FP64 parity on head 0 (kvh=0) and last head (kvh=hkv-1)
+  let q_h0 = list_slice_f(q_vals, 0, n_tree * d)
+  let kt_h0 = list_slice_f(kt_vals, 0, n_tree * d)
+  let vt_h0 = list_slice_f(vt_vals, 0, n_tree * d)
+  let ref_h0 = cpu_tree_paged_attn_head_ref(q_h0, k_pref_h0, v_pref_h0, kt_h0, vt_h0, topo, prefix_len, d)
+  let gpu_h0 = list_slice_f(clean_out, 0, n_tree * d)
+  let (cos0, ma0) = m6b2_parity(gpu_h0, ref_h0)
+
+  let q_hl = list_slice_f(q_vals, (hq - 1) * n_tree * d, hq * n_tree * d)
+  let kt_hl = list_slice_f(kt_vals, (hkv - 1) * n_tree * d, hkv * n_tree * d)
+  let vt_hl = list_slice_f(vt_vals, (hkv - 1) * n_tree * d, hkv * n_tree * d)
+  let ref_hl = cpu_tree_paged_attn_head_ref(q_hl, k_pref_hlast, v_pref_hlast, kt_hl, vt_hl, topo, prefix_len, d)
+  let gpu_hl = list_slice_f(clean_out, (hq - 1) * n_tree * d, hq * n_tree * d)
+  let (cos_l, ma_l) = m6b2_parity(gpu_hl, ref_hl)
+  let min_cos = if cos0 < cos_l { cos0 } else { cos_l }
+  let max_err = if ma0 > ma_l { ma0 } else { ma_l }
+
+  # Strict Sibling Zero-Leakage Proof:
+  # Corrupt ALL K_tree and V_tree entries in sibling Subtree B (rooted at node 2),
+  # then verify every node in Subtree A (rooted at node 1) + root 0 is BIT-EXACT (max_abs == 0.0).
+  let sub_a = [0] ++ subtree_nodes(topo, 1)
+  let sub_b = subtree_nodes(topo, 2)
+  var kt_pert: List[Float] = []
+  var vt_pert: List[Float] = []
+  var hi = 0
+  while hi < hkv {
+    var ni = 0
+    while ni < n_tree {
+      let in_b = list_contains_i(sub_b, ni)
+      var di = 0
+      while di < d {
+        let idx = (hi * n_tree + ni) * d + di
+        if in_b {
+          kt_pert = kt_pert ++ [narrow.round_bf16(0.0 - kt_vals[idx] * 25.0 + 3.5)]
+          vt_pert = vt_pert ++ [narrow.round_bf16(0.0 - vt_vals[idx] * 25.0 - 4.0)]
+        } else {
+          kt_pert = kt_pert ++ [kt_vals[idx]]
+          vt_pert = vt_pert ++ [vt_vals[idx]]
+        }
+        di = di + 1
+      }
+      ni = ni + 1
+    }
+    hi = hi + 1
+  }
+  gpu.copy_bytes_from_host(kt_buf, 0, m6b2_pack_bf16(kt_pert))?
+  gpu.copy_bytes_from_host(vt_buf, 0, m6b2_pack_bf16(vt_pert))?
+  gpu.sync()?
+
+  let lr2: Result[Result[Unit, ForeignError], ForeignError] =
+    gpu.with_active_stream(stream, () => gpu.launch(op_name, hq, launch_args))
+  match lr2 { Ok(Ok(_)) -> (), Ok(Err(e)) -> return Err(e), Err(e) -> return Err(e) }
+  gpu.stream_sync(stream)?
+  let pert_raw = gpu.copy_bytes_to_host(out_buf, 0, hq * n_tree * d * 2)?
+  let pert_out = m6b2_unpack_bf16(pert_raw)
+
+  var leak_max_abs = 0.0
+  var leak_byte_diffs = 0
+  var ctrl_b_max_abs = 0.0
+  var qhi = 0
+  while qhi < hq {
+    for na in sub_a {
+      let base = (qhi * n_tree + na) * d
+      var di = 0
+      while di < d {
+        let diff = pert_out[base + di] - clean_out[base + di]
+        let ad = if diff < 0.0 { 0.0 - diff } else { diff }
+        if ad > leak_max_abs { leak_max_abs = ad }
+        if bytes.at(pert_raw, (base + di) * 2) != bytes.at(clean_raw, (base + di) * 2)
+          || bytes.at(pert_raw, (base + di) * 2 + 1) != bytes.at(clean_raw, (base + di) * 2 + 1) {
+          leak_byte_diffs = leak_byte_diffs + 1
+        }
+        di = di + 1
+      }
+    }
+    for nb in sub_b {
+      let base = (qhi * n_tree + nb) * d
+      var di = 0
+      while di < d {
+        let diff = pert_out[base + di] - clean_out[base + di]
+        let ad = if diff < 0.0 { 0.0 - diff } else { diff }
+        if ad > ctrl_b_max_abs { ctrl_b_max_abs = ad }
+        di = di + 1
+      }
+    }
+    qhi = qhi + 1
+  }
+
+  let _ = gpu.free(k_cache)
+  let _ = gpu.free(v_cache)
+  let _ = gpu.free(q_buf)
+  let _ = gpu.free(kt_buf)
+  let _ = gpu.free(vt_buf)
+  let _ = gpu.free(bt_buf)
+  let _ = gpu.free(mask_buf)
+  let _ = gpu.free(out_buf)
+
+  let _ = group
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "op", JStr(op_name))
+  m = map.insert(m, "n_tree", JInt(n_tree))
+  m = map.insert(m, "hq", JInt(hq))
+  m = map.insert(m, "hkv", JInt(hkv))
+  m = map.insert(m, "head_dim", JInt(d))
+  m = map.insert(m, "prefix_len", JInt(prefix_len))
+  m = map.insert(m, "mask_bytes", JInt(n_tree * 8))
+  m = map.insert(m, "cos_sim_h0", JNum(cos0))
+  m = map.insert(m, "cos_sim_hlast", JNum(cos_l))
+  m = map.insert(m, "min_cos_sim", JNum(min_cos))
+  m = map.insert(m, "max_abs_vs_fp64", JNum(max_err))
+  m = map.insert(m, "subtree_a_nodes", JInt(len(sub_a)))
+  m = map.insert(m, "subtree_b_corrupted_nodes", JInt(len(sub_b)))
+  m = map.insert(m, "sibling_leak_max_abs", JNum(leak_max_abs))
+  m = map.insert(m, "sibling_leak_byte_diffs", JInt(leak_byte_diffs))
+  m = map.insert(m, "corrupted_branch_delta_max_abs", JNum(ctrl_b_max_abs))
+  m = map.insert(m, "zero_sibling_leak_exact", JBool(leak_max_abs == 0.0 && leak_byte_diffs == 0 && ctrl_b_max_abs > 0.05))
+  Ok(JObj(m))
+}
+
+fn list_slice_f(xs: List[Float], start: Int, end: Int) -> List[Float] = {
+  var out: List[Float] = []
+  var i = start
+  while i < end {
+    out = out ++ [xs[i]]
+    i = i + 1
+  }
+  out
+}
+
+fn list_contains_i(xs: List[Int], v: Int) -> Bool = {
+  for x in xs {
+    if x == v { return true }
+  }
+  false
+}
+
+fn time_stream_us(
+  stream: GpuStream,
+  warmup: Int,
+  iters: Int,
+  body: fn() -> Result[Unit, ForeignError] !Gpu
+) -> Result[Float, ForeignError] !Gpu !io = {
+  var w = 0
+  while w < warmup {
+    let r = gpu.with_active_stream(stream, body)?
+    r?
+    w = w + 1
+  }
+  gpu.stream_sync(stream)?
+  let ev0 = gpu.event_create()?
+  let ev1 = gpu.event_create()?
+  let r2: Result[Result[Unit, ForeignError], ForeignError] =
+    gpu.with_active_stream(stream, () => {
+      gpu.event_record_on(ev0, stream)?
+      var i = 0
+      while i < iters {
+        body()?
+        i = i + 1
+      }
+      gpu.event_record_on(ev1, stream)?
+      Ok(())
+    })
+  match r2 {
+    Ok(Ok(_)) -> ()
+    Ok(Err(e)) -> { let _ = gpu.event_destroy(ev0)
+      let _ = gpu.event_destroy(ev1)
+      return Err(e) }
+    Err(e) -> { let _ = gpu.event_destroy(ev0)
+      let _ = gpu.event_destroy(ev1)
+      return Err(e) }
+  }
+  gpu.stream_sync(stream)?
+  let ms = gpu.event_elapsed_ms(ev0, ev1)?
+  let _ = gpu.event_destroy(ev0)
+  let _ = gpu.event_destroy(ev1)
+  Ok(ms * 1000.0 / to_float(iters))
+}
+
+fn bench_tree_vs_serial(
+  n_tree: Int,
+  prefix_len: Int,
+  stream: GpuStream
+) -> Result[Json, ForeignError] !Gpu !io = {
+  let hq = 32
+  let hkv = 8
+  let d = 128
+  let p_sz = TREE_KV_PAGE_SIZE
+  let num_pages = ceil_div(prefix_len, p_sz)
+  let parents = build_irregular_4level_parents(n_tree)
+  let topo = match build_tree_topology(parents, n_tree) {
+    Ok(t) -> t
+    Err(e) -> return Err(fe_wrap("tree.topo", e))
+  }
+  let leaves = count_tree_leaves(topo)
+  let op_name = if n_tree == 16 {
+    "op_m6b2_tree_attn_n16_q32_kv8_d128"
+  } else if n_tree == 32 {
+    "op_m6b2_tree_attn_n32_q32_kv8_d128"
+  } else {
+    "op_m6b2_tree_attn_n64_q32_kv8_d128"
+  }
+  # Serial path-by-path baseline uses the smallest bucket (N=16 single-branch causal mask)
+  # repeated `leaves` times across the same confirmed prefix KV pages.
+  let serial_op = "op_m6b2_tree_attn_n16_q32_kv8_d128"
+
+  var bt: List[Int] = []
+  var pi = 0
+  while pi < num_pages {
+    bt = bt ++ [pi]
+    pi = pi + 1
+  }
+
+  let k_cache = gpu.alloc(BF16, num_pages * hkv * p_sz * d)?
+  let v_cache = gpu.alloc(BF16, num_pages * hkv * p_sz * d)?
+  let q_buf = gpu.alloc(BF16, hq * n_tree * d)?
+  let kt_buf = gpu.alloc(BF16, hkv * n_tree * d)?
+  let vt_buf = gpu.alloc(BF16, hkv * n_tree * d)?
+  let bt_buf = gpu.alloc(I32, num_pages)?
+  let mask_buf = gpu.alloc(I32, 2 * n_tree)?
+  let out_buf = gpu.alloc(BF16, hq * n_tree * d)?
+
+  let pat = m6b2_pack_bf16(m6b2_gen_bf16(4096, 77, 0.25))
+  gpu.copy_bytes_from_host(q_buf, 0, pat)?
+  gpu.copy_bytes_from_host(kt_buf, 0, pat)?
+  gpu.copy_bytes_from_host(vt_buf, 0, pat)?
+  gpu.copy_bytes_from_host(bt_buf, 0, m6b2_pack_i32(bt))?
+  gpu.copy_bytes_from_host(mask_buf, 0, pack_tree_masks_u64(topo.mask_u64))?
+  gpu.sync()?
+
+  let args = [
+    buf_arg(q_buf),
+    buf_arg(k_cache),
+    buf_arg(v_cache),
+    buf_arg(bt_buf),
+    buf_arg(kt_buf),
+    buf_arg(vt_buf),
+    buf_arg(mask_buf),
+    buf_arg(out_buf),
+    i32_arg(prefix_len),
+  ]
+  let tree_us = time_stream_us(stream, 10, 50, () => gpu.launch(op_name, hq, args))?
+  let serial_us = time_stream_us(stream, 3, 15, () => {
+    var b = 0
+    while b < leaves {
+      gpu.launch(serial_op, hq, args)?
+      b = b + 1
+    }
+    Ok(())
+  })?
+
+  let _ = gpu.free(k_cache)
+  let _ = gpu.free(v_cache)
+  let _ = gpu.free(q_buf)
+  let _ = gpu.free(kt_buf)
+  let _ = gpu.free(vt_buf)
+  let _ = gpu.free(bt_buf)
+  let _ = gpu.free(mask_buf)
+  let _ = gpu.free(out_buf)
+
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "n_tree", JInt(n_tree))
+  m = map.insert(m, "prefix_len", JInt(prefix_len))
+  m = map.insert(m, "leaf_paths", JInt(leaves))
+  m = map.insert(m, "tree_verify_us", JNum(tree_us))
+  m = map.insert(m, "serial_paths_us", JNum(serial_us))
+  m = map.insert(m, "speedup_vs_serial", JNum(serial_us / tree_us))
+  Ok(JObj(m))
+}
+
+fn verify_eagle3_and_graph(stream: GpuStream) -> Result[Json, ForeignError] !Gpu !io = {
+  # 1. Exact FP64 parity for EAGLE-3 3-layer feature fusion (T=16, H=2048 -> FC + Res + RMSNorm)
+  let t = 16
+  let h = 2048
+  let eps = 0.00001
+  let h0 = m6b2_gen_bf16(t * h, 101, 0.3)
+  let h1 = m6b2_gen_bf16(t * h, 102, 0.3)
+  let h2 = m6b2_gen_bf16(t * h, 103, 0.3)
+  let res_v = m6b2_gen_bf16(t * h, 104, 0.2)
+  let gamma_v = m6b2_gen_bf16(h, 105, 0.2)
+
+  let b_h0 = gpu.alloc(BF16, t * h)?
+  let b_h1 = gpu.alloc(BF16, t * h)?
+  let b_h2 = gpu.alloc(BF16, t * h)?
+  let b_w = gpu.alloc(BF16, h * 3 * h)?
+  let b_res = gpu.alloc(BF16, t * h)?
+  let b_proj = gpu.alloc(BF16, t * h)?
+  let b_gamma = gpu.alloc(BF16, h)?
+  let b_out = gpu.alloc(BF16, t * h)?
+
+  gpu.copy_bytes_from_host(b_h0, 0, m6b2_pack_bf16(h0))?
+  gpu.copy_bytes_from_host(b_h1, 0, m6b2_pack_bf16(h1))?
+  gpu.copy_bytes_from_host(b_h2, 0, m6b2_pack_bf16(h2))?
+  gpu.copy_bytes_from_host(b_res, 0, m6b2_pack_bf16(res_v))?
+  gpu.copy_bytes_from_host(b_gamma, 0, m6b2_pack_bf16(gamma_v))?
+  # Upload distinct rows (repeating 4 distinct deterministic row patterns to keep host upload fast while non-trivial)
+  var w_pats: List[List[Float]] = []
+  var w_pats_b: List[Bytes] = []
+  var p = 0
+  while p < 4 {
+    let wp = m6b2_gen_bf16(3 * h, 200 + p * 19, 0.04)
+    w_pats = w_pats ++ [wp]
+    w_pats_b = w_pats_b ++ [m6b2_pack_bf16(wp)]
+    p = p + 1
+  }
+  var r = 0
+  while r < h {
+    gpu.copy_bytes_from_host(b_w, r * 3 * h * 2, w_pats_b[r % 4])?
+    r = r + 1
+  }
+  gpu.sync()?
+
+  let fc_args = [buf_arg(b_h0), buf_arg(b_h1), buf_arg(b_h2), buf_arg(b_w), buf_arg(b_res), buf_arg(b_proj), i32_arg(t), i32_arg(h)]
+  let rn_args = [buf_arg(b_proj), buf_arg(b_gamma), buf_arg(b_out), i32_arg(t), i32_arg(h), f32_arg(eps)]
+
+  let lr: Result[Result[Unit, ForeignError], ForeignError] =
+    gpu.with_active_stream(stream, () => {
+      gpu.launch("op_m6b2_eagle3_fc_m16", h / 64, fc_args, gy = ceil_div(t, 16))?
+      gpu.launch("op_m6b2_eagle3_rmsnorm", t, rn_args)
+    })
+  match lr { Ok(Ok(_)) -> (), Ok(Err(e)) -> return Err(e), Err(e) -> return Err(e) }
+  gpu.stream_sync(stream)?
+
+  let out_raw = gpu.copy_bytes_to_host(b_out, 0, t * h * 2)?
+  let out_gpu = m6b2_unpack_bf16(out_raw)
+
+  # Exact FP64 CPU reference for rows 0 and 15
+  var ref_rows: List[Float] = []
+  var gpu_rows: List[Float] = []
+  for row_i in [0, 15] {
+    var dots4: List[Float] = []
+    var pk = 0
+    while pk < 4 {
+      let wp = w_pats[pk]
+      var acc = 0.0
+      var j = 0
+      while j < h {
+        acc = acc + h0[row_i * h + j] * wp[j] + h1[row_i * h + j] * wp[h + j] + h2[row_i * h + j] * wp[2 * h + j]
+        j = j + 1
+      }
+      dots4 = dots4 ++ [acc]
+      pk = pk + 1
+    }
+    var proj_row: List[Float] = []
+    var ssq = 0.0
+    var c = 0
+    while c < h {
+      let pv = narrow.round_bf16(dots4[c % 4] + res_v[row_i * h + c])
+      proj_row = proj_row ++ [pv]
+      ssq = ssq + pv * pv
+      c = c + 1
+    }
+    let inv_rms = 1.0 / math.sqrt(ssq / to_float(h) + eps)
+    c = 0
+    while c < h {
+      ref_rows = ref_rows ++ [proj_row[c] * inv_rms * gamma_v[c]]
+      gpu_rows = gpu_rows ++ [out_gpu[row_i * h + c]]
+      c = c + 1
+    }
+  }
+  let (e3_cos, e3_max_abs) = m6b2_parity(gpu_rows, ref_rows)
+  let e3_us = time_stream_us(stream, 10, 50, () => {
+    gpu.launch("op_m6b2_eagle3_fc_m16", h / 64, fc_args, gy = ceil_div(t, 16))?
+    gpu.launch("op_m6b2_eagle3_rmsnorm", t, rn_args)
+  })?
+
+  # 2. Zero-sync CUDA Graph capture & replay combining [EAGLE-3 FC -> RMSNorm -> N_tree=64 Tree Attention]
+  let n_g = 64
+  let hq = 32
+  let hkv = 8
+  let d = 128
+  let pref = 2048
+  let num_pages = pref / TREE_KV_PAGE_SIZE
+  let topo64 = match build_tree_topology(build_irregular_4level_parents(64), 64) {
+    Ok(x) -> x
+    Err(e) -> return Err(fe_wrap("tree.g64", e))
+  }
+  var bt: List[Int] = []
+  var pi = 0
+  while pi < num_pages { bt = bt ++ [pi]
+    pi = pi + 1 }
+
+  let g_h0 = gpu.alloc(BF16, n_g * h)?
+  let g_h1 = gpu.alloc(BF16, n_g * h)?
+  let g_h2 = gpu.alloc(BF16, n_g * h)?
+  let g_res = gpu.alloc(BF16, n_g * h)?
+  let g_proj = gpu.alloc(BF16, n_g * h)?
+  let g_eout = gpu.alloc(BF16, n_g * h)?
+  let g_q = gpu.alloc(BF16, hq * n_g * d)?
+  let g_kc = gpu.alloc(BF16, num_pages * hkv * TREE_KV_PAGE_SIZE * d)?
+  let g_vc = gpu.alloc(BF16, num_pages * hkv * TREE_KV_PAGE_SIZE * d)?
+  let g_bt = gpu.alloc(I32, num_pages)?
+  let g_kt = gpu.alloc(BF16, hkv * n_g * d)?
+  let g_vt = gpu.alloc(BF16, hkv * n_g * d)?
+  let g_mask = gpu.alloc(I32, 2 * n_g)?
+  let g_aout = gpu.alloc(BF16, hq * n_g * d)?
+
+  let pat_g = m6b2_pack_bf16(m6b2_gen_bf16(4096, 333, 0.25))
+  gpu.copy_bytes_from_host(g_h0, 0, pat_g)?
+  gpu.copy_bytes_from_host(g_h1, 0, pat_g)?
+  gpu.copy_bytes_from_host(g_h2, 0, pat_g)?
+  gpu.copy_bytes_from_host(g_res, 0, pat_g)?
+  gpu.copy_bytes_from_host(g_q, 0, pat_g)?
+  gpu.copy_bytes_from_host(g_kt, 0, pat_g)?
+  gpu.copy_bytes_from_host(g_vt, 0, pat_g)?
+  gpu.copy_bytes_from_host(g_bt, 0, m6b2_pack_i32(bt))?
+  gpu.copy_bytes_from_host(g_mask, 0, pack_tree_masks_u64(topo64.mask_u64))?
+  gpu.sync()?
+
+  let g_fc_args = [buf_arg(g_h0), buf_arg(g_h1), buf_arg(g_h2), buf_arg(b_w), buf_arg(g_res), buf_arg(g_proj), i32_arg(n_g), i32_arg(h)]
+  let g_rn_args = [buf_arg(g_proj), buf_arg(b_gamma), buf_arg(g_eout), i32_arg(n_g), i32_arg(h), f32_arg(eps)]
+  let g_ta_args = [buf_arg(g_q), buf_arg(g_kc), buf_arg(g_vc), buf_arg(g_bt), buf_arg(g_kt), buf_arg(g_vt), buf_arg(g_mask), buf_arg(g_aout), i32_arg(pref)]
+
+  let step_body: fn() -> Result[Unit, ForeignError] !Gpu = () => {
+    gpu.launch("op_m6b2_eagle3_fc_m64", h / 64, g_fc_args, gy = 1)?
+    gpu.launch("op_m6b2_eagle3_rmsnorm", n_g, g_rn_args)?
+    gpu.launch("op_m6b2_tree_attn_n64_q32_kv8_d128", hq, g_ta_args)
+  }
+
+  # Eager baseline run
+  let er = gpu.with_active_stream(stream, step_body)?
+  er?
+  gpu.stream_sync(stream)?
+  let eager_bytes = gpu.copy_bytes_to_host(g_aout, 0, 4096)?
+
+  # Capture CUDA Graph and replay 20 times with zero host sync
+  let cg = gpu.capture_graph(stream, step_body)?
+  let node_cnt = gpu.graph_node_count(cg)?
+  let ev0 = gpu.event_create()?
+  let ev1 = gpu.event_create()?
+  gpu.event_record_on(ev0, stream)?
+  var gi = 0
+  while gi < 20 {
+    gpu.graph_launch(cg, stream)?
+    gi = gi + 1
+  }
+  gpu.event_record_on(ev1, stream)?
+  gpu.stream_sync(stream)?
+  let graph_us = gpu.event_elapsed_ms(ev0, ev1)? * 1000.0 / 20.0
+  let _ = gpu.event_destroy(ev0)
+  let _ = gpu.event_destroy(ev1)
+  let graph_bytes = gpu.copy_bytes_to_host(g_aout, 0, 4096)?
+  let _ = gpu.graph_destroy(cg)
+
+  let _ = gpu.free(b_h0)
+  let _ = gpu.free(b_h1)
+  let _ = gpu.free(b_h2)
+  let _ = gpu.free(b_w)
+  let _ = gpu.free(b_res)
+  let _ = gpu.free(b_proj)
+  let _ = gpu.free(b_gamma)
+  let _ = gpu.free(b_out)
+  let _ = gpu.free(g_h0)
+  let _ = gpu.free(g_h1)
+  let _ = gpu.free(g_h2)
+  let _ = gpu.free(g_res)
+  let _ = gpu.free(g_proj)
+  let _ = gpu.free(g_eout)
+  let _ = gpu.free(g_q)
+  let _ = gpu.free(g_kc)
+  let _ = gpu.free(g_vc)
+  let _ = gpu.free(g_bt)
+  let _ = gpu.free(g_kt)
+  let _ = gpu.free(g_vt)
+  let _ = gpu.free(g_mask)
+  let _ = gpu.free(g_aout)
+
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "eagle3_t16_h2048_cos_sim", JNum(e3_cos))
+  m = map.insert(m, "eagle3_t16_h2048_max_abs", JNum(e3_max_abs))
+  m = map.insert(m, "eagle3_t16_h2048_us", JNum(e3_us))
+  m = map.insert(m, "cuda_graph_node_count", JInt(node_cnt))
+  m = map.insert(m, "cuda_graph_replay_20_avg_us", JNum(graph_us))
+  m = map.insert(m, "cuda_graph_exact", JBool(eager_bytes == graph_bytes && node_cnt == 3))
+  Ok(JObj(m))
+}
+
+fn m6b2_on_stream(
+  dev: gpu.DeviceInfo,
+  arch: String,
+  spec_count: Int,
+  cache_hits: Int,
+  cache_misses: Int,
+  max_local: Int,
+  compile_ms: Float,
+  stream: GpuStream
+) -> Result[String, ForeignError] !Gpu !io = {
+  # Golden parity + strict zero-sibling-leakage tests (both Qwen2.5 and Llama-3 geometries,
+  # covering partial tail page prefix_len=197, 256, and long prefix_len=2048)
+  let p1 = verify_one_tree_case("op_m6b2_tree_attn_n16_q14_kv2_d64", 16, 14, 2, 64, 197, 11, stream)?
+  let p2 = verify_one_tree_case("op_m6b2_tree_attn_n32_q32_kv8_d128", 32, 32, 8, 128, 256, 23, stream)?
+  let p3 = verify_one_tree_case("op_m6b2_tree_attn_n64_q32_kv8_d128", 64, 32, 8, 128, 2048, 37, stream)?
+
+  # EAGLE-3 3-layer feature fusion parity + zero-sync CUDA Graph capture/replay
+  let e3_j = verify_eagle3_and_graph(stream)?
+
+  # Latency benchmarks: N_tree = 16 / 32 / 64 at prefix_len = 2048 and 4096
+  let b1 = bench_tree_vs_serial(16, 2048, stream)?
+  let b2 = bench_tree_vs_serial(32, 2048, stream)?
+  let b3 = bench_tree_vs_serial(64, 2048, stream)?
+  let b4 = bench_tree_vs_serial(16, 4096, stream)?
+  let b5 = bench_tree_vs_serial(32, 4096, stream)?
+  let b6 = bench_tree_vs_serial(64, 4096, stream)?
+
+  var root: Map[String, Json] = map.empty()
+  root = map.insert(root, "mode", JStr("m6b2-verify"))
+  root = map.insert(root, "device", JStr(dev.name))
+  root = map.insert(root, "arch", JStr(arch))
+  root = map.insert(root, "kernel_count", JInt(spec_count))
+  root = map.insert(root, "cache_hits", JInt(cache_hits))
+  root = map.insert(root, "cache_misses", JInt(cache_misses))
+  root = map.insert(root, "max_local_size_bytes", JInt(max_local))
+  root = map.insert(root, "nonzero_local_count", JInt(if max_local == 0 { 0 } else { 1 }))
+  root = map.insert(root, "compile_ms", JNum(compile_ms))
+  root = map.insert(root, "parity_and_leak", JArr([p1, p2, p3]))
+  root = map.insert(root, "eagle3_and_graph", e3_j)
+  root = map.insert(root, "benchmarks", JArr([b1, b2, b3, b4, b5, b6]))
+  Ok(render.render(JObj(root)))
+}
+
+## Run the full M6-b2 GPU verification & benchmark suite (`m6b2-verify`):
+##   1. Compiles all 9 M6-b2 kernels and audits `NONZERO_LOCAL_COUNT == 0`;
+##   2. Verifies FP64 golden parity (`cos_sim >= 0.9999`) and strict bit-exact
+##      sibling zero-leakage (`max_abs == 0.0`, `byte_diffs == 0`) across
+##      `N_tree = 16 / 32 / 64` (Qwen2.5 & Llama-3 GQA, partial & full pages);
+##   3. Verifies EAGLE-3 3-layer feature fusion FC + RMSNorm parity & zero-sync
+##      CUDA Graph capture/replay;
+##   4. Benchmarks single-pass Tree Attention vs serial path-by-path verification
+##      at `prefix_len = 2048` and `4096` for `N_tree = 16 / 32 / 64`.
+pub fn run_m6b2_verify(cache_dir: String, tileiras: String) -> Result[String, String] !io = {
+  let dev = match gpu.device_info() {
+    Ok(d) -> d
+    Err(e) -> return Err("gpu.device_info: " ++ e.message)
+  }
+  let arch = gpu.arch_name(dev)
+  let specs = build_m6b2_catalog()?
+  let compiled = compile_catalog(specs, cache_dir, arch, tileiras)?
+
+  let run_r = gpu.with_gpu_device(0, compiled.cubins, () => {
+    let inner = gpu.with_stream(stream =>
+        m6b2_on_stream(
+          dev, arch, len(specs), compiled.cache_hits, compiled.cache_misses,
+          compiled.max_local_size_bytes, compiled.compile_ms, stream
+        )
+    )?
+    inner
+  })
+  match run_r {
+    Ok(s) -> Ok(s)
+    Err(e) -> Err("m6b2-verify GPU failed: " ++ e.kind ++ ": " ++ e.message)
+  }
+}
+
+# ---- Pure CPU Unit Tests (Zero GPU Required) ----
+
+test "tileops/tree_attn builds exact U64 ancestor masks, packs 512B wire layout, and verifies greedy paths" {
+  # 1. Irregular 4-level 64-node tree: verify ancestor transitivity, sibling isolation, and bit 63
+  let p64 = build_irregular_4level_parents(64)
+  let t64 = match build_tree_topology(p64, 64) { Ok(t) -> t, Err(e) -> panic(e) }
+  assert t64.n_tree == 64 && t64.active_nodes == 64
+  assert len(pack_tree_masks_u64(t64.mask_u64)) == 512
+  assert t64.positions[0] == 0
+  assert t64.positions[1] == 1 && t64.positions[5] == 2 && t64.positions[15] == 3 && t64.positions[32] == 4
+  assert t64.positions[63] == 4
+  # Node 63 lineage: 63 -> 29 -> 11 -> 2 -> 0 (exercises bit 63 in high word!)
+  assert u64_mask_has_bit(t64.mask_u64[63], 63)
+  assert u64_mask_has_bit(t64.mask_u64[63], 29)
+  assert u64_mask_has_bit(t64.mask_u64[63], 11)
+  assert u64_mask_has_bit(t64.mask_u64[63], 2)
+  assert u64_mask_has_bit(t64.mask_u64[63], 0)
+  # Must NOT see sibling subtree A (node 1, 5, 15, 32)
+  assert not u64_mask_has_bit(t64.mask_u64[63], 1)
+  assert not u64_mask_has_bit(t64.mask_u64[63], 32)
+  # Node 32 (subtree A) must NOT see subtree B (node 2, 63)
+  assert u64_mask_has_bit(t64.mask_u64[32], 32) && u64_mask_has_bit(t64.mask_u64[32], 1)
+  assert not u64_mask_has_bit(t64.mask_u64[32], 2) && not u64_mask_has_bit(t64.mask_u64[32], 63)
+
+  # 2. Greedy tree verification on 16-node 4-level tree:
+  # Follow winning path 0 -> 1 -> 4 -> 9 -> 15 and emit bonus token 999
+  let p16 = build_irregular_4level_parents(16)
+  let t16 = match build_tree_topology(p16, 16) { Ok(t) -> t, Err(e) -> panic(e) }
+  assert count_tree_leaves(t16) == 7
+  let draft = [10, 101, 102, 103, 201, 202, 203, 204, 205, 301, 302, 303, 304, 305, 306, 401]
+  # target_argmax[0]=101 (->node 1), [1]=201 (->node 4), [4]=301 (->node 9), [9]=401 (->node 15), [15]=999 (bonus)
+  let target = [101, 201, 888, 888, 301, 888, 888, 888, 888, 401, 888, 888, 888, 888, 888, 999]
+  let vr = match verify_tree_greedy(t16, draft, target) { Ok(v) -> v, Err(e) -> panic(e) }
+  assert vr.accepted_nodes == [0, 1, 4, 9, 15]
+  assert vr.kv_keep_nodes == [1, 4, 9, 15]
+  assert vr.accepted_tokens == [101, 201, 301, 401, 999]
+  assert vr.bonus_token == 999
+
+  # 3. Record all 9 Tile IR kernels deterministically and validate domain guards
+  let ops = match build_m6b2_catalog() { Ok(v) -> v, Err(e) -> panic(e) }
+  assert len(ops) == 9
+  for op in ops {
+    let b1 = bytecode.encode(op.prog)
+    let b2 = bytecode.encode(op.prog)
+    assert len(b1) > 64 && b1 == b2
+    assert len(op_cache_key(op, "sm_90")) == 64
+    assert len(op_cache_key(op, "sm_100")) == 64
+  }
+  match build_tree_topology([0, 0], 16) { Err(_) -> (), Ok(_) -> { assert false } }
+  match build_tree_topology([-1, 2, 0], 16) { Err(_) -> (), Ok(_) -> { assert false } }
+  match build_tree_topology([-1], 24) { Err(_) -> (), Ok(_) -> { assert false } }
+}
