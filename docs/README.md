@@ -32,6 +32,8 @@ prints how many there are on every run.
 
 | [derive-product-design.md](derive-product-design.md) | current | 领域中立结构化积协议 `derive Product`（prelude `HNil`/`HCons`/`Product`）与放宽条件 `impl` 关联类型投影及终止性守卫。 |
 
+| [fn-product-design.md](fn-product-design.md) | current | 通用函数积协议 `FnProduct[F]`、方括号内关联类型 trait 约束与链式投影（`[F: FnProduct, F.Args: Tr]`）、元组 `Product` 合成及 prelude `TypeProxy[T]` / `Product.type_field_names`。 |
+
 | [supertrait-design.md](supertrait-design.md) | current | 轻量静态 Supertrait 蕴含约束（`trait Sub[T]: Super1[T] + Super2[T]`）：DAG 环检测、impl 完备性、闭包展开与零运行时字典布局变更。 |
 
 | [sqlite-product-codec-design.md](sqlite-product-codec-design.md) | current | `packages/sqlite` 0.2.0 `sqlite/codec` 零宏类型安全行编解码与参数绑定设计（`derive Product` + 菱形 Supertrait `RowCodec`）。 |
