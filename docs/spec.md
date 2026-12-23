@@ -861,7 +861,7 @@ fn sort2[T: Ord2](xs: List[T]) -> List[T] = ...   # 约束：[T: Trait (+ Trait)
   标量的 impl 随语言提供；
   `derive Ord` / `derive Show` / `derive Product` 铸的是普通 impl，泛型类型上铸的是条件 impl（其中 `derive Product` 仅适用于记录且不要求字段实现 `Product`）；
   `Display` 不可 derive（理由见下面 `Display` 那条）。
-  元组没有 head，写不出 impl，前四者对元组由编译器按结构合成。
+  元组没有 head，写不出 impl，前四者与 `Product` 对元组由编译器按结构合成。
 - **`derive` 是一张封闭表**：可 derive 的只有 `Ord`、`Show` 与 `Product` 三项，表在编译器里只写一处
   （`types.derivable_traits`），`derive` 列表里任何别的名字都是编译错误，诊断列出表内各项。
   `Eq`/`Hash` 不在表里，因为它们**不需要请求**：每个类型都有结构化的 `Eq`/`Hash`（§4.3、
@@ -870,9 +870,12 @@ fn sort2[T: Ord2](xs: List[T]) -> List[T] = ...   # 约束：[T: Trait (+ Trait)
   `Product` 为记录合成异构积链表同构（见下面 `Product` 那条），仅接受记录类型，在 enum 上派生是编译错误。
   用户 trait 不能 derive：derive 要编译器知道该 trait 的结构规则，Dawn 没有让库陈述它的
   编译期元编程（Haskell 2010 的 deriving 同样只收 Prelude 的封闭集合）。
-- **`Product`** 与 prelude 积链表类型 `HNil`、`HCons[H, T]`（`head: H, tail: T`）提供领域中立的记录结构化同构（设计见 [derive-product-design.md](derive-product-design.md)）：
-  `trait Product[R] { type Repr  fn to_product(r: R) -> R.Repr  fn from_product(repr: R.Repr) -> R  fn field_names(r: R) -> List[String] }`。
-  三个方法名随 prelude 注入函数命名空间，可被模块局部声明遮蔽。对任意无局部 Scope 捕获的记录（含单字段、多字段与泛型记录）书写 `derive Product` 时，编译器合成 `type Repr = HCons[F0, HCons[..., HNil]]`（以 `HNil` 作为空列表终结符），对泛型记录不附加字段类型参数的 `Product` 约束；`to_product`/`from_product` 经标准 Core IR 拆装字段，`field_names(r)` 返回按声明序排列的字段名列表。opaque 类型不继承底层记录的 `Product` impl；`HNil` 与 `HCons` 不可被模块重定义，并自带 prelude `Ord`/`Show` impl。
+- **`Product`** 与 prelude 积链表类型 `HNil`、`HCons[H, T]`（`head: H, tail: T`）及零载荷幻影类型 `TypeProxy[T]`（单无参构造器 `TypeProxy`）提供领域中立的结构化积同构（设计见 [derive-product-design.md](derive-product-design.md) 与 [fn-product-design.md](fn-product-design.md)）：
+  `trait Product[R] { type Repr  fn to_product(r: R) -> R.Repr  fn from_product(repr: R.Repr) -> R  fn field_names(r: R) -> List[String]  fn type_field_names(p: TypeProxy[R]) -> List[String] }`。
+  四个方法名随 prelude 注入函数命名空间，可被模块局部声明遮蔽。对任意无局部 Scope 捕获的记录（含单字段、多字段与泛型记录）书写 `derive Product` 时，编译器合成 `type Repr = HCons[F0, HCons[..., HNil]]`（以 `HNil` 作为空列表终结符），对泛型记录不附加字段类型参数的 `Product` 约束；`to_product`/`from_product` 经标准 Core IR 拆装字段，`field_names(r)` 与无需实例的 `type_field_names(p)` 返回按声明序排列的字段名列表。对任意元组 `(T0, ..., Tk-1)`，编译器按需合成 `Product`（`Repr = HCons[T0, ..., HNil]`，字段名为 `["0", ..., "${k - 1}"]`，不要求元素实现 `Product`）。opaque 类型不继承底层记录的 `Product` impl；`HNil`、`HCons` 与 `TypeProxy` 不可被模块重定义，并自带 prelude `Ord`/`Show` impl。
+- **`FnProduct`** 为任意闭合函数类型与闭包提供领域中立的参数积同构（设计见 [fn-product-design.md](fn-product-design.md)）：
+  `trait FnProduct[F] { type Args  type Ret  effect FnCall = !()  fn apply_product(f: F, args: F.Args) -> F.Ret !F.FnCall }`。
+  `apply_product` 随 prelude 注入函数命名空间，可被模块局部声明遮蔽。对任意无局部 Scope 捕获、非作用域多态的函数类型 `fn(T0, ..., Tk-1) -> R !E`（`k >= 0`，含 0 参函数与捕获普通值的闭包），编译器按需合成 `FnProduct`：`F.Args` 归约为 `HCons[T0, ..., HNil]`（0 参为 `HNil`），`F.Ret` 归约为 `R`，`F.FnCall` 归约为 `E`，`apply_product` 经标准 Core IR 展开 `HCons` 链并转发证据包调用函数值。`FnProduct` 不可手写 impl，也不暴露形参名。
 - **`Iter`** declares two associated types and four methods (associated types are covered further
   down this section):
   `trait Iter[C: ^{dep}, ^dep] { type Cur: ^{dep}  type Item: ^{dep}  fn iter_start(it: C) -> C.Cur
@@ -991,9 +994,9 @@ checks remain independent of ordinary closure value captures.
   [assoc-types-design.md](assoc-types-design.md)）：trait 体可声明裸 `type Item`
   成员，或写 `type Item: ^{c}` 声明公开捕获上界；裸 Item 的上界为空，不允许类型默认或任意 trait bound。impl 对每个声明**恰绑定一次** `type Item = X`
   （X 在 impl 自己的参数作用域解析，允许在条件 impl 中直接或嵌套引用受约束类型参数的关联类型投影如 `T.Item` 或 `HCons[H.Out, T.Out]`；因 impl 主体头严格结构递减且归约带环路与深度守卫，急切归约必然终止）；漏绑、多绑、绑 trait
-  没有的名字，各是编译错误。方法签名以 `T.Item` **投影**它——主体必须是带该
-  trait bound 的类型参数（恰一个 bound 声明该名字；零个与歧义都是错误），
-  `List[Int].Item` 这样的具体主体不支持。
+  没有的名字，各是编译错误。方法签名与类型位置以 `T.Item`（或在约束链上以 `T.A.B`）**投影**它——根主体必须是带对应
+  trait bound 的类型参数（每跳恰一个 bound 声明该名字；零个与歧义都是错误），
+  `List[Int].Item` 这样的具体主体不支持。`fn` 与 `impl` 的方括号参数表支持对投影施加 trait 约束，写作 `[F: FnProduct, F.Args: ArgList]` 或 `[R: Product, R.Repr: Codec + Show]`（设计见 [fn-product-design.md](fn-product-design.md)）；不引入 `where` 关键字，调用点在主体定型并急切归约后解算对应字典，刚性主体则转发外层关联类型字典。
   - **归约是急切的**：调用点实例化让主体落到具体头时，投影立即经该主体的
     impl（与字典选择同一扇门）换成绑定值——具体类型里**不存在**未归约投影。
     刚性主体（泛型体内的 `T`）上的投影保留完整 trait 应用及成员的声明捕获上界，
@@ -1468,7 +1471,7 @@ x |> One(a)        # One(x, a)        构造器也只是被调用的东西
 
 ### 4.5 Lambda
 
-函数值最多接收 **8 个显式参数**；函数类型、lambda、命名函数或构造器作为值使用时，
+函数值最多接收 **16 个显式参数**；函数类型、lambda、命名函数或构造器作为值使用时，
 超界在检查期报错。命名函数直接调用、直接构造记录不受这个函数值限制。
 普通效果操作最多 8 个参数；`ctl effect` 操作最多 7 个，因为处理器还接收续延。
 效果操作在声明处检查；这些边界在 JVM 与 native 后端一致。

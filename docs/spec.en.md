@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ 4f1a73e93a8c3278 -->
+<!-- doc-check: translation-of docs/spec.md @ d2851e104b41c003 -->
 
 # Dawn Language Specification
 
@@ -1091,7 +1091,7 @@ fn sort2[T: Ord2](xs: List[T]) -> List[T] = ...   # bound: [T: Trait (+ Trait)*]
   The impls for the scalars ship with the language;
   `derive Ord` / `derive Show` / `derive Product` cast an ordinary impl, and on a generic type a conditional impl (`derive Product` applies only to records and places no `Product` bound on field type parameters);
   `Display` cannot be derived (the reason is under `Display` below).
-  A tuple has no head, so no impl can be written for it; the first four are synthesised
+  A tuple has no head, so no impl can be written for it; the first four and `Product` are synthesised
   structurally for tuples by the compiler.
 - **`derive` is a closed table**: only `Ord`, `Show` and `Product` can be derived, the table is written in
   exactly one place in the compiler (`types.derivable_traits`), any other name in a `derive` list is
@@ -1104,9 +1104,12 @@ fn sort2[T: Ord2](xs: List[T]) -> List[T] = ...   # bound: [T: Trait (+ Trait)*]
   be derived: a derive needs the compiler to know the trait's structural rule, and Dawn has no
   compile-time metaprogramming for a library to state one (Haskell 2010's deriving likewise only
   accepts a closed set from the Prelude).
-- **`Product`** together with the prelude product-list types `HNil` and `HCons[H, T]` (`head: H, tail: T`) provides a domain-neutral structural record isomorphism (design in [derive-product-design.md](derive-product-design.md)):
-  `trait Product[R] { type Repr  fn to_product(r: R) -> R.Repr  fn from_product(repr: R.Repr) -> R  fn field_names(r: R) -> List[String] }`.
-  All three method names are injected into the prelude function namespace and may be shadowed by local declarations. For any closed record (single-field, multi-field, or generic) with `derive Product`, the compiler synthesises `type Repr = HCons[F0, HCons[..., HNil]]` (terminated by `HNil`) without adding `Product` bounds on generic type parameters; `to_product`/`from_product` lower to standard Core IR field access and construction, and `field_names(r)` returns the declared field names in order. Opaque types do not inherit an underlying record's `Product` impl; `HNil` and `HCons` cannot be redefined and ship with prelude `Ord`/`Show` impls.
+- **`Product`** together with the prelude product-list types `HNil` and `HCons[H, T]` (`head: H, tail: T`) and the zero-cost phantom type `TypeProxy[T]` (single nullary constructor `TypeProxy`) provides a domain-neutral structural product isomorphism (designs in [derive-product-design.md](derive-product-design.md) and [fn-product-design.md](fn-product-design.md)):
+  `trait Product[R] { type Repr  fn to_product(r: R) -> R.Repr  fn from_product(repr: R.Repr) -> R  fn field_names(r: R) -> List[String]  fn type_field_names(p: TypeProxy[R]) -> List[String] }`.
+  All four method names are injected into the prelude function namespace and may be shadowed by local declarations. For any closed record (single-field, multi-field, or generic) with `derive Product`, the compiler synthesises `type Repr = HCons[F0, HCons[..., HNil]]` (terminated by `HNil`) without adding `Product` bounds on generic type parameters; `to_product`/`from_product` lower to standard Core IR field access and construction, and both `field_names(r)` and the instance-free `type_field_names(p)` return the declared field names in order. For any tuple `(T0, ..., Tk-1)`, the compiler synthesises `Product` on demand (`Repr = HCons[T0, ..., HNil]`, field names `["0", ..., "${k - 1}"]`, placing no `Product` bound on element types). Opaque types do not inherit an underlying record's `Product` impl; `HNil`, `HCons`, and `TypeProxy` cannot be redefined and ship with prelude `Ord`/`Show` impls.
+- **`FnProduct`** provides a domain-neutral parameter-product isomorphism for closed function types and closures (design in [fn-product-design.md](fn-product-design.md)):
+  `trait FnProduct[F] { type Args  type Ret  effect FnCall = !()  fn apply_product(f: F, args: F.Args) -> F.Ret !F.FnCall }`.
+  `apply_product` is injected into the prelude function namespace and may be shadowed by local declarations. For any closed, non-scope-polymorphic function type `fn(T0, ..., Tk-1) -> R !E` (`k >= 0`, including 0-arg functions and closures capturing ordinary values), the compiler synthesises `FnProduct` on demand: `F.Args` reduces to `HCons[T0, ..., HNil]` (`HNil` when `k == 0`), `F.Ret` reduces to `R`, `F.FnCall` reduces to `E`, and `apply_product` lowers to standard Core IR unpacking the `HCons` chain and invoking the function value with its forwarded evidence pack. `FnProduct` cannot be manually implemented and does not expose parameter names.
 - **`Iter`** declares two associated types and four methods (associated types are covered further
   down this section):
   `trait Iter[C: ^{dep}, ^dep] { type Cur: ^{dep}  type Item: ^{dep}  fn iter_start(it: C) -> C.Cur
@@ -1254,9 +1257,9 @@ checks remain independent of ordinary closure value captures.
   directly or nestedly project from bounded impl type parameters such as `T.Item` or
   `HCons[H.Out, T.Out]`; because impl heads strictly decrease structurally and reduction enforces
   cycle and depth guards, eager reduction always terminates); a missing binding, multiple bindings, and binding a name the trait does not have
-  are each a compile error. A method signature **projects** it as `T.Item` — the subject must be
-  a type parameter carrying that trait bound (exactly one bound declares the name; zero and
-  ambiguity are both errors), and a concrete subject such as `List[Int].Item` is not supported.
+  are each a compile error. A method signature or type position **projects** it as `T.Item` (or chained `T.A.B` across constrained projections) — the root subject must be
+  a type parameter carrying the corresponding trait bound (exactly one bound declares each hop's name; zero and
+  ambiguity are both errors), and a concrete subject such as `List[Int].Item` is not supported. The bracketed parameter list of `fn` and `impl` accepts trait bounds on associated-type projections, written `[F: FnProduct, F.Args: ArgList]` or `[R: Product, R.Repr: Codec + Show]` (design in [fn-product-design.md](fn-product-design.md)); no `where` keyword is introduced, call sites solve the bound after eager reduction once the subject is settled, and rigid subjects forward the enclosing associated-type dictionary.
   - **Reduction is eager**: when instantiation at the call site lands the subject on a concrete
     head, the projection is immediately replaced by the bound value via that subject's impl (the
     same door as dictionary selection) — an unreduced projection **does not exist** in a concrete
@@ -1877,7 +1880,7 @@ The pipeline **introduces no node of its own**, and so:
 
 ### 4.5 Lambda
 
-A function value takes at most **8 explicit parameters**. Function types, lambdas,
+A function value takes at most **16 explicit parameters**. Function types, lambdas,
 and named functions or constructors used as values are rejected during checking
 when they exceed this limit. Direct named calls and direct record construction
 are not subject to this function-value limit. Ordinary effect operations take at
