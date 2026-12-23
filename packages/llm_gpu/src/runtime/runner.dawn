@@ -1,286 +1,463 @@
-# Model-agnostic generic execution runner over `[M: CausalLM]` and `runtime/*`.
+# Model-agnostic unified Paged Continuous Batching runner over `[M: CausalLM]`,
+# `llm/scheduler.Scheduler`, `llm/kvcache.KvPool`, and `llm/radix.RadixTree`.
 #
-# Provides a single authoritative implementation of:
-#   - Eager Prefill execution with `cuEvent` timing and first-token readback
-#   - State-driven Decode CUDA Graph capture (warmup + capture + min-node check)
-#   - Power-of-2 bucketed Prefill CUDA Graph capture & execution for `!io`-only
-#     `packages/web/reactor_server` handlers (eliminating `!Gpu` in HTTP fibers)
-#   - Streaming per-token Decode graph step and zero-sync batched Decode replay
+# Provides:
+#   - Bucketed Decode (`B in {1, 2, 4, 8, 16}`) and Mixed (`T in {64..512}`)
+#     CUDA Graph capture over `CausalLM.emit_batch_step`
+#   - Eager + Graph unified step execution (`execute_batch_step_gpu`)
+#   - Pure `!io`-only Graph step execution (`execute_graph_step_io`) for
+#     multi-request cooperative fiber serving in `runtime/serve_lm`
+#   - End-to-end multi-request Continuous Batching + Chunked Prefill + Radix
+#     Prefix Cache driver (`run_cb_batch`) with exact TTFT, aggregate tok/s,
+#     and `KvPool` block conservation telemetry
 
 use std/gpu
-use std/gpu.{Gpu, GpuGraph, GpuStream}
+use std/gpu.{Gpu, GpuStream}
 use std/io
+use std/map
+use llm/kvcache.{free_block_count, used_block_count}
+use llm/radix.{cached_block_count}
+use llm/scheduler.{
+  Scheduler,
+  StepTokenOutput,
+  FinishReason,
+  StopEos,
+  MaxTokens,
+  Aborted,
+  Running,
+  Waiting,
+  Finished,
+  admit,
+  schedule_step,
+  complete_step,
+  has_pending_work,
+  request_state,
+  error_text as sched_error_text,
+}
 use tileops/args.{fe_wrap}
 use runtime/tp.{TpContext}
-use runtime/kv.{KvCachePool}
+use runtime/kv.{KvCachePool, copy_kv_block_all_layers}
 use runtime/state.{
-  DecodeState,
-  write_decode_slots,
-  read_decode_slot,
-  write_prompt_tokens,
-  read_out_token
+  BatchState,
+  BatchStepArgs,
+  BatchStepMeta,
+  build_batch_step_meta,
+  upload_batch_meta,
+  read_out_tokens,
 }
-use runtime/graph.{CapturedGraph, capture_step_graph}
+use runtime/graph.{
+  CapturedGraph,
+  BucketGraphSet,
+  capture_batch_graph,
+  find_decode_graph,
+  find_mixed_graph,
+  decode_bucket_sizes,
+  mixed_bucket_sizes,
+  destroy_graph_set,
+}
 use models/causal_lm.{
   CausalLM,
   LayerHiddenSnap,
-  emit_prefill,
-  emit_decode_state,
-  decode_min_nodes
+  emit_batch_step,
+  decode_min_nodes,
 }
 
-## Result of one eager Prefill run via `run_lm_prefill`.
-pub type PrefillRunResult = {
-  first_token: Int,
-  prefill_ms: Float,
-  gpu_ms: Float,
+## Input specification for one request in `run_cb_batch`.
+pub type BatchReqInput = {
+  prompt_ids: List[Int],
+  max_new_tokens: Int,
+  eos_ids: List[Int],
+}
+
+## Per-request completion summary produced by `run_cb_batch`.
+pub type BatchReqOutcome = {
+  req_id: Int,
+  prompt_tokens: Int,
+  generated_tokens: List[Int],
+  ttft_ms: Float,
+  total_ms: Float,
+  finish_reason: String,
+}
+
+## Full Continuous Batching run report with latency, throughput, Radix hits,
+## and `KvPool` block conservation counters.
+pub type BatchRunReport = {
+  outcomes: List[BatchReqOutcome],
+  total_steps: Int,
+  decode_steps: Int,
+  graph_steps: Int,
+  total_host_ms: Float,
+  total_gpu_ms: Float,
+  decode_host_ms: Float,
+  decode_gpu_ms: Float,
+  total_gen_tokens: Int,
+  decode_gen_tokens: Int,
+  prefix_hits: Int,
+  preemptions: Int,
+  final_free_blocks: Int,
+  final_used_blocks: Int,
+  final_cached_blocks: Int,
+  num_blocks: Int,
   snapshots: List[LayerHiddenSnap],
 }
 
-## One captured power-of-2 Prefill CUDA Graph bucket (`bucket_len` padded length).
-pub type BucketPrefillGraph = {
-  bucket_len: Int,
-  graph: GpuGraph,
-  node_count: Int,
-  capture_ms: Float,
-}
-
-## Execute eager Prefill for `prompt_ids` on `tp.stream`, returning the greedy
-## first generated token ID, host & GPU timings, and any requested layer snaps.
-pub fn run_lm_prefill[M: CausalLM](
+## Capture pure-Decode CUDA Graph buckets (`B` in `decode_buckets`) and optional
+## Mixed Chunked Prefill + Decode CUDA Graph buckets (`T` in `mixed_buckets`).
+pub fn capture_lm_graph_set[M: CausalLM](
   m: M,
   cfg: M.Config,
   w: M.Weights,
   sc: M.Scratch,
   kv: KvCachePool,
-  st: DecodeState,
+  st: BatchState,
   tp: TpContext,
-  prompt_ids: List[Int],
-  capture_layers: List[Int]
-) -> Result[PrefillRunResult, ForeignError] !Gpu !io = {
-  let seq_len = len(prompt_ids)
-  if seq_len <= 0 || seq_len > st.max_seq {
-    return Err(fe_wrap("runner.prefill", "prompt length ${seq_len} outside [1, ${st.max_seq}]"))
+  decode_buckets: List[Int],
+  mixed_buckets: List[Int] = [],
+  mixed_seqs_cap: Int = 16
+) -> Result[BucketGraphSet, ForeignError] !Gpu !io = {
+  let min_nodes = decode_min_nodes(m, cfg, tp.world_size)
+  let no_caps: List[Int] = []
+  var d_graphs: List[CapturedGraph] = []
+  for b in decode_buckets {
+    if b > 0 && b <= st.max_seqs && b <= st.max_batched_tokens {
+      let args = BatchStepArgs {
+        num_tokens = b,
+        num_seqs = b,
+        num_logits = b,
+        is_decode_only = true,
+        max_q_len = 1,
+      }
+      match capture_batch_graph(st, tp.stream, b, args, min_nodes, () => {
+        let _ = emit_batch_step(m, cfg, w, sc, kv, st, tp, args, no_caps)?
+        Ok(())
+      }) {
+        Ok(cg) -> { d_graphs = d_graphs ++ [cg] }
+        Err(e) -> {
+          destroy_graph_set(BucketGraphSet { decode_graphs = d_graphs, mixed_graphs = [], mixed_seqs_cap = 0 })
+          return Err(e)
+        }
+      }
+    }
   }
-  write_prompt_tokens(st, prompt_ids)?
+  var m_graphs: List[CapturedGraph] = []
+  let eff_seqs = if mixed_seqs_cap < st.max_seqs { mixed_seqs_cap } else { st.max_seqs }
+  for t_cap in mixed_buckets {
+    if t_cap > 0 && t_cap <= st.max_batched_tokens && eff_seqs > 0 {
+      let args = BatchStepArgs {
+        num_tokens = t_cap,
+        num_seqs = eff_seqs,
+        num_logits = eff_seqs,
+        is_decode_only = false,
+        max_q_len = t_cap,
+      }
+      match capture_batch_graph(st, tp.stream, t_cap, args, min_nodes, () => {
+        let _ = emit_batch_step(m, cfg, w, sc, kv, st, tp, args, no_caps)?
+        Ok(())
+      }) {
+        Ok(cg) -> { m_graphs = m_graphs ++ [cg] }
+        Err(e) -> {
+          destroy_graph_set(BucketGraphSet { decode_graphs = d_graphs, mixed_graphs = m_graphs, mixed_seqs_cap = eff_seqs })
+          return Err(e)
+        }
+      }
+    }
+  }
+  Ok(BucketGraphSet {
+    decode_graphs = d_graphs,
+    mixed_graphs = m_graphs,
+    mixed_seqs_cap = eff_seqs,
+  })
+}
+
+## Execute one prepared `BatchStepMeta` using a captured CUDA Graph when
+## available or dynamic `emit_batch_step` otherwise, returning newly sampled
+## `StepTokenOutput` entries, any captured layer snapshots, GPU elapsed ms, and
+## whether a captured CUDA Graph was replayed.
+pub fn execute_batch_step_gpu[M: CausalLM](
+  m: M,
+  cfg: M.Config,
+  w: M.Weights,
+  sc: M.Scratch,
+  kv: KvCachePool,
+  st: BatchState,
+  tp: TpContext,
+  graphs: BucketGraphSet,
+  meta: BatchStepMeta,
+  capture_layers: List[Int] = []
+) -> Result[(List[StepTokenOutput], List[LayerHiddenSnap], Float, Bool), ForeignError] !Gpu !io = {
+  if len(meta.cow_copies) > 0 {
+    let cow_r: Result[Result[Unit, ForeignError], ForeignError] =
+      gpu.with_active_stream(tp.stream, () => {
+        for cc in meta.cow_copies {
+          copy_kv_block_all_layers(kv, "op_copy_kv_blocks", cc.src_block, cc.dst_block)?
+        }
+        Ok(())
+      })
+    let cow_inner = cow_r?
+    cow_inner?
+  }
+  upload_batch_meta(st, meta)?
+
   let ev0 = gpu.event_create()?
   let ev1 = gpu.event_create()?
-  let t0 = io.with_clock_real(() => io.now())
-  let res: Result[Result[List[LayerHiddenSnap], ForeignError], ForeignError] =
-    gpu.with_active_stream(tp.stream, () => {
-      gpu.event_record_on(ev0, tp.stream)?
-      let snaps = emit_prefill(m, cfg, w, sc, kv, st, tp, seq_len, false, capture_layers)?
-      gpu.event_record_on(ev1, tp.stream)?
-      Ok(snaps)
-    })
-  let snaps = match res {
-    Ok(Ok(s)) -> s
-    Ok(Err(e)) -> {
-      let _ = gpu.event_destroy(ev0)
-      let _ = gpu.event_destroy(ev1)
-      return Err(e)
+  var snaps: List[LayerHiddenSnap] = []
+  var used_graph = false
+
+  let graph_opt = if len(capture_layers) > 0 {
+    None
+  } else {
+    match meta.decode_bucket {
+      Some(b) -> find_decode_graph(graphs, b)
+      None -> match meta.mixed_bucket {
+        Some(t_cap) -> find_mixed_graph(graphs, t_cap)
+        None -> None
+      }
     }
-    Err(e) -> {
-      let _ = gpu.event_destroy(ev0)
-      let _ = gpu.event_destroy(ev1)
-      return Err(e)
+  }
+
+  match graph_opt {
+    Some(cg) -> {
+      used_graph = true
+      gpu.event_record_on(ev0, tp.stream)?
+      gpu.graph_launch(cg.graph, tp.stream)?
+      gpu.event_record_on(ev1, tp.stream)?
+    }
+    None -> {
+      let res: Result[Result[List[LayerHiddenSnap], ForeignError], ForeignError] =
+        gpu.with_active_stream(tp.stream, () => {
+          gpu.event_record_on(ev0, tp.stream)?
+          let s = emit_batch_step(m, cfg, w, sc, kv, st, tp, meta.args, capture_layers)?
+          gpu.event_record_on(ev1, tp.stream)?
+          Ok(s)
+        })
+      snaps = match res {
+        Ok(Ok(s)) -> s
+        Ok(Err(e)) -> {
+          let _ = gpu.event_destroy(ev0)
+          let _ = gpu.event_destroy(ev1)
+          return Err(e)
+        }
+        Err(e) -> {
+          let _ = gpu.event_destroy(ev0)
+          let _ = gpu.event_destroy(ev1)
+          return Err(e)
+        }
+      }
     }
   }
   gpu.stream_sync(tp.stream)?
   let gpu_ms = gpu.event_elapsed_ms(ev0, ev1)?
   let _ = gpu.event_destroy(ev0)
   let _ = gpu.event_destroy(ev1)
-  let first_tok = read_out_token(st)?
-  let t1 = io.with_clock_real(() => io.now())
-  let host_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0
-  Ok(PrefillRunResult {
-    first_token = first_tok,
-    prefill_ms = host_ms,
-    gpu_ms = gpu_ms,
-    snapshots = snaps,
-  })
+
+  let n_out = len(meta.logits_req_ids)
+  var outs: List[StepTokenOutput] = []
+  if n_out > 0 {
+    let toks = read_out_tokens(st, n_out)?
+    var i = 0
+    while i < n_out {
+      outs = outs ++ [StepTokenOutput { req_id = meta.logits_req_ids[i], next_token = toks[i] }]
+      i = i + 1
+    }
+  }
+  Ok((outs, snaps, gpu_ms, used_graph))
 }
 
-## Warm up and capture one state-driven Decode step of `m` into a `CapturedGraph`,
-## asserting `node_count >= decode_min_nodes(m, cfg, tp.world_size)`.
-pub fn capture_lm_decode_graph[M: CausalLM](
+## Pure `!io`-only step runner for `runtime/serve_lm` cooperative fibers:
+## replays a captured Decode or Mixed CUDA Graph from `graphs` with zero `!Gpu`
+## effect required inside `std/net.with_reactor`.
+pub fn execute_graph_step_io(
+  st: BatchState,
+  stream: GpuStream,
+  graphs: BucketGraphSet,
+  meta: BatchStepMeta
+) -> Result[List[StepTokenOutput], ForeignError] !io = {
+  if len(meta.cow_copies) > 0 {
+    return Err(fe_wrap("runner.graph_cow", "unexpected CowCopy inside block-aligned Radix graph step"))
+  }
+  let cg = match meta.decode_bucket {
+    Some(b) -> match find_decode_graph(graphs, b) {
+      Some(g) -> g
+      None -> return Err(fe_wrap("runner.no_decode_graph", "missing captured Decode graph for bucket=${b}"))
+    }
+    None -> match meta.mixed_bucket {
+      Some(t_cap) -> match find_mixed_graph(graphs, t_cap) {
+        Some(g) -> g
+        None -> return Err(fe_wrap("runner.no_mixed_graph", "missing captured Mixed graph for bucket=${t_cap}"))
+      }
+      None -> return Err(fe_wrap("runner.no_graph", "step metadata did not select any captured CUDA Graph"))
+    }
+  }
+  upload_batch_meta(st, meta)?
+  gpu.graph_launch(cg.graph, stream)?
+  gpu.stream_sync(stream)?
+  let n_out = len(meta.logits_req_ids)
+  var outs: List[StepTokenOutput] = []
+  if n_out > 0 {
+    let toks = read_out_tokens(st, n_out)?
+    var i = 0
+    while i < n_out {
+      outs = outs ++ [StepTokenOutput { req_id = meta.logits_req_ids[i], next_token = toks[i] }]
+      i = i + 1
+    }
+  }
+  Ok(outs)
+}
+
+fn finish_reason_str(r: FinishReason) -> String = match r {
+  StopEos -> "stop"
+  MaxTokens -> "length"
+  Aborted -> "aborted"
+}
+
+## Submit all `reqs` to `sched_in` and drive the unified Continuous Batching +
+## Chunked Prefill + Radix Prefix Cache loop to completion on `tp.stream`.
+## Returns the updated `Scheduler` (preserving Radix cached blocks for follow-up
+## batches) together with exact per-request and aggregate metrics.
+pub fn run_cb_batch[M: CausalLM](
   m: M,
   cfg: M.Config,
   w: M.Weights,
   sc: M.Scratch,
   kv: KvCachePool,
-  st: DecodeState,
+  st: BatchState,
   tp: TpContext,
-  warmup_tok: Int,
-  warmup_pos: Int
-) -> Result[CapturedGraph, ForeignError] !Gpu !io = {
-  let min_nodes = decode_min_nodes(m, cfg, tp.world_size)
-  capture_step_graph(st, tp.stream, warmup_tok, warmup_pos, min_nodes, () =>
-      emit_decode_state(m, cfg, w, sc, kv, st, tp)
-  )
-}
+  graphs: BucketGraphSet,
+  sched_in: Scheduler,
+  reqs: List[BatchReqInput],
+  capture_layers: List[Int] = []
+) -> Result[(Scheduler, BatchRunReport), ForeignError] !Gpu !io = {
+  var sched = sched_in
+  let start_hits = sched.total_prefix_hits
+  let start_preempts = sched.total_preemptions
+  let t_batch0 = io.with_clock_real(() => io.now())
+  var req_ids: List[Int] = []
+  var first_tok_ms: Map[Int, Float] = map.empty()
+  var done_ms: Map[Int, Float] = map.empty()
 
-## Warm up and capture one power-of-2 Prefill CUDA Graph bucket of length
-## `bucket_len` with `state_lm_row = true` so `decode_state[1]` selects the true
-## final prompt row at replay time.
-pub fn capture_lm_prefill_bucket[M: CausalLM](
-  m: M,
-  cfg: M.Config,
-  w: M.Weights,
-  sc: M.Scratch,
-  kv: KvCachePool,
-  st: DecodeState,
-  tp: TpContext,
-  bucket_len: Int
-) -> Result[BucketPrefillGraph, ForeignError] !Gpu !io = {
-  if bucket_len <= 0 || bucket_len > st.max_seq {
-    return Err(fe_wrap("runner.bucket", "bucket_len ${bucket_len} outside [1, ${st.max_seq}]"))
+  for req in reqs {
+    let (s1, rid) = match admit(sched, req.prompt_ids, req.max_new_tokens, eos_token_ids = req.eos_ids) {
+      Ok(pair) -> pair
+      Err(e) -> return Err(fe_wrap("runner.admit", sched_error_text(e)))
+    }
+    sched = s1
+    req_ids = req_ids ++ [rid]
   }
-  var dummy: List[Int] = []
-  var i = 0
-  while i < bucket_len {
-    dummy = dummy ++ [1]
-    i = i + 1
-  }
-  write_prompt_tokens(st, dummy)?
-  write_decode_slots(st, 1, bucket_len - 1, bucket_len, 0)?
-  let no_caps: List[Int] = []
-  let warm: Result[Result[Unit, ForeignError], ForeignError] =
-    gpu.with_active_stream(tp.stream, () => {
-      let _ = emit_prefill(m, cfg, w, sc, kv, st, tp, bucket_len, true, no_caps)?
-      Ok(())
-    })
-  let warm_inner = warm?
-  warm_inner?
-  gpu.stream_sync(tp.stream)?
 
-  let t0 = io.with_clock_real(() => io.now())
-  let g = gpu.capture_graph(tp.stream, () => {
-    let _ = emit_prefill(m, cfg, w, sc, kv, st, tp, bucket_len, true, no_caps)?
-    Ok(())
-  })?
-  let t1 = io.with_clock_real(() => io.now())
-  let cap_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0
-  let nodes = gpu.graph_node_count(g)?
-  if nodes <= 0 {
-    let _ = gpu.graph_destroy(g)
-    return Err(fe_wrap("runner.bucket", "captured 0 nodes for bucket_len=${bucket_len}"))
-  }
-  Ok(BucketPrefillGraph {
-    bucket_len = bucket_len,
-    graph = g,
-    node_count = nodes,
-    capture_ms = cap_ms,
-  })
-}
+  let d_buckets = decode_bucket_sizes(graphs)
+  let m_buckets = mixed_bucket_sizes(graphs)
+  var total_steps = 0
+  var decode_steps = 0
+  var graph_steps = 0
+  var total_gpu_ms = 0.0
+  var decode_host_ms = 0.0
+  var decode_gpu_ms = 0.0
+  var total_gen = 0
+  var decode_gen = 0
+  var captured_snaps: List[LayerHiddenSnap] = []
 
-## Destroy every `GpuGraph` in `buckets`.
-pub fn destroy_bucket_graphs(buckets: List[BucketPrefillGraph]) -> Unit !io = {
-  for bg in buckets {
-    let _ = gpu.graph_destroy(bg.graph)
-    ()
-  }
-}
+  while has_pending_work(sched) {
+    let ts0 = io.with_clock_real(() => io.now())
+    let (s_plan, plan) = match schedule_step(sched) {
+      Ok(pair) -> pair
+      Err(e) -> return Err(fe_wrap("runner.schedule_step", sched_error_text(e)))
+    }
+    sched = s_plan
+    if plan.total_tokens == 0 {
+      return Err(fe_wrap("runner.stalled", "scheduler returned empty plan while work remained active"))
+    }
+    let meta = match build_batch_step_meta(plan, st.max_blocks_per_seq, d_buckets, m_buckets, graphs.mixed_seqs_cap) {
+      Ok(mt) -> mt
+      Err(msg) -> return Err(fe_wrap("runner.meta", msg))
+    }
+    let want_snaps = if len(capture_layers) > 0 && len(meta.logits_req_ids) > 0 { capture_layers } else { [] }
+    let (outs, snaps, step_gpu_ms, used_g) = execute_batch_step_gpu(m, cfg, w, sc, kv, st, tp, graphs, meta, capture_layers = want_snaps)?
+    let s_done = match complete_step(sched, outs) {
+      Ok(s) -> s
+      Err(e) -> return Err(fe_wrap("runner.complete_step", sched_error_text(e)))
+    }
+    sched = s_done
+    if len(snaps) > 0 { captured_snaps = snaps }
+    let ts1 = io.with_clock_real(() => io.now())
+    let step_host_ms = to_float(io.elapsed_ns(ts0, ts1)) / 1000000.0
+    let now_rel_ms = to_float(io.elapsed_ns(t_batch0, ts1)) / 1000000.0
 
-## Capture all bucket lengths in `lens` that fit within `st.max_seq`, cleaning
-## up previously captured graphs on any error.
-pub fn capture_lm_prefill_buckets[M: CausalLM](
-  m: M,
-  cfg: M.Config,
-  w: M.Weights,
-  sc: M.Scratch,
-  kv: KvCachePool,
-  st: DecodeState,
-  tp: TpContext,
-  lens: List[Int]
-) -> Result[List[BucketPrefillGraph], ForeignError] !Gpu !io = {
-  var out: List[BucketPrefillGraph] = []
-  for blen in lens {
-    if blen <= st.max_seq {
-      match capture_lm_prefill_bucket(m, cfg, w, sc, kv, st, tp, blen) {
-        Ok(bg) -> { out = out ++ [bg] }
-        Err(e) -> {
-          destroy_bucket_graphs(out)
-          return Err(e)
+    for o in outs {
+      if not map.has(first_tok_ms, o.req_id) {
+        first_tok_ms = map.insert(first_tok_ms, o.req_id, now_rel_ms)
+      }
+      if not map.has(done_ms, o.req_id) {
+        match request_state(sched, o.req_id) {
+          Some(rs) -> match rs.status {
+            Finished(_) -> { done_ms = map.insert(done_ms, o.req_id, now_rel_ms) }
+            _ -> ()
+          }
+          None -> ()
         }
       }
     }
-  }
-  Ok(out)
-}
 
-## Pick the smallest captured bucket length `>= prompt_len` from sorted `buckets`.
-pub fn pick_bucket_len(bucket_lens: List[Int], prompt_len: Int) -> Option[Int] = {
-  if prompt_len <= 0 {
-    return None
-  }
-  for b in bucket_lens {
-    if b >= prompt_len {
-      return Some(b)
+    total_steps = total_steps + 1
+    total_gpu_ms = total_gpu_ms + step_gpu_ms
+    total_gen = total_gen + len(outs)
+    if used_g { graph_steps = graph_steps + 1 }
+    if plan.is_decode_only {
+      decode_steps = decode_steps + 1
+      decode_host_ms = decode_host_ms + step_host_ms
+      decode_gpu_ms = decode_gpu_ms + step_gpu_ms
+      decode_gen = decode_gen + len(outs)
     }
   }
-  None
-}
 
-## Pick the smallest `BucketPrefillGraph` covering `prompt_len`.
-pub fn pick_bucket_graph(buckets: List[BucketPrefillGraph], prompt_len: Int) -> Option[BucketPrefillGraph] = {
-  if prompt_len <= 0 {
-    return None
-  }
-  for bg in buckets {
-    if bg.bucket_len >= prompt_len {
-      return Some(bg)
+  let t_batch1 = io.with_clock_real(() => io.now())
+  let total_host_ms = to_float(io.elapsed_ns(t_batch0, t_batch1)) / 1000000.0
+
+  var outcomes: List[BatchReqOutcome] = []
+  for rid in req_ids {
+    let rstate = match request_state(sched, rid) {
+      Some(r) -> r
+      None -> return Err(fe_wrap("runner.missing_req", "request ${rid} missing after completion"))
     }
+    let fr = match rstate.status {
+      Finished(reason) -> finish_reason_str(reason)
+      Running -> "running"
+      Waiting -> "waiting"
+    }
+    let ttft = match map.get(first_tok_ms, rid) { Some(v) -> v, None -> total_host_ms }
+    let tot = match map.get(done_ms, rid) { Some(v) -> v, None -> total_host_ms }
+    outcomes = outcomes ++ [BatchReqOutcome {
+      req_id = rid,
+      prompt_tokens = len(rstate.prompt_tokens),
+      generated_tokens = rstate.generated_tokens,
+      ttft_ms = ttft,
+      total_ms = tot,
+      finish_reason = fr,
+    }]
   }
-  None
+
+  Ok((sched, BatchRunReport {
+    outcomes = outcomes,
+    total_steps = total_steps,
+    decode_steps = decode_steps,
+    graph_steps = graph_steps,
+    total_host_ms = total_host_ms,
+    total_gpu_ms = total_gpu_ms,
+    decode_host_ms = decode_host_ms,
+    decode_gpu_ms = decode_gpu_ms,
+    total_gen_tokens = total_gen,
+    decode_gen_tokens = decode_gen,
+    prefix_hits = sched.total_prefix_hits - start_hits,
+    preemptions = sched.total_preemptions - start_preempts,
+    final_free_blocks = free_block_count(sched.kv_pool),
+    final_used_blocks = used_block_count(sched.kv_pool),
+    final_cached_blocks = cached_block_count(sched.radix),
+    num_blocks = sched.kv_pool.num_blocks,
+    snapshots = captured_snaps,
+  }))
 }
 
-## Replay a captured Prefill bucket graph with zero-padded tail tokens and
-## `decode_state[1] = len(prompt_ids) - 1`, initialize `decode_state` for the
-## first Decode step, and return the greedy first generated token ID (`!io` only).
-pub fn run_bucket_prefill_graph(
-  st: DecodeState,
-  bg: BucketPrefillGraph,
-  stream: GpuStream,
-  prompt_ids: List[Int]
-) -> Result[Int, ForeignError] !io = {
-  let plen = len(prompt_ids)
-  if plen <= 0 || plen > bg.bucket_len {
-    return Err(fe_wrap("runner.prefill_graph", "prompt_len ${plen} outside [1, ${bg.bucket_len}]"))
-  }
-  var padded = prompt_ids
-  var pad = plen
-  while pad < bg.bucket_len {
-    padded = padded ++ [0]
-    pad = pad + 1
-  }
-  write_prompt_tokens(st, padded)?
-  write_decode_slots(st, 0, plen - 1, plen, 0)?
-  gpu.graph_launch(bg.graph, stream)?
-  gpu.stream_sync(stream)?
-  let first_tok = read_out_token(st)?
-  write_decode_slots(st, first_tok, plen, plen + 1, 0)?
-  Ok(first_tok)
-}
-
-## Execute one captured Decode CUDA Graph step on `stream` and read back the
-## newly generated token ID from `decode_state[0]` (`!io` only).
-pub fn step_lm_decode_graph(
-  st: DecodeState,
-  graph: GpuGraph,
-  stream: GpuStream
-) -> Result[Int, ForeignError] !io = {
-  gpu.graph_launch(graph, stream)?
-  gpu.stream_sync(stream)?
-  read_decode_slot(st, 0)
-}
-
-test "runtime/runner picks smallest prefill bucket and rejects non-positive or oversized lengths" {
-  let bs = [32, 64, 128, 256, 512, 1024]
-  assert pick_bucket_len(bs, 0) == None
-  assert pick_bucket_len(bs, 1) == Some(32)
-  assert pick_bucket_len(bs, 32) == Some(32)
-  assert pick_bucket_len(bs, 33) == Some(64)
-  assert pick_bucket_len(bs, 512) == Some(512)
-  assert pick_bucket_len(bs, 1025) == None
+test "runtime/runner finish reason mapping is exact without GPU" {
+  assert finish_reason_str(StopEos) == "stop"
+  assert finish_reason_str(MaxTokens) == "length"
+  assert finish_reason_str(Aborted) == "aborted"
 }
