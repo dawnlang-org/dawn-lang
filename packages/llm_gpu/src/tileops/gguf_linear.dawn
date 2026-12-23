@@ -1,0 +1,1836 @@
+# Native Tile IR on-chip dequantizing GEMV kernels for GGUF `Q8_0`, `Q4_K`,
+# and `Q6_K` weight blocks (`Y = X @ W^T`, F32 accumulation -> BF16 or F32).
+#
+# Why weights stay in native GGUF compressed form with zero BF16 expansion:
+# 1. Production Ollama / HuggingFace GGUF checkpoints (`Q4_K_M`, `Q5_K_M`,
+#    `Q8_0`) store matrices at 3.56x (`Q4_K`: 144 B / 256 elems), 2.44x
+#    (`Q6_K`: 210 B / 256 elems), and 1.88x (`Q8_0`: 34 B / 32 elems) smaller
+#    than BF16. Expanding them to BF16 in VRAM would erase both the memory
+#    capacity win and the decode memory-bandwidth speedup.
+# 2. A zero-expansion SoA device packer (`pack_gguf_{q8_0,q4_k,q6_k}_device`)
+#    splits each raw GGUF superblock into coalesced, 4-byte-aligned device
+#    arrays with strictly 0% byte overhead (exact 34 B / 144 B / 210 B per
+#    block). Inside each Tile IR kernel, `scales`/`mins`, 4-bit nibbles, high
+#    2-bit `qh` planes, and signed `i8` scales are unpacked directly in
+#    registers across `nsb = bk / 256` superblocks in parallel (`bk` up to
+#    `1024` = 256-512 SIMD lanes) with zero `cat` shared-memory barriers and
+#    zero local-memory spill (`local_size_bytes == 0`).
+# 3. Every kernel supports both single-token Decode (`bm = 1`) and batched
+#    Decode (`bm in {2, 4, 8, 16}` with masked tail), and is verified at two
+#    levels: CPU `packages/tileinterp` elementwise parity against
+#    `llm/gguf.dequantize_*` and live CUDA `sm_86`/`sm_90`/`sm_100` hardware
+#    execution via `run_gguf_gpu_verify`.
+
+use std/bytes
+use std/dtype.{Dtype, HasDtype}
+use std/float
+use std/gpu
+use std/gpu.{DeviceBuffer}
+use std/int/i8
+use std/int/i8.{I8}
+use std/int/i32.{I32}
+use std/map
+use std/math
+use std/narrow
+use std/narrow.{BF16, F16, F32, bf16, f16, f32, to_f64}
+use json/render
+use json/value.{Json, JBool, JInt, JNum, JStr, JObj}
+use llm/gguf.{
+  error_text as gguf_error_text,
+  dequantize_q8_0,
+  dequantize_q4_k,
+  dequantize_q6_k,
+}
+use tileir/dev.{
+  Tile,
+  Param,
+  Dev,
+  add_i,
+  arange,
+  block_id,
+  broadcast,
+  coord,
+  d_range,
+  div_i,
+  ext_u8,
+  full,
+  gather,
+  i_const,
+  idx_as_tile,
+  idx_const,
+  idx_of,
+  int_to_float,
+  lt_i,
+  mul_i,
+  reduce_sum,
+  reshape,
+  scalar,
+  scatter,
+  select,
+  sub_i,
+  tile_at,
+  to,
+}
+use tileir/prog.{TileProg, In, Shared, Scalar, Whole, kernel_builder, with_arg, record_entry}
+use tileinterp/device.{with_gpu_interp}
+use tileops/args.{buf_arg, i32_arg, ceil_div, is_pow2}
+use tileops/registry.{OpSpec, compile_catalog}
+
+## Static Tile IR specification for GGUF quantized GEMV kernels
+## (`op_gguf_q8_0_gemv`, `op_gguf_q4_k_gemv`, `op_gguf_q6_k_gemv`).
+pub type GgufGemvSpec = {
+  name: String,
+  bm: Int,
+  bk: Int,
+  out_f32: Bool,
+} derive Show
+
+## Zero-expansion SoA device buffers for `Q8_0` weights (exact 34 B / 32 elems).
+pub type PackedQ8_0Bytes = {
+  n_rows: Int,
+  k_cols: Int,
+  d_f16: Bytes,
+  qs_i8: Bytes,
+  total_bytes: Int,
+}
+
+## Zero-expansion 4-byte-aligned SoA device buffers for `Q4_K` superblocks
+## (exact 144 B / 256 elems: 4 B `[d, dmin]` + 12 B packed scales + 128 B `qs`).
+pub type PackedQ4KBytes = {
+  n_rows: Int,
+  k_cols: Int,
+  d_dmin_f16: Bytes,
+  scales_u8: Bytes,
+  qs_u8: Bytes,
+  total_bytes: Int,
+}
+
+## Zero-expansion SoA device buffers for `Q6_K` superblocks
+## (exact 210 B / 256 elems: 128 B `ql` + 64 B `qh` + 16 B `scales` + 2 B `d`).
+pub type PackedQ6KBytes = {
+  n_rows: Int,
+  k_cols: Int,
+  ql_u8: Bytes,
+  qh_u8: Bytes,
+  scales_i8: Bytes,
+  d_f16: Bytes,
+  total_bytes: Int,
+}
+
+# ---- Zero-expansion GGUF SoA device packers ----
+
+## Repack raw row-major GGUF `Q8_0` weight bytes `[N, K]` into zero-expansion
+## coalesced SoA device slices (`d_f16` + `qs_i8`, exact 34 B / 32 elems).
+pub fn pack_gguf_q8_0_device(
+  raw: Bytes,
+  n_rows: Int,
+  k_cols: Int,
+) -> Result[PackedQ8_0Bytes, String] = {
+  if n_rows <= 0 || k_cols <= 0 || k_cols % 32 != 0 {
+    return Err("pack_gguf_q8_0_device: invalid shape [${n_rows}, ${k_cols}] (K must be positive multiple of 32)")
+  }
+  let n_blocks = n_rows * (k_cols / 32)
+  let expected = n_blocks * 34
+  if len(raw) != expected {
+    return Err("pack_gguf_q8_0_device: expected ${expected} bytes, got ${len(raw)}")
+  }
+  var d_buf = bytes.buf()
+  var q_buf = bytes.buf()
+  var b = 0
+  while b < n_blocks {
+    let off = b * 34
+    d_buf = bytes.put_bytes(d_buf, bytes.slice(raw, off, off + 2))
+    q_buf = bytes.put_bytes(q_buf, bytes.slice(raw, off + 2, off + 34))
+    b = b + 1
+  }
+  let d_f16 = bytes.freeze(d_buf)
+  let qs_i8 = bytes.freeze(q_buf)
+  Ok(PackedQ8_0Bytes {
+    n_rows = n_rows,
+    k_cols = k_cols,
+    d_f16 = d_f16,
+    qs_i8 = qs_i8,
+    total_bytes = len(d_f16) + len(qs_i8),
+  })
+}
+
+## Repack raw row-major GGUF `Q4_K` weight bytes `[N, K]` into zero-expansion
+## 4-byte-aligned SoA device slices (`d_dmin_f16` + `scales_u8` + `qs_u8`,
+## exact 144 B / 256 elems).
+pub fn pack_gguf_q4_k_device(
+  raw: Bytes,
+  n_rows: Int,
+  k_cols: Int,
+) -> Result[PackedQ4KBytes, String] = {
+  if n_rows <= 0 || k_cols <= 0 || k_cols % 256 != 0 {
+    return Err("pack_gguf_q4_k_device: invalid shape [${n_rows}, ${k_cols}] (K must be positive multiple of 256)")
+  }
+  let n_sb = n_rows * (k_cols / 256)
+  let expected = n_sb * 144
+  if len(raw) != expected {
+    return Err("pack_gguf_q4_k_device: expected ${expected} bytes, got ${len(raw)}")
+  }
+  var dd_buf = bytes.buf()
+  var sc_buf = bytes.buf()
+  var qs_buf = bytes.buf()
+  var b = 0
+  while b < n_sb {
+    let off = b * 144
+    dd_buf = bytes.put_bytes(dd_buf, bytes.slice(raw, off, off + 4))
+    sc_buf = bytes.put_bytes(sc_buf, bytes.slice(raw, off + 4, off + 16))
+    qs_buf = bytes.put_bytes(qs_buf, bytes.slice(raw, off + 16, off + 144))
+    b = b + 1
+  }
+  let d_dmin_f16 = bytes.freeze(dd_buf)
+  let scales_u8 = bytes.freeze(sc_buf)
+  let qs_u8 = bytes.freeze(qs_buf)
+  Ok(PackedQ4KBytes {
+    n_rows = n_rows,
+    k_cols = k_cols,
+    d_dmin_f16 = d_dmin_f16,
+    scales_u8 = scales_u8,
+    qs_u8 = qs_u8,
+    total_bytes = len(d_dmin_f16) + len(scales_u8) + len(qs_u8),
+  })
+}
+
+## Repack raw row-major GGUF `Q6_K` weight bytes `[N, K]` into zero-expansion
+## coalesced SoA device slices (`ql_u8` + `qh_u8` + `scales_i8` + `d_f16`,
+## exact 210 B / 256 elems).
+pub fn pack_gguf_q6_k_device(
+  raw: Bytes,
+  n_rows: Int,
+  k_cols: Int,
+) -> Result[PackedQ6KBytes, String] = {
+  if n_rows <= 0 || k_cols <= 0 || k_cols % 256 != 0 {
+    return Err("pack_gguf_q6_k_device: invalid shape [${n_rows}, ${k_cols}] (K must be positive multiple of 256)")
+  }
+  let n_sb = n_rows * (k_cols / 256)
+  let expected = n_sb * 210
+  if len(raw) != expected {
+    return Err("pack_gguf_q6_k_device: expected ${expected} bytes, got ${len(raw)}")
+  }
+  var ql_buf = bytes.buf()
+  var qh_buf = bytes.buf()
+  var sc_buf = bytes.buf()
+  var d_buf = bytes.buf()
+  var b = 0
+  while b < n_sb {
+    let off = b * 210
+    ql_buf = bytes.put_bytes(ql_buf, bytes.slice(raw, off, off + 128))
+    qh_buf = bytes.put_bytes(qh_buf, bytes.slice(raw, off + 128, off + 192))
+    sc_buf = bytes.put_bytes(sc_buf, bytes.slice(raw, off + 192, off + 208))
+    d_buf = bytes.put_bytes(d_buf, bytes.slice(raw, off + 208, off + 210))
+    b = b + 1
+  }
+  let ql_u8 = bytes.freeze(ql_buf)
+  let qh_u8 = bytes.freeze(qh_buf)
+  let scales_i8 = bytes.freeze(sc_buf)
+  let d_f16 = bytes.freeze(d_buf)
+  Ok(PackedQ6KBytes {
+    n_rows = n_rows,
+    k_cols = k_cols,
+    ql_u8 = ql_u8,
+    qh_u8 = qh_u8,
+    scales_i8 = scales_i8,
+    d_f16 = d_f16,
+    total_bytes = len(ql_u8) + len(qh_u8) + len(scales_i8) + len(d_f16),
+  })
+}
+
+# ---- Tile IR kernel spec validation ----
+
+fn validate_spec(spec: GgufGemvSpec, min_bk: Int, max_bk: Int) -> Result[Unit, String] = {
+  if spec.name == "" {
+    return Err("GgufGemvSpec.name must not be empty")
+  }
+  if not is_pow2(spec.bm) || spec.bm < 1 || spec.bm > 16 {
+    return Err("GgufGemvSpec.bm (${spec.bm}) must be a power of two in [1, 16]")
+  }
+  if not is_pow2(spec.bk) || spec.bk < min_bk || spec.bk > max_bk {
+    return Err("GgufGemvSpec.bk (${spec.bk}) must be a power of two in [${min_bk}, ${max_bk}]")
+  }
+  Ok(())
+}
+
+# ---- Kernel 1: op_gguf_q8_0_gemv (32 elems = 34 B) ----
+
+fn emit_q8_0_gemv_1row[Out](
+  name: String,
+  bk: Int,
+  out_dtype: Dtype[Out],
+) -> TileProg = {
+  let nb = bk / 32
+  let (prog, _e) = with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "d", In(F16, Whole), (_kb2, d) =>
+          with_arg(_kb2, "qs", In(I8, Whole), (_kb3, qs) =>
+              with_arg(_kb3, "y", Shared(out_dtype), (_kb4, y) =>
+                  with_arg(_kb4, "m_sc", Scalar(I32), (_kb5, _m_sc) =>
+                      with_arg(_kb5, "n_sc", Scalar(I32), (_kb6, _n_sc) =>
+                          with_arg(_kb6, "k_sc", Scalar(I32), (_kb7, k_sc) =>
+                              record_entry(_kb7, () => {
+                                let z = idx_const(0)
+                                let k_t = scalar(k_sc)
+                                let k_tiles = idx_of(div_i(k_t, i_const(bk)))
+                                let n_blks_row = div_i(k_t, i_const(32))
+                                let row = block_id(0)
+                                let d_row_base = broadcast(mul_i(idx_as_tile(row), n_blks_row), [nb])
+                                let q_row_base = broadcast(mul_i(idx_as_tile(row), k_t), [bk])
+                                let sh24 = broadcast(i_const(24), [bk])
+
+                                var acc: Tile[F32] = full([bk], f32(0.0))
+                                for k in d_range(z, k_tiles) {
+                                  let dc = coord(tile_at(k, nb), [nb], 0, 1)
+                                  let d_tile = gather(d, add_i(d_row_base, dc)).to(F32)
+                                  let d_exp = reshape(broadcast(reshape(d_tile, [nb, 1]), [nb, 32]), [bk])
+                                  let kc = coord(tile_at(k, bk), [bk], 0, 1)
+                                  let q_raw = ext_u8(gather(qs, add_i(q_row_base, kc)))
+                                  let q_signed = (q_raw << sh24) >> sh24
+                                  let w_f32 = q_signed.int_to_float(F32) * d_exp
+                                  let x_f32 = gather(x, kc).to(F32)
+                                  acc = acc + x_f32 * w_f32
+                                }
+                                let s = reshape(reduce_sum(acc, dim = 0), [1])
+                                scatter(y, coord(row, [1], 0, 1), s.to(out_dtype))
+                              })
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn emit_q8_0_gemv_batched[Out](
+  name: String,
+  bm: Int,
+  bk: Int,
+  out_dtype: Dtype[Out],
+) -> TileProg = {
+  let nb = bk / 32
+  let (prog, _e) = with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "d", In(F16, Whole), (_kb2, d) =>
+          with_arg(_kb2, "qs", In(I8, Whole), (_kb3, qs) =>
+              with_arg(_kb3, "y", Shared(out_dtype), (_kb4, y) =>
+                  with_arg(_kb4, "m_sc", Scalar(I32), (_kb5, m_sc) =>
+                      with_arg(_kb5, "n_sc", Scalar(I32), (_kb6, n_sc) =>
+                          with_arg(_kb6, "k_sc", Scalar(I32), (_kb7, k_sc) =>
+                              record_entry(_kb7, () => {
+                                let z = idx_const(0)
+                                let m_t = scalar(m_sc)
+                                let n_t = scalar(n_sc)
+                                let k_t = scalar(k_sc)
+                                let k_tiles = idx_of(div_i(k_t, i_const(bk)))
+                                let n_blks_row = div_i(k_t, i_const(32))
+                                let row = block_id(0)
+                                let bm_id = block_id(1)
+                                let b_rows = coord(tile_at(bm_id, bm), [bm], 0, 1)
+                                let valid_b = lt_i(b_rows, broadcast(m_t, [bm]))
+                                let safe_b = select(valid_b, b_rows, broadcast(i_const(0), [bm]))
+                                let x_row_base = broadcast(reshape(mul_i(safe_b, k_t), [bm, 1]), [bm, bk])
+                                let d_row_base = broadcast(mul_i(idx_as_tile(row), n_blks_row), [nb])
+                                let q_row_base = broadcast(mul_i(idx_as_tile(row), k_t), [bk])
+                                let sh24 = broadcast(i_const(24), [bk])
+
+                                var acc: Tile[F32] = full([bm, bk], f32(0.0))
+                                for k in d_range(z, k_tiles) {
+                                  let dc = coord(tile_at(k, nb), [nb], 0, 1)
+                                  let d_tile = gather(d, add_i(d_row_base, dc)).to(F32)
+                                  let d_exp = reshape(broadcast(reshape(d_tile, [nb, 1]), [nb, 32]), [bk])
+                                  let kc1 = coord(tile_at(k, bk), [bk], 0, 1)
+                                  let q_raw = ext_u8(gather(qs, add_i(q_row_base, kc1)))
+                                  let q_signed = (q_raw << sh24) >> sh24
+                                  let w_f32 = q_signed.int_to_float(F32) * d_exp
+                                  let kc2 = coord(tile_at(k, bk), [bm, bk], 1, 1)
+                                  let x_f32 = gather(x, add_i(x_row_base, kc2)).to(F32)
+                                  acc = acc + x_f32 * broadcast(reshape(w_f32, [1, bk]), [bm, bk])
+                                }
+                                let s = reduce_sum(acc, dim = 1)
+                                let y_idx = add_i(mul_i(safe_b, n_t), broadcast(idx_as_tile(row), [bm]))
+                                scatter(y, y_idx, s.to(out_dtype), mask = Some(valid_b))
+                              })
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+## Record an on-chip dequantizing GGUF `Q8_0` GEMV kernel (`Y = X @ W^T`,
+## 32 elements = 34 B per block, supporting `bm = 1` Decode and `bm <= 16`
+## batched Decode, `bk` in `[32, 512]`, with F32 accumulation).
+pub fn record_gguf_q8_0_gemv(spec: GgufGemvSpec) -> Result[OpSpec, String] = {
+  validate_spec(spec, 32, 512)?
+  let prog = if spec.bm == 1 {
+    if spec.out_f32 {
+      emit_q8_0_gemv_1row(spec.name, spec.bk, F32)
+    } else {
+      emit_q8_0_gemv_1row(spec.name, spec.bk, BF16)
+    }
+  } else {
+    if spec.out_f32 {
+      emit_q8_0_gemv_batched(spec.name, spec.bm, spec.bk, F32)
+    } else {
+      emit_q8_0_gemv_batched(spec.name, spec.bm, spec.bk, BF16)
+    }
+  }
+  Ok(OpSpec { name = spec.name, prog = prog })
+}
+
+# ---- Kernel 2: op_gguf_q4_k_gemv (256 elems = 144 B, multi-superblock zero-cat path) ----
+
+fn q4_k_scale_exp(v: Tile[F32], nsb: Int) -> Tile[F32] !Dev =
+  reshape(broadcast(reshape(v, [nsb * 2, 1]), [nsb * 2, 32]), [nsb * 64])
+
+fn emit_q4_k_gemv_1row[Out](
+  name: String,
+  bk: Int,
+  out_dtype: Dtype[Out],
+) -> TileProg = {
+  let nsb = bk / 256
+  let n2 = nsb * 2
+  let lanes = nsb * 64
+  let (prog, _e) = with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "d_dmin", In(F16, Whole), (_kb2, d_dmin) =>
+          with_arg(_kb2, "scales", In(I8, Whole), (_kb3, scales) =>
+              with_arg(_kb3, "qs", In(I8, Whole), (_kb4, qs) =>
+                  with_arg(_kb4, "y", Shared(out_dtype), (_kb5, y) =>
+                      with_arg(_kb5, "m_sc", Scalar(I32), (_kb6, _m_sc) =>
+                          with_arg(_kb6, "n_sc", Scalar(I32), (_kb7, _n_sc) =>
+                              with_arg(_kb7, "k_sc", Scalar(I32), (_kb8, k_sc) =>
+                                  record_entry(_kb8, () => {
+                                    let z = idx_const(0)
+                                    let k_t = scalar(k_sc)
+                                    let n_sb_row = div_i(k_t, i_const(256))
+                                    let k_steps = idx_of(div_i(k_t, i_const(bk)))
+                                    let row = block_id(0)
+                                    let row_sb_base = mul_i(idx_as_tile(row), n_sb_row)
+
+                                    let m63_n2 = broadcast(i_const(63), [n2])
+                                    let m15_n2 = broadcast(i_const(15), [n2])
+                                    let sh6_n2 = broadcast(i_const(6), [n2])
+                                    let sh4_n2 = broadcast(i_const(4), [n2])
+                                    let m15_l = broadcast(i_const(15), [lanes])
+                                    let sh4_l = broadcast(i_const(4), [lanes])
+
+                                    # Per-superblock offsets for [nsb, 2] scale gathers (stride 12 between superblocks, stride 2 inside)
+                                    let sb_12 = broadcast(reshape(mul_i(arange(nsb), broadcast(i_const(12), [nsb])), [nsb, 1]), [nsb, 2])
+                                    let p02_2d = add_i(sb_12, broadcast(reshape(mul_i(arange(2), broadcast(i_const(2), [2])), [1, 2]), [nsb, 2]))
+                                    let p02 = reshape(p02_2d, [n2])
+                                    let p13 = add_i(p02, broadcast(i_const(1), [n2]))
+                                    let p46 = add_i(p02, broadcast(i_const(4), [n2]))
+                                    let p57 = add_i(p02, broadcast(i_const(5), [n2]))
+                                    let p8a = add_i(p02, broadcast(i_const(8), [n2]))
+                                    let p9b = add_i(p02, broadcast(i_const(9), [n2]))
+
+                                    # [nsb] -> [nsb, 2] d and dmin offsets
+                                    let dd_0 = mul_i(arange(nsb), broadcast(i_const(2), [nsb]))
+                                    let dd_1 = add_i(dd_0, broadcast(i_const(1), [nsb]))
+
+                                    # qs offsets for Half 0 (bytes 0..63 per superblock) and Half 1 (bytes 64..127 per superblock)
+                                    let sb_128 = broadcast(reshape(mul_i(arange(nsb), broadcast(i_const(128), [nsb])), [nsb, 1]), [nsb, 64])
+                                    let qs_off0 = reshape(add_i(sb_128, broadcast(reshape(arange(64), [1, 64]), [nsb, 64])), [lanes])
+                                    let qs_off1 = add_i(qs_off0, broadcast(i_const(64), [lanes]))
+
+                                    # x offsets for Half 0 lo=[0..31; 64..95] and hi=[32..63; 96..127] within each 256-elem superblock
+                                    let in_lo_64 = reshape(
+                                      add_i(
+                                        broadcast(reshape(mul_i(arange(2), broadcast(i_const(64), [2])), [2, 1]), [2, 32]),
+                                        broadcast(reshape(arange(32), [1, 32]), [2, 32]),
+                                      ),
+                                      [64],
+                                    )
+                                    let sb_256 = broadcast(reshape(mul_i(arange(nsb), broadcast(i_const(256), [nsb])), [nsb, 1]), [nsb, 64])
+                                    let x_lo0 = reshape(add_i(sb_256, broadcast(reshape(in_lo_64, [1, 64]), [nsb, 64])), [lanes])
+                                    let x_hi0 = add_i(x_lo0, broadcast(i_const(32), [lanes]))
+                                    let x_lo1 = add_i(x_lo0, broadcast(i_const(128), [lanes]))
+                                    let x_hi1 = add_i(x_hi0, broadcast(i_const(128), [lanes]))
+
+                                    var acc: Tile[F32] = full([lanes], f32(0.0))
+                                    for step in d_range(z, k_steps) {
+                                      let sb0 = add_i(row_sb_base, mul_i(idx_as_tile(step), i_const(nsb)))
+                                      let dd_base = broadcast(mul_i(sb0, i_const(2)), [nsb])
+                                      let d_v = gather(d_dmin, add_i(dd_base, dd_0)).to(F32)
+                                      let dm_v = gather(d_dmin, add_i(dd_base, dd_1)).to(F32)
+                                      let d_f = reshape(broadcast(reshape(d_v, [nsb, 1]), [nsb, 2]), [n2])
+                                      let dm_f = reshape(broadcast(reshape(dm_v, [nsb, 1]), [nsb, 2]), [n2])
+
+                                      let sc_base = broadcast(mul_i(sb0, i_const(12)), [n2])
+                                      let s02 = ext_u8(gather(scales, add_i(sc_base, p02)))
+                                      let s13 = ext_u8(gather(scales, add_i(sc_base, p13)))
+                                      let s46 = ext_u8(gather(scales, add_i(sc_base, p46)))
+                                      let s57 = ext_u8(gather(scales, add_i(sc_base, p57)))
+                                      let s8a = ext_u8(gather(scales, add_i(sc_base, p8a)))
+                                      let s9b = ext_u8(gather(scales, add_i(sc_base, p9b)))
+
+                                      let d02 = q4_k_scale_exp((s02 & m63_n2).int_to_float(F32) * d_f, nsb)
+                                      let d13 = q4_k_scale_exp((s13 & m63_n2).int_to_float(F32) * d_f, nsb)
+                                      let m02 = q4_k_scale_exp((s46 & m63_n2).int_to_float(F32) * dm_f, nsb)
+                                      let m13 = q4_k_scale_exp((s57 & m63_n2).int_to_float(F32) * dm_f, nsb)
+                                      let d46 = q4_k_scale_exp(((s8a & m15_n2) | ((s02 >>> sh6_n2) << sh4_n2)).int_to_float(F32) * d_f, nsb)
+                                      let d57 = q4_k_scale_exp(((s9b & m15_n2) | ((s13 >>> sh6_n2) << sh4_n2)).int_to_float(F32) * d_f, nsb)
+                                      let m46 = q4_k_scale_exp(((s8a >>> sh4_n2) | ((s46 >>> sh6_n2) << sh4_n2)).int_to_float(F32) * dm_f, nsb)
+                                      let m57 = q4_k_scale_exp(((s9b >>> sh4_n2) | ((s57 >>> sh6_n2) << sh4_n2)).int_to_float(F32) * dm_f, nsb)
+
+                                      let qs_base = broadcast(mul_i(sb0, i_const(128)), [lanes])
+                                      let k_b = broadcast(mul_i(idx_as_tile(step), i_const(bk)), [lanes])
+
+                                      let q0 = ext_u8(gather(qs, add_i(qs_base, qs_off0)))
+                                      acc = acc + gather(x, add_i(k_b, x_lo0))
+                                        .to(F32) * ((q0 & m15_l).int_to_float(F32) * d02 - m02)
+                                      acc = acc + gather(x, add_i(k_b, x_hi0))
+                                        .to(F32) * ((q0 >>> sh4_l).int_to_float(F32) * d13 - m13)
+
+                                      let q1 = ext_u8(gather(qs, add_i(qs_base, qs_off1)))
+                                      acc = acc + gather(x, add_i(k_b, x_lo1))
+                                        .to(F32) * ((q1 & m15_l).int_to_float(F32) * d46 - m46)
+                                      acc = acc + gather(x, add_i(k_b, x_hi1))
+                                        .to(F32) * ((q1 >>> sh4_l).int_to_float(F32) * d57 - m57)
+                                    }
+                                    let s = reshape(reduce_sum(acc, dim = 0), [1])
+                                    scatter(y, coord(row, [1], 0, 1), s.to(out_dtype))
+                                  })
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn emit_q4_k_gemv_batched[Out](
+  name: String,
+  bm: Int,
+  bk: Int,
+  out_dtype: Dtype[Out],
+) -> TileProg = {
+  let nsb = bk / 256
+  let n2 = nsb * 2
+  let lanes = nsb * 64
+  let (prog, _e) = with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "d_dmin", In(F16, Whole), (_kb2, d_dmin) =>
+          with_arg(_kb2, "scales", In(I8, Whole), (_kb3, scales) =>
+              with_arg(_kb3, "qs", In(I8, Whole), (_kb4, qs) =>
+                  with_arg(_kb4, "y", Shared(out_dtype), (_kb5, y) =>
+                      with_arg(_kb5, "m_sc", Scalar(I32), (_kb6, m_sc) =>
+                          with_arg(_kb6, "n_sc", Scalar(I32), (_kb7, n_sc) =>
+                              with_arg(_kb7, "k_sc", Scalar(I32), (_kb8, k_sc) =>
+                                  record_entry(_kb8, () => {
+                                    let z = idx_const(0)
+                                    let m_t = scalar(m_sc)
+                                    let n_t = scalar(n_sc)
+                                    let k_t = scalar(k_sc)
+                                    let n_sb_row = div_i(k_t, i_const(256))
+                                    let k_steps = idx_of(div_i(k_t, i_const(bk)))
+                                    let row = block_id(0)
+                                    let bm_id = block_id(1)
+                                    let b_rows = coord(tile_at(bm_id, bm), [bm], 0, 1)
+                                    let valid_b = lt_i(b_rows, broadcast(m_t, [bm]))
+                                    let safe_b = select(valid_b, b_rows, broadcast(i_const(0), [bm]))
+                                    let x_row_base = broadcast(reshape(mul_i(safe_b, k_t), [bm, 1]), [bm, lanes])
+                                    let row_sb_base = mul_i(idx_as_tile(row), n_sb_row)
+
+                                    let m63_n2 = broadcast(i_const(63), [n2])
+                                    let m15_n2 = broadcast(i_const(15), [n2])
+                                    let sh6_n2 = broadcast(i_const(6), [n2])
+                                    let sh4_n2 = broadcast(i_const(4), [n2])
+                                    let m15_l = broadcast(i_const(15), [lanes])
+                                    let sh4_l = broadcast(i_const(4), [lanes])
+
+                                    let sb_12 = broadcast(reshape(mul_i(arange(nsb), broadcast(i_const(12), [nsb])), [nsb, 1]), [nsb, 2])
+                                    let p02 = reshape(add_i(sb_12, broadcast(reshape(mul_i(arange(2), broadcast(i_const(2), [2])), [1, 2]), [nsb, 2])), [n2])
+                                    let p13 = add_i(p02, broadcast(i_const(1), [n2]))
+                                    let p46 = add_i(p02, broadcast(i_const(4), [n2]))
+                                    let p57 = add_i(p02, broadcast(i_const(5), [n2]))
+                                    let p8a = add_i(p02, broadcast(i_const(8), [n2]))
+                                    let p9b = add_i(p02, broadcast(i_const(9), [n2]))
+
+                                    let dd_0 = mul_i(arange(nsb), broadcast(i_const(2), [nsb]))
+                                    let dd_1 = add_i(dd_0, broadcast(i_const(1), [nsb]))
+
+                                    let sb_128 = broadcast(reshape(mul_i(arange(nsb), broadcast(i_const(128), [nsb])), [nsb, 1]), [nsb, 64])
+                                    let qs_off0 = reshape(add_i(sb_128, broadcast(reshape(arange(64), [1, 64]), [nsb, 64])), [lanes])
+                                    let qs_off1 = add_i(qs_off0, broadcast(i_const(64), [lanes]))
+
+                                    let in_lo_64 = reshape(
+                                      add_i(
+                                        broadcast(reshape(mul_i(arange(2), broadcast(i_const(64), [2])), [2, 1]), [2, 32]),
+                                        broadcast(reshape(arange(32), [1, 32]), [2, 32]),
+                                      ),
+                                      [64],
+                                    )
+                                    let sb_256 = broadcast(reshape(mul_i(arange(nsb), broadcast(i_const(256), [nsb])), [nsb, 1]), [nsb, 64])
+                                    let x_lo0_1d = reshape(add_i(sb_256, broadcast(reshape(in_lo_64, [1, 64]), [nsb, 64])), [lanes])
+                                    let x_lo0 = broadcast(reshape(x_lo0_1d, [1, lanes]), [bm, lanes])
+                                    let x_hi0 = add_i(x_lo0, broadcast(i_const(32), [bm, lanes]))
+                                    let x_lo1 = add_i(x_lo0, broadcast(i_const(128), [bm, lanes]))
+                                    let x_hi1 = add_i(x_hi0, broadcast(i_const(128), [bm, lanes]))
+
+                                    var acc: Tile[F32] = full([bm, lanes], f32(0.0))
+                                    for step in d_range(z, k_steps) {
+                                      let sb0 = add_i(row_sb_base, mul_i(idx_as_tile(step), i_const(nsb)))
+                                      let dd_base = broadcast(mul_i(sb0, i_const(2)), [nsb])
+                                      let d_v = gather(d_dmin, add_i(dd_base, dd_0)).to(F32)
+                                      let dm_v = gather(d_dmin, add_i(dd_base, dd_1)).to(F32)
+                                      let d_f = reshape(broadcast(reshape(d_v, [nsb, 1]), [nsb, 2]), [n2])
+                                      let dm_f = reshape(broadcast(reshape(dm_v, [nsb, 1]), [nsb, 2]), [n2])
+
+                                      let sc_base = broadcast(mul_i(sb0, i_const(12)), [n2])
+                                      let s02 = ext_u8(gather(scales, add_i(sc_base, p02)))
+                                      let s13 = ext_u8(gather(scales, add_i(sc_base, p13)))
+                                      let s46 = ext_u8(gather(scales, add_i(sc_base, p46)))
+                                      let s57 = ext_u8(gather(scales, add_i(sc_base, p57)))
+                                      let s8a = ext_u8(gather(scales, add_i(sc_base, p8a)))
+                                      let s9b = ext_u8(gather(scales, add_i(sc_base, p9b)))
+
+                                      let d02 = q4_k_scale_exp((s02 & m63_n2).int_to_float(F32) * d_f, nsb)
+                                      let d13 = q4_k_scale_exp((s13 & m63_n2).int_to_float(F32) * d_f, nsb)
+                                      let m02 = q4_k_scale_exp((s46 & m63_n2).int_to_float(F32) * dm_f, nsb)
+                                      let m13 = q4_k_scale_exp((s57 & m63_n2).int_to_float(F32) * dm_f, nsb)
+                                      let d46 = q4_k_scale_exp(((s8a & m15_n2) | ((s02 >>> sh6_n2) << sh4_n2)).int_to_float(F32) * d_f, nsb)
+                                      let d57 = q4_k_scale_exp(((s9b & m15_n2) | ((s13 >>> sh6_n2) << sh4_n2)).int_to_float(F32) * d_f, nsb)
+                                      let m46 = q4_k_scale_exp(((s8a >>> sh4_n2) | ((s46 >>> sh6_n2) << sh4_n2)).int_to_float(F32) * dm_f, nsb)
+                                      let m57 = q4_k_scale_exp(((s9b >>> sh4_n2) | ((s57 >>> sh6_n2) << sh4_n2)).int_to_float(F32) * dm_f, nsb)
+
+                                      let qs_base = broadcast(mul_i(sb0, i_const(128)), [lanes])
+                                      let k_b = add_i(x_row_base, broadcast(mul_i(idx_as_tile(step), i_const(bk)), [bm, lanes]))
+
+                                      let q0 = ext_u8(gather(qs, add_i(qs_base, qs_off0)))
+                                      let w0_lo = broadcast(reshape((q0 & m15_l).int_to_float(F32) * d02 - m02, [1, lanes]), [bm, lanes])
+                                      let w0_hi = broadcast(reshape((q0 >>> sh4_l).int_to_float(F32) * d13 - m13, [1, lanes]), [bm, lanes])
+                                      acc = acc + gather(x, add_i(k_b, x_lo0)).to(F32) * w0_lo
+                                      acc = acc + gather(x, add_i(k_b, x_hi0)).to(F32) * w0_hi
+
+                                      let q1 = ext_u8(gather(qs, add_i(qs_base, qs_off1)))
+                                      let w1_lo = broadcast(reshape((q1 & m15_l).int_to_float(F32) * d46 - m46, [1, lanes]), [bm, lanes])
+                                      let w1_hi = broadcast(reshape((q1 >>> sh4_l).int_to_float(F32) * d57 - m57, [1, lanes]), [bm, lanes])
+                                      acc = acc + gather(x, add_i(k_b, x_lo1)).to(F32) * w1_lo
+                                      acc = acc + gather(x, add_i(k_b, x_hi1)).to(F32) * w1_hi
+                                    }
+                                    let s = reduce_sum(acc, dim = 1)
+                                    let y_idx = add_i(mul_i(safe_b, n_t), broadcast(idx_as_tile(row), [bm]))
+                                    scatter(y, y_idx, s.to(out_dtype), mask = Some(valid_b))
+                                  })
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+## Record an on-chip dequantizing GGUF `Q4_K` superblock GEMV kernel
+## (256 elements = 144 B per superblock; `bk` in `{256, 512, 1024}` processes
+## `bk / 256` superblocks in parallel with zero `cat` and exact `get_scale_min_k4`).
+pub fn record_gguf_q4_k_gemv(spec: GgufGemvSpec) -> Result[OpSpec, String] = {
+  validate_spec(spec, 256, 1024)?
+  let prog = if spec.bm == 1 {
+    if spec.out_f32 {
+      emit_q4_k_gemv_1row(spec.name, spec.bk, F32)
+    } else {
+      emit_q4_k_gemv_1row(spec.name, spec.bk, BF16)
+    }
+  } else {
+    if spec.out_f32 {
+      emit_q4_k_gemv_batched(spec.name, spec.bm, spec.bk, F32)
+    } else {
+      emit_q4_k_gemv_batched(spec.name, spec.bm, spec.bk, BF16)
+    }
+  }
+  Ok(OpSpec { name = spec.name, prog = prog })
+}
+
+# ---- Kernel 3: op_gguf_q6_k_gemv (256 elems = 210 B, multi-superblock zero-cat path) ----
+
+fn q6_scale_multi(
+  scales: Param[I8],
+  sc_base: Tile[I32],
+  sc_off_0: Tile[I32],
+  pair_shift: Int,
+  d_f: Tile[F32],
+  sh24: Tile[I32],
+  nsb: Int,
+) -> Tile[F32] !Dev = {
+  let n2 = nsb * 2
+  let off = add_i(sc_off_0, broadcast(i_const(pair_shift), [n2]))
+  let raw = ext_u8(gather(scales, add_i(sc_base, off)))
+  let s_f = ((raw << sh24) >> sh24).int_to_float(F32) * d_f
+  reshape(broadcast(reshape(s_f, [n2, 1]), [n2, 16]), [nsb * 32])
+}
+
+fn accum_q6_k_half_1row(
+  acc0: Tile[F32],
+  nsb: Int,
+  x: Param[BF16],
+  ql: Param[I8],
+  qh: Param[I8],
+  scales: Param[I8],
+  ql_base: Tile[I32],
+  qh_base: Tile[I32],
+  sc_base: Tile[I32],
+  ql_off_a: Tile[I32],
+  ql_off_b: Tile[I32],
+  qh_off: Tile[I32],
+  sc_off_0: Tile[I32],
+  sc_half_off: Int,
+  k_b: Tile[I32],
+  x_q0: Tile[I32],
+  d_f: Tile[F32],
+  m15: Tile[I32],
+  m3: Tile[I32],
+  sh2: Tile[I32],
+  sh4: Tile[I32],
+  sh6: Tile[I32],
+  c32: Tile[I32],
+  sh24: Tile[I32],
+) -> Tile[F32] !Dev = {
+  let lanes = nsb * 32
+  let ql_a = ext_u8(gather(ql, add_i(ql_base, ql_off_a)))
+  let ql_b = ext_u8(gather(ql, add_i(ql_base, ql_off_b)))
+  let qh_v = ext_u8(gather(qh, add_i(qh_base, qh_off)))
+  let q1 = sub_i((ql_a & m15) | ((qh_v & m3) << sh4), c32).int_to_float(F32)
+  let q2 = sub_i((ql_b & m15) | (((qh_v >>> sh2) & m3) << sh4), c32).int_to_float(F32)
+  let q3 = sub_i((ql_a >>> sh4) | (((qh_v >>> sh4) & m3) << sh4), c32).int_to_float(F32)
+  let q4 = sub_i((ql_b >>> sh4) | (((qh_v >>> sh6) & m3) << sh4), c32).int_to_float(F32)
+
+  let w1 = q1 * q6_scale_multi(scales, sc_base, sc_off_0, sc_half_off + 0, d_f, sh24, nsb)
+  let w2 = q2 * q6_scale_multi(scales, sc_base, sc_off_0, sc_half_off + 2, d_f, sh24, nsb)
+  let w3 = q3 * q6_scale_multi(scales, sc_base, sc_off_0, sc_half_off + 4, d_f, sh24, nsb)
+  let w4 = q4 * q6_scale_multi(scales, sc_base, sc_off_0, sc_half_off + 6, d_f, sh24, nsb)
+
+  let x0 = add_i(k_b, x_q0)
+  let a1 = acc0 + gather(x, x0).to(F32) * w1
+  let a2 = a1 + gather(x, add_i(x0, broadcast(i_const(32), [lanes]))).to(F32) * w2
+  let a3 = a2 + gather(x, add_i(x0, broadcast(i_const(64), [lanes]))).to(F32) * w3
+  a3 + gather(x, add_i(x0, broadcast(i_const(96), [lanes]))).to(F32) * w4
+}
+
+fn accum_q6_k_half_batched(
+  acc0: Tile[F32],
+  bm: Int,
+  nsb: Int,
+  x: Param[BF16],
+  ql: Param[I8],
+  qh: Param[I8],
+  scales: Param[I8],
+  ql_base: Tile[I32],
+  qh_base: Tile[I32],
+  sc_base: Tile[I32],
+  ql_off_a: Tile[I32],
+  ql_off_b: Tile[I32],
+  qh_off: Tile[I32],
+  sc_off_0: Tile[I32],
+  sc_half_off: Int,
+  k_b: Tile[I32],
+  x_q0: Tile[I32],
+  d_f: Tile[F32],
+  m15: Tile[I32],
+  m3: Tile[I32],
+  sh2: Tile[I32],
+  sh4: Tile[I32],
+  sh6: Tile[I32],
+  c32: Tile[I32],
+  sh24: Tile[I32],
+) -> Tile[F32] !Dev = {
+  let lanes = nsb * 32
+  let ql_a = ext_u8(gather(ql, add_i(ql_base, ql_off_a)))
+  let ql_b = ext_u8(gather(ql, add_i(ql_base, ql_off_b)))
+  let qh_v = ext_u8(gather(qh, add_i(qh_base, qh_off)))
+  let q1 = sub_i((ql_a & m15) | ((qh_v & m3) << sh4), c32).int_to_float(F32)
+  let q2 = sub_i((ql_b & m15) | (((qh_v >>> sh2) & m3) << sh4), c32).int_to_float(F32)
+  let q3 = sub_i((ql_a >>> sh4) | (((qh_v >>> sh4) & m3) << sh4), c32).int_to_float(F32)
+  let q4 = sub_i((ql_b >>> sh4) | (((qh_v >>> sh6) & m3) << sh4), c32).int_to_float(F32)
+
+  let w1 = broadcast(reshape(q1 * q6_scale_multi(scales, sc_base, sc_off_0, sc_half_off + 0, d_f, sh24, nsb), [1, lanes]), [bm, lanes])
+  let w2 = broadcast(reshape(q2 * q6_scale_multi(scales, sc_base, sc_off_0, sc_half_off + 2, d_f, sh24, nsb), [1, lanes]), [bm, lanes])
+  let w3 = broadcast(reshape(q3 * q6_scale_multi(scales, sc_base, sc_off_0, sc_half_off + 4, d_f, sh24, nsb), [1, lanes]), [bm, lanes])
+  let w4 = broadcast(reshape(q4 * q6_scale_multi(scales, sc_base, sc_off_0, sc_half_off + 6, d_f, sh24, nsb), [1, lanes]), [bm, lanes])
+
+  let x0 = add_i(k_b, x_q0)
+  let a1 = acc0 + gather(x, x0).to(F32) * w1
+  let a2 = a1 + gather(x, add_i(x0, broadcast(i_const(32), [bm, lanes]))).to(F32) * w2
+  let a3 = a2 + gather(x, add_i(x0, broadcast(i_const(64), [bm, lanes]))).to(F32) * w3
+  a3 + gather(x, add_i(x0, broadcast(i_const(96), [bm, lanes]))).to(F32) * w4
+}
+
+fn emit_q6_k_gemv_1row[Out](
+  name: String,
+  bk: Int,
+  out_dtype: Dtype[Out],
+) -> TileProg = {
+  let nsb = bk / 256
+  let n2 = nsb * 2
+  let lanes = nsb * 32
+  let (prog, _e) = with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "ql", In(I8, Whole), (_kb2, ql) =>
+          with_arg(_kb2, "qh", In(I8, Whole), (_kb3, qh) =>
+              with_arg(_kb3, "scales", In(I8, Whole), (_kb4, scales) =>
+                  with_arg(_kb4, "d", In(F16, Whole), (_kb5, d) =>
+                      with_arg(_kb5, "y", Shared(out_dtype), (_kb6, y) =>
+                          with_arg(_kb6, "m_sc", Scalar(I32), (_kb7, _m_sc) =>
+                              with_arg(_kb7, "n_sc", Scalar(I32), (_kb8, _n_sc) =>
+                                  with_arg(_kb8, "k_sc", Scalar(I32), (_kb9, k_sc) =>
+                                      record_entry(_kb9, () => {
+                                        let z = idx_const(0)
+                                        let k_t = scalar(k_sc)
+                                        let n_sb_row = div_i(k_t, i_const(256))
+                                        let k_steps = idx_of(div_i(k_t, i_const(bk)))
+                                        let row = block_id(0)
+                                        let row_sb_base = mul_i(idx_as_tile(row), n_sb_row)
+
+                                        let d_off = arange(nsb)
+                                        let sb_128 = broadcast(reshape(mul_i(arange(nsb), broadcast(i_const(128), [nsb])), [nsb, 1]), [nsb, 32])
+                                        let ql_off0 = reshape(add_i(sb_128, broadcast(reshape(arange(32), [1, 32]), [nsb, 32])), [lanes])
+                                        let ql_off32 = add_i(ql_off0, broadcast(i_const(32), [lanes]))
+                                        let ql_off64 = add_i(ql_off0, broadcast(i_const(64), [lanes]))
+                                        let ql_off96 = add_i(ql_off0, broadcast(i_const(96), [lanes]))
+
+                                        let sb_64 = broadcast(reshape(mul_i(arange(nsb), broadcast(i_const(64), [nsb])), [nsb, 1]), [nsb, 32])
+                                        let qh_off0 = reshape(add_i(sb_64, broadcast(reshape(arange(32), [1, 32]), [nsb, 32])), [lanes])
+                                        let qh_off32 = add_i(qh_off0, broadcast(i_const(32), [lanes]))
+
+                                        let sb_16 = broadcast(reshape(mul_i(arange(nsb), broadcast(i_const(16), [nsb])), [nsb, 1]), [nsb, 2])
+                                        let sc_off0 = reshape(add_i(sb_16, broadcast(reshape(arange(2), [1, 2]), [nsb, 2])), [n2])
+
+                                        let sb_256 = broadcast(reshape(mul_i(arange(nsb), broadcast(i_const(256), [nsb])), [nsb, 1]), [nsb, 32])
+                                        let x_q0 = reshape(add_i(sb_256, broadcast(reshape(arange(32), [1, 32]), [nsb, 32])), [lanes])
+                                        let x_q1 = add_i(x_q0, broadcast(i_const(128), [lanes]))
+
+                                        let m15 = broadcast(i_const(15), [lanes])
+                                        let m3 = broadcast(i_const(3), [lanes])
+                                        let sh2 = broadcast(i_const(2), [lanes])
+                                        let sh4 = broadcast(i_const(4), [lanes])
+                                        let sh6 = broadcast(i_const(6), [lanes])
+                                        let c32 = broadcast(i_const(32), [lanes])
+                                        let sh24 = broadcast(i_const(24), [n2])
+
+                                        var acc: Tile[F32] = full([lanes], f32(0.0))
+                                        for step in d_range(z, k_steps) {
+                                          let sb0 = add_i(row_sb_base, mul_i(idx_as_tile(step), i_const(nsb)))
+                                          let d_v = gather(d, add_i(broadcast(sb0, [nsb]), d_off))
+                                            .to(F32)
+                                          let d_f = reshape(broadcast(reshape(d_v, [nsb, 1]), [nsb, 2]), [n2])
+                                          let ql_base = broadcast(mul_i(sb0, i_const(128)), [lanes])
+                                          let qh_base = broadcast(mul_i(sb0, i_const(64)), [lanes])
+                                          let sc_base = broadcast(mul_i(sb0, i_const(16)), [n2])
+                                          let k_b = broadcast(mul_i(idx_as_tile(step), i_const(bk)), [lanes])
+
+                                          acc = accum_q6_k_half_1row(
+                                            acc, nsb, x, ql, qh, scales, ql_base, qh_base, sc_base,
+                                            ql_off0, ql_off32, qh_off0, sc_off0, 0, k_b, x_q0,
+                                            d_f, m15, m3, sh2, sh4, sh6, c32, sh24,
+                                          )
+                                          acc = accum_q6_k_half_1row(
+                                            acc, nsb, x, ql, qh, scales, ql_base, qh_base, sc_base,
+                                            ql_off64, ql_off96, qh_off32, sc_off0, 8, k_b, x_q1,
+                                            d_f, m15, m3, sh2, sh4, sh6, c32, sh24,
+                                          )
+                                        }
+                                        let s = reshape(reduce_sum(acc, dim = 0), [1])
+                                        scatter(y, coord(row, [1], 0, 1), s.to(out_dtype))
+                                      })
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn emit_q6_k_gemv_batched[Out](
+  name: String,
+  bm: Int,
+  bk: Int,
+  out_dtype: Dtype[Out],
+) -> TileProg = {
+  let nsb = bk / 256
+  let n2 = nsb * 2
+  let lanes = nsb * 32
+  let (prog, _e) = with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "ql", In(I8, Whole), (_kb2, ql) =>
+          with_arg(_kb2, "qh", In(I8, Whole), (_kb3, qh) =>
+              with_arg(_kb3, "scales", In(I8, Whole), (_kb4, scales) =>
+                  with_arg(_kb4, "d", In(F16, Whole), (_kb5, d) =>
+                      with_arg(_kb5, "y", Shared(out_dtype), (_kb6, y) =>
+                          with_arg(_kb6, "m_sc", Scalar(I32), (_kb7, m_sc) =>
+                              with_arg(_kb7, "n_sc", Scalar(I32), (_kb8, n_sc) =>
+                                  with_arg(_kb8, "k_sc", Scalar(I32), (_kb9, k_sc) =>
+                                      record_entry(_kb9, () => {
+                                        let z = idx_const(0)
+                                        let m_t = scalar(m_sc)
+                                        let n_t = scalar(n_sc)
+                                        let k_t = scalar(k_sc)
+                                        let n_sb_row = div_i(k_t, i_const(256))
+                                        let k_steps = idx_of(div_i(k_t, i_const(bk)))
+                                        let row = block_id(0)
+                                        let bm_id = block_id(1)
+                                        let b_rows = coord(tile_at(bm_id, bm), [bm], 0, 1)
+                                        let valid_b = lt_i(b_rows, broadcast(m_t, [bm]))
+                                        let safe_b = select(valid_b, b_rows, broadcast(i_const(0), [bm]))
+                                        let x_row_base = broadcast(reshape(mul_i(safe_b, k_t), [bm, 1]), [bm, lanes])
+                                        let row_sb_base = mul_i(idx_as_tile(row), n_sb_row)
+
+                                        let d_off = arange(nsb)
+                                        let sb_128 = broadcast(reshape(mul_i(arange(nsb), broadcast(i_const(128), [nsb])), [nsb, 1]), [nsb, 32])
+                                        let ql_off0 = reshape(add_i(sb_128, broadcast(reshape(arange(32), [1, 32]), [nsb, 32])), [lanes])
+                                        let ql_off32 = add_i(ql_off0, broadcast(i_const(32), [lanes]))
+                                        let ql_off64 = add_i(ql_off0, broadcast(i_const(64), [lanes]))
+                                        let ql_off96 = add_i(ql_off0, broadcast(i_const(96), [lanes]))
+
+                                        let sb_64 = broadcast(reshape(mul_i(arange(nsb), broadcast(i_const(64), [nsb])), [nsb, 1]), [nsb, 32])
+                                        let qh_off0 = reshape(add_i(sb_64, broadcast(reshape(arange(32), [1, 32]), [nsb, 32])), [lanes])
+                                        let qh_off32 = add_i(qh_off0, broadcast(i_const(32), [lanes]))
+
+                                        let sb_16 = broadcast(reshape(mul_i(arange(nsb), broadcast(i_const(16), [nsb])), [nsb, 1]), [nsb, 2])
+                                        let sc_off0 = reshape(add_i(sb_16, broadcast(reshape(arange(2), [1, 2]), [nsb, 2])), [n2])
+
+                                        let sb_256 = broadcast(reshape(mul_i(arange(nsb), broadcast(i_const(256), [nsb])), [nsb, 1]), [nsb, 32])
+                                        let x_q0_1d = reshape(add_i(sb_256, broadcast(reshape(arange(32), [1, 32]), [nsb, 32])), [lanes])
+                                        let x_q0 = broadcast(reshape(x_q0_1d, [1, lanes]), [bm, lanes])
+                                        let x_q1 = add_i(x_q0, broadcast(i_const(128), [bm, lanes]))
+
+                                        let m15 = broadcast(i_const(15), [lanes])
+                                        let m3 = broadcast(i_const(3), [lanes])
+                                        let sh2 = broadcast(i_const(2), [lanes])
+                                        let sh4 = broadcast(i_const(4), [lanes])
+                                        let sh6 = broadcast(i_const(6), [lanes])
+                                        let c32 = broadcast(i_const(32), [lanes])
+                                        let sh24 = broadcast(i_const(24), [n2])
+
+                                        var acc: Tile[F32] = full([bm, lanes], f32(0.0))
+                                        for step in d_range(z, k_steps) {
+                                          let sb0 = add_i(row_sb_base, mul_i(idx_as_tile(step), i_const(nsb)))
+                                          let d_v = gather(d, add_i(broadcast(sb0, [nsb]), d_off))
+                                            .to(F32)
+                                          let d_f = reshape(broadcast(reshape(d_v, [nsb, 1]), [nsb, 2]), [n2])
+                                          let ql_base = broadcast(mul_i(sb0, i_const(128)), [lanes])
+                                          let qh_base = broadcast(mul_i(sb0, i_const(64)), [lanes])
+                                          let sc_base = broadcast(mul_i(sb0, i_const(16)), [n2])
+                                          let k_b = add_i(x_row_base, broadcast(mul_i(idx_as_tile(step), i_const(bk)), [bm, lanes]))
+
+                                          acc = accum_q6_k_half_batched(
+                                            acc, bm, nsb, x, ql, qh, scales, ql_base, qh_base, sc_base,
+                                            ql_off0, ql_off32, qh_off0, sc_off0, 0, k_b, x_q0,
+                                            d_f, m15, m3, sh2, sh4, sh6, c32, sh24,
+                                          )
+                                          acc = accum_q6_k_half_batched(
+                                            acc, bm, nsb, x, ql, qh, scales, ql_base, qh_base, sc_base,
+                                            ql_off64, ql_off96, qh_off32, sc_off0, 8, k_b, x_q1,
+                                            d_f, m15, m3, sh2, sh4, sh6, c32, sh24,
+                                          )
+                                        }
+                                        let s = reduce_sum(acc, dim = 1)
+                                        let y_idx = add_i(mul_i(safe_b, n_t), broadcast(idx_as_tile(row), [bm]))
+                                        scatter(y, y_idx, s.to(out_dtype), mask = Some(valid_b))
+                                      })
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+## Record an on-chip dequantizing GGUF `Q6_K` superblock GEMV kernel
+## (256 elements = 210 B per superblock; `bk` in `{256, 512, 1024}` processes
+## `bk / 256` superblocks in parallel with zero `cat` and exact `Q6_K` unpacking).
+pub fn record_gguf_q6_k_gemv(spec: GgufGemvSpec) -> Result[OpSpec, String] = {
+  validate_spec(spec, 256, 1024)?
+  let prog = if spec.bm == 1 {
+    if spec.out_f32 {
+      emit_q6_k_gemv_1row(spec.name, spec.bk, F32)
+    } else {
+      emit_q6_k_gemv_1row(spec.name, spec.bk, BF16)
+    }
+  } else {
+    if spec.out_f32 {
+      emit_q6_k_gemv_batched(spec.name, spec.bm, spec.bk, F32)
+    } else {
+      emit_q6_k_gemv_batched(spec.name, spec.bm, spec.bk, BF16)
+    }
+  }
+  Ok(OpSpec { name = spec.name, prog = prog })
+}
+
+# ---- Deterministic synthetic GGUF block generators & CPU FP64 GEMV oracle ----
+
+fn next_lcg(s: Int) -> Int = (s * 1103515245 + 12345) & 0x7FFFFFFF
+
+fn gen_q8_0_raw(n_rows: Int, k_cols: Int, seed0: Int) -> Bytes = {
+  let n_blocks = n_rows * (k_cols / 32)
+  let scale_tbl = [0x2000, 0x2400, 0xA200, 0x1C00]
+  var buf = bytes.buf()
+  var s = seed0
+  var b = 0
+  while b < n_blocks {
+    let d_bits = scale_tbl[b % 4]
+    buf = bytes.put(buf, d_bits & 0xFF)
+    buf = bytes.put(buf, (d_bits >>> 8) & 0xFF)
+    var j = 0
+    while j < 32 {
+      s = next_lcg(s)
+      let q = ((s >>> 16) % 255) - 127
+      buf = bytes.put(buf, q & 0xFF)
+      j = j + 1
+    }
+    b = b + 1
+  }
+  bytes.freeze(buf)
+}
+
+fn gen_q4_k_raw(n_rows: Int, k_cols: Int, seed0: Int) -> Bytes = {
+  let n_sb = n_rows * (k_cols / 256)
+  let d_tbl = [0x1400, 0x1800, 0x1600, 0x1C00]
+  let dm_tbl = [0x1000, 0x1200, 0x1400, 0x1600]
+  var buf = bytes.buf()
+  var s = seed0
+  var b = 0
+  while b < n_sb {
+    let d_b = d_tbl[b % 4]
+    let dm_b = dm_tbl[b % 4]
+    buf = bytes.put(buf, d_b & 0xFF)
+    buf = bytes.put(buf, (d_b >>> 8) & 0xFF)
+    buf = bytes.put(buf, dm_b & 0xFF)
+    buf = bytes.put(buf, (dm_b >>> 8) & 0xFF)
+    var sc_i = 0
+    while sc_i < 12 {
+      s = next_lcg(s)
+      buf = bytes.put(buf, (s >>> 16) & 0xFF)
+      sc_i = sc_i + 1
+    }
+    var q_i = 0
+    while q_i < 128 {
+      s = next_lcg(s)
+      buf = bytes.put(buf, (s >>> 16) & 0xFF)
+      q_i = q_i + 1
+    }
+    b = b + 1
+  }
+  bytes.freeze(buf)
+}
+
+fn gen_q6_k_raw(n_rows: Int, k_cols: Int, seed0: Int) -> Bytes = {
+  let n_sb = n_rows * (k_cols / 256)
+  let d_tbl = [0x1400, 0x1800, 0x9400, 0x1600]
+  var buf = bytes.buf()
+  var s = seed0
+  var b = 0
+  while b < n_sb {
+    var i = 0
+    while i < 128 {
+      s = next_lcg(s)
+      buf = bytes.put(buf, (s >>> 16) & 0xFF)
+      i = i + 1
+    }
+    i = 0
+    while i < 64 {
+      s = next_lcg(s)
+      buf = bytes.put(buf, (s >>> 16) & 0xFF)
+      i = i + 1
+    }
+    i = 0
+    while i < 16 {
+      s = next_lcg(s)
+      let sc = ((s >>> 16) % 61) - 30
+      buf = bytes.put(buf, sc & 0xFF)
+      i = i + 1
+    }
+    let d_b = d_tbl[b % 4]
+    buf = bytes.put(buf, d_b & 0xFF)
+    buf = bytes.put(buf, (d_b >>> 8) & 0xFF)
+    b = b + 1
+  }
+  bytes.freeze(buf)
+}
+
+fn gen_bf16_input(m: Int, k: Int, seed0: Int) -> List[BF16] = {
+  var out: List[BF16] = []
+  var s = seed0
+  var i = 0
+  let total = m * k
+  while i < total {
+    s = next_lcg(s)
+    let v = to_float(((s >>> 16) % 2001) - 1000) / 1000.0
+    out = out ++ [bf16(v)]
+    i = i + 1
+  }
+  out
+}
+
+fn cpu_gemv_ref(x_bf16: List[BF16], w_f32: List[Float], m: Int, n: Int, k: Int) -> List[Float] = {
+  var out: List[Float] = []
+  var r = 0
+  while r < m {
+    var col = 0
+    while col < n {
+      var acc = 0.0
+      var j = 0
+      while j < k {
+        acc = acc + to_f64(x_bf16[r * k + j]) * w_f32[col * k + j]
+        j = j + 1
+      }
+      out = out ++ [acc]
+      col = col + 1
+    }
+    r = r + 1
+  }
+  out
+}
+
+fn parity_stats(got: List[Float], expected: List[Float]) -> (Float, Float, Bool) = {
+  var max_abs = 0.0
+  var dot = 0.0
+  var na = 0.0
+  var nb = 0.0
+  var all_finite = true
+  var i = 0
+  while i < len(got) {
+    let a = got[i]
+    let b = expected[i]
+    if not (float.is_finite(a) && float.is_finite(b)) {
+      all_finite = false
+    }
+    let d = if a >= b { a - b } else { b - a }
+    if d > max_abs {
+      max_abs = d
+    }
+    dot = dot + a * b
+    na = na + a * a
+    nb = nb + b * b
+    i = i + 1
+  }
+  let denom = math.sqrt(na) * math.sqrt(nb)
+  let cos_sim = if denom > 0.0 { dot / denom } else { 1.0 }
+  (max_abs, cos_sim, all_finite)
+}
+
+fn bytes_to_i8_list(raw: Bytes) -> List[I8] = {
+  var out: List[I8] = []
+  var i = 0
+  while i < len(raw) {
+    let v: I8 = i8.wrap(bytes.at(raw, i))
+    out = out ++ [v]
+    i = i + 1
+  }
+  out
+}
+
+fn bytes_to_f16_list(raw: Bytes) -> List[F16] = {
+  let words = bytes.unpack_ints(raw, 2, false)
+  var out: List[F16] = []
+  var i = 0
+  while i < len(words) {
+    out = out ++ [f16(narrow.f16_of_bits(words[i]))]
+    i = i + 1
+  }
+  out
+}
+
+# ---- Live GPU hardware verification & bandwidth benchmark ----
+
+fn upload_repeated_bytes[D: HasDtype](
+  buf: DeviceBuffer[D],
+  tile: Bytes,
+  total_bytes: Int,
+) -> Result[Unit, String] !io = {
+  let tile_len = len(tile)
+  var off = 0
+  while off < total_bytes {
+    let rem = total_bytes - off
+    let chunk = if rem >= tile_len { tile } else { bytes.slice(tile, 0, rem) }
+    match gpu.copy_bytes_from_host(buf, off, chunk) {
+      Ok(_) -> ()
+      Err(e) -> return Err("copy_bytes_from_host at ${off}: ${e.message}")
+    }
+    off = off + len(chunk)
+  }
+  Ok(())
+}
+
+fn bf16_list_to_bytes(xs: List[BF16]) -> Bytes = {
+  var bits: List[Int] = []
+  for x in xs {
+    bits = bits ++ [narrow.bf16_bits(to_f64(x))]
+  }
+  bytes.pack_ints(bits, 2)
+}
+
+fn unpack_f32_bytes(raw: Bytes) -> List[Float] = bytes.unpack_floats(raw, 4)
+
+fn run_q8_0_live_parity(
+  cubin: Bytes,
+  kname: String,
+  bm: Int,
+  m: Int,
+  n: Int,
+  k: Int,
+) -> Result[(Float, Float, Bool), String] !io = {
+  let raw_w = gen_q8_0_raw(n, k, 1337)
+  let packed = pack_gguf_q8_0_device(raw_w, n, k)?
+  let w_ref = match dequantize_q8_0(raw_w) {
+    Ok(v) -> v
+    Err(e) -> return Err(gguf_error_text(e))
+  }
+  let x_host = gen_bf16_input(m, k, 7001)
+  let y_ref = cpu_gemv_ref(x_host, w_ref, m, n, k)
+  let x_bytes = bf16_list_to_bytes(x_host)
+  let grid_y = if bm == 1 { 1 } else { ceil_div(m, bm) }
+  let kmap: Map[String, Bytes] = map.insert(map.empty(), kname, cubin)
+  let res: Result[Bytes, ForeignError] = gpu.with_gpu_real(kmap, () => {
+    let dx = gpu.alloc(BF16, m * k)?
+    let dd = gpu.alloc(F16, n * (k / 32))?
+    let dqs = gpu.alloc(I8, n * k)?
+    let dy = gpu.alloc(F32, m * n)?
+    let _ = gpu.copy_bytes_from_host(dx, 0, x_bytes)?
+    let _ = gpu.copy_bytes_from_host(dd, 0, packed.d_f16)?
+    let _ = gpu.copy_bytes_from_host(dqs, 0, packed.qs_i8)?
+    gpu.launch(kname, n, [buf_arg(dx), buf_arg(dd), buf_arg(dqs), buf_arg(dy), i32_arg(m), i32_arg(n), i32_arg(k)], gy = grid_y)?
+    gpu.sync()?
+    let y_bytes = gpu.copy_bytes_to_host(dy, 0, m * n * 4)?
+    let _ = gpu.free(dx)
+    let _ = gpu.free(dd)
+    let _ = gpu.free(dqs)
+    let _ = gpu.free(dy)
+    Ok(y_bytes)
+  })
+  let y_bytes = match res {
+    Ok(b) -> b
+    Err(e) -> return Err("Q8_0 live parity GPU error: ${e.message}")
+  }
+  Ok(parity_stats(unpack_f32_bytes(y_bytes), y_ref))
+}
+
+fn run_q4_k_live_parity(
+  cubin: Bytes,
+  kname: String,
+  bm: Int,
+  m: Int,
+  n: Int,
+  k: Int,
+) -> Result[(Float, Float, Bool), String] !io = {
+  let raw_w = gen_q4_k_raw(n, k, 2468)
+  let packed = pack_gguf_q4_k_device(raw_w, n, k)?
+  let w_ref = match dequantize_q4_k(raw_w) {
+    Ok(v) -> v
+    Err(e) -> return Err(gguf_error_text(e))
+  }
+  let x_host = gen_bf16_input(m, k, 7002)
+  let y_ref = cpu_gemv_ref(x_host, w_ref, m, n, k)
+  let x_bytes = bf16_list_to_bytes(x_host)
+  let grid_y = if bm == 1 { 1 } else { ceil_div(m, bm) }
+  let n_sb = n * (k / 256)
+  let kmap: Map[String, Bytes] = map.insert(map.empty(), kname, cubin)
+  let res: Result[Bytes, ForeignError] = gpu.with_gpu_real(kmap, () => {
+    let dx = gpu.alloc(BF16, m * k)?
+    let ddd = gpu.alloc(F16, n_sb * 2)?
+    let dsc = gpu.alloc(I8, n_sb * 12)?
+    let dqs = gpu.alloc(I8, n_sb * 128)?
+    let dy = gpu.alloc(F32, m * n)?
+    let _ = gpu.copy_bytes_from_host(dx, 0, x_bytes)?
+    let _ = gpu.copy_bytes_from_host(ddd, 0, packed.d_dmin_f16)?
+    let _ = gpu.copy_bytes_from_host(dsc, 0, packed.scales_u8)?
+    let _ = gpu.copy_bytes_from_host(dqs, 0, packed.qs_u8)?
+    gpu.launch(kname, n, [buf_arg(dx), buf_arg(ddd), buf_arg(dsc), buf_arg(dqs), buf_arg(dy), i32_arg(m), i32_arg(n), i32_arg(k)], gy = grid_y)?
+    gpu.sync()?
+    let y_bytes = gpu.copy_bytes_to_host(dy, 0, m * n * 4)?
+    let _ = gpu.free(dx)
+    let _ = gpu.free(ddd)
+    let _ = gpu.free(dsc)
+    let _ = gpu.free(dqs)
+    let _ = gpu.free(dy)
+    Ok(y_bytes)
+  })
+  let y_bytes = match res {
+    Ok(b) -> b
+    Err(e) -> return Err("Q4_K live parity GPU error: ${e.message}")
+  }
+  Ok(parity_stats(unpack_f32_bytes(y_bytes), y_ref))
+}
+
+fn run_q6_k_live_parity(
+  cubin: Bytes,
+  kname: String,
+  bm: Int,
+  m: Int,
+  n: Int,
+  k: Int,
+) -> Result[(Float, Float, Bool), String] !io = {
+  let raw_w = gen_q6_k_raw(n, k, 3579)
+  let packed = pack_gguf_q6_k_device(raw_w, n, k)?
+  let w_ref = match dequantize_q6_k(raw_w) {
+    Ok(v) -> v
+    Err(e) -> return Err(gguf_error_text(e))
+  }
+  let x_host = gen_bf16_input(m, k, 7003)
+  let y_ref = cpu_gemv_ref(x_host, w_ref, m, n, k)
+  let x_bytes = bf16_list_to_bytes(x_host)
+  let grid_y = if bm == 1 { 1 } else { ceil_div(m, bm) }
+  let n_sb = n * (k / 256)
+  let kmap: Map[String, Bytes] = map.insert(map.empty(), kname, cubin)
+  let res: Result[Bytes, ForeignError] = gpu.with_gpu_real(kmap, () => {
+    let dx = gpu.alloc(BF16, m * k)?
+    let dql = gpu.alloc(I8, n_sb * 128)?
+    let dqh = gpu.alloc(I8, n_sb * 64)?
+    let dsc = gpu.alloc(I8, n_sb * 16)?
+    let dd = gpu.alloc(F16, n_sb)?
+    let dy = gpu.alloc(F32, m * n)?
+    let _ = gpu.copy_bytes_from_host(dx, 0, x_bytes)?
+    let _ = gpu.copy_bytes_from_host(dql, 0, packed.ql_u8)?
+    let _ = gpu.copy_bytes_from_host(dqh, 0, packed.qh_u8)?
+    let _ = gpu.copy_bytes_from_host(dsc, 0, packed.scales_i8)?
+    let _ = gpu.copy_bytes_from_host(dd, 0, packed.d_f16)?
+    gpu.launch(kname, n, [buf_arg(dx), buf_arg(dql), buf_arg(dqh), buf_arg(dsc), buf_arg(dd), buf_arg(dy), i32_arg(m), i32_arg(n), i32_arg(k)], gy = grid_y)?
+    gpu.sync()?
+    let y_bytes = gpu.copy_bytes_to_host(dy, 0, m * n * 4)?
+    let _ = gpu.free(dx)
+    let _ = gpu.free(dql)
+    let _ = gpu.free(dqh)
+    let _ = gpu.free(dsc)
+    let _ = gpu.free(dd)
+    let _ = gpu.free(dy)
+    Ok(y_bytes)
+  })
+  let y_bytes = match res {
+    Ok(b) -> b
+    Err(e) -> return Err("Q6_K live parity GPU error: ${e.message}")
+  }
+  Ok(parity_stats(unpack_f32_bytes(y_bytes), y_ref))
+}
+
+fn bench_q8_0_shape(
+  cubin: Bytes,
+  kname: String,
+  n: Int,
+  k: Int,
+  iters: Int,
+) -> Result[(Float, Float, Float), String] !io = {
+  let tile_rows = 64
+  let tile_raw = gen_q8_0_raw(tile_rows, k, 9001)
+  let tile_p = pack_gguf_q8_0_device(tile_raw, tile_rows, k)?
+  let x_bytes = bf16_list_to_bytes(gen_bf16_input(1, k, 9101))
+  let total_d_bytes = n * (k / 32) * 2
+  let total_q_bytes = n * k
+  let weight_bytes = total_d_bytes + total_q_bytes
+  let bf16_bytes = n * k * 2
+  let traffic_bytes = weight_bytes + k * 2 + n * 2
+  let kmap: Map[String, Bytes] = map.insert(map.empty(), kname, cubin)
+  let res: Result[Float, ForeignError] = gpu.with_gpu_real(kmap, () => {
+    let dx = gpu.alloc(BF16, k)?
+    let dd = gpu.alloc(F16, n * (k / 32))?
+    let dqs = gpu.alloc(I8, n * k)?
+    let dy = gpu.alloc(BF16, n)?
+    let _ = gpu.copy_bytes_from_host(dx, 0, x_bytes)?
+    let _ = match upload_repeated_bytes(dd, tile_p.d_f16, total_d_bytes) {
+      Ok(_) -> ()
+      Err(msg) -> return Err(ForeignError { kind = "upload", message = msg, cause = None })
+    }
+    let _ = match upload_repeated_bytes(dqs, tile_p.qs_i8, total_q_bytes) {
+      Ok(_) -> ()
+      Err(msg) -> return Err(ForeignError { kind = "upload", message = msg, cause = None })
+    }
+    let args = [buf_arg(dx), buf_arg(dd), buf_arg(dqs), buf_arg(dy), i32_arg(1), i32_arg(n), i32_arg(k)]
+    var w = 0
+    while w < 10 {
+      gpu.launch(kname, n, args)?
+      w = w + 1
+    }
+    gpu.sync()?
+    let (_, elapsed_ms) = gpu.time_gpu_ms(() => {
+      var i = 0
+      while i < iters {
+        let _ = gpu.launch(kname, n, args)
+        i = i + 1
+      }
+      ()
+    })?
+    let _ = gpu.free(dx)
+    let _ = gpu.free(dd)
+    let _ = gpu.free(dqs)
+    let _ = gpu.free(dy)
+    Ok(elapsed_ms)
+  })
+  let total_ms = match res {
+    Ok(ms) -> ms
+    Err(e) -> return Err("Q8_0 bench failed: ${e.message}")
+  }
+  let per_ms = total_ms / to_float(iters)
+  let gbps = (to_float(traffic_bytes) / 1.0e9) / (per_ms / 1000.0)
+  let comp = to_float(bf16_bytes) / to_float(weight_bytes)
+  Ok((per_ms, gbps, comp))
+}
+
+fn bench_q4_k_shape(
+  cubin: Bytes,
+  kname: String,
+  n: Int,
+  k: Int,
+  iters: Int,
+) -> Result[(Float, Float, Float), String] !io = {
+  let tile_rows = 64
+  let tile_raw = gen_q4_k_raw(tile_rows, k, 9002)
+  let tile_p = pack_gguf_q4_k_device(tile_raw, tile_rows, k)?
+  let x_bytes = bf16_list_to_bytes(gen_bf16_input(1, k, 9102))
+  let n_sb = n * (k / 256)
+  let weight_bytes = n_sb * 144
+  let bf16_bytes = n * k * 2
+  let traffic_bytes = weight_bytes + k * 2 + n * 2
+  let kmap: Map[String, Bytes] = map.insert(map.empty(), kname, cubin)
+  let res: Result[Float, ForeignError] = gpu.with_gpu_real(kmap, () => {
+    let dx = gpu.alloc(BF16, k)?
+    let ddd = gpu.alloc(F16, n_sb * 2)?
+    let dsc = gpu.alloc(I8, n_sb * 12)?
+    let dqs = gpu.alloc(I8, n_sb * 128)?
+    let dy = gpu.alloc(BF16, n)?
+    let _ = gpu.copy_bytes_from_host(dx, 0, x_bytes)?
+    let _ = match upload_repeated_bytes(ddd, tile_p.d_dmin_f16, n_sb * 4) {
+      Ok(_) -> ()
+      Err(msg) -> return Err(ForeignError { kind = "upload", message = msg, cause = None })
+    }
+    let _ = match upload_repeated_bytes(dsc, tile_p.scales_u8, n_sb * 12) {
+      Ok(_) -> ()
+      Err(msg) -> return Err(ForeignError { kind = "upload", message = msg, cause = None })
+    }
+    let _ = match upload_repeated_bytes(dqs, tile_p.qs_u8, n_sb * 128) {
+      Ok(_) -> ()
+      Err(msg) -> return Err(ForeignError { kind = "upload", message = msg, cause = None })
+    }
+    let args = [buf_arg(dx), buf_arg(ddd), buf_arg(dsc), buf_arg(dqs), buf_arg(dy), i32_arg(1), i32_arg(n), i32_arg(k)]
+    var w = 0
+    while w < 10 {
+      gpu.launch(kname, n, args)?
+      w = w + 1
+    }
+    gpu.sync()?
+    let (_, elapsed_ms) = gpu.time_gpu_ms(() => {
+      var i = 0
+      while i < iters {
+        let _ = gpu.launch(kname, n, args)
+        i = i + 1
+      }
+      ()
+    })?
+    let _ = gpu.free(dx)
+    let _ = gpu.free(ddd)
+    let _ = gpu.free(dsc)
+    let _ = gpu.free(dqs)
+    let _ = gpu.free(dy)
+    Ok(elapsed_ms)
+  })
+  let total_ms = match res {
+    Ok(ms) -> ms
+    Err(e) -> return Err("Q4_K bench failed: ${e.message}")
+  }
+  let per_ms = total_ms / to_float(iters)
+  let gbps = (to_float(traffic_bytes) / 1.0e9) / (per_ms / 1000.0)
+  let comp = to_float(bf16_bytes) / to_float(weight_bytes)
+  Ok((per_ms, gbps, comp))
+}
+
+fn bench_q6_k_shape(
+  cubin: Bytes,
+  kname: String,
+  n: Int,
+  k: Int,
+  iters: Int,
+) -> Result[(Float, Float, Float), String] !io = {
+  let tile_rows = 64
+  let tile_raw = gen_q6_k_raw(tile_rows, k, 9003)
+  let tile_p = pack_gguf_q6_k_device(tile_raw, tile_rows, k)?
+  let x_bytes = bf16_list_to_bytes(gen_bf16_input(1, k, 9103))
+  let n_sb = n * (k / 256)
+  let weight_bytes = n_sb * 210
+  let bf16_bytes = n * k * 2
+  let traffic_bytes = weight_bytes + k * 2 + n * 2
+  let kmap: Map[String, Bytes] = map.insert(map.empty(), kname, cubin)
+  let res: Result[Float, ForeignError] = gpu.with_gpu_real(kmap, () => {
+    let dx = gpu.alloc(BF16, k)?
+    let dql = gpu.alloc(I8, n_sb * 128)?
+    let dqh = gpu.alloc(I8, n_sb * 64)?
+    let dsc = gpu.alloc(I8, n_sb * 16)?
+    let dd = gpu.alloc(F16, n_sb)?
+    let dy = gpu.alloc(BF16, n)?
+    let _ = gpu.copy_bytes_from_host(dx, 0, x_bytes)?
+    let _ = match upload_repeated_bytes(dql, tile_p.ql_u8, n_sb * 128) {
+      Ok(_) -> ()
+      Err(msg) -> return Err(ForeignError { kind = "upload", message = msg, cause = None })
+    }
+    let _ = match upload_repeated_bytes(dqh, tile_p.qh_u8, n_sb * 64) {
+      Ok(_) -> ()
+      Err(msg) -> return Err(ForeignError { kind = "upload", message = msg, cause = None })
+    }
+    let _ = match upload_repeated_bytes(dsc, tile_p.scales_i8, n_sb * 16) {
+      Ok(_) -> ()
+      Err(msg) -> return Err(ForeignError { kind = "upload", message = msg, cause = None })
+    }
+    let _ = match upload_repeated_bytes(dd, tile_p.d_f16, n_sb * 2) {
+      Ok(_) -> ()
+      Err(msg) -> return Err(ForeignError { kind = "upload", message = msg, cause = None })
+    }
+    let args = [buf_arg(dx), buf_arg(dql), buf_arg(dqh), buf_arg(dsc), buf_arg(dd), buf_arg(dy), i32_arg(1), i32_arg(n), i32_arg(k)]
+    var w = 0
+    while w < 10 {
+      gpu.launch(kname, n, args)?
+      w = w + 1
+    }
+    gpu.sync()?
+    let (_, elapsed_ms) = gpu.time_gpu_ms(() => {
+      var i = 0
+      while i < iters {
+        let _ = gpu.launch(kname, n, args)
+        i = i + 1
+      }
+      ()
+    })?
+    let _ = gpu.free(dx)
+    let _ = gpu.free(dql)
+    let _ = gpu.free(dqh)
+    let _ = gpu.free(dsc)
+    let _ = gpu.free(dd)
+    let _ = gpu.free(dy)
+    Ok(elapsed_ms)
+  })
+  let total_ms = match res {
+    Ok(ms) -> ms
+    Err(e) -> return Err("Q6_K bench failed: ${e.message}")
+  }
+  let per_ms = total_ms / to_float(iters)
+  let gbps = (to_float(traffic_bytes) / 1.0e9) / (per_ms / 1000.0)
+  let comp = to_float(bf16_bytes) / to_float(weight_bytes)
+  Ok((per_ms, gbps, comp))
+}
+
+fn parity_json(max_abs: Float, cos_sim: Float, finite: Bool) -> Json = {
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "max_abs", JNum(max_abs))
+  m = map.insert(m, "cos_sim", JNum(cos_sim))
+  m = map.insert(m, "all_finite", JBool(finite))
+  JObj(m)
+}
+
+fn bench_json(per_ms: Float, gbps: Float, comp: Float) -> Json = {
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "latency_ms", JNum(per_ms))
+  m = map.insert(m, "effective_gbps", JNum(gbps))
+  m = map.insert(m, "compression_vs_bf16", JNum(comp))
+  JObj(m)
+}
+
+## Compile all GGUF `Q8_0`, `Q4_K`, and `Q6_K` Tile IR kernels via `tileiras`
+## (enforcing `local_size_bytes == 0`), verify live CUDA numerical parity against
+## `llm/gguf.dequantize_*` CPU FP64 oracles, and benchmark effective bandwidth
+## at `4096x4096` and `4096x14336`.
+pub fn run_gguf_gpu_verify(
+  cache_dir: String,
+  tileiras_path: String,
+) -> Result[String, String] !io = {
+  let info = match gpu.device_info() {
+    Ok(d) -> d
+    Err(e) -> return Err("gpu.device_info failed: ${e.message}")
+  }
+  let arch = gpu.arch_name(info)
+  let specs = [
+    record_gguf_q8_0_gemv(GgufGemvSpec { name = "op_gguf_q8_0_gemv_m1_f32", bm = 1, bk = 512, out_f32 = true })?,
+    record_gguf_q8_0_gemv(GgufGemvSpec { name = "op_gguf_q8_0_gemv_m4_f32", bm = 4, bk = 256, out_f32 = true })?,
+    record_gguf_q8_0_gemv(GgufGemvSpec { name = "op_gguf_q8_0_gemv_m1_bf16", bm = 1, bk = 512, out_f32 = false })?,
+    record_gguf_q4_k_gemv(GgufGemvSpec { name = "op_gguf_q4_k_gemv_m1_f32", bm = 1, bk = 512, out_f32 = true })?,
+    record_gguf_q4_k_gemv(GgufGemvSpec { name = "op_gguf_q4_k_gemv_m4_f32", bm = 4, bk = 256, out_f32 = true })?,
+    record_gguf_q4_k_gemv(GgufGemvSpec { name = "op_gguf_q4_k_gemv_m1_bf16", bm = 1, bk = 1024, out_f32 = false })?,
+    record_gguf_q6_k_gemv(GgufGemvSpec { name = "op_gguf_q6_k_gemv_m1_f32", bm = 1, bk = 512, out_f32 = true })?,
+    record_gguf_q6_k_gemv(GgufGemvSpec { name = "op_gguf_q6_k_gemv_m4_f32", bm = 4, bk = 256, out_f32 = true })?,
+    record_gguf_q6_k_gemv(GgufGemvSpec { name = "op_gguf_q6_k_gemv_m1_bf16", bm = 1, bk = 1024, out_f32 = false })?,
+  ]
+  let compiled = compile_catalog(specs, cache_dir, arch, tileiras_path)?
+  let c_q8_m1 = map.get(compiled.cubins, "op_gguf_q8_0_gemv_m1_f32").expect("q8 m1")
+  let c_q8_m4 = map.get(compiled.cubins, "op_gguf_q8_0_gemv_m4_f32").expect("q8 m4")
+  let c_q8_bf = map.get(compiled.cubins, "op_gguf_q8_0_gemv_m1_bf16").expect("q8 bf16")
+  let c_q4_m1 = map.get(compiled.cubins, "op_gguf_q4_k_gemv_m1_f32").expect("q4 m1")
+  let c_q4_m4 = map.get(compiled.cubins, "op_gguf_q4_k_gemv_m4_f32").expect("q4 m4")
+  let c_q4_bf = map.get(compiled.cubins, "op_gguf_q4_k_gemv_m1_bf16").expect("q4 bf16")
+  let c_q6_m1 = map.get(compiled.cubins, "op_gguf_q6_k_gemv_m1_f32").expect("q6 m1")
+  let c_q6_m4 = map.get(compiled.cubins, "op_gguf_q6_k_gemv_m4_f32").expect("q6 m4")
+  let c_q6_bf = map.get(compiled.cubins, "op_gguf_q6_k_gemv_m1_bf16").expect("q6 bf16")
+
+  let (q8_m1_err, q8_m1_cos, q8_m1_fin) = run_q8_0_live_parity(c_q8_m1, "op_gguf_q8_0_gemv_m1_f32", 1, 1, 256, 512)?
+  let (q8_m3_err, q8_m3_cos, q8_m3_fin) = run_q8_0_live_parity(c_q8_m4, "op_gguf_q8_0_gemv_m4_f32", 4, 3, 256, 512)?
+  let (q4_m1_err, q4_m1_cos, q4_m1_fin) = run_q4_k_live_parity(c_q4_m1, "op_gguf_q4_k_gemv_m1_f32", 1, 1, 256, 512)?
+  let (q4_m3_err, q4_m3_cos, q4_m3_fin) = run_q4_k_live_parity(c_q4_m4, "op_gguf_q4_k_gemv_m4_f32", 4, 3, 256, 512)?
+  let (q6_m1_err, q6_m1_cos, q6_m1_fin) = run_q6_k_live_parity(c_q6_m1, "op_gguf_q6_k_gemv_m1_f32", 1, 1, 256, 512)?
+  let (q6_m3_err, q6_m3_cos, q6_m3_fin) = run_q6_k_live_parity(c_q6_m4, "op_gguf_q6_k_gemv_m4_f32", 4, 3, 256, 512)?
+
+  if not (q8_m1_fin && q8_m3_fin && q4_m1_fin && q4_m3_fin && q6_m1_fin && q6_m3_fin) {
+    return Err("non-finite output detected during live GGUF GPU parity")
+  }
+  if q8_m1_cos < 0.99999 || q8_m3_cos < 0.99999 || q4_m1_cos < 0.99999 || q4_m3_cos < 0.99999 || q6_m1_cos < 0.99999 || q6_m3_cos < 0.99999 {
+    return Err("live GGUF GPU parity cosine similarity dropped below 0.99999")
+  }
+
+  let (q8_4k_ms, q8_4k_gb, q8_comp) = bench_q8_0_shape(c_q8_bf, "op_gguf_q8_0_gemv_m1_bf16", 4096, 4096, 50)?
+  let (q4_4k_ms, q4_4k_gb, q4_comp) = bench_q4_k_shape(c_q4_bf, "op_gguf_q4_k_gemv_m1_bf16", 4096, 4096, 50)?
+  let (q6_4k_ms, q6_4k_gb, q6_comp) = bench_q6_k_shape(c_q6_bf, "op_gguf_q6_k_gemv_m1_bf16", 4096, 4096, 50)?
+  let (q8_14k_ms, q8_14k_gb, _) = bench_q8_0_shape(c_q8_bf, "op_gguf_q8_0_gemv_m1_bf16", 4096, 14336, 50)?
+  let (q4_14k_ms, q4_14k_gb, _) = bench_q4_k_shape(c_q4_bf, "op_gguf_q4_k_gemv_m1_bf16", 4096, 14336, 50)?
+  let (q6_14k_ms, q6_14k_gb, _) = bench_q6_k_shape(c_q6_bf, "op_gguf_q6_k_gemv_m1_bf16", 4096, 14336, 50)?
+
+  var attrs_obj: Map[String, Json] = map.empty()
+  for spec in specs {
+    let ka = map.get(compiled.attrs, spec.name).expect("kernel attrs")
+    var am: Map[String, Json] = map.empty()
+    am = map.insert(am, "local_size_bytes", JInt(ka.local_size_bytes))
+    am = map.insert(am, "shared_size_bytes", JInt(ka.shared_size_bytes))
+    am = map.insert(am, "num_regs", JInt(ka.num_regs))
+    attrs_obj = map.insert(attrs_obj, spec.name, JObj(am))
+  }
+
+  var par_obj: Map[String, Json] = map.empty()
+  par_obj = map.insert(par_obj, "q8_0_m1", parity_json(q8_m1_err, q8_m1_cos, q8_m1_fin))
+  par_obj = map.insert(par_obj, "q8_0_m3_bm4", parity_json(q8_m3_err, q8_m3_cos, q8_m3_fin))
+  par_obj = map.insert(par_obj, "q4_k_m1", parity_json(q4_m1_err, q4_m1_cos, q4_m1_fin))
+  par_obj = map.insert(par_obj, "q4_k_m3_bm4", parity_json(q4_m3_err, q4_m3_cos, q4_m3_fin))
+  par_obj = map.insert(par_obj, "q6_k_m1", parity_json(q6_m1_err, q6_m1_cos, q6_m1_fin))
+  par_obj = map.insert(par_obj, "q6_k_m3_bm4", parity_json(q6_m3_err, q6_m3_cos, q6_m3_fin))
+
+  var bench_obj: Map[String, Json] = map.empty()
+  bench_obj = map.insert(bench_obj, "q8_0_4096x4096", bench_json(q8_4k_ms, q8_4k_gb, q8_comp))
+  bench_obj = map.insert(bench_obj, "q4_k_4096x4096", bench_json(q4_4k_ms, q4_4k_gb, q4_comp))
+  bench_obj = map.insert(bench_obj, "q6_k_4096x4096", bench_json(q6_4k_ms, q6_4k_gb, q6_comp))
+  bench_obj = map.insert(bench_obj, "q8_0_4096x14336", bench_json(q8_14k_ms, q8_14k_gb, q8_comp))
+  bench_obj = map.insert(bench_obj, "q4_k_4096x14336", bench_json(q4_14k_ms, q4_14k_gb, q4_comp))
+  bench_obj = map.insert(bench_obj, "q6_k_4096x14336", bench_json(q6_14k_ms, q6_14k_gb, q6_comp))
+
+  var root: Map[String, Json] = map.empty()
+  root = map.insert(root, "ok", JBool(true))
+  root = map.insert(root, "device", JStr(info.name))
+  root = map.insert(root, "arch", JStr(arch))
+  root = map.insert(root, "max_local_size_bytes", JInt(compiled.max_local_size_bytes))
+  root = map.insert(root, "compile_ms", JNum(compiled.compile_ms))
+  root = map.insert(root, "kernels", JObj(attrs_obj))
+  root = map.insert(root, "parity", JObj(par_obj))
+  root = map.insert(root, "bench", JObj(bench_obj))
+  Ok(render.render(JObj(root)))
+}
+
+# ---- Layer 1 CPU tileinterp tests (zero GPU required) ----
+
+fn f32_list_to_f64(xs: List[F32]) -> List[Float] = {
+  var out: List[Float] = []
+  for x in xs {
+    out = out ++ [to_f64(x)]
+  }
+  out
+}
+
+test "tileinterp verifies op_gguf_q8_0_gemv M=1 and M=3 (bm=4) against llm/gguf.dequantize_q8_0" {
+  let n = 4
+  let k = 256
+  let raw = gen_q8_0_raw(n, k, 101)
+  let packed = match pack_gguf_q8_0_device(raw, n, k) { Ok(p) -> p, Err(e) -> panic(e) }
+  assert packed.total_bytes == len(raw) && packed.total_bytes == n * (k / 32) * 34
+  let w_ref = match dequantize_q8_0(raw) { Ok(v) -> v, Err(e) -> panic(gguf_error_text(e)) }
+  let op1 = match record_gguf_q8_0_gemv(GgufGemvSpec { name = "op_gguf_q8_0_m1", bm = 1, bk = 128, out_f32 = true }) { Ok(o) -> o, Err(e) -> panic(e) }
+  let op4 = match record_gguf_q8_0_gemv(GgufGemvSpec { name = "op_gguf_q8_0_m4", bm = 4, bk = 128, out_f32 = true }) { Ok(o) -> o, Err(e) -> panic(e) }
+
+  let d_list = bytes_to_f16_list(packed.d_f16)
+  let q_list = bytes_to_i8_list(packed.qs_i8)
+  let x1 = gen_bf16_input(1, k, 201)
+  let y1_ref = cpu_gemv_ref(x1, w_ref, 1, n, k)
+  let x3 = gen_bf16_input(3, k, 202)
+  let y3_ref = cpu_gemv_ref(x3, w_ref, 3, n, k)
+
+  let lookup = (nm: String) =>
+    if nm == op1.name {
+      Some(op1.prog)
+    } else if nm == op4.name {
+      Some(op4.prog)
+    } else {
+      None
+    }
+  let res: Result[(List[F32], List[F32]), ForeignError] = gpu.with_gpu_fake(map.empty(), () => with_gpu_interp(lookup, () => {
+    let dd = gpu.alloc(F16, len(d_list))?
+    let dqs = gpu.alloc(I8, len(q_list))?
+    gpu.copy_from_host(dd, d_list)?
+    gpu.copy_from_host(dqs, q_list)?
+
+    let dx1 = gpu.alloc(BF16, k)?
+    let dy1 = gpu.alloc(F32, n)?
+    gpu.copy_from_host(dx1, x1)?
+    gpu.launch(op1.name, n, [buf_arg(dx1), buf_arg(dd), buf_arg(dqs), buf_arg(dy1), i32_arg(1), i32_arg(n), i32_arg(k)])?
+    let out1 = gpu.copy_to_host(dy1)?
+
+    let dx3 = gpu.alloc(BF16, 3 * k)?
+    let dy3 = gpu.alloc(F32, 3 * n)?
+    gpu.copy_from_host(dx3, x3)?
+    gpu.launch(op4.name, n, [buf_arg(dx3), buf_arg(dd), buf_arg(dqs), buf_arg(dy3), i32_arg(3), i32_arg(n), i32_arg(k)], gy = 1)?
+    let out3 = gpu.copy_to_host(dy3)?
+
+    let _ = gpu.free(dx1)
+    let _ = gpu.free(dy1)
+    let _ = gpu.free(dx3)
+    let _ = gpu.free(dy3)
+    let _ = gpu.free(dd)
+    let _ = gpu.free(dqs)
+    Ok((out1, out3))
+  }))
+  let (out1, out3) = match res { Ok(v) -> v, Err(e) -> panic(e.message) }
+  let (err1, cos1, fin1) = parity_stats(f32_list_to_f64(out1), y1_ref)
+  let (err3, cos3, fin3) = parity_stats(f32_list_to_f64(out3), y3_ref)
+  assert fin1 && err1 < 1.0e-3 && cos1 >= 0.999999
+  assert fin3 && err3 < 1.0e-3 && cos3 >= 0.999999
+}
+
+test "tileinterp verifies op_gguf_q4_k_gemv M=1 (bk=512) and M=3 (bm=4, bk=256) against llm/gguf.dequantize_q4_k" {
+  let n = 4
+  let k = 512
+  let raw = gen_q4_k_raw(n, k, 301)
+  let packed = match pack_gguf_q4_k_device(raw, n, k) { Ok(p) -> p, Err(e) -> panic(e) }
+  assert packed.total_bytes == len(raw) && packed.total_bytes == n * 2 * 144
+  let w_ref = match dequantize_q4_k(raw) { Ok(v) -> v, Err(e) -> panic(gguf_error_text(e)) }
+  let op1 = match record_gguf_q4_k_gemv(GgufGemvSpec { name = "op_gguf_q4_k_m1", bm = 1, bk = 512, out_f32 = true }) { Ok(o) -> o, Err(e) -> panic(e) }
+  let op4 = match record_gguf_q4_k_gemv(GgufGemvSpec { name = "op_gguf_q4_k_m4", bm = 4, bk = 256, out_f32 = true }) { Ok(o) -> o, Err(e) -> panic(e) }
+
+  let dd_list = bytes_to_f16_list(packed.d_dmin_f16)
+  let sc_list = bytes_to_i8_list(packed.scales_u8)
+  let qs_list = bytes_to_i8_list(packed.qs_u8)
+  let x1 = gen_bf16_input(1, k, 401)
+  let y1_ref = cpu_gemv_ref(x1, w_ref, 1, n, k)
+  let x3 = gen_bf16_input(3, k, 402)
+  let y3_ref = cpu_gemv_ref(x3, w_ref, 3, n, k)
+
+  let lookup = (nm: String) =>
+    if nm == op1.name {
+      Some(op1.prog)
+    } else if nm == op4.name {
+      Some(op4.prog)
+    } else {
+      None
+    }
+  let res: Result[(List[F32], List[F32]), ForeignError] = gpu.with_gpu_fake(map.empty(), () => with_gpu_interp(lookup, () => {
+    let ddd = gpu.alloc(F16, len(dd_list))?
+    let dsc = gpu.alloc(I8, len(sc_list))?
+    let dqs = gpu.alloc(I8, len(qs_list))?
+    gpu.copy_from_host(ddd, dd_list)?
+    gpu.copy_from_host(dsc, sc_list)?
+    gpu.copy_from_host(dqs, qs_list)?
+
+    let dx1 = gpu.alloc(BF16, k)?
+    let dy1 = gpu.alloc(F32, n)?
+    gpu.copy_from_host(dx1, x1)?
+    gpu.launch(op1.name, n, [buf_arg(dx1), buf_arg(ddd), buf_arg(dsc), buf_arg(dqs), buf_arg(dy1), i32_arg(1), i32_arg(n), i32_arg(k)])?
+    let out1 = gpu.copy_to_host(dy1)?
+
+    let dx3 = gpu.alloc(BF16, 3 * k)?
+    let dy3 = gpu.alloc(F32, 3 * n)?
+    gpu.copy_from_host(dx3, x3)?
+    gpu.launch(op4.name, n, [buf_arg(dx3), buf_arg(ddd), buf_arg(dsc), buf_arg(dqs), buf_arg(dy3), i32_arg(3), i32_arg(n), i32_arg(k)], gy = 1)?
+    let out3 = gpu.copy_to_host(dy3)?
+
+    let _ = gpu.free(dx1)
+    let _ = gpu.free(dy1)
+    let _ = gpu.free(dx3)
+    let _ = gpu.free(dy3)
+    let _ = gpu.free(ddd)
+    let _ = gpu.free(dsc)
+    let _ = gpu.free(dqs)
+    Ok((out1, out3))
+  }))
+  let (out1, out3) = match res { Ok(v) -> v, Err(e) -> panic(e.message) }
+  let (err1, cos1, fin1) = parity_stats(f32_list_to_f64(out1), y1_ref)
+  let (err3, cos3, fin3) = parity_stats(f32_list_to_f64(out3), y3_ref)
+  assert fin1 && err1 < 1.0e-3 && cos1 >= 0.999999
+  assert fin3 && err3 < 1.0e-3 && cos3 >= 0.999999
+}
+
+test "tileinterp verifies op_gguf_q6_k_gemv M=1 (bk=512) and M=3 (bm=4, bk=256) against llm/gguf.dequantize_q6_k" {
+  let n = 4
+  let k = 512
+  let raw = gen_q6_k_raw(n, k, 501)
+  let packed = match pack_gguf_q6_k_device(raw, n, k) { Ok(p) -> p, Err(e) -> panic(e) }
+  assert packed.total_bytes == len(raw) && packed.total_bytes == n * 2 * 210
+  let w_ref = match dequantize_q6_k(raw) { Ok(v) -> v, Err(e) -> panic(gguf_error_text(e)) }
+  let op1 = match record_gguf_q6_k_gemv(GgufGemvSpec { name = "op_gguf_q6_k_m1", bm = 1, bk = 512, out_f32 = true }) { Ok(o) -> o, Err(e) -> panic(e) }
+  let op4 = match record_gguf_q6_k_gemv(GgufGemvSpec { name = "op_gguf_q6_k_m4", bm = 4, bk = 256, out_f32 = true }) { Ok(o) -> o, Err(e) -> panic(e) }
+
+  let ql_list = bytes_to_i8_list(packed.ql_u8)
+  let qh_list = bytes_to_i8_list(packed.qh_u8)
+  let sc_list = bytes_to_i8_list(packed.scales_i8)
+  let d_list = bytes_to_f16_list(packed.d_f16)
+  let x1 = gen_bf16_input(1, k, 601)
+  let y1_ref = cpu_gemv_ref(x1, w_ref, 1, n, k)
+  let x3 = gen_bf16_input(3, k, 602)
+  let y3_ref = cpu_gemv_ref(x3, w_ref, 3, n, k)
+
+  let lookup = (nm: String) =>
+    if nm == op1.name {
+      Some(op1.prog)
+    } else if nm == op4.name {
+      Some(op4.prog)
+    } else {
+      None
+    }
+  let res: Result[(List[F32], List[F32]), ForeignError] = gpu.with_gpu_fake(map.empty(), () => with_gpu_interp(lookup, () => {
+    let dql = gpu.alloc(I8, len(ql_list))?
+    let dqh = gpu.alloc(I8, len(qh_list))?
+    let dsc = gpu.alloc(I8, len(sc_list))?
+    let dd = gpu.alloc(F16, len(d_list))?
+    gpu.copy_from_host(dql, ql_list)?
+    gpu.copy_from_host(dqh, qh_list)?
+    gpu.copy_from_host(dsc, sc_list)?
+    gpu.copy_from_host(dd, d_list)?
+
+    let dx1 = gpu.alloc(BF16, k)?
+    let dy1 = gpu.alloc(F32, n)?
+    gpu.copy_from_host(dx1, x1)?
+    gpu.launch(op1.name, n, [buf_arg(dx1), buf_arg(dql), buf_arg(dqh), buf_arg(dsc), buf_arg(dd), buf_arg(dy1), i32_arg(1), i32_arg(n), i32_arg(k)])?
+    let out1 = gpu.copy_to_host(dy1)?
+
+    let dx3 = gpu.alloc(BF16, 3 * k)?
+    let dy3 = gpu.alloc(F32, 3 * n)?
+    gpu.copy_from_host(dx3, x3)?
+    gpu.launch(op4.name, n, [buf_arg(dx3), buf_arg(dql), buf_arg(dqh), buf_arg(dsc), buf_arg(dd), buf_arg(dy3), i32_arg(3), i32_arg(n), i32_arg(k)], gy = 1)?
+    let out3 = gpu.copy_to_host(dy3)?
+
+    let _ = gpu.free(dx1)
+    let _ = gpu.free(dy1)
+    let _ = gpu.free(dx3)
+    let _ = gpu.free(dy3)
+    let _ = gpu.free(dql)
+    let _ = gpu.free(dqh)
+    let _ = gpu.free(dsc)
+    let _ = gpu.free(dd)
+    Ok((out1, out3))
+  }))
+  let (out1, out3) = match res { Ok(v) -> v, Err(e) -> panic(e.message) }
+  let (err1, cos1, fin1) = parity_stats(f32_list_to_f64(out1), y1_ref)
+  let (err3, cos3, fin3) = parity_stats(f32_list_to_f64(out3), y3_ref)
+  assert fin1 && err1 < 1.0e-3 && cos1 >= 0.999999
+  assert fin3 && err3 < 1.0e-3 && cos3 >= 0.999999
+}
+
+test "gguf_linear packers and spec validators fail closed on invalid geometry and lengths" {
+  assert match record_gguf_q8_0_gemv(GgufGemvSpec { name = "", bm = 1, bk = 128, out_f32 = false }) { Err(_) -> true, Ok(_) -> false }
+  assert match record_gguf_q8_0_gemv(GgufGemvSpec { name = "bad_bm", bm = 3, bk = 128, out_f32 = false }) { Err(_) -> true, Ok(_) -> false }
+  assert match record_gguf_q4_k_gemv(GgufGemvSpec { name = "bad_bk", bm = 1, bk = 128, out_f32 = false }) { Err(_) -> true, Ok(_) -> false }
+  assert match record_gguf_q6_k_gemv(GgufGemvSpec { name = "bad_bm2", bm = 32, bk = 256, out_f32 = false }) { Err(_) -> true, Ok(_) -> false }
+  assert match pack_gguf_q8_0_device(bytes.utf8("short"), 1, 32) { Err(_) -> true, Ok(_) -> false }
+  assert match pack_gguf_q4_k_device(bytes.utf8("short"), 1, 256) { Err(_) -> true, Ok(_) -> false }
+  assert match pack_gguf_q6_k_device(bytes.utf8("short"), 1, 256) { Err(_) -> true, Ok(_) -> false }
+  assert match pack_gguf_q4_k_device(bytes.utf8(""), 1, 128) { Err(_) -> true, Ok(_) -> false }
+}
