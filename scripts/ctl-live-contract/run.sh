@@ -217,7 +217,7 @@ while IFS=$'\t' read -r _ mutation role; do
   [ -n "$mutation" ] || continue
   dir="$work/$mutation"
   mkdir -p "$dir"
-  cp "$root/runtime/c/dawn_rt.c" "$root/runtime/c/dawn_rt.h" "$dir/"
+  cp "$root/runtime/c/dawn_rt.c" "$root/runtime/c/dawn_rt.h" "$root/runtime/c/dawn_rt_internal.h" "$dir/"
   python3 "$here/mutate.py" "$mutation" "$dir"
   cmp -s "$root/runtime/c/dawn_rt.c" "$dir/dawn_rt.c" &&
     fail "$mutation changed nothing"

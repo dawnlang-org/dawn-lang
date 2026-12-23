@@ -172,7 +172,7 @@ fi
 # C path-bridge mutant: remove the embedded-NUL rejection. The old bridge
 # silently terminates at the first zero byte, so delete acts on the prefix.
 mkdir -p "$work/cpath-mutant/runtime/c"
-cp "$root/runtime/c/dawn_rt.c" "$root/runtime/c/dawn_rt.h" "$work/cpath-mutant/runtime/c/"
+cp "$root/runtime/c/dawn_rt.c" "$root/runtime/c/dawn_rt.h" "$root/runtime/c/dawn_rt_internal.h" "$work/cpath-mutant/runtime/c/"
 python3 "$here/mutate.py" c-cpath-nul "$work/cpath-mutant"
 if ! "$cc_bin" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
     -Wall -Wextra -Werror -Wno-unused-variable -Wno-unused-but-set-variable \
@@ -200,7 +200,7 @@ for query_case in \
   query_name="${query_fn#dawn_io_}"
   query_dir="$work/c-query-$query_name-mutant"
   mkdir -p "$query_dir/runtime/c"
-  cp "$root/runtime/c/dawn_rt.c" "$root/runtime/c/dawn_rt.h" "$query_dir/runtime/c/"
+  cp "$root/runtime/c/dawn_rt.c" "$root/runtime/c/dawn_rt.h" "$root/runtime/c/dawn_rt_internal.h" "$query_dir/runtime/c/"
   python3 "$here/mutate.py" "c-query-$query_name" "$query_dir"
   if ! "$cc_bin" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
       -Wall -Wextra -Werror -Wno-unused-variable -Wno-unused-but-set-variable \
@@ -223,7 +223,7 @@ done
 # then fault rather than truncate, and catch_fault keeps the mutant executable
 # alive long enough for the same public contract to observe the wrong result.
 mkdir -p "$work/c-getenv-mutant/runtime/c"
-cp "$root/runtime/c/dawn_rt.c" "$root/runtime/c/dawn_rt.h" "$work/c-getenv-mutant/runtime/c/"
+cp "$root/runtime/c/dawn_rt.c" "$root/runtime/c/dawn_rt.h" "$root/runtime/c/dawn_rt_internal.h" "$work/c-getenv-mutant/runtime/c/"
 python3 "$here/mutate.py" c-getenv-nul "$work/c-getenv-mutant"
 if ! "$cc_bin" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
     -Wall -Wextra -Werror -Wno-unused-variable -Wno-unused-but-set-variable \
@@ -246,7 +246,7 @@ expect_getenv_mutant_red "C getenv NUL-query" "$work/c-getenv-mutant/out"
 # false. The exact replacement only prepares the executable; the verdict above
 # is read from the process output, never from this source text.
 mkdir -p "$work/c-mutant/runtime/c"
-cp "$root/runtime/c/dawn_rt.c" "$root/runtime/c/dawn_rt.h" "$work/c-mutant/runtime/c/"
+cp "$root/runtime/c/dawn_rt.c" "$root/runtime/c/dawn_rt.h" "$root/runtime/c/dawn_rt_internal.h" "$work/c-mutant/runtime/c/"
 python3 "$here/mutate.py" c-delete-collapse "$work/c-mutant"
 if ! "$cc_bin" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
     -Wall -Wextra -Werror -Wno-unused-variable -Wno-unused-but-set-variable \

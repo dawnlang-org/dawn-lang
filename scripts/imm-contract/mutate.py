@@ -139,7 +139,7 @@ MUTATIONS = {
     ),
     # P14
     "gpu-launch-reads-the-box": (
-        "dawn_rt.c",
+        "dawn_rt_gpu_cuda.c",
         """ptrs[i] = (dawn_cu_deviceptr)dawn_peek_int(dawn_array_get(args, i)); /* borrowed */""",
         """ptrs[i] = (dawn_cu_deviceptr)((dawn_box *)dawn_array_get(args, i))->val.i; /* borrowed */""",
     ),

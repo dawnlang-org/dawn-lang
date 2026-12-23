@@ -123,7 +123,7 @@ if cache_root and "-c" not in args:
                 i += 1
             h = hashlib.sha256()
             h.update(json.dumps([os.environ["F3_REAL_CC"], san_flags, norm_flags]).encode())
-            for hdr_name in ("dawn_rt.c", "dawn_rt.h", "dawn_ffi.h"):
+            for hdr_name in ("dawn_rt.c", "dawn_rt.h", "dawn_rt_internal.h", "dawn_ffi.h"):
                 hp = rt_dir / hdr_name
                 if hp.is_file():
                     h.update(b"\\0" + hdr_name.encode() + b"\\0")

@@ -21,7 +21,17 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 RT = ROOT / "runtime" / "c"
 OUT = ROOT / "selfhost" / "src" / "embed" / "rtsrc.dawn"
-FILES = ["dawn_rt.c", "dawn_rt.h", "dawn_ffi.h", "dawn_rt_wasi_eh.cc", "dawn_rt_wasi_tag.c"]
+FILES = [
+    "dawn_rt.c",
+    "dawn_rt_internal.h",
+    "dawn_rt_net_linux.c",
+    "dawn_rt_gpu_cuda.c",
+    "dawn_rt_domain.c",
+    "dawn_rt.h",
+    "dawn_ffi.h",
+    "dawn_rt_wasi_eh.cc",
+    "dawn_rt_wasi_tag.c",
+]
 LIMIT = 60000
 
 
@@ -70,7 +80,7 @@ def split(text: str, limit: int) -> list[str]:
     return out
 
 
-def main() -> None:
+def render() -> str:
     lines = [
         "## GENERATED FILE -- do not edit. Regenerate with `python3 scripts/gen-rtsrc.py`",
         "## after any edit under runtime/c/; the round-trip test in cdriver.dawn fails",
@@ -97,8 +107,28 @@ def main() -> None:
     lines.append("    None")
     lines.append("  }")
     lines.append("")
+    return "\n".join(lines)
 
-    OUT.write_text("\n".join(lines), encoding="utf-8")
+
+def main() -> None:
+    check_only = False
+    if len(sys.argv) == 2 and sys.argv[1] == "--check":
+        check_only = True
+    elif len(sys.argv) != 1:
+        sys.exit(f"usage: {sys.argv[0]} [--check]")
+
+    expected = render()
+    if check_only:
+        actual = OUT.read_text(encoding="utf-8") if OUT.is_file() else ""
+        if actual != expected:
+            sys.exit(
+                f"stale embedded runtime: {OUT.relative_to(ROOT)} "
+                "(run python3 scripts/gen-rtsrc.py)"
+            )
+        print(f"ok: {OUT.relative_to(ROOT)} matches runtime/c/ ({len(FILES)} files)")
+        return
+
+    OUT.write_text(expected, encoding="utf-8")
     print(f"wrote {OUT.relative_to(ROOT)} ({OUT.stat().st_size} bytes, {len(FILES)} files)")
 
 
