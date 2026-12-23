@@ -14,10 +14,15 @@
 #    same `.gguf` file via `llm/gguf.extract_gguf_tokenizer` and
 #    `build_gguf_bpe_codec`, eliminating any external `tokenizer.json` or
 #    `config.json` files.
-# 3. Single-token Decode runs inside one captured `GpuGraph` (`gpu.capture_graph`
-#    + `gpu.graph_launch`) over Paged KV (`runtime/kv`) and `BatchState`
-#    (`runtime/state`), reusing `tileops/{norm,rope_kv,attn,head,gguf_linear}`
-#    with `local_size_bytes == 0` across every compiled cubin.
+# 3. Linear projections are uploaded in zero-overhead slab-tiled layout
+#    (`GMat{Q4K,Q6K,Q8_0}Tiled`, still exact 34/144/210 B per block) while
+#    `token_embd.weight` stays row-major for 1-token embedding lookup.
+#    Single-token Decode runs inside one captured `GpuGraph`
+#    (`gpu.capture_graph` + `gpu.graph_launch`) over Paged KV (`runtime/kv`),
+#    `BatchState` (`runtime/state`), and per-shape Zero-Atomic Split-K
+#    dispatch over `GgufScratch.splitk_buf`, reusing
+#    `tileops/{norm,rope_kv,attn,head,gguf_linear}` with
+#    `local_size_bytes == 0` across every compiled cubin.
 
 use std/bytes
 use std/char
@@ -95,7 +100,7 @@ use tileir/dev.{
   to,
 }
 use tileir/prog.{In, Shared, Scalar, Whole, kernel_builder, with_arg, record_entry}
-use tileops/args.{buf_arg, i32_arg, f32_arg, fe_wrap}
+use tileops/args.{buf_arg, i32_arg, f32_arg, fe_wrap, ceil_div}
 use tileops/registry.{OpSpec, compile_catalog}
 use tileops/embed.{EmbedSpec, record_embed}
 use tileops/norm.{PlainRmsNorm, FusedResidualRmsNorm, NormSpec, record_norm}
@@ -108,9 +113,16 @@ use tileops/gguf_linear.{
   pack_gguf_q8_0_device,
   pack_gguf_q4_k_device,
   pack_gguf_q6_k_device,
+  pack_gguf_q8_0_tiled,
+  pack_gguf_q4_k_tiled,
+  pack_gguf_q6_k_tiled,
   record_gguf_q8_0_gemv,
   record_gguf_q4_k_gemv,
   record_gguf_q6_k_gemv,
+  record_gguf_q8_0_tiled_decode,
+  record_gguf_q4_k_tiled_decode,
+  record_gguf_q6_k_tiled_decode,
+  record_gguf_splitk_reduce,
 }
 use runtime/kv.{KvCachePool, DEFAULT_PAGE_SIZE, uniform_paged_kv_layouts, alloc_paged_kv_pool, free_kv_pool, kv_layer_plane_stride}
 use runtime/state.{BatchState, BatchStepArgs, DEFAULT_ARGMAX_TILE, alloc_batch_state, free_batch_state, read_out_tokens}
@@ -135,7 +147,9 @@ pub type GgufModelConfig = {
 } derive Show
 
 ## Native compressed GPU matrix supporting per-tensor mixed quantization
-## inside one `.gguf` checkpoint (`Q4_K`, `Q6_K`, `Q8_0`, or `BF16` fallback).
+## inside one `.gguf` checkpoint (row-major `Q4_K`/`Q6_K`/`Q8_0` for embedding
+## lookup and fallback, slab-tiled zero-overhead `Q4_K`/`Q6_K`/`Q8_0` for
+## high-bandwidth Decode GEMV, or `BF16` fallback).
 pub type GgufQuantMatrix =
   | GMatQ4K(
     n_rows: Int,
@@ -157,6 +171,34 @@ pub type GgufQuantMatrix =
   | GMatQ8_0(
     n_rows: Int,
     k_cols: Int,
+    d: DeviceBuffer[F16],
+    qs: DeviceBuffer[I8],
+    nbytes: Int
+  )
+  | GMatQ4KTiled(
+    n_rows: Int,
+    k_cols: Int,
+    tile_n: Int,
+    d: DeviceBuffer[F16],
+    dmin: DeviceBuffer[F16],
+    scales: DeviceBuffer[I8],
+    qs: DeviceBuffer[I8],
+    nbytes: Int
+  )
+  | GMatQ6KTiled(
+    n_rows: Int,
+    k_cols: Int,
+    tile_n: Int,
+    ql: DeviceBuffer[I8],
+    qh: DeviceBuffer[I8],
+    scales: DeviceBuffer[I8],
+    d: DeviceBuffer[F16],
+    nbytes: Int
+  )
+  | GMatQ8_0Tiled(
+    n_rows: Int,
+    k_cols: Int,
+    tile_n: Int,
     d: DeviceBuffer[F16],
     qs: DeviceBuffer[I8],
     nbytes: Int
@@ -208,6 +250,8 @@ pub type GgufScratch = {
   gate_buf: DeviceBuffer[BF16],
   up_buf: DeviceBuffer[BF16],
   mlp_mid: DeviceBuffer[BF16],
+  splitk_buf: DeviceBuffer[F32],
+  splitk_cap: Int,
   cos_tbl: DeviceBuffer[F32],
   sin_tbl: DeviceBuffer[F32],
   total_bytes: Int,
@@ -580,8 +624,7 @@ pub fn gguf_model_op_specs(
   max_pos: Int = 1024,
 ) -> Result[List[OpSpec], String] = {
   let h = cfg.hidden_size
-  let wide_k_1024 = (h % 1024 == 0) || (cfg.intermediate_size % 1024 == 0)
-  var specs: List[OpSpec] = [
+  let specs: List[OpSpec] = [
     record_embed(EmbedSpec { name = "op_gguf_embed_bf16", hidden = h, vocab_parallel = false, scaled = false, state_driven = false })?,
     record_embed_q6_k("op_gguf_embed_q6_k"),
     record_embed_q4_k("op_gguf_embed_q4_k"),
@@ -615,25 +658,31 @@ pub fn gguf_model_op_specs(
       kv_storage = Paged(page_size),
     })?,
     record_linear(LinearSpec { name = "op_gguf_bf16_gemv", mode = Decode1Row(128), has_bias = false, bias_hidden = 0 })?,
+    # Row-major fallback GEMV for tied output.weight or non-multiple-of-16 rows
     record_gguf_q8_0_gemv(GgufGemvSpec { name = "op_gguf_q8_0_bf16_256", bm = 1, bk = 256, out_f32 = false })?,
     record_gguf_q8_0_gemv(GgufGemvSpec { name = "op_gguf_q8_0_f32_256", bm = 1, bk = 256, out_f32 = true })?,
     record_gguf_q4_k_gemv(GgufGemvSpec { name = "op_gguf_q4_k_bf16_256", bm = 1, bk = 256, out_f32 = false })?,
     record_gguf_q4_k_gemv(GgufGemvSpec { name = "op_gguf_q4_k_f32_256", bm = 1, bk = 256, out_f32 = true })?,
     record_gguf_q6_k_gemv(GgufGemvSpec { name = "op_gguf_q6_k_bf16_256", bm = 1, bk = 256, out_f32 = false })?,
     record_gguf_q6_k_gemv(GgufGemvSpec { name = "op_gguf_q6_k_f32_256", bm = 1, bk = 256, out_f32 = true })?,
+    # High-bandwidth zero-overhead slab-tiled + Zero-Atomic Split-K Decode kernels
+    record_gguf_q4_k_tiled_decode("op_gguf_q4_k_t16_bf16", tile_n = 16, split_k = false, out_f32 = false)?,
+    record_gguf_q4_k_tiled_decode("op_gguf_q4_k_t16_f32", tile_n = 16, split_k = false, out_f32 = true)?,
+    record_gguf_q4_k_tiled_decode("op_gguf_q4_k_t16_sk", tile_n = 16, split_k = true, out_f32 = true)?,
+    record_gguf_q4_k_tiled_decode("op_gguf_q4_k_t32_bf16", tile_n = 32, split_k = false, out_f32 = false)?,
+    record_gguf_q4_k_tiled_decode("op_gguf_q4_k_t32_f32", tile_n = 32, split_k = false, out_f32 = true)?,
+    record_gguf_q4_k_tiled_decode("op_gguf_q4_k_t32_sk", tile_n = 32, split_k = true, out_f32 = true)?,
+    record_gguf_q6_k_tiled_decode("op_gguf_q6_k_t16_bf16", tile_n = 16, split_k = false, out_f32 = false)?,
+    record_gguf_q6_k_tiled_decode("op_gguf_q6_k_t16_f32", tile_n = 16, split_k = false, out_f32 = true)?,
+    record_gguf_q6_k_tiled_decode("op_gguf_q6_k_t16_sk", tile_n = 16, split_k = true, out_f32 = true)?,
+    record_gguf_q8_0_tiled_decode("op_gguf_q8_0_t16_bf16", tile_n = 16, split_k = false, out_f32 = false)?,
+    record_gguf_q8_0_tiled_decode("op_gguf_q8_0_t16_f32", tile_n = 16, split_k = false, out_f32 = true)?,
+    record_gguf_q8_0_tiled_decode("op_gguf_q8_0_t16_sk", tile_n = 16, split_k = true, out_f32 = true)?,
+    record_gguf_splitk_reduce("op_gguf_splitk_reduce_bf16", out_f32 = false),
+    record_gguf_splitk_reduce("op_gguf_splitk_reduce_f32", out_f32 = true),
     record_argmax(ArgmaxSpec { name = "op_gguf_argmax_part", stage = ArgmaxPart, tile_width = DEFAULT_ARGMAX_TILE })?,
     record_argmax(ArgmaxSpec { name = "op_gguf_argmax_final", stage = ArgmaxFinal, tile_width = 256 })?,
   ]
-  if wide_k_1024 {
-    specs = specs ++ [
-      record_gguf_q8_0_gemv(GgufGemvSpec { name = "op_gguf_q8_0_bf16_512", bm = 1, bk = 512, out_f32 = false })?,
-      record_gguf_q8_0_gemv(GgufGemvSpec { name = "op_gguf_q8_0_f32_512", bm = 1, bk = 512, out_f32 = true })?,
-      record_gguf_q4_k_gemv(GgufGemvSpec { name = "op_gguf_q4_k_bf16_1024", bm = 1, bk = 1024, out_f32 = false })?,
-      record_gguf_q4_k_gemv(GgufGemvSpec { name = "op_gguf_q4_k_f32_1024", bm = 1, bk = 1024, out_f32 = true })?,
-      record_gguf_q6_k_gemv(GgufGemvSpec { name = "op_gguf_q6_k_bf16_1024", bm = 1, bk = 1024, out_f32 = false })?,
-      record_gguf_q6_k_gemv(GgufGemvSpec { name = "op_gguf_q6_k_f32_1024", bm = 1, bk = 1024, out_f32 = true })?,
-    ]
-  }
   Ok(specs)
 }
 
@@ -685,6 +734,7 @@ fn upload_gguf_matrix(
   name: String,
   expected_rows: Int,
   expected_cols: Int,
+  tiled: Bool = true,
 ) -> Result[GgufQuantMatrix, ForeignError] !Gpu !io = {
   let info = match get_tensor_info(h.file, name) {
     Ok(t) -> t
@@ -699,45 +749,90 @@ fn upload_gguf_matrix(
   }
   match info.dtype {
     GgmlQ4_K -> {
-      let p = match pack_gguf_q4_k_device(raw, expected_rows, expected_cols) {
-        Ok(v) -> v
-        Err(msg) -> return Err(fe_wrap("gguf.pack", msg))
-      }
       let n_sb = expected_rows * (expected_cols / 256)
-      let ddd = gpu.alloc(F16, n_sb * 2)?
-      let dsc = gpu.alloc(I8, n_sb * 12)?
-      let dqs = gpu.alloc(I8, n_sb * 128)?
-      gpu.copy_bytes_from_host(ddd, 0, p.d_dmin_f16)?
-      gpu.copy_bytes_from_host(dsc, 0, p.scales_u8)?
-      gpu.copy_bytes_from_host(dqs, 0, p.qs_u8)?
-      Ok(GMatQ4K(expected_rows, expected_cols, ddd, dsc, dqs, p.total_bytes))
+      if tiled && expected_rows % 16 == 0 {
+        let tn = if expected_rows >= 8192 && expected_rows % 32 == 0 { 32 } else { 16 }
+        let p = match pack_gguf_q4_k_tiled(raw, expected_rows, expected_cols, tile_n = tn) {
+          Ok(v) -> v
+          Err(msg) -> return Err(fe_wrap("gguf.pack", msg))
+        }
+        let dd = gpu.alloc(F16, n_sb)?
+        let ddm = gpu.alloc(F16, n_sb)?
+        let dsc = gpu.alloc(I8, n_sb * 12)?
+        let dqs = gpu.alloc(I8, n_sb * 128)?
+        gpu.copy_bytes_from_host(dd, 0, p.d_f16)?
+        gpu.copy_bytes_from_host(ddm, 0, p.dmin_f16)?
+        gpu.copy_bytes_from_host(dsc, 0, p.scales_p)?
+        gpu.copy_bytes_from_host(dqs, 0, p.qs_chunks)?
+        Ok(GMatQ4KTiled(expected_rows, expected_cols, tn, dd, ddm, dsc, dqs, p.total_bytes))
+      } else {
+        let p = match pack_gguf_q4_k_device(raw, expected_rows, expected_cols) {
+          Ok(v) -> v
+          Err(msg) -> return Err(fe_wrap("gguf.pack", msg))
+        }
+        let ddd = gpu.alloc(F16, n_sb * 2)?
+        let dsc = gpu.alloc(I8, n_sb * 12)?
+        let dqs = gpu.alloc(I8, n_sb * 128)?
+        gpu.copy_bytes_from_host(ddd, 0, p.d_dmin_f16)?
+        gpu.copy_bytes_from_host(dsc, 0, p.scales_u8)?
+        gpu.copy_bytes_from_host(dqs, 0, p.qs_u8)?
+        Ok(GMatQ4K(expected_rows, expected_cols, ddd, dsc, dqs, p.total_bytes))
+      }
     }
     GgmlQ6_K -> {
-      let p = match pack_gguf_q6_k_device(raw, expected_rows, expected_cols) {
-        Ok(v) -> v
-        Err(msg) -> return Err(fe_wrap("gguf.pack", msg))
-      }
       let n_sb = expected_rows * (expected_cols / 256)
-      let dql = gpu.alloc(I8, n_sb * 128)?
-      let dqh = gpu.alloc(I8, n_sb * 64)?
-      let dsc = gpu.alloc(I8, n_sb * 16)?
-      let dd = gpu.alloc(F16, n_sb)?
-      gpu.copy_bytes_from_host(dql, 0, p.ql_u8)?
-      gpu.copy_bytes_from_host(dqh, 0, p.qh_u8)?
-      gpu.copy_bytes_from_host(dsc, 0, p.scales_i8)?
-      gpu.copy_bytes_from_host(dd, 0, p.d_f16)?
-      Ok(GMatQ6K(expected_rows, expected_cols, dql, dqh, dsc, dd, p.total_bytes))
+      if tiled && expected_rows % 16 == 0 {
+        let p = match pack_gguf_q6_k_tiled(raw, expected_rows, expected_cols, tile_n = 16) {
+          Ok(v) -> v
+          Err(msg) -> return Err(fe_wrap("gguf.pack", msg))
+        }
+        let dql = gpu.alloc(I8, n_sb * 128)?
+        let dqh = gpu.alloc(I8, n_sb * 64)?
+        let dsc = gpu.alloc(I8, n_sb * 16)?
+        let dd = gpu.alloc(F16, n_sb)?
+        gpu.copy_bytes_from_host(dql, 0, p.ql_q)?
+        gpu.copy_bytes_from_host(dqh, 0, p.qh_h)?
+        gpu.copy_bytes_from_host(dsc, 0, p.scales_q)?
+        gpu.copy_bytes_from_host(dd, 0, p.d_f16)?
+        Ok(GMatQ6KTiled(expected_rows, expected_cols, 16, dql, dqh, dsc, dd, p.total_bytes))
+      } else {
+        let p = match pack_gguf_q6_k_device(raw, expected_rows, expected_cols) {
+          Ok(v) -> v
+          Err(msg) -> return Err(fe_wrap("gguf.pack", msg))
+        }
+        let dql = gpu.alloc(I8, n_sb * 128)?
+        let dqh = gpu.alloc(I8, n_sb * 64)?
+        let dsc = gpu.alloc(I8, n_sb * 16)?
+        let dd = gpu.alloc(F16, n_sb)?
+        gpu.copy_bytes_from_host(dql, 0, p.ql_u8)?
+        gpu.copy_bytes_from_host(dqh, 0, p.qh_u8)?
+        gpu.copy_bytes_from_host(dsc, 0, p.scales_i8)?
+        gpu.copy_bytes_from_host(dd, 0, p.d_f16)?
+        Ok(GMatQ6K(expected_rows, expected_cols, dql, dqh, dsc, dd, p.total_bytes))
+      }
     }
     GgmlQ8_0 -> {
-      let p = match pack_gguf_q8_0_device(raw, expected_rows, expected_cols) {
-        Ok(v) -> v
-        Err(msg) -> return Err(fe_wrap("gguf.pack", msg))
+      if tiled && expected_rows % 16 == 0 {
+        let p = match pack_gguf_q8_0_tiled(raw, expected_rows, expected_cols, tile_n = 16) {
+          Ok(v) -> v
+          Err(msg) -> return Err(fe_wrap("gguf.pack", msg))
+        }
+        let dd = gpu.alloc(F16, expected_rows * (expected_cols / 32))?
+        let dqs = gpu.alloc(I8, expected_rows * expected_cols)?
+        gpu.copy_bytes_from_host(dd, 0, p.d_f16)?
+        gpu.copy_bytes_from_host(dqs, 0, p.qs_i8)?
+        Ok(GMatQ8_0Tiled(expected_rows, expected_cols, 16, dd, dqs, p.total_bytes))
+      } else {
+        let p = match pack_gguf_q8_0_device(raw, expected_rows, expected_cols) {
+          Ok(v) -> v
+          Err(msg) -> return Err(fe_wrap("gguf.pack", msg))
+        }
+        let dd = gpu.alloc(F16, expected_rows * (expected_cols / 32))?
+        let dqs = gpu.alloc(I8, expected_rows * expected_cols)?
+        gpu.copy_bytes_from_host(dd, 0, p.d_f16)?
+        gpu.copy_bytes_from_host(dqs, 0, p.qs_i8)?
+        Ok(GMatQ8_0(expected_rows, expected_cols, dd, dqs, p.total_bytes))
       }
-      let dd = gpu.alloc(F16, expected_rows * (expected_cols / 32))?
-      let dqs = gpu.alloc(I8, expected_rows * expected_cols)?
-      gpu.copy_bytes_from_host(dd, 0, p.d_f16)?
-      gpu.copy_bytes_from_host(dqs, 0, p.qs_i8)?
-      Ok(GMatQ8_0(expected_rows, expected_cols, dd, dqs, p.total_bytes))
     }
     GgmlBF16 -> {
       let w = gpu.alloc(BF16, expected_rows * expected_cols)?
@@ -763,6 +858,9 @@ fn gmat_bytes(m: GgufQuantMatrix) -> Int =
     GMatQ4K(_, _, _, _, _, nb) -> nb
     GMatQ6K(_, _, _, _, _, _, nb) -> nb
     GMatQ8_0(_, _, _, _, nb) -> nb
+    GMatQ4KTiled(_, _, _, _, _, _, _, nb) -> nb
+    GMatQ6KTiled(_, _, _, _, _, _, _, nb) -> nb
+    GMatQ8_0Tiled(_, _, _, _, _, nb) -> nb
     GMatBf16(_, _, _, nb) -> nb
   }
 
@@ -780,6 +878,22 @@ fn free_gmat(m: GgufQuantMatrix) -> Unit !Gpu =
       let _ = gpu.free(d)
     }
     GMatQ8_0(_, _, d, qs, _) -> {
+      let _ = gpu.free(d)
+      let _ = gpu.free(qs)
+    }
+    GMatQ4KTiled(_, _, _, d, dm, sc, qs, _) -> {
+      let _ = gpu.free(d)
+      let _ = gpu.free(dm)
+      let _ = gpu.free(sc)
+      let _ = gpu.free(qs)
+    }
+    GMatQ6KTiled(_, _, _, ql, qh, sc, d, _) -> {
+      let _ = gpu.free(ql)
+      let _ = gpu.free(qh)
+      let _ = gpu.free(sc)
+      let _ = gpu.free(d)
+    }
+    GMatQ8_0Tiled(_, _, _, d, qs, _) -> {
       let _ = gpu.free(d)
       let _ = gpu.free(qs)
     }
@@ -801,7 +915,7 @@ pub fn load_gguf_weights_gpu(
   let kv_dim = cfg.num_kv_heads * cfg.head_dim
   let v = cfg.vocab_size
 
-  let token_embd = upload_gguf_matrix(h, "token_embd.weight", v, h_dim)?
+  let token_embd = upload_gguf_matrix(h, "token_embd.weight", v, h_dim, tiled = false)?
   var total_b = gmat_bytes(token_embd)
   var bf_equiv = v * h_dim * 2
   var layers: List[GgufLayerWeights] = []
@@ -902,7 +1016,9 @@ pub fn alloc_gguf_scratch(cfg: GgufModelConfig, max_pos: Int) -> Result[GgufScra
   gpu.copy_bytes_from_host(cos_tbl, 0, bytes.pack_floats(cs, 4))?
   gpu.copy_bytes_from_host(sin_tbl, 0, bytes.pack_floats(sn, 4))?
   let bf_elems = 4 * h + 3 * q_dim + 2 * kv_dim + qkv_dim + 3 * ff
-  let total_b = bf_elems * 2 + max_pos * half * 8
+  let max_n = if ff > h { ff } else { h }
+  let splitk_cap = 8 * max_n
+  let total_b = bf_elems * 2 + splitk_cap * 4 + max_pos * half * 8
   Ok(GgufScratch {
     h0 = gpu.alloc(BF16, h)?,
     h1 = gpu.alloc(BF16, h)?,
@@ -917,6 +1033,8 @@ pub fn alloc_gguf_scratch(cfg: GgufModelConfig, max_pos: Int) -> Result[GgufScra
     gate_buf = gpu.alloc(BF16, ff)?,
     up_buf = gpu.alloc(BF16, ff)?,
     mlp_mid = gpu.alloc(BF16, ff)?,
+    splitk_buf = gpu.alloc(F32, splitk_cap)?,
+    splitk_cap = splitk_cap,
     cos_tbl = cos_tbl,
     sin_tbl = sin_tbl,
     total_bytes = total_b,
@@ -938,31 +1056,77 @@ pub fn free_gguf_scratch(sc: GgufScratch) -> Unit !Gpu = {
   let _ = gpu.free(sc.gate_buf)
   let _ = gpu.free(sc.up_buf)
   let _ = gpu.free(sc.mlp_mid)
+  let _ = gpu.free(sc.splitk_buf)
   let _ = gpu.free(sc.cos_tbl)
   let _ = gpu.free(sc.sin_tbl)
 }
 
 # ---- GPU single-token mixed-quant forward step (CUDA Graph capturable) ----
 
+fn choose_gguf_split_k(n: Int, k: Int, tile_n: Int, blk_elems: Int, splitk_cap: Int) -> Int = {
+  let slabs = n / tile_n
+  let k_blks = k / blk_elems
+  let raw_sk = if slabs >= 448 || k_blks < 2 {
+    1
+  } else if blk_elems == 32 {
+    if slabs <= 64 && k_blks >= 8 { 4 } else { 1 }
+  } else if slabs <= 64 {
+    if k_blks >= 16 { 8 } else if k_blks >= 4 { 4 } else { 2 }
+  } else if k_blks >= 49 {
+    7
+  } else if k_blks >= 16 {
+    4
+  } else {
+    2
+  }
+  if raw_sk > 1 && raw_sk * n <= splitk_cap { raw_sk } else { 1 }
+}
+
 fn launch_gmat_bf16(
   x: DeviceBuffer[BF16],
   mat: GgufQuantMatrix,
   y: DeviceBuffer[BF16],
-  has_wide: Bool,
+  sc: GgufScratch,
 ) -> Result[Unit, ForeignError] !Gpu =
   match mat {
-    GMatQ4K(n, k, dd, sc, qs, _) -> {
-      let kn = if has_wide && k % 1024 == 0 { "op_gguf_q4_k_bf16_1024" } else { "op_gguf_q4_k_bf16_256" }
-      gpu.launch(kn, n, [buf_arg(x), buf_arg(dd), buf_arg(sc), buf_arg(qs), buf_arg(y), i32_arg(1), i32_arg(n), i32_arg(k)])
+    GMatQ4KTiled(n, k, tn, d, dm, scl, qs, _) -> {
+      let sk = choose_gguf_split_k(n, k, tn, 256, sc.splitk_cap)
+      let gx = n / tn
+      if sk > 1 {
+        let kn = if tn == 32 { "op_gguf_q4_k_t32_sk" } else { "op_gguf_q4_k_t16_sk" }
+        gpu.launch(kn, gx, [buf_arg(x), buf_arg(d), buf_arg(dm), buf_arg(scl), buf_arg(qs), buf_arg(sc.splitk_buf), i32_arg(sk), i32_arg(n), i32_arg(k)], gy = sk)?
+        gpu.launch("op_gguf_splitk_reduce_bf16", ceil_div(n, 128), [buf_arg(sc.splitk_buf), buf_arg(y), i32_arg(n), i32_arg(sk)])
+      } else {
+        let kn = if tn == 32 { "op_gguf_q4_k_t32_bf16" } else { "op_gguf_q4_k_t16_bf16" }
+        gpu.launch(kn, gx, [buf_arg(x), buf_arg(d), buf_arg(dm), buf_arg(scl), buf_arg(qs), buf_arg(y), i32_arg(1), i32_arg(n), i32_arg(k)])
+      }
     }
-    GMatQ6K(n, k, ql, qh, sc, d, _) -> {
-      let kn = if has_wide && k % 1024 == 0 { "op_gguf_q6_k_bf16_1024" } else { "op_gguf_q6_k_bf16_256" }
-      gpu.launch(kn, n, [buf_arg(x), buf_arg(ql), buf_arg(qh), buf_arg(sc), buf_arg(d), buf_arg(y), i32_arg(1), i32_arg(n), i32_arg(k)])
+    GMatQ6KTiled(n, k, tn, ql, qh, scl, d, _) -> {
+      let sk = choose_gguf_split_k(n, k, tn, 256, sc.splitk_cap)
+      let gx = n / tn
+      if sk > 1 {
+        gpu.launch("op_gguf_q6_k_t16_sk", gx, [buf_arg(x), buf_arg(ql), buf_arg(qh), buf_arg(scl), buf_arg(d), buf_arg(sc.splitk_buf), i32_arg(sk), i32_arg(n), i32_arg(k)], gy = sk)?
+        gpu.launch("op_gguf_splitk_reduce_bf16", ceil_div(n, 128), [buf_arg(sc.splitk_buf), buf_arg(y), i32_arg(n), i32_arg(sk)])
+      } else {
+        gpu.launch("op_gguf_q6_k_t16_bf16", gx, [buf_arg(x), buf_arg(ql), buf_arg(qh), buf_arg(scl), buf_arg(d), buf_arg(y), i32_arg(1), i32_arg(n), i32_arg(k)])
+      }
     }
-    GMatQ8_0(n, k, d, qs, _) -> {
-      let kn = if has_wide && k % 512 == 0 { "op_gguf_q8_0_bf16_512" } else { "op_gguf_q8_0_bf16_256" }
-      gpu.launch(kn, n, [buf_arg(x), buf_arg(d), buf_arg(qs), buf_arg(y), i32_arg(1), i32_arg(n), i32_arg(k)])
+    GMatQ8_0Tiled(n, k, tn, d, qs, _) -> {
+      let sk = choose_gguf_split_k(n, k, tn, 32, sc.splitk_cap)
+      let gx = n / tn
+      if sk > 1 {
+        gpu.launch("op_gguf_q8_0_t16_sk", gx, [buf_arg(x), buf_arg(d), buf_arg(qs), buf_arg(sc.splitk_buf), i32_arg(sk), i32_arg(n), i32_arg(k)], gy = sk)?
+        gpu.launch("op_gguf_splitk_reduce_bf16", ceil_div(n, 128), [buf_arg(sc.splitk_buf), buf_arg(y), i32_arg(n), i32_arg(sk)])
+      } else {
+        gpu.launch("op_gguf_q8_0_t16_bf16", gx, [buf_arg(x), buf_arg(d), buf_arg(qs), buf_arg(y), i32_arg(1), i32_arg(n), i32_arg(k)])
+      }
     }
+    GMatQ4K(n, k, dd, scl, qs, _) ->
+      gpu.launch("op_gguf_q4_k_bf16_256", n, [buf_arg(x), buf_arg(dd), buf_arg(scl), buf_arg(qs), buf_arg(y), i32_arg(1), i32_arg(n), i32_arg(k)])
+    GMatQ6K(n, k, ql, qh, scl, d, _) ->
+      gpu.launch("op_gguf_q6_k_bf16_256", n, [buf_arg(x), buf_arg(ql), buf_arg(qh), buf_arg(scl), buf_arg(d), buf_arg(y), i32_arg(1), i32_arg(n), i32_arg(k)])
+    GMatQ8_0(n, k, d, qs, _) ->
+      gpu.launch("op_gguf_q8_0_bf16_256", n, [buf_arg(x), buf_arg(d), buf_arg(qs), buf_arg(y), i32_arg(1), i32_arg(n), i32_arg(k)])
     GMatBf16(n, k, w, _) ->
       gpu.launch("op_gguf_bf16_gemv", n, [buf_arg(x), buf_arg(w), buf_arg(y), i32_arg(n), i32_arg(k)])
   }
@@ -971,21 +1135,47 @@ fn launch_gmat_f32(
   x: DeviceBuffer[BF16],
   mat: GgufQuantMatrix,
   y: DeviceBuffer[F32],
-  has_wide: Bool,
+  sc: GgufScratch,
 ) -> Result[Unit, ForeignError] !Gpu =
   match mat {
-    GMatQ4K(n, k, dd, sc, qs, _) -> {
-      let kn = if has_wide && k % 1024 == 0 { "op_gguf_q4_k_f32_1024" } else { "op_gguf_q4_k_f32_256" }
-      gpu.launch(kn, n, [buf_arg(x), buf_arg(dd), buf_arg(sc), buf_arg(qs), buf_arg(y), i32_arg(1), i32_arg(n), i32_arg(k)])
+    GMatQ4KTiled(n, k, tn, d, dm, scl, qs, _) -> {
+      let sk = choose_gguf_split_k(n, k, tn, 256, sc.splitk_cap)
+      let gx = n / tn
+      if sk > 1 {
+        let kn = if tn == 32 { "op_gguf_q4_k_t32_sk" } else { "op_gguf_q4_k_t16_sk" }
+        gpu.launch(kn, gx, [buf_arg(x), buf_arg(d), buf_arg(dm), buf_arg(scl), buf_arg(qs), buf_arg(sc.splitk_buf), i32_arg(sk), i32_arg(n), i32_arg(k)], gy = sk)?
+        gpu.launch("op_gguf_splitk_reduce_f32", ceil_div(n, 128), [buf_arg(sc.splitk_buf), buf_arg(y), i32_arg(n), i32_arg(sk)])
+      } else {
+        let kn = if tn == 32 { "op_gguf_q4_k_t32_f32" } else { "op_gguf_q4_k_t16_f32" }
+        gpu.launch(kn, gx, [buf_arg(x), buf_arg(d), buf_arg(dm), buf_arg(scl), buf_arg(qs), buf_arg(y), i32_arg(1), i32_arg(n), i32_arg(k)])
+      }
     }
-    GMatQ6K(n, k, ql, qh, sc, d, _) -> {
-      let kn = if has_wide && k % 1024 == 0 { "op_gguf_q6_k_f32_1024" } else { "op_gguf_q6_k_f32_256" }
-      gpu.launch(kn, n, [buf_arg(x), buf_arg(ql), buf_arg(qh), buf_arg(sc), buf_arg(d), buf_arg(y), i32_arg(1), i32_arg(n), i32_arg(k)])
+    GMatQ6KTiled(n, k, tn, ql, qh, scl, d, _) -> {
+      let sk = choose_gguf_split_k(n, k, tn, 256, sc.splitk_cap)
+      let gx = n / tn
+      if sk > 1 {
+        gpu.launch("op_gguf_q6_k_t16_sk", gx, [buf_arg(x), buf_arg(ql), buf_arg(qh), buf_arg(scl), buf_arg(d), buf_arg(sc.splitk_buf), i32_arg(sk), i32_arg(n), i32_arg(k)], gy = sk)?
+        gpu.launch("op_gguf_splitk_reduce_f32", ceil_div(n, 128), [buf_arg(sc.splitk_buf), buf_arg(y), i32_arg(n), i32_arg(sk)])
+      } else {
+        gpu.launch("op_gguf_q6_k_t16_f32", gx, [buf_arg(x), buf_arg(ql), buf_arg(qh), buf_arg(scl), buf_arg(d), buf_arg(y), i32_arg(1), i32_arg(n), i32_arg(k)])
+      }
     }
-    GMatQ8_0(n, k, d, qs, _) -> {
-      let kn = if has_wide && k % 512 == 0 { "op_gguf_q8_0_f32_512" } else { "op_gguf_q8_0_f32_256" }
-      gpu.launch(kn, n, [buf_arg(x), buf_arg(d), buf_arg(qs), buf_arg(y), i32_arg(1), i32_arg(n), i32_arg(k)])
+    GMatQ8_0Tiled(n, k, tn, d, qs, _) -> {
+      let sk = choose_gguf_split_k(n, k, tn, 32, sc.splitk_cap)
+      let gx = n / tn
+      if sk > 1 {
+        gpu.launch("op_gguf_q8_0_t16_sk", gx, [buf_arg(x), buf_arg(d), buf_arg(qs), buf_arg(sc.splitk_buf), i32_arg(sk), i32_arg(n), i32_arg(k)], gy = sk)?
+        gpu.launch("op_gguf_splitk_reduce_f32", ceil_div(n, 128), [buf_arg(sc.splitk_buf), buf_arg(y), i32_arg(n), i32_arg(sk)])
+      } else {
+        gpu.launch("op_gguf_q8_0_t16_f32", gx, [buf_arg(x), buf_arg(d), buf_arg(qs), buf_arg(y), i32_arg(1), i32_arg(n), i32_arg(k)])
+      }
     }
+    GMatQ4K(n, k, dd, scl, qs, _) ->
+      gpu.launch("op_gguf_q4_k_f32_256", n, [buf_arg(x), buf_arg(dd), buf_arg(scl), buf_arg(qs), buf_arg(y), i32_arg(1), i32_arg(n), i32_arg(k)])
+    GMatQ6K(n, k, ql, qh, scl, d, _) ->
+      gpu.launch("op_gguf_q6_k_f32_256", n, [buf_arg(x), buf_arg(ql), buf_arg(qh), buf_arg(scl), buf_arg(d), buf_arg(y), i32_arg(1), i32_arg(n), i32_arg(k)])
+    GMatQ8_0(n, k, d, qs, _) ->
+      gpu.launch("op_gguf_q8_0_f32_256", n, [buf_arg(x), buf_arg(d), buf_arg(qs), buf_arg(y), i32_arg(1), i32_arg(n), i32_arg(k)])
     GMatBf16(n, k, _w, _) ->
       Err(fe_wrap("gguf.lm_head", "BF16 lm_head F32 output requires quantized Q4_K/Q6_K/Q8_0 output.weight (${n}x${k})"))
   }
@@ -1005,6 +1195,7 @@ fn launch_gguf_embed(
       gpu.launch("op_gguf_embed_q8_0", h / 32, [buf_arg(d), buf_arg(qs), buf_arg(input_ids), buf_arg(out), i32_arg(h)])
     GMatBf16(_, _, w, _) ->
       gpu.launch("op_gguf_embed_bf16", 1, [buf_arg(w), buf_arg(input_ids), buf_arg(out), i32_arg(1)], gy = h / 128)
+    _ -> Err(fe_wrap("gguf.embed", "token_embd.weight must be uploaded in row-major format"))
   }
 
 ## Emit one complete `B = 1` mixed-quantization GGUF Transformer Decode step
@@ -1026,7 +1217,6 @@ pub fn emit_gguf_decode_step(
   let qkv_dim = q_dim + 2 * kv_dim
   let eps = f32_arg(cfg.rms_norm_eps)
   let mb_arg = i32_arg(st.max_blocks_per_seq)
-  let has_wide = (h % 1024 == 0) || (ff % 1024 == 0)
 
   launch_gguf_embed(w.token_embd, st.input_ids, sc.h0, h)?
   gpu.launch("op_gguf_rmsnorm", 1, [buf_arg(sc.h0), buf_arg(w.layers[0].attn_norm), buf_arg(sc.norm), eps])?
@@ -1037,9 +1227,9 @@ pub fn emit_gguf_decode_step(
     let kv_buf = kv.buffers[l]
     let ps_arg = i32_arg(kv_layer_plane_stride(kv.layouts[l]))
 
-    launch_gmat_bf16(sc.norm, lw.attn_q, sc.q_buf, has_wide)?
-    launch_gmat_bf16(sc.norm, lw.attn_k, sc.k_buf, has_wide)?
-    launch_gmat_bf16(sc.norm, lw.attn_v, sc.v_buf, has_wide)?
+    launch_gmat_bf16(sc.norm, lw.attn_q, sc.q_buf, sc)?
+    launch_gmat_bf16(sc.norm, lw.attn_k, sc.k_buf, sc)?
+    launch_gmat_bf16(sc.norm, lw.attn_v, sc.v_buf, sc)?
     gpu.launch("op_gguf_pack_qkv", qkv_dim / 128, [buf_arg(sc.q_buf), buf_arg(sc.k_buf), buf_arg(sc.v_buf), buf_arg(sc.qkv_lin), i32_arg(q_dim), i32_arg(kv_dim)])?
 
     gpu.launch(
@@ -1055,20 +1245,20 @@ pub fn emit_gguf_decode_step(
       gy = 1,
     )?
 
-    launch_gmat_bf16(sc.attn_out, lw.attn_output, sc.proj_out, has_wide)?
+    launch_gmat_bf16(sc.attn_out, lw.attn_output, sc.proj_out, sc)?
     gpu.launch("op_gguf_fused_res_rmsnorm", 1, [buf_arg(sc.proj_out), buf_arg(sc.h0), buf_arg(lw.ffn_norm), buf_arg(sc.h1), buf_arg(sc.norm), eps])?
 
-    launch_gmat_bf16(sc.norm, lw.ffn_gate, sc.gate_buf, has_wide)?
-    launch_gmat_bf16(sc.norm, lw.ffn_up, sc.up_buf, has_wide)?
+    launch_gmat_bf16(sc.norm, lw.ffn_gate, sc.gate_buf, sc)?
+    launch_gmat_bf16(sc.norm, lw.ffn_up, sc.up_buf, sc)?
     gpu.launch("op_gguf_swiglu_sep", ff / 128, [buf_arg(sc.gate_buf), buf_arg(sc.up_buf), buf_arg(sc.mlp_mid)])?
-    launch_gmat_bf16(sc.mlp_mid, lw.ffn_down, sc.proj_out, has_wide)?
+    launch_gmat_bf16(sc.mlp_mid, lw.ffn_down, sc.proj_out, sc)?
 
     let next_norm = if l + 1 < cfg.num_layers { w.layers[l + 1].attn_norm } else { w.output_norm }
     gpu.launch("op_gguf_fused_res_rmsnorm", 1, [buf_arg(sc.proj_out), buf_arg(sc.h1), buf_arg(next_norm), buf_arg(sc.h0), buf_arg(sc.norm), eps])?
     l = l + 1
   }
 
-  launch_gmat_f32(sc.norm, w.output_proj, st.logits_full, has_wide)?
+  launch_gmat_f32(sc.norm, w.output_proj, st.logits_full, sc)?
   gpu.launch("op_gguf_argmax_part", st.n_argmax_parts, [buf_arg(st.logits_full), buf_arg(st.part_vals), buf_arg(st.part_idxs), i32_arg(cfg.vocab_size), i32_arg(cfg.vocab_size), i32_arg(1)], gy = 1)?
   gpu.launch("op_gguf_argmax_final", 1, [buf_arg(st.part_vals), buf_arg(st.part_idxs), buf_arg(st.out_toks), i32_arg(st.n_argmax_parts)], gy = 1)?
   Ok(())
@@ -1687,21 +1877,25 @@ fn upload_tiled[D: HasDtype](
   Ok(())
 }
 
-fn alloc_synth_q4_k_mat(
+fn alloc_synth_q4_k_tiled_mat(
   n_rows: Int,
   k_cols: Int,
-  tile_dd: Bytes,
+  tile_n: Int,
+  tile_d: Bytes,
+  tile_dm: Bytes,
   tile_sc: Bytes,
   tile_qs: Bytes,
 ) -> Result[GgufQuantMatrix, ForeignError] !Gpu !io = {
   let n_sb = n_rows * (k_cols / 256)
-  let ddd = gpu.alloc(F16, n_sb * 2)?
+  let dd = gpu.alloc(F16, n_sb)?
+  let ddm = gpu.alloc(F16, n_sb)?
   let dsc = gpu.alloc(I8, n_sb * 12)?
   let dqs = gpu.alloc(I8, n_sb * 128)?
-  upload_tiled(ddd, tile_dd, n_sb * 4)?
+  upload_tiled(dd, tile_d, n_sb * 2)?
+  upload_tiled(ddm, tile_dm, n_sb * 2)?
   upload_tiled(dsc, tile_sc, n_sb * 12)?
   upload_tiled(dqs, tile_qs, n_sb * 128)?
-  Ok(GMatQ4K(n_rows, k_cols, ddd, dsc, dqs, n_sb * 144))
+  Ok(GMatQ4KTiled(n_rows, k_cols, tile_n, dd, ddm, dsc, dqs, n_sb * 144))
 }
 
 fn alloc_synth_q6_k_mat(
@@ -1724,6 +1918,27 @@ fn alloc_synth_q6_k_mat(
   Ok(GMatQ6K(n_rows, k_cols, dql, dqh, dsc, dd, n_sb * 210))
 }
 
+fn alloc_synth_q6_k_tiled_mat(
+  n_rows: Int,
+  k_cols: Int,
+  tile_n: Int,
+  tile_ql: Bytes,
+  tile_qh: Bytes,
+  tile_sc: Bytes,
+  tile_d: Bytes,
+) -> Result[GgufQuantMatrix, ForeignError] !Gpu !io = {
+  let n_sb = n_rows * (k_cols / 256)
+  let dql = gpu.alloc(I8, n_sb * 128)?
+  let dqh = gpu.alloc(I8, n_sb * 64)?
+  let dsc = gpu.alloc(I8, n_sb * 16)?
+  let dd = gpu.alloc(F16, n_sb)?
+  upload_tiled(dql, tile_ql, n_sb * 128)?
+  upload_tiled(dqh, tile_qh, n_sb * 64)?
+  upload_tiled(dsc, tile_sc, n_sb * 16)?
+  upload_tiled(dd, tile_d, n_sb * 2)?
+  Ok(GMatQ6KTiled(n_rows, k_cols, tile_n, dql, dqh, dsc, dd, n_sb * 210))
+}
+
 fn alloc_llama3_8b_q4_k_m_gpu(cfg: GgufModelConfig) -> Result[GgufModelWeights, ForeignError] !Gpu !io = {
   let t0 = io.with_clock_real(() => io.now())
   let h = cfg.hidden_size
@@ -1732,14 +1947,21 @@ fn alloc_llama3_8b_q4_k_m_gpu(cfg: GgufModelConfig) -> Result[GgufModelWeights, 
   let kv_dim = cfg.num_kv_heads * cfg.head_dim
   let v = cfg.vocab_size
 
-  # Small deterministic tiles uploaded into every layer's distinct DeviceBuffers
-  let q4_tile_raw = synth_q4_k_bytes(64, 4096, 8001)
-  let q4_p = match pack_gguf_q4_k_device(q4_tile_raw, 64, 4096) {
+  # Small deterministic tiles (8 superblocks = 2048 cols, dividing both 4096 and 14336)
+  let q4_t16_p = match pack_gguf_q4_k_tiled(synth_q4_k_bytes(16, 2048, 8001), 16, 2048, tile_n = 16) {
     Ok(p) -> p
     Err(e) -> return Err(fe_wrap("pack", e))
   }
-  let q6_tile_raw = synth_q6_k_bytes(64, 4096, 8002)
-  let q6_p = match pack_gguf_q6_k_device(q6_tile_raw, 64, 4096) {
+  let q4_t32_p = match pack_gguf_q4_k_tiled(synth_q4_k_bytes(32, 2048, 8011), 32, 2048, tile_n = 32) {
+    Ok(p) -> p
+    Err(e) -> return Err(fe_wrap("pack", e))
+  }
+  let q6_raw = synth_q6_k_bytes(64, 2048, 8002)
+  let q6_row_p = match pack_gguf_q6_k_device(q6_raw, 64, 2048) {
+    Ok(p) -> p
+    Err(e) -> return Err(fe_wrap("pack", e))
+  }
+  let q6_t16_p = match pack_gguf_q6_k_tiled(synth_q6_k_bytes(16, 2048, 8012), 16, 2048, tile_n = 16) {
     Ok(p) -> p
     Err(e) -> return Err(fe_wrap("pack", e))
   }
@@ -1753,8 +1975,8 @@ fn alloc_llama3_8b_q4_k_m_gpu(cfg: GgufModelConfig) -> Result[GgufModelWeights, 
     }
   )
 
-  let token_embd = alloc_synth_q6_k_mat(v, h, q6_p.ql_u8, q6_p.qh_u8, q6_p.scales_i8, q6_p.d_f16)?
-  let out_proj = alloc_synth_q6_k_mat(v, h, q6_p.ql_u8, q6_p.qh_u8, q6_p.scales_i8, q6_p.d_f16)?
+  let token_embd = alloc_synth_q6_k_mat(v, h, q6_row_p.ql_u8, q6_row_p.qh_u8, q6_row_p.scales_i8, q6_row_p.d_f16)?
+  let out_proj = alloc_synth_q6_k_tiled_mat(v, h, 16, q6_t16_p.ql_q, q6_t16_p.qh_h, q6_t16_p.scales_q, q6_t16_p.d_f16)?
   let out_norm = gpu.alloc(BF16, h)?
   gpu.copy_bytes_from_host(out_norm, 0, norm_bf)?
 
@@ -1766,13 +1988,13 @@ fn alloc_llama3_8b_q4_k_m_gpu(cfg: GgufModelConfig) -> Result[GgufModelWeights, 
     gpu.copy_bytes_from_host(an, 0, norm_bf)?
     let fn_w = gpu.alloc(BF16, h)?
     gpu.copy_bytes_from_host(fn_w, 0, norm_bf)?
-    let aq = alloc_synth_q4_k_mat(q_dim, h, q4_p.d_dmin_f16, q4_p.scales_u8, q4_p.qs_u8)?
-    let ak = alloc_synth_q4_k_mat(kv_dim, h, q4_p.d_dmin_f16, q4_p.scales_u8, q4_p.qs_u8)?
-    let av = alloc_synth_q6_k_mat(kv_dim, h, q6_p.ql_u8, q6_p.qh_u8, q6_p.scales_i8, q6_p.d_f16)?
-    let ao = alloc_synth_q4_k_mat(h, q_dim, q4_p.d_dmin_f16, q4_p.scales_u8, q4_p.qs_u8)?
-    let fg = alloc_synth_q4_k_mat(ff, h, q4_p.d_dmin_f16, q4_p.scales_u8, q4_p.qs_u8)?
-    let fu = alloc_synth_q4_k_mat(ff, h, q4_p.d_dmin_f16, q4_p.scales_u8, q4_p.qs_u8)?
-    let fd = alloc_synth_q6_k_mat(h, ff, q6_p.ql_u8, q6_p.qh_u8, q6_p.scales_i8, q6_p.d_f16)?
+    let aq = alloc_synth_q4_k_tiled_mat(q_dim, h, 16, q4_t16_p.d_f16, q4_t16_p.dmin_f16, q4_t16_p.scales_p, q4_t16_p.qs_chunks)?
+    let ak = alloc_synth_q4_k_tiled_mat(kv_dim, h, 16, q4_t16_p.d_f16, q4_t16_p.dmin_f16, q4_t16_p.scales_p, q4_t16_p.qs_chunks)?
+    let av = alloc_synth_q6_k_tiled_mat(kv_dim, h, 16, q6_t16_p.ql_q, q6_t16_p.qh_h, q6_t16_p.scales_q, q6_t16_p.d_f16)?
+    let ao = alloc_synth_q4_k_tiled_mat(h, q_dim, 16, q4_t16_p.d_f16, q4_t16_p.dmin_f16, q4_t16_p.scales_p, q4_t16_p.qs_chunks)?
+    let fg = alloc_synth_q4_k_tiled_mat(ff, h, 32, q4_t32_p.d_f16, q4_t32_p.dmin_f16, q4_t32_p.scales_p, q4_t32_p.qs_chunks)?
+    let fu = alloc_synth_q4_k_tiled_mat(ff, h, 32, q4_t32_p.d_f16, q4_t32_p.dmin_f16, q4_t32_p.scales_p, q4_t32_p.qs_chunks)?
+    let fd = alloc_synth_q6_k_tiled_mat(h, ff, 16, q6_t16_p.ql_q, q6_t16_p.qh_h, q6_t16_p.scales_q, q6_t16_p.d_f16)?
     total_b = total_b + h * 4 + gmat_bytes(aq) + gmat_bytes(ak) + gmat_bytes(av) + gmat_bytes(ao) + gmat_bytes(fg) + gmat_bytes(fu) + gmat_bytes(fd)
     layers = layers ++ [GgufLayerWeights {
       attn_norm = an,
@@ -2331,7 +2553,7 @@ test "models/gguf_llama parses synthetic mixed-quant GGUF v3, records and encode
 
   # Record and bytecode-encode full Tile IR catalogs for both 2L and 32L 8B geometries
   let ops_2l = match gguf_model_op_specs(cfg, page_size = 32, max_pos = 128) { Ok(o) -> o, Err(e) -> panic(e) }
-  assert len(ops_2l) == 19
+  assert len(ops_2l) == 33
   for op in ops_2l {
     let bc = bytecode.encode(op.prog)
     assert len(bc) > 32
@@ -2352,7 +2574,7 @@ test "models/gguf_llama parses synthetic mixed-quant GGUF v3, records and encode
     tied_output = false,
   }
   let ops_8b = match gguf_model_op_specs(cfg_8b, page_size = 32, max_pos = 1024) { Ok(o) -> o, Err(e) -> panic(e) }
-  assert len(ops_8b) == 25
+  assert len(ops_8b) == 33
   for op in ops_8b {
     let bc = bytecode.encode(op.prog)
     assert len(bc) > 32
