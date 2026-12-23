@@ -10,15 +10,16 @@
 
 use std/bytes
 use std/gpu
-use std/gpu.{Gpu, GpuStream}
+use std/gpu.{Gpu, GpuStream, DeviceBuffer}
 use std/io
 use std/map
+use std/narrow.{BF16}
 use std/str
 use json/render
 use json/value.{Json, JBool, JInt, JNum, JStr, JArr, JObj}
 use bpe/bpe.{Tokenizer, load_file as load_bpe, encode as bpe_encode, push_token as bpe_push_token, stream_decoder, flush as bpe_flush}
 use llm/chat.{Qwen25ChatML, Message, System, User, default_qwen25_system, format_chat}
-use llm/config.{ModelConfig, load_config, error_text as cfg_error_text}
+use llm/config.{ModelConfig, load_config, parse_config, error_text as cfg_error_text}
 use llm/scheduler.{SchedulerConfig, new_scheduler, error_text as sched_error_text}
 use safetensors/format.{error_text as st_error_text}
 use safetensors/safetensors.{open_file}
@@ -66,7 +67,7 @@ use models/causal_lm.{
 use models/llama3.{Llama3Model}
 use models/gemma4.{Gemma4Model, run_gemma4_tp}
 use kernels.{build_catalog, compile_or_load_kernels}
-use engine.{GpuModelWeights, GpuWorkspace, upload_weights, free_weights, alloc_workspace, free_workspace, run_prefill, run_decode_step}
+use engine.{GpuModelWeights, GpuLayerWeights, GpuWorkspace, upload_weights, free_weights, alloc_workspace, free_workspace, run_prefill, run_decode_step}
 use nccl_tp.{run_nccl_bench}
 use autotune_host.{
   LiveTuneRun,
@@ -77,7 +78,7 @@ use autotune_host.{
   run_live_lm_head_autotune
 }
 use train_kernels.{TRAIN_MAX_SEQ, build_train_catalog}
-use train.{TrainConfig, TrainStepMetrics, default_train_config, build_shifted_sample, alloc_train_state, free_train_state, run_train_step, dump_train_tensors}
+use train.{TrainConfig, TrainStepMetrics, ShiftedSample, default_train_config, build_shifted_sample, alloc_train_state, free_train_state, run_train_step, dump_train_tensors, train_layer_act_bytes}
 use fsdp_train.{run_fsdp_qwen, run_fsdp_llama8b, run_nccl_p2p_verify}
 use bootstrap.{tcp_barrier}
 use hsdp.{run_hsdp_qwen}
@@ -631,19 +632,219 @@ fn greedy_generate_train(
   Ok((gen_ids, txt, str.contains(txt, "\u{FFFD}")))
 }
 
+fn has_flag(argv: List[String], flag: String) -> Bool = {
+  for a in argv {
+    if a == flag { return true }
+  }
+  false
+}
+
+fn flag_str_opt(argv: List[String], prefix: String, fallback: String) -> String = {
+  for a in argv {
+    if str.starts_with(a, prefix) {
+      return str.slice(a, len(prefix), len(a))
+    }
+  }
+  fallback
+}
+
+fn flag_int_opt(argv: List[String], prefix: String, fallback: Int) -> Int = {
+  for a in argv {
+    if str.starts_with(a, prefix) {
+      let tail = str.slice(a, len(prefix), len(a))
+      return match parse_int(tail) {
+        Some(v) -> v
+        None -> panic("invalid integer flag '${a}'")
+      }
+    }
+  }
+  fallback
+}
+
+fn alloc_det_bf16(n_elems: Int, seed: Int, scale: Float, ones: Bool) -> Result[DeviceBuffer[BF16], String] !Gpu !io = {
+  let buf = match gpu.alloc(BF16, n_elems) {
+    Ok(b) -> b
+    Err(e) -> return Err("alloc det bf16: " ++ e.message)
+  }
+  let tile_elems = 4096
+  var vals: List[Float] = []
+  var s = seed
+  var i = 0
+  while i < tile_elems {
+    if ones {
+      vals = vals ++ [1.0]
+    } else {
+      s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+      let u = to_float((s >> 16) & 0x7FFF) / 32768.0
+      vals = vals ++ [(u * 2.0 - 1.0) * scale]
+    }
+    i = i + 1
+  }
+  let chunk = gpu.encode_floats("bf16", vals)
+  let total_b = n_elems * 2
+  var off = 0
+  while off < total_b {
+    let rem = total_b - off
+    let put = if rem >= len(chunk) { chunk } else { bytes.slice(chunk, 0, rem) }
+    match gpu.copy_bytes_from_host(buf, off, put) {
+      Ok(_) -> ()
+      Err(e) -> return Err("copy det bf16: " ++ e.message)
+    }
+    off = off + len(put)
+  }
+  Ok(buf)
+}
+
+fn run_train_qwen05b_synth(
+  cache_dir: String,
+  tileiras: String,
+  dump_dir: String,
+  steps: Int,
+  seq_len: Int,
+  tma_align: Bool,
+  grad_ckpt: Bool,
+  first_train_layer: Int
+) -> Result[String, String] !io = {
+  let dev = match gpu.device_info() { Ok(d) -> d, Err(e) -> return Err("gpu.device_info: " ++ e.message) }
+  let qwen_json = "{\"architectures\":[\"Qwen2ForCausalLM\"],\"hidden_act\":\"silu\",\"hidden_size\":896,\"intermediate_size\":4864,\"max_position_embeddings\":32768,\"model_type\":\"qwen2\",\"num_attention_heads\":14,\"num_hidden_layers\":24,\"num_key_value_heads\":2,\"rms_norm_eps\":1e-6,\"rope_theta\":1000000.0,\"tie_word_embeddings\":true,\"vocab_size\":151936}"
+  let cfg = match parse_config(qwen_json) { Ok(c) -> c, Err(e) -> return Err("parse_config: " ++ cfg_error_text(e)) }
+  let max_seq = if seq_len > TRAIN_MAX_SEQ { ((seq_len + 63) / 64) * 64 } else { TRAIN_MAX_SEQ }
+  let all_specs = build_catalog(cfg, max_seq)? ++ build_train_catalog(cfg, max_seq, tma_align = tma_align)?
+  let compiled = compile_or_load_kernels(all_specs, cache_dir, gpu.arch_name(dev), tileiras)?
+
+  var max_local = 0
+  var nonzero_local = 0
+  var attrs_m: Map[String, Json] = map.empty()
+  for pair in map.entries(compiled.attrs) {
+    let (kname, ka) = pair
+    if ka.local_size_bytes > max_local { max_local = ka.local_size_bytes }
+    if ka.local_size_bytes > 0 { nonzero_local = nonzero_local + 1 }
+    attrs_m = map.insert(attrs_m, kname, kernel_attrs_json(ka))
+  }
+  let final_max_local = max_local
+  let final_nonzero_local = nonzero_local
+  let attrs_j = JObj(attrs_m)
+
+  let tc: TrainConfig = TrainConfig { ..default_train_config(steps, grad_ckpt = grad_ckpt), first_train_layer = first_train_layer }
+  let _ = io.with_fs_real(() => io.mkdirs(dump_dir))
+
+  var inp: List[Int] = []
+  var lbl: List[Int] = []
+  var ti = 0
+  while ti < seq_len {
+    inp = inp ++ [((ti * 17 + 11) % (cfg.vocab_size - 32)) + 1]
+    lbl = lbl ++ [((ti * 17 + 29) % (cfg.vocab_size - 32)) + 1]
+    ti = ti + 1
+  }
+  let sample = ShiftedSample { input_ids = inp, labels = lbl, n_valid = seq_len }
+
+  gpu.with_gpu_real(compiled.cubins, () => {
+    let h = cfg.hidden_size
+    let k_dim = cfg.num_key_value_heads * cfg.head_dim
+    let qkv_dim = h + 2 * k_dim
+    let ff = cfg.intermediate_size
+    let emb = alloc_det_bf16(cfg.vocab_size * h, 101, 0.04, false)?
+    var layers: List[GpuLayerWeights] = []
+    var l = 0
+    while l < cfg.num_hidden_layers {
+      let b = 1000 + l * 97
+      layers = layers ++ [GpuLayerWeights {
+        input_norm = alloc_det_bf16(h, b + 1, 1.0, true)?,
+        qkv_weight = alloc_det_bf16(qkv_dim * h, b + 2, 0.02, false)?,
+        qkv_bias = alloc_det_bf16(qkv_dim, b + 3, 0.01, false)?,
+        o_weight = alloc_det_bf16(h * h, b + 4, 0.02, false)?,
+        post_norm = alloc_det_bf16(h, b + 5, 1.0, true)?,
+        gate_up_weight = alloc_det_bf16(2 * ff * h, b + 6, 0.02, false)?,
+        down_weight = alloc_det_bf16(h * ff, b + 7, 0.015, false)?,
+      }]
+      l = l + 1
+    }
+    let fnorm = alloc_det_bf16(h, 9001, 1.0, true)?
+    let lm_h = alloc_det_bf16(cfg.vocab_size * h, 9002, 0.02, false)?
+    let w = GpuModelWeights {
+      config = cfg,
+      embed_tokens = emb,
+      layers = layers,
+      final_norm = fnorm,
+      lm_head = lm_h,
+      lm_head_owned = true,
+      total_bytes = 0,
+      upload_ms = 0.0,
+    }
+    let ws = alloc_workspace(cfg, max_seq)?
+    let ts = alloc_train_state(w, max_seq, tc)?
+    let act_no_ckpt = train_layer_act_bytes(cfg, max_seq, cfg.num_hidden_layers - first_train_layer, false)
+
+    var step_jsons: List[Json] = []
+    var s = 0
+    while s < tc.steps {
+      let sm: TrainStepMetrics = run_train_step(w, ws, ts, tc, sample, s, if s == 0 { Some(dump_dir) } else { None })?
+      var sj: Map[String, Json] = map.empty()
+      sj = map.insert(sj, "step", JInt(sm.step))
+      sj = map.insert(sj, "loss", JNum(sm.loss))
+      sj = map.insert(sj, "host_ms", JNum(sm.host_ms))
+      sj = map.insert(sj, "fwd_gpu_ms", JNum(sm.fwd_gpu_ms))
+      sj = map.insert(sj, "bwd_gpu_ms", JNum(sm.bwd_gpu_ms))
+      sj = map.insert(sj, "opt_gpu_ms", JNum(sm.opt_gpu_ms))
+      sj = map.insert(sj, "gpu_ms", JNum(sm.gpu_ms))
+      sj = map.insert(sj, "tokens_per_s", JNum(sm.tokens_per_s))
+      step_jsons = step_jsons ++ [JObj(sj)]
+      s = s + 1
+    }
+    let dumped_names = dump_train_tensors(ts, dump_dir, "w_final", false)?
+    free_train_state(ts)
+    free_workspace(ws)
+    free_weights(w)
+
+    var m: Map[String, Json] = map.empty()
+    m = map.insert(m, "mode", JStr("train-qwen05b-synth"))
+    m = map.insert(m, "device", device_json(dev))
+    m = map.insert(m, "seq_len", JInt(seq_len))
+    m = map.insert(m, "tma_align", JBool(tma_align))
+    m = map.insert(m, "grad_ckpt", JBool(grad_ckpt))
+    m = map.insert(m, "first_train_layer", JInt(first_train_layer))
+    m = map.insert(m, "layer_act_bytes", JInt(ts.act_bytes))
+    m = map.insert(m, "layer_act_bytes_no_ckpt", JInt(act_no_ckpt))
+    m = map.insert(m, "max_local_size_bytes", JInt(final_max_local))
+    m = map.insert(m, "nonzero_local_count", JInt(final_nonzero_local))
+    m = map.insert(m, "kernel_count", JInt(len(all_specs)))
+    m = map.insert(m, "trainable_params", JInt(ts.trainable_params))
+    m = map.insert(m, "dumped_tensors", str_list_json(dumped_names))
+    m = map.insert(m, "steps", JArr(step_jsons))
+    m = map.insert(m, "kernel_attrs", attrs_j)
+    Ok(render.render(JObj(m)))
+  })
+}
+
 fn run_train(
   model_dir: String,
   cache_dir: String,
   tileiras: String,
   dump_dir: String,
-  steps: Int
+  steps: Int,
+  tma_align: Bool = true,
+  grad_ckpt: Bool = false,
+  first_train_layer: Int = 22
 ) -> Result[String, String] !io = {
   let dev = match gpu.device_info() { Ok(d) -> d, Err(e) -> return Err("gpu.device_info: " ++ e.message) }
   let cfg = match io.with_fs_real(() => load_config(model_dir ++ "/config.json")) { Ok(c) -> c, Err(e) -> return Err("load_config: " ++ cfg_error_text(e)) }
   let tok = match io.with_fs_real(() => load_bpe(model_dir ++ "/tokenizer.json")) { Ok(t) -> t, Err(e) -> return Err("load_bpe: " ++ show(e)) }
   let sf = match io.with_fs_real(() => open_file(model_dir ++ "/model.safetensors")) { Ok(f) -> f, Err(e) -> return Err("open_file: " ++ st_error_text(e)) }
-  let all_specs = build_catalog(cfg, TRAIN_MAX_SEQ)? ++ build_train_catalog(cfg, TRAIN_MAX_SEQ)?
+  let all_specs = build_catalog(cfg, TRAIN_MAX_SEQ)? ++ build_train_catalog(cfg, TRAIN_MAX_SEQ, tma_align = tma_align)?
   let compiled = compile_or_load_kernels(all_specs, cache_dir, gpu.arch_name(dev), tileiras)?
+
+  var max_local = 0
+  var nonzero_local = 0
+  var attrs_m: Map[String, Json] = map.empty()
+  for pair in map.entries(compiled.attrs) {
+    let (kname, ka) = pair
+    if ka.local_size_bytes > max_local { max_local = ka.local_size_bytes }
+    if ka.local_size_bytes > 0 { nonzero_local = nonzero_local + 1 }
+    attrs_m = map.insert(attrs_m, kname, kernel_attrs_json(ka))
+  }
+  let final_max_local = max_local
+  let final_nonzero_local = nonzero_local
+  let attrs_j = JObj(attrs_m)
 
   let user_prompt = "What are the two compiler backends of the Dawn programming language?"
   let target_answer = "Dawn is a self-hosted programming language with two compiler backends: a JVM bytecode backend and a Core IR to C native backend."
@@ -651,7 +852,7 @@ fn run_train(
   let prompt_ids = match bpe_encode(tok, prompt_text, allow_special = true) { Ok(v) -> v, Err(e) -> return Err(show(e)) }
   let full_ids = match bpe_encode(tok, prompt_text ++ target_answer ++ "<|im_end|>", allow_special = true) { Ok(v) -> v, Err(e) -> return Err(show(e)) }
   let sample = build_shifted_sample(full_ids, len(prompt_ids))?
-  let tc: TrainConfig = default_train_config(steps)
+  let tc: TrainConfig = TrainConfig { ..default_train_config(steps, grad_ckpt = grad_ckpt), first_train_layer = first_train_layer }
   let _ = io.with_fs_real(() => io.mkdirs(dump_dir))
 
   gpu.with_gpu_real(compiled.cubins, () => {
@@ -668,6 +869,9 @@ fn run_train(
       sj = map.insert(sj, "step", JInt(sm.step))
       sj = map.insert(sj, "loss", JNum(sm.loss))
       sj = map.insert(sj, "host_ms", JNum(sm.host_ms))
+      sj = map.insert(sj, "fwd_gpu_ms", JNum(sm.fwd_gpu_ms))
+      sj = map.insert(sj, "bwd_gpu_ms", JNum(sm.bwd_gpu_ms))
+      sj = map.insert(sj, "opt_gpu_ms", JNum(sm.opt_gpu_ms))
       sj = map.insert(sj, "gpu_ms", JNum(sm.gpu_ms))
       sj = map.insert(sj, "tokens_per_s", JNum(sm.tokens_per_s))
       step_jsons = step_jsons ++ [JObj(sj)]
@@ -682,10 +886,17 @@ fn run_train(
     var m: Map[String, Json] = map.empty()
     m = map.insert(m, "mode", JStr("train"))
     m = map.insert(m, "device", device_json(dev))
+    m = map.insert(m, "tma_align", JBool(tma_align))
+    m = map.insert(m, "grad_ckpt", JBool(grad_ckpt))
+    m = map.insert(m, "first_train_layer", JInt(first_train_layer))
+    m = map.insert(m, "layer_act_bytes", JInt(ts.act_bytes))
+    m = map.insert(m, "max_local_size_bytes", JInt(final_max_local))
+    m = map.insert(m, "nonzero_local_count", JInt(final_nonzero_local))
     m = map.insert(m, "kernel_count", JInt(len(all_specs)))
     m = map.insert(m, "trainable_params", JInt(ts.trainable_params))
     m = map.insert(m, "dumped_tensors", str_list_json(dumped_names))
     m = map.insert(m, "steps", JArr(step_jsons))
+    m = map.insert(m, "kernel_attrs", attrs_j)
     m = map.insert(m, "before_tokens", int_list_json(before_ids))
     m = map.insert(m, "before_text", JStr(before_text))
     m = map.insert(m, "before_fffd", JBool(before_fffd))
@@ -873,26 +1084,43 @@ pub fn run_cli(argv: List[String]) -> Unit !io = {
       run_gemma4_tp(argv[1], argv[2], argv[3], argv[4], w, rk, argv[7], mn, bs, dd)
     }
   } else if cmd == "train" {
-    if len(argv) < 5 { Err("train requires <model_dir> <cache_dir> <tileiras> <dump_dir> [steps]") } else {
-      let ns = if len(argv) >= 6 { match parse_pos_int(argv[5], "steps") { Ok(n) -> n, Err(e) -> { return panic(e) } } } else { 10 }
-      run_train(argv[1], argv[2], argv[3], argv[4], ns)
+    if len(argv) < 5 { Err("train requires <model_dir> <cache_dir> <tileiras> <dump_dir> [steps] [--grad-ckpt] [--no-tma] [--first-layer=N]") } else {
+      let ns = if len(argv) >= 6 && not str.starts_with(argv[5], "--") {
+        match parse_pos_int(argv[5], "steps") { Ok(n) -> n, Err(e) -> { return panic(e) } }
+      } else {
+        10
+      }
+      let tma_align = not has_flag(argv, "--no-tma")
+      let grad_ckpt = has_flag(argv, "--grad-ckpt")
+      let fl = flag_int_opt(argv, "--first-layer=", 22)
+      let sq = flag_int_opt(argv, "--seq-len=", 256)
+      if argv[1] == "qwen05b-synth" {
+        run_train_qwen05b_synth(argv[2], argv[3], argv[4], ns, sq, tma_align, grad_ckpt, fl)
+      } else {
+        run_train(argv[1], argv[2], argv[3], argv[4], ns, tma_align = tma_align, grad_ckpt = grad_ckpt, first_train_layer = fl)
+      }
     }
   } else if cmd == "autotune-live" {
     run_autotune_live(argv[2], argv[3])
   } else if cmd == "fsdp-train" {
     let sub = argv[1]
+    let tma_align = not has_flag(argv, "--no-tma")
+    let grad_ckpt = has_flag(argv, "--grad-ckpt")
     if sub == "qwen" && len(argv) >= 11 {
       let w = match parse_pos_int(argv[6], "world_size") { Ok(n) -> n, Err(e) -> { return panic(e) } }
       let r = match parse_int(argv[7]) { Some(n) -> n, None -> { return panic("invalid rank") } }
       let st = match parse_pos_int(argv[8], "steps") { Ok(n) -> n, Err(e) -> { return panic(e) } }
-      run_fsdp_qwen(argv[2], argv[3], argv[4], argv[5], w, r, st, argv[9] != "0", argv[10])
+      let fl = flag_int_opt(argv, "--first-layer=", 22)
+      run_fsdp_qwen(argv[2], argv[3], argv[4], argv[5], w, r, st, argv[9] != "0", argv[10], tma_align = tma_align, grad_ckpt = grad_ckpt, first_train_layer = fl)
     } else if sub == "llama8b" && len(argv) >= 11 {
       let w = match parse_pos_int(argv[5], "world_size") { Ok(n) -> n, Err(e) -> { return panic(e) } }
       let r = match parse_int(argv[6]) { Some(n) -> n, None -> { return panic("invalid rank") } }
       let nl = match parse_pos_int(argv[7], "num_layers") { Ok(n) -> n, Err(e) -> { return panic(e) } }
       let st = match parse_pos_int(argv[8], "steps") { Ok(n) -> n, Err(e) -> { return panic(e) } }
       let sq = match parse_pos_int(argv[9], "seq_len") { Ok(n) -> n, Err(e) -> { return panic(e) } }
-      run_fsdp_llama8b(argv[2], argv[3], argv[4], w, r, nl, st, sq, argv[10] != "0")
+      let dmd = flag_str_opt(argv, "--dump-master=", "")
+      let mbs = flag_int_opt(argv, "--micro-batches=", 1)
+      run_fsdp_llama8b(argv[2], argv[3], argv[4], w, r, nl, st, sq, argv[10] != "0", tma_align = tma_align, grad_ckpt = grad_ckpt, dump_master_dir = dmd, micro_batches = mbs)
     } else {
       Err("invalid fsdp-train arguments")
     }
