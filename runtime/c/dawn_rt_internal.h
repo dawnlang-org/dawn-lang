@@ -51,7 +51,8 @@ void dawn_sys_free(void *p);
 #define DAWN_STACK_LOCAL
 #undef DAWN_CTL_FIBER
 #define DAWN_CTL_FIBER 0
-#elif defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !DAWN_TSAN
+#elif (defined(__x86_64__) || defined(__aarch64__)) && \
+      (defined(__linux__) || defined(__unix__) || defined(__APPLE__)) && !DAWN_TSAN
 #ifndef DAWN_CTL_FIBER
 #define DAWN_CTL_FIBER 1
 #endif
@@ -109,6 +110,7 @@ struct dawn_handler {
 };
 
 #if DAWN_CTL_FIBER
+#if defined(__x86_64__)
 /* Saved SysV AMD64 ABI callee-saved context for user-space fiber switches. */
 typedef struct dawn_fiber_ctx {
   uint64_t rbx;   /* 0 */
@@ -123,6 +125,44 @@ typedef struct dawn_fiber_ctx {
   uint16_t fcw;   /* 68 */
   uint16_t _pad;  /* 70 */
 } dawn_fiber_ctx;
+#elif defined(__aarch64__)
+/* Saved AAPCS64 callee-saved context for Linux aarch64 and macOS arm64 fiber
+ * switches. Platform register x18 is never touched so Darwin ABI invariants
+ * remain intact. */
+typedef struct dawn_fiber_ctx {
+  uint64_t x19;   /* 0 */
+  uint64_t x20;   /* 8 */
+  uint64_t x21;   /* 16 */
+  uint64_t x22;   /* 24 */
+  uint64_t x23;   /* 32 */
+  uint64_t x24;   /* 40 */
+  uint64_t x25;   /* 48 */
+  uint64_t x26;   /* 56 */
+  uint64_t x27;   /* 64 */
+  uint64_t x28;   /* 72 */
+  uint64_t x29;   /* 80 (fp) */
+  uint64_t x30;   /* 88 (lr) */
+  uint64_t sp;    /* 96 */
+  uint64_t d8;    /* 104 */
+  uint64_t d9;    /* 112 */
+  uint64_t d10;   /* 120 */
+  uint64_t d11;   /* 128 */
+  uint64_t d12;   /* 136 */
+  uint64_t d13;   /* 144 */
+  uint64_t d14;   /* 152 */
+  uint64_t d15;   /* 160 */
+  uint32_t fpcr;  /* 168 */
+  uint32_t fpsr;  /* 172 */
+} dawn_fiber_ctx;
+_Static_assert(offsetof(dawn_fiber_ctx, sp) == 96,
+               "AAPCS64 dawn_fiber_ctx.sp offset must match assembly");
+_Static_assert(offsetof(dawn_fiber_ctx, d8) == 104,
+               "AAPCS64 dawn_fiber_ctx.d8 offset must match assembly");
+_Static_assert(offsetof(dawn_fiber_ctx, fpcr) == 168,
+               "AAPCS64 dawn_fiber_ctx.fpcr offset must match assembly");
+_Static_assert(sizeof(dawn_fiber_ctx) == 176,
+               "AAPCS64 dawn_fiber_ctx size must match assembly");
+#endif
 
 /* Per-stack failure and discard state for user-space fibers. Switching
  * `dawn_stack_cur` on every fiber switch gives each suspended stack the exact

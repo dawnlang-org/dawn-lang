@@ -3274,13 +3274,30 @@ extern void dawn_fiber_swap(dawn_fiber_ctx *from, const dawn_fiber_ctx *to)
     __attribute__((visibility("hidden")));
 extern void dawn_fiber_trampoline(void) __attribute__((visibility("hidden")));
 
+#ifdef __APPLE__
+#define DAWN_ASM_SYM(name) "_" name
+#define DAWN_ASM_TEXT_PUSH ".section __TEXT,__text,regular,pure_instructions\n"
+#define DAWN_ASM_TEXT_POP ""
+#define DAWN_ASM_HIDDEN(name) ".private_extern " DAWN_ASM_SYM(name) "\n"
+#define DAWN_ASM_FUNC_TYPE(name) ""
+#define DAWN_ASM_FUNC_SIZE(name) ""
+#else
+#define DAWN_ASM_SYM(name) name
+#define DAWN_ASM_TEXT_PUSH ".pushsection .text\n"
+#define DAWN_ASM_TEXT_POP ".popsection\n"
+#define DAWN_ASM_HIDDEN(name) ".hidden " DAWN_ASM_SYM(name) "\n"
+#define DAWN_ASM_FUNC_TYPE(name) ".type " DAWN_ASM_SYM(name) ", @function\n"
+#define DAWN_ASM_FUNC_SIZE(name) ".size " DAWN_ASM_SYM(name) ", .-" DAWN_ASM_SYM(name) "\n"
+#endif
+
+#if defined(__x86_64__)
 __extension__ __asm__(
-  ".pushsection .text\n"
-  ".globl dawn_fiber_swap\n"
-  ".hidden dawn_fiber_swap\n"
-  ".type dawn_fiber_swap, @function\n"
+  DAWN_ASM_TEXT_PUSH
+  ".globl " DAWN_ASM_SYM("dawn_fiber_swap") "\n"
+  DAWN_ASM_HIDDEN("dawn_fiber_swap")
+  DAWN_ASM_FUNC_TYPE("dawn_fiber_swap")
   ".p2align 4\n"
-  "dawn_fiber_swap:\n"
+  DAWN_ASM_SYM("dawn_fiber_swap") ":\n"
   "  .cfi_startproc\n"
   "  movq %rbx,  0(%rdi)\n"
   "  movq %rbp,  8(%rdi)\n"
@@ -3305,12 +3322,12 @@ __extension__ __asm__(
   "  movq 48(%rsi), %rsp\n"
   "  jmpq *56(%rsi)\n"
   "  .cfi_endproc\n"
-  ".size dawn_fiber_swap, .-dawn_fiber_swap\n"
-  ".globl dawn_fiber_trampoline\n"
-  ".hidden dawn_fiber_trampoline\n"
-  ".type dawn_fiber_trampoline, @function\n"
+  DAWN_ASM_FUNC_SIZE("dawn_fiber_swap")
+  ".globl " DAWN_ASM_SYM("dawn_fiber_trampoline") "\n"
+  DAWN_ASM_HIDDEN("dawn_fiber_trampoline")
+  DAWN_ASM_FUNC_TYPE("dawn_fiber_trampoline")
   ".p2align 4\n"
-  "dawn_fiber_trampoline:\n"
+  DAWN_ASM_SYM("dawn_fiber_trampoline") ":\n"
   "  .cfi_startproc\n"
   "  .cfi_undefined rip\n"
   "  xorl %ebp, %ebp\n"
@@ -3318,9 +3335,86 @@ __extension__ __asm__(
   "  callq *%r13\n"
   "  ud2\n"
   "  .cfi_endproc\n"
-  ".size dawn_fiber_trampoline, .-dawn_fiber_trampoline\n"
-  ".popsection\n"
+  DAWN_ASM_FUNC_SIZE("dawn_fiber_trampoline")
+  DAWN_ASM_TEXT_POP
 );
+#elif defined(__aarch64__)
+/* AAPCS64 fiber context switch (Linux aarch64 and Apple Silicon arm64).
+ * Saves and restores x19..x30, sp, d8..d15, fpcr, and fpsr; never touches x18.
+ * Entry points carry `hint #34` (bti c) so BTI-enabled toolchains accept
+ * indirect/direct entry cleanly while pre-v8.5 CPUs execute it as a nop. */
+__extension__ __asm__(
+  DAWN_ASM_TEXT_PUSH
+  ".globl " DAWN_ASM_SYM("dawn_fiber_swap") "\n"
+  DAWN_ASM_HIDDEN("dawn_fiber_swap")
+  DAWN_ASM_FUNC_TYPE("dawn_fiber_swap")
+  ".p2align 4\n"
+  DAWN_ASM_SYM("dawn_fiber_swap") ":\n"
+  "  .cfi_startproc\n"
+  "  hint #34\n"
+  "  stp  x19, x20, [x0, #0]\n"
+  "  stp  x21, x22, [x0, #16]\n"
+  "  stp  x23, x24, [x0, #32]\n"
+  "  stp  x25, x26, [x0, #48]\n"
+  "  stp  x27, x28, [x0, #64]\n"
+  "  stp  x29, x30, [x0, #80]\n"
+  "  mov  x2,  sp\n"
+  "  str  x2,  [x0, #96]\n"
+  "  stp  d8,  d9,  [x0, #104]\n"
+  "  stp  d10, d11, [x0, #120]\n"
+  "  stp  d12, d13, [x0, #136]\n"
+  "  stp  d14, d15, [x0, #152]\n"
+  "  mrs  x2,  fpcr\n"
+  "  mrs  x3,  fpsr\n"
+  "  stp  w2,  w3,  [x0, #168]\n"
+  "  ldp  w2,  w3,  [x1, #168]\n"
+  "  msr  fpcr, x2\n"
+  "  msr  fpsr, x3\n"
+  "  ldp  d8,  d9,  [x1, #104]\n"
+  "  ldp  d10, d11, [x1, #120]\n"
+  "  ldp  d12, d13, [x1, #136]\n"
+  "  ldp  d14, d15, [x1, #152]\n"
+  "  ldr  x2,  [x1, #96]\n"
+  "  mov  sp,  x2\n"
+  "  ldp  x19, x20, [x1, #0]\n"
+  "  ldp  x21, x22, [x1, #16]\n"
+  "  ldp  x23, x24, [x1, #32]\n"
+  "  ldp  x25, x26, [x1, #48]\n"
+  "  ldp  x27, x28, [x1, #64]\n"
+  "  ldp  x29, x30, [x1, #80]\n"
+  "  ret\n"
+  "  .cfi_endproc\n"
+  DAWN_ASM_FUNC_SIZE("dawn_fiber_swap")
+  ".globl " DAWN_ASM_SYM("dawn_fiber_trampoline") "\n"
+  DAWN_ASM_HIDDEN("dawn_fiber_trampoline")
+  DAWN_ASM_FUNC_TYPE("dawn_fiber_trampoline")
+  ".p2align 4\n"
+  DAWN_ASM_SYM("dawn_fiber_trampoline") ":\n"
+  "  .cfi_startproc\n"
+  "  .cfi_undefined x30\n"
+  "  hint #34\n"
+  "  mov  x29, #0\n"
+  "  mov  x0,  x19\n"
+  "  blr  x20\n"
+  "  brk  #0\n"
+  "  .cfi_endproc\n"
+  DAWN_ASM_FUNC_SIZE("dawn_fiber_trampoline")
+  DAWN_ASM_TEXT_POP
+#if !defined(__APPLE__) && defined(__ELF__)
+  ".pushsection .note.gnu.property, \"a\"\n"
+  ".p2align 3\n"
+  ".long 4\n"
+  ".long 16\n"
+  ".long 5\n"
+  ".asciz \"GNU\"\n"
+  ".long 0xc0000000\n"
+  ".long 4\n"
+  ".long 1\n"
+  ".long 0\n"
+  ".popsection\n"
+#endif
+);
+#endif
 
 #if !DAWN_FIBER_ASAN
 static void dawn_fiber_pool_drain(void) {
@@ -3635,12 +3729,23 @@ static dawn_carrier *dawn_ctl_carrier_new(dawn_ctl *f) {
     uintptr_t top = ((uintptr_t)map + total) & ~(uintptr_t)15;
     void (*tramp)(void) = dawn_fiber_trampoline;
     void (*entry)(dawn_carrier *) = dawn_ctl_fiber_entry;
+#if defined(__x86_64__)
     c->ctx.rsp = (uint64_t)top;
     c->ctx.r12 = (uint64_t)(uintptr_t)c;
     memcpy(&c->ctx.rip, &tramp, sizeof tramp);
     memcpy(&c->ctx.r13, &entry, sizeof entry);
     c->ctx.mxcsr = 0x1F80u;
     c->ctx.fcw = 0x037Fu;
+#elif defined(__aarch64__)
+    uint64_t cur_fpcr = 0;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(cur_fpcr));
+    c->ctx.sp = (uint64_t)top;
+    c->ctx.x19 = (uint64_t)(uintptr_t)c;
+    memcpy(&c->ctx.x20, &entry, sizeof entry);
+    memcpy(&c->ctx.x30, &tramp, sizeof tramp);
+    c->ctx.fpcr = (uint32_t)cur_fpcr;
+    c->ctx.fpsr = 0u;
+#endif
   }
   c->live_prev = NULL;
   c->live_next = dawn_ctl_live_head;
