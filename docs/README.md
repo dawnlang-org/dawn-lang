@@ -87,6 +87,8 @@ Playground 补全生成入口：[play-ui-builtins-design.md](play-ui-builtins-de
 
 原生 C 运行时按 `Rt` 能力域四块拆分与按需编译链接设计：[runtime-c-modular-design.md](runtime-c-modular-design.md)。
 
+原生 C 后端跨架构与跨平台设计（Linux `aarch64` 与 macOS `arm64`）：[native-cross-arch-design.md](native-cross-arch-design.md)。
+
 C 后端直接自尾调用循环化与 Perceus 槽位瘦身设计：[self-tail-call-design.md](self-tail-call-design.md)。
 
 | 文档 | 生命周期 | 说明 |
