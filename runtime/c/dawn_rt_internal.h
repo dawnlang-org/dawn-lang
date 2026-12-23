@@ -22,15 +22,15 @@
 #include <unwind.h>
 #endif
 
-/* Raw libc allocator wrappers, defined before dawn_rt.c's slab macros redirect
- * `malloc`/`realloc`/`free` for runtime heap objects. Used for domain structs,
- * cross-thread domain/channel/GPU tables, and per-domain network handle tables. */
-static inline void *dawn_sys_calloc(size_t count, size_t n) { return calloc(count, n); }
+/* Raw libc allocator entry points defined in dawn_rt.c before its slab macros
+ * redirect `malloc`/`realloc`/`free`. Used for domain structs, cross-thread
+ * domain/channel/GPU tables, and per-domain network handle tables. */
+void *dawn_sys_calloc(size_t count, size_t n);
 #ifndef __wasi__
-static inline void *dawn_sys_malloc(size_t n) { return malloc(n); }
-static inline void *dawn_sys_realloc(void *p, size_t n) { return realloc(p, n); }
+void *dawn_sys_malloc(size_t n);
+void *dawn_sys_realloc(void *p, size_t n);
 #endif
-static inline void dawn_sys_free(void *p) { free(p); }
+void dawn_sys_free(void *p);
 
 /* Sanitizer & fiber-engine feature flags, placed ahead of `struct dawn_domain`
  * so per-domain stack/fiber storage matches the active backend. Under TSan,
