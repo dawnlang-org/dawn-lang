@@ -1,8 +1,11 @@
 /* Keep NCCL outside the compiler and core runtime: libnccl.so.2 is loaded
  * lazily at runtime via dlopen so builds on CPU-only hosts and JVM/WASM targets
- * carry zero link-time dependency on NCCL. The handle table stores only C
- * resources, never borrowed Dawn values; positive tokens are never reused, and
- * retiring a handle always frees its node so ASan/LSan never sees a leaked root. */
+ * carry zero link-time dependency on NCCL. One-time library loading uses
+ * pthread_once; handle tables and NCCL group depth are thread-local so
+ * share-nothing std/domain threads stay isolated with zero single-thread locks.
+ * The handle table stores only C resources, never borrowed Dawn values;
+ * positive tokens are never reused, and retiring a handle always frees its node
+ * so ASan/LSan never sees a leaked root. */
 #include "dawn_ffi.h"
 DAWN_FFI_REQUIRE(1);
 
@@ -13,6 +16,7 @@ static dawn_adt *nccl_unsupported(void) {
 #else
 #include <dlfcn.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,23 +65,24 @@ static struct nccl_api api;
 static void *library;
 static const char *loader_kind;
 static char loader_message[256];
+static pthread_once_t load_once = PTHREAD_ONCE_INIT;
 
 static struct cuda_ev_api cu_api;
 static void *cu_library;
 static const char *cu_loader_kind;
 static char cu_loader_message[256];
-static int group_depth = 0;
+static pthread_once_t cu_load_once = PTHREAD_ONCE_INIT;
 
-static dawn_adt *load_api(void) {
-  if (library) return NULL;
-  if (loader_kind) return dawn_ffi_err(loader_kind, loader_message);
+static _Thread_local int group_depth = 0;
+
+static void load_api_once(void) {
   void *lib = dlopen("libnccl.so.2", RTLD_NOW | RTLD_LOCAL);
   if (!lib) {
     const char *why = dlerror();
     loader_kind = "nccl.no_library";
     snprintf(loader_message, sizeof loader_message,
              "cannot load libnccl.so.2: %s", why ? why : "dlopen failed");
-    return dawn_ffi_err(loader_kind, loader_message);
+    return;
   }
 #define RESOLVE(field, sym) do { \
   void *p_ = dlsym(lib, sym); \
@@ -86,7 +91,7 @@ static dawn_adt *load_api(void) {
     snprintf(loader_message, sizeof loader_message, "libnccl.so.2 missing symbol %s", sym); \
     dlclose(lib); \
     memset(&api, 0, sizeof api); \
-    return dawn_ffi_err(loader_kind, loader_message); \
+    return; \
   } \
   memcpy(&api.field, &p_, sizeof p_); \
 } while (0)
@@ -108,20 +113,24 @@ static dawn_adt *load_api(void) {
   RESOLVE(group_start, "ncclGroupStart");
   RESOLVE(group_end, "ncclGroupEnd");
 #undef RESOLVE
-  library = lib;
-  return NULL;
+  __atomic_store_n(&library, lib, __ATOMIC_RELEASE);
 }
 
-static dawn_adt *load_cuda_ev_api(void) {
-  if (cu_library) return NULL;
-  if (cu_loader_kind) return dawn_ffi_err(cu_loader_kind, cu_loader_message);
+static dawn_adt *load_api(void) {
+  pthread_once(&load_once, load_api_once);
+  if (__atomic_load_n(&library, __ATOMIC_ACQUIRE)) return NULL;
+  return dawn_ffi_err(loader_kind ? loader_kind : "nccl.no_library",
+                      loader_message[0] ? loader_message : "cannot load libnccl.so.2");
+}
+
+static void load_cuda_ev_api_once(void) {
   void *lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
   if (!lib) {
     const char *why = dlerror();
     cu_loader_kind = "nccl.no_cuda";
     snprintf(cu_loader_message, sizeof cu_loader_message,
              "cannot load libcuda.so.1: %s", why ? why : "dlopen failed");
-    return dawn_ffi_err(cu_loader_kind, cu_loader_message);
+    return;
   }
 #define RESOLVE_CU(field, sym) do { \
   void *p_ = dlsym(lib, sym); \
@@ -130,7 +139,7 @@ static dawn_adt *load_cuda_ev_api(void) {
     snprintf(cu_loader_message, sizeof cu_loader_message, "libcuda.so.1 missing symbol %s", sym); \
     dlclose(lib); \
     memset(&cu_api, 0, sizeof cu_api); \
-    return dawn_ffi_err(cu_loader_kind, cu_loader_message); \
+    return; \
   } \
   memcpy(&cu_api.field, &p_, sizeof p_); \
 } while (0)
@@ -139,8 +148,14 @@ static dawn_adt *load_cuda_ev_api(void) {
   RESOLVE_CU(event_record, "cuEventRecord");
   RESOLVE_CU(stream_wait_event, "cuStreamWaitEvent");
 #undef RESOLVE_CU
-  cu_library = lib;
-  return NULL;
+  __atomic_store_n(&cu_library, lib, __ATOMIC_RELEASE);
+}
+
+static dawn_adt *load_cuda_ev_api(void) {
+  pthread_once(&cu_load_once, load_cuda_ev_api_once);
+  if (__atomic_load_n(&cu_library, __ATOMIC_ACQUIRE)) return NULL;
+  return dawn_ffi_err(cu_loader_kind ? cu_loader_kind : "nccl.no_cuda",
+                      cu_loader_message[0] ? cu_loader_message : "cannot load libcuda.so.1");
 }
 
 struct ev_handle {
@@ -149,8 +164,8 @@ struct ev_handle {
   struct ev_handle *next;
 };
 
-static struct ev_handle *ev_handles;
-static int64_t next_ev_token = 1;
+static _Thread_local struct ev_handle *ev_handles;
+static _Thread_local int64_t next_ev_token = 1;
 
 static struct ev_handle *find_ev(int64_t token) {
   for (struct ev_handle *h = ev_handles; h; h = h->next) {
@@ -191,8 +206,8 @@ struct nccl_handle {
   struct nccl_handle *next;
 };
 
-static struct nccl_handle *handles;
-static int64_t next_token = 1;
+static _Thread_local struct nccl_handle *handles;
+static _Thread_local int64_t next_token = 1;
 
 static struct nccl_handle *find_handle(int64_t token) {
   for (struct nccl_handle *h = handles; h; h = h->next) {
@@ -330,7 +345,7 @@ dawn_adt *DAWN_EXTERN(nccl_comm_release)(int64_t token) {
   (void)token;
   return nccl_unsupported();
 #else
-  if (!library) return nccl_unit();
+  if (!__atomic_load_n(&library, __ATOMIC_ACQUIRE)) return nccl_unit();
   return destroy_handle(token, true);
 #endif
 }
@@ -387,7 +402,7 @@ dawn_adt *DAWN_EXTERN(nccl_group_release)(int64_t prev_depth) {
   (void)prev_depth;
   return nccl_unsupported();
 #else
-  if (!library) return nccl_unit();
+  if (!__atomic_load_n(&library, __ATOMIC_ACQUIRE)) return nccl_unit();
   if ((int64_t)group_depth <= prev_depth) return nccl_unit();
   group_depth -= 1;
   dawn_nccl_result r = api.group_end();
@@ -683,7 +698,7 @@ dawn_adt *DAWN_EXTERN(nccl_event_release)(int64_t token) {
   (void)token;
   return nccl_unsupported();
 #else
-  if (!cu_library) return nccl_unit();
+  if (!__atomic_load_n(&cu_library, __ATOMIC_ACQUIRE)) return nccl_unit();
   struct ev_handle *h = find_ev(token);
   if (!h) return nccl_unit();
   void *ev = h->ev;
