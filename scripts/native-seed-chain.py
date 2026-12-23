@@ -44,7 +44,7 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from native_seed import contract as c, lockchain  # noqa: E402
+from native_seed import contract as c, lockchain, platforms  # noqa: E402
 
 CANDIDATE = HERE / 'native-seed-candidate-v0.104.0.json'
 FIXTURE_QUALIFICATION = c.digest(b'contract fixture, not a qualification receipt\n')
@@ -56,7 +56,7 @@ def fetch(seed):
     base = os.environ.get('DAWN_RELEASE_BASE_URL') or \
         'https://github.com/' + repo_env.github_repo() + '/releases/download'
     c.require('\n' not in base, 'seed-fetch', 'release base URL must fit on one line')
-    url = f'{base}/{seed["tag"]}/{c.ASSET}'
+    url = f'{base}/{seed["tag"]}/{seed["asset"]}'
     def validate(data):
         c.require(len(data) == seed['size'] and c.digest(data) == seed['sha256'],
                   'seed-digest', 'seed bytes differ from the lock; execution refused')
@@ -94,11 +94,14 @@ def main():
     import argparse
     from native_seed import builder
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('command', choices=('default', 'check', 'seed', 'describe-seed', 'prepare-pair', 'build', 'contract-fixture'))
+    parser.add_argument('command', choices=('default', 'check', 'seed', 'describe-seed', 'prepare-pair', 'build', 'contract-fixture', 'platform'))
     parser.add_argument('directory', nargs='?')
     parser.add_argument('--scripts-dir', type=Path)
     parser.add_argument('--cache-root', type=Path)
     parser.add_argument('--base', help='a git revision to compare the records with (check only)')
+    parser.add_argument('--target', help='native platform key or target triple (defaults to host platform)')
+    parser.add_argument('--system', help='override platform.system() for platform probe')
+    parser.add_argument('--machine', help='override platform.machine() for platform probe')
     parser.add_argument('--lock', type=Path)
     parser.add_argument('--seed-elf', type=Path)
     parser.add_argument('--seed-commit')
@@ -113,13 +116,17 @@ def main():
     parser.add_argument('--development-cc', action='store_true')
     args = parser.parse_args()
     try:
-        if args.command == 'describe-seed':
+        if args.command == 'platform':
+            spec = platforms.detect_host_platform(args.system, args.machine)
+            print(f'{spec.key} {spec.target} {spec.asset} {spec.kind}')
+        elif args.command == 'describe-seed':
             c.require(args.seed_elf and args.seed_commit and args.out, 'arguments',
                       '--seed-elf, --seed-commit and --out required')
+            spec = platforms.detect_host_platform() if args.target is None else platforms.resolve_platform(args.target)
             c.oid(args.seed_commit, 'seed commit')
             _, files = c.git_files(HERE.parent, args.seed_commit)
             data = c.regular_bytes(args.seed_elf)
-            c.verify_elf(data)
+            platforms.verify_binary(data, spec.target)
             banner, build_id = builder.identity(args.seed_elf)
             version = banner.split()[1]
             registration = {'kind': 'local-development', 'metadata': 'absent', 'evidence_sha256': c.digest(data)}
@@ -134,9 +141,9 @@ def main():
                 registration = {'kind': 'proposed-seed', 'metadata': 'absent',
                                 'evidence_sha256': c.digest(c.canonical(record))}
             subject = {'schema': 2, 'kind': 'native-seed-lock', 'state': 'proposed', 'sequence': 0,
-                'seed': {'kind': 'native-elf', 'tag': 'v' + version, 'commit': args.seed_commit,
-                         'asset': c.ASSET, 'sha256': c.digest(data), 'size': len(data),
-                         'target': c.TARGET, 'version': banner, 'build_id': build_id},
+                'seed': {'kind': spec.kind, 'tag': 'v' + version, 'commit': args.seed_commit,
+                         'asset': spec.asset, 'sha256': c.digest(data), 'size': len(data),
+                         'target': spec.target, 'version': banner, 'build_id': build_id},
                 'std': c.identity(args.seed_commit, c.subtree(files, 'std')),
                 'runtime': c.identity(args.seed_commit, c.subtree(files, 'runtime/c')),
                 'lineage': {'parent_lock_sha256': None, 'parent_receipt_sha256': None, 'qualification_sha256': None},
@@ -170,15 +177,21 @@ def main():
             else:
                 loaded = lockchain.load(args.scripts_dir)
             lock = loaded.lock
-            print(f'OK native seed lock: sequence {lock["sequence"]}, {lock["seed"]["tag"]}, chain {lock["chain"]}')
+            anchor = lockchain.primary_seed(lock)
+            if lock['schema'] == 3:
+                targets_str = ','.join(sorted(lock['targets']))
+                print(f'OK native seed lock: sequence {lock["sequence"]}, {anchor["tag"]}, targets {targets_str}, chain {lock["chain"]}')
+            else:
+                print(f'OK native seed lock: sequence {lock["sequence"]}, {anchor["tag"]}, chain {lock["chain"]}')
         else:
+            spec = platforms.detect_host_platform() if args.target is None else platforms.resolve_platform(args.target)
             override = os.environ.get('DAWN_NATIVE_SEED')
             if override:
-                print(lockchain.override_seed(override))
+                print(lockchain.override_seed(override, target=spec.target))
             else:
                 loaded = lockchain.load(args.scripts_dir)
                 root = args.cache_root or (HERE.parent / '.dawn/native-seeds')
-                print(lockchain.cached_seed(loaded.lock, root, fetch))
+                print(lockchain.cached_seed(loaded.lock, root, fetch, target=spec.target))
     except (c.Rejected, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         print(f'error: {exc}', file=sys.stderr)
         return 1

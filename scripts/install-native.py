@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import fetch_transport_core as transport
+from native_seed import platforms
 from native_seed.policy import require, release_tag, rehearsal_destination
 
 REPOSITORY = "@REPOSITORY@"
@@ -196,43 +197,23 @@ def metadata_for(raw, tag, environment="prod"):
     return info
 
 
-def verify_elf(data):
-    require(len(data) >= 64 and data[:7] == b"\x7fELF\x02\x01\x01",
-            "expected a little-endian ELF64 executable")
-    header = struct.unpack_from("<HHIQQQIHHHHHH", data, 16)
-    kind, machine, version, _, phoff, shoff, _, ehsize, phsize, phnum, shsize, shnum, _ = header
-    require(kind in (2, 3) and machine == 62 and version == 1 and ehsize == 64,
-            "expected a Linux x86_64 ELF executable")
-    require(phnum > 0 and phsize == 56 and phoff + phsize * phnum <= len(data),
-            "truncated ELF program headers")
-    require(shnum > 0 and shsize == 64 and shoff + shsize * shnum <= len(data),
-            "truncated ELF section headers")
-    for index in range(phnum):
-        ptype, _, offset, _, _, size, _, _ = struct.unpack_from("<IIQQQQQQ", data, phoff + index * phsize)
-        require(offset + size <= len(data), "truncated ELF segment")
-        require(ptype != 3, "native release must not have an ELF interpreter")
-        if ptype == 2:
-            require(size % 16 == 0, "invalid ELF dynamic section")
-            for pos in range(offset, offset + size, 16):
-                require(struct.unpack_from("<qQ", data, pos)[0] != 1,
-                        "native release must not need shared libraries")
-    for index in range(shnum):
-        _, stype, _, _, offset, size, _, _, _, _ = struct.unpack_from("<IIQQQQIIQQ", data, shoff + index * shsize)
-        require(stype == 8 or offset + size <= len(data), "truncated ELF section")
+def verify_elf(data, target=TARGET):
+    platforms.verify_binary(data, target=target)
 
 
-def verify_payload(payload, checksum, info):
+def verify_payload(payload, checksum, info, asset=ASSET, target=TARGET):
     digest = hashlib.sha256(payload).hexdigest()
-    require(checksum.decode("ascii") == f"{digest}  {ASSET}\n", "native checksum mismatch")
+    require(checksum.decode("ascii") == f"{digest}  {asset}\n", "native checksum mismatch")
     require(info["native"]["sha256"] == digest and info["native"]["size"] == len(payload),
             "metadata native SHA-256 or size mismatch")
-    verify_elf(payload)
+    platforms.verify_binary(payload, target=target)
 
 
 def install(tag=None, prefix=None, from_dir=None, environment="prod"):
-    require((platform.system(), platform.machine()) == ("Linux", "x86_64"),
-            "unsupported platform: native installation requires Linux x86_64; "
-            "select the explicit JVM toolchain for other platforms")
+    host = platforms.detect_host_platform()
+    require(host == platforms.LINUX_X86_64,
+            f"unsupported platform: release schema 2 native installation ships only {ASSET}; "
+            f"detected {host.key} ({host.target}); select the explicit JVM toolchain for other platforms")
     require(not from_dir or tag, "--from-dir requires --tag")
     if environment == "rehearsal":
         rehearsal_destination(prefix)

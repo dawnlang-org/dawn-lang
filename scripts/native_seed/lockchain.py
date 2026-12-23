@@ -31,7 +31,7 @@ import re
 import stat
 import tempfile
 
-from native_seed import contract as c, environment
+from native_seed import contract as c, environment, platforms
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 LOCK_NAME = 'native-seed-lock.json'
@@ -40,6 +40,7 @@ REVOKED_NAME = 'native-seed-revoked.txt'
 CHAINS = ('jar', 'native')
 TRANSITIONS = ('initial', 'promote', 'rollback', 'chain')
 LOCK_FIELDS = 'schema kind state sequence chain seed std runtime lineage registration'
+LOCK_FIELDS_V3 = 'schema kind state sequence chain targets std runtime lineage registration'
 LINEAGE_FIELDS = ('parent_lock_sha256 parent_receipt_sha256 qualification_sha256 transition '
                   'rolled_back_from rolled_back_to reason')
 SEED_FIELDS = 'kind tag commit asset sha256 size target version build_id'
@@ -77,10 +78,14 @@ def parse_json(raw, label):
     return value
 
 
-def validate_seed(seed):
+def validate_seed(seed, expected_target=None):
     c.fields(seed, SEED_FIELDS, 'seed')
-    c.require(seed['kind'] == 'native-elf' and seed['asset'] == c.ASSET, 'seed-kind', 'expected the native ELF asset')
-    c.require(seed['target'] == c.TARGET, 'seed-target', 'unsupported seed target')
+    spec = platforms.resolve_platform(seed['target'])
+    if expected_target is not None:
+        c.require(spec.target == expected_target, 'seed-target',
+                  f'seed target {spec.target} differs from expected {expected_target}')
+    c.require(seed['kind'] == spec.kind and seed['asset'] == spec.asset, 'seed-kind',
+              f'expected {spec.kind} asset {spec.asset} for {spec.target}')
     rehearsal = environment.MODE.get() == 'rehearsal' and type(seed['tag']) is str and seed['tag'].startswith('rehearsal-')
     if rehearsal:
         environment.tag(seed['tag'])
@@ -94,18 +99,47 @@ def validate_seed(seed):
               'seed-identity', 'invalid full build ID')
 
 
+def lock_seeds(value):
+    """Return a dict mapping target triple -> seed object for schema 2 or 3."""
+    if value.get('schema') == 3 and 'targets' in value:
+        return value['targets']
+    return {value['seed']['target']: value['seed']}
+
+
+def primary_seed(value):
+    """Return the Tier 1 anchor seed (`x86_64-unknown-linux-gnu`)."""
+    if value.get('schema') == 3 and 'targets' in value:
+        return value['targets'][c.TARGET]
+    return value['seed']
+
+
 def validate_qualified(value):
     """Shape only. Whether the steps between locks are legal is `verify_chain`."""
-    c.fields(value, LOCK_FIELDS, 'lock')
-    c.require(is_int(value['schema']) and value['schema'] == 2 and value['kind'] == 'native-seed-lock',
-              'schema', 'expected native-seed-lock schema 2')
+    c.require(type(value) is dict and is_int(value.get('schema')) and value['schema'] in (2, 3),
+              'schema', 'expected native-seed-lock schema 2 or 3')
+    schema = value['schema']
+    c.fields(value, LOCK_FIELDS if schema == 2 else LOCK_FIELDS_V3, 'lock')
+    c.require(value['kind'] == 'native-seed-lock', 'schema', 'expected native-seed-lock')
     c.require(value['state'] == 'qualified', 'lineage', 'a consumed lock must be qualified')
     c.require(is_int(value['sequence']) and value['sequence'] >= 1, 'lock-sequence', 'sequence starts at 1')
     c.require(value['chain'] in CHAINS, 'lock-chain', 'chain must be jar or native')
-    validate_seed(value['seed'])
+    if schema == 2:
+        validate_seed(value['seed'], expected_target=c.TARGET)
+        anchor = value['seed']
+    else:
+        targets = value['targets']
+        c.require(type(targets) is dict and len(targets) > 0, 'schema', 'schema 3 lock requires non-empty targets')
+        c.require(c.TARGET in targets, 'seed-target', f'schema 3 lock must include Tier 1 target {c.TARGET}')
+        anchor = targets[c.TARGET]
+        for key, seed in targets.items():
+            spec = platforms.resolve_platform(key)
+            c.require(key == spec.target, 'seed-target', f'targets key must be canonical triple {spec.target}, got {key!r}')
+            validate_seed(seed, expected_target=spec.target)
+            c.require(seed['commit'] == anchor['commit'] and seed['tag'] == anchor['tag'],
+                      'seed-pairing', f'target {key} commit/tag differs from Tier 1 anchor')
     for key in ('std', 'runtime'):
         c.validate_identity(value[key], key)
-        c.require(value[key]['commit'] == value['seed']['commit'], key + '-pairing', 'seed commit mismatch')
+        c.require(value[key]['commit'] == anchor['commit'], key + '-pairing', 'seed commit mismatch')
     lineage = value['lineage']
     c.fields(lineage, LINEAGE_FIELDS, 'lineage')
     c.sha(lineage['parent_lock_sha256'], 'parent lock')
@@ -178,12 +212,15 @@ def verify_step(chain, index, revoked):
     c.require(transition != 'initial', 'lock-transition', 'initial is only the first transition')
     c.require(lineage['parent_receipt_sha256'] == parent['lineage']['qualification_sha256'], 'lock-parent',
               'parent receipt is not the preceding qualification')
-    seeds = [item[0]['seed'] for item in chain[:index]]
+    seeds = [primary_seed(item[0]) for item in chain[:index]]
+    child_anchor = primary_seed(child)
+    parent_anchor = primary_seed(parent)
     if transition == 'promote':
         newest = max(version_key(s['tag']) for s in seeds)
-        c.require(version_key(child['seed']['tag']) > newest, 'lock-version',
+        c.require(version_key(child_anchor['tag']) > newest, 'lock-version',
                   'a promotion needs a tag above every seed ever locked')
-        c.require(all(child['seed']['sha256'] != s['sha256'] for s in seeds), 'lock-version',
+        prior_shas = {s['sha256'] for item in chain[:index] for s in lock_seeds(item[0]).values()}
+        c.require(all(s['sha256'] not in prior_shas for s in lock_seeds(child).values()), 'lock-version',
                   'a promotion cannot reuse an earlier seed')
         c.require(child['chain'] == parent['chain'], 'lock-chain', 'a promotion keeps the chain')
         c.require(child['registration']['kind'] == 'release', 'lock-registration',
@@ -193,14 +230,16 @@ def verify_step(chain, index, revoked):
         c.require(lineage['rolled_back_from'] == index - 1 and 1 <= target < index - 1, 'lock-rollback',
                   'rollback must name the abandoned sequence and an earlier qualified one')
         old = chain[target][0]
-        for key in ('seed', 'std', 'runtime', 'registration'):
+        c.require(lock_seeds(child) == lock_seeds(old), 'lock-rollback', 'rollback does not restore seed targets')
+        for key in ('std', 'runtime', 'registration'):
             c.require(child[key] == old[key], 'lock-rollback', f'rollback does not restore {key}')
-        c.require(child['seed']['sha256'] != parent['seed']['sha256'], 'lock-rollback', 'rollback to the same seed')
+        c.require(lock_seeds(child) != lock_seeds(parent), 'lock-rollback', 'rollback to the same seed')
         c.require(lineage['qualification_sha256'] == old['lineage']['qualification_sha256'], 'lock-rollback',
                   'rollback keeps the restored seed\'s own qualification')
         c.require(child['chain'] == parent['chain'], 'lock-chain', 'a rollback keeps the chain')
     else:
-        for key in ('seed', 'std', 'runtime', 'registration'):
+        c.require(lock_seeds(child) == lock_seeds(parent), 'lock-chain', 'a chain change cannot touch seed targets')
+        for key in ('std', 'runtime', 'registration'):
             c.require(child[key] == parent[key], 'lock-chain', f'a chain change cannot touch {key}')
         c.require(lineage['qualification_sha256'] == parent['lineage']['qualification_sha256'], 'lock-chain',
                   'a chain change keeps the qualification')
@@ -215,8 +254,9 @@ def verify_chain(chain, revoked):
         validate_qualified(value)
         verify_step(chain, index, revoked)
     current = chain[-1][0]
-    c.require(current['seed']['sha256'] not in revoked, 'seed-revoked',
-              f'the seed in force ({current["seed"]["tag"]}) is revoked ({revoked.get(current["seed"]["sha256"])})')
+    for target_name, seed in lock_seeds(current).items():
+        c.require(seed['sha256'] not in revoked, 'seed-revoked',
+                  f'the seed in force ({seed["tag"]} {target_name}) is revoked ({revoked.get(seed["sha256"])})')
 
 
 class Loaded:
@@ -400,45 +440,53 @@ def revoke(scripts_dir, digest, reason):
 
 # ----------------------------------------------------------- seed resolution
 
-def verify_seed_bytes(data, lock, probe_cache=None):
-    seed = lock['seed']
+def verify_seed_bytes(data, lock, probe_cache=None, target=None):
+    seed = c.seed_for_platform(lock, target)
     c.require(len(data) == seed['size'] and c.digest(data) == seed['sha256'], 'seed-digest',
               'seed bytes differ from the lock; execution refused')
-    c.verify_elf(data)
+    platforms.verify_binary(data, seed['target'])
     version, build_id = c.probe_seed(data, seed['version'], probe_cache=probe_cache)
     c.require((version, build_id) == (seed['version'], seed['build_id']), 'seed-identity',
               'version or build ID differs from the lock')
 
 
-def cached_seed(lock, cache_root, fetch, probe_cache=None):
-    """The locked ELF under cache_root/<tag>/, fetched once, re-verified on every use.
+def cached_seed(lock, cache_root, fetch, probe_cache=None, target=None):
+    """The locked native binary under cache_root/<tag>/<asset>, fetched once,
+    re-verified on every use.
 
     A cache hit is recomputed from its bytes like a download: a tampered cache
     is an error, not a reason to fetch again and hide it.
     """
-    seed = lock['seed']
+    seed = c.seed_for_platform(lock, target)
     directory = Path(cache_root) / seed['tag']
-    target = directory / c.ASSET
-    if target.exists() or target.is_symlink():
-        verify_seed_bytes(c.regular_bytes(target), lock, probe_cache=probe_cache)
-        return target
+    target_path = directory / seed['asset']
+    if target_path.exists() or target_path.is_symlink():
+        verify_seed_bytes(c.regular_bytes(target_path), lock, probe_cache=probe_cache, target=seed['target'])
+        return target_path
     data = fetch(seed)
-    verify_seed_bytes(data, lock, probe_cache=probe_cache)
+    verify_seed_bytes(data, lock, probe_cache=probe_cache, target=seed['target'])
     directory.mkdir(parents=True, exist_ok=True)
-    write_atomic(target, data)
-    os.chmod(target, 0o555)
-    return target
+    write_atomic(target_path, data)
+    os.chmod(target_path, 0o555)
+    return target_path
 
 
-def override_seed(path):
-    """DAWN_NATIVE_SEED: any ELF, never a jar. Its identity is the caller's responsibility."""
+def override_seed(path, target=None):
+    """DAWN_NATIVE_SEED: native executable for host platform, never a jar.
+    Its identity is the caller's responsibility."""
+    spec = platforms.detect_host_platform() if target is None else platforms.resolve_platform(target)
     path = Path(path)
     c.require(not path.is_symlink() and path.is_file() and stat.S_ISREG(path.lstat().st_mode),
               'seed-override', 'DAWN_NATIVE_SEED must name a regular, non-symlink file')
     with path.open('rb') as handle:
         head = handle.read(4)
-    c.require(head == b'\x7fELF', 'seed-override', 'DAWN_NATIVE_SEED is not an ELF file (a jar belongs to DAWN_SEED)')
-    c.verify_elf(c.regular_bytes(path))
+    if spec.kind == 'native-elf':
+        c.require(head == platforms.ELF_MAGIC, 'seed-override',
+                  'DAWN_NATIVE_SEED is not an ELF file (a jar belongs to DAWN_SEED)')
+    else:
+        c.require(head == platforms.MACHO_MAGIC_64, 'seed-override',
+                  'DAWN_NATIVE_SEED is not a 64-bit Mach-O file (a jar belongs to DAWN_SEED)')
+    platforms.verify_binary(c.regular_bytes(path), spec.target)
     return path
 
 

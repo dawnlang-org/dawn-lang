@@ -1,6 +1,6 @@
 # 原生 C 后端跨架构与跨平台设计（Linux `aarch64` 与 macOS `arm64`）
 
-> 状态：**proposed**（Phase A 的 AAPCS64 纤程汇编与 Phase B 的 macOS `arm64` `kqueue` 后端及 Darwin 可移植性已于本地分支预实现，待目标真机自举验收与 Phase C 多架构种子锁演进后转正）
+> 状态：**proposed**（Phase A 的 AAPCS64 纤程汇编、Phase B 的 macOS `arm64` `kqueue` 后端与 Darwin 可移植性，以及 Phase C 的多架构平台注册表、ELF/Mach-O 容器校验与 schema 3 多目标种子锁协议均已于本地分支预实现并通过离线与交叉编译静态核验，待目标真机自举后转正）
 
 ## 1. 背景与目标
 
@@ -71,11 +71,21 @@ Dawn 原生 C 后端（Core IR 到 C11）已生成高度平台无关的标准 C 
    - `packages/sqlite/src/sqlite_stub.c`：`__APPLE__` 下加载系统自带的 `libsqlite3.dylib`；
    - `packages/tls/src/tls_shim.c`：`__APPLE__` 下按序探测 `DAWN_OPENSSL_DIR`、`/opt/homebrew/opt/openssl@3/lib/`、`/usr/local/opt/openssl@3/lib/` 与默认搜索路径的 `libcrypto.3.dylib` / `libssl.3.dylib`。
 
-## 4. Phase C：多架构构建、种子锁与发布边界（后续阶段）
+## 4. Phase C：多架构平台分派、容器校验与 schema 3 种子锁协议
 
-- 将 `scripts/native-seed-lock.json` 由单目标 schema 2 演进为多目标 schema 3（`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`、`aarch64-apple-darwin`），各自持有独立资产名、SHA-256、资格摘要与容器魔数/架构校验（ELF `EM_X86_64`/`EM_AARCH64`、Mach-O `MH_MAGIC_64` + `CPU_TYPE_ARM64`）。
-- 任一新架构的冷启动首个原生种子均由平台无关的 `dawn-selfhost.jar`（JDK 21）在目标真机生成本地 C 源码并由宿主 `cc` 编出 A0，随后切入纯原生 `A0 -> B0 -> C0` 验 `B0 == C0`，不维护离线交叉 sysroot。
-- `selfhost/src/c/binfo.dawn` 在 Phase C/真机验证阶段补齐 Mach-O `__DATA,__dawn_binfo` 发射与 `LC_SEGMENT_64` 读取，使 `dawn version -m` 在 macOS 与 Linux 等价。
+- **统一平台注册表与容器校验（`scripts/native_seed/platforms.py`）**：
+  - 集中声明三套受支持原生目标：`linux-x86_64`（`x86_64-unknown-linux-gnu` / `dawnc-linux-x86_64` / 静态 ELF64 `EM_X86_64`）、`linux-aarch64`（`aarch64-unknown-linux-gnu` / `dawnc-linux-aarch64` / 静态 ELF64 `EM_AARCH64`）与 `darwin-arm64`（`aarch64-apple-darwin` / `dawnc-darwin-arm64` / 64 位 Mach-O `MH_MAGIC_64` + `CPU_TYPE_ARM64` + `MH_EXECUTE`，拒绝通用 Fat 二进制与非 `/usr/lib/libSystem.B.dylib` 动态依赖）。
+  - 在 `scripts/native_seed/{contract,lockchain,launcher}.py`、`scripts/native-seed-chain.py`、`scripts/advance-native-seed.py`、`scripts/install-native.py` 与 `bin/dawn` 中统一消费该注册表与容器校验，严格保持既有 `linux-x86_64` schema 2 `seq4` 锁 100% 向后兼容且不手改已发布校验和。
+- **schema 3 多目标种子锁演进与 fail-closed 边界**：
+  - `lockchain.py` 同时支持既有单目标 schema 2 与多目标 schema 3（`"targets": { "<triple>": <seed_obj>, ... }`，要求包含 Tier 1 `x86_64-unknown-linux-gnu` 锚点、各目标共享同一 `commit`/`tag` 且任一目标命中吊销列表即整体拒绝）。
+  - 在当前仅锁定 `linux-x86_64` 的 schema 2 锁下，`linux-aarch64` 与 `darwin-arm64` 宿主调用原生链时以 `seed-platform` 显式 fail-closed，绝不尝试执行异构二进制、绝不隐式回退 JVM；`bin/dawn` 同时拦截错传入 `DAWN_SEED` 的 ELF（`7f454c46`）与 64 位 Mach-O（`cffaedfe`）。
+  - `scripts/native_seed/platforms_test.py` 接入 `scripts/bootstrap-guards/run.sh`，覆盖三平台识别、跨架构/跨容器拒绝、schema 2 缺目标拒绝与 schema 3 晋级/吊销/配对校验（46 项离线断言）。
+- **本机交叉编译静态实测（`clang-20` 20.1.2）**：
+  - `runtime/c/{dawn_rt,dawn_rt_domain,dawn_rt_net_linux,dawn_rt_gpu_cuda}.c` 与 `packages/{sqlite/src/sqlite_stub,tls/src/tls_shim}.c` 通过 `clang-20 --target=aarch64-linux-gnu` 编译为真实 `ELF 64-bit LSB relocatable, ARM aarch64` 目标文件，0 错误 0 警告，`readelf -n` 确认 `.note.gnu.property` 携带 `AArch64 feature: BTI`，反汇编确认 `dawn_fiber_swap` / `dawn_fiber_trampoline` 严格零触碰 `x18`；
+  - `runtime/c/dawn_rt.c` 的 `__APPLE__` ARM64 纤程汇编段通过 `clang-20 --target=arm64-apple-macos14` 汇编为真实 `Mach-O 64-bit arm64` 目标文件（`_dawn_fiber_swap` / `_dawn_fiber_trampoline`），且 `dawn_rt.c`、`dawn_rt_domain.c`、`dawn_rt_net_kqueue.c`、`sqlite_stub.c`、`tls_shim.c` 的 `-D__APPLE__` 宏分支全部通过 `-Wall -Wextra` 语法核验（0 错误 0 警告）。
+- **冷启动与 `binfo.dawn` 边界**：
+  - 任一新架构的首个原生种子均由平台无关的 `dawn-selfhost.jar`（JDK 21）在目标真机生成本地 C 源码并由宿主 `cc` 编出 A0，随后切入纯原生 `A0 -> B0 -> C0` 验 `B0 == C0`，不维护离线交叉 sysroot。
+  - `selfhost/src/c/binfo.dawn` 的 Mach-O `__DATA,__dawn_binfo` 发射与 `LC_SEGMENT_64` 读取随真机自举阶段补齐。
 
 ## 5. 不做的（理由）
 
