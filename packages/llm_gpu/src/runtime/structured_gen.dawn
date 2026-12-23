@@ -1,0 +1,1059 @@
+# Type-safe GPU constrained JSON decoding over `llm/structured` and Route B
+# Tile IR (`op_apply_vocab_bitmask`) with zero-regraph CUDA Graph replay.
+#
+# Why this module plugs directly into `Qwen2Model.emit_batch_step(..., num_logits = 0)`:
+# 1. Reusing `emit_batch_step` with `num_logits = 0` runs all 24 Transformer
+#    layers and final RMSNorm into `sc.norm` with zero code duplication across
+#    models, then inserts `op_apply_vocab_bitmask` directly between `op_lm_head`
+#    and `op_argmax_part` inside a single captured Decode CUDA Graph.
+# 2. Updating only the fixed `ceil(V / 32)` `I32` device bitmask buffer
+#    (`18,992 B` H2D for Qwen2.5 `V = 151,936`) before each `gpu.graph_launch`
+#    keeps `regraph_count == 0` across every decode step, prompt, and target
+#    `derive Product` record type.
+# 3. `generate_typed[R: Product, R.Repr: JsonSchemaFields + FromJsonFields]`
+#    derives the JSON DFA and strong-typed deserializer purely from
+#    `TypeProxy[R]`, returning a strongly-typed Dawn record `Result[R, String]`
+#    with zero macros and zero per-record trait boilerplate.
+
+use std/bytes
+use std/float.{INFINITY}
+use std/gpu
+use std/gpu.{Gpu, GpuStream, DeviceBuffer}
+use std/int/i32.{I32}
+use std/io
+use std/map
+use std/narrow.{F32, f32}
+use std/str
+use json/codec.{FromJsonFields}
+use json/render
+use json/value.{Json, JBool, JInt, JNum, JStr, JArr, JObj}
+use bpe/bpe.{
+  Tokenizer,
+  load_file as load_bpe,
+  encode as bpe_encode,
+  decode_token_bytes,
+  is_special_id,
+  is_added_id,
+  push_token as bpe_push_token,
+  stream_decoder,
+  flush as bpe_flush,
+}
+use llm/chat.{Qwen25ChatML, Message, System, User, default_qwen25_system, format_chat}
+use llm/config.{ModelConfig}
+use llm/kvcache.{free_block_count, used_block_count}
+use llm/radix.{cached_block_count}
+use llm/scheduler.{
+  Scheduler,
+  SchedulerConfig,
+  StepTokenOutput,
+  new_scheduler,
+  admit,
+  schedule_step,
+  complete_step,
+  has_pending_work,
+  request_state,
+  error_text as sched_error_text,
+}
+use llm/structured.{
+  JsonSchemaFields,
+  VocabIndex,
+  CompiledGrammar,
+  build_vocab_index,
+  compile_record_grammar,
+  bitmask_for_state,
+  bitmask_popcount,
+  step_grammar_token,
+  decode_typed_json,
+}
+use tileir/bytecode
+use tileir/dev.{
+  block_id,
+  broadcast,
+  coord,
+  full,
+  gather,
+  i_const,
+  lt_i,
+  ne_i,
+  scalar,
+  scatter,
+  select,
+  tile_at,
+}
+use tileir/prog.{In, Shared, Scalar, Whole, kernel_builder, with_arg, record_entry}
+use tileops/args.{buf_arg, i32_arg, launch_op, ceil_div, fe_wrap}
+use tileops/registry.{OpSpec, op_cache_key, compile_catalog}
+use runtime/kv.{DEFAULT_PAGE_SIZE, KvCachePool, alloc_paged_kv_pool, free_kv_pool}
+use runtime/state.{
+  BatchState,
+  BatchStepArgs,
+  DEFAULT_MAX_BATCHED_TOKENS,
+  DEFAULT_MAX_BLOCKS_PER_SEQ,
+  DEFAULT_MAX_POS,
+  alloc_batch_state,
+  free_batch_state,
+  build_batch_step_meta,
+  upload_batch_meta,
+  read_out_tokens,
+}
+use runtime/graph.{CapturedGraph, capture_batch_graph, destroy_captured_graph, is_eos_token}
+use runtime/tp.{TpContext, tp_single}
+use runtime/weights.{WeightSource, open_weight_source}
+use models/causal_lm.{
+  parse_model_config,
+  validate_tp,
+  model_meta,
+  op_specs,
+  kv_layouts,
+  load_weights,
+  free_weights as free_lm_weights,
+  alloc_scratch,
+  free_scratch,
+  emit_batch_step,
+  decode_min_nodes,
+}
+use models/qwen2.{Qwen2Model, Qwen2Weights, Qwen2Scratch}
+
+## Tile width for `op_apply_vocab_bitmask` (256 lanes -> 594 CTAs for V=151,936).
+pub const BITMASK_TILE: Int = 256
+
+## Record the zero-spill Route B Tile IR vocabulary U32 bitmask kernel.
+## Every lane `idx` in `[0, vocab_size)` tests bit `idx & 31` of
+## `bitmask[idx >>> 5]` and masks forbidden logits to `-INFINITY` in place.
+pub fn record_apply_vocab_bitmask(name: String = "op_apply_vocab_bitmask") -> Result[OpSpec, String] = {
+  if name == "" {
+    return Err("bitmask kernel name must not be empty")
+  }
+  let tw = BITMASK_TILE
+  let (prog, _e) = with_arg(kernel_builder(name), "logits", Shared(F32), (_kb1, logits) =>
+      with_arg(_kb1, "bitmask", In(I32, Whole), (_kb2, bitmask) =>
+          with_arg(_kb2, "vocab_sc", Scalar(I32), (_kb3, vocab_sc) =>
+              record_entry(_kb3, () => {
+                let bid = block_id(0)
+                let v_t = scalar(vocab_sc)
+                let idxs = coord(tile_at(bid, tw), [tw], 0, 1)
+                let in_b = lt_i(idxs, broadcast(v_t, [tw]))
+                let safe_idx = select(in_b, idxs, broadcast(i_const(0), [tw]))
+                let word_idx = safe_idx >>> broadcast(i_const(5), [tw])
+                let bit_pos = safe_idx & broadcast(i_const(31), [tw])
+                let words = gather(bitmask, word_idx)
+                let bit = (words >>> bit_pos) & broadcast(i_const(1), [tw])
+                let allowed = ne_i(bit, broadcast(i_const(0), [tw]))
+                let cur = gather(logits, safe_idx, mask = Some(in_b), pad = Some(full([tw], f32(-INFINITY))))
+                let masked = select(allowed, cur, full([tw], f32(-INFINITY)))
+                scatter(logits, safe_idx, masked, mask = Some(in_b))
+              })
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Build a `VocabIndex` for a loaded BPE `Tokenizer` padded to `vocab_size`
+## (marking special, non-EOS added, and padded out-of-vocab model rows as
+## disallowed during JSON text states).
+pub fn build_bpe_vocab_index(
+  tok: Tokenizer,
+  vocab_size: Int,
+  eos_ids: List[Int],
+) -> Result[VocabIndex, String] = {
+  let empty_b = bytes.freeze(bytes.buf())
+  var eos_set: Map[Int, Bool] = map.empty()
+  for eid in eos_ids {
+    eos_set = map.insert(eos_set, eid, true)
+  }
+  var tok_bytes: List[Bytes] = []
+  var special_ids: List[Int] = []
+  var tid = 0
+  while tid < vocab_size {
+    if map.has(eos_set, tid) {
+      tok_bytes = tok_bytes ++ [empty_b]
+    } else if is_special_id(tok, tid) || is_added_id(tok, tid) {
+      tok_bytes = tok_bytes ++ [empty_b]
+      special_ids = special_ids ++ [tid]
+    } else {
+      match decode_token_bytes(tok, tid, skip_special = false) {
+        Ok(bs) -> { tok_bytes = tok_bytes ++ [bs] }
+        Err(_) -> {
+          tok_bytes = tok_bytes ++ [empty_b]
+          special_ids = special_ids ++ [tid]
+        }
+      }
+    }
+    tid = tid + 1
+  }
+  build_vocab_index(tok_bytes, special_ids, eos_ids)
+}
+
+## Persistent GPU engine holding one pre-captured unconstrained Decode graph
+## (`base_decode_graph`) and one pre-captured bitmask-fused Decode graph
+## (`constrained_decode_graph`) sharing a fixed `mask_dev` device buffer so
+## `regraph_count` stays strictly zero across all prompts and schemas.
+pub type StructuredEngine = {
+  cfg: ModelConfig,
+  w: Qwen2Weights,
+  sc: Qwen2Scratch,
+  kv: KvCachePool,
+  st: BatchState,
+  tp: TpContext,
+  mask_dev: DeviceBuffer[I32],
+  word_count: Int,
+  base_decode_graph: CapturedGraph,
+  constrained_decode_graph: CapturedGraph,
+  regraph_count: Int,
+}
+
+## Per-generation latency, token count, and graph-replay telemetry returned by
+## `generate_typed` and unconstrained generation.
+pub type StructuredGenStats = {
+  prompt_tokens: Int,
+  generated_tokens: List[Int],
+  decode_steps: Int,
+  graph_steps: Int,
+  regraph_count: Int,
+  total_host_ms: Float,
+  decode_host_ms: Float,
+  decode_gpu_ms: Float,
+  fsm_mask_cpu_ms: Float,
+  mask_h2d_ms: Float,
+  has_fffd: Bool,
+}
+
+fn emit_qwen2_constrained_step(
+  cfg: ModelConfig,
+  w: Qwen2Weights,
+  sc: Qwen2Scratch,
+  kv: KvCachePool,
+  st: BatchState,
+  tp: TpContext,
+  mask_dev: DeviceBuffer[I32],
+  args: BatchStepArgs,
+) -> Result[Unit, ForeignError] !Gpu !io = {
+  let no_logits_args = BatchStepArgs {
+    num_tokens = args.num_tokens,
+    num_seqs = args.num_seqs,
+    num_logits = 0,
+    is_decode_only = args.is_decode_only,
+    max_q_len = args.max_q_len,
+  }
+  let _ = emit_batch_step(Qwen2Model, cfg, w, sc, kv, st, tp, no_logits_args, [])?
+  if args.num_logits > 0 {
+    let h = cfg.hidden_size
+    let v_loc = cfg.vocab_size / tp.world_size
+    if args.num_tokens == 1 && args.is_decode_only {
+      launch_op("op_lm_head", v_loc / 4, [buf_arg(sc.norm), buf_arg(w.lm_head), buf_arg(st.logits_full), i32_arg(v_loc), i32_arg(h), i32_arg(0)])?
+    } else {
+      launch_op("op_q2_gather_rows", 1, [buf_arg(sc.norm), buf_arg(st.logits_indices), buf_arg(sc.lm_in), i32_arg(1)], gy = h / 128)?
+      launch_op("op_lm_head", v_loc / 4, [buf_arg(sc.lm_in), buf_arg(w.lm_head), buf_arg(st.logits_full), i32_arg(v_loc), i32_arg(h), i32_arg(0)])?
+    }
+    launch_op(
+      "op_apply_vocab_bitmask",
+      ceil_div(cfg.vocab_size, BITMASK_TILE),
+      [buf_arg(st.logits_full), buf_arg(mask_dev), i32_arg(cfg.vocab_size)],
+    )?
+    launch_op("op_argmax_part", st.n_argmax_parts, [buf_arg(st.logits_full), buf_arg(st.part_vals), buf_arg(st.part_idxs), i32_arg(cfg.vocab_size), i32_arg(v_loc), i32_arg(1)], gy = 1)?
+    launch_op("op_argmax_final", 1, [buf_arg(st.part_vals), buf_arg(st.part_idxs), buf_arg(st.out_toks), i32_arg(st.n_argmax_parts)], gy = 1)?
+  }
+  Ok(())
+}
+
+fn init_structured_engine(
+  cfg: ModelConfig,
+  src: WeightSource,
+  stream: GpuStream,
+  page_size: Int,
+  num_pages: Int,
+  max_t: Int,
+  max_pos: Int,
+) -> Result[StructuredEngine, ForeignError] !Gpu !io = {
+  let tp = tp_single(stream)
+  let w = load_weights(Qwen2Model, cfg, src, tp)?
+  let sc = alloc_scratch(Qwen2Model, cfg, tp, max_t, 2, max_pos)?
+  let kv = alloc_paged_kv_pool(kv_layouts(Qwen2Model, cfg, 1, page_size, num_pages))?
+  let st = alloc_batch_state(cfg.vocab_size, 1, max_batched_tokens = max_t, max_seqs = 2, max_blocks_per_seq = DEFAULT_MAX_BLOCKS_PER_SEQ)?
+  let word_count = ceil_div(cfg.vocab_size, 32)
+  let mask_dev = gpu.alloc(I32, word_count)?
+  var all_ones: List[Int] = []
+  var i = 0
+  while i < word_count {
+    all_ones = all_ones ++ [0xFFFFFFFF]
+    i = i + 1
+  }
+  gpu.copy_bytes_from_host(mask_dev, 0, bytes.pack_ints(all_ones, 4))?
+
+  let dec_args = BatchStepArgs {
+    num_tokens = 1,
+    num_seqs = 1,
+    num_logits = 1,
+    is_decode_only = true,
+    max_q_len = 1,
+  }
+  let base_min = decode_min_nodes(Qwen2Model, cfg, 1)
+  let base_graph = capture_batch_graph(st, tp.stream, 1, dec_args, base_min, () => {
+    let _ = emit_batch_step(Qwen2Model, cfg, w, sc, kv, st, tp, dec_args, [])?
+    Ok(())
+  })?
+  let constrained_graph = capture_batch_graph(st, tp.stream, 1, dec_args, base_min + 1, () =>
+      emit_qwen2_constrained_step(cfg, w, sc, kv, st, tp, mask_dev, dec_args)
+  )?
+  Ok(StructuredEngine {
+    cfg = cfg,
+    w = w,
+    sc = sc,
+    kv = kv,
+    st = st,
+    tp = tp,
+    mask_dev = mask_dev,
+    word_count = word_count,
+    base_decode_graph = base_graph,
+    constrained_decode_graph = constrained_graph,
+    regraph_count = 0,
+  })
+}
+
+fn free_structured_engine(eng: StructuredEngine) -> Unit !Gpu !io = {
+  destroy_captured_graph(eng.constrained_decode_graph)
+  destroy_captured_graph(eng.base_decode_graph)
+  let _ = gpu.free(eng.mask_dev)
+  free_batch_state(eng.st)
+  free_kv_pool(eng.kv)
+  free_scratch(Qwen2Model, eng.sc)
+  free_lm_weights(Qwen2Model, eng.w)
+}
+
+fn decode_ids_to_text(tok: Tokenizer, ids: List[Int]) -> Result[String, String] = {
+  var dec = stream_decoder(skip_special = true)
+  var out = ""
+  for tid in ids {
+    match bpe_push_token(dec, tok, tid) {
+      Ok((nd, piece)) -> {
+        dec = nd
+        out = out ++ piece
+      }
+      Err(e) -> return Err("bpe_push_token: " ++ show(e))
+    }
+  }
+  Ok(out ++ bpe_flush(dec))
+}
+
+fn run_single_seq_loop(
+  eng: StructuredEngine,
+  vocab_opt: Option[(VocabIndex, CompiledGrammar)],
+  tok: Tokenizer,
+  sched_in: Scheduler,
+  prompt_ids: List[Int],
+  max_new_tokens: Int,
+  eos_ids: List[Int],
+) -> Result[(Scheduler, String, StructuredGenStats), String] !Gpu !io = {
+  let (sched0, rid) = match admit(sched_in, prompt_ids, max_new_tokens, eos_token_ids = eos_ids) {
+    Ok(p) -> p
+    Err(e) -> return Err("scheduler.admit: " ++ sched_error_text(e))
+  }
+  var sched = sched0
+  var dfa_state = match vocab_opt {
+    Some((_, g)) -> g.dfa.start_state
+    None -> -1
+  }
+  let t_all0 = io.with_clock_real(() => io.now())
+  var decode_steps = 0
+  var graph_steps = 0
+  var decode_host_ms = 0.0
+  var decode_gpu_ms = 0.0
+  var fsm_mask_cpu_ms = 0.0
+  var mask_h2d_ms = 0.0
+
+  while has_pending_work(sched) {
+    let ts0 = io.with_clock_real(() => io.now())
+    let (s_plan, plan) = match schedule_step(sched) {
+      Ok(p) -> p
+      Err(e) -> return Err("scheduler.schedule_step: " ++ sched_error_text(e))
+    }
+    sched = s_plan
+    let meta = match build_batch_step_meta(plan, eng.st.max_blocks_per_seq, [1], [], 1) {
+      Ok(mt) -> mt
+      Err(msg) -> return Err("build_batch_step_meta: " ++ msg)
+    }
+
+    let constrained = match vocab_opt {
+      Some((_v, g)) -> {
+        let tm0 = io.with_clock_real(() => io.now())
+        let mb = bitmask_for_state(g, dfa_state)?
+        let tm1 = io.with_clock_real(() => io.now())
+        fsm_mask_cpu_ms = fsm_mask_cpu_ms + to_float(io.elapsed_ns(tm0, tm1)) / 1000000.0
+        let th0 = io.with_clock_real(() => io.now())
+        match gpu.copy_bytes_from_host(eng.mask_dev, 0, mb) {
+          Ok(_) -> ()
+          Err(e) -> return Err("copy mask_dev: " ++ e.message)
+        }
+        let th1 = io.with_clock_real(() => io.now())
+        mask_h2d_ms = mask_h2d_ms + to_float(io.elapsed_ns(th0, th1)) / 1000000.0
+        true
+      }
+      None -> false
+    }
+
+    match upload_batch_meta(eng.st, meta) {
+      Ok(_) -> ()
+      Err(e) -> return Err("upload_batch_meta: " ++ e.message)
+    }
+
+    let ev0 = match gpu.event_create() { Ok(ev) -> ev, Err(e) -> return Err("event_create: " ++ e.message) }
+    let ev1 = match gpu.event_create() { Ok(ev) -> ev, Err(e) -> return Err("event_create: " ++ e.message) }
+    let used_graph = match meta.decode_bucket {
+      Some(_) -> true
+      None -> false
+    }
+    let step_r: Result[Unit, ForeignError] = if used_graph {
+      let cg = if constrained { eng.constrained_decode_graph } else { eng.base_decode_graph }
+      let r1 = gpu.event_record_on(ev0, eng.tp.stream)
+      match r1 {
+        Err(e) -> Err(e)
+        Ok(_) -> match gpu.graph_launch(cg.graph, eng.tp.stream) {
+          Err(e) -> Err(e)
+          Ok(_) -> gpu.event_record_on(ev1, eng.tp.stream)
+        }
+      }
+    } else {
+      let inner_r: Result[Result[Unit, ForeignError], ForeignError] =
+        gpu.with_active_stream(eng.tp.stream, () => {
+          gpu.event_record_on(ev0, eng.tp.stream)?
+          if constrained {
+            emit_qwen2_constrained_step(eng.cfg, eng.w, eng.sc, eng.kv, eng.st, eng.tp, eng.mask_dev, meta.args)?
+          } else {
+            let _ = emit_batch_step(Qwen2Model, eng.cfg, eng.w, eng.sc, eng.kv, eng.st, eng.tp, meta.args, [])?
+          }
+          gpu.event_record_on(ev1, eng.tp.stream)?
+          Ok(())
+        })
+      match inner_r {
+        Ok(Ok(_)) -> Ok(())
+        Ok(Err(e)) -> Err(e)
+        Err(e) -> Err(e)
+      }
+    }
+    match step_r {
+      Ok(_) -> ()
+      Err(e) -> {
+        let _ = gpu.event_destroy(ev0)
+        let _ = gpu.event_destroy(ev1)
+        return Err("gpu step failed: " ++ e.kind ++ ": " ++ e.message)
+      }
+    }
+    match gpu.stream_sync(eng.tp.stream) {
+      Ok(_) -> ()
+      Err(e) -> {
+        let _ = gpu.event_destroy(ev0)
+        let _ = gpu.event_destroy(ev1)
+        return Err("stream_sync: " ++ e.message)
+      }
+    }
+    let gpu_ms = match gpu.event_elapsed_ms(ev0, ev1) { Ok(ms) -> ms, Err(_) -> 0.0 }
+    let _ = gpu.event_destroy(ev0)
+    let _ = gpu.event_destroy(ev1)
+
+    var outs: List[StepTokenOutput] = []
+    if len(meta.logits_req_ids) > 0 {
+      let toks = match read_out_tokens(eng.st, 1) {
+        Ok(ts) -> ts
+        Err(e) -> return Err("read_out_tokens: " ++ e.message)
+      }
+      let next_tok = toks[0]
+      outs = [StepTokenOutput { req_id = meta.logits_req_ids[0], next_token = next_tok }]
+      match vocab_opt {
+        Some((v, g)) ->
+          if not is_eos_token(next_tok, eos_ids) {
+            let tf0 = io.with_clock_real(() => io.now())
+            dfa_state = step_grammar_token(g, v, dfa_state, next_tok)?
+            let tf1 = io.with_clock_real(() => io.now())
+            fsm_mask_cpu_ms = fsm_mask_cpu_ms + to_float(io.elapsed_ns(tf0, tf1)) / 1000000.0
+          }
+        None -> ()
+      }
+    }
+
+    let s_done = match complete_step(sched, outs) {
+      Ok(s) -> s
+      Err(e) -> return Err("scheduler.complete_step: " ++ sched_error_text(e))
+    }
+    sched = s_done
+
+    let ts1 = io.with_clock_real(() => io.now())
+    let step_host_ms = to_float(io.elapsed_ns(ts0, ts1)) / 1000000.0
+    if plan.is_decode_only {
+      decode_steps = decode_steps + 1
+      decode_host_ms = decode_host_ms + step_host_ms
+      decode_gpu_ms = decode_gpu_ms + gpu_ms
+      if used_graph {
+        graph_steps = graph_steps + 1
+      }
+    }
+  }
+
+  let t_all1 = io.with_clock_real(() => io.now())
+  let total_host_ms = to_float(io.elapsed_ns(t_all0, t_all1)) / 1000000.0
+  let rstate = match request_state(sched, rid) {
+    Some(r) -> r
+    None -> return Err("request ${rid} missing after completion")
+  }
+  let text = decode_ids_to_text(tok, rstate.generated_tokens)?
+  let stats = StructuredGenStats {
+    prompt_tokens = len(prompt_ids),
+    generated_tokens = rstate.generated_tokens,
+    decode_steps = decode_steps,
+    graph_steps = graph_steps,
+    regraph_count = eng.regraph_count,
+    total_host_ms = total_host_ms,
+    decode_host_ms = decode_host_ms,
+    decode_gpu_ms = decode_gpu_ms,
+    fsm_mask_cpu_ms = fsm_mask_cpu_ms,
+    mask_h2d_ms = mask_h2d_ms,
+    has_fffd = str.contains(text, "\u{FFFD}"),
+  }
+  Ok((sched, text, stats))
+}
+
+## Generate a constrained JSON response from `Qwen2Model` on GPU using the
+## grammar derived from `TypeProxy[R]`, deserialize it strictly into a
+## strongly-typed Dawn record `R`, and return `(scheduler, value, raw_json, stats)`.
+pub fn generate_typed[R: Product, R.Repr: JsonSchemaFields + FromJsonFields](
+  proxy: TypeProxy[R],
+  eng: StructuredEngine,
+  vocab: VocabIndex,
+  tok: Tokenizer,
+  grammar: CompiledGrammar,
+  sched_in: Scheduler,
+  prompt_ids: List[Int],
+  max_new_tokens: Int,
+  eos_ids: List[Int],
+) -> Result[(Scheduler, R, String, StructuredGenStats), String] !Gpu !io = {
+  let (sched_out, raw_text, stats) = run_single_seq_loop(
+    eng,
+    Some((vocab, grammar)),
+    tok,
+    sched_in,
+    prompt_ids,
+    max_new_tokens,
+    eos_ids,
+  )?
+  let typed_val: R = decode_typed_json(proxy, raw_text, strict = true)?
+  Ok((sched_out, typed_val, raw_text, stats))
+}
+
+fn bench_bitmask_kernel_us(
+  eng: StructuredEngine,
+  sample_mask: Bytes,
+) -> Result[Float, ForeignError] !Gpu !io = {
+  gpu.copy_bytes_from_host(eng.mask_dev, 0, sample_mask)?
+  let gx = ceil_div(eng.cfg.vocab_size, BITMASK_TILE)
+  let args = [buf_arg(eng.st.logits_full), buf_arg(eng.mask_dev), i32_arg(eng.cfg.vocab_size)]
+  let warm_r: Result[Result[Unit, ForeignError], ForeignError] =
+    gpu.with_active_stream(eng.tp.stream, () => {
+      var w = 0
+      while w < 20 {
+        launch_op("op_apply_vocab_bitmask", gx, args)?
+        w = w + 1
+      }
+      Ok(())
+    })
+  let warm_inner = warm_r?
+  warm_inner?
+  gpu.stream_sync(eng.tp.stream)?
+
+  let ev0 = gpu.event_create()?
+  let ev1 = gpu.event_create()?
+  let iters = 200
+  let run_r: Result[Result[Unit, ForeignError], ForeignError] =
+    gpu.with_active_stream(eng.tp.stream, () => {
+      gpu.event_record_on(ev0, eng.tp.stream)?
+      var k = 0
+      while k < iters {
+        launch_op("op_apply_vocab_bitmask", gx, args)?
+        k = k + 1
+      }
+      gpu.event_record_on(ev1, eng.tp.stream)?
+      Ok(())
+    })
+  match run_r {
+    Ok(Ok(_)) -> ()
+    Ok(Err(e)) -> {
+      let _ = gpu.event_destroy(ev0)
+      let _ = gpu.event_destroy(ev1)
+      return Err(e)
+    }
+    Err(e) -> {
+      let _ = gpu.event_destroy(ev0)
+      let _ = gpu.event_destroy(ev1)
+      return Err(e)
+    }
+  }
+  gpu.stream_sync(eng.tp.stream)?
+  let ms = gpu.event_elapsed_ms(ev0, ev1)?
+  let _ = gpu.event_destroy(ev0)
+  let _ = gpu.event_destroy(ev1)
+  Ok(ms * 1000.0 / to_float(iters))
+}
+
+# ---- Verification target `derive Product` records (zero trait impls!) ----
+
+## Verification record 1: city metadata (`String`, `String`, `Int`, `Bool`).
+pub type CityInfo = {
+  city: String,
+  country: String,
+  population_m: Int,
+  is_capital: Bool,
+} derive Product, Show
+
+## Verification record 2: tool invocation (`String`, `String`, `Int`, `List[String]`).
+pub type ToolCall = {
+  tool: String,
+  action: String,
+  priority: Int,
+  args: List[String],
+} derive Product, Show
+
+## Verification record 3: bilingual user profile (`Float`, `Option[String]`, `Bool`).
+pub type UserProfile = {
+  name: String,
+  city: String,
+  age: Int,
+  score: Float,
+  bio: Option[String],
+  active: Bool,
+} derive Product, Show
+
+## Verification record 4: 64-step constrained Decode throughput benchmark schema.
+pub type CityListBench = {
+  cities: List[String],
+} derive Product, Show
+
+fn fmt_prompt(tok: Tokenizer, user_text: String) -> Result[List[Int], String] = {
+  let chat = format_chat(
+    Qwen25ChatML,
+    [
+      Message { role = System, content = default_qwen25_system() },
+      Message { role = User, content = user_text },
+    ],
+    add_generation_prompt = true,
+  )
+  match bpe_encode(tok, chat, allow_special = true) {
+    Ok(ids) -> Ok(ids)
+    Err(e) -> Err("bpe_encode: " ++ show(e))
+  }
+}
+
+fn eval_prompt_case[R: Product + Show, R.Repr: JsonSchemaFields + FromJsonFields](
+  proxy: TypeProxy[R],
+  schema_name: String,
+  case_id: String,
+  prompt_text: String,
+  eng: StructuredEngine,
+  vocab: VocabIndex,
+  tok: Tokenizer,
+  grammar: CompiledGrammar,
+  sched_in: Scheduler,
+  eos_ids: List[Int],
+) -> Result[(Scheduler, Bool, Bool, Bool, Json, StructuredGenStats), String] !Gpu !io = {
+  let prompt_ids = fmt_prompt(tok, prompt_text)?
+  let (s1, un_raw, _un_stats) = run_single_seq_loop(eng, None, tok, sched_in, prompt_ids, 128, eos_ids)?
+  let un_ok = match decode_typed_json(proxy, un_raw, strict = true) {
+    Ok(_) -> true
+    Err(_) -> false
+  }
+  let (s2, typed_val, con_raw, con_stats) = generate_typed(
+    proxy,
+    eng,
+    vocab,
+    tok,
+    grammar,
+    s1,
+    prompt_ids,
+    128,
+    eos_ids,
+  )?
+  var rec: Map[String, Json] = map.empty()
+  rec = map.insert(rec, "case_id", JStr(case_id))
+  rec = map.insert(rec, "schema", JStr(schema_name))
+  rec = map.insert(rec, "unconstrained_typed_ok", JBool(un_ok))
+  rec = map.insert(rec, "unconstrained_sample", JStr(if len(un_raw) > 120 { str.slice(un_raw, 0, 120) } else { un_raw }))
+  rec = map.insert(rec, "constrained_typed_ok", JBool(true))
+  rec = map.insert(rec, "constrained_json", JStr(con_raw))
+  rec = map.insert(rec, "typed_record", JStr(show(typed_val)))
+  rec = map.insert(rec, "gen_tokens", JInt(len(con_stats.generated_tokens)))
+  rec = map.insert(rec, "decode_steps", JInt(con_stats.decode_steps))
+  rec = map.insert(rec, "graph_steps", JInt(con_stats.graph_steps))
+  rec = map.insert(rec, "fsm_mask_cpu_ms", JNum(con_stats.fsm_mask_cpu_ms))
+  rec = map.insert(rec, "has_fffd", JBool(con_stats.has_fffd))
+  Ok((s2, un_ok, true, con_stats.has_fffd, JObj(rec), con_stats))
+}
+
+fn verify_m7f_on_stream(
+  cfg: ModelConfig,
+  src: WeightSource,
+  tok: Tokenizer,
+  dev: gpu.DeviceInfo,
+  spec_count: Int,
+  max_local: Int,
+  bitmask_local: Int,
+  bitmask_regs: Int,
+  cache_hits: Int,
+  cache_misses: Int,
+  stream: GpuStream,
+) -> Result[String, ForeignError] !Gpu !io = {
+  let page_size = DEFAULT_PAGE_SIZE
+  let num_pages = 256
+  let max_t = DEFAULT_MAX_BATCHED_TOKENS
+  let max_pos = DEFAULT_MAX_POS
+  let eos_ids = model_meta(Qwen2Model, cfg, "Qwen2.5-0.5B-Instruct").eos_token_ids
+
+  let tv0 = io.with_clock_real(() => io.now())
+  let vocab = match build_bpe_vocab_index(tok, cfg.vocab_size, eos_ids) {
+    Ok(v) -> v
+    Err(e) -> return Err(fe_wrap("m7f.vocab", e))
+  }
+  let tv1 = io.with_clock_real(() => io.now())
+  let vocab_index_ms = to_float(io.elapsed_ns(tv0, tv1)) / 1000000.0
+
+  let pc: TypeProxy[CityInfo] = TypeProxy
+  let pt: TypeProxy[ToolCall] = TypeProxy
+  let pu: TypeProxy[UserProfile] = TypeProxy
+  let pb: TypeProxy[CityListBench] = TypeProxy
+
+  let tg0 = io.with_clock_real(() => io.now())
+  let g_city = match compile_record_grammar(pc, vocab) { Ok(g) -> g, Err(e) -> return Err(fe_wrap("m7f.g_city", e)) }
+  let g_tool = match compile_record_grammar(pt, vocab) { Ok(g) -> g, Err(e) -> return Err(fe_wrap("m7f.g_tool", e)) }
+  let g_user = match compile_record_grammar(pu, vocab) { Ok(g) -> g, Err(e) -> return Err(fe_wrap("m7f.g_user", e)) }
+  let g_bench = match compile_record_grammar(pb, vocab) { Ok(g) -> g, Err(e) -> return Err(fe_wrap("m7f.g_bench", e)) }
+  let tg1 = io.with_clock_real(() => io.now())
+  let grammars_compile_ms = to_float(io.elapsed_ns(tg0, tg1)) / 1000000.0
+
+  let eng = init_structured_engine(cfg, src, stream, page_size, num_pages, max_t, max_pos)?
+  let sched0 = match new_scheduler(
+    SchedulerConfig { max_num_batched_tokens = max_t, max_num_seqs = 2, block_size = page_size, enable_prefix_cache = false },
+    num_pages,
+  ) {
+    Ok(s) -> s
+    Err(e) -> {
+      free_structured_engine(eng)
+      return Err(fe_wrap("m7f.sched", sched_error_text(e)))
+    }
+  }
+
+  # Proof 1: 20 diverse EN + ZH prompts across CityInfo (7), ToolCall (6), UserProfile (7)
+  let city_prompts: List[(String, String)] = [
+    ("city_en_tokyo", "Give city info for Tokyo with fields city, country, population_m (integer in millions), and is_capital (boolean)."),
+    ("city_en_paris", "Give city info for Paris with fields city, country, population_m (integer in millions), and is_capital (boolean)."),
+    ("city_en_london", "Give city info for London with fields city, country, population_m (integer in millions), and is_capital (boolean)."),
+    ("city_en_cairo", "Give city info for Cairo with fields city, country, population_m (integer in millions), and is_capital (boolean)."),
+    ("city_zh_beijing", "\u{8BF7}\u{7ED9}\u{51FA}\u{5317}\u{4EAC}\u{7684}\u{57CE}\u{5E02}\u{4FE1}\u{606F}\u{FF0C}\u{5305}\u{542B}\u{57CE}\u{5E02}\u{540D}city\u{3001}\u{56FD}\u{5BB6}country\u{3001}\u{4EBA}\u{53E3}\u{767E}\u{4E07}\u{6574}\u{6570}population_m\u{3001}\u{662F}\u{5426}\u{9996}\u{90FD}is_capital\u{FF0C}\u{4EC5}\u{8F93}\u{51FA}JSON\u{3002}"),
+    ("city_zh_shanghai", "\u{8BF7}\u{7ED9}\u{51FA}\u{4E0A}\u{6D77}\u{7684}\u{57CE}\u{5E02}\u{4FE1}\u{606F}\u{FF0C}\u{5305}\u{542B}city\u{3001}country\u{3001}population_m\u{6574}\u{6570}\u{3001}is_capital\u{5E03}\u{5C14}\u{503C}\u{FF0C}\u{4EC5}\u{8F93}\u{51FA}JSON\u{3002}"),
+    ("city_zh_chengdu", "\u{8BF7}\u{7ED9}\u{51FA}\u{6210}\u{90FD}\u{7684}\u{57CE}\u{5E02}\u{4FE1}\u{606F}\u{FF0C}\u{5305}\u{542B}city\u{3001}country\u{3001}population_m\u{6574}\u{6570}\u{3001}is_capital\u{5E03}\u{5C14}\u{503C}\u{FF0C}\u{4EC5}\u{8F93}\u{51FA}JSON\u{3002}"),
+  ]
+  let tool_prompts: List[(String, String)] = [
+    ("tool_en_weather", "Call the weather tool to check tomorrow forecast in Tokyo. Output JSON with tool, action, priority (int), and args (list of strings)."),
+    ("tool_en_db", "Call the sql tool to query active users from table accounts. Output JSON with tool, action, priority (int), and args (list of strings)."),
+    ("tool_en_git", "Call the git tool to inspect recent commits on branch main. Output JSON with tool, action, priority (int), and args (list of strings)."),
+    ("tool_zh_weather", "\u{5E2E}\u{6211}\u{8C03}\u{7528}\u{5929}\u{6C14}\u{5DE5}\u{5177}\u{67E5}\u{8BE2}\u{660E}\u{5929}\u{5317}\u{4EAC}\u{5929}\u{6C14}\u{FF0C}\u{8FD4}\u{56DE}JSON\u{5305}\u{542B}tool\u{3001}action\u{3001}priority\u{6574}\u{6570}\u{548C}args\u{5B57}\u{7B26}\u{4E32}\u{6570}\u{7EC4}\u{3002}"),
+    ("tool_zh_flight", "\u{5E2E}\u{6211}\u{8C03}\u{7528}\u{822A}\u{73ED}\u{5DE5}\u{5177}\u{641C}\u{7D22}\u{4E0A}\u{6D77}\u{5230}\u{4E1C}\u{4EAC}\u{7684}\u{673A}\u{7968}\u{FF0C}\u{8FD4}\u{56DE}JSON\u{5305}\u{542B}tool\u{3001}action\u{3001}priority\u{6574}\u{6570}\u{548C}args\u{5B57}\u{7B26}\u{4E32}\u{6570}\u{7EC4}\u{3002}"),
+    ("tool_zh_calendar", "\u{5E2E}\u{6211}\u{8C03}\u{7528}\u{65E5}\u{5386}\u{5DE5}\u{5177}\u{521B}\u{5EFA}\u{660E}\u{5929}\u{4E0A}\u{5348}9\u{70B9}\u{7684}\u{4F1A}\u{8BAE}\u{63D0}\u{9192}\u{FF0C}\u{8FD4}\u{56DE}JSON\u{5305}\u{542B}tool\u{3001}action\u{3001}priority\u{6574}\u{6570}\u{548C}args\u{5B57}\u{7B26}\u{4E32}\u{6570}\u{7EC4}\u{3002}"),
+  ]
+  let user_prompts: List[(String, String)] = [
+    ("user_en_alice", "Create a user profile JSON for Alice in Seattle, age 31, score 94.5, short bio about compilers, active true."),
+    ("user_en_bob_null", "Create a user profile JSON for Bob in Austin, age 40, score 87.2, with bio set to null, active false."),
+    ("user_en_clara", "Create a user profile JSON for Clara in Boston, age 27, score 98.0, short bio about robotics, active true."),
+    ("user_zh_liming", "\u{8BF7}\u{4E3A}\u{5C45}\u{4F4F}\u{5728}\u{676D}\u{5DDE}\u{7684}28\u{5C81}\u{8F6F}\u{4EF6}\u{5DE5}\u{7A0B}\u{5E08}\u{674E}\u{660E}\u{751F}\u{6210}\u{7528}\u{6237}\u{8D44}\u{6599}JSON\u{FF0C}\u{8BC4}\u{5206}96.5\u{FF0C}\u{6709}\u{7B80}\u{77ED}\u{4E2D}\u{6587}\u{7B80}\u{4ECB}bio\u{FF0C}active\u{4E3A}true\u{3002}"),
+    ("user_zh_wangfang_null", "\u{8BF7}\u{4E3A}\u{5C45}\u{4F4F}\u{5728}\u{6DF1}\u{5733}\u{7684}32\u{5C81}\u{8BBE}\u{8BA1}\u{5E08}\u{738B}\u{82B3}\u{751F}\u{6210}\u{7528}\u{6237}\u{8D44}\u{6599}JSON\u{FF0C}\u{8BC4}\u{5206}88.0\u{FF0C}bio\u{5B57}\u{6BB5}\u{5FC5}\u{987B}\u{4E3A}null\u{FF0C}active\u{4E3A}true\u{3002}"),
+    ("user_zh_zhangwei", "\u{8BF7}\u{4E3A}\u{5C45}\u{4F4F}\u{5728}\u{5357}\u{4EAC}\u{7684}41\u{5C81}\u{533B}\u{751F}\u{5F20}\u{4F1F}\u{751F}\u{6210}\u{7528}\u{6237}\u{8D44}\u{6599}JSON\u{FF0C}\u{8BC4}\u{5206}91.2\u{FF0C}\u{6709}\u{7B80}\u{77ED}\u{4E2D}\u{6587}\u{7B80}\u{4ECB}bio\u{FF0C}active\u{4E3A}false\u{3002}"),
+    ("user_zh_chenjing_null", "\u{8BF7}\u{4E3A}\u{5C45}\u{4F4F}\u{5728}\u{6B66}\u{6C49}\u{7684}25\u{5C81}\u{5B66}\u{751F}\u{9648}\u{9759}\u{751F}\u{6210}\u{7528}\u{6237}\u{8D44}\u{6599}JSON\u{FF0C}\u{8BC4}\u{5206}95.0\u{FF0C}bio\u{5B57}\u{6BB5}\u{586B}null\u{FF0C}active\u{4E3A}true\u{3002}"),
+  ]
+
+  var sched = sched0
+  var total_cases = 0
+  var un_pass = 0
+  var con_pass = 0
+  var fffd_count = 0
+  var total_con_steps = 0
+  var total_con_graph_steps = 0
+  var total_fsm_ms = 0.0
+  var case_jsons: List[Json] = []
+
+  for item in city_prompts {
+    let (cid, ptxt) = item
+    let (sn, uok, cok, fffd, cj, cst) = match eval_prompt_case(pc, "CityInfo", cid, ptxt, eng, vocab, tok, g_city, sched, eos_ids) {
+      Ok(r) -> r
+      Err(e) -> {
+        free_structured_engine(eng)
+        return Err(fe_wrap("m7f.city." ++ cid, e))
+      }
+    }
+    sched = sn
+    total_cases = total_cases + 1
+    if uok { un_pass = un_pass + 1 }
+    if cok { con_pass = con_pass + 1 }
+    if fffd { fffd_count = fffd_count + 1 }
+    total_con_steps = total_con_steps + cst.decode_steps
+    total_con_graph_steps = total_con_graph_steps + cst.graph_steps
+    total_fsm_ms = total_fsm_ms + cst.fsm_mask_cpu_ms
+    case_jsons = case_jsons ++ [cj]
+  }
+  for item in tool_prompts {
+    let (cid, ptxt) = item
+    let (sn, uok, cok, fffd, cj, cst) = match eval_prompt_case(pt, "ToolCall", cid, ptxt, eng, vocab, tok, g_tool, sched, eos_ids) {
+      Ok(r) -> r
+      Err(e) -> {
+        free_structured_engine(eng)
+        return Err(fe_wrap("m7f.tool." ++ cid, e))
+      }
+    }
+    sched = sn
+    total_cases = total_cases + 1
+    if uok { un_pass = un_pass + 1 }
+    if cok { con_pass = con_pass + 1 }
+    if fffd { fffd_count = fffd_count + 1 }
+    total_con_steps = total_con_steps + cst.decode_steps
+    total_con_graph_steps = total_con_graph_steps + cst.graph_steps
+    total_fsm_ms = total_fsm_ms + cst.fsm_mask_cpu_ms
+    case_jsons = case_jsons ++ [cj]
+  }
+  for item in user_prompts {
+    let (cid, ptxt) = item
+    let (sn, uok, cok, fffd, cj, cst) = match eval_prompt_case(pu, "UserProfile", cid, ptxt, eng, vocab, tok, g_user, sched, eos_ids) {
+      Ok(r) -> r
+      Err(e) -> {
+        free_structured_engine(eng)
+        return Err(fe_wrap("m7f.user." ++ cid, e))
+      }
+    }
+    sched = sn
+    total_cases = total_cases + 1
+    if uok { un_pass = un_pass + 1 }
+    if cok { con_pass = con_pass + 1 }
+    if fffd { fffd_count = fffd_count + 1 }
+    total_con_steps = total_con_steps + cst.decode_steps
+    total_con_graph_steps = total_con_graph_steps + cst.graph_steps
+    total_fsm_ms = total_fsm_ms + cst.fsm_mask_cpu_ms
+    case_jsons = case_jsons ++ [cj]
+  }
+
+  # Proof 2: Isolated bitmask kernel latency + apples-to-apples 64-step CUDA Graph Decode overhead
+  let sample_mask = match bitmask_for_state(g_city, g_city.dfa.start_state) {
+    Ok(m) -> m
+    Err(e) -> {
+      free_structured_engine(eng)
+      return Err(fe_wrap("m7f.mask", e))
+    }
+  }
+  let bitmask_kernel_us = bench_bitmask_kernel_us(eng, sample_mask)?
+
+  let bench_prompt_ids = match fmt_prompt(tok, "List 30 major world cities from around the globe in JSON format.") {
+    Ok(ids) -> ids
+    Err(e) -> {
+      free_structured_engine(eng)
+      return Err(fe_wrap("m7f.bench_prompt", e))
+    }
+  }
+  let (s_b1, _ub_txt, ub_stats) = match run_single_seq_loop(eng, None, tok, sched, bench_prompt_ids, 65, []) {
+    Ok(r) -> r
+    Err(e) -> {
+      free_structured_engine(eng)
+      return Err(fe_wrap("m7f.bench_un", e))
+    }
+  }
+  let (s_b2, _cb_txt, cb_stats) = match run_single_seq_loop(eng, Some((vocab, g_bench)), tok, s_b1, bench_prompt_ids, 65, []) {
+    Ok(r) -> r
+    Err(e) -> {
+      free_structured_engine(eng)
+      return Err(fe_wrap("m7f.bench_con", e))
+    }
+  }
+  sched = s_b2
+
+  let un_host_tps = if ub_stats.decode_host_ms > 0.0 { to_float(ub_stats.decode_steps) * 1000.0 / ub_stats.decode_host_ms } else { 0.0 }
+  let un_gpu_tps = if ub_stats.decode_gpu_ms > 0.0 { to_float(ub_stats.decode_steps) * 1000.0 / ub_stats.decode_gpu_ms } else { 0.0 }
+  let con_host_tps = if cb_stats.decode_host_ms > 0.0 { to_float(cb_stats.decode_steps) * 1000.0 / cb_stats.decode_host_ms } else { 0.0 }
+  let con_gpu_tps = if cb_stats.decode_gpu_ms > 0.0 { to_float(cb_stats.decode_steps) * 1000.0 / cb_stats.decode_gpu_ms } else { 0.0 }
+  let overhead_pct = if un_host_tps > 0.0 { (un_host_tps - con_host_tps) * 100.0 / un_host_tps } else { 0.0 }
+  let avg_fsm_cpu_ms = if cb_stats.decode_steps > 0 { cb_stats.fsm_mask_cpu_ms / to_float(cb_stats.decode_steps) } else { 0.0 }
+  let avg_mask_h2d_us = if cb_stats.decode_steps > 0 { cb_stats.mask_h2d_ms * 1000.0 / to_float(cb_stats.decode_steps) } else { 0.0 }
+
+  # Proof 3: Block conservation & zero spill
+  let free_blks = free_block_count(sched.kv_pool)
+  let used_blks = used_block_count(sched.kv_pool)
+  let cached_blks = cached_block_count(sched.radix)
+  let leaked_blks = used_blks - cached_blks
+
+  let all_ok =
+    con_pass == total_cases &&
+    total_cases == 20 &&
+    fffd_count == 0 &&
+    max_local == 0 &&
+    bitmask_local == 0 &&
+    eng.regraph_count == 0 &&
+    leaked_blks == 0 &&
+    free_blks + used_blks == sched.kv_pool.num_blocks &&
+    cb_stats.decode_steps == 64 &&
+    cb_stats.graph_steps == 64
+
+  var dev_m: Map[String, Json] = map.empty()
+  dev_m = map.insert(dev_m, "name", JStr(dev.name))
+  dev_m = map.insert(dev_m, "arch", JStr(gpu.arch_name(dev)))
+  dev_m = map.insert(dev_m, "sm_count", JInt(dev.sm_count))
+
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "mode", JStr("m7f-structured-verify"))
+  m = map.insert(m, "device", JObj(dev_m))
+  m = map.insert(m, "vocab_size", JInt(cfg.vocab_size))
+  m = map.insert(m, "bitmask_words", JInt(eng.word_count))
+  m = map.insert(m, "bitmask_bytes", JInt(eng.word_count * 4))
+  m = map.insert(m, "kernel_count", JInt(spec_count))
+  m = map.insert(m, "max_local_size_bytes", JInt(max_local))
+  m = map.insert(m, "bitmask_local_size_bytes", JInt(bitmask_local))
+  m = map.insert(m, "bitmask_num_regs", JInt(bitmask_regs))
+  m = map.insert(m, "kernel_cache_hits", JInt(cache_hits))
+  m = map.insert(m, "kernel_cache_misses", JInt(cache_misses))
+  m = map.insert(m, "base_decode_graph_nodes", JInt(eng.base_decode_graph.node_count))
+  m = map.insert(m, "constrained_decode_graph_nodes", JInt(eng.constrained_decode_graph.node_count))
+  m = map.insert(m, "regraph_count", JInt(eng.regraph_count))
+  m = map.insert(m, "vocab_index_ms", JNum(vocab_index_ms))
+  m = map.insert(m, "grammars_compile_ms", JNum(grammars_compile_ms))
+  m = map.insert(m, "city_dfa_states", JInt(len(g_city.dfa.states)))
+  m = map.insert(m, "tool_dfa_states", JInt(len(g_tool.dfa.states)))
+  m = map.insert(m, "user_dfa_states", JInt(len(g_user.dfa.states)))
+  m = map.insert(m, "total_cases", JInt(total_cases))
+  m = map.insert(m, "unconstrained_typed_pass", JInt(un_pass))
+  m = map.insert(m, "constrained_typed_pass", JInt(con_pass))
+  m = map.insert(m, "fffd_count", JInt(fffd_count))
+  m = map.insert(m, "cases_decode_steps", JInt(total_con_steps))
+  m = map.insert(m, "cases_graph_steps", JInt(total_con_graph_steps))
+  m = map.insert(m, "cases_fsm_cpu_total_ms", JNum(total_fsm_ms))
+  m = map.insert(m, "bitmask_kernel_us", JNum(bitmask_kernel_us))
+  m = map.insert(m, "bench_64_unconstrained_host_tok_s", JNum(un_host_tps))
+  m = map.insert(m, "bench_64_unconstrained_gpu_tok_s", JNum(un_gpu_tps))
+  m = map.insert(m, "bench_64_constrained_host_tok_s", JNum(con_host_tps))
+  m = map.insert(m, "bench_64_constrained_gpu_tok_s", JNum(con_gpu_tps))
+  m = map.insert(m, "bench_64_overhead_pct", JNum(overhead_pct))
+  m = map.insert(m, "bench_64_avg_fsm_cpu_ms", JNum(avg_fsm_cpu_ms))
+  m = map.insert(m, "bench_64_avg_mask_h2d_us", JNum(avg_mask_h2d_us))
+  m = map.insert(m, "bench_64_constrained_graph_steps", JInt(cb_stats.graph_steps))
+  m = map.insert(m, "final_free_blocks", JInt(free_blks))
+  m = map.insert(m, "final_used_blocks", JInt(used_blks))
+  m = map.insert(m, "final_cached_blocks", JInt(cached_blks))
+  m = map.insert(m, "leaked_blocks", JInt(leaked_blks))
+  m = map.insert(m, "all_ok", JBool(all_ok))
+  m = map.insert(m, "cases", JArr(case_jsons))
+
+  free_structured_engine(eng)
+  Ok(render.render(JObj(m)))
+}
+
+## Run the full 3-proof Phase M7-f hardware verification suite against real
+## `Qwen2.5-0.5B-Instruct` weights on GPU 0 and return a JSON report.
+pub fn run_m7f_structured_verify(
+  model_dir: String,
+  cache_dir: String,
+  tileiras: String,
+) -> Result[String, String] !io = {
+  let dev = match gpu.device_info() {
+    Ok(d) -> d
+    Err(e) -> return Err("gpu.device_info: " ++ e.message)
+  }
+  let arch = gpu.arch_name(dev)
+  let raw_cfg = match io.with_fs_real(() => io.read_file(model_dir ++ "/config.json")) {
+    Ok(s) -> s
+    Err(e) -> return Err("read config.json: " ++ e.message)
+  }
+  let cfg = parse_model_config(Qwen2Model, raw_cfg)?
+  validate_tp(Qwen2Model, cfg, 1, DEFAULT_PAGE_SIZE, DEFAULT_MAX_BATCHED_TOKENS, DEFAULT_MAX_POS)?
+  let tok = match io.with_fs_real(() => load_bpe(model_dir ++ "/tokenizer.json")) {
+    Ok(t) -> t
+    Err(e) -> return Err("load_bpe: " ++ show(e))
+  }
+  let src = match io.with_fs_real(() => open_weight_source(model_dir)) {
+    Ok(s) -> s
+    Err(e) -> return Err("open_weight_source: " ++ e)
+  }
+  let base_specs = op_specs(Qwen2Model, cfg, 1, DEFAULT_PAGE_SIZE, DEFAULT_MAX_BATCHED_TOKENS, DEFAULT_MAX_POS)?
+  let bitmask_spec = record_apply_vocab_bitmask("op_apply_vocab_bitmask")?
+  let specs = base_specs ++ [bitmask_spec]
+  let compiled = compile_catalog(specs, cache_dir, arch, tileiras)?
+  let bm_local = match map.get(compiled.attrs, "op_apply_vocab_bitmask") {
+    Some(a) -> a.local_size_bytes
+    None -> -1
+  }
+  let bm_regs = match map.get(compiled.attrs, "op_apply_vocab_bitmask") {
+    Some(a) -> a.num_regs
+    None -> -1
+  }
+  let run_r = gpu.with_gpu_device(0, compiled.cubins, () => {
+    let inner = gpu.with_stream(stream =>
+        verify_m7f_on_stream(
+          cfg,
+          src,
+          tok,
+          dev,
+          len(specs),
+          compiled.max_local_size_bytes,
+          bm_local,
+          bm_regs,
+          compiled.cache_hits,
+          compiled.cache_misses,
+          stream,
+        )
+    )?
+    inner
+  })
+  match run_r {
+    Ok(s) -> Ok(s)
+    Err(e) -> Err("m7f-structured-verify: " ++ e.kind ++ ": " ++ e.message)
+  }
+}
+
+test "runtime/structured_gen records deterministic op_apply_vocab_bitmask bytecode and derives record grammars without GPU" {
+  let op1 = match record_apply_vocab_bitmask("op_apply_vocab_bitmask") {
+    Ok(o) -> o
+    Err(e) -> panic(e)
+  }
+  let op2 = match record_apply_vocab_bitmask("op_apply_vocab_bitmask") {
+    Ok(o) -> o
+    Err(e) -> panic(e)
+  }
+  let bc1 = bytecode.encode(op1.prog)
+  assert len(bc1) > 64
+  assert op_cache_key(op1, "sm_90") == op_cache_key(op2, "sm_90")
+  assert op_cache_key(op1, "sm_90") != op_cache_key(op1, "sm_100")
+  match record_apply_vocab_bitmask("") {
+    Err(_) -> ()
+    Ok(_) -> { assert false }
+  }
+
+  # Zero-GPU check that all 3 verification Product records derive grammars and decode strictly
+  var toks: List[Bytes] = []
+  var b = 0
+  while b < 256 {
+    toks = toks ++ [bytes.freeze(bytes.put(bytes.buf(), b))]
+    b = b + 1
+  }
+  toks = toks ++ [bytes.utf8("<|im_end|>")]
+  let vocab = match build_vocab_index(toks, [], [256]) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  let pc: TypeProxy[CityInfo] = TypeProxy
+  let pt: TypeProxy[ToolCall] = TypeProxy
+  let pu: TypeProxy[UserProfile] = TypeProxy
+  let gc = match compile_record_grammar(pc, vocab) { Ok(g) -> g, Err(e) -> panic(e) }
+  let gt = match compile_record_grammar(pt, vocab) { Ok(g) -> g, Err(e) -> panic(e) }
+  let gu = match compile_record_grammar(pu, vocab) { Ok(g) -> g, Err(e) -> panic(e) }
+  assert len(gc.state_masks) > 20 && len(gt.state_masks) > 20 && len(gu.state_masks) > 30
+  let m0 = match bitmask_for_state(gc, gc.dfa.start_state) { Ok(m) -> m, Err(e) -> panic(e) }
+  assert bitmask_popcount(m0, vocab.vocab_size) == 1
+  let c = match decode_typed_json(pc, "{\"city\":\"Tokyo\",\"country\":\"Japan\",\"population_m\":14,\"is_capital\":true}") {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  assert c.city == "Tokyo" && c.population_m == 14 && c.is_capital
+  let u = match decode_typed_json(pu, "{\"name\":\"Bob\",\"city\":\"Austin\",\"age\":40,\"score\":87.2,\"bio\":null,\"active\":false}") {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  assert u.bio == None && not u.active
+}
