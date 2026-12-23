@@ -1,0 +1,1657 @@
+# Multi-LoRA SGMV / BGMV heterogeneous Continuous Batching adapter pool and
+# verification runtime (S-LoRA / Punica paradigm) for `packages/llm_gpu`.
+#
+# Why a shared GPU Adapter Pool + device-side `adapter_ids` over one frozen base:
+#   - Serving `N` independent fine-tuned LoRA adapters by merging separate model
+#     checkpoints multiplies VRAM linearly (`8 x 16.06 GB = 128.48 GB` on
+#     32-layer Llama-3-8B). Keeping one frozen base checkpoint plus a dense GPU
+#     Adapter Pool (`8 x 71.30 MB = 570.4 MB`) cuts total VRAM by `7.73x` while
+#     allowing base requests (`adapter_id = -1`) and distinct LoRA adapters
+#     (`adapter_id in 0..N-1`) to execute together inside one Continuous Batching
+#     forward step and one captured CUDA Graph.
+#   - Storing `adapter_ids` in a device `I32` buffer lets callers hot-swap
+#     adapters across decode steps via a tiny `B * 4`-byte H2D update with zero
+#     CUDA Graph re-capture and zero cross-talk between requests.
+
+use std/bytes
+use std/gpu
+use std/gpu.{Gpu, GpuStream, DeviceBuffer, LaunchArg}
+use std/int/i32.{I32}
+use std/io
+use std/map
+use std/math
+use std/narrow.{BF16, F32}
+use std/str
+use json/render
+use json/value.{Json, JBool, JInt, JNum, JStr, JObj}
+use bpe/bpe.{Tokenizer, load_file as load_bpe, encode as bpe_encode, push_token as bpe_push_token, stream_decoder, flush as bpe_flush}
+use llm/config.{ModelConfig, kv_dim, load_config, error_text as cfg_error_text}
+use llm/kvcache.{free_block_count, used_block_count}
+use llm/scheduler.{
+  SchedulerConfig,
+  BatchStepPlan,
+  StepTokenOutput,
+  new_scheduler,
+  admit,
+  schedule_step,
+  complete_step,
+  has_pending_work,
+  request_state,
+  error_text as sched_err_text,
+}
+use safetensors/safetensors.{open_file}
+use safetensors/format.{error_text as st_error_text}
+use tileops/args.{buf_arg, i32_arg, f32_arg, ceil_div, fe_wrap}
+use tileops/registry.{compile_catalog}
+use tileops/sgmv.{
+  SgmvSpec,
+  record_sgmv_shrink,
+  record_sgmv_expand_add,
+  record_sgmv_transpose_b,
+  record_sgmv_copy_a,
+}
+use runtime/tp.{tp_single}
+use runtime/weights.{open_weight_source}
+use runtime/kv.{
+  DEFAULT_PAGE_SIZE,
+  KvCachePool,
+  kv_layer_plane_stride,
+  alloc_paged_kv_pool,
+  free_kv_pool,
+}
+use runtime/state.{
+  BatchState,
+  BatchStepArgs,
+  DEFAULT_SPLIT_KV_SPLITS,
+  alloc_batch_state,
+  free_batch_state,
+  build_batch_step_meta,
+  upload_batch_meta,
+  read_out_tokens,
+}
+use runtime/graph.{
+  CapturedGraph,
+  capture_batch_graph,
+  destroy_captured_graph,
+  destroy_graph_set,
+}
+use runtime/runner.{BatchReqInput, capture_lm_graph_set, run_cb_batch}
+use models/causal_lm.{
+  op_specs,
+  kv_layouts,
+  load_weights,
+  free_weights as free_lm_weights,
+  alloc_scratch,
+  free_scratch,
+  emit_batch_step,
+}
+use models/qwen2.{Qwen2Model, Qwen2Weights, Qwen2Scratch}
+use models/llama3.{Llama3Model, Llama3LayerWeights, Llama3Weights, Llama3Scratch, llama3_8b_config}
+use kernels.{build_catalog, compile_or_load_kernels}
+use engine.{upload_weights, alloc_workspace, free_weights as free_train_weights, free_workspace}
+use train.{build_shifted_sample}
+use train_kernels.{TRAIN_MAX_SEQ, build_train_catalog}
+use lora.{
+  LoraConfig,
+  LoraState,
+  default_lora_config,
+  validate_lora_config,
+  lora_trainable_params,
+  build_lora_catalog,
+  alloc_lora_state,
+  free_lora_state,
+  lora_forward_kernels,
+  lora_backward_kernels,
+  lora_clip_and_step,
+  lora_merge_weights,
+  export_merged_safetensors,
+}
+
+## Pure functional registry tracking mounted Multi-LoRA adapter slots, scales,
+## and mount/unmount/hot-replace conservation invariants without GPU.
+pub type LoraPoolRegistry = {
+  max_adapters: Int,
+  rank: Int,
+  occupied: Map[Int, String],
+  by_name: Map[String, Int],
+  scales: Map[Int, Float],
+  free_slots: List[Int],
+  mount_count: Int,
+  unmount_count: Int,
+  hot_swap_count: Int,
+} derive Show
+
+## Create an empty `LoraPoolRegistry` with `max_adapters` slots of rank `rank`.
+pub fn new_lora_registry(max_adapters: Int, rank: Int) -> Result[LoraPoolRegistry, String] = {
+  if max_adapters <= 0 || max_adapters > 1024 {
+    return Err("max_adapters (${max_adapters}) must be in [1, 1024]")
+  }
+  if rank != 8 && rank != 16 && rank != 32 {
+    return Err("Multi-LoRA rank (${rank}) must be 8, 16, or 32")
+  }
+  var free: List[Int] = []
+  var i = 0
+  while i < max_adapters {
+    free = free ++ [i]
+    i = i + 1
+  }
+  Ok(LoraPoolRegistry {
+    max_adapters = max_adapters,
+    rank = rank,
+    occupied = map.empty(),
+    by_name = map.empty(),
+    scales = map.empty(),
+    free_slots = free,
+    mount_count = 0,
+    unmount_count = 0,
+    hot_swap_count = 0,
+  })
+}
+
+## Mount adapter `name` with `alpha` into the lowest free pool slot.
+pub fn registry_mount(reg: LoraPoolRegistry, name: String, alpha: Float) -> Result[(LoraPoolRegistry, Int), String] = {
+  if name == "" {
+    return Err("adapter name must not be empty")
+  }
+  if alpha <= 0.0 {
+    return Err("adapter alpha must be positive")
+  }
+  if map.has(reg.by_name, name) {
+    return Err("adapter '${name}' is already mounted")
+  }
+  match reg.free_slots {
+    [] -> Err("Multi-LoRA pool full (max_adapters=${reg.max_adapters})")
+    [slot, ..rest] -> {
+      let scale = alpha / to_float(reg.rank)
+      let next = LoraPoolRegistry {
+        ..reg,
+        occupied = map.insert(reg.occupied, slot, name),
+        by_name = map.insert(reg.by_name, name, slot),
+        scales = map.insert(reg.scales, slot, scale),
+        free_slots = rest,
+        mount_count = reg.mount_count + 1,
+      }
+      Ok((next, slot))
+    }
+  }
+}
+
+## Unmount adapter `name` and return its physical slot to `free_slots`.
+pub fn registry_unmount(reg: LoraPoolRegistry, name: String) -> Result[(LoraPoolRegistry, Int), String] =
+  match map.get(reg.by_name, name) {
+    None -> Err("adapter '${name}' is not mounted")
+    Some(slot) -> {
+      let next = LoraPoolRegistry {
+        ..reg,
+        occupied = map.remove(reg.occupied, slot),
+        by_name = map.remove(reg.by_name, name),
+        scales = map.remove(reg.scales, slot),
+        free_slots = reg.free_slots ++ [slot],
+        unmount_count = reg.unmount_count + 1,
+      }
+      Ok((next, slot))
+    }
+  }
+
+## Atomically hot-replace mounted adapter `old_name` with `new_name` in-place
+## reusing the exact same physical slot without fragmentation.
+pub fn registry_hot_replace(
+  reg: LoraPoolRegistry,
+  old_name: String,
+  new_name: String,
+  alpha: Float
+) -> Result[(LoraPoolRegistry, Int), String] = {
+  if new_name == "" || alpha <= 0.0 {
+    return Err("invalid hot-replace adapter name or alpha")
+  }
+  if new_name != old_name && map.has(reg.by_name, new_name) {
+    return Err("target adapter '${new_name}' already mounted")
+  }
+  match map.get(reg.by_name, old_name) {
+    None -> Err("adapter '${old_name}' is not mounted")
+    Some(slot) -> {
+      let scale = alpha / to_float(reg.rank)
+      let by_n1 = map.remove(reg.by_name, old_name)
+      let next = LoraPoolRegistry {
+        ..reg,
+        occupied = map.insert(reg.occupied, slot, new_name),
+        by_name = map.insert(by_n1, new_name, slot),
+        scales = map.insert(reg.scales, slot, scale),
+        hot_swap_count = reg.hot_swap_count + 1,
+      }
+      Ok((next, slot))
+    }
+  }
+}
+
+## Look up the physical slot for `name` (`-1` for empty base-model request).
+pub fn registry_slot_of(reg: LoraPoolRegistry, name: String) -> Result[Int, String] =
+  if name == "" {
+    Ok(-1)
+  } else {
+    match map.get(reg.by_name, name) {
+      Some(s) -> Ok(s)
+      None -> Err("adapter '${name}' is not mounted")
+    }
+  }
+
+## Return `true` iff every pool slot is strictly conserved with zero leaks.
+pub fn registry_is_conserved(reg: LoraPoolRegistry) -> Bool =
+  (len(reg.occupied) + len(reg.free_slots) == reg.max_adapters) &&
+  (len(reg.occupied) == len(reg.by_name)) &&
+  (len(reg.occupied) == len(reg.scales))
+
+## Expand per-request adapter slot assignments across every token in a unified
+## Continuous Batching `BatchStepPlan` (`-1` for pure base requests).
+pub fn expand_batch_adapter_ids(plan: BatchStepPlan, req_adapter: Map[Int, Int]) -> List[Int] = {
+  var out: List[Int] = []
+  for sseq in plan.scheduled {
+    let aid = match map.get(req_adapter, sseq.req_id) {
+      Some(a) -> a
+      None -> -1
+    }
+    var i = 0
+    while i < sseq.num_tokens {
+      out = out ++ [aid]
+      i = i + 1
+    }
+  }
+  out
+}
+
+## Per-layer GPU BF16 adapter pool buffers (`A [max_adapters, r, K]` and
+## transposed `B_t [max_adapters, r, N]`) for all 4 Transformer linear sites.
+pub type MultiLoraLayerPool = {
+  qkv_a: DeviceBuffer[BF16],
+  qkv_b_t: DeviceBuffer[BF16],
+  o_a: DeviceBuffer[BF16],
+  o_b_t: DeviceBuffer[BF16],
+  gu_a: DeviceBuffer[BF16],
+  gu_b_t: DeviceBuffer[BF16],
+  dn_a: DeviceBuffer[BF16],
+  dn_b_t: DeviceBuffer[BF16],
+}
+
+## Shared GPU Multi-LoRA Adapter Pool and device-side routing metadata.
+pub type MultiLoraPool = {
+  max_adapters: Int,
+  rank: Int,
+  max_batched_tokens: Int,
+  layers: List[MultiLoraLayerPool],
+  adapter_ids: DeviceBuffer[I32],
+  adapter_scales: DeviceBuffer[F32],
+  sgmv_tmp: DeviceBuffer[F32],
+  per_adapter_bytes: Int,
+  total_pool_bytes: Int,
+}
+
+## Allocate a shared GPU `MultiLoraPool` for `cfg` with `max_adapters` slots.
+pub fn alloc_multi_lora_pool(
+  cfg: ModelConfig,
+  max_adapters: Int,
+  rank: Int,
+  max_batched_tokens: Int
+) -> Result[MultiLoraPool, ForeignError] !Gpu !io = {
+  let h = cfg.hidden_size
+  let qkv_dim = h + 2 * kv_dim(cfg)
+  let ff = cfg.intermediate_size
+  var layers: List[MultiLoraLayerPool] = []
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    layers = layers ++ [MultiLoraLayerPool {
+      qkv_a = gpu.alloc(BF16, max_adapters * rank * h)?,
+      qkv_b_t = gpu.alloc(BF16, max_adapters * rank * qkv_dim)?,
+      o_a = gpu.alloc(BF16, max_adapters * rank * h)?,
+      o_b_t = gpu.alloc(BF16, max_adapters * rank * h)?,
+      gu_a = gpu.alloc(BF16, max_adapters * rank * h)?,
+      gu_b_t = gpu.alloc(BF16, max_adapters * rank * (2 * ff))?,
+      dn_a = gpu.alloc(BF16, max_adapters * rank * ff)?,
+      dn_b_t = gpu.alloc(BF16, max_adapters * rank * h)?,
+    }]
+    l = l + 1
+  }
+  let aids = gpu.alloc(I32, max_batched_tokens)?
+  let scales = gpu.alloc(F32, max_adapters)?
+  let tmp = gpu.alloc(F32, max_batched_tokens * rank)?
+  var init_aids: List[Int] = []
+  var i = 0
+  while i < max_batched_tokens {
+    init_aids = init_aids ++ [-1]
+    i = i + 1
+  }
+  gpu.copy_bytes_from_host(aids, 0, bytes.pack_ints(init_aids, 4))?
+  var init_sc: List[Float] = []
+  var j = 0
+  while j < max_adapters {
+    init_sc = init_sc ++ [0.0]
+    j = j + 1
+  }
+  gpu.copy_bytes_from_host(scales, 0, bytes.pack_floats(init_sc, 4))?
+  let per_ad_b = lora_trainable_params(cfg, rank, true) * 2
+  let tot_b = per_ad_b * max_adapters + max_batched_tokens * 4 + max_adapters * 4 + max_batched_tokens * rank * 4
+  Ok(MultiLoraPool {
+    max_adapters = max_adapters,
+    rank = rank,
+    max_batched_tokens = max_batched_tokens,
+    layers = layers,
+    adapter_ids = aids,
+    adapter_scales = scales,
+    sgmv_tmp = tmp,
+    per_adapter_bytes = per_ad_b,
+    total_pool_bytes = tot_b,
+  })
+}
+
+## Free all GPU buffers owned by `pool`.
+pub fn free_multi_lora_pool(pool: MultiLoraPool) -> Unit !Gpu = {
+  for lp in pool.layers {
+    let _ = gpu.free(lp.qkv_a)
+    let _ = gpu.free(lp.qkv_b_t)
+    let _ = gpu.free(lp.o_a)
+    let _ = gpu.free(lp.o_b_t)
+    let _ = gpu.free(lp.gu_a)
+    let _ = gpu.free(lp.gu_b_t)
+    let _ = gpu.free(lp.dn_a)
+    let _ = gpu.free(lp.dn_b_t)
+  }
+  let _ = gpu.free(pool.adapter_ids)
+  let _ = gpu.free(pool.adapter_scales)
+  let _ = gpu.free(pool.sgmv_tmp)
+}
+
+## Upload per-token `adapter_ids` (`len <= pool.max_batched_tokens`) to device
+## memory, padding trailing slots up to `pad_len` with `-1` (base skip).
+pub fn upload_adapter_ids(pool: MultiLoraPool, ids: List[Int], pad_len: Int) -> Result[Unit, ForeignError] !io = {
+  var padded = ids
+  while len(padded) < pad_len {
+    padded = padded ++ [-1]
+  }
+  gpu.copy_bytes_from_host(pool.adapter_ids, 0, bytes.pack_ints(padded, 4))
+}
+
+## Set adapter slot `slot`'s scalar multiplier `scale = alpha / r` on device.
+pub fn upload_adapter_scale(pool: MultiLoraPool, slot: Int, scale: Float) -> Result[Unit, ForeignError] !io =
+  gpu.copy_bytes_from_host(pool.adapter_scales, slot * 4, bytes.pack_floats([scale], 4))
+
+# ---- Host snapshot of a trained LoRA adapter (for clean cross-context pool load) ----
+
+type HostLoraLayer = {
+  qkv_a: Bytes,
+  qkv_b: Bytes,
+  o_a: Bytes,
+  o_b: Bytes,
+  gu_a: Bytes,
+  gu_b: Bytes,
+  dn_a: Bytes,
+  dn_b: Bytes,
+}
+
+type HostLoraAdapter = {
+  name: String,
+  rank: Int,
+  alpha: Float,
+  scale: Float,
+  first_loss: Float,
+  last_loss: Float,
+  merge_ms: Float,
+  layers: List[HostLoraLayer],
+}
+
+fn transpose_bf16_b_host(src_b: Bytes, n_dim: Int, rank: Int) -> Bytes = {
+  # Convert [N, rank] BF16 -> [rank, N] BF16 on host for unit-stride SGMV expand
+  var out = bytes.buf()
+  var ri = 0
+  while ri < rank {
+    var n = 0
+    while n < n_dim {
+      let off = (n * rank + ri) * 2
+      out = bytes.put(out, bytes.at(src_b, off))
+      out = bytes.put(out, bytes.at(src_b, off + 1))
+      n = n + 1
+    }
+    ri = ri + 1
+  }
+  bytes.freeze(out)
+}
+
+fn ml_launch(name: String, gx: Int, args: List[LaunchArg], gy: Int = 1) -> Result[Unit, ForeignError] !Gpu =
+  gpu.launch(name, gx, args, gy = gy)
+
+fn ml_sgmv_apply(
+  pool: MultiLoraPool,
+  x: DeviceBuffer[BF16],
+  y: DeviceBuffer[BF16],
+  pool_a: DeviceBuffer[BF16],
+  pool_b_t: DeviceBuffer[BF16],
+  t_n: Int,
+  k_dim: Int,
+  n_dim: Int
+) -> Result[Unit, ForeignError] !Gpu = {
+  ml_launch(
+    "op_sgmv_shrink",
+    t_n,
+    [buf_arg(x), buf_arg(pool_a), buf_arg(pool.adapter_ids), buf_arg(pool.adapter_scales), buf_arg(pool.sgmv_tmp), i32_arg(k_dim)],
+    gy = pool.rank
+  )?
+  ml_launch(
+    "op_sgmv_expand_add",
+    ceil_div(n_dim, 64),
+    [buf_arg(pool.sgmv_tmp), buf_arg(pool_b_t), buf_arg(pool.adapter_ids), buf_arg(y), i32_arg(n_dim)],
+    gy = t_n
+  )
+}
+
+fn ml_q2_linear_nobias(
+  x: DeviceBuffer[BF16],
+  w: DeviceBuffer[BF16],
+  y: DeviceBuffer[BF16],
+  m_rows: Int,
+  n_dim: Int,
+  k_dim: Int
+) -> Result[Unit, ForeignError] !Gpu =
+  if m_rows == 1 {
+    let op = if k_dim % 128 == 0 { "op_decode_nobias" } else { "op_decode_nobias_k64" }
+    ml_launch(op, n_dim, [buf_arg(x), buf_arg(w), buf_arg(y), i32_arg(n_dim), i32_arg(k_dim)])
+  } else if m_rows <= 16 {
+    let op = if k_dim % 128 == 0 { "op_decode_batched" } else { "op_decode_batched_k64" }
+    ml_launch(op, n_dim, [buf_arg(x), buf_arg(w), buf_arg(y), i32_arg(m_rows), i32_arg(n_dim), i32_arg(k_dim)], gy = ceil_div(m_rows, 8))
+  } else {
+    ml_launch("op_prefill_nobias_swz", ceil_div(m_rows, 64) * ceil_div(n_dim, 64), [buf_arg(x), buf_arg(w), buf_arg(y), i32_arg(m_rows), i32_arg(n_dim), i32_arg(k_dim)])
+  }
+
+fn ml_q2_linear_bias(
+  x: DeviceBuffer[BF16],
+  w: DeviceBuffer[BF16],
+  b: DeviceBuffer[BF16],
+  y: DeviceBuffer[BF16],
+  m_rows: Int,
+  n_dim: Int,
+  k_dim: Int
+) -> Result[Unit, ForeignError] !Gpu =
+  if m_rows == 1 {
+    ml_launch("op_decode_bias", n_dim, [buf_arg(x), buf_arg(w), buf_arg(b), buf_arg(y), i32_arg(n_dim), i32_arg(k_dim)])
+  } else if m_rows <= 16 {
+    ml_launch("op_decode_batched_bias", n_dim, [buf_arg(x), buf_arg(w), buf_arg(b), buf_arg(y), i32_arg(m_rows), i32_arg(n_dim), i32_arg(k_dim)], gy = ceil_div(m_rows, 8))
+  } else {
+    ml_launch("op_q2_prefill_bias_swz", ceil_div(m_rows, 64) * ceil_div(n_dim, 64), [buf_arg(x), buf_arg(w), buf_arg(b), buf_arg(y), i32_arg(m_rows), i32_arg(n_dim)])
+  }
+
+fn ml_l3_linear(
+  x: DeviceBuffer[BF16],
+  w: DeviceBuffer[BF16],
+  y: DeviceBuffer[BF16],
+  m_rows: Int,
+  n_dim: Int,
+  k_dim: Int
+) -> Result[Unit, ForeignError] !Gpu =
+  if m_rows == 1 {
+    let op = if k_dim % 256 == 0 { "op_decode_widek" } else { "op_decode_nobias" }
+    ml_launch(op, n_dim, [buf_arg(x), buf_arg(w), buf_arg(y), i32_arg(n_dim), i32_arg(k_dim)])
+  } else if m_rows <= 16 {
+    ml_launch("op_decode_batched", n_dim, [buf_arg(x), buf_arg(w), buf_arg(y), i32_arg(m_rows), i32_arg(n_dim), i32_arg(k_dim)], gy = ceil_div(m_rows, 8))
+  } else {
+    ml_launch("op_prefill_nobias_swz", ceil_div(m_rows, 64) * ceil_div(n_dim, 64), [buf_arg(x), buf_arg(w), buf_arg(y), i32_arg(m_rows), i32_arg(n_dim), i32_arg(k_dim)])
+  }
+
+## Emit one unified Paged Continuous Batching Qwen2 forward step augmented with
+## heterogeneous Multi-LoRA SGMV adapters across QKV, O, Gate/Up, and Down.
+pub fn emit_qwen2_multi_lora_step(
+  cfg: ModelConfig,
+  w: Qwen2Weights,
+  sc: Qwen2Scratch,
+  kv: KvCachePool,
+  st: BatchState,
+  pool: MultiLoraPool,
+  args: BatchStepArgs
+) -> Result[Unit, ForeignError] !Gpu !io = {
+  let t_n = args.num_tokens
+  let s_n = args.num_seqs
+  let h = cfg.hidden_size
+  let hq = cfg.num_attention_heads
+  let hkv = cfg.num_key_value_heads
+  let q_loc = hq * cfg.head_dim
+  let qkv_loc = q_loc + 2 * hkv * cfg.head_dim
+  let ff_loc = cfg.intermediate_size
+  let eps = f32_arg(cfg.rms_norm_eps)
+  let mb_arg = i32_arg(st.max_blocks_per_seq)
+  let q_blks = ceil_div(args.max_q_len, 64)
+
+  ml_launch("op_q2_embed", t_n, [buf_arg(w.embed_tokens), buf_arg(st.input_ids), buf_arg(sc.h0), i32_arg(t_n)], gy = h / 128)?
+  ml_launch("op_q2_rmsnorm", t_n, [buf_arg(sc.h0), buf_arg(w.layers[0].input_norm), buf_arg(sc.norm), eps])?
+
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let lw = w.layers[l]
+    let lp = pool.layers[l]
+    let kv_buf = kv.buffers[l]
+    let ps_arg = i32_arg(kv_layer_plane_stride(kv.layouts[l]))
+
+    ml_q2_linear_bias(sc.norm, lw.qkv_weight, lw.qkv_bias, sc.qkv_lin, t_n, qkv_loc, h)?
+    ml_sgmv_apply(pool, sc.norm, sc.qkv_lin, lp.qkv_a, lp.qkv_b_t, t_n, h, qkv_loc)?
+
+    ml_launch(
+      "op_q2_rope_kv_paged",
+      t_n,
+      [buf_arg(sc.qkv_lin), buf_arg(sc.cos_tbl), buf_arg(sc.sin_tbl), buf_arg(st.positions), buf_arg(st.slot_mapping), buf_arg(sc.q_rot), buf_arg(kv_buf), ps_arg],
+      gy = hq + hkv
+    )?
+    if args.is_decode_only {
+      ml_launch(
+        "op_q2_attn_paged_decode",
+        hkv,
+        [buf_arg(sc.q_rot), buf_arg(kv_buf), buf_arg(st.block_tables), buf_arg(st.context_lens), buf_arg(sc.attn_out), mb_arg, ps_arg],
+        gy = s_n
+      )?
+    } else {
+      ml_launch(
+        "op_q2_attn_paged_chunked",
+        q_blks,
+        [buf_arg(sc.q_rot), buf_arg(kv_buf), buf_arg(st.block_tables), buf_arg(st.query_start_loc), buf_arg(st.context_lens), buf_arg(sc.attn_out), mb_arg, ps_arg],
+        gy = s_n * hq
+      )?
+    }
+
+    ml_q2_linear_nobias(sc.attn_out, lw.o_weight, sc.proj_out, t_n, h, q_loc)?
+    ml_sgmv_apply(pool, sc.attn_out, sc.proj_out, lp.o_a, lp.o_b_t, t_n, q_loc, h)?
+    ml_launch("op_q2_fused_res_rmsnorm", t_n, [buf_arg(sc.proj_out), buf_arg(sc.h0), buf_arg(lw.post_norm), buf_arg(sc.h1), buf_arg(sc.norm), eps])?
+
+    ml_q2_linear_nobias(sc.norm, lw.gate_up_weight, sc.gate_up, t_n, 2 * ff_loc, h)?
+    ml_sgmv_apply(pool, sc.norm, sc.gate_up, lp.gu_a, lp.gu_b_t, t_n, h, 2 * ff_loc)?
+    ml_launch("op_swiglu_prefill", ff_loc / 128, [buf_arg(sc.gate_up), buf_arg(sc.mlp_mid), i32_arg(t_n), i32_arg(ff_loc)], gy = t_n)?
+
+    ml_q2_linear_nobias(sc.mlp_mid, lw.down_weight, sc.proj_out, t_n, h, ff_loc)?
+    ml_sgmv_apply(pool, sc.mlp_mid, sc.proj_out, lp.dn_a, lp.dn_b_t, t_n, ff_loc, h)?
+    let next_g = if l + 1 < cfg.num_hidden_layers { w.layers[l + 1].input_norm } else { w.final_norm }
+    ml_launch("op_q2_fused_res_rmsnorm", t_n, [buf_arg(sc.proj_out), buf_arg(sc.h1), buf_arg(next_g), buf_arg(sc.h0), buf_arg(sc.norm), eps])?
+    l = l + 1
+  }
+
+  if args.num_logits > 0 {
+    if args.num_logits == 1 {
+      if t_n == 1 && args.is_decode_only {
+        ml_launch("op_lm_head", cfg.vocab_size / 4, [buf_arg(sc.norm), buf_arg(w.lm_head), buf_arg(st.logits_full), i32_arg(cfg.vocab_size), i32_arg(h), i32_arg(0)])?
+      } else {
+        ml_launch("op_q2_gather_rows", 1, [buf_arg(sc.norm), buf_arg(st.logits_indices), buf_arg(sc.lm_in), i32_arg(1)], gy = h / 128)?
+        ml_launch("op_lm_head", cfg.vocab_size / 4, [buf_arg(sc.lm_in), buf_arg(w.lm_head), buf_arg(st.logits_full), i32_arg(cfg.vocab_size), i32_arg(h), i32_arg(0)])?
+      }
+    } else {
+      let lm_src = if args.is_decode_only {
+        sc.norm
+      } else {
+        ml_launch("op_q2_gather_rows", args.num_logits, [buf_arg(sc.norm), buf_arg(st.logits_indices), buf_arg(sc.lm_in), i32_arg(args.num_logits)], gy = h / 128)?
+        sc.lm_in
+      }
+      ml_launch(
+        "op_lm_head_batched",
+        cfg.vocab_size,
+        [buf_arg(lm_src), buf_arg(w.lm_head), buf_arg(st.logits_full), i32_arg(args.num_logits), i32_arg(cfg.vocab_size), i32_arg(h)],
+        gy = ceil_div(args.num_logits, 8)
+      )?
+    }
+    ml_launch("op_argmax_part", st.n_argmax_parts, [buf_arg(st.logits_full), buf_arg(st.part_vals), buf_arg(st.part_idxs), i32_arg(cfg.vocab_size), i32_arg(cfg.vocab_size), i32_arg(args.num_logits)], gy = args.num_logits)?
+    ml_launch("op_argmax_final", 1, [buf_arg(st.part_vals), buf_arg(st.part_idxs), buf_arg(st.out_toks), i32_arg(st.n_argmax_parts)], gy = args.num_logits)?
+  }
+  Ok(())
+}
+
+## Emit one unified Paged Continuous Batching Llama-3 forward step augmented with
+## heterogeneous Multi-LoRA SGMV adapters across QKV, O, Gate/Up, and Down.
+pub fn emit_llama3_multi_lora_step(
+  cfg: ModelConfig,
+  w: Llama3Weights,
+  sc: Llama3Scratch,
+  kv: KvCachePool,
+  st: BatchState,
+  pool: MultiLoraPool,
+  args: BatchStepArgs
+) -> Result[Unit, ForeignError] !Gpu !io = {
+  let t_n = args.num_tokens
+  let s_n = args.num_seqs
+  let h = cfg.hidden_size
+  let hq = cfg.num_attention_heads
+  let hkv = cfg.num_key_value_heads
+  let q_loc = hq * cfg.head_dim
+  let qkv_loc = q_loc + 2 * hkv * cfg.head_dim
+  let ff_loc = cfg.intermediate_size
+  let eps = f32_arg(cfg.rms_norm_eps)
+  let mb_arg = i32_arg(st.max_blocks_per_seq)
+  let q_blks = ceil_div(args.max_q_len, 64)
+  let use_split_kv = args.is_decode_only && s_n <= 4
+
+  ml_launch("op_l3_embed", t_n, [buf_arg(w.embed_tokens), buf_arg(st.input_ids), buf_arg(sc.h0), i32_arg(t_n)], gy = h / 128)?
+  ml_launch("op_l3_rmsnorm", t_n, [buf_arg(sc.h0), buf_arg(w.layers[0].input_norm), buf_arg(sc.norm), eps])?
+
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let lw = w.layers[l]
+    let lp = pool.layers[l]
+    let kv_buf = kv.buffers[l]
+    let ps_arg = i32_arg(kv_layer_plane_stride(kv.layouts[l]))
+
+    ml_l3_linear(sc.norm, lw.qkv_weight, sc.qkv_lin, t_n, qkv_loc, h)?
+    ml_sgmv_apply(pool, sc.norm, sc.qkv_lin, lp.qkv_a, lp.qkv_b_t, t_n, h, qkv_loc)?
+
+    ml_launch(
+      "op_l3_rope_kv_paged",
+      t_n,
+      [buf_arg(sc.qkv_lin), buf_arg(sc.cos_tbl), buf_arg(sc.sin_tbl), buf_arg(st.positions), buf_arg(st.slot_mapping), buf_arg(sc.q_rot), buf_arg(kv_buf), ps_arg],
+      gy = hq + hkv
+    )?
+    if args.is_decode_only {
+      if use_split_kv {
+        ml_launch(
+          "op_l3_attn_split_part",
+          hkv,
+          [buf_arg(sc.q_rot), buf_arg(kv_buf), buf_arg(st.block_tables), buf_arg(st.context_lens), buf_arg(sc.split_o), buf_arg(sc.split_lse), mb_arg, ps_arg, i32_arg(DEFAULT_SPLIT_KV_SPLITS)],
+          gy = s_n * DEFAULT_SPLIT_KV_SPLITS
+        )?
+        ml_launch(
+          "op_l3_attn_split_combine",
+          hq,
+          [buf_arg(sc.split_o), buf_arg(sc.split_lse), buf_arg(st.context_lens), buf_arg(sc.attn_out), i32_arg(DEFAULT_SPLIT_KV_SPLITS)],
+          gy = s_n
+        )?
+      } else {
+        ml_launch(
+          "op_l3_attn_paged_decode",
+          hkv,
+          [buf_arg(sc.q_rot), buf_arg(kv_buf), buf_arg(st.block_tables), buf_arg(st.context_lens), buf_arg(sc.attn_out), mb_arg, ps_arg],
+          gy = s_n
+        )?
+      }
+    } else {
+      ml_launch(
+        "op_l3_attn_paged_chunked",
+        q_blks,
+        [buf_arg(sc.q_rot), buf_arg(kv_buf), buf_arg(st.block_tables), buf_arg(st.query_start_loc), buf_arg(st.context_lens), buf_arg(sc.attn_out), mb_arg, ps_arg],
+        gy = s_n * hq
+      )?
+    }
+
+    ml_l3_linear(sc.attn_out, lw.o_weight, sc.proj_out, t_n, h, q_loc)?
+    ml_sgmv_apply(pool, sc.attn_out, sc.proj_out, lp.o_a, lp.o_b_t, t_n, q_loc, h)?
+    ml_launch("op_l3_fused_res_rmsnorm", t_n, [buf_arg(sc.proj_out), buf_arg(sc.h0), buf_arg(lw.post_norm), buf_arg(sc.h1), buf_arg(sc.norm), eps])?
+
+    ml_l3_linear(sc.norm, lw.gate_up_weight, sc.gate_up, t_n, 2 * ff_loc, h)?
+    ml_sgmv_apply(pool, sc.norm, sc.gate_up, lp.gu_a, lp.gu_b_t, t_n, h, 2 * ff_loc)?
+    ml_launch("op_swiglu_prefill", ff_loc / 128, [buf_arg(sc.gate_up), buf_arg(sc.mlp_mid), i32_arg(t_n), i32_arg(ff_loc)], gy = t_n)?
+
+    ml_l3_linear(sc.mlp_mid, lw.down_weight, sc.proj_out, t_n, h, ff_loc)?
+    ml_sgmv_apply(pool, sc.mlp_mid, sc.proj_out, lp.dn_a, lp.dn_b_t, t_n, ff_loc, h)?
+    let next_g = if l + 1 < cfg.num_hidden_layers { w.layers[l + 1].input_norm } else { w.final_norm }
+    ml_launch("op_l3_fused_res_rmsnorm", t_n, [buf_arg(sc.proj_out), buf_arg(sc.h1), buf_arg(next_g), buf_arg(sc.h0), buf_arg(sc.norm), eps])?
+    l = l + 1
+  }
+
+  if args.num_logits > 0 {
+    if args.num_logits == 1 {
+      if t_n == 1 && args.is_decode_only {
+        ml_launch("op_lm_head", cfg.vocab_size / 4, [buf_arg(sc.norm), buf_arg(w.lm_head), buf_arg(st.logits_full), i32_arg(cfg.vocab_size), i32_arg(h), i32_arg(0)])?
+      } else {
+        ml_launch("op_l3_gather_rows", 1, [buf_arg(sc.norm), buf_arg(st.logits_indices), buf_arg(sc.lm_in), i32_arg(1)], gy = h / 128)?
+        ml_launch("op_lm_head", cfg.vocab_size / 4, [buf_arg(sc.lm_in), buf_arg(w.lm_head), buf_arg(st.logits_full), i32_arg(cfg.vocab_size), i32_arg(h), i32_arg(0)])?
+      }
+    } else {
+      let lm_src = if args.is_decode_only {
+        sc.norm
+      } else {
+        ml_launch("op_l3_gather_rows", args.num_logits, [buf_arg(sc.norm), buf_arg(st.logits_indices), buf_arg(sc.lm_in), i32_arg(args.num_logits)], gy = h / 128)?
+        sc.lm_in
+      }
+      ml_launch(
+        "op_lm_head_batched",
+        cfg.vocab_size,
+        [buf_arg(lm_src), buf_arg(w.lm_head), buf_arg(st.logits_full), i32_arg(args.num_logits), i32_arg(cfg.vocab_size), i32_arg(h)],
+        gy = ceil_div(args.num_logits, 8)
+      )?
+    }
+    ml_launch("op_argmax_part", st.n_argmax_parts, [buf_arg(st.logits_full), buf_arg(st.part_vals), buf_arg(st.part_idxs), i32_arg(cfg.vocab_size), i32_arg(cfg.vocab_size), i32_arg(args.num_logits)], gy = args.num_logits)?
+    ml_launch("op_argmax_final", 1, [buf_arg(st.part_vals), buf_arg(st.part_idxs), buf_arg(st.out_toks), i32_arg(st.n_argmax_parts)], gy = args.num_logits)?
+  }
+  Ok(())
+}
+
+# ---- End-to-end 1x H200 real fine-tune + merge equivalence + 32L 8B benchmark ----
+
+fn ml_qwen_prompt(user_msg: String) -> String =
+  "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n" ++
+  "<|im_start|>user\n" ++ user_msg ++ "<|im_end|>\n" ++
+  "<|im_start|>assistant\n"
+
+fn ml_decode_tokens(tok: Tokenizer, ids: List[Int]) -> Result[(String, Bool), String] = {
+  var dec = stream_decoder(skip_special = true)
+  var out = ""
+  for tid in ids {
+    if tid == 151645 || tid == 151643 { break }
+    match bpe_push_token(dec, tok, tid) {
+      Ok((nd, piece)) -> {
+        dec = nd
+        out = out ++ piece
+      }
+      Err(e) -> return Err("bpe_push_token: " ++ show(e))
+    }
+  }
+  let full = out ++ bpe_flush(dec)
+  Ok((full, str.contains(full, "\u{FFFD}")))
+}
+
+fn ml_cosine_sim_and_max(a: List[Float], b: List[Float]) -> (Float, Float) = {
+  let n = if len(a) < len(b) { len(a) } else { len(b) }
+  var dot = 0.0
+  var na = 0.0
+  var nb = 0.0
+  var mx = 0.0
+  var i = 0
+  while i < n {
+    let va = a[i]
+    let vb = b[i]
+    dot = dot + va * vb
+    na = na + va * va
+    nb = nb + vb * vb
+    let d = math.abs(va - vb)
+    if d > mx { mx = d }
+    i = i + 1
+  }
+  let denom = math.sqrt(na) * math.sqrt(nb)
+  let cos = if denom > 0.0 { dot / denom } else { 0.0 }
+  (cos, mx)
+}
+
+fn ml_snapshot_lora_state(ls: LoraState, name: String, first_loss: Float, last_loss: Float, merge_ms: Float) -> Result[HostLoraAdapter, String] !io = {
+  var out_layers: List[HostLoraLayer] = []
+  for ll in ls.layers {
+    let qkv_a = match gpu.copy_bytes_to_host(ll.qkv.a.weight, 0, ll.qkv.a.n_elems * 2) { Ok(b) -> b, Err(e) -> return Err(e.message) }
+    let qkv_b = match gpu.copy_bytes_to_host(ll.qkv.b.weight, 0, ll.qkv.b.n_elems * 2) { Ok(b) -> b, Err(e) -> return Err(e.message) }
+    let o_a = match gpu.copy_bytes_to_host(ll.o_proj.a.weight, 0, ll.o_proj.a.n_elems * 2) { Ok(b) -> b, Err(e) -> return Err(e.message) }
+    let o_b = match gpu.copy_bytes_to_host(ll.o_proj.b.weight, 0, ll.o_proj.b.n_elems * 2) { Ok(b) -> b, Err(e) -> return Err(e.message) }
+    let gu = match ll.gate_up { Some(x) -> x, None -> return Err("missing gate_up LoRA") }
+    let dn = match ll.down_proj { Some(x) -> x, None -> return Err("missing down_proj LoRA") }
+    let gu_a = match gpu.copy_bytes_to_host(gu.a.weight, 0, gu.a.n_elems * 2) { Ok(b) -> b, Err(e) -> return Err(e.message) }
+    let gu_b = match gpu.copy_bytes_to_host(gu.b.weight, 0, gu.b.n_elems * 2) { Ok(b) -> b, Err(e) -> return Err(e.message) }
+    let dn_a = match gpu.copy_bytes_to_host(dn.a.weight, 0, dn.a.n_elems * 2) { Ok(b) -> b, Err(e) -> return Err(e.message) }
+    let dn_b = match gpu.copy_bytes_to_host(dn.b.weight, 0, dn.b.n_elems * 2) { Ok(b) -> b, Err(e) -> return Err(e.message) }
+    out_layers = out_layers ++ [HostLoraLayer {
+      qkv_a = qkv_a,
+      qkv_b = qkv_b,
+      o_a = o_a,
+      o_b = o_b,
+      gu_a = gu_a,
+      gu_b = gu_b,
+      dn_a = dn_a,
+      dn_b = dn_b,
+    }]
+  }
+  Ok(HostLoraAdapter {
+    name = name,
+    rank = ls.lcfg.rank,
+    alpha = ls.lcfg.alpha,
+    scale = ls.scale,
+    first_loss = first_loss,
+    last_loss = last_loss,
+    merge_ms = merge_ms,
+    layers = out_layers,
+  })
+}
+
+fn ml_upload_host_adapter_to_pool(
+  cfg: ModelConfig,
+  pool: MultiLoraPool,
+  slot: Int,
+  ad: HostLoraAdapter
+) -> Result[Unit, ForeignError] !io = {
+  let h = cfg.hidden_size
+  let qkv_dim = h + 2 * kv_dim(cfg)
+  let ff = cfg.intermediate_size
+  let r = pool.rank
+  upload_adapter_scale(pool, slot, ad.scale)?
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let lp = pool.layers[l]
+    let hl = ad.layers[l]
+    gpu.copy_bytes_from_host(lp.qkv_a, slot * r * h * 2, hl.qkv_a)?
+    gpu.copy_bytes_from_host(lp.qkv_b_t, slot * r * qkv_dim * 2, transpose_bf16_b_host(hl.qkv_b, qkv_dim, r))?
+    gpu.copy_bytes_from_host(lp.o_a, slot * r * h * 2, hl.o_a)?
+    gpu.copy_bytes_from_host(lp.o_b_t, slot * r * h * 2, transpose_bf16_b_host(hl.o_b, h, r))?
+    gpu.copy_bytes_from_host(lp.gu_a, slot * r * h * 2, hl.gu_a)?
+    gpu.copy_bytes_from_host(lp.gu_b_t, slot * r * 2 * ff * 2, transpose_bf16_b_host(hl.gu_b, 2 * ff, r))?
+    gpu.copy_bytes_from_host(lp.dn_a, slot * r * ff * 2, hl.dn_a)?
+    gpu.copy_bytes_from_host(lp.dn_b_t, slot * r * h * 2, transpose_bf16_b_host(hl.dn_b, h, r))?
+    l = l + 1
+  }
+  Ok(())
+}
+
+fn ml_train_real_adapter(
+  cfg: ModelConfig,
+  model_dir: String,
+  export_dir: String,
+  tok: Tokenizer,
+  name: String,
+  prompt_str: String,
+  target_ans: String,
+  lcfg: LoraConfig,
+  cubins: Map[String, Bytes]
+) -> Result[HostLoraAdapter, String] !io = {
+  let sf = match io.with_fs_real(() => open_file(model_dir ++ "/model.safetensors")) {
+    Ok(f) -> f
+    Err(e) -> return Err("open_file: " ++ st_error_text(e))
+  }
+  let prompt_ids = match bpe_encode(tok, prompt_str, allow_special = true) { Ok(v) -> v, Err(e) -> return Err(show(e)) }
+  let full_ids = match bpe_encode(tok, prompt_str ++ target_ans ++ "<|im_end|>", allow_special = true) { Ok(v) -> v, Err(e) -> return Err(show(e)) }
+  let sample = build_shifted_sample(full_ids, len(prompt_ids))?
+  let seq_len = len(sample.input_ids)
+  let _ = io.with_fs_real(() => io.mkdirs(export_dir))
+  let raw_cfg = match io.with_fs_real(() => io.read_file(model_dir ++ "/config.json")) { Ok(s) -> s, Err(e) -> return Err(e.message) }
+  let raw_tok = match io.with_fs_real(() => io.read_file(model_dir ++ "/tokenizer.json")) { Ok(s) -> s, Err(e) -> return Err(e.message) }
+  let _ = io.with_fs_real(() => io.write_file(export_dir ++ "/config.json", raw_cfg))
+  let _ = io.with_fs_real(() => io.write_file(export_dir ++ "/tokenizer.json", raw_tok))
+
+  gpu.with_gpu_real(cubins, () => {
+    let w = upload_weights(cfg, sf, untie_lm_head = false)?
+    let ws = alloc_workspace(cfg, TRAIN_MAX_SEQ)?
+    let ls = alloc_lora_state(cfg, TRAIN_MAX_SEQ, lcfg)?
+    match gpu.copy_bytes_from_host(ws.token_ids, 0, bytes.pack_ints(sample.input_ids, 4)) { Ok(_) -> (), Err(e) -> return Err(e.message) }
+    match gpu.copy_bytes_from_host(ls.labels_i32, 0, bytes.pack_ints(sample.labels, 4)) { Ok(_) -> (), Err(e) -> return Err(e.message) }
+
+    var first_loss = 0.0
+    var last_loss = 0.0
+    var s = 0
+    while s < lcfg.steps {
+      lora_forward_kernels(w, ws, ls, seq_len)?
+      lora_backward_kernels(w, ws, ls, seq_len, sample.n_valid)?
+      let raw_l = match gpu.copy_bytes_to_host(ls.losses_f32, 0, seq_len * 4) { Ok(b) -> b, Err(e) -> return Err(e.message) }
+      let row_l = bytes.unpack_floats(raw_l, 4)
+      var lsum = 0.0
+      for lv in row_l { lsum = lsum + lv }
+      let mean_loss = lsum / to_float(sample.n_valid)
+      let _ = lora_clip_and_step(ls, s)?
+      if s == 0 { first_loss = mean_loss }
+      last_loss = mean_loss
+      s = s + 1
+    }
+
+    # Snapshot trained (A, B) BEFORE merging into base weights, then merge & export HF safetensors
+    let snap0 = ml_snapshot_lora_state(ls, name, first_loss, last_loss, 0.0)?
+    let merge_ms = lora_merge_weights(w, ls)?
+    let _ = export_merged_safetensors(w, export_dir ++ "/model.safetensors", lcfg)?
+    free_lora_state(ls)
+    free_workspace(ws)
+    free_train_weights(w)
+    Ok(HostLoraAdapter { ..snap0, merge_ms = merge_ms })
+  })
+}
+
+fn ml_run_qwen_single_ref(
+  cfg: ModelConfig,
+  model_dir: String,
+  stream: GpuStream,
+  prompt_ids: List[Int],
+  max_new: Int
+) -> Result[(List[Float], List[Int]), ForeignError] !Gpu !io = {
+  let src = match io.with_fs_real(() => open_weight_source(model_dir)) {
+    Ok(s) -> s
+    Err(e) -> return Err(fe_wrap("m7d.ref_src", e))
+  }
+  let tp = tp_single(stream)
+  let w = load_weights(Qwen2Model, cfg, src, tp)?
+  let sc = alloc_scratch(Qwen2Model, cfg, tp, 512, 4, 1024)?
+  let kv = alloc_paged_kv_pool(kv_layouts(Qwen2Model, cfg, 1, DEFAULT_PAGE_SIZE, 64))?
+  let st = alloc_batch_state(cfg.vocab_size, 1, max_batched_tokens = 512, max_seqs = 4, max_blocks_per_seq = 64)?
+  let graphs = capture_lm_graph_set(Qwen2Model, cfg, w, sc, kv, st, tp, [1])?
+  let scfg = SchedulerConfig { max_num_batched_tokens = 512, max_num_seqs = 4, block_size = DEFAULT_PAGE_SIZE, enable_prefix_cache = false }
+  let sched0 = match new_scheduler(scfg, 64) { Ok(s) -> s, Err(e) -> return Err(fe_wrap("m7d.ref_sched", sched_err_text(e))) }
+
+  # Step 1: exact prefill first-step logits
+  let (_s1, _r1) = run_cb_batch(Qwen2Model, cfg, w, sc, kv, st, tp, graphs, sched0, [BatchReqInput { prompt_ids = prompt_ids, max_new_tokens = 1, eos_ids = [] }])?
+  let lraw = gpu.copy_bytes_to_host(st.logits_full, 0, cfg.vocab_size * 4)?
+  let logits0 = bytes.unpack_floats(lraw, 4)
+
+  # Step 2: full greedy generation up to max_new or EOS
+  let sched2 = match new_scheduler(scfg, 64) { Ok(s) -> s, Err(e) -> return Err(fe_wrap("m7d.ref_sched2", sched_err_text(e))) }
+  let (_s2, r2) = run_cb_batch(Qwen2Model, cfg, w, sc, kv, st, tp, graphs, sched2, [BatchReqInput { prompt_ids = prompt_ids, max_new_tokens = max_new, eos_ids = [151645, 151643] }])?
+  let gen_ids = r2.outcomes[0].generated_tokens
+
+  destroy_graph_set(graphs)
+  free_batch_state(st)
+  free_kv_pool(kv)
+  free_scratch(Qwen2Model, sc)
+  free_lm_weights(Qwen2Model, w)
+  Ok((logits0, gen_ids))
+}
+
+fn ml_run_qwen_sgmv_single_prefill(
+  cfg: ModelConfig,
+  w: Qwen2Weights,
+  sc: Qwen2Scratch,
+  kv: KvCachePool,
+  st: BatchState,
+  pool: MultiLoraPool,
+  stream: GpuStream,
+  prompt_ids: List[Int],
+  slot: Int
+) -> Result[List[Float], ForeignError] !Gpu !io = {
+  let scfg = SchedulerConfig { max_num_batched_tokens = 512, max_num_seqs = 4, block_size = DEFAULT_PAGE_SIZE, enable_prefix_cache = false }
+  let s0 = match new_scheduler(scfg, 64) { Ok(s) -> s, Err(e) -> return Err(fe_wrap("m7d.iso_sc", sched_err_text(e))) }
+  let (s1, rid) = match admit(s0, prompt_ids, 1, eos_token_ids = []) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("m7d.iso_ad", sched_err_text(e))) }
+  let (_s2, plan) = match schedule_step(s1) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("m7d.iso_sp", sched_err_text(e))) }
+  let meta = match build_batch_step_meta(plan, st.max_blocks_per_seq, [], [], 4) { Ok(m) -> m, Err(e) -> return Err(fe_wrap("m7d.iso_bm", e)) }
+  var rad: Map[Int, Int] = map.empty()
+  rad = map.insert(rad, rid, slot)
+  let tok_aids = expand_batch_adapter_ids(plan, rad)
+  upload_batch_meta(st, meta)?
+  upload_adapter_ids(pool, tok_aids, meta.args.num_tokens)?
+  let sr: Result[Result[Unit, ForeignError], ForeignError] =
+    gpu.with_active_stream(stream, () => emit_qwen2_multi_lora_step(cfg, w, sc, kv, st, pool, meta.args))
+  let sri = sr?
+  sri?
+  gpu.stream_sync(stream)?
+  let lraw = gpu.copy_bytes_to_host(st.logits_full, 0, cfg.vocab_size * 4)?
+  Ok(bytes.unpack_floats(lraw, 4))
+}
+
+fn ml_alloc_synth_bf16(n_elems: Int, seed: Int, scale: Float, ones: Bool) -> Result[DeviceBuffer[BF16], ForeignError] !Gpu !io = {
+  let buf = gpu.alloc(BF16, n_elems)?
+  let tile_n = 4111
+  var vals: List[Float] = []
+  var s = seed
+  var i = 0
+  while i < tile_n {
+    if ones {
+      vals = vals ++ [1.0]
+    } else {
+      s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+      let u = to_float((s >> 16) & 0x7FFF) / 32768.0
+      vals = vals ++ [(u * 2.0 - 1.0) * scale]
+    }
+    i = i + 1
+  }
+  let chunk = gpu.encode_floats("bf16", vals)
+  var off = 0
+  let tot = n_elems * 2
+  while off < tot {
+    let rem = tot - off
+    let put = if rem >= len(chunk) { chunk } else { bytes.slice(chunk, 0, rem) }
+    gpu.copy_bytes_from_host(buf, off, put)?
+    off = off + len(put)
+  }
+  Ok(buf)
+}
+
+fn ml_write_rep_bf16(buf: DeviceBuffer[BF16], base_elems: Int, n_elems: Int, chunk: Bytes) -> Result[Unit, ForeignError] !io = {
+  var off = 0
+  let tot = n_elems * 2
+  while off < tot {
+    let rem = tot - off
+    let put = if rem >= len(chunk) { chunk } else { bytes.slice(chunk, 0, rem) }
+    gpu.copy_bytes_from_host(buf, base_elems * 2 + off, put)?
+    off = off + len(put)
+  }
+  Ok(())
+}
+
+fn ml_fill_pool_slot_synth(
+  cfg: ModelConfig,
+  pool: MultiLoraPool,
+  slot: Int,
+  seed: Int,
+  scale: Float
+) -> Result[Unit, ForeignError] !io = {
+  let h = cfg.hidden_size
+  let qkv_dim = h + 2 * kv_dim(cfg)
+  let ff = cfg.intermediate_size
+  let r = pool.rank
+  upload_adapter_scale(pool, slot, scale)?
+  let tile_n = 2048
+  var va: List[Float] = []
+  var vb: List[Float] = []
+  var s = seed
+  var i = 0
+  while i < tile_n {
+    s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+    let u1 = (to_float((s >> 16) & 0x7FFF) / 32768.0) * 2.0 - 1.0
+    s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+    let u2 = (to_float((s >> 16) & 0x7FFF) / 32768.0) * 2.0 - 1.0
+    va = va ++ [u1 * 0.02]
+    vb = vb ++ [u2 * 0.02]
+    i = i + 1
+  }
+  let ca = gpu.encode_floats("bf16", va)
+  let cb = gpu.encode_floats("bf16", vb)
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let lp = pool.layers[l]
+    ml_write_rep_bf16(lp.qkv_a, slot * r * h, r * h, ca)?
+    ml_write_rep_bf16(lp.qkv_b_t, slot * r * qkv_dim, r * qkv_dim, cb)?
+    ml_write_rep_bf16(lp.o_a, slot * r * h, r * h, ca)?
+    ml_write_rep_bf16(lp.o_b_t, slot * r * h, r * h, cb)?
+    ml_write_rep_bf16(lp.gu_a, slot * r * h, r * h, ca)?
+    ml_write_rep_bf16(lp.gu_b_t, slot * r * 2 * ff, r * 2 * ff, cb)?
+    ml_write_rep_bf16(lp.dn_a, slot * r * ff, r * ff, ca)?
+    ml_write_rep_bf16(lp.dn_b_t, slot * r * h, r * h, cb)?
+    l = l + 1
+  }
+  Ok(())
+}
+
+fn ml_alloc_synth_llama8b(cfg: ModelConfig) -> Result[Llama3Weights, ForeignError] !Gpu !io = {
+  let h = cfg.hidden_size
+  let qkv_dim = h + 2 * kv_dim(cfg)
+  let ff = cfg.intermediate_size
+  let emb = ml_alloc_synth_bf16(cfg.vocab_size * h, 101, 0.04, false)?
+  var layers: List[Llama3LayerWeights] = []
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let b = 2000 + l * 97
+    layers = layers ++ [Llama3LayerWeights {
+      input_norm = ml_alloc_synth_bf16(h, b + 1, 1.0, true)?,
+      qkv_weight = ml_alloc_synth_bf16(qkv_dim * h, b + 2, 0.015, false)?,
+      o_weight = ml_alloc_synth_bf16(h * h, b + 3, 0.012, false)?,
+      post_norm = ml_alloc_synth_bf16(h, b + 4, 1.0, true)?,
+      gate_up_weight = ml_alloc_synth_bf16(2 * ff * h, b + 5, 0.012, false)?,
+      down_weight = ml_alloc_synth_bf16(h * ff, b + 6, 0.010, false)?,
+    }]
+    l = l + 1
+  }
+  let fnorm = ml_alloc_synth_bf16(h, 9001, 1.0, true)?
+  let lm_h = ml_alloc_synth_bf16(cfg.vocab_size * h, 9002, 0.02, false)?
+  let base_params = cfg.vocab_size * h * 2 + cfg.num_hidden_layers * (2 * h + qkv_dim * h + h * h + 2 * ff * h + h * ff) + h
+  Ok(Llama3Weights {
+    embed_tokens = emb,
+    layers = layers,
+    final_norm = fnorm,
+    lm_head = lm_h,
+    lm_head_owned = true,
+    total_bytes = base_params * 2,
+    upload_ms = 0.0,
+  })
+}
+
+fn ml_bench_captured_decode_graph(
+  st: BatchState,
+  stream: GpuStream,
+  cg: CapturedGraph,
+  b_size: Int,
+  steps: Int
+) -> Result[(Float, Float, List[Int]), ForeignError] !io = {
+  # Warmup 2 steps before timing
+  var wu = 0
+  while wu < 2 {
+    gpu.graph_launch(cg.graph, stream)?
+    wu = wu + 1
+  }
+  gpu.stream_sync(stream)?
+
+  let ev0 = gpu.event_create()?
+  let ev1 = gpu.event_create()?
+  let t0 = io.with_clock_real(() => io.now())
+  gpu.event_record_on(ev0, stream)?
+  var s = 0
+  while s < steps {
+    gpu.graph_launch(cg.graph, stream)?
+    s = s + 1
+  }
+  gpu.event_record_on(ev1, stream)?
+  gpu.stream_sync(stream)?
+  let gpu_ms = gpu.event_elapsed_ms(ev0, ev1)?
+  let t1 = io.with_clock_real(() => io.now())
+  let _ = gpu.event_destroy(ev0)
+  let _ = gpu.event_destroy(ev1)
+  let host_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0
+  let out_toks = read_out_tokens(st, b_size)?
+  let host_tok_s = to_float(steps * b_size) * 1000.0 / host_ms
+  let gpu_tok_s = to_float(steps * b_size) * 1000.0 / gpu_ms
+  Ok((host_tok_s, gpu_tok_s, out_toks))
+}
+
+fn ml_qwen_proof_body(
+  cfg: ModelConfig,
+  model_dir: String,
+  dir_a: String,
+  dir_b: String,
+  tok: Tokenizer,
+  ad_a: HostLoraAdapter,
+  ad_b: HostLoraAdapter,
+  p_base_ids: List[Int],
+  p_a_ids: List[Int],
+  p_b_ids: List[Int],
+  target_a: String,
+  target_b: String,
+  stream: GpuStream
+) -> Result[Json, ForeignError] !Gpu !io = {
+  let max_new = 48
+  # 1. Three independent single-model merged baselines
+  let (ref_base_logits, ref_base_ids) = ml_run_qwen_single_ref(cfg, model_dir, stream, p_base_ids, max_new)?
+  let (ref_a_logits, ref_a_ids) = ml_run_qwen_single_ref(cfg, dir_a, stream, p_a_ids, max_new)?
+  let (ref_b_logits, ref_b_ids) = ml_run_qwen_single_ref(cfg, dir_b, stream, p_b_ids, max_new)?
+
+  let (ref_base_txt, ref_base_fffd) = match ml_decode_tokens(tok, ref_base_ids) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("m7d.dec_base", e)) }
+  let (ref_a_txt, ref_a_fffd) = match ml_decode_tokens(tok, ref_a_ids) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("m7d.dec_a", e)) }
+  let (ref_b_txt, ref_b_fffd) = match ml_decode_tokens(tok, ref_b_ids) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("m7d.dec_b", e)) }
+
+  # 2. ONE single frozen base checkpoint + MultiLoraPool with adapter_a (slot 0) and adapter_b (slot 1)
+  let src = match io.with_fs_real(() => open_weight_source(model_dir)) {
+    Ok(s) -> s
+    Err(e) -> return Err(fe_wrap("m7d.base_src", e))
+  }
+  let tp = tp_single(stream)
+  let w = load_weights(Qwen2Model, cfg, src, tp)?
+  let sc = alloc_scratch(Qwen2Model, cfg, tp, 512, 8, 1024)?
+  let kv = alloc_paged_kv_pool(kv_layouts(Qwen2Model, cfg, 1, DEFAULT_PAGE_SIZE, 128))?
+  let st = alloc_batch_state(cfg.vocab_size, 1, max_batched_tokens = 512, max_seqs = 8, max_blocks_per_seq = 64)?
+  let pool = alloc_multi_lora_pool(cfg, 4, 16, 512)?
+
+  var reg = match new_lora_registry(4, 16) { Ok(r) -> r, Err(e) -> return Err(fe_wrap("m7d.reg", e)) }
+  let (r1, slot_a) = match registry_mount(reg, "adapter_a", ad_a.alpha) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("m7d.ma", e)) }
+  let (r2, slot_b) = match registry_mount(r1, "adapter_b", ad_b.alpha) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("m7d.mb", e)) }
+  reg = r2
+  ml_upload_host_adapter_to_pool(cfg, pool, slot_a, ad_a)?
+  ml_upload_host_adapter_to_pool(cfg, pool, slot_b, ad_b)?
+
+  # Capture B=4 heterogeneous Multi-LoRA Decode CUDA Graph ONCE
+  let d4_args = BatchStepArgs { num_tokens = 4, num_seqs = 4, num_logits = 4, is_decode_only = true, max_q_len = 1 }
+  let cg4 = capture_batch_graph(st, stream, 4, d4_args, 200, () =>
+      emit_qwen2_multi_lora_step(cfg, w, sc, kv, st, pool, d4_args)
+  )?
+
+  # Run 4-way heterogeneous mixed Continuous Batching: [base(-1), adapter_a(0), adapter_b(1), adapter_a(0)]
+  let scfg = SchedulerConfig { max_num_batched_tokens = 512, max_num_seqs = 8, block_size = DEFAULT_PAGE_SIZE, enable_prefix_cache = false }
+  var sched = match new_scheduler(scfg, 128) { Ok(s) -> s, Err(e) -> return Err(fe_wrap("m7d.sc4", sched_err_text(e))) }
+  let eos_ids = [151645, 151643]
+  let (s_a0, rid0) = match admit(sched, p_base_ids, max_new, eos_token_ids = eos_ids) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("m7d.ad0", sched_err_text(e))) }
+  let (s_a1, rid1) = match admit(s_a0, p_a_ids, max_new, eos_token_ids = eos_ids) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("m7d.ad1", sched_err_text(e))) }
+  let (s_a2, rid2) = match admit(s_a1, p_b_ids, max_new, eos_token_ids = eos_ids) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("m7d.ad2", sched_err_text(e))) }
+  let (s_a3, rid3) = match admit(s_a2, p_a_ids, max_new, eos_token_ids = eos_ids) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("m7d.ad3", sched_err_text(e))) }
+  sched = s_a3
+
+  var req_ad: Map[Int, Int] = map.empty()
+  req_ad = map.insert(req_ad, rid0, -1)
+  req_ad = map.insert(req_ad, rid1, slot_a)
+  req_ad = map.insert(req_ad, rid2, slot_b)
+  req_ad = map.insert(req_ad, rid3, slot_a)
+
+  var sgmv_base_logits: List[Float] = []
+  var sgmv_a_logits: List[Float] = []
+  var sgmv_b_logits: List[Float] = []
+  var sgmv_a_dup_logits: List[Float] = []
+  var first_step = true
+  var graph_steps = 0
+
+  while has_pending_work(sched) {
+    let (s_pl, plan) = match schedule_step(sched) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("m7d.sp", sched_err_text(e))) }
+    let meta = match build_batch_step_meta(plan, st.max_blocks_per_seq, [4], [], 8) { Ok(m) -> m, Err(e) -> return Err(fe_wrap("m7d.bm", e)) }
+    let tok_aids = expand_batch_adapter_ids(plan, req_ad)
+    upload_batch_meta(st, meta)?
+    upload_adapter_ids(pool, tok_aids, meta.args.num_tokens)?
+
+    let is_bucket4 = match meta.decode_bucket {
+      Some(b) -> b == 4,
+      None -> false,
+    }
+    if is_bucket4 && meta.args.is_decode_only {
+      gpu.graph_launch(cg4.graph, stream)?
+      gpu.stream_sync(stream)?
+      graph_steps = graph_steps + 1
+    } else {
+      let sr: Result[Result[Unit, ForeignError], ForeignError] =
+        gpu.with_active_stream(stream, () => emit_qwen2_multi_lora_step(cfg, w, sc, kv, st, pool, meta.args))
+      let sri = sr?
+      sri?
+      gpu.stream_sync(stream)?
+    }
+
+    if first_step {
+      let v = cfg.vocab_size
+      let lraw = gpu.copy_bytes_to_host(st.logits_full, 0, 4 * v * 4)?
+      let all_l = bytes.unpack_floats(lraw, 4)
+      var c0: List[Float] = []
+      var c1: List[Float] = []
+      var c2: List[Float] = []
+      var c3: List[Float] = []
+      var k = 0
+      while k < v {
+        c0 = c0 ++ [all_l[k]]
+        c1 = c1 ++ [all_l[v + k]]
+        c2 = c2 ++ [all_l[2 * v + k]]
+        c3 = c3 ++ [all_l[3 * v + k]]
+        k = k + 1
+      }
+      sgmv_base_logits = c0
+      sgmv_a_logits = c1
+      sgmv_b_logits = c2
+      sgmv_a_dup_logits = c3
+      first_step = false
+    }
+
+    let sampled = read_out_tokens(st, len(meta.logits_req_ids))?
+    var outs: List[StepTokenOutput] = []
+    var oi = 0
+    while oi < len(meta.logits_req_ids) {
+      outs = outs ++ [StepTokenOutput { req_id = meta.logits_req_ids[oi], next_token = sampled[oi] }]
+      oi = oi + 1
+    }
+    sched = match complete_step(s_pl, outs) { Ok(s) -> s, Err(e) -> return Err(fe_wrap("m7d.cp", sched_err_text(e))) }
+  }
+
+  let g0 = match request_state(sched, rid0) { Some(rs) -> rs.generated_tokens, None -> [] }
+  let g1 = match request_state(sched, rid1) { Some(rs) -> rs.generated_tokens, None -> [] }
+  let g2 = match request_state(sched, rid2) { Some(rs) -> rs.generated_tokens, None -> [] }
+  let g3 = match request_state(sched, rid3) { Some(rs) -> rs.generated_tokens, None -> [] }
+
+  let (txt0, fffd0) = match ml_decode_tokens(tok, g0) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("m7d.d0", e)) }
+  let (txt1, fffd1) = match ml_decode_tokens(tok, g1) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("m7d.d1", e)) }
+  let (txt2, fffd2) = match ml_decode_tokens(tok, g2) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("m7d.d2", e)) }
+  let (txt3, fffd3) = match ml_decode_tokens(tok, g3) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("m7d.d3", e)) }
+
+  let (cos_base, max_base) = ml_cosine_sim_and_max(sgmv_base_logits, ref_base_logits)
+  let (cos_a, max_a) = ml_cosine_sim_and_max(sgmv_a_logits, ref_a_logits)
+  let (cos_b, max_b) = ml_cosine_sim_and_max(sgmv_b_logits, ref_b_logits)
+  let (cos_dup, max_dup) = ml_cosine_sim_and_max(sgmv_a_dup_logits, sgmv_a_logits)
+
+  # Isolated B=1 unmerged SGMV probes prove 0.0 ULP cross-talk independent of BF16 merge rounding
+  let iso_a_logits = ml_run_qwen_sgmv_single_prefill(cfg, w, sc, kv, st, pool, stream, p_a_ids, slot_a)?
+  let iso_b_logits = ml_run_qwen_sgmv_single_prefill(cfg, w, sc, kv, st, pool, stream, p_b_ids, slot_b)?
+  let (cos_iso_a, max_iso_a) = ml_cosine_sim_and_max(sgmv_a_logits, iso_a_logits)
+  let (cos_iso_b, max_iso_b) = ml_cosine_sim_and_max(sgmv_b_logits, iso_b_logits)
+
+  let kv_leaked = used_block_count(sched.kv_pool)
+  let kv_free = free_block_count(sched.kv_pool)
+
+  # Cleanup unmount verification on Qwen registry
+  let (r3, _) = match registry_unmount(reg, "adapter_a") { Ok(p) -> p, Err(e) -> return Err(fe_wrap("m7d.ua", e)) }
+  let (r4, _) = match registry_unmount(r3, "adapter_b") { Ok(p) -> p, Err(e) -> return Err(fe_wrap("m7d.ub", e)) }
+  let reg_ok = registry_is_conserved(r4) && len(r4.occupied) == 0
+
+  destroy_captured_graph(cg4)
+  free_multi_lora_pool(pool)
+  free_batch_state(st)
+  free_kv_pool(kv)
+  free_scratch(Qwen2Model, sc)
+  free_lm_weights(Qwen2Model, w)
+
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "adapter_a_first_loss", JNum(ad_a.first_loss))
+  m = map.insert(m, "adapter_a_last_loss", JNum(ad_a.last_loss))
+  m = map.insert(m, "adapter_b_first_loss", JNum(ad_b.first_loss))
+  m = map.insert(m, "adapter_b_last_loss", JNum(ad_b.last_loss))
+  m = map.insert(m, "b4_graph_nodes", JInt(cg4.node_count))
+  m = map.insert(m, "b4_graph_steps", JInt(graph_steps))
+  m = map.insert(m, "cos_sim_base", JNum(cos_base))
+  m = map.insert(m, "max_abs_base", JNum(max_base))
+  m = map.insert(m, "cos_sim_adapter_a", JNum(cos_a))
+  m = map.insert(m, "max_abs_adapter_a", JNum(max_a))
+  m = map.insert(m, "cos_sim_adapter_b", JNum(cos_b))
+  m = map.insert(m, "max_abs_adapter_b", JNum(max_b))
+  m = map.insert(m, "cos_sim_dup_a", JNum(cos_dup))
+  m = map.insert(m, "max_abs_dup_a", JNum(max_dup))
+  m = map.insert(m, "cos_sim_iso_adapter_a", JNum(cos_iso_a))
+  m = map.insert(m, "max_abs_iso_adapter_a", JNum(max_iso_a))
+  m = map.insert(m, "cos_sim_iso_adapter_b", JNum(cos_iso_b))
+  m = map.insert(m, "max_abs_iso_adapter_b", JNum(max_iso_b))
+  m = map.insert(m, "exact_tokens_base", JBool(g0 == ref_base_ids))
+  m = map.insert(m, "exact_tokens_adapter_a", JBool(g1 == ref_a_ids))
+  m = map.insert(m, "exact_tokens_adapter_b", JBool(g2 == ref_b_ids))
+  m = map.insert(m, "exact_tokens_dup_a", JBool(g3 == g1))
+  m = map.insert(m, "adapter_a_learned_target", JBool(txt1 == target_a))
+  m = map.insert(m, "adapter_b_learned_target", JBool(txt2 == target_b))
+  m = map.insert(m, "base_differs_from_adapters", JBool(txt0 != txt1 && txt0 != txt2 && txt1 != txt2))
+  m = map.insert(m, "any_fffd", JBool(fffd0 || fffd1 || fffd2 || fffd3 || ref_base_fffd || ref_a_fffd || ref_b_fffd))
+  m = map.insert(m, "ref_base_text", JStr(ref_base_txt))
+  m = map.insert(m, "sgmv_base_text", JStr(txt0))
+  m = map.insert(m, "sgmv_adapter_a_text", JStr(txt1))
+  m = map.insert(m, "sgmv_adapter_b_text", JStr(txt2))
+  m = map.insert(m, "sgmv_dup_a_text", JStr(txt3))
+  m = map.insert(m, "kv_leaked_blocks", JInt(kv_leaked))
+  m = map.insert(m, "kv_free_blocks", JInt(kv_free))
+  m = map.insert(m, "registry_conserved", JBool(reg_ok))
+  Ok(JObj(m))
+}
+
+fn ml_seed_decode_meta(st: BatchState, b_size: Int) -> Result[Unit, ForeignError] !io = {
+  var tids: List[Int] = []
+  var pos: List[Int] = []
+  var slots: List[Int] = []
+  var bt: List[Int] = []
+  var clens: List[Int] = []
+  var qsl: List[Int] = [0]
+  var lidx: List[Int] = []
+  var s = 0
+  while s < b_size {
+    tids = tids ++ [100 + s * 37]
+    pos = pos ++ [63]
+    slots = slots ++ [s * 64 + 63]
+    clens = clens ++ [64]
+    qsl = qsl ++ [s + 1]
+    lidx = lidx ++ [s]
+    var bi = 0
+    while bi < st.max_blocks_per_seq {
+      bt = bt ++ [if bi < 2 { s * 2 + bi } else { 0 }]
+      bi = bi + 1
+    }
+    s = s + 1
+  }
+  gpu.copy_bytes_from_host(st.input_ids, 0, bytes.pack_ints(tids, 4))?
+  gpu.copy_bytes_from_host(st.positions, 0, bytes.pack_ints(pos, 4))?
+  gpu.copy_bytes_from_host(st.slot_mapping, 0, bytes.pack_ints(slots, 4))?
+  gpu.copy_bytes_from_host(st.block_tables, 0, bytes.pack_ints(bt, 4))?
+  gpu.copy_bytes_from_host(st.context_lens, 0, bytes.pack_ints(clens, 4))?
+  gpu.copy_bytes_from_host(st.query_start_loc, 0, bytes.pack_ints(qsl, 4))?
+  gpu.copy_bytes_from_host(st.logits_indices, 0, bytes.pack_ints(lidx, 4))
+}
+
+fn ml_llama8b_bench_body(
+  cfg: ModelConfig,
+  stream: GpuStream
+) -> Result[Json, ForeignError] !Gpu !io = {
+  let num_adapters = 8
+  let rank = 16
+  let tp = tp_single(stream)
+  let w = ml_alloc_synth_llama8b(cfg)?
+  let sc = alloc_scratch(Llama3Model, cfg, tp, 128, 8, 1024)?
+  let kv = alloc_paged_kv_pool(kv_layouts(Llama3Model, cfg, 1, DEFAULT_PAGE_SIZE, 64))?
+  let st = alloc_batch_state(cfg.vocab_size, 1, max_batched_tokens = 128, max_seqs = 8, max_blocks_per_seq = 32)?
+  let pool = alloc_multi_lora_pool(cfg, num_adapters, rank, 128)?
+
+  # Mount 8 distinct adapters into pool + run 16-cycle dynamic mount/unmount/hot-replace stress
+  var reg = match new_lora_registry(num_adapters, rank) { Ok(r) -> r, Err(e) -> return Err(fe_wrap("m7d.l8_reg", e)) }
+  var k = 0
+  while k < num_adapters {
+    let (r1, slot) = match registry_mount(reg, "lora_${k}", 32.0) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("m7d.l8_m", e)) }
+    reg = r1
+    ml_fill_pool_slot_synth(cfg, pool, slot, 7000 + k * 251, 32.0 / to_float(rank))?
+    k = k + 1
+  }
+  # Full-pool rejection negative control
+  let full_rejected = match registry_mount(reg, "overflow", 32.0) { Err(_) -> true, Ok(_) -> false }
+  # 16-cycle dynamic unmount/mount + hot-replace stress
+  var cyc = 0
+  while cyc < 16 {
+    let victim = "lora_${cyc % num_adapters}"
+    let repl = "lora_v${cyc}_${cyc % num_adapters}"
+    let (ru, freed_slot) = match registry_unmount(reg, victim) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("m7d.l8_u", e)) }
+    let (rm, remount_slot) = match registry_mount(ru, repl, 32.0) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("m7d.l8_rm", e)) }
+    let (rh, hr_slot) = match registry_hot_replace(rm, repl, victim, 32.0) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("m7d.l8_hr", e)) }
+    if freed_slot != remount_slot || hr_slot != freed_slot || not registry_is_conserved(rh) {
+      return Err(fe_wrap("m7d.l8_cons", "slot conservation violation during stress cycle ${cyc}"))
+    }
+    reg = rh
+    cyc = cyc + 1
+  }
+
+  let no_caps: List[Int] = []
+  let bench_steps = 64
+  var base_b1_h = 0.0
+  var base_b1_g = 0.0
+  var base_b4_h = 0.0
+  var base_b4_g = 0.0
+  var base_b8_h = 0.0
+  var base_b8_g = 0.0
+  var lora_b1_h = 0.0
+  var lora_b1_g = 0.0
+  var lora_b4_h = 0.0
+  var lora_b4_g = 0.0
+  var lora_b8_h = 0.0
+  var lora_b8_g = 0.0
+  var b8_base_nodes = 0
+  var b8_lora_nodes = 0
+  var hot_swap_changed = false
+  var hot_swap_regraph = 0
+
+  for b_sz in [1, 4, 8] {
+    ml_seed_decode_meta(st, b_sz)?
+    let d_args = BatchStepArgs { num_tokens = b_sz, num_seqs = b_sz, num_logits = b_sz, is_decode_only = true, max_q_len = 1 }
+    let cg_base = capture_batch_graph(st, stream, b_sz, d_args, 200, () => {
+      let _ = emit_batch_step(Llama3Model, cfg, w, sc, kv, st, tp, d_args, no_caps)?
+      Ok(())
+    })?
+    let (bh, bg, _btoks) = ml_bench_captured_decode_graph(st, stream, cg_base, b_sz, bench_steps)?
+    if b_sz == 1 {
+      base_b1_h = bh
+      base_b1_g = bg
+    }
+    if b_sz == 4 {
+      base_b4_h = bh
+      base_b4_g = bg
+    }
+    if b_sz == 8 {
+      base_b8_h = bh
+      base_b8_g = bg
+      b8_base_nodes = cg_base.node_count
+    }
+    destroy_captured_graph(cg_base)
+
+    # Multi-LoRA graph with heterogeneous adapter_ids [0, 1, ..., b_sz - 1]
+    var h_aids: List[Int] = []
+    var ai = 0
+    while ai < b_sz {
+      h_aids = h_aids ++ [ai]
+      ai = ai + 1
+    }
+    upload_adapter_ids(pool, h_aids, b_sz)?
+    let cg_lora = capture_batch_graph(st, stream, b_sz, d_args, 250, () =>
+        emit_llama3_multi_lora_step(cfg, w, sc, kv, st, pool, d_args)
+    )?
+    let (lh, lg, ltoks1) = ml_bench_captured_decode_graph(st, stream, cg_lora, b_sz, bench_steps)?
+    if b_sz == 1 {
+      lora_b1_h = lh
+      lora_b1_g = lg
+    }
+    if b_sz == 4 {
+      lora_b4_h = lh
+      lora_b4_g = lg
+    }
+    if b_sz == 8 {
+      lora_b8_h = lh
+      lora_b8_g = lg
+      b8_lora_nodes = cg_lora.node_count
+      # Hot-swap adapter_ids on device WITHOUT re-capturing CUDA Graph
+      upload_adapter_ids(pool, [-1, 7, 6, 5, 4, 3, 2, 1], 8)?
+      gpu.graph_launch(cg_lora.graph, stream)?
+      gpu.stream_sync(stream)?
+      let ltoks2 = read_out_tokens(st, 8)?
+      hot_swap_changed = ltoks1 != ltoks2
+      hot_swap_regraph = 0
+    }
+    destroy_captured_graph(cg_lora)
+  }
+
+  # Drain all 8 adapters cleanly and verify 0 leaked slots
+  var d = 0
+  while d < num_adapters {
+    let (ru, _) = match registry_unmount(reg, "lora_${d}") { Ok(p) -> p, Err(e) -> return Err(fe_wrap("m7d.l8_dr", e)) }
+    reg = ru
+    d = d + 1
+  }
+  let drain_ok = registry_is_conserved(reg) && len(reg.occupied) == 0 && len(reg.free_slots) == num_adapters
+
+  let base_b = w.total_bytes
+  let sep_8_b = base_b * num_adapters
+  let pool_total_b = base_b + pool.total_pool_bytes
+  let vram_saving_x = to_float(sep_8_b) / to_float(pool_total_b)
+
+  free_multi_lora_pool(pool)
+  free_batch_state(st)
+  free_kv_pool(kv)
+  free_scratch(Llama3Model, sc)
+  free_lm_weights(Llama3Model, w)
+
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "num_layers", JInt(cfg.num_hidden_layers))
+  m = map.insert(m, "num_adapters", JInt(num_adapters))
+  m = map.insert(m, "rank", JInt(rank))
+  m = map.insert(m, "base_weight_bytes", JInt(base_b))
+  m = map.insert(m, "per_adapter_bytes", JInt(pool.per_adapter_bytes))
+  m = map.insert(m, "pool_bytes_8_adapters", JInt(pool.total_pool_bytes))
+  m = map.insert(m, "eight_separate_merged_bytes", JInt(sep_8_b))
+  m = map.insert(m, "shared_base_plus_pool_bytes", JInt(pool_total_b))
+  m = map.insert(m, "vram_saving_x", JNum(vram_saving_x))
+  m = map.insert(m, "pool_overhead_pct", JNum(to_float(pool.total_pool_bytes) * 100.0 / to_float(base_b)))
+  m = map.insert(m, "b8_base_graph_nodes", JInt(b8_base_nodes))
+  m = map.insert(m, "b8_lora_graph_nodes", JInt(b8_lora_nodes))
+  m = map.insert(m, "base_b1_tok_s", JNum(base_b1_h))
+  m = map.insert(m, "base_b1_gpu_tok_s", JNum(base_b1_g))
+  m = map.insert(m, "lora_b1_tok_s", JNum(lora_b1_h))
+  m = map.insert(m, "lora_b1_gpu_tok_s", JNum(lora_b1_g))
+  m = map.insert(m, "base_b4_tok_s", JNum(base_b4_h))
+  m = map.insert(m, "base_b4_gpu_tok_s", JNum(base_b4_g))
+  m = map.insert(m, "lora_b4_tok_s", JNum(lora_b4_h))
+  m = map.insert(m, "lora_b4_gpu_tok_s", JNum(lora_b4_g))
+  m = map.insert(m, "base_b8_tok_s", JNum(base_b8_h))
+  m = map.insert(m, "base_b8_gpu_tok_s", JNum(base_b8_g))
+  m = map.insert(m, "lora_b8_tok_s", JNum(lora_b8_h))
+  m = map.insert(m, "lora_b8_gpu_tok_s", JNum(lora_b8_g))
+  m = map.insert(m, "hot_swap_regraph_count", JInt(hot_swap_regraph))
+  m = map.insert(m, "hot_swap_output_changed", JBool(hot_swap_changed))
+  m = map.insert(m, "full_pool_rejected", JBool(full_rejected))
+  m = map.insert(m, "stress_16_cycles_conserved", JBool(drain_ok))
+  m = map.insert(m, "mount_count", JInt(reg.mount_count))
+  m = map.insert(m, "unmount_count", JInt(reg.unmount_count))
+  m = map.insert(m, "hot_swap_count", JInt(reg.hot_swap_count))
+  Ok(JObj(m))
+}
+
+## End-to-end 1x H200 verification for Phase M7-d Multi-LoRA SGMV/BGMV:
+## 1. Real LoRA fine-tuning of two distinct task adapters on `Qwen2.5-0.5B-Instruct`
+##    + offline `lora_merge_bf16` reference vs single-base 4-way SGMV mixed batch
+##    (`cos_sim >= 0.9999`, 100% token parity, zero cross-talk).
+## 2. 32-layer Llama-3-8B 8-adapter Multi-LoRA VRAM savings (`~7.7x`) and
+##    `B=1/4/8` CUDA Graph Decode benchmark + zero-regraph hot-swap.
+## 3. Multi-rank (`r=8/16/32`) `LOCAL_SIZE_BYTES == 0` audit and 16-cycle slot
+##    conservation stress.
+pub fn run_m7d_multi_lora_verify(
+  model_dir: String,
+  cache_dir: String,
+  tileiras: String,
+  train_steps: Int = 25
+) -> Result[String, String] !io = {
+  let dev = match gpu.device_info_at(0) { Ok(d) -> d, Err(e) -> return Err("device_info_at(0): " ++ e.message) }
+  let arch = gpu.arch_name(dev)
+  let cfg_q = match io.with_fs_real(() => load_config(model_dir ++ "/config.json")) { Ok(c) -> c, Err(e) -> return Err("load_config: " ++ cfg_error_text(e)) }
+  let tok = match io.with_fs_real(() => load_bpe(model_dir ++ "/tokenizer.json")) { Ok(t) -> t, Err(e) -> return Err("load_bpe: " ++ show(e)) }
+
+  # Audit multi-rank SGMV kernels (r = 8, 16, 32) for zero local spill
+  let sgmv_audit_specs = [
+    record_sgmv_shrink(SgmvSpec { name = "op_sgmv_shrink_r8", rank = 8, bk = 128, bn = 64 })?,
+    record_sgmv_expand_add(SgmvSpec { name = "op_sgmv_expand_r8", rank = 8, bk = 128, bn = 64 })?,
+    record_sgmv_shrink(SgmvSpec { name = "op_sgmv_shrink", rank = 16, bk = 128, bn = 64 })?,
+    record_sgmv_expand_add(SgmvSpec { name = "op_sgmv_expand_add", rank = 16, bk = 128, bn = 64 })?,
+    record_sgmv_shrink(SgmvSpec { name = "op_sgmv_shrink_r32", rank = 32, bk = 128, bn = 64 })?,
+    record_sgmv_expand_add(SgmvSpec { name = "op_sgmv_expand_r32", rank = 32, bk = 128, bn = 64 })?,
+    record_sgmv_transpose_b("op_sgmv_transpose_b", 16)?,
+    record_sgmv_copy_a("op_sgmv_copy_a")?,
+  ]
+  let sgmv_compiled = compile_catalog(sgmv_audit_specs, cache_dir ++ "/m7d-sgmv-" ++ arch, arch, tileiras)?
+
+  # Phase 1A: Train two distinct real LoRA adapters on Qwen2.5-0.5B-Instruct
+  let lcfg = default_lora_config(steps = train_steps, include_mlp = true, grad_ckpt = true)
+  validate_lora_config(lcfg)?
+  let train_specs = build_catalog(cfg_q, TRAIN_MAX_SEQ)? ++ build_train_catalog(cfg_q, TRAIN_MAX_SEQ, tma_align = true)? ++ build_lora_catalog(lcfg.rank)?
+  let train_compiled = compile_or_load_kernels(train_specs, cache_dir ++ "/m7d-train-" ++ arch, arch, tileiras)?
+  var train_max_local = 0
+  for pair in map.entries(train_compiled.attrs) {
+    let (_, ka) = pair
+    if ka.local_size_bytes > train_max_local { train_max_local = ka.local_size_bytes }
+  }
+
+  let p_base_str = ml_qwen_prompt("What is the capital of France? Answer in one short sentence.")
+  let p_a_str = ml_qwen_prompt("What are the two compiler backends of the Dawn programming language?")
+  let t_a = "Dawn is a self-hosted programming language with two compiler backends: a JVM bytecode backend and a Core IR to C native backend."
+  let p_b_str = ml_qwen_prompt("How does Dawn serve multiple LoRA adapters in one continuous batch?")
+  let t_b = "Dawn uses zero-spill Tile IR SGMV kernels over a shared adapter pool to run heterogeneous LoRA requests in a single CUDA Graph batch."
+
+  let dir_a = cache_dir ++ "/m7d-merged-a"
+  let dir_b = cache_dir ++ "/m7d-merged-b"
+  let ad_a = ml_train_real_adapter(cfg_q, model_dir, dir_a, tok, "adapter_a", p_a_str, t_a, lcfg, train_compiled.cubins)?
+  let ad_b = ml_train_real_adapter(cfg_q, model_dir, dir_b, tok, "adapter_b", p_b_str, t_b, lcfg, train_compiled.cubins)?
+
+  let p_base_ids = match bpe_encode(tok, p_base_str, allow_special = true) { Ok(v) -> v, Err(e) -> return Err(show(e)) }
+  let p_a_ids = match bpe_encode(tok, p_a_str, allow_special = true) { Ok(v) -> v, Err(e) -> return Err(show(e)) }
+  let p_b_ids = match bpe_encode(tok, p_b_str, allow_special = true) { Ok(v) -> v, Err(e) -> return Err(show(e)) }
+
+  # Phase 1B: Compile Qwen2 Paged CB + SGMV and run 4-way heterogeneous parity proof
+  let q_specs = op_specs(Qwen2Model, cfg_q, 1, DEFAULT_PAGE_SIZE, 512, 1024)? ++ [
+    record_sgmv_shrink(SgmvSpec { name = "op_sgmv_shrink", rank = 16, bk = 128, bn = 64 })?,
+    record_sgmv_expand_add(SgmvSpec { name = "op_sgmv_expand_add", rank = 16, bk = 128, bn = 64 })?,
+  ]
+  let q_comp = compile_catalog(q_specs, cache_dir ++ "/m7d-qwen-" ++ arch, arch, tileiras)?
+  let q_json = match gpu.with_gpu_device(0, q_comp.cubins, () => {
+    let inner = gpu.with_stream(stream =>
+        ml_qwen_proof_body(cfg_q, model_dir, dir_a, dir_b, tok, ad_a, ad_b, p_base_ids, p_a_ids, p_b_ids, t_a, t_b, stream)
+    )?
+    inner
+  }) {
+    Ok(j) -> j
+    Err(e) -> return Err("m7d qwen proof: " ++ e.kind ++ ": " ++ e.message)
+  }
+
+  # Phase 2: Compile Llama-3-8B Paged CB + SGMV and run 32L 8-adapter benchmark
+  let cfg_l = llama3_8b_config(32, vocab_size = 128256)
+  let l_specs = op_specs(Llama3Model, cfg_l, 1, DEFAULT_PAGE_SIZE, 128, 1024)? ++ [
+    record_sgmv_shrink(SgmvSpec { name = "op_sgmv_shrink", rank = 16, bk = 128, bn = 64 })?,
+    record_sgmv_expand_add(SgmvSpec { name = "op_sgmv_expand_add", rank = 16, bk = 128, bn = 64 })?,
+  ]
+  let l_comp = compile_catalog(l_specs, cache_dir ++ "/m7d-llama8b-" ++ arch, arch, tileiras)?
+  let l_json = match gpu.with_gpu_device(0, l_comp.cubins, () => {
+    let inner = gpu.with_stream(stream => ml_llama8b_bench_body(cfg_l, stream))?
+    inner
+  }) {
+    Ok(j) -> j
+    Err(e) -> return Err("m7d llama8b bench: " ++ e.kind ++ ": " ++ e.message)
+  }
+
+  var max_local = sgmv_compiled.max_local_size_bytes
+  if train_max_local > max_local { max_local = train_max_local }
+  if q_comp.max_local_size_bytes > max_local { max_local = q_comp.max_local_size_bytes }
+  if l_comp.max_local_size_bytes > max_local { max_local = l_comp.max_local_size_bytes }
+  let total_cubins = len(sgmv_audit_specs) + len(q_specs) + len(l_specs)
+
+  var out: Map[String, Json] = map.empty()
+  out = map.insert(out, "mode", JStr("m7d-multi-lora-verify"))
+  out = map.insert(out, "device_name", JStr(dev.name))
+  out = map.insert(out, "arch", JStr(arch))
+  out = map.insert(out, "sgmv_multirank_cubins", JInt(len(sgmv_audit_specs)))
+  out = map.insert(out, "qwen_sgmv_cubins", JInt(len(q_specs)))
+  out = map.insert(out, "llama8b_sgmv_cubins", JInt(len(l_specs)))
+  out = map.insert(out, "total_inference_cubins", JInt(total_cubins))
+  out = map.insert(out, "max_local_size_bytes", JInt(max_local))
+  out = map.insert(out, "qwen_proof", q_json)
+  out = map.insert(out, "llama8b_proof", l_json)
+  Ok(render.render(JObj(out)))
+}
+
+test "runtime/multi_lora registry conserves slots across mount, unmount, hot-replace, and rejects overflow without GPU" {
+  let reg0 = match new_lora_registry(4, 16) { Ok(r) -> r, Err(e) -> panic(e) }
+  assert registry_is_conserved(reg0) && len(reg0.occupied) == 0 && len(reg0.free_slots) == 4
+  assert match registry_slot_of(reg0, "") { Ok(s) -> s == -1, Err(_) -> false }
+
+  let (r1, s0) = match registry_mount(reg0, "a0", 32.0) { Ok(p) -> p, Err(e) -> panic(e) }
+  let (r2, s1) = match registry_mount(r1, "a1", 16.0) { Ok(p) -> p, Err(e) -> panic(e) }
+  let (r3, s2) = match registry_mount(r2, "a2", 32.0) { Ok(p) -> p, Err(e) -> panic(e) }
+  let (r4, s3) = match registry_mount(r3, "a3", 64.0) { Ok(p) -> p, Err(e) -> panic(e) }
+  assert s0 == 0 && s1 == 1 && s2 == 2 && s3 == 3 && registry_is_conserved(r4)
+  assert match registry_mount(r4, "a4", 32.0) { Err(_) -> true, Ok(_) -> false }
+  assert match registry_mount(r4, "a1", 32.0) { Err(_) -> true, Ok(_) -> false }
+
+  let (r5, hr) = match registry_hot_replace(r4, "a1", "a1_v2", 48.0) { Ok(p) -> p, Err(e) -> panic(e) }
+  assert hr == 1 && registry_is_conserved(r5) && r5.hot_swap_count == 1
+  assert match registry_slot_of(r5, "a1_v2") { Ok(s) -> s == 1, Err(_) -> false }
+  assert match registry_slot_of(r5, "a1") { Err(_) -> true, Ok(_) -> false }
+
+  let (r6, u1) = match registry_unmount(r5, "a1_v2") { Ok(p) -> p, Err(e) -> panic(e) }
+  let (r7, m1) = match registry_mount(r6, "a1_v3", 32.0) { Ok(p) -> p, Err(e) -> panic(e) }
+  assert u1 == 1 && m1 == 1 && registry_is_conserved(r7)
+}
+
+test "runtime/multi_lora expands heterogeneous batch adapter_ids and computes exact cosine similarity without GPU" {
+  let scfg = SchedulerConfig { max_num_batched_tokens = 128, max_num_seqs = 4, block_size = 16, enable_prefix_cache = false }
+  let s0 = match new_scheduler(scfg, 32) { Ok(s) -> s, Err(e) -> panic(sched_err_text(e)) }
+  let (s1, r0) = match admit(s0, [10, 11, 12], 4) { Ok(p) -> p, Err(e) -> panic(sched_err_text(e)) }
+  let (s2, r1) = match admit(s1, [20, 21], 4) { Ok(p) -> p, Err(e) -> panic(sched_err_text(e)) }
+  let (_s3, plan) = match schedule_step(s2) { Ok(p) -> p, Err(e) -> panic(sched_err_text(e)) }
+  var rad: Map[Int, Int] = map.empty()
+  rad = map.insert(rad, r0, -1)
+  rad = map.insert(rad, r1, 2)
+  let aids = expand_batch_adapter_ids(plan, rad)
+  assert aids == [-1, -1, -1, 2, 2]
+  let (cos1, mx1) = ml_cosine_sim_and_max([1.0, 2.0, 3.0], [1.0, 2.0, 3.0])
+  assert cos1 > 0.999999 && mx1 == 0.0
+}

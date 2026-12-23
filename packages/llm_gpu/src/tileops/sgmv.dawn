@@ -1,0 +1,262 @@
+# Parameterized Multi-LoRA SGMV / BGMV Tile IR kernel factory (S-LoRA / Punica
+# paradigm) for heterogeneous multi-adapter Continuous Batching inference in
+# `packages/llm_gpu`.
+#
+# Why two coalesced pool-indexed kernels with device-side `adapter_ids`:
+#   - Every token row `row in [0, T)` carries an `I32` slot index in the device
+#     buffer `adapter_ids[row]` (`< 0` denotes a pure base-model request with
+#     zero adapter traffic; `>= 0` selects slot `aid` in the shared GPU Adapter
+#     Pool).
+#   - `op_sgmv_shrink` computes `tmp[row, ri] = (x[row] . A_aid[ri]) * scale_aid`
+#     into a tiny L2-resident `[T, r]` FP32 buffer across dynamic `K` (`% bk == 0`).
+#   - `op_sgmv_expand_add` reads transposed `B_aid^T [r, N]` with 100% unit-stride
+#     coalesced 128-byte loads and accumulates `y[row, n] += sum_ri tmp[row, ri] * B_aid^T[ri, n]`
+#     in-place on the base linear projection output `y [T, N]`.
+#   - Storing `adapter_ids` and `adapter_scales` in device memory enables full
+#     CUDA Graph capture and instant adapter hot-swapping across decode steps
+#     with zero graph re-capture and `LOCAL_SIZE_BYTES == 0` across `r = 8/16/32`.
+
+use std/int/i32.{I32}
+use std/narrow.{BF16, F32, f32}
+use tileir/bytecode
+use tileir/dev.{
+  Tile,
+  add_i,
+  block_id,
+  broadcast,
+  coord,
+  d_if,
+  d_range,
+  div_i,
+  fma,
+  full,
+  gather,
+  ge_i,
+  i_const,
+  idx_as_tile,
+  idx_const,
+  idx_of,
+  lt_i,
+  mul_i,
+  reduce_sum,
+  reshape,
+  scalar,
+  scatter,
+  tile_at,
+  to,
+}
+use tileir/prog.{In, Shared, Scalar, Whole, kernel_builder, with_arg, record_entry}
+use tileops/registry.{OpSpec, op_cache_key}
+
+## Static kernel specification for `record_sgmv_shrink` and `record_sgmv_expand_add`.
+pub type SgmvSpec = {
+  name: String,
+  rank: Int,
+  bk: Int,
+  bn: Int,
+} derive Show
+
+## Validate `spec` fail-closed before recording SGMV Tile IR kernels.
+pub fn validate_sgmv_spec(spec: SgmvSpec) -> Result[Unit, String] = {
+  if spec.name == "" {
+    return Err("SgmvSpec.name must not be empty")
+  }
+  if spec.rank != 8 && spec.rank != 16 && spec.rank != 32 {
+    return Err("SgmvSpec.rank (${spec.rank}) must be 8, 16, or 32")
+  }
+  if spec.bk != 64 && spec.bk != 128 {
+    return Err("SgmvSpec.bk (${spec.bk}) must be 64 or 128")
+  }
+  if spec.bn != 32 && spec.bn != 64 && spec.bn != 128 {
+    return Err("SgmvSpec.bn (${spec.bn}) must be 32, 64, or 128")
+  }
+  Ok(())
+}
+
+## Record heterogeneous Multi-LoRA shrink kernel (`tmp[row, ri] = (x[row] . A_aid[ri]) * scale_aid`).
+## Rows with `adapter_ids[row] < 0` exit immediately with zero adapter memory traffic.
+## Launch with `gx = T`, `gy = rank`.
+pub fn record_sgmv_shrink(spec: SgmvSpec) -> Result[OpSpec, String] = {
+  validate_sgmv_spec(spec)?
+  let r = spec.rank
+  let bk = spec.bk
+  let (prog, _e) = with_arg(kernel_builder(spec.name), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "pool_a", In(BF16, Whole), (_kb2, pool_a) =>
+          with_arg(_kb2, "adapter_ids", In(I32, Whole), (_kb3, adapter_ids) =>
+              with_arg(_kb3, "adapter_scales", In(F32, Whole), (_kb4, adapter_scales) =>
+                  with_arg(_kb4, "tmp", Shared(F32), (_kb5, tmp) =>
+                      with_arg(_kb5, "k_sc", Scalar(I32), (_kb6, k_sc) =>
+                          record_entry(_kb6, () => {
+                            let z = idx_const(0)
+                            let row = block_id(0)
+                            let ri = block_id(1)
+                            let aid = reshape(gather(adapter_ids, coord(row, [1], 0, 1)), [])
+                            d_if(
+                              ge_i(aid, i_const(0)),
+                              () => {
+                                let k_t = scalar(k_sc)
+                                let k_tiles = idx_of(div_i(k_t, i_const(bk)))
+                                let scale = reshape(gather(adapter_scales, coord(idx_of(aid), [1], 0, 1)), [])
+                                let x_base = broadcast(mul_i(idx_as_tile(row), k_t), [bk])
+                                let a_row = add_i(mul_i(aid, i_const(r)), idx_as_tile(ri))
+                                let a_base = broadcast(mul_i(a_row, k_t), [bk])
+
+                                var acc: Tile[F32] = full([bk], f32(0.0))
+                                for kb in d_range(z, k_tiles) {
+                                  let kc = coord(tile_at(kb, bk), [bk], 0, 1)
+                                  let xv = gather(x, add_i(x_base, kc)).to(F32)
+                                  let av = gather(pool_a, add_i(a_base, kc)).to(F32)
+                                  acc = fma(xv, av, acc)
+                                }
+                                let dot = reduce_sum(acc, dim = 0) * scale
+                                let out_idx = add_i(mul_i(idx_as_tile(row), i_const(r)), idx_as_tile(ri))
+                                scatter(tmp, broadcast(out_idx, [1]), reshape(dot, [1]))
+                              },
+                              () => { () }
+                            )
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = spec.name, prog = prog })
+}
+
+## Record heterogeneous Multi-LoRA expand-and-add kernel (`y[row] += tmp[row] @ B_aid^T`).
+## Reads transposed `pool_b_t [max_adapters, rank, N]` with coalesced unit-stride
+## loads and skips rows with `adapter_ids[row] < 0` without touching `y[row]`.
+## Launch with `gx = ceil(N / bn)`, `gy = T`.
+pub fn record_sgmv_expand_add(spec: SgmvSpec) -> Result[OpSpec, String] = {
+  validate_sgmv_spec(spec)?
+  let r = spec.rank
+  let bn = spec.bn
+  let (prog, _e) = with_arg(kernel_builder(spec.name), "tmp", In(F32, Whole), (_kb1, tmp) =>
+      with_arg(_kb1, "pool_b_t", In(BF16, Whole), (_kb2, pool_b_t) =>
+          with_arg(_kb2, "adapter_ids", In(I32, Whole), (_kb3, adapter_ids) =>
+              with_arg(_kb3, "y", Shared(BF16), (_kb4, y) =>
+                  with_arg(_kb4, "n_sc", Scalar(I32), (_kb5, n_sc) =>
+                      record_entry(_kb5, () => {
+                        let z = idx_const(0)
+                        let n_blk = block_id(0)
+                        let row = block_id(1)
+                        let aid = reshape(gather(adapter_ids, coord(row, [1], 0, 1)), [])
+                        d_if(
+                          ge_i(aid, i_const(0)),
+                          () => {
+                            let n_t = scalar(n_sc)
+                            let cols = coord(tile_at(n_blk, bn), [bn], 0, 1)
+                            let valid = lt_i(cols, broadcast(n_t, [bn]))
+                            let y_base = broadcast(mul_i(idx_as_tile(row), n_t), [bn])
+                            let y_idx = add_i(y_base, cols)
+                            var acc: Tile[F32] = gather(y, y_idx, mask = Some(valid)).to(F32)
+
+                            let tmp_row = mul_i(idx_as_tile(row), i_const(r))
+                            let b_adapter_base = mul_i(aid, mul_i(i_const(r), n_t))
+                            for ri in d_range(z, idx_const(r)) {
+                              let ri_t = idx_as_tile(ri)
+                              let tv = reshape(gather(tmp, broadcast(add_i(tmp_row, ri_t), [1])), [])
+                              let b_row_off = broadcast(add_i(b_adapter_base, mul_i(ri_t, n_t)), [bn])
+                              let bv = gather(pool_b_t, add_i(b_row_off, cols), mask = Some(valid))
+                                .to(F32)
+                              acc = fma(bv, broadcast(tv, [bn]), acc)
+                            }
+                            scatter(y, y_idx, acc.to(BF16), mask = Some(valid))
+                          },
+                          () => { () }
+                        )
+                      })
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = spec.name, prog = prog })
+}
+
+## Record GPU-side transpose kernel converting trained LoRA `B [N, rank]` BF16
+## into pool slot `pool_b_t[slot, rank, N]` BF16 with zero host copy.
+## Launch with `gx = ceil(N / 64)`, `gy = rank`.
+pub fn record_sgmv_transpose_b(name: String, rank: Int) -> Result[OpSpec, String] = {
+  if name == "" || (rank != 8 && rank != 16 && rank != 32) {
+    return Err("record_sgmv_transpose_b: invalid name or rank ${rank}")
+  }
+  let bn = 64
+  let (prog, _e) = with_arg(kernel_builder(name), "src_b", In(BF16, Whole), (_kb1, src_b) =>
+      with_arg(_kb1, "pool_b_t", Shared(BF16), (_kb2, pool_b_t) =>
+          with_arg(_kb2, "slot_sc", Scalar(I32), (_kb3, slot_sc) =>
+              with_arg(_kb3, "n_sc", Scalar(I32), (_kb4, n_sc) =>
+                  record_entry(_kb4, () => {
+                    let n_blk = block_id(0)
+                    let ri = block_id(1)
+                    let n_t = scalar(n_sc)
+                    let slot_t = scalar(slot_sc)
+                    let ri_t = idx_as_tile(ri)
+                    let cols = coord(tile_at(n_blk, bn), [bn], 0, 1)
+                    let valid = lt_i(cols, broadcast(n_t, [bn]))
+                    let src_idx = add_i(mul_i(cols, broadcast(i_const(rank), [bn])), broadcast(ri_t, [bn]))
+                    let v = gather(src_b, src_idx, mask = Some(valid))
+                    let dst_base = add_i(mul_i(slot_t, mul_i(i_const(rank), n_t)), mul_i(ri_t, n_t))
+                    scatter(pool_b_t, add_i(broadcast(dst_base, [bn]), cols), v, mask = Some(valid))
+                  })
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record GPU-side contiguous copy kernel loading trained LoRA `A [rank * K]`
+## BF16 into pool slot `pool_a[slot, rank * K]` with zero host copy.
+## Launch with `gx = ceil(n_elems / 128)`.
+pub fn record_sgmv_copy_a(name: String) -> Result[OpSpec, String] = {
+  if name == "" {
+    return Err("record_sgmv_copy_a: name must not be empty")
+  }
+  let tw = 128
+  let (prog, _e) = with_arg(kernel_builder(name), "src_a", In(BF16, Whole), (_kb1, src_a) =>
+      with_arg(_kb1, "pool_a", Shared(BF16), (_kb2, pool_a) =>
+          with_arg(_kb2, "slot_sc", Scalar(I32), (_kb3, slot_sc) =>
+              with_arg(_kb3, "n_sc", Scalar(I32), (_kb4, n_sc) =>
+                  record_entry(_kb4, () => {
+                    let blk = block_id(0)
+                    let n_t = scalar(n_sc)
+                    let slot_t = scalar(slot_sc)
+                    let idx = coord(tile_at(blk, tw), [tw], 0, 1)
+                    let valid = lt_i(idx, broadcast(n_t, [tw]))
+                    let v = gather(src_a, idx, mask = Some(valid))
+                    let dst_base = broadcast(mul_i(slot_t, n_t), [tw])
+                    scatter(pool_a, add_i(dst_base, idx), v, mask = Some(valid))
+                  })
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+test "tileops/sgmv validates specs and records deterministic Tile IR across ranks 8, 16, and 32 without GPU" {
+  assert match validate_sgmv_spec(SgmvSpec { name = "", rank = 16, bk = 128, bn = 64 }) { Err(_) -> true, Ok(_) -> false }
+  assert match validate_sgmv_spec(SgmvSpec { name = "x", rank = 12, bk = 128, bn = 64 }) { Err(_) -> true, Ok(_) -> false }
+  assert match validate_sgmv_spec(SgmvSpec { name = "x", rank = 16, bk = 32, bn = 64 }) { Err(_) -> true, Ok(_) -> false }
+  for r in [8, 16, 32] {
+    let sh = match record_sgmv_shrink(SgmvSpec { name = "op_sgmv_shrink_r${r}", rank = r, bk = 128, bn = 64 }) {
+      Ok(s) -> s
+      Err(e) -> panic(e)
+    }
+    let ex = match record_sgmv_expand_add(SgmvSpec { name = "op_sgmv_expand_r${r}", rank = r, bk = 128, bn = 64 }) {
+      Ok(s) -> s
+      Err(e) -> panic(e)
+    }
+    let tr = match record_sgmv_transpose_b("op_sgmv_tb_r${r}", r) {
+      Ok(s) -> s
+      Err(e) -> panic(e)
+    }
+    assert len(bytecode.encode(sh.prog)) > 64 && len(op_cache_key(sh, "sm_90")) == 64
+    assert len(bytecode.encode(ex.prog)) > 64 && len(op_cache_key(ex, "sm_90")) == 64
+    assert len(bytecode.encode(tr.prog)) > 64 && len(op_cache_key(tr, "sm_90")) == 64
+  }
+  let cp = match record_sgmv_copy_a("op_sgmv_copy_a") { Ok(s) -> s, Err(e) -> panic(e) }
+  assert len(bytecode.encode(cp.prog)) > 64 && len(op_cache_key(cp, "sm_90")) == 64
+}
