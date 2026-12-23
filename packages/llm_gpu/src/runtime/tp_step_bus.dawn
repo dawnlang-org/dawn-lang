@@ -1,0 +1,548 @@
+# Persistent low-latency TCP step broadcast bus (`TpStepBus`) for SPMD
+# multi-GPU Continuous Batching serving (`TP = 2 / 4 / 8`).
+#
+# Why a persistent binary TCP bus between Rank 0 and worker Ranks 1..W-1
+# instead of NCCL broadcasting host step metadata:
+#   - Rank 0 owns the OpenAI HTTP/SSE reactor, `/metrics`, and `llm/scheduler`
+#     (`KvPool` + `RadixTree`), parking at 0% CPU when idle.
+#   - Worker ranks (`1..W-1`) sleep cleanly in kernel `read_exact` on their
+#     persistent TCP socket (0% CPU, zero GPU spin, zero NCCL watchdog timeout)
+#     until Rank 0 broadcasts a fixed-layout binary `StepCmd` (~4-10 KiB,
+#     < 30 us over loopback) immediately before launching the lockstep captured
+#     CUDA Graph (with 122 NCCL collectives on 60-layer Gemma-4-31B-it).
+#   - Clean shutdown sends `STEP_CMD_SHUTDOWN`, and unexpected Rank 0 exit
+#     closes the TCP socket so workers observe clean EOF and exit cleanly with
+#     zero orphan GPU processes.
+
+use std/bytes
+use std/net.{
+  TcpListener,
+  TcpStream,
+  Net,
+  Timer,
+  Fiber,
+  net_tcp_local_port,
+  net_tcp_accept,
+  net_tcp_connect,
+  net_close_stream,
+  write_all,
+  read_exact,
+  with_tcp_listener,
+  with_timeout,
+  with_reactor,
+  fiber_spawn,
+  fiber_join,
+  sleep_ms,
+}
+use tileops/args.{fe_wrap}
+use runtime/state.{BatchStepArgs, BatchStepMeta}
+
+## Wire magic identifying `TpStepBus` handshake and command frames (`"DWSB"`).
+pub const STEP_BUS_MAGIC: Int = 0x44575342
+
+## Wire protocol version for `TpStepBus`.
+pub const STEP_BUS_VERSION: Int = 1
+
+## Command opcode: execute one bucketed Decode or Mixed CUDA Graph step in lockstep.
+pub const STEP_CMD_RUN: Int = 1
+
+## Command opcode: terminate worker loop gracefully and release GPU/NCCL resources.
+pub const STEP_CMD_SHUTDOWN: Int = 2
+
+const HELLO_BYTES: Int = 16
+const HEADER_INTS: Int = 10
+const LENGTHS_INTS: Int = 7
+
+## Decoded lockstep command transmitted from Rank 0 to worker Ranks `1..W-1`.
+pub type StepCmd =
+  | StepCmdRun(meta: BatchStepMeta)
+  | StepCmdShutdown
+
+## Server-side handle held by Rank 0 with persistent TCP streams to all workers.
+pub type TpStepBusServer = {
+  world_size: Int,
+  peers: List[TcpStream],
+}
+
+## Client-side handle held by each worker Rank `1..W-1`.
+pub type TpStepBusClient = {
+  world_size: Int,
+  rank: Int,
+  conn: TcpStream,
+}
+
+fn opt_bucket_to_int(opt: Option[Int]) -> Int = match opt {
+  Some(v) -> v
+  None -> -1
+}
+
+fn int_to_opt_bucket(v: Int) -> Option[Int] =
+  if v >= 0 { Some(v) } else { None }
+
+## Serialize a `StepCmd` into a little-endian binary payload (without outer length prefix).
+pub fn encode_step_cmd(cmd: StepCmd) -> Bytes =
+  match cmd {
+    StepCmdShutdown ->
+      bytes.pack_ints([STEP_BUS_MAGIC, STEP_BUS_VERSION, STEP_CMD_SHUTDOWN, -1, -1, 0, 0, 0, 0, 0], 4)
+    StepCmdRun(meta) -> {
+      let hdr = bytes.pack_ints([
+        STEP_BUS_MAGIC,
+        STEP_BUS_VERSION,
+        STEP_CMD_RUN,
+        opt_bucket_to_int(meta.decode_bucket),
+        opt_bucket_to_int(meta.mixed_bucket),
+        meta.args.num_tokens,
+        meta.args.num_seqs,
+        meta.args.num_logits,
+        if meta.args.is_decode_only { 1 } else { 0 },
+        meta.args.max_q_len,
+      ], 4)
+      let lens = bytes.pack_ints([
+        len(meta.input_ids),
+        len(meta.positions),
+        len(meta.slot_mapping),
+        len(meta.block_tables),
+        len(meta.context_lens),
+        len(meta.query_start_loc),
+        len(meta.logits_indices),
+      ], 4)
+      var b = bytes.buf()
+      b = bytes.put_bytes(b, hdr)
+      b = bytes.put_bytes(b, lens)
+      b = bytes.put_bytes(b, bytes.pack_ints(meta.input_ids, 4))
+      b = bytes.put_bytes(b, bytes.pack_ints(meta.positions, 4))
+      b = bytes.put_bytes(b, bytes.pack_ints(meta.slot_mapping, 4))
+      b = bytes.put_bytes(b, bytes.pack_ints(meta.block_tables, 4))
+      b = bytes.put_bytes(b, bytes.pack_ints(meta.context_lens, 4))
+      b = bytes.put_bytes(b, bytes.pack_ints(meta.query_start_loc, 4))
+      if len(meta.logits_indices) > 0 {
+        b = bytes.put_bytes(b, bytes.pack_ints(meta.logits_indices, 4))
+      }
+      bytes.freeze(b)
+    }
+  }
+
+fn slice_int_list(xs: List[Int], off: Int, count: Int) -> List[Int] = {
+  var out: List[Int] = []
+  var i = 0
+  while i < count {
+    out = out ++ [xs[off + i]]
+    i = i + 1
+  }
+  out
+}
+
+## Deserialize a binary `StepCmd` payload back into `StepCmdRun` or `StepCmdShutdown`.
+pub fn decode_step_cmd(raw: Bytes) -> Result[StepCmd, String] = {
+  if len(raw) < HEADER_INTS * 4 || (len(raw) % 4) != 0 {
+    return Err("step_cmd truncated or misaligned: ${len(raw)} bytes")
+  }
+  let vals = bytes.unpack_ints(raw, 4, true)
+  if vals[0] != STEP_BUS_MAGIC {
+    return Err("step_cmd magic mismatch")
+  }
+  if vals[1] != STEP_BUS_VERSION {
+    return Err("step_cmd version mismatch: ${vals[1]}")
+  }
+  let kind = vals[2]
+  if kind == STEP_CMD_SHUTDOWN {
+    return Ok(StepCmdShutdown)
+  }
+  if kind != STEP_CMD_RUN {
+    return Err("step_cmd unknown opcode ${kind}")
+  }
+  let min_ints = HEADER_INTS + LENGTHS_INTS
+  if len(vals) < min_ints {
+    return Err("step_cmd missing array length table")
+  }
+  let n_in = vals[10]
+  let n_pos = vals[11]
+  let n_slot = vals[12]
+  let n_bt = vals[13]
+  let n_ctx = vals[14]
+  let n_qloc = vals[15]
+  let n_lidx = vals[16]
+  if n_in < 0 || n_pos < 0 || n_slot < 0 || n_bt < 0 || n_ctx < 0 || n_qloc < 0 || n_lidx < 0 {
+    return Err("step_cmd negative array length")
+  }
+  let expect_ints = min_ints + n_in + n_pos + n_slot + n_bt + n_ctx + n_qloc + n_lidx
+  if len(vals) != expect_ints {
+    return Err("step_cmd length mismatch: got ${len(vals)} ints, expected ${expect_ints}")
+  }
+  var off = min_ints
+  let input_ids = slice_int_list(vals, off, n_in)
+  off = off + n_in
+  let positions = slice_int_list(vals, off, n_pos)
+  off = off + n_pos
+  let slot_mapping = slice_int_list(vals, off, n_slot)
+  off = off + n_slot
+  let block_tables = slice_int_list(vals, off, n_bt)
+  off = off + n_bt
+  let context_lens = slice_int_list(vals, off, n_ctx)
+  off = off + n_ctx
+  let query_start_loc = slice_int_list(vals, off, n_qloc)
+  off = off + n_qloc
+  let logits_indices = slice_int_list(vals, off, n_lidx)
+
+  Ok(StepCmdRun(BatchStepMeta {
+    args = BatchStepArgs {
+      num_tokens = vals[5],
+      num_seqs = vals[6],
+      num_logits = vals[7],
+      is_decode_only = vals[8] != 0,
+      max_q_len = vals[9],
+    },
+    decode_bucket = int_to_opt_bucket(vals[3]),
+    mixed_bucket = int_to_opt_bucket(vals[4]),
+    input_ids = input_ids,
+    positions = positions,
+    slot_mapping = slot_mapping,
+    block_tables = block_tables,
+    context_lens = context_lens,
+    query_start_loc = query_start_loc,
+    logits_indices = logits_indices,
+    logits_req_ids = [],
+    cow_copies = [],
+  }))
+}
+
+fn contains_rank(xs: List[Int], target: Int) -> Bool = {
+  for x in xs {
+    if x == target { return true }
+  }
+  false
+}
+
+fn close_stream_list(xs: List[TcpStream]) -> Unit !Net = {
+  for s in xs {
+    net_close_stream(s)
+  }
+}
+
+fn accept_peers_on_listener(
+  listener: TcpListener,
+  world_size: Int
+) -> Result[List[TcpStream], String] !Net = {
+  let need = world_size - 1
+  var seen: List[Int] = []
+  var peers: List[TcpStream] = []
+  while len(peers) < need {
+    let s = match net_tcp_accept(listener) {
+      Ok(st) -> st
+      Err(e) -> {
+        close_stream_list(peers)
+        return Err("tp_step_bus accept failed: ${e.kind}: ${e.message}")
+      }
+    }
+    match read_exact(s, HELLO_BYTES) {
+      Err(_) -> { net_close_stream(s) }
+      Ok(raw) -> {
+        let hs = bytes.unpack_ints(raw, 4, true)
+        let ok = hs[0] == STEP_BUS_MAGIC && hs[1] == STEP_BUS_VERSION && hs[2] == world_size &&
+          hs[3] >= 1 && hs[3] < world_size && not contains_rank(seen, hs[3])
+        if ok {
+          seen = seen ++ [hs[3]]
+          peers = peers ++ [s]
+        } else {
+          let _ = write_all(s, bytes.pack_ints([STEP_BUS_MAGIC, STEP_BUS_VERSION, 1, hs[3]], 4))
+          net_close_stream(s)
+        }
+      }
+    }
+  }
+  let ack = bytes.pack_ints([STEP_BUS_MAGIC, STEP_BUS_VERSION, 0, world_size], 4)
+  for p in peers {
+    match write_all(p, ack) {
+      Ok(_) -> ()
+      Err(e) -> {
+        close_stream_list(peers)
+        return Err("tp_step_bus ack failed: ${e.kind}: ${e.message}")
+      }
+    }
+  }
+  Ok(peers)
+}
+
+## Accept all `world_size - 1` persistent worker connections on an already-bound `listener`.
+pub fn tp_step_bus_accept_on_listener(
+  listener: TcpListener,
+  world_size: Int,
+  timeout_ms: Int = 180000
+) -> Result[TpStepBusServer, String] !Net !Timer !Fiber !io = {
+  if world_size <= 1 {
+    return Ok(TpStepBusServer { world_size = world_size, peers = [] })
+  }
+  let r: Option[Result[List[TcpStream], String]] = with_timeout(timeout_ms, () =>
+      accept_peers_on_listener(listener, world_size)
+  )
+  match r {
+    None -> Err("tp_step_bus accept timed out after ${timeout_ms} ms")
+    Some(Ok(ps)) -> Ok(TpStepBusServer { world_size = world_size, peers = ps })
+    Some(Err(msg)) -> Err(msg)
+  }
+}
+
+## Bind `host:port`, accept all `world_size - 1` worker ranks, and return persistent peer streams.
+pub fn tp_step_bus_accept(
+  host: String,
+  port: Int,
+  world_size: Int,
+  timeout_ms: Int = 180000
+) -> Result[TpStepBusServer, String] !Net !Timer !Fiber !io = {
+  if world_size <= 1 {
+    return Ok(TpStepBusServer { world_size = world_size, peers = [] })
+  }
+  match with_tcp_listener(host, port, false, listener =>
+      tp_step_bus_accept_on_listener(listener, world_size, timeout_ms = timeout_ms)
+  ) {
+    Ok(r) -> r
+    Err(e) -> Err("tp_step_bus listen ${host}:${port}: ${e.kind}: ${e.message}")
+  }
+}
+
+fn connect_worker_loop(
+  host: String,
+  port: Int,
+  world_size: Int,
+  rank: Int,
+  retry_ms: Int
+) -> Result[TpStepBusClient, String] !Net !Timer = {
+  var conn_opt: Option[TcpStream] = None
+  while match conn_opt { Some(_) -> false, None -> true } {
+    match net_tcp_connect(host, port) {
+      Ok(s) -> { conn_opt = Some(s) }
+      Err(_) -> sleep_ms(retry_ms)
+    }
+  }
+  let conn = conn_opt.expect("connected peer stream")
+  let hello = bytes.pack_ints([STEP_BUS_MAGIC, STEP_BUS_VERSION, world_size, rank], 4)
+  match write_all(conn, hello) {
+    Err(e) -> {
+      net_close_stream(conn)
+      return Err("tp_step_bus worker hello write failed: ${e.kind}: ${e.message}")
+    }
+    Ok(_) -> ()
+  }
+  let ack_raw = match read_exact(conn, HELLO_BYTES) {
+    Err(e) -> {
+      net_close_stream(conn)
+      return Err("tp_step_bus worker ack read failed: ${e.kind}: ${e.message}")
+    }
+    Ok(b) -> b
+  }
+  let ack = bytes.unpack_ints(ack_raw, 4, true)
+  if ack[0] != STEP_BUS_MAGIC || ack[1] != STEP_BUS_VERSION || ack[2] != 0 || ack[3] != world_size {
+    net_close_stream(conn)
+    return Err("tp_step_bus worker rank ${rank} rejected by rank 0 (status=${ack[2]})")
+  }
+  Ok(TpStepBusClient { world_size = world_size, rank = rank, conn = conn })
+}
+
+## Connect worker `rank` to Rank 0's `TpStepBus` at `host:port` with bounded retry.
+pub fn tp_step_bus_connect(
+  host: String,
+  port: Int,
+  world_size: Int,
+  rank: Int,
+  timeout_ms: Int = 180000,
+  retry_ms: Int = 50
+) -> Result[TpStepBusClient, String] !Net !Timer !Fiber !io = {
+  let r: Option[Result[TpStepBusClient, String]] = with_timeout(timeout_ms, () =>
+      connect_worker_loop(host, port, world_size, rank, retry_ms)
+  )
+  match r {
+    None -> Err("tp_step_bus worker rank ${rank} timed out after ${timeout_ms} ms connecting to ${host}:${port}")
+    Some(res) -> res
+  }
+}
+
+## Broadcast one length-prefixed `StepCmd` frame from Rank 0 to every worker peer.
+pub fn tp_step_bus_broadcast(srv: TpStepBusServer, cmd: StepCmd) -> Result[Unit, ForeignError] !Net = {
+  if len(srv.peers) == 0 { return Ok(()) }
+  let payload = encode_step_cmd(cmd)
+  let len_b = bytes.pack_ints([len(payload)], 4)
+  var frame = bytes.buf()
+  frame = bytes.put_bytes(frame, len_b)
+  frame = bytes.put_bytes(frame, payload)
+  let framed = bytes.freeze(frame)
+  for p in srv.peers {
+    write_all(p, framed)?
+  }
+  Ok(())
+}
+
+## Receive the next `StepCmd` on a worker rank. Clean EOF or peer reset maps to `StepCmdShutdown`.
+pub fn tp_step_bus_recv(cli: TpStepBusClient) -> Result[StepCmd, ForeignError] !Net = {
+  let len_raw = match read_exact(cli.conn, 4) {
+    Ok(b) -> b
+    Err(e) ->
+      if e.kind == "net.eof" || e.kind == "io.eof" || e.kind == "net.connection_reset" || e.kind == "net.io_error" {
+        return Ok(StepCmdShutdown)
+      } else {
+        return Err(e)
+      }
+  }
+  let plen = bytes.unpack_ints(len_raw, 4, true)[0]
+  if plen < HEADER_INTS * 4 || plen > 16777216 {
+    return Err(fe_wrap("tp_step_bus.bad_len", "invalid step_cmd frame length ${plen}"))
+  }
+  let payload = read_exact(cli.conn, plen)?
+  match decode_step_cmd(payload) {
+    Ok(cmd) -> Ok(cmd)
+    Err(msg) -> Err(fe_wrap("tp_step_bus.decode", msg))
+  }
+}
+
+## Close all persistent worker sockets held by Rank 0.
+pub fn tp_step_bus_close_server(srv: TpStepBusServer) -> Unit !Net =
+  close_stream_list(srv.peers)
+
+## Close the persistent control socket held by a worker rank.
+pub fn tp_step_bus_close_client(cli: TpStepBusClient) -> Unit !Net =
+  net_close_stream(cli.conn)
+
+# ---- CPU-only codec & 4-rank loopback TCP unit tests ----
+
+test "runtime/tp_step_bus encodes and decodes Decode, Mixed, and Shutdown commands exactly" {
+  let meta = BatchStepMeta {
+    args = BatchStepArgs { num_tokens = 4, num_seqs = 4, num_logits = 4, is_decode_only = true, max_q_len = 1 },
+    decode_bucket = Some(4),
+    mixed_bucket = None,
+    input_ids = [10, 20, 30, 0],
+    positions = [5, 6, 7, 0],
+    slot_mapping = [101, 137, 172, -1],
+    block_tables = [3, 0, 4, 0, 5, 0, 0, 0],
+    context_lens = [6, 7, 8, 0],
+    query_start_loc = [0, 1, 2, 3, 3],
+    logits_indices = [0, 1, 2, -1],
+    logits_req_ids = [1, 2, 3],
+    cow_copies = [],
+  }
+  let raw = encode_step_cmd(StepCmdRun(meta))
+  match decode_step_cmd(raw) {
+    Ok(StepCmdRun(m2)) -> {
+      assert m2.decode_bucket == Some(4)
+      assert m2.mixed_bucket == None
+      assert m2.args.num_tokens == 4 && m2.args.is_decode_only
+      assert m2.input_ids == meta.input_ids
+      assert m2.positions == meta.positions
+      assert m2.slot_mapping == meta.slot_mapping
+      assert m2.block_tables == meta.block_tables
+      assert m2.context_lens == meta.context_lens
+      assert m2.query_start_loc == meta.query_start_loc
+      assert m2.logits_indices == meta.logits_indices
+    }
+    _ -> { assert false }
+  }
+  match decode_step_cmd(encode_step_cmd(StepCmdShutdown)) {
+    Ok(StepCmdShutdown) -> ()
+    _ -> { assert false }
+  }
+  match decode_step_cmd(bytes.pack_ints([0, 1, 1, 0, 0, 0, 0, 0, 0, 0], 4)) {
+    Err(_) -> ()
+    Ok(_) -> { assert false }
+  }
+}
+
+fn run_tp4_bus_server_body(
+  listener: TcpListener,
+  meta_dec: BatchStepMeta,
+  meta_mix: BatchStepMeta
+) -> Result[Unit, String] !Net !Timer !Fiber !io = {
+  let port = match net_tcp_local_port(listener) { Ok(p) -> p, Err(e) -> return Err(e.message) }
+  let worker_fn = (rk: Int) => {
+    match tp_step_bus_connect("127.0.0.1", port, 4, rk, timeout_ms = 10000, retry_ms = 10) {
+      Err(msg) -> panic("worker ${rk} connect: " ++ msg)
+      Ok(cli) -> {
+        bracket(cli, x => tp_step_bus_close_client(x), c => {
+          match tp_step_bus_recv(c) {
+            Ok(StepCmdRun(m1)) ->
+              if m1.decode_bucket != Some(2) || m1.input_ids != [818, 5279] {
+                panic("worker ${rk} bad decode step")
+              }
+            _ -> panic("worker ${rk} expected decode step")
+          }
+          match tp_step_bus_recv(c) {
+            Ok(StepCmdRun(m2)) ->
+              if m2.mixed_bucket != Some(64) || m2.args.is_decode_only {
+                panic("worker ${rk} bad mixed step")
+              }
+            _ -> panic("worker ${rk} expected mixed step")
+          }
+          match tp_step_bus_recv(c) {
+            Ok(StepCmdShutdown) -> ()
+            _ -> panic("worker ${rk} expected shutdown")
+          }
+        })
+      }
+    }
+  }
+  let f1 = fiber_spawn(() => worker_fn(1))
+  let f2 = fiber_spawn(() => worker_fn(2))
+  let f3 = fiber_spawn(() => worker_fn(3))
+  let srv = tp_step_bus_accept_on_listener(listener, 4, timeout_ms = 10000)?
+  let send_res: Result[Unit, String] = bracket(srv, x => tp_step_bus_close_server(x), s => {
+    match tp_step_bus_broadcast(s, StepCmdRun(meta_dec)) {
+      Err(e) -> Err(e.message)
+      Ok(_) -> match tp_step_bus_broadcast(s, StepCmdRun(meta_mix)) {
+        Err(e) -> Err(e.message)
+        Ok(_) -> match tp_step_bus_broadcast(s, StepCmdShutdown) {
+          Err(e) -> Err(e.message)
+          Ok(_) -> Ok(())
+        }
+      }
+    }
+  })
+  fiber_join(f1)
+  fiber_join(f2)
+  fiber_join(f3)
+  send_res
+}
+
+fn run_tp4_bus_loopback_test() -> Result[Unit, String] !Net !Timer !Fiber !io = {
+  let meta_dec = BatchStepMeta {
+    args = BatchStepArgs { num_tokens = 2, num_seqs = 2, num_logits = 2, is_decode_only = true, max_q_len = 1 },
+    decode_bucket = Some(2),
+    mixed_bucket = None,
+    input_ids = [818, 5279],
+    positions = [12, 19],
+    slot_mapping = [12, 51],
+    block_tables = [0, 0, 1, 0],
+    context_lens = [13, 20],
+    query_start_loc = [0, 1, 2],
+    logits_indices = [0, 1],
+    logits_req_ids = [],
+    cow_copies = [],
+  }
+  let meta_mix = BatchStepMeta {
+    args = BatchStepArgs { num_tokens = 64, num_seqs = 8, num_logits = 8, is_decode_only = false, max_q_len = 64 },
+    decode_bucket = None,
+    mixed_bucket = Some(64),
+    input_ids = [2, 105, 2364],
+    positions = [0, 1, 2],
+    slot_mapping = [0, 1, 2],
+    block_tables = [0, 0],
+    context_lens = [3],
+    query_start_loc = [0, 3],
+    logits_indices = [2],
+    logits_req_ids = [],
+    cow_copies = [],
+  }
+  let r: Result[Result[Unit, String], ForeignError] = with_tcp_listener("127.0.0.1", 0, false, listener =>
+      run_tp4_bus_server_body(listener, meta_dec, meta_mix)
+  )
+  match r { Ok(inner) -> inner, Err(e) -> Err(e.message) }
+}
+
+test "runtime/tp_step_bus broadcasts lockstep commands to 3 worker ranks over loopback TCP" {
+  match with_reactor(() => run_tp4_bus_loopback_test()) {
+    Ok(Ok(_)) -> ()
+    Ok(Err(msg)) -> panic("tp_step_bus loopback failed: " ++ msg)
+    Err(e) ->
+      if e.kind == "io.unsupported_backend" {
+        ()
+      } else {
+        panic("tp_step_bus reactor failed: " ++ e.message)
+      }
+  }
+}

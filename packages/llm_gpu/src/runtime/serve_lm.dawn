@@ -2,25 +2,26 @@
 # Batching & Radix Prefix Cache inference server over `[M: CausalLM]`,
 # `llm/scheduler.Scheduler`, `llm/kvcache.KvPool`, and `llm/radix.RadixTree`.
 #
-# Why `LmGpuLock` is gone:
-#   - Previously, a loopback mutex serialized every `/v1/chat/completions`
-#     request end-to-end (`B = 1` head-of-line blocking).
-#   - Now, concurrent HTTP request fibers submit framed `(reply_ch, prompt_ids,
-#     max_tokens)` messages over an unbounded `std/domain.Channel` to one
-#     resident cooperative Scheduler Fiber owning `llm/scheduler.Scheduler`
-#     (`KvPool` + `RadixTree`).
+# Supports both single-GPU (`run_serve_lm`) and SPMD multi-GPU Tensor-Parallel
+# serving (`run_serve_lm_tp`, e.g. 4x H200 NV18 TP=4 Gemma-4-31B-it):
+#   - Concurrent HTTP request fibers submit tagged frames (`INBOX_TAG_SUBMIT`,
+#     `INBOX_TAG_METRICS`, `INBOX_TAG_STOP_DONE`) over an unbounded
+#     `std/domain.Channel` to one resident cooperative Scheduler Fiber owning
+#     `llm/scheduler.Scheduler` (`KvPool` + `RadixTree`) and live Prometheus
+#     metrics counters.
 #   - When idle, the Scheduler Fiber parks cooperatively on `eventfd` via
 #     `chan_recv_bytes_async` (0% CPU). When active, each step yields once via
-#     `fiber_yield()` and drains newly arrived requests non-blockingly via
-#     `chan_try_recv_bytes` (zero syscalls, zero sleep latency), builds one
-#     unified `BatchStepMeta` (Chunked Prefill + Radix Prefix Reuse + Continuous
-#     Batching Decode), replays a captured Decode (`B in {1,2,4,8,16}`) or Mixed
-#     (`T in {64..512}`) CUDA Graph via `!io`-only `execute_graph_step_io`, and
-#     streams newly generated tokens to every active HTTP SSE fiber over its
-#     per-request `Channel` immediately.
-#   - Client disconnects close the per-request `Channel`, causing the Scheduler
-#     Fiber's next `chan_try_send_int` to observe `Ok(false)`, call
-#     `abort_request` immediately, and conserve 100% of physical KV blocks.
+#     `fiber_yield()`, drains newly arrived frames non-blockingly via
+#     `chan_try_recv_bytes`, builds one unified `BatchStepMeta`, broadcasts
+#     `StepCmd` over `TpStepBus` when `world_size > 1`, replays a captured
+#     Decode or Mixed CUDA Graph via `!io`-only `execute_graph_step_io`, and
+#     streams newly generated tokens to every active HTTP SSE fiber immediately.
+#   - Supports `GET /metrics` (Prometheus 0.0.4 text format), OpenAI
+#     `stream_options: {"include_usage": true}` final usage chunks, and UTF-8
+#     safe streaming/non-streaming `stop` sequences with zero-latency holdback.
+#   - Client disconnects close the per-request `Channel` without sending
+#     `INBOX_TAG_STOP_DONE`, triggering immediate `abort_request`, incrementing
+#     `dawn_llm_requests_aborted_total`, and conserving 100% of KV blocks.
 
 use std/bytes
 use std/domain
@@ -35,23 +36,20 @@ use std/net.{
   Net,
   fiber_spawn,
   fiber_join,
-  fiber_yield,
+  sleep_ms,
   with_reactor,
   with_tcp_listener,
   net_tcp_local_port,
 }
+use std/str
 use json/parser
 use json/render
 use json/value.{Json, JNull, JBool, JInt, JNum, JStr, JArr, JObj, error_text as json_error_text}
-use bpe/bpe.{
-  Tokenizer,
-  load_file as load_bpe,
-  encode as bpe_encode,
-  push_token as bpe_push_token,
-  stream_decoder,
-  flush as bpe_flush,
-}
+use nccl/nccl.{with_comm}
+use bootstrap.{parse_master_addr}
 use llm/chat.{Role, System, User, Assistant, Message}
+use llm/kvcache.{free_block_count, used_block_count}
+use llm/radix.{cached_block_count}
 use llm/scheduler.{
   Scheduler,
   SchedulerConfig,
@@ -66,6 +64,8 @@ use llm/scheduler.{
   schedule_step,
   complete_step,
   has_pending_work,
+  running_count,
+  waiting_count,
   request_state,
   error_text as sched_error_text,
 }
@@ -78,6 +78,7 @@ use web/reactor_server.{
   ChunkedStream,
   SseStream,
   default_server_config,
+  stream_route_get,
   stream_route_post,
   serve_tcp_listener_with_streams,
   start_tcp_with_streams,
@@ -95,8 +96,17 @@ use web/reactor_client.{
   request as http_request,
   request_sse,
 }
+use tileops/args.{ceil_div, fe_wrap}
 use tileops/registry.{compile_catalog}
-use runtime/tp.{tp_single}
+use runtime/tp.{TpContext, tp_single, tp_nccl, tp_rendezvous_uid}
+use runtime/tok.{
+  LmTokenizer,
+  load_lm_tokenizer,
+  encode_lm,
+  lm_stream_decoder,
+  push_lm_token,
+  flush_lm,
+}
 use runtime/weights.{WeightSource, open_weight_source}
 use runtime/kv.{DEFAULT_PAGE_SIZE, KvLayerLayout, alloc_paged_kv_pool, free_kv_pool}
 use runtime/state.{
@@ -117,6 +127,17 @@ use runtime/graph.{
   destroy_graph_set,
 }
 use runtime/runner.{capture_lm_graph_set, execute_graph_step_io}
+use runtime/tp_step_bus.{
+  StepCmdRun,
+  StepCmdShutdown,
+  TpStepBusClient,
+  tp_step_bus_accept,
+  tp_step_bus_connect,
+  tp_step_bus_broadcast,
+  tp_step_bus_recv,
+  tp_step_bus_close_server,
+  tp_step_bus_close_client,
+}
 use models/causal_lm.{
   CausalLM,
   ModelMeta,
@@ -138,6 +159,12 @@ const CREATED_EPOCH: Int = 1734652800
 const SERVE_MAX_SEQS: Int = 16
 const SERVE_MAX_BATCHED_TOKENS: Int = 512
 const SERVE_DEFAULT_NUM_PAGES: Int = 512
+const MAX_STOP_SEQUENCES: Int = 16
+
+const INBOX_TAG_SUBMIT: Int = 1
+const INBOX_TAG_METRICS: Int = 2
+const INBOX_TAG_STOP_DONE: Int = 3
+const INBOX_TAG_ABORT: Int = 4
 
 const WIRE_FINISH_STOP: Int = -1
 const WIRE_FINISH_LENGTH: Int = -2
@@ -149,6 +176,8 @@ pub type LmChatRequest = {
   messages: List[Message],
   max_tokens: Int,
   stream: Bool,
+  include_usage: Bool,
+  stop: List[String],
 } derive Show
 
 ## Outcome of one Continuous Batching streaming or non-streaming generation pass.
@@ -161,6 +190,24 @@ pub type LmInferOutcome = {
   aborted: Bool,
 }
 
+## Live Prometheus observability snapshot read cooperatively from the Scheduler Fiber.
+pub type ServeMetricsSnapshot = {
+  requests_running: Int,
+  requests_waiting: Int,
+  kv_blocks_used: Int,
+  kv_blocks_cached: Int,
+  kv_blocks_free: Int,
+  kv_blocks_total: Int,
+  radix_prefix_hit_tokens_total: Int,
+  tokens_prefill_total: Int,
+  tokens_generated_total: Int,
+  requests_aborted_total: Int,
+  ttft_ms_last: Float,
+  ttft_ms_avg: Float,
+  tpot_ms_last: Float,
+  tpot_ms_avg: Float,
+} derive Show
+
 fn parse_role_str(s: String) -> Result[Role, String] =
   if s == "system" {
     Ok(System)
@@ -172,7 +219,52 @@ fn parse_role_str(s: String) -> Result[Role, String] =
     Err("unsupported message role '${s}'")
   }
 
-## Parse and validate an OpenAI `/v1/chat/completions` JSON request body.
+fn parse_stop_field(entries: Map[String, Json]) -> Result[List[String], String] =
+  match map.get(entries, "stop") {
+    None -> Ok([])
+    Some(JNull) -> Ok([])
+    Some(JStr(s)) ->
+      if str.is_empty(s) {
+        Err("field 'stop' must not contain empty strings")
+      } else {
+        Ok([s])
+      }
+    Some(JArr(xs)) -> {
+      if len(xs) > MAX_STOP_SEQUENCES {
+        return Err("field 'stop' accepts at most ${MAX_STOP_SEQUENCES} sequences")
+      }
+      var out: List[String] = []
+      for x in xs {
+        match x {
+          JStr(s) ->
+            if str.is_empty(s) {
+              return Err("field 'stop' must not contain empty strings")
+            } else {
+              out = out ++ [s]
+            }
+          _ -> return Err("each entry in field 'stop' must be a string")
+        }
+      }
+      Ok(out)
+    }
+    Some(_) -> Err("field 'stop' must be a string or array of strings")
+  }
+
+fn parse_include_usage(entries: Map[String, Json]) -> Result[Bool, String] =
+  match map.get(entries, "stream_options") {
+    None -> Ok(false)
+    Some(JNull) -> Ok(false)
+    Some(JObj(so)) -> match map.get(so, "include_usage") {
+      None -> Ok(false)
+      Some(JNull) -> Ok(false)
+      Some(JBool(b)) -> Ok(b)
+      Some(_) -> Err("field 'stream_options.include_usage' must be a boolean")
+    }
+    Some(_) -> Err("field 'stream_options' must be a JSON object")
+  }
+
+## Parse and validate an OpenAI `/v1/chat/completions` JSON request body,
+## including `stop` sequences and `stream_options.include_usage`.
 pub fn parse_lm_chat_request(body: String, default_model: String) -> Result[LmChatRequest, String] = {
   let root = match parser.parse(body, duplicates = parser.Reject) {
     Ok(j) -> j
@@ -194,6 +286,8 @@ pub fn parse_lm_chat_request(body: String, default_model: String) -> Result[LmCh
     Some(JNull) -> false
     Some(_) -> return Err("field 'stream' must be a boolean")
   }
+  let include_usage = parse_include_usage(entries)?
+  let stop = parse_stop_field(entries)?
   let max_raw = match map.get(entries, "max_tokens") {
     Some(v) -> Some(v)
     None -> map.get(entries, "max_completion_tokens")
@@ -229,7 +323,103 @@ pub fn parse_lm_chat_request(body: String, default_model: String) -> Result[LmCh
     }
     msgs = msgs ++ [Message { role = role, content = content }]
   }
-  Ok(LmChatRequest { model = model, messages = msgs, max_tokens = max_tokens, stream = stream })
+  Ok(LmChatRequest {
+    model = model,
+    messages = msgs,
+    max_tokens = max_tokens,
+    stream = stream,
+    include_usage = include_usage,
+    stop = stop,
+  })
+}
+
+# ---- UTF-8 safe stop-sequence matching and streaming holdback ----
+
+## Find the earliest code-point offset in `text` where any stop sequence in
+## `stops` occurs, or `None` if none match.
+pub fn find_earliest_stop(text: String, stops: List[String]) -> Option[Int] = {
+  var best: Option[Int] = None
+  for s in stops {
+    match str.index_of(text, s) {
+      Some(pos) -> match best {
+        None -> { best = Some(pos) }
+        Some(prev) -> if pos < prev { best = Some(pos) }
+      }
+      None -> ()
+    }
+  }
+  best
+}
+
+## Compute the longest trailing code-point suffix of `text` that matches a
+## proper prefix of any sequence in `stops` (0 when no partial stop overlaps,
+## avoiding unnecessary streaming latency).
+pub fn stop_holdback_chars(text: String, stops: List[String]) -> Int = {
+  let tlen = len(code_points(text))
+  if tlen == 0 || len(stops) == 0 {
+    return 0
+  }
+  var best = 0
+  for s in stops {
+    let slen = len(code_points(s))
+    var k = if slen - 1 < tlen { slen - 1 } else { tlen }
+    while k > best {
+      if str.ends_with(text, str.take(s, k)) {
+        best = k
+        break
+      }
+      k = k - 1
+    }
+  }
+  best
+}
+
+## Render a `ServeMetricsSnapshot` in standard Prometheus text exposition format (0.0.4).
+pub fn render_prometheus_metrics(m: ServeMetricsSnapshot) -> String = {
+  var out = ""
+  out = out ++ "# HELP dawn_llm_requests_running Number of currently executing requests.\n"
+  out = out ++ "# TYPE dawn_llm_requests_running gauge\n"
+  out = out ++ "dawn_llm_requests_running ${m.requests_running}\n"
+  out = out ++ "# HELP dawn_llm_requests_waiting Number of requests queued waiting for KV/batch slots.\n"
+  out = out ++ "# TYPE dawn_llm_requests_waiting gauge\n"
+  out = out ++ "dawn_llm_requests_waiting ${m.requests_waiting}\n"
+  out = out ++ "# HELP dawn_llm_kv_blocks_used Number of physical KV blocks currently allocated (active plus cached).\n"
+  out = out ++ "# TYPE dawn_llm_kv_blocks_used gauge\n"
+  out = out ++ "dawn_llm_kv_blocks_used ${m.kv_blocks_used}\n"
+  out = out ++ "# HELP dawn_llm_kv_blocks_cached Number of physical KV blocks retained in the Radix prefix cache.\n"
+  out = out ++ "# TYPE dawn_llm_kv_blocks_cached gauge\n"
+  out = out ++ "dawn_llm_kv_blocks_cached ${m.kv_blocks_cached}\n"
+  out = out ++ "# HELP dawn_llm_kv_blocks_free Number of free physical KV blocks available.\n"
+  out = out ++ "# TYPE dawn_llm_kv_blocks_free gauge\n"
+  out = out ++ "dawn_llm_kv_blocks_free ${m.kv_blocks_free}\n"
+  out = out ++ "# HELP dawn_llm_kv_blocks_total Total physical KV blocks in the paged pool.\n"
+  out = out ++ "# TYPE dawn_llm_kv_blocks_total gauge\n"
+  out = out ++ "dawn_llm_kv_blocks_total ${m.kv_blocks_total}\n"
+  out = out ++ "# HELP dawn_llm_radix_prefix_hit_tokens_total Total prompt tokens served directly from Radix prefix cache.\n"
+  out = out ++ "# TYPE dawn_llm_radix_prefix_hit_tokens_total counter\n"
+  out = out ++ "dawn_llm_radix_prefix_hit_tokens_total ${m.radix_prefix_hit_tokens_total}\n"
+  out = out ++ "# HELP dawn_llm_tokens_prefill_total Total prompt prefill tokens computed.\n"
+  out = out ++ "# TYPE dawn_llm_tokens_prefill_total counter\n"
+  out = out ++ "dawn_llm_tokens_prefill_total ${m.tokens_prefill_total}\n"
+  out = out ++ "# HELP dawn_llm_tokens_generated_total Total output tokens generated.\n"
+  out = out ++ "# TYPE dawn_llm_tokens_generated_total counter\n"
+  out = out ++ "dawn_llm_tokens_generated_total ${m.tokens_generated_total}\n"
+  out = out ++ "# HELP dawn_llm_requests_aborted_total Total requests aborted due to client disconnect or step error.\n"
+  out = out ++ "# TYPE dawn_llm_requests_aborted_total counter\n"
+  out = out ++ "dawn_llm_requests_aborted_total ${m.requests_aborted_total}\n"
+  out = out ++ "# HELP dawn_llm_ttft_ms_last Most recent request time-to-first-token in milliseconds.\n"
+  out = out ++ "# TYPE dawn_llm_ttft_ms_last gauge\n"
+  out = out ++ "dawn_llm_ttft_ms_last ${m.ttft_ms_last}\n"
+  out = out ++ "# HELP dawn_llm_ttft_ms_avg Mean request time-to-first-token in milliseconds.\n"
+  out = out ++ "# TYPE dawn_llm_ttft_ms_avg gauge\n"
+  out = out ++ "dawn_llm_ttft_ms_avg ${m.ttft_ms_avg}\n"
+  out = out ++ "# HELP dawn_llm_tpot_ms_last Most recent inter-token latency (TPOT) in milliseconds.\n"
+  out = out ++ "# TYPE dawn_llm_tpot_ms_last gauge\n"
+  out = out ++ "dawn_llm_tpot_ms_last ${m.tpot_ms_last}\n"
+  out = out ++ "# HELP dawn_llm_tpot_ms_avg Mean inter-token latency (TPOT) in milliseconds.\n"
+  out = out ++ "# TYPE dawn_llm_tpot_ms_avg gauge\n"
+  out = out ++ "dawn_llm_tpot_ms_avg ${m.tpot_ms_avg}\n"
+  out
 }
 
 fn ints_json(xs: List[Int]) -> Json = {
@@ -245,7 +435,8 @@ pub fn render_lm_health(
   arch: String,
   max_pos: Int,
   decode_buckets: List[Int],
-  mixed_buckets: List[Int]
+  mixed_buckets: List[Int],
+  tp_world_size: Int = 1
 ) -> Json = {
   var m: Map[String, Json] = map.empty()
   m = map.insert(m, "status", JStr("ok"))
@@ -253,6 +444,7 @@ pub fn render_lm_health(
   m = map.insert(m, "arch_name", JStr(meta.arch_name))
   m = map.insert(m, "device", JStr(dev_name))
   m = map.insert(m, "arch", JStr(arch))
+  m = map.insert(m, "tp_world_size", JInt(tp_world_size))
   m = map.insert(m, "max_pos", JInt(max_pos))
   m = map.insert(m, "continuous_batching", JBool(true))
   m = map.insert(m, "radix_prefix_cache", JBool(true))
@@ -304,6 +496,26 @@ fn render_sse_chunk(
   render.render(JObj(root))
 }
 
+fn render_sse_usage_chunk(
+  req_id: String,
+  model_id: String,
+  prompt_tokens: Int,
+  completion_tokens: Int
+) -> String = {
+  var usage: Map[String, Json] = map.empty()
+  usage = map.insert(usage, "prompt_tokens", JInt(prompt_tokens))
+  usage = map.insert(usage, "completion_tokens", JInt(completion_tokens))
+  usage = map.insert(usage, "total_tokens", JInt(prompt_tokens + completion_tokens))
+  var root: Map[String, Json] = map.empty()
+  root = map.insert(root, "id", JStr(req_id))
+  root = map.insert(root, "object", JStr("chat.completion.chunk"))
+  root = map.insert(root, "created", JInt(CREATED_EPOCH))
+  root = map.insert(root, "model", JStr(model_id))
+  root = map.insert(root, "choices", JArr([]))
+  root = map.insert(root, "usage", JObj(usage))
+  render.render(JObj(root))
+}
+
 fn render_full_completion(
   req_id: String,
   model_id: String,
@@ -345,21 +557,60 @@ fn close_drop_chan(ch: Channel) -> Unit !io = {
 
 fn encode_submit_frame(reply_ch_id: Int, max_tokens: Int, prompt_ids: List[Int]) -> Bytes = {
   # Generational Channel handles occupy 64 bits ((gen << 32) | slot), so the
-  # reply channel ID must be serialized at full 8-byte width.
+  # reply channel ID is serialized at full 8-byte width after the 4-byte tag.
+  let tag_b = bytes.pack_ints([INBOX_TAG_SUBMIT], 4)
   let cid_b = bytes.pack_ints([reply_ch_id], 8)
   let hdr = bytes.pack_ints([max_tokens, len(prompt_ids)], 4)
   let body = bytes.pack_ints(prompt_ids, 4)
-  let b1 = bytes.put_bytes(bytes.buf(), cid_b)
-  let b2 = bytes.put_bytes(b1, hdr)
-  bytes.freeze(bytes.put_bytes(b2, body))
+  var b = bytes.put_bytes(bytes.buf(), tag_b)
+  b = bytes.put_bytes(b, cid_b)
+  b = bytes.put_bytes(b, hdr)
+  bytes.freeze(bytes.put_bytes(b, body))
 }
 
-fn decode_submit_frame(raw: Bytes) -> Result[(Channel, Int, List[Int]), String] = {
-  if len(raw) < 16 || ((len(raw) - 8) % 4) != 0 {
+fn encode_metrics_frame(reply_ch_id: Int) -> Bytes = {
+  var b = bytes.put_bytes(bytes.buf(), bytes.pack_ints([INBOX_TAG_METRICS], 4))
+  bytes.freeze(bytes.put_bytes(b, bytes.pack_ints([reply_ch_id], 8)))
+}
+
+fn encode_stop_done_frame(reply_ch_id: Int) -> Bytes = {
+  var b = bytes.put_bytes(bytes.buf(), bytes.pack_ints([INBOX_TAG_STOP_DONE], 4))
+  bytes.freeze(bytes.put_bytes(b, bytes.pack_ints([reply_ch_id], 8)))
+}
+
+fn encode_abort_frame(reply_ch_id: Int) -> Bytes = {
+  var b = bytes.put_bytes(bytes.buf(), bytes.pack_ints([INBOX_TAG_ABORT], 4))
+  bytes.freeze(bytes.put_bytes(b, bytes.pack_ints([reply_ch_id], 8)))
+}
+
+type InboxMsg =
+  | InboxSubmit(reply_ch: Channel, max_tokens: Int, prompt_ids: List[Int])
+  | InboxMetrics(reply_ch: Channel)
+  | InboxStopDone(reply_ch_id: Int)
+  | InboxAbort(reply_ch_id: Int)
+
+fn decode_inbox_frame(raw: Bytes) -> Result[InboxMsg, String] = {
+  if len(raw) < 12 {
+    return Err("malformed inbox frame len ${len(raw)}")
+  }
+  let tag = bytes.unpack_ints(bytes.slice(raw, 0, 4), 4, true)[0]
+  let cid = bytes.unpack_ints(bytes.slice(raw, 4, 12), 8, true)[0]
+  if tag == INBOX_TAG_METRICS {
+    return Ok(InboxMetrics(channel_from_id(cid)))
+  }
+  if tag == INBOX_TAG_STOP_DONE {
+    return Ok(InboxStopDone(cid))
+  }
+  if tag == INBOX_TAG_ABORT {
+    return Ok(InboxAbort(cid))
+  }
+  if tag != INBOX_TAG_SUBMIT {
+    return Err("unknown inbox tag ${tag}")
+  }
+  if len(raw) < 20 || ((len(raw) - 12) % 4) != 0 {
     return Err("malformed submit frame len ${len(raw)}")
   }
-  let reply_id = bytes.unpack_ints(bytes.slice(raw, 0, 8), 8, true)[0]
-  let vals = bytes.unpack_ints(bytes.slice(raw, 8, len(raw)), 4, true)
+  let vals = bytes.unpack_ints(bytes.slice(raw, 12, len(raw)), 4, true)
   let max_t = vals[0]
   let plen = vals[1]
   if plen <= 0 || plen > DEFAULT_MAX_POS || len(vals) != 2 + plen {
@@ -371,31 +622,163 @@ fn decode_submit_frame(raw: Bytes) -> Result[(Channel, Int, List[Int]), String] 
     ids = ids ++ [vals[2 + i]]
     i = i + 1
   }
-  Ok((channel_from_id(reply_id), max_t, ids))
+  Ok(InboxSubmit(channel_from_id(cid), max_t, ids))
 }
 
-fn admit_incoming_frame(
+type SchedLoopState = {
   sched: Scheduler,
   reply_chs: Map[Int, Channel],
+  ch_to_rid: Map[Int, Int],
+  admit_ns: Map[Int, io.Instant],
+  last_tok_ns: Map[Int, io.Instant],
+  seen_first: Map[Int, Bool],
+  tokens_prefill_total: Int,
+  tokens_generated_total: Int,
+  requests_aborted_total: Int,
+  ttft_last_ms: Float,
+  ttft_sum_ms: Float,
+  ttft_count: Int,
+  tpot_last_ms: Float,
+  tpot_sum_ms: Float,
+  tpot_count: Int,
+}
+
+fn snapshot_metrics(st: SchedLoopState) -> ServeMetricsSnapshot =
+  ServeMetricsSnapshot {
+    requests_running = running_count(st.sched),
+    requests_waiting = waiting_count(st.sched),
+    kv_blocks_used = used_block_count(st.sched.kv_pool),
+    kv_blocks_cached = cached_block_count(st.sched.radix),
+    kv_blocks_free = free_block_count(st.sched.kv_pool),
+    kv_blocks_total = st.sched.kv_pool.num_blocks,
+    radix_prefix_hit_tokens_total = st.sched.total_prefix_hits,
+    tokens_prefill_total = st.tokens_prefill_total,
+    tokens_generated_total = st.tokens_generated_total,
+    requests_aborted_total = st.requests_aborted_total,
+    ttft_ms_last = st.ttft_last_ms,
+    ttft_ms_avg = if st.ttft_count > 0 { st.ttft_sum_ms / to_float(st.ttft_count) } else { 0.0 },
+    tpot_ms_last = st.tpot_last_ms,
+    tpot_ms_avg = if st.tpot_count > 0 { st.tpot_sum_ms / to_float(st.tpot_count) } else { 0.0 },
+  }
+
+fn cleanup_req_tracking(st: SchedLoopState, rid: Int) -> SchedLoopState = {
+  let cid_opt = match map.get(st.reply_chs, rid) {
+    Some(rc) -> Some(channel_id(rc))
+    None -> None
+  }
+  let next_ch_to_rid = match cid_opt {
+    Some(cid) -> map.remove(st.ch_to_rid, cid)
+    None -> st.ch_to_rid
+  }
+  SchedLoopState {
+    ..st,
+    reply_chs = map.remove(st.reply_chs, rid),
+    ch_to_rid = next_ch_to_rid,
+    admit_ns = map.remove(st.admit_ns, rid),
+    last_tok_ns = map.remove(st.last_tok_ns, rid),
+    seen_first = map.remove(st.seen_first, rid),
+  }
+}
+
+fn handle_inbox_frame(
+  st: SchedLoopState,
   raw: Bytes,
   eos_ids: List[Int]
-) -> (Scheduler, Map[Int, Channel]) !io =
-  match decode_submit_frame(raw) {
-    Ok((rc, max_t, prompt_ids)) ->
-      match admit(sched, prompt_ids, max_t, eos_token_ids = eos_ids) {
-        Ok((s1, rid)) -> (s1, map.insert(reply_chs, rid, rc))
+) -> SchedLoopState !io =
+  match decode_inbox_frame(raw) {
+    Ok(InboxSubmit(rc, max_t, prompt_ids)) ->
+      match admit(st.sched, prompt_ids, max_t, eos_token_ids = eos_ids) {
+        Ok((s1, rid)) -> {
+          let now_t = io.with_clock_real(() => io.now())
+          SchedLoopState {
+            ..st,
+            sched = s1,
+            reply_chs = map.insert(st.reply_chs, rid, rc),
+            ch_to_rid = map.insert(st.ch_to_rid, channel_id(rc), rid),
+            admit_ns = map.insert(st.admit_ns, rid, now_t),
+          }
+        }
         Err(e) -> {
           io.eprintln("serve_lm admit rejected: " ++ sched_error_text(e))
           let _ = domain.with_domain_real(() => domain.chan_try_send_int(rc, WIRE_FINISH_ERROR))
           close_drop_chan(rc)
-          (sched, reply_chs)
+          st
+        }
+      }
+    Ok(InboxMetrics(rc)) -> {
+      let body = bytes.utf8(render_prometheus_metrics(snapshot_metrics(st)))
+      let _ = domain.with_domain_real(() => domain.chan_try_send_bytes(rc, body))
+      close_drop_chan(rc)
+      st
+    }
+    Ok(InboxStopDone(cid)) ->
+      match map.get(st.ch_to_rid, cid) {
+        None -> st
+        Some(rid) -> {
+          match map.get(st.reply_chs, rid) {
+            Some(rc) -> close_drop_chan(rc)
+            None -> ()
+          }
+          let s_ab = match abort_request(st.sched, rid) {
+            Ok(sa) -> sa
+            Err(_) -> st.sched
+          }
+          cleanup_req_tracking(SchedLoopState { ..st, sched = s_ab }, rid)
+        }
+      }
+    Ok(InboxAbort(cid)) ->
+      match map.get(st.ch_to_rid, cid) {
+        None -> SchedLoopState { ..st, requests_aborted_total = st.requests_aborted_total + 1 }
+        Some(rid) -> {
+          match map.get(st.reply_chs, rid) {
+            Some(rc) -> close_drop_chan(rc)
+            None -> ()
+          }
+          let s_ab = match abort_request(st.sched, rid) {
+            Ok(sa) -> sa
+            Err(_) -> st.sched
+          }
+          cleanup_req_tracking(
+            SchedLoopState { ..st, sched = s_ab, requests_aborted_total = st.requests_aborted_total + 1 },
+            rid
+          )
         }
       }
     Err(msg) -> {
-      io.eprintln("serve_lm decode_submit_frame error: " ++ msg)
-      (sched, reply_chs)
+      io.eprintln("serve_lm decode_inbox_frame error: " ++ msg)
+      st
     }
   }
+
+fn query_metrics_text(inbox: Channel) -> Result[String, String] !Fiber !Timer !Net !io = {
+  let reply_ch = match domain.with_domain_real(() => domain.chan_new(0)) {
+    Ok(c) -> c
+    Err(e) -> return Err("alloc metrics channel: " ++ e.message)
+  }
+  bracket(reply_ch, rc => close_drop_chan(rc), rc => {
+    let sched_rc = match domain.with_domain_real(() => domain.chan_clone(rc)) {
+      Ok(c) -> c
+      Err(e) -> return Err("clone metrics channel: " ++ e.message)
+    }
+    let frame = encode_metrics_frame(channel_id(sched_rc))
+    match domain.with_domain_real(() => domain.chan_try_send_bytes(inbox, frame)) {
+      Ok(true) -> ()
+      Ok(false) -> {
+        close_drop_chan(sched_rc)
+        return Err("scheduler inbox closed")
+      }
+      Err(e) -> {
+        close_drop_chan(sched_rc)
+        return Err("send metrics query: " ++ e.message)
+      }
+    }
+    match domain.with_domain_real(() => domain.chan_recv_bytes_async(rc)) {
+      Ok(Some(raw)) -> Ok(bytes.decode_utf8_lossy(raw))
+      Ok(None) -> Err("metrics channel closed before reply")
+      Err(e) -> Err("recv metrics reply: " ++ e.message)
+    }
+  })
+}
 
 fn scheduler_fiber_loop(
   inbox: Channel,
@@ -405,22 +788,32 @@ fn scheduler_fiber_loop(
   decode_buckets: List[Int],
   mixed_buckets: List[Int],
   mixed_seqs_cap: Int,
-  step_exec: fn(BatchStepMeta) -> Result[List[StepTokenOutput], ForeignError] !io
+  step_exec: fn(BatchStepMeta) -> Result[List[StepTokenOutput], ForeignError] !Fiber !Timer !Net !io
 ) -> Unit !Fiber !Timer !Net !io = {
-  var sched = sched_init
-  var reply_chs: Map[Int, Channel] = map.empty()
+  var st = SchedLoopState {
+    sched = sched_init,
+    reply_chs = map.empty(),
+    ch_to_rid = map.empty(),
+    admit_ns = map.empty(),
+    last_tok_ns = map.empty(),
+    seen_first = map.empty(),
+    tokens_prefill_total = 0,
+    tokens_generated_total = 0,
+    requests_aborted_total = 0,
+    ttft_last_ms = 0.0,
+    ttft_sum_ms = 0.0,
+    ttft_count = 0,
+    tpot_last_ms = 0.0,
+    tpot_sum_ms = 0.0,
+    tpot_count = 0,
+  }
   var running = true
 
   while running {
-    # When completely idle, park cooperatively on eventfd (0% CPU); otherwise
-    # yield once so HTTP fibers can enqueue bursts or close disconnected reply
-    # channels, then drain inbox non-blockingly without any timer wait.
-    if not has_pending_work(sched) {
+    if not has_pending_work(st.sched) {
       match domain.with_domain_real(() => domain.chan_recv_bytes_async(inbox)) {
         Ok(Some(raw)) -> {
-          let (s1, m1) = admit_incoming_frame(sched, reply_chs, raw, eos_ids)
-          sched = s1
-          reply_chs = m1
+          st = handle_inbox_frame(st, raw, eos_ids)
         }
         Ok(None) -> {
           running = false
@@ -432,18 +825,18 @@ fn scheduler_fiber_loop(
         }
       }
     } else {
-      fiber_yield()
+      # Park briefly on the reactor timer (1 ms) so the epoll loop runs every
+      # step to deliver eventfd SSE token wakeups immediately, flush live TCP
+      # chunks, handle /metrics queries, detect client disconnects, and
+      # coalesce concurrent arrivals into the next Continuous Batching step.
+      sleep_ms(1)
     }
 
-    # Non-blocking burst drain: pull every immediately available submission so
-    # concurrent arrivals enter the exact same Continuous Batching step.
     var draining = true
     while draining {
       match domain.with_domain_real(() => domain.chan_try_recv_bytes(inbox)) {
         Ok(Some(raw)) -> {
-          let (s1, m1) = admit_incoming_frame(sched, reply_chs, raw, eos_ids)
-          sched = s1
-          reply_chs = m1
+          st = handle_inbox_frame(st, raw, eos_ids)
         }
         Ok(None) -> {
           draining = false
@@ -458,20 +851,27 @@ fn scheduler_fiber_loop(
       }
     }
 
-    if not running || not has_pending_work(sched) {
+    if not running || not has_pending_work(st.sched) {
       continue
     }
 
-    let (s_plan, plan) = match schedule_step(sched) {
+    let (s_plan, plan) = match schedule_step(st.sched) {
       Ok(pair) -> pair
       Err(e) -> {
         io.eprintln("serve_lm schedule_step error: " ++ sched_error_text(e))
         continue
       }
     }
-    sched = s_plan
+    st = SchedLoopState { ..st, sched = s_plan }
     if plan.total_tokens == 0 {
       continue
+    }
+
+    var prefill_step_toks = 0
+    for sseq in plan.scheduled {
+      if sseq.is_prefill_chunk {
+        prefill_step_toks = prefill_step_toks + sseq.num_tokens
+      }
     }
 
     let meta = match build_batch_step_meta(plan, max_blocks_per_seq, decode_buckets, mixed_buckets, mixed_seqs_cap) {
@@ -486,45 +886,100 @@ fn scheduler_fiber_loop(
       Ok(os) -> os
       Err(e) -> {
         io.eprintln("serve_lm step_exec error: " ++ e.message)
-        # Abort every in-flight request cleanly and close channels
         for sseq in plan.scheduled {
-          match abort_request(sched, sseq.req_id) {
-            Ok(sa) -> { sched = sa }
-            Err(_) -> ()
+          let s_ab = match abort_request(st.sched, sseq.req_id) {
+            Ok(sa) -> sa
+            Err(_) -> st.sched
           }
-          match map.get(reply_chs, sseq.req_id) {
+          match map.get(st.reply_chs, sseq.req_id) {
             Some(rc) -> {
               let _ = domain.with_domain_real(() => domain.chan_try_send_int(rc, WIRE_FINISH_ERROR))
               close_drop_chan(rc)
-              reply_chs = map.remove(reply_chs, sseq.req_id)
             }
             None -> ()
           }
+          st = cleanup_req_tracking(
+            SchedLoopState { ..st, sched = s_ab, requests_aborted_total = st.requests_aborted_total + 1 },
+            sseq.req_id
+          )
         }
         continue
       }
     }
 
-    let s_done = match complete_step(sched, outs) {
+    let s_done = match complete_step(st.sched, outs) {
       Ok(s) -> s
       Err(e) -> {
         io.eprintln("serve_lm complete_step error: " ++ sched_error_text(e))
         continue
       }
     }
-    sched = s_done
+    let step_now = io.with_clock_real(() => io.now())
+    st = SchedLoopState {
+      ..st,
+      sched = s_done,
+      tokens_prefill_total = st.tokens_prefill_total + prefill_step_toks,
+      tokens_generated_total = st.tokens_generated_total + len(outs),
+    }
 
-    # Stream newly generated tokens immediately to each active HTTP fiber;
-    # a closed reply channel (client disconnect) triggers instant abort_request.
+    # Drain any stop-sequence completions or aborts enqueued while step_exec
+    # ran so a clean stop-sequence channel close is never misclassified as a
+    # client disconnect when pushing `outs`.
+    var post_drain = true
+    while post_drain {
+      match domain.with_domain_real(() => domain.chan_try_recv_bytes(inbox)) {
+        Ok(Some(raw)) -> {
+          st = handle_inbox_frame(st, raw, eos_ids)
+        }
+        Ok(None) -> {
+          post_drain = false
+          running = false
+        }
+        Err(e) -> {
+          post_drain = false
+          if e.kind != "domain.would_block" {
+            running = false
+          }
+        }
+      }
+    }
+
     for o in outs {
-      match map.get(reply_chs, o.req_id) {
+      if not map.has(st.seen_first, o.req_id) {
+        let ttft_ms = match map.get(st.admit_ns, o.req_id) {
+          Some(t0) -> to_float(io.elapsed_ns(t0, step_now)) / 1000000.0
+          None -> 0.0
+        }
+        st = SchedLoopState {
+          ..st,
+          seen_first = map.insert(st.seen_first, o.req_id, true),
+          last_tok_ns = map.insert(st.last_tok_ns, o.req_id, step_now),
+          ttft_last_ms = ttft_ms,
+          ttft_sum_ms = st.ttft_sum_ms + ttft_ms,
+          ttft_count = st.ttft_count + 1,
+        }
+      } else {
+        let tpot_ms = match map.get(st.last_tok_ns, o.req_id) {
+          Some(tp) -> to_float(io.elapsed_ns(tp, step_now)) / 1000000.0
+          None -> 0.0
+        }
+        st = SchedLoopState {
+          ..st,
+          last_tok_ns = map.insert(st.last_tok_ns, o.req_id, step_now),
+          tpot_last_ms = tpot_ms,
+          tpot_sum_ms = st.tpot_sum_ms + tpot_ms,
+          tpot_count = st.tpot_count + 1,
+        }
+      }
+
+      match map.get(st.reply_chs, o.req_id) {
         Some(rc) -> {
           let sent = match domain.with_domain_real(() => domain.chan_try_send_int(rc, o.next_token)) {
             Ok(ok) -> ok
             Err(_) -> false
           }
           if sent {
-            match request_state(sched, o.req_id) {
+            match request_state(st.sched, o.req_id) {
               Some(rs) -> match rs.status {
                 Finished(reason) -> {
                   let code = match reason {
@@ -534,7 +989,7 @@ fn scheduler_fiber_loop(
                   }
                   let _ = domain.with_domain_real(() => domain.chan_try_send_int(rc, code))
                   close_drop_chan(rc)
-                  reply_chs = map.remove(reply_chs, o.req_id)
+                  st = cleanup_req_tracking(st, o.req_id)
                 }
                 _ -> ()
               }
@@ -542,11 +997,14 @@ fn scheduler_fiber_loop(
             }
           } else {
             close_drop_chan(rc)
-            reply_chs = map.remove(reply_chs, o.req_id)
-            match abort_request(sched, o.req_id) {
-              Ok(sa) -> { sched = sa }
-              Err(_) -> ()
+            let s_ab = match abort_request(st.sched, o.req_id) {
+              Ok(sa) -> sa
+              Err(_) -> st.sched
             }
+            st = cleanup_req_tracking(
+              SchedLoopState { ..st, sched = s_ab, requests_aborted_total = st.requests_aborted_total + 1 },
+              o.req_id
+            )
           }
         }
         None -> ()
@@ -554,27 +1012,71 @@ fn scheduler_fiber_loop(
     }
   }
 
-  for rid in map.keys(reply_chs) {
-    match map.get(reply_chs, rid) {
+  for rid in map.keys(st.reply_chs) {
+    match map.get(st.reply_chs, rid) {
       Some(rc) -> close_drop_chan(rc)
       None -> ()
     }
   }
 }
 
-fn cb_bpe_infer(
+fn push_with_stop_filter(
+  pending_in: String,
+  piece: String,
+  stops: List[String],
+  full_in: String,
+  emitted_in: Bool,
+  emit: fn(String, Bool) -> Bool !Fiber !Timer !Net !io
+) -> (String, String, Bool, Bool, Bool) !Fiber !Timer !Net !io = {
+  # Returns: (next_pending, next_full, next_emitted, stop_hit, aborted)
+  if len(stops) == 0 {
+    if len(piece) == 0 {
+      return (pending_in, full_in, emitted_in, false, false)
+    }
+    let is_first = not emitted_in
+    let ok = emit(piece, is_first)
+    return ("", full_in ++ piece, true, false, not ok)
+  }
+  let combined = pending_in ++ piece
+  match find_earliest_stop(combined, stops) {
+    Some(pos) -> {
+      let before = str.take(combined, pos)
+      if len(before) > 0 {
+        let is_first = not emitted_in
+        let ok = emit(before, is_first)
+        ("", full_in ++ before, true, true, not ok)
+      } else {
+        ("", full_in, emitted_in, true, false)
+      }
+    }
+    None -> {
+      let hold = stop_holdback_chars(combined, stops)
+      let total_cp = len(code_points(combined))
+      let emit_cp = total_cp - hold
+      if emit_cp > 0 {
+        let to_emit = str.take(combined, emit_cp)
+        let rem = str.drop(combined, emit_cp)
+        let is_first = not emitted_in
+        let ok = emit(to_emit, is_first)
+        (rem, full_in ++ to_emit, true, false, not ok)
+      } else {
+        (combined, full_in, emitted_in, false, false)
+      }
+    }
+  }
+}
+
+fn cb_tok_infer(
   inbox: Channel,
   meta: ModelMeta,
-  tok: Tokenizer,
+  tok: LmTokenizer,
   max_pos: Int,
   prompt_text: String,
   max_tokens: Int,
+  stops: List[String],
   emit: fn(String, Bool) -> Bool !Fiber !Timer !Net !io
 ) -> Result[LmInferOutcome, String] !Fiber !Timer !Net !io = {
-  let prompt_ids = match bpe_encode(tok, prompt_text, allow_special = true) {
-    Ok(ids) -> ids
-    Err(e) -> return Err("bpe_encode: " ++ show(e))
-  }
+  let prompt_ids = encode_lm(tok, prompt_text, allow_special = true)?
   let plen = len(prompt_ids)
   if plen == 0 || plen >= max_pos {
     return Err("prompt length ${plen} outside [1, ${max_pos - 1}]")
@@ -590,7 +1092,8 @@ fn cb_bpe_infer(
       Ok(c) -> c
       Err(e) -> return Err("clone reply channel: " ++ e.message)
     }
-    let frame = encode_submit_frame(channel_id(sched_rc), budget, prompt_ids)
+    let sched_rc_id = channel_id(sched_rc)
+    let frame = encode_submit_frame(sched_rc_id, budget, prompt_ids)
     match domain.with_domain_real(() => domain.chan_try_send_bytes(inbox, frame)) {
       Ok(true) -> ()
       Ok(false) -> {
@@ -602,9 +1105,10 @@ fn cb_bpe_infer(
         return Err("submit request: " ++ e.message)
       }
     }
-    var dec = stream_decoder(skip_special = true)
+    var dec = lm_stream_decoder(skip_special = true)
     var gen_count = 0
     var full_text = ""
+    var pending_stop = ""
     var emitted_any = false
     var finish_reason = "length"
     var aborted = false
@@ -629,35 +1133,45 @@ fn cb_bpe_infer(
               finish_reason = "stop"
             } else {
               gen_count = gen_count + 1
-              match bpe_push_token(dec, tok, v) {
-                Ok((nd, piece)) -> {
-                  dec = nd
-                  if len(piece) > 0 {
-                    full_text = full_text ++ piece
-                    let is_first = not emitted_any
-                    emitted_any = true
-                    if not emit(piece, is_first) { aborted = true }
-                  }
+              let (nd, piece) = push_lm_token(dec, tok, v)?
+              dec = nd
+              if len(piece) > 0 {
+                let (np, nf, ne, hit, ab) = push_with_stop_filter(pending_stop, piece, stops, full_text, emitted_any, emit)
+                pending_stop = np
+                full_text = nf
+                emitted_any = ne
+                if ab {
+                  aborted = true
+                  let _ = domain.with_domain_real(() => domain.chan_try_send_bytes(inbox, encode_abort_frame(sched_rc_id)))
+                } else if hit {
+                  finish_reason = "stop"
+                  done = true
+                  let _ = domain.with_domain_real(() => domain.chan_try_send_bytes(inbox, encode_stop_done_frame(sched_rc_id)))
                 }
-                Err(e) -> return Err("bpe_push_token: " ++ show(e))
               }
             }
           }
-        Ok(None) -> {
-          done = true
-        }
-        Err(_) -> {
-          done = true
-        }
+        Ok(None) -> { done = true }
+        Err(_) -> { done = true }
       }
     }
     if not aborted {
-      let tail = bpe_flush(dec)
-      if len(tail) > 0 {
-        full_text = full_text ++ tail
-        let is_first = not emitted_any
-        emitted_any = true
-        if not emit(tail, is_first) { aborted = true }
+      let tail = flush_lm(dec)
+      let rem_all = pending_stop ++ tail
+      if len(rem_all) > 0 {
+        let final_out = match find_earliest_stop(rem_all, stops) {
+          Some(pos) -> {
+            finish_reason = "stop"
+            str.take(rem_all, pos)
+          }
+          None -> rem_all
+        }
+        if len(final_out) > 0 {
+          full_text = full_text ++ final_out
+          let is_first = not emitted_any
+          emitted_any = true
+          if not emit(final_out, is_first) { aborted = true }
+        }
       }
     }
     Ok(LmInferOutcome {
@@ -678,14 +1192,26 @@ fn build_lm_routes(
   max_pos: Int,
   decode_buckets: List[Int],
   mixed_buckets: List[Int],
-  infer: fn(String, Int, fn(String, Bool) -> Bool !Fiber !Timer !Net !io) -> Result[LmInferOutcome, String] !Fiber !Timer !Net !io
+  tp_world_size: Int,
+  metrics_fn: fn() -> Result[String, String] !Fiber !Timer !Net !io,
+  infer: fn(String, Int, List[String], fn(String, Bool) -> Bool !Fiber !Timer !Net !io) -> Result[LmInferOutcome, String] !Fiber !Timer !Net !io
 ) -> (List[Route], List[StreamRoute]) = {
-  let health_j = render_lm_health(meta, dev_name, arch, max_pos, decode_buckets, mixed_buckets)
+  let health_j = render_lm_health(meta, dev_name, arch, max_pos, decode_buckets, mixed_buckets, tp_world_size = tp_world_size)
   let models_j = render_lm_models(meta.model_id)
   let routes: List[Route] = [
     route_get("/health", _req => Ok(json_ok(health_j))),
     route_get("/v1/models", _req => Ok(json_ok(models_j))),
   ]
+  let metrics_route = stream_route_get("/metrics", _req =>
+      Ok(ChunkedStream(200, "text/plain; version=0.0.4; charset=utf-8", [], (_r, cw) => {
+        let body = match metrics_fn() {
+          Ok(s) -> s
+          Err(msg) -> "# metrics error: " ++ msg ++ "\n"
+        }
+        let _ = write_chunk_text(cw, body)
+        ()
+      }))
+  )
   let chat_route = stream_route_post("/v1/chat/completions", req => {
     let raw = body_text(req)?
     let creq = match parse_lm_chat_request(raw, meta.model_id) {
@@ -696,7 +1222,7 @@ fn build_lm_routes(
     let req_id = "chatcmpl-dawn"
     if creq.stream {
       Ok(SseStream([], (_r, sw) => {
-        let res = infer(prompt_text, creq.max_tokens, (piece, is_first) => {
+        let res = infer(prompt_text, creq.max_tokens, creq.stop, (piece, is_first) => {
           let chunk = render_sse_chunk(req_id, creq.model, is_first, Some(piece), None)
           match send_data(sw, chunk) { Ok(_) -> true, Err(_) -> false }
         })
@@ -705,7 +1231,13 @@ fn build_lm_routes(
             if not out.aborted {
               let fin = render_sse_chunk(req_id, creq.model, not out.emitted_any, None, Some(out.finish_reason))
               match send_data(sw, fin) {
-                Ok(_) -> { let _ = send_data(sw, "[DONE]") }
+                Ok(_) -> {
+                  if creq.include_usage {
+                    let u_chunk = render_sse_usage_chunk(req_id, creq.model, out.prompt_tokens, out.completion_tokens)
+                    let _ = send_data(sw, u_chunk)
+                  }
+                  let _ = send_data(sw, "[DONE]")
+                }
                 Err(_) -> ()
               }
             }
@@ -718,7 +1250,7 @@ fn build_lm_routes(
       }))
     } else {
       Ok(ChunkedStream(200, "application/json; charset=utf-8", [], (_r, cw) => {
-        let res = infer(prompt_text, creq.max_tokens, (_p, _f) => true)
+        let res = infer(prompt_text, creq.max_tokens, creq.stop, (_p, _f) => true)
         let payload = match res {
           Ok(out) -> render_full_completion(req_id, creq.model, out.full_text, out.finish_reason, out.prompt_tokens, out.completion_tokens)
           Err(msg) -> {
@@ -732,31 +1264,34 @@ fn build_lm_routes(
       }))
     }
   })
-  (routes, [chat_route])
+  (routes, [metrics_route, chat_route])
 }
 
-fn serve_lm_reactor(
+fn serve_lm_reactor_with_exec(
   st: BatchState,
   meta: ModelMeta,
-  tok: Tokenizer,
+  tok: LmTokenizer,
   graphs: BucketGraphSet,
-  stream: GpuStream,
   host: String,
   port: Int,
   max_pos: Int,
   num_pages: Int,
+  max_seqs: Int,
+  max_batched_tokens: Int,
+  tp_world_size: Int,
   dev: gpu.DeviceInfo,
   arch: String,
   kernel_count: Int,
   cache_hits: Int,
   cache_misses: Int,
-  cap_ms: Float
+  cap_ms: Float,
+  step_exec: fn(BatchStepMeta) -> Result[List[StepTokenOutput], ForeignError] !Fiber !Timer !Net !io
 ) -> Result[Unit, ForeignError] !Fiber !Timer !Net !io = {
   let d_buckets = decode_bucket_sizes(graphs)
   let m_buckets = mixed_bucket_sizes(graphs)
   let scfg = SchedulerConfig {
-    max_num_batched_tokens = SERVE_MAX_BATCHED_TOKENS,
-    max_num_seqs = SERVE_MAX_SEQS,
+    max_num_batched_tokens = max_batched_tokens,
+    max_num_seqs = max_seqs,
     block_size = DEFAULT_PAGE_SIZE,
     enable_prefix_cache = true,
   }
@@ -769,8 +1304,7 @@ fn serve_lm_reactor(
     let sched_fid = fiber_spawn(() =>
         scheduler_fiber_loop(
           ic, sched_init, meta.eos_token_ids, st.max_blocks_per_seq,
-          d_buckets, m_buckets, graphs.mixed_seqs_cap,
-          bmeta => execute_graph_step_io(st, stream, graphs, bmeta)
+          d_buckets, m_buckets, graphs.mixed_seqs_cap, step_exec
         )
     )
     let serve_res = with_tcp_listener(host, port, false, listener => {
@@ -783,6 +1317,7 @@ fn serve_lm_reactor(
       ready = map.insert(ready, "arch_name", JStr(meta.arch_name))
       ready = map.insert(ready, "device", JStr(dev.name))
       ready = map.insert(ready, "arch", JStr(arch))
+      ready = map.insert(ready, "tp_world_size", JInt(tp_world_size))
       ready = map.insert(ready, "continuous_batching", JBool(true))
       ready = map.insert(ready, "radix_prefix_cache", JBool(true))
       ready = map.insert(ready, "num_pages", JInt(num_pages))
@@ -795,8 +1330,9 @@ fn serve_lm_reactor(
       ready = map.insert(ready, "mixed_buckets", ints_json(m_buckets))
       io.println(render.render(JObj(ready)))
       let (routes, sroutes) = build_lm_routes(
-        meta, dev.name, arch, max_pos, d_buckets, m_buckets,
-        (ptxt, max_t, emit) => cb_bpe_infer(ic, meta, tok, max_pos, ptxt, max_t, emit)
+        meta, dev.name, arch, max_pos, d_buckets, m_buckets, tp_world_size,
+        () => query_metrics_text(ic),
+        (ptxt, max_t, stops, emit) => cb_tok_infer(ic, meta, tok, max_pos, ptxt, max_t, stops, emit)
       )
       let http_cfg = ServerConfig { ..default_server_config(), max_body = 524288, idle_timeout_ms = 60000 }
       serve_tcp_listener_with_streams(listener, http_cfg, routes, sroutes, [])
@@ -811,7 +1347,7 @@ fn serve_lm_on_stream[M: CausalLM](
   m: M,
   cfg: M.Config,
   meta: ModelMeta,
-  tok: Tokenizer,
+  tok: LmTokenizer,
   src: WeightSource,
   layouts: List[KvLayerLayout],
   stream: GpuStream,
@@ -852,9 +1388,11 @@ fn serve_lm_on_stream[M: CausalLM](
             for mg in mgs.mixed_graphs { cap_ms = cap_ms + mg.capture_ms }
             let f_cap = cap_ms
             let rr: Result[Result[Unit, ForeignError], ForeignError] = with_reactor(() =>
-                serve_lm_reactor(
-                  mst, meta, tok, mgs, stream, host, port, max_pos, num_pages,
-                  dev, arch, kernel_count, cache_hits, cache_misses, f_cap
+                serve_lm_reactor_with_exec(
+                  mst, meta, tok, mgs, host, port, max_pos, num_pages,
+                  SERVE_MAX_SEQS, SERVE_MAX_BATCHED_TOKENS, 1,
+                  dev, arch, kernel_count, cache_hits, cache_misses, f_cap,
+                  bmeta => execute_graph_step_io(mst, stream, mgs, bmeta)
                 )
             )
             match rr { Ok(x) -> x, Err(e) -> Err(e) }
@@ -865,8 +1403,8 @@ fn serve_lm_on_stream[M: CausalLM](
   })
 }
 
-## Launch a generic OpenAI-compatible Continuous Batching + Radix Prefix Cache
-## HTTP/1.1 Keep-Alive + SSE server for any model implementing `CausalLM`.
+## Launch a single-GPU OpenAI-compatible Continuous Batching + Radix Prefix
+## Cache HTTP/1.1 Keep-Alive + SSE + `/metrics` server for any `CausalLM`.
 pub fn run_serve_lm[M: CausalLM](
   m: M,
   model_dir: String,
@@ -890,10 +1428,7 @@ pub fn run_serve_lm[M: CausalLM](
   let cfg = parse_model_config(m, raw_cfg)?
   validate_tp(m, cfg, 1, DEFAULT_PAGE_SIZE, SERVE_MAX_BATCHED_TOKENS, max_pos)?
   let meta = model_meta(m, cfg, model_id)
-  let tok = match io.with_fs_real(() => load_bpe(model_dir ++ "/tokenizer.json")) {
-    Ok(t) -> t
-    Err(e) -> return Err("load_bpe: " ++ show(e))
-  }
+  let tok = load_lm_tokenizer(model_dir ++ "/tokenizer.json")?
   let src = match io.with_fs_real(() => open_weight_source(model_dir)) {
     Ok(s) -> s
     Err(e) -> return Err("open_weight_source: " ++ e)
@@ -914,6 +1449,203 @@ pub fn run_serve_lm[M: CausalLM](
   match run_r {
     Ok(_) -> Ok("{\"status\":\"stopped\"}")
     Err(e) -> Err("serve_lm: " ++ e.kind ++ ": " ++ e.message)
+  }
+}
+
+# ---- SPMD multi-GPU TP Continuous Batching + Radix HTTP/SSE server ----
+
+fn tp_worker_step_loop(
+  cli: TpStepBusClient,
+  st: BatchState,
+  stream: GpuStream,
+  graphs: BucketGraphSet
+) -> Result[Unit, ForeignError] !Net !io = {
+  var active = true
+  while active {
+    match tp_step_bus_recv(cli)? {
+      StepCmdShutdown -> { active = false }
+      StepCmdRun(bmeta) -> {
+        let _ = execute_graph_step_io(st, stream, graphs, bmeta)?
+      }
+    }
+  }
+  Ok(())
+}
+
+fn serve_lm_tp_on_comm[M: CausalLM](
+  m: M,
+  cfg: M.Config,
+  meta: ModelMeta,
+  tok_opt: Option[LmTokenizer],
+  src: WeightSource,
+  layouts: List[KvLayerLayout],
+  tp: TpContext,
+  master_host: String,
+  bus_port: Int,
+  host: String,
+  port: Int,
+  max_pos: Int,
+  num_pages: Int,
+  max_seqs: Int,
+  max_batched_tokens: Int,
+  decode_buckets: List[Int],
+  mixed_buckets: List[Int],
+  dev: gpu.DeviceInfo,
+  arch: String,
+  kernel_count: Int,
+  cache_hits: Int,
+  cache_misses: Int
+) -> Result[Unit, ForeignError] !Gpu !io = {
+  let max_blocks = ceil_div(max_pos, DEFAULT_PAGE_SIZE)
+  let w = load_weights(m, cfg, src, tp)?
+  bracket(w, x => free_weights(m, x), mw => {
+    let sc = alloc_scratch(m, cfg, tp, max_batched_tokens, max_seqs, max_pos)?
+    bracket(sc, x => free_scratch(m, x), msc => {
+      let kv = alloc_paged_kv_pool(layouts)?
+      bracket(kv, x => free_kv_pool(x), mkv => {
+        let st = alloc_batch_state(
+          meta.vocab_size,
+          tp.world_size,
+          max_batched_tokens = max_batched_tokens,
+          max_seqs = max_seqs,
+          max_blocks_per_seq = max_blocks
+        )?
+        bracket(st, x => free_batch_state(x), mst => {
+          let graphs = capture_lm_graph_set(
+            m, cfg, mw, msc, mkv, mst, tp,
+            decode_buckets,
+            mixed_buckets = mixed_buckets,
+            mixed_seqs_cap = max_seqs
+          )?
+          bracket(graphs, gs => destroy_graph_set(gs), mgs => {
+            var cap_ms = 0.0
+            for dg in mgs.decode_graphs { cap_ms = cap_ms + dg.capture_ms }
+            for mg in mgs.mixed_graphs { cap_ms = cap_ms + mg.capture_ms }
+            let f_cap = cap_ms
+            if tp.rank == 0 {
+              let tok = match tok_opt {
+                Some(t) -> t
+                None -> return Err(fe_wrap("serve_tp.no_tok", "rank 0 requires loaded tokenizer"))
+              }
+              let rr: Result[Result[Unit, ForeignError], ForeignError] = with_reactor(() => {
+                let bus_srv = match tp_step_bus_accept(master_host, bus_port, tp.world_size, timeout_ms = 180000) {
+                  Ok(s) -> s
+                  Err(msg) -> return Err(fe_wrap("serve_tp.bus_accept", msg))
+                }
+                bracket(bus_srv, bs => {
+                  let _ = tp_step_bus_broadcast(bs, StepCmdShutdown)
+                  tp_step_bus_close_server(bs)
+                }, bs =>
+                    serve_lm_reactor_with_exec(
+                      mst, meta, tok, mgs, host, port, max_pos, num_pages,
+                      max_seqs, max_batched_tokens, tp.world_size,
+                      dev, arch, kernel_count, cache_hits, cache_misses, f_cap,
+                      bmeta => {
+                        tp_step_bus_broadcast(bs, StepCmdRun(bmeta))?
+                        execute_graph_step_io(mst, tp.stream, mgs, bmeta)
+                      }
+                    )
+                )
+              })
+              match rr { Ok(x) -> x, Err(e) -> Err(e) }
+            } else {
+              let rr: Result[Result[Unit, ForeignError], ForeignError] = with_reactor(() => {
+                let cli = match tp_step_bus_connect(master_host, bus_port, tp.world_size, tp.rank, timeout_ms = 180000) {
+                  Ok(c) -> c
+                  Err(msg) -> return Err(fe_wrap("serve_tp.bus_connect", msg))
+                }
+                bracket(cli, c => tp_step_bus_close_client(c), c =>
+                    tp_worker_step_loop(c, mst, tp.stream, mgs)
+                )
+              })
+              match rr { Ok(x) -> x, Err(e) -> Err(e) }
+            }
+          })
+        })
+      })
+    })
+  })
+}
+
+## Launch an SPMD multi-GPU (`TP = 2 / 4 / 8`) OpenAI-compatible Continuous
+## Batching + Radix Prefix Cache + `/metrics` HTTP/SSE server for any `CausalLM`.
+## Rank 0 serves HTTP and broadcasts lockstep `StepCmd` frames to Ranks `1..W-1`.
+pub fn run_serve_lm_tp[M: CausalLM](
+  m: M,
+  model_dir: String,
+  model_id: String,
+  cache_dir: String,
+  tileiras: String,
+  master_addr: String,
+  world_size: Int,
+  rank: Int,
+  host: String,
+  port: Int,
+  max_pos: Int = 4096,
+  num_pages: Int = 512,
+  max_seqs: Int = 8,
+  max_batched_tokens: Int = SERVE_MAX_BATCHED_TOKENS,
+  decode_buckets: List[Int] = [1, 2, 4, 8],
+  mixed_buckets: List[Int] = DEFAULT_MIXED_BUCKETS
+) -> Result[String, String] !io = {
+  if world_size <= 1 {
+    return run_serve_lm(m, model_dir, model_id, cache_dir, tileiras, host, port, max_pos = max_pos, num_pages = num_pages)
+  }
+  if rank < 0 || rank >= world_size {
+    return Err("rank ${rank} out of range [0, ${world_size})")
+  }
+  let (master_host, master_port) = parse_master_addr(master_addr)?
+  let bus_port = master_port + 1
+  if bus_port > 65535 {
+    return Err("master_addr port ${master_port} leaves no room for bus_port = port + 1")
+  }
+  let dinfo = match gpu.device_info_at(rank) {
+    Ok(d) -> d
+    Err(e) -> return Err("device_info_at(${rank}): " ++ e.message)
+  }
+  let arch = gpu.arch_name(dinfo)
+  let raw_cfg = match io.with_fs_real(() => io.read_file(model_dir ++ "/config.json")) {
+    Ok(s) -> s
+    Err(e) -> return Err("read config.json: " ++ e.message)
+  }
+  let cfg = parse_model_config(m, raw_cfg)?
+  validate_tp(m, cfg, world_size, DEFAULT_PAGE_SIZE, max_batched_tokens, max_pos)?
+  let meta = model_meta(m, cfg, model_id)
+  let tok_opt = if rank == 0 {
+    Some(load_lm_tokenizer(model_dir ++ "/tokenizer.json")?)
+  } else {
+    None
+  }
+  let src = match io.with_fs_real(() => open_weight_source(model_dir)) {
+    Ok(s) -> s
+    Err(e) -> return Err("open_weight_source: " ++ e)
+  }
+  let specs = op_specs(m, cfg, world_size, DEFAULT_PAGE_SIZE, max_batched_tokens, max_pos)?
+  let compiled = compile_catalog(specs, cache_dir ++ "/serve-${meta.arch_name}-tp${world_size}-r${rank}", arch, tileiras)?
+  let layouts = kv_layouts(m, cfg, world_size, DEFAULT_PAGE_SIZE, num_pages)
+  let uid = tp_rendezvous_uid(master_addr, world_size, rank, timeout_ms = 180000)?
+
+  let run_r = gpu.with_gpu_device(rank, compiled.cubins, () => {
+    let inner = gpu.with_stream(stream =>
+        with_comm(world_size, rank, uid, comm =>
+            match tp_nccl(rank, world_size, stream, comm) {
+              Ok(tp) ->
+                serve_lm_tp_on_comm(
+                  m, cfg, meta, tok_opt, src, layouts, tp,
+                  master_host, bus_port, host, port,
+                  max_pos, num_pages, max_seqs, max_batched_tokens,
+                  decode_buckets, mixed_buckets,
+                  dinfo, arch, len(specs), compiled.cache_hits, compiled.cache_misses
+                )
+              Err(msg) -> Err(fe_wrap("serve_tp.nccl", msg))
+            }
+        )
+    )?
+    inner
+  })
+  match run_r {
+    Ok(_) -> Ok("{\"status\":\"stopped\",\"rank\":${rank},\"world_size\":${world_size}}")
+    Err(e) -> Err("serve_lm_tp(tp=${world_size}, rank=${rank}): " ++ e.kind ++ ": " ++ e.message)
   }
 }
 
@@ -984,6 +1716,7 @@ fn run_client_test_reactor(
 
   let h_resp = http_request(ep, client_get("/health"), cfg)?
   let m_resp = http_request(ep, client_get("/v1/models"), cfg)?
+  let met_resp = http_request(ep, client_get("/metrics"), cfg)?
 
   let sse_body = build_chat_body_json(model_id, user_prompt, max_tokens, true)
   let probe_fid = fiber_spawn(() => {
@@ -1054,6 +1787,7 @@ fn run_client_test_reactor(
   out = map.insert(out, "mode", JStr("serve-client-test"))
   out = map.insert(out, "health_status", JInt(h_resp.status))
   out = map.insert(out, "models_status", JInt(m_resp.status))
+  out = map.insert(out, "metrics_status", JInt(met_resp.status))
   out = map.insert(out, "sse_status", JInt(sse_resp.status))
   out = map.insert(out, "sse_events", JInt(col1.events))
   out = map.insert(out, "sse_done", JBool(col1.done))
@@ -1086,25 +1820,29 @@ pub fn run_serve_client_test(
   }
 }
 
-# ---- CPU-only Continuous Batching + Radix cooperative fiber loopback unit test ----
+# ---- CPU-only unit tests (stop sequences, usage, /metrics, CB loopback) ----
 
 type SseProbeAcc = {
   count: Int,
   done: Bool,
+  text: String,
+  saw_usage: Bool,
+  finish_reason: String,
 }
 
 fn mock_check(cond: Bool, msg: String) -> Result[Unit, ForeignError] =
   if cond { Ok(()) } else { Err(ForeignError { kind = "serve_lm.test", message = msg, cause = None }) }
 
-fn mock_cb_step_exec(meta: BatchStepMeta) -> Result[List[StepTokenOutput], ForeignError] !io = {
+fn mock_cb_step_exec(meta: BatchStepMeta) -> Result[List[StepTokenOutput], ForeignError] !Fiber !Timer !Net !io = {
+  sleep_ms(2)
   var outs: List[StepTokenOutput] = []
   var i = 0
   while i < len(meta.logits_req_ids) {
     let rid = meta.logits_req_ids[i]
     let pos_idx = meta.logits_indices[i]
     let cur_pos = meta.positions[pos_idx]
-    # Emit 3 deterministic non-EOS tokens (10, 11, 12) then EOS (2)
-    let nxt = if cur_pos >= 8 { 2 } else { 10 + (cur_pos % 3) }
+    # Emit deterministic tokens (10="A", 11="B", 12="C", ...) then EOS (2)
+    let nxt = if cur_pos >= 20 { 2 } else { 10 + (cur_pos % 3) }
     outs = outs ++ [StepTokenOutput { req_id = rid, next_token = nxt }]
     i = i + 1
   }
@@ -1115,6 +1853,7 @@ fn mock_cb_infer(
   inbox: Channel,
   prompt_text: String,
   max_tokens: Int,
+  stops: List[String],
   emit: fn(String, Bool) -> Bool !Fiber !Timer !Net !io
 ) -> Result[LmInferOutcome, String] !Fiber !Timer !Net !io = {
   let plen = if len(prompt_text) > 0 { len(prompt_text) } else { 1 }
@@ -1134,7 +1873,8 @@ fn mock_cb_infer(
       Ok(c) -> c
       Err(e) -> return Err("clone mock reply channel: " ++ e.message)
     }
-    let frame = encode_submit_frame(channel_id(sched_rc), max_tokens, pids)
+    let sched_rc_id = channel_id(sched_rc)
+    let frame = encode_submit_frame(sched_rc_id, max_tokens, pids)
     match domain.with_domain_real(() => domain.chan_try_send_bytes(inbox, frame)) {
       Ok(true) -> ()
       Ok(false) -> {
@@ -1148,6 +1888,7 @@ fn mock_cb_infer(
     }
     var gen_n = 0
     var full = ""
+    var pending_stop = ""
     var emitted_any = false
     var fin_r = "length"
     var aborted = false
@@ -1165,15 +1906,29 @@ fn mock_cb_infer(
             return Err("mock scheduler error")
           } else if v != 2 {
             let piece = if v == 10 { "A" } else if v == 11 { "B" } else { "C" }
-            full = full ++ piece
-            let is_first = not emitted_any
-            emitted_any = true
             gen_n = gen_n + 1
-            if not emit(piece, is_first) { aborted = true }
+            let (np, nf, ne, hit, ab) = push_with_stop_filter(pending_stop, piece, stops, full, emitted_any, emit)
+            pending_stop = np
+            full = nf
+            emitted_any = ne
+            if ab {
+              aborted = true
+              let _ = domain.with_domain_real(() => domain.chan_try_send_bytes(inbox, encode_abort_frame(sched_rc_id)))
+            } else if hit {
+              fin_r = "stop"
+              done = true
+              let _ = domain.with_domain_real(() => domain.chan_try_send_bytes(inbox, encode_stop_done_frame(sched_rc_id)))
+            }
           }
         Ok(None) -> { done = true }
         Err(_) -> { done = true }
       }
+    }
+    if not aborted && len(pending_stop) > 0 {
+      full = full ++ pending_stop
+      let is_first = not emitted_any
+      emitted_any = true
+      if not emit(pending_stop, is_first) { aborted = true }
     }
     Ok(LmInferOutcome {
       prompt_tokens = len(pids),
@@ -1189,7 +1944,7 @@ fn mock_cb_infer(
 fn run_serve_lm_mock_body(ep: ClientEndpoint) -> Result[Unit, ForeignError] !Fiber !Timer !Net !io = {
   let cfg = default_client_config()
   let h = http_request(ep, client_get("/health"), cfg)?
-  mock_check(h.status == 200, "health != 200")?
+  mock_check(h.status == 200 && str.contains(client_body_text(h), "\"tp_world_size\":1"), "health != 200")?
   let m = http_request(ep, client_get("/v1/models"), cfg)?
   mock_check(m.status == 200, "models != 200")?
   let bad = http_request(ep, client_post_text("/v1/chat/completions", "{\"messages\":[]}", content_type = "application/json"), cfg)?
@@ -1204,21 +1959,40 @@ fn run_serve_lm_mock_body(ep: ClientEndpoint) -> Result[Unit, ForeignError] !Fib
   fiber_join(f2)
   mock_check(ns.status == 200 && len(client_body_text(ns)) > 40, "concurrent non-stream failed")?
 
-  let sse_body = "{\"model\":\"generic-mock-lm\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8,\"stream\":true}"
+  # Streaming SSE with stream_options.include_usage=true and split-token stop="BC"
+  let sse_stop_body = "{\"model\":\"generic-mock-lm\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"stop\":[\"BC\"]}"
   let (sr, acc) = request_sse(
     ep,
-    client_post_text("/v1/chat/completions", sse_body, content_type = "application/json"),
+    client_post_text("/v1/chat/completions", sse_stop_body, content_type = "application/json"),
     cfg,
-    SseProbeAcc { count = 0, done = false },
+    SseProbeAcc { count = 0, done = false, text = "", saw_usage = false, finish_reason = "" },
     (st, ev) => if ev.data == "[DONE]" {
-      (SseProbeAcc { count = st.count, done = true }, false)
+      (SseProbeAcc { ..st, done = true }, false)
     } else {
-      (SseProbeAcc { count = st.count + 1, done = st.done }, true)
+      let has_u = str.contains(ev.data, "\"usage\":")
+      let fin_stop = str.contains(ev.data, "\"finish_reason\":\"stop\"")
+      let piece = extract_delta_content(ev.data)
+      (SseProbeAcc {
+        count = st.count + 1,
+        done = st.done,
+        text = st.text ++ piece,
+        saw_usage = st.saw_usage || has_u,
+        finish_reason = if fin_stop { "stop" } else { st.finish_reason },
+      }, true)
     }
   )?
-  mock_check(sr.status == 200 && acc.count >= 2 && acc.done, "sse stream failed")?
+  mock_check(sr.status == 200 && acc.done && acc.saw_usage && acc.finish_reason == "stop", "sse usage+stop failed")?
+  mock_check(not str.contains(acc.text, "BC"), "stop sequence leaked into SSE output: " ++ acc.text)?
+
+  # Check /metrics before client disconnect: aborted counter must still be 0
+  let met1 = http_request(ep, client_get("/metrics"), cfg)?
+  let mt1 = client_body_text(met1)
+  mock_check(met1.status == 200, "/metrics status != 200")?
+  mock_check(str.contains(mt1, "dawn_llm_requests_aborted_total 0\n"), "stop sequence falsely incremented aborted counter")?
+  mock_check(str.contains(mt1, "dawn_llm_kv_blocks_total 32\n"), "missing kv_blocks_total")?
 
   # Client disconnect mid-stream + post-abort recovery
+  let sse_body = "{\"model\":\"generic-mock-lm\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":20,\"stream\":true}"
   let (_sr2, _acc2) = request_sse(
     ep,
     client_post_text("/v1/chat/completions", sse_body, content_type = "application/json"),
@@ -1228,6 +2002,15 @@ fn run_serve_lm_mock_body(ep: ClientEndpoint) -> Result[Unit, ForeignError] !Fib
   )?
   let ns2 = http_request(ep, client_post_text("/v1/chat/completions", ns_body, content_type = "application/json"), cfg)?
   mock_check(ns2.status == 200, "post-abort recovery failed")?
+
+  let met2 = http_request(ep, client_get("/metrics"), cfg)?
+  let mt2 = client_body_text(met2)
+  mock_check(str.contains(mt2, "dawn_llm_requests_running 0\n"), "running != 0 after drain")?
+  mock_check(str.contains(mt2, "dawn_llm_requests_waiting 0\n"), "waiting != 0 after drain")?
+  mock_check(not str.contains(mt2, "dawn_llm_requests_aborted_total 0\n"), "disconnect did not increment aborted_total")?
+  mock_check(not str.contains(mt2, "dawn_llm_tokens_generated_total 0\n"), "tokens_generated_total == 0")?
+  mock_check(not str.contains(mt2, "dawn_llm_tokens_prefill_total 0\n"), "tokens_prefill_total == 0")?
+  mock_check(not str.contains(mt2, "dawn_llm_radix_prefix_hit_tokens_total 0\n"), "radix_prefix_hit_tokens_total == 0")?
   Ok(())
 }
 
@@ -1248,8 +2031,9 @@ fn run_serve_lm_mock_reactor(meta: ModelMeta) -> Result[Unit, ForeignError] !Fib
         scheduler_fiber_loop(ic, sched_init, meta.eos_token_ids, 16, [1, 2, 4, 8], [32, 64], 8, mock_cb_step_exec)
     )
     let (routes, sroutes) = build_lm_routes(
-      meta, "CPU-Mock", "sm_00", 512, [1, 2, 4, 8], [32, 64],
-      (ptxt, max_t, emit) => mock_cb_infer(ic, ptxt, max_t, emit)
+      meta, "CPU-Mock", "sm_00", 512, [1, 2, 4, 8], [32, 64], 1,
+      () => query_metrics_text(ic),
+      (ptxt, max_t, stops, emit) => mock_cb_infer(ic, ptxt, max_t, stops, emit)
     )
     let http_cfg = ServerConfig { ..default_server_config(), reuse_port = false }
     let srv = start_tcp_with_streams("127.0.0.1", 0, http_cfg, routes, sroutes, [])?
@@ -1260,7 +2044,46 @@ fn run_serve_lm_mock_reactor(meta: ModelMeta) -> Result[Unit, ForeignError] !Fib
   })
 }
 
-test "runtime/serve_lm serves concurrent Continuous Batching + Radix SSE without LmGpuLock or GPU" {
+test "runtime/serve_lm parses stop sequences, stream_options.include_usage, and renders Prometheus metrics" {
+  let req = match parse_lm_chat_request(
+    "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"stream_options\":{\"include_usage\":true},\"stop\":[\"END\",\"。\"]}",
+    "m"
+  ) {
+    Ok(r) -> r
+    Err(e) -> panic(e)
+  }
+  assert req.stream && req.include_usage && req.stop == ["END", "。"]
+  match parse_lm_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stop\":\"\"}", "m") {
+    Err(_) -> ()
+    Ok(_) -> { assert false }
+  }
+  assert find_earliest_stop("hello END world", ["END", "world"]) == Some(6)
+  assert stop_holdback_chars("hello EN", ["END"]) == 2
+  assert stop_holdback_chars("hello X", ["END"]) == 0
+  assert stop_holdback_chars("你好世", ["世界"]) == 1
+  let prom = render_prometheus_metrics(ServeMetricsSnapshot {
+    requests_running = 2,
+    requests_waiting = 1,
+    kv_blocks_used = 48,
+    kv_blocks_cached = 32,
+    kv_blocks_free = 464,
+    kv_blocks_total = 512,
+    radix_prefix_hit_tokens_total = 1024,
+    tokens_prefill_total = 2048,
+    tokens_generated_total = 256,
+    requests_aborted_total = 1,
+    ttft_ms_last = 12.5,
+    ttft_ms_avg = 15.0,
+    tpot_ms_last = 4.2,
+    tpot_ms_avg = 4.5,
+  })
+  assert str.contains(prom, "dawn_llm_requests_running 2\n")
+  assert str.contains(prom, "dawn_llm_kv_blocks_used 48\n")
+  assert str.contains(prom, "dawn_llm_radix_prefix_hit_tokens_total 1024\n")
+  assert str.contains(prom, "dawn_llm_ttft_ms_avg 15.0\n")
+}
+
+test "runtime/serve_lm serves concurrent Continuous Batching, Radix, stop, usage, /metrics, and abort recovery" {
   let meta = ModelMeta {
     model_id = "generic-mock-lm",
     arch_name = "mock",
