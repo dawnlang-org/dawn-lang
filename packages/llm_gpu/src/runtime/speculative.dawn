@@ -1,0 +1,865 @@
+# Phase M6-b1 GPU speculative decoding linear verification runner over
+# `[M: CausalLM]`, `llm/kvcache.truncate_tokens`, `llm/speculative`, and
+# `llm/radix.RadixTree`.
+#
+# Why zero new attention kernels are needed for linear `K + 1` verification:
+#   - M5-a `emit_batch_step` already runs Paged Chunked Prefill (`is_decode_only
+#     = false`) over arbitrary `q_len = K + 1` tokens against historical paged
+#     KV length `base_kv_len`, with exact causal masking `k <= base_kv_len + q`.
+#   - Setting `logits_indices = [0, 1, ..., K]` and `num_logits = K + 1` gathers
+#     all `K + 1` hidden rows through the existing `op_gather_rows`,
+#     `op_lm_head_batched`, and 2D `op_argmax_*` pipeline in a single forward
+#     pass (and a single replayed CUDA Graph launch when captured).
+#   - Unverified draft pages are never inserted into `RadixTree`; only full
+#     pages strictly inside the post-rollback confirmed prefix are cached,
+#     guaranteeing zero dirty draft pollution and exact `KvPool` conservation.
+
+use std/gpu
+use std/gpu.{Gpu, GpuStream}
+use std/io
+use std/list
+use std/map
+use std/str
+use json/render
+use json/value.{Json, JBool, JInt, JNum, JStr, JObj}
+use bpe/bpe.{Tokenizer, load_file as load_bpe, encode as bpe_encode, push_token as bpe_push_token, stream_decoder, flush as bpe_flush}
+use llm/chat.{Qwen25ChatML, Message, System, User, default_qwen25_system, format_chat}
+use llm/config.{ModelConfig}
+use llm/kvcache.{
+  KvPool,
+  new_pool,
+  create_sequence,
+  append_tokens,
+  truncate_tokens,
+  free_sequence,
+  sequence_state,
+  free_block_count,
+  used_block_count,
+  error_text as kv_error_text,
+}
+use llm/radix.{
+  RadixTree,
+  new_tree,
+  insert as radix_insert,
+  evict_lru,
+  cached_block_count,
+  error_text as radix_error_text,
+}
+use llm/scheduler.{SchedulerConfig, new_scheduler, error_text as sched_error_text}
+use llm/speculative.{
+  verify_draft_greedy,
+  spec_kv_target_len,
+  error_text as spec_error_text,
+}
+use tileops/args.{fe_wrap}
+use tileops/registry.{compile_catalog}
+use runtime/tp.{TpContext, tp_single}
+use runtime/weights.{WeightSource, open_weight_source}
+use runtime/kv.{DEFAULT_PAGE_SIZE, KvCachePool, alloc_paged_kv_pool, free_kv_pool}
+use runtime/state.{
+  BatchState,
+  BatchStepArgs,
+  BatchStepMeta,
+  DEFAULT_MAX_BLOCKS_PER_SEQ,
+  DEFAULT_MAX_POS,
+  alloc_batch_state,
+  free_batch_state,
+  build_spec_verify_meta,
+  upload_batch_meta,
+  read_out_tokens,
+}
+use runtime/graph.{
+  CapturedGraph,
+  capture_batch_graph,
+  destroy_captured_graph,
+  destroy_graph_set,
+  is_eos_token,
+}
+use runtime/runner.{BatchReqInput, capture_lm_graph_set, run_cb_batch}
+use models/causal_lm.{
+  CausalLM,
+  parse_model_config,
+  validate_tp,
+  op_specs,
+  kv_layouts,
+  load_weights,
+  free_weights as free_lm_weights,
+  alloc_scratch,
+  free_scratch,
+  emit_batch_step,
+  decode_min_nodes,
+}
+use models/qwen2.{Qwen2Model}
+
+## Draft token proposal regime used for deterministic hardware verification of
+## speculative decoding correctness, rollback conservation, and speedup.
+pub type SpecDraftPolicy =
+  | DraftOracleExact(ref_tokens: List[Int])
+  | DraftPeriodicMixed(ref_tokens: List[Int], bad_token: Int)
+  | DraftAllReject(ref_tokens: List[Int], bad_token: Int)
+
+## Detailed telemetry and conservation audit returned by `run_speculative_verify`.
+pub type SpecVerifyReport = {
+  draft_k: Int,
+  generated_tokens: List[Int],
+  verify_steps: Int,
+  total_drafted: Int,
+  total_accepted: Int,
+  acceptance_rate: Float,
+  avg_tokens_per_step: Float,
+  rollbacks: Int,
+  cross_page_rollbacks: Int,
+  rolled_back_tokens: Int,
+  prefill_gpu_ms: Float,
+  verify_gpu_ms: Float,
+  verify_host_ms: Float,
+  avg_verify_step_gpu_ms: Float,
+  effective_gpu_tok_s: Float,
+  effective_host_tok_s: Float,
+  pool_conserved_every_step: Bool,
+  final_zero_leak: Bool,
+  radix_cached_pages: Int,
+  radix_zero_dirty: Bool,
+  graph_nodes: Int,
+}
+
+## Pure helper selecting `draft_k` draft tokens for `step_idx` given the current
+## count of already-emitted tokens `emitted_so_far` (where `ref_tokens[emitted_so_far]`
+## is the ground-truth next token after `pending_anchor`).
+pub fn propose_draft_tokens(
+  policy: SpecDraftPolicy,
+  emitted_so_far: Int,
+  step_idx: Int,
+  draft_k: Int
+) -> List[Int] = {
+  match policy {
+    DraftOracleExact(refs) -> {
+      var out: List[Int] = []
+      var i = 0
+      while i < draft_k {
+        let idx = emitted_so_far + i
+        let tok = if idx < len(refs) { refs[idx] } else { 11 + i }
+        out = out ++ [tok]
+        i = i + 1
+      }
+      out
+    }
+    DraftPeriodicMixed(refs, bad_tok) -> {
+      # Target ~65% acceptance rate across K in {4, 5}:
+      # For K=4, cycle mismatch indices [2, 3, 3] -> (2+3+3)/12 = 66.7%.
+      # For K=5, cycle mismatch indices [3, 3, 4] -> (3+3+4)/15 = 66.7%.
+      let corrupt_pos = if draft_k >= 5 {
+        if step_idx % 3 == 2 { 4 } else { 3 }
+      } else if draft_k == 4 {
+        if step_idx % 3 == 0 { 2 } else { 3 }
+      } else if draft_k == 3 {
+        2
+      } else {
+        0
+      }
+      var out: List[Int] = []
+      var i = 0
+      while i < draft_k {
+        let idx = emitted_so_far + i
+        let true_tok = if idx < len(refs) { refs[idx] } else { 11 + i }
+        let tok = if i == corrupt_pos {
+          if bad_tok == true_tok { bad_tok + 1 } else { bad_tok }
+        } else {
+          true_tok
+        }
+        out = out ++ [tok]
+        i = i + 1
+      }
+      out
+    }
+    DraftAllReject(refs, bad_tok) -> {
+      var out: List[Int] = []
+      var i = 0
+      while i < draft_k {
+        let idx = emitted_so_far + i
+        let true_tok = if idx < len(refs) { refs[idx] } else { 11 + i }
+        let tok = if bad_tok == true_tok { bad_tok + 1 } else { bad_tok }
+        out = out ++ [tok]
+        i = i + 1
+      }
+      out
+    }
+  }
+}
+
+## Capture a CUDA Graph for single-sequence linear speculative verification of
+## `K + 1` tokens (`[anchor, d_0, ..., d_{K-1}]`), returning all `K + 1` argmax
+## tokens through the existing Paged Chunked Prefill pipeline.
+pub fn capture_spec_verify_graph[M: CausalLM](
+  m: M,
+  cfg: M.Config,
+  w: M.Weights,
+  sc: M.Scratch,
+  kv: KvCachePool,
+  st: BatchState,
+  tp: TpContext,
+  draft_k: Int
+) -> Result[CapturedGraph, ForeignError] !Gpu !io = {
+  let t_n = draft_k + 1
+  if draft_k <= 0 || t_n > st.max_seqs || t_n > st.max_batched_tokens {
+    return Err(fe_wrap("spec.invalid_k", "draft_k=${draft_k} out of bounds for BatchState (max_seqs=${st.max_seqs})"))
+  }
+  let args = BatchStepArgs {
+    num_tokens = t_n,
+    num_seqs = 1,
+    num_logits = t_n,
+    is_decode_only = false,
+    max_q_len = t_n,
+  }
+  let no_caps: List[Int] = []
+  let min_nodes = decode_min_nodes(m, cfg, tp.world_size)
+  capture_batch_graph(st, tp.stream, t_n, args, min_nodes, () => {
+    let _ = emit_batch_step(m, cfg, w, sc, kv, st, tp, args, no_caps)?
+    Ok(())
+  })
+}
+
+fn pad_bt_spec(bt: List[Int], max_blocks: Int) -> Result[List[Int], ForeignError] = {
+  if len(bt) > max_blocks {
+    return Err(fe_wrap("spec.bt_oob", "block_table len ${len(bt)} exceeds max_blocks=${max_blocks}"))
+  }
+  var out = bt
+  while len(out) < max_blocks {
+    out = out ++ [0]
+  }
+  Ok(out)
+}
+
+fn run_prefill_single[M: CausalLM](
+  m: M,
+  cfg: M.Config,
+  w: M.Weights,
+  sc: M.Scratch,
+  kv: KvCachePool,
+  st: BatchState,
+  tp: TpContext,
+  pool_in: KvPool,
+  seq_id: Int,
+  prompt_ids: List[Int]
+) -> Result[(KvPool, Int, Float), ForeignError] !Gpu !io = {
+  let p_len = len(prompt_ids)
+  if p_len == 0 {
+    return Err(fe_wrap("spec.empty_prompt", "prompt_ids cannot be empty"))
+  }
+  var pool = pool_in
+  var offset = 0
+  var total_gpu_ms = 0.0
+  var first_tok = 0
+  let no_caps: List[Int] = []
+
+  while offset < p_len {
+    let rem = p_len - offset
+    let chunk = if rem > st.max_batched_tokens { st.max_batched_tokens } else { rem }
+    let is_last = offset + chunk == p_len
+    let (p_next, plan) = match append_tokens(pool, seq_id, chunk) {
+      Ok(pair) -> pair
+      Err(e) -> return Err(fe_wrap("spec.prefill_append", kv_error_text(e)))
+    }
+    pool = p_next
+    let chunk_ids = list.slice(prompt_ids, offset, offset + chunk)
+    var pos_ids: List[Int] = []
+    var j = 0
+    while j < chunk {
+      pos_ids = pos_ids ++ [offset + j]
+      j = j + 1
+    }
+    let bt_row = pad_bt_spec(plan.block_table, st.max_blocks_per_seq)?
+    let n_logits = if is_last { 1 } else { 0 }
+    let meta = BatchStepMeta {
+      args = BatchStepArgs {
+        num_tokens = chunk,
+        num_seqs = 1,
+        num_logits = n_logits,
+        is_decode_only = false,
+        max_q_len = chunk,
+      },
+      decode_bucket = None,
+      mixed_bucket = None,
+      input_ids = chunk_ids,
+      positions = pos_ids,
+      slot_mapping = plan.slots,
+      block_tables = bt_row,
+      context_lens = [offset + chunk],
+      query_start_loc = [0, chunk],
+      logits_indices = if is_last { [chunk - 1] } else { [] },
+      logits_req_ids = if is_last { [0] } else { [] },
+      cow_copies = [],
+    }
+    upload_batch_meta(st, meta)?
+    let ev0 = gpu.event_create()?
+    let ev1 = gpu.event_create()?
+    let step_r: Result[Result[Unit, ForeignError], ForeignError] =
+      gpu.with_active_stream(tp.stream, () => {
+        gpu.event_record_on(ev0, tp.stream)?
+        let _ = emit_batch_step(m, cfg, w, sc, kv, st, tp, meta.args, no_caps)?
+        gpu.event_record_on(ev1, tp.stream)?
+        Ok(())
+      })
+    match step_r {
+      Ok(Ok(_)) -> ()
+      Ok(Err(e)) -> {
+        let _ = gpu.event_destroy(ev0)
+        let _ = gpu.event_destroy(ev1)
+        return Err(e)
+      }
+      Err(e) -> {
+        let _ = gpu.event_destroy(ev0)
+        let _ = gpu.event_destroy(ev1)
+        return Err(e)
+      }
+    }
+    gpu.stream_sync(tp.stream)?
+    total_gpu_ms = total_gpu_ms + gpu.event_elapsed_ms(ev0, ev1)?
+    let _ = gpu.event_destroy(ev0)
+    let _ = gpu.event_destroy(ev1)
+    if is_last {
+      let toks = read_out_tokens(st, 1)?
+      first_tok = toks[0]
+    }
+    offset = offset + chunk
+  }
+  Ok((pool, first_tok, total_gpu_ms))
+}
+
+## Execute a full single-sequence speculative decoding generation loop on GPU:
+## 1. Prefills `prompt_ids` into a fresh Paged `KvPool` (`page_size`, `num_pages`).
+## 2. Optionally captures a `K + 1`-token verification CUDA Graph (`use_graph`).
+## 3. Repeats linear `K + 1` verification (`verify_draft_greedy`) + exact
+##    `kvcache.truncate_tokens` rollback + post-confirmation full-page
+##    `RadixTree` commit until `max_new_tokens` or EOS.
+## 4. Frees sequence and evicts cached blocks, proving `free + used == total`
+##    on every step and zero leaked physical pages at exit.
+pub fn run_speculative_verify[M: CausalLM](
+  m: M,
+  cfg: M.Config,
+  w: M.Weights,
+  sc: M.Scratch,
+  kv: KvCachePool,
+  st: BatchState,
+  tp: TpContext,
+  prompt_ids: List[Int],
+  max_new_tokens: Int,
+  eos_ids: List[Int],
+  draft_k: Int,
+  page_size: Int,
+  num_pages: Int,
+  enable_radix: Bool,
+  policy: SpecDraftPolicy,
+  use_graph: Bool = true
+) -> Result[SpecVerifyReport, ForeignError] !Gpu !io = {
+  if draft_k <= 0 || draft_k + 1 > st.max_seqs || draft_k + 1 > st.max_batched_tokens {
+    return Err(fe_wrap("spec.invalid_k", "draft_k=${draft_k} unsupported for BatchState"))
+  }
+  if max_new_tokens <= 0 {
+    return Err(fe_wrap("spec.invalid_max_new", "max_new_tokens must be positive"))
+  }
+
+  # Optional CUDA Graph capture BEFORE sequence prefill so warmup dummy write uses slot=-1 safely
+  let graph_opt: Option[CapturedGraph] = if use_graph {
+    Some(capture_spec_verify_graph(m, cfg, w, sc, kv, st, tp, draft_k)?)
+  } else {
+    None
+  }
+  let graph_nodes = match graph_opt {
+    Some(cg) -> cg.node_count
+    None -> 0
+  }
+
+  let pool0 = match new_pool(num_pages, page_size) {
+    Ok(p) -> p
+    Err(e) -> {
+      match graph_opt { Some(cg) -> destroy_captured_graph(cg), None -> () }
+      return Err(fe_wrap("spec.new_pool", kv_error_text(e)))
+    }
+  }
+  var tree: RadixTree = match new_tree(page_size) {
+    Ok(t) -> t
+    Err(e) -> {
+      match graph_opt { Some(cg) -> destroy_captured_graph(cg), None -> () }
+      return Err(fe_wrap("spec.new_tree", radix_error_text(e)))
+    }
+  }
+  let (pool1, seq_id) = create_sequence(pool0)
+  let (pool2, first_tok, prefill_gpu_ms) = match run_prefill_single(m, cfg, w, sc, kv, st, tp, pool1, seq_id, prompt_ids) {
+    Ok(r) -> r
+    Err(e) -> {
+      match graph_opt { Some(cg) -> destroy_captured_graph(cg), None -> () }
+      return Err(e)
+    }
+  }
+  var pool = pool2
+  var confirmed_tokens = prompt_ids
+  var committed_full_pages = 0
+
+  # Commit prompt full pages into RadixTree (never partial tail pages)
+  if enable_radix {
+    let seq_p = sequence_state(pool, seq_id).expect("prefilled seq")
+    let full_p = len(confirmed_tokens) / page_size
+    if full_p > 0 {
+      match radix_insert(tree, pool, confirmed_tokens, seq_p.block_table, pin_path = false) {
+        Ok((t2, p2, _)) -> {
+          tree = t2
+          pool = p2
+          committed_full_pages = full_p
+        }
+        Err(e) -> {
+          match graph_opt { Some(cg) -> destroy_captured_graph(cg), None -> () }
+          return Err(fe_wrap("spec.radix_prompt", radix_error_text(e)))
+        }
+      }
+    }
+  }
+
+  var generated: List[Int] = [first_tok]
+  var pending_anchor = first_tok
+  var base_kv_len = len(prompt_ids)
+  var stopped = is_eos_token(first_tok, eos_ids) || len(generated) >= max_new_tokens
+
+  var verify_steps = 0
+  var total_drafted = 0
+  var total_accepted = 0
+  var rollbacks = 0
+  var cross_page_rollbacks = 0
+  var rolled_back_tokens = 0
+  var verify_gpu_ms = 0.0
+  var pool_conserved = (free_block_count(pool) + used_block_count(pool) == num_pages)
+  var radix_zero_dirty = true
+  let no_caps: List[Int] = []
+
+  let t_loop0 = io.with_clock_real(() => io.now())
+  while not stopped {
+    let drafts = propose_draft_tokens(policy, len(generated), verify_steps, draft_k)
+    let verify_in = [pending_anchor] ++ drafts
+    let (p_app, plan) = match append_tokens(pool, seq_id, draft_k + 1) {
+      Ok(pair) -> pair
+      Err(e) -> {
+        match graph_opt { Some(cg) -> destroy_captured_graph(cg), None -> () }
+        return Err(fe_wrap("spec.append", kv_error_text(e)))
+      }
+    }
+    pool = p_app
+    let pages_before = len(plan.block_table)
+    let meta = match build_spec_verify_meta(verify_in, base_kv_len, plan.block_table, plan.slots, st.max_blocks_per_seq) {
+      Ok(mt) -> mt
+      Err(msg) -> {
+        match graph_opt { Some(cg) -> destroy_captured_graph(cg), None -> () }
+        return Err(fe_wrap("spec.meta", msg))
+      }
+    }
+    upload_batch_meta(st, meta)?
+
+    let ev0 = gpu.event_create()?
+    let ev1 = gpu.event_create()?
+    match graph_opt {
+      Some(cg) -> {
+        gpu.event_record_on(ev0, tp.stream)?
+        gpu.graph_launch(cg.graph, tp.stream)?
+        gpu.event_record_on(ev1, tp.stream)?
+      }
+      None -> {
+        let er: Result[Result[Unit, ForeignError], ForeignError] =
+          gpu.with_active_stream(tp.stream, () => {
+            gpu.event_record_on(ev0, tp.stream)?
+            let _ = emit_batch_step(m, cfg, w, sc, kv, st, tp, meta.args, no_caps)?
+            gpu.event_record_on(ev1, tp.stream)?
+            Ok(())
+          })
+        match er {
+          Ok(Ok(_)) -> ()
+          Ok(Err(e)) -> {
+            let _ = gpu.event_destroy(ev0)
+            let _ = gpu.event_destroy(ev1)
+            return Err(e)
+          }
+          Err(e) -> {
+            let _ = gpu.event_destroy(ev0)
+            let _ = gpu.event_destroy(ev1)
+            return Err(e)
+          }
+        }
+      }
+    }
+    gpu.stream_sync(tp.stream)?
+    verify_gpu_ms = verify_gpu_ms + gpu.event_elapsed_ms(ev0, ev1)?
+    let _ = gpu.event_destroy(ev0)
+    let _ = gpu.event_destroy(ev1)
+
+    let target_argmax = read_out_tokens(st, draft_k + 1)?
+    let vr = match verify_draft_greedy(drafts, target_argmax) {
+      Ok(r) -> r
+      Err(e) -> {
+        match graph_opt { Some(cg) -> destroy_captured_graph(cg), None -> () }
+        return Err(fe_wrap("spec.verify_greedy", spec_error_text(e)))
+      }
+    }
+
+    let keep_kv_len = spec_kv_target_len(base_kv_len, vr.accepted_count)
+    let rolled = draft_k - vr.accepted_count
+    pool = match truncate_tokens(pool, seq_id, keep_kv_len) {
+      Ok(p) -> p
+      Err(e) -> {
+        match graph_opt { Some(cg) -> destroy_captured_graph(cg), None -> () }
+        return Err(fe_wrap("spec.truncate", kv_error_text(e)))
+      }
+    }
+    let seq_after = sequence_state(pool, seq_id).expect("verified seq after rollback")
+    if rolled > 0 {
+      rollbacks = rollbacks + 1
+      rolled_back_tokens = rolled_back_tokens + rolled
+      if len(seq_after.block_table) < pages_before {
+        cross_page_rollbacks = cross_page_rollbacks + 1
+      }
+    }
+    if free_block_count(pool) + used_block_count(pool) != num_pages {
+      pool_conserved = false
+    }
+
+    # Append only verified KV tokens (anchor + accepted draft prefix) to confirmed_tokens
+    confirmed_tokens = confirmed_tokens ++ [pending_anchor] ++ list.take(drafts, vr.accepted_count)
+    if len(confirmed_tokens) != keep_kv_len {
+      radix_zero_dirty = false
+    }
+
+    # Commit newly filled complete confirmed pages into RadixTree (never unverified drafts!)
+    if enable_radix {
+      let full_now = len(confirmed_tokens) / page_size
+      if full_now > committed_full_pages {
+        match radix_insert(tree, pool, confirmed_tokens, seq_after.block_table, pin_path = false) {
+          Ok((t2, p2, _)) -> {
+            tree = t2
+            pool = p2
+            committed_full_pages = full_now
+          }
+          Err(e) -> {
+            match graph_opt { Some(cg) -> destroy_captured_graph(cg), None -> () }
+            return Err(fe_wrap("spec.radix_commit", radix_error_text(e)))
+          }
+        }
+      }
+    }
+
+    verify_steps = verify_steps + 1
+    total_drafted = total_drafted + draft_k
+    total_accepted = total_accepted + vr.accepted_count
+
+    for tok in vr.emitted_tokens {
+      if not stopped {
+        generated = generated ++ [tok]
+        if is_eos_token(tok, eos_ids) || len(generated) >= max_new_tokens {
+          stopped = true
+        }
+      }
+    }
+    pending_anchor = vr.bonus_token
+    base_kv_len = keep_kv_len
+  }
+  let t_loop1 = io.with_clock_real(() => io.now())
+  let verify_host_ms = to_float(io.elapsed_ns(t_loop0, t_loop1)) / 1000000.0
+
+  match graph_opt { Some(cg) -> destroy_captured_graph(cg), None -> () }
+
+  let radix_pages = cached_block_count(tree)
+  pool = match free_sequence(pool, seq_id) {
+    Ok(p) -> p
+    Err(e) -> return Err(fe_wrap("spec.free_seq", kv_error_text(e)))
+  }
+  if free_block_count(pool) + used_block_count(pool) != num_pages {
+    pool_conserved = false
+  }
+  let radix_matches_used = if enable_radix {
+    used_block_count(pool) == radix_pages
+  } else {
+    used_block_count(pool) == 0
+  }
+  if not radix_matches_used {
+    radix_zero_dirty = false
+  }
+  if enable_radix && radix_pages > 0 {
+    match evict_lru(tree, pool, radix_pages) {
+      Ok((t_ev, p_ev, _)) -> {
+        tree = t_ev
+        pool = p_ev
+      }
+      Err(e) -> return Err(fe_wrap("spec.radix_evict", radix_error_text(e)))
+    }
+  }
+  let final_zero_leak =
+    (free_block_count(pool) == num_pages) &&
+    (used_block_count(pool) == 0) &&
+    (cached_block_count(tree) == 0)
+
+  # Tokens generated strictly inside the verification loop (excluding prefill's first token)
+  let spec_gen = if len(generated) > 1 { len(generated) - 1 } else { 0 }
+  let acc_rate = if total_drafted > 0 { to_float(total_accepted) / to_float(total_drafted) } else { 0.0 }
+  let avg_tok_step = if verify_steps > 0 { to_float(spec_gen) / to_float(verify_steps) } else { 0.0 }
+  let avg_step_ms = if verify_steps > 0 { verify_gpu_ms / to_float(verify_steps) } else { 0.0 }
+  let eff_gpu_tok_s = if verify_gpu_ms > 0.0 { to_float(spec_gen) / (verify_gpu_ms / 1000.0) } else { 0.0 }
+  let eff_host_tok_s = if verify_host_ms > 0.0 { to_float(spec_gen) / (verify_host_ms / 1000.0) } else { 0.0 }
+
+  Ok(SpecVerifyReport {
+    draft_k = draft_k,
+    generated_tokens = generated,
+    verify_steps = verify_steps,
+    total_drafted = total_drafted,
+    total_accepted = total_accepted,
+    acceptance_rate = acc_rate,
+    avg_tokens_per_step = avg_tok_step,
+    rollbacks = rollbacks,
+    cross_page_rollbacks = cross_page_rollbacks,
+    rolled_back_tokens = rolled_back_tokens,
+    prefill_gpu_ms = prefill_gpu_ms,
+    verify_gpu_ms = verify_gpu_ms,
+    verify_host_ms = verify_host_ms,
+    avg_verify_step_gpu_ms = avg_step_ms,
+    effective_gpu_tok_s = eff_gpu_tok_s,
+    effective_host_tok_s = eff_host_tok_s,
+    pool_conserved_every_step = pool_conserved,
+    final_zero_leak = final_zero_leak,
+    radix_cached_pages = radix_pages,
+    radix_zero_dirty = radix_zero_dirty,
+    graph_nodes = graph_nodes,
+  })
+}
+
+fn spec_report_json(
+  rep: SpecVerifyReport,
+  ref_tokens: List[Int],
+  base_gpu_tok_s: Float,
+  base_host_tok_s: Float
+) -> Json = {
+  let exact = rep.generated_tokens == ref_tokens
+  let sp_gpu = if base_gpu_tok_s > 0.0 { rep.effective_gpu_tok_s / base_gpu_tok_s } else { 0.0 }
+  let sp_host = if base_host_tok_s > 0.0 { rep.effective_host_tok_s / base_host_tok_s } else { 0.0 }
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "draft_k", JInt(rep.draft_k))
+  m = map.insert(m, "generated_len", JInt(len(rep.generated_tokens)))
+  m = map.insert(m, "exact_match_baseline", JBool(exact))
+  m = map.insert(m, "verify_steps", JInt(rep.verify_steps))
+  m = map.insert(m, "total_drafted", JInt(rep.total_drafted))
+  m = map.insert(m, "total_accepted", JInt(rep.total_accepted))
+  m = map.insert(m, "acceptance_rate", JNum(rep.acceptance_rate))
+  m = map.insert(m, "avg_tokens_per_step", JNum(rep.avg_tokens_per_step))
+  m = map.insert(m, "rollbacks", JInt(rep.rollbacks))
+  m = map.insert(m, "cross_page_rollbacks", JInt(rep.cross_page_rollbacks))
+  m = map.insert(m, "rolled_back_tokens", JInt(rep.rolled_back_tokens))
+  m = map.insert(m, "prefill_gpu_ms", JNum(rep.prefill_gpu_ms))
+  m = map.insert(m, "verify_gpu_ms", JNum(rep.verify_gpu_ms))
+  m = map.insert(m, "verify_host_ms", JNum(rep.verify_host_ms))
+  m = map.insert(m, "avg_verify_step_gpu_ms", JNum(rep.avg_verify_step_gpu_ms))
+  m = map.insert(m, "effective_gpu_tok_s", JNum(rep.effective_gpu_tok_s))
+  m = map.insert(m, "speedup_vs_b1_gpu", JNum(sp_gpu))
+  m = map.insert(m, "effective_host_tok_s", JNum(rep.effective_host_tok_s))
+  m = map.insert(m, "speedup_vs_b1_host", JNum(sp_host))
+  m = map.insert(m, "pool_conserved_every_step", JBool(rep.pool_conserved_every_step))
+  m = map.insert(m, "final_zero_leak", JBool(rep.final_zero_leak))
+  m = map.insert(m, "radix_cached_pages", JInt(rep.radix_cached_pages))
+  m = map.insert(m, "radix_zero_dirty", JBool(rep.radix_zero_dirty))
+  m = map.insert(m, "graph_nodes", JInt(rep.graph_nodes))
+  JObj(m)
+}
+
+fn decode_bpe_spec(tok: Tokenizer, ids: List[Int]) -> Result[String, String] = {
+  var dec = stream_decoder(skip_special = true)
+  var out = ""
+  for tid in ids {
+    match bpe_push_token(dec, tok, tid) {
+      Ok((nd, piece)) -> {
+        dec = nd
+        out = out ++ piece
+      }
+      Err(e) -> return Err("bpe_push_token: " ++ show(e))
+    }
+  }
+  Ok(out ++ bpe_flush(dec))
+}
+
+fn m6b_verify_on_stream(
+  cfg: ModelConfig,
+  src: WeightSource,
+  tok: Tokenizer,
+  prompt_ids: List[Int],
+  max_new_tokens: Int,
+  dev: gpu.DeviceInfo,
+  arch: String,
+  page_size: Int,
+  num_pages: Int,
+  max_t: Int,
+  max_seqs: Int,
+  max_pos: Int,
+  n_specs: Int,
+  max_local: Int,
+  stream: GpuStream
+) -> Result[String, ForeignError] !Gpu !io = {
+  let tp = tp_single(stream)
+  let w = load_weights(Qwen2Model, cfg, src, tp)?
+  let sc = alloc_scratch(Qwen2Model, cfg, tp, max_t, max_seqs, max_pos)?
+  let kv = alloc_paged_kv_pool(kv_layouts(Qwen2Model, cfg, 1, page_size, num_pages))?
+  let st = alloc_batch_state(cfg.vocab_size, 1, max_batched_tokens = max_t, max_seqs = max_seqs, max_blocks_per_seq = DEFAULT_MAX_BLOCKS_PER_SEQ)?
+
+  # 1. Ground-truth B=1 captured-graph decode baseline (64 tokens, no early EOS so page boundaries are always crossed)
+  let graphs_b1 = capture_lm_graph_set(Qwen2Model, cfg, w, sc, kv, st, tp, [1])?
+  let sched0 = match new_scheduler(
+    SchedulerConfig { max_num_batched_tokens = max_t, max_num_seqs = 1, block_size = page_size, enable_prefix_cache = false },
+    num_pages
+  ) {
+    Ok(s) -> s
+    Err(e) -> return Err(fe_wrap("m6b.sched", sched_error_text(e)))
+  }
+  # Warmup once, then measure clean baseline
+  let (_sw, _rw) = run_cb_batch(
+    Qwen2Model, cfg, w, sc, kv, st, tp, graphs_b1, sched0,
+    [BatchReqInput { prompt_ids = prompt_ids, max_new_tokens = 8, eos_ids = [] }]
+  )?
+  let (_s1, base_rep) = run_cb_batch(
+    Qwen2Model, cfg, w, sc, kv, st, tp, graphs_b1, sched0,
+    [BatchReqInput { prompt_ids = prompt_ids, max_new_tokens = max_new_tokens, eos_ids = [] }]
+  )?
+  let b1_graph_nodes = if len(graphs_b1.decode_graphs) > 0 { graphs_b1.decode_graphs[0].node_count } else { 0 }
+  destroy_graph_set(graphs_b1)
+
+  let ref_toks = base_rep.outcomes[0].generated_tokens
+  let base_gpu_tok_s = if base_rep.decode_gpu_ms > 0.0 { to_float(base_rep.decode_gen_tokens) / (base_rep.decode_gpu_ms / 1000.0) } else { 0.0 }
+  let base_host_tok_s = if base_rep.decode_host_ms > 0.0 { to_float(base_rep.decode_gen_tokens) / (base_rep.decode_host_ms / 1000.0) } else { 0.0 }
+  let base_step_gpu_ms = if base_rep.decode_steps > 0 { base_rep.decode_gpu_ms / to_float(base_rep.decode_steps) } else { 0.0 }
+  let base_text = match decode_bpe_spec(tok, ref_toks) { Ok(t) -> t, Err(e) -> "<err:" ++ e ++ ">" }
+
+  # 2. Run all speculative verification scenarios (K=4 high/medium/0%, K=5 high/medium, K=1/K=3 high)
+  let no_eos: List[Int] = []
+  let r_k4_hi = run_speculative_verify(Qwen2Model, cfg, w, sc, kv, st, tp, prompt_ids, max_new_tokens, no_eos, 4, page_size, num_pages, true, DraftOracleExact(ref_toks), use_graph = true)?
+  let r_k4_mid = run_speculative_verify(Qwen2Model, cfg, w, sc, kv, st, tp, prompt_ids, max_new_tokens, no_eos, 4, page_size, num_pages, true, DraftPeriodicMixed(ref_toks, 17), use_graph = true)?
+  let r_k4_zero = run_speculative_verify(Qwen2Model, cfg, w, sc, kv, st, tp, prompt_ids, max_new_tokens, no_eos, 4, page_size, num_pages, true, DraftAllReject(ref_toks, 17), use_graph = true)?
+  let r_k5_hi = run_speculative_verify(Qwen2Model, cfg, w, sc, kv, st, tp, prompt_ids, max_new_tokens, no_eos, 5, page_size, num_pages, true, DraftOracleExact(ref_toks), use_graph = true)?
+  let r_k5_mid = run_speculative_verify(Qwen2Model, cfg, w, sc, kv, st, tp, prompt_ids, max_new_tokens, no_eos, 5, page_size, num_pages, true, DraftPeriodicMixed(ref_toks, 17), use_graph = true)?
+  let r_k1_hi = run_speculative_verify(Qwen2Model, cfg, w, sc, kv, st, tp, prompt_ids, max_new_tokens, no_eos, 1, page_size, num_pages, true, DraftOracleExact(ref_toks), use_graph = true)?
+  let r_k3_hi = run_speculative_verify(Qwen2Model, cfg, w, sc, kv, st, tp, prompt_ids, max_new_tokens, no_eos, 3, page_size, num_pages, true, DraftOracleExact(ref_toks), use_graph = true)?
+
+  free_batch_state(st)
+  free_kv_pool(kv)
+  free_scratch(Qwen2Model, sc)
+  free_lm_weights(Qwen2Model, w)
+
+  let all_exact =
+    (r_k4_hi.generated_tokens == ref_toks) &&
+    (r_k4_mid.generated_tokens == ref_toks) &&
+    (r_k4_zero.generated_tokens == ref_toks) &&
+    (r_k5_hi.generated_tokens == ref_toks) &&
+    (r_k5_mid.generated_tokens == ref_toks) &&
+    (r_k1_hi.generated_tokens == ref_toks) &&
+    (r_k3_hi.generated_tokens == ref_toks)
+  let all_zero_leak =
+    r_k4_hi.pool_conserved_every_step && r_k4_hi.final_zero_leak && r_k4_hi.radix_zero_dirty &&
+    r_k4_mid.pool_conserved_every_step && r_k4_mid.final_zero_leak && r_k4_mid.radix_zero_dirty &&
+    r_k4_zero.pool_conserved_every_step && r_k4_zero.final_zero_leak && r_k4_zero.radix_zero_dirty &&
+    r_k5_hi.pool_conserved_every_step && r_k5_hi.final_zero_leak && r_k5_hi.radix_zero_dirty &&
+    r_k5_mid.pool_conserved_every_step && r_k5_mid.final_zero_leak && r_k5_mid.radix_zero_dirty &&
+    r_k1_hi.pool_conserved_every_step && r_k1_hi.final_zero_leak && r_k1_hi.radix_zero_dirty &&
+    r_k3_hi.pool_conserved_every_step && r_k3_hi.final_zero_leak && r_k3_hi.radix_zero_dirty
+
+  var base_m: Map[String, Json] = map.empty()
+  base_m = map.insert(base_m, "prompt_tokens", JInt(len(prompt_ids)))
+  base_m = map.insert(base_m, "generated_len", JInt(len(ref_toks)))
+  base_m = map.insert(base_m, "decode_steps", JInt(base_rep.decode_steps))
+  base_m = map.insert(base_m, "decode_gpu_ms", JNum(base_rep.decode_gpu_ms))
+  base_m = map.insert(base_m, "decode_host_ms", JNum(base_rep.decode_host_ms))
+  base_m = map.insert(base_m, "avg_decode_step_gpu_ms", JNum(base_step_gpu_ms))
+  base_m = map.insert(base_m, "decode_gpu_tok_s", JNum(base_gpu_tok_s))
+  base_m = map.insert(base_m, "decode_host_tok_s", JNum(base_host_tok_s))
+  base_m = map.insert(base_m, "graph_nodes", JInt(b1_graph_nodes))
+  base_m = map.insert(base_m, "text", JStr(base_text))
+  base_m = map.insert(base_m, "has_fffd", JBool(str.contains(base_text, "\u{FFFD}")))
+
+  var sc_m: Map[String, Json] = map.empty()
+  sc_m = map.insert(sc_m, "k4_high", spec_report_json(r_k4_hi, ref_toks, base_gpu_tok_s, base_host_tok_s))
+  sc_m = map.insert(sc_m, "k4_medium", spec_report_json(r_k4_mid, ref_toks, base_gpu_tok_s, base_host_tok_s))
+  sc_m = map.insert(sc_m, "k4_zero_reject", spec_report_json(r_k4_zero, ref_toks, base_gpu_tok_s, base_host_tok_s))
+  sc_m = map.insert(sc_m, "k5_high", spec_report_json(r_k5_hi, ref_toks, base_gpu_tok_s, base_host_tok_s))
+  sc_m = map.insert(sc_m, "k5_medium", spec_report_json(r_k5_mid, ref_toks, base_gpu_tok_s, base_host_tok_s))
+  sc_m = map.insert(sc_m, "k1_high", spec_report_json(r_k1_hi, ref_toks, base_gpu_tok_s, base_host_tok_s))
+  sc_m = map.insert(sc_m, "k3_high", spec_report_json(r_k3_hi, ref_toks, base_gpu_tok_s, base_host_tok_s))
+
+  var root: Map[String, Json] = map.empty()
+  root = map.insert(root, "mode", JStr("m6b-verify"))
+  root = map.insert(root, "device", JStr(dev.name))
+  root = map.insert(root, "arch", JStr(arch))
+  root = map.insert(root, "page_size", JInt(page_size))
+  root = map.insert(root, "kernel_count", JInt(n_specs))
+  root = map.insert(root, "max_local_size_bytes", JInt(max_local))
+  root = map.insert(root, "all_exact_match", JBool(all_exact))
+  root = map.insert(root, "all_zero_leak_and_clean_radix", JBool(all_zero_leak))
+  root = map.insert(root, "baseline_b1", JObj(base_m))
+  root = map.insert(root, "scenarios", JObj(sc_m))
+  Ok(render.render(JObj(root)))
+}
+
+## End-to-end Phase M6-b1 real-hardware verification suite on `Qwen2.5-0.5B-Instruct`:
+## compares standard `B=1` captured-graph decode (64 tokens) against linear
+## speculative verification (`K in {1, 3, 4, 5}`, zero new kernels) across high
+## (~100%), medium (~65% with forced cross-page `truncate_tokens` rollbacks),
+## and 0% rejection stress regimes, auditing 64/64 token parity, zero KV page
+## leaks, Radix cleanliness, and GPU/host speedup.
+pub fn run_m6b_verify(
+  model_dir: String,
+  cache_dir: String,
+  tileiras: String,
+  user_prompt: String = "Explain how a CPU cache hierarchy (L1, L2, L3) reduces memory latency.",
+  max_new_tokens: Int = 64
+) -> Result[String, String] !io = {
+  let dev = match gpu.device_info() { Ok(d) -> d, Err(e) -> return Err("gpu.device_info: " ++ e.message) }
+  let arch = gpu.arch_name(dev)
+  let raw_cfg = match io.with_fs_real(() => io.read_file(model_dir ++ "/config.json")) { Ok(s) -> s, Err(e) -> return Err("read config.json: " ++ e.message) }
+  let cfg = parse_model_config(Qwen2Model, raw_cfg)?
+  let page_size = DEFAULT_PAGE_SIZE
+  let num_pages = 128
+  let max_t = 512
+  let max_seqs = 16
+  let max_pos = DEFAULT_MAX_POS
+  validate_tp(Qwen2Model, cfg, 1, page_size, max_t, max_pos)?
+  let tok = match io.with_fs_real(() => load_bpe(model_dir ++ "/tokenizer.json")) { Ok(t) -> t, Err(e) -> return Err("load_bpe: " ++ show(e)) }
+  let src = match io.with_fs_real(() => open_weight_source(model_dir)) { Ok(s) -> s, Err(e) -> return Err("open_weight_source: " ++ e) }
+  let specs = op_specs(Qwen2Model, cfg, 1, page_size, max_t, max_pos)?
+  let compiled = compile_catalog(specs, cache_dir, arch, tileiras)?
+
+  let prompt_str = format_chat(
+    Qwen25ChatML,
+    [
+      Message { role = System, content = default_qwen25_system() },
+      Message { role = User, content = user_prompt },
+    ],
+    add_generation_prompt = true
+  )
+  let prompt_ids = match bpe_encode(tok, prompt_str, allow_special = true) { Ok(v) -> v, Err(e) -> return Err(show(e)) }
+  let n_specs = len(specs)
+  let max_local = compiled.max_local_size_bytes
+
+  let run_r = gpu.with_gpu_device(0, compiled.cubins, () => {
+    let inner = gpu.with_stream(stream =>
+        m6b_verify_on_stream(
+          cfg, src, tok, prompt_ids, max_new_tokens, dev, arch,
+          page_size, num_pages, max_t, max_seqs, max_pos, n_specs, max_local, stream
+        )
+    )?
+    inner
+  })
+  match run_r {
+    Ok(s) -> Ok(s)
+    Err(e) -> Err("m6b-verify: " ++ e.kind ++ ": " ++ e.message)
+  }
+}
+
+# ---- CPU-only unit test for draft proposal and KV rollback accounting ----
+
+test "runtime/speculative draft proposal regimes produce exact expected match patterns without GPU" {
+  let refs = [10, 20, 30, 40, 50, 60, 70, 80]
+  assert propose_draft_tokens(DraftOracleExact(refs), 1, 0, 4) == [20, 30, 40, 50]
+  let m0 = propose_draft_tokens(DraftPeriodicMixed(refs, 99), 1, 0, 4)
+  assert m0 == [20, 30, 99, 50]
+  let m1 = propose_draft_tokens(DraftPeriodicMixed(refs, 99), 1, 1, 4)
+  assert m1 == [20, 30, 40, 99]
+  let z0 = propose_draft_tokens(DraftAllReject(refs, 20), 1, 0, 4)
+  assert z0[0] != 20 && z0[1] != 30 && z0[2] != 40 && z0[3] != 50
+}
