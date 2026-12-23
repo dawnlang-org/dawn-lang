@@ -1,0 +1,1617 @@
+# Pure Dawn LoRA (Low-Rank Adaptation, Hu et al. 2021) GPU fine-tuning,
+# in-place weight merge, and standard HuggingFace Safetensors v1 export +
+# reload closed-loop engine (`r=16, alpha=32`) for `packages/llm_gpu`.
+#
+# Why a dedicated LoRA module over the frozen base weights + TMA training catalog:
+# Keeping frozen BF16 base projections untouched while attaching rank-16 Tensor
+# Core `mma` low-rank adapters `(A[R, K], B[N, R])` to Q/K/V/O and Gate/Up/Down
+# eliminates all base-weight `dW` GEMMs and reduces FP32 AdamW optimizer state
+# by 63x on Qwen2.5-0.5B (1.57% trainable) and 200x on 32-layer Llama-3-8B
+# (0.44% trainable), allowing single-GPU 8B fine-tuning in ~20 GB VRAM. After
+# training, `lora_merge_bf16` folds `W += (alpha / r) * B @ A` directly into
+# the base weights and exports a standard HuggingFace `model.safetensors` file
+# verifiable and reloadable by `packages/safetensors` and the Dawn inference
+# engine with zero Python.
+
+use std/bytes
+use std/int/i32.{I32}
+use std/gpu
+use std/gpu.{Gpu, DeviceBuffer, LaunchArg, Word, buffer_arg, scalar_arg, erase}
+use std/io
+use std/map
+use std/math
+use std/narrow.{BF16, F32, f32}
+use std/str
+use json/render
+use json/value.{Json, JBool, JInt, JNum, JStr, JArr, JObj}
+use tileir/bytecode
+use tileir/dev.{
+  Dev,
+  Dyn,
+  Fixed,
+  PadZero,
+  Tile,
+  assume_div_by,
+  block_id,
+  coord,
+  d_range,
+  div_i,
+  add_i,
+  full,
+  gather,
+  i_const,
+  idx_const,
+  idx_div,
+  idx_of,
+  load_view,
+  mma,
+  partition_view,
+  reduce_sum,
+  reshape,
+  scalar,
+  scatter,
+  store_view,
+  tensor_view_dyn,
+  tile_at,
+  to,
+  transpose
+}
+use tileir/prog.{In, Scalar, Shared, TileProg, Whole, kernel_builder, with_arg, record_entry}
+use llm/config.{ModelConfig, kv_dim, load_config, parse_config, error_text as cfg_error_text}
+use safetensors/dtype.{BF16 as ST_BF16}
+use safetensors/format.{TensorData, error_text as st_error_text}
+use safetensors/safetensors.{open_file, write_file as st_write_file, tensor_names, metadata as st_metadata}
+use bpe/bpe.{Tokenizer, load_file as load_bpe, encode as bpe_encode, push_token as bpe_push_token, stream_decoder, flush as bpe_flush}
+use kernels.{KernelSpec, PREFILL_BM, PREFILL_BN, PREFILL_BK, SWIGLU_TILE, build_catalog, compile_or_load_kernels, ceil_div}
+use engine.{
+  GpuModelWeights,
+  GpuLayerWeights,
+  GpuWorkspace,
+  upload_weights,
+  alloc_workspace,
+  free_weights,
+  free_workspace,
+  run_prefill,
+  run_decode_step
+}
+use train.{TrainConfig, TrainLayerActs, build_shifted_sample, adamw_hparams_vec, train_layer_act_bytes}
+use train_kernels.{TRAIN_MAX_SEQ, TRAIN_ATTN_B, CE_TILE, ADAMW_TILE, build_train_catalog}
+use models/llama3.{llama3_8b_config}
+
+## Default LoRA rank (matches 16-wide Tensor Core MMA and TMA alignment).
+pub const LORA_DEFAULT_RANK: Int = 16
+
+## LoRA fine-tuning hyperparameters (rank, alpha, cosine LR, global grad clipping).
+pub type LoraConfig = {
+  rank: Int,
+  alpha: Float,
+  steps: Int,
+  warmup_steps: Int,
+  lr: Float,
+  min_lr: Float,
+  beta1: Float,
+  beta2: Float,
+  eps: Float,
+  weight_decay: Float,
+  max_grad_norm: Float,
+  include_mlp: Bool,
+  grad_ckpt: Bool,
+}
+
+## Default LoRA configuration (`r=16, alpha=32`, cosine decay, global grad clip `1.0`).
+pub fn default_lora_config(
+  steps: Int = 30,
+  include_mlp: Bool = true,
+  grad_ckpt: Bool = true
+) -> LoraConfig =
+  LoraConfig {
+    rank = LORA_DEFAULT_RANK,
+    alpha = 32.0,
+    steps = steps,
+    warmup_steps = if steps >= 10 { 3 } else { 1 },
+    lr = 0.0003,
+    min_lr = 0.00003,
+    beta1 = 0.9,
+    beta2 = 0.999,
+    eps = 0.00000001,
+    weight_decay = 0.0,
+    max_grad_norm = 1.0,
+    include_mlp = include_mlp,
+    grad_ckpt = grad_ckpt,
+  }
+
+## Validate `lcfg` fail-closed before allocating GPU state or recording kernels.
+pub fn validate_lora_config(lcfg: LoraConfig) -> Result[Unit, String] = {
+  if lcfg.rank != 16 && lcfg.rank != 32 {
+    return Err("LoRA rank must be 16 or 32, got ${lcfg.rank}")
+  }
+  if lcfg.alpha <= 0.0 || lcfg.steps <= 0 || lcfg.lr <= 0.0 {
+    return Err("LoRA alpha, steps, and lr must be positive")
+  }
+  if lcfg.max_grad_norm <= 0.0 {
+    return Err("LoRA max_grad_norm must be positive")
+  }
+  Ok(())
+}
+
+## Compute exact LoRA trainable parameter count for `cfg` (`r`, `include_mlp`).
+pub fn lora_trainable_params(cfg: ModelConfig, rank: Int, include_mlp: Bool) -> Int = {
+  let h = cfg.hidden_size
+  let qkv_dim = h + 2 * kv_dim(cfg)
+  let ff = cfg.intermediate_size
+  let attn_p = rank * (h + qkv_dim) + rank * (h + h)
+  let mlp_p = if include_mlp { rank * (h + 2 * ff) + rank * (ff + h) } else { 0 }
+  cfg.num_hidden_layers * (attn_p + mlp_p)
+}
+
+## Cosine learning-rate schedule with linear warmup.
+pub fn lora_cosine_lr(lcfg: LoraConfig, step_0based: Int) -> Float = {
+  if lcfg.steps <= 1 {
+    return lcfg.lr
+  }
+  if lcfg.warmup_steps > 0 && step_0based < lcfg.warmup_steps {
+    return lcfg.lr * to_float(step_0based + 1) / to_float(lcfg.warmup_steps)
+  }
+  let decay_steps = lcfg.steps - lcfg.warmup_steps
+  if decay_steps <= 1 {
+    return lcfg.lr
+  }
+  let prog = to_float(step_0based - lcfg.warmup_steps) / to_float(decay_steps - 1)
+  let clamped = if prog < 0.0 { 0.0 } else if prog > 1.0 { 1.0 } else { prog }
+  let cos_val = math.cos(3.141592653589793 * clamped)
+  lcfg.min_lr + 0.5 * (lcfg.lr - lcfg.min_lr) * (1.0 + cos_val)
+}
+
+# ---- Pure Dawn Tile IR LoRA Kernels (TMA-aligned, zero atomics, LOCAL==0) ----
+
+fn opt_div(t: Tile[I32], align: Int) -> Tile[I32] !Dev =
+  assume_div_by(t, align)
+
+# LoRA Kernel 1: `H[S, R] = X[S, K] @ A[R, K]^T` -> BF16
+# Grid: gx = 1, gy = ceil_div(S, PREFILL_BM)
+fn record_lora_fwd_a(rank: Int) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder("lora_fwd_a"), "x", In(BF16, Whole), (_kb1, x) => with_arg(_kb1, "a", In(BF16, Whole), (_kb2, a) => with_arg(_kb2, "h_out", Shared(BF16), (_kb3, h_out) => with_arg(_kb3, "s_sc", Scalar(I32), (_kb4, s_sc) => with_arg(_kb4, "k_sc", Scalar(I32), (_kb5, k_sc) => record_entry(_kb5, () => {
+    let z = idx_const(0)
+    let s_idx = idx_of(scalar(s_sc))
+    let k_idx = idx_of(opt_div(scalar(k_sc), 64))
+    let k_tiles = idx_div(k_idx, idx_const(PREFILL_BK))
+
+    let tv_x = tensor_view_dyn(x, z, [Dyn(s_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+    let pv_x = partition_view(tv_x, [PREFILL_BM, PREFILL_BK], [0, 1], PadZero)
+    let tv_a = tensor_view_dyn(a, z, [Fixed(rank), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+    let pv_a = partition_view(tv_a, [rank, PREFILL_BK], [0, 1], PadZero)
+
+    let bm_id = block_id(1)
+    var acc: Tile[F32] = full([PREFILL_BM, rank], f32(0.0))
+    for k in d_range(z, k_tiles) {
+      let xt = load_view(pv_x, [bm_id, k])
+      let at = load_view(pv_a, [z, k])
+      acc = mma(xt, transpose(at), acc)
+    }
+    let tv_h = tensor_view_dyn(h_out, z, [Dyn(s_idx), Fixed(rank)], [Fixed(rank), Fixed(1)])
+    let pv_h = partition_view(tv_h, [PREFILL_BM, rank], [0, 1], PadZero)
+    store_view(pv_h, [bm_id, z], acc.to(BF16))
+  }))))))
+  prog
+}
+
+# LoRA Kernel 2: `Y[S, N] += scale * (H[S, R] @ B[N, R]^T)` in-place BF16
+# Grid: gx = ceil_div(N, PREFILL_BN), gy = ceil_div(S, PREFILL_BM)
+fn record_lora_fwd_b_add(rank: Int) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder("lora_fwd_b_add"), "h_in", In(BF16, Whole), (_kb1, h_in) => with_arg(_kb1, "b", In(BF16, Whole), (_kb2, b) => with_arg(_kb2, "y", Shared(BF16), (_kb3, y) => with_arg(_kb3, "s_sc", Scalar(I32), (_kb4, s_sc) => with_arg(_kb4, "n_sc", Scalar(I32), (_kb5, n_sc) => with_arg(_kb5, "scale_sc", Scalar(F32), (_kb6, scale_sc) => record_entry(_kb6, () => {
+    let z = idx_const(0)
+    let s_idx = idx_of(scalar(s_sc))
+    let n_idx = idx_of(opt_div(scalar(n_sc), 64))
+    let bn_id = block_id(0)
+    let bm_id = block_id(1)
+
+    let tv_h = tensor_view_dyn(h_in, z, [Dyn(s_idx), Fixed(rank)], [Fixed(rank), Fixed(1)])
+    let pv_h = partition_view(tv_h, [PREFILL_BM, rank], [0, 1], PadZero)
+    let tv_b = tensor_view_dyn(b, z, [Dyn(n_idx), Fixed(rank)], [Fixed(rank), Fixed(1)])
+    let pv_b = partition_view(tv_b, [PREFILL_BN, rank], [0, 1], PadZero)
+    let tv_y = tensor_view_dyn(y, z, [Dyn(s_idx), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)])
+    let pv_y = partition_view(tv_y, [PREFILL_BM, PREFILL_BN], [0, 1], PadZero)
+
+    let ht = load_view(pv_h, [bm_id, z])
+    let bt = load_view(pv_b, [bn_id, z])
+    let y0 = load_view(pv_y, [bm_id, bn_id]).to(F32)
+    let delta: Tile[F32] = mma(ht, transpose(bt), full([PREFILL_BM, PREFILL_BN], f32(0.0)))
+    store_view(pv_y, [bm_id, bn_id], (y0 + delta * scalar(scale_sc)).to(BF16))
+  })))))))
+  prog
+}
+
+# LoRA Kernel 3: `dH[S, R] = scale * (dY[S, N] @ B[N, R])` -> BF16
+# Grid: gx = 1, gy = ceil_div(S, PREFILL_BM)
+fn record_lora_bwd_dh(rank: Int) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder("lora_bwd_dh"), "dy", In(BF16, Whole), (_kb1, dy) => with_arg(_kb1, "b", In(BF16, Whole), (_kb2, b) => with_arg(_kb2, "dh_out", Shared(BF16), (_kb3, dh_out) => with_arg(_kb3, "s_sc", Scalar(I32), (_kb4, s_sc) => with_arg(_kb4, "n_sc", Scalar(I32), (_kb5, n_sc) => with_arg(_kb5, "scale_sc", Scalar(F32), (_kb6, scale_sc) => record_entry(_kb6, () => {
+    let z = idx_const(0)
+    let s_idx = idx_of(scalar(s_sc))
+    let n_idx = idx_of(opt_div(scalar(n_sc), 64))
+    let n_tiles = idx_div(n_idx, idx_const(PREFILL_BK))
+
+    let tv_dy = tensor_view_dyn(dy, z, [Dyn(s_idx), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)])
+    let pv_dy = partition_view(tv_dy, [PREFILL_BM, PREFILL_BK], [0, 1], PadZero)
+    let tv_b = tensor_view_dyn(b, z, [Dyn(n_idx), Fixed(rank)], [Fixed(rank), Fixed(1)])
+    let pv_b = partition_view(tv_b, [PREFILL_BK, rank], [0, 1], PadZero)
+
+    let bm_id = block_id(1)
+    var acc: Tile[F32] = full([PREFILL_BM, rank], f32(0.0))
+    for nb in d_range(z, n_tiles) {
+      let dyt = load_view(pv_dy, [bm_id, nb])
+      let bt = load_view(pv_b, [nb, z])
+      acc = mma(dyt, bt, acc)
+    }
+    let tv_dh = tensor_view_dyn(dh_out, z, [Dyn(s_idx), Fixed(rank)], [Fixed(rank), Fixed(1)])
+    let pv_dh = partition_view(tv_dh, [PREFILL_BM, rank], [0, 1], PadZero)
+    store_view(pv_dh, [bm_id, z], (acc * scalar(scale_sc)).to(BF16))
+  })))))))
+  prog
+}
+
+# LoRA Kernel 4: `dB[N, R] = scale * (dY^T[N, S] @ H[S, R])` -> F32
+# Grid: gx = 1, gy = ceil_div(N, PREFILL_BM)
+fn record_lora_bwd_db(rank: Int) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder("lora_bwd_db"), "dy", In(BF16, Whole), (_kb1, dy) => with_arg(_kb1, "h_in", In(BF16, Whole), (_kb2, h_in) => with_arg(_kb2, "db_out", Shared(F32), (_kb3, db_out) => with_arg(_kb3, "s_sc", Scalar(I32), (_kb4, s_sc) => with_arg(_kb4, "n_sc", Scalar(I32), (_kb5, n_sc) => with_arg(_kb5, "scale_sc", Scalar(F32), (_kb6, scale_sc) => record_entry(_kb6, () => {
+    let z = idx_const(0)
+    let s_t = scalar(s_sc)
+    let s_idx = idx_of(s_t)
+    let n_idx = idx_of(opt_div(scalar(n_sc), 64))
+    let s_tiles = idx_of(div_i(add_i(s_t, i_const(PREFILL_BK - 1)), i_const(PREFILL_BK)))
+
+    let tv_dy = tensor_view_dyn(dy, z, [Dyn(s_idx), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)])
+    let pv_dy = partition_view(tv_dy, [PREFILL_BK, PREFILL_BM], [0, 1], PadZero)
+    let tv_h = tensor_view_dyn(h_in, z, [Dyn(s_idx), Fixed(rank)], [Fixed(rank), Fixed(1)])
+    let pv_h = partition_view(tv_h, [PREFILL_BK, rank], [0, 1], PadZero)
+
+    let bn_id = block_id(1)
+    var acc: Tile[F32] = full([PREFILL_BM, rank], f32(0.0))
+    for sb in d_range(z, s_tiles) {
+      let dyt = load_view(pv_dy, [sb, bn_id])
+      let ht = load_view(pv_h, [sb, z])
+      acc = mma(transpose(dyt), ht, acc)
+    }
+    let tv_db = tensor_view_dyn(db_out, z, [Dyn(n_idx), Fixed(rank)], [Fixed(rank), Fixed(1)])
+    let pv_db = partition_view(tv_db, [PREFILL_BM, rank], [0, 1], PadZero)
+    store_view(pv_db, [bn_id, z], acc * scalar(scale_sc))
+  })))))))
+  prog
+}
+
+# LoRA Kernel 5: `dA[R, K] = dH^T[R, S] @ X[S, K]` -> F32
+# Grid: gx = ceil_div(K, PREFILL_BN), gy = 1
+fn record_lora_bwd_da(rank: Int) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder("lora_bwd_da"), "dh", In(BF16, Whole), (_kb1, dh) => with_arg(_kb1, "x", In(BF16, Whole), (_kb2, x) => with_arg(_kb2, "da_out", Shared(F32), (_kb3, da_out) => with_arg(_kb3, "s_sc", Scalar(I32), (_kb4, s_sc) => with_arg(_kb4, "k_sc", Scalar(I32), (_kb5, k_sc) => record_entry(_kb5, () => {
+    let z = idx_const(0)
+    let s_t = scalar(s_sc)
+    let s_idx = idx_of(s_t)
+    let k_idx = idx_of(opt_div(scalar(k_sc), 64))
+    let s_tiles = idx_of(div_i(add_i(s_t, i_const(PREFILL_BK - 1)), i_const(PREFILL_BK)))
+
+    let tv_dh = tensor_view_dyn(dh, z, [Dyn(s_idx), Fixed(rank)], [Fixed(rank), Fixed(1)])
+    let pv_dh = partition_view(tv_dh, [PREFILL_BK, rank], [0, 1], PadZero)
+    let tv_x = tensor_view_dyn(x, z, [Dyn(s_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+    let pv_x = partition_view(tv_x, [PREFILL_BK, PREFILL_BN], [0, 1], PadZero)
+
+    let bk_id = block_id(0)
+    var acc: Tile[F32] = full([rank, PREFILL_BN], f32(0.0))
+    for sb in d_range(z, s_tiles) {
+      let dht = load_view(pv_dh, [sb, z])
+      let xt = load_view(pv_x, [sb, bk_id])
+      acc = mma(transpose(dht), xt, acc)
+    }
+    let tv_da = tensor_view_dyn(da_out, z, [Fixed(rank), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+    let pv_da = partition_view(tv_da, [rank, PREFILL_BN], [0, 1], PadZero)
+    store_view(pv_da, [z, bk_id], acc)
+  }))))))
+  prog
+}
+
+# LoRA Kernel 6: `dX[S, K] += dH[S, R] @ A[R, K]` in-place BF16
+# Grid: gx = ceil_div(K, PREFILL_BN), gy = ceil_div(S, PREFILL_BM)
+fn record_lora_bwd_dx_add(rank: Int) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder("lora_bwd_dx_add"), "dh", In(BF16, Whole), (_kb1, dh) => with_arg(_kb1, "a", In(BF16, Whole), (_kb2, a) => with_arg(_kb2, "dx", Shared(BF16), (_kb3, dx) => with_arg(_kb3, "s_sc", Scalar(I32), (_kb4, s_sc) => with_arg(_kb4, "k_sc", Scalar(I32), (_kb5, k_sc) => record_entry(_kb5, () => {
+    let z = idx_const(0)
+    let s_idx = idx_of(scalar(s_sc))
+    let k_idx = idx_of(opt_div(scalar(k_sc), 64))
+    let bk_id = block_id(0)
+    let bm_id = block_id(1)
+
+    let tv_dh = tensor_view_dyn(dh, z, [Dyn(s_idx), Fixed(rank)], [Fixed(rank), Fixed(1)])
+    let pv_dh = partition_view(tv_dh, [PREFILL_BM, rank], [0, 1], PadZero)
+    let tv_a = tensor_view_dyn(a, z, [Fixed(rank), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+    let pv_a = partition_view(tv_a, [rank, PREFILL_BN], [0, 1], PadZero)
+    let tv_dx = tensor_view_dyn(dx, z, [Dyn(s_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+    let pv_dx = partition_view(tv_dx, [PREFILL_BM, PREFILL_BN], [0, 1], PadZero)
+
+    let dht = load_view(pv_dh, [bm_id, z])
+    let at = load_view(pv_a, [z, bk_id])
+    let dx0 = load_view(pv_dx, [bm_id, bk_id]).to(F32)
+    let delta: Tile[F32] = mma(dht, at, full([PREFILL_BM, PREFILL_BN], f32(0.0)))
+    store_view(pv_dx, [bm_id, bk_id], (dx0 + delta).to(BF16))
+  }))))))
+  prog
+}
+
+# LoRA Kernel 7: In-place weight merge `W[N, K] += scale * (B[N, R] @ A[R, K])` (BF16)
+# Grid: gx = ceil_div(K, PREFILL_BN), gy = ceil_div(N, PREFILL_BM)
+fn record_lora_merge_bf16(rank: Int) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder("lora_merge_bf16"), "w", Shared(BF16), (_kb1, w) => with_arg(_kb1, "b", In(BF16, Whole), (_kb2, b) => with_arg(_kb2, "a", In(BF16, Whole), (_kb3, a) => with_arg(_kb3, "n_sc", Scalar(I32), (_kb4, n_sc) => with_arg(_kb4, "k_sc", Scalar(I32), (_kb5, k_sc) => with_arg(_kb5, "scale_sc", Scalar(F32), (_kb6, scale_sc) => record_entry(_kb6, () => {
+    let z = idx_const(0)
+    let n_idx = idx_of(opt_div(scalar(n_sc), 64))
+    let k_idx = idx_of(opt_div(scalar(k_sc), 64))
+    let bk_id = block_id(0)
+    let bn_id = block_id(1)
+
+    let tv_w = tensor_view_dyn(w, z, [Dyn(n_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+    let pv_w = partition_view(tv_w, [PREFILL_BM, PREFILL_BN], [0, 1], PadZero)
+    let tv_b = tensor_view_dyn(b, z, [Dyn(n_idx), Fixed(rank)], [Fixed(rank), Fixed(1)])
+    let pv_b = partition_view(tv_b, [PREFILL_BM, rank], [0, 1], PadZero)
+    let tv_a = tensor_view_dyn(a, z, [Fixed(rank), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+    let pv_a = partition_view(tv_a, [rank, PREFILL_BN], [0, 1], PadZero)
+
+    let w0 = load_view(pv_w, [bn_id, bk_id]).to(F32)
+    let bt = load_view(pv_b, [bn_id, z])
+    let at = load_view(pv_a, [z, bk_id])
+    let delta: Tile[F32] = mma(bt, at, full([PREFILL_BM, PREFILL_BN], f32(0.0)))
+    store_view(pv_w, [bn_id, bk_id], (w0 + delta * scalar(scale_sc)).to(BF16))
+  })))))))
+  prog
+}
+
+# LoRA Kernel 8: Partial sum-of-squares for global L2 gradient norm clipping
+# Grid: gx = n_elems / ADAMW_TILE
+fn record_lora_sum_sq_f32() -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder("lora_sum_sq_f32"), "src", In(F32, Whole), (_kb1, src) => with_arg(_kb1, "out", Shared(F32), (_kb2, out) => record_entry(_kb2, () => {
+    let blk = block_id(0)
+    let idx = coord(tile_at(blk, ADAMW_TILE), [ADAMW_TILE], 0, 1)
+    let v = gather(src, idx)
+    let sq = reduce_sum(v * v, dim = 0)
+    scatter(out, coord(blk, [1], 0, 1), reshape(sq, [1]))
+  })))
+  prog
+}
+
+# LoRA Kernel 9: In-place F32 gradient scaling `buf *= scale`
+# Grid: gx = n_elems / ADAMW_TILE
+fn record_lora_scale_f32() -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder("lora_scale_f32"), "buf", Shared(F32), (_kb1, buf) => with_arg(_kb1, "scale_sc", Scalar(F32), (_kb2, scale_sc) => record_entry(_kb2, () => {
+    let idx = coord(tile_at(block_id(0), ADAMW_TILE), [ADAMW_TILE], 0, 1)
+    scatter(buf, idx, gather(buf, idx) * scalar(scale_sc))
+  })))
+  prog
+}
+
+## Build the 9-kernel pure Dawn LoRA Tile IR catalog for `rank` (`16` or `32`).
+pub fn build_lora_catalog(rank: Int = LORA_DEFAULT_RANK) -> Result[List[KernelSpec], String] = {
+  if rank != 16 && rank != 32 {
+    return Err("build_lora_catalog requires rank 16 or 32, got ${rank}")
+  }
+  Ok([
+    KernelSpec { name = "lora_fwd_a", prog = record_lora_fwd_a(rank) },
+    KernelSpec { name = "lora_fwd_b_add", prog = record_lora_fwd_b_add(rank) },
+    KernelSpec { name = "lora_bwd_dh", prog = record_lora_bwd_dh(rank) },
+    KernelSpec { name = "lora_bwd_db", prog = record_lora_bwd_db(rank) },
+    KernelSpec { name = "lora_bwd_da", prog = record_lora_bwd_da(rank) },
+    KernelSpec { name = "lora_bwd_dx_add", prog = record_lora_bwd_dx_add(rank) },
+    KernelSpec { name = "lora_merge_bf16", prog = record_lora_merge_bf16(rank) },
+    KernelSpec { name = "lora_sum_sq_f32", prog = record_lora_sum_sq_f32() },
+    KernelSpec { name = "lora_scale_f32", prog = record_lora_scale_f32() },
+  ])
+}
+
+# ---- LoRA Parameter, State, Forward/Backward, Merge & Safetensors Export ----
+
+type LoraMatrix = {
+  name: String,
+  weight: DeviceBuffer[BF16],
+  master: DeviceBuffer[F32],
+  m: DeviceBuffer[F32],
+  v: DeviceBuffer[F32],
+  grad: DeviceBuffer[F32],
+  n_elems: Int,
+}
+
+type LoraAdapter = {
+  a: LoraMatrix,
+  b: LoraMatrix,
+  in_dim: Int,
+  out_dim: Int,
+}
+
+type LoraLayer = {
+  layer_idx: Int,
+  qkv: LoraAdapter,
+  o_proj: LoraAdapter,
+  gate_up: Option[LoraAdapter],
+  down_proj: Option[LoraAdapter],
+}
+
+type LoraState = {
+  max_seq: Int,
+  lcfg: LoraConfig,
+  scale: Float,
+  layers: List[LoraLayer],
+  acts: List[TrainLayerActs],
+  ckpt_h_in: List[DeviceBuffer[BF16]],
+  act_bytes: Int,
+  lora_state_bytes: Int,
+  trainable_params: Int,
+  final_h_in: DeviceBuffer[BF16],
+  final_norm_out: DeviceBuffer[BF16],
+  logits_f32: DeviceBuffer[F32],
+  dlogits_bf16: DeviceBuffer[BF16],
+  losses_f32: DeviceBuffer[F32],
+  row_lse_f32: DeviceBuffer[F32],
+  labels_i32: DeviceBuffer[I32],
+  hparams_f32: DeviceBuffer[F32],
+  dh: DeviceBuffer[BF16],
+  dh_mid: DeviceBuffer[BF16],
+  dh_tmp: DeviceBuffer[BF16],
+  dnorm: DeviceBuffer[BF16],
+  dmlp_mid: DeviceBuffer[BF16],
+  dgate_up: DeviceBuffer[BF16],
+  dattn_out: DeviceBuffer[BF16],
+  dq_rot: DeviceBuffer[BF16],
+  dkv_cache: DeviceBuffer[BF16],
+  dqkv_lin: DeviceBuffer[BF16],
+  lora_h_qkv: DeviceBuffer[BF16],
+  lora_h_o: DeviceBuffer[BF16],
+  lora_h_gu: DeviceBuffer[BF16],
+  lora_h_dn: DeviceBuffer[BF16],
+  lora_dh: DeviceBuffer[BF16],
+  norm_partials: DeviceBuffer[F32],
+  max_partials: Int,
+}
+
+fn i32_arg(v: Int) -> LaunchArg = Word("i32", v & 0xFFFFFFFF)
+fn f32_arg(v: Float) -> LaunchArg = erase(scalar_arg(f32(v)))
+fn buf_arg[D](b: DeviceBuffer[D]) -> LaunchArg = erase(buffer_arg(b))
+
+fn gpu_err(ctx: String, e: ForeignError) -> String =
+  "${ctx}: ${e.kind}: ${e.message}"
+
+fn launch_ok(name: String, gx: Int, args: List[LaunchArg], gy: Int = 1) -> Result[Unit, String] !Gpu =
+  match gpu.launch(name, gx, args, gy = gy) {
+    Ok(_) -> Ok(())
+    Err(e) -> Err(gpu_err("gpu.launch(${name})", e))
+  }
+
+fn alloc_bf16(n: Int, tag: String) -> Result[DeviceBuffer[BF16], String] !Gpu =
+  match gpu.alloc(BF16, n) { Ok(b) -> Ok(b), Err(e) -> Err(gpu_err("alloc ${tag}", e)) }
+
+fn alloc_f32(n: Int, tag: String) -> Result[DeviceBuffer[F32], String] !Gpu =
+  match gpu.alloc(F32, n) { Ok(b) -> Ok(b), Err(e) -> Err(gpu_err("alloc ${tag}", e)) }
+
+fn init_lora_matrix(
+  name: String,
+  n_elems: Int,
+  init_zero: Bool,
+  seed: Int,
+  scale: Float
+) -> Result[LoraMatrix, String] !Gpu !io = {
+  if n_elems % ADAMW_TILE != 0 {
+    return Err("LoRA matrix '${name}' length ${n_elems} not divisible by ${ADAMW_TILE}")
+  }
+  let w = alloc_bf16(n_elems, "lora_w " ++ name)?
+  let master = alloc_f32(n_elems, "lora_master " ++ name)?
+  let m = alloc_f32(n_elems, "lora_m " ++ name)?
+  let v = alloc_f32(n_elems, "lora_v " ++ name)?
+  let grad = alloc_f32(n_elems, "lora_g " ++ name)?
+  let gx = n_elems / ADAMW_TILE
+
+  if init_zero {
+    launch_ok("zero_f32", gx, [buf_arg(master), i32_arg(0)])?
+    # Write zeros to BF16 weight
+    let zchunk = gpu.encode_floats("bf16", [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    var zb = bytes.buf()
+    var k = 0
+    while k < 256 {
+      zb = bytes.put_bytes(zb, zchunk)
+      k = k + 1
+    }
+    let zblk = bytes.freeze(zb)
+    var off = 0
+    let tot = n_elems * 2
+    while off < tot {
+      let rem = tot - off
+      let put = if rem >= len(zblk) { zblk } else { bytes.slice(zblk, 0, rem) }
+      match gpu.copy_bytes_from_host(w, off, put) {
+        Ok(_) -> ()
+        Err(e) -> return Err(gpu_err("zero lora B ${name}", e))
+      }
+      off = off + len(put)
+    }
+  } else {
+    # Deterministic Kaiming-uniform init for A (exact repeatable across runs)
+    let tile_n = 2048
+    var vals: List[Float] = []
+    var s = seed
+    var i = 0
+    while i < tile_n {
+      s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+      let u = to_float((s >> 16) & 0x7FFF) / 32768.0
+      vals = vals ++ [(u * 2.0 - 1.0) * scale]
+      i = i + 1
+    }
+    let chunk = gpu.encode_floats("bf16", vals)
+    var off = 0
+    let tot = n_elems * 2
+    while off < tot {
+      let rem = tot - off
+      let put = if rem >= len(chunk) { chunk } else { bytes.slice(chunk, 0, rem) }
+      match gpu.copy_bytes_from_host(w, off, put) {
+        Ok(_) -> ()
+        Err(e) -> return Err(gpu_err("init lora A ${name}", e))
+      }
+      off = off + len(put)
+    }
+    launch_ok("bf16_to_f32", gx, [buf_arg(w), buf_arg(master)])?
+  }
+  launch_ok("zero_f32", gx, [buf_arg(m), i32_arg(0)])?
+  launch_ok("zero_f32", gx, [buf_arg(v), i32_arg(0)])?
+  launch_ok("zero_f32", gx, [buf_arg(grad), i32_arg(0)])?
+  Ok(LoraMatrix { name = name, weight = w, master = master, m = m, v = v, grad = grad, n_elems = n_elems })
+}
+
+fn free_lora_matrix(lm: LoraMatrix) -> Unit !Gpu = {
+  let _ = gpu.free(lm.weight)
+  let _ = gpu.free(lm.master)
+  let _ = gpu.free(lm.m)
+  let _ = gpu.free(lm.v)
+  let _ = gpu.free(lm.grad)
+}
+
+fn init_lora_adapter(
+  prefix: String,
+  in_dim: Int,
+  out_dim: Int,
+  rank: Int,
+  seed: Int
+) -> Result[LoraAdapter, String] !Gpu !io = {
+  let a_scale = 1.0 / math.sqrt(to_float(in_dim))
+  let a = init_lora_matrix(prefix ++ "_A", rank * in_dim, false, seed, a_scale)?
+  let b = init_lora_matrix(prefix ++ "_B", out_dim * rank, true, seed + 1, 0.0)?
+  Ok(LoraAdapter { a = a, b = b, in_dim = in_dim, out_dim = out_dim })
+}
+
+fn free_lora_adapter(ad: LoraAdapter) -> Unit !Gpu = {
+  free_lora_matrix(ad.a)
+  free_lora_matrix(ad.b)
+}
+
+fn alloc_lora_acts(cfg: ModelConfig, max_seq: Int) -> Result[TrainLayerActs, String] !Gpu = {
+  let h = cfg.hidden_size
+  let ff = cfg.intermediate_size
+  let hq = cfg.num_attention_heads
+  let hkv = cfg.num_key_value_heads
+  let d = cfg.head_dim
+  Ok(TrainLayerActs {
+    h_in = alloc_bf16(max_seq * h, "lora act h_in")?,
+    norm1 = alloc_bf16(max_seq * h, "lora act norm1")?,
+    q_rot = alloc_bf16(hq * max_seq * d, "lora act q_rot")?,
+    kv_cache = alloc_bf16(2 * hkv * max_seq * d, "lora act kv_cache")?,
+    lse_d = alloc_f32(2 * hq * max_seq, "lora act lse_d")?,
+    attn_out = alloc_bf16(max_seq * h, "lora act attn_out")?,
+    h_mid = alloc_bf16(max_seq * h, "lora act h_mid")?,
+    norm2 = alloc_bf16(max_seq * h, "lora act norm2")?,
+    gate_up = alloc_bf16(max_seq * 2 * ff, "lora act gate_up")?,
+    mlp_mid = alloc_bf16(max_seq * ff, "lora act mlp_mid")?,
+  })
+}
+
+fn free_lora_acts(a: TrainLayerActs) -> Unit !Gpu = {
+  let _ = gpu.free(a.h_in)
+  let _ = gpu.free(a.norm1)
+  let _ = gpu.free(a.q_rot)
+  let _ = gpu.free(a.kv_cache)
+  let _ = gpu.free(a.lse_d)
+  let _ = gpu.free(a.attn_out)
+  let _ = gpu.free(a.h_mid)
+  let _ = gpu.free(a.norm2)
+  let _ = gpu.free(a.gate_up)
+  let _ = gpu.free(a.mlp_mid)
+}
+
+fn alloc_lora_state(
+  cfg: ModelConfig,
+  max_seq: Int,
+  lcfg: LoraConfig
+) -> Result[LoraState, String] !Gpu !io = {
+  validate_lora_config(lcfg)?
+  let h = cfg.hidden_size
+  let qkv_dim = h + 2 * kv_dim(cfg)
+  let ff = cfg.intermediate_size
+  let hq = cfg.num_attention_heads
+  let hkv = cfg.num_key_value_heads
+  let d = cfg.head_dim
+  let r = lcfg.rank
+
+  var layers: List[LoraLayer] = []
+  var acts: List[TrainLayerActs] = []
+  var ckpt_h_in: List[DeviceBuffer[BF16]] = []
+  if lcfg.grad_ckpt {
+    acts = [alloc_lora_acts(cfg, max_seq)?]
+  }
+  var max_mat_elems = 0
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let bs = 5000 + l * 131
+    let qkv = init_lora_adapter("l${l}_qkv", h, qkv_dim, r, bs + 1)?
+    let o_proj = init_lora_adapter("l${l}_o", h, h, r, bs + 11)?
+    if qkv.b.n_elems > max_mat_elems { max_mat_elems = qkv.b.n_elems }
+    if o_proj.b.n_elems > max_mat_elems { max_mat_elems = o_proj.b.n_elems }
+    let (gu_opt, dn_opt) = if lcfg.include_mlp {
+      let gu = init_lora_adapter("l${l}_gu", h, 2 * ff, r, bs + 21)?
+      let dn = init_lora_adapter("l${l}_dn", ff, h, r, bs + 31)?
+      if gu.b.n_elems > max_mat_elems { max_mat_elems = gu.b.n_elems }
+      if dn.a.n_elems > max_mat_elems { max_mat_elems = dn.a.n_elems }
+      (Some(gu), Some(dn))
+    } else {
+      (None, None)
+    }
+    layers = layers ++ [LoraLayer { layer_idx = l, qkv = qkv, o_proj = o_proj, gate_up = gu_opt, down_proj = dn_opt }]
+    if lcfg.grad_ckpt {
+      ckpt_h_in = ckpt_h_in ++ [alloc_bf16(max_seq * h, "lora ckpt h_in")?]
+    } else {
+      acts = acts ++ [alloc_lora_acts(cfg, max_seq)?]
+    }
+    l = l + 1
+  }
+
+  let trainable_p = lora_trainable_params(cfg, r, lcfg.include_mlp)
+  let max_partials = ceil_div(max_mat_elems, ADAMW_TILE)
+  let labels_i32 = match gpu.alloc(I32, max_seq) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc labels", e)) } }
+
+  Ok(LoraState {
+    max_seq = max_seq,
+    lcfg = lcfg,
+    scale = lcfg.alpha / to_float(r),
+    layers = layers,
+    acts = acts,
+    ckpt_h_in = ckpt_h_in,
+    act_bytes = train_layer_act_bytes(cfg, max_seq, cfg.num_hidden_layers, lcfg.grad_ckpt),
+    lora_state_bytes = trainable_p * 18,
+    trainable_params = trainable_p,
+    final_h_in = alloc_bf16(max_seq * h, "lora final_h_in")?,
+    final_norm_out = alloc_bf16(max_seq * h, "lora final_norm_out")?,
+    logits_f32 = alloc_f32(max_seq * cfg.vocab_size, "lora logits_f32")?,
+    dlogits_bf16 = alloc_bf16(max_seq * cfg.vocab_size, "lora dlogits_bf16")?,
+    losses_f32 = alloc_f32(max_seq, "lora losses_f32")?,
+    row_lse_f32 = alloc_f32(max_seq, "lora row_lse_f32")?,
+    labels_i32 = labels_i32,
+    hparams_f32 = alloc_f32(7, "lora hparams_f32")?,
+    dh = alloc_bf16(max_seq * h, "lora dh")?,
+    dh_mid = alloc_bf16(max_seq * h, "lora dh_mid")?,
+    dh_tmp = alloc_bf16(max_seq * h, "lora dh_tmp")?,
+    dnorm = alloc_bf16(max_seq * h, "lora dnorm")?,
+    dmlp_mid = alloc_bf16(max_seq * ff, "lora dmlp_mid")?,
+    dgate_up = alloc_bf16(max_seq * 2 * ff, "lora dgate_up")?,
+    dattn_out = alloc_bf16(max_seq * h, "lora dattn_out")?,
+    dq_rot = alloc_bf16(hq * max_seq * d, "lora dq_rot")?,
+    dkv_cache = alloc_bf16(2 * hkv * max_seq * d, "lora dkv_cache")?,
+    dqkv_lin = alloc_bf16(max_seq * qkv_dim, "lora dqkv_lin")?,
+    lora_h_qkv = alloc_bf16(max_seq * r, "lora h_qkv")?,
+    lora_h_o = alloc_bf16(max_seq * r, "lora h_o")?,
+    lora_h_gu = alloc_bf16(max_seq * r, "lora h_gu")?,
+    lora_h_dn = alloc_bf16(max_seq * r, "lora h_dn")?,
+    lora_dh = alloc_bf16(max_seq * r, "lora dh_r")?,
+    norm_partials = alloc_f32(max_partials, "lora norm_partials")?,
+    max_partials = max_partials,
+  })
+}
+
+fn free_lora_state(ls: LoraState) -> Unit !Gpu = {
+  for ll in ls.layers {
+    free_lora_adapter(ll.qkv)
+    free_lora_adapter(ll.o_proj)
+    match ll.gate_up { Some(ad) -> free_lora_adapter(ad), None -> () }
+    match ll.down_proj { Some(ad) -> free_lora_adapter(ad), None -> () }
+  }
+  for a in ls.acts { free_lora_acts(a) }
+  for h_b in ls.ckpt_h_in { let _ = gpu.free(h_b) }
+  let _ = gpu.free(ls.final_h_in)
+  let _ = gpu.free(ls.final_norm_out)
+  let _ = gpu.free(ls.logits_f32)
+  let _ = gpu.free(ls.dlogits_bf16)
+  let _ = gpu.free(ls.losses_f32)
+  let _ = gpu.free(ls.row_lse_f32)
+  let _ = gpu.free(ls.labels_i32)
+  let _ = gpu.free(ls.hparams_f32)
+  let _ = gpu.free(ls.dh)
+  let _ = gpu.free(ls.dh_mid)
+  let _ = gpu.free(ls.dh_tmp)
+  let _ = gpu.free(ls.dnorm)
+  let _ = gpu.free(ls.dmlp_mid)
+  let _ = gpu.free(ls.dgate_up)
+  let _ = gpu.free(ls.dattn_out)
+  let _ = gpu.free(ls.dq_rot)
+  let _ = gpu.free(ls.dkv_cache)
+  let _ = gpu.free(ls.dqkv_lin)
+  let _ = gpu.free(ls.lora_h_qkv)
+  let _ = gpu.free(ls.lora_h_o)
+  let _ = gpu.free(ls.lora_h_gu)
+  let _ = gpu.free(ls.lora_h_dn)
+  let _ = gpu.free(ls.lora_dh)
+  let _ = gpu.free(ls.norm_partials)
+}
+
+fn lora_apply_fwd(
+  ad: LoraAdapter,
+  x: DeviceBuffer[BF16],
+  y: DeviceBuffer[BF16],
+  h_buf: DeviceBuffer[BF16],
+  seq_len: Int,
+  scale: Float
+) -> Result[Unit, String] !Gpu = {
+  let m_tiles = ceil_div(seq_len, PREFILL_BM)
+  launch_ok("lora_fwd_a", 1, [buf_arg(x), buf_arg(ad.a.weight), buf_arg(h_buf), i32_arg(seq_len), i32_arg(ad.in_dim)], gy = m_tiles)?
+  launch_ok("lora_fwd_b_add", ceil_div(ad.out_dim, PREFILL_BN), [buf_arg(h_buf), buf_arg(ad.b.weight), buf_arg(y), i32_arg(seq_len), i32_arg(ad.out_dim), f32_arg(scale)], gy = m_tiles)
+}
+
+fn lora_apply_bwd(
+  ad: LoraAdapter,
+  dy: DeviceBuffer[BF16],
+  x: DeviceBuffer[BF16],
+  h_buf: DeviceBuffer[BF16],
+  dh_r: DeviceBuffer[BF16],
+  dx: DeviceBuffer[BF16],
+  seq_len: Int,
+  scale: Float,
+  recompute_h: Bool
+) -> Result[Unit, String] !Gpu = {
+  let m_tiles = ceil_div(seq_len, PREFILL_BM)
+  if recompute_h {
+    launch_ok("lora_fwd_a", 1, [buf_arg(x), buf_arg(ad.a.weight), buf_arg(h_buf), i32_arg(seq_len), i32_arg(ad.in_dim)], gy = m_tiles)?
+  }
+  launch_ok("lora_bwd_db", 1, [buf_arg(dy), buf_arg(h_buf), buf_arg(ad.b.grad), i32_arg(seq_len), i32_arg(ad.out_dim), f32_arg(scale)], gy = ceil_div(ad.out_dim, PREFILL_BM))?
+  launch_ok("lora_bwd_dh", 1, [buf_arg(dy), buf_arg(ad.b.weight), buf_arg(dh_r), i32_arg(seq_len), i32_arg(ad.out_dim), f32_arg(scale)], gy = m_tiles)?
+  launch_ok("lora_bwd_da", ceil_div(ad.in_dim, PREFILL_BN), [buf_arg(dh_r), buf_arg(x), buf_arg(ad.a.grad), i32_arg(seq_len), i32_arg(ad.in_dim)])?
+  launch_ok("lora_bwd_dx_add", ceil_div(ad.in_dim, PREFILL_BN), [buf_arg(dh_r), buf_arg(ad.a.weight), buf_arg(dx), i32_arg(seq_len), i32_arg(ad.in_dim)], gy = m_tiles)
+}
+
+fn lora_layer_recompute(
+  cfg: ModelConfig,
+  ws: GpuWorkspace,
+  ls: LoraState,
+  lw: GpuLayerWeights,
+  ll: LoraLayer,
+  h_in: DeviceBuffer[BF16],
+  act: TrainLayerActs,
+  seq_len: Int
+) -> Result[Unit, String] !Gpu = {
+  let h = cfg.hidden_size
+  let qkv_dim = h + 2 * kv_dim(cfg)
+  let ff = cfg.intermediate_size
+  let eps_arg = f32_arg(cfg.rms_norm_eps)
+  let m_tiles = ceil_div(seq_len, PREFILL_BM)
+  let q_blks = ceil_div(seq_len, TRAIN_ATTN_B)
+  let rope_heads = cfg.num_attention_heads + cfg.num_key_value_heads
+
+  launch_ok("rmsnorm_bf16", seq_len, [buf_arg(h_in), buf_arg(lw.input_norm), buf_arg(act.norm1), eps_arg])?
+  if cfg.qkv_bias {
+    launch_ok("train_linear_prefill_bias", ceil_div(qkv_dim, PREFILL_BN), [buf_arg(act.norm1), buf_arg(lw.qkv_weight), buf_arg(lw.qkv_bias), buf_arg(ws.qkv_lin), i32_arg(seq_len), i32_arg(qkv_dim)], gy = m_tiles)?
+  } else {
+    launch_ok("train_linear_prefill_nobias", ceil_div(qkv_dim, PREFILL_BN), [buf_arg(act.norm1), buf_arg(lw.qkv_weight), buf_arg(ws.qkv_lin), i32_arg(seq_len), i32_arg(qkv_dim), i32_arg(h)], gy = m_tiles)?
+  }
+  lora_apply_fwd(ll.qkv, act.norm1, ws.qkv_lin, ls.lora_h_qkv, seq_len, ls.scale)?
+  launch_ok("rope_qkv_append", seq_len, [buf_arg(ws.qkv_lin), buf_arg(ws.cos_tbl), buf_arg(ws.sin_tbl), buf_arg(act.q_rot), buf_arg(act.kv_cache), i32_arg(0)], gy = rope_heads)?
+  launch_ok("gqa_attn_prefill_lse", q_blks, [buf_arg(act.q_rot), buf_arg(act.kv_cache), buf_arg(act.attn_out), buf_arg(act.lse_d), i32_arg(seq_len)], gy = cfg.num_attention_heads)?
+  launch_ok("train_linear_prefill_nobias", ceil_div(h, PREFILL_BN), [buf_arg(act.attn_out), buf_arg(lw.o_weight), buf_arg(ws.proj_out), i32_arg(seq_len), i32_arg(h), i32_arg(h)], gy = m_tiles)?
+  lora_apply_fwd(ll.o_proj, act.attn_out, ws.proj_out, ls.lora_h_o, seq_len, ls.scale)?
+  launch_ok("fused_res_rmsnorm_bf16", seq_len, [buf_arg(ws.proj_out), buf_arg(h_in), buf_arg(lw.post_norm), buf_arg(act.h_mid), buf_arg(act.norm2), eps_arg])?
+  launch_ok("train_linear_prefill_nobias", ceil_div(2 * ff, PREFILL_BN), [buf_arg(act.norm2), buf_arg(lw.gate_up_weight), buf_arg(act.gate_up), i32_arg(seq_len), i32_arg(2 * ff), i32_arg(h)], gy = m_tiles)?
+  match ll.gate_up {
+    Some(ad) -> lora_apply_fwd(ad, act.norm2, act.gate_up, ls.lora_h_gu, seq_len, ls.scale)?
+    None -> ()
+  }
+  launch_ok("train_swiglu_packed_bf16", ff / SWIGLU_TILE, [buf_arg(act.gate_up), buf_arg(act.mlp_mid), i32_arg(seq_len), i32_arg(ff)], gy = seq_len)
+}
+
+fn lora_forward_kernels(
+  w: GpuModelWeights,
+  ws: GpuWorkspace,
+  ls: LoraState,
+  seq_len: Int
+) -> Result[Unit, String] !Gpu = {
+  let cfg = w.config
+  let h = cfg.hidden_size
+  let ff = cfg.intermediate_size
+  let eps_arg = f32_arg(cfg.rms_norm_eps)
+  let m_tiles = ceil_div(seq_len, PREFILL_BM)
+  let sh_tiles = (seq_len * h) / ADAMW_TILE
+  let n_layers = cfg.num_hidden_layers
+
+  let first_h = if ls.lcfg.grad_ckpt { ls.ckpt_h_in[0] } else { ls.acts[0].h_in }
+  launch_ok("embed_gather", seq_len, [buf_arg(w.embed_tokens), buf_arg(ws.token_ids), buf_arg(first_h), i32_arg(seq_len)], gy = h / 128)?
+
+  var l = 0
+  while l < n_layers {
+    let lw = w.layers[l]
+    let ll = ls.layers[l]
+    let act = if ls.lcfg.grad_ckpt { ls.acts[0] } else { ls.acts[l] }
+    let h_in = if ls.lcfg.grad_ckpt { ls.ckpt_h_in[l] } else { act.h_in }
+
+    lora_layer_recompute(cfg, ws, ls, lw, ll, h_in, act, seq_len)?
+    launch_ok("train_linear_prefill_nobias", ceil_div(h, PREFILL_BN), [buf_arg(act.mlp_mid), buf_arg(lw.down_weight), buf_arg(ws.proj_out), i32_arg(seq_len), i32_arg(h), i32_arg(ff)], gy = m_tiles)?
+    match ll.down_proj {
+      Some(ad) -> lora_apply_fwd(ad, act.mlp_mid, ws.proj_out, ls.lora_h_dn, seq_len, ls.scale)?
+      None -> ()
+    }
+    if l + 1 < n_layers {
+      let next_h = if ls.lcfg.grad_ckpt { ls.ckpt_h_in[l + 1] } else { ls.acts[l + 1].h_in }
+      launch_ok("add_bf16", sh_tiles, [buf_arg(ws.proj_out), buf_arg(act.h_mid), buf_arg(next_h)])?
+    } else {
+      launch_ok("fused_res_rmsnorm_bf16", seq_len, [buf_arg(ws.proj_out), buf_arg(act.h_mid), buf_arg(w.final_norm), buf_arg(ls.final_h_in), buf_arg(ls.final_norm_out), eps_arg])?
+    }
+    l = l + 1
+  }
+
+  launch_ok("lm_head_train_f32", ceil_div(cfg.vocab_size, PREFILL_BN), [buf_arg(ls.final_norm_out), buf_arg(w.lm_head), buf_arg(ls.logits_f32), i32_arg(seq_len), i32_arg(cfg.vocab_size), i32_arg(h)], gy = m_tiles)?
+  launch_ok("cross_entropy_fwd", seq_len, [buf_arg(ls.logits_f32), buf_arg(ls.labels_i32), buf_arg(ls.losses_f32), buf_arg(ls.row_lse_f32), i32_arg(cfg.vocab_size)])
+}
+
+fn lora_backward_kernels(
+  w: GpuModelWeights,
+  ws: GpuWorkspace,
+  ls: LoraState,
+  seq_len: Int,
+  n_valid: Int
+) -> Result[Unit, String] !Gpu = {
+  let cfg = w.config
+  let h = cfg.hidden_size
+  let qkv_dim = h + 2 * kv_dim(cfg)
+  let ff = cfg.intermediate_size
+  let eps_arg = f32_arg(cfg.rms_norm_eps)
+  let m_tiles = ceil_div(seq_len, PREFILL_BM)
+  let q_blks = ceil_div(seq_len, TRAIN_ATTN_B)
+  let rope_heads = cfg.num_attention_heads + cfg.num_key_value_heads
+  let sh_tiles = (seq_len * h) / ADAMW_TILE
+  let inv_n = 1.0 / to_float(n_valid)
+
+  # Cross-entropy + frozen LM Head & Final RMSNorm dX only (zero base dW!)
+  launch_ok("cross_entropy_bwd", ceil_div(cfg.vocab_size, CE_TILE), [buf_arg(ls.logits_f32), buf_arg(ls.labels_i32), buf_arg(ls.row_lse_f32), buf_arg(ls.dlogits_bf16), i32_arg(cfg.vocab_size), f32_arg(inv_n)], gy = seq_len)?
+  launch_ok("linear_bwd_dx", ceil_div(h, PREFILL_BN), [buf_arg(ls.dlogits_bf16), buf_arg(w.lm_head), buf_arg(ls.dnorm), i32_arg(seq_len), i32_arg(cfg.vocab_size), i32_arg(h)], gy = m_tiles)?
+  launch_ok("rmsnorm_bwd_dx", seq_len, [buf_arg(ls.final_h_in), buf_arg(w.final_norm), buf_arg(ls.dnorm), buf_arg(ls.dh), eps_arg])?
+
+  var l = cfg.num_hidden_layers - 1
+  while l >= 0 {
+    let lw = w.layers[l]
+    let ll = ls.layers[l]
+    let act = if ls.lcfg.grad_ckpt { ls.acts[0] } else { ls.acts[l] }
+    let h_in = if ls.lcfg.grad_ckpt { ls.ckpt_h_in[l] } else { act.h_in }
+    if ls.lcfg.grad_ckpt {
+      lora_layer_recompute(cfg, ws, ls, lw, ll, h_in, act, seq_len)?
+    }
+
+    # MLP down_proj frozen dX + optional LoRA dA/dB/dX_add
+    launch_ok("linear_bwd_dx", ceil_div(ff, PREFILL_BN), [buf_arg(ls.dh), buf_arg(lw.down_weight), buf_arg(ls.dmlp_mid), i32_arg(seq_len), i32_arg(h), i32_arg(ff)], gy = m_tiles)?
+    match ll.down_proj {
+      Some(ad) -> lora_apply_bwd(ad, ls.dh, act.mlp_mid, ls.lora_h_dn, ls.lora_dh, ls.dmlp_mid, seq_len, ls.scale, true)?
+      None -> ()
+    }
+
+    # SwiGLU backward
+    launch_ok("swiglu_packed_bwd", ff / SWIGLU_TILE, [buf_arg(act.gate_up), buf_arg(ls.dmlp_mid), buf_arg(ls.dgate_up), i32_arg(seq_len), i32_arg(ff)], gy = seq_len)?
+
+    # MLP gate_up frozen dX + optional LoRA dA/dB/dX_add
+    launch_ok("linear_bwd_dx", ceil_div(h, PREFILL_BN), [buf_arg(ls.dgate_up), buf_arg(lw.gate_up_weight), buf_arg(ls.dnorm), i32_arg(seq_len), i32_arg(2 * ff), i32_arg(h)], gy = m_tiles)?
+    match ll.gate_up {
+      Some(ad) -> lora_apply_bwd(ad, ls.dgate_up, act.norm2, ls.lora_h_gu, ls.lora_dh, ls.dnorm, seq_len, ls.scale, not ls.lcfg.grad_ckpt)?
+      None -> ()
+    }
+
+    # Post-attention RMSNorm dX + residual merge
+    launch_ok("rmsnorm_bwd_dx", seq_len, [buf_arg(act.h_mid), buf_arg(lw.post_norm), buf_arg(ls.dnorm), buf_arg(ls.dh_tmp), eps_arg])?
+    launch_ok("add_bf16", sh_tiles, [buf_arg(ls.dh), buf_arg(ls.dh_tmp), buf_arg(ls.dh_mid)])?
+
+    # Attention o_proj frozen dX + LoRA dA/dB/dX_add
+    launch_ok("linear_bwd_dx", ceil_div(h, PREFILL_BN), [buf_arg(ls.dh_mid), buf_arg(lw.o_weight), buf_arg(ls.dattn_out), i32_arg(seq_len), i32_arg(h), i32_arg(h)], gy = m_tiles)?
+    lora_apply_bwd(ll.o_proj, ls.dh_mid, act.attn_out, ls.lora_h_o, ls.lora_dh, ls.dattn_out, seq_len, ls.scale, not ls.lcfg.grad_ckpt)?
+
+    # FA2 backward + inverse RoPE
+    launch_ok("attn_bwd_preprocess", seq_len, [buf_arg(act.attn_out), buf_arg(ls.dattn_out), buf_arg(act.lse_d), i32_arg(seq_len)], gy = cfg.num_attention_heads)?
+    launch_ok("attn_bwd_dkdv", q_blks, [buf_arg(act.q_rot), buf_arg(act.kv_cache), buf_arg(ls.dattn_out), buf_arg(act.lse_d), buf_arg(ls.dkv_cache), i32_arg(seq_len)], gy = cfg.num_key_value_heads)?
+    launch_ok("attn_bwd_dq", q_blks, [buf_arg(act.q_rot), buf_arg(act.kv_cache), buf_arg(ls.dattn_out), buf_arg(act.lse_d), buf_arg(ls.dq_rot), i32_arg(seq_len)], gy = cfg.num_attention_heads)?
+    launch_ok("rope_qkv_bwd", seq_len, [buf_arg(ls.dq_rot), buf_arg(ls.dkv_cache), buf_arg(ws.cos_tbl), buf_arg(ws.sin_tbl), buf_arg(ls.dqkv_lin), i32_arg(seq_len)], gy = rope_heads)?
+
+    # QKV frozen dX + LoRA dA/dB/dX_add
+    launch_ok("linear_bwd_dx", ceil_div(h, PREFILL_BN), [buf_arg(ls.dqkv_lin), buf_arg(lw.qkv_weight), buf_arg(ls.dnorm), i32_arg(seq_len), i32_arg(qkv_dim), i32_arg(h)], gy = m_tiles)?
+    lora_apply_bwd(ll.qkv, ls.dqkv_lin, act.norm1, ls.lora_h_qkv, ls.lora_dh, ls.dnorm, seq_len, ls.scale, not ls.lcfg.grad_ckpt)?
+
+    if l > 0 {
+      launch_ok("rmsnorm_bwd_dx", seq_len, [buf_arg(h_in), buf_arg(lw.input_norm), buf_arg(ls.dnorm), buf_arg(ls.dh_tmp), eps_arg])?
+      launch_ok("add_bf16", sh_tiles, [buf_arg(ls.dh_mid), buf_arg(ls.dh_tmp), buf_arg(ls.dh)])?
+    }
+    l = l - 1
+  }
+  Ok(())
+}
+
+fn lora_matrix_sq_sum(lm: LoraMatrix, partials: DeviceBuffer[F32]) -> Result[Float, String] !Gpu !io = {
+  let gx = lm.n_elems / ADAMW_TILE
+  launch_ok("lora_sum_sq_f32", gx, [buf_arg(lm.grad), buf_arg(partials)])?
+  let raw = match gpu.copy_bytes_to_host(partials, 0, gx * 4) {
+    Ok(b) -> b
+    Err(e) -> return Err(gpu_err("read norm_partials", e))
+  }
+  let vs = bytes.unpack_floats(raw, 4)
+  var acc = 0.0
+  for x in vs { acc = acc + x }
+  Ok(acc)
+}
+
+fn lora_all_matrices(ls: LoraState) -> List[LoraMatrix] = {
+  var out: List[LoraMatrix] = []
+  for ll in ls.layers {
+    out = out ++ [ll.qkv.a, ll.qkv.b, ll.o_proj.a, ll.o_proj.b]
+    match ll.gate_up { Some(ad) -> { out = out ++ [ad.a, ad.b] }, None -> () }
+    match ll.down_proj { Some(ad) -> { out = out ++ [ad.a, ad.b] }, None -> () }
+  }
+  out
+}
+
+fn lora_clip_and_step(ls: LoraState, step_0based: Int) -> Result[(Float, Float, Float), String] !Gpu !io = {
+  let mats = lora_all_matrices(ls)
+  var total_sq = 0.0
+  for m in mats {
+    total_sq = total_sq + lora_matrix_sq_sum(m, ls.norm_partials)?
+  }
+  let gnorm = math.sqrt(total_sq)
+  let clip = if gnorm > ls.lcfg.max_grad_norm && gnorm > 0.0 { ls.lcfg.max_grad_norm / gnorm } else { 1.0 }
+  let cur_lr = lora_cosine_lr(ls.lcfg, step_0based)
+  let tc_tmp = TrainConfig {
+    steps = ls.lcfg.steps,
+    lr = cur_lr,
+    beta1 = ls.lcfg.beta1,
+    beta2 = ls.lcfg.beta2,
+    eps = ls.lcfg.eps,
+    weight_decay = ls.lcfg.weight_decay,
+    first_train_layer = 0,
+    grad_ckpt = ls.lcfg.grad_ckpt,
+  }
+  let hp = adamw_hparams_vec(tc_tmp, step_0based + 1)
+  match gpu.copy_bytes_from_host(ls.hparams_f32, 0, bytes.pack_floats(hp, 4)) {
+    Ok(_) -> ()
+    Err(e) -> return Err(gpu_err("upload lora hparams", e))
+  }
+  let (opt_res, opt_ms) = match gpu.time_gpu_ms(() => lora_adamw_kernels(mats, ls.hparams_f32, clip)) {
+    Ok(p) -> p
+    Err(e) -> return Err(gpu_err("time_gpu_ms(lora adamw)", e))
+  }
+  opt_res?
+  Ok((gnorm, cur_lr, opt_ms))
+}
+
+fn lora_adamw_kernels(mats: List[LoraMatrix], hparams_f32: DeviceBuffer[F32], clip: Float) -> Result[Unit, String] !Gpu = {
+  for m in mats {
+    let gx = m.n_elems / ADAMW_TILE
+    if clip < 1.0 {
+      launch_ok("lora_scale_f32", gx, [buf_arg(m.grad), f32_arg(clip)])?
+    }
+    launch_ok("adamw_step_bf16", gx, [buf_arg(m.master), buf_arg(m.m), buf_arg(m.v), buf_arg(m.grad), buf_arg(m.weight), buf_arg(hparams_f32)])?
+  }
+  Ok(())
+}
+
+fn lora_merge_kernels(w: GpuModelWeights, ls: LoraState) -> Result[Unit, String] !Gpu = {
+  let sc = ls.scale
+  var l = 0
+  while l < len(ls.layers) {
+    let lw = w.layers[l]
+    let ll = ls.layers[l]
+    launch_ok("lora_merge_bf16", ceil_div(ll.qkv.in_dim, PREFILL_BN), [buf_arg(lw.qkv_weight), buf_arg(ll.qkv.b.weight), buf_arg(ll.qkv.a.weight), i32_arg(ll.qkv.out_dim), i32_arg(ll.qkv.in_dim), f32_arg(sc)], gy = ceil_div(ll.qkv.out_dim, PREFILL_BM))?
+    launch_ok("lora_merge_bf16", ceil_div(ll.o_proj.in_dim, PREFILL_BN), [buf_arg(lw.o_weight), buf_arg(ll.o_proj.b.weight), buf_arg(ll.o_proj.a.weight), i32_arg(ll.o_proj.out_dim), i32_arg(ll.o_proj.in_dim), f32_arg(sc)], gy = ceil_div(ll.o_proj.out_dim, PREFILL_BM))?
+    match ll.gate_up {
+      Some(ad) -> launch_ok("lora_merge_bf16", ceil_div(ad.in_dim, PREFILL_BN), [buf_arg(lw.gate_up_weight), buf_arg(ad.b.weight), buf_arg(ad.a.weight), i32_arg(ad.out_dim), i32_arg(ad.in_dim), f32_arg(sc)], gy = ceil_div(ad.out_dim, PREFILL_BM))?
+      None -> ()
+    }
+    match ll.down_proj {
+      Some(ad) -> launch_ok("lora_merge_bf16", ceil_div(ad.in_dim, PREFILL_BN), [buf_arg(lw.down_weight), buf_arg(ad.b.weight), buf_arg(ad.a.weight), i32_arg(ad.out_dim), i32_arg(ad.in_dim), f32_arg(sc)], gy = ceil_div(ad.out_dim, PREFILL_BM))?
+      None -> ()
+    }
+    l = l + 1
+  }
+  Ok(())
+}
+
+## Fold all trained LoRA low-rank adapters into the base GPU BF16 weights in place
+## via `W += (alpha / r) * B @ A`.
+fn lora_merge_weights(w: GpuModelWeights, ls: LoraState) -> Result[Float, String] !Gpu !io = {
+  let (mres, merge_ms) = match gpu.time_gpu_ms(() => lora_merge_kernels(w, ls)) {
+    Ok(p) -> p
+    Err(e) -> return Err(gpu_err("time_gpu_ms(lora merge)", e))
+  }
+  mres?
+  Ok(merge_ms)
+}
+
+fn copy_gpu_bf16(buf: DeviceBuffer[BF16], n_elems: Int, tag: String) -> Result[Bytes, String] !io =
+  match gpu.copy_bytes_to_host(buf, 0, n_elems * 2) {
+    Ok(b) -> Ok(b)
+    Err(e) -> Err(gpu_err("copy_gpu_bf16(${tag})", e))
+  }
+
+## Export merged `GpuModelWeights` to a standard HuggingFace single-file
+## Safetensors v1 checkpoint (`path`) with exact HF Qwen2/Llama tensor names,
+## shapes, BF16 raw payloads, and `__metadata__`.
+pub fn export_merged_safetensors(
+  w: GpuModelWeights,
+  path: String,
+  lcfg: LoraConfig
+) -> Result[(Int, Int, Float), String] !io = {
+  let t0 = io.with_clock_real(() => io.now())
+  let cfg = w.config
+  let h = cfg.hidden_size
+  let k_dim = kv_dim(cfg)
+  let qkv_dim = h + 2 * k_dim
+  let ff = cfg.intermediate_size
+  var tensors: List[TensorData] = []
+
+  let emb_b = copy_gpu_bf16(w.embed_tokens, cfg.vocab_size * h, "embed")?
+  tensors = tensors ++ [TensorData { name = "model.embed_tokens.weight", dtype = ST_BF16, shape = [cfg.vocab_size, h], data = emb_b }]
+
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let lw = w.layers[l]
+    let p = "model.layers.${l}."
+    let in_b = copy_gpu_bf16(lw.input_norm, h, p ++ "in_norm")?
+    let qkv_b_all = copy_gpu_bf16(lw.qkv_weight, qkv_dim * h, p ++ "qkv_w")?
+    let q_bytes = h * h * 2
+    let kv_bytes = k_dim * h * 2
+    let q_w = bytes.slice(qkv_b_all, 0, q_bytes)
+    let k_w = bytes.slice(qkv_b_all, q_bytes, q_bytes + kv_bytes)
+    let v_w = bytes.slice(qkv_b_all, q_bytes + kv_bytes, q_bytes + 2 * kv_bytes)
+
+    let o_w = copy_gpu_bf16(lw.o_weight, h * h, p ++ "o_w")?
+    let post_b = copy_gpu_bf16(lw.post_norm, h, p ++ "post_norm")?
+    let gu_all = copy_gpu_bf16(lw.gate_up_weight, 2 * ff * h, p ++ "gu_w")?
+    let ff_bytes = ff * h * 2
+    let gate_w = bytes.slice(gu_all, 0, ff_bytes)
+    let up_w = bytes.slice(gu_all, ff_bytes, 2 * ff_bytes)
+    let dn_w = copy_gpu_bf16(lw.down_weight, h * ff, p ++ "dn_w")?
+
+    tensors = tensors ++ [
+      TensorData { name = p ++ "input_layernorm.weight", dtype = ST_BF16, shape = [h], data = in_b },
+      TensorData { name = p ++ "self_attn.q_proj.weight", dtype = ST_BF16, shape = [h, h], data = q_w },
+      TensorData { name = p ++ "self_attn.k_proj.weight", dtype = ST_BF16, shape = [k_dim, h], data = k_w },
+      TensorData { name = p ++ "self_attn.v_proj.weight", dtype = ST_BF16, shape = [k_dim, h], data = v_w },
+    ]
+    if cfg.qkv_bias {
+      let qb_all = copy_gpu_bf16(lw.qkv_bias, qkv_dim, p ++ "qkv_b")?
+      let qb_len = h * 2
+      let kb_len = k_dim * 2
+      tensors = tensors ++ [
+        TensorData { name = p ++ "self_attn.q_proj.bias", dtype = ST_BF16, shape = [h], data = bytes.slice(qb_all, 0, qb_len) },
+        TensorData { name = p ++ "self_attn.k_proj.bias", dtype = ST_BF16, shape = [k_dim], data = bytes.slice(qb_all, qb_len, qb_len + kb_len) },
+        TensorData { name = p ++ "self_attn.v_proj.bias", dtype = ST_BF16, shape = [k_dim], data = bytes.slice(qb_all, qb_len + kb_len, qb_len + 2 * kb_len) },
+      ]
+    }
+    tensors = tensors ++ [
+      TensorData { name = p ++ "self_attn.o_proj.weight", dtype = ST_BF16, shape = [h, h], data = o_w },
+      TensorData { name = p ++ "post_attention_layernorm.weight", dtype = ST_BF16, shape = [h], data = post_b },
+      TensorData { name = p ++ "mlp.gate_proj.weight", dtype = ST_BF16, shape = [ff, h], data = gate_w },
+      TensorData { name = p ++ "mlp.up_proj.weight", dtype = ST_BF16, shape = [ff, h], data = up_w },
+      TensorData { name = p ++ "mlp.down_proj.weight", dtype = ST_BF16, shape = [h, ff], data = dn_w },
+    ]
+    l = l + 1
+  }
+
+  let fn_b = copy_gpu_bf16(w.final_norm, h, "final_norm")?
+  tensors = tensors ++ [TensorData { name = "model.norm.weight", dtype = ST_BF16, shape = [h], data = fn_b }]
+  if not cfg.tie_word_embeddings {
+    let lm_b = copy_gpu_bf16(w.lm_head, cfg.vocab_size * h, "lm_head")?
+    tensors = tensors ++ [TensorData { name = "lm_head.weight", dtype = ST_BF16, shape = [cfg.vocab_size, h], data = lm_b }]
+  }
+
+  var meta: Map[String, String] = map.empty()
+  meta = map.insert(meta, "format", "pt")
+  meta = map.insert(meta, "dawn_lora_merged", "true")
+  meta = map.insert(meta, "lora_rank", "${lcfg.rank}")
+  meta = map.insert(meta, "lora_alpha", "${lcfg.alpha}")
+  let final_tensors = tensors
+  let final_meta = meta
+  match io.with_fs_real(() => st_write_file(path, final_tensors, final_meta)) {
+    Ok(_) -> ()
+    Err(e) -> return Err("st_write_file: " ++ st_error_text(e))
+  }
+  let fsize = match io.with_fs_real(() => io.file_size(path)) { Ok(n) -> n, Err(e) -> return Err("file_size: " ++ e.message) }
+  let t1 = io.with_clock_real(() => io.now())
+  let ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0
+  Ok((len(tensors), fsize, ms))
+}
+
+fn greedy_decode_lora(
+  w: GpuModelWeights,
+  ws: GpuWorkspace,
+  tok: Tokenizer,
+  prompt_ids: List[Int],
+  max_new: Int
+) -> Result[(List[Int], String, Bool), String] !Gpu !io = {
+  let pf = run_prefill(w, ws, prompt_ids)?
+  var dec = stream_decoder(skip_special = true)
+  var gen_ids: List[Int] = []
+  var out_text = ""
+  var cur_tok = pf.next_token
+  var cur_pos = pf.seq_len
+  var step = 0
+  while step < max_new {
+    if cur_tok == 151645 || cur_tok == 151643 { break }
+    gen_ids = gen_ids ++ [cur_tok]
+    match bpe_push_token(dec, tok, cur_tok) {
+      Ok((nd, piece)) -> {
+        dec = nd
+        out_text = out_text ++ piece
+      }
+      Err(e) -> return Err("bpe_push_token: " ++ show(e))
+    }
+    step = step + 1
+    if step >= max_new { break }
+    let dr = run_decode_step(w, ws, cur_tok, cur_pos)?
+    cur_tok = dr.next_token
+    cur_pos = dr.kv_len
+  }
+  let full_txt = out_text ++ bpe_flush(dec)
+  Ok((gen_ids, full_txt, str.contains(full_txt, "\u{FFFD}")))
+}
+
+## End-to-end closed-loop pure Dawn LoRA (`r=16, alpha=32`) fine-tuning on real
+## `Qwen2.5-0.5B-Instruct` weights:
+## 1. Baseline greedy generation + initial loss on unmodified pretrained weights.
+## 2. `steps` iterations of frozen-base LoRA fine-tuning (cosine LR + grad clip + AdamW).
+## 3. In-place `lora_merge_bf16` + export to standard HuggingFace `export_dir/model.safetensors`.
+## 4. Free all GPU weights, reload from `export_dir/model.safetensors` via `packages/safetensors`,
+##    and verify reloaded inference produces the learned answer with zero UTF-8 corruption.
+pub fn run_lora_qwen_e2e(
+  model_dir: String,
+  cache_dir: String,
+  tileiras: String,
+  export_dir: String,
+  steps: Int = 30,
+  include_mlp: Bool = true,
+  grad_ckpt: Bool = true
+) -> Result[String, String] !io = {
+  let dev = match gpu.device_info() { Ok(d) -> d, Err(e) -> return Err("gpu.device_info: " ++ e.message) }
+  let arch = gpu.arch_name(dev)
+  let cfg = match io.with_fs_real(() => load_config(model_dir ++ "/config.json")) { Ok(c) -> c, Err(e) -> return Err("load_config: " ++ cfg_error_text(e)) }
+  let tok = match io.with_fs_real(() => load_bpe(model_dir ++ "/tokenizer.json")) { Ok(t) -> t, Err(e) -> return Err("load_bpe: " ++ show(e)) }
+  let sf = match io.with_fs_real(() => open_file(model_dir ++ "/model.safetensors")) { Ok(f) -> f, Err(e) -> return Err("open_file: " ++ st_error_text(e)) }
+
+  let lcfg = default_lora_config(steps = steps, include_mlp = include_mlp, grad_ckpt = grad_ckpt)
+  validate_lora_config(lcfg)?
+  let all_specs = build_catalog(cfg, TRAIN_MAX_SEQ)? ++ build_train_catalog(cfg, TRAIN_MAX_SEQ, tma_align = true)? ++ build_lora_catalog(lcfg.rank)?
+  let compiled = compile_or_load_kernels(all_specs, cache_dir, arch, tileiras)?
+
+  var max_local = 0
+  var nonzero_local = 0
+  var attrs_m: Map[String, Json] = map.empty()
+  for pair in map.entries(compiled.attrs) {
+    let (kname, ka) = pair
+    if ka.local_size_bytes > max_local { max_local = ka.local_size_bytes }
+    if ka.local_size_bytes > 0 { nonzero_local = nonzero_local + 1 }
+    var km: Map[String, Json] = map.empty()
+    km = map.insert(km, "local_size_bytes", JInt(ka.local_size_bytes))
+    km = map.insert(km, "shared_size_bytes", JInt(ka.shared_size_bytes))
+    km = map.insert(km, "num_regs", JInt(ka.num_regs))
+    attrs_m = map.insert(attrs_m, kname, JObj(km))
+  }
+  let final_max_local = max_local
+  let final_nonzero_local = nonzero_local
+  let attrs_j = JObj(attrs_m)
+
+  let prompt_str =
+    "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n" ++
+    "<|im_start|>user\nWhat are the two compiler backends of the Dawn programming language?<|im_end|>\n" ++
+    "<|im_start|>assistant\n"
+  let target_ans = "Dawn is a self-hosted programming language with two compiler backends: a JVM bytecode backend and a Core IR to C native backend."
+  let prompt_ids = match bpe_encode(tok, prompt_str, allow_special = true) { Ok(v) -> v, Err(e) -> return Err(show(e)) }
+  let full_ids = match bpe_encode(tok, prompt_str ++ target_ans ++ "<|im_end|>", allow_special = true) { Ok(v) -> v, Err(e) -> return Err(show(e)) }
+  let sample = build_shifted_sample(full_ids, len(prompt_ids))?
+  let seq_len = len(sample.input_ids)
+  let _ = io.with_fs_real(() => io.mkdirs(export_dir))
+  let export_path = export_dir ++ "/model.safetensors"
+
+  # Copy config.json and tokenizer.json into export_dir so export_dir is a complete HF checkpoint directory
+  let raw_cfg_txt = match io.with_fs_real(() => io.read_file(model_dir ++ "/config.json")) { Ok(s) -> s, Err(e) -> return Err(e.message) }
+  let raw_tok_txt = match io.with_fs_real(() => io.read_file(model_dir ++ "/tokenizer.json")) { Ok(s) -> s, Err(e) -> return Err(e.message) }
+  let _ = io.with_fs_real(() => io.write_file(export_dir ++ "/config.json", raw_cfg_txt))
+  let _ = io.with_fs_real(() => io.write_file(export_dir ++ "/tokenizer.json", raw_tok_txt))
+
+  gpu.with_gpu_real(compiled.cubins, () => {
+    let w = upload_weights(cfg, sf, untie_lm_head = false)?
+    let ws = alloc_workspace(cfg, TRAIN_MAX_SEQ)?
+    let ls = alloc_lora_state(cfg, TRAIN_MAX_SEQ, lcfg)?
+    let (_, before_text, before_fffd) = greedy_decode_lora(w, ws, tok, prompt_ids, 48)?
+
+    match gpu.copy_bytes_from_host(ws.token_ids, 0, bytes.pack_ints(sample.input_ids, 4)) { Ok(_) -> (), Err(e) -> return Err(gpu_err("upload ids", e)) }
+    match gpu.copy_bytes_from_host(ls.labels_i32, 0, bytes.pack_ints(sample.labels, 4)) { Ok(_) -> (), Err(e) -> return Err(gpu_err("upload labels", e)) }
+
+    var step_jsons: List[Json] = []
+    var first_loss = 0.0
+    var last_loss = 0.0
+    var gpu_ms_sum = 0.0
+    var s = 0
+    while s < lcfg.steps {
+      let (fres, fms) = match gpu.time_gpu_ms(() => lora_forward_kernels(w, ws, ls, seq_len)) { Ok(p) -> p, Err(e) -> return Err(gpu_err("lora fwd", e)) }
+      fres?
+      let (bres, bms) = match gpu.time_gpu_ms(() => lora_backward_kernels(w, ws, ls, seq_len, sample.n_valid)) { Ok(p) -> p, Err(e) -> return Err(gpu_err("lora bwd", e)) }
+      bres?
+      let raw_l = match gpu.copy_bytes_to_host(ls.losses_f32, 0, seq_len * 4) { Ok(b) -> b, Err(e) -> return Err(gpu_err("read losses", e)) }
+      let row_l = bytes.unpack_floats(raw_l, 4)
+      var lsum = 0.0
+      for lv in row_l { lsum = lsum + lv }
+      let mean_loss = lsum / to_float(sample.n_valid)
+      let (gnorm, cur_lr, oms) = lora_clip_and_step(ls, s)?
+      if s == 0 { first_loss = mean_loss }
+      last_loss = mean_loss
+      if s >= 1 || lcfg.steps == 1 { gpu_ms_sum = gpu_ms_sum + fms + bms + oms }
+
+      var sj: Map[String, Json] = map.empty()
+      sj = map.insert(sj, "step", JInt(s))
+      sj = map.insert(sj, "loss", JNum(mean_loss))
+      sj = map.insert(sj, "grad_norm", JNum(gnorm))
+      sj = map.insert(sj, "lr", JNum(cur_lr))
+      sj = map.insert(sj, "fwd_gpu_ms", JNum(fms))
+      sj = map.insert(sj, "bwd_gpu_ms", JNum(bms))
+      sj = map.insert(sj, "opt_gpu_ms", JNum(oms))
+      step_jsons = step_jsons ++ [JObj(sj)]
+      s = s + 1
+    }
+
+    let merge_ms = lora_merge_weights(w, ls)?
+    let (merged_ids, merged_text, merged_fffd) = greedy_decode_lora(w, ws, tok, prompt_ids, 48)?
+    let (exp_tensors, exp_bytes, exp_ms) = export_merged_safetensors(w, export_path, lcfg)?
+
+    let trainable_p = ls.trainable_params
+    let lora_state_b = ls.lora_state_bytes
+    let act_b = ls.act_bytes
+    let base_total_p = 494032768
+    free_lora_state(ls)
+    free_workspace(ws)
+    free_weights(w)
+
+    # Phase 4: Reload strictly from the newly written HuggingFace model.safetensors!
+    let sf_reload = match io.with_fs_real(() => open_file(export_path)) {
+      Ok(f) -> f
+      Err(e) -> return Err("reload open_file(${export_path}): " ++ st_error_text(e))
+    }
+    let reload_tcount = len(tensor_names(sf_reload))
+    let reload_meta_merged = match map.get(st_metadata(sf_reload), "dawn_lora_merged") {
+      Some(v) -> v == "true"
+      None -> false
+    }
+    let w2 = upload_weights(cfg, sf_reload, untie_lm_head = false)?
+    let ws2 = alloc_workspace(cfg, TRAIN_MAX_SEQ)?
+    let (reload_ids, reload_text, reload_fffd) = greedy_decode_lora(w2, ws2, tok, prompt_ids, 48)?
+    free_workspace(ws2)
+    free_weights(w2)
+
+    let timed_steps = if lcfg.steps > 1 { lcfg.steps - 1 } else { 1 }
+    let avg_gpu_ms = gpu_ms_sum / to_float(timed_steps)
+    let tok_s = if avg_gpu_ms > 0.0 { to_float(seq_len) / (avg_gpu_ms / 1000.0) } else { 0.0 }
+
+    var m: Map[String, Json] = map.empty()
+    m = map.insert(m, "mode", JStr("lora-qwen-e2e"))
+    m = map.insert(m, "device", JStr(dev.name))
+    m = map.insert(m, "arch", JStr(arch))
+    m = map.insert(m, "rank", JInt(lcfg.rank))
+    m = map.insert(m, "alpha", JNum(lcfg.alpha))
+    m = map.insert(m, "include_mlp", JBool(lcfg.include_mlp))
+    m = map.insert(m, "grad_ckpt", JBool(lcfg.grad_ckpt))
+    m = map.insert(m, "steps", JInt(lcfg.steps))
+    m = map.insert(m, "seq_len", JInt(seq_len))
+    m = map.insert(m, "kernel_count", JInt(len(all_specs)))
+    m = map.insert(m, "max_local_size_bytes", JInt(final_max_local))
+    m = map.insert(m, "nonzero_local_count", JInt(final_nonzero_local))
+    m = map.insert(m, "base_params", JInt(base_total_p))
+    m = map.insert(m, "trainable_params", JInt(trainable_p))
+    m = map.insert(m, "trainable_pct", JNum(to_float(trainable_p) * 100.0 / to_float(base_total_p)))
+    m = map.insert(m, "lora_state_bytes", JInt(lora_state_b))
+    m = map.insert(m, "layer_act_bytes", JInt(act_b))
+    m = map.insert(m, "first_loss", JNum(first_loss))
+    m = map.insert(m, "last_loss", JNum(last_loss))
+    m = map.insert(m, "avg_step_gpu_ms", JNum(avg_gpu_ms))
+    m = map.insert(m, "tokens_per_s", JNum(tok_s))
+    m = map.insert(m, "merge_ms", JNum(merge_ms))
+    m = map.insert(m, "export_tensor_count", JInt(exp_tensors))
+    m = map.insert(m, "export_file_bytes", JInt(exp_bytes))
+    m = map.insert(m, "export_ms", JNum(exp_ms))
+    m = map.insert(m, "safetensors_reload_tensors", JInt(reload_tcount))
+    m = map.insert(m, "safetensors_meta_merged", JBool(reload_meta_merged))
+    m = map.insert(m, "merged_vs_reloaded_exact", JBool(merged_ids == reload_ids && merged_text == reload_text))
+    m = map.insert(m, "before_text", JStr(before_text))
+    m = map.insert(m, "before_fffd", JBool(before_fffd))
+    m = map.insert(m, "merged_text", JStr(merged_text))
+    m = map.insert(m, "merged_fffd", JBool(merged_fffd))
+    m = map.insert(m, "reloaded_text", JStr(reload_text))
+    m = map.insert(m, "reloaded_fffd", JBool(reload_fffd))
+    m = map.insert(m, "target_exact_match", JBool(reload_text == target_ans))
+    m = map.insert(m, "steps_log", JArr(step_jsons))
+    m = map.insert(m, "kernel_attrs", attrs_j)
+    Ok(render.render(JObj(m)))
+  })
+}
+
+fn alloc_synth_bf16_lora(n_elems: Int, seed: Int, scale: Float, ones: Bool) -> Result[DeviceBuffer[BF16], String] !Gpu !io = {
+  let buf = alloc_bf16(n_elems, "synth8b")?
+  let tile_n = 4111
+  var vals: List[Float] = []
+  var s = seed
+  var i = 0
+  while i < tile_n {
+    if ones {
+      vals = vals ++ [1.0]
+    } else {
+      s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+      let u = to_float((s >> 16) & 0x7FFF) / 32768.0
+      vals = vals ++ [(u * 2.0 - 1.0) * scale]
+    }
+    i = i + 1
+  }
+  let chunk = gpu.encode_floats("bf16", vals)
+  var off = 0
+  let tot = n_elems * 2
+  while off < tot {
+    let rem = tot - off
+    let put = if rem >= len(chunk) { chunk } else { bytes.slice(chunk, 0, rem) }
+    match gpu.copy_bytes_from_host(buf, off, put) { Ok(_) -> (), Err(e) -> return Err(gpu_err("copy synth8b", e)) }
+    off = off + len(put)
+  }
+  Ok(buf)
+}
+
+## Benchmark full 32-layer Llama-3-8B (`8.03B` base params, `35.65M` = `0.44%`
+## LoRA `r=16` params) fine-tuning on a SINGLE 1x H200 GPU with `--grad-ckpt`.
+pub fn run_lora_llama8b_1x(
+  cache_dir: String,
+  tileiras: String,
+  steps: Int = 5,
+  seq_len: Int = 2048,
+  include_mlp: Bool = true,
+  grad_ckpt: Bool = true
+) -> Result[String, String] !io = {
+  let dev = match gpu.device_info() { Ok(d) -> d, Err(e) -> return Err("gpu.device_info: " ++ e.message) }
+  let arch = gpu.arch_name(dev)
+  let max_seq = ceil_div(seq_len, 64) * 64
+  let cfg = llama3_8b_config(32, vocab_size = 128256)
+  let lcfg = default_lora_config(steps = steps, include_mlp = include_mlp, grad_ckpt = grad_ckpt)
+  validate_lora_config(lcfg)?
+
+  let all_specs = build_catalog(cfg, max_seq)? ++ build_train_catalog(cfg, max_seq, tma_align = true)? ++ build_lora_catalog(lcfg.rank)?
+  let compiled = compile_or_load_kernels(all_specs, cache_dir, arch, tileiras)?
+
+  var max_local = 0
+  var nonzero_local = 0
+  for pair in map.entries(compiled.attrs) {
+    let (_, ka) = pair
+    if ka.local_size_bytes > max_local { max_local = ka.local_size_bytes }
+    if ka.local_size_bytes > 0 { nonzero_local = nonzero_local + 1 }
+  }
+  let final_max_local = max_local
+  let final_nonzero_local = nonzero_local
+
+  var inp: List[Int] = []
+  var lbl: List[Int] = []
+  var ti = 0
+  while ti < seq_len {
+    let end_ti = if ti + 256 < seq_len { ti + 256 } else { seq_len }
+    var ic: List[Int] = []
+    var lc: List[Int] = []
+    var k = ti
+    while k < end_ti {
+      ic = ic ++ [((k * 13 + 7) % (cfg.vocab_size - 32)) + 1]
+      lc = lc ++ [((k * 13 + 20) % (cfg.vocab_size - 32)) + 1]
+      k = k + 1
+    }
+    inp = inp ++ ic
+    lbl = lbl ++ lc
+    ti = end_ti
+  }
+
+  let final_inp = inp
+  let final_lbl = lbl
+
+  gpu.with_gpu_real(compiled.cubins, () => {
+    let h = cfg.hidden_size
+    let qkv_dim = h + 2 * kv_dim(cfg)
+    let ff = cfg.intermediate_size
+    let emb = alloc_synth_bf16_lora(cfg.vocab_size * h, 101, 0.04, false)?
+    let dummy_b = alloc_bf16(1, "no_qkv_bias")?
+    var layers: List[GpuLayerWeights] = []
+    var l = 0
+    while l < cfg.num_hidden_layers {
+      let b = 1000 + l * 97
+      layers = layers ++ [GpuLayerWeights {
+        input_norm = alloc_synth_bf16_lora(h, b + 1, 1.0, true)?,
+        qkv_weight = alloc_synth_bf16_lora(qkv_dim * h, b + 2, 0.015, false)?,
+        qkv_bias = dummy_b,
+        o_weight = alloc_synth_bf16_lora(h * h, b + 3, 0.012, false)?,
+        post_norm = alloc_synth_bf16_lora(h, b + 4, 1.0, true)?,
+        gate_up_weight = alloc_synth_bf16_lora(2 * ff * h, b + 5, 0.012, false)?,
+        down_weight = alloc_synth_bf16_lora(h * ff, b + 6, 0.010, false)?,
+      }]
+      l = l + 1
+    }
+    let fnorm = alloc_synth_bf16_lora(h, 9001, 1.0, true)?
+    let lm_h = alloc_synth_bf16_lora(cfg.vocab_size * h, 9002, 0.02, false)?
+    let base_params = cfg.vocab_size * h * 2 + cfg.num_hidden_layers * (2 * h + qkv_dim * h + h * h + 2 * ff * h + h * ff) + h
+    let w = GpuModelWeights {
+      config = cfg,
+      embed_tokens = emb,
+      layers = layers,
+      final_norm = fnorm,
+      lm_head = lm_h,
+      lm_head_owned = true,
+      total_bytes = base_params * 2,
+      upload_ms = 0.0,
+    }
+
+    # Slim workspace (no 32 unused inference KV caches)
+    let half = cfg.head_dim / 2
+    let token_ids = match gpu.alloc(I32, max_seq) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("alloc tid", e)) } }
+    let cos_tbl = alloc_f32(max_seq * half, "cos")?
+    let sin_tbl = alloc_f32(max_seq * half, "sin")?
+    var inv_freq: List[Float] = []
+    var di = 0
+    while di < half {
+      inv_freq = inv_freq ++ [1.0 / math.pow(cfg.rope_theta, to_float(2 * di) / to_float(cfg.head_dim))]
+      di = di + 1
+    }
+    var cos_b = bytes.buf()
+    var sin_b = bytes.buf()
+    var pos = 0
+    while pos < max_seq {
+      let pf = to_float(pos)
+      var rc: List[Float] = []
+      var rs: List[Float] = []
+      var i = 0
+      while i < half {
+        let ang = pf * inv_freq[i]
+        rc = rc ++ [math.cos(ang)]
+        rs = rs ++ [math.sin(ang)]
+        i = i + 1
+      }
+      cos_b = bytes.put_bytes(cos_b, bytes.pack_floats(rc, 4))
+      sin_b = bytes.put_bytes(sin_b, bytes.pack_floats(rs, 4))
+      pos = pos + 1
+    }
+    match gpu.copy_bytes_from_host(cos_tbl, 0, bytes.freeze(cos_b)) { Ok(_) -> (), Err(e) -> return Err(gpu_err("cos", e)) }
+    match gpu.copy_bytes_from_host(sin_tbl, 0, bytes.freeze(sin_b)) { Ok(_) -> (), Err(e) -> return Err(gpu_err("sin", e)) }
+    let ws = GpuWorkspace {
+      max_seq = max_seq,
+      token_ids = token_ids,
+      h0 = alloc_bf16(1, "d")?,
+      h1 = alloc_bf16(1, "d")?,
+      norm = alloc_bf16(1, "d")?,
+      qkv_lin = alloc_bf16(max_seq * qkv_dim, "qkv_lin")?,
+      q_rot = alloc_bf16(1, "d")?,
+      attn_out = alloc_bf16(1, "d")?,
+      proj_out = alloc_bf16(max_seq * h, "proj_out")?,
+      gate_up = alloc_bf16(1, "d")?,
+      mlp_mid = alloc_bf16(1, "d")?,
+      logits = alloc_f32(1, "d")?,
+      part_vals = alloc_f32(1, "d")?,
+      part_idxs = match gpu.alloc(I32, 1) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("d", e)) } },
+      out_tok = match gpu.alloc(I32, 1) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("d", e)) } },
+      decode_state = match gpu.alloc(I32, 1) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("d", e)) } },
+      gen_history = match gpu.alloc(I32, 1) { Ok(b) -> b, Err(e) -> { return Err(gpu_err("d", e)) } },
+      cos_tbl = cos_tbl,
+      sin_tbl = sin_tbl,
+      kv_caches = [],
+    }
+    let ls = alloc_lora_state(cfg, max_seq, lcfg)?
+    match gpu.copy_bytes_from_host(ws.token_ids, 0, bytes.pack_ints(final_inp, 4)) { Ok(_) -> (), Err(e) -> return Err(gpu_err("ids", e)) }
+    match gpu.copy_bytes_from_host(ls.labels_i32, 0, bytes.pack_ints(final_lbl, 4)) { Ok(_) -> (), Err(e) -> return Err(gpu_err("lbl", e)) }
+
+    var fwd_sum = 0.0
+    var bwd_sum = 0.0
+    var opt_sum = 0.0
+    var losses_j: List[Json] = []
+    var s = 0
+    while s < lcfg.steps {
+      let (fres, fms) = match gpu.time_gpu_ms(() => lora_forward_kernels(w, ws, ls, seq_len)) { Ok(p) -> p, Err(e) -> return Err(gpu_err("8b fwd", e)) }
+      fres?
+      let (bres, bms) = match gpu.time_gpu_ms(() => lora_backward_kernels(w, ws, ls, seq_len, seq_len)) { Ok(p) -> p, Err(e) -> return Err(gpu_err("8b bwd", e)) }
+      bres?
+      let raw_l = match gpu.copy_bytes_to_host(ls.losses_f32, 0, seq_len * 4) { Ok(b) -> b, Err(e) -> return Err(gpu_err("8b loss", e)) }
+      let row_l = bytes.unpack_floats(raw_l, 4)
+      var lsum = 0.0
+      for lv in row_l { lsum = lsum + lv }
+      let mean_loss = lsum / to_float(seq_len)
+      let (_, _, oms) = lora_clip_and_step(ls, s)?
+      losses_j = losses_j ++ [JNum(mean_loss)]
+      if s >= 1 || lcfg.steps == 1 {
+        fwd_sum = fwd_sum + fms
+        bwd_sum = bwd_sum + bms
+        opt_sum = opt_sum + oms
+      }
+      s = s + 1
+    }
+    let merge_ms = lora_merge_weights(w, ls)?
+    let timed = if lcfg.steps > 1 { lcfg.steps - 1 } else { 1 }
+    let avg_f = fwd_sum / to_float(timed)
+    let avg_b = bwd_sum / to_float(timed)
+    let avg_o = opt_sum / to_float(timed)
+    let avg_tot = avg_f + avg_b + avg_o
+    let tok_s = if avg_tot > 0.0 { to_float(seq_len) / (avg_tot / 1000.0) } else { 0.0 }
+
+    let tp = ls.trainable_params
+    let lsb = ls.lora_state_bytes
+    let actb = ls.act_bytes
+    free_lora_state(ls)
+    free_workspace(ws)
+    # Free base weights manually since dummy_b is shared across layers
+    let _ = gpu.free(w.embed_tokens)
+    let _ = gpu.free(w.final_norm)
+    let _ = gpu.free(w.lm_head)
+    for lw in w.layers {
+      let _ = gpu.free(lw.input_norm)
+      let _ = gpu.free(lw.qkv_weight)
+      let _ = gpu.free(lw.o_weight)
+      let _ = gpu.free(lw.post_norm)
+      let _ = gpu.free(lw.gate_up_weight)
+      let _ = gpu.free(lw.down_weight)
+    }
+    let _ = gpu.free(dummy_b)
+
+    var m: Map[String, Json] = map.empty()
+    m = map.insert(m, "mode", JStr("lora-llama8b-1x"))
+    m = map.insert(m, "device", JStr(dev.name))
+    m = map.insert(m, "arch", JStr(arch))
+    m = map.insert(m, "num_layers", JInt(32))
+    m = map.insert(m, "seq_len", JInt(seq_len))
+    m = map.insert(m, "rank", JInt(lcfg.rank))
+    m = map.insert(m, "include_mlp", JBool(lcfg.include_mlp))
+    m = map.insert(m, "grad_ckpt", JBool(lcfg.grad_ckpt))
+    m = map.insert(m, "max_local_size_bytes", JInt(final_max_local))
+    m = map.insert(m, "nonzero_local_count", JInt(final_nonzero_local))
+    m = map.insert(m, "base_params", JInt(base_params))
+    m = map.insert(m, "trainable_params", JInt(tp))
+    m = map.insert(m, "trainable_pct", JNum(to_float(tp) * 100.0 / to_float(base_params)))
+    m = map.insert(m, "base_bf16_bytes", JInt(base_params * 2))
+    m = map.insert(m, "lora_state_bytes", JInt(lsb))
+    m = map.insert(m, "full_param_state_bytes", JInt(base_params * 18))
+    m = map.insert(m, "layer_act_bytes", JInt(actb))
+    m = map.insert(m, "avg_fwd_gpu_ms", JNum(avg_f))
+    m = map.insert(m, "avg_bwd_gpu_ms", JNum(avg_b))
+    m = map.insert(m, "avg_opt_gpu_ms", JNum(avg_o))
+    m = map.insert(m, "avg_step_gpu_ms", JNum(avg_tot))
+    m = map.insert(m, "tokens_per_s", JNum(tok_s))
+    m = map.insert(m, "merge_ms", JNum(merge_ms))
+    m = map.insert(m, "losses", JArr(losses_j))
+    Ok(render.render(JObj(m)))
+  })
+}
+
+# ---- CPU-only LoRA unit tests ----
+
+test "lora catalog records all 9 rank-16 kernels, validates cosine LR, and checks param counts" {
+  let specs = match build_lora_catalog(16) { Ok(s) -> s, Err(e) -> panic(e) }
+  assert len(specs) == 9
+  var seen: Map[String, Bool] = map.empty()
+  for sp in specs {
+    assert not map.has(seen, sp.name)
+    seen = map.insert(seen, sp.name, true)
+    let bc1 = bytecode.encode(sp.prog)
+    let bc2 = bytecode.encode(sp.prog)
+    assert len(bc1) > 48 && bc1 == bc2
+  }
+  match build_lora_catalog(12) { Err(_) -> (), Ok(_) -> { assert false } }
+
+  let lcfg = default_lora_config(steps = 30)
+  assert validate_lora_config(lcfg) == Ok(())
+  let lr0 = lora_cosine_lr(lcfg, 0)
+  let lr_peak = lora_cosine_lr(lcfg, 2)
+  let lr_end = lora_cosine_lr(lcfg, 29)
+  assert lr0 > 0.0 && lr0 < lr_peak
+  assert math.abs(lr_peak - lcfg.lr) < 0.000001
+  assert math.abs(lr_end - lcfg.min_lr) < 0.000001
+
+  let qwen_json = "{\"architectures\":[\"Qwen2ForCausalLM\"],\"hidden_act\":\"silu\",\"hidden_size\":896,\"intermediate_size\":4864,\"max_position_embeddings\":32768,\"model_type\":\"qwen2\",\"num_attention_heads\":14,\"num_hidden_layers\":24,\"num_key_value_heads\":2,\"rms_norm_eps\":1e-6,\"rope_theta\":1000000.0,\"tie_word_embeddings\":true,\"vocab_size\":151936}"
+  let qcfg = match parse_config(qwen_json) { Ok(c) -> c, Err(e) -> panic(e.message) }
+  assert lora_trainable_params(qcfg, 16, false) == 1474560
+  assert lora_trainable_params(qcfg, 16, true) == 7766016
+
+  let l8cfg = llama3_8b_config(32, vocab_size = 128256)
+  assert lora_trainable_params(l8cfg, 16, true) == 35651584
+}
