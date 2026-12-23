@@ -1,0 +1,821 @@
+# Dual-stream compute-communication overlapped Context-Parallel Ring Attention
+# runtime (`CP = W`, Phase M7-b) over `std/gpu` non-blocking streams, `packages/nccl`
+# `with_group` bidirectional P2P (`send_bf16`/`recv_bf16`), and Route B `Entry[P]`.
+#
+# Why dual-stream double-buffered P2P + Zig-Zag sharding:
+# 1. Each rank holds two symmetric chunks `(r, 2*W - 1 - r)` of length `S/(2*W)`
+#    so every rank performs identical causal FLOPs on every ring step (eliminating
+#    the 75% idle skew of rank 0 under contiguous causal sharding).
+# 2. Two independent non-blocking CUDA streams (`compute_stream`, `comm_stream`)
+#    with zero-CPU-stall `NcclEvent` dependencies overlap `ncclSend`/`ncclRecv`
+#    of the next double-buffered `[K, V]` tile over NVLink with Tensor Core
+#    FlashAttention + online LSE merge of the current tile.
+
+use std/bytes
+use std/gpu
+use std/gpu.{
+  DeviceBuffer,
+  Gpu,
+  GpuStream,
+  buffer_arg,
+  launch_entry,
+  scalar_arg,
+}
+use std/int/i32.{wrap}
+use std/io
+use std/map
+use std/math
+use std/narrow.{BF16, F32, f32}
+use json/render
+use json/value.{Json, JArr, JBool, JInt, JNum, JObj, JStr}
+use nccl/nccl.{
+  NcclBF16,
+  NcclComm,
+  NcclEvent,
+  NcclF32,
+  NcclSum,
+  all_gather,
+  all_reduce,
+  event_create,
+  event_destroy,
+  event_record,
+  recv_bf16,
+  send_bf16,
+  stream_wait_event,
+  with_comm,
+  with_group,
+}
+use bootstrap.{tcp_rendezvous_unique_id}
+use tileops/args.{ceil_div}
+use tileops/registry.{CompiledOps, compile_catalog}
+use tileops/ring_attn.{
+  RingCastBf16Args,
+  RingCastBf16Entry,
+  RingFlashChunkArgs,
+  RingFlashChunkEntry,
+  RingGenTensorArgs,
+  RingGenTensorEntry,
+  RingInitAccArgs,
+  RingInitAccEntry,
+  RingLseMergeArgs,
+  RingLseMergeEntry,
+  RingParityStatsArgs,
+  RingParityStatsEntry,
+  RingShardMode,
+  ZigZag,
+  Contiguous,
+  causal_attn_flops,
+  plan_ring_step_ops,
+  record_ring_cast_bf16,
+  record_ring_flash_chunk,
+  record_ring_gen_tensor,
+  record_ring_init_acc,
+  record_ring_lse_merge,
+  record_ring_parity_stats,
+}
+
+## Static topology and attention head configuration for Context-Parallel Ring Attention.
+pub type RingAttnConfig = {
+  hq: Int,
+  hkv: Int,
+  head_dim: Int,
+  world_size: Int,
+  rank: Int,
+} derive Show
+
+## Validate `cfg` dimensions and rank topology before allocating device buffers.
+pub fn validate_ring_config(cfg: RingAttnConfig) -> Result[Unit, String] = {
+  if cfg.hq <= 0 || cfg.hkv <= 0 || cfg.hq % cfg.hkv != 0 {
+    return Err("RingAttnConfig requires positive hq divisible by hkv")
+  }
+  if cfg.head_dim != 128 {
+    return Err("RingAttnConfig currently requires head_dim == 128")
+  }
+  if cfg.world_size <= 0 || cfg.rank < 0 || cfg.rank >= cfg.world_size {
+    return Err("RingAttnConfig invalid world_size=${cfg.world_size} rank=${cfg.rank}")
+  }
+  Ok(())
+}
+
+## Exact per-rank GPU device memory bytes allocated for Ring Attention buffers
+## (`Q`, double-buffered `KV`, F32 `O_acc`/`O_chunk`, F32 `LSE_acc`/`LSE_chunk`, BF16 `O_out`).
+pub fn ring_rank_memory_bytes(hq: Int, hkv: Int, d: Int, world_size: Int, seq_len: Int) -> Int = {
+  let s_loc = seq_len / world_size
+  let q_bytes = hq * s_loc * d * 2
+  let kv_bytes = 2 * (2 * hkv * s_loc * d * 2)
+  let o_f32_bytes = 2 * (hq * s_loc * d * 4)
+  let lse_bytes = 3 * (hq * s_loc * 4)
+  let o_bf16_bytes = hq * s_loc * d * 2
+  q_bytes + kv_bytes + o_f32_bytes + lse_bytes + o_bf16_bytes
+}
+
+type RingExecOps = {
+  flash_causal: RingFlashChunkEntry,
+  flash_full: RingFlashChunkEntry,
+  lse_merge: RingLseMergeEntry,
+  init_acc: RingInitAccEntry,
+  cast_bf16: RingCastBf16Entry,
+  gen_tensor: RingGenTensorEntry,
+  parity_stats: RingParityStatsEntry,
+}
+
+type RingSyncEvents = {
+  ev_init: NcclEvent,
+  ev_comm: List[NcclEvent],
+  ev_comp: List[NcclEvent],
+}
+
+fn ring_destroy_events(evs: RingSyncEvents) -> Unit !io = {
+  let _ = event_destroy(evs.ev_init)
+  for e in evs.ev_comm { let _ = event_destroy(e) }
+  for e in evs.ev_comp { let _ = event_destroy(e) }
+}
+
+fn ring_create_events(world_size: Int) -> Result[RingSyncEvents, ForeignError] !io = {
+  let ev_init = event_create()?
+  var ec: List[NcclEvent] = []
+  var ep: List[NcclEvent] = []
+  var i = 0
+  while i < world_size {
+    ec = ec ++ [event_create()?]
+    ep = ep ++ [event_create()?]
+    i = i + 1
+  }
+  Ok(RingSyncEvents { ev_init = ev_init, ev_comm = ec, ev_comp = ep })
+}
+
+fn ring_median(xs: List[Float]) -> Float = {
+  let n = len(xs)
+  if n == 0 { return 0.0 }
+  var a = xs
+  var i = 0
+  while i < n {
+    var j = i + 1
+    while j < n {
+      if a[j] < a[i] {
+        let vi = a[i]
+        let vj = a[j]
+        var nx: List[Float] = []
+        var k = 0
+        while k < n {
+          if k == i {
+            nx = nx ++ [vj]
+          } else if k == j {
+            nx = nx ++ [vi]
+          } else {
+            nx = nx ++ [a[k]]
+          }
+          k = k + 1
+        }
+        a = nx
+      }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  a[n / 2]
+}
+
+fn ring_populate_local_qkv(
+  ops: RingExecOps,
+  cfg: RingAttnConfig,
+  mode: RingShardMode,
+  seq_len: Int,
+  q_buf: DeviceBuffer[BF16],
+  kv_buf: DeviceBuffer[BF16]
+) -> Result[Unit, ForeignError] !Gpu !io = {
+  let w = cfg.world_size
+  let r = cfg.rank
+  let d = cfg.head_dim
+  let s_loc = seq_len / w
+  let s_half = s_loc / 2
+  let q_hs = s_loc * d
+  let kv_hs = s_loc * d
+  let v_plane = cfg.hkv * kv_hs
+
+  let gen_slice: fn(Int, Int, Int) -> Result[Unit, ForeignError] !Gpu !io = (loc_off, glob_off, nrows) => {
+    let g = ceil_div(nrows, 4)
+    launch_entry(
+      ops.gen_tensor,
+      RingGenTensorArgs {
+        out = buffer_arg(q_buf),
+        head_stride = scalar_arg(wrap(q_hs)),
+        plane_off = scalar_arg(wrap(0)),
+        local_off = scalar_arg(wrap(loc_off)),
+        global_off = scalar_arg(wrap(glob_off)),
+        n_rows = scalar_arg(wrap(nrows)),
+        seed = scalar_arg(f32(1.13)),
+        amp = scalar_arg(f32(0.75)),
+      },
+      grid = [g, cfg.hq]
+    )?
+    launch_entry(
+      ops.gen_tensor,
+      RingGenTensorArgs {
+        out = buffer_arg(kv_buf),
+        head_stride = scalar_arg(wrap(kv_hs)),
+        plane_off = scalar_arg(wrap(0)),
+        local_off = scalar_arg(wrap(loc_off)),
+        global_off = scalar_arg(wrap(glob_off)),
+        n_rows = scalar_arg(wrap(nrows)),
+        seed = scalar_arg(f32(2.41)),
+        amp = scalar_arg(f32(0.75)),
+      },
+      grid = [g, cfg.hkv]
+    )?
+    launch_entry(
+      ops.gen_tensor,
+      RingGenTensorArgs {
+        out = buffer_arg(kv_buf),
+        head_stride = scalar_arg(wrap(kv_hs)),
+        plane_off = scalar_arg(wrap(v_plane)),
+        local_off = scalar_arg(wrap(loc_off)),
+        global_off = scalar_arg(wrap(glob_off)),
+        n_rows = scalar_arg(wrap(nrows)),
+        seed = scalar_arg(f32(3.79)),
+        amp = scalar_arg(f32(0.65)),
+      },
+      grid = [g, cfg.hkv]
+    )
+  }
+
+  match mode {
+    ZigZag -> {
+      gen_slice(0, r * s_half, s_half)?
+      gen_slice(s_half, (2 * w - 1 - r) * s_half, s_half)
+    }
+    Contiguous -> gen_slice(0, r * s_loc, s_loc)
+  }
+}
+
+fn ring_exec_pass(
+  ops: RingExecOps,
+  comm: NcclComm,
+  comp_stream: GpuStream,
+  comm_stream: GpuStream,
+  evs: RingSyncEvents,
+  cfg: RingAttnConfig,
+  mode: RingShardMode,
+  overlap: Bool,
+  seq_len: Int,
+  q_buf: DeviceBuffer[BF16],
+  kv0: DeviceBuffer[BF16],
+  kv1: DeviceBuffer[BF16],
+  o_acc: DeviceBuffer[F32],
+  lse_acc0: DeviceBuffer[F32],
+  lse_acc1: DeviceBuffer[F32],
+  o_chunk: DeviceBuffer[F32],
+  lse_chunk: DeviceBuffer[F32],
+  o_out: DeviceBuffer[BF16]
+) -> Result[Unit, ForeignError] !Gpu !io = {
+  let w = cfg.world_size
+  let r = cfg.rank
+  let s_loc = seq_len / w
+  let s_half = s_loc / 2
+  let kv_elems = 2 * cfg.hkv * s_loc * cfg.head_dim
+  let send_peer = (r + 1) % w
+  let recv_peer = (r - 1 + w) % w
+
+  # Reset F32 online softmax accumulators on compute_stream (lse_acc0 holds initial -inf)
+  launch_entry(
+    ops.init_acc,
+    RingInitAccArgs { o_acc = buffer_arg(o_acc), lse_acc = buffer_arg(lse_acc0), total_rows = scalar_arg(wrap(s_loc)) },
+    grid = [ceil_div(s_loc, 4), cfg.hq]
+  )?
+  var q0_in_b1 = false
+  var q1_in_b1 = false
+
+  if overlap && w > 1 {
+    event_record(evs.ev_init, comp_stream)?
+    stream_wait_event(comm_stream, evs.ev_init)?
+  }
+
+  var step = 0
+  while step < w {
+    let cur_kv = if step % 2 == 0 { kv0 } else { kv1 }
+    let nxt_kv = if step % 2 == 0 { kv1 } else { kv0 }
+    let ev_comm = evs.ev_comm[step]
+    let ev_comp = evs.ev_comp[step]
+    let src_rank = (r - step + w) % w
+
+    # 1. Dual-stream overlapped prefetch: send cur_kv & recv nxt_kv on comm_stream
+    if overlap && step < w - 1 {
+      if step >= 1 {
+        stream_wait_event(comm_stream, evs.ev_comp[step - 1])?
+      }
+      with_group(() => {
+        send_bf16(comm, cur_kv, kv_elems, send_peer, comm_stream)?
+        recv_bf16(comm, nxt_kv, kv_elems, recv_peer, comm_stream)
+      })?
+      event_record(ev_comm, comm_stream)?
+    }
+
+    # 2. Compute FlashAttention sub-ops for (r, src_rank) on compute_stream
+    let sub_ops = match plan_ring_step_ops(mode, w, r, src_rank, seq_len) {
+      Ok(v) -> v
+      Err(msg) -> panic(msg)
+    }
+    for sub in sub_ops {
+      let args = RingFlashChunkArgs {
+        q = buffer_arg(q_buf),
+        kv = buffer_arg(cur_kv),
+        o_chunk = buffer_arg(o_chunk),
+        lse_chunk = buffer_arg(lse_chunk),
+        q_total = scalar_arg(wrap(s_loc)),
+        q_off = scalar_arg(wrap(sub.q_off)),
+        q_len = scalar_arg(wrap(sub.q_len)),
+        kv_total = scalar_arg(wrap(s_loc)),
+        kv_off = scalar_arg(wrap(sub.kv_off)),
+        kv_len = scalar_arg(wrap(sub.kv_len)),
+        causal_off = scalar_arg(wrap(sub.causal_off)),
+      }
+      if sub.causal {
+        launch_entry(ops.flash_causal, args, grid = [ceil_div(sub.q_len, 64), cfg.hq])?
+      } else {
+        launch_entry(ops.flash_full, args, grid = [ceil_div(sub.q_len, 64), cfg.hq])?
+      }
+      # Merge with ping-pong lse_in/lse_out per half so no warp ever races on scalar LSE
+      if sub.q_off == 0 && sub.q_len == s_half {
+        let lin = if q0_in_b1 { lse_acc1 } else { lse_acc0 }
+        let lout = if q0_in_b1 { lse_acc0 } else { lse_acc1 }
+        launch_entry(ops.lse_merge, RingLseMergeArgs { o_acc = buffer_arg(o_acc), lse_in = buffer_arg(lin), o_new = buffer_arg(o_chunk), lse_new = buffer_arg(lse_chunk), lse_out = buffer_arg(lout), total_rows = scalar_arg(wrap(s_loc)), row_off = scalar_arg(wrap(0)), n_rows = scalar_arg(wrap(s_half)) }, grid = [ceil_div(s_half, 4), cfg.hq])?
+        q0_in_b1 = not q0_in_b1
+      } else if sub.q_off == s_half && sub.q_len == s_half {
+        let lin = if q1_in_b1 { lse_acc1 } else { lse_acc0 }
+        let lout = if q1_in_b1 { lse_acc0 } else { lse_acc1 }
+        launch_entry(ops.lse_merge, RingLseMergeArgs { o_acc = buffer_arg(o_acc), lse_in = buffer_arg(lin), o_new = buffer_arg(o_chunk), lse_new = buffer_arg(lse_chunk), lse_out = buffer_arg(lout), total_rows = scalar_arg(wrap(s_loc)), row_off = scalar_arg(wrap(s_half)), n_rows = scalar_arg(wrap(s_half)) }, grid = [ceil_div(s_half, 4), cfg.hq])?
+        q1_in_b1 = not q1_in_b1
+      } else {
+        let lin0 = if q0_in_b1 { lse_acc1 } else { lse_acc0 }
+        let lout0 = if q0_in_b1 { lse_acc0 } else { lse_acc1 }
+        launch_entry(ops.lse_merge, RingLseMergeArgs { o_acc = buffer_arg(o_acc), lse_in = buffer_arg(lin0), o_new = buffer_arg(o_chunk), lse_new = buffer_arg(lse_chunk), lse_out = buffer_arg(lout0), total_rows = scalar_arg(wrap(s_loc)), row_off = scalar_arg(wrap(0)), n_rows = scalar_arg(wrap(s_half)) }, grid = [ceil_div(s_half, 4), cfg.hq])?
+        q0_in_b1 = not q0_in_b1
+        let lin1 = if q1_in_b1 { lse_acc1 } else { lse_acc0 }
+        let lout1 = if q1_in_b1 { lse_acc0 } else { lse_acc1 }
+        launch_entry(ops.lse_merge, RingLseMergeArgs { o_acc = buffer_arg(o_acc), lse_in = buffer_arg(lin1), o_new = buffer_arg(o_chunk), lse_new = buffer_arg(lse_chunk), lse_out = buffer_arg(lout1), total_rows = scalar_arg(wrap(s_loc)), row_off = scalar_arg(wrap(s_half)), n_rows = scalar_arg(wrap(s_half)) }, grid = [ceil_div(s_half, 4), cfg.hq])?
+        q1_in_b1 = not q1_in_b1
+      }
+    }
+
+    # 3. Handshake or serialized P2P for next step
+    if step < w - 1 {
+      if overlap {
+        event_record(ev_comp, comp_stream)?
+        stream_wait_event(comp_stream, ev_comm)?
+      } else {
+        with_group(() => {
+          send_bf16(comm, cur_kv, kv_elems, send_peer, comp_stream)?
+          recv_bf16(comm, nxt_kv, kv_elems, recv_peer, comp_stream)
+        })?
+      }
+    }
+    step = step + 1
+  }
+
+  # Cast F32 accumulated output to BF16
+  launch_entry(
+    ops.cast_bf16,
+    RingCastBf16Args { o_acc = buffer_arg(o_acc), o_out = buffer_arg(o_out), total_rows = scalar_arg(wrap(s_loc)) },
+    grid = [ceil_div(s_loc, 4), cfg.hq]
+  )
+}
+
+fn ring_nccl_barrier(
+  comm: NcclComm,
+  sync_buf: DeviceBuffer[F32],
+  stream: GpuStream
+) -> Result[Unit, ForeignError] !io = {
+  all_reduce(comm, sync_buf, sync_buf, 1, NcclF32, NcclSum, stream)?
+  gpu.stream_sync(stream)
+}
+
+fn ring_run_parity_case(
+  ops: RingExecOps,
+  comm: NcclComm,
+  comp_stream: GpuStream,
+  comm_stream: GpuStream,
+  evs: RingSyncEvents,
+  cfg: RingAttnConfig,
+  seq_len: Int,
+  sync_buf: DeviceBuffer[F32]
+) -> Result[Json, ForeignError] !Gpu !io = {
+  let w = cfg.world_size
+  let r = cfg.rank
+  let hq = cfg.hq
+  let hkv = cfg.hkv
+  let d = cfg.head_dim
+  let s_loc = seq_len / w
+  let s_half = s_loc / 2
+  let q_elems = hq * s_loc * d
+  let kv_elems = 2 * hkv * s_loc * d
+
+  let q_buf = gpu.alloc(BF16, q_elems)?
+  let kv0 = gpu.alloc(BF16, kv_elems)?
+  let kv1 = gpu.alloc(BF16, kv_elems)?
+  let o_acc = gpu.alloc(F32, q_elems)?
+  let lse_acc0 = gpu.alloc(F32, hq * s_loc)?
+  let lse_acc1 = gpu.alloc(F32, hq * s_loc)?
+  let o_chunk = gpu.alloc(F32, q_elems)?
+  let lse_chunk = gpu.alloc(F32, hq * s_loc)?
+  let o_out = gpu.alloc(BF16, q_elems)?
+  let o_gathered_ov = gpu.alloc(BF16, w * q_elems)?
+  let o_gathered_sr = gpu.alloc(BF16, w * q_elems)?
+
+  let run_one: fn(Bool, DeviceBuffer[BF16]) -> Result[Unit, ForeignError] !Gpu !io = (overlap, dst_g) => {
+    ring_populate_local_qkv(ops, cfg, ZigZag, seq_len, q_buf, kv0)?
+    ring_exec_pass(ops, comm, comp_stream, comm_stream, evs, cfg, ZigZag, overlap, seq_len, q_buf, kv0, kv1, o_acc, lse_acc0, lse_acc1, o_chunk, lse_chunk, o_out)?
+    gpu.stream_sync(comp_stream)?
+    if overlap { gpu.stream_sync(comm_stream)? }
+    all_gather(comm, o_out, dst_g, q_elems, w, NcclBF16, comp_stream)?
+    gpu.stream_sync(comp_stream)
+  }
+
+  run_one(true, o_gathered_ov)?
+  ring_nccl_barrier(comm, sync_buf, comp_stream)?
+  run_one(false, o_gathered_sr)?
+  ring_nccl_barrier(comm, sync_buf, comp_stream)?
+
+  var ov_cos = 1.0
+  var ov_max = 0.0
+  var ov_rmse = 0.0
+  var ov_nf = 0
+  var sr_cos = 1.0
+  var sr_max = 0.0
+  var sr_rmse = 0.0
+  var sr_nf = 0
+  var ov_vs_sr_max = 0.0
+  if r == 0 {
+    # Single-GPU full-sequence standard causal FlashAttention reference
+    let full_q_elems = hq * seq_len * d
+    let full_kv_elems = 2 * hkv * seq_len * d
+    let q_full = gpu.alloc(BF16, full_q_elems)?
+    let kv_full = gpu.alloc(BF16, full_kv_elems)?
+    let o_ref_f32 = gpu.alloc(F32, full_q_elems)?
+    let lse_ref = gpu.alloc(F32, hq * seq_len)?
+    let o_ref_bf = gpu.alloc(BF16, full_q_elems)?
+    let g_full = ceil_div(seq_len, 4)
+    let f_hs = seq_len * d
+    let f_vp = hkv * f_hs
+    launch_entry(ops.gen_tensor, RingGenTensorArgs { out = buffer_arg(q_full), head_stride = scalar_arg(wrap(f_hs)), plane_off = scalar_arg(wrap(0)), local_off = scalar_arg(wrap(0)), global_off = scalar_arg(wrap(0)), n_rows = scalar_arg(wrap(seq_len)), seed = scalar_arg(f32(1.13)), amp = scalar_arg(f32(0.75)) }, grid = [g_full, hq])?
+    launch_entry(ops.gen_tensor, RingGenTensorArgs { out = buffer_arg(kv_full), head_stride = scalar_arg(wrap(f_hs)), plane_off = scalar_arg(wrap(0)), local_off = scalar_arg(wrap(0)), global_off = scalar_arg(wrap(0)), n_rows = scalar_arg(wrap(seq_len)), seed = scalar_arg(f32(2.41)), amp = scalar_arg(f32(0.75)) }, grid = [g_full, hkv])?
+    launch_entry(ops.gen_tensor, RingGenTensorArgs { out = buffer_arg(kv_full), head_stride = scalar_arg(wrap(f_hs)), plane_off = scalar_arg(wrap(f_vp)), local_off = scalar_arg(wrap(0)), global_off = scalar_arg(wrap(0)), n_rows = scalar_arg(wrap(seq_len)), seed = scalar_arg(f32(3.79)), amp = scalar_arg(f32(0.65)) }, grid = [g_full, hkv])?
+    launch_entry(
+      ops.flash_causal,
+      RingFlashChunkArgs { q = buffer_arg(q_full), kv = buffer_arg(kv_full), o_chunk = buffer_arg(o_ref_f32), lse_chunk = buffer_arg(lse_ref), q_total = scalar_arg(wrap(seq_len)), q_off = scalar_arg(wrap(0)), q_len = scalar_arg(wrap(seq_len)), kv_total = scalar_arg(wrap(seq_len)), kv_off = scalar_arg(wrap(0)), kv_len = scalar_arg(wrap(seq_len)), causal_off = scalar_arg(wrap(0)) },
+      grid = [ceil_div(seq_len, 64), hq]
+    )?
+    launch_entry(ops.cast_bf16, RingCastBf16Args { o_acc = buffer_arg(o_ref_f32), o_out = buffer_arg(o_ref_bf), total_rows = scalar_arg(wrap(seq_len)) }, grid = [g_full, hq])?
+    gpu.stream_sync(comp_stream)?
+
+    let stats_b = gpu.alloc(F32, hq * 6)?
+    var zeros: List[Float] = []
+    var zi = 0
+    while zi < hq * 6 {
+      zeros = zeros ++ [0.0]
+      zi = zi + 1
+    }
+    let zeros_bytes = bytes.pack_floats(zeros, 4)
+    let loc_hs = s_loc * d
+
+    let score_gathered: fn(DeviceBuffer[BF16]) -> Result[(Float, Float, Float, Int), ForeignError] !Gpu !io = g_buf => {
+      gpu.copy_bytes_from_host(stats_b, 0, zeros_bytes)?
+      var rk = 0
+      while rk < w {
+        let rk_base = rk * q_elems
+        launch_entry(
+          ops.parity_stats,
+          RingParityStatsArgs { got = buffer_arg(g_buf), ref_b = buffer_arg(o_ref_bf), got_head_stride = scalar_arg(wrap(loc_hs)), got_base_off = scalar_arg(wrap(rk_base)), ref_head_stride = scalar_arg(wrap(f_hs)), ref_row_off = scalar_arg(wrap(rk * s_half)), n_rows = scalar_arg(wrap(s_half)), stats = buffer_arg(stats_b) },
+          grid = [hq]
+        )?
+        launch_entry(
+          ops.parity_stats,
+          RingParityStatsArgs { got = buffer_arg(g_buf), ref_b = buffer_arg(o_ref_bf), got_head_stride = scalar_arg(wrap(loc_hs)), got_base_off = scalar_arg(wrap(rk_base + s_half * d)), ref_head_stride = scalar_arg(wrap(f_hs)), ref_row_off = scalar_arg(wrap((2 * w - 1 - rk) * s_half)), n_rows = scalar_arg(wrap(s_half)), stats = buffer_arg(stats_b) },
+          grid = [hq]
+        )?
+        rk = rk + 1
+      }
+      gpu.stream_sync(comp_stream)?
+      let raw_st = gpu.copy_bytes_to_host(stats_b, 0, hq * 6 * 4)?
+      let st = bytes.unpack_floats(raw_st, 4)
+      var dot = 0.0
+      var ng = 0.0
+      var nr = 0.0
+      var sqe = 0.0
+      var mxa = 0.0
+      var nf = 0.0
+      var hi = 0
+      while hi < hq {
+        let b = hi * 6
+        dot = dot + st[b]
+        ng = ng + st[b + 1]
+        nr = nr + st[b + 2]
+        sqe = sqe + st[b + 3]
+        if st[b + 4] > mxa { mxa = st[b + 4] }
+        nf = nf + st[b + 5]
+        hi = hi + 1
+      }
+      let den = math.sqrt(ng) * math.sqrt(nr)
+      let cos_sim = if den > 0.0 { dot / den } else { 0.0 }
+      let rmse = math.sqrt(sqe / to_float(full_q_elems))
+      Ok((cos_sim, mxa, rmse, to_int(nf)))
+    }
+
+    let (c1, m1, r1, n1) = score_gathered(o_gathered_ov)?
+    let (c2, m2, r2, n2) = score_gathered(o_gathered_sr)?
+    ov_cos = c1
+    ov_max = m1
+    ov_rmse = r1
+    ov_nf = n1
+    sr_cos = c2
+    sr_max = m2
+    sr_rmse = r2
+    sr_nf = n2
+
+    let max_diff_per_rank: fn(DeviceBuffer[BF16], DeviceBuffer[BF16]) -> Result[List[Float], ForeignError] !Gpu !io = (a_b, b_b) => {
+      var out_r: List[Float] = []
+      var rk2 = 0
+      while rk2 < w {
+        gpu.copy_bytes_from_host(stats_b, 0, zeros_bytes)?
+        let rk_base = rk2 * q_elems
+        launch_entry(
+          ops.parity_stats,
+          RingParityStatsArgs { got = buffer_arg(a_b), ref_b = buffer_arg(b_b), got_head_stride = scalar_arg(wrap(loc_hs)), got_base_off = scalar_arg(wrap(rk_base)), ref_head_stride = scalar_arg(wrap(loc_hs)), ref_row_off = scalar_arg(wrap(rk2 * hq * s_loc)), n_rows = scalar_arg(wrap(s_loc)), stats = buffer_arg(stats_b) },
+          grid = [hq]
+        )?
+        gpu.stream_sync(comp_stream)?
+        let raw_os = gpu.copy_bytes_to_host(stats_b, 0, hq * 6 * 4)?
+        let stos = bytes.unpack_floats(raw_os, 4)
+        var mx = 0.0
+        var hi2 = 0
+        while hi2 < hq {
+          if stos[hi2 * 6 + 4] > mx { mx = stos[hi2 * 6 + 4] }
+          hi2 = hi2 + 1
+        }
+        out_r = out_r ++ [mx]
+        rk2 = rk2 + 1
+      }
+      Ok(out_r)
+    }
+    let ov_sr_ranks = max_diff_per_rank(o_gathered_ov, o_gathered_sr)?
+    for v in ov_sr_ranks { if v > ov_vs_sr_max { ov_vs_sr_max = v } }
+  }
+  ring_nccl_barrier(comm, sync_buf, comp_stream)?
+
+  let pass_ok = ov_nf == 0 && sr_nf == 0 && ov_cos >= 0.99995 && sr_cos >= 0.99995 && ov_max < 0.02 && sr_max < 0.02 && ov_vs_sr_max == 0.0
+  var obj: Map[String, Json] = map.empty()
+  obj = map.insert(obj, "seq_len", JInt(seq_len))
+  obj = map.insert(obj, "total_elements_compared", JInt(hq * seq_len * d))
+  obj = map.insert(obj, "overlap_cos_sim", JNum(ov_cos))
+  obj = map.insert(obj, "overlap_max_abs", JNum(ov_max))
+  obj = map.insert(obj, "overlap_rmse", JNum(ov_rmse))
+  obj = map.insert(obj, "overlap_nonfinite", JInt(ov_nf))
+  obj = map.insert(obj, "serial_cos_sim", JNum(sr_cos))
+  obj = map.insert(obj, "serial_max_abs", JNum(sr_max))
+  obj = map.insert(obj, "serial_rmse", JNum(sr_rmse))
+  obj = map.insert(obj, "serial_nonfinite", JInt(sr_nf))
+  obj = map.insert(obj, "overlap_vs_serial_max_abs", JNum(ov_vs_sr_max))
+  obj = map.insert(obj, "pass", JBool(pass_ok))
+  Ok(JObj(obj))
+}
+
+fn ring_run_bench_case(
+  ops: RingExecOps,
+  comm: NcclComm,
+  comp_stream: GpuStream,
+  comm_stream: GpuStream,
+  evs: RingSyncEvents,
+  cfg: RingAttnConfig,
+  seq_len: Int,
+  iters: Int,
+  sync_buf: DeviceBuffer[F32],
+  rank_ms_in: DeviceBuffer[F32],
+  rank_ms_all: DeviceBuffer[F32]
+) -> Result[Json, ForeignError] !Gpu !io = {
+  let w = cfg.world_size
+  let hq = cfg.hq
+  let hkv = cfg.hkv
+  let d = cfg.head_dim
+  let s_loc = seq_len / w
+  let q_elems = hq * s_loc * d
+  let kv_elems = 2 * hkv * s_loc * d
+
+  let q_buf = gpu.alloc(BF16, q_elems)?
+  let kv0 = gpu.alloc(BF16, kv_elems)?
+  let kv1 = gpu.alloc(BF16, kv_elems)?
+  let o_acc = gpu.alloc(F32, q_elems)?
+  let lse_acc0 = gpu.alloc(F32, hq * s_loc)?
+  let lse_acc1 = gpu.alloc(F32, hq * s_loc)?
+  let o_chunk = gpu.alloc(F32, q_elems)?
+  let lse_chunk = gpu.alloc(F32, hq * s_loc)?
+  let o_out = gpu.alloc(BF16, q_elems)?
+
+  let time_mode: fn(RingShardMode, Bool) -> Result[(Float, List[Float]), ForeignError] !Gpu !io = (mode, overlap) => {
+    ring_populate_local_qkv(ops, cfg, mode, seq_len, q_buf, kv0)?
+    gpu.stream_sync(comp_stream)?
+    # Warmup
+    var wi = 0
+    while wi < 2 {
+      ring_exec_pass(ops, comm, comp_stream, comm_stream, evs, cfg, mode, overlap, seq_len, q_buf, kv0, kv1, o_acc, lse_acc0, lse_acc1, o_chunk, lse_chunk, o_out)?
+      gpu.stream_sync(comp_stream)?
+      if overlap { gpu.stream_sync(comm_stream)? }
+      wi = wi + 1
+    }
+    ring_nccl_barrier(comm, sync_buf, comp_stream)?
+
+    var wall_samples: List[Float] = []
+    var gpu_samples: List[Float] = []
+    var it = 0
+    while it < iters {
+      ring_nccl_barrier(comm, sync_buf, comp_stream)?
+      let t0 = io.with_clock_real(() => io.now())
+      let ev0 = gpu.event_create()?
+      let ev1 = gpu.event_create()?
+      gpu.event_record_on(ev0, comp_stream)?
+      ring_exec_pass(ops, comm, comp_stream, comm_stream, evs, cfg, mode, overlap, seq_len, q_buf, kv0, kv1, o_acc, lse_acc0, lse_acc1, o_chunk, lse_chunk, o_out)?
+      gpu.event_record_on(ev1, comp_stream)?
+      gpu.stream_sync(comp_stream)?
+      if overlap { gpu.stream_sync(comm_stream)? }
+      let g_ms = gpu.event_elapsed_ms(ev0, ev1)?
+      let _ = gpu.event_destroy(ev0)
+      let _ = gpu.event_destroy(ev1)
+      ring_nccl_barrier(comm, sync_buf, comp_stream)?
+      let t1 = io.with_clock_real(() => io.now())
+      let w_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0
+      wall_samples = wall_samples ++ [w_ms]
+      gpu_samples = gpu_samples ++ [g_ms]
+      it = it + 1
+    }
+    let med_wall = ring_median(wall_samples)
+    let med_gpu = ring_median(gpu_samples)
+    gpu.copy_bytes_from_host(rank_ms_in, 0, bytes.pack_floats([med_gpu], 4))?
+    all_gather(comm, rank_ms_in, rank_ms_all, 1, w, NcclF32, comp_stream)?
+    gpu.stream_sync(comp_stream)?
+    let raw_all = gpu.copy_bytes_to_host(rank_ms_all, 0, w * 4)?
+    let per_rank = bytes.unpack_floats(raw_all, 4)
+    Ok((med_wall, per_rank))
+  }
+
+  let (zz_ov_ms, zz_ov_ranks) = time_mode(ZigZag, true)?
+  let (zz_sr_ms, zz_sr_ranks) = time_mode(ZigZag, false)?
+  let (cg_ov_ms, cg_ov_ranks) = time_mode(Contiguous, true)?
+
+  let flops = causal_attn_flops(hq, d, seq_len)
+  let zz_ov_tf = flops / (zz_ov_ms * 1000000000.0)
+  let zz_sr_tf = flops / (zz_sr_ms * 1000000000.0)
+  let cg_ov_tf = flops / (cg_ov_ms * 1000000000.0)
+  let mem_mib = to_float(ring_rank_memory_bytes(hq, hkv, d, w, seq_len)) / 1048576.0
+
+  let mk_arr = (xs: List[Float]) => {
+    var js: List[Json] = []
+    for v in xs { js = js ++ [JNum(v)] }
+    JArr(js)
+  }
+
+  var o: Map[String, Json] = map.empty()
+  o = map.insert(o, "seq_len", JInt(seq_len))
+  o = map.insert(o, "s_loc", JInt(s_loc))
+  o = map.insert(o, "kv_transfer_mib_per_hop", JNum(to_float(kv_elems * 2) / 1048576.0))
+  o = map.insert(o, "rank_mem_mib", JNum(mem_mib))
+  o = map.insert(o, "zigzag_overlap_ms", JNum(zz_ov_ms))
+  o = map.insert(o, "zigzag_overlap_tflops_total", JNum(zz_ov_tf))
+  o = map.insert(o, "zigzag_overlap_tflops_per_gpu", JNum(zz_ov_tf / to_float(w)))
+  o = map.insert(o, "zigzag_overlap_per_rank_ms", mk_arr(zz_ov_ranks))
+  o = map.insert(o, "zigzag_serial_ms", JNum(zz_sr_ms))
+  o = map.insert(o, "zigzag_serial_tflops_total", JNum(zz_sr_tf))
+  o = map.insert(o, "zigzag_serial_per_rank_ms", mk_arr(zz_sr_ranks))
+  o = map.insert(o, "contiguous_overlap_ms", JNum(cg_ov_ms))
+  o = map.insert(o, "contiguous_overlap_tflops_total", JNum(cg_ov_tf))
+  o = map.insert(o, "contiguous_overlap_per_rank_ms", mk_arr(cg_ov_ranks))
+  o = map.insert(o, "overlap_speedup", JNum(zz_sr_ms / zz_ov_ms))
+  o = map.insert(o, "zigzag_speedup", JNum(cg_ov_ms / zz_ov_ms))
+  Ok(JObj(o))
+}
+
+fn ring_audit_json(c: CompiledOps) -> (Json, Int) = {
+  var rows: List[Json] = []
+  var nz = 0
+  for pair in map.entries(c.attrs) {
+    let (name, ka) = pair
+    if ka.local_size_bytes != 0 { nz = nz + 1 }
+    var m: Map[String, Json] = map.empty()
+    m = map.insert(m, "name", JStr(name))
+    m = map.insert(m, "local_size_bytes", JInt(ka.local_size_bytes))
+    m = map.insert(m, "shared_size_bytes", JInt(ka.shared_size_bytes))
+    m = map.insert(m, "num_regs", JInt(ka.num_regs))
+    rows = rows ++ [JObj(m)]
+  }
+  (JArr(rows), nz)
+}
+
+## Compile, audit (`LOCAL_SIZE_BYTES == 0`), verify `CP=4` Zig-Zag Ring Attention
+## against single-GPU standard FlashAttention (`seq = 2048, 8192`), and benchmark
+## dual-stream overlapped Ring Attention up to 128K (`16K, 32K, 64K, 128K`).
+pub fn run_m7b_ring_attn(
+  master_addr: String,
+  world_size: Int,
+  rank: Int,
+  cache_dir: String,
+  tileiras: String
+) -> Result[String, String] !io = {
+  let cfg = RingAttnConfig { hq = 32, hkv = 8, head_dim = 128, world_size = world_size, rank = rank }
+  validate_ring_config(cfg)?
+
+  let (o_fc, e_fc) = record_ring_flash_chunk("m7b_ring_flash_causal", cfg.hq, cfg.hkv, cfg.head_dim, true)?
+  let (o_ff, e_ff) = record_ring_flash_chunk("m7b_ring_flash_full", cfg.hq, cfg.hkv, cfg.head_dim, false)?
+  let (o_lm, e_lm) = record_ring_lse_merge("m7b_ring_lse_merge", cfg.head_dim)?
+  let (o_ia, e_ia) = record_ring_init_acc("m7b_ring_init_acc", cfg.head_dim)?
+  let (o_cb, e_cb) = record_ring_cast_bf16("m7b_ring_cast_bf16", cfg.head_dim)?
+  let (o_gt, e_gt) = record_ring_gen_tensor("m7b_ring_gen_tensor", cfg.head_dim)?
+  let (o_ps, e_ps) = record_ring_parity_stats("m7b_ring_parity_stats", cfg.head_dim)?
+  let specs = [o_fc, o_ff, o_lm, o_ia, o_cb, o_gt, o_ps]
+
+  # Discover arch and audit cubins on rank's own device (avoids device 0 contention on exclusive-process GPUs)
+  let init_res: Result[Result[(gpu.DeviceInfo, String, CompiledOps), String], ForeignError] =
+    gpu.with_gpu_device(rank, map.empty(), () => {
+      let d = gpu.device_info()?
+      let a = gpu.arch_name(d)
+      match compile_catalog(specs, cache_dir ++ "/m7b_ring_r${rank}", a, tileiras) {
+        Ok(c) -> Ok(Ok((d, a, c)))
+        Err(msg) -> Ok(Err(msg))
+      }
+    })
+  let (dev, arch, compiled) = match init_res {
+    Ok(Ok(v)) -> v
+    Ok(Err(msg)) -> return Err(msg)
+    Err(e) -> return Err("gpu.with_gpu_device(${rank}) init failed: ${e.kind}: ${e.message}")
+  }
+  let (audit_j, nonzero_local) = ring_audit_json(compiled)
+
+  let uid = tcp_rendezvous_unique_id(master_addr, world_size, rank)?
+  let ops = RingExecOps {
+    flash_causal = e_fc,
+    flash_full = e_ff,
+    lse_merge = e_lm,
+    init_acc = e_ia,
+    cast_bf16 = e_cb,
+    gen_tensor = e_gt,
+    parity_stats = e_ps,
+  }
+
+  let run_r: Result[String, ForeignError] = gpu.with_gpu_device(rank, compiled.cubins, () => {
+    let comp_stream = gpu.stream_create()?
+    let comm_stream = gpu.stream_create()?
+    let evs = ring_create_events(world_size)?
+    let r_comm = with_comm(world_size, rank, uid, comm => {
+      let run_body: fn() -> Result[String, ForeignError] !Gpu !io = () => {
+        let sync_buf = gpu.alloc(F32, 1)?
+        let rank_ms_in = gpu.alloc(F32, 1)?
+        let rank_ms_all = gpu.alloc(F32, world_size)?
+        gpu.copy_bytes_from_host(sync_buf, 0, bytes.pack_floats([1.0], 4))?
+
+        let par2k = ring_run_parity_case(ops, comm, comp_stream, comm_stream, evs, cfg, 2048, sync_buf)?
+        let par8k = ring_run_parity_case(ops, comm, comp_stream, comm_stream, evs, cfg, 8192, sync_buf)?
+
+        let bm16k = ring_run_bench_case(ops, comm, comp_stream, comm_stream, evs, cfg, 16384, 7, sync_buf, rank_ms_in, rank_ms_all)?
+        let bm32k = ring_run_bench_case(ops, comm, comp_stream, comm_stream, evs, cfg, 32768, 7, sync_buf, rank_ms_in, rank_ms_all)?
+        let bm64k = ring_run_bench_case(ops, comm, comp_stream, comm_stream, evs, cfg, 65536, 7, sync_buf, rank_ms_in, rank_ms_all)?
+        let bm128k = ring_run_bench_case(ops, comm, comp_stream, comm_stream, evs, cfg, 131072, 5, sync_buf, rank_ms_in, rank_ms_all)?
+
+        var root: Map[String, Json] = map.empty()
+        root = map.insert(root, "mode", JStr("m7b-ring-attn"))
+        root = map.insert(root, "device", JStr(dev.name))
+        root = map.insert(root, "arch", JStr(arch))
+        root = map.insert(root, "world_size", JInt(world_size))
+        root = map.insert(root, "rank", JInt(rank))
+        root = map.insert(root, "hq", JInt(cfg.hq))
+        root = map.insert(root, "hkv", JInt(cfg.hkv))
+        root = map.insert(root, "head_dim", JInt(cfg.head_dim))
+        root = map.insert(root, "kernel_count", JInt(len(specs)))
+        root = map.insert(root, "nonzero_local_count", JInt(nonzero_local))
+        root = map.insert(root, "max_local_size_bytes", JInt(compiled.max_local_size_bytes))
+        root = map.insert(root, "compile_ms", JNum(compiled.compile_ms))
+        root = map.insert(root, "kernel_audit", audit_j)
+        root = map.insert(root, "parity", JArr([par2k, par8k]))
+        root = map.insert(root, "benchmarks", JArr([bm16k, bm32k, bm64k, bm128k]))
+        Ok(render.render(JObj(root)))
+      }
+      let inner = gpu.with_active_stream(comp_stream, run_body)?
+      inner
+    })
+    ring_destroy_events(evs)
+    let _ = gpu.stream_destroy(comm_stream)
+    let _ = gpu.stream_destroy(comp_stream)
+    r_comm
+  })
+  match run_r {
+    Ok(s) -> Ok(s)
+    Err(e) -> Err("m7b-ring-attn rank=${rank} failed: ${e.kind}: ${e.message}")
+  }
+}
+
+test "runtime/ring_attn_cp validates topology, 128K per-rank HBM footprint, and median helper without GPU" {
+  let ok_cfg = RingAttnConfig { hq = 32, hkv = 8, head_dim = 128, world_size = 4, rank = 2 }
+  assert match validate_ring_config(ok_cfg) { Ok(_) -> true, Err(_) -> false }
+  let bad_cfg = RingAttnConfig { ..ok_cfg, rank = 4 }
+  assert match validate_ring_config(bad_cfg) { Err(_) -> true, Ok(_) -> false }
+  # At seq=131072, CP=4 (S_loc=32768), H_q=32, H_kv=8, D=128:
+  # Q=256 MiB, 2*KV=256 MiB, 2*O_f32=1024 MiB, 3*LSE=12 MiB, O_out=256 MiB => 1804 MiB
+  let mem_128k = ring_rank_memory_bytes(32, 8, 128, 4, 131072)
+  assert mem_128k == 1804 * 1048576
+  assert ring_median([9.0, 2.0, 5.0, 1.0, 7.0]) == 5.0
+}
