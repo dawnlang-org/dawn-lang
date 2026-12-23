@@ -147,12 +147,29 @@ b near scripts/tile-gpu-diff/red_diff.dawn
 #     leaves `Out(` open so the next 3 lines parse as valid positional and named
 #     arguments before `)` closes `Out(` and `trace6(` fails at `p` 4 lines
 #     later, #1225).
+#   quant: property too strict (deleting `{` after `Some(JArr(items)) ->`
+#     turns the `if len(items) != 2 { ... }` into a complete Unit-typed match
+#     arm, which is grammatically valid Dawn syntax; no syntax error occurs
+#     until the next arm statement `let bm = ...` 7 lines later, #1276).
+#   head: property too strict (inserting `)` before `(` in
+#     `with_arg(_kb2, "out_tok", Shared)(I32)` closes the inner call and
+#     curried-calls its result, while the following `, (_kb3, out_tok) => ...`
+#     parses as the 5th argument to the outer `with_arg`; the surplus `)`
+#     cannot be diagnosed until enclosing calls close 19 lines later, #1276).
+#   kv_ops: property too strict (inserting `)` before `(` in
+#     `with_arg(_kb2, ..., (_kb3, dst) => with_arg)(_kb3, ...)` closes the
+#     inner call with function-reference body `with_arg` and curried-calls its
+#     result; the surplus `)` cannot be diagnosed until enclosing calls close
+#     14 lines later, #1276).
 #   traits: REAL, low severity. `assert cmp("b", "a") > 0` without the `0`:
 #     the newline after a trailing binary operator is swallowed, so the
 #     report lands on the statement 5 lines later (#577).
 KNOWN_DEFECTS = """\
 b near examples/traits/traits.dawn
 b near packages/bpe/src/bpe.dawn
+b near packages/llm/src/quant.dawn
+b near packages/llm_gpu/src/tileops/head.dawn
+b near packages/llm_gpu/src/tileops/kv_ops.dawn
 b near scripts/checker-corpus/cases/effect_type_args.dawn
 b near scripts/checker-corpus/cases/unused_imports.d/entry.dawn
 b near scripts/display-layering-contract/probe.dawn
