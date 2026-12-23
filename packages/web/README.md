@@ -332,9 +332,9 @@ let comment_route = route_post("/posts/{id}/comments", extract_handler(post_comm
 ```
 
 Top-level query, form, header, path, and JSON records need only `derive Product`
-with no trait `impl` blocks. Nested JSON records opt into `FromJsonVal` and
-`ToJsonVal` with a single delegation line each (`decode_json_record_at(path, j)`
-and `encode_json_record(v)`). `extract_json_body` parses bodies with
+with no trait `impl` blocks. Nested JSON records reuse `json/codec.{FromJson, ToJson}`
+(one-line delegations to `from_json_record_at` and `to_json_record`) or compose
+with zero impls via `json/codec.JsonRecord[R]`. `extract_json_body` parses bodies with
 `json/parser.parse(..., duplicates = Reject)` and reports missing required
 fields, type mismatches, non-object values, and duplicate keys with exact nested
 field paths (such as `address.zip` or `items[1].qty`).
