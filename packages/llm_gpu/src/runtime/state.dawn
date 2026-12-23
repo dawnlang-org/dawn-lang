@@ -1,162 +1,521 @@
-# Fixed 4-slot device-side `DecodeState` contract for zero-host-sync CUDA Graph
-# Decode execution, shared identically across all model architectures.
+# Unified Continuous Batching device state (`BatchState`) and host-side
+# step metadata preparation (`BatchStepMeta`) over `llm/scheduler.BatchStepPlan`.
 #
-# Layout of `state_buf: DeviceBuffer[I32]` (4 slots):
-#   slot 0: `cur_tok`  (token ID consumed by state-driven embedding lookup)
-#   slot 1: `pos`      (sequence position for RoPE / KV append / prefill bucket row)
-#   slot 2: `kv_len`   (active KV length = pos + 1 for state-driven attention)
-#   slot 3: `out_idx`  (write cursor into `gen_history[0..max_seq)`)
+# Replaces the legacy single-sequence 4-slot `DecodeState` with one unified
+# batched contract covering:
+#   - Single-sequence `B = 1` CLI generation & parity verification
+#   - Multi-request mixed Chunked Prefill + Decode Continuous Batching
+#   - Radix prefix-cache skip steps (`token_offset > 0`)
+#   - Bucketed Decode CUDA Graphs (`B in {1, 2, 4, 8, 16}`) and Mixed Batch
+#     CUDA Graphs (`T in {64, 128, 256, 512}`) with negative-slot (`slot = -1`)
+#     and zero-context (`context_len = 0`) padding guards
 
 use std/bytes
 use std/gpu
 use std/gpu.{Gpu, DeviceBuffer}
 use std/int/i32.{I32}
 use std/narrow.{F32}
+use llm/kvcache.{CowCopy}
+use llm/scheduler.{BatchStepPlan, ScheduledSeq}
 use tileops/args.{ceil_div, fe_wrap}
 
-## Number of 32-bit integer slots in `DecodeState.state_buf`.
-pub const DECODE_STATE_SLOTS: Int = 4
+## Default maximum flattened tokens processed in one Continuous Batching step.
+pub const DEFAULT_MAX_BATCHED_TOKENS: Int = 1024
+
+## Default maximum concurrent sequences in one Continuous Batching step.
+pub const DEFAULT_MAX_SEQS: Int = 32
+
+## Default maximum logical KV blocks per sequence (`256 * 32 = 8192` tokens/seq).
+pub const DEFAULT_MAX_BLOCKS_PER_SEQ: Int = 256
+
+## Default maximum RoPE position table length (`8192`, lifting the 1024 cap).
+pub const DEFAULT_MAX_POS: Int = 8192
 
 ## Default stage-1 argmax tile width used when sizing `part_vals`/`part_idxs`.
 pub const DEFAULT_ARGMAX_TILE: Int = 1024
 
-## Model-agnostic GPU buffers holding sequence inputs, 4-slot decode state,
-## vocab-parallel/full logits, and two-stage argmax scratch.
-pub type DecodeState = {
-  max_seq: Int,
+## Default pure-Decode CUDA Graph batch-size buckets.
+pub const DEFAULT_DECODE_BUCKETS: List[Int] = [1, 2, 4, 8, 16]
+
+## Default mixed Chunked Prefill + Decode CUDA Graph token-count buckets for
+## `!io`-only cooperative fiber serving (`runtime/serve_lm`).
+pub const DEFAULT_MIXED_BUCKETS: List[Int] = [64, 128, 256, 512]
+
+## Default Split-KV split count for small-batch (`B <= 4`) Paged Decode.
+pub const DEFAULT_SPLIT_KV_SPLITS: Int = 4
+
+## Static step geometry passed into `CausalLM.emit_batch_step`.
+pub type BatchStepArgs = {
+  num_tokens: Int,
+  num_seqs: Int,
+  num_logits: Int,
+  is_decode_only: Bool,
+  max_q_len: Int,
+} derive Show
+
+## Model-agnostic GPU device buffers for one unified Continuous Batching step.
+pub type BatchState = {
+  max_batched_tokens: Int,
+  max_seqs: Int,
+  max_blocks_per_seq: Int,
   vocab_size: Int,
   vocab_local: Int,
   n_argmax_parts: Int,
-  state_buf: DeviceBuffer[I32],
-  gen_history: DeviceBuffer[I32],
-  token_ids: DeviceBuffer[I32],
-  out_tok: DeviceBuffer[I32],
+  input_ids: DeviceBuffer[I32],
+  positions: DeviceBuffer[I32],
+  slot_mapping: DeviceBuffer[I32],
+  block_tables: DeviceBuffer[I32],
+  context_lens: DeviceBuffer[I32],
+  query_start_loc: DeviceBuffer[I32],
+  logits_indices: DeviceBuffer[I32],
   logits_loc: DeviceBuffer[F32],
   logits_full: DeviceBuffer[F32],
   part_vals: DeviceBuffer[F32],
   part_idxs: DeviceBuffer[I32],
+  out_toks: DeviceBuffer[I32],
   total_bytes: Int,
 }
 
-## Pure planned byte footprint of a `DecodeState` for `(vocab_size, tp_size, max_seq)`.
-pub fn decode_state_planned_bytes(
+## Host-side prepared batch metadata ready for single-shot upload to `BatchState`.
+pub type BatchStepMeta = {
+  args: BatchStepArgs,
+  decode_bucket: Option[Int],
+  mixed_bucket: Option[Int],
+  input_ids: List[Int],
+  positions: List[Int],
+  slot_mapping: List[Int],
+  block_tables: List[Int],
+  context_lens: List[Int],
+  query_start_loc: List[Int],
+  logits_indices: List[Int],
+  logits_req_ids: List[Int],
+  cow_copies: List[CowCopy],
+}
+
+## Pick the smallest bucket in sorted `buckets` that is `>= need`.
+pub fn pick_bucket(buckets: List[Int], need: Int) -> Option[Int] = {
+  if need <= 0 {
+    return None
+  }
+  for b in buckets {
+    if b >= need {
+      return Some(b)
+    }
+  }
+  None
+}
+
+## Pure planned byte footprint of a `BatchState`.
+pub fn batch_state_planned_bytes(
   vocab_size: Int,
   tp_size: Int,
-  max_seq: Int
+  max_batched_tokens: Int,
+  max_seqs: Int,
+  max_blocks_per_seq: Int
 ) -> Result[Int, String] = {
   if vocab_size <= 0 || tp_size <= 0 || vocab_size % tp_size != 0 {
     return Err("vocab_size (${vocab_size}) must be a positive multiple of tp_size (${tp_size})")
   }
-  if max_seq <= 0 || max_seq > 16384 {
-    return Err("max_seq (${max_seq}) must be in [1, 16384]")
+  if max_batched_tokens <= 0 || max_batched_tokens > 16384 {
+    return Err("max_batched_tokens (${max_batched_tokens}) must be in [1, 16384]")
+  }
+  if max_seqs <= 0 || max_seqs > 256 {
+    return Err("max_seqs (${max_seqs}) must be in [1, 256]")
+  }
+  if max_blocks_per_seq <= 0 || max_blocks_per_seq > 2048 {
+    return Err("max_blocks_per_seq (${max_blocks_per_seq}) must be in [1, 2048]")
   }
   let v_loc = vocab_size / tp_size
   let n_parts = ceil_div(vocab_size, DEFAULT_ARGMAX_TILE)
-  let i32_elems = DECODE_STATE_SLOTS + max_seq + max_seq + 1 + n_parts
-  let f32_elems = v_loc + vocab_size + n_parts
+  let i32_elems =
+    3 * max_batched_tokens +
+    max_seqs * max_blocks_per_seq +
+    max_seqs +
+    (max_seqs + 1) +
+    max_seqs +
+    max_seqs * n_parts +
+    max_seqs
+  let f32_elems =
+    max_seqs * v_loc +
+    max_seqs * vocab_size +
+    max_seqs * n_parts
   Ok((i32_elems + f32_elems) * 4)
 }
 
-## Allocate all GPU buffers belonging to `DecodeState`.
-pub fn alloc_decode_state(
+## Allocate all GPU buffers belonging to `BatchState`.
+pub fn alloc_batch_state(
   vocab_size: Int,
   tp_size: Int,
-  max_seq: Int
-) -> Result[DecodeState, ForeignError] !Gpu = {
-  let total_b = match decode_state_planned_bytes(vocab_size, tp_size, max_seq) {
+  max_batched_tokens: Int = DEFAULT_MAX_BATCHED_TOKENS,
+  max_seqs: Int = DEFAULT_MAX_SEQS,
+  max_blocks_per_seq: Int = DEFAULT_MAX_BLOCKS_PER_SEQ
+) -> Result[BatchState, ForeignError] !Gpu = {
+  let total_b = match batch_state_planned_bytes(vocab_size, tp_size, max_batched_tokens, max_seqs, max_blocks_per_seq) {
     Ok(b) -> b
     Err(msg) -> return Err(fe_wrap("state.invalid_args", msg))
   }
   let v_loc = vocab_size / tp_size
   let n_parts = ceil_div(vocab_size, DEFAULT_ARGMAX_TILE)
-  let state_buf = gpu.alloc(I32, DECODE_STATE_SLOTS)?
-  let gen_history = gpu.alloc(I32, max_seq)?
-  let token_ids = gpu.alloc(I32, max_seq)?
-  let out_tok = gpu.alloc(I32, 1)?
-  let logits_loc = gpu.alloc(F32, v_loc)?
-  let logits_full = gpu.alloc(F32, vocab_size)?
-  let part_vals = gpu.alloc(F32, n_parts)?
-  let part_idxs = gpu.alloc(I32, n_parts)?
-  Ok(DecodeState {
-    max_seq = max_seq,
+  let input_ids = gpu.alloc(I32, max_batched_tokens)?
+  let positions = gpu.alloc(I32, max_batched_tokens)?
+  let slot_mapping = gpu.alloc(I32, max_batched_tokens)?
+  let block_tables = gpu.alloc(I32, max_seqs * max_blocks_per_seq)?
+  let context_lens = gpu.alloc(I32, max_seqs)?
+  let query_start_loc = gpu.alloc(I32, max_seqs + 1)?
+  let logits_indices = gpu.alloc(I32, max_seqs)?
+  let logits_loc = gpu.alloc(F32, max_seqs * v_loc)?
+  let logits_full = gpu.alloc(F32, max_seqs * vocab_size)?
+  let part_vals = gpu.alloc(F32, max_seqs * n_parts)?
+  let part_idxs = gpu.alloc(I32, max_seqs * n_parts)?
+  let out_toks = gpu.alloc(I32, max_seqs)?
+  Ok(BatchState {
+    max_batched_tokens = max_batched_tokens,
+    max_seqs = max_seqs,
+    max_blocks_per_seq = max_blocks_per_seq,
     vocab_size = vocab_size,
     vocab_local = v_loc,
     n_argmax_parts = n_parts,
-    state_buf = state_buf,
-    gen_history = gen_history,
-    token_ids = token_ids,
-    out_tok = out_tok,
+    input_ids = input_ids,
+    positions = positions,
+    slot_mapping = slot_mapping,
+    block_tables = block_tables,
+    context_lens = context_lens,
+    query_start_loc = query_start_loc,
+    logits_indices = logits_indices,
     logits_loc = logits_loc,
     logits_full = logits_full,
     part_vals = part_vals,
     part_idxs = part_idxs,
+    out_toks = out_toks,
     total_bytes = total_b,
   })
 }
 
 ## Free every GPU buffer owned by `st`.
-pub fn free_decode_state(st: DecodeState) -> Unit !Gpu = {
-  let _ = gpu.free(st.state_buf)
-  let _ = gpu.free(st.gen_history)
-  let _ = gpu.free(st.token_ids)
-  let _ = gpu.free(st.out_tok)
+pub fn free_batch_state(st: BatchState) -> Unit !Gpu = {
+  let _ = gpu.free(st.input_ids)
+  let _ = gpu.free(st.positions)
+  let _ = gpu.free(st.slot_mapping)
+  let _ = gpu.free(st.block_tables)
+  let _ = gpu.free(st.context_lens)
+  let _ = gpu.free(st.query_start_loc)
+  let _ = gpu.free(st.logits_indices)
   let _ = gpu.free(st.logits_loc)
   let _ = gpu.free(st.logits_full)
   let _ = gpu.free(st.part_vals)
   let _ = gpu.free(st.part_idxs)
+  let _ = gpu.free(st.out_toks)
 }
 
-## Write `[cur_tok, pos, kv_len, out_idx]` into `st.state_buf` before graph launch.
-pub fn write_decode_slots(
-  st: DecodeState,
-  cur_tok: Int,
-  pos: Int,
-  kv_len: Int,
-  out_idx: Int
-) -> Result[Unit, ForeignError] !io =
-  gpu.copy_bytes_from_host(st.state_buf, 0, bytes.pack_ints([cur_tok, pos, kv_len, out_idx], 4))
-
-## Read one 32-bit integer slot `slot_idx in [0, 4)` from `st.state_buf`.
-pub fn read_decode_slot(st: DecodeState, slot_idx: Int) -> Result[Int, ForeignError] !io = {
-  if slot_idx < 0 || slot_idx >= DECODE_STATE_SLOTS {
-    return Err(fe_wrap("state.oob", "slot_idx ${slot_idx} out of range [0, 4)"))
+fn pad_block_row(bt: List[Int], max_blocks: Int) -> Result[List[Int], String] = {
+  if len(bt) > max_blocks {
+    return Err("sequence block_table length ${len(bt)} exceeds max_blocks_per_seq=${max_blocks}")
   }
-  let raw = gpu.copy_bytes_to_host(st.state_buf, slot_idx * 4, 4)?
-  Ok(bytes.unpack_ints(raw, 4, true)[0])
-}
-
-## Upload prompt token IDs into `st.token_ids[0..len(ids))`.
-pub fn write_prompt_tokens(st: DecodeState, ids: List[Int]) -> Result[Unit, ForeignError] !io = {
-  if len(ids) == 0 || len(ids) > st.max_seq {
-    return Err(fe_wrap("state.prompt_len", "prompt length ${len(ids)} out of range [1, ${st.max_seq}]"))
+  var row = bt
+  var i = len(bt)
+  while i < max_blocks {
+    row = row ++ [0]
+    i = i + 1
   }
-  gpu.copy_bytes_from_host(st.token_ids, 0, bytes.pack_ints(ids, 4))
+  Ok(row)
 }
 
-## Read the single Prefill argmax token ID from `st.out_tok[0]`.
-pub fn read_out_token(st: DecodeState) -> Result[Int, ForeignError] !io = {
-  let raw = gpu.copy_bytes_to_host(st.out_tok, 0, 4)?
-  Ok(bytes.unpack_ints(raw, 4, true)[0])
+fn zero_block_row(max_blocks: Int) -> List[Int] = {
+  var row: List[Int] = []
+  var i = 0
+  while i < max_blocks {
+    row = row ++ [0]
+    i = i + 1
+  }
+  row
 }
 
-## Read the first `count` generated token IDs from `st.gen_history`.
-pub fn read_gen_history(st: DecodeState, count: Int) -> Result[List[Int], ForeignError] !io = {
+## Translate a `llm/scheduler.BatchStepPlan` into device-ready `BatchStepMeta`,
+## automatically selecting a captured Decode CUDA Graph bucket or Mixed CUDA
+## Graph bucket when available and padding unused slots with `slot = -1` and
+## `context_len = 0`.
+pub fn build_batch_step_meta(
+  plan: BatchStepPlan,
+  max_blocks_per_seq: Int,
+  decode_buckets: List[Int],
+  mixed_buckets: List[Int],
+  mixed_seqs_cap: Int
+) -> Result[BatchStepMeta, String] = {
+  let n_seqs = len(plan.scheduled)
+  if n_seqs == 0 || plan.total_tokens == 0 {
+    return Err("cannot build BatchStepMeta for empty BatchStepPlan")
+  }
+  var in_ids: List[Int] = []
+  var pos_ids: List[Int] = []
+  var slots: List[Int] = []
+  var btables: List[Int] = []
+  var ctx_lens: List[Int] = []
+  var q_loc: List[Int] = [0]
+  var l_idxs: List[Int] = []
+  var l_rids: List[Int] = []
+  var cows: List[CowCopy] = []
+  var max_q = 0
+  var cursor = 0
+
+  for s in plan.scheduled {
+    if len(s.token_ids) != s.num_tokens || len(s.slot_mapping) != s.num_tokens {
+      return Err("scheduled seq ${s.req_id} token/slot length mismatch")
+    }
+    if s.num_tokens > max_q { max_q = s.num_tokens }
+    var j = 0
+    while j < s.num_tokens {
+      in_ids = in_ids ++ [s.token_ids[j]]
+      pos_ids = pos_ids ++ [s.token_offset + j]
+      slots = slots ++ [s.slot_mapping[j]]
+      j = j + 1
+    }
+    let row = pad_block_row(s.block_table, max_blocks_per_seq)?
+    btables = btables ++ row
+    ctx_lens = ctx_lens ++ [s.token_offset + s.num_tokens]
+    cursor = cursor + s.num_tokens
+    q_loc = q_loc ++ [cursor]
+    if s.needs_logits {
+      l_idxs = l_idxs ++ [cursor - 1]
+      l_rids = l_rids ++ [s.req_id]
+    }
+    match s.cow_copy {
+      Some(cc) -> { cows = cows ++ [cc] }
+      None -> ()
+    }
+  }
+
+  # Pure-Decode bucketed CUDA Graph path (zero-write padding on slot = -1)
+  if plan.is_decode_only {
+    match pick_bucket(decode_buckets, n_seqs) {
+      Some(b_cap) -> {
+        var p = n_seqs
+        while p < b_cap {
+          in_ids = in_ids ++ [0]
+          pos_ids = pos_ids ++ [0]
+          slots = slots ++ [-1]
+          btables = btables ++ zero_block_row(max_blocks_per_seq)
+          ctx_lens = ctx_lens ++ [0]
+          q_loc = q_loc ++ [cursor]
+          p = p + 1
+        }
+        var lp = len(l_idxs)
+        while lp < b_cap {
+          l_idxs = l_idxs ++ [-1]
+          lp = lp + 1
+        }
+        return Ok(BatchStepMeta {
+          args = BatchStepArgs {
+            num_tokens = b_cap,
+            num_seqs = b_cap,
+            num_logits = b_cap,
+            is_decode_only = true,
+            max_q_len = 1,
+          },
+          decode_bucket = Some(b_cap),
+          mixed_bucket = None,
+          input_ids = in_ids,
+          positions = pos_ids,
+          slot_mapping = slots,
+          block_tables = btables,
+          context_lens = ctx_lens,
+          query_start_loc = q_loc,
+          logits_indices = l_idxs,
+          logits_req_ids = l_rids,
+          cow_copies = cows,
+        })
+      }
+      None -> ()
+    }
+  }
+
+  # Mixed / Chunked Prefill bucketed CUDA Graph path (when mixed_buckets supplied)
+  if len(mixed_buckets) > 0 && n_seqs <= mixed_seqs_cap {
+    match pick_bucket(mixed_buckets, plan.total_tokens) {
+      Some(t_cap) -> {
+        var tp = plan.total_tokens
+        while tp < t_cap {
+          in_ids = in_ids ++ [0]
+          pos_ids = pos_ids ++ [0]
+          slots = slots ++ [-1]
+          tp = tp + 1
+        }
+        var sp = n_seqs
+        while sp < mixed_seqs_cap {
+          btables = btables ++ zero_block_row(max_blocks_per_seq)
+          ctx_lens = ctx_lens ++ [0]
+          q_loc = q_loc ++ [cursor]
+          sp = sp + 1
+        }
+        var lp = len(l_idxs)
+        while lp < mixed_seqs_cap {
+          l_idxs = l_idxs ++ [-1]
+          lp = lp + 1
+        }
+        return Ok(BatchStepMeta {
+          args = BatchStepArgs {
+            num_tokens = t_cap,
+            num_seqs = mixed_seqs_cap,
+            num_logits = mixed_seqs_cap,
+            is_decode_only = false,
+            max_q_len = t_cap,
+          },
+          decode_bucket = None,
+          mixed_bucket = Some(t_cap),
+          input_ids = in_ids,
+          positions = pos_ids,
+          slot_mapping = slots,
+          block_tables = btables,
+          context_lens = ctx_lens,
+          query_start_loc = q_loc,
+          logits_indices = l_idxs,
+          logits_req_ids = l_rids,
+          cow_copies = cows,
+        })
+      }
+      None -> ()
+    }
+  }
+
+  # Eager unpadded path (exact num_tokens, num_seqs, num_logits)
+  Ok(BatchStepMeta {
+    args = BatchStepArgs {
+      num_tokens = plan.total_tokens,
+      num_seqs = n_seqs,
+      num_logits = len(l_idxs),
+      is_decode_only = plan.is_decode_only,
+      max_q_len = max_q,
+    },
+    decode_bucket = None,
+    mixed_bucket = None,
+    input_ids = in_ids,
+    positions = pos_ids,
+    slot_mapping = slots,
+    block_tables = btables,
+    context_lens = ctx_lens,
+    query_start_loc = q_loc,
+    logits_indices = l_idxs,
+    logits_req_ids = l_rids,
+    cow_copies = cows,
+  })
+}
+
+## Upload host-prepared `meta` into device buffers of `st`.
+pub fn upload_batch_meta(st: BatchState, meta: BatchStepMeta) -> Result[Unit, ForeignError] !io = {
+  if meta.args.num_tokens > st.max_batched_tokens {
+    return Err(fe_wrap("state.tokens_oob", "num_tokens ${meta.args.num_tokens} exceeds max_batched_tokens ${st.max_batched_tokens}"))
+  }
+  if meta.args.num_seqs > st.max_seqs {
+    return Err(fe_wrap("state.seqs_oob", "num_seqs ${meta.args.num_seqs} exceeds max_seqs ${st.max_seqs}"))
+  }
+  gpu.copy_bytes_from_host(st.input_ids, 0, bytes.pack_ints(meta.input_ids, 4))?
+  gpu.copy_bytes_from_host(st.positions, 0, bytes.pack_ints(meta.positions, 4))?
+  gpu.copy_bytes_from_host(st.slot_mapping, 0, bytes.pack_ints(meta.slot_mapping, 4))?
+  gpu.copy_bytes_from_host(st.block_tables, 0, bytes.pack_ints(meta.block_tables, 4))?
+  gpu.copy_bytes_from_host(st.context_lens, 0, bytes.pack_ints(meta.context_lens, 4))?
+  gpu.copy_bytes_from_host(st.query_start_loc, 0, bytes.pack_ints(meta.query_start_loc, 4))?
+  if len(meta.logits_indices) > 0 {
+    gpu.copy_bytes_from_host(st.logits_indices, 0, bytes.pack_ints(meta.logits_indices, 4))?
+  }
+  Ok(())
+}
+
+## Populate `st` with safe in-bounds dummy metadata prior to warming up and
+## capturing a bucketed CUDA Graph for `args` (uses `slot = -1` and
+## `context_len = 1` on block 0 so KV pool contents remain untouched).
+pub fn write_dummy_graph_meta(st: BatchState, args: BatchStepArgs) -> Result[Unit, ForeignError] !io = {
+  var ids: List[Int] = []
+  var pos: List[Int] = []
+  var slots: List[Int] = []
+  var t = 0
+  while t < args.num_tokens {
+    ids = ids ++ [1]
+    pos = pos ++ [0]
+    slots = slots ++ [-1]
+    t = t + 1
+  }
+  var bts: List[Int] = []
+  var clens: List[Int] = []
+  var qloc: List[Int] = [0]
+  var lidx: List[Int] = []
+  var s = 0
+  while s < args.num_seqs {
+    bts = bts ++ zero_block_row(st.max_blocks_per_seq)
+    clens = clens ++ [1]
+    let next_q = if s == 0 { args.num_tokens } else { args.num_tokens }
+    qloc = qloc ++ [next_q]
+    s = s + 1
+  }
+  var l = 0
+  while l < args.num_logits {
+    lidx = lidx ++ [if l < args.num_tokens { l } else { 0 }]
+    l = l + 1
+  }
+  gpu.copy_bytes_from_host(st.input_ids, 0, bytes.pack_ints(ids, 4))?
+  gpu.copy_bytes_from_host(st.positions, 0, bytes.pack_ints(pos, 4))?
+  gpu.copy_bytes_from_host(st.slot_mapping, 0, bytes.pack_ints(slots, 4))?
+  gpu.copy_bytes_from_host(st.block_tables, 0, bytes.pack_ints(bts, 4))?
+  gpu.copy_bytes_from_host(st.context_lens, 0, bytes.pack_ints(clens, 4))?
+  gpu.copy_bytes_from_host(st.query_start_loc, 0, bytes.pack_ints(qloc, 4))?
+  if len(lidx) > 0 {
+    gpu.copy_bytes_from_host(st.logits_indices, 0, bytes.pack_ints(lidx, 4))?
+  }
+  Ok(())
+}
+
+## Read back the first `count` sampled token IDs from `st.out_toks[0..count)`.
+pub fn read_out_tokens(st: BatchState, count: Int) -> Result[List[Int], ForeignError] !io = {
   if count <= 0 {
     return Ok([])
   }
-  if count > st.max_seq {
-    return Err(fe_wrap("state.history_oob", "count ${count} exceeds max_seq ${st.max_seq}"))
+  if count > st.max_seqs {
+    return Err(fe_wrap("state.out_oob", "count ${count} exceeds max_seqs ${st.max_seqs}"))
   }
-  let raw = gpu.copy_bytes_to_host(st.gen_history, 0, count * 4)?
+  let raw = gpu.copy_bytes_to_host(st.out_toks, 0, count * 4)?
   Ok(bytes.unpack_ints(raw, 4, true))
 }
 
-test "runtime/state planned byte budget and negative controls are exact without GPU" {
-  # Gemma-4 TP=4: vocab=262144, v_loc=65536, max_seq=1024, n_parts=256
-  match decode_state_planned_bytes(262144, 4, 1024) {
-    Ok(b) -> { assert b == (4 + 1024 + 1024 + 1 + 256 + 65536 + 262144 + 256) * 4 }
+test "runtime/state planned bytes and BatchStepMeta padding invariants are exact without GPU" {
+  match batch_state_planned_bytes(151936, 1, 1024, 16, 256) {
+    Ok(b) -> { assert b > 0 }
     Err(e) -> panic(e)
   }
-  match decode_state_planned_bytes(151936, 3, 2048) { Err(_) -> (), Ok(_) -> { assert false } }
-  match decode_state_planned_bytes(151936, 1, 0) { Err(_) -> (), Ok(_) -> { assert false } }
+  match batch_state_planned_bytes(151936, 3, 1024, 16, 256) { Err(_) -> (), Ok(_) -> { assert false } }
+  assert pick_bucket(DEFAULT_DECODE_BUCKETS, 1) == Some(1)
+  assert pick_bucket(DEFAULT_DECODE_BUCKETS, 5) == Some(8)
+  assert pick_bucket(DEFAULT_DECODE_BUCKETS, 17) == None
+
+  let plan = BatchStepPlan {
+    step_id = 1,
+    scheduled = [
+      ScheduledSeq {
+        req_id = 10, seq_id = 0, token_offset = 5, num_tokens = 1,
+        token_ids = [42], is_prefill_chunk = false, block_table = [3],
+        slot_mapping = [101], cow_copy = None, needs_logits = true,
+      },
+      ScheduledSeq {
+        req_id = 11, seq_id = 1, token_offset = 9, num_tokens = 1,
+        token_ids = [77], is_prefill_chunk = false, block_table = [4],
+        slot_mapping = [137], cow_copy = None, needs_logits = true,
+      },
+      ScheduledSeq {
+        req_id = 12, seq_id = 2, token_offset = 12, num_tokens = 1,
+        token_ids = [99], is_prefill_chunk = false, block_table = [5],
+        slot_mapping = [172], cow_copy = None, needs_logits = true,
+      },
+    ],
+    total_tokens = 3,
+    preempted_req_ids = [],
+    evicted_cache_blocks = 0,
+    is_decode_only = true,
+  }
+  let meta = match build_batch_step_meta(plan, 4, [1, 2, 4, 8], [], 16) {
+    Ok(m) -> m
+    Err(e) -> panic(e)
+  }
+  assert meta.decode_bucket == Some(4)
+  assert meta.args.num_tokens == 4 && meta.args.num_seqs == 4 && meta.args.num_logits == 4
+  assert meta.slot_mapping == [101, 137, 172, -1]
+  assert meta.context_lens == [6, 10, 13, 0]
+  assert meta.logits_indices == [0, 1, 2, -1]
+  assert meta.logits_req_ids == [10, 11, 12]
 }

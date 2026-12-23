@@ -1,9 +1,13 @@
-# Thin Layer-3 Qwen2 model implementation over `tileops/*` and `runtime/*`.
+# Unified Layer-3 Qwen2 / Qwen2.5 `CausalLM` implementation over Route B Paged
+# `tileops/*` and Continuous Batching `runtime/*` (zero legacy `B = 1` shims).
 #
-# Implements `CausalLM[Qwen2Model]` for both single-GPU (`TP=1`) and multi-GPU
-# (`TP=2/4`) Qwen2/Qwen2.5 checkpoints (QKV bias, tied or untied embeddings,
-# Standard RoPE, Fused Residual+RMSNorm, SwiGLU, D=64/128 GQA attention,
-# bucketed Prefill CUDA Graph, and state-driven Decode CUDA Graph).
+# Supports single-GPU (`TP=1`) and multi-GPU (`TP=2`) checkpoints with:
+#   - Route B 8-arg Fused RoPE + Paged KV Scatter Append (`slot < 0` skip)
+#   - Route B 8-arg Paged Chunked Prefill GQA Attention (lifts 1024 cap)
+#   - Route B N11 Split-KV Paged Decode (`B <= 4`) + 1-stage GQA MMA Paged Decode (`B >= 8`)
+#   - Adaptive linear dispatch: GEMV (`T=1`), `BM=16` MMA (`2 <= T <= 16`),
+#     N20 Group-M L2 Swizzle `BM=64` MMA (`T >= 17`)
+#   - Batched `gather_rows` + Tensor Core `lm_head_gemm` (`B >= 2`) + 2D `argmax`
 
 use std/bytes
 use std/gpu
@@ -16,21 +20,31 @@ use tileops/args.{buf_arg, i32_arg, f32_arg, ceil_div, unpack_bf16_scalar}
 use tileops/registry.{OpSpec}
 use tileops/embed.{EmbedSpec, record_embed}
 use tileops/norm.{PlainRmsNorm, FusedResidualRmsNorm, NormSpec, record_norm}
-use tileops/linear.{Prefill, Decode1Row, LinearSpec, record_linear}
-use tileops/mlp.{SwiGlu, MlpSpec, record_mlp}
-use tileops/rope_kv.{StandardRope, RopeKvSpec, compute_rope_inv_freq, record_rope_kv}
-use tileops/attn.{Contiguous, AttnSpec, record_attn}
-use tileops/head.{LmHeadSpec, ArgmaxPart, ArgmaxFinal, ArgmaxFinalState, ArgmaxSpec, record_lm_head, record_argmax}
+use tileops/linear.{SwizzledPrefill, BatchedDecode, Decode1Row, LinearSpec, record_linear}
+use tileops/mlp.{SwiGlu, MlpSpec, BatchedMlpSpec, record_mlp, record_mlp_batched}
+use tileops/rope_kv.{StandardRope, PagedRopeKvSpec, compute_rope_inv_freq, record_rope_kv_paged}
+use tileops/attn.{Paged, AttnSpec, PagedSplitKvSpec, record_attn, record_paged_split_kv}
+use tileops/kv_ops.{CopyKvBlocksSpec, GatherRowsSpec, record_copy_kv_blocks, record_gather_rows}
+use tileops/head.{
+  LmHeadSpec,
+  BatchedLmHeadSpec,
+  ArgmaxPart,
+  ArgmaxFinal,
+  ArgmaxSpec,
+  record_lm_head,
+  record_lm_head_batched,
+  record_argmax,
+}
 use runtime/tp.{TpContext, tp_all_reduce_bf16, tp_all_gather_f32}
 use runtime/weights.{
   WeightSource,
   upload_full_bf16,
   upload_col_parallel_concat,
   upload_row_parallel_batched,
-  upload_vocab_shard
+  upload_vocab_shard,
 }
-use runtime/kv.{KvLayerLayout, KvCachePool, uniform_kv_layouts}
-use runtime/state.{DecodeState, DEFAULT_ARGMAX_TILE}
+use runtime/kv.{KvLayerLayout, KvCachePool, kv_layer_plane_stride, uniform_paged_kv_layouts}
+use runtime/state.{BatchState, BatchStepArgs, DEFAULT_ARGMAX_TILE, DEFAULT_SPLIT_KV_SPLITS}
 use models/causal_lm.{
   CausalLM,
   ModelMeta,
@@ -41,7 +55,7 @@ use models/causal_lm.{
   model_meta,
   op_specs,
   kv_layouts,
-  decode_min_nodes
+  decode_min_nodes,
 }
 
 ## Zero-sized marker type for the Qwen2 / Qwen2.5 `CausalLM` implementation.
@@ -70,18 +84,23 @@ pub type Qwen2Weights = {
   upload_ms: Float,
 }
 
-## Model-specific GPU activation scratch and RoPE tables for Qwen2.
+## Model-specific GPU activation scratch, Split-KV buffers, and RoPE tables for Qwen2.
 pub type Qwen2Scratch = {
-  max_seq: Int,
+  max_batched_tokens: Int,
+  max_seqs: Int,
+  max_pos: Int,
   h0: DeviceBuffer[BF16],
   h1: DeviceBuffer[BF16],
   norm: DeviceBuffer[BF16],
+  lm_in: DeviceBuffer[BF16],
   qkv_lin: DeviceBuffer[BF16],
   q_rot: DeviceBuffer[BF16],
   attn_out: DeviceBuffer[BF16],
   proj_out: DeviceBuffer[BF16],
   gate_up: DeviceBuffer[BF16],
   mlp_mid: DeviceBuffer[BF16],
+  split_o: DeviceBuffer[F32],
+  split_lse: DeviceBuffer[F32],
   cos_tbl: DeviceBuffer[F32],
   sin_tbl: DeviceBuffer[F32],
 }
@@ -108,12 +127,50 @@ fn q2_read_bf16_row(buf: DeviceBuffer[BF16], row: Int, width: Int) -> Result[Lis
 }
 
 fn q2_decode_gemv_op(k_dim: Int) -> String =
-  if k_dim % 256 == 0 {
-    "op_decode_widek"
-  } else if k_dim % 128 == 0 {
+  if k_dim % 128 == 0 {
     "op_decode_nobias"
   } else {
     "op_decode_nobias_k64"
+  }
+
+fn q2_batched_decode_op(k_dim: Int) -> String =
+  if k_dim % 128 == 0 {
+    "op_decode_batched"
+  } else {
+    "op_decode_batched_k64"
+  }
+
+fn q2_linear_nobias(
+  x: DeviceBuffer[BF16],
+  w: DeviceBuffer[BF16],
+  y: DeviceBuffer[BF16],
+  m_rows: Int,
+  n_dim: Int,
+  k_dim: Int
+) -> Result[Unit, ForeignError] !Gpu =
+  if m_rows == 1 {
+    q2_launch(q2_decode_gemv_op(k_dim), n_dim, [buf_arg(x), buf_arg(w), buf_arg(y), i32_arg(n_dim), i32_arg(k_dim)])
+  } else if m_rows <= 16 {
+    q2_launch(q2_batched_decode_op(k_dim), n_dim, [buf_arg(x), buf_arg(w), buf_arg(y), i32_arg(m_rows), i32_arg(n_dim), i32_arg(k_dim)], gy = ceil_div(m_rows, 8))
+  } else {
+    q2_launch("op_prefill_nobias_swz", ceil_div(m_rows, 64) * ceil_div(n_dim, 64), [buf_arg(x), buf_arg(w), buf_arg(y), i32_arg(m_rows), i32_arg(n_dim), i32_arg(k_dim)])
+  }
+
+fn q2_linear_bias(
+  x: DeviceBuffer[BF16],
+  w: DeviceBuffer[BF16],
+  b: DeviceBuffer[BF16],
+  y: DeviceBuffer[BF16],
+  m_rows: Int,
+  n_dim: Int,
+  k_dim: Int
+) -> Result[Unit, ForeignError] !Gpu =
+  if m_rows == 1 {
+    q2_launch("op_decode_bias", n_dim, [buf_arg(x), buf_arg(w), buf_arg(b), buf_arg(y), i32_arg(n_dim), i32_arg(k_dim)])
+  } else if m_rows <= 16 {
+    q2_launch("op_decode_batched_bias", n_dim, [buf_arg(x), buf_arg(w), buf_arg(b), buf_arg(y), i32_arg(m_rows), i32_arg(n_dim), i32_arg(k_dim)], gy = ceil_div(m_rows, 8))
+  } else {
+    q2_launch("op_q2_prefill_bias_swz", ceil_div(m_rows, 64) * ceil_div(n_dim, 64), [buf_arg(x), buf_arg(w), buf_arg(b), buf_arg(y), i32_arg(m_rows), i32_arg(n_dim)])
   }
 
 impl CausalLM[Qwen2Model] {
@@ -132,9 +189,12 @@ impl CausalLM[Qwen2Model] {
     }
   }
 
-  fn validate_tp(_m: Qwen2Model, cfg: ModelConfig, tp_size: Int, max_seq: Int) -> Result[Unit, String] = {
-    if tp_size <= 0 || max_seq <= 0 || max_seq > 16384 {
-      return Err("invalid tp_size=${tp_size} or max_seq=${max_seq}")
+  fn validate_tp(_m: Qwen2Model, cfg: ModelConfig, tp_size: Int, page_size: Int, max_batched_tokens: Int, max_pos: Int) -> Result[Unit, String] = {
+    if tp_size <= 0 || max_batched_tokens <= 0 || max_batched_tokens > 16384 || max_pos <= 0 || max_pos > 131072 {
+      return Err("invalid tp_size=${tp_size}, max_batched_tokens=${max_batched_tokens}, or max_pos=${max_pos}")
+    }
+    if page_size != 16 && page_size != 32 && page_size != 64 && page_size != 128 {
+      return Err("qwen2 page_size (${page_size}) must be 16, 32, 64, or 128")
     }
     if cfg.hidden_size % 128 != 0 || cfg.num_attention_heads % tp_size != 0 || cfg.num_key_value_heads % tp_size != 0 {
       return Err("qwen2 dimensions not divisible by tp_size=${tp_size}")
@@ -158,36 +218,51 @@ impl CausalLM[Qwen2Model] {
       chat_template = Qwen25Chat,
     }
 
-  fn op_specs(_m: Qwen2Model, cfg: ModelConfig, tp_size: Int, max_seq: Int) -> Result[List[OpSpec], String] = {
+  fn op_specs(_m: Qwen2Model, cfg: ModelConfig, tp_size: Int, page_size: Int, max_batched_tokens: Int, max_pos: Int) -> Result[List[OpSpec], String] = {
     let h = cfg.hidden_size
     let hq = cfg.num_attention_heads / tp_size
     let hkv = cfg.num_key_value_heads / tp_size
     let d = cfg.head_dim
-    let o1 = record_embed(EmbedSpec { name = "op_q2_embed", hidden = h, vocab_parallel = false, scaled = false, state_driven = false })?
-    let o2 = record_norm(NormSpec { name = "op_q2_rmsnorm", kind = PlainRmsNorm, hidden = h, max_seq = max_seq, gamma_plus_one = false, gemma_bf16_norm = false })?
-    let o3 = record_norm(NormSpec { name = "op_q2_fused_res_rmsnorm", kind = FusedResidualRmsNorm, hidden = h, max_seq = max_seq, gamma_plus_one = false, gemma_bf16_norm = false })?
-    let o4 = record_linear(LinearSpec { name = "op_prefill_nobias", mode = Prefill(64, 64, 64), has_bias = false, bias_hidden = 0 })?
-    let o5 = record_linear(LinearSpec { name = "op_q2_prefill_bias", mode = Prefill(64, 64, 64), has_bias = true, bias_hidden = h })?
-    let o6 = record_linear(LinearSpec { name = "op_decode_nobias", mode = Decode1Row(128), has_bias = false, bias_hidden = 0 })?
-    let o7 = record_linear(LinearSpec { name = "op_decode_nobias_k64", mode = Decode1Row(64), has_bias = false, bias_hidden = 0 })?
-    let o8 = record_linear(LinearSpec { name = "op_decode_bias", mode = Decode1Row(128), has_bias = true, bias_hidden = 0 })?
-    let o9 = record_linear(LinearSpec { name = "op_decode_widek", mode = Decode1Row(256), has_bias = false, bias_hidden = 0 })?
-    let o10 = record_mlp(MlpSpec { name = "op_swiglu_prefill", act = SwiGlu, fused_decode = false, tile_width = 128, bk = 128, unroll = 2 })?
-    let o11 = record_mlp(MlpSpec { name = "op_swiglu_decode", act = SwiGlu, fused_decode = true, tile_width = 128, bk = 128, unroll = 2 })?
-    let o12 = record_rope_kv(RopeKvSpec { name = "op_q2_rope_kv", hq = hq, hkv = hkv, head_dim = d, max_seq = max_seq, qk_norm = false, k_eq_v = false, v_norm = false, state_driven = false, eps = cfg.rms_norm_eps })?
-    let o13 = record_rope_kv(RopeKvSpec { name = "op_q2_rope_kv_state", hq = hq, hkv = hkv, head_dim = d, max_seq = max_seq, qk_norm = false, k_eq_v = false, v_norm = false, state_driven = true, eps = cfg.rms_norm_eps })?
-    let o14 = record_attn(AttnSpec { name = "op_q2_attn_prefill", hq = hq, hkv = hkv, head_dim = d, window = None, k_eq_v = false, scale_override = None, is_decode = false, state_driven = false, kv_storage = Contiguous(max_seq) })?
-    let o15 = record_attn(AttnSpec { name = "op_q2_attn_decode_state", hq = hq, hkv = hkv, head_dim = d, window = None, k_eq_v = false, scale_override = None, is_decode = true, state_driven = true, kv_storage = Contiguous(max_seq) })?
-    let o16 = record_lm_head(LmHeadSpec { name = "op_lm_head", unroll = 4, bk = 128, softcap = None, state_driven = false })?
-    let o17 = record_lm_head(LmHeadSpec { name = "op_lm_head_state", unroll = 4, bk = 128, softcap = None, state_driven = true })?
-    let o18 = record_argmax(ArgmaxSpec { name = "op_argmax_part", stage = ArgmaxPart, tile_width = DEFAULT_ARGMAX_TILE })?
-    let o19 = record_argmax(ArgmaxSpec { name = "op_argmax_final", stage = ArgmaxFinal, tile_width = 256 })?
-    let o20 = record_argmax(ArgmaxSpec { name = "op_argmax_final_state", stage = ArgmaxFinalState, tile_width = 256 })?
-    Ok([o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15, o16, o17, o18, o19, o20])
+    let (sp_part, sp_comb) = record_paged_split_kv(PagedSplitKvSpec {
+      part_name = "op_q2_attn_split_part",
+      combine_name = "op_q2_attn_split_combine",
+      hq = hq,
+      hkv = hkv,
+      head_dim = d,
+      page_size = page_size,
+      scale_override = None,
+    })?
+    Ok([
+      record_embed(EmbedSpec { name = "op_q2_embed", hidden = h, vocab_parallel = false, scaled = false, state_driven = false })?,
+      record_norm(NormSpec { name = "op_q2_rmsnorm", kind = PlainRmsNorm, hidden = h, max_seq = max_batched_tokens, gamma_plus_one = false, gemma_bf16_norm = false })?,
+      record_norm(NormSpec { name = "op_q2_fused_res_rmsnorm", kind = FusedResidualRmsNorm, hidden = h, max_seq = max_batched_tokens, gamma_plus_one = false, gemma_bf16_norm = false })?,
+      record_linear(LinearSpec { name = "op_prefill_nobias_swz", mode = SwizzledPrefill(64, 64, 64, 8), has_bias = false, bias_hidden = 0 })?,
+      record_linear(LinearSpec { name = "op_q2_prefill_bias_swz", mode = SwizzledPrefill(64, 64, 64, 8), has_bias = true, bias_hidden = h })?,
+      record_linear(LinearSpec { name = "op_decode_batched", mode = BatchedDecode(8, 128), has_bias = false, bias_hidden = 0 })?,
+      record_linear(LinearSpec { name = "op_decode_batched_k64", mode = BatchedDecode(8, 64), has_bias = false, bias_hidden = 0 })?,
+      record_linear(LinearSpec { name = "op_decode_batched_bias", mode = BatchedDecode(8, 128), has_bias = true, bias_hidden = 0 })?,
+      record_linear(LinearSpec { name = "op_decode_nobias", mode = Decode1Row(128), has_bias = false, bias_hidden = 0 })?,
+      record_linear(LinearSpec { name = "op_decode_nobias_k64", mode = Decode1Row(64), has_bias = false, bias_hidden = 0 })?,
+      record_linear(LinearSpec { name = "op_decode_bias", mode = Decode1Row(128), has_bias = true, bias_hidden = 0 })?,
+      record_mlp(MlpSpec { name = "op_swiglu_prefill", act = SwiGlu, fused_decode = false, tile_width = 128, bk = 128, unroll = 2 })?,
+      record_mlp(MlpSpec { name = "op_swiglu_decode", act = SwiGlu, fused_decode = true, tile_width = 128, bk = 128, unroll = 2 })?,
+      record_mlp_batched(BatchedMlpSpec { name = "op_swiglu_decode_batched", act = SwiGlu, bm = 8, bk = 128 })?,
+      record_rope_kv_paged(PagedRopeKvSpec { name = "op_q2_rope_kv_paged", hq = hq, hkv = hkv, head_dim = d, page_size = page_size, max_pos = max_pos, qk_norm = false, k_eq_v = false, v_norm = false, eps = cfg.rms_norm_eps })?,
+      record_attn(AttnSpec { name = "op_q2_attn_paged_chunked", hq = hq, hkv = hkv, head_dim = d, window = None, k_eq_v = false, scale_override = None, is_decode = false, state_driven = false, kv_storage = Paged(page_size) })?,
+      record_attn(AttnSpec { name = "op_q2_attn_paged_decode", hq = hq, hkv = hkv, head_dim = d, window = None, k_eq_v = false, scale_override = None, is_decode = true, state_driven = false, kv_storage = Paged(page_size) })?,
+      sp_part,
+      sp_comb,
+      record_copy_kv_blocks(CopyKvBlocksSpec { name = "op_copy_kv_blocks" })?,
+      record_gather_rows(GatherRowsSpec { name = "op_q2_gather_rows", hidden = h })?,
+      record_lm_head(LmHeadSpec { name = "op_lm_head", unroll = 4, bk = 128, softcap = None, state_driven = false })?,
+      record_lm_head_batched(BatchedLmHeadSpec { name = "op_lm_head_batched", bm = 8, bk = 128, softcap = None })?,
+      record_argmax(ArgmaxSpec { name = "op_argmax_part", stage = ArgmaxPart, tile_width = DEFAULT_ARGMAX_TILE })?,
+      record_argmax(ArgmaxSpec { name = "op_argmax_final", stage = ArgmaxFinal, tile_width = 256 })?,
+    ])
   }
 
-  fn kv_layouts(_m: Qwen2Model, cfg: ModelConfig, tp_size: Int, max_seq: Int) -> List[KvLayerLayout] =
-    uniform_kv_layouts(cfg.num_hidden_layers, cfg.num_key_value_heads / tp_size, cfg.head_dim, max_seq)
+  fn kv_layouts(_m: Qwen2Model, cfg: ModelConfig, tp_size: Int, page_size: Int, num_pages: Int) -> List[KvLayerLayout] =
+    uniform_paged_kv_layouts(cfg.num_hidden_layers, cfg.num_key_value_heads / tp_size, cfg.head_dim, page_size, num_pages)
 
   fn load_weights(_m: Qwen2Model, cfg: ModelConfig, src: WeightSource, tp: TpContext) -> Result[Qwen2Weights, ForeignError] !Gpu !io = {
     let t0 = io.with_clock_real(() => io.now())
@@ -255,7 +330,7 @@ impl CausalLM[Qwen2Model] {
     }
   }
 
-  fn alloc_scratch(_m: Qwen2Model, cfg: ModelConfig, tp: TpContext, max_seq: Int) -> Result[Qwen2Scratch, ForeignError] !Gpu !io = {
+  fn alloc_scratch(_m: Qwen2Model, cfg: ModelConfig, tp: TpContext, max_batched_tokens: Int, max_seqs: Int, max_pos: Int) -> Result[Qwen2Scratch, ForeignError] !Gpu !io = {
     let h = cfg.hidden_size
     let hq = cfg.num_attention_heads / tp.world_size
     let hkv = cfg.num_key_value_heads / tp.world_size
@@ -267,7 +342,7 @@ impl CausalLM[Qwen2Model] {
     var cs: List[Float] = []
     var sn: List[Float] = []
     var p = 0
-    while p < max_seq {
+    while p < max_pos {
       let pf = to_float(p)
       var i = 0
       while i < half {
@@ -278,21 +353,26 @@ impl CausalLM[Qwen2Model] {
       }
       p = p + 1
     }
-    let cos_tbl = gpu.alloc(F32, max_seq * half)?
-    let sin_tbl = gpu.alloc(F32, max_seq * half)?
+    let cos_tbl = gpu.alloc(F32, max_pos * half)?
+    let sin_tbl = gpu.alloc(F32, max_pos * half)?
     gpu.copy_bytes_from_host(cos_tbl, 0, bytes.pack_floats(cs, 4))?
     gpu.copy_bytes_from_host(sin_tbl, 0, bytes.pack_floats(sn, 4))?
     Ok(Qwen2Scratch {
-      max_seq = max_seq,
-      h0 = gpu.alloc(BF16, max_seq * h)?,
-      h1 = gpu.alloc(BF16, max_seq * h)?,
-      norm = gpu.alloc(BF16, max_seq * h)?,
-      qkv_lin = gpu.alloc(BF16, max_seq * qkv_loc)?,
-      q_rot = gpu.alloc(BF16, hq * max_seq * cfg.head_dim)?,
-      attn_out = gpu.alloc(BF16, max_seq * q_loc)?,
-      proj_out = gpu.alloc(BF16, max_seq * h)?,
-      gate_up = gpu.alloc(BF16, max_seq * 2 * ff_loc)?,
-      mlp_mid = gpu.alloc(BF16, max_seq * ff_loc)?,
+      max_batched_tokens = max_batched_tokens,
+      max_seqs = max_seqs,
+      max_pos = max_pos,
+      h0 = gpu.alloc(BF16, max_batched_tokens * h)?,
+      h1 = gpu.alloc(BF16, max_batched_tokens * h)?,
+      norm = gpu.alloc(BF16, max_batched_tokens * h)?,
+      lm_in = gpu.alloc(BF16, max_seqs * h)?,
+      qkv_lin = gpu.alloc(BF16, max_batched_tokens * qkv_loc)?,
+      q_rot = gpu.alloc(BF16, max_batched_tokens * q_loc)?,
+      attn_out = gpu.alloc(BF16, max_batched_tokens * q_loc)?,
+      proj_out = gpu.alloc(BF16, max_batched_tokens * h)?,
+      gate_up = gpu.alloc(BF16, max_batched_tokens * 2 * ff_loc)?,
+      mlp_mid = gpu.alloc(BF16, max_batched_tokens * ff_loc)?,
+      split_o = gpu.alloc(F32, max_seqs * DEFAULT_SPLIT_KV_SPLITS * q_loc)?,
+      split_lse = gpu.alloc(F32, max_seqs * DEFAULT_SPLIT_KV_SPLITS * hq)?,
       cos_tbl = cos_tbl,
       sin_tbl = sin_tbl,
     })
@@ -302,28 +382,32 @@ impl CausalLM[Qwen2Model] {
     let _ = gpu.free(sc.h0)
     let _ = gpu.free(sc.h1)
     let _ = gpu.free(sc.norm)
+    let _ = gpu.free(sc.lm_in)
     let _ = gpu.free(sc.qkv_lin)
     let _ = gpu.free(sc.q_rot)
     let _ = gpu.free(sc.attn_out)
     let _ = gpu.free(sc.proj_out)
     let _ = gpu.free(sc.gate_up)
     let _ = gpu.free(sc.mlp_mid)
+    let _ = gpu.free(sc.split_o)
+    let _ = gpu.free(sc.split_lse)
     let _ = gpu.free(sc.cos_tbl)
     let _ = gpu.free(sc.sin_tbl)
   }
 
-  fn emit_prefill(
+  fn emit_batch_step(
     _m: Qwen2Model,
     cfg: ModelConfig,
     w: Qwen2Weights,
     sc: Qwen2Scratch,
     kv: KvCachePool,
-    st: DecodeState,
+    st: BatchState,
     tp: TpContext,
-    seq_len: Int,
-    state_lm_row: Bool,
+    args: BatchStepArgs,
     capture_layers: List[Int]
   ) -> Result[List[LayerHiddenSnap], ForeignError] !Gpu !io = {
+    let t_n = args.num_tokens
+    let s_n = args.num_seqs
     let h = cfg.hidden_size
     let hq = cfg.num_attention_heads / tp.world_size
     let hkv = cfg.num_key_value_heads / tp.world_size
@@ -332,110 +416,125 @@ impl CausalLM[Qwen2Model] {
     let ff_loc = cfg.intermediate_size / tp.world_size
     let v_loc = cfg.vocab_size / tp.world_size
     let eps = f32_arg(cfg.rms_norm_eps)
-    let m_tiles = ceil_div(seq_len, 64)
-    let q_blks = ceil_div(seq_len, 64)
+    let mb_arg = i32_arg(st.max_blocks_per_seq)
+    let q_blks = ceil_div(args.max_q_len, 64)
+    let use_split_kv = false
     var snaps: List[LayerHiddenSnap] = []
 
-    q2_launch("op_q2_embed", seq_len, [buf_arg(w.embed_tokens), buf_arg(st.token_ids), buf_arg(sc.h0), i32_arg(seq_len)], gy = h / 128)?
-    q2_launch("op_q2_rmsnorm", seq_len, [buf_arg(sc.h0), buf_arg(w.layers[0].input_norm), buf_arg(sc.norm), eps])?
+    q2_launch("op_q2_embed", t_n, [buf_arg(w.embed_tokens), buf_arg(st.input_ids), buf_arg(sc.h0), i32_arg(t_n)], gy = h / 128)?
+    q2_launch("op_q2_rmsnorm", t_n, [buf_arg(sc.h0), buf_arg(w.layers[0].input_norm), buf_arg(sc.norm), eps])?
 
     var l = 0
     while l < cfg.num_hidden_layers {
       let lw = w.layers[l]
       let kv_buf = kv.buffers[l]
-      q2_launch("op_q2_prefill_bias", ceil_div(qkv_loc, 64), [buf_arg(sc.norm), buf_arg(lw.qkv_weight), buf_arg(lw.qkv_bias), buf_arg(sc.qkv_lin), i32_arg(seq_len), i32_arg(qkv_loc)], gy = m_tiles)?
-      q2_launch("op_q2_rope_kv", seq_len, [buf_arg(sc.qkv_lin), buf_arg(sc.cos_tbl), buf_arg(sc.sin_tbl), buf_arg(sc.q_rot), buf_arg(kv_buf), i32_arg(0)], gy = hq + hkv)?
-      q2_launch("op_q2_attn_prefill", q_blks, [buf_arg(sc.q_rot), buf_arg(kv_buf), buf_arg(sc.attn_out), i32_arg(seq_len), i32_arg(seq_len)], gy = hq)?
-      q2_launch("op_prefill_nobias", ceil_div(h, 64), [buf_arg(sc.attn_out), buf_arg(lw.o_weight), buf_arg(sc.proj_out), i32_arg(seq_len), i32_arg(h), i32_arg(q_loc)], gy = m_tiles)?
-      tp_all_reduce_bf16(tp, sc.proj_out, seq_len * h)?
-      q2_launch("op_q2_fused_res_rmsnorm", seq_len, [buf_arg(sc.proj_out), buf_arg(sc.h0), buf_arg(lw.post_norm), buf_arg(sc.h1), buf_arg(sc.norm), eps])?
-      q2_launch("op_prefill_nobias", ceil_div(2 * ff_loc, 64), [buf_arg(sc.norm), buf_arg(lw.gate_up_weight), buf_arg(sc.gate_up), i32_arg(seq_len), i32_arg(2 * ff_loc), i32_arg(h)], gy = m_tiles)?
-      q2_launch("op_swiglu_prefill", ff_loc / 128, [buf_arg(sc.gate_up), buf_arg(sc.mlp_mid), i32_arg(seq_len), i32_arg(ff_loc)], gy = seq_len)?
-      q2_launch("op_prefill_nobias", ceil_div(h, 64), [buf_arg(sc.mlp_mid), buf_arg(lw.down_weight), buf_arg(sc.proj_out), i32_arg(seq_len), i32_arg(h), i32_arg(ff_loc)], gy = m_tiles)?
-      tp_all_reduce_bf16(tp, sc.proj_out, seq_len * h)?
+      let ps_arg = i32_arg(kv_layer_plane_stride(kv.layouts[l]))
+
+      q2_linear_bias(sc.norm, lw.qkv_weight, lw.qkv_bias, sc.qkv_lin, t_n, qkv_loc, h)?
+      q2_launch(
+        "op_q2_rope_kv_paged",
+        t_n,
+        [buf_arg(sc.qkv_lin), buf_arg(sc.cos_tbl), buf_arg(sc.sin_tbl), buf_arg(st.positions), buf_arg(st.slot_mapping), buf_arg(sc.q_rot), buf_arg(kv_buf), ps_arg],
+        gy = hq + hkv
+      )?
+      if args.is_decode_only {
+        if use_split_kv {
+          q2_launch(
+            "op_q2_attn_split_part",
+            hkv,
+            [buf_arg(sc.q_rot), buf_arg(kv_buf), buf_arg(st.block_tables), buf_arg(st.context_lens), buf_arg(sc.split_o), buf_arg(sc.split_lse), mb_arg, ps_arg, i32_arg(DEFAULT_SPLIT_KV_SPLITS)],
+            gy = s_n * DEFAULT_SPLIT_KV_SPLITS
+          )?
+          q2_launch(
+            "op_q2_attn_split_combine",
+            hq,
+            [buf_arg(sc.split_o), buf_arg(sc.split_lse), buf_arg(st.context_lens), buf_arg(sc.attn_out), i32_arg(DEFAULT_SPLIT_KV_SPLITS)],
+            gy = s_n
+          )?
+        } else {
+          q2_launch(
+            "op_q2_attn_paged_decode",
+            hkv,
+            [buf_arg(sc.q_rot), buf_arg(kv_buf), buf_arg(st.block_tables), buf_arg(st.context_lens), buf_arg(sc.attn_out), mb_arg, ps_arg],
+            gy = s_n
+          )?
+        }
+      } else {
+        q2_launch(
+          "op_q2_attn_paged_chunked",
+          q_blks,
+          [buf_arg(sc.q_rot), buf_arg(kv_buf), buf_arg(st.block_tables), buf_arg(st.query_start_loc), buf_arg(st.context_lens), buf_arg(sc.attn_out), mb_arg, ps_arg],
+          gy = s_n * hq
+        )?
+      }
+
+      q2_linear_nobias(sc.attn_out, lw.o_weight, sc.proj_out, t_n, h, q_loc)?
+      tp_all_reduce_bf16(tp, sc.proj_out, t_n * h)?
+      q2_launch("op_q2_fused_res_rmsnorm", t_n, [buf_arg(sc.proj_out), buf_arg(sc.h0), buf_arg(lw.post_norm), buf_arg(sc.h1), buf_arg(sc.norm), eps])?
+
+      if t_n == 1 {
+        q2_launch("op_swiglu_decode", ff_loc / 2, [buf_arg(sc.norm), buf_arg(lw.gate_up_weight), buf_arg(sc.mlp_mid), i32_arg(ff_loc), i32_arg(h)])?
+      } else if t_n <= 16 {
+        q2_launch("op_swiglu_decode_batched", ff_loc, [buf_arg(sc.norm), buf_arg(lw.gate_up_weight), buf_arg(sc.mlp_mid), i32_arg(t_n), i32_arg(ff_loc), i32_arg(h)], gy = ceil_div(t_n, 8))?
+      } else {
+        q2_linear_nobias(sc.norm, lw.gate_up_weight, sc.gate_up, t_n, 2 * ff_loc, h)?
+        q2_launch("op_swiglu_prefill", ff_loc / 128, [buf_arg(sc.gate_up), buf_arg(sc.mlp_mid), i32_arg(t_n), i32_arg(ff_loc)], gy = t_n)?
+      }
+      q2_linear_nobias(sc.mlp_mid, lw.down_weight, sc.proj_out, t_n, h, ff_loc)?
+      tp_all_reduce_bf16(tp, sc.proj_out, t_n * h)?
       let next_g = if l + 1 < cfg.num_hidden_layers { w.layers[l + 1].input_norm } else { w.final_norm }
-      q2_launch("op_q2_fused_res_rmsnorm", seq_len, [buf_arg(sc.proj_out), buf_arg(sc.h1), buf_arg(next_g), buf_arg(sc.h0), buf_arg(sc.norm), eps])?
+      q2_launch("op_q2_fused_res_rmsnorm", t_n, [buf_arg(sc.proj_out), buf_arg(sc.h1), buf_arg(next_g), buf_arg(sc.h0), buf_arg(sc.norm), eps])?
       if q2_contains(capture_layers, l) {
-        let row = q2_read_bf16_row(sc.h0, seq_len - 1, h)?
+        let row = q2_read_bf16_row(sc.h0, t_n - 1, h)?
         snaps = snaps ++ [LayerHiddenSnap { layer = l, hidden = row }]
       }
       l = l + 1
     }
 
-    let lm_dst = if tp.world_size > 1 { st.logits_loc } else { st.logits_full }
-    if state_lm_row {
-      q2_launch("op_lm_head_state", v_loc / 4, [buf_arg(sc.norm), buf_arg(w.lm_head), buf_arg(lm_dst), buf_arg(st.state_buf), i32_arg(v_loc), i32_arg(h)])?
-    } else {
-      q2_launch("op_lm_head", v_loc / 4, [buf_arg(sc.norm), buf_arg(w.lm_head), buf_arg(lm_dst), i32_arg(v_loc), i32_arg(h), i32_arg(seq_len - 1)])?
+    if args.num_logits > 0 {
+      let lm_dst = if tp.world_size > 1 { st.logits_loc } else { st.logits_full }
+      if args.num_logits == 1 {
+        if t_n == 1 && args.is_decode_only {
+          q2_launch("op_lm_head", v_loc / 4, [buf_arg(sc.norm), buf_arg(w.lm_head), buf_arg(lm_dst), i32_arg(v_loc), i32_arg(h), i32_arg(0)])?
+        } else {
+          q2_launch("op_q2_gather_rows", 1, [buf_arg(sc.norm), buf_arg(st.logits_indices), buf_arg(sc.lm_in), i32_arg(1)], gy = h / 128)?
+          q2_launch("op_lm_head", v_loc / 4, [buf_arg(sc.lm_in), buf_arg(w.lm_head), buf_arg(lm_dst), i32_arg(v_loc), i32_arg(h), i32_arg(0)])?
+        }
+      } else {
+        let lm_src = if args.is_decode_only {
+          sc.norm
+        } else {
+          q2_launch("op_q2_gather_rows", args.num_logits, [buf_arg(sc.norm), buf_arg(st.logits_indices), buf_arg(sc.lm_in), i32_arg(args.num_logits)], gy = h / 128)?
+          sc.lm_in
+        }
+        q2_launch(
+          "op_lm_head_batched",
+          v_loc,
+          [buf_arg(lm_src), buf_arg(w.lm_head), buf_arg(lm_dst), i32_arg(args.num_logits), i32_arg(v_loc), i32_arg(h)],
+          gy = ceil_div(args.num_logits, 8)
+        )?
+      }
+      tp_all_gather_f32(tp, st.logits_loc, st.logits_full, args.num_logits * v_loc)?
+      q2_launch("op_argmax_part", st.n_argmax_parts, [buf_arg(st.logits_full), buf_arg(st.part_vals), buf_arg(st.part_idxs), i32_arg(cfg.vocab_size)], gy = args.num_logits)?
+      q2_launch("op_argmax_final", 1, [buf_arg(st.part_vals), buf_arg(st.part_idxs), buf_arg(st.out_toks), i32_arg(st.n_argmax_parts)], gy = args.num_logits)?
     }
-    tp_all_gather_f32(tp, st.logits_loc, st.logits_full, v_loc)?
-    q2_launch("op_argmax_part", st.n_argmax_parts, [buf_arg(st.logits_full), buf_arg(st.part_vals), buf_arg(st.part_idxs), i32_arg(cfg.vocab_size)])?
-    q2_launch("op_argmax_final", 1, [buf_arg(st.part_vals), buf_arg(st.part_idxs), buf_arg(st.out_tok), i32_arg(st.n_argmax_parts)])?
     Ok(snaps)
-  }
-
-  fn emit_decode_state(
-    _m: Qwen2Model,
-    cfg: ModelConfig,
-    w: Qwen2Weights,
-    sc: Qwen2Scratch,
-    kv: KvCachePool,
-    st: DecodeState,
-    tp: TpContext
-  ) -> Result[Unit, ForeignError] !Gpu !io = {
-    let h = cfg.hidden_size
-    let hq = cfg.num_attention_heads / tp.world_size
-    let hkv = cfg.num_key_value_heads / tp.world_size
-    let q_loc = hq * cfg.head_dim
-    let qkv_loc = q_loc + 2 * hkv * cfg.head_dim
-    let ff_loc = cfg.intermediate_size / tp.world_size
-    let v_loc = cfg.vocab_size / tp.world_size
-    let eps = f32_arg(cfg.rms_norm_eps)
-    let o_op = q2_decode_gemv_op(q_loc)
-    let d_op = q2_decode_gemv_op(ff_loc)
-
-    q2_launch("op_q2_embed", 1, [buf_arg(w.embed_tokens), buf_arg(st.state_buf), buf_arg(sc.h0), i32_arg(1)], gy = h / 128)?
-    q2_launch("op_q2_rmsnorm", 1, [buf_arg(sc.h0), buf_arg(w.layers[0].input_norm), buf_arg(sc.norm), eps])?
-
-    var l = 0
-    while l < cfg.num_hidden_layers {
-      let lw = w.layers[l]
-      let kv_buf = kv.buffers[l]
-      q2_launch("op_decode_bias", qkv_loc, [buf_arg(sc.norm), buf_arg(lw.qkv_weight), buf_arg(lw.qkv_bias), buf_arg(sc.qkv_lin), i32_arg(qkv_loc), i32_arg(h)])?
-      q2_launch("op_q2_rope_kv_state", 1, [buf_arg(sc.qkv_lin), buf_arg(sc.cos_tbl), buf_arg(sc.sin_tbl), buf_arg(sc.q_rot), buf_arg(kv_buf), buf_arg(st.state_buf)], gy = hq + hkv)?
-      q2_launch("op_q2_attn_decode_state", hq, [buf_arg(sc.q_rot), buf_arg(kv_buf), buf_arg(sc.attn_out), buf_arg(st.state_buf)])?
-      q2_launch(o_op, h, [buf_arg(sc.attn_out), buf_arg(lw.o_weight), buf_arg(sc.proj_out), i32_arg(h), i32_arg(q_loc)])?
-      tp_all_reduce_bf16(tp, sc.proj_out, h)?
-      q2_launch("op_q2_fused_res_rmsnorm", 1, [buf_arg(sc.proj_out), buf_arg(sc.h0), buf_arg(lw.post_norm), buf_arg(sc.h1), buf_arg(sc.norm), eps])?
-      q2_launch("op_swiglu_decode", ff_loc / 2, [buf_arg(sc.norm), buf_arg(lw.gate_up_weight), buf_arg(sc.mlp_mid), i32_arg(ff_loc), i32_arg(h)])?
-      q2_launch(d_op, h, [buf_arg(sc.mlp_mid), buf_arg(lw.down_weight), buf_arg(sc.proj_out), i32_arg(h), i32_arg(ff_loc)])?
-      tp_all_reduce_bf16(tp, sc.proj_out, h)?
-      let next_g = if l + 1 < cfg.num_hidden_layers { w.layers[l + 1].input_norm } else { w.final_norm }
-      q2_launch("op_q2_fused_res_rmsnorm", 1, [buf_arg(sc.proj_out), buf_arg(sc.h1), buf_arg(next_g), buf_arg(sc.h0), buf_arg(sc.norm), eps])?
-      l = l + 1
-    }
-
-    let lm_dst = if tp.world_size > 1 { st.logits_loc } else { st.logits_full }
-    q2_launch("op_lm_head", v_loc / 4, [buf_arg(sc.norm), buf_arg(w.lm_head), buf_arg(lm_dst), i32_arg(v_loc), i32_arg(h), i32_arg(0)])?
-    tp_all_gather_f32(tp, st.logits_loc, st.logits_full, v_loc)?
-    q2_launch("op_argmax_part", st.n_argmax_parts, [buf_arg(st.logits_full), buf_arg(st.part_vals), buf_arg(st.part_idxs), i32_arg(cfg.vocab_size)])?
-    q2_launch("op_argmax_final_state", 1, [buf_arg(st.part_vals), buf_arg(st.part_idxs), buf_arg(st.state_buf), buf_arg(st.gen_history), i32_arg(st.n_argmax_parts)])
   }
 
   fn decode_min_nodes(_m: Qwen2Model, cfg: ModelConfig, _tp_size: Int) -> Int =
     5 + 8 * cfg.num_hidden_layers
 }
 
-test "models/qwen2 validates TP=1 and TP=2 catalogs and KV layouts without GPU" {
+test "models/qwen2 validates unified Paged CB catalogs and KV layouts without GPU" {
   let raw = "{\"model_type\":\"qwen2\",\"vocab_size\":151936,\"hidden_size\":896,\"intermediate_size\":4864,\"num_hidden_layers\":24,\"num_attention_heads\":14,\"num_key_value_heads\":2,\"max_position_embeddings\":32768,\"rms_norm_eps\":1e-6,\"rope_theta\":1000000.0,\"tie_word_embeddings\":true}"
   let cfg = match parse_model_config(Qwen2Model, raw) { Ok(c) -> c, Err(e) -> panic(e) }
-  assert match validate_tp(Qwen2Model, cfg, 1, 2048) { Ok(_) -> true, Err(_) -> false }
-  assert match validate_tp(Qwen2Model, cfg, 2, 2048) { Ok(_) -> true, Err(_) -> false }
-  assert match validate_tp(Qwen2Model, cfg, 4, 2048) { Err(_) -> true, Ok(_) -> false }
-  let ops = match op_specs(Qwen2Model, cfg, 1, 2048) { Ok(v) -> v, Err(e) -> panic(e) }
-  assert len(ops) == 20
-  let kvs = kv_layouts(Qwen2Model, cfg, 2, 2048)
-  assert len(kvs) == 24 && kvs[0].hkv_local == 1 && kvs[0].head_dim == 64 && kv_dim(cfg) == 128
+  assert match validate_tp(Qwen2Model, cfg, 1, 32, 1024, 8192) { Ok(_) -> true, Err(_) -> false }
+  assert match validate_tp(Qwen2Model, cfg, 2, 32, 1024, 8192) { Ok(_) -> true, Err(_) -> false }
+  assert match validate_tp(Qwen2Model, cfg, 4, 32, 1024, 8192) { Err(_) -> true, Ok(_) -> false }
+  let ops = match op_specs(Qwen2Model, cfg, 1, 32, 1024, 8192) { Ok(v) -> v, Err(e) -> panic(e) }
+  assert len(ops) == 25
+  let kvs = kv_layouts(Qwen2Model, cfg, 2, 32, 128)
+  assert len(kvs) == 24 && kvs[0].hkv_local == 1 && kvs[0].head_dim == 64 && kvs[0].page_size == 32 && kv_dim(cfg) == 128
   let meta = model_meta(Qwen2Model, cfg, "Qwen2.5-0.5B-Instruct")
   assert meta.eos_token_ids == [151645, 151643] && decode_min_nodes(Qwen2Model, cfg, 1) == 197
 }

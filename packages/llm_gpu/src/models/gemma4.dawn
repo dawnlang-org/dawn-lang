@@ -1,13 +1,5 @@
-# Thin Layer-3 Gemma-4 (31B / dense) model implementation over `tileops/*` and
-# `runtime/*`.
-#
-# Implements `CausalLM[Gemma4Model]` supporting:
-#   - 60-layer 5:1 heterogeneous sliding (`D=256, win=1024, hkv=16`) + global
-#     (`D=512, k_eq_v=true, hkv=4, proportional RoPE 0.25`) architecture
-#   - 4-Norm per layer with `Gemma4RMSNorm` BF16 rounding and `layer_scalar`
-#   - GeGLU (`gelu_pytorch_tanh`) Prefill & fused 2-row Decode MLP
-#   - Vocab-Parallel tied embedding + softcapped (`30.0`) LM Head + `ncclAllGather`
-#   - `TP=1/2/4` streaming 64-row batched weight upload and `GemmaTurn` SSE serving
+# Unified Layer-3 Gemma-4 (31B / dense) `CausalLM` implementation over Route B
+# Paged `tileops/*` and Continuous Batching `runtime/*` (zero legacy `B = 1` shims).
 
 use std/bytes
 use std/gpu
@@ -21,15 +13,26 @@ use json/parser.{parse, Reject}
 use json/render
 use json/value.{Json, JObj, JArr, JInt, JNum, JBool, JStr, error_text as json_err_text}
 use nccl/nccl.{with_comm}
+use llm/scheduler.{SchedulerConfig, new_scheduler, error_text as sched_err_text}
 use tileops/args.{buf_arg, i32_arg, f32_arg, ceil_div, fe_wrap, unpack_bf16_scalar}
 use tileops/registry.{OpSpec, compile_catalog}
 use tileops/embed.{EmbedSpec, record_embed}
 use tileops/norm.{PlainRmsNorm, PostNormResidualScale, NormSpec, record_norm}
-use tileops/linear.{Prefill, Decode4Row, LinearSpec, record_linear}
-use tileops/mlp.{GeGlu, MlpSpec, record_mlp}
-use tileops/rope_kv.{StandardRope, ProportionalRope, RopeKvSpec, pack_rope_cos_sin, record_rope_kv}
-use tileops/attn.{Contiguous, AttnSpec, record_attn}
-use tileops/head.{LmHeadSpec, ArgmaxPart, ArgmaxFinal, ArgmaxFinalState, ArgmaxSpec, record_lm_head, record_argmax}
+use tileops/linear.{SwizzledPrefill, BatchedDecode, Decode4Row, LinearSpec, record_linear}
+use tileops/mlp.{GeGlu, MlpSpec, BatchedMlpSpec, record_mlp, record_mlp_batched}
+use tileops/rope_kv.{StandardRope, ProportionalRope, PagedRopeKvSpec, pack_rope_cos_sin, record_rope_kv_paged}
+use tileops/attn.{Paged, AttnSpec, record_attn}
+use tileops/kv_ops.{CopyKvBlocksSpec, GatherRowsSpec, record_copy_kv_blocks, record_gather_rows}
+use tileops/head.{
+  LmHeadSpec,
+  BatchedLmHeadSpec,
+  ArgmaxPart,
+  ArgmaxFinal,
+  ArgmaxSpec,
+  record_lm_head,
+  record_lm_head_batched,
+  record_argmax,
+}
 use runtime/tp.{TpContext, tp_single, tp_nccl, tp_rendezvous_uid, tp_all_reduce_bf16, tp_all_gather_f32}
 use runtime/weights.{
   WeightSource,
@@ -39,12 +42,26 @@ use runtime/weights.{
   upload_col_parallel_concat,
   upload_row_parallel_batched,
   upload_vocab_shard,
-  read_bf16_scalar
+  read_bf16_scalar,
 }
-use runtime/kv.{KvLayerLayout, KvCachePool, gemma4_kv_layouts, alloc_kv_pool, free_kv_pool}
-use runtime/state.{DecodeState, DEFAULT_ARGMAX_TILE, alloc_decode_state, free_decode_state}
-use runtime/graph.{destroy_captured_graph, replay_graph_streaming, replay_graph_batched}
-use runtime/runner.{run_lm_prefill, capture_lm_decode_graph}
+use runtime/kv.{
+  DEFAULT_PAGE_SIZE,
+  KvLayerLayout,
+  KvCachePool,
+  kv_layer_plane_stride,
+  gemma4_paged_kv_layouts,
+  alloc_paged_kv_pool,
+  free_kv_pool,
+}
+use runtime/state.{
+  BatchState,
+  BatchStepArgs,
+  DEFAULT_ARGMAX_TILE,
+  alloc_batch_state,
+  free_batch_state,
+}
+use runtime/graph.{destroy_graph_set}
+use runtime/runner.{BatchReqInput, capture_lm_graph_set, run_cb_batch}
 use models/causal_lm.{
   CausalLM,
   ModelMeta,
@@ -59,7 +76,7 @@ use models/causal_lm.{
   free_weights,
   alloc_scratch,
   free_scratch,
-  decode_min_nodes
+  decode_min_nodes,
 }
 
 ## Zero-sized marker type for the Gemma-4 `CausalLM` implementation.
@@ -113,10 +130,13 @@ pub type Gemma4Weights = {
 
 ## Model-specific GPU activation scratch and sliding/global RoPE tables for Gemma-4.
 pub type Gemma4Scratch = {
-  max_seq: Int,
+  max_batched_tokens: Int,
+  max_seqs: Int,
+  max_pos: Int,
   h0: DeviceBuffer[BF16],
   h1: DeviceBuffer[BF16],
   norm: DeviceBuffer[BF16],
+  lm_in: DeviceBuffer[BF16],
   qkv_lin: DeviceBuffer[BF16],
   q_rot: DeviceBuffer[BF16],
   attn_out: DeviceBuffer[BF16],
@@ -176,6 +196,22 @@ fn g4_read_bf16_row(buf: DeviceBuffer[BF16], row: Int, width: Int) -> Result[Lis
   }
   Ok(out)
 }
+
+fn g4_linear(
+  x: DeviceBuffer[BF16],
+  w: DeviceBuffer[BF16],
+  y: DeviceBuffer[BF16],
+  m_rows: Int,
+  n_dim: Int,
+  k_dim: Int
+) -> Result[Unit, ForeignError] !Gpu =
+  if m_rows == 1 {
+    g4_launch("op_decode_gemv_4row", n_dim / 4, [buf_arg(x), buf_arg(w), buf_arg(y), i32_arg(n_dim), i32_arg(k_dim)])
+  } else if m_rows <= 16 {
+    g4_launch("op_decode_batched", n_dim, [buf_arg(x), buf_arg(w), buf_arg(y), i32_arg(m_rows), i32_arg(n_dim), i32_arg(k_dim)], gy = ceil_div(m_rows, 8))
+  } else {
+    g4_launch("op_prefill_nobias_swz", ceil_div(m_rows, 64) * ceil_div(n_dim, 64), [buf_arg(x), buf_arg(w), buf_arg(y), i32_arg(m_rows), i32_arg(n_dim), i32_arg(k_dim)])
+  }
 
 impl CausalLM[Gemma4Model] {
   type Config = Gemma4Config
@@ -240,12 +276,15 @@ impl CausalLM[Gemma4Model] {
     })
   }
 
-  fn validate_tp(_m: Gemma4Model, cfg: Gemma4Config, tp_size: Int, max_seq: Int) -> Result[Unit, String] = {
+  fn validate_tp(_m: Gemma4Model, cfg: Gemma4Config, tp_size: Int, page_size: Int, max_batched_tokens: Int, max_pos: Int) -> Result[Unit, String] = {
     if tp_size != 1 && tp_size != 2 && tp_size != 4 {
       return Err("gemma4 tp_size must be 1, 2, or 4, got ${tp_size}")
     }
-    if max_seq <= 0 || max_seq > 8192 {
-      return Err("gemma4 max_seq (${max_seq}) must be in [1, 8192]")
+    if page_size != 16 && page_size != 32 && page_size != 64 && page_size != 128 {
+      return Err("gemma4 page_size (${page_size}) must be 16, 32, 64, or 128")
+    }
+    if max_batched_tokens <= 0 || max_batched_tokens > 8192 || max_pos <= 0 || max_pos > 131072 {
+      return Err("gemma4 max_batched_tokens=${max_batched_tokens} or max_pos=${max_pos} out of range")
     }
     if cfg.hidden_size % 128 != 0 || cfg.intermediate_size % (tp_size * 128) != 0 {
       return Err("gemma4 hidden/intermediate dimensions violate tile alignment for tp=${tp_size}")
@@ -275,47 +314,47 @@ impl CausalLM[Gemma4Model] {
       chat_template = GemmaTurn,
     }
 
-  fn op_specs(_m: Gemma4Model, cfg: Gemma4Config, tp_size: Int, max_seq: Int) -> Result[List[OpSpec], String] = {
+  fn op_specs(_m: Gemma4Model, cfg: Gemma4Config, tp_size: Int, page_size: Int, max_batched_tokens: Int, max_pos: Int) -> Result[List[OpSpec], String] = {
     let h = cfg.hidden_size
     let hq = cfg.num_attention_heads / tp_size
     let hkv_s = cfg.num_key_value_heads / tp_size
     let hkv_f = cfg.num_global_key_value_heads / tp_size
     let cap = Some(cfg.final_logit_softcapping)
-    let o1 = record_embed(EmbedSpec { name = "op_g4_embed_vp", hidden = h, vocab_parallel = true, scaled = true, state_driven = false })?
-    let o2 = record_embed(EmbedSpec { name = "op_g4_embed_vp_state", hidden = h, vocab_parallel = true, scaled = true, state_driven = true })?
-    let o3 = record_norm(NormSpec { name = "op_g4_rmsnorm", kind = PlainRmsNorm, hidden = h, max_seq = max_seq, gamma_plus_one = false, gemma_bf16_norm = true })?
-    let o4 = record_norm(NormSpec { name = "op_g4_post_norm_res_scale", kind = PostNormResidualScale, hidden = h, max_seq = max_seq, gamma_plus_one = false, gemma_bf16_norm = true })?
-    let o5 = record_linear(LinearSpec { name = "op_prefill_nobias", mode = Prefill(64, 64, 64), has_bias = false, bias_hidden = 0 })?
-    let o6 = record_linear(LinearSpec { name = "op_decode_gemv_4row", mode = Decode4Row(128), has_bias = false, bias_hidden = 0 })?
-    let o7 = record_mlp(MlpSpec { name = "op_geglu_prefill", act = GeGlu, fused_decode = false, tile_width = 128, bk = 128, unroll = 2 })?
-    let o8 = record_mlp(MlpSpec { name = "op_geglu_decode", act = GeGlu, fused_decode = true, tile_width = 128, bk = 128, unroll = 2 })?
-    let o9 = record_rope_kv(RopeKvSpec { name = "op_g4_rope_sliding", hq = hq, hkv = hkv_s, head_dim = 256, max_seq = max_seq, qk_norm = true, k_eq_v = false, v_norm = true, state_driven = false, eps = cfg.rms_norm_eps })?
-    let o10 = record_rope_kv(RopeKvSpec { name = "op_g4_rope_sliding_state", hq = hq, hkv = hkv_s, head_dim = 256, max_seq = max_seq, qk_norm = true, k_eq_v = false, v_norm = true, state_driven = true, eps = cfg.rms_norm_eps })?
-    let o11 = record_rope_kv(RopeKvSpec { name = "op_g4_rope_full", hq = hq, hkv = hkv_f, head_dim = 512, max_seq = max_seq, qk_norm = true, k_eq_v = true, v_norm = true, state_driven = false, eps = cfg.rms_norm_eps })?
-    let o12 = record_rope_kv(RopeKvSpec { name = "op_g4_rope_full_state", hq = hq, hkv = hkv_f, head_dim = 512, max_seq = max_seq, qk_norm = true, k_eq_v = true, v_norm = true, state_driven = true, eps = cfg.rms_norm_eps })?
-    let o13 = record_attn(AttnSpec { name = "op_g4_attn_prefill_d256", hq = hq, hkv = hkv_s, head_dim = 256, window = Some(cfg.sliding_window), k_eq_v = false, scale_override = Some(1.0), is_decode = false, state_driven = false, kv_storage = Contiguous(max_seq) })?
-    let o14 = record_attn(AttnSpec { name = "op_g4_attn_decode_d256_state", hq = hq, hkv = hkv_s, head_dim = 256, window = Some(cfg.sliding_window), k_eq_v = false, scale_override = Some(1.0), is_decode = true, state_driven = true, kv_storage = Contiguous(max_seq) })?
-    let o15 = record_attn(AttnSpec { name = "op_g4_attn_prefill_d512", hq = hq, hkv = hkv_f, head_dim = 512, window = None, k_eq_v = true, scale_override = Some(1.0), is_decode = false, state_driven = false, kv_storage = Contiguous(max_seq) })?
-    let o16 = record_attn(AttnSpec { name = "op_g4_attn_decode_d512_state", hq = hq, hkv = hkv_f, head_dim = 512, window = None, k_eq_v = true, scale_override = Some(1.0), is_decode = true, state_driven = true, kv_storage = Contiguous(max_seq) })?
-    let o17 = record_lm_head(LmHeadSpec { name = "op_g4_lm_head_softcap", unroll = 4, bk = 128, softcap = cap, state_driven = false })?
-    let o18 = record_lm_head(LmHeadSpec { name = "op_g4_lm_head_softcap_state", unroll = 4, bk = 128, softcap = cap, state_driven = true })?
-    let o19 = record_argmax(ArgmaxSpec { name = "op_argmax_part", stage = ArgmaxPart, tile_width = DEFAULT_ARGMAX_TILE })?
-    let o20 = record_argmax(ArgmaxSpec { name = "op_argmax_final", stage = ArgmaxFinal, tile_width = 256 })?
-    let o21 = record_argmax(ArgmaxSpec { name = "op_argmax_final_state", stage = ArgmaxFinalState, tile_width = 256 })?
-    Ok([o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15, o16, o17, o18, o19, o20, o21])
+    Ok([
+      record_embed(EmbedSpec { name = "op_g4_embed_vp", hidden = h, vocab_parallel = true, scaled = true, state_driven = false })?,
+      record_norm(NormSpec { name = "op_g4_rmsnorm", kind = PlainRmsNorm, hidden = h, max_seq = max_batched_tokens, gamma_plus_one = false, gemma_bf16_norm = true })?,
+      record_norm(NormSpec { name = "op_g4_post_norm_res_scale", kind = PostNormResidualScale, hidden = h, max_seq = max_batched_tokens, gamma_plus_one = false, gemma_bf16_norm = true })?,
+      record_linear(LinearSpec { name = "op_decode_batched", mode = BatchedDecode(8, 128), has_bias = false, bias_hidden = 0 })?,
+      record_linear(LinearSpec { name = "op_prefill_nobias_swz", mode = SwizzledPrefill(64, 64, 64, 8), has_bias = false, bias_hidden = 0 })?,
+      record_linear(LinearSpec { name = "op_decode_gemv_4row", mode = Decode4Row(128), has_bias = false, bias_hidden = 0 })?,
+      record_mlp(MlpSpec { name = "op_geglu_prefill", act = GeGlu, fused_decode = false, tile_width = 128, bk = 128, unroll = 2 })?,
+      record_mlp(MlpSpec { name = "op_geglu_decode", act = GeGlu, fused_decode = true, tile_width = 128, bk = 128, unroll = 2 })?,
+      record_mlp_batched(BatchedMlpSpec { name = "op_geglu_decode_batched", act = GeGlu, bm = 8, bk = 128 })?,
+      record_rope_kv_paged(PagedRopeKvSpec { name = "op_g4_rope_sliding_paged", hq = hq, hkv = hkv_s, head_dim = 256, page_size = page_size, max_pos = max_pos, qk_norm = true, k_eq_v = false, v_norm = true, eps = cfg.rms_norm_eps })?,
+      record_rope_kv_paged(PagedRopeKvSpec { name = "op_g4_rope_full_paged", hq = hq, hkv = hkv_f, head_dim = 512, page_size = page_size, max_pos = max_pos, qk_norm = true, k_eq_v = true, v_norm = true, eps = cfg.rms_norm_eps })?,
+      record_attn(AttnSpec { name = "op_g4_attn_chunked_d256", hq = hq, hkv = hkv_s, head_dim = 256, window = Some(cfg.sliding_window), k_eq_v = false, scale_override = Some(1.0), is_decode = false, state_driven = false, kv_storage = Paged(page_size) })?,
+      record_attn(AttnSpec { name = "op_g4_attn_decode_d256", hq = hq, hkv = hkv_s, head_dim = 256, window = Some(cfg.sliding_window), k_eq_v = false, scale_override = Some(1.0), is_decode = true, state_driven = false, kv_storage = Paged(page_size) })?,
+      record_attn(AttnSpec { name = "op_g4_attn_chunked_d512", hq = hq, hkv = hkv_f, head_dim = 512, window = None, k_eq_v = true, scale_override = Some(1.0), is_decode = false, state_driven = false, kv_storage = Paged(page_size) })?,
+      record_attn(AttnSpec { name = "op_g4_attn_decode_d512", hq = hq, hkv = hkv_f, head_dim = 512, window = None, k_eq_v = true, scale_override = Some(1.0), is_decode = true, state_driven = false, kv_storage = Paged(page_size) })?,
+      record_copy_kv_blocks(CopyKvBlocksSpec { name = "op_copy_kv_blocks" })?,
+      record_gather_rows(GatherRowsSpec { name = "op_g4_gather_rows", hidden = h })?,
+      record_lm_head(LmHeadSpec { name = "op_g4_lm_head_softcap", unroll = 4, bk = 128, softcap = cap, state_driven = false })?,
+      record_lm_head_batched(BatchedLmHeadSpec { name = "op_g4_lm_head_softcap_batched", bm = 8, bk = 128, softcap = cap })?,
+      record_argmax(ArgmaxSpec { name = "op_argmax_part", stage = ArgmaxPart, tile_width = DEFAULT_ARGMAX_TILE })?,
+      record_argmax(ArgmaxSpec { name = "op_argmax_final", stage = ArgmaxFinal, tile_width = 256 })?,
+    ])
   }
 
-  # Global layers share K/V projection weights (`k_eq_v`), yet store distinct
-  # post-RoPE K and post-V-Norm V planes in KV cache -> 2 planes (`k_eq_v = false`).
-  fn kv_layouts(_m: Gemma4Model, cfg: Gemma4Config, tp_size: Int, max_seq: Int) -> List[KvLayerLayout] =
-    gemma4_kv_layouts(
+  fn kv_layouts(_m: Gemma4Model, cfg: Gemma4Config, tp_size: Int, page_size: Int, num_pages: Int) -> List[KvLayerLayout] =
+    gemma4_paged_kv_layouts(
       cfg.layer_is_full,
       cfg.num_key_value_heads / tp_size,
       cfg.head_dim,
       cfg.num_global_key_value_heads / tp_size,
       cfg.global_head_dim,
       false,
-      max_seq
+      page_size,
+      num_pages
     )
 
   fn load_weights(_m: Gemma4Model, cfg: Gemma4Config, src: WeightSource, tp: TpContext) -> Result[Gemma4Weights, ForeignError] !Gpu !io = {
@@ -392,7 +431,7 @@ impl CausalLM[Gemma4Model] {
     }
   }
 
-  fn alloc_scratch(_m: Gemma4Model, cfg: Gemma4Config, tp: TpContext, max_seq: Int) -> Result[Gemma4Scratch, ForeignError] !Gpu !io = {
+  fn alloc_scratch(_m: Gemma4Model, cfg: Gemma4Config, tp: TpContext, max_batched_tokens: Int, max_seqs: Int, max_pos: Int) -> Result[Gemma4Scratch, ForeignError] !Gpu !io = {
     let h = cfg.hidden_size
     let hq = cfg.num_attention_heads / tp.world_size
     let hkv_f = cfg.num_global_key_value_heads / tp.world_size
@@ -400,21 +439,24 @@ impl CausalLM[Gemma4Model] {
     let ff_loc = cfg.intermediate_size / tp.world_size
     let half_s = cfg.head_dim / 2
     let half_f = cfg.global_head_dim / 2
-    let cs_s = gpu.alloc(F32, 2 * max_seq * half_s)?
-    let cs_f = gpu.alloc(F32, 2 * max_seq * half_f)?
-    gpu.copy_bytes_from_host(cs_s, 0, pack_rope_cos_sin(cfg.head_dim, StandardRope(cfg.sliding_rope_theta), max_seq))?
-    gpu.copy_bytes_from_host(cs_f, 0, pack_rope_cos_sin(cfg.global_head_dim, ProportionalRope(cfg.global_rope_theta, cfg.global_partial_rotary), max_seq))?
+    let cs_s = gpu.alloc(F32, 2 * max_pos * half_s)?
+    let cs_f = gpu.alloc(F32, 2 * max_pos * half_f)?
+    gpu.copy_bytes_from_host(cs_s, 0, pack_rope_cos_sin(cfg.head_dim, StandardRope(cfg.sliding_rope_theta), max_pos))?
+    gpu.copy_bytes_from_host(cs_f, 0, pack_rope_cos_sin(cfg.global_head_dim, ProportionalRope(cfg.global_rope_theta, cfg.global_partial_rotary), max_pos))?
     Ok(Gemma4Scratch {
-      max_seq = max_seq,
-      h0 = gpu.alloc(BF16, max_seq * h)?,
-      h1 = gpu.alloc(BF16, max_seq * h)?,
-      norm = gpu.alloc(BF16, max_seq * h)?,
-      qkv_lin = gpu.alloc(BF16, max_seq * qkv_max)?,
-      q_rot = gpu.alloc(BF16, hq * max_seq * cfg.global_head_dim)?,
-      attn_out = gpu.alloc(BF16, max_seq * hq * cfg.global_head_dim)?,
-      proj_out = gpu.alloc(BF16, max_seq * h)?,
-      gate_up = gpu.alloc(BF16, max_seq * 2 * ff_loc)?,
-      mlp_mid = gpu.alloc(BF16, max_seq * ff_loc)?,
+      max_batched_tokens = max_batched_tokens,
+      max_seqs = max_seqs,
+      max_pos = max_pos,
+      h0 = gpu.alloc(BF16, max_batched_tokens * h)?,
+      h1 = gpu.alloc(BF16, max_batched_tokens * h)?,
+      norm = gpu.alloc(BF16, max_batched_tokens * h)?,
+      lm_in = gpu.alloc(BF16, max_seqs * h)?,
+      qkv_lin = gpu.alloc(BF16, max_batched_tokens * qkv_max)?,
+      q_rot = gpu.alloc(BF16, max_batched_tokens * hq * cfg.global_head_dim)?,
+      attn_out = gpu.alloc(BF16, max_batched_tokens * hq * cfg.global_head_dim)?,
+      proj_out = gpu.alloc(BF16, max_batched_tokens * h)?,
+      gate_up = gpu.alloc(BF16, max_batched_tokens * 2 * ff_loc)?,
+      mlp_mid = gpu.alloc(BF16, max_batched_tokens * ff_loc)?,
       cos_sin_sliding = cs_s,
       cos_sin_full = cs_f,
     })
@@ -424,6 +466,7 @@ impl CausalLM[Gemma4Model] {
     let _ = gpu.free(sc.h0)
     let _ = gpu.free(sc.h1)
     let _ = gpu.free(sc.norm)
+    let _ = gpu.free(sc.lm_in)
     let _ = gpu.free(sc.qkv_lin)
     let _ = gpu.free(sc.q_rot)
     let _ = gpu.free(sc.attn_out)
@@ -434,18 +477,19 @@ impl CausalLM[Gemma4Model] {
     let _ = gpu.free(sc.cos_sin_full)
   }
 
-  fn emit_prefill(
+  fn emit_batch_step(
     _m: Gemma4Model,
     cfg: Gemma4Config,
     w: Gemma4Weights,
     sc: Gemma4Scratch,
     kv: KvCachePool,
-    st: DecodeState,
+    st: BatchState,
     tp: TpContext,
-    seq_len: Int,
-    state_lm_row: Bool,
+    args: BatchStepArgs,
     capture_layers: List[Int]
   ) -> Result[List[LayerHiddenSnap], ForeignError] !Gpu !io = {
+    let t_n = args.num_tokens
+    let s_n = args.num_seqs
     let h = cfg.hidden_size
     let hq = cfg.num_attention_heads / tp.world_size
     let hkv_s = cfg.num_key_value_heads / tp.world_size
@@ -460,115 +504,117 @@ impl CausalLM[Gemma4Model] {
     let tok_end = tok_start + v_loc
     let esc = f32_arg(math.sqrt(to_float(h)))
     let eps = f32_arg(cfg.rms_norm_eps)
-    let m_blks = ceil_div(seq_len, 64)
+    let mb_arg = i32_arg(st.max_blocks_per_seq)
     var snaps: List[LayerHiddenSnap] = []
 
-    g4_launch("op_g4_embed_vp", seq_len, [buf_arg(w.embed_shard), buf_arg(st.token_ids), buf_arg(sc.h0), i32_arg(tok_start), i32_arg(tok_end), esc], gy = h / 128)?
-    tp_all_reduce_bf16(tp, sc.h0, seq_len * h)?
+    g4_launch("op_g4_embed_vp", t_n, [buf_arg(w.embed_shard), buf_arg(st.input_ids), buf_arg(sc.h0), i32_arg(tok_start), i32_arg(tok_end), esc], gy = h / 128)?
+    tp_all_reduce_bf16(tp, sc.h0, t_n * h)?
 
     var l = 0
     while l < cfg.num_hidden_layers {
       let ld = w.layers[l]
       let kvb = kv.buffers[l]
-      g4_launch("op_g4_rmsnorm", seq_len, [buf_arg(sc.h0), buf_arg(ld.in_norm), buf_arg(sc.norm), eps])?
+      let ps_arg = i32_arg(kv_layer_plane_stride(kv.layouts[l]))
+      g4_launch("op_g4_rmsnorm", t_n, [buf_arg(sc.h0), buf_arg(ld.in_norm), buf_arg(sc.norm), eps])?
       if ld.is_full {
-        g4_launch("op_prefill_nobias", ceil_div(qk_f, 64), [buf_arg(sc.norm), buf_arg(ld.qkv_weight), buf_arg(sc.qkv_lin), i32_arg(seq_len), i32_arg(qk_f), i32_arg(h)], gy = m_blks)?
-        g4_launch("op_g4_rope_full", seq_len, [buf_arg(sc.qkv_lin), buf_arg(ld.qk_norm), buf_arg(sc.cos_sin_full), buf_arg(sc.q_rot), buf_arg(kvb), i32_arg(0)], gy = hq + hkv_f)?
-        g4_launch("op_g4_attn_prefill_d512", seq_len, [buf_arg(sc.q_rot), buf_arg(kvb), buf_arg(sc.attn_out), i32_arg(seq_len), i32_arg(seq_len)], gy = hq)?
-        g4_launch("op_prefill_nobias", ceil_div(h, 64), [buf_arg(sc.attn_out), buf_arg(ld.o_weight), buf_arg(sc.proj_out), i32_arg(seq_len), i32_arg(h), i32_arg(q_f)], gy = m_blks)?
+        g4_linear(sc.norm, ld.qkv_weight, sc.qkv_lin, t_n, qk_f, h)?
+        g4_launch(
+          "op_g4_rope_full_paged",
+          t_n,
+          [buf_arg(sc.qkv_lin), buf_arg(ld.qk_norm), buf_arg(sc.cos_sin_full), buf_arg(st.positions), buf_arg(st.slot_mapping), buf_arg(sc.q_rot), buf_arg(kvb), ps_arg],
+          gy = hq + hkv_f
+        )?
+        if args.is_decode_only {
+          g4_launch(
+            "op_g4_attn_decode_d512",
+            hq,
+            [buf_arg(sc.q_rot), buf_arg(kvb), buf_arg(st.block_tables), buf_arg(st.context_lens), buf_arg(sc.attn_out), mb_arg, ps_arg],
+            gy = s_n
+          )?
+        } else {
+          g4_launch(
+            "op_g4_attn_chunked_d512",
+            args.max_q_len,
+            [buf_arg(sc.q_rot), buf_arg(kvb), buf_arg(st.block_tables), buf_arg(st.query_start_loc), buf_arg(st.context_lens), buf_arg(sc.attn_out), mb_arg, ps_arg],
+            gy = s_n * hq
+          )?
+        }
+        g4_linear(sc.attn_out, ld.o_weight, sc.proj_out, t_n, h, q_f)?
       } else {
-        g4_launch("op_prefill_nobias", ceil_div(qkv_s, 64), [buf_arg(sc.norm), buf_arg(ld.qkv_weight), buf_arg(sc.qkv_lin), i32_arg(seq_len), i32_arg(qkv_s), i32_arg(h)], gy = m_blks)?
-        g4_launch("op_g4_rope_sliding", seq_len, [buf_arg(sc.qkv_lin), buf_arg(ld.qk_norm), buf_arg(sc.cos_sin_sliding), buf_arg(sc.q_rot), buf_arg(kvb), i32_arg(0)], gy = hq + hkv_s)?
-        g4_launch("op_g4_attn_prefill_d256", seq_len, [buf_arg(sc.q_rot), buf_arg(kvb), buf_arg(sc.attn_out), i32_arg(seq_len), i32_arg(seq_len)], gy = hq)?
-        g4_launch("op_prefill_nobias", ceil_div(h, 64), [buf_arg(sc.attn_out), buf_arg(ld.o_weight), buf_arg(sc.proj_out), i32_arg(seq_len), i32_arg(h), i32_arg(q_s)], gy = m_blks)?
+        g4_linear(sc.norm, ld.qkv_weight, sc.qkv_lin, t_n, qkv_s, h)?
+        g4_launch(
+          "op_g4_rope_sliding_paged",
+          t_n,
+          [buf_arg(sc.qkv_lin), buf_arg(ld.qk_norm), buf_arg(sc.cos_sin_sliding), buf_arg(st.positions), buf_arg(st.slot_mapping), buf_arg(sc.q_rot), buf_arg(kvb), ps_arg],
+          gy = hq + hkv_s
+        )?
+        if args.is_decode_only {
+          g4_launch(
+            "op_g4_attn_decode_d256",
+            hq,
+            [buf_arg(sc.q_rot), buf_arg(kvb), buf_arg(st.block_tables), buf_arg(st.context_lens), buf_arg(sc.attn_out), mb_arg, ps_arg],
+            gy = s_n
+          )?
+        } else {
+          g4_launch(
+            "op_g4_attn_chunked_d256",
+            args.max_q_len,
+            [buf_arg(sc.q_rot), buf_arg(kvb), buf_arg(st.block_tables), buf_arg(st.query_start_loc), buf_arg(st.context_lens), buf_arg(sc.attn_out), mb_arg, ps_arg],
+            gy = s_n * hq
+          )?
+        }
+        g4_linear(sc.attn_out, ld.o_weight, sc.proj_out, t_n, h, q_s)?
       }
-      tp_all_reduce_bf16(tp, sc.proj_out, seq_len * h)?
-      g4_launch("op_g4_post_norm_res_scale", seq_len, [buf_arg(sc.proj_out), buf_arg(sc.h0), buf_arg(ld.post_attn_norm), buf_arg(sc.h1), eps, f32_arg(1.0)])?
-      g4_launch("op_g4_rmsnorm", seq_len, [buf_arg(sc.h1), buf_arg(ld.pre_ff_norm), buf_arg(sc.norm), eps])?
-      g4_launch("op_prefill_nobias", ceil_div(2 * ff_loc, 64), [buf_arg(sc.norm), buf_arg(ld.gate_up_weight), buf_arg(sc.gate_up), i32_arg(seq_len), i32_arg(2 * ff_loc), i32_arg(h)], gy = m_blks)?
-      g4_launch("op_geglu_prefill", ff_loc / 128, [buf_arg(sc.gate_up), buf_arg(sc.mlp_mid), i32_arg(seq_len), i32_arg(ff_loc)], gy = seq_len)?
-      g4_launch("op_prefill_nobias", ceil_div(h, 64), [buf_arg(sc.mlp_mid), buf_arg(ld.down_weight), buf_arg(sc.proj_out), i32_arg(seq_len), i32_arg(h), i32_arg(ff_loc)], gy = m_blks)?
-      tp_all_reduce_bf16(tp, sc.proj_out, seq_len * h)?
-      g4_launch("op_g4_post_norm_res_scale", seq_len, [buf_arg(sc.proj_out), buf_arg(sc.h1), buf_arg(ld.post_ff_norm), buf_arg(sc.h0), eps, f32_arg(ld.layer_scalar)])?
+      tp_all_reduce_bf16(tp, sc.proj_out, t_n * h)?
+      g4_launch("op_g4_post_norm_res_scale", t_n, [buf_arg(sc.proj_out), buf_arg(sc.h0), buf_arg(ld.post_attn_norm), buf_arg(sc.h1), eps, f32_arg(1.0)])?
+      g4_launch("op_g4_rmsnorm", t_n, [buf_arg(sc.h1), buf_arg(ld.pre_ff_norm), buf_arg(sc.norm), eps])?
+      if t_n == 1 {
+        g4_launch("op_geglu_decode", ff_loc / 2, [buf_arg(sc.norm), buf_arg(ld.gate_up_weight), buf_arg(sc.mlp_mid), i32_arg(ff_loc), i32_arg(h)])?
+      } else if t_n <= 16 {
+        g4_launch("op_geglu_decode_batched", ff_loc, [buf_arg(sc.norm), buf_arg(ld.gate_up_weight), buf_arg(sc.mlp_mid), i32_arg(t_n), i32_arg(ff_loc), i32_arg(h)], gy = ceil_div(t_n, 8))?
+      } else {
+        g4_linear(sc.norm, ld.gate_up_weight, sc.gate_up, t_n, 2 * ff_loc, h)?
+        g4_launch("op_geglu_prefill", ff_loc / 128, [buf_arg(sc.gate_up), buf_arg(sc.mlp_mid), i32_arg(t_n), i32_arg(ff_loc)], gy = t_n)?
+      }
+      g4_linear(sc.mlp_mid, ld.down_weight, sc.proj_out, t_n, h, ff_loc)?
+      tp_all_reduce_bf16(tp, sc.proj_out, t_n * h)?
+      g4_launch("op_g4_post_norm_res_scale", t_n, [buf_arg(sc.proj_out), buf_arg(sc.h1), buf_arg(ld.post_ff_norm), buf_arg(sc.h0), eps, f32_arg(ld.layer_scalar)])?
       if g4_contains(capture_layers, l) {
-        let row = g4_read_bf16_row(sc.h0, seq_len - 1, h)?
+        let row = g4_read_bf16_row(sc.h0, t_n - 1, h)?
         snaps = snaps ++ [LayerHiddenSnap { layer = l, hidden = row }]
       }
       l = l + 1
     }
 
-    g4_launch("op_g4_rmsnorm", seq_len, [buf_arg(sc.h0), buf_arg(w.final_norm), buf_arg(sc.norm), eps])?
-    let lm_dst = if tp.world_size > 1 { st.logits_loc } else { st.logits_full }
-    if state_lm_row {
-      g4_launch("op_g4_lm_head_softcap_state", v_loc / 4, [buf_arg(sc.norm), buf_arg(w.embed_shard), buf_arg(lm_dst), buf_arg(st.state_buf), i32_arg(v_loc), i32_arg(h)])?
-    } else {
-      g4_launch("op_g4_lm_head_softcap", v_loc / 4, [buf_arg(sc.norm), buf_arg(w.embed_shard), buf_arg(lm_dst), i32_arg(v_loc), i32_arg(h), i32_arg(seq_len - 1)])?
-    }
-    tp_all_gather_f32(tp, st.logits_loc, st.logits_full, v_loc)?
-    g4_launch("op_argmax_part", st.n_argmax_parts, [buf_arg(st.logits_full), buf_arg(st.part_vals), buf_arg(st.part_idxs), i32_arg(cfg.vocab_size)])?
-    g4_launch("op_argmax_final", 1, [buf_arg(st.part_vals), buf_arg(st.part_idxs), buf_arg(st.out_tok), i32_arg(st.n_argmax_parts)])?
-    Ok(snaps)
-  }
-
-  fn emit_decode_state(
-    _m: Gemma4Model,
-    cfg: Gemma4Config,
-    w: Gemma4Weights,
-    sc: Gemma4Scratch,
-    kv: KvCachePool,
-    st: DecodeState,
-    tp: TpContext
-  ) -> Result[Unit, ForeignError] !Gpu !io = {
-    let h = cfg.hidden_size
-    let hq = cfg.num_attention_heads / tp.world_size
-    let hkv_s = cfg.num_key_value_heads / tp.world_size
-    let hkv_f = cfg.num_global_key_value_heads / tp.world_size
-    let q_s = hq * cfg.head_dim
-    let qkv_s = q_s + 2 * hkv_s * cfg.head_dim
-    let q_f = hq * cfg.global_head_dim
-    let qk_f = q_f + hkv_f * cfg.global_head_dim
-    let ff_loc = cfg.intermediate_size / tp.world_size
-    let v_loc = cfg.vocab_size / tp.world_size
-    let tok_start = tp.rank * v_loc
-    let tok_end = tok_start + v_loc
-    let esc = f32_arg(math.sqrt(to_float(h)))
-    let eps = f32_arg(cfg.rms_norm_eps)
-
-    g4_launch("op_g4_embed_vp_state", 1, [buf_arg(w.embed_shard), buf_arg(st.state_buf), buf_arg(sc.h0), i32_arg(tok_start), i32_arg(tok_end), esc], gy = h / 128)?
-    tp_all_reduce_bf16(tp, sc.h0, h)?
-
-    var l = 0
-    while l < cfg.num_hidden_layers {
-      let ld = w.layers[l]
-      let kvb = kv.buffers[l]
-      g4_launch("op_g4_rmsnorm", 1, [buf_arg(sc.h0), buf_arg(ld.in_norm), buf_arg(sc.norm), eps])?
-      if ld.is_full {
-        g4_launch("op_decode_gemv_4row", qk_f / 4, [buf_arg(sc.norm), buf_arg(ld.qkv_weight), buf_arg(sc.qkv_lin), i32_arg(qk_f), i32_arg(h)])?
-        g4_launch("op_g4_rope_full_state", 1, [buf_arg(sc.qkv_lin), buf_arg(ld.qk_norm), buf_arg(sc.cos_sin_full), buf_arg(sc.q_rot), buf_arg(kvb), buf_arg(st.state_buf)], gy = hq + hkv_f)?
-        g4_launch("op_g4_attn_decode_d512_state", hq, [buf_arg(sc.q_rot), buf_arg(kvb), buf_arg(sc.attn_out), buf_arg(st.state_buf)])?
-        g4_launch("op_decode_gemv_4row", h / 4, [buf_arg(sc.attn_out), buf_arg(ld.o_weight), buf_arg(sc.proj_out), i32_arg(h), i32_arg(q_f)])?
+    if args.num_logits > 0 {
+      g4_launch("op_g4_rmsnorm", t_n, [buf_arg(sc.h0), buf_arg(w.final_norm), buf_arg(sc.norm), eps])?
+      let lm_dst = if tp.world_size > 1 { st.logits_loc } else { st.logits_full }
+      if args.num_logits == 1 {
+        if t_n == 1 && args.is_decode_only {
+          g4_launch("op_g4_lm_head_softcap", v_loc / 4, [buf_arg(sc.norm), buf_arg(w.embed_shard), buf_arg(lm_dst), i32_arg(v_loc), i32_arg(h), i32_arg(0)])?
+        } else {
+          g4_launch("op_g4_gather_rows", 1, [buf_arg(sc.norm), buf_arg(st.logits_indices), buf_arg(sc.lm_in), i32_arg(1)], gy = h / 128)?
+          g4_launch("op_g4_lm_head_softcap", v_loc / 4, [buf_arg(sc.lm_in), buf_arg(w.embed_shard), buf_arg(lm_dst), i32_arg(v_loc), i32_arg(h), i32_arg(0)])?
+        }
       } else {
-        g4_launch("op_decode_gemv_4row", qkv_s / 4, [buf_arg(sc.norm), buf_arg(ld.qkv_weight), buf_arg(sc.qkv_lin), i32_arg(qkv_s), i32_arg(h)])?
-        g4_launch("op_g4_rope_sliding_state", 1, [buf_arg(sc.qkv_lin), buf_arg(ld.qk_norm), buf_arg(sc.cos_sin_sliding), buf_arg(sc.q_rot), buf_arg(kvb), buf_arg(st.state_buf)], gy = hq + hkv_s)?
-        g4_launch("op_g4_attn_decode_d256_state", hq, [buf_arg(sc.q_rot), buf_arg(kvb), buf_arg(sc.attn_out), buf_arg(st.state_buf)])?
-        g4_launch("op_decode_gemv_4row", h / 4, [buf_arg(sc.attn_out), buf_arg(ld.o_weight), buf_arg(sc.proj_out), i32_arg(h), i32_arg(q_s)])?
+        let lm_src = if args.is_decode_only {
+          sc.norm
+        } else {
+          g4_launch("op_g4_gather_rows", args.num_logits, [buf_arg(sc.norm), buf_arg(st.logits_indices), buf_arg(sc.lm_in), i32_arg(args.num_logits)], gy = h / 128)?
+          sc.lm_in
+        }
+        g4_launch(
+          "op_g4_lm_head_softcap_batched",
+          v_loc,
+          [buf_arg(lm_src), buf_arg(w.embed_shard), buf_arg(lm_dst), i32_arg(args.num_logits), i32_arg(v_loc), i32_arg(h)],
+          gy = ceil_div(args.num_logits, 8)
+        )?
       }
-      tp_all_reduce_bf16(tp, sc.proj_out, h)?
-      g4_launch("op_g4_post_norm_res_scale", 1, [buf_arg(sc.proj_out), buf_arg(sc.h0), buf_arg(ld.post_attn_norm), buf_arg(sc.h1), eps, f32_arg(1.0)])?
-      g4_launch("op_g4_rmsnorm", 1, [buf_arg(sc.h1), buf_arg(ld.pre_ff_norm), buf_arg(sc.norm), eps])?
-      g4_launch("op_geglu_decode", ff_loc / 2, [buf_arg(sc.norm), buf_arg(ld.gate_up_weight), buf_arg(sc.mlp_mid), i32_arg(ff_loc), i32_arg(h)])?
-      g4_launch("op_decode_gemv_4row", h / 4, [buf_arg(sc.mlp_mid), buf_arg(ld.down_weight), buf_arg(sc.proj_out), i32_arg(h), i32_arg(ff_loc)])?
-      tp_all_reduce_bf16(tp, sc.proj_out, h)?
-      g4_launch("op_g4_post_norm_res_scale", 1, [buf_arg(sc.proj_out), buf_arg(sc.h1), buf_arg(ld.post_ff_norm), buf_arg(sc.h0), eps, f32_arg(ld.layer_scalar)])?
-      l = l + 1
+      tp_all_gather_f32(tp, st.logits_loc, st.logits_full, args.num_logits * v_loc)?
+      g4_launch("op_argmax_part", st.n_argmax_parts, [buf_arg(st.logits_full), buf_arg(st.part_vals), buf_arg(st.part_idxs), i32_arg(cfg.vocab_size)], gy = args.num_logits)?
+      g4_launch("op_argmax_final", 1, [buf_arg(st.part_vals), buf_arg(st.part_idxs), buf_arg(st.out_toks), i32_arg(st.n_argmax_parts)], gy = args.num_logits)?
     }
-
-    g4_launch("op_g4_rmsnorm", 1, [buf_arg(sc.h0), buf_arg(w.final_norm), buf_arg(sc.norm), eps])?
-    let lm_dst = if tp.world_size > 1 { st.logits_loc } else { st.logits_full }
-    g4_launch("op_g4_lm_head_softcap", v_loc / 4, [buf_arg(sc.norm), buf_arg(w.embed_shard), buf_arg(lm_dst), i32_arg(v_loc), i32_arg(h), i32_arg(0)])?
-    tp_all_gather_f32(tp, st.logits_loc, st.logits_full, v_loc)?
-    g4_launch("op_argmax_part", st.n_argmax_parts, [buf_arg(st.logits_full), buf_arg(st.part_vals), buf_arg(st.part_idxs), i32_arg(cfg.vocab_size)])?
-    g4_launch("op_argmax_final_state", 1, [buf_arg(st.part_vals), buf_arg(st.part_idxs), buf_arg(st.state_buf), buf_arg(st.gen_history), i32_arg(st.n_argmax_parts)])
+    Ok(snaps)
   }
 
   fn decode_min_nodes(_m: Gemma4Model, cfg: Gemma4Config, _tp_size: Int) -> Int =
@@ -614,7 +660,6 @@ fn g4_tp_body(
   max_new: Int,
   bench_steps: Int,
   dump_dir: String,
-  max_seq: Int,
   dev_name: String,
   arch: String,
   cubin_count: Int,
@@ -622,35 +667,50 @@ fn g4_tp_body(
   cache_hits: Int,
   cache_misses: Int
 ) -> Result[String, ForeignError] !Gpu !io = {
+  let page_size = DEFAULT_PAGE_SIZE
+  let num_pages = 64
+  let max_batched_tokens = 1024
+  let max_pos = 4096
   let t0 = io.with_clock_real(() => io.now())
   let w = load_weights(Gemma4Model, cfg, src, tp)?
   let t1 = io.with_clock_real(() => io.now())
   let upload_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0
-  let sc = alloc_scratch(Gemma4Model, cfg, tp, max_seq)?
-  let kv = alloc_kv_pool(kv_layouts(Gemma4Model, cfg, tp.world_size, max_seq))?
-  let st = alloc_decode_state(cfg.vocab_size, tp.world_size, max_seq)?
+  let sc = alloc_scratch(Gemma4Model, cfg, tp, max_batched_tokens, 4, max_pos)?
+  let kv = alloc_paged_kv_pool(kv_layouts(Gemma4Model, cfg, tp.world_size, page_size, num_pages))?
+  let st = alloc_batch_state(cfg.vocab_size, tp.world_size, max_batched_tokens = max_batched_tokens, max_seqs = 4, max_blocks_per_seq = 128)?
   let eos_ids = model_meta(Gemma4Model, cfg, "gemma-4-31B-it").eos_token_ids
+  let graphs = capture_lm_graph_set(Gemma4Model, cfg, w, sc, kv, st, tp, [1])?
+  let scfg = SchedulerConfig {
+    max_num_batched_tokens = max_batched_tokens,
+    max_num_seqs = 4,
+    block_size = page_size,
+    enable_prefix_cache = true,
+  }
+  let sched0 = match new_scheduler(scfg, num_pages) {
+    Ok(s) -> s
+    Err(e) -> return Err(fe_wrap("gemma4.sched", sched_err_text(e)))
+  }
   let cap_layers = if dump_dir != "" && tp.rank == 0 { [0, 5, 29, 59] } else { [] }
-
-  let pf = run_lm_prefill(Gemma4Model, cfg, w, sc, kv, st, tp, prompt_ids, cap_layers)?
+  let (sched1, rep_pf) = run_cb_batch(
+    Gemma4Model, cfg, w, sc, kv, st, tp, graphs, sched0,
+    [BatchReqInput { prompt_ids = prompt_ids, max_new_tokens = 1, eos_ids = [] }],
+    capture_layers = cap_layers
+  )?
   if dump_dir != "" && tp.rank == 0 {
     let _ = io.with_fs_real(() => io.mkdirs(dump_dir))
-    for snap in pf.snapshots {
+    for snap in rep_pf.snapshots {
       io.with_fs_real(() => io.write_bytes(dump_dir ++ "/layer_${snap.layer}.f32", bytes.pack_floats(snap.hidden, 4)))?
     }
     let lraw = gpu.copy_bytes_to_host(st.logits_full, 0, cfg.vocab_size * 4)?
     io.with_fs_real(() => io.write_bytes(dump_dir ++ "/logits.f32", lraw))?
   }
-
-  let cg = capture_lm_decode_graph(Gemma4Model, cfg, w, sc, kv, st, tp, pf.first_token, len(prompt_ids))?
-  let pf2 = run_lm_prefill(Gemma4Model, cfg, w, sc, kv, st, tp, prompt_ids, [])?
-  let gen_steps = if max_new > 1 { max_new - 1 } else { 0 }
-  let gen_m = if gen_steps > 0 {
-    replay_graph_streaming(st, cg, tp.stream, pf2.first_token, len(prompt_ids), gen_steps, eos_ids)?
-  } else {
-    replay_graph_streaming(st, cg, tp.stream, pf2.first_token, len(prompt_ids), 0, eos_ids)?
-  }
-  let gen_tokens = [pf2.first_token] ++ gen_m.tokens
+  let (_sched2, rep_gen) = run_cb_batch(
+    Gemma4Model, cfg, w, sc, kv, st, tp, graphs, sched1,
+    [BatchReqInput { prompt_ids = prompt_ids, max_new_tokens = max_new, eos_ids = eos_ids }]
+  )?
+  let gen_out = rep_gen.outcomes[0]
+  let dec_tok_s = if rep_gen.decode_host_ms > 0.0 { to_float(rep_gen.decode_gen_tokens) * 1000.0 / rep_gen.decode_host_ms } else { 0.0 }
+  let dec_gpu_tok_s = if rep_gen.decode_gpu_ms > 0.0 { to_float(rep_gen.decode_gen_tokens) * 1000.0 / rep_gen.decode_gpu_ms } else { 0.0 }
 
   var out: Map[String, Json] = map.empty()
   out = map.insert(out, "mode", JStr("gemma4-tp"))
@@ -666,40 +726,38 @@ fn g4_tp_body(
   out = map.insert(out, "kv_bytes_per_rank", JInt(kv.total_bytes))
   out = map.insert(out, "upload_ms", JNum(upload_ms))
   out = map.insert(out, "prompt_len", JInt(len(prompt_ids)))
-  out = map.insert(out, "prefill_first_token", JInt(pf2.first_token))
-  out = map.insert(out, "prefill_ms", JNum(pf2.prefill_ms))
-  out = map.insert(out, "prefill_gpu_ms", JNum(pf2.gpu_ms))
-  out = map.insert(out, "graph_node_count", JInt(cg.node_count))
-  out = map.insert(out, "graph_capture_ms", JNum(cg.capture_ms))
-  out = map.insert(out, "gen_tokens", g4_int_arr_json(gen_tokens))
-  out = map.insert(out, "gen_tok_s", JNum(gen_m.tok_s))
-  out = map.insert(out, "gen_gpu_tok_s", JNum(gen_m.gpu_tok_s))
+  out = map.insert(out, "prefill_ms", JNum(rep_pf.total_host_ms))
+  out = map.insert(out, "prefill_gpu_ms", JNum(rep_pf.total_gpu_ms))
+  out = map.insert(out, "graph_node_count", JInt(graphs.decode_graphs[0].node_count))
+  out = map.insert(out, "graph_capture_ms", JNum(graphs.decode_graphs[0].capture_ms))
+  out = map.insert(out, "gen_tokens", g4_int_arr_json(gen_out.generated_tokens))
+  out = map.insert(out, "gen_tok_s", JNum(dec_tok_s))
+  out = map.insert(out, "gen_gpu_tok_s", JNum(dec_gpu_tok_s))
+  out = map.insert(out, "prefix_hits", JInt(rep_gen.prefix_hits))
 
   if bench_steps > 0 {
-    let p128 = run_lm_prefill(Gemma4Model, cfg, w, sc, kv, st, tp, g4_synth_ids(128), [])?
-    let p512 = run_lm_prefill(Gemma4Model, cfg, w, sc, kv, st, tp, g4_synth_ids(512), [])?
-    let pf_s = run_lm_prefill(Gemma4Model, cfg, w, sc, kv, st, tp, g4_synth_ids(32), [])?
-    let bs_m = replay_graph_streaming(st, cg, tp.stream, pf_s.first_token, 32, bench_steps, [])?
-    let pf_b = run_lm_prefill(Gemma4Model, cfg, w, sc, kv, st, tp, g4_synth_ids(32), [])?
-    let bb_m = replay_graph_batched(st, cg, tp.stream, pf_b.first_token, 32, bench_steps)?
-    out = map.insert(out, "prefill_128_ms", JNum(p128.prefill_ms))
-    out = map.insert(out, "prefill_512_ms", JNum(p512.prefill_ms))
-    out = map.insert(out, "decode_stream_tok_s", JNum(bs_m.tok_s))
-    out = map.insert(out, "decode_batch_tok_s", JNum(bb_m.tok_s))
-    out = map.insert(out, "decode_batch_gpu_tok_s", JNum(bb_m.gpu_tok_s))
-    out = map.insert(out, "decode_batch_exact", JBool(bs_m.tokens == bb_m.tokens))
+    let sc_b = match new_scheduler(SchedulerConfig { ..scfg, enable_prefix_cache = false }, num_pages) {
+      Ok(s) -> s
+      Err(e) -> return Err(fe_wrap("gemma4.bench_sched", sched_err_text(e)))
+    }
+    let (sb1, r128) = run_cb_batch(Gemma4Model, cfg, w, sc, kv, st, tp, graphs, sc_b, [BatchReqInput { prompt_ids = g4_synth_ids(128), max_new_tokens = 1, eos_ids = [] }])?
+    let (sb2, r512) = run_cb_batch(Gemma4Model, cfg, w, sc, kv, st, tp, graphs, sb1, [BatchReqInput { prompt_ids = g4_synth_ids(512), max_new_tokens = 1, eos_ids = [] }])?
+    let (_sb3, rdec) = run_cb_batch(Gemma4Model, cfg, w, sc, kv, st, tp, graphs, sb2, [BatchReqInput { prompt_ids = g4_synth_ids(32), max_new_tokens = bench_steps + 1, eos_ids = [] }])?
+    let b_tok_s = if rdec.decode_host_ms > 0.0 { to_float(rdec.decode_gen_tokens) * 1000.0 / rdec.decode_host_ms } else { 0.0 }
+    out = map.insert(out, "prefill_128_ms", JNum(r128.total_host_ms))
+    out = map.insert(out, "prefill_512_ms", JNum(r512.total_host_ms))
+    out = map.insert(out, "decode_stream_tok_s", JNum(b_tok_s))
   }
 
-  destroy_captured_graph(cg)
-  free_decode_state(st)
+  destroy_graph_set(graphs)
+  free_batch_state(st)
   free_kv_pool(kv)
   free_scratch(Gemma4Model, sc)
   free_weights(Gemma4Model, w)
   Ok(render.render(JObj(out)))
 }
 
-## Run SPMD `TP=1/2/4` Gemma-4 inference and optional Prefill/Decode CUDA Graph
-## benchmark over the three-layer `models/gemma4` + `runtime/*` + `tileops/*` stack.
+## Run SPMD `TP=1/2/4` Gemma-4 inference over the unified Paged Continuous Batching stack.
 pub fn run_gemma4_tp(
   model_dir: String,
   cache_dir: String,
@@ -712,13 +770,15 @@ pub fn run_gemma4_tp(
   bench_steps: Int,
   dump_dir: String
 ) -> Result[String, String] !io = {
-  let max_seq = 1024
+  let page_size = DEFAULT_PAGE_SIZE
+  let max_batched_tokens = 1024
+  let max_pos = 4096
   let raw_cfg = match io.with_fs_real(() => io.read_file(model_dir ++ "/config.json")) {
     Ok(s) -> s
     Err(e) -> return Err("read config.json: " ++ e.message)
   }
   let cfg = parse_model_config(Gemma4Model, raw_cfg)?
-  validate_tp(Gemma4Model, cfg, world_size, max_seq)?
+  validate_tp(Gemma4Model, cfg, world_size, page_size, max_batched_tokens, max_pos)?
   if rank < 0 || rank >= world_size {
     return Err("rank ${rank} out of range [0, ${world_size})")
   }
@@ -732,7 +792,7 @@ pub fn run_gemma4_tp(
     Err(e) -> return Err("device_info_at(${rank}): " ++ e.message)
   }
   let arch = gpu.arch_name(dinfo)
-  let specs = op_specs(Gemma4Model, cfg, world_size, max_seq)?
+  let specs = op_specs(Gemma4Model, cfg, world_size, page_size, max_batched_tokens, max_pos)?
   let compiled = compile_catalog(specs, cache_dir ++ "/gemma4-tp${world_size}-r${rank}", arch, tileiras)?
   let cubin_n = len(map.entries(compiled.cubins))
 
@@ -741,7 +801,7 @@ pub fn run_gemma4_tp(
       let inner = gpu.with_stream(stream =>
           g4_tp_body(
             cfg, src, tp_single(stream), prompt_ids, max_new, bench_steps, dump_dir,
-            max_seq, dinfo.name, arch, cubin_n, compiled.max_local_size_bytes,
+            dinfo.name, arch, cubin_n, compiled.max_local_size_bytes,
             compiled.cache_hits, compiled.cache_misses
           )
       )?
@@ -760,7 +820,7 @@ pub fn run_gemma4_tp(
                 Ok(tp) ->
                   g4_tp_body(
                     cfg, src, tp, prompt_ids, max_new, bench_steps, dump_dir,
-                    max_seq, dinfo.name, arch, cubin_n, compiled.max_local_size_bytes,
+                    dinfo.name, arch, cubin_n, compiled.max_local_size_bytes,
                     compiled.cache_hits, compiled.cache_misses
                   )
                 Err(msg) -> Err(fe_wrap("gemma4.tp", msg))
@@ -776,16 +836,16 @@ pub fn run_gemma4_tp(
   }
 }
 
-test "models/gemma4 validates 60-layer TP=1/2/4 catalog and heterogeneous KV layouts without GPU" {
+test "models/gemma4 validates unified Paged CB 60-layer catalog and KV layouts without GPU" {
   let cfg = match parse_model_config(Gemma4Model, "{}") { Ok(c) -> c, Err(e) -> panic(e) }
   assert cfg.num_hidden_layers == 60 && cfg.vocab_size == 262144
-  assert match validate_tp(Gemma4Model, cfg, 1, 1024) { Ok(_) -> true, Err(_) -> false }
-  assert match validate_tp(Gemma4Model, cfg, 4, 1024) { Ok(_) -> true, Err(_) -> false }
-  assert match validate_tp(Gemma4Model, cfg, 8, 1024) { Err(_) -> true, Ok(_) -> false }
-  let ops = match op_specs(Gemma4Model, cfg, 4, 1024) { Ok(v) -> v, Err(e) -> panic(e) }
+  assert match validate_tp(Gemma4Model, cfg, 1, 32, 1024, 4096) { Ok(_) -> true, Err(_) -> false }
+  assert match validate_tp(Gemma4Model, cfg, 4, 32, 1024, 4096) { Ok(_) -> true, Err(_) -> false }
+  assert match validate_tp(Gemma4Model, cfg, 8, 32, 1024, 4096) { Err(_) -> true, Ok(_) -> false }
+  let ops = match op_specs(Gemma4Model, cfg, 4, 32, 1024, 4096) { Ok(v) -> v, Err(e) -> panic(e) }
   assert len(ops) == 21
-  let kvs = kv_layouts(Gemma4Model, cfg, 4, 1024)
-  assert len(kvs) == 60 && kvs[0].head_dim == 256 && kvs[5].head_dim == 512 && not kvs[5].k_eq_v
+  let kvs = kv_layouts(Gemma4Model, cfg, 4, 32, 64)
+  assert len(kvs) == 60 && kvs[0].head_dim == 256 && kvs[5].head_dim == 512 && kvs[5].page_size == 32 && not kvs[5].k_eq_v
   let meta = model_meta(Gemma4Model, cfg, "gemma-4-31B-it")
   assert meta.eos_token_ids == [1, 106] && decode_min_nodes(Gemma4Model, cfg, 4) == 605
 }
