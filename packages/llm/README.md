@@ -8,7 +8,9 @@ A pure Dawn LLM model frontend, paged KV-cache block-table manager, chat templat
 
 - `llm/config`: Fail-closed HuggingFace `config.json` parser and validator for `Qwen2ForCausalLM` (`qwen2`) and `LlamaForCausalLM` (`llama`, including Llama-3 frequency-scaled RoPE).
 - `llm/weights`: Safetensors weight contract validator and byte-budget planner (`WeightPlan`) supporting `BF16`, `F16`, and `F32` weights, QKV biases, and tied/untied LM heads.
-- `llm/kvcache`: Pure functional fixed-page physical KV-cache pool (`KvPool`) with logical sequence block tables, cross-page token append, copy-on-write prefix sharing (`fork_prefix`), and flat slot mapping aligned with N11 PagedAttention and N17 Paged KV-Cache Append.
+- `llm/kvcache`: Pure functional fixed-page physical KV-cache pool (`KvPool`) with logical sequence block tables, cross-page token append, copy-on-write prefix sharing (`fork_prefix`), prefix-cache refcount primitives, and flat slot mapping aligned with N11 PagedAttention and N17 Paged KV-Cache Append.
+- `llm/radix`: Block-aligned persistent Radix prefix tree (`RadixTree`) built over `KvPool` supporting full-block prefix matching, path pinning/unpinning, and deterministic bottom-up LRU eviction of unpinned leaves.
+- `llm/scheduler`: vLLM v1 style unified token-budget Continuous Batching and Chunked Prefill scheduler (`Scheduler`) combining running decode steps, chunked prefill slices, Radix prefix reuse, LRU eviction, deterministic tail preemption, and request abort with exact physical block conservation.
 - `llm/chat`: Character-exact Qwen2.5 ChatML and Llama-3 Instruct chat template formatters.
 - `llm/sample`: Deterministic `argmax`, repetition penalty, `temperature`, `top_k`, `top_p` nucleus sampling, and `xorshift64*` PRNG with strict rejection of empty or non-finite logits.
 - `llm/forward`: Streaming `BF16`/`F16`/`F32` weight loader and reference Qwen2/Llama-3 causal Transformer forward engine with non-power-of-two GQA, Half-Split RoPE, SwiGLU MLP, incremental KV-cache, and per-layer hidden state snapshots.

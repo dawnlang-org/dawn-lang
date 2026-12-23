@@ -472,3 +472,4 @@ GitHub URL——那套实现不在 main。
 - [Phase M4-d：纯 Dawn `std/net` TCP Rendezvous、2D HSDP 与 4 阶段 `1F1B` 流水线并行设计](m4d-pp-hsdp-design.md)
 - [Phase M4-e：全栈 3D 混合并行（`TP x PP x DP`）与 7.5B HSDP / FSDP2 扩展设计](m4e-3d-parallel-design.md)
 - [纯 Dawn 真实 31B 模型 `gemma-4-31B-it` 四卡 `TP=4` 推理设计](gemma4-real-tp4-design.md)
+- [`packages/llm` Phase M5 服务底座：块对齐 Radix 前缀缓存与统一 Token 预算连续批处理调度器设计](llm-m5-serving-design.md)
