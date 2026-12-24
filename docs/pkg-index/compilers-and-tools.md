@@ -8,3 +8,4 @@
 | [pkg-expr-design.md](../pkg-expr-design.md) | current | 纯 Dawn 零依赖沙箱化 CEL 风格表达式与规则求值引擎包 `packages/expr`（`expr/expr`）：Pratt 运算符优先级解析器、精确 1-based 行列号诊断、静态自由变量提取 `free_variables`、燃料与内存上限沙箱求值器、严格短路逻辑、只读 `let` 词法作用域、CEL 风格 `all`/`exists`/`filter`/`map` 推导宏与安全内置函数方法库，Native/JVM/ASan 全绿。 |
 | [pkg-git-design.md](../pkg-git-design.md) | current | `packages/git` 纯 Dawn 零外部依赖 Git 对象模型（SHA-1/松散对象/Tree/Commit/Tag）、`pkt-line` 线协议、`git-check-ref-format` 规则与 `.gitconfig` 解析设计。 |
 | [pkg-i18n-design.md](../pkg-i18n-design.md) | current | 纯 Dawn 零依赖国际化与本地化基础包 `packages/i18n`（`i18n/i18n`）：提供 BCP 47 语言标签解析规范化、RFC 4647 `Accept-Language` 权重协商、主流语系 CLDR 基数/序数复数规则、可预编译 ICU MessageFormat 递归模板（`plural`/`select`/`selectordinal`/`offset`/`#`/单引号转义与深度上限）、分级回退 `Catalog` 与定点整数货币格式化，Native/JVM/ASan 全绿。 |
+| [pkg-ical-design.md](../pkg-ical-design.md) | current | `packages/ical` 纯 Dawn 零外部依赖 RFC 5545 iCalendar（`.ics`）内容行折叠、组件模型与 `RRULE` 周期展开引擎设计。 |
