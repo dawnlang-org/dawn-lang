@@ -246,6 +246,10 @@ TOML
   "$cc_bin" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
     -I "$root/runtime/c" -c -o "$rt_obj" "$root/runtime/c/dawn_rt.c" ||
     fail "the C runtime does not compile"
+  rt_gpu_obj="$work/dawn_rt_gpu_cuda.o"
+  "$cc_bin" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
+    -I "$root/runtime/c" -c -o "$rt_gpu_obj" "$root/runtime/c/dawn_rt_gpu_cuda.c" ||
+    fail "the GPU C runtime does not compile"
   shared_runtime_ready=1
 }
 
@@ -336,7 +340,7 @@ TOML
   "$root/bin/dawn" __emitc --std "$1" "$proj" -o "$2.c" > "$2.emit" 2>&1 ||
     { cat "$2.emit" >&2; fail "native emit failed for $program against $1"; }
   "$cc_bin" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
-    -I "$root/runtime/c" -o "$2" "$2.c" "$rt_obj" -lm > "$2.cc" 2>&1 ||
+    -I "$root/runtime/c" -o "$2" "$2.c" "$rt_obj" "$rt_gpu_obj" -lm > "$2.cc" 2>&1 ||
     { cat "$2.cc" >&2; fail "native compile failed for $program against $1"; }
 }
 
