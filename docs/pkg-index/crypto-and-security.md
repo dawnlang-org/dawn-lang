@@ -12,3 +12,4 @@
 | [pkg-asn1-design.md](../pkg-asn1-design.md) | current | 纯 Dawn 零 C 严格 ASN.1 DER、RFC 7468 PEM 与 X.509 v3 证书包 `packages/asn1`（`asn1/asn1`，仅依赖 `sha2`）：严格按 X.690 DER 拒绝非规范 BER 歧义，支持多块 PEM 链、X.509 v3 DN/Validity/SAN/BasicConstraints/KeyUsage 解析，并串联 `sha2/ed25519` 实现 RFC 8410 Ed25519 自签发与密码学验签闭环（含真实 OpenSSL 3.6.4 Ed25519 证书跨实现验签通过），Native/JVM/ASan 全绿。 |
 | [pkg-ecdsa-design.md](../pkg-ecdsa-design.md) | current | `packages/ecdsa` 纯 Dawn 零 C NIST P-256 ECDSA / ECDH / RFC 6979 设计。 |
 | [pkg-rsa-design.md](../pkg-rsa-design.md) | current | `packages/rsa` 纯 Dawn 零 C RFC 8017 RSA（RS256/PS256/OAEP-SHA256）CIOS Montgomery CRT 模幂与严格 PKCS#1/SPKI DER 编解码设计。 |
+| [pkg-noise-design.md](../pkg-noise-design.md) | current | `packages/noise` 纯 Dawn 零 C Noise Protocol Framework Revision 34（`25519_ChaChaPoly_SHA256`、12 基础模式与 `IKpsk2`/`XXpsk3`）加密握手与安全传输设计。 |
