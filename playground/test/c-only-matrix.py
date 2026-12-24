@@ -52,7 +52,7 @@ def matrix_workers():
         cpus = len(os.sched_getaffinity(0))
     except (AttributeError, OSError):
         cpus = os.cpu_count() or 1
-    return max(1, min(cpus, 4))
+    return max(1, min(cpus, 8))
 
 
 _cmd_seq = itertools.count()
