@@ -17,6 +17,7 @@ import time
 from native_seed import contract as c, dependencies, inputs, lockchain, provenance, recipe, toolchain
 
 ENTRY = 'selfhost/src/nmain.dawn'
+DEV_CC_JOBS_CAP = 8
 OUTPUT_FIELDS = 'whole_sha256 info_sha256 units_sha256 elf_sha256'
 RECEIPT_FIELDS = ('schema kind source_commit source_tree source_sha256 lock_sha256 '
                   'compilation compilation_sha256 toolchain recipe_identity execution stages plan_sha256 dependencies')
@@ -114,7 +115,28 @@ def source_version(binary):
     return found[1].decode()
 
 
+def dev_jobs(env=None):
+    """Resolve C compilation concurrency for development builds.
+
+    Honors DAWN_CC_JOBS when set (strictly positive integer; fail-closed on
+    invalid values) and otherwise defaults to min(available_cpus, 8). Release
+    and qualification builds never consult this helper and stay pinned to 1.
+    """
+    mapping = os.environ if env is None else env
+    raw = mapping.get('DAWN_CC_JOBS')
+    if raw is not None and raw != '':
+        c.require(type(raw) is str and re.fullmatch(r'[1-9][0-9]*', raw) is not None,
+                  'cc-jobs', 'DAWN_CC_JOBS must be a positive integer')
+        return int(raw)
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cpus = os.cpu_count() or 1
+    return max(1, min(cpus, DEV_CC_JOBS_CAP))
+
+
 def run_stage(emitter, source, std, runtime, out, cc, jobs):
+    c.require(type(jobs) is int and jobs >= 1, 'cc-jobs', 'CC_JOBS must be a positive integer')
     out.mkdir()
     with tempfile.TemporaryDirectory(prefix='native-stage-', dir=out.parent) as work:
         env = {'PATH': str(Path(cc).parent) + ':/usr/bin:/bin', 'HOME': work, 'TMPDIR': work,
@@ -142,7 +164,11 @@ def plan(binary, source):
 def build(repo, lock_path, seed, seed_tree, out, cc, jobs=1, final_stage='B', release=False, live=False, development_cc=False,
           qualification_only=False):
     repo, out, seed = Path(repo).absolute(), c.safe_destination(out), Path(seed).absolute()
-    c.require(final_stage in ('B', 'C') and jobs == 1, 'stage-pairing', 'B or C and CC_JOBS=1 required')
+    c.require(final_stage in ('B', 'C'), 'stage-pairing', 'B or C required')
+    if release:
+        c.require(type(jobs) is int and jobs == 1, 'stage-pairing', 'release builds require CC_JOBS=1')
+    else:
+        c.require(type(jobs) is int and jobs >= 1, 'cc-jobs', 'development CC_JOBS must be a positive integer')
     c.require(not out.exists(), 'destination', 'native builder requires a new output directory')
     if release:
         c.require(not live and not development_cc, 'release-source', 'release requires committed inputs and pinned CC')

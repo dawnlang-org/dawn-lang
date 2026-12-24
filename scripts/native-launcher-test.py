@@ -315,6 +315,7 @@ int main(int n, char **v) {
     lock_path.write_bytes(c.canonical(lock))
     tc = test_support.compiler_record()
     calls, fail = fixture / 'calls', fixture / 'fail'
+    recorded_jobs = []
     context = multiprocessing.get_context('fork')
     partial_ready, release_partial = context.Event(), context.Event()
     callers_ready = None
@@ -328,6 +329,7 @@ int main(int n, char **v) {
                       key + '-pairing', 'fixture pair differs')
 
     def build(repo, locked, seed, seed_tree, out, cc, **kwargs):
+        recorded_jobs.append(kwargs.get('jobs'))
         if callers_ready is not None:
             callers_ready.wait(20)
         with calls.open('a') as log:
@@ -387,6 +389,7 @@ int main(int n, char **v) {
         first = get()
         directory = Path(first['receipt']).parent
         assert first['stamp'].startswith('native-v1:development:override:')
+        assert recorded_jobs[-1] == builder.dev_jobs({}), f'unexpected default dev jobs: {recorded_jobs[-1]}'
         assert get() == first and calls.read_text() == 'build\n', 'hot launch compiled'
         print('OK cold B and verified hot hit use one native generation')
         original_tc = copy.deepcopy(tc)
@@ -457,6 +460,25 @@ int main(int n, char **v) {
         target.write_bytes(files['selfhost/src/nmain.dawn'][1])
         assert get() == first
         print('OK failed build leaves old bytes without falling back')
+        # DAWN_CC_JOBS controls development concurrency without altering the
+        # generation identity; malformed values fail closed before staging.
+        target_jobs = source / 'selfhost/src/nmain.dawn'
+        saved_jobs_src = target_jobs.read_bytes()
+        target_jobs.write_bytes(saved_jobs_src + b'jobs-override\n')
+        before_staging = set((repo / 'build/native-toolchain').glob('.staging-*'))
+        with patch.dict(os.environ, {'DAWN_CC_JOBS': '0'}):
+            refused(get, 'cc-jobs')
+        assert set((repo / 'build/native-toolchain').glob('.staging-*')) == before_staging, \
+            'invalid DAWN_CC_JOBS created a staging directory'
+        with patch.dict(os.environ, {'DAWN_CC_JOBS': '1'}):
+            gen_j1 = get()
+        assert recorded_jobs[-1] == 1, f'DAWN_CC_JOBS=1 not forwarded: {recorded_jobs[-1]}'
+        with patch.dict(os.environ, {'DAWN_CC_JOBS': '4'}):
+            gen_j4 = get()
+        assert gen_j4 == gen_j1, 'DAWN_CC_JOBS changed the generation identity'
+        target_jobs.write_bytes(saved_jobs_src)
+        assert get() == first
+        print('OK DAWN_CC_JOBS controls development concurrency without altering generation identity')
         for path in ('committed.json', 'generation.json', 'chain-receipt.json', 'B/dawnc', 'A/info.c'):
             target = directory / path
             before = target.read_bytes()

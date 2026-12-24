@@ -208,11 +208,12 @@ def generation(repo, fetch, cache=None):
             directory = c.safe_destination(generations / key)
             cold = not directory.exists()
         if cold:
+            jobs = builder.dev_jobs()
             staging = Path(tempfile.mkdtemp(prefix='.staging-', dir=cache))
             output = staging / 'generation'
             # Preserve a failed staging tree for diagnosis; never consult it
             # when choosing a subsequent generation.
-            chain = builder.build(repo, lock_path, seed, pair, output, cc, jobs=1,
+            chain = builder.build(repo, lock_path, seed, pair, output, cc, jobs=jobs,
                                   live=True, development_cc=development_cc)
             c.require(select(repo, fetch)[-1] == frame, 'generation-inputs', 'seed controls changed during build')
             c.require(snapshot(repo, lock, frame, cc, development_cc)[0] == expected,
