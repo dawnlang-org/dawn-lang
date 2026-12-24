@@ -5,3 +5,4 @@
 | 文档 | 生命周期 | 说明 |
 |---|---|---|
 | [pkg-math-design.md](../pkg-math-design.md) | current | 纯 Dawn 零依赖任意精度数学包 `packages/math`（`math/math`）：采用基数 $2^{30}$ 无符号小端 limb 布局（零 UBSan 有符号溢出、Native/JVM/WASI 逐位一致），提供 `BigInt`（十进制与十六进制编解码、大端字节互转、Knuth Algorithm D 除余、有界幂、位移、`gcd`/`lcm`/`ext_gcd`、256/512 位 `mod_pow`/`mod_inv` 与 12 基确定性 Miller-Rabin 素性检验）、自动约分正分母有理数 `BigRat` 与精确十进制定点数 `Decimal`（科学计数法解析与 `RoundHalfUp`/`RoundHalfEven`/`RoundTrunc` 舍入，保证 `0.1 + 0.2 == 0.3`），Native/JVM/ASan 全绿。 |
+| [pkg-stats-design.md](../pkg-stats-design.md) | current | 纯 Dawn 零依赖数值统计、稠密矩阵、FFT 与确定性 PRNG 基础包 `packages/stats`（`stats/stats`）：提供 Welford 单遍稳定统计、R-7 分位数、Pearson/Spearman 相关与 OLS/多项式拟合、部分主元 LU / Cholesky 矩阵分解、迭代 Radix-2 FFT/IFFT 与频谱分析、零 UBSan 分肢无符号 `SplitMix64 + Xoshiro256**` 采样器与正态/泊松解析分布，Native/JVM/ASan 全绿。 |
