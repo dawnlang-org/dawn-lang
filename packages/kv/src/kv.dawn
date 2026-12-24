@@ -1,0 +1,1042 @@
+# Pure-Dawn crash-safe WAL embedded key-value store (`kv/kv`).
+#
+# Why this module exists and key design choices:
+# 1. Applications and tools often need a crash-safe persistent KV store that
+#    runs identically on Native and JVM with zero C FFI or SQLite dependency.
+#    Building on `!Fs` and `inflate/crc32` gives a clean, testable Bitcask/WAL
+#    engine that works under both `io.with_fs_real` and `memfs.with_fs`.
+# 2. Every WAL record is protected by a single IEEE CRC-32 over
+#    `[op: u8][payload_len: u32 LE][payload]`. `Batch` (op=3) packs all
+#    `BatchPut`/`BatchDelete` operations into one CRC-32 frame so a power loss
+#    is strictly all-or-nothing with zero partial-batch leakage.
+# 3. Crash recovery is intentionally asymmetric: torn or CRC-corrupted records
+#    at the tail of the WAL are safely truncated (via atomic temp-file rename)
+#    and reported in `KvStats.recovered_truncated_bytes`, whereas bad headers,
+#    oversized payloads, or corrupted mid-file records fail closed so committed
+#    later data is never silently dropped.
+# 4. `kv_compact` rewrites only live keys in deterministic unsigned-byte order
+#    to a sibling temporary file, verifies exact readback, and atomically swaps
+#    it into place with `io.rename`, reclaiming all dead and overwritten space.
+
+use inflate/crc32
+use std/bytes
+use std/bytes.{Buf}
+use std/io
+use std/io.{Fs, with_fs_real}
+use std/list
+use std/map
+
+# ---- public constants and types ----
+
+## Binary WAL format version supported by this package.
+pub const WAL_FORMAT_VERSION: Int = 1
+
+## Maximum single-record payload length accepted by the WAL decoder (64 MiB).
+pub const MAX_RECORD_PAYLOAD_BYTES: Int = 67108864
+
+## Structured error returned by `kv` file I/O, validation, and recovery paths.
+pub type KvError = {
+  kind: String,
+  offset: Int,
+  message: String,
+} derive Show
+
+## Live storage and recovery counters reported by `kv_stats`.
+pub type KvStats = {
+  live_keys: Int,
+  log_bytes: Int,
+  dead_records: Int,
+  recovered_truncated_bytes: Int,
+} derive Show
+
+## Single mutation inside an atomic `kv_write_batch` frame.
+pub type BatchOp =
+  | BatchPut(key: Bytes, value: Bytes)
+  | BatchDelete(key: Bytes)
+derive Show
+
+type KvStoreRep = {
+  path: String,
+  entries: Map[Bytes, Bytes],
+  log_bytes: Int,
+  dead_records: Int,
+  recovered_truncated_bytes: Int,
+}
+
+## Opaque handle to an open WAL-backed key-value store.
+pub opaque type KvStore = KvStoreRep
+
+# ---- internal constants and binary encoding helpers ----
+
+const OP_PUT: Int = 1
+const OP_DELETE: Int = 2
+const OP_BATCH: Int = 3
+const HEADER_LEN: Int = 5
+const FRAME_HEADER_LEN: Int = 9
+const MASK32: Int = 0xFFFFFFFF
+
+fn make_err(kind: String, offset: Int, message: String) -> KvError =
+  KvError { kind = kind, offset = offset, message = message }
+
+fn io_err(op: String, fe: ForeignError) -> KvError =
+  make_err("io_error", 0, "${op}: ${fe.kind}: ${fe.message}")
+
+fn read_u32_le(b: Bytes, pos: Int) -> Int =
+  bytes.at(b, pos) | (bytes.at(b, pos + 1) << 8) |
+  (bytes.at(b, pos + 2) << 16) | (bytes.at(b, pos + 3) << 24)
+
+fn put_u32_le(buf: Buf, v: Int) -> Buf = {
+  let b1 = bytes.put(buf, v & 0xFF)
+  let b2 = bytes.put(b1, (v >>> 8) & 0xFF)
+  let b3 = bytes.put(b2, (v >>> 16) & 0xFF)
+  bytes.put(b3, (v >>> 24) & 0xFF)
+}
+
+fn wal_header_bytes() -> Bytes = {
+  var b = bytes.buf()
+  b = bytes.put(b, 0x44)
+  b = bytes.put(b, 0x57)
+  b = bytes.put(b, 0x4E)
+  b = bytes.put(b, 0x4B)
+  b = bytes.put(b, WAL_FORMAT_VERSION)
+  bytes.freeze(b)
+}
+
+fn check_wal_header(raw: Bytes) -> Result[Unit, KvError] = {
+  let n = len(raw)
+  if n < HEADER_LEN {
+    Err(make_err("corrupt_header", 0, "WAL file is shorter than 5-byte header"))
+  } else if bytes.at(raw, 0) != 0x44 || bytes.at(raw, 1) != 0x57 ||
+    bytes.at(raw, 2) != 0x4E || bytes.at(raw, 3) != 0x4B {
+    Err(make_err("corrupt_header", 0, "invalid WAL magic bytes (expected DWNK)"))
+  } else if bytes.at(raw, 4) != WAL_FORMAT_VERSION {
+    Err(
+      make_err(
+        "unsupported_version",
+        4,
+        "unsupported WAL format version ${bytes.at(raw, 4)}",
+      ),
+    )
+  } else {
+    Ok(())
+  }
+}
+
+fn encode_frame(op: Int, payload: Bytes) -> Result[Bytes, KvError] = {
+  let plen = len(payload)
+  if plen > MAX_RECORD_PAYLOAD_BYTES {
+    Err(
+      make_err(
+        "record_too_large",
+        0,
+        "record payload length ${plen} exceeds MAX_RECORD_PAYLOAD_BYTES",
+      ),
+    )
+  } else {
+    var body = bytes.buf()
+    body = bytes.put(body, op & 0xFF)
+    body = put_u32_le(body, plen)
+    body = bytes.put_bytes(body, payload)
+    let body_bytes = bytes.freeze(body)
+    let sum = crc32.sum(body_bytes) & MASK32
+    var frame = bytes.buf()
+    frame = put_u32_le(frame, sum)
+    frame = bytes.put_bytes(frame, body_bytes)
+    Ok(bytes.freeze(frame))
+  }
+}
+
+fn encode_put_payload(key: Bytes, val: Bytes) -> Bytes = {
+  var b = bytes.buf()
+  b = put_u32_le(b, len(key))
+  b = put_u32_le(b, len(val))
+  b = bytes.put_bytes(b, key)
+  b = bytes.put_bytes(b, val)
+  bytes.freeze(b)
+}
+
+fn encode_delete_payload(key: Bytes) -> Bytes = {
+  var b = bytes.buf()
+  b = put_u32_le(b, len(key))
+  b = bytes.put_bytes(b, key)
+  bytes.freeze(b)
+}
+
+fn encode_batch_payload(ops: List[BatchOp]) -> Bytes = {
+  var b = bytes.buf()
+  b = put_u32_le(b, len(ops))
+  for op in ops {
+    match op {
+      BatchPut(k, v) -> {
+        b = bytes.put(b, OP_PUT)
+        b = put_u32_le(b, len(k))
+        b = put_u32_le(b, len(v))
+        b = bytes.put_bytes(b, k)
+        b = bytes.put_bytes(b, v)
+      }
+      BatchDelete(k) -> {
+        b = bytes.put(b, OP_DELETE)
+        b = put_u32_le(b, len(k))
+        b = bytes.put_bytes(b, k)
+      }
+    }
+  }
+  bytes.freeze(b)
+}
+
+# ---- deterministic unsigned-byte ordering helpers ----
+
+fn compare_bytes(a: Bytes, b: Bytes) -> Int = {
+  let na = len(a)
+  let nb = len(b)
+  let lim = if na < nb { na } else { nb }
+  var i = 0
+  var diff = 0
+  while i < lim && diff == 0 {
+    let ba = bytes.at(a, i)
+    let bb = bytes.at(b, i)
+    if ba < bb {
+      diff = -1
+    } else if ba > bb {
+      diff = 1
+    }
+    i = i + 1
+  }
+  if diff != 0 {
+    diff
+  } else if na < nb {
+    -1
+  } else if na > nb {
+    1
+  } else {
+    0
+  }
+}
+
+fn has_prefix_bytes(key: Bytes, prefix: Bytes) -> Bool = {
+  let np = len(prefix)
+  if len(key) < np {
+    false
+  } else {
+    var i = 0
+    var ok = true
+    while i < np && ok {
+      if bytes.at(key, i) != bytes.at(prefix, i) {
+        ok = false
+      }
+      i = i + 1
+    }
+    ok
+  }
+}
+
+# ---- in-memory index mutation & WAL replay ----
+
+type ReplayState = {
+  entries: Map[Bytes, Bytes],
+  dead_records: Int,
+}
+
+fn apply_put(st: ReplayState, key: Bytes, val: Bytes) -> ReplayState = {
+  let added_dead = if map.has(st.entries, key) { 1 } else { 0 }
+  ReplayState {
+    entries = map.insert(st.entries, key, val),
+    dead_records = st.dead_records + added_dead,
+  }
+}
+
+fn apply_delete(st: ReplayState, key: Bytes) -> ReplayState = {
+  let added_dead = if map.has(st.entries, key) { 2 } else { 1 }
+  ReplayState {
+    entries = map.remove(st.entries, key),
+    dead_records = st.dead_records + added_dead,
+  }
+}
+
+fn apply_verified_record(
+  st: ReplayState,
+  raw: Bytes,
+  frame_pos: Int,
+  op: Int,
+  payload_start: Int,
+  payload_end: Int,
+) -> Result[ReplayState, KvError] =
+  if op == OP_PUT {
+    if payload_start + 8 > payload_end {
+      Err(make_err("corrupt_record", frame_pos, "Put payload shorter than key/val lengths"))
+    } else {
+      let klen = read_u32_le(raw, payload_start)
+      let vlen = read_u32_le(raw, payload_start + 4)
+      let data_start = payload_start + 8
+      if klen > payload_end - data_start || vlen > (payload_end - data_start) - klen {
+        Err(make_err("corrupt_record", frame_pos, "Put payload length mismatch"))
+      } else if data_start + klen + vlen != payload_end {
+        Err(make_err("corrupt_record", frame_pos, "trailing bytes inside Put record"))
+      } else {
+        let k = bytes.slice(raw, data_start, data_start + klen)
+        let v = bytes.slice(raw, data_start + klen, data_start + klen + vlen)
+        Ok(apply_put(st, k, v))
+      }
+    }
+  } else if op == OP_DELETE {
+    if payload_start + 4 > payload_end {
+      Err(make_err("corrupt_record", frame_pos, "Delete payload shorter than key length"))
+    } else {
+      let klen = read_u32_le(raw, payload_start)
+      let data_start = payload_start + 4
+      if klen != payload_end - data_start {
+        Err(make_err("corrupt_record", frame_pos, "Delete payload length mismatch"))
+      } else {
+        let k = bytes.slice(raw, data_start, payload_end)
+        Ok(apply_delete(st, k))
+      }
+    }
+  } else if op == OP_BATCH {
+    if payload_start + 4 > payload_end {
+      Err(make_err("corrupt_record", frame_pos, "Batch payload shorter than op count"))
+    } else {
+      let count = read_u32_le(raw, payload_start)
+      var p = payload_start + 4
+      var cur = st
+      var i = 0
+      var err_opt: Option[KvError] = None
+      while i < count && err_opt == None {
+        if p >= payload_end {
+          err_opt = Some(make_err("corrupt_record", frame_pos, "truncated Batch sub-op"))
+        } else {
+          let sub_op = bytes.at(raw, p)
+          p = p + 1
+          if sub_op == OP_PUT {
+            if p + 8 > payload_end {
+              err_opt = Some(make_err("corrupt_record", frame_pos, "truncated BatchPut lengths"))
+            } else {
+              let klen = read_u32_le(raw, p)
+              let vlen = read_u32_le(raw, p + 4)
+              p = p + 8
+              if klen > payload_end - p || vlen > (payload_end - p) - klen {
+                err_opt = Some(make_err("corrupt_record", frame_pos, "truncated BatchPut bytes"))
+              } else {
+                let k = bytes.slice(raw, p, p + klen)
+                let v = bytes.slice(raw, p + klen, p + klen + vlen)
+                p = p + klen + vlen
+                cur = apply_put(cur, k, v)
+              }
+            }
+          } else if sub_op == OP_DELETE {
+            if p + 4 > payload_end {
+              err_opt = Some(make_err("corrupt_record", frame_pos, "truncated BatchDelete length"))
+            } else {
+              let klen = read_u32_le(raw, p)
+              p = p + 4
+              if klen > payload_end - p {
+                err_opt = Some(make_err("corrupt_record", frame_pos, "truncated BatchDelete key"))
+              } else {
+                let k = bytes.slice(raw, p, p + klen)
+                p = p + klen
+                cur = apply_delete(cur, k)
+              }
+            }
+          } else {
+            err_opt = Some(make_err("corrupt_record", frame_pos, "unknown Batch sub-op ${sub_op}"))
+          }
+        }
+        i = i + 1
+      }
+      match err_opt {
+        Some(e) -> Err(e)
+        None -> {
+          if p != payload_end {
+            Err(make_err("corrupt_record", frame_pos, "trailing bytes inside Batch record"))
+          } else {
+            Ok(cur)
+          }
+        }
+      }
+    }
+  } else {
+    Err(make_err("corrupt_record", frame_pos, "unknown WAL record opcode ${op}"))
+  }
+
+fn atomic_replace_bytes(
+  target_path: String,
+  tmp_path: String,
+  content: Bytes,
+) -> Result[Unit, KvError] !Fs =
+  match io.write_bytes(tmp_path, content) {
+    Err(fe) -> Err(io_err("write_temp", fe))
+    Ok(_) -> {
+      match io.read_bytes(tmp_path) {
+        Err(fe) -> {
+          let _ = io.delete(tmp_path)
+          Err(io_err("verify_temp", fe))
+        }
+        Ok(readback) -> {
+          if readback != content {
+            let _ = io.delete(tmp_path)
+            Err(make_err("io_error", 0, "temporary file readback verification failed"))
+          } else {
+            match io.rename(tmp_path, target_path) {
+              Err(fe) -> {
+                let _ = io.delete(tmp_path)
+                Err(io_err("rename_temp", fe))
+              }
+              Ok(_) -> Ok(())
+            }
+          }
+        }
+      }
+    }
+  }
+
+# ---- public KV API ----
+
+## Opens an existing WAL-backed store at `path`, or creates a new empty WAL
+## file if `path` does not exist. Replays all intact frames, automatically
+## truncating torn or CRC-damaged tail bytes (recorded in
+## `KvStats.recovered_truncated_bytes`), and fails closed on header corruption,
+## oversized records, or mid-file corruption.
+pub fn kv_open(path: String) -> Result[KvStore, KvError] !Fs =
+  if path == "" {
+    Err(make_err("invalid_path", 0, "store path must not be empty"))
+  } else if not io.exists(path) {
+    let hdr = wal_header_bytes()
+    match io.write_bytes(path, hdr) {
+      Err(fe) -> Err(io_err("create_wal", fe))
+      Ok(_) ->
+        Ok(
+          KvStoreRep {
+            path = path,
+            entries = map.empty(),
+            log_bytes = len(hdr),
+            dead_records = 0,
+            recovered_truncated_bytes = 0,
+          },
+        )
+    }
+  } else {
+    match io.read_bytes(path) {
+      Err(fe) -> Err(io_err("read_wal", fe))
+      Ok(raw) -> {
+        match check_wal_header(raw) {
+          Err(e) -> Err(e)
+          Ok(_) -> {
+            let n = len(raw)
+            var pos = HEADER_LEN
+            var st = ReplayState { entries = map.empty(), dead_records = 0 }
+            var recovered = 0
+            var err_opt: Option[KvError] = None
+            var stop = false
+
+            while pos < n && not stop {
+              if pos + FRAME_HEADER_LEN > n {
+                # Torn header at EOF: truncate back to last valid frame boundary.
+                recovered = n - pos
+                stop = true
+              } else {
+                let stored_crc = read_u32_le(raw, pos)
+                let op = bytes.at(raw, pos + 4)
+                let plen = read_u32_le(raw, pos + 5)
+                if plen > MAX_RECORD_PAYLOAD_BYTES {
+                  err_opt = Some(
+                    make_err(
+                      "record_too_large",
+                      pos,
+                      "WAL record payload length ${plen} exceeds limit",
+                    ),
+                  )
+                  stop = true
+                } else {
+                  let payload_start = pos + FRAME_HEADER_LEN
+                  let frame_end = payload_start + plen
+                  if frame_end > n {
+                    # Torn payload at EOF: truncate incomplete trailing record.
+                    recovered = n - pos
+                    stop = true
+                  } else {
+                    let body_slice = bytes.slice(raw, pos + 4, frame_end)
+                    let actual_crc = crc32.sum(body_slice) & MASK32
+                    if actual_crc != stored_crc {
+                      if frame_end == n {
+                        # Corrupted tail frame at EOF: treat as torn write and recover.
+                        recovered = n - pos
+                        stop = true
+                      } else {
+                        # Mid-file corruption with subsequent bytes: fail closed.
+                        err_opt = Some(
+                          make_err(
+                            "corrupt_record",
+                            pos,
+                            "CRC-32 mismatch in mid-file WAL record",
+                          ),
+                        )
+                        stop = true
+                      }
+                    } else {
+                      match apply_verified_record(st, raw, pos, op, payload_start, frame_end) {
+                        Err(e) -> {
+                          err_opt = Some(e)
+                          stop = true
+                        }
+                        Ok(next_st) -> {
+                          st = next_st
+                          pos = frame_end
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
+            match err_opt {
+              Some(e) -> Err(e)
+              None -> {
+                if recovered > 0 {
+                  let clean = bytes.slice(raw, 0, pos)
+                  let tmp_path = path ++ ".recover.tmp"
+                  match atomic_replace_bytes(path, tmp_path, clean) {
+                    Err(e) -> Err(e)
+                    Ok(_) ->
+                      Ok(
+                        KvStoreRep {
+                          path = path,
+                          entries = st.entries,
+                          log_bytes = pos,
+                          dead_records = st.dead_records,
+                          recovered_truncated_bytes = recovered,
+                        },
+                      )
+                  }
+                } else {
+                  Ok(
+                    KvStoreRep {
+                      path = path,
+                      entries = st.entries,
+                      log_bytes = pos,
+                      dead_records = st.dead_records,
+                      recovered_truncated_bytes = 0,
+                    },
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+## Looks up `key` in `store`, returning `Some(value)` if present or `None`.
+pub fn kv_get(store: KvStore, key: Bytes) -> Option[Bytes] = {
+  let r: KvStoreRep = store
+  map.get(r.entries, key)
+}
+
+## Looks up UTF-8 `key` in `store`, decoding the stored value as UTF-8.
+pub fn kv_get_str(store: KvStore, key: String) -> Option[String] = {
+  let r: KvStoreRep = store
+  match map.get(r.entries, bytes.utf8(key)) {
+    Some(v) -> Some(bytes.decode_utf8_lossy(v))
+    None -> None
+  }
+}
+
+## Returns `true` if `key` currently exists in `store`.
+pub fn kv_contains(store: KvStore, key: Bytes) -> Bool = {
+  let r: KvStoreRep = store
+  map.has(r.entries, key)
+}
+
+## Returns the number of live keys currently in `store`.
+pub fn kv_len(store: KvStore) -> Int = {
+  let r: KvStoreRep = store
+  len(map.keys(r.entries))
+}
+
+## Returns current storage, dead-record, and recovery statistics for `store`.
+pub fn kv_stats(store: KvStore) -> KvStats = {
+  let r: KvStoreRep = store
+  KvStats {
+    live_keys = len(map.keys(r.entries)),
+    log_bytes = r.log_bytes,
+    dead_records = r.dead_records,
+    recovered_truncated_bytes = r.recovered_truncated_bytes,
+  }
+}
+
+## Appends a CRC-32 framed `Put` record for `(key, val)` to the WAL and returns
+## the updated store.
+pub fn kv_put(store: KvStore, key: Bytes, val: Bytes) -> Result[KvStore, KvError] !Fs = {
+  let r: KvStoreRep = store
+  match encode_frame(OP_PUT, encode_put_payload(key, val)) {
+    Err(e) -> Err(e)
+    Ok(frame) -> {
+      match io.append_bytes(r.path, frame) {
+        Err(fe) -> Err(io_err("append_put", fe))
+        Ok(_) -> {
+          let next_st = apply_put(
+            ReplayState { entries = r.entries, dead_records = r.dead_records },
+            key,
+            val,
+          )
+          Ok(
+            KvStoreRep {
+              path = r.path,
+              entries = next_st.entries,
+              log_bytes = r.log_bytes + len(frame),
+              dead_records = next_st.dead_records,
+              recovered_truncated_bytes = r.recovered_truncated_bytes,
+            },
+          )
+        }
+      }
+    }
+  }
+}
+
+## UTF-8 convenience wrapper around `kv_put`.
+pub fn kv_put_str(store: KvStore, key: String, val: String) -> Result[KvStore, KvError] !Fs =
+  kv_put(store, bytes.utf8(key), bytes.utf8(val))
+
+## Appends a CRC-32 framed `Delete` tombstone for `key` to the WAL and returns
+## the updated store.
+pub fn kv_delete(store: KvStore, key: Bytes) -> Result[KvStore, KvError] !Fs = {
+  let r: KvStoreRep = store
+  match encode_frame(OP_DELETE, encode_delete_payload(key)) {
+    Err(e) -> Err(e)
+    Ok(frame) -> {
+      match io.append_bytes(r.path, frame) {
+        Err(fe) -> Err(io_err("append_delete", fe))
+        Ok(_) -> {
+          let next_st = apply_delete(
+            ReplayState { entries = r.entries, dead_records = r.dead_records },
+            key,
+          )
+          Ok(
+            KvStoreRep {
+              path = r.path,
+              entries = next_st.entries,
+              log_bytes = r.log_bytes + len(frame),
+              dead_records = next_st.dead_records,
+              recovered_truncated_bytes = r.recovered_truncated_bytes,
+            },
+          )
+        }
+      }
+    }
+  }
+}
+
+## UTF-8 convenience wrapper around `kv_delete`.
+pub fn kv_delete_str(store: KvStore, key: String) -> Result[KvStore, KvError] !Fs =
+  kv_delete(store, bytes.utf8(key))
+
+## Atomically appends all `ops` in a single CRC-32 protected `Batch` WAL frame
+## and updates the in-memory index. An empty `ops` list is a zero-write no-op.
+pub fn kv_write_batch(store: KvStore, ops: List[BatchOp]) -> Result[KvStore, KvError] !Fs = {
+  let r: KvStoreRep = store
+  if len(ops) == 0 {
+    Ok(store)
+  } else {
+    match encode_frame(OP_BATCH, encode_batch_payload(ops)) {
+      Err(e) -> Err(e)
+      Ok(frame) -> {
+        match io.append_bytes(r.path, frame) {
+          Err(fe) -> Err(io_err("append_batch", fe))
+          Ok(_) -> {
+            var cur = ReplayState {
+              entries = r.entries,
+              dead_records = r.dead_records,
+            }
+            for op in ops {
+              match op {
+                BatchPut(k, v) -> { cur = apply_put(cur, k, v) }
+                BatchDelete(k) -> { cur = apply_delete(cur, k) }
+              }
+            }
+            Ok(
+              KvStoreRep {
+                path = r.path,
+                entries = cur.entries,
+                log_bytes = r.log_bytes + len(frame),
+                dead_records = cur.dead_records,
+                recovered_truncated_bytes = r.recovered_truncated_bytes,
+              },
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+## Returns all live keys in deterministic unsigned-byte lexicographic order.
+pub fn kv_keys_sorted(store: KvStore) -> List[Bytes] = {
+  let r: KvStoreRep = store
+  sort_by(map.keys(r.entries), (a, b) => compare_bytes(a, b))
+}
+
+## Returns all live `(key, value)` pairs whose keys begin with `prefix`, sorted
+## in deterministic unsigned-byte lexicographic order.
+pub fn kv_scan_prefix(store: KvStore, prefix: Bytes) -> List[(Bytes, Bytes)] = {
+  let r: KvStoreRep = store
+  let sorted_keys = kv_keys_sorted(store)
+  var acc: List[(Bytes, Bytes)] = []
+  for k in sorted_keys {
+    if has_prefix_bytes(k, prefix) {
+      match map.get(r.entries, k) {
+        Some(v) -> { acc = [(k, v), ..acc] }
+        None -> ()
+      }
+    }
+  }
+  list.reverse(acc)
+}
+
+## UTF-8 convenience wrapper around `kv_scan_prefix`.
+pub fn kv_scan_prefix_str(store: KvStore, prefix: String) -> List[(String, String)] = {
+  let pairs = kv_scan_prefix(store, bytes.utf8(prefix))
+  list.map(
+    pairs,
+    (pair) => {
+      let (k, v) = pair
+      (bytes.decode_utf8_lossy(k), bytes.decode_utf8_lossy(v))
+    },
+  )
+}
+
+## Rewrites all live keys in deterministic sorted order to a verified temporary
+## WAL file and atomically replaces the store file, reclaiming all dead space.
+pub fn kv_compact(store: KvStore) -> Result[KvStore, KvError] !Fs = {
+  let r: KvStoreRep = store
+  let sorted_keys = kv_keys_sorted(store)
+  var buf = bytes.buf()
+  buf = bytes.put_bytes(buf, wal_header_bytes())
+  var err_opt: Option[KvError] = None
+
+  for k in sorted_keys {
+    if err_opt == None {
+      match map.get(r.entries, k) {
+        Some(v) -> {
+          match encode_frame(OP_PUT, encode_put_payload(k, v)) {
+            Err(e) -> { err_opt = Some(e) }
+            Ok(frame) -> { buf = bytes.put_bytes(buf, frame) }
+          }
+        }
+        None -> ()
+      }
+    }
+  }
+
+  match err_opt {
+    Some(e) -> Err(e)
+    None -> {
+      let compacted = bytes.freeze(buf)
+      let tmp_path = r.path ++ ".compact.tmp"
+      match atomic_replace_bytes(r.path, tmp_path, compacted) {
+        Err(e) -> Err(e)
+        Ok(_) ->
+          Ok(
+            KvStoreRep {
+              path = r.path,
+              entries = r.entries,
+              log_bytes = len(compacted),
+              dead_records = 0,
+              recovered_truncated_bytes = 0,
+            },
+          )
+      }
+    }
+  }
+}
+
+# ---- tests ----
+
+fn must_ok[T](res: Result[T, KvError], ctx: String) -> T =
+  match res {
+    Ok(v) -> v
+    Err(e) -> panic("${ctx} failed: ${e}")
+  }
+
+fn must_fs[T](res: Result[T, ForeignError], ctx: String) -> T =
+  match res {
+    Ok(v) -> v
+    Err(fe) -> panic("${ctx} fs error: ${fe.kind}: ${fe.message}")
+  }
+
+fn expect_kv_err_kind[T](res: Result[T, KvError], expected_kind: String) -> Unit =
+  match res {
+    Err(e) -> {
+      if e.kind != expected_kind {
+        panic("expected error kind ${expected_kind}, got ${e.kind}: ${e.message}")
+      }
+    }
+    Ok(_) -> panic("expected error kind ${expected_kind}, got Ok")
+  }
+
+fn make_all_bytes() -> Bytes = {
+  var b = bytes.buf()
+  var i = 0
+  while i < 256 {
+    b = bytes.put(b, i)
+    i = i + 1
+  }
+  bytes.freeze(b)
+}
+
+fn flip_byte_at(src: Bytes, idx: Int, mask: Int) -> Bytes = {
+  var b = bytes.buf()
+  if idx > 0 {
+    b = bytes.put_bytes(b, bytes.slice(src, 0, idx))
+  }
+  b = bytes.put(b, bytes.at(src, idx) ^ mask)
+  if idx + 1 < len(src) {
+    b = bytes.put_bytes(b, bytes.slice(src, idx + 1, len(src)))
+  }
+  bytes.freeze(b)
+}
+
+fn cleanup_db(dir: String, db: String) -> Unit !Fs = {
+  let _ = io.delete(db)
+  let _ = io.delete(db ++ ".compact.tmp")
+  let _ = io.delete(db ++ ".recover.tmp")
+  let _ = io.delete(dir)
+}
+
+test "CRUD, cold reopen, empty key/value, binary 0x00..0xFF payloads, and atomic WriteBatch" {
+  with_fs_real(() => {
+    let dir = must_fs(io.temp_dir("", "dawn-kv-crud-"), "temp_dir")
+    let db = dir ++ "/store.wal"
+
+    let s0 = must_ok(kv_open(db), "open new")
+    assert (kv_len(s0) == 0)
+    assert (kv_stats(s0).log_bytes == 5)
+    assert (kv_stats(s0).recovered_truncated_bytes == 0)
+
+    let empty_b = bytes.utf8("")
+    let all_b = make_all_bytes()
+
+    let s1 = must_ok(kv_put(s0, empty_b, bytes.utf8("empty-key-val")), "put empty key")
+    let s2 = must_ok(kv_put(s1, bytes.utf8("empty-val-key"), empty_b), "put empty val")
+    let s3 = must_ok(kv_put(s2, all_b, all_b), "put binary")
+    let s4 = must_ok(kv_put_str(s3, "alpha", "one"), "put alpha")
+    let s5 = must_ok(kv_put_str(s4, "alpha", "two"), "overwrite alpha")
+    let s6 = must_ok(kv_delete_str(s5, "empty-val-key"), "delete empty-val-key")
+
+    # Atomic batch: put 3 keys and delete 1 key in one CRC-32 frame
+    let batch_ops = [
+      BatchPut(bytes.utf8("batch:a"), bytes.utf8("100")),
+      BatchPut(bytes.utf8("batch:b"), bytes.utf8("200")),
+      BatchPut(bytes.utf8("batch:c"), bytes.utf8("300")),
+      BatchDelete(bytes.utf8("batch:b")),
+    ]
+    let s7 = must_ok(kv_write_batch(s6, batch_ops), "write_batch")
+    let s8 = must_ok(kv_write_batch(s7, []), "empty write_batch")
+    assert (kv_stats(s8).log_bytes == kv_stats(s7).log_bytes)
+
+    assert (kv_len(s8) == 5)
+    assert (kv_get(s8, empty_b) == Some(bytes.utf8("empty-key-val")))
+    assert (kv_get(s8, bytes.utf8("empty-val-key")) == None)
+    assert (not kv_contains(s8, bytes.utf8("empty-val-key")))
+    assert (kv_get(s8, all_b) == Some(all_b))
+    assert (kv_get_str(s8, "alpha") == Some("two"))
+    assert (kv_get_str(s8, "batch:a") == Some("100"))
+    assert (kv_get_str(s8, "batch:b") == None)
+    assert (kv_get_str(s8, "batch:c") == Some("300"))
+
+    # Cold reopen from disk must preserve 100% of committed state
+    let reopened = must_ok(kv_open(db), "reopen")
+    assert (kv_len(reopened) == 5)
+    assert (kv_get(reopened, empty_b) == Some(bytes.utf8("empty-key-val")))
+    assert (kv_get(reopened, all_b) == Some(all_b))
+    assert (kv_get_str(reopened, "alpha") == Some("two"))
+    assert (kv_get_str(reopened, "batch:a") == Some("100"))
+    assert (kv_get_str(reopened, "batch:b") == None)
+    assert (kv_get_str(reopened, "batch:c") == Some("300"))
+    assert (kv_stats(reopened).recovered_truncated_bytes == 0)
+
+    cleanup_db(dir, db)
+  })
+}
+
+test "crash recovery truncates torn Put, torn Batch, and corrupted tail CRC without losing committed data" {
+  with_fs_real(() => {
+    let dir = must_fs(io.temp_dir("", "dawn-kv-crash-"), "temp_dir")
+    let db = dir ++ "/crash.wal"
+
+    let s0 = must_ok(kv_open(db), "open")
+    let s1 = must_ok(kv_put_str(s0, "k1", "v1"), "put k1")
+    let s2 = must_ok(kv_put_str(s1, "k2", "v2"), "put k2")
+    let clean_len = kv_stats(s2).log_bytes
+
+    # Scenario 1: Append half-written Put frame (torn payload at EOF)
+    let full_put_frame = must_ok(
+      encode_frame(OP_PUT, encode_put_payload(bytes.utf8("ghost_put"), bytes.utf8("partial-value"))),
+      "encode put",
+    )
+    let half_put = bytes.slice(full_put_frame, 0, len(full_put_frame) - 5)
+    let _ = must_fs(io.append_bytes(db, half_put), "append torn put")
+
+    let r1 = must_ok(kv_open(db), "recover torn put")
+    assert (kv_len(r1) == 2)
+    assert (kv_get_str(r1, "k1") == Some("v1"))
+    assert (kv_get_str(r1, "k2") == Some("v2"))
+    assert (kv_get_str(r1, "ghost_put") == None)
+    assert (kv_stats(r1).recovered_truncated_bytes == len(half_put))
+    assert (kv_stats(r1).log_bytes == clean_len)
+    assert (must_fs(io.file_size(db), "size after r1") == clean_len)
+
+    # Scenario 2: Append half-written Batch frame (must leak ZERO keys from partial batch)
+    let full_batch_frame = must_ok(
+      encode_frame(
+        OP_BATCH,
+        encode_batch_payload([
+          BatchPut(bytes.utf8("k1"), bytes.utf8("CORRUPTED")),
+          BatchPut(bytes.utf8("ghost_b1"), bytes.utf8("111")),
+          BatchPut(bytes.utf8("ghost_b2"), bytes.utf8("222")),
+        ]),
+      ),
+      "encode batch",
+    )
+    let half_batch = bytes.slice(full_batch_frame, 0, len(full_batch_frame) - 4)
+    let _ = must_fs(io.append_bytes(db, half_batch), "append torn batch")
+
+    let r2 = must_ok(kv_open(db), "recover torn batch")
+    assert (kv_len(r2) == 2)
+    assert (kv_get_str(r2, "k1") == Some("v1"))
+    assert (kv_get_str(r2, "ghost_b1") == None)
+    assert (kv_get_str(r2, "ghost_b2") == None)
+    assert (kv_stats(r2).recovered_truncated_bytes == len(half_batch))
+
+    # Scenario 3: Append full-length tail frame with flipped CRC bit
+    let bad_tail_frame = flip_byte_at(full_put_frame, 0, 1)
+    let _ = must_fs(io.append_bytes(db, bad_tail_frame), "append bad crc tail")
+
+    let r3 = must_ok(kv_open(db), "recover bad tail crc")
+    assert (kv_len(r3) == 2)
+    assert (kv_get_str(r3, "k1") == Some("v1"))
+    assert (kv_get_str(r3, "k2") == Some("v2"))
+    assert (kv_get_str(r3, "ghost_put") == None)
+    assert (kv_stats(r3).recovered_truncated_bytes == len(bad_tail_frame))
+
+    # Subsequent writes after recovery succeed and survive another reopen
+    let r4 = must_ok(kv_put_str(r3, "k3", "v3"), "put k3 after recovery")
+    let r5 = must_ok(kv_open(db), "reopen after recovery write")
+    assert (kv_len(r5) == 3)
+    assert (kv_get_str(r5, "k3") == Some("v3"))
+    assert (kv_stats(r5).recovered_truncated_bytes == 0)
+
+    cleanup_db(dir, db)
+  })
+}
+
+test "online compaction reclaims 100 overwrites/deletes and prefix scans stay deterministically ordered" {
+  with_fs_real(() => {
+    let dir = must_fs(io.temp_dir("", "dawn-kv-compact-"), "temp_dir")
+    let db = dir ++ "/compact.wal"
+
+    var st = must_ok(kv_open(db), "open")
+    var i = 0
+    while i < 100 {
+      st = must_ok(kv_put_str(st, "hot:key", "version-${i}-payload-padding-0123456789"), "overwrite hot")
+      st = must_ok(kv_put_str(st, "tmp:${i}", "ephemeral-value-${i}"), "put tmp")
+      st = must_ok(kv_delete_str(st, "tmp:${i}"), "del tmp")
+      i = i + 1
+    }
+    st = must_ok(kv_put_str(st, "usr:charlie", "3"), "put charlie")
+    st = must_ok(kv_put_str(st, "usr:alice", "1"), "put alice")
+    st = must_ok(kv_put_str(st, "usr:bob", "2"), "put bob")
+    # Unsigned byte ordering check: 0x7F < 0x80 < 0xFF
+    let b7f = bytes.freeze(bytes.put(bytes.buf(), 0x7F))
+    let b80 = bytes.freeze(bytes.put(bytes.buf(), 0x80))
+    let bff = bytes.freeze(bytes.put(bytes.buf(), 0xFF))
+    st = must_ok(kv_put(st, bff, bytes.utf8("ff")), "put ff")
+    st = must_ok(kv_put(st, b7f, bytes.utf8("7f")), "put 7f")
+    st = must_ok(kv_put(st, b80, bytes.utf8("80")), "put 80")
+
+    let stats_before = kv_stats(st)
+    assert (stats_before.live_keys == 7)
+    assert (stats_before.dead_records == 299)
+    assert (stats_before.log_bytes > 8000)
+
+    let compacted = must_ok(kv_compact(st), "compact")
+    let stats_after = kv_stats(compacted)
+    assert (stats_after.live_keys == 7)
+    assert (stats_after.dead_records == 0)
+    assert (stats_after.log_bytes < 400)
+    assert (stats_after.log_bytes * 20 < stats_before.log_bytes)
+    assert (must_fs(io.file_size(db), "disk size after compact") == stats_after.log_bytes)
+
+    # Cold reopen after compaction matches byte-for-byte
+    let reopened = must_ok(kv_open(db), "reopen compacted")
+    assert (kv_stats(reopened).live_keys == 7)
+    assert (kv_stats(reopened).dead_records == 0)
+    assert (kv_get_str(reopened, "hot:key") == Some("version-99-payload-padding-0123456789"))
+
+    # Prefix scan deterministic unsigned-byte order
+    let usr_scan = kv_scan_prefix_str(reopened, "usr:")
+    assert (usr_scan == [("usr:alice", "1"), ("usr:bob", "2"), ("usr:charlie", "3")])
+
+    let keys_all = kv_keys_sorted(reopened)
+    assert (
+      keys_all == [
+        bytes.utf8("hot:key"),
+        bytes.utf8("usr:alice"),
+        bytes.utf8("usr:bob"),
+        bytes.utf8("usr:charlie"),
+        b7f,
+        b80,
+        bff,
+      ]
+    )
+
+    cleanup_db(dir, db)
+  })
+}
+
+test "fail-closed negative controls reject mid-file corruption, bad magic/version, and oversized records" {
+  with_fs_real(() => {
+    let dir = must_fs(io.temp_dir("", "dawn-kv-neg-"), "temp_dir")
+    let db = dir ++ "/neg.wal"
+
+    # 1. Mid-file corruption must FAIL CLOSED (never silently discard subsequent committed records)
+    let s0 = must_ok(kv_open(db), "open")
+    let s1 = must_ok(kv_put_str(s0, "first", "alpha"), "put first")
+    let s2 = must_ok(kv_put_str(s1, "second", "beta"), "put second")
+    let _ = must_ok(kv_put_str(s2, "third", "gamma"), "put third")
+    let raw = must_fs(io.read_bytes(db), "read wal")
+    # Flip a byte inside the first record's payload (offset 5 + 9 + 8 = 22)
+    let mid_corrupt = flip_byte_at(raw, 22, 0xFF)
+    let _ = must_fs(io.write_bytes(db, mid_corrupt), "write mid corrupt")
+    expect_kv_err_kind(kv_open(db), "corrupt_record")
+
+    # 2. Bad magic rejected
+    let _ = must_fs(io.write_bytes(db, bytes.utf8("XXXX\n")), "write bad magic")
+    expect_kv_err_kind(kv_open(db), "corrupt_header")
+
+    # 3. Truncated header (< 5 bytes) rejected
+    let _ = must_fs(io.write_bytes(db, bytes.utf8("DWN")), "write short header")
+    expect_kv_err_kind(kv_open(db), "corrupt_header")
+
+    # 4. Unsupported format version rejected
+    var bad_ver = bytes.buf()
+    bad_ver = bytes.put_bytes(bad_ver, bytes.utf8("DWNK"))
+    bad_ver = bytes.put(bad_ver, 99)
+    let _ = must_fs(io.write_bytes(db, bytes.freeze(bad_ver)), "write bad version")
+    expect_kv_err_kind(kv_open(db), "unsupported_version")
+
+    # 5. Oversized payload length (> MAX_RECORD_PAYLOAD_BYTES) rejected fail-closed
+    var huge_rec = bytes.buf()
+    huge_rec = bytes.put_bytes(huge_rec, wal_header_bytes())
+    huge_rec = put_u32_le(huge_rec, 0)
+    huge_rec = bytes.put(huge_rec, OP_PUT)
+    huge_rec = put_u32_le(huge_rec, MAX_RECORD_PAYLOAD_BYTES + 1)
+    let _ = must_fs(io.write_bytes(db, bytes.freeze(huge_rec)), "write huge rec")
+    expect_kv_err_kind(kv_open(db), "record_too_large")
+
+    # 6. Empty path rejected
+    expect_kv_err_kind(kv_open(""), "invalid_path")
+
+    cleanup_db(dir, db)
+  })
+}
