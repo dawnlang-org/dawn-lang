@@ -1,0 +1,1563 @@
+# Cooperative reactor room wake-up hub and graceful-shutdown server runner.
+#
+# Why this lives in packages/web as a standalone pure-Dawn submodule:
+# - Native Keep-Alive services built on web/reactor_server need in-process
+#   long-poll wake-up coordination (ticket before DB read, race-free broadcast
+#   notify after commit, bounded global and per-source waiter admission, and
+#   leak-free zero-count eviction) without Java ConcurrentHashMap /
+#   CompletableFuture or custom C shims.
+# - AsyncRoute handlers carry the fixed effect row `!Fiber !Timer !Net !io`, so
+#   exposing WakeHub as an ordinary value backed by a single cooperative actor
+#   fiber inside std/net.with_reactor lets AsyncRoute and StreamRoute handlers
+#   share one hub directly without widening router effect signatures.
+# - Each ticket owns a private loopback notification stream authorized by a
+#   per-hub 16-byte random token. Because notify writes a 1-byte wake signal
+#   into the kernel socket buffer before closing its peer, a signal delivered
+#   between ticket creation and wait wakes immediately with zero lost wake-ups,
+#   zero polling, and zero cross-thread locks.
+# - Sync `Route` handlers only carry `!io` (no `!Fiber`, `!Timer`, or `!Net`)
+#   and execute on the single reactor OS thread where blocking loopback RPC to
+#   the hub actor would deadlock. [hub_notify_sync], [hub_waiting_sync], and
+#   [hub_stats_sync] bridge `!io` callers cleanly via `std/domain` channels:
+#   sync notifications push onto an unbounded eventfd-backed channel drained by
+#   the actor (both on wakeup and before every ticket/drop/wait RPC so even a
+#   zero-timeout wait sees the sync notify with zero race window), while sync
+#   counts read a 1-slot non-blocking snapshot channel published by the actor.
+# - Graceful shutdown wraps reactor_server.start_* + std/net shutdown signals
+#   (SIGINT / SIGTERM) + drain_server + stop_server inside bracket guards so
+#   production daemons do not hand-roll signal/drain cleanup ordering.
+
+use std/bytes
+use std/domain
+use std/io.{with_random_real, random_bytes, with_clock_real, now, elapsed_ns}
+use std/map
+use std/str
+use std/net.{
+  TcpListener,
+  TcpStream,
+  FiberId,
+  Fiber,
+  Timer,
+  Net,
+  SIGTERM,
+  with_reactor,
+  with_timeout,
+  sleep_ms,
+  fiber_spawn,
+  fiber_cancel,
+  fiber_join,
+  net_tcp_listen,
+  net_tcp_local_port,
+  net_tcp_accept,
+  net_tcp_connect,
+  net_read,
+  net_close_stream,
+  net_close_listener,
+  net_wait_shutdown_signal,
+  write_all,
+  read_exact,
+}
+use types.{text, Middleware}
+use router.{Route, route_get, route_post}
+use reactor_server.{
+  ServerConfig,
+  ReactorRoutes,
+  default_server_config,
+  reactor_routes,
+  with_async_routes,
+  async_route_get,
+  start_tcp_routes,
+  start_unix_routes,
+  server_port,
+  drain_server,
+  stop_server,
+}
+
+# ---- Wire protocol constants for the internal cooperative hub actor ----
+
+const TOKEN_BYTES: Int = 16
+const MAX_KEY_BYTES: Int = 4096
+const ACTOR_IO_TIMEOUT_MS: Int = 2000
+
+const OP_TICKET: Int = 1
+const OP_NOTIFY: Int = 2
+const OP_DROP: Int = 3
+const OP_ENTER: Int = 4
+const OP_LEAVE: Int = 5
+const OP_WAIT_INC: Int = 6
+const OP_WAIT_DEC: Int = 7
+const OP_WAITING: Int = 8
+const OP_STATS: Int = 9
+const OP_STOP: Int = 10
+const OP_DRAIN_SYNC: Int = 11
+
+const SYNC_OP_NOTIFY: Int = 1
+const SYNC_OP_SHUTDOWN: Int = 2
+
+const WAKE_BYTE: Int = 87
+
+# ---- Public types ----
+
+type WakeHubRep = {
+  port: Int,
+  token: Bytes,
+  actor_fiber: FiberId,
+  notify_fiber: FiberId,
+  listener: TcpListener,
+  notify_ch: domain.Channel,
+  snap_ch: domain.Channel,
+}
+
+## Handle to a cooperative in-process room wake-up hub running inside
+## `std/net.with_reactor`. Pass by value into `AsyncRoute` handlers, spawned
+## fibers, or services; release with [stop_wake_hub] or prefer [with_wake_hub].
+pub opaque type WakeHub = WakeHubRep
+
+type WakeTicketRep = {
+  room: String,
+  id: Int,
+  stream: TcpStream,
+}
+
+## Race-free room wake-up ticket acquired via [hub_ticket] before reading
+## application state (such as SQLite). Pass to [hub_wait] to block
+## cooperatively until [hub_notify] fires or a timeout expires, or release
+## without waiting via [hub_ticket_close].
+pub opaque type WakeTicket = WakeTicketRep
+
+## Point-in-time observability counters for a [WakeHub].
+pub type HubStats = {
+  total_waiters: Int,
+  active_sources: Int,
+  active_rooms: Int,
+} derive Show
+
+## Outcome returned by graceful-shutdown server runners after catching a
+## termination signal and draining active connections.
+pub type ShutdownReport = {
+  signal: Int,
+  drained: Bool,
+} derive Show
+
+fn hub_rep(h: WakeHub) -> WakeHubRep = h
+fn ticket_rep(t: WakeTicket) -> WakeTicketRep = t
+
+fn hub_err(code: String, message: String) -> ForeignError =
+  ForeignError { kind = "web.hub." ++ code, message = message, cause = None }
+
+# ---- Binary framing helpers ----
+
+fn put_u32(b: bytes.Buf, v: Int) -> bytes.Buf = {
+  var out = bytes.put(b, (v / 16777216) % 256)
+  out = bytes.put(out, (v / 65536) % 256)
+  out = bytes.put(out, (v / 256) % 256)
+  bytes.put(out, v % 256)
+}
+
+fn get_u32(data: Bytes, off: Int) -> Int =
+  bytes.at(data, off) * 16777216 +
+  bytes.at(data, off + 1) * 65536 +
+  bytes.at(data, off + 2) * 256 +
+  bytes.at(data, off + 3)
+
+fn put_i64(b: bytes.Buf, v: Int) -> bytes.Buf =
+  bytes.put_bytes(b, bytes.pack_ints([v], 8))
+
+fn get_i64(data: Bytes, off: Int) -> Int =
+  match bytes.unpack_ints(bytes.slice(data, off, off + 8), 8, true) {
+    [v] -> v
+    _ -> 0
+  }
+
+fn put_str(b: bytes.Buf, s: String) -> bytes.Buf = {
+  let raw = bytes.utf8(s)
+  bytes.put_bytes(put_u32(b, len(raw)), raw)
+}
+
+fn read_exact_bounded(stream: TcpStream, n: Int) -> Option[Bytes] !Fiber !Timer !Net !io =
+  match with_timeout(ACTOR_IO_TIMEOUT_MS, () => read_exact(stream, n)) {
+    Some(Ok(data)) -> Some(data)
+    _ -> None
+  }
+
+fn read_lp_str(stream: TcpStream) -> Option[String] !Fiber !Timer !Net !io =
+  match read_exact_bounded(stream, 4) {
+    None -> None
+    Some(hdr) -> {
+      let n = get_u32(hdr, 0)
+      if n < 0 || n > MAX_KEY_BYTES {
+        None
+      } else if n == 0 {
+        Some("")
+      } else {
+        match read_exact_bounded(stream, n) {
+          Some(raw) -> Some(bytes.decode_utf8_lossy(raw))
+          None -> None
+        }
+      }
+    }
+  }
+
+fn read_i64_wire(stream: TcpStream) -> Option[Int] !Fiber !Timer !Net !io =
+  match read_exact_bounded(stream, 8) {
+    Some(raw) -> Some(get_i64(raw, 0))
+    None -> None
+  }
+
+# ---- Internal cooperative hub actor ----
+
+type TicketEntry = {
+  id: Int,
+  stream: TcpStream,
+}
+
+fn close_all_tickets(rooms: Map[String, List[TicketEntry]]) -> Unit !Net = {
+  for pair in map.entries(rooms) {
+    let (_room, entries) = pair
+    for ent in entries {
+      net_close_stream(ent.stream)
+    }
+  }
+}
+
+fn wake_room_tickets(
+  rooms: Map[String, List[TicketEntry]],
+  room: String,
+  wake_payload: Bytes,
+) -> (Map[String, List[TicketEntry]], Bool) !Net =
+  match map.get(rooms, room) {
+    None -> (rooms, false)
+    Some(entries) -> {
+      let next_rooms = map.remove(rooms, room)
+      for ent in entries {
+        let _ = write_all(ent.stream, wake_payload)
+        net_close_stream(ent.stream)
+      }
+      (next_rooms, true)
+    }
+  }
+
+fn drain_sync_notifies(
+  notify_ch: domain.Channel,
+  rooms: Map[String, List[TicketEntry]],
+  shutting_down: Bool,
+  wake_payload: Bytes,
+) -> (Map[String, List[TicketEntry]], Bool, Bool, Bool) !Net !io = {
+  var cur = rooms
+  var changed = false
+  var closed = false
+  var shut = shutting_down
+  while true {
+    match domain.with_domain_real(() => domain.chan_try_recv_bytes(notify_ch)) {
+      Ok(Some(msg)) ->
+        if len(msg) >= 1 {
+          let tag = bytes.at(msg, 0)
+          if tag == SYNC_OP_SHUTDOWN {
+            if not shut {
+              shut = true
+              changed = true
+            }
+            if len(map.entries(cur)) > 0 {
+              close_all_tickets(cur)
+              cur = map.empty()
+              changed = true
+            }
+          } else if tag == SYNC_OP_NOTIFY && not shut {
+            let room = bytes.decode_utf8_lossy(bytes.slice(msg, 1, len(msg)))
+            let (next_rooms, woke_any) = wake_room_tickets(cur, room, wake_payload)
+            cur = next_rooms
+            if woke_any { changed = true }
+          }
+        }
+      Ok(None) -> {
+        closed = true
+        break
+      }
+      Err(_) -> break
+    }
+  }
+  (cur, changed, closed, shut)
+}
+
+fn encode_snapshot(
+  total_waiters: Int,
+  active_sources: Int,
+  active_rooms: Int,
+  waiting_by_room: Map[String, Int],
+) -> Bytes = {
+  let entries = map.entries(waiting_by_room)
+  var b = put_u32(
+    put_i64(put_i64(put_i64(bytes.buf(), total_waiters), active_sources), active_rooms),
+    len(entries),
+  )
+  for pair in entries {
+    let (room, cnt) = pair
+    b = put_i64(put_str(b, room), cnt)
+  }
+  bytes.freeze(b)
+}
+
+fn publish_snapshot(
+  snap_ch: domain.Channel,
+  total_waiters: Int,
+  active_sources: Int,
+  active_rooms: Int,
+  waiting_by_room: Map[String, Int],
+) -> Unit !io = {
+  let snap = encode_snapshot(total_waiters, active_sources, active_rooms, waiting_by_room)
+  let _ = domain.with_domain_real(() => domain.chan_try_recv_bytes(snap_ch))
+  let _ = domain.with_domain_real(() => domain.chan_try_send_bytes(snap_ch, snap))
+  ()
+}
+
+fn read_snapshot(snap_ch: domain.Channel) -> Option[Bytes] !io = {
+  var tries = 0
+  while tries < 64 {
+    match domain.with_domain_real(() => domain.chan_try_recv_bytes(snap_ch)) {
+      Ok(Some(snap)) -> {
+        let _ = domain.with_domain_real(() => domain.chan_try_send_bytes(snap_ch, snap))
+        return Some(snap)
+      }
+      Ok(None) -> return None
+      Err(e) ->
+        if e.kind == "domain.would_block" {
+          tries = tries + 1
+        } else {
+          return None
+        }
+    }
+  }
+  None
+}
+
+fn snapshot_waiting(snap: Bytes, target: String) -> Int = {
+  let nbytes = len(snap)
+  if nbytes < 28 { return 0 }
+  let count = get_u32(snap, 24)
+  var pos = 28
+  var i = 0
+  while i < count && pos + 4 <= nbytes {
+    let rlen = get_u32(snap, pos)
+    pos = pos + 4
+    if rlen < 0 || pos + rlen + 8 > nbytes {
+      return 0
+    }
+    let room = bytes.decode_utf8_lossy(bytes.slice(snap, pos, pos + rlen))
+    pos = pos + rlen
+    let wcnt = get_i64(snap, pos)
+    pos = pos + 8
+    if room == target {
+      return wcnt
+    }
+    i = i + 1
+  }
+  0
+}
+
+fn run_notify_bridge(
+  notify_ch: domain.Channel,
+  port: Int,
+  token: Bytes,
+) -> Unit !Fiber !Timer !Net !io = {
+  let drain_frame = bytes.freeze(bytes.put(bytes.put_bytes(bytes.buf(), token), OP_DRAIN_SYNC))
+  match domain.with_domain_real(() => domain.chan_watch_read(notify_ch)) {
+    Err(_) -> ()
+    Ok(watch_stream) -> {
+      with w <- bracket(watch_stream, s => net_close_stream(s))
+      var running = true
+      while running {
+        match net_read(w, 1) {
+          Err(_) -> { running = false }
+          Ok(_) ->
+            match net_tcp_connect("127.0.0.1", port) {
+              Err(_) -> { running = false }
+              Ok(conn) -> {
+                let keep = {
+                  with s <- bracket(conn, c => net_close_stream(c))
+                  match write_all(s, drain_frame) {
+                    Err(_) -> false
+                    Ok(_) ->
+                      match read_exact_bounded(s, 1) {
+                        Some(rep) -> not (len(rep) == 1 && bytes.at(rep, 0) == 0)
+                        None -> false
+                      }
+                  }
+                }
+                if not keep { running = false }
+              }
+            }
+        }
+      }
+    }
+  }
+}
+
+fn run_hub_actor(
+  listener: TcpListener,
+  token: Bytes,
+  notify_ch: domain.Channel,
+  snap_ch: domain.Channel,
+) -> Unit !Fiber !Timer !Net !io = {
+  var rooms: Map[String, List[TicketEntry]] = map.empty()
+  var waiting_by_room: Map[String, Int] = map.empty()
+  var by_source: Map[String, Int] = map.empty()
+  var total_waiters: Int = 0
+  var next_id: Int = 1
+  let wake_payload = bytes.freeze(bytes.put(bytes.buf(), WAKE_BYTE))
+  let ok_byte = bytes.freeze(bytes.put(bytes.buf(), 1))
+  let no_byte = bytes.freeze(bytes.put(bytes.buf(), 0))
+  let ticket_reject = bytes.freeze(put_i64(bytes.put(bytes.buf(), 0), 0))
+  var running = true
+  var shutting_down = false
+
+  while running {
+    match net_tcp_accept(listener) {
+      Err(_) -> { running = false }
+      Ok(conn) -> {
+        var keep_open = false
+        let (drained_rooms, sync_changed, sync_closed, next_shut) =
+          drain_sync_notifies(notify_ch, rooms, shutting_down, wake_payload)
+        rooms = drained_rooms
+        shutting_down = next_shut
+        var dirty = sync_changed
+        match read_exact_bounded(conn, TOKEN_BYTES + 1) {
+          None -> ()
+          Some(hdr) -> {
+            let got_tok = bytes.slice(hdr, 0, TOKEN_BYTES)
+            let op = bytes.at(hdr, TOKEN_BYTES)
+            if got_tok != token {
+              ()
+            } else if op == OP_DRAIN_SYNC {
+              let _ = write_all(conn, if sync_closed { no_byte } else { ok_byte })
+              ()
+            } else if op == OP_TICKET {
+              match read_lp_str(conn) {
+                None -> ()
+                Some(room) ->
+                  if shutting_down {
+                    let _ = write_all(conn, ticket_reject)
+                    ()
+                  } else {
+                    let tid = next_id
+                    next_id = next_id + 1
+                    let prev = match map.get(rooms, room) {
+                      Some(xs) -> xs
+                      None -> []
+                    }
+                    let ack = bytes.freeze(put_i64(bytes.put(bytes.buf(), 1), tid))
+                    match write_all(conn, ack) {
+                      Ok(_) -> {
+                        rooms = map.insert(rooms, room, prev ++ [TicketEntry { id = tid, stream = conn }])
+                        keep_open = true
+                        dirty = true
+                      }
+                      Err(_) -> ()
+                    }
+                  }
+              }
+            } else if op == OP_NOTIFY {
+              match read_lp_str(conn) {
+                None -> ()
+                Some(room) -> {
+                  if not shutting_down {
+                    let (next_rooms, woke_any) = wake_room_tickets(rooms, room, wake_payload)
+                    rooms = next_rooms
+                    if woke_any { dirty = true }
+                  }
+                  let _ = write_all(conn, ok_byte)
+                  ()
+                }
+              }
+            } else if op == OP_DROP {
+              match read_lp_str(conn) {
+                None -> ()
+                Some(room) ->
+                  match read_i64_wire(conn) {
+                    None -> ()
+                    Some(tid) -> {
+                      var found = false
+                      match map.get(rooms, room) {
+                        None -> ()
+                        Some(entries) -> {
+                          var kept: List[TicketEntry] = []
+                          for ent in entries {
+                            if ent.id == tid {
+                              found = true
+                              net_close_stream(ent.stream)
+                            } else {
+                              kept = kept ++ [ent]
+                            }
+                          }
+                          rooms = if len(kept) == 0 {
+                            map.remove(rooms, room)
+                          } else {
+                            map.insert(rooms, room, kept)
+                          }
+                          if found { dirty = true }
+                        }
+                      }
+                      let _ = write_all(conn, if found { ok_byte } else { no_byte })
+                      ()
+                    }
+                  }
+              }
+            } else if op == OP_ENTER {
+              match read_lp_str(conn) {
+                None -> ()
+                Some(source) ->
+                  match read_i64_wire(conn) {
+                    None -> ()
+                    Some(max_total) ->
+                      match read_i64_wire(conn) {
+                        None -> ()
+                        Some(max_each) -> {
+                          let cur_src = match map.get(by_source, source) {
+                            Some(n) -> n
+                            None -> 0
+                          }
+                          if shutting_down || max_total <= 0 || max_each <= 0 || total_waiters >= max_total || cur_src >= max_each {
+                            let _ = write_all(conn, no_byte)
+                            ()
+                          } else {
+                            total_waiters = total_waiters + 1
+                            by_source = map.insert(by_source, source, cur_src + 1)
+                            dirty = true
+                            let _ = write_all(conn, ok_byte)
+                            ()
+                          }
+                        }
+                      }
+                  }
+              }
+            } else if op == OP_LEAVE {
+              match read_lp_str(conn) {
+                None -> ()
+                Some(source) -> {
+                  match map.get(by_source, source) {
+                    None -> ()
+                    Some(n) -> {
+                      if n <= 1 {
+                        by_source = map.remove(by_source, source)
+                      } else {
+                        by_source = map.insert(by_source, source, n - 1)
+                      }
+                      if total_waiters > 0 {
+                        total_waiters = total_waiters - 1
+                      }
+                      dirty = true
+                    }
+                  }
+                  let _ = write_all(conn, ok_byte)
+                  ()
+                }
+              }
+            } else if op == OP_WAIT_INC {
+              match read_lp_str(conn) {
+                None -> ()
+                Some(room) -> {
+                  let cur = match map.get(waiting_by_room, room) {
+                    Some(n) -> n
+                    None -> 0
+                  }
+                  waiting_by_room = map.insert(waiting_by_room, room, cur + 1)
+                  dirty = true
+                  let _ = write_all(conn, ok_byte)
+                  ()
+                }
+              }
+            } else if op == OP_WAIT_DEC {
+              match read_lp_str(conn) {
+                None -> ()
+                Some(room) -> {
+                  match map.get(waiting_by_room, room) {
+                    None -> ()
+                    Some(n) -> {
+                      waiting_by_room = if n <= 1 {
+                        map.remove(waiting_by_room, room)
+                      } else {
+                        map.insert(waiting_by_room, room, n - 1)
+                      }
+                      dirty = true
+                    }
+                  }
+                  let _ = write_all(conn, ok_byte)
+                  ()
+                }
+              }
+            } else if op == OP_WAITING {
+              match read_lp_str(conn) {
+                None -> ()
+                Some(room) -> {
+                  let cur = match map.get(waiting_by_room, room) {
+                    Some(n) -> n
+                    None -> 0
+                  }
+                  let reply = bytes.freeze(put_i64(bytes.put(bytes.buf(), 1), cur))
+                  let _ = write_all(conn, reply)
+                  ()
+                }
+              }
+            } else if op == OP_STATS {
+              let mut_buf = put_i64(
+                put_i64(
+                  put_i64(bytes.put(bytes.buf(), 1), total_waiters),
+                  len(map.entries(by_source)),
+                ),
+                len(map.entries(rooms)),
+              )
+              let _ = write_all(conn, bytes.freeze(mut_buf))
+              ()
+            } else if op == OP_STOP {
+              let _ = write_all(conn, ok_byte)
+              running = false
+            }
+          }
+        }
+        if dirty {
+          publish_snapshot(
+            snap_ch,
+            total_waiters,
+            len(map.entries(by_source)),
+            len(map.entries(rooms)),
+            waiting_by_room,
+          )
+        }
+        if not keep_open {
+          net_close_stream(conn)
+        }
+      }
+    }
+  }
+  close_all_tickets(rooms)
+}
+
+fn hub_rpc(hub: WakeHub, frame: Bytes, reply_len: Int) -> Result[Bytes, ForeignError] !Fiber !Timer !Net !io = {
+  let rep = hub_rep(hub)
+  let conn = net_tcp_connect("127.0.0.1", rep.port)?
+  with s <- bracket(conn, c => net_close_stream(c))
+  write_all(s, frame)?
+  read_exact(s, reply_len)
+}
+
+fn frame_head(hub: WakeHub, op: Int) -> bytes.Buf =
+  bytes.put(bytes.put_bytes(bytes.buf(), hub_rep(hub).token), op)
+
+# ---- Public WakeHub lifecycle and operations ----
+
+## Start a cooperative in-process [WakeHub] inside an active
+## `std/net.with_reactor`. Always release with [stop_wake_hub] or prefer
+## [with_wake_hub].
+pub fn start_wake_hub() -> Result[WakeHub, ForeignError] !Fiber !Timer !Net !io = {
+  let listener = net_tcp_listen("127.0.0.1", 0, false)?
+  let port = match net_tcp_local_port(listener) {
+    Ok(p) -> p
+    Err(e) -> {
+      net_close_listener(listener)
+      return Err(e)
+    }
+  }
+  let notify_ch = match domain.with_domain_real(() => domain.chan_new(0)) {
+    Ok(ch) -> ch
+    Err(e) -> {
+      net_close_listener(listener)
+      return Err(e)
+    }
+  }
+  let snap_ch = match domain.with_domain_real(() => domain.chan_new(1)) {
+    Ok(ch) -> ch
+    Err(e) -> {
+      let _ = domain.with_domain_real(() => domain.chan_close(notify_ch))
+      let _ = domain.with_domain_real(() => domain.chan_drop(notify_ch))
+      net_close_listener(listener)
+      return Err(e)
+    }
+  }
+  publish_snapshot(snap_ch, 0, 0, 0, map.empty())
+  let token = with_random_real(() => random_bytes(TOKEN_BYTES))
+  let fid = fiber_spawn(() => {
+    with l <- bracket(listener, x => net_close_listener(x))
+    run_hub_actor(l, token, notify_ch, snap_ch)
+  })
+  let nfid = fiber_spawn(() => run_notify_bridge(notify_ch, port, token))
+  Ok(WakeHubRep {
+    port = port,
+    token = token,
+    actor_fiber = fid,
+    notify_fiber = nfid,
+    listener = listener,
+    notify_ch = notify_ch,
+    snap_ch = snap_ch,
+  })
+}
+
+## Stop `hub`, wake any parked waiters with `false`, join its actor fiber, and
+## close its internal loopback listener. Safe to call during `bracket` cleanup.
+pub fn stop_wake_hub(hub: WakeHub) -> Unit !Fiber !Net !io = {
+  let rep = hub_rep(hub)
+  let _ = domain.with_domain_real(() => domain.chan_close(rep.notify_ch))
+  let _ = fiber_cancel(rep.notify_fiber)
+  fiber_join(rep.notify_fiber)
+  match net_tcp_connect("127.0.0.1", rep.port) {
+    Ok(conn) -> {
+      with s <- bracket(conn, c => net_close_stream(c))
+      let frame = bytes.freeze(bytes.put(bytes.put_bytes(bytes.buf(), rep.token), OP_STOP))
+      let _ = write_all(s, frame)
+      let _ = net_read(s, 1)
+      ()
+    }
+    Err(_) -> ()
+  }
+  let _ = fiber_cancel(rep.actor_fiber)
+  fiber_join(rep.actor_fiber)
+  let _ = domain.with_domain_real(() => domain.chan_close(rep.snap_ch))
+  let _ = domain.with_domain_real(() => domain.chan_drop(rep.snap_ch))
+  let _ = domain.with_domain_real(() => domain.chan_drop(rep.notify_ch))
+  net_close_listener(rep.listener)
+}
+
+## Start a [WakeHub], pass it to `body`, and guarantee [stop_wake_hub] runs on
+## normal return, error, panic, or `with_timeout` cancellation.
+pub fn with_wake_hub[T](
+  body: fn(WakeHub) -> Result[T, ForeignError] !Fiber !Timer !Net !io,
+) -> Result[T, ForeignError] !Fiber !Timer !Net !io = {
+  let hub = start_wake_hub()?
+  with held <- bracket(hub, h => stop_wake_hub(h))
+  body(held)
+}
+
+## Acquire a race-free wake-up [WakeTicket] for `room` before reading durable
+## state. Every ticket must be passed to [hub_wait] or released via
+## [hub_ticket_close] so the room table stays bounded.
+pub fn hub_ticket(hub: WakeHub, room: String) -> Result[WakeTicket, ForeignError] !Fiber !Timer !Net !io = {
+  let raw_room = bytes.utf8(room)
+  if len(raw_room) > MAX_KEY_BYTES {
+    return Err(hub_err("invalid_key", "room key exceeds ${to_string(MAX_KEY_BYTES)} bytes"))
+  }
+  let rep = hub_rep(hub)
+  let conn = net_tcp_connect("127.0.0.1", rep.port)?
+  let frame = bytes.freeze(put_str(frame_head(hub, OP_TICKET), room))
+  match write_all(conn, frame) {
+    Err(e) -> {
+      net_close_stream(conn)
+      Err(e)
+    }
+    Ok(_) ->
+      match read_exact(conn, 9) {
+        Err(e) -> {
+          net_close_stream(conn)
+          Err(e)
+        }
+        Ok(ack) ->
+          if bytes.at(ack, 0) != 1 {
+            net_close_stream(conn)
+            Err(hub_err("shutdown", "hub is shutting down or rejected ticket registration"))
+          } else {
+            let tid = get_i64(ack, 1)
+            Ok(WakeTicketRep { room = room, id = tid, stream = conn })
+          }
+      }
+  }
+}
+
+## Release an unconsumed [WakeTicket] without waiting (for example when the
+## initial database read already found new data) and evict it from `hub`.
+pub fn hub_ticket_close(hub: WakeHub, ticket: WakeTicket) -> Unit !Fiber !Timer !Net !io = {
+  let trep = ticket_rep(ticket)
+  net_close_stream(trep.stream)
+  let frame = bytes.freeze(put_i64(put_str(frame_head(hub, OP_DROP), trep.room), trep.id))
+  let _ = hub_rpc(hub, frame, 1)
+  ()
+}
+
+## Wait cooperatively up to `timeout_ms` milliseconds for `ticket` to be woken by
+## [hub_notify]. Consumes and closes `ticket` on every exit path.
+##
+## Returns `true` when the room was signalled (either before [hub_wait] started
+## or while waiting), and `false` on timeout, hub shutdown, or transport error.
+pub fn hub_wait(
+  hub: WakeHub,
+  ticket: WakeTicket,
+  timeout_ms: Int,
+) -> Bool !Fiber !Timer !Net !io = {
+  let trep = ticket_rep(ticket)
+  with _close <- bracket(trep.stream, s => net_close_stream(s))
+  if timeout_ms <= 0 {
+    # Atomic non-blocking check + cleanup: OP_DROP replies 1 if the ticket was
+    # still pending (not notified) and 0 if OP_NOTIFY already popped and
+    # signalled it before this call.
+    let drop_f = bytes.freeze(put_i64(put_str(frame_head(hub, OP_DROP), trep.room), trep.id))
+    match hub_rpc(hub, drop_f, 1) {
+      Ok(reply) -> len(reply) == 1 && bytes.at(reply, 0) == 0
+      Err(_) -> false
+    }
+  } else {
+    let inc_f = bytes.freeze(put_str(frame_head(hub, OP_WAIT_INC), trep.room))
+    let _ = hub_rpc(hub, inc_f, 1)
+    let wait_res = with_timeout(timeout_ms, () => net_read(trep.stream, 1))
+    let dec_f = bytes.freeze(put_str(frame_head(hub, OP_WAIT_DEC), trep.room))
+    let _ = hub_rpc(hub, dec_f, 1)
+    let woke = match wait_res {
+      Some(Ok(b)) -> len(b) == 1 && bytes.at(b, 0) == WAKE_BYTE
+      _ -> false
+    }
+    if not woke {
+      let drop_f = bytes.freeze(put_i64(put_str(frame_head(hub, OP_DROP), trep.room), trep.id))
+      let _ = hub_rpc(hub, drop_f, 1)
+      ()
+    }
+    woke
+  }
+}
+
+## Wake every [WakeTicket] currently registered for `room` and clear the room's
+## pending ticket list. Call after committing the write transaction so woken
+## readers observe the new rows immediately.
+pub fn hub_notify(hub: WakeHub, room: String) -> Unit !Fiber !Timer !Net !io = {
+  if len(bytes.utf8(room)) > MAX_KEY_BYTES {
+    return ()
+  }
+  let frame = bytes.freeze(put_str(frame_head(hub, OP_NOTIFY), room))
+  let _ = hub_rpc(hub, frame, 1)
+  ()
+}
+
+## Admit one waiter for `source` if both the global count is below `max_total`
+## and the per-source count is below `max_each`. Returns `false` without
+## changing any counter if refused or if either bound is non-positive.
+pub fn hub_enter(
+  hub: WakeHub,
+  source: String,
+  max_total: Int,
+  max_each: Int,
+) -> Bool !Fiber !Timer !Net !io = {
+  if max_total <= 0 || max_each <= 0 || len(bytes.utf8(source)) > MAX_KEY_BYTES {
+    return false
+  }
+  let frame = bytes.freeze(put_i64(put_i64(put_str(frame_head(hub, OP_ENTER), source), max_total), max_each))
+  match hub_rpc(hub, frame, 1) {
+    Ok(reply) -> len(reply) == 1 && bytes.at(reply, 0) == 1
+    Err(_) -> false
+  }
+}
+
+## Release one previously admitted waiter slot for `source`. Evicts `source`
+## from the internal table when its count reaches zero.
+pub fn hub_leave(hub: WakeHub, source: String) -> Unit !Fiber !Timer !Net !io = {
+  if len(bytes.utf8(source)) > MAX_KEY_BYTES {
+    return ()
+  }
+  let frame = bytes.freeze(put_str(frame_head(hub, OP_LEAVE), source))
+  let _ = hub_rpc(hub, frame, 1)
+  ()
+}
+
+## Bracket-guarded admission helper: attempts [hub_enter] and, if admitted,
+## runs `body` while guaranteeing [hub_leave] on normal return or panic.
+## Returns `None` when admission is refused.
+pub fn with_hub_slot[T](
+  hub: WakeHub,
+  source: String,
+  max_total: Int,
+  max_each: Int,
+  body: fn() -> T !Fiber !Timer !Net !io,
+) -> Option[T] !Fiber !Timer !Net !io = {
+  if not hub_enter(hub, source, max_total, max_each) {
+    return None
+  }
+  let outcome = catch_panic(body)
+  hub_leave(hub, source)
+  match outcome {
+    Ok(v) -> Some(v)
+    Err(e) -> panic(e.message)
+  }
+}
+
+## Return the number of fibers currently blocked inside [hub_wait] for `room`.
+pub fn hub_waiting(hub: WakeHub, room: String) -> Int !Fiber !Timer !Net !io = {
+  if len(bytes.utf8(room)) > MAX_KEY_BYTES {
+    return 0
+  }
+  let frame = bytes.freeze(put_str(frame_head(hub, OP_WAITING), room))
+  match hub_rpc(hub, frame, 9) {
+    Ok(reply) -> if bytes.at(reply, 0) == 1 { get_i64(reply, 1) } else { 0 }
+    Err(_) -> 0
+  }
+}
+
+## Return a snapshot of current global waiter, source, and room table counts.
+pub fn hub_stats(hub: WakeHub) -> HubStats !Fiber !Timer !Net !io = {
+  let frame = bytes.freeze(frame_head(hub, OP_STATS))
+  match hub_rpc(hub, frame, 25) {
+    Ok(reply) ->
+      if bytes.at(reply, 0) == 1 {
+        HubStats {
+          total_waiters = get_i64(reply, 1),
+          active_sources = get_i64(reply, 9),
+          active_rooms = get_i64(reply, 17),
+        }
+      } else {
+        HubStats { total_waiters = 0, active_sources = 0, active_rooms = 0 }
+      }
+    Err(_) -> HubStats { total_waiters = 0, active_sources = 0, active_rooms = 0 }
+  }
+}
+
+## Non-blocking synchronous wake-up usable from regular `!io` `Route` handlers
+## (without `!Fiber`, `!Timer`, or `!Net`). Queues `room` onto the hub's
+## unbounded in-process channel so parked [hub_wait] fibers wake as soon as the
+## reactor resumes, and zero-timeout [hub_wait] calls observe the wake-up with
+## no race window.
+pub fn hub_notify_sync(hub: WakeHub, room: String) -> Unit !io = {
+  let raw = bytes.utf8(room)
+  if len(raw) > MAX_KEY_BYTES {
+    return ()
+  }
+  let frame = bytes.freeze(bytes.put_bytes(bytes.put(bytes.buf(), SYNC_OP_NOTIFY), raw))
+  let _ = domain.with_domain_real(() => domain.chan_send_bytes(hub_rep(hub).notify_ch, frame))
+  ()
+}
+
+## Non-blocking synchronous hub shutdown usable from `!io` callbacks (such as
+## `on_shutdown` before `drain_server`). Immediately closes every pending
+## [WakeTicket] so all parked [hub_wait] long-polls wake with `false` without
+## waiting for their timeouts, and causes all subsequent [hub_enter] calls to
+## return `false` and [hub_ticket] calls to fail with `web.hub.shutdown`.
+## Idempotent and safe to call before [stop_wake_hub].
+pub fn hub_shutdown_sync(hub: WakeHub) -> Unit !io = {
+  let frame = bytes.freeze(bytes.put(bytes.buf(), SYNC_OP_SHUTDOWN))
+  let _ = domain.with_domain_real(() => domain.chan_send_bytes(hub_rep(hub).notify_ch, frame))
+  ()
+}
+
+## Non-blocking synchronous read of the number of fibers currently blocked
+## inside [hub_wait] for `room`, usable directly from regular `!io` `Route`
+## handlers without blocking the reactor thread.
+pub fn hub_waiting_sync(hub: WakeHub, room: String) -> Int !io = {
+  if len(bytes.utf8(room)) > MAX_KEY_BYTES {
+    return 0
+  }
+  match read_snapshot(hub_rep(hub).snap_ch) {
+    Some(snap) -> snapshot_waiting(snap, room)
+    None -> 0
+  }
+}
+
+## Non-blocking synchronous read of [HubStats], usable directly from regular
+## `!io` `Route` handlers without blocking the reactor thread.
+pub fn hub_stats_sync(hub: WakeHub) -> HubStats !io =
+  match read_snapshot(hub_rep(hub).snap_ch) {
+    Some(snap) ->
+      if len(snap) >= 24 {
+        HubStats {
+          total_waiters = get_i64(snap, 0),
+          active_sources = get_i64(snap, 8),
+          active_rooms = get_i64(snap, 16),
+        }
+      } else {
+        HubStats { total_waiters = 0, active_sources = 0, active_rooms = 0 }
+      }
+    None -> HubStats { total_waiters = 0, active_sources = 0, active_rooms = 0 }
+  }
+
+# ---- Graceful-shutdown reactor server runners ----
+
+## Bind and start a TCP reactor server, invoke `on_ready(bound_port)`, wait for
+## `wait_signal()`, invoke `on_shutdown(sig)` before draining, drain active
+## connections for up to `drain_timeout_ms` milliseconds via
+## `reactor_server.drain_server`, and stop the server cleanly.
+##
+## Invoking `on_shutdown` before `drain_server` lets applications call
+## [hub_shutdown_sync] immediately upon `SIGTERM`/`SIGINT` so long-poll waiters
+## (e.g. 25 s chat waits) wake and complete inside the drain window instead of
+## blocking shutdown.
+pub fn serve_tcp_routes_until_signal(
+  host: String,
+  port: Int,
+  cfg: ServerConfig,
+  table: ReactorRoutes,
+  middleware: List[Middleware],
+  drain_timeout_ms: Int,
+  wait_signal: fn() -> Result[Int, ForeignError] !Fiber !Timer !Net !io,
+  on_ready: fn(Int) -> Unit !Fiber !Timer !Net !io,
+  on_shutdown: fn(Int) -> Unit !io = _sig => (),
+) -> Result[ShutdownReport, ForeignError] !Fiber !Timer !Net !io = {
+  let handle = start_tcp_routes(host, port, cfg, table, middleware)?
+  with h <- bracket(handle, x => stop_server(x))
+  on_ready(server_port(h))
+  let sig = wait_signal()?
+  on_shutdown(sig)
+  let drained = drain_server(h, drain_timeout_ms)
+  Ok(ShutdownReport { signal = sig, drained = drained })
+}
+
+## Start a TCP reactor server serving `table`, wait for `SIGINT` or `SIGTERM`
+## via `std/net.net_wait_shutdown_signal`, run optional `on_shutdown(sig)`
+## before draining, drain active connections for up to `drain_timeout_ms`
+## milliseconds, and exit cleanly.
+pub fn serve_tcp_routes_graceful(
+  host: String,
+  port: Int,
+  cfg: ServerConfig,
+  table: ReactorRoutes,
+  middleware: List[Middleware],
+  drain_timeout_ms: Int = 10000,
+  on_shutdown: fn(Int) -> Unit !io = _sig => (),
+) -> Result[ShutdownReport, ForeignError] !Fiber !Timer !Net !io =
+  serve_tcp_routes_until_signal(
+    host,
+    port,
+    cfg,
+    table,
+    middleware,
+    drain_timeout_ms,
+    () => net_wait_shutdown_signal(),
+    _p => (),
+    on_shutdown = on_shutdown,
+  )
+
+## Convenience wrapper around [serve_tcp_routes_graceful] for regular `Route`
+## tables.
+pub fn serve_tcp_graceful(
+  host: String,
+  port: Int,
+  cfg: ServerConfig,
+  routes: List[Route],
+  middleware: List[Middleware],
+  drain_timeout_ms: Int = 10000,
+  on_shutdown: fn(Int) -> Unit !io = _sig => (),
+) -> Result[ShutdownReport, ForeignError] !Fiber !Timer !Net !io =
+  serve_tcp_routes_graceful(
+    host,
+    port,
+    cfg,
+    reactor_routes(routes),
+    middleware,
+    drain_timeout_ms = drain_timeout_ms,
+    on_shutdown = on_shutdown,
+  )
+
+## Bind and start a Unix domain socket reactor server, invoke `on_ready()`,
+## wait for `wait_signal()`, invoke `on_shutdown(sig)` before draining, drain
+## active connections for up to `drain_timeout_ms` milliseconds, and stop the
+## server cleanly.
+pub fn serve_unix_routes_until_signal(
+  path: String,
+  cfg: ServerConfig,
+  table: ReactorRoutes,
+  middleware: List[Middleware],
+  drain_timeout_ms: Int,
+  wait_signal: fn() -> Result[Int, ForeignError] !Fiber !Timer !Net !io,
+  on_ready: fn() -> Unit !Fiber !Timer !Net !io,
+  on_shutdown: fn(Int) -> Unit !io = _sig => (),
+) -> Result[ShutdownReport, ForeignError] !Fiber !Timer !Net !io = {
+  let handle = start_unix_routes(path, cfg, table, middleware)?
+  with h <- bracket(handle, x => stop_server(x))
+  on_ready()
+  let sig = wait_signal()?
+  on_shutdown(sig)
+  let drained = drain_server(h, drain_timeout_ms)
+  Ok(ShutdownReport { signal = sig, drained = drained })
+}
+
+## Start a Unix domain socket reactor server serving `table`, wait for `SIGINT`
+## or `SIGTERM`, run optional `on_shutdown(sig)` before draining, drain active
+## connections for up to `drain_timeout_ms` milliseconds, and exit cleanly.
+pub fn serve_unix_routes_graceful(
+  path: String,
+  cfg: ServerConfig,
+  table: ReactorRoutes,
+  middleware: List[Middleware],
+  drain_timeout_ms: Int = 10000,
+  on_shutdown: fn(Int) -> Unit !io = _sig => (),
+) -> Result[ShutdownReport, ForeignError] !Fiber !Timer !Net !io =
+  serve_unix_routes_until_signal(
+    path,
+    cfg,
+    table,
+    middleware,
+    drain_timeout_ms,
+    () => net_wait_shutdown_signal(),
+    () => (),
+    on_shutdown = on_shutdown,
+  )
+
+## Top-level standalone entry point: installs `std/net.with_reactor`, binds
+## `host:port`, serves `table` until `SIGINT` or `SIGTERM`, invokes optional
+## `on_shutdown(sig)` before draining, drains in-flight connections for up to
+## `drain_timeout_ms` milliseconds, and returns the [ShutdownReport].
+pub fn run_tcp_routes_graceful(
+  host: String,
+  port: Int,
+  cfg: ServerConfig,
+  table: ReactorRoutes,
+  middleware: List[Middleware],
+  drain_timeout_ms: Int = 10000,
+  on_shutdown: fn(Int) -> Unit !io = _sig => (),
+) -> Result[ShutdownReport, ForeignError] !io =
+  match with_reactor(() =>
+      serve_tcp_routes_graceful(
+        host,
+        port,
+        cfg,
+        table,
+        middleware,
+        drain_timeout_ms = drain_timeout_ms,
+        on_shutdown = on_shutdown,
+      )
+  ) {
+    Ok(r) -> r
+    Err(e) -> Err(e)
+  }
+
+# ---- Tests ----
+
+fn check_cond(cond: Bool, msg: String) -> Unit =
+  if not cond {
+    panic(msg)
+  }
+
+fn run_wake_hub_fanout_test(hub: WakeHub) -> Result[Int, ForeignError] !Fiber !Timer !Net !io = {
+  # 1. Race-free window: ticket taken BEFORE notify must wake immediately,
+  #    even with timeout_ms = 0; an unnotified ticket with timeout_ms = 0
+  #    returns false immediately and cleans up its room entry.
+  let tk_early = hub_ticket(hub, "room:1")?
+  hub_notify(hub, "room:1")
+  check_cond(hub_wait(hub, tk_early, 0), "early notify did not wake immediately")
+  let tk_zero_miss = hub_ticket(hub, "room:1b")?
+  check_cond(not hub_wait(hub, tk_zero_miss, 0), "unnotified zero-timeout ticket unexpectedly woke")
+  check_cond(hub_stats(hub).active_rooms == 0, "room entry leaked after zero-timeout miss")
+
+  # 2. Timeout when unnotified must return false and evict the room entry.
+  let tk_miss = hub_ticket(hub, "room:2")?
+  check_cond(not hub_wait(hub, tk_miss, 20), "unnotified ticket unexpectedly woke")
+  check_cond(hub_waiting(hub, "room:2") == 0, "waiting count did not return to 0")
+  check_cond(hub_stats(hub).active_rooms == 0, "room entry leaked after timeout")
+
+  # 3. Early close without waiting evicts room entry immediately.
+  let tk_drop = hub_ticket(hub, "room:3")?
+  check_cond(hub_stats(hub).active_rooms == 1, "expected 1 active room")
+  hub_ticket_close(hub, tk_drop)
+  check_cond(hub_stats(hub).active_rooms == 0, "room entry leaked after close")
+
+  # 4. Multi-waiter fan-out: two fibers parked on room:4 both wake on one notify.
+  let ch = domain.with_domain_real(() => domain.chan_new(4))?
+  with res_ch <- bracket(ch, x => {
+    let _ = domain.with_domain_real(() => domain.chan_close(x))
+    let _ = domain.with_domain_real(() => domain.chan_drop(x))
+    ()
+  })
+  let f1 = fiber_spawn(() => {
+    let woke = match hub_ticket(hub, "room:4") {
+      Ok(tk) -> if hub_wait(hub, tk, 2000) { 1 } else { 0 }
+      Err(_) -> 0
+    }
+    let _ = domain.with_domain_real(() => domain.chan_send_int(res_ch, woke))
+  })
+  let f2 = fiber_spawn(() => {
+    let woke = match hub_ticket(hub, "room:4") {
+      Ok(tk) -> if hub_wait(hub, tk, 2000) { 1 } else { 0 }
+      Err(_) -> 0
+    }
+    let _ = domain.with_domain_real(() => domain.chan_send_int(res_ch, woke))
+  })
+  var tries = 0
+  while hub_waiting(hub, "room:4") < 2 && tries < 50 {
+    sleep_ms(10)
+    tries = tries + 1
+  }
+  check_cond(hub_waiting(hub, "room:4") == 2, "expected 2 parked waiters")
+  hub_notify(hub, "room:4")
+  fiber_join(f1)
+  fiber_join(f2)
+  let r1 = match domain.with_domain_real(() => domain.chan_recv_int_async(res_ch)) {
+    Ok(Some(v)) -> v
+    _ -> 0
+  }
+  let r2 = match domain.with_domain_real(() => domain.chan_recv_int_async(res_ch)) {
+    Ok(Some(v)) -> v
+    _ -> 0
+  }
+  check_cond(r1 == 1 && r2 == 1, "not all fan-out waiters woke")
+  check_cond(hub_waiting(hub, "room:4") == 0, "room waiting count non-zero after notify")
+  check_cond(hub_stats(hub).active_rooms == 0, "room table non-empty after notify")
+  Ok(42)
+}
+
+test "WakeHub delivers race-free notify before wait, fan-out wake-up, timeout, and ticket cleanup" {
+  let res = with_reactor(() => with_wake_hub(run_wake_hub_fanout_test))
+  match res {
+    Ok(Ok(v)) -> { assert v == 42 }
+    Ok(Err(e)) -> panic("WakeHub test failed: ${e.kind}: ${e.message}")
+    Err(e) -> { assert e.kind == "io.unsupported_backend" }
+  }
+}
+
+fn run_wake_hub_admission_test(hub: WakeHub) -> Result[Int, ForeignError] !Fiber !Timer !Net !io = {
+  # Non-positive caps refuse without mutating state.
+  check_cond(not hub_enter(hub, "ip-a", 0, 1), "zero total cap should refuse")
+  check_cond(not hub_enter(hub, "ip-a", 1, 0), "zero per-source cap should refuse")
+  check_cond(hub_stats(hub).total_waiters == 0, "counters mutated on refusal")
+
+  # Global cap = 3, per-source cap = 2.
+  check_cond(hub_enter(hub, "ip-a", 3, 2), "first ip-a slot refused")
+  check_cond(hub_enter(hub, "ip-a", 3, 2), "second ip-a slot refused")
+  check_cond(not hub_enter(hub, "ip-a", 3, 2), "third ip-a slot should refuse")
+  check_cond(hub_enter(hub, "ip-b", 3, 2), "ip-b slot refused")
+  check_cond(not hub_enter(hub, "ip-c", 3, 2), "ip-c should hit global cap")
+  let st1 = hub_stats(hub)
+  check_cond(st1.total_waiters == 3 && st1.active_sources == 2, "unexpected counts at cap")
+
+  # Releasing ip-b evicts its source key completely.
+  hub_leave(hub, "ip-b")
+  let st2 = hub_stats(hub)
+  check_cond(st2.total_waiters == 2 && st2.active_sources == 1, "ip-b was not evicted")
+
+  # with_hub_slot releases slot even when body panics.
+  let panic_res: Result[Option[Int], ForeignError] = catch_panic(() =>
+      with_hub_slot(hub, "ip-c", 3, 2, () => {
+        check_cond(hub_stats(hub).total_waiters == 3, "slot not entered before panic")
+        panic("boom")
+      })
+  )
+  match panic_res {
+    Err(_) -> ()
+    Ok(_) -> panic("expected panic from with_hub_slot")
+  }
+  let st3 = hub_stats(hub)
+  check_cond(st3.total_waiters == 2 && st3.active_sources == 1, "slot leaked after panic")
+
+  hub_leave(hub, "ip-a")
+  hub_leave(hub, "ip-a")
+  let st4 = hub_stats(hub)
+  check_cond(st4.total_waiters == 0 && st4.active_sources == 0, "final counters non-zero")
+  Ok(7)
+}
+
+test "WakeHub enforces global and per-source admission caps with zero-count eviction and panic safety" {
+  let res = with_reactor(() => with_wake_hub(run_wake_hub_admission_test))
+  match res {
+    Ok(Ok(v)) -> { assert v == 7 }
+    Ok(Err(e)) -> panic("WakeHub admission test failed: ${e.kind}: ${e.message}")
+    Err(e) -> { assert e.kind == "io.unsupported_backend" }
+  }
+}
+
+fn run_graceful_shutdown_test() -> Result[Int, ForeignError] !Fiber !Timer !Net !io = {
+  let ch = domain.with_domain_real(() => domain.chan_new(4))?
+  with res_ch <- bracket(ch, x => {
+    let _ = domain.with_domain_real(() => domain.chan_close(x))
+    let _ = domain.with_domain_real(() => domain.chan_drop(x))
+    ()
+  })
+  let sig_ch = domain.with_domain_real(() => domain.chan_new(2))?
+  with s_ch <- bracket(sig_ch, x => {
+    let _ = domain.with_domain_real(() => domain.chan_close(x))
+    let _ = domain.with_domain_real(() => domain.chan_drop(x))
+    ()
+  })
+
+  let table = with_async_routes(
+    reactor_routes([route_get("/ping", _req => Ok(text(200, "pong")))]),
+    [async_route_get("/slow", _req => {
+      sleep_ms(120)
+      text(200, "finished-gracefully")
+    })],
+  )
+  let report = serve_tcp_routes_until_signal(
+    "127.0.0.1",
+    0,
+    default_server_config(),
+    table,
+    [],
+    2000,
+    () =>
+      match domain.with_domain_real(() => domain.chan_recv_int_async(s_ch)) {
+        Ok(Some(sig)) -> Ok(sig)
+        _ -> Err(hub_err("signal", "signal channel closed"))
+      },
+    port => {
+      let _ = fiber_spawn(() => {
+        let ok = match net_tcp_connect("127.0.0.1", port) {
+          Err(_) -> 0
+          Ok(c) -> {
+            with s <- bracket(c, x => net_close_stream(x))
+            let _ = write_all(s, bytes.utf8("GET /slow HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n"))
+            var got = bytes.buf()
+            var more = true
+            while more {
+              match net_read(s, 4096) {
+                Ok(chunk) -> if len(chunk) == 0 { more = false } else { got = bytes.put_bytes(got, chunk) }
+                Err(_) -> { more = false }
+              }
+            }
+            let resp = bytes.decode_utf8_lossy(bytes.freeze(got))
+            if str.contains(resp, "200 OK") && str.ends_with(resp, "\r\n\r\nfinished-gracefully") { 1 } else { 0 }
+          }
+        }
+        let _ = domain.with_domain_real(() => domain.chan_send_int(res_ch, ok))
+      })
+      let _ = fiber_spawn(() => {
+        sleep_ms(30)
+        let _ = domain.with_domain_real(() => domain.chan_send_int(s_ch, SIGTERM))
+      })
+      ()
+    },
+  )?
+  let client_ok = match domain.with_domain_real(() => domain.chan_recv_int_async(res_ch)) {
+    Ok(Some(v)) -> v
+    _ -> 0
+  }
+  check_cond(report.signal == SIGTERM, "unexpected shutdown signal")
+  check_cond(report.drained, "in-flight request did not drain")
+  check_cond(client_ok == 1, "client did not receive complete response")
+  Ok(15)
+}
+
+test "serve_tcp_routes_until_signal drains in-flight AsyncRoute on simulated SIGTERM" {
+  let res = with_reactor(run_graceful_shutdown_test)
+  match res {
+    Ok(Ok(v)) -> { assert v == 15 }
+    Ok(Err(e)) -> panic("graceful shutdown test failed: ${e.kind}: ${e.message}")
+    Err(e) -> { assert e.kind == "io.unsupported_backend" }
+  }
+}
+
+fn http_req_once(port: Int, raw_req: String) -> String !Fiber !Timer !Net !io =
+  match net_tcp_connect("127.0.0.1", port) {
+    Err(_) -> ""
+    Ok(c) -> {
+      with s <- bracket(c, x => net_close_stream(x))
+      let _ = write_all(s, bytes.utf8(raw_req))
+      var got = bytes.buf()
+      var more = true
+      while more {
+        match net_read(s, 4096) {
+          Ok(chunk) -> if len(chunk) == 0 { more = false } else { got = bytes.put_bytes(got, chunk) }
+          Err(_) -> { more = false }
+        }
+      }
+      bytes.decode_utf8_lossy(bytes.freeze(got))
+    }
+  }
+
+fn run_sync_route_hub_test(hub: WakeHub) -> Result[Int, ForeignError] !Fiber !Timer !Net !io = {
+  # 1. Race-free window: hub_notify_sync called BEFORE hub_wait(tk, 0) still
+  #    wakes immediately because the actor drains notify_ch before OP_DROP.
+  let tk_early = hub_ticket(hub, "room:sync-early")?
+  hub_notify_sync(hub, "room:sync-early")
+  check_cond(hub_wait(hub, tk_early, 0), "sync early notify did not wake zero-timeout wait")
+  check_cond(hub_stats_sync(hub).active_rooms == 0, "room leaked after sync early notify")
+
+  # 2. Full HTTP integration: sync `!io` Route notifies parked AsyncRoute
+  #    long-poll and reads live hub_waiting_sync / hub_stats_sync without
+  #    !Fiber, !Timer, or !Net.
+  let res_ch = domain.with_domain_real(() => domain.chan_new(4))?
+  with rch <- bracket(res_ch, x => {
+    let _ = domain.with_domain_real(() => domain.chan_close(x))
+    let _ = domain.with_domain_real(() => domain.chan_drop(x))
+    ()
+  })
+  let sig_ch = domain.with_domain_real(() => domain.chan_new(2))?
+  with sch <- bracket(sig_ch, x => {
+    let _ = domain.with_domain_real(() => domain.chan_close(x))
+    let _ = domain.with_domain_real(() => domain.chan_drop(x))
+    ()
+  })
+
+  let sync_routes = [
+    route_post("/chat/send", _req => {
+      hub_notify_sync(hub, "room:42")
+      Ok(text(200, "notified"))
+    }),
+    route_get("/chat/online", _req => {
+      let w = hub_waiting_sync(hub, "room:42")
+      let st = hub_stats_sync(hub)
+      Ok(text(200, "${to_string(w)}:${to_string(st.total_waiters)}:${to_string(st.active_rooms)}"))
+    }),
+  ]
+  let async_routes = [
+    async_route_get("/chat/wait", _req =>
+        match with_hub_slot(hub, "ip-1", 4, 2, () =>
+            match hub_ticket(hub, "room:42") {
+              Ok(tk) -> if hub_wait(hub, tk, 3000) { "woke" } else { "timeout" }
+              Err(_) -> "err"
+            }
+        ) {
+          Some(tag) -> text(200, tag)
+          None -> text(429, "full")
+        }
+    ),
+  ]
+  let table = with_async_routes(reactor_routes(sync_routes), async_routes)
+  let report = serve_tcp_routes_until_signal(
+    "127.0.0.1",
+    0,
+    default_server_config(),
+    table,
+    [],
+    2000,
+    () =>
+      match domain.with_domain_real(() => domain.chan_recv_int_async(sch)) {
+        Ok(Some(sig)) -> Ok(sig)
+        _ -> Err(hub_err("signal", "signal channel closed"))
+      },
+    port => {
+      let _ = fiber_spawn(() => {
+        let resp = http_req_once(port, "GET /chat/wait HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
+        let ok = if str.contains(resp, "200 OK") && str.ends_with(resp, "\r\n\r\nwoke") { 1 } else { 0 }
+        let _ = domain.with_domain_real(() => domain.chan_send_int(rch, ok))
+      })
+      let _ = fiber_spawn(() => {
+        var tries = 0
+        while hub_waiting_sync(hub, "room:42") < 1 && tries < 100 {
+          sleep_ms(10)
+          tries = tries + 1
+        }
+        let online_before = http_req_once(port, "GET /chat/online HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
+        let before_ok = if str.ends_with(online_before, "\r\n\r\n1:1:1") { 1 } else { 0 }
+        let send_resp = http_req_once(port, "POST /chat/send HTTP/1.1\r\nHost: local\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        let send_ok = if str.ends_with(send_resp, "\r\n\r\nnotified") { 1 } else { 0 }
+        var tries2 = 0
+        while (hub_waiting_sync(hub, "room:42") > 0 || hub_stats_sync(hub).total_waiters > 0) && tries2 < 100 {
+          sleep_ms(10)
+          tries2 = tries2 + 1
+        }
+        let online_after = http_req_once(port, "GET /chat/online HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
+        let after_ok = if str.ends_with(online_after, "\r\n\r\n0:0:0") { 1 } else { 0 }
+        let _ = domain.with_domain_real(() => domain.chan_send_int(rch, before_ok + send_ok + after_ok))
+        let _ = domain.with_domain_real(() => domain.chan_send_int(sch, SIGTERM))
+      })
+      ()
+    },
+  )?
+  check_cond(report.signal == SIGTERM && report.drained, "sync-route hub server did not drain cleanly")
+  let a = match domain.with_domain_real(() => domain.chan_recv_int_async(rch)) {
+    Ok(Some(v)) -> v
+    _ -> 0
+  }
+  let b = match domain.with_domain_real(() => domain.chan_recv_int_async(rch)) {
+    Ok(Some(v)) -> v
+    _ -> 0
+  }
+  check_cond(a + b == 4, "sync route notify/waiting integration failed: sum=${to_string(a + b)}")
+  Ok(99)
+}
+
+test "hub_notify_sync and hub_waiting_sync bridge sync !io routes to AsyncRoute long polls" {
+  let res = with_reactor(() => with_wake_hub(run_sync_route_hub_test))
+  match res {
+    Ok(Ok(v)) -> { assert v == 99 }
+    Ok(Err(e)) -> panic("sync hub test failed: ${e.kind}: ${e.message}")
+    Err(e) -> { assert e.kind == "io.unsupported_backend" }
+  }
+}
+
+fn run_sigterm_long_poll_wake_test(hub: WakeHub) -> Result[Int, ForeignError] !Fiber !Timer !Net !io = {
+  let res_ch = domain.with_domain_real(() => domain.chan_new(4))?
+  with rch <- bracket(res_ch, x => {
+    let _ = domain.with_domain_real(() => domain.chan_close(x))
+    let _ = domain.with_domain_real(() => domain.chan_drop(x))
+    ()
+  })
+  let sig_ch = domain.with_domain_real(() => domain.chan_new(2))?
+  with sch <- bracket(sig_ch, x => {
+    let _ = domain.with_domain_real(() => domain.chan_close(x))
+    let _ = domain.with_domain_real(() => domain.chan_drop(x))
+    ()
+  })
+  let t0_ch = domain.with_domain_real(() => domain.chan_new(2))?
+  with tch <- bracket(t0_ch, x => {
+    let _ = domain.with_domain_real(() => domain.chan_close(x))
+    let _ = domain.with_domain_real(() => domain.chan_drop(x))
+    ()
+  })
+
+  let async_routes = [
+    async_route_get("/chat/wait", _req =>
+        match with_hub_slot(hub, "ip-longpoll", 4, 2, () =>
+            match hub_ticket(hub, "room:shutdown") {
+              Ok(tk) -> if hub_wait(hub, tk, 25000) { "woke" } else { "shutdown" }
+              Err(_) -> "rejected"
+            }
+        ) {
+          Some(tag) -> text(200, tag)
+          None -> text(429, "refused")
+        }
+    ),
+  ]
+  let table = with_async_routes(reactor_routes([]), async_routes)
+  let report = serve_tcp_routes_until_signal(
+    "127.0.0.1",
+    0,
+    default_server_config(),
+    table,
+    [],
+    5000,
+    () =>
+      match domain.with_domain_real(() => domain.chan_recv_int_async(sch)) {
+        Ok(Some(sig)) -> Ok(sig)
+        _ -> Err(hub_err("signal", "signal channel closed"))
+      },
+    port => {
+      let _ = fiber_spawn(() => {
+        let resp = http_req_once(port, "GET /chat/wait HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
+        let ok = if str.contains(resp, "200 OK") && str.ends_with(resp, "\r\n\r\nshutdown") { 1 } else { 0 }
+        let _ = domain.with_domain_real(() => domain.chan_send_int(rch, ok))
+      })
+      let _ = fiber_spawn(() => {
+        var tries = 0
+        while hub_waiting_sync(hub, "room:shutdown") < 1 && tries < 100 {
+          sleep_ms(10)
+          tries = tries + 1
+        }
+        check_cond(hub_waiting_sync(hub, "room:shutdown") == 1, "25s long-poll did not park")
+        let _ = domain.with_domain_real(() => domain.chan_send_int(tch, 1))
+        let _ = domain.with_domain_real(() => domain.chan_send_int(sch, SIGTERM))
+      })
+      ()
+    },
+    on_shutdown = _sig => {
+      hub_shutdown_sync(hub)
+    },
+  )?
+  let _ = domain.with_domain_real(() => domain.chan_recv_int_async(tch))
+  let t_sig = with_clock_real(() => now())
+  let client_ok = match domain.with_domain_real(() => domain.chan_recv_int_async(rch)) {
+    Ok(Some(v)) -> v
+    _ -> 0
+  }
+  let post_ms = elapsed_ns(t_sig, with_clock_real(() => now())) / 1000000
+  check_cond(report.signal == SIGTERM, "unexpected signal")
+  check_cond(report.drained, "server failed to drain 25s long-poll after hub_shutdown_sync")
+  check_cond(client_ok == 1, "25s long-poll client did not receive clean shutdown response")
+  check_cond(post_ms < 500, "long-poll wake exceeded 500 ms: ${to_string(post_ms)}")
+  # Subsequent admissions and tickets must be refused after hub_shutdown_sync.
+  check_cond(not hub_enter(hub, "ip-after", 4, 2), "hub_enter must refuse after shutdown")
+  match hub_ticket(hub, "room:after") {
+    Ok(tk) -> {
+      hub_ticket_close(hub, tk)
+      panic("hub_ticket must refuse after shutdown")
+    }
+    Err(e) -> check_cond(e.kind == "web.hub.shutdown", "unexpected ticket error kind: ${e.kind}")
+  }
+  let st = hub_stats(hub)
+  check_cond(
+    st.total_waiters == 0 && st.active_sources == 0 && st.active_rooms == 0,
+    "counters non-zero after shutdown drain",
+  )
+  Ok(25)
+}
+
+test "SIGTERM on_shutdown hook calls hub_shutdown_sync to wake 25s long-poll before drain" {
+  let t0 = with_clock_real(() => now())
+  let res = with_reactor(() => with_wake_hub(run_sigterm_long_poll_wake_test))
+  let total_ms = elapsed_ns(t0, with_clock_real(() => now())) / 1000000
+  match res {
+    Ok(Ok(v)) -> {
+      assert v == 25
+      assert total_ms < 1000
+    }
+    Ok(Err(e)) -> panic("SIGTERM long-poll wake test failed: ${e.kind}: ${e.message}")
+    Err(e) -> { assert e.kind == "io.unsupported_backend" }
+  }
+}

@@ -1,0 +1,2079 @@
+# Unified URL-based cooperative HTTP/1.1 and HTTPS/1.1 outbound client.
+#
+# Why this lives in packages/tls as a standalone submodule:
+# - Real backends routinely dispatch outbound requests to a mix of plaintext
+#   loopback probes (http://127.0.0.1:...) and external TLS APIs (https://...)
+#   identified by full URLs, while streaming large multipart object uploads
+#   shaped as `head ++ file_span ++ tail` without buffering hundreds of MiB in
+#   heap or duplicating the file into a second temporary file on disk.
+# - Placing this module in packages/tls (which already depends on packages/web)
+#   keeps packages/web 100% pure Dawn and zero-FFI while avoiding edits to
+#   existing modules or dawn.toml files.
+# - Plain TCP and TLS streams share one HTTP/1.1 framing, timeout, composite
+#   body uploader, ordered duplicate-header head parser, pull-based response
+#   reader, and mixed-scheme concurrent batch engine inside std/net.with_reactor.
+
+use std/bytes
+use std/io.{
+  with_fs_real,
+  with_clock_real,
+  with_env_real,
+  getenv,
+  temp_file,
+  write_bytes,
+  read_range,
+  file_size,
+  delete,
+  now,
+  elapsed_ns,
+}
+use std/map
+use std/str
+use std/net.{
+  FiberId,
+  Fiber,
+  Timer,
+  Net,
+  TcpStream,
+  with_reactor,
+  with_timeout,
+  timer_deadline_expired,
+  sleep_ms,
+  fiber_spawn,
+  fiber_join,
+  net_tcp_listen,
+  net_tcp_local_port,
+  net_tcp_accept,
+  net_tcp_connect,
+  net_resolve,
+  net_read,
+  net_close_stream,
+  net_close_listener,
+  write_all,
+}
+use web/reactor_client.{
+  ClientConfig,
+  ClientResponse,
+  default_client_config,
+  client_body_text,
+}
+use tls.{
+  TlsClientConfig,
+  TlsServerConfig,
+  TlsStream,
+  default_client_config as default_tls_client_config,
+  pem_server_config,
+  tls_openssl_version,
+  tls_connect,
+  tls_accept,
+  tls_read,
+  tls_write_all,
+  tls_shutdown,
+  tls_close,
+  generate_self_signed_pem,
+}
+use https.{HttpsConfig, default_https_config}
+
+# ---- FFI bindings for bounded batch result slots (from existing tls_shim.c) ----
+
+fn slot_unsupported() -> ForeignError =
+  ForeignError {
+    kind = "outbound.unsupported_backend",
+    message = "native batch slot storage unavailable",
+    cause = None,
+  }
+
+fn ffi_slot_alloc(count: Int) -> Result[Int, ForeignError] !io =
+  extern c "tls_slot_alloc" else Err(slot_unsupported())
+
+fn ffi_slot_set(token: Int, index: Int, data: Bytes) -> Result[Unit, ForeignError] !io =
+  extern c "tls_slot_set" else Err(slot_unsupported())
+
+fn ffi_slot_get(token: Int, index: Int) -> Result[Bytes, ForeignError] !io =
+  extern c "tls_slot_get" else Err(slot_unsupported())
+
+fn ffi_slot_free(token: Int) -> Result[Unit, ForeignError] !io =
+  extern c "tls_slot_free" else Err(slot_unsupported())
+
+# ---- Public types ----
+
+## Transport scheme parsed from an outbound HTTP/HTTPS URL.
+pub type OutboundScheme =
+  | SchemeHttp
+  | SchemeHttps
+derive Show
+
+## Validated components of an outbound `http://` or `https://` URL.
+pub type ParsedUrl = {
+  scheme: OutboundScheme,
+  host: String,
+  port: Int,
+  target: String,
+  host_header: String,
+} derive Show
+
+## Request body source for [OutboundRequest].
+##
+## [OutCompositeFile] streams `head`, then `[offset, offset + length)` of
+## `path` in fixed 64 KiB `std/io.read_range` slices, then `tail`, computing
+## the exact `Content-Length` upfront without buffering or copying the file.
+pub type OutboundBody =
+  | OutNoBody
+  | OutBytes(data: Bytes)
+  | OutFileSpan(path: String, offset: Int, length: Int)
+  | OutCompositeFile(head: Bytes, path: String, offset: Int, length: Int, tail: Bytes)
+
+## Complete URL-based outbound HTTP/1.1 or HTTPS/1.1 request.
+pub type OutboundRequest = {
+  method: String,
+  url: String,
+  headers: List[(String, String)],
+  body: OutboundBody,
+  cfg: HttpsConfig,
+  server_name: Option[String],
+}
+
+## Parsed HTTP/1.1 response status and headers preserving both wire-ordered
+## duplicate header pairs (`headers`) and lowercase-keyed lookup (`header_map`).
+pub type OutboundHead = {
+  status: Int,
+  reason: String,
+  headers: List[(String, String)],
+  header_map: Map[String, List[String]],
+  content_length: Option[Int],
+  chunked: Bool,
+}
+
+## One named entry in a mixed-scheme [outbound_batch] call.
+pub type OutboundBatchItem = {
+  id: String,
+  req: OutboundRequest,
+}
+
+## Per-item result returned by [outbound_batch] in deterministic input order,
+## paired with its monotonic wall-clock latency in milliseconds.
+pub type OutboundBatchReply = {
+  id: String,
+  elapsed_ms: Int,
+  result: Result[ClientResponse, ForeignError],
+}
+
+## Construct an [OutboundRequest] with sensible defaults.
+pub fn outbound_req(
+  method: String,
+  url: String,
+  headers: List[(String, String)] = [],
+  body: OutboundBody = OutNoBody,
+  cfg: HttpsConfig = default_https_config(),
+  server_name: Option[String] = None,
+) -> OutboundRequest =
+  OutboundRequest {
+    method = method,
+    url = url,
+    headers = headers,
+    body = body,
+    cfg = cfg,
+    server_name = server_name,
+  }
+
+## Canonical timeout predicate across plain TCP, TLS, and unified outbound
+## errors so HTTP gateways can map expired deadlines to 504 and other upstream
+## transport errors to 502 with a single rule.
+pub fn outbound_is_timeout(err: ForeignError) -> Bool =
+  err.kind == "outbound.timeout" ||
+  err.kind == "tls.timeout" ||
+  err.kind == "net.timeout" ||
+  str.ends_with(err.kind, "TimeoutException")
+
+# ---- Internal constants and error helpers ----
+
+const UPLOAD_CHUNK_BYTES: Int = 65536
+const INLINE_COALESCE_LIMIT: Int = 65536
+const READ_CHUNK_BYTES: Int = 16384
+const MAX_CHUNK_LINE_BYTES: Int = 1024
+const MAX_TRAILER_LINES: Int = 64
+
+fn out_err(code: String, message: String) -> ForeignError =
+  ForeignError { kind = "outbound." ++ code, message = message, cause = None }
+
+fn has_ctl_cr_lf(s: String) -> Bool = {
+  let bs = bytes.utf8(s)
+  var i = 0
+  while i < len(bs) {
+    let b = bytes.at(bs, i)
+    if b == 0 || b == 10 || b == 13 {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn has_space_or_ctl(s: String) -> Bool = {
+  let bs = bytes.utf8(s)
+  var i = 0
+  while i < len(bs) {
+    let b = bytes.at(bs, i)
+    if b <= 32 || b >= 127 {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn concat2(a: Bytes, b: Bytes) -> Bytes = {
+  var buf = bytes.buf()
+  buf = bytes.put_bytes(buf, a)
+  buf = bytes.put_bytes(buf, b)
+  bytes.freeze(buf)
+}
+
+fn parse_uint(raw: String) -> Option[Int] = {
+  let t = str.trim(raw)
+  let raw_b = bytes.utf8(t)
+  let n = len(raw_b)
+  if n == 0 || n > 18 {
+    return None
+  }
+  var acc = 0
+  var i = 0
+  while i < n {
+    let b = bytes.at(raw_b, i)
+    if b < 48 || b > 57 {
+      return None
+    }
+    acc = acc * 10 + (b - 48)
+    i = i + 1
+  }
+  Some(acc)
+}
+
+# ---- Strict RFC 3986 URL parser ----
+
+## Parse and validate an `http://` or `https://` URL for outbound requests.
+##
+## Supports IPv4 literals, bracketed IPv6 literals (`[::1]`), DNS host names,
+## explicit ports (`1..65535`), origin-form path and query preservation, and
+## fragment stripping. Rejects unsupported schemes, userinfo (`user@host`),
+## whitespace, and control bytes.
+pub fn parse_outbound_url(raw: String) -> Result[ParsedUrl, ForeignError] = {
+  if len(raw) == 0 || has_space_or_ctl(raw) {
+    return Err(out_err("invalid_url", "URL is empty or contains whitespace/control characters"))
+  }
+  let sep = match str.index_of(raw, "://") {
+    Some(i) -> i
+    None -> return Err(out_err("invalid_url", "URL missing scheme separator '://'"))
+  }
+  let scheme_raw = str.to_lower(str.slice(raw, 0, sep))
+  let (scheme, default_port) = if scheme_raw == "http" {
+    (SchemeHttp, 80)
+  } else if scheme_raw == "https" {
+    (SchemeHttps, 443)
+  } else {
+    return Err(out_err("invalid_url", "unsupported URL scheme: " ++ scheme_raw))
+  }
+  let after_scheme = str.slice(raw, sep + 3, len(raw))
+  # Strip any RFC 3986 fragment before splitting authority and target.
+  let no_frag = match str.index_of(after_scheme, "#") {
+    Some(h) -> str.slice(after_scheme, 0, h)
+    None -> after_scheme
+  }
+  let n = len(no_frag)
+  var auth_end = n
+  var i = 0
+  let nf_bytes = bytes.utf8(no_frag)
+  while i < len(nf_bytes) {
+    let b = bytes.at(nf_bytes, i)
+    if b == 47 || b == 63 {
+      auth_end = i
+      break
+    }
+    i = i + 1
+  }
+  let authority = str.slice(no_frag, 0, auth_end)
+  let raw_target = str.slice(no_frag, auth_end, n)
+  if len(authority) == 0 {
+    return Err(out_err("invalid_url", "URL authority is empty"))
+  }
+  if str.contains(authority, "@") {
+    return Err(out_err("invalid_url", "URL userinfo is not allowed"))
+  }
+  let target = if len(raw_target) == 0 {
+    "/"
+  } else if str.starts_with(raw_target, "?") {
+    "/" ++ raw_target
+  } else {
+    raw_target
+  }
+  if str.starts_with(authority, "[") {
+    let close = match str.index_of(authority, "]") {
+      Some(c) -> c
+      None -> return Err(out_err("invalid_url", "unterminated IPv6 host bracket"))
+    }
+    let host = str.slice(authority, 1, close)
+    if len(host) == 0 || str.contains(host, "[") {
+      return Err(out_err("invalid_url", "empty or malformed IPv6 host"))
+    }
+    let rest = str.slice(authority, close + 1, len(authority))
+    let port = if len(rest) == 0 {
+      default_port
+    } else if str.starts_with(rest, ":") {
+      match parse_uint(str.slice(rest, 1, len(rest))) {
+        Some(p) if p >= 1 && p <= 65535 -> p
+        _ -> return Err(out_err("invalid_url", "invalid URL port"))
+      }
+    } else {
+      return Err(out_err("invalid_url", "unexpected characters after IPv6 host"))
+    }
+    let host_header = if port == default_port {
+      "[" ++ host ++ "]"
+    } else {
+      "[" ++ host ++ "]:" ++ to_string(port)
+    }
+    Ok(ParsedUrl {
+      scheme = scheme,
+      host = host,
+      port = port,
+      target = target,
+      host_header = host_header,
+    })
+  } else {
+    let (host, port) = match str.index_of(authority, ":") {
+      None -> (authority, default_port)
+      Some(c) -> {
+        let h = str.slice(authority, 0, c)
+        let p_str = str.slice(authority, c + 1, len(authority))
+        if str.contains(p_str, ":") {
+          return Err(out_err("invalid_url", "unbracketed IPv6 host or multiple colons in authority"))
+        }
+        match parse_uint(p_str) {
+          Some(p) if p >= 1 && p <= 65535 -> (h, p)
+          _ -> return Err(out_err("invalid_url", "invalid URL port"))
+        }
+      }
+    }
+    if len(host) == 0 || str.contains(host, "[") || str.contains(host, "]") {
+      return Err(out_err("invalid_url", "empty or malformed URL host"))
+    }
+    let host_header = if port == default_port {
+      host
+    } else {
+      host ++ ":" ++ to_string(port)
+    }
+    Ok(ParsedUrl {
+      scheme = scheme,
+      host = host,
+      port = port,
+      target = target,
+      host_header = host_header,
+    })
+  }
+}
+
+# ---- Connection abstraction over plain TCP and TLS ----
+
+type OutConn =
+  | OutTcp(stream: TcpStream)
+  | OutTls(stream: TlsStream)
+
+fn conn_read(c: OutConn, max_bytes: Int) -> Result[Bytes, ForeignError] !Net !io =
+  match c {
+    OutTcp(s) -> net_read(s, max_bytes)
+    OutTls(s) -> tls_read(s, max_bytes)
+  }
+
+fn conn_write_all(c: OutConn, data: Bytes) -> Result[Unit, ForeignError] !Net !io =
+  match c {
+    OutTcp(s) -> write_all(s, data)
+    OutTls(s) -> tls_write_all(s, data)
+  }
+
+fn conn_shutdown(c: OutConn) -> Unit !Net !io =
+  match c {
+    OutTcp(_) -> ()
+    OutTls(s) -> {
+      let _ = tls_shutdown(s)
+      ()
+    }
+  }
+
+fn conn_close(c: OutConn) -> Unit !Net !io =
+  match c {
+    OutTcp(s) -> net_close_stream(s)
+    OutTls(s) -> tls_close(s)
+  }
+
+# ---- Timeout and DNS resolution helpers ----
+
+fn run_net_retry[T](
+  op: fn() -> Result[T, ForeignError] !Fiber !Timer !Net !io,
+) -> Result[T, ForeignError] !Fiber !Timer !Net !io = {
+  var done = false
+  var res: Result[T, ForeignError] = Err(out_err("timeout", "outbound operation timed out"))
+  while not done {
+    match op() {
+      Err(e) ->
+        if e.kind == "net.timeout" && not timer_deadline_expired() {
+          ()
+        } else {
+          res = Err(e)
+          done = true
+        }
+      Ok(v) -> {
+        res = Ok(v)
+        done = true
+      }
+    }
+  }
+  res
+}
+
+fn run_timed_opt[T](
+  timeout_ms: Int,
+  outer_total_ms: Option[Int],
+  op: fn() -> Result[T, ForeignError] !Fiber !Timer !Net !io,
+  msg: String,
+) -> Result[T, ForeignError] !Fiber !Timer !Net !io = {
+  let covered = match outer_total_ms {
+    Some(tot) -> timeout_ms >= tot
+    None -> false
+  }
+  if covered {
+    return run_net_retry(op)
+  }
+  match with_timeout(timeout_ms, () => run_net_retry(op)) {
+    None -> Err(out_err("timeout", msg))
+    Some(r) -> r
+  }
+}
+
+fn run_with_total_timeout[T](
+  total_ms: Option[Int],
+  body: fn() -> Result[T, ForeignError] !Fiber !Timer !Net !io,
+) -> Result[T, ForeignError] !Fiber !Timer !Net !io =
+  match total_ms {
+    None -> body()
+    Some(ms) ->
+      match with_timeout(ms, body) {
+        None -> Err(out_err("timeout", "outbound request exceeded total_timeout_ms (${to_string(ms)} ms)"))
+        Some(r) -> r
+      }
+  }
+
+fn is_ipv4_literal(host: String) -> Bool = {
+  let bs = bytes.utf8(host)
+  let n = len(bs)
+  if n < 7 || n > 15 { return false }
+  var octets = 0
+  var val = 0
+  var digits = 0
+  var leading_zero = false
+  var i = 0
+  while i < n {
+    let b = bytes.at(bs, i)
+    if b == 46 {
+      if digits == 0 || octets == 3 { return false }
+      octets = octets + 1
+      val = 0
+      digits = 0
+      leading_zero = false
+    } else if b >= 48 && b <= 57 {
+      if digits == 0 && b == 48 { leading_zero = true }
+      else if leading_zero { return false }
+      val = val * 10 + (b - 48)
+      digits = digits + 1
+      if digits > 3 || val > 255 { return false }
+    } else {
+      return false
+    }
+    i = i + 1
+  }
+  octets == 3 && digits > 0
+}
+
+fn is_ipv6_literal(host: String) -> Bool = {
+  let bs = bytes.utf8(host)
+  let n = len(bs)
+  if n < 2 || n > 45 { return false }
+  var colons = 0
+  var i = 0
+  while i < n {
+    let b = bytes.at(bs, i)
+    if b == 58 {
+      colons = colons + 1
+    } else if (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102) || b == 46 {
+      ()
+    } else {
+      return false
+    }
+    i = i + 1
+  }
+  colons >= 2
+}
+
+fn connect_resolved_tcp(host: String, port: Int) -> Result[TcpStream, ForeignError] !Net !io = {
+  if is_ipv4_literal(host) || is_ipv6_literal(host) {
+    return net_tcp_connect(host, port)
+  }
+  let addrs = net_resolve(host)?
+  if len(addrs) == 0 {
+    return Err(ForeignError {
+      kind = "net.resolve_failed",
+      message = "DNS resolution returned no addresses for host: " ++ host,
+      cause = None,
+    })
+  }
+  var last_err = ForeignError {
+    kind = "net.connect_failed",
+    message = "failed to connect to resolved addresses for host: " ++ host,
+    cause = None,
+  }
+  for addr in addrs {
+    match net_tcp_connect(addr, port) {
+      Ok(tcp) -> { return Ok(tcp) }
+      Err(e) -> { last_err = e }
+    }
+  }
+  Err(last_err)
+}
+
+fn open_outbound_conn(
+  parsed: ParsedUrl,
+  cfg: HttpsConfig,
+  server_name: Option[String],
+) -> Result[OutConn, ForeignError] !Fiber !Timer !Net !io = {
+  let tcp = run_timed_opt(
+    cfg.client.connect_timeout_ms,
+    cfg.client.total_timeout_ms,
+    () => connect_resolved_tcp(parsed.host, parsed.port),
+    "outbound TCP connect timed out",
+  )?
+  match parsed.scheme {
+    SchemeHttp -> Ok(OutTcp(tcp))
+    SchemeHttps -> {
+      let sni = match server_name {
+        Some(s) -> s
+        None -> parsed.host
+      }
+      match run_timed_opt(
+        cfg.client.connect_timeout_ms,
+        cfg.client.total_timeout_ms,
+        () => tls_connect(tcp, sni, cfg.tls),
+        "outbound TLS handshake timed out",
+      ) {
+        Err(e) -> {
+          net_close_stream(tcp)
+          Err(e)
+        }
+        Ok(ts) -> Ok(OutTls(ts))
+      }
+    }
+  }
+}
+
+# ---- Request validation, formatting, and zero-copy composite body upload ----
+
+fn validate_client_cfg(cfg: ClientConfig) -> Result[Unit, ForeignError] = {
+  if cfg.connect_timeout_ms <= 0 {
+    return Err(out_err("invalid_config", "connect_timeout_ms must be positive"))
+  }
+  if cfg.read_timeout_ms <= 0 {
+    return Err(out_err("invalid_config", "read_timeout_ms must be positive"))
+  }
+  match cfg.total_timeout_ms {
+    Some(ms) -> if ms <= 0 {
+      return Err(out_err("invalid_config", "total_timeout_ms must be positive"))
+    }
+    None -> ()
+  }
+  if cfg.max_head_bytes <= 0 {
+    return Err(out_err("invalid_config", "max_head_bytes must be positive"))
+  }
+  if cfg.max_body_bytes < 0 {
+    return Err(out_err("invalid_config", "max_body_bytes must be non-negative"))
+  }
+  Ok(())
+}
+
+fn validate_file_span(path: String, offset: Int, length: Int) -> Result[Int, ForeignError] !io = {
+  if offset < 0 || length < 0 {
+    return Err(out_err("invalid_request", "file span offset and length must be non-negative"))
+  }
+  let actual = with_fs_real(() => file_size(path))?
+  if offset > actual || length > actual - offset {
+    return Err(out_err(
+      "invalid_request",
+      "file span [${to_string(offset)}..${to_string(offset + length)}] exceeds file size ${to_string(actual)}",
+    ))
+  }
+  Ok(length)
+}
+
+fn validate_outbound_body(body: OutboundBody) -> Result[Int, ForeignError] !io =
+  match body {
+    OutNoBody -> Ok(0)
+    OutBytes(data) -> Ok(len(data))
+    OutFileSpan(path, offset, length) -> validate_file_span(path, offset, length)
+    OutCompositeFile(head, path, offset, length, tail) -> {
+      let span_len = validate_file_span(path, offset, length)?
+      Ok(len(head) + span_len + len(tail))
+    }
+  }
+
+fn has_header_ci(headers: List[(String, String)], target: String) -> Bool = {
+  let lo = str.to_lower(target)
+  for pair in headers {
+    let (k, _) = pair
+    if str.to_lower(k) == lo {
+      return true
+    }
+  }
+  false
+}
+
+fn format_outbound_head(
+  parsed: ParsedUrl,
+  method: String,
+  headers: List[(String, String)],
+  body_len: Int,
+  server_name: Option[String],
+) -> Result[Bytes, ForeignError] = {
+  if len(method) == 0 || has_space_or_ctl(method) {
+    return Err(out_err("invalid_request", "invalid HTTP method"))
+  }
+  if len(parsed.target) == 0 || has_space_or_ctl(parsed.target) {
+    return Err(out_err("invalid_request", "invalid HTTP request target"))
+  }
+  var lines: List[String] = ["${method} ${parsed.target} HTTP/1.1"]
+  if not has_header_ci(headers, "host") {
+    let host_hdr = match server_name {
+      Some(s) -> {
+        let def_port = match parsed.scheme {
+          SchemeHttp -> 80
+          SchemeHttps -> 443
+        }
+        if parsed.port == def_port { s } else { "${s}:${to_string(parsed.port)}" }
+      }
+      None -> parsed.host_header
+    }
+    lines = lines ++ ["Host: ${host_hdr}"]
+  }
+  for pair in headers {
+    let (k, v) = pair
+    if len(k) == 0 || has_space_or_ctl(k) || str.contains(k, ":") {
+      return Err(out_err("invalid_request", "invalid request header name"))
+    }
+    if has_ctl_cr_lf(v) {
+      return Err(out_err("invalid_request", "invalid request header value"))
+    }
+    let lk = str.to_lower(k)
+    if lk != "connection" && lk != "content-length" {
+      lines = lines ++ ["${k}: ${v}"]
+    }
+  }
+  if body_len > 0 || method == "POST" || method == "PUT" || method == "PATCH" {
+    lines = lines ++ ["Content-Length: ${to_string(body_len)}"]
+  }
+  lines = lines ++ ["Connection: close"]
+  Ok(bytes.utf8(join(lines, "\r\n") ++ "\r\n\r\n"))
+}
+
+fn stream_file_span(
+  conn: OutConn,
+  path: String,
+  offset: Int,
+  length: Int,
+  cfg: ClientConfig,
+) -> Result[Unit, ForeignError] !Fiber !Timer !Net !io = {
+  var pos = offset
+  var rem = length
+  while rem > 0 {
+    let cur_pos = pos
+    let ask = if rem > UPLOAD_CHUNK_BYTES { UPLOAD_CHUNK_BYTES } else { rem }
+    let piece = with_fs_real(() => read_range(path, cur_pos, ask))?
+    if len(piece) == 0 {
+      return Err(out_err("eof", "file shrank while streaming outbound upload"))
+    }
+    let send = if len(piece) > rem { bytes.slice(piece, 0, rem) } else { piece }
+    run_timed_opt(
+      cfg.read_timeout_ms,
+      cfg.total_timeout_ms,
+      () => conn_write_all(conn, send),
+      "outbound file upload write timed out",
+    )?
+    pos = pos + len(send)
+    rem = rem - len(send)
+  }
+  Ok(())
+}
+
+fn write_outbound_request(
+  conn: OutConn,
+  head_bytes: Bytes,
+  body: OutboundBody,
+  cfg: ClientConfig,
+) -> Result[Unit, ForeignError] !Fiber !Timer !Net !io =
+  match body {
+    OutNoBody ->
+      run_timed_opt(
+        cfg.read_timeout_ms,
+        cfg.total_timeout_ms,
+        () => conn_write_all(conn, head_bytes),
+        "outbound request write timed out",
+      )
+    OutBytes(data) ->
+      if len(data) == 0 {
+        run_timed_opt(
+          cfg.read_timeout_ms,
+          cfg.total_timeout_ms,
+          () => conn_write_all(conn, head_bytes),
+          "outbound request write timed out",
+        )
+      } else if len(data) <= INLINE_COALESCE_LIMIT {
+        let wire = concat2(head_bytes, data)
+        run_timed_opt(
+          cfg.read_timeout_ms,
+          cfg.total_timeout_ms,
+          () => conn_write_all(conn, wire),
+          "outbound request write timed out",
+        )
+      } else {
+        run_timed_opt(
+          cfg.read_timeout_ms,
+          cfg.total_timeout_ms,
+          () => conn_write_all(conn, head_bytes),
+          "outbound request head write timed out",
+        )?
+        run_timed_opt(
+          cfg.read_timeout_ms,
+          cfg.total_timeout_ms,
+          () => conn_write_all(conn, data),
+          "outbound request body write timed out",
+        )
+      }
+    OutFileSpan(path, offset, length) -> {
+      run_timed_opt(
+        cfg.read_timeout_ms,
+        cfg.total_timeout_ms,
+        () => conn_write_all(conn, head_bytes),
+        "outbound request head write timed out",
+      )?
+      stream_file_span(conn, path, offset, length, cfg)
+    }
+    OutCompositeFile(head, path, offset, length, tail) -> {
+      if len(head) == 0 {
+        run_timed_opt(
+          cfg.read_timeout_ms,
+          cfg.total_timeout_ms,
+          () => conn_write_all(conn, head_bytes),
+          "outbound request head write timed out",
+        )?
+      } else if len(head) <= INLINE_COALESCE_LIMIT {
+        let first = concat2(head_bytes, head)
+        run_timed_opt(
+          cfg.read_timeout_ms,
+          cfg.total_timeout_ms,
+          () => conn_write_all(conn, first),
+          "outbound composite prefix write timed out",
+        )?
+      } else {
+        run_timed_opt(
+          cfg.read_timeout_ms,
+          cfg.total_timeout_ms,
+          () => conn_write_all(conn, head_bytes),
+          "outbound request head write timed out",
+        )?
+        run_timed_opt(
+          cfg.read_timeout_ms,
+          cfg.total_timeout_ms,
+          () => conn_write_all(conn, head),
+          "outbound composite prefix write timed out",
+        )?
+      }
+      stream_file_span(conn, path, offset, length, cfg)?
+      if len(tail) > 0 {
+        run_timed_opt(
+          cfg.read_timeout_ms,
+          cfg.total_timeout_ms,
+          () => conn_write_all(conn, tail),
+          "outbound composite suffix write timed out",
+        )?
+      }
+      Ok(())
+    }
+  }
+
+# ---- Response head parsing (preserving ordered duplicate headers) and reader ----
+
+type OutBuf = {
+  data: Bytes,
+  off: Int,
+}
+
+fn obuf_empty() -> OutBuf = OutBuf { data = bytes.utf8(""), off = 0 }
+fn obuf_avail(b: OutBuf) -> Int = len(b.data) - b.off
+
+fn obuf_compact(b: OutBuf) -> Bytes =
+  if b.off == 0 {
+    b.data
+  } else if b.off >= len(b.data) {
+    bytes.utf8("")
+  } else {
+    bytes.slice(b.data, b.off, len(b.data))
+  }
+
+fn obuf_append(b: OutBuf, chunk: Bytes) -> OutBuf =
+  if obuf_avail(b) == 0 {
+    OutBuf { data = chunk, off = 0 }
+  } else {
+    OutBuf { data = concat2(obuf_compact(b), chunk), off = 0 }
+  }
+
+fn obuf_advance(b: OutBuf, end: Int) -> OutBuf =
+  if end >= len(b.data) {
+    obuf_empty()
+  } else {
+    OutBuf { data = b.data, off = end }
+  }
+
+fn find_crlfcrlf(data: Bytes, start: Int, max_len: Int) -> Option[Int] = {
+  let stop = if start + max_len < len(data) { start + max_len } else { len(data) }
+  var i = start
+  while i + 3 < stop {
+    if bytes.at(data, i) == 13 &&
+      bytes.at(data, i + 1) == 10 &&
+      bytes.at(data, i + 2) == 13 &&
+      bytes.at(data, i + 3) == 10 {
+      return Some(i + 4)
+    }
+    i = i + 1
+  }
+  None
+}
+
+fn find_crlf_line(data: Bytes, start: Int, max_len: Int) -> Result[Option[Int], ForeignError] = {
+  let n = len(data)
+  var i = start
+  while i < n {
+    let rel = i - start
+    if rel > max_len + 1 {
+      return Err(out_err("http_error", "chunked line exceeds limit"))
+    }
+    if bytes.at(data, i) == 10 {
+      if i == start || bytes.at(data, i - 1) != 13 {
+        return Err(out_err("http_error", "bare LF in chunked encoding"))
+      }
+      if i - 1 - start > max_len {
+        return Err(out_err("http_error", "chunked line exceeds limit"))
+      }
+      return Ok(Some(i))
+    }
+    i = i + 1
+  }
+  if n - start > max_len + 1 {
+    return Err(out_err("http_error", "chunked line exceeds limit"))
+  }
+  Ok(None)
+}
+
+fn parse_chunk_size(line: String) -> Option[Int] = {
+  let head = match str.index_of(line, ";") {
+    Some(i) -> str.slice(line, 0, i)
+    None -> line
+  }
+  let t = str.trim(head)
+  let raw_b = bytes.utf8(t)
+  let n = len(raw_b)
+  if n == 0 || n > 14 {
+    return None
+  }
+  var acc = 0
+  var i = 0
+  while i < n {
+    let b = bytes.at(raw_b, i)
+    let d = if b >= 48 && b <= 57 {
+      b - 48
+    } else if b >= 65 && b <= 70 {
+      b - 55
+    } else if b >= 97 && b <= 102 {
+      b - 87
+    } else {
+      return None
+    }
+    acc = acc * 16 + d
+    i = i + 1
+  }
+  Some(acc)
+}
+
+fn header_has_token(hdrs: Map[String, List[String]], name: String, token: String) -> Bool =
+  match map.get(hdrs, name) {
+    None -> false
+    Some(vs) -> {
+      for v in vs {
+        for part in str.split(v, ",") {
+          if str.to_lower(str.trim(part)) == token {
+            return true
+          }
+        }
+      }
+      false
+    }
+  }
+
+type ParsedOutHead = {
+  status: Int,
+  reason: String,
+  ordered_headers: List[(String, String)],
+  header_map: Map[String, List[String]],
+}
+
+fn parse_status_line(line: String) -> Result[(Int, String), ForeignError] = {
+  let sp1 = match str.index_of(line, " ") {
+    Some(i) -> i
+    None -> return Err(out_err("http_error", "malformed HTTP status line"))
+  }
+  let proto = str.slice(line, 0, sp1)
+  if proto != "HTTP/1.1" && proto != "HTTP/1.0" {
+    return Err(out_err("http_error", "unsupported HTTP version in status line"))
+  }
+  let rest = str.slice(line, sp1 + 1, len(line))
+  let (code_s, reason) = match str.index_of(rest, " ") {
+    Some(j) -> (str.slice(rest, 0, j), str.slice(rest, j + 1, len(rest)))
+    None -> (rest, "")
+  }
+  if len(code_s) != 3 {
+    return Err(out_err("http_error", "invalid HTTP status code"))
+  }
+  match parse_uint(code_s) {
+    Some(code) -> Ok((code, reason))
+    None -> Err(out_err("http_error", "invalid HTTP status code"))
+  }
+}
+
+fn parse_response_head_ordered(head_text: String) -> Result[ParsedOutHead, ForeignError] = {
+  let lines = str.split(head_text, "\r\n")
+  if len(lines) == 0 {
+    return Err(out_err("http_error", "empty HTTP response head"))
+  }
+  let (status, reason) = parse_status_line(lines[0])?
+  var ordered: List[(String, String)] = []
+  var hdrs: Map[String, List[String]] = map.empty()
+  var i = 1
+  while i < len(lines) {
+    let line = lines[i]
+    if line != "" {
+      let colon = match str.index_of(line, ":") {
+        Some(c) -> c
+        None -> return Err(out_err("http_error", "malformed HTTP response header"))
+      }
+      let raw_name = str.trim(str.slice(line, 0, colon))
+      let lower_name = str.to_lower(raw_name)
+      if len(lower_name) == 0 {
+        return Err(out_err("http_error", "empty HTTP response header name"))
+      }
+      let value = str.trim(str.slice(line, colon + 1, len(line)))
+      ordered = ordered ++ [(lower_name, value)]
+      let prev = match map.get(hdrs, lower_name) {
+        Some(vs) -> vs
+        None -> []
+      }
+      hdrs = map.insert(hdrs, lower_name, prev ++ [value])
+    }
+    i = i + 1
+  }
+  Ok(ParsedOutHead {
+    status = status,
+    reason = reason,
+    ordered_headers = ordered,
+    header_map = hdrs,
+  })
+}
+
+type OutBodyMode =
+  | ModeNoBody
+  | ModeChunked(in_chunk_rem: Int)
+  | ModeContentLength(remaining: Int)
+  | ModeUntilEof
+
+fn decide_body_mode(req_method: String, ph: ParsedOutHead) -> Result[(OutBodyMode, Option[Int], Bool), ForeignError] = {
+  if req_method == "HEAD" || (ph.status >= 100 && ph.status < 200) || ph.status == 204 || ph.status == 304 {
+    return Ok((ModeNoBody, Some(0), false))
+  }
+  if header_has_token(ph.header_map, "transfer-encoding", "chunked") {
+    return Ok((ModeChunked(0), None, true))
+  }
+  match map.get(ph.header_map, "content-length") {
+    Some(vs) -> {
+      var expected: Option[Int] = None
+      for v in vs {
+        for part in str.split(v, ",") {
+          match parse_uint(part) {
+            None -> return Err(out_err("http_error", "invalid Content-Length header"))
+            Some(n) ->
+              match expected {
+                None -> { expected = Some(n) }
+                Some(prev) -> if prev != n {
+                  return Err(out_err("http_error", "conflicting Content-Length values"))
+                }
+              }
+          }
+        }
+      }
+      match expected {
+        Some(n) -> Ok((ModeContentLength(n), Some(n), false))
+        None -> Ok((ModeUntilEof, None, false))
+      }
+    }
+    None -> Ok((ModeUntilEof, None, false))
+  }
+}
+
+fn read_head_from_conn(
+  conn: OutConn,
+  cfg: ClientConfig,
+) -> Result[(ParsedOutHead, OutBuf), ForeignError] !Fiber !Timer !Net !io = {
+  var b = obuf_empty()
+  while true {
+    match find_crlfcrlf(b.data, b.off, cfg.max_head_bytes) {
+      Some(end) -> {
+        let raw = bytes.slice(b.data, b.off, end - 4)
+        let ph = parse_response_head_ordered(bytes.decode_utf8_lossy(raw))?
+        return Ok((ph, obuf_advance(b, end)))
+      }
+      None -> ()
+    }
+    if obuf_avail(b) >= cfg.max_head_bytes {
+      return Err(out_err("http_error", "HTTP response head exceeds max_head_bytes"))
+    }
+    let chunk = run_timed_opt(
+      cfg.read_timeout_ms,
+      cfg.total_timeout_ms,
+      () => conn_read(conn, READ_CHUNK_BYTES),
+      "outbound header read timed out",
+    )?
+    if len(chunk) == 0 {
+      return Err(out_err("eof", "unexpected EOF while reading outbound response headers"))
+    }
+    b = obuf_append(b, chunk)
+  }
+  Err(out_err("eof", "unexpected EOF"))
+}
+
+fn read_crlf_line_conn(
+  conn: OutConn,
+  initial: OutBuf,
+  cfg: ClientConfig,
+) -> Result[(String, OutBuf), ForeignError] !Fiber !Timer !Net !io = {
+  var b = initial
+  while true {
+    match find_crlf_line(b.data, b.off, MAX_CHUNK_LINE_BYTES) {
+      Err(e) -> return Err(e)
+      Ok(Some(lf)) -> {
+        let line = bytes.decode_utf8_lossy(bytes.slice(b.data, b.off, lf - 1))
+        return Ok((line, obuf_advance(b, lf + 1)))
+      }
+      Ok(None) -> ()
+    }
+    let more = run_timed_opt(
+      cfg.read_timeout_ms,
+      cfg.total_timeout_ms,
+      () => conn_read(conn, READ_CHUNK_BYTES),
+      "outbound chunked line read timed out",
+    )?
+    if len(more) == 0 {
+      return Err(out_err("eof", "unexpected EOF reading chunked line"))
+    }
+    b = obuf_append(b, more)
+  }
+  Err(out_err("eof", "unexpected EOF"))
+}
+
+fn consume_crlf_conn(
+  conn: OutConn,
+  initial: OutBuf,
+  cfg: ClientConfig,
+) -> Result[OutBuf, ForeignError] !Fiber !Timer !Net !io = {
+  var b = initial
+  while obuf_avail(b) < 2 {
+    let more = run_timed_opt(
+      cfg.read_timeout_ms,
+      cfg.total_timeout_ms,
+      () => conn_read(conn, READ_CHUNK_BYTES),
+      "outbound chunk terminator read timed out",
+    )?
+    if len(more) == 0 {
+      return Err(out_err("eof", "unexpected EOF reading chunk CRLF"))
+    }
+    b = obuf_append(b, more)
+  }
+  if bytes.at(b.data, b.off) != 13 || bytes.at(b.data, b.off + 1) != 10 {
+    return Err(out_err("http_error", "missing CRLF after HTTP chunk"))
+  }
+  Ok(obuf_advance(b, b.off + 2))
+}
+
+fn skip_trailers_conn(
+  conn: OutConn,
+  initial: OutBuf,
+  cfg: ClientConfig,
+) -> Result[OutBuf, ForeignError] !Fiber !Timer !Net !io = {
+  var b = initial
+  var lines = 0
+  while lines < MAX_TRAILER_LINES {
+    let (line, b1) = read_crlf_line_conn(conn, b, cfg)?
+    b = b1
+    if len(line) == 0 {
+      return Ok(b)
+    }
+    lines = lines + 1
+  }
+  Err(out_err("http_error", "too many HTTP chunk trailers"))
+}
+
+# ---- Unified pull-based streaming response reader ----
+
+type OutboundReaderRep = {
+  conn: OutConn,
+  cfg: ClientConfig,
+  buf: OutBuf,
+  mode: OutBodyMode,
+  total_read: Int,
+  done: Bool,
+}
+
+## Pull-based incremental reader over an active `http://` or `https://`
+## response body. Call [outbound_body_next] repeatedly until an empty `Bytes`
+## chunk is returned, and always release via [outbound_body_close] or
+## [with_outbound_stream].
+pub opaque type OutboundBodyReader = OutboundReaderRep
+
+fn oreader_wrap(r: OutboundReaderRep) -> OutboundBodyReader = r
+fn oreader_unwrap(r: OutboundBodyReader) -> OutboundReaderRep = r
+
+fn reader_next_rep(
+  rep: OutboundReaderRep,
+  max_bytes: Int,
+) -> Result[(Bytes, OutboundReaderRep), ForeignError] !Fiber !Timer !Net !io = {
+  if max_bytes <= 0 {
+    return Err(out_err("range", "max_bytes must be positive"))
+  }
+  if rep.done {
+    return Ok((bytes.utf8(""), rep))
+  }
+  match rep.mode {
+    ModeNoBody -> Ok((bytes.utf8(""), OutboundReaderRep { ..rep, done = true }))
+    ModeContentLength(rem) -> {
+      if rem <= 0 {
+        return Ok((bytes.utf8(""), OutboundReaderRep { ..rep, done = true }))
+      }
+      var b = rep.buf
+      if obuf_avail(b) == 0 {
+        let ask = if rem < max_bytes { rem } else { max_bytes }
+        let chunk = run_timed_opt(
+          rep.cfg.read_timeout_ms,
+          rep.cfg.total_timeout_ms,
+          () => conn_read(rep.conn, ask),
+          "outbound body read timed out",
+        )?
+        if len(chunk) == 0 {
+          return Err(out_err("eof", "truncated outbound response body"))
+        }
+        b = OutBuf { data = chunk, off = 0 }
+      }
+      let avail = obuf_avail(b)
+      let lim = if rem < max_bytes { rem } else { max_bytes }
+      let take = if avail < lim { avail } else { lim }
+      let piece = bytes.slice(b.data, b.off, b.off + take)
+      let b1 = obuf_advance(b, b.off + take)
+      let rem1 = rem - take
+      let total1 = rep.total_read + take
+      if rep.cfg.max_body_bytes > 0 && total1 > rep.cfg.max_body_bytes {
+        return Err(out_err("http_error", "outbound response body exceeds max_body_bytes"))
+      }
+      Ok((
+        piece,
+        OutboundReaderRep {
+          ..rep,
+          buf = b1,
+          mode = ModeContentLength(rem1),
+          total_read = total1,
+          done = rem1 == 0,
+        },
+      ))
+    }
+    ModeChunked(in_chunk_rem0) -> {
+      var b = rep.buf
+      var in_chunk_rem = in_chunk_rem0
+      if in_chunk_rem == 0 {
+        let (line, b1) = read_crlf_line_conn(rep.conn, b, rep.cfg)?
+        b = b1
+        let sz = match parse_chunk_size(line) {
+          Some(n) -> n
+          None -> return Err(out_err("http_error", "invalid HTTP chunk size"))
+        }
+        if sz == 0 {
+          let b_end = skip_trailers_conn(rep.conn, b, rep.cfg)?
+          return Ok((
+            bytes.utf8(""),
+            OutboundReaderRep {
+              ..rep,
+              buf = b_end,
+              mode = ModeChunked(0),
+              done = true,
+            },
+          ))
+        }
+        if rep.cfg.max_body_bytes > 0 && rep.total_read + sz > rep.cfg.max_body_bytes {
+          return Err(out_err("http_error", "outbound response body exceeds max_body_bytes"))
+        }
+        in_chunk_rem = sz
+      }
+      if obuf_avail(b) == 0 {
+        let ask = if in_chunk_rem < max_bytes { in_chunk_rem } else { max_bytes }
+        let chunk = run_timed_opt(
+          rep.cfg.read_timeout_ms,
+          rep.cfg.total_timeout_ms,
+          () => conn_read(rep.conn, ask),
+          "outbound chunk payload read timed out",
+        )?
+        if len(chunk) == 0 {
+          return Err(out_err("eof", "unexpected EOF reading chunk payload"))
+        }
+        b = OutBuf { data = chunk, off = 0 }
+      }
+      let avail = obuf_avail(b)
+      let lim = if in_chunk_rem < max_bytes { in_chunk_rem } else { max_bytes }
+      let take = if avail < lim { avail } else { lim }
+      let piece = bytes.slice(b.data, b.off, b.off + take)
+      var b_next = obuf_advance(b, b.off + take)
+      let rem1 = in_chunk_rem - take
+      if rem1 == 0 {
+        b_next = consume_crlf_conn(rep.conn, b_next, rep.cfg)?
+      }
+      Ok((
+        piece,
+        OutboundReaderRep {
+          ..rep,
+          buf = b_next,
+          mode = ModeChunked(rem1),
+          total_read = rep.total_read + take,
+          done = false,
+        },
+      ))
+    }
+    ModeUntilEof -> {
+      var b = rep.buf
+      if obuf_avail(b) == 0 {
+        let chunk = run_timed_opt(
+          rep.cfg.read_timeout_ms,
+          rep.cfg.total_timeout_ms,
+          () => conn_read(rep.conn, max_bytes),
+          "outbound body read timed out",
+        )?
+        if len(chunk) == 0 {
+          return Ok((bytes.utf8(""), OutboundReaderRep { ..rep, buf = obuf_empty(), done = true }))
+        }
+        b = OutBuf { data = chunk, off = 0 }
+      }
+      let avail = obuf_avail(b)
+      let take = if avail < max_bytes { avail } else { max_bytes }
+      let piece = bytes.slice(b.data, b.off, b.off + take)
+      let b1 = obuf_advance(b, b.off + take)
+      let total1 = rep.total_read + take
+      if rep.cfg.max_body_bytes > 0 && total1 > rep.cfg.max_body_bytes {
+        return Err(out_err("http_error", "outbound response body exceeds max_body_bytes"))
+      }
+      Ok((
+        piece,
+        OutboundReaderRep {
+          ..rep,
+          buf = b1,
+          total_read = total1,
+          done = false,
+        },
+      ))
+    }
+  }
+}
+
+## Pull the next decoded chunk (up to `max_bytes`, default 64 KiB) from
+## `reader`. Returns an empty `Bytes` slice when EOF is reached.
+pub fn outbound_body_next(
+  reader: OutboundBodyReader,
+  max_bytes: Int = 65536,
+) -> Result[(Bytes, OutboundBodyReader), ForeignError] !Fiber !Timer !Net !io = {
+  let (chunk, next_rep) = reader_next_rep(oreader_unwrap(reader), max_bytes)?
+  Ok((chunk, oreader_wrap(next_rep)))
+}
+
+## Close the underlying TCP or TLS connection owned by `reader`.
+pub fn outbound_body_close(reader: OutboundBodyReader) -> Unit !Net !io =
+  conn_close(oreader_unwrap(reader).conn)
+
+fn open_outbound_stream_raw(
+  req: OutboundRequest,
+) -> Result[(OutboundHead, OutboundBodyReader), ForeignError] !Fiber !Timer !Net !io = {
+  validate_client_cfg(req.cfg.client)?
+  let parsed = parse_outbound_url(req.url)?
+  let body_len = validate_outbound_body(req.body)?
+  let head_bytes = format_outbound_head(parsed, req.method, req.headers, body_len, req.server_name)?
+  let conn = open_outbound_conn(parsed, req.cfg, req.server_name)?
+  match write_outbound_request(conn, head_bytes, req.body, req.cfg.client) {
+    Err(e) -> {
+      conn_close(conn)
+      Err(e)
+    }
+    Ok(_) ->
+      match read_head_from_conn(conn, req.cfg.client) {
+        Err(e) -> {
+          conn_close(conn)
+          Err(e)
+        }
+        Ok((ph, b0)) ->
+          match decide_body_mode(req.method, ph) {
+            Err(e) -> {
+              conn_close(conn)
+              Err(e)
+            }
+            Ok((mode, cl_opt, chunked)) -> {
+              match mode {
+                ModeContentLength(n) ->
+                  if req.cfg.client.max_body_bytes > 0 && n > req.cfg.client.max_body_bytes {
+                    conn_close(conn)
+                    return Err(out_err("http_error", "outbound response body exceeds max_body_bytes"))
+                  }
+                _ -> ()
+              }
+              let done0 = match mode {
+                ModeNoBody -> true
+                ModeContentLength(0) -> true
+                _ -> false
+              }
+              let head = OutboundHead {
+                status = ph.status,
+                reason = ph.reason,
+                headers = ph.ordered_headers,
+                header_map = ph.header_map,
+                content_length = cl_opt,
+                chunked = chunked,
+              }
+              let rep = OutboundReaderRep {
+                conn = conn,
+                cfg = req.cfg.client,
+                buf = b0,
+                mode = mode,
+                total_read = 0,
+                done = done0,
+              }
+              Ok((head, oreader_wrap(rep)))
+            }
+          }
+      }
+  }
+}
+
+## Execute a URL-based `http://` or `https://` request and pass the parsed
+## [OutboundHead] and pull-based [OutboundBodyReader] to `on_response` inside a
+## `bracket` guard that always releases the underlying socket or TLS handle.
+pub fn with_outbound_stream[T, !e](
+  req: OutboundRequest,
+  on_response: fn(OutboundHead, OutboundBodyReader) -> Result[T, ForeignError] !e !Fiber !Timer !Net !io,
+) -> Result[T, ForeignError] !e !Fiber !Timer !Net !io = {
+  let (head, reader) = open_outbound_stream_raw(req)?
+  with held <- bracket(reader, r => outbound_body_close(r))
+  on_response(head, held)
+}
+
+## Execute a bounded `HEAD` request to an `http://` or `https://` URL,
+## returning [OutboundHead] with every duplicate response header preserved in
+## wire order.
+pub fn outbound_head(
+  url: String,
+  headers: List[(String, String)] = [],
+  cfg: HttpsConfig = default_https_config(),
+  server_name: Option[String] = None,
+) -> Result[OutboundHead, ForeignError] !Fiber !Timer !Net !io = {
+  validate_client_cfg(cfg.client)?
+  let req = outbound_req("HEAD", url, headers, OutNoBody, cfg, server_name)
+  run_with_total_timeout(cfg.client.total_timeout_ms, () =>
+      with_outbound_stream(req, (head, reader) => {
+        conn_shutdown(oreader_unwrap(reader).conn)
+        Ok(head)
+      })
+  )
+}
+
+## Execute a URL-based `http://` or `https://` request (including zero-copy
+## [OutCompositeFile] multipart uploads) and return the buffered
+## [ClientResponse], enforcing `cfg.client.total_timeout_ms` across connect,
+## TLS handshake, upload, and response read.
+pub fn outbound_send(
+  req: OutboundRequest,
+) -> Result[ClientResponse, ForeignError] !Fiber !Timer !Net !io = {
+  validate_client_cfg(req.cfg.client)?
+  run_with_total_timeout(req.cfg.client.total_timeout_ms, () =>
+      with_outbound_stream(req, (head, reader) => {
+        var rep = oreader_unwrap(reader)
+        var acc = bytes.buf()
+        while not rep.done {
+          let (chunk, rep1) = reader_next_rep(rep, UPLOAD_CHUNK_BYTES)?
+          rep = rep1
+          if len(chunk) > 0 {
+            acc = bytes.put_bytes(acc, chunk)
+          }
+        }
+        conn_shutdown(rep.conn)
+        Ok(ClientResponse {
+          status = head.status,
+          reason = head.reason,
+          headers = head.header_map,
+          body = bytes.freeze(acc),
+        })
+      })
+  )
+}
+
+## Send a `GET` request to an `http://` or `https://` URL and return the
+## buffered [ClientResponse].
+pub fn outbound_get(
+  url: String,
+  headers: List[(String, String)] = [],
+  cfg: HttpsConfig = default_https_config(),
+  server_name: Option[String] = None,
+) -> Result[ClientResponse, ForeignError] !Fiber !Timer !Net !io =
+  outbound_send(outbound_req("GET", url, headers, OutNoBody, cfg, server_name))
+
+# ---- Mixed-scheme concurrent batch execution ----
+
+fn put_u32_be(b: bytes.Buf, v: Int) -> bytes.Buf = {
+  var out = bytes.put(b, (v / 16777216) % 256)
+  out = bytes.put(out, (v / 65536) % 256)
+  out = bytes.put(out, (v / 256) % 256)
+  bytes.put(out, v % 256)
+}
+
+fn get_u32_be(data: Bytes, off: Int) -> Result[(Int, Int), ForeignError] = {
+  if off + 4 > len(data) {
+    return Err(out_err("protocol_error", "truncated batch frame header"))
+  }
+  let v = bytes.at(data, off) * 16777216 +
+    bytes.at(data, off + 1) * 65536 +
+    bytes.at(data, off + 2) * 256 +
+    bytes.at(data, off + 3)
+  Ok((v, off + 4))
+}
+
+fn put_lp_bytes(b: bytes.Buf, data: Bytes) -> bytes.Buf =
+  bytes.put_bytes(put_u32_be(b, len(data)), data)
+
+fn put_lp_str(b: bytes.Buf, s: String) -> bytes.Buf =
+  put_lp_bytes(b, bytes.utf8(s))
+
+fn get_lp_bytes(data: Bytes, off: Int) -> Result[(Bytes, Int), ForeignError] = {
+  let (n, o1) = get_u32_be(data, off)?
+  if o1 + n > len(data) {
+    return Err(out_err("protocol_error", "truncated batch frame payload"))
+  }
+  Ok((bytes.slice(data, o1, o1 + n), o1 + n))
+}
+
+fn get_lp_str(data: Bytes, off: Int) -> Result[(String, Int), ForeignError] = {
+  let (bs, o1) = get_lp_bytes(data, off)?
+  Ok((bytes.decode_utf8_lossy(bs), o1))
+}
+
+fn encode_batch_entry(elapsed_ms: Int, r: Result[ClientResponse, ForeignError]) -> Bytes = {
+  var b = bytes.put_bytes(bytes.buf(), bytes.pack_ints([elapsed_ms], 8))
+  match r {
+    Ok(resp) -> {
+      b = bytes.put(b, 0)
+      b = put_u32_be(b, resp.status)
+      b = put_lp_str(b, resp.reason)
+      let ents = map.entries(resp.headers)
+      b = put_u32_be(b, len(ents))
+      for pair in ents {
+        let (k, vs) = pair
+        b = put_lp_str(b, k)
+        b = put_u32_be(b, len(vs))
+        for v in vs {
+          b = put_lp_str(b, v)
+        }
+      }
+      b = put_lp_bytes(b, resp.body)
+      bytes.freeze(b)
+    }
+    Err(e) -> {
+      b = bytes.put(b, 1)
+      b = put_lp_str(b, e.kind)
+      b = put_lp_str(b, e.message)
+      bytes.freeze(b)
+    }
+  }
+}
+
+fn decode_batch_entry(frame: Bytes) -> (Int, Result[ClientResponse, ForeignError]) = {
+  if len(frame) < 9 {
+    return (0, Err(out_err("protocol_error", "truncated outbound batch slot")))
+  }
+  let elapsed_ms = match bytes.unpack_ints(bytes.slice(frame, 0, 8), 8, true) {
+    [v] -> v
+    _ -> 0
+  }
+  let tag = bytes.at(frame, 8)
+  if tag == 0 {
+    match get_u32_be(frame, 9) {
+      Err(e) -> (elapsed_ms, Err(e))
+      Ok((status, o1)) ->
+        match get_lp_str(frame, o1) {
+          Err(e) -> (elapsed_ms, Err(e))
+          Ok((reason, o2)) ->
+            match get_u32_be(frame, o2) {
+              Err(e) -> (elapsed_ms, Err(e))
+              Ok((hcount, o3)) -> {
+                var off = o3
+                var hdrs: Map[String, List[String]] = map.empty()
+                var hi = 0
+                while hi < hcount {
+                  let (k, ok1) = match get_lp_str(frame, off) {
+                    Ok(p) -> p
+                    Err(e) -> return (elapsed_ms, Err(e))
+                  }
+                  let (vc, ok2) = match get_u32_be(frame, ok1) {
+                    Ok(p) -> p
+                    Err(e) -> return (elapsed_ms, Err(e))
+                  }
+                  var vals: List[String] = []
+                  var vi = 0
+                  var voff = ok2
+                  while vi < vc {
+                    let (v, vo1) = match get_lp_str(frame, voff) {
+                      Ok(p) -> p
+                      Err(e) -> return (elapsed_ms, Err(e))
+                    }
+                    vals = vals ++ [v]
+                    voff = vo1
+                    vi = vi + 1
+                  }
+                  hdrs = map.insert(hdrs, k, vals)
+                  off = voff
+                  hi = hi + 1
+                }
+                match get_lp_bytes(frame, off) {
+                  Err(e) -> (elapsed_ms, Err(e))
+                  Ok((body, _end)) -> (
+                    elapsed_ms,
+                    Ok(ClientResponse {
+                      status = status,
+                      reason = reason,
+                      headers = hdrs,
+                      body = body,
+                    }),
+                  )
+                }
+              }
+            }
+        }
+    }
+  } else {
+    match get_lp_str(frame, 9) {
+      Err(e) -> (elapsed_ms, Err(e))
+      Ok((kind, o1)) ->
+        match get_lp_str(frame, o1) {
+          Err(e) -> (elapsed_ms, Err(e))
+          Ok((message, _o2)) ->
+            (elapsed_ms, Err(ForeignError { kind = kind, message = message, cause = None }))
+        }
+    }
+  }
+}
+
+fn measure_one(req: OutboundRequest) -> (Int, Result[ClientResponse, ForeignError]) !Fiber !Timer !Net !io = {
+  let t0 = with_clock_real(() => now())
+  let res = outbound_send(req)
+  let ms = elapsed_ns(t0, with_clock_real(() => now())) / 1000000
+  (if ms < 0 { 0 } else { ms }, res)
+}
+
+## Execute a mixed `http://` and `https://` request batch concurrently inside
+## `std/net.with_reactor` with up to `max_concurrency` cooperative worker
+## fibers. Results return in the exact input order of `items` with per-item
+## monotonic `elapsed_ms`.
+pub fn outbound_batch(
+  items: List[OutboundBatchItem],
+  max_concurrency: Int = 8,
+) -> List[OutboundBatchReply] !Fiber !Timer !Net !io = {
+  let n = len(items)
+  if n == 0 {
+    return []
+  }
+  let workers = if max_concurrency <= 0 {
+    1
+  } else if max_concurrency > n {
+    n
+  } else {
+    max_concurrency
+  }
+  match ffi_slot_alloc(n) {
+    Err(_) -> {
+      var out: List[OutboundBatchReply] = []
+      for it in items {
+        let (ms, res) = measure_one(it.req)
+        out = out ++ [OutboundBatchReply { id = it.id, elapsed_ms = ms, result = res }]
+      }
+      out
+    }
+    Ok(box_id) -> {
+      with box <- bracket(box_id, id => {
+        let _ = ffi_slot_free(id)
+        ()
+      })
+      var fids: List[FiberId] = []
+      var w = 0
+      while w < workers {
+        let worker_idx = w
+        let fid = fiber_spawn(() => {
+          var idx = worker_idx
+          while idx < n {
+            let (ms, res) = measure_one(items[idx].req)
+            let _ = ffi_slot_set(box, idx, encode_batch_entry(ms, res))
+            idx = idx + workers
+          }
+        })
+        fids = fids ++ [fid]
+        w = w + 1
+      }
+      for fid in fids {
+        fiber_join(fid)
+      }
+      var replies: List[OutboundBatchReply] = []
+      var i = 0
+      while i < n {
+        let pair: (Int, Result[ClientResponse, ForeignError]) = match ffi_slot_get(box, i) {
+          Err(e) -> (0, Err(e))
+          Ok(frame) -> decode_batch_entry(frame)
+        }
+        let (ms, res) = pair
+        replies = replies ++ [OutboundBatchReply { id = items[i].id, elapsed_ms = ms, result = res }]
+        i = i + 1
+      }
+      replies
+    }
+  }
+}
+
+# ---- Unit and loopback HTTP + HTTPS tests ----
+
+test "parse_outbound_url parses http/https, IPv6, query, fragment stripping, and rejects invalid inputs" {
+  match parse_outbound_url("http://127.0.0.1:8222/alive?x=1#frag") {
+    Ok(u) -> {
+      assert u.scheme == SchemeHttp
+      assert u.host == "127.0.0.1"
+      assert u.port == 8222
+      assert u.target == "/alive?x=1"
+      assert u.host_header == "127.0.0.1:8222"
+    }
+    Err(_) -> { assert false }
+  }
+  match parse_outbound_url("HTTPS://rs.qiniu.com") {
+    Ok(u) -> {
+      assert u.scheme == SchemeHttps
+      assert u.host == "rs.qiniu.com"
+      assert u.port == 443
+      assert u.target == "/"
+      assert u.host_header == "rs.qiniu.com"
+    }
+    Err(_) -> { assert false }
+  }
+  match parse_outbound_url("https://[::1]:8443?k=v") {
+    Ok(u) -> {
+      assert u.scheme == SchemeHttps
+      assert u.host == "::1"
+      assert u.port == 8443
+      assert u.target == "/?k=v"
+      assert u.host_header == "[::1]:8443"
+    }
+    Err(_) -> { assert false }
+  }
+  match parse_outbound_url("http://[::1]/ok") {
+    Ok(u) -> {
+      assert u.port == 80
+      assert u.host_header == "[::1]"
+    }
+    Err(_) -> { assert false }
+  }
+  for bad in [
+    "",
+    "ftp://example.com/a",
+    "https://user:pass@example.com/",
+    "http://example.com:0/",
+    "http://example.com:70000/",
+    "http://example.com/bad path",
+    "http://::1/no-brackets",
+    "https:///no-host",
+  ] {
+    match parse_outbound_url(bad) {
+      Err(e) -> { assert e.kind == "outbound.invalid_url" }
+      Ok(_) -> { assert false }
+    }
+  }
+  assert outbound_is_timeout(out_err("timeout", "t"))
+  assert outbound_is_timeout(ForeignError { kind = "tls.timeout", message = "t", cause = None })
+  assert outbound_is_timeout(ForeignError { kind = "net.timeout", message = "t", cause = None })
+  assert outbound_is_timeout(ForeignError { kind = "java.net.http.HttpTimeoutException", message = "t", cause = None })
+  assert not outbound_is_timeout(out_err("eof", "closed"))
+}
+
+fn read_request_with_body_tcp(s: TcpStream) -> Bytes !Net !io = {
+  var acc = bytes.buf()
+  var head_end = -1
+  var cl = 0
+  var total = 0
+  var done = false
+  while not done {
+    match net_read(s, 16384) {
+      Ok(chunk) -> {
+        if len(chunk) == 0 {
+          done = true
+        } else {
+          acc = bytes.put_bytes(acc, chunk)
+          total = total + len(chunk)
+          let snap = bytes.freeze(acc)
+          if head_end < 0 {
+            match find_crlfcrlf(snap, 0, len(snap)) {
+              Some(end) -> {
+                head_end = end
+                let head_s = bytes.decode_utf8_lossy(bytes.slice(snap, 0, end - 4))
+                for line in str.split(head_s, "\r\n") {
+                  if str.starts_with(str.to_lower(line), "content-length:") {
+                    match parse_uint(str.slice(line, 15, len(line))) {
+                      Some(n) -> { cl = n }
+                      None -> ()
+                    }
+                  }
+                }
+              }
+              None -> ()
+            }
+          }
+          if head_end >= 0 && total >= head_end + cl {
+            done = true
+          }
+          acc = bytes.put_bytes(bytes.buf(), snap)
+        }
+      }
+      Err(_) -> { done = true }
+    }
+  }
+  bytes.freeze(acc)
+}
+
+fn read_request_with_body_tls(s: TlsStream) -> Bytes !Net !io = {
+  var acc = bytes.buf()
+  var head_end = -1
+  var cl = 0
+  var total = 0
+  var done = false
+  while not done {
+    match tls_read(s, 16384) {
+      Ok(chunk) -> {
+        if len(chunk) == 0 {
+          done = true
+        } else {
+          acc = bytes.put_bytes(acc, chunk)
+          total = total + len(chunk)
+          let snap = bytes.freeze(acc)
+          if head_end < 0 {
+            match find_crlfcrlf(snap, 0, len(snap)) {
+              Some(end) -> {
+                head_end = end
+                let head_s = bytes.decode_utf8_lossy(bytes.slice(snap, 0, end - 4))
+                for line in str.split(head_s, "\r\n") {
+                  if str.starts_with(str.to_lower(line), "content-length:") {
+                    match parse_uint(str.slice(line, 15, len(line))) {
+                      Some(n) -> { cl = n }
+                      None -> ()
+                    }
+                  }
+                }
+              }
+              None -> ()
+            }
+          }
+          if head_end >= 0 && total >= head_end + cl {
+            done = true
+          }
+          acc = bytes.put_bytes(bytes.buf(), snap)
+        }
+      }
+      Err(_) -> { done = true }
+    }
+  }
+  bytes.freeze(acc)
+}
+
+fn check_out(cond: Bool, msg: String) -> Unit =
+  if not cond {
+    panic(msg)
+  }
+
+fn run_composite_and_batch_loopback(
+  srv_cfg: TlsServerConfig,
+  cli_cfg: HttpsConfig,
+) -> Result[Int, ForeignError] !Fiber !Timer !Net !io = {
+  # Prepare a 140 KiB temp file (> 2 * 64 KiB upload chunks) to exercise
+  # multi-chunk OutCompositeFile streaming on both HTTP and HTTPS.
+  let tmp_dir = with_env_real(() =>
+      match getenv("TMPDIR") {
+        Some(d) -> if len(d) > 0 { d } else { "/tmp" }
+        None -> "/tmp"
+      }
+  )
+  let tmp = with_fs_real(() => temp_file(tmp_dir, "dawn-outbound-"))?
+  with file_path <- bracket(tmp, p => {
+    let _ = with_fs_real(() => delete(p))
+    ()
+  })
+  var payload_b = bytes.buf()
+  var i = 0
+  while i < 140000 {
+    payload_b = bytes.put(payload_b, (i * 31 + 7) % 251)
+    i = i + 1
+  }
+  let file_bytes = bytes.freeze(payload_b)
+  with_fs_real(() => write_bytes(file_path, file_bytes))?
+
+  let head_part = bytes.utf8("--BOUNDARY\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n")
+  let tail_part = bytes.utf8("\r\n--BOUNDARY--\r\n")
+  let slice_off = 1000
+  let slice_len = 135000
+  let expected_body = concat2(concat2(head_part, bytes.slice(file_bytes, slice_off, slice_off + slice_len)), tail_part)
+
+  # Plain HTTP loopback server (handles composite upload, HEAD duplicate headers, batch GET, slow timeout).
+  let l_http = net_tcp_listen("127.0.0.1", 0, false)?
+  with http_l <- bracket(l_http, x => net_close_listener(x))
+  let http_port = net_tcp_local_port(http_l)?
+
+  # HTTPS loopback server (handles composite upload, streaming chunked download, batch GET).
+  let l_https = net_tcp_listen("127.0.0.1", 0, false)?
+  with https_l <- bracket(l_https, x => net_close_listener(x))
+  let https_port = net_tcp_local_port(https_l)?
+
+  let http_f = fiber_spawn(() => {
+    var handled = 0
+    while handled < 4 {
+      match net_tcp_accept(http_l) {
+        Err(_) -> break
+        Ok(c) -> {
+          handled = handled + 1
+          let _ = fiber_spawn(() => {
+            with s <- bracket(c, x => net_close_stream(x))
+            let raw = read_request_with_body_tcp(s)
+            let head_end = match find_crlfcrlf(raw, 0, len(raw)) {
+              Some(e) -> e
+              None -> len(raw)
+            }
+            let head_s = bytes.decode_utf8_lossy(bytes.slice(raw, 0, if head_end >= 4 { head_end - 4 } else { head_end }))
+            let body = bytes.slice(raw, head_end, len(raw))
+            if str.starts_with(head_s, "POST /upload ") {
+              let ok = if body == expected_body { "match" } else { "mismatch" }
+              let resp = "HTTP/1.1 200 OK\r\nContent-Length: ${to_string(len(ok))}\r\nConnection: close\r\n\r\n" ++ ok
+              let _ = write_all(s, bytes.utf8(resp))
+              ()
+            } else if str.starts_with(head_s, "HEAD /meta ") {
+              let resp = "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nX-Dup: first\r\nX-Dup: second\r\nContent-Length: 999\r\nConnection: close\r\n\r\n"
+              let _ = write_all(s, bytes.utf8(resp))
+              ()
+            } else if str.starts_with(head_s, "GET /slow ") {
+              sleep_ms(300)
+              let _ = write_all(s, bytes.utf8("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nlate"))
+              ()
+            } else {
+              let _ = write_all(s, bytes.utf8("HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhttp-alive"))
+              ()
+            }
+          })
+        }
+      }
+    }
+  })
+
+  let https_f = fiber_spawn(() => {
+    var handled = 0
+    while handled < 3 {
+      match net_tcp_accept(https_l) {
+        Err(_) -> break
+        Ok(c) -> {
+          handled = handled + 1
+          let _ = fiber_spawn(() => {
+            match tls_accept(c, srv_cfg) {
+              Err(_) -> net_close_stream(c)
+              Ok(ts) -> {
+                with s <- bracket(ts, x => tls_close(x))
+                let raw = read_request_with_body_tls(s)
+                let head_end = match find_crlfcrlf(raw, 0, len(raw)) {
+                  Some(e) -> e
+                  None -> len(raw)
+                }
+                let head_s = bytes.decode_utf8_lossy(bytes.slice(raw, 0, if head_end >= 4 { head_end - 4 } else { head_end }))
+                let body = bytes.slice(raw, head_end, len(raw))
+                if str.starts_with(head_s, "POST /upload ") {
+                  let ok = if body == expected_body { "tls-match" } else { "tls-mismatch" }
+                  let resp = "HTTP/1.1 200 OK\r\nContent-Length: ${to_string(len(ok))}\r\nConnection: close\r\n\r\n" ++ ok
+                  let _ = tls_write_all(s, bytes.utf8(resp))
+                  let _ = tls_shutdown(s)
+                  ()
+                } else if str.starts_with(head_s, "GET /stream ") {
+                  let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n-world\r\n0\r\n\r\n"
+                  let _ = tls_write_all(s, bytes.utf8(resp))
+                  let _ = tls_shutdown(s)
+                  ()
+                } else {
+                  let resp = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nhttps-api"
+                  let _ = tls_write_all(s, bytes.utf8(resp))
+                  let _ = tls_shutdown(s)
+                  ()
+                }
+              }
+            }
+          })
+        }
+      }
+    }
+  })
+
+  # 1. Composite zero-copy upload over plain HTTP.
+  let comp_body = OutCompositeFile(head_part, file_path, slice_off, slice_len, tail_part)
+  let r_http_up = outbound_send(outbound_req(
+    "POST",
+    "http://127.0.0.1:${to_string(http_port)}/upload",
+    [("Content-Type", "multipart/form-data; boundary=BOUNDARY")],
+    comp_body,
+    cli_cfg,
+  ))?
+  check_out(r_http_up.status == 200, "http composite upload status != 200")
+  check_out(client_body_text(r_http_up) == "match", "http composite upload body mismatch")
+
+  # 2. Composite zero-copy upload over TLS.
+  let r_https_up = outbound_send(outbound_req(
+    "POST",
+    "https://127.0.0.1:${to_string(https_port)}/upload",
+    [("Content-Type", "multipart/form-data; boundary=BOUNDARY")],
+    comp_body,
+    cli_cfg,
+    Some("dawn.test.local"),
+  ))?
+  check_out(r_https_up.status == 200, "https composite upload status != 200")
+  check_out(client_body_text(r_https_up) == "tls-match", "https composite upload body mismatch")
+
+  # 3. HEAD preserves every duplicate header in wire order.
+  let h_meta = outbound_head("http://127.0.0.1:${to_string(http_port)}/meta", [], cli_cfg)?
+  check_out(h_meta.status == 200, "HEAD status != 200")
+  check_out(
+    h_meta.headers ==
+      [("etag", "\"v1\""), ("x-dup", "first"), ("x-dup", "second"), ("content-length", "999"), ("connection", "close")],
+    "HEAD duplicate headers lost order",
+  )
+
+  # 4. Pull-based chunked streaming over HTTPS.
+  let streamed = with_outbound_stream(
+    outbound_req(
+      "GET",
+      "https://127.0.0.1:${to_string(https_port)}/stream",
+      [],
+      OutNoBody,
+      cli_cfg,
+      Some("dawn.test.local"),
+    ),
+    (head, reader0) => {
+      check_out(head.status == 200 && head.chunked, "stream head not chunked 200")
+      var r = reader0
+      var acc = bytes.buf()
+      var more = true
+      while more {
+        let (chunk, r1) = outbound_body_next(r, 4)?
+        r = r1
+        if len(chunk) == 0 {
+          more = false
+        } else {
+          acc = bytes.put_bytes(acc, chunk)
+        }
+      }
+      Ok(bytes.decode_utf8_lossy(bytes.freeze(acc)))
+    },
+  )?
+  check_out(streamed == "hello-world", "chunked stream content mismatch")
+
+  # 5. Mixed-scheme concurrent batch: http alive + https api + http timeout.
+  let fast_timeout_cfg = HttpsConfig {
+    client = ClientConfig { ..cli_cfg.client, total_timeout_ms = Some(60) },
+    tls = cli_cfg.tls,
+  }
+  let replies = outbound_batch(
+    [
+      OutboundBatchItem {
+        id = "vault.alive",
+        req = outbound_req("GET", "http://127.0.0.1:${to_string(http_port)}/alive", [], OutNoBody, cli_cfg),
+      },
+      OutboundBatchItem {
+        id = "cloud.api",
+        req = outbound_req(
+          "GET",
+          "https://127.0.0.1:${to_string(https_port)}/api",
+          [],
+          OutNoBody,
+          cli_cfg,
+          Some("dawn.test.local"),
+        ),
+      },
+      OutboundBatchItem {
+        id = "slow.probe",
+        req = outbound_req("GET", "http://127.0.0.1:${to_string(http_port)}/slow", [], OutNoBody, fast_timeout_cfg),
+      },
+    ],
+    4,
+  )
+  check_out(len(replies) == 3, "expected 3 batch replies")
+  check_out(replies[0].id == "vault.alive", "batch reply 0 id mismatch")
+  check_out(replies[1].id == "cloud.api", "batch reply 1 id mismatch")
+  check_out(replies[2].id == "slow.probe", "batch reply 2 id mismatch")
+  let r0 = replies[0].result?
+  check_out(r0.status == 200 && client_body_text(r0) == "http-alive", "http batch item mismatch")
+  let r1 = replies[1].result?
+  check_out(r1.status == 200 && client_body_text(r1) == "https-api", "https batch item mismatch")
+  match replies[2].result {
+    Err(e) -> check_out(outbound_is_timeout(e), "slow probe error not classified as timeout: ${e.kind}")
+    Ok(_) -> panic("expected slow probe timeout")
+  }
+
+  fiber_join(http_f)
+  fiber_join(https_f)
+  Ok(5)
+}
+
+test "unified outbound HTTP+HTTPS composite file upload, duplicate HEAD, chunked stream, and mixed batch" {
+  match tls_openssl_version() {
+    Err(e) -> { assert e.kind == "tls.unsupported_backend" }
+    Ok(_) -> {
+      let pem = match generate_self_signed_pem("dawn.test.local", "DNS:dawn.test.local") {
+        Ok(p) -> p
+        Err(e) -> panic("cert gen failed: ${e.kind}: ${e.message}")
+      }
+      let srv_cfg = pem_server_config(pem.cert_pem, pem.key_pem)
+      let cli_cfg = HttpsConfig {
+        client = default_client_config(),
+        tls = TlsClientConfig {
+          ..default_tls_client_config(),
+          ca_pem = Some(pem.cert_pem),
+          min_tls_1_3 = true,
+        },
+      }
+      match with_reactor(() => run_composite_and_batch_loopback(srv_cfg, cli_cfg)) {
+        Ok(Ok(n)) -> { assert n == 5 }
+        Ok(Err(e)) -> panic("outbound loopback test failed: ${e.kind}: ${e.message}")
+        Err(e) -> panic("reactor failed: ${e.kind}: ${e.message}")
+      }
+    }
+  }
+}
