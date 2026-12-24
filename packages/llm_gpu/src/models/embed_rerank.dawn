@@ -1,0 +1,2310 @@
+# Pure-Dawn zero-Python GPU batched embeddings, Yes/No logprob document
+# reranking, Tensor Core 131K-document cosine retrieval, and OpenAI / Cohere
+# compatible HTTP/1.1 service (`/v1/embeddings`, `/v1/rerank`, `/health`,
+# `/v1/models`, `/metrics`) over real `Qwen2.5-0.5B-Instruct` BF16 weights.
+#
+# Why this lives in one self-contained Layer-3 model module:
+#   - Reuses `CausalLM[Qwen2Model]` (`models/qwen2.dawn`) for batched multi-seq
+#     24-layer Transformer prefill with zero duplicated Transformer weights or
+#     attention kernels; after layer 23, `sc.norm [T, H]` holds the exact
+#     post-final-RMSNorm hidden states for every token in the batch.
+#   - Adds 7 dedicated Route B `Entry[P]` Tile IR kernels (all verified
+#     `LOCAL_SIZE_BYTES == 0` on both `sm_90` H200 and `sm_100` B200):
+#       1. `op_embed_mean_pool_l2`  : CSR variable-length mean pool + Matryoshka
+#                                     truncation + exact F32 L2 unit norm
+#       2. `op_embed_last_tok_l2`   : CSR last-token pool + Matryoshka + F32 L2
+#       3. `op_embed_yesno_score`   : exact 2-token `(Yes, No)` LM-head dot
+#                                     product + numerically stable softmax
+#       4. `op_embed_f32_to_bf16`   : GPU F32 -> BF16 cast for Tensor Core MMA
+#       5. `op_embed_cosine_matmul` : 64x128x64 TMA Tensor Core `S = Q @ D^T`
+#       6. `op_embed_top1_part`     : stage-1 GPU argmax over 131,072 docs
+#       7. `op_embed_top1_final`    : stage-2 GPU argmax returning Top-1 doc IDs
+#   - Serves `POST /v1/embeddings` and `POST /v1/rerank` over `web/reactor_server`
+#     cooperative `AsyncRoute` fibers bridging into the single-threaded GPU
+#     worker fiber via `std/domain.Channel` with zero cross-thread CUDA races.
+
+use std/bytes
+use std/domain
+use std/domain.{Channel, channel_id, channel_from_id}
+use std/gpu
+use std/gpu.{Gpu, GpuStream, DeviceBuffer, LaunchArg}
+use std/int/i32.{I32}
+use std/io
+use std/map
+use std/math
+use std/narrow.{BF16, F32, f32}
+use std/net.{Net, fiber_spawn, fiber_join, with_reactor}
+use std/str
+use json/parser
+use json/render
+use json/value.{Json, JNull, JBool, JInt, JNum, JStr, JArr, JObj, error_text as json_error_text}
+use web/types.{Request, Response, http_error, error_response, raw, text, body_text}
+use web/reactor_server.{
+  ServerConfig,
+  ReactorRoutes,
+  default_server_config,
+  async_route_get,
+  async_route_post,
+  reactor_routes,
+  with_async_routes,
+  start_tcp_routes,
+  server_port,
+  stop_server,
+}
+use web/reactor_client.{
+  TcpEndpoint,
+  default_client_config,
+  client_get,
+  client_post_text,
+  client_body_text,
+  request as http_request,
+}
+use tileir/bytecode
+use tileir/dev.{
+  Fixed,
+  Dyn,
+  PadZero,
+  Tile,
+  add_i,
+  assume_div_by,
+  block_id,
+  broadcast,
+  coord,
+  d_range,
+  d_return_if,
+  div,
+  exp,
+  f_const,
+  full,
+  gather,
+  i_const,
+  idx_as_tile,
+  idx_const,
+  idx_div,
+  idx_of,
+  load_view,
+  lt_i,
+  max,
+  mma,
+  mul_i,
+  partition_view,
+  reduce_sum,
+  reshape,
+  scalar,
+  scatter,
+  select,
+  sqrt,
+  store_view,
+  sub_i,
+  tensor_view_dyn,
+  tile_at,
+  to,
+  transpose,
+}
+use tileir/prog.{TileProg, In, Shared, Scalar, Whole, kernel_builder, with_arg, record_entry}
+use llm/config.{ModelConfig}
+use tileops/args.{buf_arg, i32_arg, ceil_div, unpack_bf16_scalar, fe_wrap}
+use tileops/registry.{OpSpec, compile_catalog}
+use tileops/head.{ArgmaxPart, ArgmaxFinal, ArgmaxSpec, record_argmax}
+use runtime/tok.{LmTokenizer, load_lm_tokenizer, encode_lm}
+use runtime/weights.{WeightSource, open_weight_source}
+use runtime/kv.{DEFAULT_PAGE_SIZE, KvLayerLayout, KvCachePool, alloc_paged_kv_pool, free_kv_pool}
+use runtime/state.{BatchState, BatchStepArgs, alloc_batch_state, free_batch_state}
+use runtime/tp.{TpContext, tp_single}
+use models/causal_lm.{
+  parse_model_config,
+  op_specs,
+  kv_layouts,
+  load_weights,
+  free_weights,
+  alloc_scratch,
+  free_scratch,
+  emit_batch_step,
+}
+use models/qwen2.{Qwen2Model, Qwen2Weights, Qwen2Scratch}
+
+# ---- Section 1: Public Types, Protocol Parsers & Pure-CPU Reference Primitives ----
+
+const EMBED_MAX_BATCHED_TOKENS: Int = 8192
+const EMBED_MAX_SEQS: Int = 64
+const EMBED_MAX_BLOCKS_PER_SEQ: Int = 64
+const EMBED_MAX_POS: Int = 2048
+const EMBED_NUM_PAGES: Int = 512
+const EMBED_PAD_H: Int = 1024
+const EMBED_TOP1_TILE: Int = 512
+const EMBED_TOP1_FINAL_TILE: Int = 256
+const EMBED_GRAPH_SEQS: Int = 16
+const EMBED_GRAPH_TOKENS: Int = 512
+
+## Sequence pooling strategy applied to post-final-RMSNorm hidden states.
+pub type PoolingMode =
+  | MeanPool
+  | LastToken
+derive Show
+
+## Validated OpenAI-compatible `POST /v1/embeddings` request.
+pub type EmbedRequest = {
+  model: String,
+  inputs: List[String],
+  dimensions: Option[Int],
+  pooling: PoolingMode,
+} derive Show
+
+## Validated Cohere/vLLM-compatible `POST /v1/rerank` request.
+pub type RerankRequest = {
+  model: String,
+  query: String,
+  documents: List[String],
+  top_n: Option[Int],
+} derive Show
+
+## One scored document entry produced by Yes/No logprob reranking.
+pub type RerankItem = {
+  index: Int,
+  relevance_score: Float,
+  yes_logit: Float,
+  no_logit: Float,
+} derive Show
+
+## One query result from GPU cosine similarity Top-1 retrieval.
+pub type RetrievalMatch = {
+  query_index: Int,
+  top_doc_id: Int,
+  top_score: Float,
+} derive Show
+
+## Validate pooling and Matryoshka dimension parameters fail-closed.
+pub fn validate_embed_dims(hidden_size: Int, out_dim: Int) -> Result[Unit, String] = {
+  if hidden_size <= 0 || hidden_size > EMBED_PAD_H || hidden_size % 64 != 0 {
+    return Err("hidden_size (${hidden_size}) must be a positive multiple of 64 up to ${EMBED_PAD_H}")
+  }
+  if out_dim <= 0 || out_dim > hidden_size {
+    return Err("dimensions (${out_dim}) must be in [1, ${hidden_size}]")
+  }
+  Ok(())
+}
+
+## Parse and validate an OpenAI-compatible `POST /v1/embeddings` JSON payload.
+## Accepts either a single string or a non-empty array of strings in `input`,
+## optional Matryoshka `dimensions` in `[1, max_dim]`, and optional `pooling`
+## (`"mean"` or `"last"`). Returns an error string on invalid input (HTTP 400).
+pub fn parse_embeddings_request(raw_body: String, max_dim: Int) -> Result[EmbedRequest, String] = {
+  let root = match parser.parse(raw_body) {
+    Ok(v) -> v
+    Err(e) -> return Err("invalid JSON: " ++ json_error_text(e))
+  }
+  let obj = match root {
+    JObj(m) -> m
+    _ -> return Err("request body must be a JSON object")
+  }
+  let model = match map.get(obj, "model") {
+    Some(JStr(s)) -> if len(s) > 0 { s } else { "Qwen2.5-0.5B-Instruct" }
+    Some(_) -> return Err("field 'model' must be a string")
+    None -> "Qwen2.5-0.5B-Instruct"
+  }
+  let inputs: List[String] = match map.get(obj, "input") {
+    Some(JStr(s)) ->
+      if len(s) == 0 {
+        return Err("field 'input' must not be empty")
+      } else {
+        [s]
+      }
+    Some(JArr(xs)) -> {
+      if len(xs) == 0 {
+        return Err("field 'input' array must not be empty")
+      }
+      if len(xs) > EMBED_MAX_SEQS {
+        return Err("field 'input' batch size ${len(xs)} exceeds limit ${EMBED_MAX_SEQS}")
+      }
+      var acc: List[String] = []
+      var i = 0
+      for item in xs {
+        match item {
+          JStr(s) ->
+            if len(s) == 0 {
+              return Err("field 'input[${i}]' must not be empty")
+            } else {
+              acc = acc ++ [s]
+            }
+          _ -> return Err("field 'input[${i}]' must be a string")
+        }
+        i = i + 1
+      }
+      acc
+    }
+    Some(_) -> return Err("field 'input' must be a string or array of strings")
+    None -> return Err("missing required field 'input'")
+  }
+  let dims: Option[Int] = match map.get(obj, "dimensions") {
+    None -> None
+    Some(JNull) -> None
+    Some(JInt(d)) ->
+      if d <= 0 || d > max_dim {
+        return Err("field 'dimensions' (${d}) must be in [1, ${max_dim}]")
+      } else {
+        Some(d)
+      }
+    Some(_) -> return Err("field 'dimensions' must be a positive integer")
+  }
+  let pooling = match map.get(obj, "pooling") {
+    None -> MeanPool
+    Some(JNull) -> MeanPool
+    Some(JStr("mean")) -> MeanPool
+    Some(JStr("last")) -> LastToken
+    Some(JStr(other)) -> return Err("unsupported pooling mode '${other}', expected 'mean' or 'last'")
+    Some(_) -> return Err("field 'pooling' must be 'mean' or 'last'")
+  }
+  Ok(EmbedRequest {
+    model = model,
+    inputs = inputs,
+    dimensions = dims,
+    pooling = pooling,
+  })
+}
+
+## Parse and validate a Cohere/vLLM-compatible `POST /v1/rerank` JSON payload.
+## Requires non-empty string `query`, non-empty string array `documents`, and
+## optional positive integer `top_n`. Returns an error string on invalid input.
+pub fn parse_rerank_request(raw_body: String) -> Result[RerankRequest, String] = {
+  let root = match parser.parse(raw_body) {
+    Ok(v) -> v
+    Err(e) -> return Err("invalid JSON: " ++ json_error_text(e))
+  }
+  let obj = match root {
+    JObj(m) -> m
+    _ -> return Err("request body must be a JSON object")
+  }
+  let model = match map.get(obj, "model") {
+    Some(JStr(s)) -> if len(s) > 0 { s } else { "Qwen2.5-0.5B-Instruct" }
+    Some(_) -> return Err("field 'model' must be a string")
+    None -> "Qwen2.5-0.5B-Instruct"
+  }
+  let query = match map.get(obj, "query") {
+    Some(JStr(s)) -> if len(s) > 0 { s } else { return Err("field 'query' must not be empty") }
+    Some(_) -> return Err("field 'query' must be a string")
+    None -> return Err("missing required field 'query'")
+  }
+  let docs: List[String] = match map.get(obj, "documents") {
+    Some(JArr(xs)) -> {
+      if len(xs) == 0 {
+        return Err("field 'documents' must not be empty")
+      }
+      if len(xs) > EMBED_MAX_SEQS {
+        return Err("field 'documents' count ${len(xs)} exceeds limit ${EMBED_MAX_SEQS}")
+      }
+      var acc: List[String] = []
+      var i = 0
+      for item in xs {
+        match item {
+          JStr(s) ->
+            if len(s) == 0 {
+              return Err("field 'documents[${i}]' must not be empty")
+            } else {
+              acc = acc ++ [s]
+            }
+          _ -> return Err("field 'documents[${i}]' must be a string")
+        }
+        i = i + 1
+      }
+      acc
+    }
+    Some(_) -> return Err("field 'documents' must be an array of strings")
+    None -> return Err("missing required field 'documents'")
+  }
+  let top_n: Option[Int] = match map.get(obj, "top_n") {
+    None -> None
+    Some(JNull) -> None
+    Some(JInt(n)) ->
+      if n <= 0 {
+        return Err("field 'top_n' (${n}) must be positive")
+      } else {
+        Some(n)
+      }
+    Some(_) -> return Err("field 'top_n' must be a positive integer")
+  }
+  Ok(RerankRequest {
+    model = model,
+    query = query,
+    documents = docs,
+    top_n = top_n,
+  })
+}
+
+## Sort `items` in descending `relevance_score` order (tie-breaking by ascending
+## `index`) and truncate to `top_n` when specified.
+pub fn sort_rerank_items_desc(items: List[RerankItem], top_n: Option[Int]) -> List[RerankItem] = {
+  var sorted: List[RerankItem] = []
+  for it in items {
+    var next: List[RerankItem] = []
+    var inserted = false
+    for cur in sorted {
+      let better =
+        if it.relevance_score > cur.relevance_score {
+          true
+        } else if it.relevance_score == cur.relevance_score {
+          it.index < cur.index
+        } else {
+          false
+        }
+      if not inserted && better {
+        next = next ++ [it, cur]
+        inserted = true
+      } else {
+        next = next ++ [cur]
+      }
+    }
+    if not inserted {
+      next = next ++ [it]
+    }
+    sorted = next
+  }
+  match top_n {
+    None -> sorted
+    Some(k) -> {
+      var cut: List[RerankItem] = []
+      var i = 0
+      for it in sorted {
+        if i < k {
+          cut = cut ++ [it]
+        }
+        i = i + 1
+      }
+      cut
+    }
+  }
+}
+
+## Render an OpenAI-compatible `POST /v1/embeddings` JSON response.
+pub fn render_embeddings_response(
+  model_id: String,
+  vectors: List[List[Float]],
+  prompt_tokens: Int
+) -> String = {
+  var data_arr: List[Json] = []
+  var idx = 0
+  for v in vectors {
+    var nums: List[Json] = []
+    for x in v { nums = nums ++ [JNum(x)] }
+    var item: Map[String, Json] = map.empty()
+    item = map.insert(item, "object", JStr("embedding"))
+    item = map.insert(item, "index", JInt(idx))
+    item = map.insert(item, "embedding", JArr(nums))
+    data_arr = data_arr ++ [JObj(item)]
+    idx = idx + 1
+  }
+  var usage: Map[String, Json] = map.empty()
+  usage = map.insert(usage, "prompt_tokens", JInt(prompt_tokens))
+  usage = map.insert(usage, "total_tokens", JInt(prompt_tokens))
+  var root: Map[String, Json] = map.empty()
+  root = map.insert(root, "object", JStr("list"))
+  root = map.insert(root, "data", JArr(data_arr))
+  root = map.insert(root, "model", JStr(model_id))
+  root = map.insert(root, "usage", JObj(usage))
+  render.render(JObj(root))
+}
+
+## Render a Cohere/vLLM-compatible `POST /v1/rerank` JSON response.
+pub fn render_rerank_response(
+  model_id: String,
+  items: List[RerankItem],
+  prompt_tokens: Int
+) -> String = {
+  var res_arr: List[Json] = []
+  for it in items {
+    var row: Map[String, Json] = map.empty()
+    row = map.insert(row, "index", JInt(it.index))
+    row = map.insert(row, "relevance_score", JNum(it.relevance_score))
+    res_arr = res_arr ++ [JObj(row)]
+  }
+  var usage: Map[String, Json] = map.empty()
+  usage = map.insert(usage, "prompt_tokens", JInt(prompt_tokens))
+  usage = map.insert(usage, "total_tokens", JInt(prompt_tokens))
+  var root: Map[String, Json] = map.empty()
+  root = map.insert(root, "model", JStr(model_id))
+  root = map.insert(root, "results", JArr(res_arr))
+  root = map.insert(root, "usage", JObj(usage))
+  render.render(JObj(root))
+}
+
+## Format a `(query, document)` reranking pair in Qwen2.5 ChatML so the first
+## assistant token logits for `"Yes"` vs `"No"` measure relevance probability.
+pub fn format_rerank_chat_prompt(query: String, doc: String) -> String =
+  "<|im_start|>system\nJudge whether the Document answers or is directly relevant to the Query. Respond with only Yes or No.<|im_end|>\n<|im_start|>user\nQuery: " ++
+  query ++
+  "\nDocument: " ++
+  doc ++
+  "<|im_end|>\n<|im_start|>assistant\n"
+
+## Compute exact IEEE FP64 Euclidean L2 norm of `v`.
+pub fn cpu_l2_norm(v: List[Float]) -> Float = {
+  var sq = 0.0
+  for x in v { sq = sq + x * x }
+  math.sqrt(sq)
+}
+
+## Compute exact IEEE FP64 cosine similarity between equal-length vectors `a` and `b`.
+pub fn cpu_cosine_sim(a: List[Float], b: List[Float]) -> Float = {
+  let n = len(a)
+  var dot = 0.0
+  var na = 0.0
+  var nb = 0.0
+  var i = 0
+  while i < n {
+    let x = a[i]
+    let y = b[i]
+    dot = dot + x * y
+    na = na + x * x
+    nb = nb + y * y
+    i = i + 1
+  }
+  let denom = math.sqrt(na) * math.sqrt(nb)
+  if denom > 0.0 { dot / denom } else { 0.0 }
+}
+
+## Numerically stable two-class softmax `P(Yes | Yes, No)` in `[0.0, 1.0]`.
+pub fn cpu_yesno_softmax(yes_logit: Float, no_logit: Float) -> Float = {
+  let m = if yes_logit > no_logit { yes_logit } else { no_logit }
+  let ey = math.exp(yes_logit - m)
+  let en = math.exp(no_logit - m)
+  ey / (ey + en)
+}
+
+## Pure-CPU FP64 reference CSR mean pooling + optional Matryoshka truncation +
+## exact L2 unit normalization over flattened `[T, hidden_size]` hidden states.
+pub fn cpu_mean_pool_l2(
+  hidden_flat: List[Float],
+  seq_starts: List[Int],
+  hidden_size: Int,
+  out_dim: Int
+) -> List[List[Float]] = {
+  let n_seqs = len(seq_starts) - 1
+  var out: List[List[Float]] = []
+  var b = 0
+  while b < n_seqs {
+    let s0 = seq_starts[b]
+    let s1 = seq_starts[b + 1]
+    let slen = if s1 > s0 { s1 - s0 } else { 1 }
+    let inv_l = 1.0 / to_float(slen)
+    var mean_v: List[Float] = []
+    var sq = 0.0
+    var c = 0
+    while c < out_dim {
+      var acc = 0.0
+      var t = s0
+      while t < s1 {
+        acc = acc + hidden_flat[t * hidden_size + c]
+        t = t + 1
+      }
+      let mv = acc * inv_l
+      mean_v = mean_v ++ [mv]
+      sq = sq + mv * mv
+      c = c + 1
+    }
+    let inv_n = 1.0 / math.sqrt(if sq > 1.0e-12 { sq } else { 1.0e-12 })
+    var unit_v: List[Float] = []
+    for x in mean_v { unit_v = unit_v ++ [x * inv_n] }
+    out = out ++ [unit_v]
+    b = b + 1
+  }
+  out
+}
+
+## Pure-CPU FP64 reference CSR last-token pooling + optional Matryoshka
+## truncation + exact L2 unit normalization.
+pub fn cpu_last_tok_l2(
+  hidden_flat: List[Float],
+  seq_starts: List[Int],
+  hidden_size: Int,
+  out_dim: Int
+) -> List[List[Float]] = {
+  let n_seqs = len(seq_starts) - 1
+  var out: List[List[Float]] = []
+  var b = 0
+  while b < n_seqs {
+    let last_t = seq_starts[b + 1] - 1
+    var raw_v: List[Float] = []
+    var sq = 0.0
+    var c = 0
+    while c < out_dim {
+      let x = hidden_flat[last_t * hidden_size + c]
+      raw_v = raw_v ++ [x]
+      sq = sq + x * x
+      c = c + 1
+    }
+    let inv_n = 1.0 / math.sqrt(if sq > 1.0e-12 { sq } else { 1.0e-12 })
+    var unit_v: List[Float] = []
+    for x in raw_v { unit_v = unit_v ++ [x * inv_n] }
+    out = out ++ [unit_v]
+    b = b + 1
+  }
+  out
+}
+
+# ---- Section 2: 7 Dedicated Route B Entry[P] Tile IR Kernels (Zero Spill) ----
+
+# Masked CSR variable-length Mean Pooling + Matryoshka truncation + exact F32 L2
+# normalization. Uses one `[1024]` F32 accumulator tile (4 KB -> zero spill).
+# Grid: gx = B.
+fn emit_embed_mean_pool_l2(name: String, hidden_size: Int) -> TileProg = {
+  let pad = EMBED_PAD_H
+  let (prog, _e) = with_arg(kernel_builder(name), "hidden", In(BF16, Whole), (_kb1, hidden) =>
+      with_arg(_kb1, "seq_starts", In(I32, Whole), (_kb2, seq_starts) =>
+          with_arg(_kb2, "out_emb", Shared(F32), (_kb3, out_emb) =>
+              with_arg(_kb3, "out_dim_buf", In(I32, Whole), (_kb4, out_dim_buf) =>
+                  record_entry(_kb4, () => {
+                    let z = idx_const(0)
+                    let b_id = block_id(0)
+                    let b_t = idx_as_tile(b_id)
+                    let out_dim_t = reshape(gather(out_dim_buf, coord(z, [1], 0, 1)), [])
+                    let s0_t = reshape(gather(seq_starts, coord(b_id, [1], 0, 1)), [])
+                    let s1_t = reshape(gather(seq_starts, coord(idx_of(add_i(b_t, i_const(1))), [1], 0, 1)), [])
+                    d_return_if(lt_i(sub_i(s1_t, s0_t), i_const(1)))
+                    let col = coord(z, [pad], 0, 1)
+                    let valid = lt_i(col, broadcast(out_dim_t, [pad]))
+                    let safe_col = select(valid, col, broadcast(i_const(0), [pad]))
+                    let zero_v = full([pad], f32(0.0))
+
+                    var sum_v: Tile[F32] = zero_v
+                    var cnt_f: Tile[F32] = f_const(F32, f32(0.0))
+                    for t in d_range(idx_of(s0_t), idx_of(s1_t)) {
+                      let row_off = mul_i(idx_as_tile(t), i_const(hidden_size))
+                      let idx = add_i(broadcast(row_off, [pad]), safe_col)
+                      let hv = select(valid, gather(hidden, idx).to(F32), zero_v)
+                      sum_v = sum_v + hv
+                      cnt_f = cnt_f + f_const(F32, f32(1.0))
+                    }
+                    let safe_cnt = max(cnt_f, f_const(F32, f32(1.0)))
+                    let mean_v = sum_v * broadcast(div(f_const(F32, f32(1.0)), safe_cnt), [pad])
+                    let sq = reduce_sum(mean_v * mean_v, dim = 0)
+                    let inv_n = div(f_const(F32, f32(1.0)), sqrt(max(sq, f_const(F32, f32(1.0e-12)))))
+                    let unit_v = mean_v * broadcast(inv_n, [pad])
+                    let out_idx = add_i(broadcast(mul_i(b_t, out_dim_t), [pad]), safe_col)
+                    scatter(out_emb, out_idx, unit_v, mask = Some(valid))
+                  })
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Masked CSR Last-Token Pooling + Matryoshka truncation + exact F32 L2 norm.
+# Grid: gx = B.
+fn emit_embed_last_tok_l2(name: String, hidden_size: Int) -> TileProg = {
+  let pad = EMBED_PAD_H
+  let (prog, _e) = with_arg(kernel_builder(name), "hidden", In(BF16, Whole), (_kb1, hidden) =>
+      with_arg(_kb1, "seq_starts", In(I32, Whole), (_kb2, seq_starts) =>
+          with_arg(_kb2, "out_emb", Shared(F32), (_kb3, out_emb) =>
+              with_arg(_kb3, "out_dim_buf", In(I32, Whole), (_kb4, out_dim_buf) =>
+                  record_entry(_kb4, () => {
+                    let z = idx_const(0)
+                    let b_id = block_id(0)
+                    let b_t = idx_as_tile(b_id)
+                    let out_dim_t = reshape(gather(out_dim_buf, coord(z, [1], 0, 1)), [])
+                    let s0_t = reshape(gather(seq_starts, coord(b_id, [1], 0, 1)), [])
+                    let s1_t = reshape(gather(seq_starts, coord(idx_of(add_i(b_t, i_const(1))), [1], 0, 1)), [])
+                    d_return_if(lt_i(sub_i(s1_t, s0_t), i_const(1)))
+                    let last_t = sub_i(s1_t, i_const(1))
+                    let col = coord(z, [pad], 0, 1)
+                    let valid = lt_i(col, broadcast(out_dim_t, [pad]))
+                    let safe_col = select(valid, col, broadcast(i_const(0), [pad]))
+                    let zero_v = full([pad], f32(0.0))
+
+                    let row_off = mul_i(last_t, i_const(hidden_size))
+                    let idx = add_i(broadcast(row_off, [pad]), safe_col)
+                    let hv = select(valid, gather(hidden, idx).to(F32), zero_v)
+                    let sq = reduce_sum(hv * hv, dim = 0)
+                    let inv_n = div(f_const(F32, f32(1.0)), sqrt(max(sq, f_const(F32, f32(1.0e-12)))))
+                    let unit_v = hv * broadcast(inv_n, [pad])
+                    let out_idx = add_i(broadcast(mul_i(b_t, out_dim_t), [pad]), safe_col)
+                    scatter(out_emb, out_idx, unit_v, mask = Some(valid))
+                  })
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Exact 2-token `(Yes, No)` LM-head dot product + numerically stable softmax on
+# the last token of each `(query, doc)` sequence. Writes `[yes_logit, no_logit,
+# prob_yes]` into `out_scores [B, 3]` in microseconds without 151,936-vocab GEMM.
+# Grid: gx = B.
+fn emit_embed_yesno_score(name: String, hidden_size: Int) -> TileProg = {
+  let pad = EMBED_PAD_H
+  let (prog, _e) = with_arg(kernel_builder(name), "hidden", In(BF16, Whole), (_kb1, hidden) =>
+      with_arg(_kb1, "seq_starts", In(I32, Whole), (_kb2, seq_starts) =>
+          with_arg(_kb2, "lm_head", In(BF16, Whole), (_kb3, lm_head) =>
+              with_arg(_kb3, "out_scores", Shared(F32), (_kb4, out_scores) =>
+                  with_arg(_kb4, "yes_id_sc", Scalar(I32), (_kb5, yes_id_sc) =>
+                      with_arg(_kb5, "no_id_sc", Scalar(I32), (_kb6, no_id_sc) =>
+                          record_entry(_kb6, () => {
+                            let z = idx_const(0)
+                            let b_id = block_id(0)
+                            let b_t = idx_as_tile(b_id)
+                            let s0_t = reshape(gather(seq_starts, coord(b_id, [1], 0, 1)), [])
+                            let s1_t = reshape(gather(seq_starts, coord(idx_of(add_i(b_t, i_const(1))), [1], 0, 1)), [])
+                            d_return_if(lt_i(sub_i(s1_t, s0_t), i_const(1)))
+                            let last_t = sub_i(s1_t, i_const(1))
+                            let col = coord(z, [pad], 0, 1)
+                            let valid = lt_i(col, broadcast(i_const(hidden_size), [pad]))
+                            let safe_col = select(valid, col, broadcast(i_const(0), [pad]))
+                            let zero_v = full([pad], f32(0.0))
+
+                            let h_idx = add_i(broadcast(mul_i(last_t, i_const(hidden_size)), [pad]), safe_col)
+                            let hv = select(valid, gather(hidden, h_idx).to(F32), zero_v)
+                            let y_idx = add_i(broadcast(mul_i(scalar(yes_id_sc), i_const(hidden_size)), [pad]), safe_col)
+                            let n_idx = add_i(broadcast(mul_i(scalar(no_id_sc), i_const(hidden_size)), [pad]), safe_col)
+                            let wy = select(valid, gather(lm_head, y_idx).to(F32), zero_v)
+                            let wn = select(valid, gather(lm_head, n_idx).to(F32), zero_v)
+
+                            let yes_l = reduce_sum(hv * wy, dim = 0)
+                            let no_l = reduce_sum(hv * wn, dim = 0)
+                            let mx = max(yes_l, no_l)
+                            let ey = exp(yes_l - mx)
+                            let en = exp(no_l - mx)
+                            let prob = div(ey, ey + en)
+
+                            let o0 = mul_i(b_t, i_const(3))
+                            let o1 = add_i(o0, i_const(1))
+                            let o2 = add_i(o0, i_const(2))
+                            scatter(out_scores, coord(idx_of(o0), [1], 0, 1), reshape(yes_l, [1]))
+                            scatter(out_scores, coord(idx_of(o1), [1], 0, 1), reshape(no_l, [1]))
+                            scatter(out_scores, coord(idx_of(o2), [1], 0, 1), reshape(prob, [1]))
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Coalesced F32 -> BF16 cast for feeding unit embeddings into Tensor Core MMA.
+# Grid: gx = ceil_div(n, 128).
+fn emit_embed_f32_to_bf16(name: String) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder(name), "src", In(F32, Whole), (_kb1, src) =>
+      with_arg(_kb1, "dst", Shared(BF16), (_kb2, dst) =>
+          with_arg(_kb2, "n_sc", Scalar(I32), (_kb3, n_sc) =>
+              record_entry(_kb3, () => {
+                let idx = coord(tile_at(block_id(0), 128), [128], 0, 1)
+                let in_b = lt_i(idx, broadcast(scalar(n_sc), [128]))
+                let safe = select(in_b, idx, broadcast(i_const(0), [128]))
+                let v = gather(src, safe).to(BF16)
+                scatter(dst, safe, v, mask = Some(in_b))
+              })
+          )
+      )
+  )
+  prog
+}
+
+# Tensor Core BF16 MMA cosine similarity matrix `S = Q @ D^T` (`[Q_n, N_docs]` F32)
+# via 2D TMA `load_view` (`BM=64, BN=128, BK=64`). Supports `N_docs = 65,536 / 131,072`
+# with zero local memory spill on both H200 (`sm_90`) and B200 (`sm_100`).
+# Grid: gx = ceil_div(N_docs, 128), gy = ceil_div(Q_n, 64).
+fn emit_embed_cosine_matmul(name: String) -> TileProg = {
+  let bm = 64
+  let bn = 128
+  let bk = 64
+  let (prog, _e) = with_arg(kernel_builder(name), "q_bf16", In(BF16, Whole), (_kb1, q_bf16) =>
+      with_arg(_kb1, "d_bf16", In(BF16, Whole), (_kb2, d_bf16) =>
+          with_arg(_kb2, "scores", Shared(F32), (_kb3, scores) =>
+              with_arg(_kb3, "q_sc", Scalar(I32), (_kb4, q_sc) =>
+                  with_arg(_kb4, "n_sc", Scalar(I32), (_kb5, n_sc) =>
+                      with_arg(_kb5, "d_sc", Scalar(I32), (_kb6, d_sc) =>
+                          record_entry(_kb6, () => {
+                            let z = idx_const(0)
+                            let q_idx = idx_of(scalar(q_sc))
+                            let n_idx = idx_of(assume_div_by(scalar(n_sc), 64))
+                            let d_idx = idx_of(assume_div_by(scalar(d_sc), bk))
+                            let k_tiles = idx_div(d_idx, idx_const(bk))
+
+                            let tv_q = tensor_view_dyn(q_bf16, z, [Dyn(q_idx), Dyn(d_idx)], [Dyn(d_idx), Fixed(1)])
+                            let pv_q = partition_view(tv_q, [bm, bk], [0, 1], PadZero)
+                            let tv_d = tensor_view_dyn(d_bf16, z, [Dyn(n_idx), Dyn(d_idx)], [Dyn(d_idx), Fixed(1)])
+                            let pv_d = partition_view(tv_d, [bn, bk], [0, 1], PadZero)
+
+                            let bn_id = block_id(0)
+                            let bm_id = block_id(1)
+                            var acc: Tile[F32] = full([bm, bn], f32(0.0))
+                            for k in d_range(z, k_tiles) {
+                              let qt = load_view(pv_q, [bm_id, k])
+                              let dt = load_view(pv_d, [bn_id, k])
+                              acc = mma(qt, transpose(dt), acc)
+                            }
+                            let tv_s = tensor_view_dyn(scores, z, [Dyn(q_idx), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)])
+                            let pv_s = partition_view(tv_s, [bm, bn], [0, 1], PadZero)
+                            store_view(pv_s, [bm_id, bn_id], acc)
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+## Build the 7 dedicated embedding, reranking, and 131K-document retrieval
+## Route B `Entry[P]` kernels for `hidden_size`.
+pub fn build_embed_rerank_ops(hidden_size: Int) -> Result[List[OpSpec], String] = {
+  validate_embed_dims(hidden_size, hidden_size)?
+  let top1_part = record_argmax(ArgmaxSpec { name = "op_embed_top1_part", stage = ArgmaxPart, tile_width = EMBED_TOP1_TILE })?
+  let top1_final = record_argmax(ArgmaxSpec { name = "op_embed_top1_final", stage = ArgmaxFinal, tile_width = EMBED_TOP1_FINAL_TILE })?
+  Ok([
+    OpSpec { name = "op_embed_mean_pool_l2", prog = emit_embed_mean_pool_l2("op_embed_mean_pool_l2", hidden_size) },
+    OpSpec { name = "op_embed_last_tok_l2", prog = emit_embed_last_tok_l2("op_embed_last_tok_l2", hidden_size) },
+    OpSpec { name = "op_embed_yesno_score", prog = emit_embed_yesno_score("op_embed_yesno_score", hidden_size) },
+    OpSpec { name = "op_embed_f32_to_bf16", prog = emit_embed_f32_to_bf16("op_embed_f32_to_bf16") },
+    OpSpec { name = "op_embed_cosine_matmul", prog = emit_embed_cosine_matmul("op_embed_cosine_matmul") },
+    top1_part,
+    top1_final,
+  ])
+}
+
+## Build the full 32-kernel Route B catalog (`25` Qwen2 Transformer kernels +
+## `7` embedding/rerank/retrieval kernels) for `cfg`.
+pub fn build_embed_rerank_catalog(cfg: ModelConfig) -> Result[List[OpSpec], String] = {
+  let base_ops = op_specs(Qwen2Model, cfg, 1, DEFAULT_PAGE_SIZE, EMBED_MAX_BATCHED_TOKENS, EMBED_MAX_POS)?
+  let extra_ops = build_embed_rerank_ops(cfg.hidden_size)?
+  Ok(base_ops ++ extra_ops)
+}
+
+# ---- Section 3: GPU Batch Execution Engine & 131K-Doc Tensor Core Retrieval ----
+
+type EmbedRerankEngine = {
+  cfg: ModelConfig,
+  model_id: String,
+  tok: LmTokenizer,
+  yes_id: Int,
+  no_id: Int,
+  w: Qwen2Weights,
+  sc: Qwen2Scratch,
+  kv: KvCachePool,
+  st: BatchState,
+  tp: TpContext,
+  stream: GpuStream,
+  out_dim_buf: DeviceBuffer[I32],
+  out_emb_f32: DeviceBuffer[F32],
+  out_scores_f32: DeviceBuffer[F32],
+  g_mean: gpu.GpuGraph,
+  g_last: gpu.GpuGraph,
+  g_rerank: gpu.GpuGraph,
+}
+
+fn er_launch(name: String, gx: Int, args: List[LaunchArg], gy: Int = 1) -> Result[Unit, ForeignError] !Gpu =
+  gpu.launch(name, gx, args, gy = gy)
+
+fn er_prepare_batch_state(st: BatchState, tok_seqs: List[List[Int]]) -> Result[(BatchStepArgs, List[Int], Int), ForeignError] !io = {
+  let b = len(tok_seqs)
+  if b <= 0 || b > st.max_seqs {
+    return Err(fe_wrap("embed.bad_batch", "batch size ${b} out of range [1, ${st.max_seqs}]"))
+  }
+  var flat_ids: List[Int] = []
+  var flat_pos: List[Int] = []
+  var flat_slots: List[Int] = []
+  var block_tbl: List[Int] = []
+  var ctx_lens: List[Int] = []
+  var q_starts: List[Int] = [0]
+  var next_page = 0
+  var max_q = 0
+  var total_toks = 0
+
+  var s = 0
+  while s < b {
+    let seq = tok_seqs[s]
+    let slen = len(seq)
+    if slen <= 0 || slen > EMBED_MAX_POS {
+      return Err(fe_wrap("embed.bad_seq", "sequence ${s} length ${slen} out of range [1, ${EMBED_MAX_POS}]"))
+    }
+    let need_pages = ceil_div(slen, DEFAULT_PAGE_SIZE)
+    if need_pages > st.max_blocks_per_seq || next_page + need_pages > EMBED_NUM_PAGES {
+      return Err(fe_wrap("embed.oom_pages", "KV page budget exceeded at seq ${s}"))
+    }
+    if slen > max_q { max_q = slen }
+    let base_page = next_page
+    next_page = next_page + need_pages
+
+    var pb = 0
+    while pb < st.max_blocks_per_seq {
+      let pid = if pb < need_pages { base_page + pb } else { 0 }
+      block_tbl = block_tbl ++ [pid]
+      pb = pb + 1
+    }
+
+    var p = 0
+    while p < slen {
+      let phys = base_page + (p / DEFAULT_PAGE_SIZE)
+      let slot = phys * DEFAULT_PAGE_SIZE + (p % DEFAULT_PAGE_SIZE)
+      flat_ids = flat_ids ++ [seq[p]]
+      flat_pos = flat_pos ++ [p]
+      flat_slots = flat_slots ++ [slot]
+      p = p + 1
+    }
+    total_toks = total_toks + slen
+    ctx_lens = ctx_lens ++ [slen]
+    q_starts = q_starts ++ [total_toks]
+    s = s + 1
+  }
+
+  if total_toks > st.max_batched_tokens {
+    return Err(fe_wrap("embed.too_many_tokens", "total tokens ${total_toks} exceeds ${st.max_batched_tokens}"))
+  }
+
+  gpu.copy_bytes_from_host(st.input_ids, 0, bytes.pack_ints(flat_ids, 4))?
+  gpu.copy_bytes_from_host(st.positions, 0, bytes.pack_ints(flat_pos, 4))?
+  gpu.copy_bytes_from_host(st.slot_mapping, 0, bytes.pack_ints(flat_slots, 4))?
+  gpu.copy_bytes_from_host(st.block_tables, 0, bytes.pack_ints(block_tbl, 4))?
+  gpu.copy_bytes_from_host(st.context_lens, 0, bytes.pack_ints(ctx_lens, 4))?
+  gpu.copy_bytes_from_host(st.query_start_loc, 0, bytes.pack_ints(q_starts, 4))?
+
+  let args = BatchStepArgs {
+    num_tokens = total_toks,
+    num_seqs = b,
+    num_logits = 0,
+    is_decode_only = false,
+    max_q_len = max_q,
+  }
+  Ok((args, q_starts, total_toks))
+}
+
+fn er_run_embed_tokens(
+  eng: EmbedRerankEngine,
+  tok_seqs: List[List[Int]],
+  out_dim: Int,
+  pooling: PoolingMode,
+  want_hidden: Bool = false
+) -> Result[(List[List[Float]], Int, List[Float]), ForeignError] !Gpu !io = {
+  let b = len(tok_seqs)
+  let (args, q_starts, total_toks) = er_prepare_batch_state(eng.st, tok_seqs)?
+  let pool_op = match pooling {
+    MeanPool -> "op_embed_mean_pool_l2"
+    LastToken -> "op_embed_last_tok_l2"
+  }
+  gpu.copy_bytes_from_host(eng.out_dim_buf, 0, bytes.pack_ints([out_dim], 4))?
+  let rr: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(eng.stream, () => {
+    let _ = emit_batch_step(Qwen2Model, eng.cfg, eng.w, eng.sc, eng.kv, eng.st, eng.tp, args, [])?
+    er_launch(pool_op, b, [buf_arg(eng.sc.norm), buf_arg(eng.st.query_start_loc), buf_arg(eng.out_emb_f32), buf_arg(eng.out_dim_buf)])?
+    Ok(())
+  })
+  let _ = rr??
+  gpu.stream_sync(eng.stream)?
+
+  let flat_emb = bytes.unpack_floats(gpu.copy_bytes_to_host(eng.out_emb_f32, 0, b * out_dim * 4)?, 4)
+  var vecs: List[List[Float]] = []
+  var s = 0
+  while s < b {
+    var row: List[Float] = []
+    var c = 0
+    let base = s * out_dim
+    while c < out_dim {
+      row = row ++ [flat_emb[base + c]]
+      c = c + 1
+    }
+    vecs = vecs ++ [row]
+    s = s + 1
+  }
+
+  var hidden_f64: List[Float] = []
+  if want_hidden {
+    let raw_h = gpu.copy_bytes_to_host(eng.sc.norm, 0, total_toks * eng.cfg.hidden_size * 2)?
+    let n_el = total_toks * eng.cfg.hidden_size
+    var i = 0
+    while i < n_el {
+      hidden_f64 = hidden_f64 ++ [unpack_bf16_scalar(bytes.slice(raw_h, i * 2, i * 2 + 2))]
+      i = i + 1
+    }
+  }
+  let _ = q_starts
+  Ok((vecs, total_toks, hidden_f64))
+}
+
+fn er_tokenize_texts(tok: LmTokenizer, texts: List[String]) -> Result[List[List[Int]], ForeignError] = {
+  var out: List[List[Int]] = []
+  for s in texts {
+    let ids = match encode_lm(tok, s) {
+      Ok(v) -> v
+      Err(e) -> return Err(fe_wrap("embed.tokenize", e))
+    }
+    if len(ids) == 0 {
+      return Err(fe_wrap("embed.empty_tokens", "input tokenized to 0 tokens"))
+    }
+    out = out ++ [ids]
+  }
+  Ok(out)
+}
+
+fn er_prepare_padded_graph_batch(
+  st: BatchState,
+  tok_seqs: List[List[Int]],
+  bucket_seqs: Int,
+  bucket_tokens: Int
+) -> Result[Int, ForeignError] !io = {
+  let b = len(tok_seqs)
+  if b <= 0 || b > bucket_seqs {
+    return Err(fe_wrap("embed.graph_batch", "HTTP batch size ${b} out of graph bucket [1, ${bucket_seqs}]"))
+  }
+  var flat_ids: List[Int] = []
+  var flat_pos: List[Int] = []
+  var flat_slots: List[Int] = []
+  var block_tbl: List[Int] = []
+  var ctx_lens: List[Int] = []
+  var q_starts: List[Int] = [0]
+  var next_page = 0
+  var total_toks = 0
+
+  var s = 0
+  while s < bucket_seqs {
+    if s < b {
+      let seq = tok_seqs[s]
+      let slen = len(seq)
+      if slen <= 0 || total_toks + slen > bucket_tokens {
+        return Err(fe_wrap("embed.graph_tokens", "HTTP total tokens exceed graph bucket ${bucket_tokens}"))
+      }
+      let need_pages = ceil_div(slen, DEFAULT_PAGE_SIZE)
+      let base_page = next_page
+      next_page = next_page + need_pages
+      var pb = 0
+      while pb < st.max_blocks_per_seq {
+        block_tbl = block_tbl ++ [if pb < need_pages { base_page + pb } else { 0 }]
+        pb = pb + 1
+      }
+      var p = 0
+      while p < slen {
+        let phys = base_page + (p / DEFAULT_PAGE_SIZE)
+        let slot = phys * DEFAULT_PAGE_SIZE + (p % DEFAULT_PAGE_SIZE)
+        flat_ids = flat_ids ++ [seq[p]]
+        flat_pos = flat_pos ++ [p]
+        flat_slots = flat_slots ++ [slot]
+        p = p + 1
+      }
+      total_toks = total_toks + slen
+      ctx_lens = ctx_lens ++ [slen]
+      q_starts = q_starts ++ [total_toks]
+    } else {
+      var pb = 0
+      while pb < st.max_blocks_per_seq {
+        block_tbl = block_tbl ++ [0]
+        pb = pb + 1
+      }
+      ctx_lens = ctx_lens ++ [0]
+      q_starts = q_starts ++ [total_toks]
+    }
+    s = s + 1
+  }
+
+  var pad_t = total_toks
+  while pad_t < bucket_tokens {
+    flat_ids = flat_ids ++ [0]
+    flat_pos = flat_pos ++ [0]
+    flat_slots = flat_slots ++ [-1]
+    pad_t = pad_t + 1
+  }
+
+  gpu.copy_bytes_from_host(st.input_ids, 0, bytes.pack_ints(flat_ids, 4))?
+  gpu.copy_bytes_from_host(st.positions, 0, bytes.pack_ints(flat_pos, 4))?
+  gpu.copy_bytes_from_host(st.slot_mapping, 0, bytes.pack_ints(flat_slots, 4))?
+  gpu.copy_bytes_from_host(st.block_tables, 0, bytes.pack_ints(block_tbl, 4))?
+  gpu.copy_bytes_from_host(st.context_lens, 0, bytes.pack_ints(ctx_lens, 4))?
+  gpu.copy_bytes_from_host(st.query_start_loc, 0, bytes.pack_ints(q_starts, 4))?
+  Ok(total_toks)
+}
+
+fn er_run_embed_graph_io(
+  eng: EmbedRerankEngine,
+  texts: List[String],
+  out_dim: Int,
+  pooling: PoolingMode
+) -> Result[(List[List[Float]], Int), ForeignError] !io = {
+  let seqs = er_tokenize_texts(eng.tok, texts)?
+  let b = len(seqs)
+  let total_toks = er_prepare_padded_graph_batch(eng.st, seqs, EMBED_GRAPH_SEQS, EMBED_GRAPH_TOKENS)?
+  gpu.copy_bytes_from_host(eng.out_dim_buf, 0, bytes.pack_ints([out_dim], 4))?
+  let g = match pooling { MeanPool -> eng.g_mean, LastToken -> eng.g_last }
+  gpu.graph_launch(g, eng.stream)?
+  gpu.stream_sync(eng.stream)?
+
+  let flat_emb = bytes.unpack_floats(gpu.copy_bytes_to_host(eng.out_emb_f32, 0, b * out_dim * 4)?, 4)
+  var vecs: List[List[Float]] = []
+  var s = 0
+  while s < b {
+    var row: List[Float] = []
+    var c = 0
+    let base = s * out_dim
+    while c < out_dim {
+      row = row ++ [flat_emb[base + c]]
+      c = c + 1
+    }
+    vecs = vecs ++ [row]
+    s = s + 1
+  }
+  Ok((vecs, total_toks))
+}
+
+fn er_run_rerank_graph_io(
+  eng: EmbedRerankEngine,
+  query: String,
+  docs: List[String]
+) -> Result[(List[RerankItem], Int), ForeignError] !io = {
+  var prompts: List[String] = []
+  for d in docs { prompts = prompts ++ [format_rerank_chat_prompt(query, d)] }
+  let seqs = er_tokenize_texts(eng.tok, prompts)?
+  let b = len(seqs)
+  let total_toks = er_prepare_padded_graph_batch(eng.st, seqs, EMBED_GRAPH_SEQS, EMBED_GRAPH_TOKENS)?
+  gpu.graph_launch(eng.g_rerank, eng.stream)?
+  gpu.stream_sync(eng.stream)?
+
+  let flat = bytes.unpack_floats(gpu.copy_bytes_to_host(eng.out_scores_f32, 0, b * 3 * 4)?, 4)
+  var items: List[RerankItem] = []
+  var i = 0
+  while i < b {
+    items = items ++ [RerankItem {
+      index = i,
+      relevance_score = flat[i * 3 + 2],
+      yes_logit = flat[i * 3],
+      no_logit = flat[i * 3 + 1],
+    }]
+    i = i + 1
+  }
+  Ok((items, total_toks))
+}
+
+fn er_run_rerank_pairs(
+  eng: EmbedRerankEngine,
+  query: String,
+  docs: List[String]
+) -> Result[(List[RerankItem], Int), ForeignError] !Gpu !io = {
+  var prompts: List[String] = []
+  for d in docs { prompts = prompts ++ [format_rerank_chat_prompt(query, d)] }
+  let seqs = er_tokenize_texts(eng.tok, prompts)?
+  let b = len(seqs)
+  let (args, _qs, total_toks) = er_prepare_batch_state(eng.st, seqs)?
+  let rr: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(eng.stream, () => {
+    let _ = emit_batch_step(Qwen2Model, eng.cfg, eng.w, eng.sc, eng.kv, eng.st, eng.tp, args, [])?
+    er_launch(
+      "op_embed_yesno_score",
+      b,
+      [
+        buf_arg(eng.sc.norm),
+        buf_arg(eng.st.query_start_loc),
+        buf_arg(eng.w.lm_head),
+        buf_arg(eng.out_scores_f32),
+        i32_arg(eng.yes_id),
+        i32_arg(eng.no_id),
+      ]
+    )?
+    Ok(())
+  })
+  let _ = rr??
+  gpu.stream_sync(eng.stream)?
+
+  let flat = bytes.unpack_floats(gpu.copy_bytes_to_host(eng.out_scores_f32, 0, b * 3 * 4)?, 4)
+  var items: List[RerankItem] = []
+  var i = 0
+  while i < b {
+    items = items ++ [RerankItem {
+      index = i,
+      relevance_score = flat[i * 3 + 2],
+      yes_logit = flat[i * 3],
+      no_logit = flat[i * 3 + 1],
+    }]
+    i = i + 1
+  }
+  Ok((items, total_toks))
+}
+
+# Deterministic unit-normalized BF16 vector generator for 131K corpus benchmark.
+fn er_make_unit_bf16_row(dim: Int, seed: Int) -> Bytes = {
+  var vals: List[Float] = []
+  var st = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+  var sq = 0.0
+  var i = 0
+  while i < dim {
+    st = (st * 1103515245 + 12345) & 0x7FFFFFFF
+    let f = (to_float(st % 20001) - 10000.0) / 10000.0
+    vals = vals ++ [f]
+    sq = sq + f * f
+    i = i + 1
+  }
+  let inv = 1.0 / math.sqrt(if sq > 1.0e-12 { sq } else { 1.0e-12 })
+  var b = bytes.buf()
+  for v in vals {
+    let f32b = bytes.pack_floats([v * inv], 4)
+    b = bytes.put(b, bytes.at(f32b, 2))
+    b = bytes.put(b, bytes.at(f32b, 3))
+  }
+  bytes.freeze(b)
+}
+
+fn er_run_cosine_retrieval_131k(
+  eng: EmbedRerankEngine,
+  q_count: Int,
+  n_docs: Int
+) -> Result[Json, ForeignError] !Gpu !io = {
+  let d = eng.cfg.hidden_size
+  let n_parts = ceil_div(n_docs, EMBED_TOP1_TILE)
+  let q_buf = gpu.alloc(BF16, q_count * d)?
+  let d_buf = gpu.alloc(BF16, n_docs * d)?
+  let s_buf = gpu.alloc(F32, q_count * n_docs)?
+  let pv_buf = gpu.alloc(F32, q_count * n_parts)?
+  let pi_buf = gpu.alloc(I32, q_count * n_parts)?
+  let top_buf = gpu.alloc(I32, q_count)?
+
+  # Build a 256-row background slab of unit BF16 vectors and tile across all 131,072 docs
+  let slab_rows = 256
+  var slab_b = bytes.buf()
+  var r = 0
+  while r < slab_rows {
+    slab_b = bytes.put_bytes(slab_b, er_make_unit_bf16_row(d, 700 + r * 17))
+    r = r + 1
+  }
+  let slab = bytes.freeze(slab_b)
+  let slab_bytes = slab_rows * d * 2
+  var off_rows = 0
+  while off_rows < n_docs {
+    let take = if n_docs - off_rows > slab_rows { slab_rows } else { n_docs - off_rows }
+    let chunk = if take == slab_rows { slab } else { bytes.slice(slab, 0, take * d * 2) }
+    gpu.copy_bytes_from_host(d_buf, off_rows * d * 2, chunk)?
+    off_rows = off_rows + take
+  }
+
+  # Plant 64 distinct unit query vectors at known target document IDs across [0, n_docs)
+  var targets: List[Int] = []
+  var q_bytes = bytes.buf()
+  var q = 0
+  while q < q_count {
+    let tid = (q * 1999 + 137) % n_docs
+    let qrow = er_make_unit_bf16_row(d, 50000 + q * 313)
+    gpu.copy_bytes_from_host(d_buf, tid * d * 2, qrow)?
+    q_bytes = bytes.put_bytes(q_bytes, qrow)
+    targets = targets ++ [tid]
+    q = q + 1
+  }
+  gpu.copy_bytes_from_host(q_buf, 0, bytes.freeze(q_bytes))?
+
+  let gx_mm = ceil_div(n_docs, 128)
+  let gy_mm = ceil_div(q_count, 64)
+
+  # Warmup once
+  let rw: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(eng.stream, () => {
+    er_launch("op_embed_cosine_matmul", gx_mm, [buf_arg(q_buf), buf_arg(d_buf), buf_arg(s_buf), i32_arg(q_count), i32_arg(n_docs), i32_arg(d)], gy = gy_mm)?
+    er_launch("op_embed_top1_part", n_parts, [buf_arg(s_buf), buf_arg(pv_buf), buf_arg(pi_buf), i32_arg(n_docs), i32_arg(n_docs), i32_arg(q_count)], gy = q_count)?
+    er_launch("op_embed_top1_final", 1, [buf_arg(pv_buf), buf_arg(pi_buf), buf_arg(top_buf), i32_arg(n_parts)], gy = q_count)?
+    Ok(())
+  })
+  let _ = rw??
+  gpu.stream_sync(eng.stream)?
+
+  # Timed 10 iterations with separate cuEvent measurement for matmul vs top1 reduction
+  let iters = 10
+  let ev0 = gpu.event_create()?
+  let ev1 = gpu.event_create()?
+  let ev2 = gpu.event_create()?
+  let rt: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(eng.stream, () => {
+    gpu.event_record_on(ev0, eng.stream)?
+    var it = 0
+    while it < iters {
+      er_launch("op_embed_cosine_matmul", gx_mm, [buf_arg(q_buf), buf_arg(d_buf), buf_arg(s_buf), i32_arg(q_count), i32_arg(n_docs), i32_arg(d)], gy = gy_mm)?
+      it = it + 1
+    }
+    gpu.event_record_on(ev1, eng.stream)?
+    it = 0
+    while it < iters {
+      er_launch("op_embed_top1_part", n_parts, [buf_arg(s_buf), buf_arg(pv_buf), buf_arg(pi_buf), i32_arg(n_docs), i32_arg(n_docs), i32_arg(q_count)], gy = q_count)?
+      er_launch("op_embed_top1_final", 1, [buf_arg(pv_buf), buf_arg(pi_buf), buf_arg(top_buf), i32_arg(n_parts)], gy = q_count)?
+      it = it + 1
+    }
+    gpu.event_record_on(ev2, eng.stream)?
+    Ok(())
+  })
+  let _ = rt??
+  gpu.stream_sync(eng.stream)?
+  let mm_ms = gpu.event_elapsed_ms(ev0, ev1)? / to_float(iters)
+  let top1_ms = gpu.event_elapsed_ms(ev1, ev2)? / to_float(iters)
+  let total_ms = mm_ms + top1_ms
+  let _ = gpu.event_destroy(ev0)
+  let _ = gpu.event_destroy(ev1)
+  let _ = gpu.event_destroy(ev2)
+
+  let got_ids = bytes.unpack_ints(gpu.copy_bytes_to_host(top_buf, 0, q_count * 4)?, 4, true)
+  var hits = 0
+  var min_top_score = 2.0
+  var qi = 0
+  while qi < q_count {
+    let gid = got_ids[qi]
+    if gid == targets[qi] { hits = hits + 1 }
+    let sc_b = gpu.copy_bytes_to_host(s_buf, (qi * n_docs + gid) * 4, 4)?
+    let sc_v = bytes.unpack_floats(sc_b, 4)[0]
+    if sc_v < min_top_score { min_top_score = sc_v }
+    qi = qi + 1
+  }
+
+  let _ = gpu.free(q_buf)
+  let _ = gpu.free(d_buf)
+  let _ = gpu.free(s_buf)
+  let _ = gpu.free(pv_buf)
+  let _ = gpu.free(pi_buf)
+  let _ = gpu.free(top_buf)
+
+  let flops = 2.0 * to_float(q_count) * to_float(n_docs) * to_float(d)
+  let tflops = if mm_ms > 0.0 { flops / (mm_ms * 1.0e9) } else { 0.0 }
+  let qps = if total_ms > 0.0 { to_float(q_count) * 1000.0 / total_ms } else { 0.0 }
+  let corpus_bytes = n_docs * d * 2
+  let bw_gbs = if mm_ms > 0.0 { to_float(corpus_bytes + q_count * n_docs * 4) / (mm_ms * 1.0e6) } else { 0.0 }
+
+  var out: Map[String, Json] = map.empty()
+  out = map.insert(out, "num_queries", JInt(q_count))
+  out = map.insert(out, "num_docs", JInt(n_docs))
+  out = map.insert(out, "dim", JInt(d))
+  out = map.insert(out, "corpus_bf16_bytes", JInt(corpus_bytes))
+  out = map.insert(out, "matmul_ms", JNum(mm_ms))
+  out = map.insert(out, "top1_ms", JNum(top1_ms))
+  out = map.insert(out, "total_ms", JNum(total_ms))
+  out = map.insert(out, "matmul_tflops", JNum(tflops))
+  out = map.insert(out, "effective_bw_gbs", JNum(bw_gbs))
+  out = map.insert(out, "queries_per_sec", JNum(qps))
+  out = map.insert(out, "planted_top1_hits", JInt(hits))
+  out = map.insert(out, "min_planted_cosine", JNum(min_top_score))
+  let _ = slab_bytes
+  Ok(JObj(out))
+}
+
+# ---- Section 4: Cooperative HTTP/1.1 Server (/v1/embeddings, /v1/rerank, /metrics) ----
+
+fn er_encode_rpc(tag: String, reply_ch: Channel, payload: String) -> Bytes = {
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "tag", JStr(tag))
+  m = map.insert(m, "reply_ch", JInt(channel_id(reply_ch)))
+  m = map.insert(m, "payload", JStr(payload))
+  bytes.utf8(render.render(JObj(m)))
+}
+
+fn er_rpc_call(inbox: Channel, tag: String, payload: String) -> Result[(Int, String), String] !Net !io =
+  match domain.with_domain_real(() => domain.chan_new(1)) {
+    Err(e) -> Err("chan_new: " ++ e.message)
+    Ok(rch) -> {
+      let frame = er_encode_rpc(tag, rch, payload)
+      let sent = domain.with_domain_real(() => domain.chan_send_bytes(inbox, frame))
+      let res: Result[(Int, String), String] = match sent {
+        Err(e) -> Err("chan_send: " ++ e.message)
+        Ok(false) -> Err("server inbox closed")
+        Ok(true) ->
+          match domain.with_domain_real(() => domain.chan_recv_bytes_async(rch)) {
+            Err(e) -> Err("chan_recv: " ++ e.message)
+            Ok(None) -> Err("worker closed reply channel")
+            Ok(Some(raw)) -> {
+              let txt = bytes.decode_utf8_lossy(raw)
+              match parser.parse(txt) {
+                Ok(JObj(m)) -> {
+                  let code = match map.get(m, "status") { Some(JInt(c)) -> c, _ -> 500 }
+                  let body = match map.get(m, "body") { Some(JStr(s)) -> s, _ -> txt }
+                  Ok((code, body))
+                }
+                _ -> Ok((500, txt))
+              }
+            }
+          }
+      }
+      let _ = domain.with_domain_real(() => {
+        let _ = domain.chan_close(rch)
+        let _ = domain.chan_drop(rch)
+        ()
+      })
+      res
+    }
+  }
+
+fn er_send_rpc_reply(reply_ch_id: Int, status: Int, body: String) -> Unit !io = {
+  let rch = channel_from_id(reply_ch_id)
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "status", JInt(status))
+  m = map.insert(m, "body", JStr(body))
+  let payload_b = bytes.utf8(render.render(JObj(m)))
+  let _ = domain.with_domain_real(() => domain.chan_send_bytes(rch, payload_b))
+}
+
+fn er_json_resp(body: String) -> Response =
+  raw(200, "application/json; charset=utf-8", body)
+
+fn er_err_resp(status: Int, msg: String) -> Response =
+  error_response(http_error(status, msg))
+
+fn er_build_http_routes(inbox: Channel, model_id: String, hidden_size: Int, dev_name: String, arch: String) -> ReactorRoutes = {
+  let r_health = async_route_get("/health", (_req: Request) => {
+    var m: Map[String, Json] = map.empty()
+    m = map.insert(m, "status", JStr("ok"))
+    m = map.insert(m, "model", JStr(model_id))
+    m = map.insert(m, "device", JStr(dev_name))
+    m = map.insert(m, "arch", JStr(arch))
+    er_json_resp(render.render(JObj(m)))
+  })
+  let r_models = async_route_get("/v1/models", (_req: Request) => {
+    var item: Map[String, Json] = map.empty()
+    item = map.insert(item, "id", JStr(model_id))
+    item = map.insert(item, "object", JStr("model"))
+    item = map.insert(item, "owned_by", JStr("dawn-llm-gpu"))
+    var root: Map[String, Json] = map.empty()
+    root = map.insert(root, "object", JStr("list"))
+    root = map.insert(root, "data", JArr([JObj(item)]))
+    er_json_resp(render.render(JObj(root)))
+  })
+  let r_metrics = async_route_get("/metrics", (_req: Request) =>
+      match er_rpc_call(inbox, "metrics", "") {
+        Ok((200, body)) -> text(200, body)
+        Ok((code, body)) -> er_err_resp(code, body)
+        Err(e) -> er_err_resp(500, e)
+      }
+  )
+  let r_embed = async_route_post("/v1/embeddings", (req: Request) =>
+      match body_text(req) {
+        Err(he) -> {
+          let _ = er_rpc_call(inbox, "err400", "bad body")
+          error_response(he)
+        }
+        Ok(raw_s) ->
+          match parse_embeddings_request(raw_s, hidden_size) {
+            Err(msg) -> {
+              let _ = er_rpc_call(inbox, "err400", msg)
+              er_err_resp(400, msg)
+            }
+            Ok(_) ->
+              match er_rpc_call(inbox, "embed", raw_s) {
+                Ok((200, body)) -> er_json_resp(body)
+                Ok((code, body)) -> er_err_resp(code, body)
+                Err(e) -> er_err_resp(500, e)
+              }
+          }
+      }
+  )
+  let r_rerank = async_route_post("/v1/rerank", (req: Request) =>
+      match body_text(req) {
+        Err(he) -> {
+          let _ = er_rpc_call(inbox, "err400", "bad body")
+          error_response(he)
+        }
+        Ok(raw_s) ->
+          match parse_rerank_request(raw_s) {
+            Err(msg) -> {
+              let _ = er_rpc_call(inbox, "err400", msg)
+              er_err_resp(400, msg)
+            }
+            Ok(_) ->
+              match er_rpc_call(inbox, "rerank", raw_s) {
+                Ok((200, body)) -> er_json_resp(body)
+                Ok((code, body)) -> er_err_resp(code, body)
+                Err(e) -> er_err_resp(500, e)
+              }
+          }
+      }
+  )
+  let r_shutdown = async_route_post("/shutdown", (_req: Request) =>
+      match er_rpc_call(inbox, "stop", "") {
+        Ok((200, body)) -> er_json_resp(body)
+        Ok((code, body)) -> er_err_resp(code, body)
+        Err(e) -> er_err_resp(500, e)
+      }
+  )
+  with_async_routes(reactor_routes([]), [r_health, r_models, r_metrics, r_embed, r_rerank, r_shutdown])
+}
+
+fn er_render_metrics(
+  embed_reqs: Int,
+  rerank_reqs: Int,
+  embed_docs: Int,
+  rerank_docs: Int,
+  embed_toks: Int,
+  rerank_toks: Int,
+  err_400: Int
+) -> String =
+  "# TYPE dawn_embed_requests_total counter\n" ++
+  "dawn_embed_requests_total ${embed_reqs}\n" ++
+  "# TYPE dawn_rerank_requests_total counter\n" ++
+  "dawn_rerank_requests_total ${rerank_reqs}\n" ++
+  "# TYPE dawn_embed_docs_total counter\n" ++
+  "dawn_embed_docs_total ${embed_docs}\n" ++
+  "# TYPE dawn_rerank_docs_total counter\n" ++
+  "dawn_rerank_docs_total ${rerank_docs}\n" ++
+  "# TYPE dawn_embed_tokens_total counter\n" ++
+  "dawn_embed_tokens_total ${embed_toks}\n" ++
+  "# TYPE dawn_rerank_tokens_total counter\n" ++
+  "dawn_rerank_tokens_total ${rerank_toks}\n" ++
+  "# TYPE dawn_http_400_total counter\n" ++
+  "dawn_http_400_total ${err_400}\n"
+
+fn er_worker_loop(eng: EmbedRerankEngine, inbox: Channel) -> Result[Unit, ForeignError] !Net !io = {
+  var embed_reqs = 0
+  var rerank_reqs = 0
+  var embed_docs = 0
+  var rerank_docs = 0
+  var embed_toks = 0
+  var rerank_toks = 0
+  var err_400 = 0
+
+  var running = true
+  while running {
+    let next = domain.with_domain_real(() => domain.chan_recv_bytes_async(inbox))?
+    match next {
+      None -> { running = false }
+      Some(raw) -> {
+        let txt = bytes.decode_utf8_lossy(raw)
+        match parser.parse(txt) {
+          Ok(JObj(m)) -> {
+            let tag = match map.get(m, "tag") { Some(JStr(s)) -> s, _ -> "" }
+            let rch_id = match map.get(m, "reply_ch") { Some(JInt(i)) -> i, _ -> 0 }
+            let payload = match map.get(m, "payload") { Some(JStr(s)) -> s, _ -> "" }
+            if tag == "stop" {
+              er_send_rpc_reply(rch_id, 200, "{\"status\":\"stopping\"}")
+              running = false
+            } else if tag == "err400" {
+              err_400 = err_400 + 1
+              er_send_rpc_reply(rch_id, 200, "ok")
+            } else if tag == "metrics" {
+              let body = er_render_metrics(embed_reqs, rerank_reqs, embed_docs, rerank_docs, embed_toks, rerank_toks, err_400)
+              er_send_rpc_reply(rch_id, 200, body)
+            } else if tag == "embed" {
+              match parse_embeddings_request(payload, eng.cfg.hidden_size) {
+                Err(msg) -> {
+                  err_400 = err_400 + 1
+                  er_send_rpc_reply(rch_id, 400, msg)
+                }
+                Ok(ereq) -> {
+                  let out_dim = match ereq.dimensions { Some(d) -> d, None -> eng.cfg.hidden_size }
+                  match er_run_embed_graph_io(eng, ereq.inputs, out_dim, ereq.pooling) {
+                    Ok((vecs, toks)) -> {
+                      embed_reqs = embed_reqs + 1
+                      embed_docs = embed_docs + len(vecs)
+                      embed_toks = embed_toks + toks
+                      let resp = render_embeddings_response(ereq.model, vecs, toks)
+                      er_send_rpc_reply(rch_id, 200, resp)
+                    }
+                    Err(e) -> er_send_rpc_reply(rch_id, 500, e.message)
+                  }
+                }
+              }
+            } else if tag == "rerank" {
+              match parse_rerank_request(payload) {
+                Err(msg) -> {
+                  err_400 = err_400 + 1
+                  er_send_rpc_reply(rch_id, 400, msg)
+                }
+                Ok(rreq) ->
+                  match er_run_rerank_graph_io(eng, rreq.query, rreq.documents) {
+                    Ok((items, toks)) -> {
+                      rerank_reqs = rerank_reqs + 1
+                      rerank_docs = rerank_docs + len(items)
+                      rerank_toks = rerank_toks + toks
+                      let sorted = sort_rerank_items_desc(items, rreq.top_n)
+                      let resp = render_rerank_response(rreq.model, sorted, toks)
+                      er_send_rpc_reply(rch_id, 200, resp)
+                    }
+                    Err(e) -> er_send_rpc_reply(rch_id, 500, e.message)
+                  }
+              }
+            } else {
+              er_send_rpc_reply(rch_id, 400, "unknown worker command")
+            }
+          }
+          _ -> ()
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+# ---- Section 5: Bilingual Real-Weight Part A + Part B HTTP + Part C Bench ----
+
+# Chinese UTF-8 texts constructed cleanly via ASCII \u{...} escapes so the
+# source file stays 100% pure ASCII.
+fn zh_query_capital() -> String =
+  "\u{4E2D}\u{56FD}\u{7684}\u{9996}\u{90FD}\u{662F}\u{54EA}\u{4E2A}\u{57CE}\u{5E02}\u{FF1F}"
+
+fn zh_doc_beijing() -> String =
+  "\u{5317}\u{4EAC}\u{662F}\u{4E2D}\u{534E}\u{4EBA}\u{6C11}\u{5171}\u{548C}\u{56FD}\u{7684}\u{9996}\u{90FD}\u{FF0C}\u{4E5F}\u{662F}\u{653F}\u{6CBB}\u{4E0E}\u{6587}\u{5316}\u{4E2D}\u{5FC3}\u{3002}"
+
+fn zh_doc_photosynthesis() -> String =
+  "\u{5149}\u{5408}\u{4F5C}\u{7528}\u{662F}\u{7EFF}\u{8272}\u{690D}\u{7269}\u{5229}\u{7528}\u{5149}\u{80FD}\u{5C06}\u{4E8C}\u{6C27}\u{5316}\u{78B3}\u{548C}\u{6C34}\u{8F6C}\u{5316}\u{4E3A}\u{8461}\u{8404}\u{7CD6}\u{548C}\u{6C27}\u{6C14}\u{7684}\u{8FC7}\u{7A0B}\u{3002}"
+
+fn zh_query_photosynthesis() -> String =
+  "\u{690D}\u{7269}\u{5982}\u{4F55}\u{901A}\u{8FC7}\u{5149}\u{5408}\u{4F5C}\u{7528}\u{4EA7}\u{751F}\u{6C27}\u{6C14}\u{FF1F}"
+
+fn zh_doc_ocean() -> String =
+  "\u{592A}\u{5E73}\u{6D0B}\u{662F}\u{5730}\u{7403}\u{4E0A}\u{9762}\u{79EF}\u{6700}\u{5927}\u{7684}\u{6D0B}\u{FF0C}\u{8986}\u{76D6}\u{4E86}\u{7EA6}\u{4E09}\u{5206}\u{4E4B}\u{4E00}\u{7684}\u{5730}\u{7403}\u{8868}\u{9762}\u{3002}"
+
+fn er_json_floats(xs: List[Float]) -> Json = {
+  var arr: List[Json] = []
+  for x in xs { arr = arr ++ [JNum(x)] }
+  JArr(arr)
+}
+
+fn er_json_ints(xs: List[Int]) -> Json = {
+  var arr: List[Json] = []
+  for x in xs { arr = arr ++ [JInt(x)] }
+  JArr(arr)
+}
+
+fn er_run_part_a(eng: EmbedRerankEngine) -> Result[Json, ForeignError] !Gpu !io = {
+  let h = eng.cfg.hidden_size
+  let en_q1 = "What is the capital city of France?"
+  let en_q2 = "How do GPU Tensor Cores accelerate matrix multiplication?"
+  let zh_q1 = zh_query_capital()
+  let zh_q2 = zh_query_photosynthesis()
+
+  let docs = [
+    "Paris is the capital and most populous city of France, located on the Seine River.",
+    "NVIDIA Tensor Cores perform fused matrix multiply-accumulate operations in hardware for high-throughput deep learning.",
+    zh_doc_beijing(),
+    zh_doc_photosynthesis(),
+    zh_doc_ocean(),
+    "TCP uses a three-way handshake to establish reliable ordered byte streams across networks.",
+  ]
+  let queries = [en_q1, en_q2, zh_q1, zh_q2]
+  let expected_doc = [0, 1, 2, 3]
+
+  let q_toks = er_tokenize_texts(eng.tok, queries)?
+  let d_toks = er_tokenize_texts(eng.tok, docs)?
+
+  # 1. Run GPU MeanPool at 896 + capture raw hidden states for exact FP64 pool verification
+  let (q_emb_896, _qt, q_hidden) = er_run_embed_tokens(eng, q_toks, h, MeanPool, want_hidden = true)?
+  let (q_emb_512, _qt2, _qh2) = er_run_embed_tokens(eng, q_toks, 512, MeanPool, want_hidden = false)?
+  let (q_emb_256, _qt3, _qh3) = er_run_embed_tokens(eng, q_toks, 256, MeanPool, want_hidden = false)?
+  let (q_last_896, _qt4, _qh4) = er_run_embed_tokens(eng, q_toks, h, LastToken, want_hidden = false)?
+  let (d_emb_896, _dt, _dh) = er_run_embed_tokens(eng, d_toks, h, MeanPool, want_hidden = false)?
+
+  # Build CSR starts for host FP64 pool reference check
+  var q_starts: List[Int] = [0]
+  var acc_s = 0
+  for s in q_toks {
+    acc_s = acc_s + len(s)
+    q_starts = q_starts ++ [acc_s]
+  }
+  let cpu_m896 = cpu_mean_pool_l2(q_hidden, q_starts, h, h)
+  let cpu_m512 = cpu_mean_pool_l2(q_hidden, q_starts, h, 512)
+  let cpu_m256 = cpu_mean_pool_l2(q_hidden, q_starts, h, 256)
+  let cpu_l896 = cpu_last_tok_l2(q_hidden, q_starts, h, h)
+
+  var min_pool_cos = 1.0
+  var max_norm_err = 0.0
+  var qi = 0
+  while qi < len(queries) {
+    let c1 = cpu_cosine_sim(q_emb_896[qi], cpu_m896[qi])
+    let c2 = cpu_cosine_sim(q_emb_512[qi], cpu_m512[qi])
+    let c3 = cpu_cosine_sim(q_emb_256[qi], cpu_m256[qi])
+    let c4 = cpu_cosine_sim(q_last_896[qi], cpu_l896[qi])
+    if c1 < min_pool_cos { min_pool_cos = c1 }
+    if c2 < min_pool_cos { min_pool_cos = c2 }
+    if c3 < min_pool_cos { min_pool_cos = c3 }
+    if c4 < min_pool_cos { min_pool_cos = c4 }
+
+    for v in [q_emb_896[qi], q_emb_512[qi], q_emb_256[qi], q_last_896[qi]] {
+      let ne = math.abs(cpu_l2_norm(v) - 1.0)
+      if ne > max_norm_err { max_norm_err = ne }
+    }
+    qi = qi + 1
+  }
+  for dv in d_emb_896 {
+    let ne = math.abs(cpu_l2_norm(dv) - 1.0)
+    if ne > max_norm_err { max_norm_err = ne }
+  }
+
+  # 2. Semantic retrieval Top-1 across all 4 bilingual EN + ZH queries
+  var ret_hits = 0
+  var ret_details: List[Json] = []
+  qi = 0
+  while qi < len(queries) {
+    var best_i = 0
+    var best_s = -2.0
+    var di = 0
+    while di < len(docs) {
+      let cs = cpu_cosine_sim(q_emb_896[qi], d_emb_896[di])
+      if cs > best_s {
+        best_s = cs
+        best_i = di
+      }
+      di = di + 1
+    }
+    if best_i == expected_doc[qi] { ret_hits = ret_hits + 1 }
+    var rj: Map[String, Json] = map.empty()
+    rj = map.insert(rj, "query_idx", JInt(qi))
+    rj = map.insert(rj, "expected_doc", JInt(expected_doc[qi]))
+    rj = map.insert(rj, "top1_doc", JInt(best_i))
+    rj = map.insert(rj, "top1_cosine", JNum(best_s))
+    ret_details = ret_details ++ [JObj(rj)]
+    qi = qi + 1
+  }
+
+  # 3. Bilingual EN + ZH Yes/No logprob reranking Top-1 across all 4 queries
+  var rr_hits = 0
+  var rr_details: List[Json] = []
+  var ref_en_rerank: List[Json] = []
+  var ref_en_rerank_toks: List[Json] = []
+  qi = 0
+  while qi < len(queries) {
+    let (items, _toks) = er_run_rerank_pairs(eng, queries[qi], docs)?
+    let sorted = sort_rerank_items_desc(items, None)
+    let top1 = sorted[0]
+    if top1.index == expected_doc[qi] { rr_hits = rr_hits + 1 }
+    var rj: Map[String, Json] = map.empty()
+    rj = map.insert(rj, "query_idx", JInt(qi))
+    rj = map.insert(rj, "expected_doc", JInt(expected_doc[qi]))
+    rj = map.insert(rj, "top1_doc", JInt(top1.index))
+    rj = map.insert(rj, "top1_score", JNum(top1.relevance_score))
+    rj = map.insert(rj, "top2_score", JNum(sorted[1].relevance_score))
+    rr_details = rr_details ++ [JObj(rj)]
+    if qi == 0 {
+      for it in items {
+        var x: Map[String, Json] = map.empty()
+        x = map.insert(x, "index", JInt(it.index))
+        x = map.insert(x, "yes_logit", JNum(it.yes_logit))
+        x = map.insert(x, "no_logit", JNum(it.no_logit))
+        x = map.insert(x, "relevance_score", JNum(it.relevance_score))
+        ref_en_rerank = ref_en_rerank ++ [JObj(x)]
+      }
+      for d_s in docs {
+        let tids = match encode_lm(eng.tok, format_rerank_chat_prompt(queries[0], d_s)) {
+          Ok(v) -> v
+          Err(e) -> return Err(fe_wrap("embed.tokenize", e))
+        }
+        ref_en_rerank_toks = ref_en_rerank_toks ++ [er_json_ints(tids)]
+      }
+    }
+    qi = qi + 1
+  }
+
+  let pass_a =
+    min_pool_cos >= 0.99999 &&
+    max_norm_err <= 1.0e-5 &&
+    ret_hits == len(queries) &&
+    rr_hits == len(queries)
+
+  # Export reference vectors + exact token IDs for external PyTorch cross-check
+  var ref_toks_j: List[Json] = []
+  for s in q_toks { ref_toks_j = ref_toks_j ++ [er_json_ints(s)] }
+  var ref_m896_j: List[Json] = []
+  for v in q_emb_896 { ref_m896_j = ref_m896_j ++ [er_json_floats(v)] }
+  var ref_m512_j: List[Json] = []
+  for v in q_emb_512 { ref_m512_j = ref_m512_j ++ [er_json_floats(v)] }
+  var ref_m256_j: List[Json] = []
+  for v in q_emb_256 { ref_m256_j = ref_m256_j ++ [er_json_floats(v)] }
+  var ref_l896_j: List[Json] = []
+  for v in q_last_896 { ref_l896_j = ref_l896_j ++ [er_json_floats(v)] }
+
+  var out: Map[String, Json] = map.empty()
+  out = map.insert(out, "pass", JBool(pass_a))
+  out = map.insert(out, "yes_token_id", JInt(eng.yes_id))
+  out = map.insert(out, "no_token_id", JInt(eng.no_id))
+  out = map.insert(out, "gpu_vs_fp64_pool_min_cos", JNum(min_pool_cos))
+  out = map.insert(out, "max_l2_norm_err", JNum(max_norm_err))
+  out = map.insert(out, "retrieval_top1_hits", JInt(ret_hits))
+  out = map.insert(out, "retrieval_total", JInt(len(queries)))
+  out = map.insert(out, "rerank_top1_hits", JInt(rr_hits))
+  out = map.insert(out, "rerank_total", JInt(len(queries)))
+  out = map.insert(out, "retrieval_details", JArr(ret_details))
+  out = map.insert(out, "rerank_details", JArr(rr_details))
+  out = map.insert(out, "ref_query_token_ids", JArr(ref_toks_j))
+  out = map.insert(out, "ref_mean_896", JArr(ref_m896_j))
+  out = map.insert(out, "ref_mean_512", JArr(ref_m512_j))
+  out = map.insert(out, "ref_mean_256", JArr(ref_m256_j))
+  out = map.insert(out, "ref_last_896", JArr(ref_l896_j))
+  out = map.insert(out, "ref_en_rerank_token_ids", JArr(ref_en_rerank_toks))
+  out = map.insert(out, "ref_en_rerank_scores", JArr(ref_en_rerank))
+  Ok(JObj(out))
+}
+
+fn er_run_part_b_loopback(eng: EmbedRerankEngine, dev_name: String, arch: String) -> Result[Json, ForeignError] !io = {
+  let inbox = domain.with_domain_real(() => domain.chan_new(0))?
+  let res: Result[Result[Json, ForeignError], ForeignError] = with_reactor(() => {
+    let routes = er_build_http_routes(inbox, eng.model_id, eng.cfg.hidden_size, dev_name, arch)
+    let hcfg = ServerConfig { ..default_server_config(), max_body = 524288, idle_timeout_ms = 30000 }
+    let srv = start_tcp_routes("127.0.0.1", 0, hcfg, routes, [])?
+    let port = server_port(srv)
+    let ep = TcpEndpoint("127.0.0.1", port)
+    let ccfg = default_client_config()
+    let zh_q = zh_query_capital()
+    let zh_d0 = zh_doc_ocean()
+    let zh_d1 = zh_doc_beijing()
+    let zh_d2 = zh_doc_photosynthesis()
+
+    let res_ch = domain.with_domain_real(() => domain.chan_new(1))?
+    let client_fid = fiber_spawn(() => {
+      var ok_all = true
+      var st_health = 0
+      var st_models = 0
+      var st_emb = 0
+      var emb_dims_ok = false
+      var emb_norm_max_err = 1.0
+      var st_rr_en = 0
+      var rr_en_top1 = -1
+      var st_rr_zh = 0
+      var rr_zh_top1 = -1
+      var st_bad_emb = 0
+      var st_bad_rr = 0
+      var st_metrics = 0
+      var metrics_ok = false
+
+      match http_request(ep, client_get("/health"), ccfg) {
+        Ok(r) -> { st_health = r.status }
+        Err(_) -> { ok_all = false }
+      }
+      match http_request(ep, client_get("/v1/models"), ccfg) {
+        Ok(r) -> { st_models = r.status }
+        Err(_) -> { ok_all = false }
+      }
+
+      # POST /v1/embeddings (batch EN + ZH with Matryoshka dimensions = 256)
+      var emb_req: Map[String, Json] = map.empty()
+      emb_req = map.insert(emb_req, "model", JStr(eng.model_id))
+      emb_req = map.insert(emb_req, "input", JArr([JStr("Paris is the capital of France."), JStr(zh_d1)]))
+      emb_req = map.insert(emb_req, "dimensions", JInt(256))
+      match http_request(ep, client_post_text("/v1/embeddings", render.render(JObj(emb_req)), content_type = "application/json"), ccfg) {
+        Ok(r) -> {
+          st_emb = r.status
+          match parser.parse(client_body_text(r)) {
+            Ok(JObj(m)) ->
+              match map.get(m, "data") {
+                Some(JArr([JObj(d0), JObj(d1)])) -> {
+                  let v0 = match map.get(d0, "embedding") {
+                    Some(JArr(xs)) -> {
+                      var fs: List[Float] = []
+                      for x in xs { match x { JNum(v) -> { fs = fs ++ [v] }, JInt(i) -> { fs = fs ++ [to_float(i)] }, _ -> () } }
+                      fs
+                    }
+                    _ -> []
+                  }
+                  let v1 = match map.get(d1, "embedding") {
+                    Some(JArr(xs)) -> {
+                      var fs: List[Float] = []
+                      for x in xs { match x { JNum(v) -> { fs = fs ++ [v] }, JInt(i) -> { fs = fs ++ [to_float(i)] }, _ -> () } }
+                      fs
+                    }
+                    _ -> []
+                  }
+                  if len(v0) == 256 && len(v1) == 256 {
+                    emb_dims_ok = true
+                    let e0 = math.abs(cpu_l2_norm(v0) - 1.0)
+                    let e1 = math.abs(cpu_l2_norm(v1) - 1.0)
+                    emb_norm_max_err = if e0 > e1 { e0 } else { e1 }
+                  }
+                }
+                _ -> ()
+              }
+            _ -> ()
+          }
+        }
+        Err(_) -> { ok_all = false }
+      }
+
+      # POST /v1/rerank (English multi-doc + top_n = 2)
+      var rr_en_req: Map[String, Json] = map.empty()
+      rr_en_req = map.insert(rr_en_req, "model", JStr(eng.model_id))
+      rr_en_req = map.insert(rr_en_req, "query", JStr("What is the capital city of France?"))
+      rr_en_req = map.insert(rr_en_req, "documents", JArr([
+        JStr("The Pacific Ocean covers one third of Earth."),
+        JStr("Paris is the capital and largest city of France."),
+        JStr("Photosynthesis converts sunlight into chemical energy."),
+      ]))
+      rr_en_req = map.insert(rr_en_req, "top_n", JInt(2))
+      match http_request(ep, client_post_text("/v1/rerank", render.render(JObj(rr_en_req)), content_type = "application/json"), ccfg) {
+        Ok(r) -> {
+          st_rr_en = r.status
+          match parser.parse(client_body_text(r)) {
+            Ok(JObj(m)) ->
+              match map.get(m, "results") {
+                Some(JArr([JObj(first), JObj(_second)])) ->
+                  match map.get(first, "index") { Some(JInt(idx)) -> { rr_en_top1 = idx }, _ -> () }
+                _ -> ()
+              }
+            _ -> ()
+          }
+        }
+        Err(_) -> { ok_all = false }
+      }
+
+      # POST /v1/rerank (Chinese multi-doc)
+      var rr_zh_req: Map[String, Json] = map.empty()
+      rr_zh_req = map.insert(rr_zh_req, "model", JStr(eng.model_id))
+      rr_zh_req = map.insert(rr_zh_req, "query", JStr(zh_q))
+      rr_zh_req = map.insert(rr_zh_req, "documents", JArr([JStr(zh_d0), JStr(zh_d1), JStr(zh_d2)]))
+      match http_request(ep, client_post_text("/v1/rerank", render.render(JObj(rr_zh_req)), content_type = "application/json"), ccfg) {
+        Ok(r) -> {
+          st_rr_zh = r.status
+          match parser.parse(client_body_text(r)) {
+            Ok(JObj(m)) ->
+              match map.get(m, "results") {
+                Some(JArr([JObj(first), .._rest])) ->
+                  match map.get(first, "index") { Some(JInt(idx)) -> { rr_zh_top1 = idx }, _ -> () }
+                _ -> ()
+              }
+            _ -> ()
+          }
+        }
+        Err(_) -> { ok_all = false }
+      }
+
+      # Negative control 1: invalid Matryoshka dimensions = 0 -> HTTP 400
+      match http_request(ep, client_post_text("/v1/embeddings", "{\"input\":[\"hi\"],\"dimensions\":0}", content_type = "application/json"), ccfg) {
+        Ok(r) -> { st_bad_emb = r.status }
+        Err(_) -> { ok_all = false }
+      }
+
+      # Negative control 2: empty documents array -> HTTP 400
+      match http_request(ep, client_post_text("/v1/rerank", "{\"query\":\"hi\",\"documents\":[]}", content_type = "application/json"), ccfg) {
+        Ok(r) -> { st_bad_rr = r.status }
+        Err(_) -> { ok_all = false }
+      }
+
+      # GET /metrics
+      match http_request(ep, client_get("/metrics"), ccfg) {
+        Ok(r) -> {
+          st_metrics = r.status
+          let mt = client_body_text(r)
+          metrics_ok =
+            str.contains(mt, "dawn_embed_requests_total 1") &&
+            str.contains(mt, "dawn_rerank_requests_total 2") &&
+            str.contains(mt, "dawn_embed_docs_total 2") &&
+            str.contains(mt, "dawn_rerank_docs_total 6") &&
+            str.contains(mt, "dawn_http_400_total 2")
+        }
+        Err(_) -> { ok_all = false }
+      }
+
+      let _ = http_request(ep, client_post_text("/shutdown", "{}", content_type = "application/json"), ccfg)
+
+      let pass_b =
+        ok_all &&
+        st_health == 200 &&
+        st_models == 200 &&
+        st_emb == 200 &&
+        emb_dims_ok &&
+        emb_norm_max_err <= 1.0e-5 &&
+        st_rr_en == 200 &&
+        rr_en_top1 == 1 &&
+        st_rr_zh == 200 &&
+        rr_zh_top1 == 1 &&
+        st_bad_emb == 400 &&
+        st_bad_rr == 400 &&
+        st_metrics == 200 &&
+        metrics_ok
+
+      var out: Map[String, Json] = map.empty()
+      out = map.insert(out, "pass", JBool(pass_b))
+      out = map.insert(out, "port", JInt(port))
+      out = map.insert(out, "health_status", JInt(st_health))
+      out = map.insert(out, "models_status", JInt(st_models))
+      out = map.insert(out, "embeddings_status", JInt(st_emb))
+      out = map.insert(out, "embeddings_matryoshka_256_ok", JBool(emb_dims_ok))
+      out = map.insert(out, "embeddings_norm_max_err", JNum(emb_norm_max_err))
+      out = map.insert(out, "rerank_en_status", JInt(st_rr_en))
+      out = map.insert(out, "rerank_en_top1_index", JInt(rr_en_top1))
+      out = map.insert(out, "rerank_zh_status", JInt(st_rr_zh))
+      out = map.insert(out, "rerank_zh_top1_index", JInt(rr_zh_top1))
+      out = map.insert(out, "neg_bad_dims_status", JInt(st_bad_emb))
+      out = map.insert(out, "neg_empty_docs_status", JInt(st_bad_rr))
+      out = map.insert(out, "metrics_status", JInt(st_metrics))
+      out = map.insert(out, "metrics_verified", JBool(metrics_ok))
+      let summary_b = bytes.utf8(render.render(JObj(out)))
+      let _ = domain.with_domain_real(() => domain.chan_send_bytes(res_ch, summary_b))
+    })
+
+    er_worker_loop(eng, inbox)?
+    fiber_join(client_fid)
+    stop_server(srv)
+
+    let raw_res = domain.with_domain_real(() => domain.chan_recv_bytes(res_ch))?
+    let _ = domain.with_domain_real(() => {
+      let _ = domain.chan_close(res_ch)
+      let _ = domain.chan_drop(res_ch)
+      ()
+    })
+    match raw_res {
+      Some(b) ->
+        match parser.parse(bytes.decode_utf8_lossy(b)) {
+          Ok(j) -> Ok(j)
+          Err(e) -> Err(fe_wrap("embed.http_json", json_error_text(e)))
+        }
+      None -> Err(fe_wrap("embed.http_missing", "loopback client produced no summary"))
+    }
+  })
+  let _ = domain.with_domain_real(() => {
+    let _ = domain.chan_close(inbox)
+    let _ = domain.chan_drop(inbox)
+    ()
+  })
+  match res { Ok(inner) -> inner, Err(e) -> Err(e) }
+}
+
+fn er_run_part_c_bench(eng: EmbedRerankEngine) -> Result[Json, ForeignError] !Gpu !io = {
+  let doc_len = 128
+  let batches = [1, 8, 32, 64]
+  var base_seq: List[Int] = []
+  var i = 0
+  while i < doc_len {
+    base_seq = base_seq ++ [((i * 97 + 1000) % 100000) + 10]
+    i = i + 1
+  }
+
+  var batch_rows: List[Json] = []
+  for bs in batches {
+    var seqs: List[List[Int]] = []
+    var b = 0
+    while b < bs {
+      seqs = seqs ++ [base_seq]
+      b = b + 1
+    }
+    let (args, _qs, total_toks) = er_prepare_batch_state(eng.st, seqs)?
+    gpu.copy_bytes_from_host(eng.out_dim_buf, 0, bytes.pack_ints([eng.cfg.hidden_size], 4))?
+
+    # Warmup 2 iterations
+    var w = 0
+    while w < 2 {
+      let rw: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(eng.stream, () => {
+        let _ = emit_batch_step(Qwen2Model, eng.cfg, eng.w, eng.sc, eng.kv, eng.st, eng.tp, args, [])?
+        er_launch("op_embed_mean_pool_l2", bs, [buf_arg(eng.sc.norm), buf_arg(eng.st.query_start_loc), buf_arg(eng.out_emb_f32), buf_arg(eng.out_dim_buf)])?
+        Ok(())
+      })
+      let _ = rw??
+      w = w + 1
+    }
+    gpu.stream_sync(eng.stream)?
+
+    let iters = if bs <= 8 { 20 } else { 10 }
+    let ev0 = gpu.event_create()?
+    let ev1 = gpu.event_create()?
+    let rt: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(eng.stream, () => {
+      gpu.event_record_on(ev0, eng.stream)?
+      var it = 0
+      while it < iters {
+        let _ = emit_batch_step(Qwen2Model, eng.cfg, eng.w, eng.sc, eng.kv, eng.st, eng.tp, args, [])?
+        er_launch("op_embed_mean_pool_l2", bs, [buf_arg(eng.sc.norm), buf_arg(eng.st.query_start_loc), buf_arg(eng.out_emb_f32), buf_arg(eng.out_dim_buf)])?
+        it = it + 1
+      }
+      gpu.event_record_on(ev1, eng.stream)?
+      Ok(())
+    })
+    let _ = rt??
+    gpu.stream_sync(eng.stream)?
+    let ms = gpu.event_elapsed_ms(ev0, ev1)? / to_float(iters)
+    let _ = gpu.event_destroy(ev0)
+    let _ = gpu.event_destroy(ev1)
+
+    let docs_s = if ms > 0.0 { to_float(bs) * 1000.0 / ms } else { 0.0 }
+    let tok_s = if ms > 0.0 { to_float(total_toks) * 1000.0 / ms } else { 0.0 }
+    var row: Map[String, Json] = map.empty()
+    row = map.insert(row, "batch_size", JInt(bs))
+    row = map.insert(row, "seq_len", JInt(doc_len))
+    row = map.insert(row, "total_tokens", JInt(total_toks))
+    row = map.insert(row, "latency_ms", JNum(ms))
+    row = map.insert(row, "docs_per_sec", JNum(docs_s))
+    row = map.insert(row, "tokens_per_sec", JNum(tok_s))
+    batch_rows = batch_rows ++ [JObj(row)]
+  }
+
+  let ret_131k = er_run_cosine_retrieval_131k(eng, 64, 131072)?
+  var out: Map[String, Json] = map.empty()
+  out = map.insert(out, "embed_throughput", JArr(batch_rows))
+  out = map.insert(out, "retrieval_131k_x_64", ret_131k)
+  Ok(JObj(out))
+}
+
+fn er_free_engine(eng: EmbedRerankEngine) -> Unit !Gpu !io = {
+  let _ = gpu.graph_destroy(eng.g_mean)
+  let _ = gpu.graph_destroy(eng.g_last)
+  let _ = gpu.graph_destroy(eng.g_rerank)
+  let _ = gpu.free(eng.out_scores_f32)
+  let _ = gpu.free(eng.out_emb_f32)
+  let _ = gpu.free(eng.out_dim_buf)
+  free_batch_state(eng.st)
+  free_kv_pool(eng.kv)
+  free_scratch(Qwen2Model, eng.sc)
+  free_weights(Qwen2Model, eng.w)
+}
+
+fn er_run_on_stream[T](
+  cfg: ModelConfig,
+  tok: LmTokenizer,
+  yes_id: Int,
+  no_id: Int,
+  src: WeightSource,
+  layouts: List[KvLayerLayout],
+  stream: GpuStream,
+  dev: gpu.DeviceInfo,
+  arch: String,
+  n_cubins: Int,
+  max_loc: Int,
+  comp_ms: Float,
+  body: fn(EmbedRerankEngine, gpu.DeviceInfo, String, Int, Int, Float) -> Result[T, ForeignError] !Gpu !io
+) -> Result[T, ForeignError] !Gpu !io = {
+  let tp = tp_single(stream)
+  let mw = load_weights(Qwen2Model, cfg, src, tp)?
+  let msc = alloc_scratch(Qwen2Model, cfg, tp, EMBED_MAX_BATCHED_TOKENS, EMBED_MAX_SEQS, EMBED_MAX_POS)?
+  let mkv = alloc_paged_kv_pool(layouts)?
+  let mst = alloc_batch_state(
+    cfg.vocab_size,
+    1,
+    max_batched_tokens = EMBED_MAX_BATCHED_TOKENS,
+    max_seqs = EMBED_MAX_SEQS,
+    max_blocks_per_seq = EMBED_MAX_BLOCKS_PER_SEQ
+  )?
+  let mo_dim = gpu.alloc(I32, 1)?
+  let mo_emb = gpu.alloc(F32, EMBED_MAX_SEQS * cfg.hidden_size)?
+  let mo_sc = gpu.alloc(F32, EMBED_MAX_SEQS * 3)?
+
+  # Warmup and capture 3 !io-only CUDA Graphs (B <= 16, T <= 512) for HTTP serving
+  let _ = er_prepare_padded_graph_batch(mst, [[1, 2, 3, 4]], EMBED_GRAPH_SEQS, EMBED_GRAPH_TOKENS)?
+  gpu.copy_bytes_from_host(mo_dim, 0, bytes.pack_ints([cfg.hidden_size], 4))?
+  let g_args = BatchStepArgs {
+    num_tokens = EMBED_GRAPH_TOKENS,
+    num_seqs = EMBED_GRAPH_SEQS,
+    num_logits = 0,
+    is_decode_only = false,
+    max_q_len = EMBED_GRAPH_TOKENS,
+  }
+  let rw: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => {
+    let _ = emit_batch_step(Qwen2Model, cfg, mw, msc, mkv, mst, tp, g_args, [])?
+    er_launch("op_embed_mean_pool_l2", EMBED_GRAPH_SEQS, [buf_arg(msc.norm), buf_arg(mst.query_start_loc), buf_arg(mo_emb), buf_arg(mo_dim)])?
+    er_launch("op_embed_last_tok_l2", EMBED_GRAPH_SEQS, [buf_arg(msc.norm), buf_arg(mst.query_start_loc), buf_arg(mo_emb), buf_arg(mo_dim)])?
+    er_launch("op_embed_yesno_score", EMBED_GRAPH_SEQS, [buf_arg(msc.norm), buf_arg(mst.query_start_loc), buf_arg(mw.lm_head), buf_arg(mo_sc), i32_arg(yes_id), i32_arg(no_id)])?
+    Ok(())
+  })
+  let _ = rw??
+  gpu.stream_sync(stream)?
+
+  let g_mean = gpu.capture_graph(stream, () => {
+    let _ = emit_batch_step(Qwen2Model, cfg, mw, msc, mkv, mst, tp, g_args, [])?
+    er_launch("op_embed_mean_pool_l2", EMBED_GRAPH_SEQS, [buf_arg(msc.norm), buf_arg(mst.query_start_loc), buf_arg(mo_emb), buf_arg(mo_dim)])?
+    Ok(())
+  })?
+  let g_last = gpu.capture_graph(stream, () => {
+    let _ = emit_batch_step(Qwen2Model, cfg, mw, msc, mkv, mst, tp, g_args, [])?
+    er_launch("op_embed_last_tok_l2", EMBED_GRAPH_SEQS, [buf_arg(msc.norm), buf_arg(mst.query_start_loc), buf_arg(mo_emb), buf_arg(mo_dim)])?
+    Ok(())
+  })?
+  let g_rerank = gpu.capture_graph(stream, () => {
+    let _ = emit_batch_step(Qwen2Model, cfg, mw, msc, mkv, mst, tp, g_args, [])?
+    er_launch("op_embed_yesno_score", EMBED_GRAPH_SEQS, [buf_arg(msc.norm), buf_arg(mst.query_start_loc), buf_arg(mw.lm_head), buf_arg(mo_sc), i32_arg(yes_id), i32_arg(no_id)])?
+    Ok(())
+  })?
+
+  let eng = EmbedRerankEngine {
+    cfg = cfg,
+    model_id = "Qwen2.5-0.5B-Instruct",
+    tok = tok,
+    yes_id = yes_id,
+    no_id = no_id,
+    w = mw,
+    sc = msc,
+    kv = mkv,
+    st = mst,
+    tp = tp,
+    stream = stream,
+    out_dim_buf = mo_dim,
+    out_emb_f32 = mo_emb,
+    out_scores_f32 = mo_sc,
+    g_mean = g_mean,
+    g_last = g_last,
+    g_rerank = g_rerank,
+  }
+  let out = body(eng, dev, arch, n_cubins, max_loc, comp_ms)
+  er_free_engine(eng)
+  out
+}
+
+fn er_open_engine_and_run[T](
+  model_dir: String,
+  cache_dir: String,
+  tileiras: String,
+  body: fn(EmbedRerankEngine, gpu.DeviceInfo, String, Int, Int, Float) -> Result[T, ForeignError] !Gpu !io
+) -> Result[T, String] !io = {
+  let dev = match gpu.device_info() { Ok(d) -> d, Err(e) -> return Err("gpu.device_info: " ++ e.message) }
+  let arch = gpu.arch_name(dev)
+  let cfg_raw = match io.with_fs_real(() => io.read_file(model_dir ++ "/config.json")) {
+    Ok(s) -> s
+    Err(e) -> return Err("read config.json: " ++ e.message)
+  }
+  let cfg = parse_model_config(Qwen2Model, cfg_raw)?
+  let tok = io.with_fs_real(() => load_lm_tokenizer(model_dir ++ "/tokenizer.json"))?
+  let yes_ids = encode_lm(tok, "Yes")?
+  let no_ids = encode_lm(tok, "No")?
+  if len(yes_ids) != 1 || len(no_ids) != 1 {
+    return Err("expected single-token Yes/No IDs, got len(Yes)=${len(yes_ids)}, len(No)=${len(no_ids)}")
+  }
+  let specs = build_embed_rerank_catalog(cfg)?
+  let comp = compile_catalog(specs, cache_dir, arch, tileiras)?
+  let src = io.with_fs_real(() => open_weight_source(model_dir))?
+  let layouts = kv_layouts(Qwen2Model, cfg, 1, DEFAULT_PAGE_SIZE, EMBED_NUM_PAGES)
+
+  let res = gpu.with_gpu_device(0, comp.cubins, () => {
+    let inner = gpu.with_stream(stream =>
+        er_run_on_stream(
+          cfg, tok, yes_ids[0], no_ids[0], src, layouts, stream,
+          dev, arch, len(specs), comp.max_local_size_bytes, comp.compile_ms, body
+        )
+    )?
+    inner
+  })
+  match res {
+    Ok(v) -> Ok(v)
+    Err(e) -> Err("embed-rerank: " ++ e.kind ++ ": " ++ e.message)
+  }
+}
+
+## End-to-end GPU verification entrypoint for `embed-rerank-verify`:
+## - Part A: real `Qwen2.5-0.5B-Instruct` embeddings (MeanPool 896/512/256 +
+##   LastToken 896), FP64 pooling/norm parity, bilingual EN+ZH retrieval &
+##   Yes/No logprob reranking Top-1, plus PyTorch cross-check payload.
+## - Part B: live cooperative HTTP/1.1 loopback verification (`/v1/embeddings`,
+##   `/v1/rerank`, `/health`, `/v1/models`, `/metrics`, and 2x HTTP 400).
+## - Part C: batched embedding throughput (`B = 1/8/32/64`) and 131,072-doc x
+##   64-query Tensor Core cosine retrieval benchmark.
+pub fn run_embed_rerank_verify(
+  model_dir: String,
+  cache_dir: String,
+  tileiras: String
+) -> Result[String, String] !io =
+  er_open_engine_and_run(model_dir, cache_dir, tileiras, (eng, dev, arch, n_cubins, max_loc, comp_ms) => {
+    let pa = er_run_part_a(eng)?
+    let pb = er_run_part_b_loopback(eng, dev.name, arch)?
+    let pc = er_run_part_c_bench(eng)?
+    var out: Map[String, Json] = map.empty()
+    out = map.insert(out, "mode", JStr("embed-rerank-verify"))
+    out = map.insert(out, "device_name", JStr(dev.name))
+    out = map.insert(out, "arch", JStr(arch))
+    out = map.insert(out, "cubin_count", JInt(n_cubins))
+    out = map.insert(out, "max_local_size_bytes", JInt(max_loc))
+    out = map.insert(out, "compile_ms", JNum(comp_ms))
+    out = map.insert(out, "weight_bytes", JInt(eng.w.total_bytes))
+    out = map.insert(out, "weight_upload_ms", JNum(eng.w.upload_ms))
+    out = map.insert(out, "part_a", pa)
+    out = map.insert(out, "part_b", pb)
+    out = map.insert(out, "part_c", pc)
+    Ok(render.render(JObj(out)))
+  })
+
+## Standalone live HTTP/1.1 server entrypoint (`embed-rerank-verify serve
+## <model_dir> <cache_dir> <tileiras> <host> <port>`) serving `/v1/embeddings`,
+## `/v1/rerank`, `/health`, `/v1/models`, `/metrics`, and `/shutdown`.
+pub fn run_embed_rerank_serve(
+  model_dir: String,
+  cache_dir: String,
+  tileiras: String,
+  host: String,
+  port: Int
+) -> Result[String, String] !io =
+  er_open_engine_and_run(model_dir, cache_dir, tileiras, (eng, dev, arch, n_cubins, max_loc, comp_ms) => {
+    let inbox = domain.with_domain_real(() => domain.chan_new(0))?
+    let res: Result[Result[Unit, ForeignError], ForeignError] = with_reactor(() => {
+      let routes = er_build_http_routes(inbox, eng.model_id, eng.cfg.hidden_size, dev.name, arch)
+      let hcfg = ServerConfig { ..default_server_config(), max_body = 524288, idle_timeout_ms = 60000 }
+      let srv = start_tcp_routes(host, port, hcfg, routes, [])?
+      let bound = server_port(srv)
+      var ready: Map[String, Json] = map.empty()
+      ready = map.insert(ready, "status", JStr("ready"))
+      ready = map.insert(ready, "host", JStr(host))
+      ready = map.insert(ready, "port", JInt(bound))
+      ready = map.insert(ready, "model", JStr(eng.model_id))
+      ready = map.insert(ready, "device", JStr(dev.name))
+      ready = map.insert(ready, "arch", JStr(arch))
+      ready = map.insert(ready, "cubin_count", JInt(n_cubins))
+      ready = map.insert(ready, "max_local_size_bytes", JInt(max_loc))
+      ready = map.insert(ready, "compile_ms", JNum(comp_ms))
+      io.println(render.render(JObj(ready)))
+      er_worker_loop(eng, inbox)?
+      stop_server(srv)
+      Ok(())
+    })
+    let _ = domain.with_domain_real(() => {
+      let _ = domain.chan_close(inbox)
+      let _ = domain.chan_drop(inbox)
+      ()
+    })
+    match res {
+      Ok(Ok(_)) -> Ok("{\"status\":\"stopped\"}")
+      Ok(Err(e)) -> Err(e)
+      Err(e) -> Err(e)
+    }
+  })
+
+# ---- Section 6: Pure-CPU Unit Tests ----
+
+test "embed_rerank parses single/batch /v1/embeddings requests and rejects invalid inputs fail-closed" {
+  let r1 = match parse_embeddings_request("{\"input\":\"hello world\",\"dimensions\":256,\"pooling\":\"last\"}", 896) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  assert r1.inputs == ["hello world"] && r1.dimensions == Some(256) && r1.pooling == LastToken
+
+  let r2 = match parse_embeddings_request("{\"model\":\"qwen\",\"input\":[\"a\",\"b\"]}", 896) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  assert r2.model == "qwen" && r2.inputs == ["a", "b"] && r2.dimensions == None && r2.pooling == MeanPool
+
+  # Fail-closed 400 controls
+  assert match parse_embeddings_request("{\"input\":[]}", 896) { Err(_) -> true, Ok(_) -> false }
+  assert match parse_embeddings_request("{\"input\":[\"ok\"],\"dimensions\":0}", 896) { Err(_) -> true, Ok(_) -> false }
+  assert match parse_embeddings_request("{\"input\":[\"ok\"],\"dimensions\":1024}", 896) { Err(_) -> true, Ok(_) -> false }
+  assert match parse_embeddings_request("{\"input\":[\"ok\"],\"pooling\":\"cls\"}", 896) { Err(_) -> true, Ok(_) -> false }
+  assert match parse_embeddings_request("not json", 896) { Err(_) -> true, Ok(_) -> false }
+}
+
+test "embed_rerank parses /v1/rerank requests, sorts descending with top_n, and rejects bad inputs" {
+  let req = match parse_rerank_request("{\"query\":\"capital\",\"documents\":[\"d0\",\"d1\",\"d2\"],\"top_n\":2}") {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  assert req.query == "capital" && len(req.documents) == 3 && req.top_n == Some(2)
+
+  let items = [
+    RerankItem { index = 0, relevance_score = 0.12, yes_logit = -1.0, no_logit = 1.0 },
+    RerankItem { index = 1, relevance_score = 0.94, yes_logit = 2.0, no_logit = -0.8 },
+    RerankItem { index = 2, relevance_score = 0.55, yes_logit = 0.1, no_logit = -0.1 },
+  ]
+  let top2 = sort_rerank_items_desc(items, Some(2))
+  assert len(top2) == 2 && top2[0].index == 1 && top2[1].index == 2
+  let rendered = render_rerank_response("qwen", top2, 42)
+  assert str.contains(rendered, "\"results\"") && str.contains(rendered, "\"relevance_score\"")
+
+  assert match parse_rerank_request("{\"query\":\"q\",\"documents\":[]}") { Err(_) -> true, Ok(_) -> false }
+  assert match parse_rerank_request("{\"query\":\"\",\"documents\":[\"a\"]}") { Err(_) -> true, Ok(_) -> false }
+  assert match parse_rerank_request("{\"query\":\"q\",\"documents\":[\"a\"],\"top_n\":0}") { Err(_) -> true, Ok(_) -> false }
+}
+
+test "embed_rerank CPU FP64 pooling, Matryoshka L2 normalization, cosine similarity, and Yes/No softmax" {
+  # 2 sequences: seq 0 has 2 tokens, seq 1 has 1 token, hidden_size = 4
+  let hidden = [
+    1.0, 2.0, 3.0, 4.0,
+    3.0, 2.0, 1.0, 0.0,
+    0.0, 3.0, 4.0, 0.0,
+  ]
+  let starts = [0, 2, 3]
+  let mean4 = cpu_mean_pool_l2(hidden, starts, 4, 4)
+  let mean2 = cpu_mean_pool_l2(hidden, starts, 4, 2)
+  let last4 = cpu_last_tok_l2(hidden, starts, 4, 4)
+  assert len(mean4) == 2 && len(mean4[0]) == 4 && len(mean2[0]) == 2
+  assert math.abs(cpu_l2_norm(mean4[0]) - 1.0) < 1.0e-12
+  assert math.abs(cpu_l2_norm(mean4[1]) - 1.0) < 1.0e-12
+  assert math.abs(cpu_l2_norm(mean2[0]) - 1.0) < 1.0e-12
+  assert math.abs(cpu_l2_norm(last4[0]) - 1.0) < 1.0e-12
+  # seq 0 mean is [2, 2, 2, 2], truncated to 2 is [2, 2] -> [1/sqrt(2), 1/sqrt(2)]
+  assert math.abs(mean2[0][0] - mean2[0][1]) < 1.0e-12
+  assert math.abs(cpu_cosine_sim(mean4[0], mean4[0]) - 1.0) < 1.0e-12
+
+  let p_yes = cpu_yesno_softmax(4.0, 1.0)
+  let p_no = cpu_yesno_softmax(1.0, 4.0)
+  assert p_yes > 0.95 && p_no < 0.05 && math.abs(p_yes + p_no - 1.0) < 1.0e-12
+}
+
+test "embed_rerank 32-kernel Route B catalog encodes cleanly without GPU" {
+  let raw = "{\"model_type\":\"qwen2\",\"vocab_size\":151936,\"hidden_size\":896,\"intermediate_size\":4864,\"num_hidden_layers\":24,\"num_attention_heads\":14,\"num_key_value_heads\":2,\"max_position_embeddings\":32768,\"rms_norm_eps\":1e-6,\"rope_theta\":1000000.0,\"tie_word_embeddings\":true}"
+  let cfg = match parse_model_config(Qwen2Model, raw) { Ok(c) -> c, Err(e) -> panic(e) }
+  let specs = match build_embed_rerank_catalog(cfg) { Ok(s) -> s, Err(e) -> panic(e) }
+  assert len(specs) == 32
+  for sp in specs {
+    assert len(bytecode.encode(sp.prog)) > 32
+  }
+  assert match validate_embed_dims(896, 256) { Ok(_) -> true, Err(_) -> false }
+  assert match validate_embed_dims(896, 0) { Err(_) -> true, Ok(_) -> false }
+  assert match validate_embed_dims(896, 900) { Err(_) -> true, Ok(_) -> false }
+}
