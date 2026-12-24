@@ -164,12 +164,23 @@ b near scripts/tile-gpu-diff/red_diff.dawn
 #   traits: REAL, low severity. `assert cmp("b", "a") > 0` without the `0`:
 #     the newline after a trailing binary operator is swallowed, so the
 #     report lands on the statement 5 lines later (#577).
+#   time: REAL, low severity (same trailing-operator-across-newline defect as
+#     `traits` / #577). Deleting `1` in `days_from_civil_unchecked(...) + 1`
+#     at line 360 swallows the blank line and doc comment before `pub fn
+#     iso_week` at line 363 (3 lines away, #1298).
+#   zstd: property too strict (deleting `want_lo` in `... == want_lo` at line
+#     1620 leaves a trailing `==` before contextual `test` at column 0 on line
+#     1622; because `test` is an ordinary identifier outside top-level
+#     declaration head, `== test` parses as a valid expression ending
+#     `u64_eq_pair`, leaving the test title string at module top level so the
+#     `test` block is lost, #1298).
 KNOWN_DEFECTS = """\
 b near examples/traits/traits.dawn
 b near packages/bpe/src/bpe.dawn
 b near packages/llm/src/quant.dawn
 b near packages/llm_gpu/src/tileops/head.dawn
 b near packages/llm_gpu/src/tileops/kv_ops.dawn
+b near packages/time/src/time.dawn
 b near scripts/checker-corpus/cases/effect_type_args.dawn
 b near scripts/checker-corpus/cases/unused_imports.d/entry.dawn
 b near scripts/display-layering-contract/probe.dawn
@@ -181,6 +192,7 @@ b near scripts/tile-golden/families/qknorm/kernels.dawn
 b near selfhost/src/driver/stdlib.dawn
 b near site/play-ui/samples/effects.dawn
 b near site/src/gen/search_body.dawn
+d decl-lost packages/inflate/src/zstd.dawn
 """
 ANY_SPAN = re.compile(r"@\d+\.\.\d+")
 SPAN = re.compile(r"@(\d+)\.\.(\d+)$")
