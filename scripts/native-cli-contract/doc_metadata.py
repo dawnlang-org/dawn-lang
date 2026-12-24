@@ -23,9 +23,9 @@ from semantic import source_cases
 from doc_metadata_test import verify_oracle
 
 PACKAGES = ('bpe', 'cli', 'fspath', 'inflate', 'json', 'llm', 'llm_gpu', 'nccl',
-            'safetensors', 'sha2', 'sqlite', 'tea-core', 'tea-dom', 'tea-term',
-            'tileauto', 'tileinterp', 'tileir', 'tileref', 'tls', 'toml',
-            'uring_fs', 'web', 'web-jvm', 'xmap')
+            'regex', 'safetensors', 'sha2', 'sqlite', 'tea-core', 'tea-dom',
+            'tea-term', 'tileauto', 'tileinterp', 'tileir', 'tileref', 'tls',
+            'toml', 'uring_fs', 'web', 'web-jvm', 'xmap')
 
 
 def detect_jobs():
