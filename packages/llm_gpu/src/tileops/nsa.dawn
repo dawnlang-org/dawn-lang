@@ -1,0 +1,2544 @@
+# Pure-Dawn Tile IR DeepSeek NSA (Native Sparse Attention) engine.
+#
+# Why this exists alongside dense and paged attention in `tileops/attn.dawn`:
+#   - Standard causal FlashAttention scales quadratically O(L^2) during 32K-128K
+#     prefill, dominating TTFT on long contexts.
+#   - DeepSeek NSA replaces dense prefill and long-context decode with three
+#     hardware-aligned parallel branches fused via learned per-head sigmoid
+#     gates `O = g_cmp * O_cmp + g_slc * O_slc + g_win * O_win`:
+#       1. Compressed coarse attention (`l = 32`, stride `d = 16`): summarizes
+#          fine-grained KV blocks with learned positional weights and computes
+#          exact GQA-16 group block importance scores `p_slc` with zero future
+#          leakage (interior blocks `{4*sb, 4*sb+1, 4*sb+2}` strictly < `qb`).
+#       2. Top-k fine-grained sparse block selection (`l' = 64`, `top_n = 16`
+#          = 1,024 tokens): deterministic zero-atomic Top-16 selection (always
+#          preserving initial sink block 0 and current local block `qb`) with
+#          GQA-16 shared KV loads via full `[64, 128]` WGMMA tiles (4 query
+#          tokens x 16 GQA heads per CTA).
+#       3. Causal sliding-window attention (`w = 512`): strict O(L * w) WGMMA
+#          local band attention.
+#   - Uses a unified `[H_kv, L, G=16, D=128]` Q/O layout and `[H_kv, L, D=128]`
+#     KV layout so both `H_kv` and `L` are runtime parameters, allowing one
+#     12-kernel Route B `Entry[P]` catalog (strict `LOCAL_SIZE_BYTES == 0` on
+#     Hopper `sm_90` and Blackwell `sm_100`) to run parity, 128K sweeps, 32-layer
+#     64K TTFT, and zero-sync CUDA-Graph single-token NSA decode.
+
+use std/bytes
+use std/float.{INFINITY}
+use std/gpu
+use std/gpu.{Gpu, GpuStream, DeviceBuffer, LaunchArg}
+use std/int/i32.{I32}
+use std/map
+use std/math
+use std/narrow.{BF16, F32, f32}
+use json/render
+use json/value.{Json, JBool, JInt, JNum, JStr, JArr, JObj}
+use tileir/bytecode
+use tileir/dev.{
+  Dev,
+  Fixed,
+  Dyn,
+  Idx,
+  PadZero,
+  Param,
+  Tile,
+  add_i,
+  assume_div_by,
+  block_id,
+  broadcast,
+  coord,
+  d_range,
+  div,
+  div_i,
+  exp2,
+  f_const,
+  full,
+  gather,
+  ge,
+  ge_i,
+  gt,
+  gt_i,
+  i_const,
+  idx_as_tile,
+  idx_const,
+  idx_of,
+  le_i,
+  load_view,
+  log2,
+  lt_i,
+  max,
+  max_i,
+  min_i,
+  mma,
+  mul_i,
+  partition_view,
+  reduce_max,
+  reduce_min,
+  reduce_sum,
+  reshape,
+  scalar,
+  scatter,
+  select,
+  store_view,
+  sub_i,
+  tensor_view,
+  tensor_view_dyn,
+  tile_at,
+  to,
+  transpose,
+}
+use tileir/prog.{TileProg, In, Shared, Scalar, Whole, kernel_builder, with_arg, record_entry}
+use tileops/args.{buf_arg, i32_arg, f32_arg, ceil_div, unpack_bf16_scalar}
+use tileops/registry.{OpSpec, compile_catalog}
+
+# ---- Section 1: Public Types, Validation & Pure-CPU FP64 Reference ----
+
+const NSA_LOG2_E: Float = 1.4426950408889634
+const NSA_GQA_GROUP: Int = 16
+const NSA_HEAD_DIM: Int = 128
+const NSA_CMP_BLOCK: Int = 32
+const NSA_CMP_STRIDE: Int = 16
+const NSA_SLC_BLOCK: Int = 64
+const NSA_TOP_N: Int = 16
+const NSA_WINDOW: Int = 512
+
+## Static kernel configuration for DeepSeek Native Sparse Attention (NSA).
+pub type NsaConfig = {
+  hq: Int,
+  hkv: Int,
+  head_dim: Int,
+  cmp_block: Int,
+  cmp_stride: Int,
+  slc_block: Int,
+  top_n: Int,
+  window: Int,
+} derive Show
+
+## Default hardware-aligned DeepSeek NSA configuration (`GQA = 16`, `D = 128`,
+## `l = 32`, `d = 16`, `l' = 64`, `top_n = 16`, `w = 512`).
+pub fn default_nsa_config(hq: Int = 64, hkv: Int = 4) -> NsaConfig = NsaConfig {
+  hq = hq,
+  hkv = hkv,
+  head_dim = NSA_HEAD_DIM,
+  cmp_block = NSA_CMP_BLOCK,
+  cmp_stride = NSA_CMP_STRIDE,
+  slc_block = NSA_SLC_BLOCK,
+  top_n = NSA_TOP_N,
+  window = NSA_WINDOW,
+}
+
+## Validate an `NsaConfig` fail-closed before recording Tile IR or allocating buffers.
+pub fn validate_nsa_config(cfg: NsaConfig) -> Result[Unit, String] = {
+  if cfg.hq <= 0 || cfg.hkv <= 0 || cfg.hq % cfg.hkv != 0 {
+    return Err("NsaConfig hq (${cfg.hq}) must be a positive multiple of hkv (${cfg.hkv})")
+  }
+  if cfg.hq / cfg.hkv != NSA_GQA_GROUP {
+    return Err("NsaConfig GQA group (${cfg.hq / cfg.hkv}) must be ${NSA_GQA_GROUP}")
+  }
+  if cfg.head_dim != NSA_HEAD_DIM {
+    return Err("NsaConfig head_dim (${cfg.head_dim}) must be ${NSA_HEAD_DIM}")
+  }
+  if cfg.cmp_block != NSA_CMP_BLOCK || cfg.cmp_stride != NSA_CMP_STRIDE {
+    return Err("NsaConfig compression geometry (${cfg.cmp_block}/${cfg.cmp_stride}) must be 32/16")
+  }
+  if cfg.slc_block != NSA_SLC_BLOCK || cfg.top_n != NSA_TOP_N {
+    return Err("NsaConfig selection geometry (${cfg.slc_block}/${cfg.top_n}) must be 64/16")
+  }
+  if cfg.window <= 0 || cfg.window % NSA_SLC_BLOCK != 0 {
+    return Err("NsaConfig window (${cfg.window}) must be a positive multiple of 64")
+  }
+  Ok(())
+}
+
+## Number of complete compressed blocks for sequence length `seq_len`
+## (`l = 32`, stride `d = 16`).
+pub fn nsa_num_cmp(seq_len: Int) -> Int =
+  if seq_len < NSA_CMP_BLOCK { 0 } else { (seq_len - NSA_CMP_BLOCK) / NSA_CMP_STRIDE + 1 }
+
+## Padded per-KV-head compressed row stride (multiple of 64 for 2D TMA tiles).
+pub fn nsa_cmp_stride_rows(seq_len: Int) -> Int = {
+  let nc = nsa_num_cmp(seq_len)
+  let raw = if nc < 64 { 64 } else { nc }
+  ceil_div(raw, 64) * 64
+}
+
+fn cpu_sigmoid(x: Float) -> Float = 1.0 / (1.0 + math.exp(0.0 - x))
+
+## Pure-CPU IEEE FP64 reference for `op_nsa_compress_kv` on one KV head:
+## `out[c, d] = sum_{t=0}^{31} w[t] * (x[16*c + t, d] + pe[t, d])`.
+pub fn cpu_nsa_compress_kv(
+  x_flat: List[Float],
+  w: List[Float],
+  pe_flat: List[Float],
+  seq_len: Int,
+  head_dim: Int
+) -> List[Float] = {
+  let nc = nsa_num_cmp(seq_len)
+  var out: List[Float] = []
+  var c = 0
+  while c < nc {
+    var d = 0
+    while d < head_dim {
+      var acc = 0.0
+      var t = 0
+      while t < NSA_CMP_BLOCK {
+        let row = c * NSA_CMP_STRIDE + t
+        acc = acc + w[t] * (x_flat[row * head_dim + d] + pe_flat[t * head_dim + d])
+        t = t + 1
+      }
+      out = out ++ [acc]
+      d = d + 1
+    }
+    c = c + 1
+  }
+  out
+}
+
+## Pure-CPU IEEE FP64 reference for causal attention of a single query vector
+## over selected key/value indices `cand_indices` (used for dense, compressed,
+## sparse-selected, and sliding-window branches).
+pub fn cpu_nsa_attn_over_indices(
+  q_vec: List[Float],
+  k_flat: List[Float],
+  v_flat: List[Float],
+  cand_indices: List[Int],
+  head_dim: Int,
+  sm_scale: Float
+) -> (List[Float], List[Float]) = {
+  let n = len(cand_indices)
+  if n == 0 {
+    var zeros: List[Float] = []
+    var d = 0
+    while d < head_dim {
+      zeros = zeros ++ [0.0]
+      d = d + 1
+    }
+    return (zeros, [])
+  }
+  var scores: List[Float] = []
+  var max_s = -1.0e30
+  for idx in cand_indices {
+    var dot = 0.0
+    var d = 0
+    let base = idx * head_dim
+    while d < head_dim {
+      dot = dot + q_vec[d] * k_flat[base + d]
+      d = d + 1
+    }
+    let sc = dot * sm_scale
+    if sc > max_s { max_s = sc }
+    scores = scores ++ [sc]
+  }
+  var probs: List[Float] = []
+  var sum_w = 0.0
+  for sc in scores {
+    let w = math.exp(sc - max_s)
+    probs = probs ++ [w]
+    sum_w = sum_w + w
+  }
+  let inv = if sum_w > 0.0 { 1.0 / sum_w } else { 0.0 }
+  var norm_p: List[Float] = []
+  for w in probs { norm_p = norm_p ++ [w * inv] }
+
+  var out: List[Float] = []
+  var d = 0
+  while d < head_dim {
+    var acc = 0.0
+    var i = 0
+    while i < n {
+      acc = acc + norm_p[i] * v_flat[cand_indices[i] * head_dim + d]
+      i = i + 1
+    }
+    out = out ++ [acc]
+    d = d + 1
+  }
+  (out, norm_p)
+}
+
+## Deterministic CPU reference for NSA Top-16 causal selection on query block `qb`:
+## slot 0 is always sink block `0`, slot 1 is local block `qb` (if `qb > 0`),
+## and slots `2..15` pick the exact Top-14 scores from `1 <= sb <= qb - 1` with
+## lowest-index tie breaking.
+pub fn cpu_nsa_topk_select(scores: List[Float], qb: Int) -> List[Int] = {
+  var sel: List[Int] = [0]
+  if qb > 0 {
+    sel = sel ++ [qb]
+  } else {
+    sel = sel ++ [-1]
+  }
+  var used: List[Bool] = []
+  var i = 0
+  while i < qb {
+    used = used ++ [i == 0]
+    i = i + 1
+  }
+  var k = 0
+  while k < 14 {
+    var best_val = -1.0e30
+    var best_idx = -1
+    var sb = 1
+    while sb < qb {
+      if not used[sb] && scores[sb] > best_val {
+        best_val = scores[sb]
+        best_idx = sb
+      }
+      sb = sb + 1
+    }
+    sel = sel ++ [best_idx]
+    if best_idx >= 0 {
+      var next_used: List[Bool] = []
+      var u = 0
+      while u < qb {
+        next_used = next_used ++ [used[u] || u == best_idx]
+        u = u + 1
+      }
+      used = next_used
+    }
+    k = k + 1
+  }
+  sel
+}
+
+## Pure-CPU FP64 reference for the full 3-branch DeepSeek NSA forward pass on
+## one KV head (`G = 16` query heads) for a single query block `qb` and token
+## offset `qt_in_blk in [0..63]` (returns `(o_cmp, o_slc, o_win, o_fused, sel)`).
+pub fn cpu_nsa_reference_token(
+  q_blk_flat: List[Float],
+  k_flat: List[Float],
+  v_flat: List[Float],
+  k_cmp_flat: List[Float],
+  v_cmp_flat: List[Float],
+  gate_logits: List[Float],
+  seq_len: Int,
+  qb: Int,
+  qt_in_blk: Int,
+  qh_in_grp: Int,
+  head_dim: Int,
+  window: Int
+) -> (List[Float], List[Float], List[Float], List[Float], List[Int]) = {
+  let sm_scale = 1.0 / math.sqrt(to_float(head_dim))
+  let nc = nsa_num_cmp(seq_len)
+  let q_pos = qb * NSA_SLC_BLOCK + qt_in_blk
+
+  # 1. Exact block importance `p_slc[sb]` for `sb in [0..qb-1]` aggregated across
+  # the representative 4-token x 16-GQA-head WGMMA tile (`qt in [60..63]`, 64
+  # query vectors per block) using strict interior compressed blocks
+  # `{4*sb, 4*sb+1, 4*sb+2}`.
+  var p_slc: List[Float] = []
+  var sb0 = 0
+  while sb0 < qb {
+    p_slc = p_slc ++ [0.0]
+    sb0 = sb0 + 1
+  }
+  if qb >= 2 {
+    var qt = 60
+    while qt < NSA_SLC_BLOCK {
+      let cur_q_pos = qb * NSA_SLC_BLOCK + qt
+      var cands_cmp: List[Int] = []
+      var c = 0
+      while c < nc && c * NSA_CMP_STRIDE + (NSA_CMP_BLOCK - 1) <= cur_q_pos {
+        cands_cmp = cands_cmp ++ [c]
+        c = c + 1
+      }
+      var g = 0
+      while g < NSA_GQA_GROUP {
+        let q_off = ((qt * NSA_GQA_GROUP) + g) * head_dim
+        var qv: List[Float] = []
+        var d = 0
+        while d < head_dim {
+          qv = qv ++ [q_blk_flat[q_off + d]]
+          d = d + 1
+        }
+        let (_oc, probs) = cpu_nsa_attn_over_indices(qv, k_cmp_flat, v_cmp_flat, cands_cmp, head_dim, sm_scale)
+        var next_p: List[Float] = []
+        var sb = 0
+        while sb < qb {
+          var add_v = 0.0
+          var off = 0
+          while off < 3 {
+            let ci = sb * 4 + off
+            if ci < len(probs) { add_v = add_v + probs[ci] }
+            off = off + 1
+          }
+          next_p = next_p ++ [p_slc[sb] + add_v]
+          sb = sb + 1
+        }
+        p_slc = next_p
+        g = g + 1
+      }
+      qt = qt + 1
+    }
+  }
+  let sel = cpu_nsa_topk_select(p_slc, qb)
+
+  # Query vector for `(qt_in_blk, qh_in_grp)`
+  let q_off_t = (qt_in_blk * NSA_GQA_GROUP + qh_in_grp) * head_dim
+  var q_vec: List[Float] = []
+  var d = 0
+  while d < head_dim {
+    q_vec = q_vec ++ [q_blk_flat[q_off_t + d]]
+    d = d + 1
+  }
+
+  # Branch 1: compressed coarse attention
+  var cmp_idx: List[Int] = []
+  var ci = 0
+  while ci < nc && ci * NSA_CMP_STRIDE + (NSA_CMP_BLOCK - 1) <= q_pos {
+    cmp_idx = cmp_idx ++ [ci]
+    ci = ci + 1
+  }
+  let (o_cmp, _p1) = cpu_nsa_attn_over_indices(q_vec, k_cmp_flat, v_cmp_flat, cmp_idx, head_dim, sm_scale)
+
+  # Branch 2: Top-16 selected fine blocks
+  var slc_idx: List[Int] = []
+  for sb in sel {
+    if sb >= 0 {
+      var t = 0
+      while t < NSA_SLC_BLOCK {
+        let kp = sb * NSA_SLC_BLOCK + t
+        if kp <= q_pos { slc_idx = slc_idx ++ [kp] }
+        t = t + 1
+      }
+    }
+  }
+  let (o_slc, _p2) = cpu_nsa_attn_over_indices(q_vec, k_flat, v_flat, slc_idx, head_dim, sm_scale)
+
+  # Branch 3: sliding window `[max(0, q_pos - window + 1) .. q_pos]`
+  let w_start = if q_pos + 1 > window { q_pos + 1 - window } else { 0 }
+  var win_idx: List[Int] = []
+  var wp = w_start
+  while wp <= q_pos {
+    win_idx = win_idx ++ [wp]
+    wp = wp + 1
+  }
+  let (o_win, _p3) = cpu_nsa_attn_over_indices(q_vec, k_flat, v_flat, win_idx, head_dim, sm_scale)
+
+  # Gated fusion
+  let gc = cpu_sigmoid(gate_logits[0])
+  let gs = cpu_sigmoid(gate_logits[1])
+  let gw = cpu_sigmoid(gate_logits[2])
+  var o_fused: List[Float] = []
+  d = 0
+  while d < head_dim {
+    o_fused = o_fused ++ [gc * o_cmp[d] + gs * o_slc[d] + gw * o_win[d]]
+    d = d + 1
+  }
+  (o_cmp, o_slc, o_win, o_fused, sel)
+}
+
+# ---- Section 2: Route B Entry[P] DeepSeek NSA Kernel Family (12 Kernels) ----
+
+# Kernel 1: `op_nsa_compress_kv` (Branch 1a: Block KV Compression, l=32, d=16).
+# Layouts:
+#   - `k_in`, `v_in`: `[H_kv, L, 128]` BF16 (`L` multiple of 64)
+#   - `w_k`, `w_v`: `[32]` F32 learned block compression weights
+#   - `pe_k`, `pe_v`: `[32, 128]` BF16 learned intra-block positional embeddings
+#   - `k_cmp`, `v_cmp`: `[H_kv, cmp_stride_rows, 128]` BF16
+# Grid: gx = num_cmp, gy = H_kv.
+fn nsa_compress_one_tensor(
+  x_in: Param[BF16],
+  pe_in: Param[BF16],
+  w_in: Param[F32],
+  hb0: Tile[I32],
+  hb1: Tile[I32],
+  tr_idx: Idx,
+  d: Int,
+) -> Tile[BF16] !Dev = {
+  let z = idx_const(0)
+  let pv_x = partition_view(tensor_view_dyn(x_in, z, [Dyn(tr_idx), Fixed(d)], [Fixed(d), Fixed(1)]), [16, d], [0, 1], PadZero)
+  let pv_pe = partition_view(tensor_view(pe_in, z, [32, d], [d, 1]), [16, d], [0, 1], PadZero)
+  let w0 = broadcast(reshape(gather(w_in, coord(z, [16], 0, 1)), [16, 1]), [16, d])
+  let w1 = broadcast(reshape(gather(w_in, coord(idx_const(16), [16], 0, 1)), [16, 1]), [16, d])
+  let x0 = load_view(pv_x, [idx_of(hb0), z]).to(F32) + load_view(pv_pe, [z, z]).to(F32)
+  let x1 = load_view(pv_x, [idx_of(hb1), z]).to(F32) + load_view(pv_pe, [idx_const(1), z]).to(F32)
+  (reduce_sum(x0 * w0, dim = 0) + reduce_sum(x1 * w1, dim = 0)).to(BF16)
+}
+
+fn nsa_softmax_step(
+  masked: Tile[F32],
+  m: Tile[F32],
+  l: Tile[F32],
+) -> (Tile[F32], Tile[F32], Tile[F32], Tile[F32]) !Dev = {
+  let m_new = max(m, reduce_max(masked, keepdims = true))
+  let p = exp2(masked - m_new, ftz = true)
+  let alpha = exp2(m - m_new, ftz = true)
+  let l_new = l * alpha + reduce_sum(p, keepdims = true)
+  (p, alpha, m_new, l_new)
+}
+
+fn nsa_safe_softmax_step(
+  masked: Tile[F32],
+  valid: Tile[Bool],
+  m: Tile[F32],
+  l: Tile[F32],
+  bm: Int,
+  bk: Int,
+) -> (Tile[F32], Tile[F32], Tile[F32], Tile[F32]) !Dev = {
+  let m_new = max(m, reduce_max(masked, keepdims = true))
+  let m_safe = select(gt(m_new, f_const(F32, f32(-1.0e30))), m_new, full([bm, 1], f32(0.0)))
+  let p = select(valid, exp2(masked - m_safe, ftz = true), full([bm, bk], f32(0.0)))
+  let alpha = select(gt(m, f_const(F32, f32(-1.0e30))), exp2(m - m_safe, ftz = true), full([bm, 1], f32(0.0)))
+  let l_new = l * alpha + reduce_sum(p, keepdims = true)
+  (p, alpha, m_new, l_new)
+}
+
+fn nsa_prefill_q_setup(
+  q: Param[BF16],
+  seq_len_sc: Param[I32],
+  total_q_rows_sc: Param[I32],
+  bm: Int,
+  d: Int,
+) -> (Tile[I32], Tile[I32], Tile[I32], Tile[I32], Idx, Idx, Tile[BF16], Tile[I32]) !Dev = {
+  let z = idx_const(0)
+  let qblk4 = idx_as_tile(block_id(0))
+  let kvh_t = idx_as_tile(block_id(1))
+  let q_tok_base = mul_i(qblk4, i_const(4))
+  let q_blk_per_head = div_i(scalar(seq_len_sc), i_const(4))
+  let q_tile_idx = idx_of(add_i(mul_i(kvh_t, q_blk_per_head), qblk4))
+  let tqr = idx_of(assume_div_by(scalar(total_q_rows_sc), bm))
+  let pv_q = partition_view(tensor_view_dyn(q, z, [Dyn(tqr), Fixed(d)], [Fixed(d), Fixed(1)]), [bm, d], [0, 1], PadZero)
+  let tq = load_view(pv_q, [q_tile_idx, z])
+  let row_r = coord(z, [bm, 1], 0, 1)
+  let q_pos = add_i(broadcast(q_tok_base, [bm, 1]), div_i(row_r, i_const(16)))
+  (qblk4, kvh_t, q_tok_base, q_blk_per_head, q_tile_idx, tqr, tq, q_pos)
+}
+
+# Splits `[32, 128]` into two aligned `[16, 128]` TMA half-blocks (`c` and `c+1`).
+fn emit_nsa_compress_kv() -> TileProg = {
+  let d = NSA_HEAD_DIM
+  let (prog, _e) = with_arg(kernel_builder("op_nsa_compress_kv"), "k_in", In(BF16, Whole), (_kb1, k_in) =>
+      with_arg(_kb1, "v_in", In(BF16, Whole), (_kb2, v_in) =>
+          with_arg(_kb2, "w_k", In(F32, Whole), (_kb3, w_k) =>
+              with_arg(_kb3, "w_v", In(F32, Whole), (_kb4, w_v) =>
+                  with_arg(_kb4, "pe_k", In(BF16, Whole), (_kb5, pe_k) =>
+                      with_arg(_kb5, "pe_v", In(BF16, Whole), (_kb6, pe_v) =>
+                          with_arg(_kb6, "k_cmp", Shared(BF16), (_kb7, k_cmp) =>
+                              with_arg(_kb7, "v_cmp", Shared(BF16), (_kb8, v_cmp) =>
+                                  with_arg(_kb8, "seq_len_sc", Scalar(I32), (_kb9, seq_len_sc) =>
+                                      with_arg(_kb9, "cmp_stride_sc", Scalar(I32), (_kb10, cmp_stride_sc) =>
+                                          with_arg(_kb10, "total_in_rows_sc", Scalar(I32), (_kb11, total_in_rows_sc) =>
+                                              record_entry(_kb11, () => {
+                                                let z = idx_const(0)
+                                                let c_t = idx_as_tile(block_id(0))
+                                                let kvh_t = idx_as_tile(block_id(1))
+                                                let half_per_head = div_i(scalar(seq_len_sc), i_const(16))
+                                                let hb0 = add_i(mul_i(kvh_t, half_per_head), c_t)
+                                                let hb1 = add_i(hb0, i_const(1))
+                                                let tr_idx = idx_of(assume_div_by(scalar(total_in_rows_sc), 16))
+                                                let kc = nsa_compress_one_tensor(k_in, pe_k, w_k, hb0, hb1, tr_idx, d)
+                                                let vc = nsa_compress_one_tensor(v_in, pe_v, w_v, hb0, hb1, tr_idx, d)
+                                                let out_row = add_i(mul_i(kvh_t, scalar(cmp_stride_sc)), c_t)
+                                                let out_idx = add_i(broadcast(mul_i(out_row, i_const(d)), [d]), coord(z, [d], 0, 1))
+                                                scatter(k_cmp, out_idx, kc)
+                                                scatter(v_cmp, out_idx, vc)
+                                              })
+                                          )
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn nsa_cmp_attn_loop(
+  k_cmp: Param[BF16],
+  v_cmp: Param[BF16],
+  tcr: Idx,
+  tq: Tile[BF16],
+  cmp_blk_base: Tile[I32],
+  end_blk: Tile[I32],
+  nc_t: Tile[I32],
+  q_pos_b: Tile[I32],
+  log2_sc: Tile[F32],
+  bm: Int,
+  bk: Int,
+  d: Int,
+) -> (Tile[BF16], Tile[F32]) !Dev = {
+  let z = idx_const(0)
+  let pv_k = partition_view(tensor_view_dyn(k_cmp, z, [Dyn(tcr), Fixed(d)], [Fixed(d), Fixed(1)]), [bk, d], [0, 1], PadZero)
+  let pv_v = partition_view(tensor_view_dyn(v_cmp, z, [Dyn(tcr), Fixed(d)], [Fixed(d), Fixed(1)]), [bk, d], [0, 1], PadZero)
+  let nc_b = broadcast(nc_t, [bm, bk])
+  let false_b = broadcast(lt_i(i_const(1), i_const(0)), [bm, bk])
+  let zero_s: Tile[F32] = full([bm, bk], f32(0.0))
+  let neg_mask: Tile[F32] = full([bm, bk], f32(-1.0e30))
+  var m: Tile[F32] = full([bm, 1], f32(-1.0e20))
+  var l: Tile[F32] = full([bm, 1], f32(0.0))
+  var acc: Tile[F32] = full([bm, d], f32(0.0))
+
+  for j in d_range(z, idx_of(end_blk)) {
+    let blk_idx = idx_of(add_i(cmp_blk_base, idx_as_tile(j)))
+    let scores = mma(tq, transpose(load_view(pv_k, [blk_idx, z])), zero_s) * log2_sc
+    let c_col = coord(tile_at(j, bk), [bm, bk], 1, 1)
+    let c_end = add_i(mul_i(c_col, i_const(16)), i_const(31))
+    let valid = select(lt_i(c_col, nc_b), le_i(c_end, q_pos_b), false_b)
+    let (p, alpha, m_new, l_new) = nsa_softmax_step(select(valid, scores, neg_mask), m, l)
+    l = l_new
+    acc = mma(p.to(BF16), load_view(pv_v, [blk_idx, z]), acc * alpha)
+    m = m_new
+  }
+  let has_l = gt(l, f_const(F32, f32(0.0)))
+  let safe_l = select(has_l, l, full([bm, 1], f32(1.0)))
+  let o_val = select(broadcast(has_l, [bm, d]), div(acc, safe_l), full([bm, d], f32(0.0))).to(BF16)
+  let lse_val = select(has_l, m + log2(safe_l), full([bm, 1], f32(-INFINITY)))
+  (o_val, lse_val)
+}
+
+fn nsa_win_attn_loop(
+  k_in: Param[BF16],
+  v_in: Param[BF16],
+  tkvr: Idx,
+  tq: Tile[BF16],
+  kv_blk_base: Tile[I32],
+  blk_start: Tile[I32],
+  blk_end: Tile[I32],
+  k_min_b: Tile[I32],
+  q_pos_b: Tile[I32],
+  log2_sc: Tile[F32],
+  bm: Int,
+  bk: Int,
+  d: Int,
+  neg_fill: Float,
+  m_init: Float,
+) -> Tile[BF16] !Dev = {
+  let z = idx_const(0)
+  let pv_k = partition_view(tensor_view_dyn(k_in, z, [Dyn(tkvr), Fixed(d)], [Fixed(d), Fixed(1)]), [bk, d], [0, 1], PadZero)
+  let pv_v = partition_view(tensor_view_dyn(v_in, z, [Dyn(tkvr), Fixed(d)], [Fixed(d), Fixed(1)]), [bk, d], [0, 1], PadZero)
+  let false_b = broadcast(lt_i(i_const(1), i_const(0)), [bm, bk])
+  let zero_s: Tile[F32] = full([bm, bk], f32(0.0))
+  let neg_mask: Tile[F32] = full([bm, bk], f32(neg_fill))
+  var m: Tile[F32] = full([bm, 1], f32(m_init))
+  var l: Tile[F32] = full([bm, 1], f32(0.0))
+  var acc: Tile[F32] = full([bm, d], f32(0.0))
+
+  for j in d_range(idx_of(blk_start), idx_of(blk_end)) {
+    let blk_idx = idx_of(add_i(kv_blk_base, idx_as_tile(j)))
+    let scores = mma(tq, transpose(load_view(pv_k, [blk_idx, z])), zero_s) * log2_sc
+    let k_col = coord(tile_at(j, bk), [bm, bk], 1, 1)
+    let valid = select(ge_i(k_col, k_min_b), le_i(k_col, q_pos_b), false_b)
+    let (p, alpha, m_new, l_new) = nsa_softmax_step(select(valid, scores, neg_mask), m, l)
+    l = l_new
+    acc = mma(p.to(BF16), load_view(pv_v, [blk_idx, z]), acc * alpha)
+    m = m_new
+  }
+  div(acc, l).to(BF16)
+}
+
+fn nsa_decode_cmp_pass1(
+  k_cmp: Param[BF16],
+  v_cmp: Param[BF16],
+  tcr: Idx,
+  tq: Tile[BF16],
+  cmp_blk_base: Tile[I32],
+  end_blk: Tile[I32],
+  nc_t: Tile[I32],
+  q_pos: Tile[I32],
+  log2_sc: Tile[F32],
+  bm: Int,
+  bk: Int,
+  d: Int,
+) -> (Tile[BF16], Tile[F32]) !Dev = {
+  let z = idx_const(0)
+  let pv_k = partition_view(tensor_view_dyn(k_cmp, z, [Dyn(tcr), Fixed(d)], [Fixed(d), Fixed(1)]), [bk, d], [0, 1], PadZero)
+  let pv_v = partition_view(tensor_view_dyn(v_cmp, z, [Dyn(tcr), Fixed(d)], [Fixed(d), Fixed(1)]), [bk, d], [0, 1], PadZero)
+  let nc_b = broadcast(nc_t, [bm, bk])
+  let q_pos_b = broadcast(q_pos, [bm, bk])
+  let false_b = broadcast(lt_i(i_const(1), i_const(0)), [bm, bk])
+  let zero_s: Tile[F32] = full([bm, bk], f32(0.0))
+  var m: Tile[F32] = full([bm, 1], f32(-INFINITY))
+  var l: Tile[F32] = full([bm, 1], f32(0.0))
+  var acc: Tile[F32] = full([bm, d], f32(0.0))
+
+  for j in d_range(z, idx_of(end_blk)) {
+    let blk_idx = idx_of(add_i(cmp_blk_base, idx_as_tile(j)))
+    let scores = mma(tq, transpose(load_view(pv_k, [blk_idx, z])), zero_s) * log2_sc
+    let c_col = coord(tile_at(j, bk), [bm, bk], 1, 1)
+    let c_end = add_i(mul_i(c_col, i_const(16)), i_const(31))
+    let valid = select(lt_i(c_col, nc_b), le_i(c_end, q_pos_b), false_b)
+    let (p, alpha, m_new, l_new) = nsa_safe_softmax_step(select(valid, scores, full([bm, bk], f32(-INFINITY))), valid, m, l, bm, bk)
+    l = l_new
+    acc = mma(p.to(BF16), load_view(pv_v, [blk_idx, z]), acc * alpha)
+    m = m_new
+  }
+  let has_l = gt(l, f_const(F32, f32(0.0)))
+  let safe_l = select(has_l, l, full([bm, 1], f32(1.0)))
+  let o_val = select(broadcast(has_l, [bm, d]), div(acc, safe_l), full([bm, d], f32(0.0))).to(BF16)
+  let lse_val = select(has_l, m + log2(safe_l), full([bm, 1], f32(-INFINITY)))
+  (o_val, lse_val)
+}
+
+# Kernel 2: `op_nsa_cmp_attn` (Branch 1b Part 1: Causal Coarse WGMMA Attention).
+# Each CTA processes 4 consecutive query tokens x 16 GQA heads = `[64, 128]`
+# Q tile against compressed `K_cmp, V_cmp`, writing `O_cmp` (BF16) and base-2
+# `lse_cmp` (F32). Strictly masks compressed block `c` unless `16*c + 31 <= q_pos`.
+# Grid: gx = L / 4, gy = H_kv.
+fn emit_nsa_cmp_attn() -> TileProg = {
+  let bm = 64
+  let bk = 64
+  let d = NSA_HEAD_DIM
+  let (prog, _e) = with_arg(kernel_builder("op_nsa_cmp_attn"), "q", In(BF16, Whole), (_kb1, q) =>
+      with_arg(_kb1, "k_cmp", In(BF16, Whole), (_kb2, k_cmp) =>
+          with_arg(_kb2, "v_cmp", In(BF16, Whole), (_kb3, v_cmp) =>
+              with_arg(_kb3, "o_cmp", Shared(BF16), (_kb4, o_cmp) =>
+                  with_arg(_kb4, "lse_cmp", Shared(F32), (_kb5, lse_cmp) =>
+                      with_arg(_kb5, "seq_len_sc", Scalar(I32), (_kb6, seq_len_sc) =>
+                          with_arg(_kb6, "num_cmp_sc", Scalar(I32), (_kb7, num_cmp_sc) =>
+                              with_arg(_kb7, "cmp_stride_sc", Scalar(I32), (_kb8, cmp_stride_sc) =>
+                                  with_arg(_kb8, "total_q_rows_sc", Scalar(I32), (_kb9, total_q_rows_sc) =>
+                                      with_arg(_kb9, "total_cmp_rows_sc", Scalar(I32), (_kb10, total_cmp_rows_sc) =>
+                                          with_arg(_kb10, "sm_scale_sc", Scalar(F32), (_kb11, sm_scale_sc) =>
+                                              record_entry(_kb11, () => {
+                                                let z = idx_const(0)
+                                                let (qblk4, kvh_t, q_tok_base, q_blk_per_head, q_tile_idx, tqr, tq, q_pos) = nsa_prefill_q_setup(q, seq_len_sc, total_q_rows_sc, bm, d)
+                                                let tcr = idx_of(assume_div_by(scalar(total_cmp_rows_sc), bk))
+                                                let pv_o = partition_view(tensor_view_dyn(o_cmp, z, [Dyn(tqr), Fixed(d)], [Fixed(d), Fixed(1)]), [bm, d], [0, 1], PadZero)
+
+                                                let nc_t = scalar(num_cmp_sc)
+                                                let max_q_tok = add_i(q_tok_base, i_const(3))
+                                                let max_c_raw = div_i(sub_i(max_q_tok, i_const(31)), i_const(16))
+                                                let num_c_act = select(ge_i(max_q_tok, i_const(31)), min_i(add_i(max_c_raw, i_const(1)), nc_t), i_const(0))
+                                                let end_blk = div_i(add_i(num_c_act, i_const(bk - 1)), i_const(bk))
+                                                let cmp_blk_base = mul_i(kvh_t, div_i(scalar(cmp_stride_sc), i_const(bk)))
+                                                let log2_sc = scalar(sm_scale_sc) * f_const(F32, f32(NSA_LOG2_E))
+                                                let (o_val, lse_val) = nsa_cmp_attn_loop(k_cmp, v_cmp, tcr, tq, cmp_blk_base, end_blk, nc_t, broadcast(q_pos, [bm, bk]), log2_sc, bm, bk, d)
+                                                store_view(pv_o, [q_tile_idx, z], o_val)
+                                                let lse_row_base = mul_i(add_i(mul_i(kvh_t, q_blk_per_head), qblk4), i_const(bm))
+                                                scatter(lse_cmp, add_i(broadcast(lse_row_base, [bm]), coord(z, [bm], 0, 1)), reshape(lse_val, [bm]))
+                                              })
+                                          )
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Kernel 3: `op_nsa_cmp_scores` (Branch 1b Part 2: Exact Causal GQA-16 Block
+# Importance Scorer `p_slc[H_kv, num_q_blks, num_slc_blks]`).
+# Loads the representative 4-token x 16-GQA-head WGMMA tile (`[64, 128]`,
+# tokens `64*qb + 60..63`) and its exact `lse_cmp` ONCE into registers, then
+# streams `K_cmp` once per CTA to score all strictly past selection blocks
+# `sb < qb` via interior compressed blocks `{4*sb, 4*sb+1, 4*sb+2}` (zero
+# atomics, zero future leakage, 16x lower Q traffic than nested loops).
+# Grid: gx = num_q_blks (`L / 64`), gy = H_kv.
+fn emit_nsa_cmp_scores() -> TileProg = {
+  let bm = 64
+  let bk = 64
+  let d = NSA_HEAD_DIM
+  let (prog, _e) = with_arg(kernel_builder("op_nsa_cmp_scores"), "q", In(BF16, Whole), (_kb1, q) =>
+      with_arg(_kb1, "k_cmp", In(BF16, Whole), (_kb2, k_cmp) =>
+          with_arg(_kb2, "lse_cmp", In(F32, Whole), (_kb3, lse_cmp) =>
+              with_arg(_kb3, "p_slc", Shared(F32), (_kb4, p_slc) =>
+                  with_arg(_kb4, "seq_len_sc", Scalar(I32), (_kb5, seq_len_sc) =>
+                      with_arg(_kb5, "num_slc_blks_sc", Scalar(I32), (_kb6, num_slc_blks_sc) =>
+                          with_arg(_kb6, "cmp_stride_sc", Scalar(I32), (_kb7, cmp_stride_sc) =>
+                              with_arg(_kb7, "total_q_rows_sc", Scalar(I32), (_kb8, total_q_rows_sc) =>
+                                  with_arg(_kb8, "total_cmp_rows_sc", Scalar(I32), (_kb9, total_cmp_rows_sc) =>
+                                      with_arg(_kb9, "sm_scale_sc", Scalar(F32), (_kb10, sm_scale_sc) =>
+                                          record_entry(_kb10, () => {
+                                            let z = idx_const(0)
+                                            let qb_t = idx_as_tile(block_id(0))
+                                            let kvh_t = idx_as_tile(block_id(1))
+                                            let nsb_t = scalar(num_slc_blks_sc)
+                                            let q_blk_per_head = div_i(scalar(seq_len_sc), i_const(4))
+                                            let qt_tile = add_i(mul_i(kvh_t, q_blk_per_head), add_i(mul_i(qb_t, i_const(16)), i_const(15)))
+                                            let cmp_blk_base = mul_i(kvh_t, div_i(scalar(cmp_stride_sc), i_const(bk)))
+
+                                            let tqr = idx_of(assume_div_by(scalar(total_q_rows_sc), bm))
+                                            let tcr = idx_of(assume_div_by(scalar(total_cmp_rows_sc), bk))
+                                            let pv_q = partition_view(tensor_view_dyn(q, z, [Dyn(tqr), Fixed(d)], [Fixed(d), Fixed(1)]), [bm, d], [0, 1], PadZero)
+                                            let pv_k = partition_view(tensor_view_dyn(k_cmp, z, [Dyn(tcr), Fixed(d)], [Fixed(d), Fixed(1)]), [bk, d], [0, 1], PadZero)
+
+                                            # Load Q tile (`[64, 128]`) and exact base-2 LSE ONCE into registers
+                                            let tq = load_view(pv_q, [idx_of(qt_tile), z])
+                                            let row_64 = coord(z, [bm], 0, 1)
+                                            let lse_v = gather(lse_cmp, add_i(broadcast(mul_i(qt_tile, i_const(bm)), [bm]), row_64))
+                                            let lse_b = broadcast(reshape(lse_v, [bm, 1]), [bm, bk])
+                                            let finite_lse = gt(lse_b, f_const(F32, f32(-1.0e20)))
+
+                                            # Each 64-compressed-token tile covers 16 selection blocks (`sb = 16*j .. 16*j+15`).
+                                            let end_j = div_i(add_i(qb_t, i_const(15)), i_const(16))
+                                            let log2_sc = scalar(sm_scale_sc) * f_const(F32, f32(NSA_LOG2_E))
+                                            let zero_s: Tile[F32] = full([bm, bk], f32(0.0))
+                                            let p_row_base = mul_i(add_i(mul_i(kvh_t, nsb_t), qb_t), nsb_t)
+                                            let col4 = coord(z, [16, 4], 1, 1)
+                                            let interior_mask = lt_i(col4, broadcast(i_const(3), [16, 4]))
+                                            let sb_off16 = coord(z, [16], 0, 1)
+
+                                            for j in d_range(z, idx_of(end_j)) {
+                                              let j_t = idx_as_tile(j)
+                                              let tk = load_view(pv_k, [idx_of(add_i(cmp_blk_base, j_t)), z])
+                                              let scores = mma(tq, transpose(tk), zero_s) * log2_sc
+                                              let p_tile = select(finite_lse, exp2(scores - lse_b, ftz = true), full([bm, bk], f32(0.0)))
+                                              let p_mat = reshape(reduce_sum(p_tile, dim = 0), [16, 4])
+                                              let p_int = select(interior_mask, p_mat, full([16, 4], f32(0.0)))
+                                              let sb_sc = reduce_sum(p_int, dim = 1)
+                                              let sb_ids = add_i(broadcast(mul_i(j_t, i_const(16)), [16]), sb_off16)
+                                              let in_past = lt_i(sb_ids, broadcast(qb_t, [16]))
+                                              let safe_sb = select(in_past, sb_ids, broadcast(i_const(0), [16]))
+                                              scatter(p_slc, add_i(broadcast(p_row_base, [16]), safe_sb), sb_sc, mask = Some(in_past))
+                                            }
+                                          })
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Kernel 4: `op_nsa_topk_select` (Deterministic Zero-Atomic Top-16 Selection).
+# Consumes scratch `p_slc [H_kv, num_q_blks, num_slc_blks]` (F32, mutated in-place
+# to mark chosen slots `-inf`) and outputs `block_indices [H_kv, num_q_blks, 16]` (I32).
+# Slot 0 is always sink block `0`, slot 1 is local block `qb` (if `qb > 0`),
+# and slots `2..15` pick the exact Top-14 from `1 <= sb <= qb - 1`.
+# Grid: gx = num_q_blks, gy = H_kv.
+fn emit_nsa_topk_select() -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder("op_nsa_topk_select"), "p_slc", Shared(F32), (_kb1, p_slc) =>
+      with_arg(_kb1, "block_indices", Shared(I32), (_kb2, block_indices) =>
+          with_arg(_kb2, "num_slc_blks_sc", Scalar(I32), (_kb3, num_slc_blks_sc) =>
+              record_entry(_kb3, () => {
+                let z = idx_const(0)
+                let qb_t = idx_as_tile(block_id(0))
+                let kvh_t = idx_as_tile(block_id(1))
+                let nsb_t = scalar(num_slc_blks_sc)
+                let row_id = add_i(mul_i(kvh_t, nsb_t), qb_t)
+                let p_base = mul_i(row_id, nsb_t)
+                let out_base = mul_i(row_id, i_const(NSA_TOP_N))
+
+                # Slot 0: sink block 0; Slot 1: local block qb (or -1 if qb == 0)
+                scatter(block_indices, coord(idx_of(out_base), [1], 0, 1), reshape(i_const(0), [1]))
+                let local_blk = select(gt_i(qb_t, i_const(0)), qb_t, i_const(-1))
+                scatter(block_indices, coord(idx_of(add_i(out_base, i_const(1))), [1], 0, 1), reshape(local_blk, [1]))
+
+                let n_chunks = div_i(add_i(qb_t, i_const(63)), i_const(64))
+                let c_off = coord(z, [64], 0, 1)
+                let big_idx = broadcast(i_const(1000000), [64])
+                let neg_inf = full([64], f32(-INFINITY))
+                let false64 = broadcast(lt_i(i_const(1), i_const(0)), [64])
+
+                for k in d_range(z, idx_const(14)) {
+                  let k_t = idx_as_tile(k)
+                  var best_v: Tile[F32] = f_const(F32, f32(-1.0e30))
+                  var best_i: Tile[I32] = i_const(-1)
+
+                  for ch in d_range(z, idx_of(n_chunks)) {
+                    let ch_t = idx_as_tile(ch)
+                    let sbs = add_i(broadcast(mul_i(ch_t, i_const(64)), [64]), c_off)
+                    let valid_sb = select(ge_i(sbs, broadcast(i_const(1), [64])), lt_i(sbs, broadcast(qb_t, [64])), false64)
+                    let safe_sb = select(valid_sb, sbs, broadcast(i_const(0), [64]))
+                    let raw_v = gather(p_slc, add_i(broadcast(p_base, [64]), safe_sb))
+                    let vals = select(valid_sb, raw_v, neg_inf)
+                    let cmax = reduce_max(vals, dim = 0)
+                    let is_max = select(valid_sb, ge(vals, broadcast(cmax, [64])), false64)
+                    let cidx = reduce_min(select(is_max, sbs, big_idx), dim = 0)
+                    let take = select(gt(cmax, best_v), lt_i(cidx, i_const(1000000)), lt_i(i_const(1), i_const(0)))
+                    best_v = select(take, cmax, best_v)
+                    best_i = select(take, cidx, best_i)
+                  }
+
+                  let slot_off = add_i(out_base, add_i(i_const(2), k_t))
+                  scatter(block_indices, coord(idx_of(slot_off), [1], 0, 1), reshape(best_i, [1]))
+                  let found = ge_i(best_i, i_const(0))
+                  let safe_mark = select(found, best_i, i_const(0))
+                  scatter(p_slc, coord(idx_of(add_i(p_base, safe_mark)), [1], 0, 1), full([1], f32(-INFINITY)), mask = Some(reshape(found, [1])))
+                }
+              })
+          )
+      )
+  )
+  prog
+}
+
+# Kernel 5: `op_nsa_slc_sparse_attn` (Branch 2: Hardware-Aligned GQA-16 Top-16
+# Sparse Block WGMMA FlashAttention, l' = 64, top_n = 16).
+# Each CTA loads 4 query tokens x 16 GQA heads (`[64, 128]`), shares the exact
+# same 16 selected KV block indices for `qb = bid0 / 16`, and loops strictly 16
+fn nsa_sigmoid_gate(gates: Param[F32], g_idx: Tile[I32], off: Int, g: Int, d: Int) -> Tile[F32] !Dev = {
+  let neg_l2e = f_const(F32, f32(0.0 - NSA_LOG2_E))
+  let one_g = full([g], f32(1.0))
+  let idx = if off == 0 { g_idx } else { add_i(g_idx, broadcast(i_const(off), [g])) }
+  broadcast(reshape(div(one_g, one_g + exp2(gather(gates, idx) * neg_l2e, ftz = true)), [g, 1]), [g, d])
+}
+
+fn nsa_decode_cmp_pass2(
+  k_cmp: Param[BF16],
+  p_slc_dec: Param[F32],
+  tq: Tile[BF16],
+  lse_val: Tile[F32],
+  log2_sc: Tile[F32],
+  cmp_blk_base: Tile[I32],
+  kvh_t: Tile[I32],
+  qb_t: Tile[I32],
+  num_slc_blks_sc: Param[I32],
+  tcr: Idx,
+  bm: Int,
+  bk: Int,
+  d: Int,
+) -> Unit !Dev = {
+  let z = idx_const(0)
+  let pv_k = partition_view(tensor_view_dyn(k_cmp, z, [Dyn(tcr), Fixed(d)], [Fixed(d), Fixed(1)]), [bk, d], [0, 1], PadZero)
+  let zero_s: Tile[F32] = full([bm, bk], f32(0.0))
+  let lse_b = broadcast(lse_val, [bm, bk])
+  let finite_lse = gt(lse_b, f_const(F32, f32(-1.0e30)))
+  let end_j = div_i(add_i(qb_t, i_const(15)), i_const(16))
+  let p_row_base = mul_i(kvh_t, scalar(num_slc_blks_sc))
+  let col4 = coord(z, [16, 4], 1, 1)
+  let interior_mask = lt_i(col4, broadcast(i_const(3), [16, 4]))
+  let sb_off16 = coord(z, [16], 0, 1)
+
+  for j in d_range(z, idx_of(end_j)) {
+    let j_t = idx_as_tile(j)
+    let tk = load_view(pv_k, [idx_of(add_i(cmp_blk_base, j_t)), z])
+    let scores = mma(tq, transpose(tk), zero_s) * log2_sc
+    let p_tile = select(finite_lse, exp2(scores - lse_b, ftz = true), full([bm, bk], f32(0.0)))
+    let p_mat = reshape(reduce_sum(p_tile, dim = 0), [16, 4])
+    let sb_sc = reduce_sum(select(interior_mask, p_mat, full([16, 4], f32(0.0))), dim = 1)
+    let sb_ids = add_i(broadcast(mul_i(j_t, i_const(16)), [16]), sb_off16)
+    let in_past = lt_i(sb_ids, broadcast(qb_t, [16]))
+    let safe_sb = select(in_past, sb_ids, broadcast(i_const(0), [16]))
+    scatter(p_slc_dec, add_i(broadcast(p_row_base, [16]), safe_sb), sb_sc, mask = Some(in_past))
+  }
+}
+
+# times via 2D TMA regardless of sequence length `4K -> 128K`.
+# Grid: gx = L / 4, gy = H_kv.
+fn emit_nsa_slc_sparse_attn() -> TileProg = {
+  let bm = 64
+  let bk = NSA_SLC_BLOCK
+  let d = NSA_HEAD_DIM
+  let (prog, _e) = with_arg(kernel_builder("op_nsa_slc_sparse_attn"), "q", In(BF16, Whole), (_kb1, q) =>
+      with_arg(_kb1, "k_in", In(BF16, Whole), (_kb2, k_in) =>
+          with_arg(_kb2, "v_in", In(BF16, Whole), (_kb3, v_in) =>
+              with_arg(_kb3, "block_indices", In(I32, Whole), (_kb4, block_indices) =>
+                  with_arg(_kb4, "o_slc", Shared(BF16), (_kb5, o_slc) =>
+                      with_arg(_kb5, "seq_len_sc", Scalar(I32), (_kb6, seq_len_sc) =>
+                          with_arg(_kb6, "num_slc_blks_sc", Scalar(I32), (_kb7, num_slc_blks_sc) =>
+                              with_arg(_kb7, "total_q_rows_sc", Scalar(I32), (_kb8, total_q_rows_sc) =>
+                                  with_arg(_kb8, "total_kv_rows_sc", Scalar(I32), (_kb9, total_kv_rows_sc) =>
+                                      with_arg(_kb9, "sm_scale_sc", Scalar(F32), (_kb10, sm_scale_sc) =>
+                                          record_entry(_kb10, () => {
+                                            let z = idx_const(0)
+                                            let (qblk4, kvh_t, _q_tok_base, _qbph, q_tile_idx, tqr, tq, q_pos) = nsa_prefill_q_setup(q, seq_len_sc, total_q_rows_sc, bm, d)
+                                            let qb_t = div_i(qblk4, i_const(16))
+                                            let nsb_t = scalar(num_slc_blks_sc)
+                                            let kv_blk_base = mul_i(kvh_t, nsb_t)
+                                            let bi_base = mul_i(add_i(mul_i(kvh_t, nsb_t), qb_t), i_const(NSA_TOP_N))
+
+                                            let tkvr = idx_of(assume_div_by(scalar(total_kv_rows_sc), bk))
+                                            let pv_o = partition_view(tensor_view_dyn(o_slc, z, [Dyn(tqr), Fixed(d)], [Fixed(d), Fixed(1)]), [bm, d], [0, 1], PadZero)
+                                            let pv_k = partition_view(tensor_view_dyn(k_in, z, [Dyn(tkvr), Fixed(d)], [Fixed(d), Fixed(1)]), [bk, d], [0, 1], PadZero)
+                                            let pv_v = partition_view(tensor_view_dyn(v_in, z, [Dyn(tkvr), Fixed(d)], [Fixed(d), Fixed(1)]), [bk, d], [0, 1], PadZero)
+
+                                            let q_pos_b = broadcast(q_pos, [bm, bk])
+                                            let k_off_b = coord(z, [bm, bk], 1, 1)
+                                            let false_b = broadcast(lt_i(i_const(1), i_const(0)), [bm, bk])
+                                            let log2_sc = scalar(sm_scale_sc) * f_const(F32, f32(NSA_LOG2_E))
+                                            let zero_s: Tile[F32] = full([bm, bk], f32(0.0))
+                                            let neg_mask: Tile[F32] = full([bm, bk], f32(-1.0e30))
+                                            var m: Tile[F32] = full([bm, 1], f32(-1.0e20))
+                                            var l: Tile[F32] = full([bm, 1], f32(0.0))
+                                            var acc: Tile[F32] = full([bm, d], f32(0.0))
+
+                                            for s in d_range(z, idx_const(NSA_TOP_N)) {
+                                              let sb = reshape(gather(block_indices, coord(idx_of(add_i(bi_base, idx_as_tile(s))), [1], 0, 1)), [])
+                                              let sb_safe = max_i(sb, i_const(0))
+                                              let blk_idx = idx_of(add_i(kv_blk_base, sb_safe))
+                                              let scores = mma(tq, transpose(load_view(pv_k, [blk_idx, z])), zero_s) * log2_sc
+                                              let k_pos = add_i(broadcast(mul_i(sb_safe, i_const(bk)), [bm, bk]), k_off_b)
+                                              let valid = select(broadcast(ge_i(sb, i_const(0)), [bm, bk]), le_i(k_pos, q_pos_b), false_b)
+                                              let (p, alpha, m_new, l_new) = nsa_softmax_step(select(valid, scores, neg_mask), m, l)
+                                              l = l_new
+                                              acc = mma(p.to(BF16), load_view(pv_v, [blk_idx, z]), acc * alpha)
+                                              m = m_new
+                                            }
+
+                                            store_view(pv_o, [q_tile_idx, z], div(acc, max(l, full([bm, 1], f32(1.0e-12)))).to(BF16))
+                                          })
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Kernel 6: `op_nsa_sliding_window_attn` (Branch 3: Causal Sliding Window WGMMA
+# FlashAttention, `w = 512`, strict O(L * w) complexity).
+# Grid: gx = L / 4, gy = H_kv.
+fn emit_nsa_sliding_window_attn() -> TileProg = {
+  let bm = 64
+  let bk = 64
+  let d = NSA_HEAD_DIM
+  let (prog, _e) = with_arg(kernel_builder("op_nsa_sliding_window_attn"), "q", In(BF16, Whole), (_kb1, q) =>
+      with_arg(_kb1, "k_in", In(BF16, Whole), (_kb2, k_in) =>
+          with_arg(_kb2, "v_in", In(BF16, Whole), (_kb3, v_in) =>
+              with_arg(_kb3, "o_win", Shared(BF16), (_kb4, o_win) =>
+                  with_arg(_kb4, "seq_len_sc", Scalar(I32), (_kb5, seq_len_sc) =>
+                      with_arg(_kb5, "window_sc", Scalar(I32), (_kb6, window_sc) =>
+                          with_arg(_kb6, "total_q_rows_sc", Scalar(I32), (_kb7, total_q_rows_sc) =>
+                              with_arg(_kb7, "total_kv_rows_sc", Scalar(I32), (_kb8, total_kv_rows_sc) =>
+                                  with_arg(_kb8, "sm_scale_sc", Scalar(F32), (_kb9, sm_scale_sc) =>
+                                      record_entry(_kb9, () => {
+                                        let z = idx_const(0)
+                                        let (_qblk4, kvh_t, q_tok_base, _qbph, q_tile_idx, tqr, tq, q_pos) = nsa_prefill_q_setup(q, seq_len_sc, total_q_rows_sc, bm, d)
+                                        let kv_blk_base = mul_i(kvh_t, div_i(scalar(seq_len_sc), i_const(bk)))
+                                        let win_t = scalar(window_sc)
+                                        let tkvr = idx_of(assume_div_by(scalar(total_kv_rows_sc), bk))
+                                        let pv_o = partition_view(tensor_view_dyn(o_win, z, [Dyn(tqr), Fixed(d)], [Fixed(d), Fixed(1)]), [bm, d], [0, 1], PadZero)
+
+                                        let q_pos_b = broadcast(q_pos, [bm, bk])
+                                        let k_min_b = broadcast(max_i(broadcast(i_const(0), [bm, 1]), sub_i(add_i(q_pos, broadcast(i_const(1), [bm, 1])), broadcast(win_t, [bm, 1]))), [bm, bk])
+                                        let blk_start = div_i(max_i(i_const(0), sub_i(add_i(q_tok_base, i_const(1)), win_t)), i_const(bk))
+                                        let blk_end = add_i(div_i(add_i(q_tok_base, i_const(3)), i_const(bk)), i_const(1))
+                                        let log2_sc = scalar(sm_scale_sc) * f_const(F32, f32(NSA_LOG2_E))
+                                        let out_tile = nsa_win_attn_loop(k_in, v_in, tkvr, tq, kv_blk_base, blk_start, blk_end, k_min_b, q_pos_b, log2_sc, bm, bk, d, -1.0e30, -1.0e20)
+                                        store_view(pv_o, [q_tile_idx, z], out_tile)
+                                      })
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Kernel 7: `op_nsa_gated_combine` (Three-Branch Learned Sigmoid Gated Fusion).
+# `O = sigmoid(g_c) * O_cmp + sigmoid(g_s) * O_slc + sigmoid(g_w) * O_win`.
+# Layouts:
+#   - `o_cmp`, `o_slc`, `o_win`, `o_out`: `[H_kv, L, 16, 128]` BF16
+#   - `gates`: `[H_kv, L, 16, 3]` F32 (contiguous 3 logits per `(kvh, tok, g)`)
+# Grid: gx = L, gy = H_kv (each CTA fuses one `[16, 128]` token-group tile).
+fn emit_nsa_gated_combine() -> TileProg = {
+  let g = NSA_GQA_GROUP
+  let d = NSA_HEAD_DIM
+  let (prog, _e) = with_arg(kernel_builder("op_nsa_gated_combine"), "o_cmp", In(BF16, Whole), (_kb1, o_cmp) =>
+      with_arg(_kb1, "o_slc", In(BF16, Whole), (_kb2, o_slc) =>
+          with_arg(_kb2, "o_win", In(BF16, Whole), (_kb3, o_win) =>
+              with_arg(_kb3, "gates", In(F32, Whole), (_kb4, gates) =>
+                  with_arg(_kb4, "o_out", Shared(BF16), (_kb5, o_out) =>
+                      with_arg(_kb5, "seq_len_sc", Scalar(I32), (_kb6, seq_len_sc) =>
+                          with_arg(_kb6, "total_q_rows_sc", Scalar(I32), (_kb7, total_q_rows_sc) =>
+                              record_entry(_kb7, () => {
+                                let z = idx_const(0)
+                                let tok_t = idx_as_tile(block_id(0))
+                                let kvh_t = idx_as_tile(block_id(1))
+                                let tok_row = add_i(mul_i(kvh_t, scalar(seq_len_sc)), tok_t)
+                                let tile_idx = idx_of(tok_row)
+
+                                let tqr = idx_of(assume_div_by(scalar(total_q_rows_sc), g))
+                                let pv_c = partition_view(tensor_view_dyn(o_cmp, z, [Dyn(tqr), Fixed(d)], [Fixed(d), Fixed(1)]), [g, d], [0, 1], PadZero)
+                                let pv_s = partition_view(tensor_view_dyn(o_slc, z, [Dyn(tqr), Fixed(d)], [Fixed(d), Fixed(1)]), [g, d], [0, 1], PadZero)
+                                let pv_w = partition_view(tensor_view_dyn(o_win, z, [Dyn(tqr), Fixed(d)], [Fixed(d), Fixed(1)]), [g, d], [0, 1], PadZero)
+                                let pv_o = partition_view(tensor_view_dyn(o_out, z, [Dyn(tqr), Fixed(d)], [Fixed(d), Fixed(1)]), [g, d], [0, 1], PadZero)
+
+                                let oc = load_view(pv_c, [tile_idx, z]).to(F32)
+                                let os = load_view(pv_s, [tile_idx, z]).to(F32)
+                                let ow = load_view(pv_w, [tile_idx, z]).to(F32)
+
+                                let g_base = mul_i(tok_row, i_const(g * 3))
+                                let g_idx = add_i(broadcast(g_base, [g]), mul_i(coord(z, [g], 0, 1), broadcast(i_const(3), [g])))
+                                let gc = nsa_sigmoid_gate(gates, g_idx, 0, g, d)
+                                let gs = nsa_sigmoid_gate(gates, g_idx, 1, g, d)
+                                let gw = nsa_sigmoid_gate(gates, g_idx, 2, g, d)
+                                store_view(pv_o, [tile_idx, z], (gc * oc + gs * os + gw * ow).to(BF16))
+                              })
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Kernel 8: `op_nsa_dense_prefill` (Same-Layout GQA-16 WGMMA Dense Causal
+# FlashAttention Baseline for apples-to-apples O(L^2) vs NSA comparison).
+# Grid: gx = L / 4, gy = H_kv.
+fn emit_nsa_dense_prefill() -> TileProg = {
+  let bm = 64
+  let bk = 64
+  let d = NSA_HEAD_DIM
+  let (prog, _e) = with_arg(kernel_builder("op_nsa_dense_prefill"), "q", In(BF16, Whole), (_kb1, q) =>
+      with_arg(_kb1, "k_in", In(BF16, Whole), (_kb2, k_in) =>
+          with_arg(_kb2, "v_in", In(BF16, Whole), (_kb3, v_in) =>
+              with_arg(_kb3, "o_dense", Shared(BF16), (_kb4, o_dense) =>
+                  with_arg(_kb4, "seq_len_sc", Scalar(I32), (_kb5, seq_len_sc) =>
+                      with_arg(_kb5, "total_q_rows_sc", Scalar(I32), (_kb6, total_q_rows_sc) =>
+                          with_arg(_kb6, "total_kv_rows_sc", Scalar(I32), (_kb7, total_kv_rows_sc) =>
+                              with_arg(_kb7, "sm_scale_sc", Scalar(F32), (_kb8, sm_scale_sc) =>
+                                  record_entry(_kb8, () => {
+                                    let z = idx_const(0)
+                                    let (_qblk4, kvh_t, q_tok_base, _qbph, q_tile_idx, tqr, tq, q_pos) = nsa_prefill_q_setup(q, seq_len_sc, total_q_rows_sc, bm, d)
+                                    let kv_blk_base = mul_i(kvh_t, div_i(scalar(seq_len_sc), i_const(bk)))
+
+                                    let tkvr = idx_of(assume_div_by(scalar(total_kv_rows_sc), bk))
+                                    let pv_o = partition_view(tensor_view_dyn(o_dense, z, [Dyn(tqr), Fixed(d)], [Fixed(d), Fixed(1)]), [bm, d], [0, 1], PadZero)
+                                    let pv_k = partition_view(tensor_view_dyn(k_in, z, [Dyn(tkvr), Fixed(d)], [Fixed(d), Fixed(1)]), [bk, d], [0, 1], PadZero)
+                                    let pv_v = partition_view(tensor_view_dyn(v_in, z, [Dyn(tkvr), Fixed(d)], [Fixed(d), Fixed(1)]), [bk, d], [0, 1], PadZero)
+
+                                    let q_pos_b = broadcast(q_pos, [bm, bk])
+                                    let blk_end = add_i(div_i(add_i(q_tok_base, i_const(3)), i_const(bk)), i_const(1))
+                                    let log2_sc = scalar(sm_scale_sc) * f_const(F32, f32(NSA_LOG2_E))
+                                    let zero_s: Tile[F32] = full([bm, bk], f32(0.0))
+                                    var m: Tile[F32] = full([bm, 1], f32(-INFINITY))
+                                    var l: Tile[F32] = full([bm, 1], f32(0.0))
+                                    var acc: Tile[F32] = full([bm, d], f32(0.0))
+
+                                    for j in d_range(z, idx_of(blk_end)) {
+                                      let blk_idx = idx_of(add_i(kv_blk_base, idx_as_tile(j)))
+                                      let scores = mma(tq, transpose(load_view(pv_k, [blk_idx, z])), zero_s) * log2_sc
+                                      let k_col = coord(tile_at(j, bk), [bm, bk], 1, 1)
+                                      let (p, alpha, m_new, l_new) = nsa_softmax_step(select(le_i(k_col, q_pos_b), scores, full([bm, bk], f32(-INFINITY))), m, l)
+                                      l = l_new
+                                      acc = mma(p.to(BF16), load_view(pv_v, [blk_idx, z]), acc * alpha)
+                                      m = m_new
+                                    }
+
+                                    store_view(pv_o, [q_tile_idx, z], div(acc, l).to(BF16))
+                                  })
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Kernel 9: `op_nsa_decode_cmp_and_scores` (Single-Token Incremental NSA Decode
+# Branch 1 + Exact GQA-16 Block Importance Scoring, CUDA Graph safe).
+# Reads device-side `kv_len[0]` (`q_pos = kv_len - 1`), computes coarse attention
+# `O_cmp_dec [H_kv, 16, 128]` and writes `p_slc_dec [H_kv, num_slc_blks]` for
+# all past selection blocks `sb < qb` in two fused passes.
+# Grid: gx = H_kv.
+fn emit_nsa_decode_cmp_and_scores() -> TileProg = {
+  let bm = NSA_GQA_GROUP
+  let bk = 64
+  let d = NSA_HEAD_DIM
+  let (prog, _e) = with_arg(kernel_builder("op_nsa_decode_cmp_and_scores"), "q_dec", In(BF16, Whole), (_kb1, q_dec) =>
+      with_arg(_kb1, "k_cmp", In(BF16, Whole), (_kb2, k_cmp) =>
+          with_arg(_kb2, "v_cmp", In(BF16, Whole), (_kb3, v_cmp) =>
+              with_arg(_kb3, "kv_len_buf", In(I32, Whole), (_kb4, kv_len_buf) =>
+                  with_arg(_kb4, "o_cmp_dec", Shared(BF16), (_kb5, o_cmp_dec) =>
+                      with_arg(_kb5, "p_slc_dec", Shared(F32), (_kb6, p_slc_dec) =>
+                          with_arg(_kb6, "cmp_stride_sc", Scalar(I32), (_kb7, cmp_stride_sc) =>
+                              with_arg(_kb7, "num_slc_blks_sc", Scalar(I32), (_kb8, num_slc_blks_sc) =>
+                                  with_arg(_kb8, "total_q_rows_sc", Scalar(I32), (_kb9, total_q_rows_sc) =>
+                                      with_arg(_kb9, "total_cmp_rows_sc", Scalar(I32), (_kb10, total_cmp_rows_sc) =>
+                                          with_arg(_kb10, "sm_scale_sc", Scalar(F32), (_kb11, sm_scale_sc) =>
+                                              record_entry(_kb11, () => {
+                                                let z = idx_const(0)
+                                                let kvh_t = idx_as_tile(block_id(0))
+                                                let kvh_idx = idx_of(kvh_t)
+                                                let kv_len = reshape(gather(kv_len_buf, coord(z, [1], 0, 1)), [])
+                                                let q_pos = max_i(i_const(0), sub_i(kv_len, i_const(1)))
+                                                let qb_t = div_i(q_pos, i_const(NSA_SLC_BLOCK))
+                                                let nc_t = select(ge_i(kv_len, i_const(NSA_CMP_BLOCK)), add_i(div_i(sub_i(kv_len, i_const(NSA_CMP_BLOCK)), i_const(NSA_CMP_STRIDE)), i_const(1)), i_const(0))
+                                                let end_blk = div_i(add_i(nc_t, i_const(bk - 1)), i_const(bk))
+                                                let cmp_blk_base = mul_i(kvh_t, div_i(scalar(cmp_stride_sc), i_const(bk)))
+
+                                                let tqr = idx_of(assume_div_by(scalar(total_q_rows_sc), bm))
+                                                let tcr = idx_of(assume_div_by(scalar(total_cmp_rows_sc), bk))
+                                                let pv_q = partition_view(tensor_view_dyn(q_dec, z, [Dyn(tqr), Fixed(d)], [Fixed(d), Fixed(1)]), [bm, d], [0, 1], PadZero)
+                                                let pv_o = partition_view(tensor_view_dyn(o_cmp_dec, z, [Dyn(tqr), Fixed(d)], [Fixed(d), Fixed(1)]), [bm, d], [0, 1], PadZero)
+                                                let tq = load_view(pv_q, [kvh_idx, z])
+                                                let log2_sc = scalar(sm_scale_sc) * f_const(F32, f32(NSA_LOG2_E))
+                                                let (o_val, lse_val) = nsa_decode_cmp_pass1(k_cmp, v_cmp, tcr, tq, cmp_blk_base, end_blk, nc_t, q_pos, log2_sc, bm, bk, d)
+                                                store_view(pv_o, [kvh_idx, z], o_val)
+                                                nsa_decode_cmp_pass2(k_cmp, p_slc_dec, tq, lse_val, log2_sc, cmp_blk_base, kvh_t, qb_t, num_slc_blks_sc, tcr, bm, bk, d)
+                                              })
+                                          )
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Kernel 10: `op_nsa_decode_topk` (Device-driven Top-16 selection for single-token
+# NSA Decode using device-side `kv_len[0]`, CUDA Graph safe).
+# Grid: gx = H_kv.
+fn emit_nsa_decode_topk() -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder("op_nsa_decode_topk"), "p_slc_dec", Shared(F32), (_kb1, p_slc_dec) =>
+      with_arg(_kb1, "kv_len_buf", In(I32, Whole), (_kb2, kv_len_buf) =>
+          with_arg(_kb2, "block_indices_dec", Shared(I32), (_kb3, block_indices_dec) =>
+              with_arg(_kb3, "num_slc_blks_sc", Scalar(I32), (_kb4, num_slc_blks_sc) =>
+                  record_entry(_kb4, () => {
+                    let z = idx_const(0)
+                    let kvh_t = idx_as_tile(block_id(0))
+                    let kv_len = reshape(gather(kv_len_buf, coord(z, [1], 0, 1)), [])
+                    let qb_t = div_i(max_i(i_const(0), sub_i(kv_len, i_const(1))), i_const(NSA_SLC_BLOCK))
+                    let p_base = mul_i(kvh_t, scalar(num_slc_blks_sc))
+                    let out_base = mul_i(kvh_t, i_const(NSA_TOP_N))
+
+                    scatter(block_indices_dec, coord(idx_of(out_base), [1], 0, 1), reshape(i_const(0), [1]))
+                    let local_blk = select(gt_i(qb_t, i_const(0)), qb_t, i_const(-1))
+                    scatter(block_indices_dec, coord(idx_of(add_i(out_base, i_const(1))), [1], 0, 1), reshape(local_blk, [1]))
+
+                    let n_chunks = div_i(add_i(qb_t, i_const(63)), i_const(64))
+                    let c_off = coord(z, [64], 0, 1)
+                    let big_idx = broadcast(i_const(1000000), [64])
+                    let neg_inf = full([64], f32(-INFINITY))
+                    let false64 = broadcast(lt_i(i_const(1), i_const(0)), [64])
+
+                    for k in d_range(z, idx_const(14)) {
+                      let k_t = idx_as_tile(k)
+                      var best_v: Tile[F32] = f_const(F32, f32(-1.0e30))
+                      var best_i: Tile[I32] = i_const(-1)
+
+                      for ch in d_range(z, idx_of(n_chunks)) {
+                        let ch_t = idx_as_tile(ch)
+                        let sbs = add_i(broadcast(mul_i(ch_t, i_const(64)), [64]), c_off)
+                        let valid_sb = select(ge_i(sbs, broadcast(i_const(1), [64])), lt_i(sbs, broadcast(qb_t, [64])), false64)
+                        let safe_sb = select(valid_sb, sbs, broadcast(i_const(0), [64]))
+                        let raw_v = gather(p_slc_dec, add_i(broadcast(p_base, [64]), safe_sb))
+                        let vals = select(valid_sb, raw_v, neg_inf)
+                        let cmax = reduce_max(vals, dim = 0)
+                        let is_max = select(valid_sb, ge(vals, broadcast(cmax, [64])), false64)
+                        let cidx = reduce_min(select(is_max, sbs, big_idx), dim = 0)
+                        let take = select(gt(cmax, best_v), lt_i(cidx, i_const(1000000)), lt_i(i_const(1), i_const(0)))
+                        best_v = select(take, cmax, best_v)
+                        best_i = select(take, cidx, best_i)
+                      }
+
+                      let slot_off = add_i(out_base, add_i(i_const(2), k_t))
+                      scatter(block_indices_dec, coord(idx_of(slot_off), [1], 0, 1), reshape(best_i, [1]))
+                      let found = ge_i(best_i, i_const(0))
+                      let safe_mark = select(found, best_i, i_const(0))
+                      scatter(p_slc_dec, coord(idx_of(add_i(p_base, safe_mark)), [1], 0, 1), full([1], f32(-INFINITY)), mask = Some(reshape(found, [1])))
+                    }
+                  })
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Kernel 11: `op_nsa_decode_slc` (Single-Token NSA Decode Branch 2: Top-16
+# Sparse Block Attention, `BM = 16, BK = 64, D = 128`, CUDA Graph safe).
+# Grid: gx = H_kv.
+fn emit_nsa_decode_slc() -> TileProg = {
+  let bm = NSA_GQA_GROUP
+  let bk = NSA_SLC_BLOCK
+  let d = NSA_HEAD_DIM
+  let (prog, _e) = with_arg(kernel_builder("op_nsa_decode_slc"), "q_dec", In(BF16, Whole), (_kb1, q_dec) =>
+      with_arg(_kb1, "k_in", In(BF16, Whole), (_kb2, k_in) =>
+          with_arg(_kb2, "v_in", In(BF16, Whole), (_kb3, v_in) =>
+              with_arg(_kb3, "block_indices_dec", In(I32, Whole), (_kb4, block_indices_dec) =>
+                  with_arg(_kb4, "kv_len_buf", In(I32, Whole), (_kb5, kv_len_buf) =>
+                      with_arg(_kb5, "o_slc_dec", Shared(BF16), (_kb6, o_slc_dec) =>
+                          with_arg(_kb6, "num_slc_blks_sc", Scalar(I32), (_kb7, num_slc_blks_sc) =>
+                              with_arg(_kb7, "total_q_rows_sc", Scalar(I32), (_kb8, total_q_rows_sc) =>
+                                  with_arg(_kb8, "total_kv_rows_sc", Scalar(I32), (_kb9, total_kv_rows_sc) =>
+                                      with_arg(_kb9, "sm_scale_sc", Scalar(F32), (_kb10, sm_scale_sc) =>
+                                          record_entry(_kb10, () => {
+                                            let z = idx_const(0)
+                                            let kvh_t = idx_as_tile(block_id(0))
+                                            let kvh_idx = idx_of(kvh_t)
+                                            let kv_len = reshape(gather(kv_len_buf, coord(z, [1], 0, 1)), [])
+                                            let q_pos = max_i(i_const(0), sub_i(kv_len, i_const(1)))
+                                            let kv_blk_base = mul_i(kvh_t, scalar(num_slc_blks_sc))
+                                            let bi_base = mul_i(kvh_t, i_const(NSA_TOP_N))
+
+                                            let tqr = idx_of(assume_div_by(scalar(total_q_rows_sc), bm))
+                                            let tkvr = idx_of(assume_div_by(scalar(total_kv_rows_sc), bk))
+                                            let pv_q = partition_view(tensor_view_dyn(q_dec, z, [Dyn(tqr), Fixed(d)], [Fixed(d), Fixed(1)]), [bm, d], [0, 1], PadZero)
+                                            let pv_o = partition_view(tensor_view_dyn(o_slc_dec, z, [Dyn(tqr), Fixed(d)], [Fixed(d), Fixed(1)]), [bm, d], [0, 1], PadZero)
+                                            let pv_k = partition_view(tensor_view_dyn(k_in, z, [Dyn(tkvr), Fixed(d)], [Fixed(d), Fixed(1)]), [bk, d], [0, 1], PadZero)
+                                            let pv_v = partition_view(tensor_view_dyn(v_in, z, [Dyn(tkvr), Fixed(d)], [Fixed(d), Fixed(1)]), [bk, d], [0, 1], PadZero)
+
+                                            let tq = load_view(pv_q, [kvh_idx, z])
+                                            let q_pos_b = broadcast(q_pos, [bm, bk])
+                                            let k_off_b = coord(z, [bm, bk], 1, 1)
+                                            let false_b = broadcast(lt_i(i_const(1), i_const(0)), [bm, bk])
+                                            let log2_sc = scalar(sm_scale_sc) * f_const(F32, f32(NSA_LOG2_E))
+                                            let zero_s: Tile[F32] = full([bm, bk], f32(0.0))
+
+                                            var m: Tile[F32] = full([bm, 1], f32(-INFINITY))
+                                            var l: Tile[F32] = full([bm, 1], f32(0.0))
+                                            var acc: Tile[F32] = full([bm, d], f32(0.0))
+
+                                            for s in d_range(z, idx_const(NSA_TOP_N)) {
+                                              let sb = reshape(gather(block_indices_dec, coord(idx_of(add_i(bi_base, idx_as_tile(s))), [1], 0, 1)), [])
+                                              let sb_safe = max_i(sb, i_const(0))
+                                              let blk_idx = idx_of(add_i(kv_blk_base, sb_safe))
+                                              let scores = mma(tq, transpose(load_view(pv_k, [blk_idx, z])), zero_s) * log2_sc
+                                              let k_pos = add_i(broadcast(mul_i(sb_safe, i_const(bk)), [bm, bk]), k_off_b)
+                                              let valid = select(broadcast(ge_i(sb, i_const(0)), [bm, bk]), le_i(k_pos, q_pos_b), false_b)
+                                              let (p, alpha, m_new, l_new) = nsa_safe_softmax_step(select(valid, scores, full([bm, bk], f32(-INFINITY))), valid, m, l, bm, bk)
+                                              l = l_new
+                                              acc = mma(p.to(BF16), load_view(pv_v, [blk_idx, z]), acc * alpha)
+                                              m = m_new
+                                            }
+
+                                            store_view(pv_o, [kvh_idx, z], div(acc, max(l, full([bm, 1], f32(1.0e-12)))).to(BF16))
+                                          })
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Kernel 12: `op_nsa_decode_win` (Single-Token NSA Decode Branch 3: Sliding
+# Window Attention, `w = 512`, `BM = 16, BK = 64, D = 128`, CUDA Graph safe).
+# Grid: gx = H_kv.
+fn emit_nsa_decode_win() -> TileProg = {
+  let bm = NSA_GQA_GROUP
+  let bk = 64
+  let d = NSA_HEAD_DIM
+  let (prog, _e) = with_arg(kernel_builder("op_nsa_decode_win"), "q_dec", In(BF16, Whole), (_kb1, q_dec) =>
+      with_arg(_kb1, "k_in", In(BF16, Whole), (_kb2, k_in) =>
+          with_arg(_kb2, "v_in", In(BF16, Whole), (_kb3, v_in) =>
+              with_arg(_kb3, "kv_len_buf", In(I32, Whole), (_kb4, kv_len_buf) =>
+                  with_arg(_kb4, "o_win_dec", Shared(BF16), (_kb5, o_win_dec) =>
+                      with_arg(_kb5, "num_slc_blks_sc", Scalar(I32), (_kb6, num_slc_blks_sc) =>
+                          with_arg(_kb6, "window_sc", Scalar(I32), (_kb7, window_sc) =>
+                              with_arg(_kb7, "total_q_rows_sc", Scalar(I32), (_kb8, total_q_rows_sc) =>
+                                  with_arg(_kb8, "total_kv_rows_sc", Scalar(I32), (_kb9, total_kv_rows_sc) =>
+                                      with_arg(_kb9, "sm_scale_sc", Scalar(F32), (_kb10, sm_scale_sc) =>
+                                          record_entry(_kb10, () => {
+                                            let z = idx_const(0)
+                                            let kvh_t = idx_as_tile(block_id(0))
+                                            let kvh_idx = idx_of(kvh_t)
+                                            let kv_len = reshape(gather(kv_len_buf, coord(z, [1], 0, 1)), [])
+                                            let q_pos = max_i(i_const(0), sub_i(kv_len, i_const(1)))
+                                            let k_min = max_i(i_const(0), sub_i(kv_len, scalar(window_sc)))
+                                            let blk_start = div_i(k_min, i_const(bk))
+                                            let blk_end = add_i(div_i(q_pos, i_const(bk)), i_const(1))
+                                            let kv_blk_base = mul_i(kvh_t, scalar(num_slc_blks_sc))
+
+                                            let tqr = idx_of(assume_div_by(scalar(total_q_rows_sc), bm))
+                                            let tkvr = idx_of(assume_div_by(scalar(total_kv_rows_sc), bk))
+                                            let pv_q = partition_view(tensor_view_dyn(q_dec, z, [Dyn(tqr), Fixed(d)], [Fixed(d), Fixed(1)]), [bm, d], [0, 1], PadZero)
+                                            let pv_o = partition_view(tensor_view_dyn(o_win_dec, z, [Dyn(tqr), Fixed(d)], [Fixed(d), Fixed(1)]), [bm, d], [0, 1], PadZero)
+                                            let tq = load_view(pv_q, [kvh_idx, z])
+                                            let log2_sc = scalar(sm_scale_sc) * f_const(F32, f32(NSA_LOG2_E))
+                                            let out_tile = nsa_win_attn_loop(k_in, v_in, tkvr, tq, kv_blk_base, blk_start, blk_end, broadcast(k_min, [bm, bk]), broadcast(q_pos, [bm, bk]), log2_sc, bm, bk, d, -INFINITY, -INFINITY)
+                                            store_view(pv_o, [kvh_idx, z], out_tile)
+                                          })
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+## Build the complete 12-kernel Route B DeepSeek NSA catalog covering prefill
+## compression, coarse attention, GQA-16 block scoring, deterministic Top-16
+## selection, sparse block attention, sliding-window attention, gated combine,
+## same-layout dense FlashAttention baseline, and CUDA-Graph single-token decode.
+pub fn build_nsa_catalog(cfg: NsaConfig) -> Result[List[OpSpec], String] = {
+  validate_nsa_config(cfg)?
+  Ok([
+    OpSpec { name = "op_nsa_compress_kv", prog = emit_nsa_compress_kv() },
+    OpSpec { name = "op_nsa_cmp_attn", prog = emit_nsa_cmp_attn() },
+    OpSpec { name = "op_nsa_cmp_scores", prog = emit_nsa_cmp_scores() },
+    OpSpec { name = "op_nsa_topk_select", prog = emit_nsa_topk_select() },
+    OpSpec { name = "op_nsa_slc_sparse_attn", prog = emit_nsa_slc_sparse_attn() },
+    OpSpec { name = "op_nsa_sliding_window_attn", prog = emit_nsa_sliding_window_attn() },
+    OpSpec { name = "op_nsa_gated_combine", prog = emit_nsa_gated_combine() },
+    OpSpec { name = "op_nsa_dense_prefill", prog = emit_nsa_dense_prefill() },
+    OpSpec { name = "op_nsa_decode_cmp_and_scores", prog = emit_nsa_decode_cmp_and_scores() },
+    OpSpec { name = "op_nsa_decode_topk", prog = emit_nsa_decode_topk() },
+    OpSpec { name = "op_nsa_decode_slc", prog = emit_nsa_decode_slc() },
+    OpSpec { name = "op_nsa_decode_win", prog = emit_nsa_decode_win() },
+  ])
+}
+
+# ---- Section 3: GPU Helpers & End-to-End Pipeline Launchers ----
+
+fn nsa_launch(name: String, gx: Int, args: List[LaunchArg], gy: Int = 1) -> Result[Unit, ForeignError] !Gpu =
+  gpu.launch(name, gx, args, gy = gy)
+
+fn nsa_det_bf16(n: Int, seed: Int, scale: Float) -> Bytes = {
+  var b = bytes.buf()
+  var st = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+  var i = 0
+  while i < n {
+    st = (st * 1103515245 + 12345) & 0x7FFFFFFF
+    let f = (to_float(st % 20001) - 10000.0) / 10000.0 * scale
+    let f32b = bytes.pack_floats([f], 4)
+    b = bytes.put(b, bytes.at(f32b, 2))
+    b = bytes.put(b, bytes.at(f32b, 3))
+    i = i + 1
+  }
+  bytes.freeze(b)
+}
+
+fn nsa_const_bf16(n: Int, val: Float) -> Bytes = {
+  let f32b = bytes.pack_floats([val], 4)
+  let b0 = bytes.at(f32b, 2)
+  let b1 = bytes.at(f32b, 3)
+  var b = bytes.buf()
+  var i = 0
+  while i < n {
+    b = bytes.put(b, b0)
+    b = bytes.put(b, b1)
+    i = i + 1
+  }
+  bytes.freeze(b)
+}
+
+fn nsa_upload_tiled_bf16(buf: DeviceBuffer[BF16], n_elems: Int, slab: Bytes) -> Result[Unit, ForeignError] !io = {
+  let slab_elems = len(slab) / 2
+  var done = 0
+  while done < n_elems {
+    let take = if n_elems - done > slab_elems { slab_elems } else { n_elems - done }
+    let chunk = if take == slab_elems { slab } else { bytes.slice(slab, 0, take * 2) }
+    gpu.copy_bytes_from_host(buf, done * 2, chunk)?
+    done = done + take
+  }
+  Ok(())
+}
+
+fn nsa_upload_tiled_f32(buf: DeviceBuffer[F32], n_elems: Int, slab: Bytes) -> Result[Unit, ForeignError] !io = {
+  let slab_elems = len(slab) / 4
+  var done = 0
+  while done < n_elems {
+    let take = if n_elems - done > slab_elems { slab_elems } else { n_elems - done }
+    let chunk = if take == slab_elems { slab } else { bytes.slice(slab, 0, take * 4) }
+    gpu.copy_bytes_from_host(buf, done * 4, chunk)?
+    done = done + take
+  }
+  Ok(())
+}
+
+fn nsa_unpack_bf16(raw: Bytes) -> List[Float] = {
+  let n = len(raw) / 2
+  var out: List[Float] = []
+  var i = 0
+  while i < n {
+    out = out ++ [unpack_bf16_scalar(bytes.slice(raw, i * 2, i * 2 + 2))]
+    i = i + 1
+  }
+  out
+}
+
+fn nsa_cos_and_max(a: List[Float], b: List[Float]) -> (Float, Float, Bool) = {
+  let n = len(a)
+  var dot = 0.0
+  var na = 0.0
+  var nb = 0.0
+  var mx = 0.0
+  var fin = true
+  var i = 0
+  while i < n {
+    let x = a[i]
+    let y = b[i]
+    if x != x || y != y || math.abs(x) > 1.0e20 || math.abs(y) > 1.0e20 {
+      fin = false
+    }
+    dot = dot + x * y
+    na = na + x * x
+    nb = nb + y * y
+    let df = math.abs(x - y)
+    if df > mx { mx = df }
+    i = i + 1
+  }
+  let den = math.sqrt(na) * math.sqrt(nb)
+  let cos = if den > 0.0 { dot / den } else { 0.0 }
+  (cos, mx, fin)
+}
+
+# Launch the full 7-kernel DeepSeek NSA Prefill pipeline inside an active stream.
+fn nsa_emit_prefill_pipeline(
+  q: DeviceBuffer[BF16],
+  k_in: DeviceBuffer[BF16],
+  v_in: DeviceBuffer[BF16],
+  w_k: DeviceBuffer[F32],
+  w_v: DeviceBuffer[F32],
+  pe_k: DeviceBuffer[BF16],
+  pe_v: DeviceBuffer[BF16],
+  k_cmp: DeviceBuffer[BF16],
+  v_cmp: DeviceBuffer[BF16],
+  o_cmp: DeviceBuffer[BF16],
+  lse_cmp: DeviceBuffer[F32],
+  p_slc: DeviceBuffer[F32],
+  block_indices: DeviceBuffer[I32],
+  o_slc: DeviceBuffer[BF16],
+  o_win: DeviceBuffer[BF16],
+  gates: DeviceBuffer[F32],
+  o_out: DeviceBuffer[BF16],
+  hkv: Int,
+  seq_len: Int,
+  sm_scale: Float
+) -> Result[Unit, ForeignError] !Gpu = {
+  let nc = nsa_num_cmp(seq_len)
+  let cmp_stride = nsa_cmp_stride_rows(seq_len)
+  let nsb = seq_len / NSA_SLC_BLOCK
+  let total_q_rows = hkv * seq_len * NSA_GQA_GROUP
+  let total_kv_rows = hkv * seq_len
+  let total_cmp_rows = hkv * cmp_stride
+  let q_tiles = seq_len / 4
+
+  nsa_launch(
+    "op_nsa_compress_kv",
+    nc,
+    [buf_arg(k_in), buf_arg(v_in), buf_arg(w_k), buf_arg(w_v), buf_arg(pe_k), buf_arg(pe_v), buf_arg(k_cmp), buf_arg(v_cmp), i32_arg(seq_len), i32_arg(cmp_stride), i32_arg(total_kv_rows)],
+    gy = hkv
+  )?
+  nsa_launch(
+    "op_nsa_cmp_attn",
+    q_tiles,
+    [buf_arg(q), buf_arg(k_cmp), buf_arg(v_cmp), buf_arg(o_cmp), buf_arg(lse_cmp), i32_arg(seq_len), i32_arg(nc), i32_arg(cmp_stride), i32_arg(total_q_rows), i32_arg(total_cmp_rows), f32_arg(sm_scale)],
+    gy = hkv
+  )?
+  nsa_launch(
+    "op_nsa_cmp_scores",
+    nsb,
+    [buf_arg(q), buf_arg(k_cmp), buf_arg(lse_cmp), buf_arg(p_slc), i32_arg(seq_len), i32_arg(nsb), i32_arg(cmp_stride), i32_arg(total_q_rows), i32_arg(total_cmp_rows), f32_arg(sm_scale)],
+    gy = hkv
+  )?
+  nsa_launch(
+    "op_nsa_topk_select",
+    nsb,
+    [buf_arg(p_slc), buf_arg(block_indices), i32_arg(nsb)],
+    gy = hkv
+  )?
+  nsa_launch(
+    "op_nsa_slc_sparse_attn",
+    q_tiles,
+    [buf_arg(q), buf_arg(k_in), buf_arg(v_in), buf_arg(block_indices), buf_arg(o_slc), i32_arg(seq_len), i32_arg(nsb), i32_arg(total_q_rows), i32_arg(total_kv_rows), f32_arg(sm_scale)],
+    gy = hkv
+  )?
+  nsa_launch(
+    "op_nsa_sliding_window_attn",
+    q_tiles,
+    [buf_arg(q), buf_arg(k_in), buf_arg(v_in), buf_arg(o_win), i32_arg(seq_len), i32_arg(NSA_WINDOW), i32_arg(total_q_rows), i32_arg(total_kv_rows), f32_arg(sm_scale)],
+    gy = hkv
+  )?
+  nsa_launch(
+    "op_nsa_gated_combine",
+    seq_len,
+    [buf_arg(o_cmp), buf_arg(o_slc), buf_arg(o_win), buf_arg(gates), buf_arg(o_out), i32_arg(seq_len), i32_arg(total_q_rows)],
+    gy = hkv
+  )?
+  Ok(())
+}
+
+fn nsa_emit_dense_prefill(
+  q: DeviceBuffer[BF16],
+  k_in: DeviceBuffer[BF16],
+  v_in: DeviceBuffer[BF16],
+  o_dense: DeviceBuffer[BF16],
+  hkv: Int,
+  seq_len: Int,
+  sm_scale: Float
+) -> Result[Unit, ForeignError] !Gpu = {
+  let total_q_rows = hkv * seq_len * NSA_GQA_GROUP
+  let total_kv_rows = hkv * seq_len
+  nsa_launch(
+    "op_nsa_dense_prefill",
+    seq_len / 4,
+    [buf_arg(q), buf_arg(k_in), buf_arg(v_in), buf_arg(o_dense), i32_arg(seq_len), i32_arg(total_q_rows), i32_arg(total_kv_rows), f32_arg(sm_scale)],
+    gy = hkv
+  )
+}
+
+fn nsa_emit_decode_step(
+  q_dec: DeviceBuffer[BF16],
+  k_in: DeviceBuffer[BF16],
+  v_in: DeviceBuffer[BF16],
+  k_cmp: DeviceBuffer[BF16],
+  v_cmp: DeviceBuffer[BF16],
+  kv_len_buf: DeviceBuffer[I32],
+  o_cmp_dec: DeviceBuffer[BF16],
+  p_slc_dec: DeviceBuffer[F32],
+  bi_dec: DeviceBuffer[I32],
+  o_slc_dec: DeviceBuffer[BF16],
+  o_win_dec: DeviceBuffer[BF16],
+  gates_dec: DeviceBuffer[F32],
+  o_out_dec: DeviceBuffer[BF16],
+  hkv: Int,
+  seq_cap: Int,
+  sm_scale: Float
+) -> Result[Unit, ForeignError] !Gpu = {
+  let cmp_stride = nsa_cmp_stride_rows(seq_cap)
+  let nsb = seq_cap / NSA_SLC_BLOCK
+  let total_q_rows = hkv * NSA_GQA_GROUP
+  let total_kv_rows = hkv * seq_cap
+  let total_cmp_rows = hkv * cmp_stride
+
+  nsa_launch(
+    "op_nsa_decode_cmp_and_scores",
+    hkv,
+    [buf_arg(q_dec), buf_arg(k_cmp), buf_arg(v_cmp), buf_arg(kv_len_buf), buf_arg(o_cmp_dec), buf_arg(p_slc_dec), i32_arg(cmp_stride), i32_arg(nsb), i32_arg(total_q_rows), i32_arg(total_cmp_rows), f32_arg(sm_scale)]
+  )?
+  nsa_launch(
+    "op_nsa_decode_topk",
+    hkv,
+    [buf_arg(p_slc_dec), buf_arg(kv_len_buf), buf_arg(bi_dec), i32_arg(nsb)]
+  )?
+  nsa_launch(
+    "op_nsa_decode_slc",
+    hkv,
+    [buf_arg(q_dec), buf_arg(k_in), buf_arg(v_in), buf_arg(bi_dec), buf_arg(kv_len_buf), buf_arg(o_slc_dec), i32_arg(nsb), i32_arg(total_q_rows), i32_arg(total_kv_rows), f32_arg(sm_scale)]
+  )?
+  nsa_launch(
+    "op_nsa_decode_win",
+    hkv,
+    [buf_arg(q_dec), buf_arg(k_in), buf_arg(v_in), buf_arg(kv_len_buf), buf_arg(o_win_dec), i32_arg(nsb), i32_arg(NSA_WINDOW), i32_arg(total_q_rows), i32_arg(total_kv_rows), f32_arg(sm_scale)]
+  )?
+  nsa_launch(
+    "op_nsa_gated_combine",
+    1,
+    [buf_arg(o_cmp_dec), buf_arg(o_slc_dec), buf_arg(o_win_dec), buf_arg(gates_dec), buf_arg(o_out_dec), i32_arg(1), i32_arg(total_q_rows)],
+    gy = hkv
+  )?
+  Ok(())
+}
+
+# ---- Section 4: Part A (3-Branch CPU FP64 Parity, Strict Causality & 128K NIAH) ----
+
+fn nsa_part_a_parity_and_causality(stream: GpuStream) -> Result[(Json, Bool), ForeignError] !Gpu !io = {
+  # Verify on L = 1280 (20 selection blocks > top_n=16 so Top-14 selection is non-trivial!)
+  let hkv = 2
+  let seq_len = 1280
+  let nsb = seq_len / NSA_SLC_BLOCK
+  let cmp_stride = nsa_cmp_stride_rows(seq_len)
+  let d = NSA_HEAD_DIM
+  let sm_scale = 1.0 / math.sqrt(to_float(d))
+
+  let q_buf = gpu.alloc(BF16, hkv * seq_len * NSA_GQA_GROUP * d)?
+  let k_buf = gpu.alloc(BF16, hkv * seq_len * d)?
+  let v_buf = gpu.alloc(BF16, hkv * seq_len * d)?
+  let wk_buf = gpu.alloc(F32, NSA_CMP_BLOCK)?
+  let wv_buf = gpu.alloc(F32, NSA_CMP_BLOCK)?
+  let pek_buf = gpu.alloc(BF16, NSA_CMP_BLOCK * d)?
+  let pev_buf = gpu.alloc(BF16, NSA_CMP_BLOCK * d)?
+  let k_cmp = gpu.alloc(BF16, hkv * cmp_stride * d)?
+  let v_cmp = gpu.alloc(BF16, hkv * cmp_stride * d)?
+  let o_cmp = gpu.alloc(BF16, hkv * seq_len * NSA_GQA_GROUP * d)?
+  let lse_cmp = gpu.alloc(F32, hkv * seq_len * NSA_GQA_GROUP)?
+  let p_slc = gpu.alloc(F32, hkv * nsb * nsb)?
+  let bi_buf = gpu.alloc(I32, hkv * nsb * NSA_TOP_N)?
+  let o_slc = gpu.alloc(BF16, hkv * seq_len * NSA_GQA_GROUP * d)?
+  let o_win = gpu.alloc(BF16, hkv * seq_len * NSA_GQA_GROUP * d)?
+  let gates = gpu.alloc(F32, hkv * seq_len * NSA_GQA_GROUP * 3)?
+  let o_out = gpu.alloc(BF16, hkv * seq_len * NSA_GQA_GROUP * d)?
+
+  let q_raw = nsa_det_bf16(hkv * seq_len * NSA_GQA_GROUP * d, 17, 1.2)
+  let k_raw = nsa_det_bf16(hkv * seq_len * d, 29, 0.8)
+  let v_raw = nsa_det_bf16(hkv * seq_len * d, 43, 0.6)
+  let pek_raw = nsa_det_bf16(NSA_CMP_BLOCK * d, 53, 0.15)
+  let pev_raw = nsa_det_bf16(NSA_CMP_BLOCK * d, 61, 0.15)
+
+  var w_k_list: List[Float] = []
+  var w_v_list: List[Float] = []
+  var wi = 0
+  while wi < NSA_CMP_BLOCK {
+    w_k_list = w_k_list ++ [(1.0 + to_float(wi % 5) * 0.1) / to_float(NSA_CMP_BLOCK)]
+    w_v_list = w_v_list ++ [(1.0 + to_float((wi + 2) % 5) * 0.1) / to_float(NSA_CMP_BLOCK)]
+    wi = wi + 1
+  }
+  let g_logits = [0.6, 1.1, -0.3]
+  var g_slab: List[Float] = []
+  var gi = 0
+  while gi < 256 {
+    g_slab = g_slab ++ g_logits
+    gi = gi + 1
+  }
+
+  gpu.copy_bytes_from_host(q_buf, 0, q_raw)?
+  gpu.copy_bytes_from_host(k_buf, 0, k_raw)?
+  gpu.copy_bytes_from_host(v_buf, 0, v_raw)?
+  gpu.copy_bytes_from_host(wk_buf, 0, bytes.pack_floats(w_k_list, 4))?
+  gpu.copy_bytes_from_host(wv_buf, 0, bytes.pack_floats(w_v_list, 4))?
+  gpu.copy_bytes_from_host(pek_buf, 0, pek_raw)?
+  gpu.copy_bytes_from_host(pev_buf, 0, pev_raw)?
+  nsa_upload_tiled_f32(gates, hkv * seq_len * NSA_GQA_GROUP * 3, bytes.pack_floats(g_slab, 4))?
+
+  let r1: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () =>
+      nsa_emit_prefill_pipeline(q_buf, k_buf, v_buf, wk_buf, wv_buf, pek_buf, pev_buf, k_cmp, v_cmp, o_cmp, lse_cmp, p_slc, bi_buf, o_slc, o_win, gates, o_out, hkv, seq_len, sm_scale)
+  )
+  let _ = r1??
+  gpu.stream_sync(stream)?
+
+  # Read back KV head 0 outputs at query block `qb = 18` (token `18*64 + 27 = 1179`, head `g = 5`)
+  # so all 3 branches (`cmp`, Top-16 `slc` choosing 14 of 17 past blocks, `win` of 512) are active.
+  let qb_chk = 18
+  let qt_chk = 27
+  let g_chk = 5
+  let q_pos_chk = qb_chk * NSA_SLC_BLOCK + qt_chk
+  let tok_row_off = (q_pos_chk * NSA_GQA_GROUP + g_chk) * d * 2
+  let gpu_cmp = nsa_unpack_bf16(gpu.copy_bytes_to_host(o_cmp, tok_row_off, d * 2)?)
+  let gpu_slc = nsa_unpack_bf16(gpu.copy_bytes_to_host(o_slc, tok_row_off, d * 2)?)
+  let gpu_win = nsa_unpack_bf16(gpu.copy_bytes_to_host(o_win, tok_row_off, d * 2)?)
+  let gpu_out = nsa_unpack_bf16(gpu.copy_bytes_to_host(o_out, tok_row_off, d * 2)?)
+  let gpu_sel = bytes.unpack_ints(gpu.copy_bytes_to_host(bi_buf, qb_chk * NSA_TOP_N * 4, NSA_TOP_N * 4)?, 4, true)
+
+  # Also snapshot full prefix `[0 .. 10*64)` (`o_out`) BEFORE tampering with future KV `[10*64 .. L)`
+  let prefix_elems = (10 * NSA_SLC_BLOCK) * NSA_GQA_GROUP * d
+  let prefix_before = gpu.copy_bytes_to_host(o_out, 0, prefix_elems * 2)?
+
+  # Pure-CPU FP64 reference on KV head 0
+  let k_h0 = nsa_unpack_bf16(bytes.slice(k_raw, 0, seq_len * d * 2))
+  let v_h0 = nsa_unpack_bf16(bytes.slice(v_raw, 0, seq_len * d * 2))
+  let pek_f = nsa_unpack_bf16(pek_raw)
+  let pev_f = nsa_unpack_bf16(pev_raw)
+  let k_cmp_cpu = cpu_nsa_compress_kv(k_h0, w_k_list, pek_f, seq_len, d)
+  let v_cmp_cpu = cpu_nsa_compress_kv(v_h0, w_v_list, pev_f, seq_len, d)
+  let qb_bytes = NSA_SLC_BLOCK * NSA_GQA_GROUP * d * 2
+  let q_blk_cpu = nsa_unpack_bf16(bytes.slice(q_raw, qb_chk * qb_bytes, (qb_chk + 1) * qb_bytes))
+  let (cpu_cmp, cpu_slc, cpu_win, cpu_out, cpu_sel) = cpu_nsa_reference_token(
+    q_blk_cpu,
+    k_h0,
+    v_h0,
+    k_cmp_cpu,
+    v_cmp_cpu,
+    g_logits,
+    seq_len,
+    qb_chk,
+    qt_chk,
+    g_chk,
+    d,
+    NSA_WINDOW
+  )
+
+  let (cos_cmp, err_cmp, fin_cmp) = nsa_cos_and_max(gpu_cmp, cpu_cmp)
+  let (cos_slc, err_slc, fin_slc) = nsa_cos_and_max(gpu_slc, cpu_slc)
+  let (cos_win, err_win, fin_win) = nsa_cos_and_max(gpu_win, cpu_win)
+  let (cos_out, err_out, fin_out) = nsa_cos_and_max(gpu_out, cpu_out)
+  var sel_matches = 0
+  for gs in gpu_sel {
+    var in_cpu = false
+    for cs in cpu_sel { if gs == cs { in_cpu = true } }
+    if in_cpu { sel_matches = sel_matches + 1 }
+  }
+
+  # Strict Causality Negative Control: corrupt ALL future KV tokens `[640 .. 1280)`
+  # with large adversarial values (+9.5) and verify prefix `[0 .. 640)` is BIT-EXACT (0.0 diff).
+  let corrupt_off = 10 * NSA_SLC_BLOCK * d * 2
+  let corrupt_elems = (seq_len - 10 * NSA_SLC_BLOCK) * d
+  let corrupt_slab = nsa_const_bf16(corrupt_elems, 9.5)
+  gpu.copy_bytes_from_host(k_buf, corrupt_off, corrupt_slab)?
+  gpu.copy_bytes_from_host(v_buf, corrupt_off, corrupt_slab)?
+
+  let r2: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () =>
+      nsa_emit_prefill_pipeline(q_buf, k_buf, v_buf, wk_buf, wv_buf, pek_buf, pev_buf, k_cmp, v_cmp, o_cmp, lse_cmp, p_slc, bi_buf, o_slc, o_win, gates, o_out, hkv, seq_len, sm_scale)
+  )
+  let _ = r2??
+  gpu.stream_sync(stream)?
+  let prefix_after = gpu.copy_bytes_to_host(o_out, 0, prefix_elems * 2)?
+  let causality_exact = prefix_before == prefix_after
+
+  let _ = gpu.free(q_buf)
+  let _ = gpu.free(k_buf)
+  let _ = gpu.free(v_buf)
+  let _ = gpu.free(wk_buf)
+  let _ = gpu.free(wv_buf)
+  let _ = gpu.free(pek_buf)
+  let _ = gpu.free(pev_buf)
+  let _ = gpu.free(k_cmp)
+  let _ = gpu.free(v_cmp)
+  let _ = gpu.free(o_cmp)
+  let _ = gpu.free(lse_cmp)
+  let _ = gpu.free(p_slc)
+  let _ = gpu.free(bi_buf)
+  let _ = gpu.free(o_slc)
+  let _ = gpu.free(o_win)
+  let _ = gpu.free(gates)
+  let _ = gpu.free(o_out)
+
+  let ok =
+    fin_cmp && fin_slc && fin_win && fin_out &&
+    cos_cmp >= 0.9999 &&
+    cos_slc >= 0.9999 &&
+    cos_win >= 0.9999 &&
+    cos_out >= 0.9999 &&
+    sel_matches == NSA_TOP_N &&
+    causality_exact
+
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "pass", JBool(ok))
+  m = map.insert(m, "seq_len", JInt(seq_len))
+  m = map.insert(m, "check_qb", JInt(qb_chk))
+  m = map.insert(m, "check_q_pos", JInt(q_pos_chk))
+  m = map.insert(m, "topk_exact_matches", JInt(sel_matches))
+  m = map.insert(m, "cmp_vs_cpu_fp64_cos", JNum(cos_cmp))
+  m = map.insert(m, "cmp_vs_cpu_fp64_max_abs", JNum(err_cmp))
+  m = map.insert(m, "slc_vs_cpu_fp64_cos", JNum(cos_slc))
+  m = map.insert(m, "slc_vs_cpu_fp64_max_abs", JNum(err_slc))
+  m = map.insert(m, "win_vs_cpu_fp64_cos", JNum(cos_win))
+  m = map.insert(m, "win_vs_cpu_fp64_max_abs", JNum(err_win))
+  m = map.insert(m, "fused_vs_cpu_fp64_cos", JNum(cos_out))
+  m = map.insert(m, "fused_vs_cpu_fp64_max_abs", JNum(err_out))
+  m = map.insert(m, "future_kv_tamper_prefix_bit_exact", JBool(causality_exact))
+  Ok((JObj(m), ok))
+}
+
+# Needle-in-a-Haystack (NIAH) block recall + dense output alignment across
+# `16K`, `64K`, and `128K` at 10% / 50% / 90% depth.
+fn nsa_part_a_niah(stream: GpuStream) -> Result[(Json, Bool), ForeignError] !Gpu !io = {
+  let hkv = 2
+  let d = NSA_HEAD_DIM
+  let sm_scale = 1.0 / math.sqrt(to_float(d))
+  let lengths = [16384, 65536, 131072]
+  let depths = [10, 50, 90]
+
+  let max_l = 131072
+  let max_nsb = max_l / NSA_SLC_BLOCK
+  let max_cmp_stride = nsa_cmp_stride_rows(max_l)
+
+  let q_buf = gpu.alloc(BF16, hkv * max_l * NSA_GQA_GROUP * d)?
+  let k_buf = gpu.alloc(BF16, hkv * max_l * d)?
+  let v_buf = gpu.alloc(BF16, hkv * max_l * d)?
+  let wk_buf = gpu.alloc(F32, NSA_CMP_BLOCK)?
+  let wv_buf = gpu.alloc(F32, NSA_CMP_BLOCK)?
+  let pek_buf = gpu.alloc(BF16, NSA_CMP_BLOCK * d)?
+  let pev_buf = gpu.alloc(BF16, NSA_CMP_BLOCK * d)?
+  let k_cmp = gpu.alloc(BF16, hkv * max_cmp_stride * d)?
+  let v_cmp = gpu.alloc(BF16, hkv * max_cmp_stride * d)?
+  let o_cmp = gpu.alloc(BF16, hkv * max_l * NSA_GQA_GROUP * d)?
+  let lse_cmp = gpu.alloc(F32, hkv * max_l * NSA_GQA_GROUP)?
+  let p_slc = gpu.alloc(F32, hkv * max_nsb * max_nsb)?
+  let bi_buf = gpu.alloc(I32, hkv * max_nsb * NSA_TOP_N)?
+  let o_slc = gpu.alloc(BF16, hkv * max_l * NSA_GQA_GROUP * d)?
+  let o_win = gpu.alloc(BF16, hkv * max_l * NSA_GQA_GROUP * d)?
+  let gates = gpu.alloc(F32, hkv * max_l * NSA_GQA_GROUP * 3)?
+  let o_out = gpu.alloc(BF16, hkv * max_l * NSA_GQA_GROUP * d)?
+  let o_dense = gpu.alloc(BF16, hkv * max_l * NSA_GQA_GROUP * d)?
+
+  # Uniform average compression weights (`1/32`) and zero PE for clean semantic needle test
+  var w_unif: List[Float] = []
+  var wi = 0
+  while wi < NSA_CMP_BLOCK {
+    w_unif = w_unif ++ [1.0 / to_float(NSA_CMP_BLOCK)]
+    wi = wi + 1
+  }
+  gpu.copy_bytes_from_host(wk_buf, 0, bytes.pack_floats(w_unif, 4))?
+  gpu.copy_bytes_from_host(wv_buf, 0, bytes.pack_floats(w_unif, 4))?
+  gpu.copy_bytes_from_host(pek_buf, 0, nsa_const_bf16(NSA_CMP_BLOCK * d, 0.0))?
+  gpu.copy_bytes_from_host(pev_buf, 0, nsa_const_bf16(NSA_CMP_BLOCK * d, 0.0))?
+
+  # Gate strongly favoring `slc` (and `cmp`) for long-range needle retrieval (`g_c=0.05, g_s=0.99, g_w=0.01`)
+  var g_slab: List[Float] = []
+  var gi = 0
+  while gi < 1024 {
+    g_slab = g_slab ++ [-3.0, 6.0, -6.0]
+    gi = gi + 1
+  }
+  let g_bytes = bytes.pack_floats(g_slab, 4)
+
+  # Low-amplitude background haystack + high-correlation semantic needle vector
+  let bg_q = nsa_det_bf16(131072, 101, 0.25)
+  let bg_k = nsa_det_bf16(131072, 203, 0.25)
+  let bg_v = nsa_det_bf16(131072, 307, 0.25)
+  let needle_k_vec = nsa_det_bf16(d, 991, 2.2)
+  let needle_v_vec = nsa_det_bf16(d, 997, 1.8)
+  # Repeat needle across all 64 tokens of the needle block so coarse + fine capture it cleanly
+  var needle_k_blk_b = bytes.buf()
+  var needle_v_blk_b = bytes.buf()
+  var nt = 0
+  while nt < NSA_SLC_BLOCK {
+    needle_k_blk_b = bytes.put_bytes(needle_k_blk_b, needle_k_vec)
+    needle_v_blk_b = bytes.put_bytes(needle_v_blk_b, needle_v_vec)
+    nt = nt + 1
+  }
+  let needle_k_blk = bytes.freeze(needle_k_blk_b)
+  let needle_v_blk = bytes.freeze(needle_v_blk_b)
+
+  # Matching query block (64 tokens x 16 heads = 1,024 rows) aligned with `needle_k_vec`
+  var needle_q_blk_b = bytes.buf()
+  var nr = 0
+  while nr < NSA_SLC_BLOCK * NSA_GQA_GROUP {
+    needle_q_blk_b = bytes.put_bytes(needle_q_blk_b, needle_k_vec)
+    nr = nr + 1
+  }
+  let needle_q_blk = bytes.freeze(needle_q_blk_b)
+
+  var rows: List[Json] = []
+  var total_hits = 0
+  var total_trials = 0
+  var min_needle_cos = 1.0
+  var all_ok = true
+
+  for seq_len in lengths {
+    let nsb = seq_len / NSA_SLC_BLOCK
+    let last_qb = nsb - 1
+    nsa_upload_tiled_bf16(q_buf, hkv * seq_len * NSA_GQA_GROUP * d, bg_q)?
+    nsa_upload_tiled_f32(gates, hkv * seq_len * NSA_GQA_GROUP * 3, g_bytes)?
+    # Place matching needle query into the final query block `last_qb` of KV head 0
+    let last_q_off = last_qb * NSA_SLC_BLOCK * NSA_GQA_GROUP * d * 2
+    gpu.copy_bytes_from_host(q_buf, last_q_off, needle_q_blk)?
+
+    for dp in depths {
+      total_trials = total_trials + 1
+      let raw_sb = (nsb * dp) / 100
+      let needle_sb = if raw_sb < 2 { 2 } else if raw_sb >= last_qb - 1 { last_qb - 2 } else { raw_sb }
+
+      nsa_upload_tiled_bf16(k_buf, hkv * seq_len * d, bg_k)?
+      nsa_upload_tiled_bf16(v_buf, hkv * seq_len * d, bg_v)?
+      let needle_kv_off = needle_sb * NSA_SLC_BLOCK * d * 2
+      gpu.copy_bytes_from_host(k_buf, needle_kv_off, needle_k_blk)?
+      gpu.copy_bytes_from_host(v_buf, needle_kv_off, needle_v_blk)?
+
+      let rn: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => {
+        nsa_emit_prefill_pipeline(q_buf, k_buf, v_buf, wk_buf, wv_buf, pek_buf, pev_buf, k_cmp, v_cmp, o_cmp, lse_cmp, p_slc, bi_buf, o_slc, o_win, gates, o_out, hkv, seq_len, sm_scale)?
+        nsa_emit_dense_prefill(q_buf, k_buf, v_buf, o_dense, hkv, seq_len, sm_scale)?
+        Ok(())
+      })
+      let _ = rn??
+      gpu.stream_sync(stream)?
+
+      let sel = bytes.unpack_ints(gpu.copy_bytes_to_host(bi_buf, last_qb * NSA_TOP_N * 4, NSA_TOP_N * 4)?, 4, true)
+      var hit = false
+      for s in sel { if s == needle_sb { hit = true } }
+      if hit { total_hits = total_hits + 1 }
+
+      # Compare final token output (KV head 0, head 0) of NSA vs full Dense attention
+      let final_tok_off = ((seq_len - 1) * NSA_GQA_GROUP) * d * 2
+      let nsa_vec = nsa_unpack_bf16(gpu.copy_bytes_to_host(o_out, final_tok_off, d * 2)?)
+      let dense_vec = nsa_unpack_bf16(gpu.copy_bytes_to_host(o_dense, final_tok_off, d * 2)?)
+      let (cos_nd, _err_nd, fin_nd) = nsa_cos_and_max(nsa_vec, dense_vec)
+      if cos_nd < min_needle_cos { min_needle_cos = cos_nd }
+      if not hit || not fin_nd || cos_nd < 0.999 { all_ok = false }
+
+      var rj: Map[String, Json] = map.empty()
+      rj = map.insert(rj, "seq_len", JInt(seq_len))
+      rj = map.insert(rj, "depth_pct", JInt(dp))
+      rj = map.insert(rj, "needle_block", JInt(needle_sb))
+      rj = map.insert(rj, "recalled_in_top16", JBool(hit))
+      rj = map.insert(rj, "nsa_vs_dense_needle_cos", JNum(cos_nd))
+      rows = rows ++ [JObj(rj)]
+    }
+  }
+
+  let _ = gpu.free(q_buf)
+  let _ = gpu.free(k_buf)
+  let _ = gpu.free(v_buf)
+  let _ = gpu.free(wk_buf)
+  let _ = gpu.free(wv_buf)
+  let _ = gpu.free(pek_buf)
+  let _ = gpu.free(pev_buf)
+  let _ = gpu.free(k_cmp)
+  let _ = gpu.free(v_cmp)
+  let _ = gpu.free(o_cmp)
+  let _ = gpu.free(lse_cmp)
+  let _ = gpu.free(p_slc)
+  let _ = gpu.free(bi_buf)
+  let _ = gpu.free(o_slc)
+  let _ = gpu.free(o_win)
+  let _ = gpu.free(gates)
+  let _ = gpu.free(o_out)
+  let _ = gpu.free(o_dense)
+
+  var out: Map[String, Json] = map.empty()
+  out = map.insert(out, "pass", JBool(all_ok))
+  out = map.insert(out, "hits", JInt(total_hits))
+  out = map.insert(out, "trials", JInt(total_trials))
+  out = map.insert(out, "recall_pct", JNum(to_float(total_hits) * 100.0 / to_float(total_trials)))
+  out = map.insert(out, "min_nsa_vs_dense_cos", JNum(min_needle_cos))
+  out = map.insert(out, "cases", JArr(rows))
+  Ok((JObj(out), all_ok))
+}
+
+# ---- Section 5: Part B (4K -> 128K Dense vs NSA Prefill Sweep) ----
+
+type NsaSweepBufs = {
+  q_buf: DeviceBuffer[BF16],
+  k_buf: DeviceBuffer[BF16],
+  v_buf: DeviceBuffer[BF16],
+  wk_buf: DeviceBuffer[F32],
+  wv_buf: DeviceBuffer[F32],
+  pek_buf: DeviceBuffer[BF16],
+  pev_buf: DeviceBuffer[BF16],
+  k_cmp: DeviceBuffer[BF16],
+  v_cmp: DeviceBuffer[BF16],
+  o_cmp: DeviceBuffer[BF16],
+  lse_cmp: DeviceBuffer[F32],
+  p_slc: DeviceBuffer[F32],
+  bi_buf: DeviceBuffer[I32],
+  o_slc: DeviceBuffer[BF16],
+  o_win: DeviceBuffer[BF16],
+  gates: DeviceBuffer[F32],
+  o_out: DeviceBuffer[BF16],
+  o_dense: DeviceBuffer[BF16],
+}
+
+fn nsa_measure_stage_breakdown(
+  stream: GpuStream,
+  b: NsaSweepBufs,
+  hkv: Int,
+  seq_len: Int,
+  sm_scale: Float,
+) -> Result[Json, ForeignError] !Gpu !io = {
+  let nc = nsa_num_cmp(seq_len)
+  let cmp_stride = nsa_cmp_stride_rows(seq_len)
+  let nsb = seq_len / NSA_SLC_BLOCK
+  let total_q_rows = hkv * seq_len * NSA_GQA_GROUP
+  let total_kv_rows = hkv * seq_len
+  let total_cmp_rows = hkv * cmp_stride
+  let q_tiles = seq_len / 4
+
+  let s0 = gpu.event_create()?
+  let s1 = gpu.event_create()?
+  let s2 = gpu.event_create()?
+  let s3 = gpu.event_create()?
+  let s4 = gpu.event_create()?
+  let s5 = gpu.event_create()?
+  let s6 = gpu.event_create()?
+  let s7 = gpu.event_create()?
+  let rs: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => {
+    gpu.event_record_on(s0, stream)?
+    nsa_launch("op_nsa_compress_kv", nc, [buf_arg(b.k_buf), buf_arg(b.v_buf), buf_arg(b.wk_buf), buf_arg(b.wv_buf), buf_arg(b.pek_buf), buf_arg(b.pev_buf), buf_arg(b.k_cmp), buf_arg(b.v_cmp), i32_arg(seq_len), i32_arg(cmp_stride), i32_arg(total_kv_rows)], gy = hkv)?
+    gpu.event_record_on(s1, stream)?
+    nsa_launch("op_nsa_cmp_attn", q_tiles, [buf_arg(b.q_buf), buf_arg(b.k_cmp), buf_arg(b.v_cmp), buf_arg(b.o_cmp), buf_arg(b.lse_cmp), i32_arg(seq_len), i32_arg(nc), i32_arg(cmp_stride), i32_arg(total_q_rows), i32_arg(total_cmp_rows), f32_arg(sm_scale)], gy = hkv)?
+    gpu.event_record_on(s2, stream)?
+    nsa_launch("op_nsa_cmp_scores", nsb, [buf_arg(b.q_buf), buf_arg(b.k_cmp), buf_arg(b.lse_cmp), buf_arg(b.p_slc), i32_arg(seq_len), i32_arg(nsb), i32_arg(cmp_stride), i32_arg(total_q_rows), i32_arg(total_cmp_rows), f32_arg(sm_scale)], gy = hkv)?
+    gpu.event_record_on(s3, stream)?
+    nsa_launch("op_nsa_topk_select", nsb, [buf_arg(b.p_slc), buf_arg(b.bi_buf), i32_arg(nsb)], gy = hkv)?
+    gpu.event_record_on(s4, stream)?
+    nsa_launch("op_nsa_slc_sparse_attn", q_tiles, [buf_arg(b.q_buf), buf_arg(b.k_buf), buf_arg(b.v_buf), buf_arg(b.bi_buf), buf_arg(b.o_slc), i32_arg(seq_len), i32_arg(nsb), i32_arg(total_q_rows), i32_arg(total_kv_rows), f32_arg(sm_scale)], gy = hkv)?
+    gpu.event_record_on(s5, stream)?
+    nsa_launch("op_nsa_sliding_window_attn", q_tiles, [buf_arg(b.q_buf), buf_arg(b.k_buf), buf_arg(b.v_buf), buf_arg(b.o_win), i32_arg(seq_len), i32_arg(NSA_WINDOW), i32_arg(total_q_rows), i32_arg(total_kv_rows), f32_arg(sm_scale)], gy = hkv)?
+    gpu.event_record_on(s6, stream)?
+    nsa_launch("op_nsa_gated_combine", seq_len, [buf_arg(b.o_cmp), buf_arg(b.o_slc), buf_arg(b.o_win), buf_arg(b.gates), buf_arg(b.o_out), i32_arg(seq_len), i32_arg(total_q_rows)], gy = hkv)?
+    gpu.event_record_on(s7, stream)?
+    Ok(())
+  })
+  let _ = rs??
+  gpu.stream_sync(stream)?
+  var sm: Map[String, Json] = map.empty()
+  sm = map.insert(sm, "compress_ms", JNum(gpu.event_elapsed_ms(s0, s1)?))
+  sm = map.insert(sm, "cmp_attn_ms", JNum(gpu.event_elapsed_ms(s1, s2)?))
+  sm = map.insert(sm, "cmp_scores_ms", JNum(gpu.event_elapsed_ms(s2, s3)?))
+  sm = map.insert(sm, "topk_ms", JNum(gpu.event_elapsed_ms(s3, s4)?))
+  sm = map.insert(sm, "slc_attn_ms", JNum(gpu.event_elapsed_ms(s4, s5)?))
+  sm = map.insert(sm, "win_attn_ms", JNum(gpu.event_elapsed_ms(s5, s6)?))
+  sm = map.insert(sm, "gated_combine_ms", JNum(gpu.event_elapsed_ms(s6, s7)?))
+  let _ = gpu.event_destroy(s0)
+  let _ = gpu.event_destroy(s1)
+  let _ = gpu.event_destroy(s2)
+  let _ = gpu.event_destroy(s3)
+  let _ = gpu.event_destroy(s4)
+  let _ = gpu.event_destroy(s5)
+  let _ = gpu.event_destroy(s6)
+  let _ = gpu.event_destroy(s7)
+  Ok(JObj(sm))
+}
+
+fn nsa_part_b_sweep(stream: GpuStream) -> Result[Json, ForeignError] !Gpu !io = {
+  let hkv = 4
+  let hq = hkv * NSA_GQA_GROUP
+  let d = NSA_HEAD_DIM
+  let sm_scale = 1.0 / math.sqrt(to_float(d))
+  let max_l = 131072
+  let max_nsb = max_l / NSA_SLC_BLOCK
+  let max_cmp_stride = nsa_cmp_stride_rows(max_l)
+
+  let b = NsaSweepBufs {
+    q_buf = gpu.alloc(BF16, hkv * max_l * NSA_GQA_GROUP * d)?,
+    k_buf = gpu.alloc(BF16, hkv * max_l * d)?,
+    v_buf = gpu.alloc(BF16, hkv * max_l * d)?,
+    wk_buf = gpu.alloc(F32, NSA_CMP_BLOCK)?,
+    wv_buf = gpu.alloc(F32, NSA_CMP_BLOCK)?,
+    pek_buf = gpu.alloc(BF16, NSA_CMP_BLOCK * d)?,
+    pev_buf = gpu.alloc(BF16, NSA_CMP_BLOCK * d)?,
+    k_cmp = gpu.alloc(BF16, hkv * max_cmp_stride * d)?,
+    v_cmp = gpu.alloc(BF16, hkv * max_cmp_stride * d)?,
+    o_cmp = gpu.alloc(BF16, hkv * max_l * NSA_GQA_GROUP * d)?,
+    lse_cmp = gpu.alloc(F32, hkv * max_l * NSA_GQA_GROUP)?,
+    p_slc = gpu.alloc(F32, hkv * max_nsb * max_nsb)?,
+    bi_buf = gpu.alloc(I32, hkv * max_nsb * NSA_TOP_N)?,
+    o_slc = gpu.alloc(BF16, hkv * max_l * NSA_GQA_GROUP * d)?,
+    o_win = gpu.alloc(BF16, hkv * max_l * NSA_GQA_GROUP * d)?,
+    gates = gpu.alloc(F32, hkv * max_l * NSA_GQA_GROUP * 3)?,
+    o_out = gpu.alloc(BF16, hkv * max_l * NSA_GQA_GROUP * d)?,
+    o_dense = gpu.alloc(BF16, hkv * max_l * NSA_GQA_GROUP * d)?,
+  }
+
+  let slab_bf16 = nsa_det_bf16(262144, 701, 0.5)
+  nsa_upload_tiled_bf16(b.q_buf, hkv * max_l * NSA_GQA_GROUP * d, slab_bf16)?
+  nsa_upload_tiled_bf16(b.k_buf, hkv * max_l * d, slab_bf16)?
+  nsa_upload_tiled_bf16(b.v_buf, hkv * max_l * d, slab_bf16)?
+  var w_unif: List[Float] = []
+  var wi = 0
+  while wi < NSA_CMP_BLOCK {
+    w_unif = w_unif ++ [1.0 / to_float(NSA_CMP_BLOCK)]
+    wi = wi + 1
+  }
+  gpu.copy_bytes_from_host(b.wk_buf, 0, bytes.pack_floats(w_unif, 4))?
+  gpu.copy_bytes_from_host(b.wv_buf, 0, bytes.pack_floats(w_unif, 4))?
+  gpu.copy_bytes_from_host(b.pek_buf, 0, nsa_const_bf16(NSA_CMP_BLOCK * d, 0.0))?
+  gpu.copy_bytes_from_host(b.pev_buf, 0, nsa_const_bf16(NSA_CMP_BLOCK * d, 0.0))?
+  var g_slab: List[Float] = []
+  var gi = 0
+  while gi < 2048 {
+    g_slab = g_slab ++ [0.2, 0.8, 0.5]
+    gi = gi + 1
+  }
+  nsa_upload_tiled_f32(b.gates, hkv * max_l * NSA_GQA_GROUP * 3, bytes.pack_floats(g_slab, 4))?
+
+  let lengths = [4096, 8192, 16384, 32768, 65536, 131072]
+  var rows: List[Json] = []
+
+  for seq_len in lengths {
+    let iters = if seq_len >= 65536 { 3 } else if seq_len >= 32768 { 5 } else { 8 }
+    let rw: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => {
+      nsa_emit_dense_prefill(b.q_buf, b.k_buf, b.v_buf, b.o_dense, hkv, seq_len, sm_scale)?
+      nsa_emit_prefill_pipeline(b.q_buf, b.k_buf, b.v_buf, b.wk_buf, b.wv_buf, b.pek_buf, b.pev_buf, b.k_cmp, b.v_cmp, b.o_cmp, b.lse_cmp, b.p_slc, b.bi_buf, b.o_slc, b.o_win, b.gates, b.o_out, hkv, seq_len, sm_scale)?
+      Ok(())
+    })
+    let _ = rw??
+    gpu.stream_sync(stream)?
+
+    let e0 = gpu.event_create()?
+    let e1 = gpu.event_create()?
+    let e2 = gpu.event_create()?
+    let rt: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => {
+      gpu.event_record_on(e0, stream)?
+      var i = 0
+      while i < iters {
+        nsa_emit_dense_prefill(b.q_buf, b.k_buf, b.v_buf, b.o_dense, hkv, seq_len, sm_scale)?
+        i = i + 1
+      }
+      gpu.event_record_on(e1, stream)?
+      i = 0
+      while i < iters {
+        nsa_emit_prefill_pipeline(b.q_buf, b.k_buf, b.v_buf, b.wk_buf, b.wv_buf, b.pek_buf, b.pev_buf, b.k_cmp, b.v_cmp, b.o_cmp, b.lse_cmp, b.p_slc, b.bi_buf, b.o_slc, b.o_win, b.gates, b.o_out, hkv, seq_len, sm_scale)?
+        i = i + 1
+      }
+      gpu.event_record_on(e2, stream)?
+      Ok(())
+    })
+    let _ = rt??
+    gpu.stream_sync(stream)?
+
+    let dense_ms = gpu.event_elapsed_ms(e0, e1)? / to_float(iters)
+    let nsa_ms = gpu.event_elapsed_ms(e1, e2)? / to_float(iters)
+    let _ = gpu.event_destroy(e0)
+    let _ = gpu.event_destroy(e1)
+    let _ = gpu.event_destroy(e2)
+
+    let dense_tflops = 2.0 * to_float(hq) * to_float(seq_len) * to_float(seq_len) * to_float(d) / (dense_ms * 1.0e9)
+    let speedup = if nsa_ms > 0.0 { dense_ms / nsa_ms } else { 0.0 }
+
+    var rj: Map[String, Json] = map.empty()
+    rj = map.insert(rj, "seq_len", JInt(seq_len))
+    rj = map.insert(rj, "dense_ms", JNum(dense_ms))
+    rj = map.insert(rj, "dense_tflops", JNum(dense_tflops))
+    rj = map.insert(rj, "nsa_total_ms", JNum(nsa_ms))
+    rj = map.insert(rj, "speedup", JNum(speedup))
+    if seq_len == 65536 || seq_len == 131072 {
+      let stage_json = nsa_measure_stage_breakdown(stream, b, hkv, seq_len, sm_scale)?
+      rj = map.insert(rj, "breakdown", stage_json)
+    }
+    rows = rows ++ [JObj(rj)]
+  }
+
+  let _ = gpu.free(b.q_buf)
+  let _ = gpu.free(b.k_buf)
+  let _ = gpu.free(b.v_buf)
+  let _ = gpu.free(b.wk_buf)
+  let _ = gpu.free(b.wv_buf)
+  let _ = gpu.free(b.pek_buf)
+  let _ = gpu.free(b.pev_buf)
+  let _ = gpu.free(b.k_cmp)
+  let _ = gpu.free(b.v_cmp)
+  let _ = gpu.free(b.o_cmp)
+  let _ = gpu.free(b.lse_cmp)
+  let _ = gpu.free(b.p_slc)
+  let _ = gpu.free(b.bi_buf)
+  let _ = gpu.free(b.o_slc)
+  let _ = gpu.free(b.o_win)
+  let _ = gpu.free(b.gates)
+  let _ = gpu.free(b.o_out)
+  let _ = gpu.free(b.o_dense)
+
+  var out: Map[String, Json] = map.empty()
+  out = map.insert(out, "hq", JInt(hq))
+  out = map.insert(out, "hkv", JInt(hkv))
+  out = map.insert(out, "head_dim", JInt(d))
+  out = map.insert(out, "sweep", JArr(rows))
+  Ok(JObj(out))
+}
+
+# ---- Section 6: Part C (32-Layer 8B 64K TTFT & CUDA-Graph Single-Token Decode) ----
+
+fn nsa_part_c_32layer_and_decode(stream: GpuStream) -> Result[(Json, Bool), ForeignError] !Gpu !io = {
+  # 8B 32-layer scale (`H_q = 32, H_kv = 2, GQA = 16, D = 128`, `L = 65,536`)
+  let hkv = 2
+  let hq = hkv * NSA_GQA_GROUP
+  let num_layers = 32
+  let seq_len = 65536
+  let nsb = seq_len / NSA_SLC_BLOCK
+  let cmp_stride = nsa_cmp_stride_rows(seq_len)
+  let d = NSA_HEAD_DIM
+  let sm_scale = 1.0 / math.sqrt(to_float(d))
+
+  let q_buf = gpu.alloc(BF16, hkv * seq_len * NSA_GQA_GROUP * d)?
+  let k_buf = gpu.alloc(BF16, hkv * seq_len * d)?
+  let v_buf = gpu.alloc(BF16, hkv * seq_len * d)?
+  let wk_buf = gpu.alloc(F32, NSA_CMP_BLOCK)?
+  let wv_buf = gpu.alloc(F32, NSA_CMP_BLOCK)?
+  let pek_buf = gpu.alloc(BF16, NSA_CMP_BLOCK * d)?
+  let pev_buf = gpu.alloc(BF16, NSA_CMP_BLOCK * d)?
+  let k_cmp = gpu.alloc(BF16, hkv * cmp_stride * d)?
+  let v_cmp = gpu.alloc(BF16, hkv * cmp_stride * d)?
+  let o_cmp = gpu.alloc(BF16, hkv * seq_len * NSA_GQA_GROUP * d)?
+  let lse_cmp = gpu.alloc(F32, hkv * seq_len * NSA_GQA_GROUP)?
+  let p_slc = gpu.alloc(F32, hkv * nsb * nsb)?
+  let bi_buf = gpu.alloc(I32, hkv * nsb * NSA_TOP_N)?
+  let o_slc = gpu.alloc(BF16, hkv * seq_len * NSA_GQA_GROUP * d)?
+  let o_win = gpu.alloc(BF16, hkv * seq_len * NSA_GQA_GROUP * d)?
+  let gates = gpu.alloc(F32, hkv * seq_len * NSA_GQA_GROUP * 3)?
+  let o_out = gpu.alloc(BF16, hkv * seq_len * NSA_GQA_GROUP * d)?
+  let o_dense = gpu.alloc(BF16, hkv * seq_len * NSA_GQA_GROUP * d)?
+
+  let slab = nsa_det_bf16(262144, 809, 0.5)
+  nsa_upload_tiled_bf16(q_buf, hkv * seq_len * NSA_GQA_GROUP * d, slab)?
+  nsa_upload_tiled_bf16(k_buf, hkv * seq_len * d, slab)?
+  nsa_upload_tiled_bf16(v_buf, hkv * seq_len * d, slab)?
+  var w_unif: List[Float] = []
+  var wi = 0
+  while wi < NSA_CMP_BLOCK {
+    w_unif = w_unif ++ [1.0 / to_float(NSA_CMP_BLOCK)]
+    wi = wi + 1
+  }
+  gpu.copy_bytes_from_host(wk_buf, 0, bytes.pack_floats(w_unif, 4))?
+  gpu.copy_bytes_from_host(wv_buf, 0, bytes.pack_floats(w_unif, 4))?
+  gpu.copy_bytes_from_host(pek_buf, 0, nsa_const_bf16(NSA_CMP_BLOCK * d, 0.0))?
+  gpu.copy_bytes_from_host(pev_buf, 0, nsa_const_bf16(NSA_CMP_BLOCK * d, 0.0))?
+  var g_slab: List[Float] = []
+  var gi = 0
+  while gi < 2048 {
+    g_slab = g_slab ++ [0.2, 0.8, 0.5]
+    gi = gi + 1
+  }
+  nsa_upload_tiled_f32(gates, hkv * seq_len * NSA_GQA_GROUP * 3, bytes.pack_floats(g_slab, 4))?
+
+  # Warmup 1 layer each
+  let rw: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => {
+    nsa_emit_dense_prefill(q_buf, k_buf, v_buf, o_dense, hkv, seq_len, sm_scale)?
+    nsa_emit_prefill_pipeline(q_buf, k_buf, v_buf, wk_buf, wv_buf, pek_buf, pev_buf, k_cmp, v_cmp, o_cmp, lse_cmp, p_slc, bi_buf, o_slc, o_win, gates, o_out, hkv, seq_len, sm_scale)?
+    Ok(())
+  })
+  let _ = rw??
+  gpu.stream_sync(stream)?
+
+  # Measure actual 32-layer attention stack TTFT on GPU (Dense vs NSA)
+  let e0 = gpu.event_create()?
+  let e1 = gpu.event_create()?
+  let e2 = gpu.event_create()?
+  let r32: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => {
+    gpu.event_record_on(e0, stream)?
+    var l = 0
+    while l < num_layers {
+      nsa_emit_dense_prefill(q_buf, k_buf, v_buf, o_dense, hkv, seq_len, sm_scale)?
+      l = l + 1
+    }
+    gpu.event_record_on(e1, stream)?
+    l = 0
+    while l < num_layers {
+      nsa_emit_prefill_pipeline(q_buf, k_buf, v_buf, wk_buf, wv_buf, pek_buf, pev_buf, k_cmp, v_cmp, o_cmp, lse_cmp, p_slc, bi_buf, o_slc, o_win, gates, o_out, hkv, seq_len, sm_scale)?
+      l = l + 1
+    }
+    gpu.event_record_on(e2, stream)?
+    Ok(())
+  })
+  let _ = r32??
+  gpu.stream_sync(stream)?
+  let dense_32l_ms = gpu.event_elapsed_ms(e0, e1)?
+  let nsa_32l_ms = gpu.event_elapsed_ms(e1, e2)?
+  let ttft_speedup = if nsa_32l_ms > 0.0 { dense_32l_ms / nsa_32l_ms } else { 0.0 }
+  let _ = gpu.event_destroy(e0)
+  let _ = gpu.event_destroy(e1)
+  let _ = gpu.event_destroy(e2)
+
+  # Single-token incremental NSA Decode at 64K with zero-sync CUDA Graph vs Eager
+  let q_dec = gpu.alloc(BF16, hkv * NSA_GQA_GROUP * d)?
+  let kv_len_buf = gpu.alloc(I32, 1)?
+  let o_cmp_dec = gpu.alloc(BF16, hkv * NSA_GQA_GROUP * d)?
+  let p_slc_dec = gpu.alloc(F32, hkv * nsb)?
+  let bi_dec = gpu.alloc(I32, hkv * NSA_TOP_N)?
+  let o_slc_dec = gpu.alloc(BF16, hkv * NSA_GQA_GROUP * d)?
+  let o_win_dec = gpu.alloc(BF16, hkv * NSA_GQA_GROUP * d)?
+  let gates_dec = gpu.alloc(F32, hkv * NSA_GQA_GROUP * 3)?
+  let o_out_eager = gpu.alloc(BF16, hkv * NSA_GQA_GROUP * d)?
+  let o_out_graph = gpu.alloc(BF16, hkv * NSA_GQA_GROUP * d)?
+
+  gpu.copy_bytes_from_host(q_dec, 0, nsa_det_bf16(hkv * NSA_GQA_GROUP * d, 919, 1.0))?
+  gpu.copy_bytes_from_host(kv_len_buf, 0, bytes.pack_ints([seq_len], 4))?
+  nsa_upload_tiled_f32(gates_dec, hkv * NSA_GQA_GROUP * 3, bytes.pack_floats(g_slab, 4))?
+
+  # Warmup eager & capture full 5-kernel NSA Decode CUDA Graph
+  let rd_w: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () =>
+      nsa_emit_decode_step(q_dec, k_buf, v_buf, k_cmp, v_cmp, kv_len_buf, o_cmp_dec, p_slc_dec, bi_dec, o_slc_dec, o_win_dec, gates_dec, o_out_eager, hkv, seq_len, sm_scale)
+  )
+  let _ = rd_w??
+  gpu.stream_sync(stream)?
+
+  let g_dec = gpu.capture_graph(stream, () =>
+      nsa_emit_decode_step(q_dec, k_buf, v_buf, k_cmp, v_cmp, kv_len_buf, o_cmp_dec, p_slc_dec, bi_dec, o_slc_dec, o_win_dec, gates_dec, o_out_graph, hkv, seq_len, sm_scale)
+  )?
+
+  # Verify bit-exact parity across two dynamic `kv_len` values (`16384` and `65536`) without re-capturing
+  var max_graph_diff = 0.0
+  for dyn_len in [16384, 65536] {
+    gpu.copy_bytes_from_host(kv_len_buf, 0, bytes.pack_ints([dyn_len], 4))?
+    let rd_e: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () =>
+        nsa_emit_decode_step(q_dec, k_buf, v_buf, k_cmp, v_cmp, kv_len_buf, o_cmp_dec, p_slc_dec, bi_dec, o_slc_dec, o_win_dec, gates_dec, o_out_eager, hkv, seq_len, sm_scale)
+    )
+    let _ = rd_e??
+    gpu.stream_sync(stream)?
+    let eager_v = nsa_unpack_bf16(gpu.copy_bytes_to_host(o_out_eager, 0, hkv * NSA_GQA_GROUP * d * 2)?)
+
+    gpu.graph_launch(g_dec, stream)?
+    gpu.stream_sync(stream)?
+    let graph_v = nsa_unpack_bf16(gpu.copy_bytes_to_host(o_out_graph, 0, hkv * NSA_GQA_GROUP * d * 2)?)
+    let (_gc, ge, _gf) = nsa_cos_and_max(eager_v, graph_v)
+    if ge > max_graph_diff { max_graph_diff = ge }
+  }
+
+  # Time 32-layer single-token NSA Decode CUDA Graph at `kv_len = 65536`
+  gpu.copy_bytes_from_host(kv_len_buf, 0, bytes.pack_ints([65536], 4))?
+  let d0 = gpu.event_create()?
+  let d1 = gpu.event_create()?
+  let dec_iters = 64
+  gpu.event_record_on(d0, stream)?
+  var di = 0
+  while di < dec_iters {
+    gpu.graph_launch(g_dec, stream)?
+    di = di + 1
+  }
+  gpu.event_record_on(d1, stream)?
+  gpu.stream_sync(stream)?
+  let dec_1layer_us = gpu.event_elapsed_ms(d0, d1)? * 1000.0 / to_float(dec_iters)
+  let dec_32layer_ms = dec_1layer_us * to_float(num_layers) / 1000.0
+  let _ = gpu.event_destroy(d0)
+  let _ = gpu.event_destroy(d1)
+  let _ = gpu.graph_destroy(g_dec)
+
+  let _ = gpu.free(q_dec)
+  let _ = gpu.free(kv_len_buf)
+  let _ = gpu.free(o_cmp_dec)
+  let _ = gpu.free(p_slc_dec)
+  let _ = gpu.free(bi_dec)
+  let _ = gpu.free(o_slc_dec)
+  let _ = gpu.free(o_win_dec)
+  let _ = gpu.free(gates_dec)
+  let _ = gpu.free(o_out_eager)
+  let _ = gpu.free(o_out_graph)
+  let _ = gpu.free(q_buf)
+  let _ = gpu.free(k_buf)
+  let _ = gpu.free(v_buf)
+  let _ = gpu.free(wk_buf)
+  let _ = gpu.free(wv_buf)
+  let _ = gpu.free(pek_buf)
+  let _ = gpu.free(pev_buf)
+  let _ = gpu.free(k_cmp)
+  let _ = gpu.free(v_cmp)
+  let _ = gpu.free(o_cmp)
+  let _ = gpu.free(lse_cmp)
+  let _ = gpu.free(p_slc)
+  let _ = gpu.free(bi_buf)
+  let _ = gpu.free(o_slc)
+  let _ = gpu.free(o_win)
+  let _ = gpu.free(gates)
+  let _ = gpu.free(o_out)
+  let _ = gpu.free(o_dense)
+
+  let ok = max_graph_diff == 0.0
+  var out: Map[String, Json] = map.empty()
+  out = map.insert(out, "pass", JBool(ok))
+  out = map.insert(out, "model_scale", JStr("8B_32L_H32_KV2_D128"))
+  out = map.insert(out, "num_layers", JInt(num_layers))
+  out = map.insert(out, "hq", JInt(hq))
+  out = map.insert(out, "hkv", JInt(hkv))
+  out = map.insert(out, "seq_len", JInt(seq_len))
+  out = map.insert(out, "dense_32layer_ttft_ms", JNum(dense_32l_ms))
+  out = map.insert(out, "nsa_32layer_ttft_ms", JNum(nsa_32l_ms))
+  out = map.insert(out, "ttft_speedup", JNum(ttft_speedup))
+  out = map.insert(out, "decode_1layer_graph_us", JNum(dec_1layer_us))
+  out = map.insert(out, "decode_32layer_attn_ms", JNum(dec_32layer_ms))
+  out = map.insert(out, "decode_cuda_graph_vs_eager_max_abs", JNum(max_graph_diff))
+  Ok((JObj(out), ok))
+}
+
+fn nsa_verify_stream(stream: GpuStream) -> Result[(Json, Json, Json, Bool), ForeignError] !Gpu !io = {
+  let (pa_par, ok_par) = nsa_part_a_parity_and_causality(stream)?
+  let (pa_niah, ok_niah) = nsa_part_a_niah(stream)?
+  let pb = nsa_part_b_sweep(stream)?
+  let (pc, ok_c) = nsa_part_c_32layer_and_decode(stream)?
+  var pa: Map[String, Json] = map.empty()
+  pa = map.insert(pa, "pass", JBool(ok_par && ok_niah))
+  pa = map.insert(pa, "parity_and_causality", pa_par)
+  pa = map.insert(pa, "niah", pa_niah)
+  Ok((JObj(pa), pb, pc, ok_par && ok_niah && ok_c))
+}
+
+## End-to-end GPU verification entrypoint for `nsa-verify`:
+## - Part A: 3-branch CPU FP64 numerical parity (`cmp`, `slc`, `win`, gated
+##   fusion), strict future-KV tampering causality check (`0.0` bit-exact diff),
+##   and 16K / 64K / 128K Needle-in-a-Haystack block recall (10% / 50% / 90%).
+## - Part B: `4K -> 8K -> 16K -> 32K -> 64K -> 128K` Dense FlashAttention vs
+##   DeepSeek NSA prefill latency sweep (`H_q = 64, H_kv = 4, GQA = 16, D = 128`)
+##   with 64K & 128K per-stage breakdowns.
+## - Part C: Actual 32-layer 8B `64K` TTFT stack timing (Dense vs NSA) plus
+##   single-token 64K NSA Decode CUDA Graph vs Eager bit-exact parity (`0.0`).
+pub fn run_nsa_verify(cache_dir: String, tileiras: String) -> Result[String, String] !io = {
+  let dev = match gpu.device_info() { Ok(d) -> d, Err(e) -> return Err("gpu.device_info: " ++ e.message) }
+  let arch = gpu.arch_name(dev)
+  let sm_count = if dev.sm_count > 0 { dev.sm_count } else { 132 }
+  let specs = build_nsa_catalog(default_nsa_config())?
+  let comp = compile_catalog(specs, cache_dir ++ "/nsa", arch, tileiras)?
+
+  let res = gpu.with_gpu_device(0, comp.cubins, () => {
+    let inner = gpu.with_stream(stream => nsa_verify_stream(stream))?
+    inner
+  })
+  let (pa_j, pb_j, pc_j, all_ok) = match res {
+    Ok(v) -> v
+    Err(e) -> return Err("nsa-verify GPU run: " ++ e.kind ++ ": " ++ e.message)
+  }
+
+  var out: Map[String, Json] = map.empty()
+  out = map.insert(out, "mode", JStr("nsa-verify"))
+  out = map.insert(out, "pass", JBool(all_ok))
+  out = map.insert(out, "device_name", JStr(dev.name))
+  out = map.insert(out, "arch", JStr(arch))
+  out = map.insert(out, "sm_count", JInt(sm_count))
+  out = map.insert(out, "total_cubin_count", JInt(len(specs)))
+  out = map.insert(out, "max_local_size_bytes", JInt(comp.max_local_size_bytes))
+  out = map.insert(out, "compile_ms", JNum(comp.compile_ms))
+  out = map.insert(out, "part_a", pa_j)
+  out = map.insert(out, "part_b", pb_j)
+  out = map.insert(out, "part_c", pc_j)
+  Ok(render.render(JObj(out)))
+}
+
+# ---- Section 7: Pure-CPU Unit Tests ----
+
+test "nsa config validation rejects invalid GQA, head_dim, compression, and window geometries" {
+  let ok_cfg = default_nsa_config(hq = 64, hkv = 4)
+  assert match validate_nsa_config(ok_cfg) { Ok(_) -> true, Err(_) -> false }
+  assert match validate_nsa_config(default_nsa_config(hq = 32, hkv = 2)) { Ok(_) -> true, Err(_) -> false }
+  assert match validate_nsa_config(NsaConfig { ..ok_cfg, hq = 32, hkv = 4 }) { Err(_) -> true, Ok(_) -> false }
+  assert match validate_nsa_config(NsaConfig { ..ok_cfg, head_dim = 64 }) { Err(_) -> true, Ok(_) -> false }
+  assert match validate_nsa_config(NsaConfig { ..ok_cfg, cmp_stride = 8 }) { Err(_) -> true, Ok(_) -> false }
+  assert match validate_nsa_config(NsaConfig { ..ok_cfg, top_n = 8 }) { Err(_) -> true, Ok(_) -> false }
+  assert match validate_nsa_config(NsaConfig { ..ok_cfg, window = 100 }) { Err(_) -> true, Ok(_) -> false }
+}
+
+test "nsa compression geometry and deterministic Top-16 selection preserve sink, local, and needle blocks" {
+  assert nsa_num_cmp(16) == 0
+  assert nsa_num_cmp(32) == 1
+  assert nsa_num_cmp(512) == 31
+  assert nsa_num_cmp(131072) == 8191
+  assert nsa_cmp_stride_rows(512) == 64
+  assert nsa_cmp_stride_rows(131072) == 8192
+
+  # Block 0 only selects [0, -1, ...]
+  let s0 = cpu_nsa_topk_select([], 0)
+  assert len(s0) == 16 && s0[0] == 0 && s0[1] == -1 && s0[2] == -1
+
+  # Block 25 with planted peak scores at blocks 7 and 19 -> sink 0, local 25, then 19, 7
+  var scores: List[Float] = []
+  var i = 0
+  while i < 25 {
+    let v = if i == 19 { 9.5 } else if i == 7 { 8.2 } else { 0.1 + to_float(i) * 0.01 }
+    scores = scores ++ [v]
+    i = i + 1
+  }
+  let s25 = cpu_nsa_topk_select(scores, 25)
+  assert len(s25) == 16
+  assert s25[0] == 0 && s25[1] == 25 && s25[2] == 19 && s25[3] == 7
+}
+
+test "nsa CPU FP64 compression and attention reference satisfy strict causality" {
+  let d = 4
+  let seq_len = 64
+  var k1: List[Float] = []
+  var v1: List[Float] = []
+  var w: List[Float] = []
+  var pe: List[Float] = []
+  var i = 0
+  while i < seq_len * d {
+    k1 = k1 ++ [to_float((i % 7) - 3) * 0.25]
+    v1 = v1 ++ [to_float((i % 5) - 2) * 0.5]
+    i = i + 1
+  }
+  i = 0
+  while i < NSA_CMP_BLOCK {
+    w = w ++ [1.0 / to_float(NSA_CMP_BLOCK)]
+    var j = 0
+    while j < d {
+      pe = pe ++ [0.0]
+      j = j + 1
+    }
+    i = i + 1
+  }
+  # Corrupt tokens 32..63 and verify compressed block 0 (`[0..32)`) is bit-identical
+  var k2: List[Float] = []
+  i = 0
+  while i < seq_len * d {
+    k2 = k2 ++ [if i >= 32 * d { 99.0 } else { k1[i] }]
+    i = i + 1
+  }
+  let c1 = cpu_nsa_compress_kv(k1, w, pe, seq_len, d)
+  let c2 = cpu_nsa_compress_kv(k2, w, pe, seq_len, d)
+  assert len(c1) == 3 * d
+  var di = 0
+  while di < d {
+    assert c1[di] == c2[di]
+    di = di + 1
+  }
+}
+
+test "nsa 12-kernel Route B catalog encodes cleanly to Tile IR bytecode" {
+  let specs = match build_nsa_catalog(default_nsa_config()) { Ok(s) -> s, Err(e) -> panic(e) }
+  assert len(specs) == 12
+  for sp in specs {
+    assert len(bytecode.encode(sp.prog)) > 32
+  }
+}
