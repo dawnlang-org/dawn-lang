@@ -1,0 +1,1447 @@
+# Type-safe, zero-macro GPU kernel handle and argument marshaling layer for
+# `packages/llm_gpu`.
+#
+# Why this lives in `packages/llm_gpu/src/tileops/typed_launch.dawn` instead of
+# `packages/tileir/` or `std/gpu`:
+# 1. `scripts/tile-gpu-diff/inputs.py` hashes `packages/tileir/` and `std/gpu`
+#    into the 66-entry 3-card hardware ledger digest. Placing the typed launch
+#    facade in `packages/llm_gpu/src/tileops` closes the host-device type safety
+#    gap identified in architecture review with zero ledger drift and zero
+#    compiler or runtime changes.
+# 2. `std/gpu.launch` accepts a raw kernel name string and a type-erased
+#    `List[LaunchArg]`, which cannot reject misspelled names, swapped buffers,
+#    wrong scalar widths, or invalid CUDA block dimensions before entering the
+#    driver. Here `KernelHandle[Args]` binds the kernel name and slot schema to
+#    a concrete `derive Product` parameter record at the type level, while
+#    `bind_tile_prog` and `bind_op_spec` cross-check every derived slot against
+#    the recorded `TileProg.params: List[KParam]` before any launch is issued.
+# 3. Using Dawn's `Product`, `HNil`, `HCons`, `TypeProxy[A]`, and associated
+#    type bounds (`[Args: Product, Args.Repr: KernelArgs]`) derives slot indices,
+#    field names, pass-by-pointer vs pass-by-value kinds, dtype tags, and
+#    naturally-aligned CUDA argument-area byte offsets with zero macros and zero
+#    per-kernel boilerplate.
+# 4. `KernelHandle[Args]` is opaque so callers cannot forge an unvalidated
+#    handle. Every config invariant (positive grid and block axes, CUDA grid
+#    caps, `bx * by * bz <= 1024`, bounded shared memory, non-negative stream
+#    ID) and argument invariant (positive device handles, in-range 32-bit
+#    dimensions, non-negative strides, zero byte offset on raw `gpu.launch`)
+#    fails closed with a structured `LaunchError` before reaching any executor.
+
+use std/dtype.{Dtype, HasDtype, dtype_of, dtype_name, to_bits}
+use std/gpu
+use std/gpu.{
+  Gpu,
+  DeviceBuffer,
+  GpuStream,
+  LaunchArg,
+  Buffer,
+  Word,
+  handle_of,
+  element_bytes,
+  alloc,
+  copy_from_host,
+  copy_to_host,
+  last_out_with,
+  with_gpu_fake,
+}
+use std/int/i32.{I32}
+use std/map
+use std/narrow
+use std/narrow.{BF16, F32, F8E4M3FN, f32}
+use tileir/prog.{TileProg, KParam, ByPtr, ByValue}
+use tileops/norm.{NormSpec, PlainRmsNorm, record_norm}
+use tileops/registry.{OpSpec}
+
+# ---- CUDA launch dimension and shared memory limits ----
+
+## Maximum CUDA grid dimension along the X axis (`2^31 - 1`).
+pub const MAX_GRID_X: Int = 2147483647
+
+## Maximum CUDA grid dimension along the Y and Z axes (`65535`).
+pub const MAX_GRID_YZ: Int = 65535
+
+## Maximum CUDA thread-block dimension along the X axis (`1024`).
+pub const MAX_BLOCK_X: Int = 1024
+
+## Maximum CUDA thread-block dimension along the Y axis (`1024`).
+pub const MAX_BLOCK_Y: Int = 1024
+
+## Maximum CUDA thread-block dimension along the Z axis (`64`).
+pub const MAX_BLOCK_Z: Int = 64
+
+## Maximum total threads per CUDA thread block (`bx * by * bz <= 1024`).
+pub const MAX_BLOCK_THREADS: Int = 1024
+
+## Default maximum dynamic shared memory per block (227 KiB Hopper/Blackwell cap).
+pub const MAX_SHARED_MEM_BYTES: Int = 232448
+
+## Minimum signed 32-bit integer representable in a `DimI32` launch scalar.
+pub const I32_MIN_VAL: Int = -2147483648
+
+## Maximum signed 32-bit integer representable in a `DimI32` launch scalar.
+pub const I32_MAX_VAL: Int = 2147483647
+
+# ---- Structured launch errors ----
+
+## Category of a typed GPU kernel binding or launch validation failure.
+pub type LaunchErrorKind =
+  | EmptyKernelName
+  | InvalidGrid(gx: Int, gy: Int, gz: Int)
+  | InvalidBlock(bx: Int, by: Int, bz: Int)
+  | BlockThreadsExceeded(total: Int, max_threads: Int)
+  | InvalidSharedMem(bytes: Int, max_bytes: Int)
+  | InvalidStream(stream_id: Int)
+  | ArityMismatch(expected: Int, actual: Int)
+  | ParamTypeMismatch(slot: Int, field: String, expected: String, actual: String)
+  | InvalidArg(slot: Int, field: String, detail: String)
+  | UnsupportedOffset(slot: Int, field: String, byte_offset: Int)
+  | DriverFailure(kind: String, message: String)
+derive Show
+
+## Structured error returned when handle creation, argument marshaling,
+## launch-config validation, or backend execution fails closed.
+pub type LaunchError = {
+  kind: LaunchErrorKind,
+  kernel: String,
+  message: String,
+} derive Show
+
+## Render a `LaunchError` as a concise single-line diagnostic string.
+pub fn launch_error_text(e: LaunchError) -> String =
+  if e.kernel == "" { e.message } else { "${e.kernel}: ${e.message}" }
+
+fn make_error(kernel: String, kind: LaunchErrorKind, msg: String) -> LaunchError =
+  LaunchError { kind = kind, kernel = kernel, message = msg }
+
+fn bad_arg(slot: Int, field: String, detail: String) -> LaunchError =
+  make_error(
+    "",
+    InvalidArg(slot, field, detail),
+    "slot ${slot} (${field}): ${detail}",
+  )
+
+fn attach_kernel(kernel: String, e: LaunchError) -> LaunchError =
+  if e.kernel == "" {
+    LaunchError { kind = e.kind, kernel = kernel, message = e.message }
+  } else {
+    e
+  }
+
+fn driver_failure(kernel: String, e: ForeignError) -> LaunchError =
+  make_error(kernel, DriverFailure(e.kind, e.message), "${e.kind}: ${e.message}")
+
+# ---- Typed GPU argument wrappers ----
+
+## Typed device pointer carrying a positive buffer handle and a non-negative
+## element offset, phantom-tagged with element format `D`.
+pub type GpuPtr[D] = {
+  handle: Int,
+  elem_offset: Int,
+} derive Show
+
+## Build a `GpuPtr[D]` referencing a `DeviceBuffer[D]` with an optional element
+## offset (defaults to `0`).
+pub fn gpu_ptr[D: HasDtype](buf: DeviceBuffer[D], elem_offset: Int = 0) -> GpuPtr[D] =
+  GpuPtr { handle = handle_of(buf), elem_offset = elem_offset }
+
+## Build a `GpuPtr[D]` from a raw device handle and optional element offset.
+## Intended for pure-CPU tests and interop wrappers; handle and offset bounds
+## are still checked fail-closed during argument marshaling.
+pub fn gpu_ptr_raw[D: HasDtype](handle: Int, elem_offset: Int = 0) -> GpuPtr[D] =
+  GpuPtr { handle = handle, elem_offset = elem_offset }
+
+## Signed 32-bit dimension scalar checked to fit `[-2147483648, 2147483647]`
+## during argument marshaling and packed as a 4-byte `i32` launch word.
+pub type DimI32 = {
+  value: Int,
+} derive Show
+
+## Wrap an `Int` as a `DimI32` launch argument.
+pub fn dim_i32(v: Int) -> DimI32 = DimI32 { value = v }
+
+## Non-negative 64-bit stride scalar checked to be `>= 0` during marshaling and
+## packed as an 8-byte `i64` launch word.
+pub type StrideI64 = {
+  value: Int,
+} derive Show
+
+## Wrap an `Int` as a `StrideI64` launch argument.
+pub fn stride_i64(v: Int) -> StrideI64 = StrideI64 { value = v }
+
+## 32-bit floating-point launch scalar packed via IEEE-754 nearest-even
+## rounding into a 4-byte `f32` launch word.
+pub type ScalarF32 = {
+  value: Float,
+} derive Show
+
+## Wrap a `Float` as a `ScalarF32` launch argument.
+pub fn scalar_f32(v: Float) -> ScalarF32 = ScalarF32 { value = v }
+
+# ---- Parameter schema and layout metadata ----
+
+## Calling convention of one kernel parameter slot: device buffer pointer or
+## pass-by-value scalar word.
+pub type ParamPass =
+  | PassPtr
+  | PassValue
+derive Show
+
+## Static ABI description of one kernel parameter slot derived from a
+## `derive Product` argument record.
+pub type KernelParamSpec = {
+  slot: Int,
+  name: String,
+  pass: ParamPass,
+  dtype: String,
+  byte_size: Int,
+  byte_offset: Int,
+  alignment: Int,
+} derive Show
+
+fn pass_tag(pass: ParamPass, dtype: String) -> String = match pass {
+  PassPtr -> "ptr<${dtype}>"
+  PassValue -> "val<${dtype}>"
+}
+
+fn kparam_tag(kp: KParam) -> String = match kp {
+  ByPtr(d) -> "ptr<${d}>"
+  ByValue(d) -> "val<${d}>"
+}
+
+fn align_up(offset: Int, alignment: Int) -> Int =
+  if alignment <= 1 {
+    offset
+  } else {
+    let rem = offset % alignment
+    if rem == 0 { offset } else { offset + (alignment - rem) }
+  }
+
+fn encoded_slot_tag(arg: LaunchArg) -> String = match arg {
+  Buffer(_) -> "ptr"
+  Word(d, _) -> "val<${d}>"
+}
+
+fn spec_matches_encoded(spec: KernelParamSpec, arg: LaunchArg) -> Bool =
+  match (spec.pass, arg) {
+    (PassPtr, Buffer(_)) -> true
+    (PassValue, Word(d, _)) -> d == spec.dtype
+    _ -> false
+  }
+
+## Encoded argument slot produced by `KernelArg.encode_arg`: the `std/gpu`
+## `LaunchArg` plus any sub-buffer byte offset (`0` for scalars and base
+## buffers).
+pub type EncodedArg = {
+  launch_arg: LaunchArg,
+  byte_offset: Int,
+} derive Show
+
+# ---- Zero-macro Product-driven marshaling traits ----
+
+## Type-level schema and runtime marshaler for a single GPU kernel argument
+## field. Built-in instances cover `DeviceBuffer[D]`, `GpuPtr[D]`, `Int` (`i64`),
+## `I32` (`i32`), `Float` (`f64`), `F32` (`f32`), `DimI32` (`i32`), `StrideI64`
+## (`i64`), and `ScalarF32` (`f32`).
+pub trait KernelArg[T] {
+  ## Calling convention (`PassPtr` or `PassValue`) for `T`.
+  fn arg_pass(p: TypeProxy[T]) -> ParamPass
+
+  ## Dialect dtype tag (e.g. `"bf16"`, `"f32"`, `"i32"`, `"i64"`) for `T`.
+  fn arg_dtype(p: TypeProxy[T]) -> String
+
+  ## Natural byte size in the kernel parameter area (`4` or `8`).
+  fn arg_byte_size(p: TypeProxy[T]) -> Int
+
+  ## Natural byte alignment in the kernel parameter area (`4` or `8`).
+  fn arg_alignment(p: TypeProxy[T]) -> Int
+
+  ## Validate and marshal `value` for slot `slot` named `field`.
+  fn encode_arg(value: T, slot: Int, field: String) -> Result[EncodedArg, LaunchError]
+}
+
+impl[D: HasDtype] KernelArg[DeviceBuffer[D]] {
+  fn arg_pass(_p: TypeProxy[DeviceBuffer[D]]) -> ParamPass = PassPtr
+
+  fn arg_dtype(_p: TypeProxy[DeviceBuffer[D]]) -> String = {
+    let d: Dtype[D] = dtype_of()
+    dtype_name(d)
+  }
+
+  fn arg_byte_size(_p: TypeProxy[DeviceBuffer[D]]) -> Int = 8
+
+  fn arg_alignment(_p: TypeProxy[DeviceBuffer[D]]) -> Int = 8
+
+  fn encode_arg(value: DeviceBuffer[D], slot: Int, field: String) -> Result[EncodedArg, LaunchError] = {
+    let h = handle_of(value)
+    if h <= 0 {
+      Err(bad_arg(slot, field, "device buffer handle must be positive, got ${h}"))
+    } else {
+      Ok(EncodedArg { launch_arg = Buffer(h), byte_offset = 0 })
+    }
+  }
+}
+
+impl[D: HasDtype] KernelArg[GpuPtr[D]] {
+  fn arg_pass(_p: TypeProxy[GpuPtr[D]]) -> ParamPass = PassPtr
+
+  fn arg_dtype(_p: TypeProxy[GpuPtr[D]]) -> String = {
+    let d: Dtype[D] = dtype_of()
+    dtype_name(d)
+  }
+
+  fn arg_byte_size(_p: TypeProxy[GpuPtr[D]]) -> Int = 8
+
+  fn arg_alignment(_p: TypeProxy[GpuPtr[D]]) -> Int = 8
+
+  fn encode_arg(value: GpuPtr[D], slot: Int, field: String) -> Result[EncodedArg, LaunchError] = {
+    if value.handle <= 0 {
+      return Err(bad_arg(slot, field, "device pointer handle must be positive, got ${value.handle}"))
+    }
+    if value.elem_offset < 0 {
+      return Err(bad_arg(slot, field, "device pointer elem_offset must be >= 0, got ${value.elem_offset}"))
+    }
+    if value.elem_offset == 0 {
+      return Ok(EncodedArg { launch_arg = Buffer(value.handle), byte_offset = 0 })
+    }
+    let d: Dtype[D] = dtype_of()
+    let dt = dtype_name(d)
+    match element_bytes(dt) {
+      Some(w) ->
+        Ok(EncodedArg {
+          launch_arg = Buffer(value.handle),
+          byte_offset = value.elem_offset * w,
+        })
+      None ->
+        Err(bad_arg(slot, field, "cannot compute byte offset for non-byte-addressed dtype '${dt}'"))
+    }
+  }
+}
+
+impl KernelArg[Int] {
+  fn arg_pass(_p: TypeProxy[Int]) -> ParamPass = PassValue
+  fn arg_dtype(_p: TypeProxy[Int]) -> String = "i64"
+  fn arg_byte_size(_p: TypeProxy[Int]) -> Int = 8
+  fn arg_alignment(_p: TypeProxy[Int]) -> Int = 8
+  fn encode_arg(value: Int, _slot: Int, _field: String) -> Result[EncodedArg, LaunchError] =
+    Ok(EncodedArg { launch_arg = Word("i64", value), byte_offset = 0 })
+}
+
+impl KernelArg[I32] {
+  fn arg_pass(_p: TypeProxy[I32]) -> ParamPass = PassValue
+  fn arg_dtype(_p: TypeProxy[I32]) -> String = "i32"
+  fn arg_byte_size(_p: TypeProxy[I32]) -> Int = 4
+  fn arg_alignment(_p: TypeProxy[I32]) -> Int = 4
+  fn encode_arg(value: I32, _slot: Int, _field: String) -> Result[EncodedArg, LaunchError] =
+    Ok(EncodedArg { launch_arg = Word("i32", to_bits(value)), byte_offset = 0 })
+}
+
+impl KernelArg[Float] {
+  fn arg_pass(_p: TypeProxy[Float]) -> ParamPass = PassValue
+  fn arg_dtype(_p: TypeProxy[Float]) -> String = "f64"
+  fn arg_byte_size(_p: TypeProxy[Float]) -> Int = 8
+  fn arg_alignment(_p: TypeProxy[Float]) -> Int = 8
+  fn encode_arg(value: Float, _slot: Int, _field: String) -> Result[EncodedArg, LaunchError] =
+    Ok(EncodedArg { launch_arg = Word("f64", to_bits(value)), byte_offset = 0 })
+}
+
+impl KernelArg[F32] {
+  fn arg_pass(_p: TypeProxy[F32]) -> ParamPass = PassValue
+  fn arg_dtype(_p: TypeProxy[F32]) -> String = "f32"
+  fn arg_byte_size(_p: TypeProxy[F32]) -> Int = 4
+  fn arg_alignment(_p: TypeProxy[F32]) -> Int = 4
+  fn encode_arg(value: F32, _slot: Int, _field: String) -> Result[EncodedArg, LaunchError] =
+    Ok(EncodedArg { launch_arg = Word("f32", to_bits(value)), byte_offset = 0 })
+}
+
+impl KernelArg[DimI32] {
+  fn arg_pass(_p: TypeProxy[DimI32]) -> ParamPass = PassValue
+  fn arg_dtype(_p: TypeProxy[DimI32]) -> String = "i32"
+  fn arg_byte_size(_p: TypeProxy[DimI32]) -> Int = 4
+  fn arg_alignment(_p: TypeProxy[DimI32]) -> Int = 4
+
+  fn encode_arg(value: DimI32, slot: Int, field: String) -> Result[EncodedArg, LaunchError] =
+    if value.value < I32_MIN_VAL || value.value > I32_MAX_VAL {
+      Err(bad_arg(slot, field, "DimI32 value ${value.value} overflows signed 32-bit range"))
+    } else {
+      Ok(EncodedArg {
+        launch_arg = Word("i32", value.value & 0xFFFFFFFF),
+        byte_offset = 0,
+      })
+    }
+}
+
+impl KernelArg[StrideI64] {
+  fn arg_pass(_p: TypeProxy[StrideI64]) -> ParamPass = PassValue
+  fn arg_dtype(_p: TypeProxy[StrideI64]) -> String = "i64"
+  fn arg_byte_size(_p: TypeProxy[StrideI64]) -> Int = 8
+  fn arg_alignment(_p: TypeProxy[StrideI64]) -> Int = 8
+
+  fn encode_arg(value: StrideI64, slot: Int, field: String) -> Result[EncodedArg, LaunchError] =
+    if value.value < 0 {
+      Err(bad_arg(slot, field, "StrideI64 must be non-negative, got ${value.value}"))
+    } else {
+      Ok(EncodedArg { launch_arg = Word("i64", value.value), byte_offset = 0 })
+    }
+}
+
+impl KernelArg[ScalarF32] {
+  fn arg_pass(_p: TypeProxy[ScalarF32]) -> ParamPass = PassValue
+  fn arg_dtype(_p: TypeProxy[ScalarF32]) -> String = "f32"
+  fn arg_byte_size(_p: TypeProxy[ScalarF32]) -> Int = 4
+  fn arg_alignment(_p: TypeProxy[ScalarF32]) -> Int = 4
+
+  fn encode_arg(value: ScalarF32, _slot: Int, _field: String) -> Result[EncodedArg, LaunchError] =
+    Ok(EncodedArg {
+      launch_arg = Word("f32", to_bits(f32(value.value))),
+      byte_offset = 0,
+    })
+}
+
+## Inductive `HNil`/`HCons` trait that derives the complete slot layout and
+## marshals every field of a `derive Product` GPU argument record in declaration
+## order.
+pub trait KernelArgs[L] {
+  ## Append naturally-aligned `KernelParamSpec` entries for `L`, returning
+  ## `(specs, total_bytes, max_alignment)`.
+  fn collect_specs(
+    p: TypeProxy[L],
+    names: List[String],
+    slot: Int,
+    offset: Int,
+    max_align: Int,
+    acc: List[KernelParamSpec],
+  ) -> (List[KernelParamSpec], Int, Int)
+
+  ## Validate and marshal all field values in `value` in declaration order.
+  fn encode_args(
+    value: L,
+    names: List[String],
+    slot: Int,
+    acc: List[EncodedArg],
+  ) -> Result[List[EncodedArg], LaunchError]
+}
+
+impl KernelArgs[HNil] {
+  fn collect_specs(
+    _p: TypeProxy[HNil],
+    _names: List[String],
+    _slot: Int,
+    offset: Int,
+    max_align: Int,
+    acc: List[KernelParamSpec],
+  ) -> (List[KernelParamSpec], Int, Int) =
+    (acc, align_up(offset, max_align), max_align)
+
+  fn encode_args(
+    _value: HNil,
+    _names: List[String],
+    _slot: Int,
+    acc: List[EncodedArg],
+  ) -> Result[List[EncodedArg], LaunchError] =
+    Ok(acc)
+}
+
+impl[H: KernelArg, T: KernelArgs] KernelArgs[HCons[H, T]] {
+  fn collect_specs(
+    _p: TypeProxy[HCons[H, T]],
+    names: List[String],
+    slot: Int,
+    offset: Int,
+    max_align: Int,
+    acc: List[KernelParamSpec],
+  ) -> (List[KernelParamSpec], Int, Int) = {
+    let ph: TypeProxy[H] = TypeProxy
+    let pt: TypeProxy[T] = TypeProxy
+    let name = match get(names, slot) {
+      Some(n) -> n
+      None -> "arg_${slot}"
+    }
+    let sz = arg_byte_size(ph)
+    let al = arg_alignment(ph)
+    let aligned = align_up(offset, al)
+    let next_align = if al > max_align { al } else { max_align }
+    let spec = KernelParamSpec {
+      slot = slot,
+      name = name,
+      pass = arg_pass(ph),
+      dtype = arg_dtype(ph),
+      byte_size = sz,
+      byte_offset = aligned,
+      alignment = al,
+    }
+    collect_specs(pt, names, slot + 1, aligned + sz, next_align, acc ++ [spec])
+  }
+
+  fn encode_args(
+    value: HCons[H, T],
+    names: List[String],
+    slot: Int,
+    acc: List[EncodedArg],
+  ) -> Result[List[EncodedArg], LaunchError] = {
+    let name = match get(names, slot) {
+      Some(n) -> n
+      None -> "arg_${slot}"
+    }
+    let enc = encode_arg(value.head, slot, name)?
+    encode_args(value.tail, names, slot + 1, acc ++ [enc])
+  }
+}
+
+## Derive the naturally-aligned parameter layout `(specs, total_bytes)` for a
+## `derive Product` argument record `Args` purely from its `TypeProxy`.
+pub fn derive_param_layout[Args: Product, Args.Repr: KernelArgs](
+  proxy: TypeProxy[Args],
+) -> (List[KernelParamSpec], Int) = {
+  let names = type_field_names(proxy)
+  let pr: TypeProxy[Args.Repr] = TypeProxy
+  let (specs, total, _al) = collect_specs(pr, names, 0, 0, 1, [])
+  (specs, total)
+}
+
+# ---- Launch configuration and fail-closed validation ----
+
+## 3D CUDA grid or thread-block extent.
+pub type Dim3 = {
+  x: Int,
+  y: Int,
+  z: Int,
+} derive Show
+
+## Construct a 1D extent `(x, 1, 1)`.
+pub fn dim1(x: Int) -> Dim3 = Dim3 { x = x, y = 1, z = 1 }
+
+## Construct a 2D extent `(x, y, 1)`.
+pub fn dim2(x: Int, y: Int) -> Dim3 = Dim3 { x = x, y = y, z = 1 }
+
+## Construct a 3D extent `(x, y, z)`.
+pub fn dim3(x: Int, y: Int, z: Int) -> Dim3 = Dim3 { x = x, y = y, z = z }
+
+## Full GPU kernel launch configuration: grid dimensions, thread-block
+## dimensions, dynamic shared memory bytes, and optional logical stream ID.
+pub type LaunchConfig = {
+  grid: Dim3,
+  block: Dim3,
+  shared_mem_bytes: Int,
+  stream_id: Option[Int],
+} derive Show
+
+## Build a standard 1D `LaunchConfig` with `shared_mem_bytes = 0` and default
+## stream (`None`).
+pub fn launch_config_1d(gx: Int, bx: Int = 128) -> LaunchConfig =
+  LaunchConfig {
+    grid = dim1(gx),
+    block = dim1(bx),
+    shared_mem_bytes = 0,
+    stream_id = None,
+  }
+
+## Build a standard 2D `LaunchConfig` with `shared_mem_bytes = 0` and default
+## stream (`None`).
+pub fn launch_config_2d(gx: Int, gy: Int, bx: Int = 128, by: Int = 1) -> LaunchConfig =
+  LaunchConfig {
+    grid = dim2(gx, gy),
+    block = dim2(bx, by),
+    shared_mem_bytes = 0,
+    stream_id = None,
+  }
+
+## Return `cfg` with `shared_mem_bytes` updated to `bytes`.
+pub fn with_shared_mem(cfg: LaunchConfig, bytes: Int) -> LaunchConfig =
+  LaunchConfig {
+    grid = cfg.grid,
+    block = cfg.block,
+    shared_mem_bytes = bytes,
+    stream_id = cfg.stream_id,
+  }
+
+## Return `cfg` tagged with `stream_id = Some(sid)`.
+pub fn with_stream_id(cfg: LaunchConfig, sid: Int) -> LaunchConfig =
+  LaunchConfig {
+    grid = cfg.grid,
+    block = cfg.block,
+    shared_mem_bytes = cfg.shared_mem_bytes,
+    stream_id = Some(sid),
+  }
+
+## Validate `cfg` against CUDA grid/block caps, `bx * by * bz <= 1024`,
+## `max_shared_mem_bytes`, and non-negative stream ID.
+pub fn validate_launch_config(
+  kernel: String,
+  cfg: LaunchConfig,
+  max_shared_mem_bytes: Int = MAX_SHARED_MEM_BYTES,
+) -> Result[Unit, LaunchError] = {
+  let g = cfg.grid
+  if g.x < 1 || g.y < 1 || g.z < 1 || g.x > MAX_GRID_X || g.y > MAX_GRID_YZ || g.z > MAX_GRID_YZ {
+    return Err(make_error(
+      kernel,
+      InvalidGrid(g.x, g.y, g.z),
+      "grid (${g.x}, ${g.y}, ${g.z}) must satisfy 1 <= x <= ${MAX_GRID_X} and 1 <= y,z <= ${MAX_GRID_YZ}",
+    ))
+  }
+  let b = cfg.block
+  if b.x < 1 || b.y < 1 || b.z < 1 || b.x > MAX_BLOCK_X || b.y > MAX_BLOCK_Y || b.z > MAX_BLOCK_Z {
+    return Err(make_error(
+      kernel,
+      InvalidBlock(b.x, b.y, b.z),
+      "block (${b.x}, ${b.y}, ${b.z}) must satisfy 1 <= x,y <= ${MAX_BLOCK_X} and 1 <= z <= ${MAX_BLOCK_Z}",
+    ))
+  }
+  let threads = b.x * b.y * b.z
+  if threads > MAX_BLOCK_THREADS {
+    return Err(make_error(
+      kernel,
+      BlockThreadsExceeded(threads, MAX_BLOCK_THREADS),
+      "block (${b.x}, ${b.y}, ${b.z}) has ${threads} threads, exceeding limit ${MAX_BLOCK_THREADS}",
+    ))
+  }
+  if cfg.shared_mem_bytes < 0 || cfg.shared_mem_bytes > max_shared_mem_bytes {
+    return Err(make_error(
+      kernel,
+      InvalidSharedMem(cfg.shared_mem_bytes, max_shared_mem_bytes),
+      "shared_mem_bytes ${cfg.shared_mem_bytes} out of range [0, ${max_shared_mem_bytes}]",
+    ))
+  }
+  match cfg.stream_id {
+    Some(sid) ->
+      if sid < 0 {
+        return Err(make_error(
+          kernel,
+          InvalidStream(sid),
+          "stream_id must be non-negative, got ${sid}",
+        ))
+      }
+    None -> ()
+  }
+  Ok(())
+}
+
+# ---- Strongly typed opaque KernelHandle[Args] ----
+
+type KernelHandleRepr = {
+  name: String,
+  params: List[KernelParamSpec],
+  layout_bytes: Int,
+  max_shared_mem_bytes: Int,
+}
+
+## Phantom-typed handle to a validated GPU kernel whose launch arguments must
+## match `Args`. Opaque by construction so no caller can construct an unchecked
+## handle with an empty name or mismatched slot schema.
+pub opaque type KernelHandle[Args] = KernelHandleRepr
+
+fn unwrap_handle[Args](h: KernelHandle[Args]) -> KernelHandleRepr = {
+  let r: KernelHandleRepr = h
+  r
+}
+
+## Registered kernel symbol name carried by `h`.
+pub fn handle_name[Args](h: KernelHandle[Args]) -> String = unwrap_handle(h).name
+
+## Ordered slot ABI specifications derived for `h`.
+pub fn handle_params[Args](h: KernelHandle[Args]) -> List[KernelParamSpec] = unwrap_handle(h).params
+
+## Total naturally-aligned byte size of `Args` in the kernel parameter area.
+pub fn handle_layout_bytes[Args](h: KernelHandle[Args]) -> Int = unwrap_handle(h).layout_bytes
+
+## Number of parameter slots expected by `h`.
+pub fn handle_arity[Args](h: KernelHandle[Args]) -> Int = len(unwrap_handle(h).params)
+
+## Maximum dynamic shared memory permitted for launches through `h`.
+pub fn handle_max_shared_mem[Args](h: KernelHandle[Args]) -> Int =
+  unwrap_handle(h).max_shared_mem_bytes
+
+## Human-readable signature summary of `h`, e.g.
+## `"rmsnorm(x: ptr<bf16>, gamma: ptr<bf16>, out: ptr<bf16>, eps: val<f32>)"`.
+pub fn handle_signature[Args](h: KernelHandle[Args]) -> String = {
+  let r = unwrap_handle(h)
+  var parts = ""
+  var idx = 0
+  for sp in r.params {
+    if idx > 0 { parts = parts ++ ", " }
+    parts = parts ++ "${sp.name}: ${pass_tag(sp.pass, sp.dtype)}"
+    idx = idx + 1
+  }
+  "${r.name}(${parts})"
+}
+
+fn validate_kernel_name(name: String) -> Result[Unit, LaunchError] =
+  if name == "" {
+    Err(make_error("", EmptyKernelName, "kernel name must not be empty"))
+  } else {
+    Ok(())
+  }
+
+fn validate_handle_shmem(kernel: String, cap: Int) -> Result[Unit, LaunchError] =
+  if cap < 0 || cap > MAX_SHARED_MEM_BYTES {
+    Err(make_error(
+      kernel,
+      InvalidSharedMem(cap, MAX_SHARED_MEM_BYTES),
+      "handle max_shared_mem_bytes ${cap} out of range [0, ${MAX_SHARED_MEM_BYTES}]",
+    ))
+  } else {
+    Ok(())
+  }
+
+fn verify_specs_against_kparams(
+  kernel: String,
+  specs: List[KernelParamSpec],
+  expected: List[KParam],
+) -> Result[Unit, LaunchError] = {
+  if len(specs) != len(expected) {
+    return Err(make_error(
+      kernel,
+      ArityMismatch(len(expected), len(specs)),
+      "kernel expects ${len(expected)} parameter(s), but Args provides ${len(specs)}",
+    ))
+  }
+  var idx = 0
+  while idx < len(specs) {
+    let sp = specs[idx]
+    let kp = expected[idx]
+    let exp_tag = kparam_tag(kp)
+    let act_tag = pass_tag(sp.pass, sp.dtype)
+    if exp_tag != act_tag {
+      return Err(make_error(
+        kernel,
+        ParamTypeMismatch(idx, sp.name, exp_tag, act_tag),
+        "slot ${idx} (${sp.name}): kernel expects ${exp_tag}, got ${act_tag}",
+      ))
+    }
+    idx = idx + 1
+  }
+  Ok(())
+}
+
+## Construct a validated `KernelHandle[Args]` for `name` using an explicit
+## `TypeProxy[Args]`. Fails closed if `name` is empty or `max_shared_mem_bytes`
+## exceeds the architectural cap.
+pub fn bind_kernel_with[Args: Product, Args.Repr: KernelArgs](
+  name: String,
+  proxy: TypeProxy[Args],
+  max_shared_mem_bytes: Int = MAX_SHARED_MEM_BYTES,
+) -> Result[KernelHandle[Args], LaunchError] = {
+  validate_kernel_name(name)?
+  validate_handle_shmem(name, max_shared_mem_bytes)?
+  let (specs, layout_bytes) = derive_param_layout(proxy)
+  let h: KernelHandle[Args] = KernelHandleRepr {
+    name = name,
+    params = specs,
+    layout_bytes = layout_bytes,
+    max_shared_mem_bytes = max_shared_mem_bytes,
+  }
+  Ok(h)
+}
+
+## Construct a validated `KernelHandle[Args]` for `name`, inferring `Args` from
+## the expected return type.
+pub fn bind_kernel[Args: Product, Args.Repr: KernelArgs](
+  name: String,
+  max_shared_mem_bytes: Int = MAX_SHARED_MEM_BYTES,
+) -> Result[KernelHandle[Args], LaunchError] = {
+  let proxy: TypeProxy[Args] = TypeProxy
+  bind_kernel_with(name, proxy, max_shared_mem_bytes = max_shared_mem_bytes)
+}
+
+## Construct a validated `KernelHandle[Args]` and verify every derived slot
+## against an explicit `List[KParam]` contract.
+pub fn bind_with_expected[Args: Product, Args.Repr: KernelArgs](
+  name: String,
+  expected: List[KParam],
+  proxy: TypeProxy[Args],
+  max_shared_mem_bytes: Int = MAX_SHARED_MEM_BYTES,
+) -> Result[KernelHandle[Args], LaunchError] = {
+  validate_kernel_name(name)?
+  validate_handle_shmem(name, max_shared_mem_bytes)?
+  let (specs, layout_bytes) = derive_param_layout(proxy)
+  verify_specs_against_kparams(name, specs, expected)?
+  let h: KernelHandle[Args] = KernelHandleRepr {
+    name = name,
+    params = specs,
+    layout_bytes = layout_bytes,
+    max_shared_mem_bytes = max_shared_mem_bytes,
+  }
+  Ok(h)
+}
+
+## Bind a `KernelHandle[Args]` directly to a recorded `TileProg`, failing closed
+## on empty kernel name, slot arity mismatch, pointer-vs-value mismatch, or
+## element dtype mismatch.
+pub fn bind_tile_prog[Args: Product, Args.Repr: KernelArgs](
+  prog: TileProg,
+  proxy: TypeProxy[Args],
+  max_shared_mem_bytes: Int = MAX_SHARED_MEM_BYTES,
+) -> Result[KernelHandle[Args], LaunchError] =
+  bind_with_expected(prog.name, prog.params, proxy, max_shared_mem_bytes = max_shared_mem_bytes)
+
+## Bind a `KernelHandle[Args]` directly to a `tileops/registry.OpSpec`, also
+## rejecting an `OpSpec` whose catalog `spec.name` disagrees with
+## `spec.prog.name`.
+pub fn bind_op_spec[Args: Product, Args.Repr: KernelArgs](
+  spec: OpSpec,
+  proxy: TypeProxy[Args],
+  max_shared_mem_bytes: Int = MAX_SHARED_MEM_BYTES,
+) -> Result[KernelHandle[Args], LaunchError] = {
+  validate_kernel_name(spec.name)?
+  if spec.name != spec.prog.name {
+    return Err(make_error(
+      spec.name,
+      InvalidArg(0, "name", "OpSpec.name '${spec.name}' disagrees with TileProg.name '${spec.prog.name}'"),
+      "OpSpec.name '${spec.name}' disagrees with TileProg.name '${spec.prog.name}'",
+    ))
+  }
+  bind_tile_prog(spec.prog, proxy, max_shared_mem_bytes = max_shared_mem_bytes)
+}
+
+# ---- Verified launch packet and typed execution ----
+
+## Fully validated, ready-to-dispatch GPU kernel launch packet produced by
+## `prepare_typed_launch`.
+pub type TypedLaunchPacket = {
+  kernel: String,
+  config: LaunchConfig,
+  specs: List[KernelParamSpec],
+  args: List[LaunchArg],
+  byte_offsets: List[Int],
+  layout_bytes: Int,
+} derive Show
+
+fn verify_encoded_packet(
+  kernel: String,
+  specs: List[KernelParamSpec],
+  encoded: List[EncodedArg],
+) -> Result[(List[LaunchArg], List[Int]), LaunchError] = {
+  if len(encoded) != len(specs) {
+    return Err(make_error(
+      kernel,
+      ArityMismatch(len(specs), len(encoded)),
+      "marshaled ${len(encoded)} argument(s), expected ${len(specs)}",
+    ))
+  }
+  var raw_args: List[LaunchArg] = []
+  var offsets: List[Int] = []
+  var idx = 0
+  while idx < len(specs) {
+    let sp = specs[idx]
+    let enc = encoded[idx]
+    if not spec_matches_encoded(sp, enc.launch_arg) {
+      return Err(make_error(
+        kernel,
+        ParamTypeMismatch(
+          idx,
+          sp.name,
+          pass_tag(sp.pass, sp.dtype),
+          encoded_slot_tag(enc.launch_arg),
+        ),
+        "slot ${idx} (${sp.name}): marshaled tag ${encoded_slot_tag(enc.launch_arg)} disagrees with ${pass_tag(sp.pass, sp.dtype)}",
+      ))
+    }
+    raw_args = raw_args ++ [enc.launch_arg]
+    offsets = offsets ++ [enc.byte_offset]
+    idx = idx + 1
+  }
+  Ok((raw_args, offsets))
+}
+
+fn check_zero_offsets(pkt: TypedLaunchPacket) -> Result[Unit, LaunchError] = {
+  var idx = 0
+  while idx < len(pkt.byte_offsets) {
+    let off = pkt.byte_offsets[idx]
+    if off != 0 {
+      let field = if idx < len(pkt.specs) { pkt.specs[idx].name } else { "arg_${idx}" }
+      return Err(make_error(
+        pkt.kernel,
+        UnsupportedOffset(idx, field, off),
+        "slot ${idx} (${field}): non-zero byte_offset ${off} cannot be lowered to raw std/gpu.launch without pointer offsetting",
+      ))
+    }
+    idx = idx + 1
+  }
+  Ok(())
+}
+
+## Validate `cfg` and marshal `args` against `handle`, returning a
+## `TypedLaunchPacket` ready for `std/gpu` or a custom mock executor.
+pub fn prepare_typed_launch[Args: Product, Args.Repr: KernelArgs](
+  handle: KernelHandle[Args],
+  cfg: LaunchConfig,
+  args: Args,
+) -> Result[TypedLaunchPacket, LaunchError] = {
+  let r = unwrap_handle(handle)
+  validate_launch_config(r.name, cfg, max_shared_mem_bytes = r.max_shared_mem_bytes)?
+  let p: TypeProxy[Args] = TypeProxy
+  let names = type_field_names(p)
+  let encoded = match encode_args(to_product(args), names, 0, []) {
+    Ok(v) -> v
+    Err(e) -> return Err(attach_kernel(r.name, e))
+  }
+  let (raw_args, offsets) = verify_encoded_packet(r.name, r.params, encoded)?
+  Ok(TypedLaunchPacket {
+    kernel = r.name,
+    config = cfg,
+    specs = r.params,
+    args = raw_args,
+    byte_offsets = offsets,
+    layout_bytes = r.layout_bytes,
+  })
+}
+
+## Validate and marshal `(handle, cfg, args)` and forward the verified
+## `TypedLaunchPacket` to `exec`. If validation fails, `exec` is never invoked.
+pub fn launch_typed_with[Args: Product, Args.Repr: KernelArgs, T, !e](
+  handle: KernelHandle[Args],
+  cfg: LaunchConfig,
+  args: Args,
+  exec: fn(TypedLaunchPacket) -> Result[T, LaunchError] !e,
+) -> Result[T, LaunchError] !e = {
+  let pkt = prepare_typed_launch(handle, cfg, args)?
+  exec(pkt)
+}
+
+## Validate, marshal, and launch `handle` through `std/gpu.launch`. Refuses
+## non-zero sub-buffer byte offsets fail-closed instead of silently dropping
+## them at the `std/gpu` boundary.
+pub fn launch_typed[Args: Product, Args.Repr: KernelArgs](
+  handle: KernelHandle[Args],
+  cfg: LaunchConfig,
+  args: Args,
+) -> Result[Unit, LaunchError] !Gpu = {
+  let pkt = prepare_typed_launch(handle, cfg, args)?
+  check_zero_offsets(pkt)?
+  match gpu.launch(
+    pkt.kernel,
+    pkt.config.grid.x,
+    pkt.args,
+    gy = pkt.config.grid.y,
+    gz = pkt.config.grid.z,
+  ) {
+    Ok(_) -> Ok(())
+    Err(e) -> Err(driver_failure(pkt.kernel, e))
+  }
+}
+
+## Validate, marshal, and launch `handle` on an explicit non-blocking CUDA
+## `stream` via `std/gpu.with_active_stream`. Validation runs before touching
+## stream state.
+pub fn launch_typed_on_stream[Args: Product, Args.Repr: KernelArgs](
+  handle: KernelHandle[Args],
+  cfg: LaunchConfig,
+  stream: GpuStream,
+  args: Args,
+) -> Result[Unit, LaunchError] !io !Gpu = {
+  let pkt = prepare_typed_launch(handle, cfg, args)?
+  check_zero_offsets(pkt)?
+  match gpu.with_active_stream(stream, () =>
+      gpu.launch(
+        pkt.kernel,
+        pkt.config.grid.x,
+        pkt.args,
+        gy = pkt.config.grid.y,
+        gz = pkt.config.grid.z,
+      )
+  ) {
+    Err(e) -> Err(driver_failure(pkt.kernel, e))
+    Ok(Err(e)) -> Err(driver_failure(pkt.kernel, e))
+    Ok(Ok(_)) -> Ok(())
+  }
+}
+
+# ---- Pure CPU inline tests (positive + fail-closed negative controls) ----
+
+type GemmBf16Args = {
+  a: GpuPtr[BF16],
+  b: GpuPtr[BF16],
+  c: GpuPtr[BF16],
+  m: DimI32,
+  n: DimI32,
+  k: DimI32,
+  lda: StrideI64,
+  ldb: StrideI64,
+  ldc: StrideI64,
+  alpha: ScalarF32,
+} derive Product
+
+type FlashAttnArgs = {
+  q: GpuPtr[BF16],
+  k: GpuPtr[BF16],
+  v: GpuPtr[BF16],
+  o: GpuPtr[BF16],
+  seq_len: I32,
+  head_dim: I32,
+  num_heads: I32,
+  num_kv_heads: I32,
+  sm_scale: F32,
+  causal: I32,
+} derive Product
+
+type RmsNormBufArgs = {
+  x: DeviceBuffer[BF16],
+  gamma: DeviceBuffer[BF16],
+  out: DeviceBuffer[BF16],
+  eps: F32,
+} derive Product
+
+type BadDtypeRmsNormArgs = {
+  x: DeviceBuffer[BF16],
+  gamma: DeviceBuffer[F32],
+  out: DeviceBuffer[BF16],
+  eps: F32,
+} derive Product
+
+type BadArityRmsNormArgs = {
+  x: DeviceBuffer[BF16],
+  gamma: DeviceBuffer[BF16],
+  out: DeviceBuffer[BF16],
+} derive Product
+
+type BadPassRmsNormArgs = {
+  x: DeviceBuffer[BF16],
+  gamma: DeviceBuffer[BF16],
+  out: DeviceBuffer[BF16],
+  eps: DeviceBuffer[F32],
+} derive Product
+
+type Fp8ScaleArgs = {
+  w_fp8: GpuPtr[F8E4M3FN],
+  scale: GpuPtr[F32],
+  out: GpuPtr[BF16],
+  numel: Int,
+  alpha: Float,
+} derive Product
+
+test "typed_launch derives aligned ABI layout for 10-field GEMM and FlashAttn Product structs" {
+  let pg: TypeProxy[GemmBf16Args] = TypeProxy
+  let h_gemm = match bind_kernel_with("gemm_bf16_tn", pg) {
+    Ok(h) -> h
+    Err(e) -> panic(launch_error_text(e))
+  }
+  assert handle_name(h_gemm) == "gemm_bf16_tn"
+  assert handle_arity(h_gemm) == 10
+  # Offsets: a=0(8), b=8(8), c=16(8), m=24(4), n=28(4), k=32(4),
+  # pad 4 -> lda=40(8), ldb=48(8), ldc=56(8), alpha=64(4), tail align 8 -> 72
+  assert handle_layout_bytes(h_gemm) == 72
+  let gs = handle_params(h_gemm)
+  assert gs[0].name == "a" && gs[0].dtype == "bf16" && gs[0].byte_offset == 0
+  assert gs[3].name == "m" && gs[3].dtype == "i32" && gs[3].byte_offset == 24
+  assert gs[5].name == "k" && gs[5].dtype == "i32" && gs[5].byte_offset == 32
+  assert gs[6].name == "lda" && gs[6].dtype == "i64" && gs[6].byte_offset == 40
+  assert gs[9].name == "alpha" && gs[9].dtype == "f32" && gs[9].byte_offset == 64
+
+  let pf: TypeProxy[FlashAttnArgs] = TypeProxy
+  let h_fa = match bind_kernel_with("flash_attn_gqa", pf) {
+    Ok(h) -> h
+    Err(e) -> panic(launch_error_text(e))
+  }
+  assert handle_arity(h_fa) == 10
+  # 4 ptrs (32 bytes) + 6 x 4-byte scalars (24 bytes) = 56 bytes (aligned to 8)
+  assert handle_layout_bytes(h_fa) == 56
+  assert handle_signature(h_fa) ==
+    "flash_attn_gqa(q: ptr<bf16>, k: ptr<bf16>, v: ptr<bf16>, o: ptr<bf16>, seq_len: val<i32>, head_dim: val<i32>, num_heads: val<i32>, num_kv_heads: val<i32>, sm_scale: val<f32>, causal: val<i32>)"
+}
+
+test "typed_launch binds real tileops/norm OpSpec and rejects dtype, arity, and pass mismatches" {
+  let op = match record_norm(NormSpec {
+    name = "rmsnorm_qwen",
+    kind = PlainRmsNorm,
+    hidden = 128,
+    max_seq = 64,
+    gamma_plus_one = false,
+    gemma_bf16_norm = false,
+  }) {
+    Ok(o) -> o
+    Err(e) -> panic(e)
+  }
+
+  let p_ok: TypeProxy[RmsNormBufArgs] = TypeProxy
+  let h = match bind_op_spec(op, p_ok) {
+    Ok(v) -> v
+    Err(e) -> panic(launch_error_text(e))
+  }
+  assert handle_name(h) == "rmsnorm_qwen"
+  assert handle_arity(h) == 4
+  assert handle_layout_bytes(h) == 32
+
+  # Wrong buffer dtype at slot 1 (f32 instead of bf16)
+  let p_bad_dt: TypeProxy[BadDtypeRmsNormArgs] = TypeProxy
+  match bind_op_spec(op, p_bad_dt) {
+    Err(e) -> match e.kind {
+      ParamTypeMismatch(slot, field, exp, act) -> {
+        assert slot == 1
+        assert field == "gamma"
+        assert exp == "ptr<bf16>"
+        assert act == "ptr<f32>"
+      }
+      _ -> panic("expected ParamTypeMismatch, got " ++ show(e.kind))
+    }
+    Ok(_) -> panic("must reject buffer dtype mismatch")
+  }
+
+  # Wrong arity (3 vs 4)
+  let p_bad_ar: TypeProxy[BadArityRmsNormArgs] = TypeProxy
+  match bind_op_spec(op, p_bad_ar) {
+    Err(e) -> match e.kind {
+      ArityMismatch(exp, act) -> {
+        assert exp == 4
+        assert act == 3
+      }
+      _ -> panic("expected ArityMismatch, got " ++ show(e.kind))
+    }
+    Ok(_) -> panic("must reject arity mismatch")
+  }
+
+  # Wrong pass convention at slot 3 (ptr<f32> instead of val<f32>)
+  let p_bad_pass: TypeProxy[BadPassRmsNormArgs] = TypeProxy
+  match bind_op_spec(op, p_bad_pass) {
+    Err(e) -> match e.kind {
+      ParamTypeMismatch(slot, field, exp, act) -> {
+        assert slot == 3
+        assert field == "eps"
+        assert exp == "val<f32>"
+        assert act == "ptr<f32>"
+      }
+      _ -> panic("expected ParamTypeMismatch, got " ++ show(e.kind))
+    }
+    Ok(_) -> panic("must reject ptr-vs-val mismatch")
+  }
+
+  # Mismatched OpSpec.name vs TileProg.name
+  let bad_op = OpSpec { name = "wrong_alias", prog = op.prog }
+  match bind_op_spec(bad_op, p_ok) {
+    Err(e) -> match e.kind {
+      InvalidArg(_, _, _) -> ()
+      _ -> panic("expected InvalidArg for OpSpec name mismatch, got " ++ show(e.kind))
+    }
+    Ok(_) -> panic("must reject OpSpec.name != TileProg.name")
+  }
+}
+
+test "typed_launch fails closed on empty name, invalid grid, block, threads, shmem, and stream" {
+  let pg: TypeProxy[GemmBf16Args] = TypeProxy
+  match bind_kernel_with("", pg) {
+    Err(e) -> match e.kind {
+      EmptyKernelName -> ()
+      _ -> panic("expected EmptyKernelName, got " ++ show(e.kind))
+    }
+    Ok(_) -> panic("must reject empty kernel name")
+  }
+
+  let h = match bind_kernel_with("gemm_chk", pg, max_shared_mem_bytes = 49152) {
+    Ok(v) -> v
+    Err(e) -> panic(launch_error_text(e))
+  }
+  let valid_args = GemmBf16Args {
+    a = gpu_ptr_raw(1),
+    b = gpu_ptr_raw(2),
+    c = gpu_ptr_raw(3),
+    m = dim_i32(64),
+    n = dim_i32(64),
+    k = dim_i32(128),
+    lda = stride_i64(128),
+    ldb = stride_i64(128),
+    ldc = stride_i64(64),
+    alpha = scalar_f32(1.0),
+  }
+
+  # A mock executor that panics if ever invoked on a rejected launch.
+  let mock_exec: fn(TypedLaunchPacket) -> Result[Int, LaunchError] = _pkt =>
+    panic("mock executor must not be called on a rejected launch")
+
+  # Non-positive grid
+  match launch_typed_with(h, launch_config_1d(0, bx = 128), valid_args, mock_exec) {
+    Err(e) -> match e.kind {
+      InvalidGrid(0, 1, 1) -> ()
+      _ -> panic("expected InvalidGrid, got " ++ show(e.kind))
+    }
+    Ok(_) -> panic("must reject grid.x == 0")
+  }
+
+  # Grid Y exceeding 65535
+  match launch_typed_with(h, launch_config_2d(1, 65536, bx = 64, by = 1), valid_args, mock_exec) {
+    Err(e) -> match e.kind {
+      InvalidGrid(1, 65536, 1) -> ()
+      _ -> panic("expected InvalidGrid for gy > 65535, got " ++ show(e.kind))
+    }
+    Ok(_) -> panic("must reject gy > 65535")
+  }
+
+  # Non-positive block
+  match launch_typed_with(h, launch_config_1d(4, bx = 0), valid_args, mock_exec) {
+    Err(e) -> match e.kind {
+      InvalidBlock(0, 1, 1) -> ()
+      _ -> panic("expected InvalidBlock, got " ++ show(e.kind))
+    }
+    Ok(_) -> panic("must reject block.x == 0")
+  }
+
+  # Block threads > 1024 (32 * 16 * 4 = 2048)
+  let big_blk = LaunchConfig {
+    grid = dim1(4),
+    block = dim3(32, 16, 4),
+    shared_mem_bytes = 0,
+    stream_id = None,
+  }
+  match launch_typed_with(h, big_blk, valid_args, mock_exec) {
+    Err(e) -> match e.kind {
+      BlockThreadsExceeded(2048, 1024) -> ()
+      _ -> panic("expected BlockThreadsExceeded, got " ++ show(e.kind))
+    }
+    Ok(_) -> panic("must reject block threads > 1024")
+  }
+
+  # Negative shared memory
+  let neg_smem = with_shared_mem(launch_config_1d(4, bx = 128), -16)
+  match launch_typed_with(h, neg_smem, valid_args, mock_exec) {
+    Err(e) -> match e.kind {
+      InvalidSharedMem(-16, 49152) -> ()
+      _ -> panic("expected InvalidSharedMem for negative bytes, got " ++ show(e.kind))
+    }
+    Ok(_) -> panic("must reject negative shared memory")
+  }
+
+  # Shared memory exceeding handle cap (49152)
+  let over_smem = with_shared_mem(launch_config_1d(4, bx = 128), 65536)
+  match launch_typed_with(h, over_smem, valid_args, mock_exec) {
+    Err(e) -> match e.kind {
+      InvalidSharedMem(65536, 49152) -> ()
+      _ -> panic("expected InvalidSharedMem for cap overflow, got " ++ show(e.kind))
+    }
+    Ok(_) -> panic("must reject shared memory > handle cap")
+  }
+
+  # Negative stream ID
+  let bad_stream = with_stream_id(launch_config_1d(4, bx = 128), -1)
+  match launch_typed_with(h, bad_stream, valid_args, mock_exec) {
+    Err(e) -> match e.kind {
+      InvalidStream(-1) -> ()
+      _ -> panic("expected InvalidStream, got " ++ show(e.kind))
+    }
+    Ok(_) -> panic("must reject negative stream_id")
+  }
+}
+
+test "typed_launch rejects invalid handles, negative offsets, out-of-range DimI32, and negative StrideI64" {
+  let pg: TypeProxy[GemmBf16Args] = TypeProxy
+  let h = match bind_kernel_with("gemm_args_chk", pg) {
+    Ok(v) -> v
+    Err(e) -> panic(launch_error_text(e))
+  }
+  let cfg = launch_config_2d(4, 2, bx = 128, by = 1)
+
+  # Handle <= 0
+  let bad_ptr = GemmBf16Args {
+    a = gpu_ptr_raw(0),
+    b = gpu_ptr_raw(2),
+    c = gpu_ptr_raw(3),
+    m = dim_i32(64),
+    n = dim_i32(64),
+    k = dim_i32(64),
+    lda = stride_i64(64),
+    ldb = stride_i64(64),
+    ldc = stride_i64(64),
+    alpha = scalar_f32(1.0),
+  }
+  match prepare_typed_launch(h, cfg, bad_ptr) {
+    Err(e) -> match e.kind {
+      InvalidArg(0, "a", _) -> ()
+      _ -> panic("expected InvalidArg at slot 0, got " ++ show(e.kind))
+    }
+    Ok(_) -> panic("must reject zero device handle")
+  }
+
+  # Negative elem_offset
+  let bad_off = GemmBf16Args {
+    a = gpu_ptr_raw(1),
+    b = gpu_ptr_raw(2, elem_offset = -4),
+    c = gpu_ptr_raw(3),
+    m = dim_i32(64),
+    n = dim_i32(64),
+    k = dim_i32(64),
+    lda = stride_i64(64),
+    ldb = stride_i64(64),
+    ldc = stride_i64(64),
+    alpha = scalar_f32(1.0),
+  }
+  match prepare_typed_launch(h, cfg, bad_off) {
+    Err(e) -> match e.kind {
+      InvalidArg(1, "b", _) -> ()
+      _ -> panic("expected InvalidArg at slot 1, got " ++ show(e.kind))
+    }
+    Ok(_) -> panic("must reject negative elem_offset")
+  }
+
+  # Out-of-range DimI32
+  let bad_dim = GemmBf16Args {
+    a = gpu_ptr_raw(1),
+    b = gpu_ptr_raw(2),
+    c = gpu_ptr_raw(3),
+    m = dim_i32(3000000000),
+    n = dim_i32(64),
+    k = dim_i32(64),
+    lda = stride_i64(64),
+    ldb = stride_i64(64),
+    ldc = stride_i64(64),
+    alpha = scalar_f32(1.0),
+  }
+  match prepare_typed_launch(h, cfg, bad_dim) {
+    Err(e) -> match e.kind {
+      InvalidArg(3, "m", _) -> ()
+      _ -> panic("expected InvalidArg at slot 3, got " ++ show(e.kind))
+    }
+    Ok(_) -> panic("must reject DimI32 overflow")
+  }
+
+  # Negative StrideI64
+  let bad_stride = GemmBf16Args {
+    a = gpu_ptr_raw(1),
+    b = gpu_ptr_raw(2),
+    c = gpu_ptr_raw(3),
+    m = dim_i32(64),
+    n = dim_i32(64),
+    k = dim_i32(64),
+    lda = stride_i64(-8),
+    ldb = stride_i64(64),
+    ldc = stride_i64(64),
+    alpha = scalar_f32(1.0),
+  }
+  match prepare_typed_launch(h, cfg, bad_stride) {
+    Err(e) -> match e.kind {
+      InvalidArg(6, "lda", _) -> ()
+      _ -> panic("expected InvalidArg at slot 6, got " ++ show(e.kind))
+    }
+    Ok(_) -> panic("must reject negative StrideI64")
+  }
+}
+
+test "typed_launch mock executor round-trips FP8/F32/BF16 pointers, offsets, and 64-bit scalars" {
+  let pf: TypeProxy[Fp8ScaleArgs] = TypeProxy
+  let h = match bind_with_expected(
+    "fp8_dequant_scale",
+    [ByPtr("f8E4M3FN"), ByPtr("f32"), ByPtr("bf16"), ByValue("i64"), ByValue("f64")],
+    pf,
+  ) {
+    Ok(v) -> v
+    Err(e) -> panic(launch_error_text(e))
+  }
+  let cfg = with_stream_id(with_shared_mem(launch_config_2d(16, 4, bx = 256, by = 1), 16384), 3)
+  let args = Fp8ScaleArgs {
+    w_fp8 = gpu_ptr_raw(11, elem_offset = 256),
+    scale = gpu_ptr_raw(12, elem_offset = 16),
+    out = gpu_ptr_raw(13, elem_offset = 0),
+    numel = 65536,
+    alpha = 0.125,
+  }
+  let summary = match launch_typed_with(h, cfg, args, pkt => {
+    assert pkt.kernel == "fp8_dequant_scale"
+    assert pkt.config.grid.x == 16 && pkt.config.grid.y == 4 && pkt.config.grid.z == 1
+    assert pkt.config.block.x == 256
+    assert pkt.config.shared_mem_bytes == 16384
+    assert pkt.config.stream_id == Some(3)
+    assert pkt.layout_bytes == 40
+    assert len(pkt.args) == 5
+    # f8E4M3FN = 1 byte/elem -> 256; f32 = 4 bytes/elem -> 64; bf16 = 0
+    assert pkt.byte_offsets == [256, 64, 0, 0, 0]
+    match pkt.args[0] {
+      Buffer(11) -> ()
+      _ -> panic("unexpected slot 0")
+    }
+    match pkt.args[3] {
+      Word("i64", 65536) -> ()
+      _ -> panic("unexpected slot 3")
+    }
+    match pkt.args[4] {
+      Word("f64", bits) -> { assert bits == to_bits(0.125) }
+      _ -> panic("unexpected slot 4")
+    }
+    Ok("${pkt.kernel}:${len(pkt.args)}:${pkt.layout_bytes}")
+  }) {
+    Ok(s) -> s
+    Err(e) -> panic(launch_error_text(e))
+  }
+  assert summary == "fp8_dequant_scale:5:40"
+}
+
+test "typed_launch executes end-to-end on std/gpu.with_gpu_fake and refuses non-zero offsets" {
+  let op = match record_norm(NormSpec {
+    name = "rmsnorm_fake_e2e",
+    kind = PlainRmsNorm,
+    hidden = 128,
+    max_seq = 8,
+    gamma_plus_one = false,
+    gemma_bf16_norm = false,
+  }) {
+    Ok(o) -> o
+    Err(e) -> panic(e)
+  }
+  let p_rms: TypeProxy[RmsNormBufArgs] = TypeProxy
+  let h_rms = match bind_op_spec(op, p_rms) {
+    Ok(v) -> v
+    Err(e) -> panic(launch_error_text(e))
+  }
+
+  # Fake kernel computes x[i] * gamma[i] + eps into out[i] to prove all 4 slots arrived intact.
+  let fake_fn = last_out_with((_dts, ins, scalars) => {
+    let x = ins[0]
+    let g = ins[1]
+    let eps = scalars[0]
+    var out: List[Float] = []
+    var i = 0
+    while i < len(x) {
+      out = out ++ [x[i] * g[i] + eps]
+      i = i + 1
+    }
+    out
+  })
+  let kernels = map.insert(map.empty(), "rmsnorm_fake_e2e", (3, fake_fn))
+
+  let result: Result[Unit, LaunchError] = with_gpu_fake(kernels, () => {
+    let bx = match alloc(BF16, 4) {
+      Ok(b) -> b
+      Err(e) -> panic(e.message)
+    }
+    let bg = match alloc(BF16, 4) {
+      Ok(b) -> b
+      Err(e) -> panic(e.message)
+    }
+    let bo = match alloc(BF16, 4) {
+      Ok(b) -> b
+      Err(e) -> panic(e.message)
+    }
+    let _ = copy_from_host(bx, [narrow.bf16(2.0), narrow.bf16(4.0), narrow.bf16(6.0), narrow.bf16(8.0)])
+    let _ = copy_from_host(bg, [narrow.bf16(1.5), narrow.bf16(0.5), narrow.bf16(0.25), narrow.bf16(1.0)])
+    let args = RmsNormBufArgs { x = bx, gamma = bg, out = bo, eps = f32(0.5) }
+    match launch_typed(h_rms, launch_config_1d(1, bx = 128), args) {
+      Ok(_) -> ()
+      Err(e) -> panic(launch_error_text(e))
+    }
+    let out_vals = match copy_to_host(bo) {
+      Ok(v) -> v
+      Err(e) -> panic(e.message)
+    }
+    assert out_vals == [narrow.bf16(3.5), narrow.bf16(2.5), narrow.bf16(2.0), narrow.bf16(8.5)]
+
+    # Fail-closed check: non-zero GpuPtr offset cannot be silently dropped on std/gpu.launch
+    let p_fp8: TypeProxy[Fp8ScaleArgs] = TypeProxy
+    let h_fp8 = match bind_kernel_with("rmsnorm_fake_e2e", p_fp8) {
+      Ok(v) -> v
+      Err(e) -> panic(launch_error_text(e))
+    }
+    let shifted = Fp8ScaleArgs {
+      w_fp8 = gpu_ptr_raw(1, elem_offset = 16),
+      scale = gpu_ptr_raw(2),
+      out = gpu_ptr_raw(3),
+      numel = 16,
+      alpha = 1.0,
+    }
+    match launch_typed(h_fp8, launch_config_1d(1, bx = 64), shifted) {
+      Err(e) -> match e.kind {
+        UnsupportedOffset(0, "w_fp8", 16) -> ()
+        _ -> panic("expected UnsupportedOffset, got " ++ show(e.kind))
+      }
+      Ok(_) -> panic("must refuse non-zero byte_offset on std/gpu.launch")
+    }
+    Ok(())
+  })
+  match result {
+    Ok(_) -> ()
+    Err(_) -> panic("unexpected failure")
+  }
+}
