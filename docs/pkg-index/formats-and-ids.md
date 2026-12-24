@@ -1,0 +1,7 @@
+# 数据格式与标识符基础包设计文档索引
+
+> 状态：current（纯 Dawn 数据格式与标识符基础包（url、uuid、csv、yaml、xml、ini、msgpack、protobuf）设计文档分片索引。）
+
+| 文档 | 状态 | 说明 |
+|---|---|---|
+| [pkg-url-design.md](../pkg-url-design.md) | current | 纯 Dawn 零外部依赖 RFC 3986 URI/URL 解析、规范化、相对引用解析与查询参数包 `packages/url`（`url/url`）：支持严格 IPv4/IPv6（RFC 5952 压缩与内嵌 IPv4）主机校验、端口边界与默认端口规范化、完整 RFC 3986 §5.4 全部 42 组官方向量及空路径合并、严格 UTF-8 百分号编解码与 `application/x-www-form-urlencoded` 查询参数增删改查，Native/JVM/ASan 全绿。 |
