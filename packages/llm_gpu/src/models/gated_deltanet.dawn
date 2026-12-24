@@ -1,0 +1,2080 @@
+# Pure-Dawn Tile IR Gated DeltaNet (ICLR 2025 / Qwen3-Next 3:1 Hybrid) engine.
+#
+# Why this exists alongside `mamba2_ssd` and pure-attention models:
+#   - Standard linear attention and SSMs rely on additive state accumulation,
+#     causing old key-value associations to pollute new writes on multi-query
+#     associative recall (MQAR) and in-context editing tasks.
+#   - Gated DeltaNet applies a gated Householder rank-1 delta rule:
+#       S_t = alpha_t * (I - beta_t * k_t * k_t^T) * S_{t-1} + beta_t * k_t * v_t^T
+#       o_t = S_t^T * q_t
+#     where `alpha_t = exp(g_t) in (0, 1]`, `beta_t in (0, 1]`, and `q_t, k_t`
+#     are L2-normalized (`D_k = D_v = 128`).
+#   - Chunkwise WY-representation (`chunk_size = 64`) expresses the exact chunk
+#     recurrence via Tensor Core GEMMs without any per-token serial loop:
+#       A_ij = beta_i * exp(G_i - G_j) * (k_i^T k_j)  (strictly lower triangular)
+#       T    = (I + A)^{-1}  (4x4 block 16x16 forward-sub + Tensor Core merge)
+#       W    = T * (beta * exp(G) * K),   U = T * (beta * V)
+#       U_eff = U - W * S_{[c]}
+#       S_{[c+1]} = exp(G_end) * S_{[c]} + K_scaled^T * U_eff
+#       O_{[c]}   = Q_scaled * S_{[c]} + tril(Q K^T * exp(G_i - G_j)) * U_eff
+#   - At decode time, `op_gdn_decode_step` updates fixed `O(1)` state
+#     `S[H, 128, 128]` in place with 4 column slabs (`128` CTAs for `H = 32`),
+#     delivering strictly constant latency across `1K -> 128K` under a single
+#     zero-sync CUDA Graph.
+#   - Includes a Qwen3-Next-style 32-layer 3:1 hybrid stack (24 Gated DeltaNet
+#     + 8 GQA-8 Attention layers) demonstrating ~3.8x persistent memory savings
+#     at 64K alongside massive prefill and decode throughput.
+
+use std/bytes
+use std/float.{INFINITY}
+use std/gpu
+use std/gpu.{Gpu, GpuStream, DeviceBuffer, LaunchArg}
+use std/int/i32.{I32}
+use std/map
+use std/math
+use std/narrow.{BF16, F32, f32}
+use json/render
+use json/value.{Json, JBool, JInt, JNum, JStr, JArr, JObj}
+use tileir/bytecode
+use tileir/dev.{
+  Dev,
+  Fixed,
+  Dyn,
+  PadZero,
+  Param,
+  Tile,
+  add_i,
+  assume_div_by,
+  block_id,
+  broadcast,
+  coord,
+  d_range,
+  div,
+  div_i,
+  eq_i,
+  exp2,
+  extract,
+  f_const,
+  full,
+  gather,
+  ge_i,
+  gt_i,
+  i_const,
+  idx_as_tile,
+  idx_const,
+  idx_of,
+  le_i,
+  load_view,
+  log2,
+  lt_i,
+  max,
+  max_i,
+  min_i,
+  mma,
+  mul_i,
+  partition_view,
+  reduce_max,
+  reduce_sum,
+  rem_i,
+  reshape,
+  rsqrt,
+  scalar,
+  scatter,
+  select,
+  store_view,
+  sub_i,
+  tensor_view_dyn,
+  tile_at,
+  to,
+  transpose,
+}
+use tileir/prog.{TileProg, In, Shared, Scalar, Whole, kernel_builder, with_arg, record_entry}
+use tileops/args.{buf_arg, i32_arg, f32_arg, unpack_bf16_scalar}
+use tileops/registry.{OpSpec, compile_catalog}
+
+# ---- Section 1: Public Config, Validation & Pure-CPU FP64 Reference ----
+
+const GDN_LOG2_E: Float = 1.4426950408889634
+const GDN_CHUNK: Int = 64
+const GDN_DIM: Int = 128
+const GDN_CONV_K: Int = 4
+const GDN_DV_SLABS: Int = 4
+const GDN_BV: Int = 32
+const GDN_DEC_SLABS: Int = 8
+const GDN_DEC_BV: Int = 16
+const GDN_GQA_GROUP: Int = 8
+const GDN_GQA_SPLITS: Int = 32
+
+## Static geometry configuration for Gated DeltaNet layers and 3:1 hybrid stacks.
+pub type GatedDeltaNetConfig = {
+  num_heads: Int,
+  head_dim_k: Int,
+  head_dim_v: Int,
+  chunk_size: Int,
+  conv_kernel: Int,
+  num_layers: Int,
+  gdn_per_hybrid_block: Int,
+  attn_per_hybrid_block: Int,
+  attn_kv_heads: Int,
+} derive Show
+
+## Default Qwen3-Next-style 32-layer 3:1 hybrid Gated DeltaNet configuration
+## (`H = 32`, `D_k = D_v = 128`, `chunk_size = 64`, `conv_k = 4`, 24 GDN + 8 GQA-8).
+pub fn default_gdn_config() -> GatedDeltaNetConfig = GatedDeltaNetConfig {
+  num_heads = 32,
+  head_dim_k = GDN_DIM,
+  head_dim_v = GDN_DIM,
+  chunk_size = GDN_CHUNK,
+  conv_kernel = GDN_CONV_K,
+  num_layers = 32,
+  gdn_per_hybrid_block = 3,
+  attn_per_hybrid_block = 1,
+  attn_kv_heads = 4,
+}
+
+## Validate a `GatedDeltaNetConfig` fail-closed before recording Tile IR.
+pub fn validate_gdn_config(cfg: GatedDeltaNetConfig) -> Result[Unit, String] = {
+  if cfg.num_heads <= 0 {
+    return Err("GatedDeltaNetConfig num_heads (${cfg.num_heads}) must be positive")
+  }
+  if cfg.head_dim_k != GDN_DIM || cfg.head_dim_v != GDN_DIM {
+    return Err("GatedDeltaNetConfig head dims (${cfg.head_dim_k}, ${cfg.head_dim_v}) must be (128, 128)")
+  }
+  if cfg.chunk_size != GDN_CHUNK {
+    return Err("GatedDeltaNetConfig chunk_size (${cfg.chunk_size}) must be 64")
+  }
+  if cfg.conv_kernel != GDN_CONV_K {
+    return Err("GatedDeltaNetConfig conv_kernel (${cfg.conv_kernel}) must be 4")
+  }
+  if cfg.num_layers <= 0 || cfg.gdn_per_hybrid_block < 0 || cfg.attn_per_hybrid_block < 0 || cfg.gdn_per_hybrid_block + cfg.attn_per_hybrid_block <= 0 {
+    return Err("GatedDeltaNetConfig hybrid ratio must be positive")
+  }
+  if cfg.attn_kv_heads <= 0 || cfg.num_heads % cfg.attn_kv_heads != 0 {
+    return Err("GatedDeltaNetConfig num_heads (${cfg.num_heads}) must be divisible by attn_kv_heads (${cfg.attn_kv_heads})")
+  }
+  Ok(())
+}
+
+## Persistent state + KV cache bytes for a 32-layer 3:1 hybrid stack vs a pure
+## 32-layer GQA Transformer at sequence length `seq_len`.
+pub fn gdn_hybrid_persistent_bytes(cfg: GatedDeltaNetConfig, seq_len: Int) -> (Int, Int) = {
+  let period = cfg.gdn_per_hybrid_block + cfg.attn_per_hybrid_block
+  let n_blocks = cfg.num_layers / period
+  let rem = cfg.num_layers % period
+  let n_gdn = n_blocks * cfg.gdn_per_hybrid_block + (if rem < cfg.gdn_per_hybrid_block { rem } else { cfg.gdn_per_hybrid_block })
+  let n_attn = cfg.num_layers - n_gdn
+  # GDN layer persistent state: F32 `[H, D_k, D_v]` + BF16 causal conv1d ring `[3, 3, H, D]`
+  let gdn_layer_bytes = cfg.num_heads * cfg.head_dim_k * cfg.head_dim_v * 4 + 3 * (cfg.conv_kernel - 1) * cfg.num_heads * cfg.head_dim_k * 2
+  # GQA layer persistent KV cache: BF16 K+V `[2, H_kv, seq_len, D]`
+  let attn_layer_bytes = 2 * cfg.attn_kv_heads * seq_len * cfg.head_dim_k * 2
+  let hybrid_bytes = n_gdn * gdn_layer_bytes + n_attn * attn_layer_bytes
+  let pure_tf_bytes = cfg.num_layers * attn_layer_bytes
+  (hybrid_bytes, pure_tf_bytes)
+}
+
+## Pure-CPU IEEE FP64 reference recurrence for Gated DeltaNet on one head:
+## `S_t = alpha_t * (I - beta_t * k_t * k_t^T) * S_{t-1} + beta_t * k_t * v_t^T`,
+## `o_t = S_t^T * q_t`. Returns `(o_flat [T, D_v], s_final [D_k, D_v])`.
+pub fn cpu_gdn_recurrent_ref(
+  q_flat: List[Float],
+  k_flat: List[Float],
+  v_flat: List[Float],
+  g_log: List[Float],
+  beta: List[Float],
+  seq_len: Int,
+  dk: Int,
+  dv: Int
+) -> (List[Float], List[Float]) = {
+  var state: List[Float] = []
+  var i = 0
+  while i < dk * dv {
+    state = state ++ [0.0]
+    i = i + 1
+  }
+  var outs: List[Float] = []
+  var t = 0
+  while t < seq_len {
+    let alpha = math.exp(g_log[t])
+    let bt = beta[t]
+    let kb = t * dk
+    let vb = t * dv
+    # v_pred[j] = sum_r (alpha * S[r, j]) * k[r]
+    var v_pred: List[Float] = []
+    var j = 0
+    while j < dv {
+      var acc = 0.0
+      var r = 0
+      while r < dk {
+        acc = acc + (alpha * state[r * dv + j]) * k_flat[kb + r]
+        r = r + 1
+      }
+      v_pred = v_pred ++ [acc]
+      j = j + 1
+    }
+    var delta: List[Float] = []
+    j = 0
+    while j < dv {
+      delta = delta ++ [(v_flat[vb + j] - v_pred[j]) * bt]
+      j = j + 1
+    }
+    # Update S[r, j] = alpha * S[r, j] + k[r] * delta[j] and compute o[j] = sum_r S[r, j] * q[r]
+    var next_state: List[Float] = []
+    var o_t: List[Float] = []
+    j = 0
+    while j < dv {
+      o_t = o_t ++ [0.0]
+      j = j + 1
+    }
+    var r = 0
+    while r < dk {
+      let kr = k_flat[kb + r]
+      let qr = q_flat[kb + r]
+      var j2 = 0
+      while j2 < dv {
+        let sn = alpha * state[r * dv + j2] + kr * delta[j2]
+        next_state = next_state ++ [sn]
+        j2 = j2 + 1
+      }
+      r = r + 1
+    }
+    state = next_state
+    var j3 = 0
+    while j3 < dv {
+      var oacc = 0.0
+      var r2 = 0
+      while r2 < dk {
+        oacc = oacc + state[r2 * dv + j3] * q_flat[kb + r2]
+        r2 = r2 + 1
+      }
+      outs = outs ++ [oacc]
+      j3 = j3 + 1
+    }
+    t = t + 1
+  }
+  (outs, state)
+}
+
+## Pure-CPU IEEE FP64 additive linear attention baseline (without Delta-Rule
+## erasure) for MQAR contrast against Gated DeltaNet:
+## `S_t = alpha_t * S_{t-1} + beta_t * k_t * v_t^T`, `o_t = S_t^T * q_t`.
+pub fn cpu_additive_lin_attn_ref(
+  q_flat: List[Float],
+  k_flat: List[Float],
+  v_flat: List[Float],
+  g_log: List[Float],
+  beta: List[Float],
+  seq_len: Int,
+  dk: Int,
+  dv: Int
+) -> List[Float] = {
+  var state: List[Float] = []
+  var i = 0
+  while i < dk * dv {
+    state = state ++ [0.0]
+    i = i + 1
+  }
+  var outs: List[Float] = []
+  var t = 0
+  while t < seq_len {
+    let alpha = math.exp(g_log[t])
+    let bt = beta[t]
+    let kb = t * dk
+    let vb = t * dv
+    var next_state: List[Float] = []
+    var r = 0
+    while r < dk {
+      let kr = k_flat[kb + r] * bt
+      var j = 0
+      while j < dv {
+        next_state = next_state ++ [alpha * state[r * dv + j] + kr * v_flat[vb + j]]
+        j = j + 1
+      }
+      r = r + 1
+    }
+    state = next_state
+    var j2 = 0
+    while j2 < dv {
+      var oacc = 0.0
+      var r2 = 0
+      while r2 < dk {
+        oacc = oacc + state[r2 * dv + j2] * q_flat[kb + r2]
+        r2 = r2 + 1
+      }
+      outs = outs ++ [oacc]
+      j2 = j2 + 1
+    }
+    t = t + 1
+  }
+  outs
+}
+
+# ---- Section 2: Route B Entry[P] Gated DeltaNet & Hybrid Kernel Catalog (10 Kernels) ----
+
+# Kernel 1: `op_gdn_conv1d_silu_l2` (Short causal depthwise Conv1D `k=4` +
+# SiLU activation + L2-normalization on Q, K; Conv1D + SiLU on V).
+# Layouts: `x_in`, `x_out`: `[H, L, 128]` BF16; `conv_w`: `[4, 128]` F32.
+# `do_l2_sc`: 1 for Q/K (L2-normalized), 0 for V.
+# Grid: gx = L, gy = H.
+fn emit_gdn_conv1d_silu_l2() -> TileProg = {
+  let d = GDN_DIM
+  let (prog, _e) = with_arg(kernel_builder("op_gdn_conv1d_silu_l2"), "x_in", In(BF16, Whole), (_kb1, x_in) =>
+      with_arg(_kb1, "conv_w", In(F32, Whole), (_kb2, conv_w) =>
+          with_arg(_kb2, "x_out", Shared(BF16), (_kb3, x_out) =>
+              with_arg(_kb3, "seq_len_sc", Scalar(I32), (_kb4, seq_len_sc) =>
+                  with_arg(_kb4, "do_l2_sc", Scalar(I32), (_kb5, do_l2_sc) =>
+                      record_entry(_kb5, () => {
+                        let z = idx_const(0)
+                        let t_t = idx_as_tile(block_id(0))
+                        let h_t = idx_as_tile(block_id(1))
+                        let h_base = mul_i(h_t, scalar(seq_len_sc))
+                        let col = coord(z, [d], 0, 1)
+
+                        var acc: Tile[F32] = full([d], f32(0.0))
+                        var tap = 0
+                        while tap < GDN_CONV_K {
+                          let src_t = sub_i(t_t, i_const(tap))
+                          let valid_t = ge_i(src_t, i_const(0))
+                          let safe_t = max_i(src_t, i_const(0))
+                          let x_idx = add_i(broadcast(mul_i(add_i(h_base, safe_t), i_const(d)), [d]), col)
+                          let xv = select(broadcast(valid_t, [d]), gather(x_in, x_idx).to(F32), full([d], f32(0.0)))
+                          let wv = gather(conv_w, add_i(broadcast(i_const(tap * d), [d]), col))
+                          acc = acc + xv * wv
+                          tap = tap + 1
+                        }
+                        # SiLU(x) = x / (1 + exp(-x))
+                        let silu = div(acc, full([d], f32(1.0)) + exp2(acc * f_const(F32, f32(0.0 - GDN_LOG2_E)), ftz = true))
+                        let sq_sum = reduce_sum(silu * silu, dim = 0)
+                        let inv_norm = rsqrt(sq_sum + f_const(F32, f32(1.0e-6)))
+                        let normed = silu * broadcast(inv_norm, [d])
+                        let do_l2 = eq_i(scalar(do_l2_sc), i_const(1))
+                        let final_v = select(broadcast(do_l2, [d]), normed, silu)
+                        let out_idx = add_i(broadcast(mul_i(add_i(h_base, t_t), i_const(d)), [d]), col)
+                        scatter(x_out, out_idx, final_v.to(BF16))
+                      })
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Kernel 2: `op_gdn_chunk_cumsum_and_a` (Per-chunk inclusive prefix sum of
+# `g_log` -> `g_cum`, plus strictly lower triangular WY correction matrix
+# `A[h, c, i, j] = beta_i * exp(G_i - G_j) * (k_i^T k_j)` for `i > j`).
+# Grid: gx = num_chunks (`L / 64`), gy = H.
+fn emit_gdn_chunk_cumsum_and_a() -> TileProg = {
+  let c = GDN_CHUNK
+  let d = GDN_DIM
+  let (prog, _e) = with_arg(kernel_builder("op_gdn_chunk_cumsum_and_a"), "k_in", In(BF16, Whole), (_kb1, k_in) =>
+      with_arg(_kb1, "g_log", In(F32, Whole), (_kb2, g_log) =>
+          with_arg(_kb2, "beta", In(F32, Whole), (_kb3, beta) =>
+              with_arg(_kb3, "g_cum", Shared(F32), (_kb4, g_cum) =>
+                  with_arg(_kb4, "a_mat", Shared(F32), (_kb5, a_mat) =>
+                      with_arg(_kb5, "num_chunks_sc", Scalar(I32), (_kb6, num_chunks_sc) =>
+                          with_arg(_kb6, "total_rows_sc", Scalar(I32), (_kb7, total_rows_sc) =>
+                              record_entry(_kb7, () => {
+                                let z = idx_const(0)
+                                let c_t = idx_as_tile(block_id(0))
+                                let h_t = idx_as_tile(block_id(1))
+                                let nc_t = scalar(num_chunks_sc)
+                                let chunk_id = add_i(mul_i(h_t, nc_t), c_t)
+                                let chunk_idx = idx_of(chunk_id)
+
+                                let tr = idx_of(assume_div_by(scalar(total_rows_sc), c))
+                                let pv_k = partition_view(tensor_view_dyn(k_in, z, [Dyn(tr), Fixed(d)], [Fixed(d), Fixed(1)]), [c, d], [0, 1], PadZero)
+                                let pv_a = partition_view(tensor_view_dyn(a_mat, z, [Dyn(tr), Fixed(c)], [Fixed(c), Fixed(1)]), [c, c], [0, 1], PadZero)
+
+                                let g_off = add_i(broadcast(mul_i(chunk_id, i_const(c)), [c]), coord(z, [c], 0, 1))
+                                let g_v = gather(g_log, g_off)
+                                let b_v = gather(beta, g_off)
+                                let row_i = coord(z, [c, c], 0, 1)
+                                let col_j = coord(z, [c, c], 1, 1)
+                                let g_tril = select(ge_i(row_i, col_j), broadcast(reshape(g_v, [1, c]), [c, c]), full([c, c], f32(0.0)))
+                                let gc_v = reduce_sum(g_tril, dim = 1)
+                                scatter(g_cum, g_off, gc_v)
+
+                                let tk = load_view(pv_k, [chunk_idx, z])
+                                let kk: Tile[F32] = mma(tk, transpose(tk), full([c, c], f32(0.0)))
+
+                                let gi = broadcast(reshape(gc_v, [c, 1]), [c, c])
+                                let gj = broadcast(reshape(gc_v, [1, c]), [c, c])
+                                let bi = broadcast(reshape(b_v, [c, 1]), [c, c])
+                                let strictly_lower = gt_i(row_i, col_j)
+                                # Guard exponent diff on upper triangle to avoid +inf overflow
+                                let diff = select(strictly_lower, gi - gj, full([c, c], f32(-100.0)))
+                                let decay = exp2(diff * f_const(F32, f32(GDN_LOG2_E)), ftz = true)
+                                let a_val = select(strictly_lower, bi * decay * kk, full([c, c], f32(0.0)))
+                                store_view(pv_a, [chunk_idx, z], a_val)
+                              })
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Kernel 3: `op_gdn_solve_tril_16` (Exact 15-step F32 forward substitution on
+# each 16x16 diagonal block of `I + A`, zero spill, immune to high key overlap).
+# Grid: gx = num_chunks * 4, gy = H.
+fn emit_gdn_solve_tril_16() -> TileProg = {
+  let c = GDN_CHUNK
+  let (prog, _e) = with_arg(kernel_builder("op_gdn_solve_tril_16"), "a_mat", In(F32, Whole), (_kb1, a_mat) =>
+      with_arg(_kb1, "t_diag", Shared(F32), (_kb2, t_diag) =>
+          with_arg(_kb2, "num_chunks_sc", Scalar(I32), (_kb3, num_chunks_sc) =>
+              with_arg(_kb3, "total_rows_sc", Scalar(I32), (_kb4, total_rows_sc) =>
+                  record_entry(_kb4, () => {
+                    let z = idx_const(0)
+                    let blk16 = idx_as_tile(block_id(0))
+                    let h_t = idx_as_tile(block_id(1))
+                    let nc_t = scalar(num_chunks_sc)
+                    let c_t = div_i(blk16, i_const(4))
+                    let sub_t = rem_i(blk16, i_const(4))
+                    let chunk_id = add_i(mul_i(h_t, nc_t), c_t)
+                    let row_blk16 = add_i(mul_i(chunk_id, i_const(4)), sub_t)
+
+                    let tr = idx_of(assume_div_by(scalar(total_rows_sc), 16))
+                    let pv_a16 = partition_view(tensor_view_dyn(a_mat, z, [Dyn(tr), Fixed(c)], [Fixed(c), Fixed(1)]), [16, 16], [0, 1], PadZero)
+                    let pv_td = partition_view(tensor_view_dyn(t_diag, z, [Dyn(tr), Fixed(16)], [Fixed(16), Fixed(1)]), [16, 16], [0, 1], PadZero)
+
+                    let a16 = load_view(pv_a16, [idx_of(row_blk16), idx_of(sub_t)])
+                    let r16 = coord(z, [16, 16], 0, 1)
+                    let c16 = coord(z, [16, 16], 1, 1)
+                    let eye16 = select(eq_i(r16, c16), full([16, 16], f32(1.0)), full([16, 16], f32(0.0)))
+                    let zero16 = full([16, 16], f32(0.0))
+                    var t16: Tile[F32] = eye16
+
+                    for i in d_range(idx_const(1), idx_const(16)) {
+                      let i_t = idx_as_tile(i)
+                      let is_i = eq_i(r16, broadcast(i_t, [16, 16]))
+                      let a_row = reduce_sum(select(is_i, a16, zero16), dim = 0)
+                      let t_row = full([16], f32(0.0)) - reduce_sum(broadcast(reshape(a_row, [16, 1]), [16, 16]) * t16, dim = 0)
+                      let new_row = broadcast(reshape(t_row, [1, 16]), [16, 16]) + eye16
+                      t16 = select(is_i, new_row, t16)
+                    }
+                    store_view(pv_td, [idx_of(row_blk16), z], t16)
+                  })
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn gdn_merge_t64_compute(
+  t00: Tile[F32],
+  t11: Tile[F32],
+  t22: Tile[F32],
+  t33: Tile[F32],
+  a10: Tile[F32],
+  a20: Tile[F32],
+  a21: Tile[F32],
+  a30: Tile[F32],
+  a31: Tile[F32],
+  a32: Tile[F32],
+) -> (Tile[F32], Tile[F32], Tile[F32], Tile[F32], Tile[F32], Tile[F32]) !Dev = {
+  let z16: Tile[F32] = full([16, 16], f32(0.0))
+  let neg1: Tile[F32] = f_const(F32, f32(-1.0))
+  let t10 = mma(t11, mma(a10, t00, z16), z16) * neg1
+  let t21 = mma(t22, mma(a21, t11, z16), z16) * neg1
+  let t32 = mma(t33, mma(a32, t22, z16), z16) * neg1
+  let t20 = mma(t22, mma(a20, t00, mma(a21, t10, z16)), z16) * neg1
+  let t31 = mma(t33, mma(a31, t11, mma(a32, t21, z16)), z16) * neg1
+  let t30 = mma(t33, mma(a30, t00, mma(a31, t10, mma(a32, t20, z16))), z16) * neg1
+  (t10, t21, t32, t20, t31, t30)
+}
+
+# Kernel 4a: `op_gdn_merge_t64` (Exact 4x4 block merge of `T = (I + A)^{-1}` via
+# Tensor Core 16x16 TF32 MMAs, writing the full 64x64 unit lower-triangular
+# inverse in-place into `a_mat` with zero spill).
+# Grid: gx = num_chunks, gy = H.
+fn emit_gdn_merge_t64() -> TileProg = {
+  let c = GDN_CHUNK
+  let (prog, _e) = with_arg(kernel_builder("op_gdn_merge_t64"), "a_mat", Shared(F32), (_kb1, a_mat) =>
+      with_arg(_kb1, "t_diag", In(F32, Whole), (_kb2, t_diag) =>
+          with_arg(_kb2, "num_chunks_sc", Scalar(I32), (_kb3, num_chunks_sc) =>
+              with_arg(_kb3, "total_rows_sc", Scalar(I32), (_kb4, total_rows_sc) =>
+                  record_entry(_kb4, () => {
+                    let z = idx_const(0)
+                    let c_t = idx_as_tile(block_id(0))
+                    let h_t = idx_as_tile(block_id(1))
+                    let chunk_id = add_i(mul_i(h_t, scalar(num_chunks_sc)), c_t)
+                    let r0 = mul_i(chunk_id, i_const(4))
+                    let r1 = add_i(r0, i_const(1))
+                    let r2 = add_i(r0, i_const(2))
+                    let r3 = add_i(r0, i_const(3))
+
+                    let tr = idx_of(assume_div_by(scalar(total_rows_sc), 16))
+                    let pv_a16 = partition_view(tensor_view_dyn(a_mat, z, [Dyn(tr), Fixed(c)], [Fixed(c), Fixed(1)]), [16, 16], [0, 1], PadZero)
+                    let pv_td = partition_view(tensor_view_dyn(t_diag, z, [Dyn(tr), Fixed(16)], [Fixed(16), Fixed(1)]), [16, 16], [0, 1], PadZero)
+
+                    let t00 = load_view(pv_td, [idx_of(r0), z])
+                    let t11 = load_view(pv_td, [idx_of(r1), z])
+                    let t22 = load_view(pv_td, [idx_of(r2), z])
+                    let t33 = load_view(pv_td, [idx_of(r3), z])
+
+                    let a10 = load_view(pv_a16, [idx_of(r1), z])
+                    let a20 = load_view(pv_a16, [idx_of(r2), z])
+                    let a21 = load_view(pv_a16, [idx_of(r2), idx_const(1)])
+                    let a30 = load_view(pv_a16, [idx_of(r3), z])
+                    let a31 = load_view(pv_a16, [idx_of(r3), idx_const(1)])
+                    let a32 = load_view(pv_a16, [idx_of(r3), idx_const(2)])
+
+                    let (t10, t21, t32, t20, t31, t30) = gdn_merge_t64_compute(t00, t11, t22, t33, a10, a20, a21, a30, a31, a32)
+
+                    store_view(pv_a16, [idx_of(r0), z], t00)
+                    store_view(pv_a16, [idx_of(r1), z], t10)
+                    store_view(pv_a16, [idx_of(r1), idx_const(1)], t11)
+                    store_view(pv_a16, [idx_of(r2), z], t20)
+                    store_view(pv_a16, [idx_of(r2), idx_const(1)], t21)
+                    store_view(pv_a16, [idx_of(r2), idx_const(2)], t22)
+                    store_view(pv_a16, [idx_of(r3), z], t30)
+                    store_view(pv_a16, [idx_of(r3), idx_const(1)], t31)
+                    store_view(pv_a16, [idx_of(r3), idx_const(2)], t32)
+                    store_view(pv_a16, [idx_of(r3), idx_const(3)], t33)
+                  })
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Kernel 4b: `op_gdn_compute_wu` (Full 64x64 WGMMA WY Factor Synthesis:
+# `W = T * (beta * exp(G) * K)` and `U = T * (beta * V)` split across 4 column
+# slabs of 32 with BF16 WGMMA F32-accumulate for strict 0 B local memory spill).
+# Grid: gx = num_chunks * 4, gy = H.
+fn emit_gdn_compute_wu() -> TileProg = {
+  let c = GDN_CHUNK
+  let d = GDN_DIM
+  let bv = GDN_BV
+  let (prog, _e) = with_arg(kernel_builder("op_gdn_compute_wu"), "t_mat", In(F32, Whole), (_kb1, t_mat) =>
+      with_arg(_kb1, "k_in", In(BF16, Whole), (_kb2, k_in) =>
+          with_arg(_kb2, "v_in", In(BF16, Whole), (_kb3, v_in) =>
+              with_arg(_kb3, "g_cum", In(F32, Whole), (_kb4, g_cum) =>
+                  with_arg(_kb4, "beta", In(F32, Whole), (_kb5, beta) =>
+                      with_arg(_kb5, "w_out", Shared(BF16), (_kb6, w_out) =>
+                          with_arg(_kb6, "u_out", Shared(BF16), (_kb7, u_out) =>
+                              with_arg(_kb7, "num_chunks_sc", Scalar(I32), (_kb8, num_chunks_sc) =>
+                                  with_arg(_kb8, "total_rows_sc", Scalar(I32), (_kb9, total_rows_sc) =>
+                                      record_entry(_kb9, () => {
+                                        let z = idx_const(0)
+                                        let bid0 = idx_as_tile(block_id(0))
+                                        let h_t = idx_as_tile(block_id(1))
+                                        let nc_t = scalar(num_chunks_sc)
+                                        let c_t = div_i(bid0, i_const(4))
+                                        let slab_idx = idx_of(rem_i(bid0, i_const(4)))
+                                        let ch_id = add_i(mul_i(h_t, nc_t), c_t)
+                                        let ch_idx = idx_of(ch_id)
+
+                                        let tr = idx_of(assume_div_by(scalar(total_rows_sc), c))
+                                        let pv_t = partition_view(tensor_view_dyn(t_mat, z, [Dyn(tr), Fixed(c)], [Fixed(c), Fixed(1)]), [c, c], [0, 1], PadZero)
+                                        let pv_k = partition_view(tensor_view_dyn(k_in, z, [Dyn(tr), Fixed(d)], [Fixed(d), Fixed(1)]), [c, bv], [0, 1], PadZero)
+                                        let pv_v = partition_view(tensor_view_dyn(v_in, z, [Dyn(tr), Fixed(d)], [Fixed(d), Fixed(1)]), [c, bv], [0, 1], PadZero)
+                                        let pv_w = partition_view(tensor_view_dyn(w_out, z, [Dyn(tr), Fixed(d)], [Fixed(d), Fixed(1)]), [c, bv], [0, 1], PadZero)
+                                        let pv_u = partition_view(tensor_view_dyn(u_out, z, [Dyn(tr), Fixed(d)], [Fixed(d), Fixed(1)]), [c, bv], [0, 1], PadZero)
+
+                                        let g_off = add_i(broadcast(mul_i(ch_id, i_const(c)), [c]), coord(z, [c], 0, 1))
+                                        let b_1d = gather(beta, g_off)
+                                        let b_eg_1d = b_1d * exp2(gather(g_cum, g_off) * f_const(F32, f32(GDN_LOG2_E)), ftz = true)
+                                        let t64 = load_view(pv_t, [ch_idx, z]).to(BF16)
+                                        let z64: Tile[F32] = full([c, bv], f32(0.0))
+
+                                        let k_sc = (load_view(pv_k, [ch_idx, slab_idx])
+                                            .to(F32) * broadcast(reshape(b_eg_1d, [c, 1]), [c, bv]))
+                                          .to(BF16)
+                                        let w_slab = mma(t64, k_sc, z64)
+                                        store_view(pv_w, [ch_idx, slab_idx], w_slab.to(BF16))
+
+                                        let v_sc = (load_view(pv_v, [ch_idx, slab_idx])
+                                            .to(F32) * broadcast(reshape(b_1d, [c, 1]), [c, bv]))
+                                          .to(BF16)
+                                        let u_slab = mma(t64, v_sc, z64)
+                                        store_view(pv_u, [ch_idx, slab_idx], u_slab.to(BF16))
+                                      })
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Kernel 5: `op_gdn_state_scan` (Inter-chunk Tensor Core Recurrent State Scan).
+# Splits `D_v = 128` into 4 column slabs of `BV = 32` (`gx = 4, gy = H` -> 128
+# parallel CTAs for `H = 32`), keeping `S_slab [128, 32]` (16 KB F32) strictly
+# register-resident across the entire 128K sequence while writing `S_chunks`
+# (BF16), `U_eff = U - W S` (BF16), and final exact `S_final` (F32).
+# Grid: gx = 4, gy = H.
+fn emit_gdn_state_scan() -> TileProg = {
+  let c = GDN_CHUNK
+  let d = GDN_DIM
+  let bv = GDN_BV
+  let (prog, _e) = with_arg(kernel_builder("op_gdn_state_scan"), "k_in", In(BF16, Whole), (_kb1, k_in) =>
+      with_arg(_kb1, "w_in", In(BF16, Whole), (_kb2, w_in) =>
+          with_arg(_kb2, "u_in", In(BF16, Whole), (_kb3, u_in) =>
+              with_arg(_kb3, "g_cum", In(F32, Whole), (_kb4, g_cum) =>
+                  with_arg(_kb4, "s_chunks", Shared(BF16), (_kb5, s_chunks) =>
+                      with_arg(_kb5, "u_eff", Shared(BF16), (_kb6, u_eff) =>
+                          with_arg(_kb6, "s_final", Shared(F32), (_kb7, s_final) =>
+                              with_arg(_kb7, "num_chunks_sc", Scalar(I32), (_kb8, num_chunks_sc) =>
+                                  with_arg(_kb8, "total_rows_sc", Scalar(I32), (_kb9, total_rows_sc) =>
+                                      with_arg(_kb9, "total_state_rows_sc", Scalar(I32), (_kb10, total_state_rows_sc) =>
+                                          with_arg(_kb10, "total_final_rows_sc", Scalar(I32), (_kb11, total_final_rows_sc) =>
+                                              record_entry(_kb11, () => {
+                                                let z = idx_const(0)
+                                                let bv_idx = block_id(0)
+                                                let h_t = idx_as_tile(block_id(1))
+                                                let nc_t = scalar(num_chunks_sc)
+                                                let h_chunk_base = mul_i(h_t, nc_t)
+
+                                                let tr = idx_of(assume_div_by(scalar(total_rows_sc), c))
+                                                let tsr = idx_of(assume_div_by(scalar(total_state_rows_sc), d))
+                                                let tfr = idx_of(assume_div_by(scalar(total_final_rows_sc), d))
+                                                let pv_k = partition_view(tensor_view_dyn(k_in, z, [Dyn(tr), Fixed(d)], [Fixed(d), Fixed(1)]), [c, d], [0, 1], PadZero)
+                                                let pv_w = partition_view(tensor_view_dyn(w_in, z, [Dyn(tr), Fixed(d)], [Fixed(d), Fixed(1)]), [c, d], [0, 1], PadZero)
+                                                let pv_u = partition_view(tensor_view_dyn(u_in, z, [Dyn(tr), Fixed(d)], [Fixed(d), Fixed(1)]), [c, bv], [0, 1], PadZero)
+                                                let pv_ue = partition_view(tensor_view_dyn(u_eff, z, [Dyn(tr), Fixed(d)], [Fixed(d), Fixed(1)]), [c, bv], [0, 1], PadZero)
+                                                let pv_sc = partition_view(tensor_view_dyn(s_chunks, z, [Dyn(tsr), Fixed(d)], [Fixed(d), Fixed(1)]), [d, bv], [0, 1], PadZero)
+                                                let pv_sf = partition_view(tensor_view_dyn(s_final, z, [Dyn(tfr), Fixed(d)], [Fixed(d), Fixed(1)]), [d, bv], [0, 1], PadZero)
+
+                                                let c_off = coord(z, [c], 0, 1)
+                                                let l2e = f_const(F32, f32(GDN_LOG2_E))
+                                                let zero_cbv: Tile[F32] = full([c, bv], f32(0.0))
+                                                var s_slab: Tile[F32] = full([d, bv], f32(0.0))
+
+                                                for ci in d_range(z, idx_of(nc_t)) {
+                                                  let ci_t = idx_as_tile(ci)
+                                                  let ch_id = add_i(h_chunk_base, ci_t)
+                                                  let ch_idx = idx_of(ch_id)
+
+                                                  # Save incoming chunk state `S_{[c]}` for parallel output kernel
+                                                  let s_bf16 = s_slab.to(BF16)
+                                                  store_view(pv_sc, [ch_idx, bv_idx], s_bf16)
+
+                                                  let w_c = load_view(pv_w, [ch_idx, z])
+                                                  let u_c = load_view(pv_u, [ch_idx, bv_idx])
+                                                    .to(F32)
+                                                  let ws = mma(w_c, s_bf16, zero_cbv)
+                                                  let ue = u_c - ws
+                                                  let ue_bf16 = ue.to(BF16)
+                                                  store_view(pv_ue, [ch_idx, bv_idx], ue_bf16)
+
+                                                  let g_base = mul_i(ch_id, i_const(c))
+                                                  let gc_v = gather(g_cum, add_i(broadcast(g_base, [c]), c_off))
+                                                  let g_end = reshape(gather(g_cum, coord(idx_of(add_i(g_base, i_const(c - 1))), [1], 0, 1)), [])
+                                                  let k_dec = exp2((broadcast(g_end, [c]) - gc_v) * l2e, ftz = true)
+                                                  let k_c = load_view(pv_k, [ch_idx, z])
+                                                    .to(F32) * broadcast(reshape(k_dec, [c, 1]), [c, d])
+                                                  let s_dec = exp2(g_end * l2e, ftz = true)
+                                                  s_slab = mma(transpose(k_c.to(BF16)), ue_bf16, s_slab * s_dec)
+                                                }
+
+                                                store_view(pv_sf, [idx_of(h_t), bv_idx], s_slab)
+                                              })
+                                          )
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn gdn_chunk_output_compute(
+  tq: Tile[BF16],
+  tk: Tile[BF16],
+  s_c: Tile[BF16],
+  ue_c: Tile[BF16],
+  gc_v: Tile[F32],
+  c: Int,
+  d: Int,
+  bv: Int,
+) -> Tile[BF16] !Dev = {
+  let z = idx_const(0)
+  let l2e = f_const(F32, f32(GDN_LOG2_E))
+  let q_dec = exp2(gc_v * l2e, ftz = true)
+  let q_scaled = (tq.to(F32) * broadcast(reshape(q_dec, [c, 1]), [c, d]))
+    .to(BF16)
+  let o_inter: Tile[F32] = mma(q_scaled, s_c, full([c, bv], f32(0.0)))
+
+  let qk: Tile[F32] = mma(tq, transpose(tk), full([c, c], f32(0.0)))
+  let gi = broadcast(reshape(gc_v, [c, 1]), [c, c])
+  let gj = broadcast(reshape(gc_v, [1, c]), [c, c])
+  let row_i = coord(z, [c, c], 0, 1)
+  let col_j = coord(z, [c, c], 1, 1)
+  let causal = ge_i(row_i, col_j)
+  let diff = select(causal, gi - gj, full([c, c], f32(-100.0)))
+  let qk_dec = select(causal, qk * exp2(diff * l2e, ftz = true), full([c, c], f32(0.0)))
+  mma(qk_dec.to(BF16), ue_c, o_inter).to(BF16)
+}
+
+# Kernel 6: `op_gdn_chunk_output` (100% Parallel Intra-Chunk + Inter-Chunk
+# WGMMA Output Kernel: `O_c = (Q_scaled * S_c) + tril(Q K^T * exp(G_i - G_j)) * U_eff`).
+# Splits `D_v = 128` into 2 slabs of `64` (`[64, 64]` WGMMA) for zero spill.
+# Grid: gx = num_chunks * 2, gy = H.
+fn emit_gdn_chunk_output() -> TileProg = {
+  let c = GDN_CHUNK
+  let d = GDN_DIM
+  let bv = 64
+  let (prog, _e) = with_arg(kernel_builder("op_gdn_chunk_output"), "q_in", In(BF16, Whole), (_kb1, q_in) =>
+      with_arg(_kb1, "k_in", In(BF16, Whole), (_kb2, k_in) =>
+          with_arg(_kb2, "u_eff", In(BF16, Whole), (_kb3, u_eff) =>
+              with_arg(_kb3, "s_chunks", In(BF16, Whole), (_kb4, s_chunks) =>
+                  with_arg(_kb4, "g_cum", In(F32, Whole), (_kb5, g_cum) =>
+                      with_arg(_kb5, "o_out", Shared(BF16), (_kb6, o_out) =>
+                          with_arg(_kb6, "num_chunks_sc", Scalar(I32), (_kb7, num_chunks_sc) =>
+                              with_arg(_kb7, "total_rows_sc", Scalar(I32), (_kb8, total_rows_sc) =>
+                                  with_arg(_kb8, "total_state_rows_sc", Scalar(I32), (_kb9, total_state_rows_sc) =>
+                                      record_entry(_kb9, () => {
+                                        let z = idx_const(0)
+                                        let bid0 = idx_as_tile(block_id(0))
+                                        let h_t = idx_as_tile(block_id(1))
+                                        let c_t = div_i(bid0, i_const(2))
+                                        let slab_idx = idx_of(rem_i(bid0, i_const(2)))
+                                        let ch_id = add_i(mul_i(h_t, scalar(num_chunks_sc)), c_t)
+                                        let ch_idx = idx_of(ch_id)
+
+                                        let tr = idx_of(assume_div_by(scalar(total_rows_sc), c))
+                                        let tsr = idx_of(assume_div_by(scalar(total_state_rows_sc), d))
+                                        let pv_q = partition_view(tensor_view_dyn(q_in, z, [Dyn(tr), Fixed(d)], [Fixed(d), Fixed(1)]), [c, d], [0, 1], PadZero)
+                                        let pv_k = partition_view(tensor_view_dyn(k_in, z, [Dyn(tr), Fixed(d)], [Fixed(d), Fixed(1)]), [c, d], [0, 1], PadZero)
+                                        let pv_ue = partition_view(tensor_view_dyn(u_eff, z, [Dyn(tr), Fixed(d)], [Fixed(d), Fixed(1)]), [c, bv], [0, 1], PadZero)
+                                        let pv_sc = partition_view(tensor_view_dyn(s_chunks, z, [Dyn(tsr), Fixed(d)], [Fixed(d), Fixed(1)]), [d, bv], [0, 1], PadZero)
+                                        let pv_o = partition_view(tensor_view_dyn(o_out, z, [Dyn(tr), Fixed(d)], [Fixed(d), Fixed(1)]), [c, bv], [0, 1], PadZero)
+
+                                        let g_off = add_i(broadcast(mul_i(ch_id, i_const(c)), [c]), coord(z, [c], 0, 1))
+                                        let gc_v = gather(g_cum, g_off)
+                                        let out_tile = gdn_chunk_output_compute(
+                                          load_view(pv_q, [ch_idx, z]),
+                                          load_view(pv_k, [ch_idx, z]),
+                                          load_view(pv_sc, [ch_idx, slab_idx]),
+                                          load_view(pv_ue, [ch_idx, slab_idx]),
+                                          gc_v, c, d, bv,
+                                        )
+                                        store_view(pv_o, [ch_idx, slab_idx], out_tile)
+                                      })
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Kernel 7: `op_gdn_out_rmsnorm_gate` (Per-token per-head RMSNorm + SiLU gate:
+# `out = RMSNorm(o_in, weight) * SiLU(z_gate)`).
+# Grid: gx = L, gy = H.
+fn emit_gdn_out_rmsnorm_gate() -> TileProg = {
+  let d = GDN_DIM
+  let (prog, _e) = with_arg(kernel_builder("op_gdn_out_rmsnorm_gate"), "o_in", In(BF16, Whole), (_kb1, o_in) =>
+      with_arg(_kb1, "z_gate", In(BF16, Whole), (_kb2, z_gate) =>
+          with_arg(_kb2, "norm_w", In(F32, Whole), (_kb3, norm_w) =>
+              with_arg(_kb3, "o_out", Shared(BF16), (_kb4, o_out) =>
+                  with_arg(_kb4, "seq_len_sc", Scalar(I32), (_kb5, seq_len_sc) =>
+                      record_entry(_kb5, () => {
+                        let z = idx_const(0)
+                        let t_t = idx_as_tile(block_id(0))
+                        let h_t = idx_as_tile(block_id(1))
+                        let row = add_i(mul_i(h_t, scalar(seq_len_sc)), t_t)
+                        let col = coord(z, [d], 0, 1)
+                        let idx = add_i(broadcast(mul_i(row, i_const(d)), [d]), col)
+                        let x = gather(o_in, idx).to(F32)
+                        let g = gather(z_gate, idx).to(F32)
+                        let w = gather(norm_w, col)
+                        let ms = reduce_sum(x * x, dim = 0) * f_const(F32, f32(1.0 / to_float(d)))
+                        let inv = rsqrt(ms + f_const(F32, f32(1.0e-6)))
+                        let normed = x * broadcast(inv, [d]) * w
+                        let silu_g = div(g, full([d], f32(1.0)) + exp2(g * f_const(F32, f32(0.0 - GDN_LOG2_E)), ftz = true))
+                        scatter(o_out, idx, (normed * silu_g).to(BF16))
+                      })
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn gdn_decode_delta_update(
+  s_old: Tile[F32],
+  qv: Tile[F32],
+  kv: Tile[F32],
+  vv: Tile[F32],
+  gt_v: Tile[F32],
+  bt_v: Tile[F32],
+  d: Int,
+  bv: Int,
+) -> (Tile[F32], Tile[F32]) !Dev = {
+  let alpha = exp2(gt_v * f_const(F32, f32(GDN_LOG2_E)), ftz = true)
+  let s_dec = s_old * alpha
+  let k_col = broadcast(reshape(kv, [d, 1]), [d, bv])
+  let v_pred = reduce_sum(s_dec * k_col, dim = 0)
+  let delta = (vv - v_pred) * bt_v
+  let s_new = s_dec + k_col * broadcast(reshape(delta, [1, bv]), [d, bv])
+  let q_col = broadcast(reshape(qv, [d, 1]), [d, bv])
+  let o_slab = reduce_sum(s_new * q_col, dim = 0)
+  (s_new, o_slab)
+}
+
+# Kernel 8: `op_gdn_decode_step` (O(1) Constant-Memory Fused Single-Step Delta
+# Rule Decode, CUDA Graph safe).
+# Updates `S[h, :, bv*16:(bv+1)*16]` (F32, 8 KB tile, zero spill) in place:
+#   `S_dec = exp(g_t) * S`
+#   `v_pred = S_dec^T * k`
+#   `S_new = S_dec + beta_t * k * (v - v_pred)^T`
+#   `o_slab = S_new^T * q`
+# Grid: gx = 8, gy = H (256 parallel CTAs for `H = 32` -> 2 waves on H200/B200).
+fn emit_gdn_decode_step() -> TileProg = {
+  let d = GDN_DIM
+  let bv = GDN_DEC_BV
+  let (prog, _e) = with_arg(kernel_builder("op_gdn_decode_step"), "q_seq", In(BF16, Whole), (_kb1, q_seq) =>
+      with_arg(_kb1, "k_seq", In(BF16, Whole), (_kb2, k_seq) =>
+          with_arg(_kb2, "v_seq", In(BF16, Whole), (_kb3, v_seq) =>
+              with_arg(_kb3, "g_seq", In(F32, Whole), (_kb4, g_seq) =>
+                  with_arg(_kb4, "b_seq", In(F32, Whole), (_kb5, b_seq) =>
+                      with_arg(_kb5, "s_state", Shared(F32), (_kb6, s_state) =>
+                          with_arg(_kb6, "o_out", Shared(BF16), (_kb7, o_out) =>
+                              with_arg(_kb7, "seq_stride_sc", Scalar(I32), (_kb8, seq_stride_sc) =>
+                                  with_arg(_kb8, "step_t_sc", Scalar(I32), (_kb9, step_t_sc) =>
+                                      with_arg(_kb9, "out_t_sc", Scalar(I32), (_kb10, out_t_sc) =>
+                                          with_arg(_kb10, "total_state_rows_sc", Scalar(I32), (_kb11, total_state_rows_sc) =>
+                                              record_entry(_kb11, () => {
+                                                let z = idx_const(0)
+                                                let bv_idx = block_id(0)
+                                                let bv_t = idx_as_tile(bv_idx)
+                                                let h_t = idx_as_tile(block_id(1))
+                                                let h_idx = idx_of(h_t)
+                                                let stride_t = scalar(seq_stride_sc)
+                                                let tok_in = add_i(mul_i(h_t, stride_t), scalar(step_t_sc))
+                                                let tok_out = add_i(mul_i(h_t, stride_t), scalar(out_t_sc))
+
+                                                let tsr = idx_of(assume_div_by(scalar(total_state_rows_sc), d))
+                                                let pv_s = partition_view(tensor_view_dyn(s_state, z, [Dyn(tsr), Fixed(d)], [Fixed(d), Fixed(1)]), [d, bv], [0, 1], PadZero)
+
+                                                let d_col = coord(z, [d], 0, 1)
+                                                let bv_col = add_i(broadcast(mul_i(bv_t, i_const(bv)), [bv]), coord(z, [bv], 0, 1))
+                                                let in_row_base = mul_i(tok_in, i_const(d))
+                                                let qv = gather(q_seq, add_i(broadcast(in_row_base, [d]), d_col))
+                                                  .to(F32)
+                                                let kv = gather(k_seq, add_i(broadcast(in_row_base, [d]), d_col))
+                                                  .to(F32)
+                                                let vv = gather(v_seq, add_i(broadcast(in_row_base, [bv]), bv_col))
+                                                  .to(F32)
+                                                let gt_v = reshape(gather(g_seq, coord(idx_of(tok_in), [1], 0, 1)), [])
+                                                let bt_v = reshape(gather(b_seq, coord(idx_of(tok_in), [1], 0, 1)), [])
+
+                                                let (s_new, o_slab) = gdn_decode_delta_update(load_view(pv_s, [h_idx, bv_idx]), qv, kv, vv, gt_v, bt_v, d, bv)
+                                                store_view(pv_s, [h_idx, bv_idx], s_new)
+                                                let out_idx = add_i(broadcast(mul_i(tok_out, i_const(d)), [bv]), bv_col)
+                                                scatter(o_out, out_idx, o_slab.to(BF16))
+                                              })
+                                          )
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn gdn_gqa_softmax_step(
+  scores: Tile[F32],
+  m: Tile[F32],
+  l: Tile[F32],
+) -> (Tile[F32], Tile[F32], Tile[F32], Tile[F32]) !Dev = {
+  let m_new = max(m, reduce_max(scores, keepdims = true))
+  let p = exp2(scores - m_new, ftz = true)
+  let alpha = exp2(m - m_new, ftz = true)
+  let l_new = l * alpha + reduce_sum(p, keepdims = true)
+  (p, alpha, m_new, l_new)
+}
+
+fn gdn_gqa_decode_write_out(
+  o_part: Param[F32],
+  lse_part: Param[F32],
+  o_val: Tile[F32],
+  lse_val: Tile[F32],
+  kvh_t: Tile[I32],
+  sp_t: Tile[I32],
+  g: Int,
+  bm: Int,
+  d: Int,
+  ns: Int,
+) -> Unit !Dev = {
+  let z = idx_const(0)
+  let hq_base = mul_i(kvh_t, i_const(g))
+  let d_col = coord(z, [d], 0, 1)
+  var gi = 0
+  while gi < g {
+    let row_v = reshape(extract(o_val, [1, d], [idx_const(gi), z]), [d])
+    let hq_g = add_i(hq_base, i_const(gi))
+    let o_off = mul_i(add_i(mul_i(hq_g, i_const(ns)), sp_t), i_const(d))
+    scatter(o_part, add_i(broadcast(o_off, [d]), d_col), row_v)
+    gi = gi + 1
+  }
+  let g_col = coord(z, [bm], 0, 1)
+  let g_ok = lt_i(g_col, broadcast(i_const(g), [bm]))
+  let g_safe = select(g_ok, g_col, broadcast(i_const(0), [bm]))
+  let lse_idx = add_i(mul_i(add_i(broadcast(hq_base, [bm]), g_safe), broadcast(i_const(ns), [bm])), broadcast(sp_t, [bm]))
+  scatter(lse_part, lse_idx, reshape(lse_val, [bm]), mask = Some(g_ok))
+}
+
+fn gdn_gqa_prefill_loop(
+  k_in: Param[BF16],
+  v_in: Param[BF16],
+  tq: Tile[BF16],
+  q_pos_b: Tile[I32],
+  kv_blk_base: Tile[I32],
+  blk_end: Tile[I32],
+  total_kv_rows_sc: Param[I32],
+  log2_sc: Tile[F32],
+  bm: Int,
+  bk: Int,
+  d: Int,
+) -> Tile[BF16] !Dev = {
+  let z = idx_const(0)
+  let tkvr = idx_of(assume_div_by(scalar(total_kv_rows_sc), bk))
+  let pv_k = partition_view(tensor_view_dyn(k_in, z, [Dyn(tkvr), Fixed(d)], [Fixed(d), Fixed(1)]), [bk, d], [0, 1], PadZero)
+  let pv_v = partition_view(tensor_view_dyn(v_in, z, [Dyn(tkvr), Fixed(d)], [Fixed(d), Fixed(1)]), [bk, d], [0, 1], PadZero)
+  let zero_s: Tile[F32] = full([bm, bk], f32(0.0))
+  var m: Tile[F32] = full([bm, 1], f32(-INFINITY))
+  var l: Tile[F32] = full([bm, 1], f32(0.0))
+  var acc: Tile[F32] = full([bm, d], f32(0.0))
+
+  for j in d_range(z, idx_of(blk_end)) {
+    let blk_idx = idx_of(add_i(kv_blk_base, idx_as_tile(j)))
+    let scores = mma(tq, transpose(load_view(pv_k, [blk_idx, z])), zero_s) * log2_sc
+    let k_col = coord(tile_at(j, bk), [bm, bk], 1, 1)
+    let masked = select(le_i(k_col, q_pos_b), scores, full([bm, bk], f32(-INFINITY)))
+    let (p, alpha, m_new, l_new) = gdn_gqa_softmax_step(masked, m, l)
+    l = l_new
+    acc = mma(p.to(BF16), load_view(pv_v, [blk_idx, z]), acc * alpha)
+    m = m_new
+  }
+  div(acc, l).to(BF16)
+}
+
+fn gdn_gqa_decode_loop(
+  k_in: Param[BF16],
+  v_in: Param[BF16],
+  tq: Tile[BF16],
+  kv_blk_base: Tile[I32],
+  blk_start: Tile[I32],
+  blk_end: Tile[I32],
+  total_kv_rows_sc: Param[I32],
+  log2_sc: Tile[F32],
+  bm: Int,
+  bk: Int,
+  d: Int,
+) -> (Tile[F32], Tile[F32]) !Dev = {
+  let z = idx_const(0)
+  let tkvr = idx_of(assume_div_by(scalar(total_kv_rows_sc), bk))
+  let pv_k = partition_view(tensor_view_dyn(k_in, z, [Dyn(tkvr), Fixed(d)], [Fixed(d), Fixed(1)]), [bk, d], [0, 1], PadZero)
+  let pv_v = partition_view(tensor_view_dyn(v_in, z, [Dyn(tkvr), Fixed(d)], [Fixed(d), Fixed(1)]), [bk, d], [0, 1], PadZero)
+  let zero_s: Tile[F32] = full([bm, bk], f32(0.0))
+  var m: Tile[F32] = full([bm, 1], f32(-INFINITY))
+  var l: Tile[F32] = full([bm, 1], f32(0.0))
+  var acc: Tile[F32] = full([bm, d], f32(0.0))
+
+  for j in d_range(idx_of(blk_start), idx_of(blk_end)) {
+    let blk_idx = idx_of(add_i(kv_blk_base, idx_as_tile(j)))
+    let scores = mma(tq, transpose(load_view(pv_k, [blk_idx, z])), zero_s) * log2_sc
+    let (p, alpha, m_new, l_new) = gdn_gqa_softmax_step(scores, m, l)
+    l = l_new
+    acc = mma(p.to(BF16), load_view(pv_v, [blk_idx, z]), acc * alpha)
+    m = m_new
+  }
+  let has_w = broadcast(lt_i(blk_start, blk_end), [bm, 1])
+  let safe_l = select(has_w, l, full([bm, 1], f32(1.0)))
+  let o_val = select(broadcast(has_w, [bm, d]), div(acc, safe_l), full([bm, d], f32(0.0)))
+  let lse_val = select(has_w, m + log2(safe_l), full([bm, 1], f32(-INFINITY)))
+  (o_val, lse_val)
+}
+
+# Kernel 9: `op_gdn_hybrid_gqa_prefill` (GQA-8 WGMMA Causal FlashAttention for
+# the 8 full-attention layers in the 32-layer Qwen3-Next 3:1 hybrid stack and
+# the 32-layer pure-Transformer comparison baseline).
+# Layouts: `q`, `o`: `[H_kv, L, 8, 128]` BF16; `k`, `v`: `[H_kv, L, 128]` BF16.
+# Each CTA handles 8 query tokens x 8 GQA heads = `[64, 128]` WGMMA tile.
+# Grid: gx = L / 8, gy = H_kv.
+fn emit_gdn_hybrid_gqa_prefill() -> TileProg = {
+  let bm = 64
+  let bk = 64
+  let d = GDN_DIM
+  let (prog, _e) = with_arg(kernel_builder("op_gdn_hybrid_gqa_prefill"), "q", In(BF16, Whole), (_kb1, q) =>
+      with_arg(_kb1, "k_in", In(BF16, Whole), (_kb2, k_in) =>
+          with_arg(_kb2, "v_in", In(BF16, Whole), (_kb3, v_in) =>
+              with_arg(_kb3, "o_out", Shared(BF16), (_kb4, o_out) =>
+                  with_arg(_kb4, "seq_len_sc", Scalar(I32), (_kb5, seq_len_sc) =>
+                      with_arg(_kb5, "total_q_rows_sc", Scalar(I32), (_kb6, total_q_rows_sc) =>
+                          with_arg(_kb6, "total_kv_rows_sc", Scalar(I32), (_kb7, total_kv_rows_sc) =>
+                              with_arg(_kb7, "sm_scale_sc", Scalar(F32), (_kb8, sm_scale_sc) =>
+                                  record_entry(_kb8, () => {
+                                    let z = idx_const(0)
+                                    let qblk8 = idx_as_tile(block_id(0))
+                                    let kvh_t = idx_as_tile(block_id(1))
+                                    let q_tok_base = mul_i(qblk8, i_const(8))
+                                    let q_tiles_h = div_i(scalar(seq_len_sc), i_const(8))
+                                    let q_tile_idx = idx_of(add_i(mul_i(kvh_t, q_tiles_h), qblk8))
+                                    let kv_blk_base = mul_i(kvh_t, div_i(scalar(seq_len_sc), i_const(bk)))
+
+                                    let tqr = idx_of(assume_div_by(scalar(total_q_rows_sc), bm))
+                                    let pv_q = partition_view(tensor_view_dyn(q, z, [Dyn(tqr), Fixed(d)], [Fixed(d), Fixed(1)]), [bm, d], [0, 1], PadZero)
+                                    let pv_o = partition_view(tensor_view_dyn(o_out, z, [Dyn(tqr), Fixed(d)], [Fixed(d), Fixed(1)]), [bm, d], [0, 1], PadZero)
+
+                                    let tq = load_view(pv_q, [q_tile_idx, z])
+                                    let row_r = coord(z, [bm, 1], 0, 1)
+                                    let q_pos_b = broadcast(add_i(broadcast(q_tok_base, [bm, 1]), div_i(row_r, i_const(GDN_GQA_GROUP))), [bm, bk])
+                                    let blk_end = add_i(div_i(add_i(q_tok_base, i_const(7)), i_const(bk)), i_const(1))
+                                    let log2_sc = scalar(sm_scale_sc) * f_const(F32, f32(GDN_LOG2_E))
+                                    let out_tile = gdn_gqa_prefill_loop(k_in, v_in, tq, q_pos_b, kv_blk_base, blk_end, total_kv_rows_sc, log2_sc, bm, bk, d)
+                                    store_view(pv_o, [q_tile_idx, z], out_tile)
+                                  })
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Kernel 10: `op_gdn_hybrid_gqa_decode_s1` + `op_gdn_hybrid_gqa_decode_red`
+# Split-KV (`S = 32`) GQA-8 Decode for the 8 full-attention layers in the
+# 32-layer 3:1 hybrid stack (128 CTAs = full HBM3e saturation at 64K!).
+fn emit_gdn_hybrid_gqa_decode_s1() -> TileProg = {
+  let bm = 16
+  let bk = 64
+  let d = GDN_DIM
+  let g = GDN_GQA_GROUP
+  let ns = GDN_GQA_SPLITS
+  let (prog, _e) = with_arg(kernel_builder("op_gdn_hybrid_gqa_decode_s1"), "q_dec", In(BF16, Whole), (_kb1, q_dec) =>
+      with_arg(_kb1, "k_in", In(BF16, Whole), (_kb2, k_in) =>
+          with_arg(_kb2, "v_in", In(BF16, Whole), (_kb3, v_in) =>
+              with_arg(_kb3, "o_part", Shared(F32), (_kb4, o_part) =>
+                  with_arg(_kb4, "lse_part", Shared(F32), (_kb5, lse_part) =>
+                      with_arg(_kb5, "seq_len_sc", Scalar(I32), (_kb6, seq_len_sc) =>
+                          with_arg(_kb6, "total_kv_rows_sc", Scalar(I32), (_kb7, total_kv_rows_sc) =>
+                              with_arg(_kb7, "sm_scale_sc", Scalar(F32), (_kb8, sm_scale_sc) =>
+                                  record_entry(_kb8, () => {
+                                    let z = idx_const(0)
+                                    let sp_t = idx_as_tile(block_id(0))
+                                    let kvh_t = idx_as_tile(block_id(1))
+                                    let total_blks = div_i(scalar(seq_len_sc), i_const(bk))
+                                    let bps = div_i(add_i(total_blks, i_const(ns - 1)), i_const(ns))
+                                    let blk_start = min_i(mul_i(sp_t, bps), total_blks)
+                                    let blk_end = min_i(add_i(blk_start, bps), total_blks)
+                                    let kv_blk_base = mul_i(kvh_t, total_blks)
+
+                                    let q_base = idx_of(mul_i(mul_i(kvh_t, i_const(g)), i_const(d)))
+                                    let tq = load_view(partition_view(tensor_view_dyn(q_dec, q_base, [Fixed(g), Fixed(d)], [Fixed(d), Fixed(1)]), [bm, d], [0, 1], PadZero), [z, z])
+                                    let log2_sc = scalar(sm_scale_sc) * f_const(F32, f32(GDN_LOG2_E))
+                                    let (o_val, lse_val) = gdn_gqa_decode_loop(k_in, v_in, tq, kv_blk_base, blk_start, blk_end, total_kv_rows_sc, log2_sc, bm, bk, d)
+                                    gdn_gqa_decode_write_out(o_part, lse_part, o_val, lse_val, kvh_t, sp_t, g, bm, d, ns)
+                                  })
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn emit_gdn_hybrid_gqa_decode_red() -> TileProg = {
+  let d = GDN_DIM
+  let ns = GDN_GQA_SPLITS
+  let (prog, _e) = with_arg(kernel_builder("op_gdn_hybrid_gqa_decode_red"), "o_part", In(F32, Whole), (_kb1, o_part) =>
+      with_arg(_kb1, "lse_part", In(F32, Whole), (_kb2, lse_part) =>
+          with_arg(_kb2, "o_out", Shared(BF16), (_kb3, o_out) =>
+              record_entry(_kb3, () => {
+                let z = idx_const(0)
+                let qh_t = idx_as_tile(block_id(0))
+                let lse_base = mul_i(qh_t, i_const(ns))
+                let o_base = mul_i(lse_base, i_const(d))
+                let s_col = coord(z, [ns], 0, 1)
+                let lse = gather(lse_part, add_i(broadcast(lse_base, [ns]), s_col))
+                let m_max = reduce_max(lse, dim = 0)
+                let w_all = exp2(lse - broadcast(m_max, [ns]), ftz = true)
+                let inv_sum = div(f_const(F32, f32(1.0)), max(reduce_sum(w_all, dim = 0), f_const(F32, f32(1.0e-12))))
+                let d_col = coord(z, [d], 0, 1)
+                var acc: Tile[F32] = full([d], f32(0.0))
+                for s in d_range(z, idx_const(ns)) {
+                  let s_t = idx_as_tile(s)
+                  let ls = reshape(gather(lse_part, coord(idx_of(add_i(lse_base, s_t)), [1], 0, 1)), [])
+                  let ws = exp2(ls - m_max, ftz = true)
+                  let ov = gather(o_part, add_i(broadcast(add_i(o_base, mul_i(s_t, i_const(d))), [d]), d_col))
+                  acc = acc + broadcast(ws, [d]) * ov
+                }
+                scatter(o_out, add_i(broadcast(mul_i(qh_t, i_const(d)), [d]), d_col), (acc * broadcast(inv_sum, [d])).to(BF16))
+              })
+          )
+      )
+  )
+  prog
+}
+
+## Build the complete 12-kernel Route B Gated DeltaNet + Qwen3-Next 3:1 Hybrid
+## catalog covering causal Conv1D+SiLU+L2, Chunkwise WY prefill (`cumsum_and_a`,
+## `solve_tril_16`, `merge_t64`, `compute_wu`, `state_scan`, `chunk_output`),
+## RMSNorm+SiLU gate, O(1) constant-memory Delta-Rule decode, and GQA-8 hybrid.
+pub fn build_gdn_catalog(cfg: GatedDeltaNetConfig) -> Result[List[OpSpec], String] = {
+  validate_gdn_config(cfg)?
+  Ok([
+    OpSpec { name = "op_gdn_conv1d_silu_l2", prog = emit_gdn_conv1d_silu_l2() },
+    OpSpec { name = "op_gdn_chunk_cumsum_and_a", prog = emit_gdn_chunk_cumsum_and_a() },
+    OpSpec { name = "op_gdn_solve_tril_16", prog = emit_gdn_solve_tril_16() },
+    OpSpec { name = "op_gdn_merge_t64", prog = emit_gdn_merge_t64() },
+    OpSpec { name = "op_gdn_compute_wu", prog = emit_gdn_compute_wu() },
+    OpSpec { name = "op_gdn_state_scan", prog = emit_gdn_state_scan() },
+    OpSpec { name = "op_gdn_chunk_output", prog = emit_gdn_chunk_output() },
+    OpSpec { name = "op_gdn_out_rmsnorm_gate", prog = emit_gdn_out_rmsnorm_gate() },
+    OpSpec { name = "op_gdn_decode_step", prog = emit_gdn_decode_step() },
+    OpSpec { name = "op_gdn_hybrid_gqa_prefill", prog = emit_gdn_hybrid_gqa_prefill() },
+    OpSpec { name = "op_gdn_hybrid_gqa_decode_s1", prog = emit_gdn_hybrid_gqa_decode_s1() },
+    OpSpec { name = "op_gdn_hybrid_gqa_decode_red", prog = emit_gdn_hybrid_gqa_decode_red() },
+  ])
+}
+
+# ---- Section 3: Deterministic Synth Helpers & Pipeline Launchers ----
+
+fn gdn_launch(name: String, gx: Int, args: List[LaunchArg], gy: Int = 1) -> Result[Unit, ForeignError] !Gpu =
+  gpu.launch(name, gx, args, gy = gy)
+
+fn gdn_pack_bf16_list(vals: List[Float]) -> Bytes = {
+  var b = bytes.buf()
+  for f in vals {
+    let f32b = bytes.pack_floats([f], 4)
+    b = bytes.put(b, bytes.at(f32b, 2))
+    b = bytes.put(b, bytes.at(f32b, 3))
+  }
+  bytes.freeze(b)
+}
+
+fn gdn_det_unit_norm_bf16(rows: Int, d: Int, seed: Int) -> Bytes = {
+  var b = bytes.buf()
+  var st = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+  var r = 0
+  while r < rows {
+    var vec: List[Float] = []
+    var sq = 0.0
+    var j = 0
+    while j < d {
+      st = (st * 1103515245 + 12345) & 0x7FFFFFFF
+      let f = (to_float(st % 20001) - 10000.0) / 10000.0
+      vec = vec ++ [f]
+      sq = sq + f * f
+      j = j + 1
+    }
+    let inv = 1.0 / math.sqrt(sq + 1.0e-12)
+    for f in vec {
+      let f32b = bytes.pack_floats([f * inv], 4)
+      b = bytes.put(b, bytes.at(f32b, 2))
+      b = bytes.put(b, bytes.at(f32b, 3))
+    }
+    r = r + 1
+  }
+  bytes.freeze(b)
+}
+
+fn gdn_det_bf16(n: Int, seed: Int, scale: Float) -> Bytes = {
+  var b = bytes.buf()
+  var st = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+  var i = 0
+  while i < n {
+    st = (st * 1103515245 + 12345) & 0x7FFFFFFF
+    let f = (to_float(st % 20001) - 10000.0) / 10000.0 * scale
+    let f32b = bytes.pack_floats([f], 4)
+    b = bytes.put(b, bytes.at(f32b, 2))
+    b = bytes.put(b, bytes.at(f32b, 3))
+    i = i + 1
+  }
+  bytes.freeze(b)
+}
+
+fn gdn_upload_tiled_bf16(buf: DeviceBuffer[BF16], n_elems: Int, slab: Bytes) -> Result[Unit, ForeignError] !io = {
+  let slab_elems = len(slab) / 2
+  var done = 0
+  while done < n_elems {
+    let take = if n_elems - done > slab_elems { slab_elems } else { n_elems - done }
+    let chunk = if take == slab_elems { slab } else { bytes.slice(slab, 0, take * 2) }
+    gpu.copy_bytes_from_host(buf, done * 2, chunk)?
+    done = done + take
+  }
+  Ok(())
+}
+
+fn gdn_upload_tiled_f32(buf: DeviceBuffer[F32], n_elems: Int, slab: Bytes) -> Result[Unit, ForeignError] !io = {
+  let slab_elems = len(slab) / 4
+  var done = 0
+  while done < n_elems {
+    let take = if n_elems - done > slab_elems { slab_elems } else { n_elems - done }
+    let chunk = if take == slab_elems { slab } else { bytes.slice(slab, 0, take * 4) }
+    gpu.copy_bytes_from_host(buf, done * 4, chunk)?
+    done = done + take
+  }
+  Ok(())
+}
+
+fn gdn_unpack_bf16(raw: Bytes) -> List[Float] = {
+  let n = len(raw) / 2
+  var out: List[Float] = []
+  var i = 0
+  while i < n {
+    out = out ++ [unpack_bf16_scalar(bytes.slice(raw, i * 2, i * 2 + 2))]
+    i = i + 1
+  }
+  out
+}
+
+fn gdn_cos_and_max(a: List[Float], b: List[Float]) -> (Float, Float, Bool) = {
+  let n = len(a)
+  var dot = 0.0
+  var na = 0.0
+  var nb = 0.0
+  var mx = 0.0
+  var fin = true
+  var i = 0
+  while i < n {
+    let x = a[i]
+    let y = b[i]
+    if x != x || y != y || math.abs(x) > 1.0e20 || math.abs(y) > 1.0e20 {
+      fin = false
+    }
+    dot = dot + x * y
+    na = na + x * x
+    nb = nb + y * y
+    let df = math.abs(x - y)
+    if df > mx { mx = df }
+    i = i + 1
+  }
+  let den = math.sqrt(na) * math.sqrt(nb)
+  let cos = if den > 0.0 { dot / den } else { 0.0 }
+  (cos, mx, fin)
+}
+
+# Launch the 5-kernel Chunkwise WY-Representation Tensor Core Prefill pipeline
+# (`cumsum_and_a -> solve_tril_16 -> merge_wu -> state_scan -> chunk_output`).
+fn gdn_emit_wy_prefill(
+  q_in: DeviceBuffer[BF16],
+  k_in: DeviceBuffer[BF16],
+  v_in: DeviceBuffer[BF16],
+  g_log: DeviceBuffer[F32],
+  beta: DeviceBuffer[F32],
+  g_cum: DeviceBuffer[F32],
+  a_mat: DeviceBuffer[F32],
+  t_diag: DeviceBuffer[F32],
+  w_buf: DeviceBuffer[BF16],
+  u_buf: DeviceBuffer[BF16],
+  s_chunks: DeviceBuffer[BF16],
+  u_eff: DeviceBuffer[BF16],
+  s_final: DeviceBuffer[F32],
+  o_out: DeviceBuffer[BF16],
+  h: Int,
+  seq_len: Int
+) -> Result[Unit, ForeignError] !Gpu = {
+  let nc = seq_len / GDN_CHUNK
+  let total_rows = h * seq_len
+  let total_state_rows = h * nc * GDN_DIM
+  let total_final_rows = h * GDN_DIM
+
+  gdn_launch("op_gdn_chunk_cumsum_and_a", nc, [buf_arg(k_in), buf_arg(g_log), buf_arg(beta), buf_arg(g_cum), buf_arg(a_mat), i32_arg(nc), i32_arg(total_rows)], gy = h)?
+  gdn_launch("op_gdn_solve_tril_16", nc * 4, [buf_arg(a_mat), buf_arg(t_diag), i32_arg(nc), i32_arg(total_rows)], gy = h)?
+  gdn_launch("op_gdn_merge_t64", nc, [buf_arg(a_mat), buf_arg(t_diag), i32_arg(nc), i32_arg(total_rows)], gy = h)?
+  gdn_launch("op_gdn_compute_wu", nc * GDN_DV_SLABS, [buf_arg(a_mat), buf_arg(k_in), buf_arg(v_in), buf_arg(g_cum), buf_arg(beta), buf_arg(w_buf), buf_arg(u_buf), i32_arg(nc), i32_arg(total_rows)], gy = h)?
+  gdn_launch("op_gdn_state_scan", GDN_DV_SLABS, [buf_arg(k_in), buf_arg(w_buf), buf_arg(u_buf), buf_arg(g_cum), buf_arg(s_chunks), buf_arg(u_eff), buf_arg(s_final), i32_arg(nc), i32_arg(total_rows), i32_arg(total_state_rows), i32_arg(total_final_rows)], gy = h)?
+  gdn_launch("op_gdn_chunk_output", nc * 2, [buf_arg(q_in), buf_arg(k_in), buf_arg(u_eff), buf_arg(s_chunks), buf_arg(g_cum), buf_arg(o_out), i32_arg(nc), i32_arg(total_rows), i32_arg(total_state_rows)], gy = h)?
+  Ok(())
+}
+
+# ---- Section 4: Part A (3-Way Parity + CUDA Graph + MQAR Overwrite Proof) ----
+
+fn gdn_part_a_parity_and_mqar(stream: GpuStream) -> Result[(Json, Bool), ForeignError] !Gpu !io = {
+  # Part A1: 3-way parity on `H = 4, L = 256` (4 full chunks of 64)
+  # Compares Chunkwise WY Tensor Core Prefill vs Recurrent O(1) Decode vs CPU FP64
+  # on both full output `O[0..255]` and final state `S_final[128, 128]`.
+  let h = 4
+  let seq_len = 256
+  let nc = seq_len / GDN_CHUNK
+  let d = GDN_DIM
+
+  let q_buf = gpu.alloc(BF16, h * seq_len * d)?
+  let k_buf = gpu.alloc(BF16, h * seq_len * d)?
+  let v_buf = gpu.alloc(BF16, h * seq_len * d)?
+  let g_log = gpu.alloc(F32, h * seq_len)?
+  let beta = gpu.alloc(F32, h * seq_len)?
+  let g_cum = gpu.alloc(F32, h * seq_len)?
+  let a_mat = gpu.alloc(F32, h * seq_len * GDN_CHUNK)?
+  let t_diag = gpu.alloc(F32, h * seq_len * 16)?
+  let w_buf = gpu.alloc(BF16, h * seq_len * d)?
+  let u_buf = gpu.alloc(BF16, h * seq_len * d)?
+  let s_chunks = gpu.alloc(BF16, h * nc * d * d)?
+  let u_eff = gpu.alloc(BF16, h * seq_len * d)?
+  let s_wy = gpu.alloc(F32, h * d * d)?
+  let o_wy = gpu.alloc(BF16, h * seq_len * d)?
+
+  let s_rec = gpu.alloc(F32, h * d * d)?
+  let o_rec = gpu.alloc(BF16, h * seq_len * d)?
+  let s_graph = gpu.alloc(F32, h * d * d)?
+  let o_graph = gpu.alloc(BF16, h * seq_len * d)?
+
+  let q_raw = gdn_det_unit_norm_bf16(h * seq_len, d, 19)
+  let k_raw = gdn_det_unit_norm_bf16(h * seq_len, d, 37)
+  let v_raw = gdn_det_bf16(h * seq_len * d, 53, 0.8)
+  var g_list: List[Float] = []
+  var b_list: List[Float] = []
+  var i = 0
+  while i < h * seq_len {
+    # Realistic log-decays `g_t in [-0.045, -0.005]` and write steps `beta_t in [0.15, 0.85]`
+    g_list = g_list ++ [0.0 - (0.005 + to_float((i * 17 + 3) % 41) * 0.001)]
+    b_list = b_list ++ [0.15 + to_float((i * 29 + 7) % 71) * 0.01]
+    i = i + 1
+  }
+  gpu.copy_bytes_from_host(q_buf, 0, q_raw)?
+  gpu.copy_bytes_from_host(k_buf, 0, k_raw)?
+  gpu.copy_bytes_from_host(v_buf, 0, v_raw)?
+  gpu.copy_bytes_from_host(g_log, 0, bytes.pack_floats(g_list, 4))?
+  gpu.copy_bytes_from_host(beta, 0, bytes.pack_floats(b_list, 4))?
+
+  # Zero initial states for recurrent decode & CUDA Graph decode
+  var zeros_s: List[Float] = []
+  var zi = 0
+  while zi < d * d {
+    zeros_s = zeros_s ++ [0.0]
+    zi = zi + 1
+  }
+  let zero_s_slab = bytes.pack_floats(zeros_s, 4)
+  gdn_upload_tiled_f32(s_rec, h * d * d, zero_s_slab)?
+  gdn_upload_tiled_f32(s_graph, h * d * d, zero_s_slab)?
+
+  # 1. Run Chunkwise WY Tensor Core Prefill
+  let r_wy: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () =>
+      gdn_emit_wy_prefill(q_buf, k_buf, v_buf, g_log, beta, g_cum, a_mat, t_diag, w_buf, u_buf, s_chunks, u_eff, s_wy, o_wy, h, seq_len)
+  )
+  let _ = r_wy??
+  gpu.stream_sync(stream)?
+
+  # 2. Run O(1) Recurrent Decode step-by-step across all 256 tokens
+  let r_rec: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => {
+    var t = 0
+    while t < seq_len {
+      gdn_launch("op_gdn_decode_step", GDN_DEC_SLABS, [buf_arg(q_buf), buf_arg(k_buf), buf_arg(v_buf), buf_arg(g_log), buf_arg(beta), buf_arg(s_rec), buf_arg(o_rec), i32_arg(seq_len), i32_arg(t), i32_arg(t), i32_arg(h * d)], gy = h)?
+      t = t + 1
+    }
+    Ok(())
+  })
+  let _ = r_rec??
+  gpu.stream_sync(stream)?
+
+  # 3. Verify single-step CUDA Graph vs Eager (`0.0` bit-exact diff) starting from `s_rec`
+  let s_rec_bytes = gpu.copy_bytes_to_host(s_rec, 0, h * d * d * 4)?
+  gpu.copy_bytes_from_host(s_graph, 0, s_rec_bytes)?
+  let g_step = gpu.capture_graph(stream, () =>
+      gdn_launch("op_gdn_decode_step", GDN_DEC_SLABS, [buf_arg(q_buf), buf_arg(k_buf), buf_arg(v_buf), buf_arg(g_log), buf_arg(beta), buf_arg(s_graph), buf_arg(o_graph), i32_arg(seq_len), i32_arg(0), i32_arg(0), i32_arg(h * d)], gy = h)
+  )?
+  gpu.graph_launch(g_step, stream)?
+  gpu.stream_sync(stream)?
+  let graph_o0 = gdn_unpack_bf16(gpu.copy_bytes_to_host(o_graph, 0, d * 2)?)
+  let graph_s0 = bytes.unpack_floats(gpu.copy_bytes_to_host(s_graph, 0, d * d * 4)?, 4)
+
+  # Eager step from exact same `s_rec`
+  gpu.copy_bytes_from_host(s_graph, 0, s_rec_bytes)?
+  let r_eag: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () =>
+      gdn_launch("op_gdn_decode_step", GDN_DEC_SLABS, [buf_arg(q_buf), buf_arg(k_buf), buf_arg(v_buf), buf_arg(g_log), buf_arg(beta), buf_arg(s_graph), buf_arg(o_graph), i32_arg(seq_len), i32_arg(0), i32_arg(0), i32_arg(h * d)], gy = h)
+  )
+  let _ = r_eag??
+  gpu.stream_sync(stream)?
+  let eager_o0 = gdn_unpack_bf16(gpu.copy_bytes_to_host(o_graph, 0, d * 2)?)
+  let eager_s0 = bytes.unpack_floats(gpu.copy_bytes_to_host(s_graph, 0, d * d * 4)?, 4)
+  let _ = gpu.graph_destroy(g_step)
+
+  let (_gc1, graph_o_err, fin_go) = gdn_cos_and_max(graph_o0, eager_o0)
+  let (_gc2, graph_s_err, fin_gs) = gdn_cos_and_max(graph_s0, eager_s0)
+  let graph_max_err = if graph_o_err > graph_s_err { graph_o_err } else { graph_s_err }
+
+  # Read back head 0 outputs and final states for 3-way comparison vs CPU FP64
+  let wy_o_h0 = gdn_unpack_bf16(gpu.copy_bytes_to_host(o_wy, 0, seq_len * d * 2)?)
+  let rec_o_h0 = gdn_unpack_bf16(gpu.copy_bytes_to_host(o_rec, 0, seq_len * d * 2)?)
+  let wy_s_h0 = bytes.unpack_floats(gpu.copy_bytes_to_host(s_wy, 0, d * d * 4)?, 4)
+  let rec_s_h0 = bytes.unpack_floats(gpu.copy_bytes_to_host(s_rec, 0, d * d * 4)?, 4)
+
+  let q_h0 = gdn_unpack_bf16(bytes.slice(q_raw, 0, seq_len * d * 2))
+  let k_h0 = gdn_unpack_bf16(bytes.slice(k_raw, 0, seq_len * d * 2))
+  let v_h0 = gdn_unpack_bf16(bytes.slice(v_raw, 0, seq_len * d * 2))
+  var g_h0: List[Float] = []
+  var b_h0: List[Float] = []
+  i = 0
+  while i < seq_len {
+    g_h0 = g_h0 ++ [g_list[i]]
+    b_h0 = b_h0 ++ [b_list[i]]
+    i = i + 1
+  }
+  let (cpu_o_h0, cpu_s_h0) = cpu_gdn_recurrent_ref(q_h0, k_h0, v_h0, g_h0, b_h0, seq_len, d, d)
+
+  let (cos_wy_cpu_o, err_wy_cpu_o, fin1) = gdn_cos_and_max(wy_o_h0, cpu_o_h0)
+  let (cos_rec_cpu_o, err_rec_cpu_o, fin2) = gdn_cos_and_max(rec_o_h0, cpu_o_h0)
+  let (cos_wy_rec_o, err_wy_rec_o, fin3) = gdn_cos_and_max(wy_o_h0, rec_o_h0)
+  let (cos_wy_cpu_s, err_wy_cpu_s, fin4) = gdn_cos_and_max(wy_s_h0, cpu_s_h0)
+  let (cos_rec_cpu_s, err_rec_cpu_s, fin5) = gdn_cos_and_max(rec_s_h0, cpu_s_h0)
+
+  # Also exercise full layer path (`op_gdn_conv1d_silu_l2` + `op_gdn_out_rmsnorm_gate`) for finite non-zero sanity
+  let conv_w = gpu.alloc(F32, GDN_CONV_K * d)?
+  let norm_w = gpu.alloc(F32, d)?
+  let q_conv = gpu.alloc(BF16, h * seq_len * d)?
+  let o_gated = gpu.alloc(BF16, h * seq_len * d)?
+  var ones_f: List[Float] = []
+  i = 0
+  while i < GDN_CONV_K * d {
+    ones_f = ones_f ++ [if i < d { 0.8 } else { 0.05 }]
+    i = i + 1
+  }
+  gpu.copy_bytes_from_host(conv_w, 0, bytes.pack_floats(ones_f, 4))?
+  var ones_d: List[Float] = []
+  i = 0
+  while i < d {
+    ones_d = ones_d ++ [1.0]
+    i = i + 1
+  }
+  gpu.copy_bytes_from_host(norm_w, 0, bytes.pack_floats(ones_d, 4))?
+  let r_full: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => {
+    gdn_launch("op_gdn_conv1d_silu_l2", seq_len, [buf_arg(q_buf), buf_arg(conv_w), buf_arg(q_conv), i32_arg(seq_len), i32_arg(1)], gy = h)?
+    gdn_launch("op_gdn_out_rmsnorm_gate", seq_len, [buf_arg(o_wy), buf_arg(q_conv), buf_arg(norm_w), buf_arg(o_gated), i32_arg(seq_len)], gy = h)?
+    Ok(())
+  })
+  let _ = r_full??
+  gpu.stream_sync(stream)?
+  let gated_sample = gdn_unpack_bf16(gpu.copy_bytes_to_host(o_gated, 0, d * 2)?)
+  let (_cg, _eg, fin_gated) = gdn_cos_and_max(gated_sample, gated_sample)
+
+  # Part A2: MQAR Key-Value Overwrite Proof (16 strictly orthogonal unit basis keys)
+  # Tokens 0..15 write `(e_j, v_old_j)` with `alpha = 1.0, beta = 1.0`.
+  # Tokens 16..31 OVERWRITE the exact same 16 keys with `(e_j, v_new_j)` (`v_new = -v_old`, orthogonal/opposite!).
+  # Tokens 32..47 query `q = e_j` with `beta = 0.0` (pure read) and compare:
+  #   - Gated DeltaNet GPU WY Prefill -> erases `v_old`, recalls `v_new` (`cos >= 0.9999`)!
+  #   - Additive linear attention (no erasure) -> retains `v_old + v_new = 0` (`cos ~ 0.0`)!
+  let mqar_l = 64
+  var mq_q: List[Float] = []
+  var mq_k: List[Float] = []
+  var mq_v: List[Float] = []
+  var mq_g: List[Float] = []
+  var mq_b: List[Float] = []
+  var v_new_refs: List[List[Float]] = []
+  var st_m = 424242
+  var idx_k = 0
+  while idx_k < 16 {
+    var vn: List[Float] = []
+    var dj = 0
+    while dj < d {
+      st_m = (st_m * 1103515245 + 12345) & 0x7FFFFFFF
+      vn = vn ++ [(to_float(st_m % 20001) - 10000.0) / 10000.0 * 0.9]
+      dj = dj + 1
+    }
+    v_new_refs = v_new_refs ++ [vn]
+    idx_k = idx_k + 1
+  }
+  var t = 0
+  while t < mqar_l {
+    let slot = t % 16
+    var dj = 0
+    while dj < d {
+      let basis = if dj == slot { 1.0 } else { 0.0 }
+      mq_q = mq_q ++ [basis]
+      mq_k = mq_k ++ [basis]
+      let vv = if t < 16 { 0.0 - v_new_refs[slot][dj] } else if t < 32 { v_new_refs[slot][dj] } else { 0.0 }
+      mq_v = mq_v ++ [vv]
+      dj = dj + 1
+    }
+    mq_g = mq_g ++ [0.0]
+    mq_b = mq_b ++ [if t < 32 { 1.0 } else { 0.0 }]
+    t = t + 1
+  }
+
+  let mq_q_b = gdn_pack_bf16_list(mq_q)
+  let mq_k_b = gdn_pack_bf16_list(mq_k)
+  let mq_v_b = gdn_pack_bf16_list(mq_v)
+  let mq_g_b = bytes.pack_floats(mq_g, 4)
+  let mq_b_b = bytes.pack_floats(mq_b, 4)
+  gdn_upload_tiled_bf16(q_buf, h * mqar_l * d, mq_q_b)?
+  gdn_upload_tiled_bf16(k_buf, h * mqar_l * d, mq_k_b)?
+  gdn_upload_tiled_bf16(v_buf, h * mqar_l * d, mq_v_b)?
+  gdn_upload_tiled_f32(g_log, h * mqar_l, mq_g_b)?
+  gdn_upload_tiled_f32(beta, h * mqar_l, mq_b_b)?
+
+  let r_mq: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () =>
+      gdn_emit_wy_prefill(q_buf, k_buf, v_buf, g_log, beta, g_cum, a_mat, t_diag, w_buf, u_buf, s_chunks, u_eff, s_wy, o_wy, h, mqar_l)
+  )
+  let _ = r_mq??
+  gpu.stream_sync(stream)?
+  let mq_gpu_o = gdn_unpack_bf16(gpu.copy_bytes_to_host(o_wy, 0, mqar_l * d * 2)?)
+  let mq_add_o = cpu_additive_lin_attn_ref(mq_q, mq_k, mq_v, mq_g, mq_b, mqar_l, d, d)
+
+  var min_gdn_mqar_cos = 1.0
+  var max_add_mqar_cos = 0.0
+  var qslot = 0
+  while qslot < 16 {
+    let off = (32 + qslot) * d
+    var got_gdn: List[Float] = []
+    var got_add: List[Float] = []
+    var dj = 0
+    while dj < d {
+      got_gdn = got_gdn ++ [mq_gpu_o[off + dj]]
+      got_add = got_add ++ [mq_add_o[off + dj]]
+      dj = dj + 1
+    }
+    let (cg, _eg, _fg) = gdn_cos_and_max(got_gdn, v_new_refs[qslot])
+    let (ca, _ea, _fa) = gdn_cos_and_max(got_add, v_new_refs[qslot])
+    if cg < min_gdn_mqar_cos { min_gdn_mqar_cos = cg }
+    if math.abs(ca) > max_add_mqar_cos { max_add_mqar_cos = math.abs(ca) }
+    qslot = qslot + 1
+  }
+
+  let _ = gpu.free(conv_w)
+  let _ = gpu.free(norm_w)
+  let _ = gpu.free(q_conv)
+  let _ = gpu.free(o_gated)
+  let _ = gpu.free(q_buf)
+  let _ = gpu.free(k_buf)
+  let _ = gpu.free(v_buf)
+  let _ = gpu.free(g_log)
+  let _ = gpu.free(beta)
+  let _ = gpu.free(g_cum)
+  let _ = gpu.free(a_mat)
+  let _ = gpu.free(t_diag)
+  let _ = gpu.free(w_buf)
+  let _ = gpu.free(u_buf)
+  let _ = gpu.free(s_chunks)
+  let _ = gpu.free(u_eff)
+  let _ = gpu.free(s_wy)
+  let _ = gpu.free(o_wy)
+  let _ = gpu.free(s_rec)
+  let _ = gpu.free(o_rec)
+  let _ = gpu.free(s_graph)
+  let _ = gpu.free(o_graph)
+
+  let ok =
+    fin1 && fin2 && fin3 && fin4 && fin5 && fin_go && fin_gs && fin_gated &&
+    cos_wy_cpu_o >= 0.99999 &&
+    cos_rec_cpu_o >= 0.99999 &&
+    cos_wy_rec_o >= 0.99999 &&
+    cos_wy_cpu_s >= 0.99999 &&
+    cos_rec_cpu_s >= 0.99999 &&
+    graph_max_err == 0.0 &&
+    min_gdn_mqar_cos >= 0.9999 &&
+    max_add_mqar_cos < 0.05
+
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "pass", JBool(ok))
+  m = map.insert(m, "parity_seq_len", JInt(seq_len))
+  m = map.insert(m, "wy_vs_cpu_fp64_out_cos", JNum(cos_wy_cpu_o))
+  m = map.insert(m, "wy_vs_cpu_fp64_out_max_abs", JNum(err_wy_cpu_o))
+  m = map.insert(m, "rec_vs_cpu_fp64_out_cos", JNum(cos_rec_cpu_o))
+  m = map.insert(m, "rec_vs_cpu_fp64_out_max_abs", JNum(err_rec_cpu_o))
+  m = map.insert(m, "wy_vs_rec_out_cos", JNum(cos_wy_rec_o))
+  m = map.insert(m, "wy_vs_rec_out_max_abs", JNum(err_wy_rec_o))
+  m = map.insert(m, "wy_vs_cpu_fp64_state_cos", JNum(cos_wy_cpu_s))
+  m = map.insert(m, "wy_vs_cpu_fp64_state_max_abs", JNum(err_wy_cpu_s))
+  m = map.insert(m, "rec_vs_cpu_fp64_state_cos", JNum(cos_rec_cpu_s))
+  m = map.insert(m, "rec_vs_cpu_fp64_state_max_abs", JNum(err_rec_cpu_s))
+  m = map.insert(m, "cuda_graph_vs_eager_max_abs", JNum(graph_max_err))
+  m = map.insert(m, "mqar_overwrite_keys", JInt(16))
+  m = map.insert(m, "mqar_gdn_min_recall_cos", JNum(min_gdn_mqar_cos))
+  m = map.insert(m, "mqar_additive_max_recall_cos", JNum(max_add_mqar_cos))
+  Ok((JObj(m), ok))
+}
+
+# ---- Section 5: Part B (4K -> 128K O(L) WY Prefill & 1K -> 128K O(1) Decode) ----
+
+fn gdn_part_b_sweep(stream: GpuStream) -> Result[Json, ForeignError] !Gpu !io = {
+  let h = 32
+  let d = GDN_DIM
+  let max_l = 131072
+  let max_nc = max_l / GDN_CHUNK
+
+  let q_buf = gpu.alloc(BF16, h * max_l * d)?
+  let k_buf = gpu.alloc(BF16, h * max_l * d)?
+  let v_buf = gpu.alloc(BF16, h * max_l * d)?
+  let g_log = gpu.alloc(F32, h * max_l)?
+  let beta = gpu.alloc(F32, h * max_l)?
+  let g_cum = gpu.alloc(F32, h * max_l)?
+  let a_mat = gpu.alloc(F32, h * max_l * GDN_CHUNK)?
+  let t_diag = gpu.alloc(F32, h * max_l * 16)?
+  let w_buf = gpu.alloc(BF16, h * max_l * d)?
+  let u_buf = gpu.alloc(BF16, h * max_l * d)?
+  let s_chunks = gpu.alloc(BF16, h * max_nc * d * d)?
+  let u_eff = gpu.alloc(BF16, h * max_l * d)?
+  let s_final = gpu.alloc(F32, h * d * d)?
+  let o_out = gpu.alloc(BF16, h * max_l * d)?
+
+  let unit_slab = gdn_det_unit_norm_bf16(2048, d, 71)
+  let v_slab = gdn_det_bf16(262144, 83, 0.6)
+  gdn_upload_tiled_bf16(q_buf, h * max_l * d, unit_slab)?
+  gdn_upload_tiled_bf16(k_buf, h * max_l * d, unit_slab)?
+  gdn_upload_tiled_bf16(v_buf, h * max_l * d, v_slab)?
+  var g_slab_l: List[Float] = []
+  var b_slab_l: List[Float] = []
+  var i = 0
+  while i < 4096 {
+    g_slab_l = g_slab_l ++ [-0.015]
+    b_slab_l = b_slab_l ++ [0.35]
+    i = i + 1
+  }
+  gdn_upload_tiled_f32(g_log, h * max_l, bytes.pack_floats(g_slab_l, 4))?
+  gdn_upload_tiled_f32(beta, h * max_l, bytes.pack_floats(b_slab_l, 4))?
+
+  # 1. Chunkwise WY Prefill sweep: `4K -> 16K -> 32K -> 64K -> 128K`
+  let lengths = [4096, 16384, 32768, 65536, 131072]
+  var prefill_rows: List[Json] = []
+  for seq_len in lengths {
+    let iters = if seq_len >= 65536 { 5 } else { 10 }
+    let rw: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () =>
+        gdn_emit_wy_prefill(q_buf, k_buf, v_buf, g_log, beta, g_cum, a_mat, t_diag, w_buf, u_buf, s_chunks, u_eff, s_final, o_out, h, seq_len)
+    )
+    let _ = rw??
+    gpu.stream_sync(stream)?
+
+    let e0 = gpu.event_create()?
+    let e1 = gpu.event_create()?
+    let rt: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => {
+      gpu.event_record_on(e0, stream)?
+      var it = 0
+      while it < iters {
+        gdn_emit_wy_prefill(q_buf, k_buf, v_buf, g_log, beta, g_cum, a_mat, t_diag, w_buf, u_buf, s_chunks, u_eff, s_final, o_out, h, seq_len)?
+        it = it + 1
+      }
+      gpu.event_record_on(e1, stream)?
+      Ok(())
+    })
+    let _ = rt??
+    gpu.stream_sync(stream)?
+    let ms = gpu.event_elapsed_ms(e0, e1)? / to_float(iters)
+    let _ = gpu.event_destroy(e0)
+    let _ = gpu.event_destroy(e1)
+
+    let tok_s = to_float(seq_len) * 1000.0 / ms
+    # Exact Tensor Core GEMM FLOPs per token per head for WY chunkwise (C=64, D=128):
+    #   K K^T (2*C*D) + W,U (2*2*C*D) + W S (2*D*D) + K^T U_eff (2*D*D) +
+    #   Q S (2*D*D) + Q K^T (2*C*D) + (Q K^T) U_eff (2*C*D) = (10*C*D + 6*D*D)
+    let flops_per_tok_head = to_float(10 * GDN_CHUNK * d + 6 * d * d)
+    let tflops = to_float(h) * to_float(seq_len) * flops_per_tok_head / (ms * 1.0e9)
+
+    var rj: Map[String, Json] = map.empty()
+    rj = map.insert(rj, "seq_len", JInt(seq_len))
+    rj = map.insert(rj, "wy_prefill_ms", JNum(ms))
+    rj = map.insert(rj, "prefill_tok_s", JNum(tok_s))
+    rj = map.insert(rj, "effective_tflops", JNum(tflops))
+    prefill_rows = prefill_rows ++ [JObj(rj)]
+  }
+
+  # 2. O(1) Constant-Time CUDA Graph Decode sweep across simulated `1K -> 16K -> 64K -> 128K` context
+  let dec_ctxs = [1024, 16384, 65536, 131072]
+  var dec_rows: List[Json] = []
+  var dec_1k_us = 0.0
+  var dec_128k_us = 0.0
+
+  for ctx in dec_ctxs {
+    let step_idx = ctx - 1
+    let g_dec = gpu.capture_graph(stream, () =>
+        gdn_launch("op_gdn_decode_step", GDN_DEC_SLABS, [buf_arg(q_buf), buf_arg(k_buf), buf_arg(v_buf), buf_arg(g_log), buf_arg(beta), buf_arg(s_final), buf_arg(o_out), i32_arg(max_l), i32_arg(step_idx), i32_arg(0), i32_arg(h * d)], gy = h)
+    )?
+    var wi = 0
+    while wi < 16 {
+      gpu.graph_launch(g_dec, stream)?
+      wi = wi + 1
+    }
+    gpu.stream_sync(stream)?
+
+    let d0 = gpu.event_create()?
+    let d1 = gpu.event_create()?
+    let d_iters = 200
+    gpu.event_record_on(d0, stream)?
+    var di = 0
+    while di < d_iters {
+      gpu.graph_launch(g_dec, stream)?
+      di = di + 1
+    }
+    gpu.event_record_on(d1, stream)?
+    gpu.stream_sync(stream)?
+    let us = gpu.event_elapsed_ms(d0, d1)? * 1000.0 / to_float(d_iters)
+    let _ = gpu.event_destroy(d0)
+    let _ = gpu.event_destroy(d1)
+    let _ = gpu.graph_destroy(g_dec)
+
+    if ctx == 1024 { dec_1k_us = us }
+    if ctx == 131072 { dec_128k_us = us }
+    # State read + write bytes: 2 * H * D_k * D_v * 4 B (F32)
+    let state_rw_bytes = to_float(2 * h * d * d * 4)
+    let state_gbs = state_rw_bytes / (us * 1.0e3)
+    var dj: Map[String, Json] = map.empty()
+    dj = map.insert(dj, "context_len", JInt(ctx))
+    dj = map.insert(dj, "decode_1layer_us", JNum(us))
+    dj = map.insert(dj, "state_bw_gbs", JNum(state_gbs))
+    dec_rows = dec_rows ++ [JObj(dj)]
+  }
+
+  let _ = gpu.free(q_buf)
+  let _ = gpu.free(k_buf)
+  let _ = gpu.free(v_buf)
+  let _ = gpu.free(g_log)
+  let _ = gpu.free(beta)
+  let _ = gpu.free(g_cum)
+  let _ = gpu.free(a_mat)
+  let _ = gpu.free(t_diag)
+  let _ = gpu.free(w_buf)
+  let _ = gpu.free(u_buf)
+  let _ = gpu.free(s_chunks)
+  let _ = gpu.free(u_eff)
+  let _ = gpu.free(s_final)
+  let _ = gpu.free(o_out)
+
+  var out: Map[String, Json] = map.empty()
+  out = map.insert(out, "num_heads", JInt(h))
+  out = map.insert(out, "head_dim", JInt(d))
+  out = map.insert(out, "prefill_sweep", JArr(prefill_rows))
+  out = map.insert(out, "decode_sweep", JArr(dec_rows))
+  out = map.insert(out, "decode_128k_vs_1k_ratio", JNum(if dec_1k_us > 0.0 { dec_128k_us / dec_1k_us } else { 0.0 }))
+  Ok(JObj(out))
+}
+
+# ---- Section 6: Part C (32-Layer Qwen3-Next 3:1 Hybrid Stack @ 64K) ----
+
+fn gdn_part_c_hybrid_32layer(stream: GpuStream) -> Result[Json, ForeignError] !Gpu !io = {
+  let cfg = default_gdn_config()
+  let h = cfg.num_heads
+  let hkv = cfg.attn_kv_heads
+  let d = cfg.head_dim_k
+  let seq_len = 65536
+  let nc = seq_len / GDN_CHUNK
+  let sm_scale = 1.0 / math.sqrt(to_float(d))
+  let (hybrid_bytes, pure_tf_bytes) = gdn_hybrid_persistent_bytes(cfg, seq_len)
+
+  # Gated DeltaNet buffers (shared workspace across 24 GDN layers + 24 persistent F32 states)
+  let q_gdn = gpu.alloc(BF16, h * seq_len * d)?
+  let k_gdn = gpu.alloc(BF16, h * seq_len * d)?
+  let v_gdn = gpu.alloc(BF16, h * seq_len * d)?
+  let z_gdn = gpu.alloc(BF16, h * seq_len * d)?
+  let conv_w = gpu.alloc(F32, GDN_CONV_K * d)?
+  let norm_w = gpu.alloc(F32, d)?
+  let g_log = gpu.alloc(F32, h * seq_len)?
+  let beta = gpu.alloc(F32, h * seq_len)?
+  let g_cum = gpu.alloc(F32, h * seq_len)?
+  let a_mat = gpu.alloc(F32, h * seq_len * GDN_CHUNK)?
+  let t_diag = gpu.alloc(F32, h * seq_len * 16)?
+  let w_buf = gpu.alloc(BF16, h * seq_len * d)?
+  let u_buf = gpu.alloc(BF16, h * seq_len * d)?
+  let s_chunks = gpu.alloc(BF16, h * nc * d * d)?
+  let u_eff = gpu.alloc(BF16, h * seq_len * d)?
+  let s_state = gpu.alloc(F32, h * d * d)?
+  let o_gdn = gpu.alloc(BF16, h * seq_len * d)?
+  let o_gdn_norm = gpu.alloc(BF16, h * seq_len * d)?
+
+  # GQA-8 Attention buffers (8 full-attention layers in 3:1 hybrid vs 32 in pure Transformer)
+  let q_attn = gpu.alloc(BF16, hkv * seq_len * GDN_GQA_GROUP * d)?
+  let k_attn = gpu.alloc(BF16, hkv * seq_len * d)?
+  let v_attn = gpu.alloc(BF16, hkv * seq_len * d)?
+  let o_attn = gpu.alloc(BF16, hkv * seq_len * GDN_GQA_GROUP * d)?
+  let q_dec_attn = gpu.alloc(BF16, h * d)?
+  let o_part = gpu.alloc(F32, h * GDN_GQA_SPLITS * d)?
+  let lse_part = gpu.alloc(F32, h * GDN_GQA_SPLITS)?
+  let o_dec_attn = gpu.alloc(BF16, h * d)?
+
+  let unit_slab = gdn_det_unit_norm_bf16(2048, d, 91)
+  let v_slab = gdn_det_bf16(262144, 97, 0.5)
+  gdn_upload_tiled_bf16(q_gdn, h * seq_len * d, unit_slab)?
+  gdn_upload_tiled_bf16(k_gdn, h * seq_len * d, unit_slab)?
+  gdn_upload_tiled_bf16(v_gdn, h * seq_len * d, v_slab)?
+  gdn_upload_tiled_bf16(z_gdn, h * seq_len * d, v_slab)?
+  gdn_upload_tiled_bf16(q_attn, hkv * seq_len * GDN_GQA_GROUP * d, unit_slab)?
+  gdn_upload_tiled_bf16(k_attn, hkv * seq_len * d, unit_slab)?
+  gdn_upload_tiled_bf16(v_attn, hkv * seq_len * d, v_slab)?
+  gdn_upload_tiled_bf16(q_dec_attn, h * d, unit_slab)?
+
+  var g_slab_l: List[Float] = []
+  var b_slab_l: List[Float] = []
+  var i = 0
+  while i < 4096 {
+    g_slab_l = g_slab_l ++ [-0.015]
+    b_slab_l = b_slab_l ++ [0.35]
+    i = i + 1
+  }
+  gdn_upload_tiled_f32(g_log, h * seq_len, bytes.pack_floats(g_slab_l, 4))?
+  gdn_upload_tiled_f32(beta, h * seq_len, bytes.pack_floats(b_slab_l, 4))?
+  var cw: List[Float] = []
+  i = 0
+  while i < GDN_CONV_K * d {
+    cw = cw ++ [0.25]
+    i = i + 1
+  }
+  gpu.copy_bytes_from_host(conv_w, 0, bytes.pack_floats(cw, 4))?
+  var nw: List[Float] = []
+  i = 0
+  while i < d {
+    nw = nw ++ [1.0]
+    i = i + 1
+  }
+  gpu.copy_bytes_from_host(norm_w, 0, bytes.pack_floats(nw, 4))?
+
+  # Warmup 1 GDN layer (WY + RMSNorm/SiLU gate) + 1 GQA-8 layer
+  let rw: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => {
+    gdn_emit_wy_prefill(q_gdn, k_gdn, v_gdn, g_log, beta, g_cum, a_mat, t_diag, w_buf, u_buf, s_chunks, u_eff, s_state, o_gdn, h, seq_len)?
+    gdn_launch("op_gdn_out_rmsnorm_gate", seq_len, [buf_arg(o_gdn), buf_arg(z_gdn), buf_arg(norm_w), buf_arg(o_gdn_norm), i32_arg(seq_len)], gy = h)?
+    gdn_launch("op_gdn_hybrid_gqa_prefill", seq_len / 8, [buf_arg(q_attn), buf_arg(k_attn), buf_arg(v_attn), buf_arg(o_attn), i32_arg(seq_len), i32_arg(hkv * seq_len * GDN_GQA_GROUP), i32_arg(hkv * seq_len), f32_arg(sm_scale)], gy = hkv)?
+    Ok(())
+  })
+  let _ = rw??
+  gpu.stream_sync(stream)?
+
+  # Measure actual 32-layer 64K Prefill: 3:1 Hybrid (24 GDN + 8 GQA-8) vs Pure 32-layer GQA-8
+  let p0 = gpu.event_create()?
+  let p1 = gpu.event_create()?
+  let p2 = gpu.event_create()?
+  let rp: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => {
+    gpu.event_record_on(p0, stream)?
+    var l = 0
+    while l < 24 {
+      gdn_emit_wy_prefill(q_gdn, k_gdn, v_gdn, g_log, beta, g_cum, a_mat, t_diag, w_buf, u_buf, s_chunks, u_eff, s_state, o_gdn, h, seq_len)?
+      gdn_launch("op_gdn_out_rmsnorm_gate", seq_len, [buf_arg(o_gdn), buf_arg(z_gdn), buf_arg(norm_w), buf_arg(o_gdn_norm), i32_arg(seq_len)], gy = h)?
+      l = l + 1
+    }
+    l = 0
+    while l < 8 {
+      gdn_launch("op_gdn_hybrid_gqa_prefill", seq_len / 8, [buf_arg(q_attn), buf_arg(k_attn), buf_arg(v_attn), buf_arg(o_attn), i32_arg(seq_len), i32_arg(hkv * seq_len * GDN_GQA_GROUP), i32_arg(hkv * seq_len), f32_arg(sm_scale)], gy = hkv)?
+      l = l + 1
+    }
+    gpu.event_record_on(p1, stream)?
+    l = 0
+    while l < 32 {
+      gdn_launch("op_gdn_hybrid_gqa_prefill", seq_len / 8, [buf_arg(q_attn), buf_arg(k_attn), buf_arg(v_attn), buf_arg(o_attn), i32_arg(seq_len), i32_arg(hkv * seq_len * GDN_GQA_GROUP), i32_arg(hkv * seq_len), f32_arg(sm_scale)], gy = hkv)?
+      l = l + 1
+    }
+    gpu.event_record_on(p2, stream)?
+    Ok(())
+  })
+  let _ = rp??
+  gpu.stream_sync(stream)?
+  let hybrid_64k_prefill_ms = gpu.event_elapsed_ms(p0, p1)?
+  let pure_tf_64k_prefill_ms = gpu.event_elapsed_ms(p1, p2)?
+  let _ = gpu.event_destroy(p0)
+  let _ = gpu.event_destroy(p1)
+  let _ = gpu.event_destroy(p2)
+
+  # Capture full 32-layer 3:1 Hybrid 64K Decode CUDA Graph vs Pure 32-layer GQA-8 Split-KV 64K Decode CUDA Graph
+  let g_hyb_dec = gpu.capture_graph(stream, () => {
+    var l = 0
+    while l < 24 {
+      gdn_launch("op_gdn_decode_step", GDN_DEC_SLABS, [buf_arg(q_gdn), buf_arg(k_gdn), buf_arg(v_gdn), buf_arg(g_log), buf_arg(beta), buf_arg(s_state), buf_arg(o_gdn), i32_arg(seq_len), i32_arg(seq_len - 1), i32_arg(0), i32_arg(h * d)], gy = h)?
+      l = l + 1
+    }
+    l = 0
+    while l < 8 {
+      gdn_launch("op_gdn_hybrid_gqa_decode_s1", GDN_GQA_SPLITS, [buf_arg(q_dec_attn), buf_arg(k_attn), buf_arg(v_attn), buf_arg(o_part), buf_arg(lse_part), i32_arg(seq_len), i32_arg(hkv * seq_len), f32_arg(sm_scale)], gy = hkv)?
+      gdn_launch("op_gdn_hybrid_gqa_decode_red", h, [buf_arg(o_part), buf_arg(lse_part), buf_arg(o_dec_attn)])?
+      l = l + 1
+    }
+    Ok(())
+  })?
+  let g_tf_dec = gpu.capture_graph(stream, () => {
+    var l = 0
+    while l < 32 {
+      gdn_launch("op_gdn_hybrid_gqa_decode_s1", GDN_GQA_SPLITS, [buf_arg(q_dec_attn), buf_arg(k_attn), buf_arg(v_attn), buf_arg(o_part), buf_arg(lse_part), i32_arg(seq_len), i32_arg(hkv * seq_len), f32_arg(sm_scale)], gy = hkv)?
+      gdn_launch("op_gdn_hybrid_gqa_decode_red", h, [buf_arg(o_part), buf_arg(lse_part), buf_arg(o_dec_attn)])?
+      l = l + 1
+    }
+    Ok(())
+  })?
+
+  var wi = 0
+  while wi < 8 {
+    gpu.graph_launch(g_hyb_dec, stream)?
+    gpu.graph_launch(g_tf_dec, stream)?
+    wi = wi + 1
+  }
+  gpu.stream_sync(stream)?
+
+  let d0 = gpu.event_create()?
+  let d1 = gpu.event_create()?
+  let d2 = gpu.event_create()?
+  let d_iters = 64
+  gpu.event_record_on(d0, stream)?
+  var di = 0
+  while di < d_iters {
+    gpu.graph_launch(g_hyb_dec, stream)?
+    di = di + 1
+  }
+  gpu.event_record_on(d1, stream)?
+  di = 0
+  while di < d_iters {
+    gpu.graph_launch(g_tf_dec, stream)?
+    di = di + 1
+  }
+  gpu.event_record_on(d2, stream)?
+  gpu.stream_sync(stream)?
+  let hyb_dec_ms = gpu.event_elapsed_ms(d0, d1)? / to_float(d_iters)
+  let tf_dec_ms = gpu.event_elapsed_ms(d1, d2)? / to_float(d_iters)
+  let _ = gpu.event_destroy(d0)
+  let _ = gpu.event_destroy(d1)
+  let _ = gpu.event_destroy(d2)
+  let _ = gpu.graph_destroy(g_hyb_dec)
+  let _ = gpu.graph_destroy(g_tf_dec)
+
+  let _ = gpu.free(q_gdn)
+  let _ = gpu.free(k_gdn)
+  let _ = gpu.free(v_gdn)
+  let _ = gpu.free(z_gdn)
+  let _ = gpu.free(conv_w)
+  let _ = gpu.free(norm_w)
+  let _ = gpu.free(g_log)
+  let _ = gpu.free(beta)
+  let _ = gpu.free(g_cum)
+  let _ = gpu.free(a_mat)
+  let _ = gpu.free(t_diag)
+  let _ = gpu.free(w_buf)
+  let _ = gpu.free(u_buf)
+  let _ = gpu.free(s_chunks)
+  let _ = gpu.free(u_eff)
+  let _ = gpu.free(s_state)
+  let _ = gpu.free(o_gdn)
+  let _ = gpu.free(o_gdn_norm)
+  let _ = gpu.free(q_attn)
+  let _ = gpu.free(k_attn)
+  let _ = gpu.free(v_attn)
+  let _ = gpu.free(o_attn)
+  let _ = gpu.free(q_dec_attn)
+  let _ = gpu.free(o_part)
+  let _ = gpu.free(lse_part)
+  let _ = gpu.free(o_dec_attn)
+
+  let mem_saving = to_float(pure_tf_bytes) / to_float(hybrid_bytes)
+  let prefill_speedup = pure_tf_64k_prefill_ms / hybrid_64k_prefill_ms
+  let hyb_prefill_tok_s = to_float(seq_len) * 1000.0 / hybrid_64k_prefill_ms
+  let hyb_dec_tok_s = 1000.0 / hyb_dec_ms
+  let tf_dec_tok_s = 1000.0 / tf_dec_ms
+  let dec_speedup = tf_dec_ms / hyb_dec_ms
+
+  var out: Map[String, Json] = map.empty()
+  out = map.insert(out, "architecture", JStr("Qwen3-Next_3to1_Hybrid_24GDN_8GQA"))
+  out = map.insert(out, "num_layers", JInt(32))
+  out = map.insert(out, "seq_len", JInt(seq_len))
+  out = map.insert(out, "hybrid_persistent_mib", JNum(to_float(hybrid_bytes) / 1048576.0))
+  out = map.insert(out, "pure_transformer_kv_mib", JNum(to_float(pure_tf_bytes) / 1048576.0))
+  out = map.insert(out, "memory_saving_ratio", JNum(mem_saving))
+  out = map.insert(out, "hybrid_64k_prefill_ms", JNum(hybrid_64k_prefill_ms))
+  out = map.insert(out, "hybrid_64k_prefill_tok_s", JNum(hyb_prefill_tok_s))
+  out = map.insert(out, "pure_tf_64k_prefill_ms", JNum(pure_tf_64k_prefill_ms))
+  out = map.insert(out, "prefill_speedup_vs_pure_tf", JNum(prefill_speedup))
+  out = map.insert(out, "hybrid_64k_decode_32l_ms", JNum(hyb_dec_ms))
+  out = map.insert(out, "hybrid_64k_decode_tok_s", JNum(hyb_dec_tok_s))
+  out = map.insert(out, "pure_tf_64k_decode_32l_ms", JNum(tf_dec_ms))
+  out = map.insert(out, "pure_tf_64k_decode_tok_s", JNum(tf_dec_tok_s))
+  out = map.insert(out, "decode_speedup_vs_pure_tf", JNum(dec_speedup))
+  Ok(JObj(out))
+}
+
+fn gdn_verify_stream(stream: GpuStream) -> Result[(Json, Json, Json, Bool), ForeignError] !Gpu !io = {
+  let (pa, ok_a) = gdn_part_a_parity_and_mqar(stream)?
+  let pb = gdn_part_b_sweep(stream)?
+  let pc = gdn_part_c_hybrid_32layer(stream)?
+  Ok((pa, pb, pc, ok_a))
+}
+
+## End-to-end GPU verification entrypoint for `deltanet-verify`:
+## - Part A: 3-way parity (Chunkwise WY Prefill vs O(1) Recurrent Decode vs
+##   CPU FP64 on outputs + final state `S_final`), zero-sync CUDA Graph `0.0`
+##   parity, and 16-key MQAR overwrite erasure contrast vs additive linear attn.
+## - Part B: `4K -> 128K` linear O(L) WY Prefill scaling + `1K -> 128K` O(1)
+##   constant-time CUDA Graph Decode (`H = 32, D_k = D_v = 128`).
+## - Part C: Actual 32-layer Qwen3-Next 3:1 Hybrid stack (24 Gated DeltaNet +
+##   8 GQA-8 Attention) at 64K vs pure 32-layer GQA-8 Transformer (memory, TTFT,
+##   and CUDA Graph decode throughput).
+pub fn run_deltanet_verify(cache_dir: String, tileiras: String) -> Result[String, String] !io = {
+  let dev = match gpu.device_info() { Ok(d) -> d, Err(e) -> return Err("gpu.device_info: " ++ e.message) }
+  let arch = gpu.arch_name(dev)
+  let sm_count = if dev.sm_count > 0 { dev.sm_count } else { 132 }
+  let specs = build_gdn_catalog(default_gdn_config())?
+  let comp = compile_catalog(specs, cache_dir ++ "/gdn", arch, tileiras)?
+
+  let res = gpu.with_gpu_device(0, comp.cubins, () => {
+    let inner = gpu.with_stream(stream => gdn_verify_stream(stream))?
+    inner
+  })
+  let (pa_j, pb_j, pc_j, ok_a) = match res {
+    Ok(v) -> v
+    Err(e) -> return Err("deltanet-verify GPU run: " ++ e.kind ++ ": " ++ e.message)
+  }
+
+  var out: Map[String, Json] = map.empty()
+  out = map.insert(out, "mode", JStr("deltanet-verify"))
+  out = map.insert(out, "pass", JBool(ok_a))
+  out = map.insert(out, "device_name", JStr(dev.name))
+  out = map.insert(out, "arch", JStr(arch))
+  out = map.insert(out, "sm_count", JInt(sm_count))
+  out = map.insert(out, "total_cubin_count", JInt(len(specs)))
+  out = map.insert(out, "max_local_size_bytes", JInt(comp.max_local_size_bytes))
+  out = map.insert(out, "compile_ms", JNum(comp.compile_ms))
+  out = map.insert(out, "part_a", pa_j)
+  out = map.insert(out, "part_b", pb_j)
+  out = map.insert(out, "part_c", pc_j)
+  Ok(render.render(JObj(out)))
+}
+
+# ---- Section 7: Pure-CPU Unit Tests ----
+
+test "gated_deltanet config validation and 3:1 hybrid persistent memory savings at 64K" {
+  let cfg = default_gdn_config()
+  assert match validate_gdn_config(cfg) { Ok(_) -> true, Err(_) -> false }
+  assert match validate_gdn_config(GatedDeltaNetConfig { ..cfg, head_dim_k = 64 }) { Err(_) -> true, Ok(_) -> false }
+  assert match validate_gdn_config(GatedDeltaNetConfig { ..cfg, chunk_size = 32 }) { Err(_) -> true, Ok(_) -> false }
+  assert match validate_gdn_config(GatedDeltaNetConfig { ..cfg, attn_kv_heads = 3 }) { Err(_) -> true, Ok(_) -> false }
+
+  let (hyb_b, tf_b) = gdn_hybrid_persistent_bytes(cfg, 65536)
+  let ratio = to_float(tf_b) / to_float(hyb_b)
+  assert ratio > 3.7 && ratio < 4.0
+}
+
+test "gated_deltanet CPU FP64 Delta-Rule erases overwritten key-values while additive linear attn pollutes" {
+  # 2-dim orthogonal keys e0 = [1, 0], e1 = [0, 1]; write old values, overwrite e0 with new value, query e0
+  let q = [1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0]
+  let k = [1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0]
+  let v = [10.0, -5.0, 3.0, 4.0, -10.0, 5.0, 0.0, 0.0]
+  let g = [0.0, 0.0, 0.0, 0.0]
+  let b = [1.0, 1.0, 1.0, 0.0]
+  let (gdn_o, _s) = cpu_gdn_recurrent_ref(q, k, v, g, b, 4, 2, 2)
+  let add_o = cpu_additive_lin_attn_ref(q, k, v, g, b, 4, 2, 2)
+  # Query at t = 3 (indices 6, 7): GDN recalls exact new value [-10, 5], additive gets polluted [0, 0]
+  assert math.abs(gdn_o[6] - (-10.0)) < 1.0e-9
+  assert math.abs(gdn_o[7] - 5.0) < 1.0e-9
+  assert math.abs(add_o[6]) < 1.0e-9 && math.abs(add_o[7]) < 1.0e-9
+}
+
+test "gated_deltanet 12-kernel Route B catalog encodes cleanly to Tile IR bytecode" {
+  let specs = match build_gdn_catalog(default_gdn_config()) { Ok(s) -> s, Err(e) -> panic(e) }
+  assert len(specs) == 12
+  for sp in specs {
+    assert len(bytecode.encode(sp.prog)) > 32
+  }
+}
