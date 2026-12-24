@@ -14,7 +14,10 @@ local meaning would be a guess. So the accepted shape is closed, and anything
 outside it is an error before any job starts:
 
   * top-level keys: name, on, jobs
-  * job keys: runs-on (ubuntu-24.04, or ubuntu-latest for historical commits),
+  * job keys: runs-on (ubuntu-24.04, ubuntu-latest for historical commits, or
+    HEAVY_RUNNER_EXPR with ubuntu-24.04 fallback on standalone gate jobs only;
+    plan, native-stage-b, native-stage-b consumers, native-seed-push, and
+    tree-policy stay strictly on hosted ubuntu runners),
     timeout-minutes, steps, needs, and an `if:` of exactly one of the shapes
     in JOB_CONDITIONS
   * step keys: name, id, run, uses, with, env, and an `if:` of the one shape
@@ -116,6 +119,12 @@ ADJUSTMENT_WHEN = {
 PLAN_JOB = "plan"
 PLAN_REPLACEMENT = "external-all"
 PRODUCER_JOB = "native-stage-b"
+HOSTED_ONLY_JOBS = frozenset({
+    PLAN_JOB,
+    PRODUCER_JOB,
+    "native-seed-push",
+    "tree-policy",
+})
 HOSTED_RUNNERS = ("ubuntu-24.04", "ubuntu-latest")
 HEAVY_RUNNER_EXPR = (
     "${{ inputs.heavy_runner_ready == 'true' && "
@@ -363,11 +372,12 @@ def parse(gates_text, action_text=None):
         where = f"job {job_id}"
         if not isinstance(job, dict):
             raise PlanError(f"{where} is not a mapping")
-        admitted_runners = (
-            HOSTED_RUNNERS
-            if job_id in (PLAN_JOB, PRODUCER_JOB)
-            else ADMITTED_GATE_RUNNERS
-        )
+        raw_needs = job.get("needs") or []
+        if isinstance(raw_needs, str):
+            raw_needs = [raw_needs]
+        needs = list(raw_needs)
+        hosted_only = job_id in HOSTED_ONLY_JOBS or PRODUCER_JOB in needs
+        admitted_runners = HOSTED_RUNNERS if hosted_only else ADMITTED_GATE_RUNNERS
         if job.get("runs-on") not in admitted_runners:
             raise PlanError(f"{where}: runs-on {job.get('runs-on')!r}")
         if job_id == PLAN_JOB:
@@ -378,10 +388,6 @@ def parse(gates_text, action_text=None):
         timeout = job.get("timeout-minutes")
         if not isinstance(timeout, int) or timeout <= 0:
             raise PlanError(f"{where}: timeout-minutes {timeout!r}")
-        needs = job.get("needs") or []
-        if isinstance(needs, str):
-            needs = [needs]
-        needs = list(needs)
         for need in needs:
             if need not in jobs_doc:
                 raise PlanError(f"{where}: needs unknown job {need!r}")
@@ -725,6 +731,20 @@ def self_test(repo):
             **{PRODUCER_JOB: job([{"run": "echo b"}], needs=["plan"],
                                  **{"if": selected(PRODUCER_JOB),
                                     "runs-on": HEAVY_RUNNER_EXPR})}),
+        "native-stage-b consumer on heavy runner expression": tier_with(
+            **{PRODUCER_JOB: job([{"run": "echo b"}], needs=["plan"],
+                                 **{"if": selected(PRODUCER_JOB)}),
+               "c": job([{"run": "echo c"}], needs=["plan", PRODUCER_JOB],
+                        **{"if": selected("c"),
+                           "runs-on": HEAVY_RUNNER_EXPR})}),
+        "native-seed-push on heavy runner expression": tier_with(
+            **{"native-seed-push": job([{"run": "echo s"}], needs=["plan"],
+                                       **{"if": selected("native-seed-push"),
+                                          "runs-on": HEAVY_RUNNER_EXPR})}),
+        "tree-policy on heavy runner expression": tier_with(
+            **{"tree-policy": job([{"run": "echo t"}], needs=["plan"],
+                                  **{"if": selected("tree-policy"),
+                                     "runs-on": HEAVY_RUNNER_EXPR})}),
         "a gate job on self-hosted without ubuntu-24.04 fallback": tier_with(
             a=job([{"run": "echo a"}], needs=["plan"],
                   **{"if": selected("a"),
