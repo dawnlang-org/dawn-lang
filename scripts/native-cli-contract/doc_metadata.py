@@ -15,17 +15,60 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts/java-metadata'))
 from prepare import prepare
 from semantic import source_cases
-from doc_metadata_test import verify_oracle
+from doc_metadata_test import verify_discovery, verify_oracle
 
-PACKAGES = ('bpe', 'cli', 'fspath', 'inflate', 'json', 'llm', 'llm_gpu', 'nccl',
-            'regex', 'safetensors', 'sha2', 'sqlite', 'tea-core', 'tea-dom',
-            'tea-term', 'tileauto', 'tileinterp', 'tileir', 'tileref', 'time',
-            'tls', 'toml', 'uring_fs', 'web', 'web-jvm', 'xmap')
+# Only packages that import Java classes need a --java-signatures manifest.
+# Pure-Dawn packages are discovered directly from packages/*/dawn.toml.
+JAVA_SIGNATURE_PACKAGES = frozenset({'web-jvm'})
+RELATIVE_ORACLE_PACKAGE = 'sha2'
+
+
+def discover_packages(root=ROOT):
+    """Discover all packages under packages/*/dawn.toml fail-closed.
+
+    Refuses missing or empty packages/, symlinks, stray files, directories
+    without a valid dawn.toml (requiring a non-empty `name` string) or src/
+    .dawn sources, and missing special contract packages so nothing can be
+    silently skipped.
+    """
+    packages_dir = Path(root) / 'packages'
+    if packages_dir.is_symlink() or not packages_dir.is_dir():
+        raise ValueError(f'missing packages directory: {packages_dir}')
+    inventory = []
+    for entry in sorted(packages_dir.iterdir(), key=lambda p: p.name):
+        if entry.is_symlink():
+            raise ValueError(f'symbolic link in packages/: {entry.name}')
+        if not entry.is_dir():
+            raise ValueError(f'unexpected non-directory in packages/: {entry.name}')
+        manifest_path = entry / 'dawn.toml'
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            raise ValueError(f'package directory missing dawn.toml: {entry.name}')
+        try:
+            manifest = tomllib.loads(manifest_path.read_text(encoding='utf-8'))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+            raise ValueError(f'invalid dawn.toml in packages/{entry.name}: {error}') from error
+        pkg_name = manifest.get('name')
+        if not isinstance(pkg_name, str) or not pkg_name.strip():
+            raise ValueError(f'package dawn.toml missing non-empty name: {entry.name}')
+        src_dir = entry / 'src'
+        if src_dir.is_symlink() or not src_dir.is_dir():
+            raise ValueError(f'package directory missing src/: {entry.name}')
+        if not any(p.is_file() for p in src_dir.rglob('*.dawn')):
+            raise ValueError(f'package src/ has no .dawn files: {entry.name}')
+        inventory.append(entry.name)
+    if not inventory:
+        raise ValueError(f'no packages discovered under {packages_dir}')
+    required = JAVA_SIGNATURE_PACKAGES | {RELATIVE_ORACLE_PACKAGE}
+    missing = sorted(required - set(inventory))
+    if missing:
+        raise ValueError(f'missing required contract package(s): {", ".join(missing)}')
+    return inventory
 
 
 def detect_jobs():
@@ -71,6 +114,7 @@ def jvm_oracle(command):
 def check(binary, work):
     jobs = detect_jobs()
     verify_oracle(jvm_oracle, ROOT)
+    verify_discovery(discover_packages)
     work = work.resolve()
     work.mkdir(parents=True, exist_ok=True)
     # Keep launcher rebuild messages outside the oracle's diagnostic channel.
@@ -147,15 +191,15 @@ def check(binary, work):
         count += 1
         comparisons.append(item)
 
-    inventory = sorted(path.parent.name for path in (ROOT / 'packages').glob('*/dawn.toml'))
-    assert inventory == list(PACKAGES), inventory
+    inventory = discover_packages(ROOT)
     compare_tasks = []
     for name in inventory:
         target = ROOT / 'packages' / name
-        # Only the Java package needs a signature context. Pure packages keep
+        # Only Java-interop packages need a signature context. Pure packages keep
         # exercising normal doc; the relative-path case below also grants one
         # to a pure package and compares its already captured byte oracle.
-        args = [target, '--java-signatures', manifest] if name == 'web-jvm' else [target]
+        args = ([target, '--java-signatures', manifest]
+                if name in JAVA_SIGNATURE_PACKAGES else [target])
         compare_tasks.append((name, target, args))
     compare_tasks.append(('stdlib', '--stdlib', ['--stdlib']))
     if jobs <= 1 or len(compare_tasks) <= 1:
