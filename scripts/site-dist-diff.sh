@@ -84,7 +84,7 @@ detect_jobs() {
   fi
   python3 -c 'import os
 c = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
-print(max(1, min(c, 4)))'
+print(max(1, min(c, 8)))'
 }
 
 JOBS="$(detect_jobs)"
