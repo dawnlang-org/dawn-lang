@@ -116,6 +116,12 @@ ADJUSTMENT_WHEN = {
 PLAN_JOB = "plan"
 PLAN_REPLACEMENT = "external-all"
 PRODUCER_JOB = "native-stage-b"
+HOSTED_RUNNERS = ("ubuntu-24.04", "ubuntu-latest")
+HEAVY_RUNNER_EXPR = (
+    "${{ inputs.heavy_runner_ready == 'true' && "
+    "fromJSON('[\"self-hosted\",\"linux\",\"x64\",\"gcp-heavy\"]') || 'ubuntu-24.04' }}"
+)
+ADMITTED_GATE_RUNNERS = (*HOSTED_RUNNERS, HEAVY_RUNNER_EXPR)
 
 TOP_KEYS = {"name", True, "on", "jobs"}  # PyYAML reads the key `on` as True
 JOB_KEYS = {"runs-on", "timeout-minutes", "steps", "needs", "if"}
@@ -357,7 +363,12 @@ def parse(gates_text, action_text=None):
         where = f"job {job_id}"
         if not isinstance(job, dict):
             raise PlanError(f"{where} is not a mapping")
-        if job.get("runs-on") not in ("ubuntu-24.04", "ubuntu-latest"):
+        admitted_runners = (
+            HOSTED_RUNNERS
+            if job_id in (PLAN_JOB, PRODUCER_JOB)
+            else ADMITTED_GATE_RUNNERS
+        )
+        if job.get("runs-on") not in admitted_runners:
             raise PlanError(f"{where}: runs-on {job.get('runs-on')!r}")
         if job_id == PLAN_JOB:
             continue  # not a gate; substituted whole by `external-all`
@@ -563,7 +574,7 @@ def self_test(repo):
                           {"name": "x", "run": "echo a",
                            "env": {"D": "${{ runner.temp }}/d"}}]),
                 "b": job([{"run": "echo b"}], needs=["a"], **{"if": "${{ always() }}"})})
-    for runner in ("ubuntu-24.04", "ubuntu-latest"):
+    for runner in ("ubuntu-24.04", "ubuntu-latest", HEAVY_RUNNER_EXPR):
         try:
             plan = parse(good.replace("ubuntu-latest", runner), ok_action)
             if run_commands(plan) != [("a", "echo a"), ("b", "echo b")]:
@@ -708,6 +719,16 @@ def self_test(repo):
             plan=dict(plan_job, **{"runs-on": "windows-latest"})),
         "a plan job with a runner expression": tier_with(
             plan=dict(plan_job, **{"runs-on": "${{ matrix.os }}"})),
+        "a plan job on heavy runner expression": tier_with(
+            plan=dict(plan_job, **{"runs-on": HEAVY_RUNNER_EXPR})),
+        "native-stage-b producer on heavy runner expression": tier_with(
+            **{PRODUCER_JOB: job([{"run": "echo b"}], needs=["plan"],
+                                 **{"if": selected(PRODUCER_JOB),
+                                    "runs-on": HEAVY_RUNNER_EXPR})}),
+        "a gate job on self-hosted without ubuntu-24.04 fallback": tier_with(
+            a=job([{"run": "echo a"}], needs=["plan"],
+                  **{"if": selected("a"),
+                     "runs-on": "${{ fromJSON('[\"self-hosted\",\"linux\",\"x64\",\"gcp-heavy\"]') }}"})),
         "a gate job naming another job's id": tier_with(
             a=job([{"run": "echo a"}], needs=["plan"], **{"if": selected("b")})),
         "a gate job condition with an extra clause": tier_with(
