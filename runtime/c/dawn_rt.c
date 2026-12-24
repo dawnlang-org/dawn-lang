@@ -639,7 +639,7 @@ __attribute__((noinline)) static void dawn_sl_tick(void);
 /* The class's free list is empty: find or make a slab, make it current, and
  * hand out its first block. Reached on the first allocation of every class
  * too, which is where the reserve gets made. */
-static void *dawn_sl_slow(size_t cls, size_t n) {
+__attribute__((noinline)) static void *dawn_sl_slow(size_t cls, size_t n) {
   dawn_sl_tick();
   if (dawn_sl_span == 0) {
     if (dawn_sl_refused) {
@@ -698,7 +698,7 @@ static void *dawn_sl_slow(size_t cls, size_t n) {
   return b;
 }
 
-static void *dawn_sl_get(size_t n) {
+static inline void *dawn_sl_get(size_t n) {
   size_t cls = (n + (DAWN_SL_GRAIN - 1)) / DAWN_SL_GRAIN;
   if (cls == 0) {
     cls = 1; /* a zero-byte request still answers a distinct address */
@@ -785,7 +785,7 @@ __attribute__((noinline)) static void dawn_sl_tick(void) {
   }
 }
 
-static void dawn_sl_retire(dawn_sl_slab *s, size_t cls) {
+__attribute__((noinline)) static void dawn_sl_retire(dawn_sl_slab *s, size_t cls) {
   if (s->list == DAWN_SL_PARTIAL) {
     dawn_sl_unlink(&dawn_sl_partial[cls], s);
   }
@@ -795,7 +795,7 @@ static void dawn_sl_retire(dawn_sl_slab *s, size_t cls) {
   dawn_sl_tick();
 }
 
-static void dawn_sl_put(void *p) {
+static inline void dawn_sl_put(void *p) {
   dawn_sl_slab *s = &dawn_sl_grid[((uintptr_t)p - dawn_sl_lo) >> DAWN_SL_BITS];
   size_t cls = s->cls;
   if (s == dawn_sl_cur[cls]) {
@@ -1693,20 +1693,86 @@ static void dawn_ws_grow(dawn_ws *s) {
   s->cap = cap;
 }
 
+/* Keep the exact signature line below for imm-contract's anchor while
+ * inlining into both `dawn_drop_slow` and `dawn_immortal` so `s->drop`
+ * constant-folds away at each call site. On the drop path (`s->drop == true`),
+ * shared children (`rc > 1`) decrement in place and dying leaf objects
+ * (`rc == 1` strings, boxes, byte slices, I64/F64 buffers, pointer-free narrow
+ * ADTs/closures, and array wrappers whose buffer is shared) release directly
+ * without entering the work list, eliminating both the out-of-line call and
+ * work-list push/pop round trip on the common case. */
+static inline void dawn_ws_push(dawn_ws *s, void *p) __attribute__((always_inline));
 static void dawn_ws_push(dawn_ws *s, void *p) {
   if ((p == NULL) | dawn_is_imm(p)) {
     return;
   }
   if (s->drop) {
     dawn_hdr *h = (dawn_hdr *)p;
-    if (h->rc > 1) {
+    if (__builtin_expect(h->rc > 1, 1)) {
       if (h->rc != DAWN_IMMORTAL) {
         h->rc--;
       }
       return;
     }
+    if (__builtin_expect(h->rc == 1, 1)) {
+      switch (h->kind) {
+        case DAWN_K_STR:
+        case DAWN_K_BOX:
+        case DAWN_K_I64BUF:
+        case DAWN_K_F64BUF:
+          h->rc = 0;
+          DAWN_LEDGER_DEATH();
+          free(p);
+          return;
+        case DAWN_K_BYTES:
+          h->rc = 0;
+          free((void *)((dawn_bytes *)p)->p);
+          DAWN_LEDGER_DEATH();
+          free(p);
+          return;
+        case DAWN_K_ADT: {
+          dawn_adt *a = (dawn_adt *)p;
+          if (a->nfields <= 64 && dawn_narrow_mask(a->ptrmask.narrow, a->nfields) == 0) {
+            h->rc = 0;
+            DAWN_LEDGER_DEATH();
+            free(p);
+            return;
+          }
+          break;
+        }
+        case DAWN_K_CLO: {
+          dawn_clo *c = (dawn_clo *)p;
+          if (c->ncap <= 64 && dawn_narrow_mask(c->capmask.narrow, c->ncap) == 0) {
+            h->rc = 0;
+            DAWN_LEDGER_DEATH();
+            free(p);
+            return;
+          }
+          break;
+        }
+        case DAWN_K_ARRAY: {
+          dawn_array_buf *buf = ((dawn_array *)p)->buf;
+          h->rc = 0;
+          DAWN_LEDGER_DEATH();
+          free(p);
+          if (buf == NULL) {
+            return;
+          }
+          if (buf->h.rc > 1) {
+            if (buf->h.rc != DAWN_IMMORTAL) {
+              buf->h.rc--;
+            }
+            return;
+          }
+          p = buf;
+          break;
+        }
+        default:
+          break;
+      }
+    }
   }
-  if (s->len == s->cap) {
+  if (__builtin_expect(s->len == s->cap, 0)) {
     dawn_ws_grow(s);
   }
   s->items[s->len++] = p;
@@ -1890,6 +1956,25 @@ void dawn_drop(void *p) {
   }
   dawn_ws s;
   dawn_ws_init(&s, true);
+  /* Fast path for a dying narrow ADT root: drain its masked pointer fields
+   * inline via `dawn_ws_push_masked` and return without entering the work-list
+   * loop whenever every child was shared or freed directly as a leaf. */
+  {
+    dawn_hdr *h0 = (dawn_hdr *)p;
+    if (__builtin_expect(h0->rc == 1 && h0->kind == DAWN_K_ADT, 1)) {
+      dawn_adt *a0 = (dawn_adt *)p;
+      if (__builtin_expect(a0->nfields <= 64, 1)) {
+        h0->rc = 0;
+        dawn_ws_push_masked(&s, &a0->ptrmask, a0->nfields, a0->fields);
+        DAWN_LEDGER_DEATH();
+        free(p);
+        if (__builtin_expect(s.len == 0, 1)) {
+          return;
+        }
+        p = s.items[--s.len];
+      }
+    }
+  }
   void *q = p;
   for (;;) {
     dawn_hdr *h = (dawn_hdr *)q;
@@ -2075,11 +2160,14 @@ dawn_str *dawn_str_concat(dawn_str *a, dawn_str *b) {
   return r;
 }
 
+#ifndef DAWN_RT_INLINE_RC
 bool dawn_str_eq(dawn_str *a, dawn_str *b) {
+  if (a == b) return true;
   if (a->len != b->len) return false;
   if (a->len == 0) return true;
   return memcmp(a->p, b->p, (size_t)a->len) == 0;
 }
+#endif
 
 dawn_str *dawn_str_of_int(int64_t v) {
   char buf[32];
@@ -4105,12 +4193,33 @@ static bool dawn_cp_in(int64_t c, const dawn_cp_range *rs, size_t n) {
   return false;
 }
 
-bool dawn_char_is_letter(int64_t c) {
+__attribute__((noinline, cold)) bool dawn_char_is_letter_slow(int64_t c) {
   return dawn_cp_in(c, dawn_letter_ranges, (size_t)dawn_letter_ranges_n);
 }
 
-bool dawn_char_is_digit(int64_t c) {
+__attribute__((noinline, cold)) bool dawn_char_is_digit_slow(int64_t c) {
   return dawn_cp_in(c, dawn_digit_ranges, (size_t)dawn_digit_ranges_n);
+}
+
+__attribute__((noinline, cold)) bool dawn_char_is_upper_slow(int64_t c) {
+  return dawn_cp_in(c, dawn_upper_class_ranges, (size_t)dawn_upper_class_ranges_n);
+}
+
+__attribute__((noinline, cold)) bool dawn_char_is_lower_slow(int64_t c) {
+  return dawn_cp_in(c, dawn_lower_class_ranges, (size_t)dawn_lower_class_ranges_n);
+}
+
+__attribute__((noinline, cold)) bool dawn_char_is_space_slow(int64_t c) {
+  return dawn_cp_in(c, dawn_space_ranges, (size_t)dawn_space_ranges_n);
+}
+
+#ifndef DAWN_RT_INLINE_RC
+bool dawn_char_is_letter(int64_t c) {
+  return dawn_char_is_letter_slow(c);
+}
+
+bool dawn_char_is_digit(int64_t c) {
+  return dawn_char_is_digit_slow(c);
 }
 
 /* Not a table of its own: Java defines isLetterOrDigit this way, so a third
@@ -4120,11 +4229,11 @@ bool dawn_char_is_alnum(int64_t c) {
 }
 
 bool dawn_char_is_upper(int64_t c) {
-  return dawn_cp_in(c, dawn_upper_class_ranges, (size_t)dawn_upper_class_ranges_n);
+  return dawn_char_is_upper_slow(c);
 }
 
 bool dawn_char_is_lower(int64_t c) {
-  return dawn_cp_in(c, dawn_lower_class_ranges, (size_t)dawn_lower_class_ranges_n);
+  return dawn_char_is_lower_slow(c);
 }
 
 /* Whitespace is the one set small enough that it used to be written out here
@@ -4133,8 +4242,9 @@ bool dawn_char_is_lower(int64_t c) {
  * than one that holds. U+00A0, U+2007 and U+202F are separators and are *not*
  * whitespace, which is the part that surprises; the table says so. */
 bool dawn_char_is_space(int64_t c) {
-  return dawn_cp_in(c, dawn_space_ranges, (size_t)dawn_space_ranges_n);
+  return dawn_char_is_space_slow(c);
 }
+#endif
 
 /* ---- Array: the backend's one collection primitive ---- */
 
@@ -4160,11 +4270,29 @@ static dawn_array *dawn_array_of(dawn_array_buf *b, int32_t len) {
   return a;
 }
 
-dawn_array *dawn_array_new(void) {
-  return dawn_array_of(dawn_array_buf_new(DAWN_ARRAY_MIN_CAP), 0);
-}
+/* Shared immortal empty array: every `[]`, `pvec.empty()`, short-vector
+ * `VBranch(array_new())` root, and empty `array_slice` reuses this read-only
+ * header with zero slab allocations and zero refcount traffic. Its buffer has
+ * `cap = 0` and `high = 0`, so `dawn_array_push`, `dawn_array_push_own`, and
+ * `dawn_array_extend` never mutate it in place and instead allocate a fresh
+ * mutable buffer on the first non-empty write, while `dawn_dup` and `dawn_drop`
+ * leave `DAWN_IMMORTAL` untouched without atomic or slab-freelist traffic. */
+static dawn_array_buf dawn_empty_array_buf = {
+  .h = { .rc = DAWN_IMMORTAL, .kind = DAWN_K_ARRAY_BUF },
+  .data = NULL,
+  .cap = 0,
+  .high = 0
+};
 
-int64_t dawn_array_len(const dawn_array *a) { return (int64_t)a->len; }
+static dawn_array dawn_empty_array = {
+  .h = { .rc = DAWN_IMMORTAL, .kind = DAWN_K_ARRAY },
+  .buf = &dawn_empty_array_buf,
+  .len = 0
+};
+
+dawn_array *dawn_array_new(void) {
+  return &dawn_empty_array;
+}
 
 /* The bounds panic, worded exactly as the JVM's `array_bounds_panic`
  * (jvm/rtclasses.dawn) words it. A panic message is a value once
@@ -4172,23 +4300,28 @@ int64_t dawn_array_len(const dawn_array *a) { return (int64_t)a->len; }
  * charging `io` (docs/effects-window-design.md 4), so the two backends must
  * not disagree on it: this used to say `Array index out of bounds` with no
  * index and no length (ARCH-N13). */
-static void dawn_array_bounds_panic(int64_t i, int64_t len) {
+__attribute__((noreturn)) void dawn_array_bounds_panic(int64_t i, int64_t len) {
   char buf[96];
   int n = snprintf(buf, sizeof buf, "array index %lld out of bounds for length %lld",
                    (long long)i, (long long)len);
   /* a stack string: `dawn_raise` copies the message into the payload */
   dawn_panic(dawn_str_lit(buf, n));
+  exit(1);
 }
+
+#ifndef DAWN_RT_INLINE_RC
+int64_t dawn_array_len(const dawn_array *a) { return (int64_t)a->len; }
 
 /* Bounds are the caller's business on the JVM too -- std/pvec and std/hamt
  * index within a length they just read. A check here is cheap next to what a
  * wild read costs, and native has no verifier to catch it. */
 void *dawn_array_get(const dawn_array *a, int64_t i) {
-  if (i < 0 || i >= (int64_t)a->len) {
+  if (__builtin_expect((uint64_t)i >= (uint64_t)(int64_t)a->len, 0)) {
     dawn_array_bounds_panic(i, (int64_t)a->len);
   }
   return a->buf->data[i];
 }
+#endif
 
 /* The frontier slot has never belonged to any version, so writing it in place
  * cannot be observed. Anything else copies. */
@@ -4216,14 +4349,39 @@ dawn_array *dawn_array_push(dawn_array *a, void *x) {
 }
 
 /* `a = push(a, x)` with the references handled: consumes the element and the
- * old header. The borrowing push returns a fresh header, so a loop that just
- * reassigns floors one header and one element reference per iteration -- the
- * runtime's own accumulation loops did (perceus-design.md 5.5: a runtime
- * function calling a primitive owes the same references emitted code would),
- * and so did the emitter's list-literal loop, whose elements arrive owned. */
+ * old header. When `a` is unique and sits at its buffer frontier with room,
+ * it appends `x` and advances `a->len` in place with zero allocations and zero
+ * extra refcount traffic; on an empty/shared array it transfers `x` directly
+ * into the new buffer without a redundant dup+drop pair. */
 dawn_array *dawn_array_push_own(dawn_array *a, void *x) {
-  dawn_array *r = dawn_array_push(a, x);
-  dawn_drop(x);
+  dawn_array_buf *b = a->buf;
+  if (!dawn_rc_leak && a->len == b->high && a->len < b->cap) {
+    if (dawn_is_unique(a)) {
+      b->data[a->len] = x;
+      a->len++;
+      b->high++;
+      return a;
+    }
+    b->data[a->len] = x;
+    b->high = a->len + 1;
+    dawn_array *r = dawn_array_of(dawn_dup(b), a->len + 1);
+    dawn_drop(a);
+    return r;
+  }
+  int32_t cap = a->len + 1;
+  if (cap < b->cap) {
+    cap = b->cap;
+  }
+  if (cap < a->len * 2) {
+    cap = a->len * 2;
+  }
+  dawn_array_buf *nb = dawn_array_buf_new(cap);
+  for (int32_t k = 0; k < a->len; k++) {
+    nb->data[k] = dawn_dup(b->data[k]);
+  }
+  nb->data[a->len] = x;
+  nb->high = a->len + 1;
+  dawn_array *r = dawn_array_of(nb, a->len + 1);
   dawn_drop(a);
   return r;
 }
@@ -4240,6 +4398,9 @@ dawn_array *dawn_array_extend(const dawn_array *a, const dawn_array *b) {
   int32_t m = b->len;
   if (m == 0) {
     return (dawn_array *)dawn_dup((void *)a);
+  }
+  if (n == 0) {
+    return (dawn_array *)dawn_dup((void *)b);
   }
   dawn_array_buf *buf = a->buf;
   if (n == buf->high && (int64_t)n + m <= (int64_t)buf->cap) {
@@ -4279,6 +4440,9 @@ static void dawn_array_slice_panic(int64_t from, int64_t to, int64_t len) {
 dawn_array *dawn_array_slice(const dawn_array *a, int64_t from, int64_t to) {
   if (from < 0 || to > (int64_t)a->len || from > to) {
     dawn_array_slice_panic(from, to, (int64_t)a->len);
+  }
+  if (from == to) {
+    return &dawn_empty_array;
   }
   int32_t n = (int32_t)(to - from);
   dawn_array_buf *nb = dawn_array_buf_new(n);
@@ -4356,15 +4520,11 @@ void *dawn_array_steal(dawn_array *a, int64_t i) {
 
 /* std/hamt counts set bits of a 32-way bitmap. Dawn's Int is signed 64-bit,
  * so this counts all 64 and lets the caller mask. */
+#ifndef DAWN_RT_INLINE_RC
 int64_t dawn_popcount(int64_t n) {
-  uint64_t v = (uint64_t)n;
-  int64_t c = 0;
-  while (v != 0) {
-    v &= v - 1;
-    c++;
-  }
-  return c;
+  return (int64_t)__builtin_popcountll((uint64_t)n);
 }
+#endif
 
 /* ---- UTF-8 --------------------------------------------------------------
  *
@@ -4609,6 +4769,27 @@ dawn_str *dawn_str_from_os(const char *p, int64_t len) {
 
 /* ---- cursors ---- */
 
+__attribute__((noinline, cold)) int64_t dawn_cursor_char_utf8(dawn_str *s, int64_t c) {
+  int64_t n;
+  return (int64_t)dawn_utf8_at(s, c, &n);
+}
+
+__attribute__((noinline, cold)) int64_t dawn_cursor_next_slow(dawn_str *s, int64_t c) {
+  if (c < 0) return 0;
+  if (c >= s->len) return s->len;
+  int64_t k = dawn_utf8_seq((unsigned char)s->p[c]);
+  return c + k > s->len ? s->len : c + k;
+}
+
+__attribute__((noinline, cold)) int64_t dawn_cursor_prev_slow(dawn_str *s, int64_t c) {
+  if (c <= 0) return 0;
+  if (c > s->len) c = s->len;
+  int64_t i = c - 1;
+  while (i > 0 && ((unsigned char)s->p[i] & 0xC0) == 0x80) i--;
+  return i;
+}
+
+#ifndef DAWN_RT_INLINE_RC
 int64_t dawn_cursor_start(dawn_str *s) {
   (void)s;
   return 0;
@@ -4620,24 +4801,17 @@ bool dawn_cursor_done(dawn_str *s, int64_t c) { return c >= s->len; }
 
 int64_t dawn_cursor_char(dawn_str *s, int64_t c) {
   if (c < 0 || c >= s->len) return -1;
-  int64_t n;
-  return (int64_t)dawn_utf8_at(s, c, &n);
+  return dawn_cursor_char_utf8(s, c);
 }
 
 int64_t dawn_cursor_next(dawn_str *s, int64_t c) {
-  if (c < 0) return 0;
-  if (c >= s->len) return s->len;
-  int64_t k = dawn_utf8_seq((unsigned char)s->p[c]);
-  return c + k > s->len ? s->len : c + k;
+  return dawn_cursor_next_slow(s, c);
 }
 
 int64_t dawn_cursor_prev(dawn_str *s, int64_t c) {
-  if (c <= 0) return 0;
-  if (c > s->len) c = s->len;
-  int64_t i = c - 1;
-  while (i > 0 && ((unsigned char)s->p[i] & 0xC0) == 0x80) i--;
-  return i;
+  return dawn_cursor_prev_slow(s, c);
 }
+#endif
 
 /* A copy now, not a shared-buffer view: a counted string's header has to be
  * findable from its pointer, and a mid-buffer pointer has no header. Slices
@@ -4819,11 +4993,14 @@ dawn_bytes *dawn_bytes_concat(const dawn_bytes *a, const dawn_bytes *b) {
   return dawn_bytes_of(buf, a->len + b->len);
 }
 
+#ifndef DAWN_RT_INLINE_RC
 bool dawn_bytes_eq(const dawn_bytes *a, const dawn_bytes *b) {
+  if (a == b) return true;
   if (a->len != b->len) return false;
   if (a->len == 0) return true;
   return memcmp(a->p, b->p, (size_t)a->len) == 0;
 }
+#endif
 
 /* Decode the compiler's one literal format into an owned byte payload once.
  * Reuse the ordinary constructor and immortal helper rather than exposing
@@ -4980,12 +5157,14 @@ dawn_unit dawn_f64buf_copy_from(dawn_f64buf *dst, int64_t dst_at, const dawn_f64
   return DAWN_UNIT;
 }
 
+#ifndef DAWN_RT_INLINE_RC
 int64_t dawn_bytes_len(const dawn_bytes *b) { return b->len; }
 
 int64_t dawn_bytes_at(const dawn_bytes *b, int64_t i) {
   if (i < 0 || i >= b->len) return -1;
   return (int64_t)b->p[i];
 }
+#endif
 
 dawn_bytes *dawn_bytes_slice(const dawn_bytes *b, int64_t from, int64_t to) {
   /* both ends clamped into range first, as the JVM backend's bytes_clamp does */

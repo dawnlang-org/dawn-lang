@@ -401,8 +401,19 @@ typedef struct {
 } dawn_array;
 
 dawn_array *dawn_array_new(void);
+__attribute__((noreturn)) void dawn_array_bounds_panic(int64_t i, int64_t len);
+#ifdef DAWN_RT_INLINE_RC
+static inline int64_t dawn_array_len(const dawn_array *a) { return (int64_t)a->len; }
+static inline void *dawn_array_get(const dawn_array *a, int64_t i) {
+  if (__builtin_expect((uint64_t)i >= (uint64_t)(int64_t)a->len, 0)) {
+    dawn_array_bounds_panic(i, (int64_t)a->len);
+  }
+  return a->buf->data[i];
+}
+#else
 int64_t dawn_array_len(const dawn_array *a);
 void *dawn_array_get(const dawn_array *a, int64_t i);
+#endif
 dawn_array *dawn_array_push(dawn_array *a, void *x);
 /* Consumes `a` and `x`: push for accumulation loops, where the superseded
  * header and the element reference are the loop's to give up. */
@@ -432,7 +443,13 @@ void *dawn_array_steal(dawn_array *a, int64_t i);
 #define dawn_array_steal_dup (dawn_dom->array_steal_dup)
 
 /* The one bit-twiddle std/hamt needs that C does not portably spell. */
+#ifdef DAWN_RT_INLINE_RC
+static inline int64_t dawn_popcount(int64_t n) {
+  return (int64_t)__builtin_popcountll((uint64_t)n);
+}
+#else
 int64_t dawn_popcount(int64_t n);
+#endif
 
 /* A closure: a code pointer plus the captured environment. The JVM backend
  * gets this shape for free from invokedynamic and LambdaMetafactory; here it
@@ -1286,7 +1303,16 @@ extern const int64_t dawn_space_ranges_n;
 
 /* strings */
 dawn_str *dawn_str_concat(dawn_str *a, dawn_str *b);
+#ifdef DAWN_RT_INLINE_RC
+static inline bool dawn_str_eq(dawn_str *a, dawn_str *b) {
+  if (a == b) return true;
+  if (a->len != b->len) return false;
+  if (a->len == 0) return true;
+  return __builtin_memcmp(a->p, b->p, (size_t)a->len) == 0;
+}
+#else
 bool dawn_str_eq(dawn_str *a, dawn_str *b);
+#endif
 dawn_str *dawn_str_lower(dawn_str *s);
 dawn_str *dawn_str_upper(dawn_str *s);
 /* the one parse primitive left: fmt.atod's decimal-to-binary conversion on a
@@ -1306,21 +1332,74 @@ dawn_str *dawn_join(dawn_array *parts, dawn_str *sep);
  * `cursor_slice` panics on a range that is out of bounds or lands inside a
  * character. The JVM's returns a sentinel and its emitter raises the panic;
  * that split is why this one is not in the intrinsic table. */
+__attribute__((noinline, cold)) int64_t dawn_cursor_char_utf8(dawn_str *s, int64_t c);
+__attribute__((noinline, cold)) int64_t dawn_cursor_next_slow(dawn_str *s, int64_t c);
+__attribute__((noinline, cold)) int64_t dawn_cursor_prev_slow(dawn_str *s, int64_t c);
+#ifdef DAWN_RT_INLINE_RC
+static inline int64_t dawn_cursor_start(dawn_str *s) {
+  (void)s;
+  return 0;
+}
+static inline int64_t dawn_cursor_end(dawn_str *s) { return s->len; }
+static inline bool dawn_cursor_done(dawn_str *s, int64_t c) { return c >= s->len; }
+static inline int64_t dawn_cursor_char(dawn_str *s, int64_t c) {
+  if (s->len < 0) __builtin_unreachable();
+  if (__builtin_expect((uint64_t)c >= (uint64_t)s->len, 0)) return -1;
+  unsigned char b = (unsigned char)s->p[c];
+  if (__builtin_expect(b < 0x80u, 1)) return (int64_t)b;
+  return dawn_cursor_char_utf8(s, c);
+}
+static inline int64_t dawn_cursor_next(dawn_str *s, int64_t c) {
+  if (s->len < 0) __builtin_unreachable();
+  if (__builtin_expect((uint64_t)c < (uint64_t)s->len, 1)) {
+    unsigned char b = (unsigned char)s->p[c];
+    if (__builtin_expect(b < 0x80u, 1)) return c + 1;
+  }
+  return dawn_cursor_next_slow(s, c);
+}
+static inline int64_t dawn_cursor_prev(dawn_str *s, int64_t c) {
+  if (s->len < 0) __builtin_unreachable();
+  if (__builtin_expect(c > 0 && c <= s->len, 1)) {
+    unsigned char b = (unsigned char)s->p[c - 1];
+    if (__builtin_expect(b < 0x80u, 1)) return c - 1;
+  }
+  return dawn_cursor_prev_slow(s, c);
+}
+#else
 int64_t dawn_cursor_start(dawn_str *s);
 int64_t dawn_cursor_end(dawn_str *s);
 bool dawn_cursor_done(dawn_str *s, int64_t c);
 int64_t dawn_cursor_char(dawn_str *s, int64_t c); /* -1 at the end */
 int64_t dawn_cursor_next(dawn_str *s, int64_t c);
 int64_t dawn_cursor_prev(dawn_str *s, int64_t c);
+#endif
 dawn_str *dawn_cursor_slice(dawn_str *s, int64_t from, int64_t to);
 
 /* bytes. `concat` and `eq` are not intrinsics -- they are what `++` and `==`
  * at Bytes compile to, the way dawn_str_concat and dawn_str_eq are for text. */
 dawn_bytes *dawn_bytes_concat(const dawn_bytes *a, const dawn_bytes *b);
+#ifdef DAWN_RT_INLINE_RC
+static inline bool dawn_bytes_eq(const dawn_bytes *a, const dawn_bytes *b) {
+  if (a == b) return true;
+  if (a->len != b->len) return false;
+  if (a->len == 0) return true;
+  return __builtin_memcmp(a->p, b->p, (size_t)a->len) == 0;
+}
+#else
 bool dawn_bytes_eq(const dawn_bytes *a, const dawn_bytes *b);
+#endif
 dawn_bytes *dawn_bytes_utf8(dawn_str *s);
+#ifdef DAWN_RT_INLINE_RC
+static inline int64_t dawn_bytes_len(const dawn_bytes *b) { return b->len; }
+static inline int64_t dawn_bytes_at(const dawn_bytes *b, int64_t i) {
+  if (b->len < 0) __builtin_unreachable();
+  if (__builtin_expect((uint64_t)i >= (uint64_t)b->len, 0)) return -1;
+  return (int64_t)b->p[i];
+}
+#else
 int64_t dawn_bytes_len(const dawn_bytes *b);
 int64_t dawn_bytes_at(const dawn_bytes *b, int64_t i); /* 0..255, -1 out of range */
+#endif
 dawn_bytes *dawn_bytes_slice(const dawn_bytes *b, int64_t from, int64_t to);
 /* The ways to make bytes that did not come from text, and to read them back
  * as integers. `width` is 1, 2, 4 or 8, anything else panics; the byte order
@@ -1466,12 +1545,56 @@ dawn_str *dawn_str_quote(dawn_str *s);
  * grounds that a wrong answer would differ from the JVM silently while a panic
  * would not. That was the right call while the JVM's answer came from the
  * running JDK -- there was nothing to copy that would stay copied. */
+__attribute__((noinline, cold)) bool dawn_char_is_letter_slow(int64_t c);
+__attribute__((noinline, cold)) bool dawn_char_is_digit_slow(int64_t c);
+__attribute__((noinline, cold)) bool dawn_char_is_upper_slow(int64_t c);
+__attribute__((noinline, cold)) bool dawn_char_is_lower_slow(int64_t c);
+__attribute__((noinline, cold)) bool dawn_char_is_space_slow(int64_t c);
+#ifdef DAWN_RT_INLINE_RC
+static inline bool dawn_char_is_letter(int64_t c) {
+  if (__builtin_expect((uint64_t)c < 0x80u, 1)) {
+    return (uint64_t)((c | 32) - 'a') <= 25u;
+  }
+  return c >= 0 && dawn_char_is_letter_slow(c);
+}
+static inline bool dawn_char_is_digit(int64_t c) {
+  if (__builtin_expect((uint64_t)c < 0x80u, 1)) {
+    return (uint64_t)(c - '0') <= 9u;
+  }
+  return c >= 0 && dawn_char_is_digit_slow(c);
+}
+static inline bool dawn_char_is_alnum(int64_t c) {
+  if (__builtin_expect((uint64_t)c < 0x80u, 1)) {
+    return (uint64_t)((c | 32) - 'a') <= 25u || (uint64_t)(c - '0') <= 9u;
+  }
+  return c >= 0 && (dawn_char_is_letter_slow(c) || dawn_char_is_digit_slow(c));
+}
+static inline bool dawn_char_is_upper(int64_t c) {
+  if (__builtin_expect((uint64_t)c < 0x80u, 1)) {
+    return (uint64_t)(c - 'A') <= 25u;
+  }
+  return c >= 0 && dawn_char_is_upper_slow(c);
+}
+static inline bool dawn_char_is_lower(int64_t c) {
+  if (__builtin_expect((uint64_t)c < 0x80u, 1)) {
+    return (uint64_t)(c - 'a') <= 25u;
+  }
+  return c >= 0 && dawn_char_is_lower_slow(c);
+}
+static inline bool dawn_char_is_space(int64_t c) {
+  if (__builtin_expect((uint64_t)c < 0x80u, 1)) {
+    return (uint64_t)(c - 0x09) <= 4u || (uint64_t)(c - 0x1c) <= 4u;
+  }
+  return c >= 0 && dawn_char_is_space_slow(c);
+}
+#else
 bool dawn_char_is_letter(int64_t c);
 bool dawn_char_is_digit(int64_t c);
 bool dawn_char_is_alnum(int64_t c);
 bool dawn_char_is_upper(int64_t c);
 bool dawn_char_is_lower(int64_t c);
 bool dawn_char_is_space(int64_t c);
+#endif
 
 /* The prelude Hash and Ord over one scalar: what a `[T: Hash]` or `[T: Ord]`
  * bound instantiated at that scalar ends up calling.
