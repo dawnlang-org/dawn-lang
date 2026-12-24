@@ -11,3 +11,4 @@
 | [pkg-font-design.md](../pkg-font-design.md) | current | 纯 Dawn 零 C TrueType / OpenType（`.ttf`/`.otf`）字体解析、字符映射、字宽度量与轮廓提取包 `packages/font`（`font/font`）：SFNT 表目录与校验和、`head`/`hhea`/`maxp`/`name`、`cmap` Format 4 & 12、`hmtx` + `kern` Format 0 文本宽度测量以及 `loca`+`glyf` 简单与复合字形轮廓提取（含递归深度防线），Native/JVM/ASan 全绿。 |
 | [pkg-qrcode-design.md](../pkg-qrcode-design.md) | current | `packages/qrcode` 纯 Dawn 零外部依赖 ISO/IEC 18004 QR Code 编码器设计。 |
 | [pkg-color-design.md](../pkg-color-design.md) | current | `packages/color` 纯 Dawn 零外部依赖色彩空间、WCAG 2.1 对比度与终端量化包设计。 |
+| [pkg-lz4-design.md](../pkg-lz4-design.md) | current | 纯 Dawn 零依赖 LZ4 Block 与 Frame Format v1.6.4 双向压缩解压及 XXH32 校验包 `packages/lz4`（`lz4/lz4`）：采用 16 位分肢无符号 32 位运算消除 UBSan 溢出，内置 4096 槽位 `std/mem` 哈希表快速块编码并严格遵守最后 5 字节字面量与最后 12 字节停止查找规则，帧层完整支持 64 KiB 至 4 MiB 分块、不可压缩自动切原始块、64 KiB 历史链接块、Skippable 帧、多帧拼接与 Header/Block/Content XXH32 全链路 fail-closed 校验，与官方 `lz4 v1.10.0` 实测互通。 |
