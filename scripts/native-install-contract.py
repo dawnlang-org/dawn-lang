@@ -23,6 +23,21 @@ installer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(installer)
 
 
+def replace_file(path, data, mode):
+    """Replace an executable path via a new inode so Linux cannot raise ETXTBSY."""
+    fd, tmp_name = tempfile.mkstemp(prefix=".contract-seed-", dir=path.parent)
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fchmod(stream.fileno(), mode)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def transaction_failures(installed, info, rejected, ok):
     """Fail each pre-commit stage, preserving either kind of existing entry."""
     order = ["write", "flush", "fchmod", "fsync", "--version", "version -m", "replace"]
@@ -212,8 +227,7 @@ def main(package):
                    not list(installed.parent.glob(".dawn-install-*")),
                    name + " preserves the old entry and cleans staging")
 
-            installed.write_bytes(b"previous installation\n")
-            installed.chmod(0o751)
+            replace_file(installed, b"previous installation\n", 0o751)
             transaction_failures(installed, info, rejected, ok)
 
             def metadata(key, value):
