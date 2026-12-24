@@ -4374,6 +4374,8 @@ def choose_step_harness(gm):
             continue
         if gm.fallback.get(posixpath.dirname(script)):
             continue
+        if any(_inside(p, posixpath.dirname(script)) for p in gm.unread):
+            continue
         return line, script
     return None
 

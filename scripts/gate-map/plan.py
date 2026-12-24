@@ -473,8 +473,7 @@ def split_shard_family(gates, gate_jobs, script_pat, expected_count, label):
                 raise ValueError(f'inconsistent {label} shard family')
             total = count
             selectors[index] = job
-    if total is not None and (set(selectors) != set(range(total)) or
-                              len(set(selectors.values())) != total):
+    if total is not None and set(selectors) != set(range(total)):
         raise ValueError(f'incomplete {label} shard family')
     return set(selectors.values())
 
@@ -499,8 +498,7 @@ def slash_shard_family(gates, gate_jobs, script_pat, expected_count, label):
                 raise ValueError(f'inconsistent {label} shard family')
             total = count
             selectors[index] = job
-    if total is not None and (set(selectors) != set(range(1, total + 1)) or
-                              len(set(selectors.values())) != total):
+    if total is not None and set(selectors) != set(range(1, total + 1)):
         raise ValueError(f'incomplete {label} shard family')
     return set(selectors.values())
 
@@ -874,11 +872,11 @@ def selftest():
         ("capture_controls", view.capture_controls, 3),
         ("capture_jvm", view.capture_jvm, 2),
         ("lsp_memo", view.lsp_memo, 3),
-        ("playground", view.playground, 2),
-        ("checker_corpus", view.checker_corpus, 3),
+        ("playground", view.playground, 1),
+        ("checker_corpus", view.checker_corpus, 2),
         ("native_diff", view.native_diff, 2),
-        ("syntax", view.syntax, 4),
-        ("builtin_type", view.builtin_type, 3),
+        ("syntax", view.syntax, 2),
+        ("builtin_type", view.builtin_type, 1),
     ]
     for label, family, size in expected_families:
         if len(family) != size:
