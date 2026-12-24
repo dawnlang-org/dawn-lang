@@ -1,0 +1,2139 @@
+# Pure-Dawn Tile IR Mamba-2 SSD (Structured State Space Duality, Dao & Gu
+# ICML 2024) engine featuring O(N) chunked Tensor Core prefill (`Q = 64`) and
+# strict O(1) constant-state / constant-latency CUDA Graph decode for Hopper
+# (`sm_90`) and Blackwell (`sm_100`).
+#
+# Why this module lives standalone under `packages/llm_gpu/src/models/`:
+# 1. Completes Dawn Tile IR's long-context linear-time sequence modeling pillar
+#    without modifying `tileops/*`, `runtime/*`, or existing Transformer models.
+# 2. Implements the exact 3-stage Mamba-2 SSD matrix duality for `Q = 64`
+#    chunks (all zero-spill Route B `Entry[P]` kernels):
+#    - Causal 4-tap depthwise Conv1D + SiLU (`prefill` with tail-state export
+#      and `step` with in-place 4-tap ring shift).
+#    - Stage 1 (`op_mamba2_ssd_chunk_prep_state`): discretization `dt = softplus`,
+#      intra-chunk log-decay cumsum `cs`, and Tensor Core MMA chunk state update
+#      `dH[c, h] = X_bar^T @ B_decay` (`[64, 64] @ [64, N]`).
+#    - Stage 2 (`op_mamba2_ssd_inter_chunk_scan`): exact FP32 inter-chunk state
+#      recurrence `H_{c+1} = exp(cs_end) * H_c + dH_c` writing `H_in` per chunk
+#      and exporting `H_final` directly into persistent layer `h_state`.
+#    - Stage 3 (`op_mamba2_ssd_chunk_output`): fused intra-chunk diagonal MMA
+#      `(L_mask * (C @ B^T)) @ X_bar` + off-diagonal state projection MMA
+#      `C_decay @ H_in^T` (accumulated in one shared `[64, 64]` F32 register tile
+#      for zero spill) + `D * x` skip + `SiLU(z)` gating.
+#    - O(1) fused Decode kernel (`op_mamba2_ssd_decode_step`): updates persistent
+#      `[n_heads, 64, d_state]` SSM state in place with constant memory and
+#      constant latency independent of context length (`1K` vs `64K`).
+# 3. Verifies Part A (3-way equivalence across GPU chunked prefill, GPU step-by-
+#    step recurrence, and pure-Dawn CPU FP64 `std/mem.F64Buf` oracle over 192
+#    prefill tokens + 16 CUDA Graph decode steps) and Part B (full 64-layer
+#    Mamba-2 2.7B-class `D=2560, d_inner=5120, 80x64, N=128` linear O(N) prefill
+#    at 1K/4K/16K/64K and O(1) constant ~86.6 MB state & decode tok/s).
+
+use std/bytes
+use std/gpu
+use std/gpu.{Gpu, GpuStream, DeviceBuffer, LaunchArg}
+use std/int/i32.{I32}
+use std/io
+use std/map
+use std/math
+use std/mem
+use std/mem.{Mem, with_mem}
+use std/narrow.{BF16, F32, f32}
+use json/render
+use json/value.{Json, JObj, JArr, JInt, JNum, JBool, JStr}
+use tileir/bytecode
+use tileir/dev.{
+  Dev,
+  Fixed,
+  Dyn,
+  Idx,
+  PadZero,
+  Param,
+  Tile,
+  add_i,
+  assume_div_by,
+  block_id,
+  broadcast,
+  coord,
+  d_return_if,
+  div,
+  div_i,
+  d_range,
+  exp,
+  f_const,
+  full,
+  gather,
+  ge_i,
+  gt,
+  i_const,
+  idx_as_tile,
+  idx_const,
+  idx_div,
+  idx_of,
+  load_view,
+  log,
+  lt_i,
+  min_i,
+  mma,
+  mul_i,
+  partition_view,
+  reduce_sum,
+  rem_i,
+  reshape,
+  scalar,
+  scatter,
+  select,
+  sqrt,
+  store_view,
+  sub_i,
+  tensor_view_dyn,
+  tile_at,
+  to,
+  transpose,
+}
+use tileir/prog.{TileProg, In, Shared, Scalar, Whole, kernel_builder, with_arg, record_entry}
+use tileops/args.{buf_arg, i32_arg, f32_arg, ceil_div, unpack_bf16_scalar}
+use tileops/head.{ArgmaxPart, ArgmaxFinal, ArgmaxSpec, record_argmax}
+use tileops/registry.{OpSpec, compile_catalog}
+
+# ---- Section 1: Mamba-2 SSD Configuration & Exact Memory / Param Accounting ----
+
+## Validated Mamba-2 Structured State Space Duality (SSD) model configuration.
+pub type Mamba2Config = {
+  num_layers: Int,
+  d_model: Int,
+  d_inner: Int,
+  n_heads: Int,
+  head_dim: Int,
+  d_state: Int,
+  d_conv: Int,
+  chunk_size: Int,
+  vocab_size: Int,
+  rms_norm_eps: Float,
+} derive Show
+
+## Part A 2-layer Mamba-2 configuration for 3-way equivalence testing
+## (GPU chunked prefill == GPU step recurrence == pure-Dawn CPU FP64 oracle).
+pub fn mamba2_parity_config() -> Mamba2Config = Mamba2Config {
+  num_layers = 2,
+  d_model = 256,
+  d_inner = 512,
+  n_heads = 8,
+  head_dim = 64,
+  d_state = 64,
+  d_conv = 4,
+  chunk_size = 64,
+  vocab_size = 512,
+  rms_norm_eps = 1.0e-5,
+}
+
+## Part B full-scale 64-layer Mamba-2 2.7B-class configuration
+## (`D=2560, expand=2 -> d_inner=5120, n_heads=80, head_dim=64, d_state=128,
+## d_conv=4, chunk=64, vocab=50288`).
+pub fn mamba2_27b_config() -> Mamba2Config = Mamba2Config {
+  num_layers = 64,
+  d_model = 2560,
+  d_inner = 5120,
+  n_heads = 80,
+  head_dim = 64,
+  d_state = 128,
+  d_conv = 4,
+  chunk_size = 64,
+  vocab_size = 50288,
+  rms_norm_eps = 1.0e-5,
+}
+
+## Width of the depthwise Conv1D channel stream `xBC = d_inner + 2 * d_state`.
+pub fn mamba2_conv_dim(cfg: Mamba2Config) -> Int = cfg.d_inner + 2 * cfg.d_state
+
+## Width of the fused `z + xBC` input projection (`2 * d_inner + 2 * d_state`).
+pub fn mamba2_zxbc_dim(cfg: Mamba2Config) -> Int = 2 * cfg.d_inner + 2 * cfg.d_state
+
+## Padded `dt` projection output rows (multiple of 16 for TMA alignment).
+pub fn mamba2_dt_pad(cfg: Mamba2Config) -> Int = ceil_div(cfg.n_heads, 16) * 16
+
+## Validate a `Mamba2Config` fail-closed before recording Tile IR or allocating buffers.
+pub fn validate_mamba2_config(cfg: Mamba2Config) -> Result[Unit, String] = {
+  if cfg.num_layers <= 0 || cfg.d_model <= 0 || cfg.d_model % 128 != 0 {
+    return Err("Mamba2Config requires positive num_layers and d_model divisible by 128")
+  }
+  if cfg.n_heads <= 0 || cfg.head_dim != 64 || cfg.n_heads * cfg.head_dim != cfg.d_inner {
+    return Err("Mamba2Config requires head_dim=64 and n_heads * head_dim == d_inner")
+  }
+  if cfg.d_inner % 128 != 0 {
+    return Err("Mamba2Config d_inner (${cfg.d_inner}) must be divisible by 128")
+  }
+  if cfg.d_state != 64 && cfg.d_state != 128 {
+    return Err("Mamba2Config d_state (${cfg.d_state}) must be 64 or 128")
+  }
+  if cfg.d_conv != 4 || cfg.chunk_size != 64 {
+    return Err("Mamba2Config requires d_conv=4 and chunk_size=64")
+  }
+  if cfg.vocab_size <= 0 || cfg.vocab_size % 16 != 0 {
+    return Err("Mamba2Config vocab_size (${cfg.vocab_size}) must be a positive multiple of 16")
+  }
+  if cfg.rms_norm_eps <= 0.0 {
+    return Err("Mamba2Config rms_norm_eps must be positive")
+  }
+  Ok(())
+}
+
+## Exact total persistent recurrent state bytes across all layers
+## (`H_state [H, 64, N]` BF16 + `conv_state [4, d_conv_dim]` BF16): strictly O(1).
+pub fn mamba2_state_bytes(cfg: Mamba2Config) -> Int = {
+  let ssm_per_layer = cfg.n_heads * cfg.head_dim * cfg.d_state * 2
+  let conv_per_layer = cfg.d_conv * mamba2_conv_dim(cfg) * 2
+  cfg.num_layers * (ssm_per_layer + conv_per_layer)
+}
+
+## Exact BF16 weight parameter count for a Mamba-2 language model.
+pub fn mamba2_total_params(cfg: Mamba2Config) -> Int = {
+  let d = cfg.d_model
+  let e = cfg.d_inner
+  let cdim = mamba2_conv_dim(cfg)
+  let zxbc = mamba2_zxbc_dim(cfg)
+  let per_layer =
+    d +
+    zxbc * d +
+    cfg.n_heads * d +
+    cdim * cfg.d_conv +
+    cdim +
+    3 * cfg.n_heads +
+    e +
+    d * e
+  cfg.vocab_size * d + cfg.num_layers * per_layer + d
+}
+
+# ---- Section 2: Route B Entry[P] Tile IR Kernel Suite for Mamba-2 SSD ----
+
+# Embedding lookup for single token `tok_buf[0]` (device-resident for CUDA Graph Decode).
+# Grid: gx = d_model / 128.
+fn emit_m2_embed_step(name: String, d_model: Int) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder(name), "embed_w", In(BF16, Whole), (_kb1, embed_w) =>
+      with_arg(_kb1, "tok_buf", In(I32, Whole), (_kb2, tok_buf) =>
+          with_arg(_kb2, "out", Shared(BF16), (_kb3, out) =>
+              record_entry(_kb3, () => {
+                let z = idx_const(0)
+                let col = coord(tile_at(block_id(0), 128), [128], 0, 1)
+                let tid = reshape(gather(tok_buf, coord(z, [1], 0, 1)), [])
+                let src = add_i(broadcast(mul_i(tid, i_const(d_model)), [128]), col)
+                scatter(out, col, gather(embed_w, src))
+              })
+          )
+      )
+  )
+  prog
+}
+
+# Batch embedding lookup for Prefill `[L] -> [L, d_model]`.
+# Grid: gx = L, gy = d_model / 128.
+fn emit_m2_embed_batch(name: String, d_model: Int) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder(name), "embed_w", In(BF16, Whole), (_kb1, embed_w) =>
+      with_arg(_kb1, "tok_ids", In(I32, Whole), (_kb2, tok_ids) =>
+          with_arg(_kb2, "out", Shared(BF16), (_kb3, out) =>
+              record_entry(_kb3, () => {
+                let row_id = block_id(0)
+                let row_t = idx_as_tile(row_id)
+                let col = coord(tile_at(block_id(1), 128), [128], 0, 1)
+                let tid = reshape(gather(tok_ids, coord(row_id, [1], 0, 1)), [])
+                let src = add_i(broadcast(mul_i(tid, i_const(d_model)), [128]), col)
+                let dst = add_i(broadcast(mul_i(row_t, i_const(d_model)), [128]), col)
+                scatter(out, dst, gather(embed_w, src))
+              })
+          )
+      )
+  )
+  prog
+}
+
+# Plain RMSNorm over `[M, dim]` (`dim` divisible by 128).
+# Grid: gx = M.
+fn emit_m2_rmsnorm(name: String, dim: Int) -> TileProg = {
+  let n_chunks = dim / 128
+  let inv_d = 1.0 / to_float(dim)
+  let (prog, _e) = with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "gamma", In(BF16, Whole), (_kb2, gamma) =>
+          with_arg(_kb2, "out", Shared(BF16), (_kb3, out) =>
+              with_arg(_kb3, "eps_sc", Scalar(F32), (_kb4, eps_sc) =>
+                  record_entry(_kb4, () => {
+                    let z = idx_const(0)
+                    let row_t = idx_as_tile(block_id(0))
+                    let row_base = broadcast(mul_i(row_t, i_const(dim)), [128])
+                    var sq: Tile[F32] = f_const(F32, f32(0.0))
+                    for c in d_range(z, idx_const(n_chunks)) {
+                      let kc = coord(tile_at(c, 128), [128], 0, 1)
+                      let h = gather(x, add_i(row_base, kc)).to(F32)
+                      sq = sq + reduce_sum(h * h, dim = 0)
+                    }
+                    let inv = div(f_const(F32, f32(1.0)), sqrt(sq * f_const(F32, f32(inv_d)) + scalar(eps_sc)))
+                    for c in d_range(z, idx_const(n_chunks)) {
+                      let kc = coord(tile_at(c, 128), [128], 0, 1)
+                      let idx = add_i(row_base, kc)
+                      let h = gather(x, idx).to(F32)
+                      let g = gather(gamma, kc).to(F32)
+                      scatter(out, idx, (h * inv * g).to(BF16))
+                    }
+                  })
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Residual add: `out = a + b` over `[M, d_model]`.
+# Grid: gx = M, gy = d_model / 128.
+fn emit_m2_res_add(name: String, d_model: Int) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder(name), "a", In(BF16, Whole), (_kb1, a) =>
+      with_arg(_kb1, "b", In(BF16, Whole), (_kb2, b) =>
+          with_arg(_kb2, "out", Shared(BF16), (_kb3, out) =>
+              record_entry(_kb3, () => {
+                let row_t = idx_as_tile(block_id(0))
+                let col = coord(tile_at(block_id(1), 128), [128], 0, 1)
+                let idx = add_i(broadcast(mul_i(row_t, i_const(d_model)), [128]), col)
+                let sum = gather(a, idx).to(F32) + gather(b, idx).to(F32)
+                scatter(out, idx, sum.to(BF16))
+              })
+          )
+      )
+  )
+  prog
+}
+
+# L2-swizzled Tensor Core BF16 GEMM (`128x128x64` for `N >= 128`, `64x64x64` fallback via `small_n`)
+# with `assume_div_by(16)` and `PadZero` tail safety.
+# Grid: gx = ceil_div(M, bm) * ceil_div(N, bn).
+fn emit_m2_gemm(name: String, bm: Int, bn: Int, bk: Int) -> TileProg = {
+  let group_m = 8
+  let (prog, _e) = with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "w", In(BF16, Whole), (_kb2, w) =>
+          with_arg(_kb2, "y", Shared(BF16), (_kb3, y) =>
+              with_arg(_kb3, "m_sc", Scalar(I32), (_kb4, m_sc) =>
+                  with_arg(_kb4, "n_sc", Scalar(I32), (_kb5, n_sc) =>
+                      with_arg(_kb5, "k_sc", Scalar(I32), (_kb6, k_sc) =>
+                          record_entry(_kb6, () => {
+                            let z = idx_const(0)
+                            let m_t = assume_div_by(scalar(m_sc), 16)
+                            let n_t = assume_div_by(scalar(n_sc), 16)
+                            let k_t = assume_div_by(scalar(k_sc), 16)
+                            let m_idx = idx_of(m_t)
+                            let n_idx = idx_of(n_t)
+                            let k_idx = idx_of(k_t)
+                            let k_tiles = idx_div(k_idx, idx_const(bk))
+
+                            let pid = idx_as_tile(block_id(0))
+                            let num_m = div_i(add_i(m_t, i_const(bm - 1)), i_const(bm))
+                            let num_n = div_i(add_i(n_t, i_const(bn - 1)), i_const(bn))
+                            let g_size = mul_i(i_const(group_m), num_n)
+                            let g_id = div_i(pid, g_size)
+                            let first_m = mul_i(g_id, i_const(group_m))
+                            let gm_rem = min_i(sub_i(num_m, first_m), i_const(group_m))
+                            let in_g = rem_i(pid, g_size)
+                            let bm_id = idx_of(add_i(first_m, rem_i(in_g, gm_rem)))
+                            let bn_id = idx_of(div_i(in_g, gm_rem))
+
+                            let tv_x = tensor_view_dyn(x, z, [Dyn(m_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                            let pv_x = partition_view(tv_x, [bm, bk], [0, 1], PadZero)
+                            let tv_w = tensor_view_dyn(w, z, [Dyn(n_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                            let pv_w = partition_view(tv_w, [bn, bk], [0, 1], PadZero)
+
+                            var acc: Tile[F32] = full([bm, bn], f32(0.0))
+                            for k in d_range(z, k_tiles) {
+                              let a = load_view(pv_x, [bm_id, k])
+                              let b = load_view(pv_w, [bn_id, k])
+                              acc = mma(a, transpose(b), acc)
+                            }
+                            let tv_y = tensor_view_dyn(y, z, [Dyn(m_idx), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)])
+                            let pv_y = partition_view(tv_y, [bm, bn], [0, 1], PadZero)
+                            store_view(pv_y, [bm_id, bn_id], acc.to(BF16))
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn m2_gemv_4row_dots(
+  x: Param[BF16],
+  w: Param[BF16],
+  k_sc: Param[I32],
+  bk: Int,
+) -> (Tile[I32], Tile[I32], Tile[I32], Tile[I32], Tile[F32], Tile[F32], Tile[F32], Tile[F32]) !Dev = {
+  let z = idx_const(0)
+  let k_t = assume_div_by(scalar(k_sc), bk)
+  let k_tiles = idx_of(div_i(k_t, i_const(bk)))
+  let r0 = mul_i(idx_as_tile(block_id(0)), i_const(4))
+  let r1 = add_i(r0, i_const(1))
+  let r2 = add_i(r0, i_const(2))
+  let r3 = add_i(r0, i_const(3))
+  let b0 = broadcast(mul_i(r0, k_t), [bk])
+  let b1 = broadcast(mul_i(r1, k_t), [bk])
+  let b2 = broadcast(mul_i(r2, k_t), [bk])
+  let b3 = broadcast(mul_i(r3, k_t), [bk])
+  var a0: Tile[F32] = full([bk], f32(0.0))
+  var a1: Tile[F32] = full([bk], f32(0.0))
+  var a2: Tile[F32] = full([bk], f32(0.0))
+  var a3: Tile[F32] = full([bk], f32(0.0))
+  for k in d_range(z, k_tiles) {
+    let kc = coord(tile_at(k, bk), [bk], 0, 1)
+    let xv = gather(x, kc).to(F32)
+    a0 = a0 + xv * gather(w, add_i(b0, kc)).to(F32)
+    a1 = a1 + xv * gather(w, add_i(b1, kc)).to(F32)
+    a2 = a2 + xv * gather(w, add_i(b2, kc)).to(F32)
+    a3 = a3 + xv * gather(w, add_i(b3, kc)).to(F32)
+  }
+  (r0, r1, r2, r3, reduce_sum(a0, dim = 0), reduce_sum(a1, dim = 0), reduce_sum(a2, dim = 0), reduce_sum(a3, dim = 0))
+}
+
+# 4-row unrolled BF16 GEMV for O(1) Decode (`M = 1`), writing BF16 or F32 (`to_f32`).
+# Uses `assume_div_by(k_t, bk)` so tileiras emits vectorized 128-bit coalesced loads.
+# Grid: gx = N / 4.
+fn emit_m2_gemv_4row(name: String, bk: Int, to_f32: Bool) -> TileProg = {
+  if to_f32 {
+    let (prog, _e) = with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+        with_arg(_kb1, "w", In(BF16, Whole), (_kb2, w) =>
+            with_arg(_kb2, "y", Shared(F32), (_kb3, y) =>
+                with_arg(_kb3, "k_sc", Scalar(I32), (_kb4, k_sc) =>
+                    record_entry(_kb4, () => {
+                      let (r0, r1, r2, r3, s0, s1, s2, s3) = m2_gemv_4row_dots(x, w, k_sc, bk)
+                      scatter(y, coord(idx_of(r0), [1], 0, 1), reshape(s0, [1]))
+                      scatter(y, coord(idx_of(r1), [1], 0, 1), reshape(s1, [1]))
+                      scatter(y, coord(idx_of(r2), [1], 0, 1), reshape(s2, [1]))
+                      scatter(y, coord(idx_of(r3), [1], 0, 1), reshape(s3, [1]))
+                    })
+                )
+            )
+        )
+    )
+    prog
+  } else {
+    let (prog, _e) = with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+        with_arg(_kb1, "w", In(BF16, Whole), (_kb2, w) =>
+            with_arg(_kb2, "y", Shared(BF16), (_kb3, y) =>
+                with_arg(_kb3, "k_sc", Scalar(I32), (_kb4, k_sc) =>
+                    record_entry(_kb4, () => {
+                      let (r0, r1, r2, r3, s0, s1, s2, s3) = m2_gemv_4row_dots(x, w, k_sc, bk)
+                      scatter(y, coord(idx_of(r0), [1], 0, 1), reshape(s0.to(BF16), [1]))
+                      scatter(y, coord(idx_of(r1), [1], 0, 1), reshape(s1.to(BF16), [1]))
+                      scatter(y, coord(idx_of(r2), [1], 0, 1), reshape(s2.to(BF16), [1]))
+                      scatter(y, coord(idx_of(r3), [1], 0, 1), reshape(s3.to(BF16), [1]))
+                    })
+                )
+            )
+        )
+    )
+    prog
+  }
+}
+
+fn m2_conv1d_4tap_acc(
+  zxbc: Param[BF16],
+  conv_w: Param[BF16],
+  conv_b: Param[BF16],
+  t_t: Tile[I32],
+  col: Tile[I32],
+  d_inner: Int,
+  d_conv_dim: Int,
+) -> Tile[F32] !Dev = {
+  let zxbc_stride = d_inner + d_conv_dim
+  let zero_f = full([64], f32(0.0))
+  var acc: Tile[F32] = gather(conv_b, col).to(F32)
+  var k = 0
+  while k < 4 {
+    let src_t = sub_i(t_t, i_const(3 - k))
+    let in_b = broadcast(ge_i(src_t, i_const(0)), [64])
+    let safe_t = select(ge_i(src_t, i_const(0)), src_t, i_const(0))
+    let row_off = add_i(mul_i(safe_t, i_const(zxbc_stride)), i_const(d_inner))
+    let x_raw = select(in_b, gather(zxbc, add_i(broadcast(row_off, [64]), col)).to(F32), zero_f)
+    let w_idx = add_i(broadcast(i_const(k * d_conv_dim), [64]), col)
+    acc = acc + x_raw * gather(conv_w, w_idx).to(F32)
+    k = k + 1
+  }
+  acc
+}
+
+# Causal 4-tap depthwise Conv1D + SiLU for Prefill (`L` tokens), reading `xBC` slice
+# from `zxbc [L, d_inner + d_conv_dim]` (offset `d_inner`) and writing `xbc_act [L, d_conv_dim]`
+# plus the final 4 raw taps into `conv_state [4, d_conv_dim]`.
+# Grid: gx = L, gy = d_conv_dim / 64.
+fn emit_m2_conv1d_silu_prefill(name: String, d_inner: Int, d_conv_dim: Int) -> TileProg = {
+  let zxbc_stride = d_inner + d_conv_dim
+  let (prog, _e) = with_arg(kernel_builder(name), "zxbc", In(BF16, Whole), (_kb1, zxbc) =>
+      with_arg(_kb1, "conv_w", In(BF16, Whole), (_kb2, conv_w) =>
+          with_arg(_kb2, "conv_b", In(BF16, Whole), (_kb3, conv_b) =>
+              with_arg(_kb3, "xbc_act", Shared(BF16), (_kb4, xbc_act) =>
+                  with_arg(_kb4, "conv_state", Shared(BF16), (_kb5, conv_state) =>
+                      with_arg(_kb5, "seq_sc", Scalar(I32), (_kb6, seq_sc) =>
+                          record_entry(_kb6, () => {
+                            let t_t = idx_as_tile(block_id(0))
+                            let col = coord(tile_at(block_id(1), 64), [64], 0, 1)
+                            let seq_t = scalar(seq_sc)
+                            let acc = m2_conv1d_4tap_acc(zxbc, conv_w, conv_b, t_t, col, d_inner, d_conv_dim)
+                            let silu = div(acc, f_const(F32, f32(1.0)) + exp(-acc))
+                            let out_idx = add_i(broadcast(mul_i(t_t, i_const(d_conv_dim)), [64]), col)
+                            scatter(xbc_act, out_idx, silu.to(BF16))
+
+                            let tail_slot = sub_i(t_t, sub_i(seq_t, i_const(4)))
+                            d_return_if(lt_i(tail_slot, i_const(0)))
+                            let cur_off = add_i(mul_i(t_t, i_const(zxbc_stride)), i_const(d_inner))
+                            let cur_raw = gather(zxbc, add_i(broadcast(cur_off, [64]), col))
+                            scatter(conv_state, add_i(broadcast(mul_i(tail_slot, i_const(d_conv_dim)), [64]), col), cur_raw)
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Single-step O(1) causal 4-tap depthwise Conv1D + SiLU for Decode:
+# shifts `conv_state[0..2] <- conv_state[1..3]`, appends new raw tap at slot 3,
+# writes `xbc_act [d_conv_dim]`.
+# Grid: gx = d_conv_dim / 64.
+fn emit_m2_conv1d_silu_step(name: String, d_inner: Int, d_conv_dim: Int) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder(name), "zxbc", In(BF16, Whole), (_kb1, zxbc) =>
+      with_arg(_kb1, "conv_w", In(BF16, Whole), (_kb2, conv_w) =>
+          with_arg(_kb2, "conv_b", In(BF16, Whole), (_kb3, conv_b) =>
+              with_arg(_kb3, "conv_state", Shared(BF16), (_kb4, conv_state) =>
+                  with_arg(_kb4, "xbc_act", Shared(BF16), (_kb5, xbc_act) =>
+                      record_entry(_kb5, () => {
+                        let col = coord(tile_at(block_id(0), 64), [64], 0, 1)
+                        let s0 = col
+                        let s1 = add_i(broadcast(i_const(d_conv_dim), [64]), col)
+                        let s2 = add_i(broadcast(i_const(2 * d_conv_dim), [64]), col)
+                        let s3 = add_i(broadcast(i_const(3 * d_conv_dim), [64]), col)
+                        let t1 = gather(conv_state, s1)
+                        let t2 = gather(conv_state, s2)
+                        let t3 = gather(conv_state, s3)
+                        let t_new = gather(zxbc, add_i(broadcast(i_const(d_inner), [64]), col))
+                        scatter(conv_state, s0, t1)
+                        scatter(conv_state, s1, t2)
+                        scatter(conv_state, s2, t3)
+                        scatter(conv_state, s3, t_new)
+
+                        let acc =
+                          gather(conv_b, col).to(F32) +
+                          t1.to(F32) * gather(conv_w, s0).to(F32) +
+                          t2.to(F32) * gather(conv_w, s1).to(F32) +
+                          t3.to(F32) * gather(conv_w, s2).to(F32) +
+                          t_new.to(F32) * gather(conv_w, s3).to(F32)
+                        let silu = div(acc, f_const(F32, f32(1.0)) + exp(-acc))
+                        scatter(xbc_act, col, silu.to(BF16))
+                      })
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn m2_ssd_prep_dt_cs(
+  dt_raw: Param[BF16],
+  dt_bias: Param[F32],
+  a_log: Param[F32],
+  cs_out: Param[F32],
+  c_t: Tile[I32],
+  h_id: Idx,
+  h_t: Tile[I32],
+  t0: Tile[I32],
+  n_heads: Int,
+  dt_pad: Int,
+) -> (Tile[F32], Tile[F32], Tile[I32]) !Dev = {
+  let z = idx_const(0)
+  let q = 64
+  let db = reshape(gather(dt_bias, coord(h_id, [1], 0, 1)), [])
+  let neg_a = -exp(reshape(gather(a_log, coord(h_id, [1], 0, 1)), []))
+  let qi = coord(z, [q], 0, 1)
+  let dt_idx = add_i(mul_i(add_i(broadcast(t0, [q]), qi), i_const(dt_pad)), broadcast(h_t, [q]))
+  let v = gather(dt_raw, dt_idx).to(F32) + broadcast(db, [q])
+  let dt_v = select(gt(v, full([q], f32(20.0))), v, log(f_const(F32, f32(1.0)) + exp(v)))
+  let a_vec = broadcast(neg_a, [q]) * dt_v
+  let r_m = coord(z, [q, q], 0, 1)
+  let c_m = coord(z, [q, q], 1, 1)
+  let a_mat = select(ge_i(r_m, c_m), broadcast(reshape(a_vec, [1, q]), [q, q]), full([q, q], f32(0.0)))
+  let cs_vec = reduce_sum(a_mat, dim = 1)
+  let cs_base = mul_i(add_i(mul_i(c_t, i_const(n_heads)), h_t), i_const(q))
+  scatter(cs_out, add_i(broadcast(cs_base, [q]), qi), cs_vec)
+  (dt_v, cs_vec, cs_base)
+}
+
+fn m2_ssd_prep_dh_store(
+  xbc_act: Param[BF16],
+  cs_out: Param[F32],
+  dh_out: Param[BF16],
+  x_bar: Tile[BF16],
+  cs_vec: Tile[F32],
+  cs_base: Tile[I32],
+  c_t: Tile[I32],
+  h_t: Tile[I32],
+  t0: Tile[I32],
+  n_heads: Int,
+  d_inner: Int,
+  d_state: Int,
+  d_conv_dim: Int,
+) -> Unit !Dev = {
+  let z = idx_const(0)
+  let q = 64
+  let p = 64
+  let cs_end = reshape(gather(cs_out, coord(idx_of(add_i(cs_base, i_const(q - 1))), [1], 0, 1)), [])
+  let decay_to_end = exp(broadcast(cs_end, [q]) - cs_vec)
+  let b_base = idx_of(add_i(mul_i(t0, i_const(d_conv_dim)), i_const(d_inner)))
+  let b_chunk = load_view(partition_view(tensor_view_dyn(xbc_act, b_base, [Fixed(q), Fixed(d_state)], [Fixed(d_conv_dim), Fixed(1)]), [q, d_state], [0, 1], PadZero), [z, z])
+    .to(F32)
+  let b_decay = (b_chunk * broadcast(reshape(decay_to_end, [q, 1]), [q, d_state])).to(BF16)
+  let dh: Tile[F32] = mma(transpose(x_bar), b_decay, 0.0)
+  let dh_base = idx_of(mul_i(add_i(mul_i(c_t, i_const(n_heads)), h_t), i_const(p * d_state)))
+  store_view(partition_view(tensor_view_dyn(dh_out, dh_base, [Fixed(p), Fixed(d_state)], [Fixed(d_state), Fixed(1)]), [p, d_state], [0, 1], PadZero), [z, z], dh.to(BF16))
+}
+
+# SSD Stage 1: Discretize `dt = softplus(dt_raw + dt_bias)`, compute intra-chunk
+# log-decay prefix sum `cs [C, H, 64]`, write scaled `x_bar [L, H, 64]`, and
+# compute Tensor Core MMA chunk state contribution `dH [C, H, 64, N] = X_bar^T @ B_decay`.
+# Grid: gx = num_chunks, gy = n_heads.
+fn emit_m2_ssd_chunk_prep_state(
+  name: String,
+  n_heads: Int,
+  d_inner: Int,
+  d_state: Int,
+  dt_pad: Int
+) -> TileProg = {
+  let d_conv_dim = d_inner + 2 * d_state
+  let q = 64
+  let p = 64
+  let (prog, _e) = with_arg(kernel_builder(name), "xbc_act", In(BF16, Whole), (_kb1, xbc_act) =>
+      with_arg(_kb1, "dt_raw", In(BF16, Whole), (_kb2, dt_raw) =>
+          with_arg(_kb2, "dt_bias", In(F32, Whole), (_kb3, dt_bias) =>
+              with_arg(_kb3, "a_log", In(F32, Whole), (_kb4, a_log) =>
+                  with_arg(_kb4, "cs_out", Shared(F32), (_kb5, cs_out) =>
+                      with_arg(_kb5, "x_bar_out", Shared(BF16), (_kb6, x_bar_out) =>
+                          with_arg(_kb6, "dh_out", Shared(BF16), (_kb7, dh_out) =>
+                              record_entry(_kb7, () => {
+                                let z = idx_const(0)
+                                let c_id = block_id(0)
+                                let h_id = block_id(1)
+                                let c_t = idx_as_tile(c_id)
+                                let h_t = idx_as_tile(h_id)
+                                let t0 = mul_i(c_t, i_const(q))
+                                let (dt_v, cs_vec, cs_base) = m2_ssd_prep_dt_cs(dt_raw, dt_bias, a_log, cs_out, c_t, h_id, h_t, t0, n_heads, dt_pad)
+
+                                let x_base = idx_of(add_i(mul_i(t0, i_const(d_conv_dim)), mul_i(h_t, i_const(p))))
+                                let x_chunk = load_view(partition_view(tensor_view_dyn(xbc_act, x_base, [Fixed(q), Fixed(p)], [Fixed(d_conv_dim), Fixed(1)]), [q, p], [0, 1], PadZero), [z, z])
+                                  .to(F32)
+                                let x_bar = (x_chunk * broadcast(reshape(dt_v, [q, 1]), [q, p]))
+                                  .to(BF16)
+                                let xb_base = idx_of(add_i(mul_i(t0, i_const(d_inner)), mul_i(h_t, i_const(p))))
+                                store_view(partition_view(tensor_view_dyn(x_bar_out, xb_base, [Fixed(q), Fixed(p)], [Fixed(d_inner), Fixed(1)]), [q, p], [0, 1], PadZero), [z, z], x_bar)
+                                m2_ssd_prep_dh_store(xbc_act, cs_out, dh_out, x_bar, cs_vec, cs_base, c_t, h_t, t0, n_heads, d_inner, d_state, d_conv_dim)
+                              })
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# SSD Stage 2: Exact FP32 inter-chunk state recurrence scan across `c = 0..num_chunks-1`.
+# Streams `P = 64` in 4 parallel blocks of `16` rows per head (`[16, N]` tile -> zero spill),
+# reads initial state from `h_state`, writes `h_in [C, H, 64, N]`, and exports final state back to `h_state`.
+# Grid: gx = n_heads, gy = 4.
+fn emit_m2_ssd_inter_chunk_scan(name: String, n_heads: Int, d_state: Int) -> TileProg = {
+  let p = 64
+  let pt = 16
+  let q = 64
+  let (prog, _e) = with_arg(kernel_builder(name), "cs_buf", In(F32, Whole), (_kb1, cs_buf) =>
+      with_arg(_kb1, "dh_buf", In(BF16, Whole), (_kb2, dh_buf) =>
+          with_arg(_kb2, "h_in_out", Shared(BF16), (_kb3, h_in_out) =>
+              with_arg(_kb3, "h_state", Shared(BF16), (_kb4, h_state) =>
+                  with_arg(_kb4, "n_chunks_sc", Scalar(I32), (_kb5, n_chunks_sc) =>
+                      record_entry(_kb5, () => {
+                        let z = idx_const(0)
+                        let h_t = idx_as_tile(block_id(0))
+                        let p_blk = idx_as_tile(block_id(1))
+                        let n_chunks = idx_of(scalar(n_chunks_sc))
+                        let p_off = mul_i(p_blk, i_const(pt * d_state))
+                        let st_base = add_i(mul_i(h_t, i_const(p * d_state)), p_off)
+
+                        let r_off = coord(z, [pt, d_state], 0, d_state)
+                        let c_off = coord(z, [pt, d_state], 1, 1)
+                        let tile_off = add_i(r_off, c_off)
+
+                        var h_cur: Tile[F32] = gather(h_state, add_i(broadcast(st_base, [pt, d_state]), tile_off))
+                          .to(F32)
+                        for c in d_range(z, n_chunks) {
+                          let c_t = idx_as_tile(c)
+                          let ch = add_i(mul_i(c_t, i_const(n_heads)), h_t)
+                          let blk_base = add_i(mul_i(ch, i_const(p * d_state)), p_off)
+                          let blk_idx = add_i(broadcast(blk_base, [pt, d_state]), tile_off)
+                          scatter(h_in_out, blk_idx, h_cur.to(BF16))
+
+                          let cs_end_idx = add_i(mul_i(ch, i_const(q)), i_const(q - 1))
+                          let decay = exp(reshape(gather(cs_buf, coord(idx_of(cs_end_idx), [1], 0, 1)), []))
+                          let dh_tile = gather(dh_buf, blk_idx).to(F32)
+                          h_cur = broadcast(decay, [pt, d_state]) * h_cur + dh_tile
+                        }
+                        scatter(h_state, add_i(broadcast(st_base, [pt, d_state]), tile_off), h_cur.to(BF16))
+                      })
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn m2_ssd_chunk_ssm_tile(
+  xbc_act: Param[BF16],
+  x_bar: Param[BF16],
+  h_in: Param[BF16],
+  cs_vec: Tile[F32],
+  t0: Tile[I32],
+  h_t: Tile[I32],
+  ch: Tile[I32],
+  d_inner: Int,
+  d_state: Int,
+  d_conv_dim: Int,
+) -> (Tile[F32], Idx) !Dev = {
+  let z = idx_const(0)
+  let q = 64
+  let p = 64
+  let b_base = idx_of(add_i(mul_i(t0, i_const(d_conv_dim)), i_const(d_inner)))
+  let c_base = idx_of(add_i(mul_i(t0, i_const(d_conv_dim)), i_const(d_inner + d_state)))
+  let b_chunk = load_view(partition_view(tensor_view_dyn(xbc_act, b_base, [Fixed(q), Fixed(d_state)], [Fixed(d_conv_dim), Fixed(1)]), [q, d_state], [0, 1], PadZero), [z, z])
+  let c_chunk = load_view(partition_view(tensor_view_dyn(xbc_act, c_base, [Fixed(q), Fixed(d_state)], [Fixed(d_conv_dim), Fixed(1)]), [q, d_state], [0, 1], PadZero), [z, z])
+
+  let cb: Tile[F32] = mma(c_chunk, transpose(b_chunk), 0.0)
+  let r_m = coord(z, [q, q], 0, 1)
+  let c_m = coord(z, [q, q], 1, 1)
+  let is_causal = ge_i(r_m, c_m)
+  let diff = broadcast(reshape(cs_vec, [q, 1]), [q, q]) - broadcast(reshape(cs_vec, [1, q]), [q, q])
+  let safe_diff = select(is_causal, diff, full([q, q], f32(0.0)))
+  let l_mask = select(is_causal, exp(safe_diff), full([q, q], f32(0.0)))
+  let m_intra = (cb * l_mask).to(BF16)
+
+  let xb_base = idx_of(add_i(mul_i(t0, i_const(d_inner)), mul_i(h_t, i_const(p))))
+  let xb_chunk = load_view(partition_view(tensor_view_dyn(x_bar, xb_base, [Fixed(q), Fixed(p)], [Fixed(d_inner), Fixed(1)]), [q, p], [0, 1], PadZero), [z, z])
+  let y_diag: Tile[F32] = mma(m_intra, xb_chunk, 0.0)
+
+  let c_decay = (c_chunk.to(F32) * broadcast(reshape(exp(cs_vec), [q, 1]), [q, d_state]))
+    .to(BF16)
+  let hin_base = idx_of(mul_i(ch, i_const(p * d_state)))
+  let hin_tile = load_view(partition_view(tensor_view_dyn(h_in, hin_base, [Fixed(p), Fixed(d_state)], [Fixed(d_state), Fixed(1)]), [p, d_state], [0, 1], PadZero), [z, z])
+  let y_ssm: Tile[F32] = mma(c_decay, transpose(hin_tile), y_diag)
+  (y_ssm, xb_base)
+}
+
+# SSD Stage 3: Fused intra-chunk diagonal MMA + off-diagonal inter-chunk state MMA
+# (sharing one `[64, 64]` F32 accumulator tile for zero spill) + `D * x` skip + `SiLU(z)` gate.
+# Grid: gx = num_chunks, gy = n_heads.
+fn emit_m2_ssd_chunk_output(
+  name: String,
+  n_heads: Int,
+  d_inner: Int,
+  d_state: Int
+) -> TileProg = {
+  let d_conv_dim = d_inner + 2 * d_state
+  let zxbc_stride = d_inner + d_conv_dim
+  let q = 64
+  let p = 64
+  let (prog, _e) = with_arg(kernel_builder(name), "zxbc", In(BF16, Whole), (_kb1, zxbc) =>
+      with_arg(_kb1, "xbc_act", In(BF16, Whole), (_kb2, xbc_act) =>
+          with_arg(_kb2, "x_bar", In(BF16, Whole), (_kb3, x_bar) =>
+              with_arg(_kb3, "cs_buf", In(F32, Whole), (_kb4, cs_buf) =>
+                  with_arg(_kb4, "h_in", In(BF16, Whole), (_kb5, h_in) =>
+                      with_arg(_kb5, "d_skip", In(F32, Whole), (_kb6, d_skip) =>
+                          with_arg(_kb6, "y_out", Shared(BF16), (_kb7, y_out) =>
+                              record_entry(_kb7, () => {
+                                let z = idx_const(0)
+                                let c_id = block_id(0)
+                                let h_id = block_id(1)
+                                let c_t = idx_as_tile(c_id)
+                                let h_t = idx_as_tile(h_id)
+                                let t0 = mul_i(c_t, i_const(q))
+                                let ch = add_i(mul_i(c_t, i_const(n_heads)), h_t)
+
+                                let qi = coord(z, [q], 0, 1)
+                                let cs_vec = gather(cs_buf, add_i(broadcast(mul_i(ch, i_const(q)), [q]), qi))
+                                let (y_ssm, xb_base) = m2_ssd_chunk_ssm_tile(xbc_act, x_bar, h_in, cs_vec, t0, h_t, ch, d_inner, d_state, d_conv_dim)
+
+                                let ds = reshape(gather(d_skip, coord(h_id, [1], 0, 1)), [])
+                                let x_base = idx_of(add_i(mul_i(t0, i_const(d_conv_dim)), mul_i(h_t, i_const(p))))
+                                let xr_chunk = load_view(partition_view(tensor_view_dyn(xbc_act, x_base, [Fixed(q), Fixed(p)], [Fixed(d_conv_dim), Fixed(1)]), [q, p], [0, 1], PadZero), [z, z])
+                                  .to(F32)
+
+                                let z_base = idx_of(add_i(mul_i(t0, i_const(zxbc_stride)), mul_i(h_t, i_const(p))))
+                                let z_chunk = load_view(partition_view(tensor_view_dyn(zxbc, z_base, [Fixed(q), Fixed(p)], [Fixed(zxbc_stride), Fixed(1)]), [q, p], [0, 1], PadZero), [z, z])
+                                  .to(F32)
+                                let z_silu = div(z_chunk, f_const(F32, f32(1.0)) + exp(-z_chunk))
+
+                                let y_gated = ((y_ssm + broadcast(ds, [q, p]) * xr_chunk) * z_silu)
+                                  .to(BF16)
+                                store_view(partition_view(tensor_view_dyn(y_out, xb_base, [Fixed(q), Fixed(p)], [Fixed(d_inner), Fixed(1)]), [q, p], [0, 1], PadZero), [z, z], y_gated)
+                              })
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn m2_ssd_decode_params(
+  dt_raw: Param[BF16],
+  dt_bias: Param[F32],
+  a_log: Param[F32],
+  d_skip: Param[F32],
+  h_id: Idx,
+) -> (Tile[F32], Tile[F32], Tile[F32]) !Dev = {
+  let dr = reshape(gather(dt_raw, coord(h_id, [1], 0, 1)), []).to(F32)
+  let db = reshape(gather(dt_bias, coord(h_id, [1], 0, 1)), [])
+  let v = dr + db
+  let dt = select(gt(v, f_const(F32, f32(20.0))), v, log(f_const(F32, f32(1.0)) + exp(v)))
+  let decay = exp(-exp(reshape(gather(a_log, coord(h_id, [1], 0, 1)), [])) * dt)
+  let ds = reshape(gather(d_skip, coord(h_id, [1], 0, 1)), [])
+  (dt, decay, ds)
+}
+
+fn m2_ssd_decode_update_state(
+  h_state: Param[BF16],
+  y_out: Param[BF16],
+  h_t: Tile[I32],
+  p0: Tile[I32],
+  p_idx: Tile[I32],
+  x_vec: Tile[F32],
+  z_silu: Tile[F32],
+  b_vec: Tile[F32],
+  c_vec: Tile[F32],
+  dt: Tile[F32],
+  decay: Tile[F32],
+  ds: Tile[F32],
+  d_state: Int,
+) -> Unit !Dev = {
+  let z = idx_const(0)
+  let p = 64
+  let pt = 16
+  let st_base = add_i(mul_i(h_t, i_const(p * d_state)), mul_i(p0, i_const(d_state)))
+  let tile_off = add_i(coord(z, [pt, d_state], 0, d_state), coord(z, [pt, d_state], 1, 1))
+  let st_idx = add_i(broadcast(st_base, [pt, d_state]), tile_off)
+  let h_old = gather(h_state, st_idx).to(F32)
+
+  let xb_m = broadcast(reshape(x_vec * broadcast(dt, [pt]), [pt, 1]), [pt, d_state])
+  let b_m = broadcast(reshape(b_vec, [1, d_state]), [pt, d_state])
+  let h_new = broadcast(decay, [pt, d_state]) * h_old + xb_m * b_m
+  scatter(h_state, st_idx, h_new.to(BF16))
+
+  let c_m = broadcast(reshape(c_vec, [1, d_state]), [pt, d_state])
+  let y_ssm = reduce_sum(h_new * c_m, dim = 1)
+  scatter(y_out, p_idx, ((y_ssm + broadcast(ds, [pt]) * x_vec) * z_silu).to(BF16))
+}
+
+# O(1) constant-memory single-step SSD Decode kernel:
+# updates `h_state[h, 0..63, 0..N-1]` in place and writes `y_gated[h*64 .. h*64+63]`.
+# Grid: gx = n_heads, gy = 4 (16 head_dim rows per block -> tiny registers, zero spill).
+fn emit_m2_ssd_decode_step(name: String, d_inner: Int, d_state: Int) -> TileProg = {
+  let p = 64
+  let pt = 16
+  let (prog, _e) = with_arg(kernel_builder(name), "zxbc", In(BF16, Whole), (_kb1, zxbc) =>
+      with_arg(_kb1, "xbc_act", In(BF16, Whole), (_kb2, xbc_act) =>
+          with_arg(_kb2, "dt_raw", In(BF16, Whole), (_kb3, dt_raw) =>
+              with_arg(_kb3, "dt_bias", In(F32, Whole), (_kb4, dt_bias) =>
+                  with_arg(_kb4, "a_log", In(F32, Whole), (_kb5, a_log) =>
+                      with_arg(_kb5, "d_skip", In(F32, Whole), (_kb6, d_skip) =>
+                          with_arg(_kb6, "h_state", Shared(BF16), (_kb7, h_state) =>
+                              with_arg(_kb7, "y_out", Shared(BF16), (_kb8, y_out) =>
+                                  record_entry(_kb8, () => {
+                                    let z = idx_const(0)
+                                    let h_id = block_id(0)
+                                    let h_t = idx_as_tile(h_id)
+                                    let p0 = mul_i(idx_as_tile(block_id(1)), i_const(pt))
+                                    let (dt, decay, ds) = m2_ssd_decode_params(dt_raw, dt_bias, a_log, d_skip, h_id)
+
+                                    let n_idx = coord(z, [d_state], 0, 1)
+                                    let b_vec = gather(xbc_act, add_i(broadcast(i_const(d_inner), [d_state]), n_idx))
+                                      .to(F32)
+                                    let c_vec = gather(xbc_act, add_i(broadcast(i_const(d_inner + d_state), [d_state]), n_idx))
+                                      .to(F32)
+
+                                    let p_idx = add_i(broadcast(add_i(mul_i(h_t, i_const(p)), p0), [pt]), coord(z, [pt], 0, 1))
+                                    let x_vec = gather(xbc_act, p_idx).to(F32)
+                                    let z_vec = gather(zxbc, p_idx).to(F32)
+                                    let z_silu = div(z_vec, f_const(F32, f32(1.0)) + exp(-z_vec))
+                                    m2_ssd_decode_update_state(h_state, y_out, h_t, p0, p_idx, x_vec, z_silu, b_vec, c_vec, dt, decay, ds, d_state)
+                                  })
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+## Build the complete 17-kernel Route B `OpSpec` catalog for `cfg`
+## (all kernels enforce `local_size_bytes == 0` under `compile_catalog`).
+pub fn build_mamba2_ssd_catalog(cfg: Mamba2Config) -> Result[List[OpSpec], String] = {
+  validate_mamba2_config(cfg)?
+  let cdim = mamba2_conv_dim(cfg)
+  let dt_p = mamba2_dt_pad(cfg)
+  let gemv_bk = if (cfg.d_model % 256) == 0 && (cfg.d_inner % 256) == 0 { 256 } else { 128 }
+  let argmax_part = record_argmax(ArgmaxSpec { name = "op_m2_argmax_part", stage = ArgmaxPart, tile_width = 512 })?
+  let argmax_final = record_argmax(ArgmaxSpec { name = "op_m2_argmax_final", stage = ArgmaxFinal, tile_width = 256 })?
+  Ok([
+    OpSpec { name = "op_m2_embed_step", prog = emit_m2_embed_step("op_m2_embed_step", cfg.d_model) },
+    OpSpec { name = "op_m2_embed_batch", prog = emit_m2_embed_batch("op_m2_embed_batch", cfg.d_model) },
+    OpSpec { name = "op_m2_rmsnorm_model", prog = emit_m2_rmsnorm("op_m2_rmsnorm_model", cfg.d_model) },
+    OpSpec { name = "op_m2_rmsnorm_inner", prog = emit_m2_rmsnorm("op_m2_rmsnorm_inner", cfg.d_inner) },
+    OpSpec { name = "op_m2_res_add", prog = emit_m2_res_add("op_m2_res_add", cfg.d_model) },
+    OpSpec { name = "op_m2_gemm_128", prog = emit_m2_gemm("op_m2_gemm_128", 128, 128, 64) },
+    OpSpec { name = "op_m2_gemm_dt", prog = emit_m2_gemm("op_m2_gemm_dt", 64, 64, 64) },
+    OpSpec { name = "op_m2_gemv_bf16", prog = emit_m2_gemv_4row("op_m2_gemv_bf16", gemv_bk, false) },
+    OpSpec { name = "op_m2_gemv_f32", prog = emit_m2_gemv_4row("op_m2_gemv_f32", gemv_bk, true) },
+    OpSpec { name = "op_m2_conv1d_silu_prefill", prog = emit_m2_conv1d_silu_prefill("op_m2_conv1d_silu_prefill", cfg.d_inner, cdim) },
+    OpSpec { name = "op_m2_conv1d_silu_step", prog = emit_m2_conv1d_silu_step("op_m2_conv1d_silu_step", cfg.d_inner, cdim) },
+    OpSpec { name = "op_m2_ssd_chunk_prep_state", prog = emit_m2_ssd_chunk_prep_state("op_m2_ssd_chunk_prep_state", cfg.n_heads, cfg.d_inner, cfg.d_state, dt_p) },
+    OpSpec { name = "op_m2_ssd_inter_chunk_scan", prog = emit_m2_ssd_inter_chunk_scan("op_m2_ssd_inter_chunk_scan", cfg.n_heads, cfg.d_state) },
+    OpSpec { name = "op_m2_ssd_chunk_output", prog = emit_m2_ssd_chunk_output("op_m2_ssd_chunk_output", cfg.n_heads, cfg.d_inner, cfg.d_state) },
+    OpSpec { name = "op_m2_ssd_decode_step", prog = emit_m2_ssd_decode_step("op_m2_ssd_decode_step", cfg.d_inner, cfg.d_state) },
+    argmax_part,
+    argmax_final,
+  ])
+}
+
+# ---- Section 3: GPU Weights, O(1) States, Workspace & Prefill/Decode Emitters ----
+
+## Per-layer GPU weights for one Mamba-2 SSD block.
+pub type Mamba2LayerWeights = {
+  norm_in: DeviceBuffer[BF16],
+  w_in_zxbc: DeviceBuffer[BF16],
+  w_dt: DeviceBuffer[BF16],
+  conv_w: DeviceBuffer[BF16],
+  conv_b: DeviceBuffer[BF16],
+  dt_bias: DeviceBuffer[F32],
+  a_log: DeviceBuffer[F32],
+  d_skip: DeviceBuffer[F32],
+  norm_out: DeviceBuffer[BF16],
+  w_out: DeviceBuffer[BF16],
+}
+
+## Persistent O(1) recurrent state buffers for one Mamba-2 SSD layer
+## (`h_state [n_heads, 64, d_state]` + `conv_state [4, d_conv_dim]`).
+pub type Mamba2LayerState = {
+  h_state: DeviceBuffer[BF16],
+  conv_state: DeviceBuffer[BF16],
+}
+
+## Full GPU weights and persistent O(1) recurrent states for a Mamba-2 model.
+pub type Mamba2ModelBuffers = {
+  embed_w: DeviceBuffer[BF16],
+  layers: List[Mamba2LayerWeights],
+  states: List[Mamba2LayerState],
+  final_norm: DeviceBuffer[BF16],
+  weight_bytes: Int,
+  state_bytes: Int,
+  upload_ms: Float,
+}
+
+## Reusable prefill + decode activation scratch buffers sized for `max_seq`.
+pub type Mamba2Workspace = {
+  max_seq: Int,
+  n_argmax_parts: Int,
+  tok_ids: DeviceBuffer[I32],
+  tok_buf: DeviceBuffer[I32],
+  u0: DeviceBuffer[BF16],
+  u1: DeviceBuffer[BF16],
+  norm_in: DeviceBuffer[BF16],
+  zxbc: DeviceBuffer[BF16],
+  dt_raw: DeviceBuffer[BF16],
+  xbc_act: DeviceBuffer[BF16],
+  x_bar: DeviceBuffer[BF16],
+  cs_buf: DeviceBuffer[F32],
+  dh_buf: DeviceBuffer[BF16],
+  h_in: DeviceBuffer[BF16],
+  y_gated: DeviceBuffer[BF16],
+  y_norm: DeviceBuffer[BF16],
+  proj_out: DeviceBuffer[BF16],
+  last_h: DeviceBuffer[BF16],
+  logits: DeviceBuffer[F32],
+  part_vals: DeviceBuffer[F32],
+  part_idxs: DeviceBuffer[I32],
+  total_bytes: Int,
+}
+
+fn m2_launch(name: String, gx: Int, args: List[LaunchArg], gy: Int = 1) -> Result[Unit, ForeignError] !Gpu =
+  gpu.launch(name, gx, args, gy = gy)
+
+fn m2_prng(idx: Int, seed: Int, scale: Float) -> Float = {
+  let h1 = ((idx * 1103515245 + seed * 12345 + 1013904223) % 65521 + 65521) % 65521
+  (to_float(h1) / 32760.5 - 1.0) * scale
+}
+
+fn m2_det_bf16(n: Int, seed: Int, scale: Float, bias: Float = 0.0) -> Bytes = {
+  var vals: List[Float] = []
+  var i = 0
+  while i < n {
+    vals = vals ++ [bias + m2_prng(i, seed, scale)]
+    i = i + 1
+  }
+  gpu.encode_floats("bf16", vals)
+}
+
+fn m2_det_f32(n: Int, seed: Int, scale: Float, bias: Float = 0.0) -> Bytes = {
+  var vals: List[Float] = []
+  var i = 0
+  while i < n {
+    vals = vals ++ [bias + m2_prng(i, seed, scale)]
+    i = i + 1
+  }
+  bytes.pack_floats(vals, 4)
+}
+
+fn m2_upload_bf16_exact(raw: Bytes) -> Result[(DeviceBuffer[BF16], Int), ForeignError] !Gpu !io = {
+  let buf = gpu.alloc(BF16, len(raw) / 2)?
+  gpu.copy_bytes_from_host(buf, 0, raw)?
+  Ok((buf, len(raw)))
+}
+
+fn m2_upload_f32_exact(raw: Bytes) -> Result[(DeviceBuffer[F32], Int), ForeignError] !Gpu !io = {
+  let buf = gpu.alloc(F32, len(raw) / 4)?
+  gpu.copy_bytes_from_host(buf, 0, raw)?
+  Ok((buf, len(raw)))
+}
+
+fn m2_upload_bf16_tiled(n_elems: Int, slab: Bytes) -> Result[(DeviceBuffer[BF16], Int), ForeignError] !Gpu !io = {
+  let buf = gpu.alloc(BF16, n_elems)?
+  let total_b = n_elems * 2
+  let sb = len(slab)
+  var off = 0
+  while off < total_b {
+    let rem = total_b - off
+    if rem >= sb {
+      gpu.copy_bytes_from_host(buf, off, slab)?
+      off = off + sb
+    } else {
+      gpu.copy_bytes_from_host(buf, off, bytes.slice(slab, 0, rem))?
+      off = total_b
+    }
+  }
+  Ok((buf, total_b))
+}
+
+fn m2_zero_bf16_buf(buf: DeviceBuffer[BF16], n_elems: Int, zero_slab: Bytes) -> Result[Unit, ForeignError] !io = {
+  let total_b = n_elems * 2
+  let sb = len(zero_slab)
+  var off = 0
+  while off < total_b {
+    let rem = total_b - off
+    if rem >= sb {
+      gpu.copy_bytes_from_host(buf, off, zero_slab)?
+      off = off + sb
+    } else {
+      gpu.copy_bytes_from_host(buf, off, bytes.slice(zero_slab, 0, rem))?
+      off = total_b
+    }
+  }
+  Ok(())
+}
+
+## Zero all persistent SSM and Conv1D states across all layers of `mb`.
+pub fn reset_mamba2_states(cfg: Mamba2Config, mb: Mamba2ModelBuffers) -> Result[Unit, ForeignError] !io = {
+  let ssm_n = cfg.n_heads * cfg.head_dim * cfg.d_state
+  let conv_n = cfg.d_conv * mamba2_conv_dim(cfg)
+  let zero_slab = with_mem([@m2_z] () => mem.f64_to_bytes(mem.f64_new(16384), 4))
+  for st in mb.states {
+    m2_zero_bf16_buf(st.h_state, ssm_n, zero_slab)?
+    m2_zero_bf16_buf(st.conv_state, conv_n, zero_slab)?
+  }
+  Ok(())
+}
+
+## Allocate full-scale 64-layer Mamba-2 weights via fast tiled deterministic slab
+## plus persistent O(1) SSM and Conv1D state buffers.
+pub fn alloc_mamba2_model_tiled(cfg: Mamba2Config) -> Result[Mamba2ModelBuffers, ForeignError] !Gpu !io = {
+  let t0 = io.with_clock_real(() => io.now())
+  let d = cfg.d_model
+  let e = cfg.d_inner
+  let cdim = mamba2_conv_dim(cfg)
+  let zxbc = mamba2_zxbc_dim(cfg)
+  let dt_p = mamba2_dt_pad(cfg)
+  let ssm_n = cfg.n_heads * cfg.head_dim * cfg.d_state
+  let conv_n = cfg.d_conv * cdim
+
+  let slab_w = m2_det_bf16(65536, 401, 0.015)
+  let slab_norm = m2_det_bf16(65536, 409, 0.05, bias = 1.0)
+  let slab_conv = m2_det_bf16(65536, 419, 0.15)
+  let slab_b = m2_det_bf16(65536, 421, 0.01)
+  let raw_dt_b = m2_det_f32(cfg.n_heads, 431, 0.25, bias = -2.2)
+  let raw_alog = m2_det_f32(cfg.n_heads, 433, 0.35, bias = 0.2)
+  let raw_dskip = m2_det_f32(cfg.n_heads, 439, 0.15, bias = 1.0)
+
+  let (embed_w, b_emb) = m2_upload_bf16_tiled(cfg.vocab_size * d, slab_w)?
+  var w_bytes = b_emb
+  var s_bytes = 0
+  var layers: List[Mamba2LayerWeights] = []
+  var states: List[Mamba2LayerState] = []
+  var l = 0
+  while l < cfg.num_layers {
+    let (ni, w1) = m2_upload_bf16_tiled(d, slab_norm)?
+    let (wz, w2) = m2_upload_bf16_tiled(zxbc * d, slab_w)?
+    let (wdt, w3) = m2_upload_bf16_tiled(dt_p * d, slab_w)?
+    let (cw, w4) = m2_upload_bf16_tiled(conv_n, slab_conv)?
+    let (cb, w5) = m2_upload_bf16_tiled(cdim, slab_b)?
+    let (db, w6) = m2_upload_f32_exact(raw_dt_b)?
+    let (al, w7) = m2_upload_f32_exact(raw_alog)?
+    let (ds, w8) = m2_upload_f32_exact(raw_dskip)?
+    let (no, w9) = m2_upload_bf16_tiled(e, slab_norm)?
+    let (wo, w10) = m2_upload_bf16_tiled(d * e, slab_w)?
+    w_bytes = w_bytes + w1 + w2 + w3 + w4 + w5 + w6 + w7 + w8 + w9 + w10
+    layers = layers ++ [Mamba2LayerWeights {
+      norm_in = ni,
+      w_in_zxbc = wz,
+      w_dt = wdt,
+      conv_w = cw,
+      conv_b = cb,
+      dt_bias = db,
+      a_log = al,
+      d_skip = ds,
+      norm_out = no,
+      w_out = wo,
+    }]
+    let hs = gpu.alloc(BF16, ssm_n)?
+    let cs = gpu.alloc(BF16, conv_n)?
+    s_bytes = s_bytes + ssm_n * 2 + conv_n * 2
+    states = states ++ [Mamba2LayerState { h_state = hs, conv_state = cs }]
+    l = l + 1
+  }
+  let (fnorm, b_fn) = m2_upload_bf16_tiled(d, slab_norm)?
+  w_bytes = w_bytes + b_fn
+  let t1 = io.with_clock_real(() => io.now())
+  let mb = Mamba2ModelBuffers {
+    embed_w = embed_w,
+    layers = layers,
+    states = states,
+    final_norm = fnorm,
+    weight_bytes = w_bytes,
+    state_bytes = s_bytes,
+    upload_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0,
+  }
+  reset_mamba2_states(cfg, mb)?
+  Ok(mb)
+}
+
+## Free every weight and state GPU buffer owned by `mb`.
+pub fn free_mamba2_model(mb: Mamba2ModelBuffers) -> Unit !Gpu = {
+  let _ = gpu.free(mb.embed_w)
+  let _ = gpu.free(mb.final_norm)
+  for ld in mb.layers {
+    let _ = gpu.free(ld.norm_in)
+    let _ = gpu.free(ld.w_in_zxbc)
+    let _ = gpu.free(ld.w_dt)
+    let _ = gpu.free(ld.conv_w)
+    let _ = gpu.free(ld.conv_b)
+    let _ = gpu.free(ld.dt_bias)
+    let _ = gpu.free(ld.a_log)
+    let _ = gpu.free(ld.d_skip)
+    let _ = gpu.free(ld.norm_out)
+    let _ = gpu.free(ld.w_out)
+  }
+  for st in mb.states {
+    let _ = gpu.free(st.h_state)
+    let _ = gpu.free(st.conv_state)
+  }
+}
+
+## Allocate reusable prefill + decode workspace buffers for sequences up to `max_seq`.
+pub fn alloc_mamba2_workspace(cfg: Mamba2Config, max_seq: Int) -> Result[Mamba2Workspace, ForeignError] !Gpu = {
+  let d = cfg.d_model
+  let e = cfg.d_inner
+  let cdim = mamba2_conv_dim(cfg)
+  let zxbc = mamba2_zxbc_dim(cfg)
+  let dt_p = mamba2_dt_pad(cfg)
+  let max_chunks = max_seq / cfg.chunk_size
+  let ssm_n = cfg.n_heads * cfg.head_dim * cfg.d_state
+  let n_parts = ceil_div(cfg.vocab_size, 512)
+
+  let tok_ids = gpu.alloc(I32, max_seq)?
+  let tok_buf = gpu.alloc(I32, 1)?
+  let u0 = gpu.alloc(BF16, max_seq * d)?
+  let u1 = gpu.alloc(BF16, max_seq * d)?
+  let norm_in = gpu.alloc(BF16, max_seq * d)?
+  let zxbc_b = gpu.alloc(BF16, max_seq * zxbc)?
+  let dt_raw = gpu.alloc(BF16, max_seq * dt_p)?
+  let xbc_act = gpu.alloc(BF16, max_seq * cdim)?
+  let x_bar = gpu.alloc(BF16, max_seq * e)?
+  let cs_buf = gpu.alloc(F32, max_chunks * cfg.n_heads * cfg.chunk_size)?
+  let dh_buf = gpu.alloc(BF16, max_chunks * ssm_n)?
+  let h_in = gpu.alloc(BF16, max_chunks * ssm_n)?
+  let y_gated = gpu.alloc(BF16, max_seq * e)?
+  let y_norm = gpu.alloc(BF16, max_seq * e)?
+  let proj_out = gpu.alloc(BF16, max_seq * d)?
+  let last_h = gpu.alloc(BF16, d)?
+  let logits = gpu.alloc(F32, cfg.vocab_size)?
+  let part_vals = gpu.alloc(F32, n_parts)?
+  let part_idxs = gpu.alloc(I32, n_parts)?
+
+  let total_b =
+    (max_seq + 1 + n_parts) * 4 +
+    (max_chunks * cfg.n_heads * cfg.chunk_size + cfg.vocab_size + n_parts) * 4 +
+    (4 * max_seq * d + max_seq * zxbc + max_seq * dt_p + max_seq * cdim + 3 * max_seq * e + 2 * max_chunks * ssm_n + d) * 2
+
+  Ok(Mamba2Workspace {
+    max_seq = max_seq,
+    n_argmax_parts = n_parts,
+    tok_ids = tok_ids,
+    tok_buf = tok_buf,
+    u0 = u0,
+    u1 = u1,
+    norm_in = norm_in,
+    zxbc = zxbc_b,
+    dt_raw = dt_raw,
+    xbc_act = xbc_act,
+    x_bar = x_bar,
+    cs_buf = cs_buf,
+    dh_buf = dh_buf,
+    h_in = h_in,
+    y_gated = y_gated,
+    y_norm = y_norm,
+    proj_out = proj_out,
+    last_h = last_h,
+    logits = logits,
+    part_vals = part_vals,
+    part_idxs = part_idxs,
+    total_bytes = total_b,
+  })
+}
+
+## Free every GPU scratch buffer owned by `ws`.
+pub fn free_mamba2_workspace(ws: Mamba2Workspace) -> Unit !Gpu = {
+  let _ = gpu.free(ws.tok_ids)
+  let _ = gpu.free(ws.tok_buf)
+  let _ = gpu.free(ws.u0)
+  let _ = gpu.free(ws.u1)
+  let _ = gpu.free(ws.norm_in)
+  let _ = gpu.free(ws.zxbc)
+  let _ = gpu.free(ws.dt_raw)
+  let _ = gpu.free(ws.xbc_act)
+  let _ = gpu.free(ws.x_bar)
+  let _ = gpu.free(ws.cs_buf)
+  let _ = gpu.free(ws.dh_buf)
+  let _ = gpu.free(ws.h_in)
+  let _ = gpu.free(ws.y_gated)
+  let _ = gpu.free(ws.y_norm)
+  let _ = gpu.free(ws.proj_out)
+  let _ = gpu.free(ws.last_h)
+  let _ = gpu.free(ws.logits)
+  let _ = gpu.free(ws.part_vals)
+  let _ = gpu.free(ws.part_idxs)
+}
+
+## Emit full multi-layer O(N) chunked Tensor Core SSD Prefill over `seq_len`
+## tokens (must be a positive multiple of `chunk_size = 64`), populating all
+## persistent layer `h_state` and `conv_state` buffers for immediate O(1) Decode.
+pub fn emit_mamba2_chunked_prefill(
+  cfg: Mamba2Config,
+  mb: Mamba2ModelBuffers,
+  ws: Mamba2Workspace,
+  seq_len: Int
+) -> Result[Unit, ForeignError] !Gpu = {
+  let d = cfg.d_model
+  let e = cfg.d_inner
+  let cdim = mamba2_conv_dim(cfg)
+  let zxbc = mamba2_zxbc_dim(cfg)
+  let dt_p = mamba2_dt_pad(cfg)
+  let n_chunks = seq_len / cfg.chunk_size
+  let eps = f32_arg(cfg.rms_norm_eps)
+
+  m2_launch("op_m2_embed_batch", seq_len, [buf_arg(mb.embed_w), buf_arg(ws.tok_ids), buf_arg(ws.u0)], gy = d / 128)?
+  var l = 0
+  while l < cfg.num_layers {
+    let cur_u = if (l % 2) == 0 { ws.u0 } else { ws.u1 }
+    let nxt_u = if (l % 2) == 0 { ws.u1 } else { ws.u0 }
+    let ld = mb.layers[l]
+    let st = mb.states[l]
+    m2_launch("op_m2_rmsnorm_model", seq_len, [buf_arg(cur_u), buf_arg(ld.norm_in), buf_arg(ws.norm_in), eps])?
+    m2_launch("op_m2_gemm_128", ceil_div(seq_len, 128) * ceil_div(zxbc, 128), [buf_arg(ws.norm_in), buf_arg(ld.w_in_zxbc), buf_arg(ws.zxbc), i32_arg(seq_len), i32_arg(zxbc), i32_arg(d)])?
+    m2_launch("op_m2_gemm_dt", ceil_div(seq_len, 64) * ceil_div(dt_p, 64), [buf_arg(ws.norm_in), buf_arg(ld.w_dt), buf_arg(ws.dt_raw), i32_arg(seq_len), i32_arg(dt_p), i32_arg(d)])?
+    m2_launch("op_m2_conv1d_silu_prefill", seq_len, [buf_arg(ws.zxbc), buf_arg(ld.conv_w), buf_arg(ld.conv_b), buf_arg(ws.xbc_act), buf_arg(st.conv_state), i32_arg(seq_len)], gy = cdim / 64)?
+    m2_launch("op_m2_ssd_chunk_prep_state", n_chunks, [buf_arg(ws.xbc_act), buf_arg(ws.dt_raw), buf_arg(ld.dt_bias), buf_arg(ld.a_log), buf_arg(ws.cs_buf), buf_arg(ws.x_bar), buf_arg(ws.dh_buf)], gy = cfg.n_heads)?
+    m2_launch("op_m2_ssd_inter_chunk_scan", cfg.n_heads, [buf_arg(ws.cs_buf), buf_arg(ws.dh_buf), buf_arg(ws.h_in), buf_arg(st.h_state), i32_arg(n_chunks)], gy = 4)?
+    m2_launch("op_m2_ssd_chunk_output", n_chunks, [buf_arg(ws.zxbc), buf_arg(ws.xbc_act), buf_arg(ws.x_bar), buf_arg(ws.cs_buf), buf_arg(ws.h_in), buf_arg(ld.d_skip), buf_arg(ws.y_gated)], gy = cfg.n_heads)?
+    m2_launch("op_m2_rmsnorm_inner", seq_len, [buf_arg(ws.y_gated), buf_arg(ld.norm_out), buf_arg(ws.y_norm), eps])?
+    m2_launch("op_m2_gemm_128", ceil_div(seq_len, 128) * ceil_div(d, 128), [buf_arg(ws.y_norm), buf_arg(ld.w_out), buf_arg(ws.proj_out), i32_arg(seq_len), i32_arg(d), i32_arg(e)])?
+    m2_launch("op_m2_res_add", seq_len, [buf_arg(cur_u), buf_arg(ws.proj_out), buf_arg(nxt_u)], gy = d / 128)?
+    l = l + 1
+  }
+  Ok(())
+}
+
+## Emit one complete O(1) constant-memory Mamba-2 Decode step (`B = 1`, reads
+## `ws.tok_buf[0]`, updates all layers' `conv_state` & `h_state` in place, runs
+## final RMSNorm + tied LM head + 2-stage Argmax writing next token to `ws.tok_buf[0]`).
+## 100% capturable into a single CUDA Graph.
+pub fn emit_mamba2_decode_step(
+  cfg: Mamba2Config,
+  mb: Mamba2ModelBuffers,
+  ws: Mamba2Workspace,
+  with_lm_head: Bool = true
+) -> Result[Unit, ForeignError] !Gpu = {
+  let d = cfg.d_model
+  let e = cfg.d_inner
+  let cdim = mamba2_conv_dim(cfg)
+  let zxbc = mamba2_zxbc_dim(cfg)
+  let dt_p = mamba2_dt_pad(cfg)
+  let eps = f32_arg(cfg.rms_norm_eps)
+
+  m2_launch("op_m2_embed_step", d / 128, [buf_arg(mb.embed_w), buf_arg(ws.tok_buf), buf_arg(ws.u0)])?
+  var l = 0
+  while l < cfg.num_layers {
+    let cur_u = if (l % 2) == 0 { ws.u0 } else { ws.u1 }
+    let nxt_u = if (l % 2) == 0 { ws.u1 } else { ws.u0 }
+    let ld = mb.layers[l]
+    let st = mb.states[l]
+    m2_launch("op_m2_rmsnorm_model", 1, [buf_arg(cur_u), buf_arg(ld.norm_in), buf_arg(ws.norm_in), eps])?
+    m2_launch("op_m2_gemv_bf16", zxbc / 4, [buf_arg(ws.norm_in), buf_arg(ld.w_in_zxbc), buf_arg(ws.zxbc), i32_arg(d)])?
+    m2_launch("op_m2_gemv_bf16", dt_p / 4, [buf_arg(ws.norm_in), buf_arg(ld.w_dt), buf_arg(ws.dt_raw), i32_arg(d)])?
+    m2_launch("op_m2_conv1d_silu_step", cdim / 64, [buf_arg(ws.zxbc), buf_arg(ld.conv_w), buf_arg(ld.conv_b), buf_arg(st.conv_state), buf_arg(ws.xbc_act)])?
+    m2_launch("op_m2_ssd_decode_step", cfg.n_heads, [buf_arg(ws.zxbc), buf_arg(ws.xbc_act), buf_arg(ws.dt_raw), buf_arg(ld.dt_bias), buf_arg(ld.a_log), buf_arg(ld.d_skip), buf_arg(st.h_state), buf_arg(ws.y_gated)], gy = 4)?
+    m2_launch("op_m2_rmsnorm_inner", 1, [buf_arg(ws.y_gated), buf_arg(ld.norm_out), buf_arg(ws.y_norm), eps])?
+    m2_launch("op_m2_gemv_bf16", d / 4, [buf_arg(ws.y_norm), buf_arg(ld.w_out), buf_arg(ws.proj_out), i32_arg(e)])?
+    m2_launch("op_m2_res_add", 1, [buf_arg(cur_u), buf_arg(ws.proj_out), buf_arg(nxt_u)], gy = d / 128)?
+    l = l + 1
+  }
+  if with_lm_head {
+    let fin_u = if (cfg.num_layers % 2) == 0 { ws.u0 } else { ws.u1 }
+    m2_launch("op_m2_rmsnorm_model", 1, [buf_arg(fin_u), buf_arg(mb.final_norm), buf_arg(ws.last_h), eps])?
+    m2_launch("op_m2_gemv_f32", cfg.vocab_size / 4, [buf_arg(ws.last_h), buf_arg(mb.embed_w), buf_arg(ws.logits), i32_arg(d)])?
+    m2_launch("op_m2_argmax_part", ws.n_argmax_parts, [buf_arg(ws.logits), buf_arg(ws.part_vals), buf_arg(ws.part_idxs), i32_arg(cfg.vocab_size), i32_arg(cfg.vocab_size), i32_arg(1)], gy = 1)?
+    m2_launch("op_m2_argmax_final", 1, [buf_arg(ws.part_vals), buf_arg(ws.part_idxs), buf_arg(ws.tok_buf), i32_arg(ws.n_argmax_parts)], gy = 1)?
+  }
+  Ok(())
+}
+
+# ---- Section 4: Pure-Dawn CPU FP64 Exact Step-by-Step Reference Oracle ----
+
+type M2CpuLayer = {
+  norm_in: Bytes,
+  w_in_zxbc: Bytes,
+  w_dt: Bytes,
+  conv_w: Bytes,
+  conv_b: Bytes,
+  dt_bias: Bytes,
+  a_log: Bytes,
+  d_skip: Bytes,
+  norm_out: Bytes,
+  w_out: Bytes,
+}
+
+type M2CpuWeights = {
+  embed_w: Bytes,
+  layers: List[M2CpuLayer],
+  final_norm: Bytes,
+}
+
+fn make_m2_cpu_weights(cfg: Mamba2Config) -> M2CpuWeights = {
+  let d = cfg.d_model
+  let e = cfg.d_inner
+  let cdim = mamba2_conv_dim(cfg)
+  let zxbc = mamba2_zxbc_dim(cfg)
+  let dt_p = mamba2_dt_pad(cfg)
+  let emb = m2_det_bf16(cfg.vocab_size * d, 101, 0.20)
+  var layers: List[M2CpuLayer] = []
+  var l = 0
+  while l < cfg.num_layers {
+    let s = 300 + l * 41
+    layers = layers ++ [M2CpuLayer {
+      norm_in = m2_det_bf16(d, s + 1, 0.08, bias = 1.0),
+      w_in_zxbc = m2_det_bf16(zxbc * d, s + 2, 0.05),
+      w_dt = m2_det_bf16(dt_p * d, s + 3, 0.05),
+      conv_w = m2_det_bf16(cfg.d_conv * cdim, s + 4, 0.25),
+      conv_b = m2_det_bf16(cdim, s + 5, 0.02),
+      dt_bias = m2_det_f32(cfg.n_heads, s + 6, 0.25, bias = -2.2),
+      a_log = m2_det_f32(cfg.n_heads, s + 7, 0.35, bias = 0.2),
+      d_skip = m2_det_f32(cfg.n_heads, s + 8, 0.15, bias = 1.0),
+      norm_out = m2_det_bf16(e, s + 9, 0.08, bias = 1.0),
+      w_out = m2_det_bf16(d * e, s + 10, 0.04),
+    }]
+    l = l + 1
+  }
+  M2CpuWeights {
+    embed_w = emb,
+    layers = layers,
+    final_norm = m2_det_bf16(d, 901, 0.08, bias = 1.0),
+  }
+}
+
+fn upload_m2_cpu_weights(cfg: Mamba2Config, cw: M2CpuWeights) -> Result[Mamba2ModelBuffers, ForeignError] !Gpu !io = {
+  let t0 = io.with_clock_real(() => io.now())
+  let ssm_n = cfg.n_heads * cfg.head_dim * cfg.d_state
+  let conv_n = cfg.d_conv * mamba2_conv_dim(cfg)
+  let (emb, b_e) = m2_upload_bf16_exact(cw.embed_w)?
+  var wb = b_e
+  var sb = 0
+  var layers: List[Mamba2LayerWeights] = []
+  var states: List[Mamba2LayerState] = []
+  for ld in cw.layers {
+    let (ni, w1) = m2_upload_bf16_exact(ld.norm_in)?
+    let (wz, w2) = m2_upload_bf16_exact(ld.w_in_zxbc)?
+    let (wdt, w3) = m2_upload_bf16_exact(ld.w_dt)?
+    let (cw_b, w4) = m2_upload_bf16_exact(ld.conv_w)?
+    let (cb, w5) = m2_upload_bf16_exact(ld.conv_b)?
+    let (db, w6) = m2_upload_f32_exact(ld.dt_bias)?
+    let (al, w7) = m2_upload_f32_exact(ld.a_log)?
+    let (ds, w8) = m2_upload_f32_exact(ld.d_skip)?
+    let (no, w9) = m2_upload_bf16_exact(ld.norm_out)?
+    let (wo, w10) = m2_upload_bf16_exact(ld.w_out)?
+    wb = wb + w1 + w2 + w3 + w4 + w5 + w6 + w7 + w8 + w9 + w10
+    layers = layers ++ [Mamba2LayerWeights {
+      norm_in = ni,
+      w_in_zxbc = wz,
+      w_dt = wdt,
+      conv_w = cw_b,
+      conv_b = cb,
+      dt_bias = db,
+      a_log = al,
+      d_skip = ds,
+      norm_out = no,
+      w_out = wo,
+    }]
+    let hs = gpu.alloc(BF16, ssm_n)?
+    let cs = gpu.alloc(BF16, conv_n)?
+    sb = sb + ssm_n * 2 + conv_n * 2
+    states = states ++ [Mamba2LayerState { h_state = hs, conv_state = cs }]
+  }
+  let (fn_w, b_f) = m2_upload_bf16_exact(cw.final_norm)?
+  wb = wb + b_f
+  let t1 = io.with_clock_real(() => io.now())
+  let mb = Mamba2ModelBuffers {
+    embed_w = emb,
+    layers = layers,
+    states = states,
+    final_norm = fn_w,
+    weight_bytes = wb,
+    state_bytes = sb,
+    upload_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0,
+  }
+  reset_mamba2_states(cfg, mb)?
+  Ok(mb)
+}
+
+fn m2_bf16_to_f64[@s](raw: Bytes) -> F64Buf@s !Mem[s] = {
+  let n = len(raw) / 2
+  let buf = mem.f64_new(n)
+  var i = 0
+  while i < n {
+    mem.f64_set(buf, i, unpack_bf16_scalar(bytes.slice(raw, i * 2, i * 2 + 2)))
+    i = i + 1
+  }
+  buf
+}
+
+fn m2_cpu_rmsnorm[@s](x: F64Buf@s, g: F64Buf@s, out: F64Buf@s, dim: Int, eps: Float) -> Unit !Mem[s] = {
+  var sq = 0.0
+  var i = 0
+  while i < dim {
+    let v = mem.f64_at(x, i)
+    sq = sq + v * v
+    i = i + 1
+  }
+  let inv = 1.0 / math.sqrt(sq / to_float(dim) + eps)
+  i = 0
+  while i < dim {
+    mem.f64_set(out, i, mem.f64_at(x, i) * inv * mem.f64_at(g, i))
+    i = i + 1
+  }
+}
+
+fn m2_cpu_matvec[@s](x: F64Buf@s, w: F64Buf@s, out: F64Buf@s, n_out: Int, k_in: Int) -> Unit !Mem[s] = {
+  var r = 0
+  while r < n_out {
+    let rb = r * k_in
+    var acc = 0.0
+    var c = 0
+    while c < k_in {
+      acc = acc + mem.f64_at(x, c) * mem.f64_at(w, rb + c)
+      c = c + 1
+    }
+    mem.f64_set(out, r, acc)
+    r = r + 1
+  }
+}
+
+type M2CpuCtx[@s] = {
+  cfg: Mamba2Config,
+  emb: F64Buf@s,
+  fn_w: F64Buf@s,
+  ni_list: List[F64Buf@s],
+  wz_list: List[F64Buf@s],
+  wdt_list: List[F64Buf@s],
+  cw_list: List[F64Buf@s],
+  cb_list: List[F64Buf@s],
+  db_list: List[F64Buf@s],
+  al_list: List[F64Buf@s],
+  ds_list: List[F64Buf@s],
+  no_list: List[F64Buf@s],
+  wo_list: List[F64Buf@s],
+  hs_list: List[F64Buf@s],
+  cs_list: List[F64Buf@s],
+  u: F64Buf@s,
+  norm_in: F64Buf@s,
+  zxbc: F64Buf@s,
+  dt_raw: F64Buf@s,
+  xbc_act: F64Buf@s,
+  y_g: F64Buf@s,
+  y_n: F64Buf@s,
+  proj: F64Buf@s,
+  last_h: F64Buf@s,
+  logits: F64Buf@s,
+}
+
+fn m2_cpu_step_one[@s](ctx: M2CpuCtx[s], tid: Int, want_logits: Bool) -> Int !Mem[s] = {
+  let cfg = ctx.cfg
+  let d = cfg.d_model
+  let e = cfg.d_inner
+  let h = cfg.n_heads
+  let p = cfg.head_dim
+  let ns = cfg.d_state
+  let cdim = mamba2_conv_dim(cfg)
+  let zxbc_d = mamba2_zxbc_dim(cfg)
+  let dt_p = mamba2_dt_pad(cfg)
+
+  var ci = 0
+  while ci < d {
+    mem.f64_set(ctx.u, ci, mem.f64_at(ctx.emb, tid * d + ci))
+    ci = ci + 1
+  }
+  var l = 0
+  while l < cfg.num_layers {
+    m2_cpu_rmsnorm(ctx.u, ctx.ni_list[l], ctx.norm_in, d, cfg.rms_norm_eps)
+    m2_cpu_matvec(ctx.norm_in, ctx.wz_list[l], ctx.zxbc, zxbc_d, d)
+    m2_cpu_matvec(ctx.norm_in, ctx.wdt_list[l], ctx.dt_raw, dt_p, d)
+
+    let cs = ctx.cs_list[l]
+    let cw_b = ctx.cw_list[l]
+    let cb_b = ctx.cb_list[l]
+    var ch = 0
+    while ch < cdim {
+      let t1 = mem.f64_at(cs, cdim + ch)
+      let t2 = mem.f64_at(cs, 2 * cdim + ch)
+      let t3 = mem.f64_at(cs, 3 * cdim + ch)
+      let tn = mem.f64_at(ctx.zxbc, e + ch)
+      mem.f64_set(cs, ch, t1)
+      mem.f64_set(cs, cdim + ch, t2)
+      mem.f64_set(cs, 2 * cdim + ch, t3)
+      mem.f64_set(cs, 3 * cdim + ch, tn)
+      let acc =
+        mem.f64_at(cb_b, ch) +
+        t1 * mem.f64_at(cw_b, ch) +
+        t2 * mem.f64_at(cw_b, cdim + ch) +
+        t3 * mem.f64_at(cw_b, 2 * cdim + ch) +
+        tn * mem.f64_at(cw_b, 3 * cdim + ch)
+      mem.f64_set(ctx.xbc_act, ch, acc / (1.0 + math.exp(-acc)))
+      ch = ch + 1
+    }
+
+    let hs = ctx.hs_list[l]
+    var hd = 0
+    while hd < h {
+      let v = mem.f64_at(ctx.dt_raw, hd) + mem.f64_at(ctx.db_list[l], hd)
+      let dt = if v > 20.0 { v } else { math.log(1.0 + math.exp(v)) }
+      let decay = math.exp(-math.exp(mem.f64_at(ctx.al_list[l], hd)) * dt)
+      let ds = mem.f64_at(ctx.ds_list[l], hd)
+      var pi = 0
+      while pi < p {
+        let xv = mem.f64_at(ctx.xbc_act, hd * p + pi)
+        let zv = mem.f64_at(ctx.zxbc, hd * p + pi)
+        let z_silu = zv / (1.0 + math.exp(-zv))
+        let xb = dt * xv
+        let base = (hd * p + pi) * ns
+        var y_ssm = 0.0
+        var ni = 0
+        while ni < ns {
+          let h_new = decay * mem.f64_at(hs, base + ni) + xb * mem.f64_at(ctx.xbc_act, e + ni)
+          mem.f64_set(hs, base + ni, h_new)
+          y_ssm = y_ssm + h_new * mem.f64_at(ctx.xbc_act, e + ns + ni)
+          ni = ni + 1
+        }
+        mem.f64_set(ctx.y_g, hd * p + pi, (y_ssm + ds * xv) * z_silu)
+        pi = pi + 1
+      }
+      hd = hd + 1
+    }
+
+    m2_cpu_rmsnorm(ctx.y_g, ctx.no_list[l], ctx.y_n, e, cfg.rms_norm_eps)
+    m2_cpu_matvec(ctx.y_n, ctx.wo_list[l], ctx.proj, d, e)
+    ci = 0
+    while ci < d {
+      mem.f64_set(ctx.u, ci, mem.f64_at(ctx.u, ci) + mem.f64_at(ctx.proj, ci))
+      ci = ci + 1
+    }
+    l = l + 1
+  }
+  if want_logits {
+    m2_cpu_rmsnorm(ctx.u, ctx.fn_w, ctx.last_h, d, cfg.rms_norm_eps)
+    m2_cpu_matvec(ctx.last_h, ctx.emb, ctx.logits, cfg.vocab_size, d)
+    var best_i = 0
+    var best_v = mem.f64_at(ctx.logits, 0)
+    var vi = 1
+    while vi < cfg.vocab_size {
+      let lv = mem.f64_at(ctx.logits, vi)
+      if lv > best_v {
+        best_v = lv
+        best_i = vi
+      }
+      vi = vi + 1
+    }
+    best_i
+  } else {
+    0
+  }
+}
+
+# Pure-Dawn CPU FP64 exact step-by-step Mamba-2 reference over `prompt_ids` +
+# `gen_steps` greedy decode steps. Returns `(prefill_hidden_flat, gen_tokens, step_logits_list)`.
+fn m2_cpu_ref_run(
+  cfg: Mamba2Config,
+  cw: M2CpuWeights,
+  prompt_ids: List[Int],
+  gen_steps: Int
+) -> (List[Float], List[Int], List[List[Float]]) =
+  with_mem([@m2_cpu] () => {
+    let d = cfg.d_model
+    let e = cfg.d_inner
+    let h = cfg.n_heads
+    let p = cfg.head_dim
+    let ns = cfg.d_state
+    let cdim = mamba2_conv_dim(cfg)
+    let zxbc_d = mamba2_zxbc_dim(cfg)
+    let dt_p = mamba2_dt_pad(cfg)
+    let ssm_n = h * p * ns
+
+    let emb = m2_bf16_to_f64(cw.embed_w)
+    let fn_w = m2_bf16_to_f64(cw.final_norm)
+    var l_ni: List[F64Buf@m2_cpu] = []
+    var l_wz: List[F64Buf@m2_cpu] = []
+    var l_wdt: List[F64Buf@m2_cpu] = []
+    var l_cw: List[F64Buf@m2_cpu] = []
+    var l_cb: List[F64Buf@m2_cpu] = []
+    var l_db: List[F64Buf@m2_cpu] = []
+    var l_al: List[F64Buf@m2_cpu] = []
+    var l_ds: List[F64Buf@m2_cpu] = []
+    var l_no: List[F64Buf@m2_cpu] = []
+    var l_wo: List[F64Buf@m2_cpu] = []
+    var l_hs: List[F64Buf@m2_cpu] = []
+    var l_cs: List[F64Buf@m2_cpu] = []
+    for ld in cw.layers {
+      l_ni = l_ni ++ [m2_bf16_to_f64(ld.norm_in)]
+      l_wz = l_wz ++ [m2_bf16_to_f64(ld.w_in_zxbc)]
+      l_wdt = l_wdt ++ [m2_bf16_to_f64(ld.w_dt)]
+      l_cw = l_cw ++ [m2_bf16_to_f64(ld.conv_w)]
+      l_cb = l_cb ++ [m2_bf16_to_f64(ld.conv_b)]
+      l_db = l_db ++ [mem.f64_from_bytes(ld.dt_bias, 4)]
+      l_al = l_al ++ [mem.f64_from_bytes(ld.a_log, 4)]
+      l_ds = l_ds ++ [mem.f64_from_bytes(ld.d_skip, 4)]
+      l_no = l_no ++ [m2_bf16_to_f64(ld.norm_out)]
+      l_wo = l_wo ++ [m2_bf16_to_f64(ld.w_out)]
+      l_hs = l_hs ++ [mem.f64_new(ssm_n)]
+      l_cs = l_cs ++ [mem.f64_new(4 * cdim)]
+    }
+
+    let u = mem.f64_new(d)
+    let logits = mem.f64_new(cfg.vocab_size)
+    let ctx = M2CpuCtx {
+      cfg = cfg,
+      emb = emb,
+      fn_w = fn_w,
+      ni_list = l_ni,
+      wz_list = l_wz,
+      wdt_list = l_wdt,
+      cw_list = l_cw,
+      cb_list = l_cb,
+      db_list = l_db,
+      al_list = l_al,
+      ds_list = l_ds,
+      no_list = l_no,
+      wo_list = l_wo,
+      hs_list = l_hs,
+      cs_list = l_cs,
+      u = u,
+      norm_in = mem.f64_new(d),
+      zxbc = mem.f64_new(zxbc_d),
+      dt_raw = mem.f64_new(dt_p),
+      xbc_act = mem.f64_new(cdim),
+      y_g = mem.f64_new(e),
+      y_n = mem.f64_new(e),
+      proj = mem.f64_new(d),
+      last_h = mem.f64_new(d),
+      logits = logits,
+    }
+    let pf_len = len(prompt_ids)
+    let pf_hidden = mem.f64_new(pf_len * d)
+
+    var t = 0
+    var next_tok = 0
+    while t < pf_len {
+      let is_last = t == pf_len - 1
+      next_tok = m2_cpu_step_one(ctx, prompt_ids[t], is_last)
+      mem.f64_copy_from(pf_hidden, t * d, u, 0, d)
+      t = t + 1
+    }
+
+    var gen_toks: List[Int] = [next_tok]
+    var step_logits: List[List[Float]] = [mem.f64_to_list(logits)]
+    var gs = 1
+    while gs < gen_steps {
+      next_tok = m2_cpu_step_one(ctx, next_tok, true)
+      gen_toks = gen_toks ++ [next_tok]
+      step_logits = step_logits ++ [mem.f64_to_list(logits)]
+      gs = gs + 1
+    }
+    (mem.f64_to_list(pf_hidden), gen_toks, step_logits)
+  })
+
+fn m2_cos_and_err(a: List[Float], b: List[Float]) -> (Float, Float, Float, Bool) = {
+  let n = len(a)
+  var dot = 0.0
+  var na = 0.0
+  var nb = 0.0
+  var max_abs = 0.0
+  var sum_abs = 0.0
+  var finite = true
+  var i = 0
+  while i < n {
+    let x = a[i]
+    let y = b[i]
+    if x != x || y != y || math.abs(x) > 1.0e20 || math.abs(y) > 1.0e20 {
+      finite = false
+    }
+    dot = dot + x * y
+    na = na + x * x
+    nb = nb + y * y
+    let d = math.abs(x - y)
+    if d > max_abs { max_abs = d }
+    sum_abs = sum_abs + d
+    i = i + 1
+  }
+  let denom = math.sqrt(na) * math.sqrt(nb)
+  let cos = if denom > 0.0 { dot / denom } else { 0.0 }
+  let mae = if n > 0 { sum_abs / to_float(n) } else { 0.0 }
+  (cos, mae, max_abs, finite)
+}
+
+fn m2_unpack_bf16(raw: Bytes) -> List[Float] = {
+  let n = len(raw) / 2
+  var out: List[Float] = []
+  var i = 0
+  while i < n {
+    out = out ++ [unpack_bf16_scalar(bytes.slice(raw, i * 2, i * 2 + 2))]
+    i = i + 1
+  }
+  out
+}
+
+fn m2_read_all_h_states(cfg: Mamba2Config, mb: Mamba2ModelBuffers) -> Result[List[Float], ForeignError] !io = {
+  let ssm_n = cfg.n_heads * cfg.head_dim * cfg.d_state
+  var all: List[Float] = []
+  for st in mb.states {
+    let raw = gpu.copy_bytes_to_host(st.h_state, 0, ssm_n * 2)?
+    all = all ++ m2_unpack_bf16(raw)
+  }
+  Ok(all)
+}
+
+fn m2_synth_prompt(seq_len: Int, vocab_size: Int) -> List[Int] = {
+  var xs: List[Int] = []
+  var i = 0
+  while i < seq_len {
+    xs = xs ++ [((i * 73 + 19) % vocab_size + vocab_size) % vocab_size]
+    i = i + 1
+  }
+  xs
+}
+
+# ---- Section 5: Part A (3-Way Parity) + Part B (64-Layer 2.7B O(N) & O(1) Bench) ----
+
+fn run_m2_part_a_stream(cfg: Mamba2Config, stream: GpuStream) -> Result[Json, ForeignError] !Gpu !io = {
+  let pf_len = 192
+  let gen_steps = 16
+  let d = cfg.d_model
+  let prompt_ids = m2_synth_prompt(pf_len, cfg.vocab_size)
+  let cw = make_m2_cpu_weights(cfg)
+  let mb = upload_m2_cpu_weights(cfg, cw)?
+  let ws = alloc_mamba2_workspace(cfg, pf_len)?
+
+  # Path 3: Pure-Dawn CPU FP64 step-by-step reference
+  let (cpu_pf_h, cpu_gen_toks, cpu_step_logits) = m2_cpu_ref_run(cfg, cw, prompt_ids, gen_steps)
+
+  # Capture B=1 Decode CUDA Graph
+  gpu.copy_bytes_from_host(ws.tok_buf, 0, bytes.pack_ints([prompt_ids[0]], 4))?
+  let rw: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => emit_mamba2_decode_step(cfg, mb, ws, with_lm_head = true))
+  let _ = rw??
+  gpu.stream_sync(stream)?
+  let dec_graph = gpu.capture_graph(stream, () => emit_mamba2_decode_step(cfg, mb, ws, with_lm_head = true))?
+  let g_nodes = gpu.graph_node_count(dec_graph)?
+
+  # Path 1: GPU Chunked Tensor Core SSD Prefill (L=192 = 3 chunks) + 16-step CUDA Graph Decode
+  reset_mamba2_states(cfg, mb)?
+  gpu.copy_bytes_from_host(ws.tok_ids, 0, bytes.pack_ints(prompt_ids, 4))?
+  let r_pf: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => {
+    emit_mamba2_chunked_prefill(cfg, mb, ws, pf_len)?
+    Ok(())
+  })
+  let _ = r_pf??
+  gpu.stream_sync(stream)?
+
+  let fin_u = if (cfg.num_layers % 2) == 0 { ws.u0 } else { ws.u1 }
+  let gpu_pf_raw = gpu.copy_bytes_to_host(fin_u, 0, pf_len * d * 2)?
+  let gpu_pf_h = m2_unpack_bf16(gpu_pf_raw)
+  let gpu_h_chunked = m2_read_all_h_states(cfg, mb)?
+
+  # Score last prefill token (index pf_len - 1) for first generated token
+  let last_row_raw = bytes.slice(gpu_pf_raw, (pf_len - 1) * d * 2, pf_len * d * 2)
+  gpu.copy_bytes_from_host(ws.u0, 0, last_row_raw)?
+  let r_l0: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => {
+    m2_launch("op_m2_rmsnorm_model", 1, [buf_arg(ws.u0), buf_arg(mb.final_norm), buf_arg(ws.last_h), f32_arg(cfg.rms_norm_eps)])?
+    m2_launch("op_m2_gemv_f32", cfg.vocab_size / 4, [buf_arg(ws.last_h), buf_arg(mb.embed_w), buf_arg(ws.logits), i32_arg(d)])?
+    m2_launch("op_m2_argmax_part", ws.n_argmax_parts, [buf_arg(ws.logits), buf_arg(ws.part_vals), buf_arg(ws.part_idxs), i32_arg(cfg.vocab_size), i32_arg(cfg.vocab_size), i32_arg(1)], gy = 1)?
+    m2_launch("op_m2_argmax_final", 1, [buf_arg(ws.part_vals), buf_arg(ws.part_idxs), buf_arg(ws.tok_buf), i32_arg(ws.n_argmax_parts)], gy = 1)?
+    Ok(())
+  })
+  let _ = r_l0??
+  gpu.stream_sync(stream)?
+
+  let l0 = bytes.unpack_floats(gpu.copy_bytes_to_host(ws.logits, 0, cfg.vocab_size * 4)?, 4)
+  let t0 = bytes.unpack_ints(gpu.copy_bytes_to_host(ws.tok_buf, 0, 4)?, 4, true)[0]
+  var gpu_gen_toks: List[Int] = [t0]
+  var min_dec_cos = 1.0
+  var dec_fin = true
+  let (c0, _m0, _x0, f0) = m2_cos_and_err(l0, cpu_step_logits[0])
+  if c0 < min_dec_cos { min_dec_cos = c0 }
+  if not f0 { dec_fin = false }
+
+  var s = 1
+  while s < gen_steps {
+    gpu.graph_launch(dec_graph, stream)?
+    gpu.stream_sync(stream)?
+    let ls = bytes.unpack_floats(gpu.copy_bytes_to_host(ws.logits, 0, cfg.vocab_size * 4)?, 4)
+    let ts = bytes.unpack_ints(gpu.copy_bytes_to_host(ws.tok_buf, 0, 4)?, 4, true)[0]
+    gpu_gen_toks = gpu_gen_toks ++ [ts]
+    let (cs, _ms, _xs, fs) = m2_cos_and_err(ls, cpu_step_logits[s])
+    if cs < min_dec_cos { min_dec_cos = cs }
+    if not fs { dec_fin = false }
+    s = s + 1
+  }
+
+  # Path 2: GPU step-by-step recurrence over exact same 192 prompt tokens -> compare H_final
+  reset_mamba2_states(cfg, mb)?
+  var pt = 0
+  while pt < pf_len {
+    gpu.copy_bytes_from_host(ws.tok_buf, 0, bytes.pack_ints([prompt_ids[pt]], 4))?
+    let rs: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => emit_mamba2_decode_step(cfg, mb, ws, with_lm_head = false))
+    let _ = rs??
+    pt = pt + 1
+  }
+  gpu.stream_sync(stream)?
+  let gpu_h_step = m2_read_all_h_states(cfg, mb)?
+
+  let (pf_cos, pf_mae, pf_max, pf_fin) = m2_cos_and_err(gpu_pf_h, cpu_pf_h)
+  let (hf_cos, hf_mae, hf_max, hf_fin) = m2_cos_and_err(gpu_h_chunked, gpu_h_step)
+  var exact_matches = 0
+  var mi = 0
+  while mi < gen_steps {
+    if gpu_gen_toks[mi] == cpu_gen_toks[mi] { exact_matches = exact_matches + 1 }
+    mi = mi + 1
+  }
+  let all_fin = pf_fin && hf_fin && dec_fin
+  let pass_all =
+    all_fin &&
+    pf_cos >= 0.9999 &&
+    hf_cos >= 0.9999 &&
+    min_dec_cos >= 0.9999 &&
+    exact_matches == gen_steps
+
+  let _ = gpu.graph_destroy(dec_graph)
+  free_mamba2_workspace(ws)
+  free_mamba2_model(mb)
+
+  var out: Map[String, Json] = map.empty()
+  out = map.insert(out, "pass", JBool(pass_all))
+  out = map.insert(out, "all_finite", JBool(all_fin))
+  out = map.insert(out, "prefill_len", JInt(pf_len))
+  out = map.insert(out, "decode_steps", JInt(gen_steps))
+  out = map.insert(out, "graph_node_count", JInt(g_nodes))
+  out = map.insert(out, "prefill_chunked_vs_cpu_cos", JNum(pf_cos))
+  out = map.insert(out, "prefill_chunked_vs_cpu_mae", JNum(pf_mae))
+  out = map.insert(out, "prefill_chunked_vs_cpu_max_abs", JNum(pf_max))
+  out = map.insert(out, "h_final_chunked_vs_step_cos", JNum(hf_cos))
+  out = map.insert(out, "h_final_chunked_vs_step_mae", JNum(hf_mae))
+  out = map.insert(out, "h_final_chunked_vs_step_max_abs", JNum(hf_max))
+  out = map.insert(out, "decode_min_logits_cos", JNum(min_dec_cos))
+  out = map.insert(out, "decode_exact_token_matches", JInt(exact_matches))
+  Ok(JObj(out))
+}
+
+fn time_m2_decode_64(
+  dec_graph: gpu.GpuGraph,
+  ws: Mamba2Workspace,
+  stream: GpuStream,
+  steps: Int = 64
+) -> Result[(Float, Float), ForeignError] !io = {
+  gpu.copy_bytes_from_host(ws.tok_buf, 0, bytes.pack_ints([42], 4))?
+  # Warmup 4 steps
+  var w = 0
+  while w < 4 {
+    gpu.graph_launch(dec_graph, stream)?
+    w = w + 1
+  }
+  gpu.stream_sync(stream)?
+  let ev0 = gpu.event_create()?
+  let ev1 = gpu.event_create()?
+  gpu.event_record_on(ev0, stream)?
+  var s = 0
+  while s < steps {
+    gpu.graph_launch(dec_graph, stream)?
+    s = s + 1
+  }
+  gpu.event_record_on(ev1, stream)?
+  gpu.stream_sync(stream)?
+  let ms = gpu.event_elapsed_ms(ev0, ev1)?
+  let _ = gpu.event_destroy(ev0)
+  let _ = gpu.event_destroy(ev1)
+  let tok_s = if ms > 0.0 { to_float(steps) * 1000.0 / ms } else { 0.0 }
+  Ok((ms / to_float(steps), tok_s))
+}
+
+fn run_m2_part_b_stream(cfg: Mamba2Config, stream: GpuStream) -> Result[Json, ForeignError] !Gpu !io = {
+  let max_seq = 65536
+  let mb = alloc_mamba2_model_tiled(cfg)?
+  let ws = alloc_mamba2_workspace(cfg, max_seq)?
+
+  # Capture 64-layer O(1) B=1 Decode CUDA Graph
+  gpu.copy_bytes_from_host(ws.tok_buf, 0, bytes.pack_ints([42], 4))?
+  let rw: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => emit_mamba2_decode_step(cfg, mb, ws, with_lm_head = true))
+  let _ = rw??
+  gpu.stream_sync(stream)?
+  let eager_logits = bytes.unpack_floats(gpu.copy_bytes_to_host(ws.logits, 0, cfg.vocab_size * 4)?, 4)
+
+  reset_mamba2_states(cfg, mb)?
+  gpu.copy_bytes_from_host(ws.tok_buf, 0, bytes.pack_ints([42], 4))?
+  let tc0 = io.with_clock_real(() => io.now())
+  let dec_graph = gpu.capture_graph(stream, () => emit_mamba2_decode_step(cfg, mb, ws, with_lm_head = true))?
+  let tc1 = io.with_clock_real(() => io.now())
+  let cap_ms = to_float(io.elapsed_ns(tc0, tc1)) / 1000000.0
+  let g_nodes = gpu.graph_node_count(dec_graph)?
+
+  # Verify eager vs graph 1-step equivalence
+  reset_mamba2_states(cfg, mb)?
+  gpu.copy_bytes_from_host(ws.tok_buf, 0, bytes.pack_ints([42], 4))?
+  gpu.graph_launch(dec_graph, stream)?
+  gpu.stream_sync(stream)?
+  let graph_logits = bytes.unpack_floats(gpu.copy_bytes_to_host(ws.logits, 0, cfg.vocab_size * 4)?, 4)
+  let (eg_cos, _eg_mae, eg_max, eg_fin) = m2_cos_and_err(eager_logits, graph_logits)
+
+  # Benchmark O(N) chunked Tensor Core SSD Prefill at L = 1024, 4096, 16384, 65536
+  let lengths = [1024, 4096, 16384, 65536]
+  var prefill_rows: List[Json] = []
+  var ms_1k = 0.0
+  var ms_64k = 0.0
+  var dec_1k_ms = 0.0
+  var dec_1k_tps = 0.0
+  var dec_64k_ms = 0.0
+  var dec_64k_tps = 0.0
+
+  for seq_l in lengths {
+    let pids = m2_synth_prompt(seq_l, cfg.vocab_size)
+    gpu.copy_bytes_from_host(ws.tok_ids, 0, bytes.pack_ints(pids, 4))?
+    # Warmup once
+    reset_mamba2_states(cfg, mb)?
+    let r_w: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => emit_mamba2_chunked_prefill(cfg, mb, ws, seq_l))
+    let _ = r_w??
+    gpu.stream_sync(stream)?
+
+    # Timed run
+    reset_mamba2_states(cfg, mb)?
+    let ev0 = gpu.event_create()?
+    let ev1 = gpu.event_create()?
+    let r_t: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => {
+      gpu.event_record_on(ev0, stream)?
+      emit_mamba2_chunked_prefill(cfg, mb, ws, seq_l)?
+      gpu.event_record_on(ev1, stream)?
+      Ok(())
+    })
+    let _ = r_t??
+    gpu.stream_sync(stream)?
+    let pf_ms = gpu.event_elapsed_ms(ev0, ev1)?
+    let _ = gpu.event_destroy(ev0)
+    let _ = gpu.event_destroy(ev1)
+    let pf_tps = if pf_ms > 0.0 { to_float(seq_l) * 1000.0 / pf_ms } else { 0.0 }
+
+    if seq_l == 1024 {
+      ms_1k = pf_ms
+      let (dm, dt) = time_m2_decode_64(dec_graph, ws, stream, steps = 64)?
+      dec_1k_ms = dm
+      dec_1k_tps = dt
+    } else if seq_l == 65536 {
+      ms_64k = pf_ms
+      let (dm, dt) = time_m2_decode_64(dec_graph, ws, stream, steps = 64)?
+      dec_64k_ms = dm
+      dec_64k_tps = dt
+    }
+
+    var row: Map[String, Json] = map.empty()
+    row = map.insert(row, "seq_len", JInt(seq_l))
+    row = map.insert(row, "prefill_ms", JNum(pf_ms))
+    row = map.insert(row, "prefill_tok_s", JNum(pf_tps))
+    row = map.insert(row, "state_bytes", JInt(mb.state_bytes))
+    prefill_rows = prefill_rows ++ [JObj(row)]
+  }
+
+  let lin_ratio = if ms_1k > 0.0 { ms_64k / ms_1k } else { 0.0 }
+  let dec_ratio = if dec_1k_tps > 0.0 { dec_64k_tps / dec_1k_tps } else { 0.0 }
+
+  let _ = gpu.graph_destroy(dec_graph)
+  free_mamba2_workspace(ws)
+  free_mamba2_model(mb)
+
+  var out: Map[String, Json] = map.empty()
+  out = map.insert(out, "num_layers", JInt(cfg.num_layers))
+  out = map.insert(out, "d_model", JInt(cfg.d_model))
+  out = map.insert(out, "d_inner", JInt(cfg.d_inner))
+  out = map.insert(out, "n_heads", JInt(cfg.n_heads))
+  out = map.insert(out, "head_dim", JInt(cfg.head_dim))
+  out = map.insert(out, "d_state", JInt(cfg.d_state))
+  out = map.insert(out, "vocab_size", JInt(cfg.vocab_size))
+  out = map.insert(out, "total_params", JInt(mamba2_total_params(cfg)))
+  out = map.insert(out, "weight_bytes", JInt(mb.weight_bytes))
+  out = map.insert(out, "state_bytes", JInt(mb.state_bytes))
+  out = map.insert(out, "workspace_64k_bytes", JInt(ws.total_bytes))
+  out = map.insert(out, "upload_ms", JNum(mb.upload_ms))
+  out = map.insert(out, "graph_node_count", JInt(g_nodes))
+  out = map.insert(out, "graph_capture_ms", JNum(cap_ms))
+  out = map.insert(out, "eager_vs_graph_cos", JNum(eg_cos))
+  out = map.insert(out, "eager_vs_graph_max_abs", JNum(eg_max))
+  out = map.insert(out, "all_finite", JBool(eg_fin))
+  out = map.insert(out, "prefill_scaling", JArr(prefill_rows))
+  out = map.insert(out, "prefill_64k_vs_1k_latency_ratio", JNum(lin_ratio))
+  out = map.insert(out, "decode_1k_ms_per_tok", JNum(dec_1k_ms))
+  out = map.insert(out, "decode_1k_tok_s", JNum(dec_1k_tps))
+  out = map.insert(out, "decode_64k_ms_per_tok", JNum(dec_64k_ms))
+  out = map.insert(out, "decode_64k_tok_s", JNum(dec_64k_tps))
+  out = map.insert(out, "decode_64k_vs_1k_tok_s_ratio", JNum(dec_ratio))
+  Ok(JObj(out))
+}
+
+## End-to-end GPU verification entrypoint for Mamba-2 SSD:
+## - Part A: 2-layer Mamba-2 3-way equivalence (GPU chunked Tensor Core prefill
+##   == GPU step-by-step recurrence == pure-Dawn CPU FP64 oracle) over 192
+##   prefill tokens + 16 CUDA Graph decode steps.
+## - Part B: Full 64-layer Mamba-2 2.7B-class O(N) linear prefill across
+##   1K / 4K / 16K / 64K tokens and O(1) constant ~86.6 MB state & decode tok/s.
+pub fn run_mamba2_ssd_verify(cache_dir: String, tileiras: String) -> Result[String, String] !io = {
+  let dev = match gpu.device_info() { Ok(d) -> d, Err(e) -> return Err("gpu.device_info: " ++ e.message) }
+  let arch = gpu.arch_name(dev)
+  let cfg_a = mamba2_parity_config()
+  let cfg_b = mamba2_27b_config()
+  let specs_a = build_mamba2_ssd_catalog(cfg_a)?
+  let specs_b = build_mamba2_ssd_catalog(cfg_b)?
+  let comp_a = compile_catalog(specs_a, cache_dir ++ "/part_a", arch, tileiras)?
+  let comp_b = compile_catalog(specs_b, cache_dir ++ "/part_b", arch, tileiras)?
+
+  let ra = gpu.with_gpu_device(0, comp_a.cubins, () => {
+    let inner = gpu.with_stream(stream => run_m2_part_a_stream(cfg_a, stream))?
+    inner
+  })
+  let part_a_json = match ra {
+    Ok(j) -> j
+    Err(e) -> return Err("mamba2-ssd Part A: " ++ e.kind ++ ": " ++ e.message)
+  }
+
+  let rb = gpu.with_gpu_device(0, comp_b.cubins, () => {
+    let inner = gpu.with_stream(stream => run_m2_part_b_stream(cfg_b, stream))?
+    inner
+  })
+  let part_b_json = match rb {
+    Ok(j) -> j
+    Err(e) -> return Err("mamba2-ssd Part B: " ++ e.kind ++ ": " ++ e.message)
+  }
+
+  let max_loc = if comp_a.max_local_size_bytes > comp_b.max_local_size_bytes {
+    comp_a.max_local_size_bytes
+  } else {
+    comp_b.max_local_size_bytes
+  }
+  var out: Map[String, Json] = map.empty()
+  out = map.insert(out, "mode", JStr("mamba2-ssd-verify"))
+  out = map.insert(out, "device_name", JStr(dev.name))
+  out = map.insert(out, "arch", JStr(arch))
+  out = map.insert(out, "part_a_cubin_count", JInt(len(specs_a)))
+  out = map.insert(out, "part_b_cubin_count", JInt(len(specs_b)))
+  out = map.insert(out, "total_cubin_count", JInt(len(specs_a) + len(specs_b)))
+  out = map.insert(out, "max_local_size_bytes", JInt(max_loc))
+  out = map.insert(out, "part_a_compile_ms", JNum(comp_a.compile_ms))
+  out = map.insert(out, "part_b_compile_ms", JNum(comp_b.compile_ms))
+  out = map.insert(out, "part_a", part_a_json)
+  out = map.insert(out, "part_b", part_b_json)
+  Ok(render.render(JObj(out)))
+}
+
+# ---- Section 6: Pure-CPU Unit Tests ----
+
+test "mamba2_ssd config validation, O(1) state bytes, param count, and fail-closed controls" {
+  let ca = mamba2_parity_config()
+  let cb = mamba2_27b_config()
+  assert match validate_mamba2_config(ca) { Ok(_) -> true, Err(_) -> false }
+  assert match validate_mamba2_config(cb) { Ok(_) -> true, Err(_) -> false }
+  # 64-layer 2.7B Mamba-2 constant O(1) state is ~86.64 MB regardless of context length
+  let sb = mamba2_state_bytes(cb)
+  assert sb == 64 * (80 * 64 * 128 * 2 + 4 * 5376 * 2)
+  assert sb > 85000000 && sb < 88000000
+  let p_27b = mamba2_total_params(cb)
+  assert p_27b > 2650000000 && p_27b < 2750000000
+
+  # Fail-closed negative controls
+  assert match validate_mamba2_config(Mamba2Config { ..cb, num_layers = 0 }) { Err(_) -> true, Ok(_) -> false }
+  assert match validate_mamba2_config(Mamba2Config { ..cb, head_dim = 32 }) { Err(_) -> true, Ok(_) -> false }
+  assert match validate_mamba2_config(Mamba2Config { ..cb, d_state = 96 }) { Err(_) -> true, Ok(_) -> false }
+  assert match validate_mamba2_config(Mamba2Config { ..cb, d_conv = 3 }) { Err(_) -> true, Ok(_) -> false }
+  assert match validate_mamba2_config(Mamba2Config { ..cb, chunk_size = 32 }) { Err(_) -> true, Ok(_) -> false }
+}
+
+test "mamba2_ssd Route B 17-kernel catalog encodes cleanly for both parity and 2.7B configs" {
+  let ca = mamba2_parity_config()
+  let cb = mamba2_27b_config()
+  let sa = match build_mamba2_ssd_catalog(ca) { Ok(s) -> s, Err(e) -> panic(e) }
+  let sb = match build_mamba2_ssd_catalog(cb) { Ok(s) -> s, Err(e) -> panic(e) }
+  assert len(sa) == 17 && len(sb) == 17
+  for sp in sa { assert len(bytecode.encode(sp.prog)) > 32 }
+  for sp in sb { assert len(bytecode.encode(sp.prog)) > 32 }
+}
+
+test "mamba2_ssd pure-Dawn CPU FP64 reference executes finite prefill + decode without GPU" {
+  let tiny = Mamba2Config {
+    num_layers = 1,
+    d_model = 128,
+    d_inner = 256,
+    n_heads = 4,
+    head_dim = 64,
+    d_state = 64,
+    d_conv = 4,
+    chunk_size = 64,
+    vocab_size = 64,
+    rms_norm_eps = 1.0e-5,
+  }
+  let cw = make_m2_cpu_weights(tiny)
+  let (pf_h, gtoks, slogits) = m2_cpu_ref_run(tiny, cw, [1, 7, 13, 29], 3)
+  assert len(pf_h) == 4 * 128
+  assert len(gtoks) == 3 && len(slogits) == 3
+  assert len(slogits[0]) == 64
+  for t in gtoks { assert t >= 0 && t < 64 }
+}
