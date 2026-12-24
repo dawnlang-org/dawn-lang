@@ -3,6 +3,10 @@
  * deleting the final entry leaves no global root hiding a leaked SQLite object.
  * One-time library loading uses pthread_once; handle tables are thread-local so
  * share-nothing std/domain threads stay isolated with zero single-thread locks.
+ * Each connection owns a bounded 64-slot LRU prepared-statement cache fronted by
+ * a 2-hit scan-resistant admission ring so hot parameterized SQL avoids repeated
+ * sqlite3_prepare_v2 / sqlite3_finalize overhead while one-off queries never
+ * pollute the cache and schema DDL / errors invalidate cleanly.
  * Production resolves one system soname; fixtures interpose the loader externally. */
 #include "dawn_ffi.h"
 DAWN_FFI_REQUIRE(1);
@@ -44,6 +48,7 @@ static void load_api_once(void) {
     memset(&api, 0, sizeof(api)); return; } \
 } while (0)
   RESOLVE(open_v2); RESOLVE(close); RESOLVE(prepare_v2); RESOLVE(finalize);
+  RESOLVE(reset); RESOLVE(clear_bindings);
   RESOLVE(errmsg); RESOLVE(extended_errcode); RESOLVE(libversion_number);
   if (api.libversion_number() < 3035005) {
     dlclose(lib); memset(&api, 0, sizeof(api));
@@ -67,14 +72,158 @@ static dawn_adt *load_api(void) {
                       loader_message ? loader_message : "cannot load " DAWN_SQLITE_SONAME);
 }
 
+#define STMT_CACHE_CAP 64
+#define STMT_SEEN_CAP 128
+#define STMT_CACHE_MAX_SQL 16384
+
+struct stmt_cache_entry {
+  char *sql;
+  size_t sql_len;
+  uint64_t hash;
+  sqlite3_stmt *stmt;
+  bool in_use;
+  bool invalidated;
+  uint64_t lru_tick;
+};
+
+struct stmt_cache {
+  struct stmt_cache_entry slots[STMT_CACHE_CAP];
+  uint64_t seen_hashes[STMT_SEEN_CAP];
+  unsigned seen_pos;
+  uint64_t tick;
+};
+
 struct handle {
   int64_t token, parent;
   int kind, state;
+  bool is_ddl;
   union { sqlite3 *db; sqlite3_stmt *stmt; } ptr;
+  struct stmt_cache *cache;
+  struct stmt_cache_entry *slot;
   struct handle *next;
 };
 static _Thread_local struct handle *handles;
 static _Thread_local int64_t next_token = 1;
+
+static uint64_t sql_hash(const char *data, size_t n) {
+  uint64_t h = 14695981039346656037ULL;
+  for (size_t i = 0; i < n; i++) {
+    h ^= (unsigned char)data[i];
+    h *= 1099511628211ULL;
+  }
+  return h ? h : 1ULL;
+}
+
+static bool ascii_space(unsigned char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+
+static bool tail_is_blank(const char *tail) {
+  if (!tail) return true;
+  while (*tail) {
+    if (!ascii_space((unsigned char)*tail)) return false;
+    tail++;
+  }
+  return true;
+}
+
+static bool kw_eq_ci(const char *tok, size_t len, const char *kw) {
+  size_t i = 0;
+  for (; i < len && kw[i]; i++) {
+    unsigned char c = (unsigned char)tok[i];
+    if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 'a' + 'A');
+    if (c != (unsigned char)kw[i]) return false;
+  }
+  return i == len && kw[i] == '\0';
+}
+
+/* Detect DDL / schema-mutating statements after skipping leading whitespace
+ * and SQL comments. Such statements are never cached and flush the connection's
+ * statement cache on completion so column metadata stays exact before step(). */
+static bool sql_is_schema_ddl(const char *s, size_t n) {
+  size_t i = 0;
+  while (i < n) {
+    if (ascii_space((unsigned char)s[i])) { i++; continue; }
+    if (i + 1 < n && s[i] == '-' && s[i + 1] == '-') {
+      i += 2;
+      while (i < n && s[i] != '\n') i++;
+      continue;
+    }
+    if (i + 1 < n && s[i] == '/' && s[i + 1] == '*') {
+      i += 2;
+      while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) i++;
+      if (i + 1 < n) i += 2; else return true;
+      continue;
+    }
+    break;
+  }
+  size_t start = i;
+  while (i < n && i - start < 16) {
+    unsigned char c = (unsigned char)s[i];
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') i++;
+    else break;
+  }
+  size_t len = i - start;
+  if (len == 0) return false;
+  const char *tok = s + start;
+  return kw_eq_ci(tok, len, "CREATE") || kw_eq_ci(tok, len, "ALTER") ||
+         kw_eq_ci(tok, len, "DROP") || kw_eq_ci(tok, len, "ATTACH") ||
+         kw_eq_ci(tok, len, "DETACH") || kw_eq_ci(tok, len, "VACUUM") ||
+         kw_eq_ci(tok, len, "PRAGMA") || kw_eq_ci(tok, len, "REINDEX");
+}
+
+static void stmt_cache_clear_slot(struct stmt_cache_entry *slot) {
+  free(slot->sql);
+  memset(slot, 0, sizeof(*slot));
+}
+
+static void stmt_cache_invalidate_all(struct stmt_cache *cache) {
+  if (!cache) return;
+  for (int i = 0; i < STMT_CACHE_CAP; i++) {
+    struct stmt_cache_entry *e = &cache->slots[i];
+    if (!e->stmt) continue;
+    if (e->in_use) {
+      e->invalidated = true;
+    } else {
+      api.finalize(e->stmt);
+      stmt_cache_clear_slot(e);
+    }
+  }
+}
+
+static bool stmt_cache_should_admit(struct stmt_cache *cache, uint64_t h) {
+  for (int i = 0; i < STMT_SEEN_CAP; i++) {
+    if (cache->seen_hashes[i] == h) return true;
+  }
+  cache->seen_hashes[cache->seen_pos] = h;
+  cache->seen_pos = (cache->seen_pos + 1) % STMT_SEEN_CAP;
+  return false;
+}
+
+static struct stmt_cache_entry *stmt_cache_find(
+    struct stmt_cache *cache, uint64_t h, const char *sql, size_t len) {
+  for (int i = 0; i < STMT_CACHE_CAP; i++) {
+    struct stmt_cache_entry *e = &cache->slots[i];
+    if (e->stmt && !e->invalidated && e->hash == h && e->sql_len == len &&
+        memcmp(e->sql, sql, len) == 0) {
+      return e;
+    }
+  }
+  return NULL;
+}
+
+static struct stmt_cache_entry *stmt_cache_alloc_slot(struct stmt_cache *cache) {
+  struct stmt_cache_entry *victim = NULL;
+  for (int i = 0; i < STMT_CACHE_CAP; i++) {
+    struct stmt_cache_entry *e = &cache->slots[i];
+    if (!e->stmt) return e;
+    if (!e->in_use && (!victim || e->lru_tick < victim->lru_tick)) victim = e;
+  }
+  if (!victim) return NULL;
+  api.finalize(victim->stmt);
+  stmt_cache_clear_slot(victim);
+  return victim;
+}
 
 static struct handle *find_handle(int64_t token, int kind) {
   for (struct handle *h = handles; h; h = h->next)
@@ -124,10 +273,25 @@ static dawn_adt *close_handle(int64_t token, bool quiet) {
   for (struct handle *s = handles, *next; s; s = next) {
     next = s->next;
     if (s->kind == 2 && s->parent == token) {
+      if (s->slot) {
+        stmt_cache_clear_slot(s->slot);
+        s->slot = NULL;
+      }
       int rc = api.finalize(s->ptr.stmt);
       if (rc && !error) error = failure(h->ptr.db, rc);
       forget(s);
     }
+  }
+  if (h->cache) {
+    for (int i = 0; i < STMT_CACHE_CAP; i++) {
+      struct stmt_cache_entry *e = &h->cache->slots[i];
+      if (!e->stmt) continue;
+      int crc = api.finalize(e->stmt);
+      if (crc && !error) error = failure(h->ptr.db, crc);
+      stmt_cache_clear_slot(e);
+    }
+    free(h->cache);
+    h->cache = NULL;
   }
   int rc = api.close(h->ptr.db);
   if (rc) { if (!error) error = failure(h->ptr.db, rc); }
@@ -139,9 +303,26 @@ static dawn_adt *close_handle(int64_t token, bool quiet) {
 static dawn_adt *finalize_handle(int64_t db, int64_t token, bool quiet) {
   struct handle *h = statement(db, token);
   if (!h) return quiet && !find_handle(token, 2) ? unit() : invalid();
+  struct handle *d = find_handle(db, 1);
+  if (h->is_ddl && d && d->cache) stmt_cache_invalidate_all(d->cache);
+  if (h->slot && h->state != 3 && !h->slot->invalidated) {
+    int r_rc = api.reset(h->ptr.stmt);
+    int cb_rc = r_rc == 0 ? api.clear_bindings(h->ptr.stmt) : r_rc;
+    if (r_rc == 0 && cb_rc == 0) {
+      h->slot->in_use = false;
+      if (d && d->cache) h->slot->lru_tick = ++d->cache->tick;
+      forget(h);
+      return unit();
+    }
+    stmt_cache_clear_slot(h->slot);
+    h->slot = NULL;
+  } else if (h->slot) {
+    stmt_cache_clear_slot(h->slot);
+    h->slot = NULL;
+  }
   int rc = api.finalize(h->ptr.stmt);
   forget(h); /* finalize destroys the statement even when it reports a step error. */
-  return rc ? failure(find_handle(db, 1)->ptr.db, rc) : unit();
+  return rc ? failure(d->ptr.db, rc) : unit();
 }
 #endif
 
@@ -157,6 +338,7 @@ dawn_adt *DAWN_EXTERN(sqlite_open)(dawn_str *path, bool uri) {
   if (rc) { error = failure(db, rc); if (db) api.close(db); return error; }
   struct handle *h = new_handle(1, 0);
   if (!h) { api.close(db); return dawn_ffi_err("sqlite.no_memory", "handle allocation failed"); }
+  h->cache = calloc(1, sizeof(*h->cache));
   h->ptr.db = db; return integer(h->token);
 #endif
 }
@@ -181,11 +363,34 @@ dawn_adt *DAWN_EXTERN(sqlite_prepare)(int64_t db, dawn_str *sql) {
   struct handle *h = find_handle(db, 1); if (!h) return invalid();
   const char *text = dawn_ffi_cstr(sql);
   if (!text) return dawn_ffi_err("sqlite.embedded_nul", "NUL in SQL");
-  if (dawn_ffi_str_len(sql) >= INT_MAX) return dawn_ffi_err("sqlite.range", "SQL exceeds C int length");
+  size_t sql_len = (size_t)dawn_ffi_str_len(sql);
+  if (sql_len >= (size_t)INT_MAX) return dawn_ffi_err("sqlite.range", "SQL exceeds C int length");
+  bool is_ddl = sql_is_schema_ddl(text, sql_len);
+  uint64_t hash = 0;
+  bool reentrant_hit = false;
+  if (!is_ddl && h->cache && sql_len > 0 && sql_len <= STMT_CACHE_MAX_SQL) {
+    hash = sql_hash(text, sql_len);
+    struct stmt_cache_entry *hit = stmt_cache_find(h->cache, hash, text, sql_len);
+    if (hit) {
+      if (!hit->in_use) {
+        struct handle *s = new_handle(2, db);
+        if (!s) return dawn_ffi_err("sqlite.no_memory", "handle allocation failed");
+        hit->in_use = true;
+        hit->lru_tick = ++h->cache->tick;
+        s->ptr.stmt = hit->stmt;
+        s->slot = hit;
+        return integer(s->token);
+      }
+      /* Same SQL is already checked out by an outer cursor on this connection:
+       * prepare an uncached temporary statement so the outer state stays intact. */
+      reentrant_hit = true;
+    }
+  }
   sqlite3_stmt *stmt = NULL; const char *tail = NULL;
-  int rc = api.prepare_v2(h->ptr.db, text, (int)dawn_ffi_str_len(sql) + 1, &stmt, &tail);
+  int rc = api.prepare_v2(h->ptr.db, text, (int)sql_len + 1, &stmt, &tail);
   if (rc) { dawn_adt *e = failure(h->ptr.db, rc); if (stmt) api.finalize(stmt); return e; }
   if (!stmt) return dawn_ffi_err("sqlite.empty_sql", "expected one SQL statement");
+  bool clean_tail = tail_is_blank(tail);
   /* Let SQLite parse the suffix: comments and quoted semicolons are not SQL splitting. */
   while (tail && *tail) {
     sqlite3_stmt *extra = NULL; const char *next = NULL;
@@ -200,7 +405,28 @@ dawn_adt *DAWN_EXTERN(sqlite_prepare)(int64_t db, dawn_str *sql) {
   }
   struct handle *s = new_handle(2, db);
   if (!s) { api.finalize(stmt); return dawn_ffi_err("sqlite.no_memory", "handle allocation failed"); }
-  s->ptr.stmt = stmt; return integer(s->token);
+  s->ptr.stmt = stmt;
+  s->is_ddl = is_ddl;
+  if (!is_ddl && !reentrant_hit && clean_tail && h->cache &&
+      sql_len > 0 && sql_len <= STMT_CACHE_MAX_SQL &&
+      stmt_cache_should_admit(h->cache, hash)) {
+    struct stmt_cache_entry *slot = stmt_cache_alloc_slot(h->cache);
+    if (slot) {
+      char *copy = malloc(sql_len + 1);
+      if (copy) {
+        memcpy(copy, text, sql_len + 1);
+        slot->sql = copy;
+        slot->sql_len = sql_len;
+        slot->hash = hash;
+        slot->stmt = stmt;
+        slot->in_use = true;
+        slot->invalidated = false;
+        slot->lru_tick = ++h->cache->tick;
+        s->slot = slot;
+      }
+    }
+  }
+  return integer(s->token);
 #endif
 }
 dawn_adt *DAWN_EXTERN(sqlite_finalize)(int64_t db, int64_t stmt) {
@@ -304,6 +530,10 @@ dawn_adt *DAWN_EXTERN(sqlite_step)(int64_t db, int64_t stmt) {
   if (s->state > 1) return state_error();
   int rc = api.step(s->ptr.stmt);
   s->state = rc == 100 ? 1 : rc == 101 ? 2 : 3;
+  if (s->state == 3 && (rc & 255) == 17) {
+    struct handle *d = find_handle(db, 1);
+    if (d && d->cache) stmt_cache_invalidate_all(d->cache);
+  }
   return rc == 100 || rc == 101 ? integer(rc) : failure(find_handle(db, 1)->ptr.db, rc);
 #endif
 }
