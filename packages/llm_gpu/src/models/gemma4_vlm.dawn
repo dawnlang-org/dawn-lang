@@ -1,0 +1,2109 @@
+# Pure-Dawn, zero-Python real-weight Multimodal Vision-Language inference
+# pipeline for `gemma-4-31B-it` (`Gemma4ForConditionalGeneration`).
+#
+# Why this module lives standalone under `packages/llm_gpu/src/models/`:
+# 1. Implements the exact real-checkpoint `Gemma4VisionModel` (27 layers,
+#    `patch_size=16`, `pooling_kernel_size=3`, `D=1152`, `16` heads x
+#    `head_dim=72`, 2D axial RoPE `theta=100`, factorized X/Y learned
+#    `position_embedding_table [2, 10240, 1152]`, bias-free GeGLU `MLP=4304`,
+#    4 RMSNorms/layer, `q_norm`/`k_norm`/unweighted `v_norm`, `scaling=1.0`,
+#    3x3 spatial average pool * `sqrt(1152)`, FP32 `std_bias`/`std_scale`
+#    standardization) and `Gemma4MultimodalEmbedder` (unweighted RMSNorm +
+#    `embedding_projection [5376, 1152]`) directly over Safetensors shards.
+# 2. Integrates cleanly with the existing 60-layer `Gemma4Model` text backbone
+#    (`models/gemma4.dawn`) without modifying `gemma4.dawn`: prefills spliced
+#    text + visual soft tokens (`boi=255999`, `image=258880`, `eoi=258882`)
+#    with exact Gemma-4 multimodal attention masking (bidirectional within
+#    image soft tokens on sliding layers, causal on global layers), then hands
+#    KV cache pages directly to `Gemma4Model` CUDA Graph Decode.
+# 3. Includes a pure-Dawn PPM (P6/P3) image codec, aspect-ratio-preserving
+#    `Gemma4ImageProcessor` patchifier, and Gemma-4 SentencePiece tokenizer so
+#    real disk images are decoded, encoded, and answered end-to-end by a single
+#    native ELF with zero Python runtime dependency.
+
+use std/bytes
+use std/float.{INFINITY}
+use std/gpu
+use std/gpu.{Gpu, GpuStream, DeviceBuffer, LaunchArg}
+use std/int/i32.{I32}
+use std/io
+use std/map
+use std/math
+use std/narrow.{BF16, F32, f32}
+use json/parser.{parse as parse_json, Reject}
+use json/render
+use json/value.{Json, JObj, JArr, JInt, JNum, JBool, JStr, error_text as json_err_text}
+use llm/kvcache.{free_block_count, used_block_count}
+use llm/scheduler.{
+  SchedulerConfig,
+  StepTokenOutput,
+  new_scheduler,
+  admit,
+  schedule_step,
+  complete_step,
+  has_pending_work,
+  error_text as sched_err_text,
+}
+use tileir/bytecode
+use tileir/dev.{
+  Fixed,
+  Dyn,
+  PadZero,
+  Tile,
+  add_i,
+  assume_div_by,
+  block_id,
+  broadcast,
+  coord,
+  d_return_if,
+  d_range,
+  div,
+  div_i,
+  exp2,
+  f_const,
+  full,
+  gather,
+  ge_i,
+  i_const,
+  idx_add,
+  idx_as_tile,
+  idx_const,
+  idx_of,
+  le_i,
+  load_view,
+  lt_i,
+  max,
+  max_i,
+  min_i,
+  mma,
+  mul_i,
+  partition_view,
+  reduce_max,
+  reduce_sum,
+  rem_i,
+  reshape,
+  scalar,
+  scatter,
+  select,
+  sqrt,
+  store_view,
+  sub_i,
+  tanh,
+  tensor_view_dyn,
+  tile_at,
+  to,
+  transpose,
+}
+use tileir/prog.{TileProg, In, Shared, Scalar, Whole, kernel_builder, with_arg, record_entry}
+use tileops/args.{buf_arg, i32_arg, f32_arg, ceil_div, fe_wrap, unpack_bf16_scalar}
+use tileops/registry.{OpSpec, compile_catalog}
+use runtime/tp.{TpContext, tp_single}
+use runtime/tok.{
+  LmTokenizer,
+  load_lm_tokenizer,
+  encode_lm,
+  lm_stream_decoder,
+  push_lm_token,
+  flush_lm,
+}
+use runtime/weights.{
+  WeightSource,
+  open_weight_source,
+  upload_full_bf16,
+  upload_pair_bf16,
+  upload_col_parallel_concat,
+}
+use runtime/kv.{
+  DEFAULT_PAGE_SIZE,
+  KvCachePool,
+  kv_layer_plane_stride,
+  alloc_paged_kv_pool,
+  free_kv_pool,
+}
+use runtime/state.{
+  BatchState,
+  alloc_batch_state,
+  free_batch_state,
+  build_batch_step_meta,
+  upload_batch_meta,
+  read_out_tokens,
+}
+use runtime/graph.{BucketGraphSet, decode_bucket_sizes, is_eos_token, destroy_graph_set}
+use runtime/runner.{capture_lm_graph_set, execute_batch_step_gpu}
+use models/causal_lm.{
+  parse_model_config,
+  validate_tp,
+  model_meta,
+  op_specs,
+  kv_layouts,
+  load_weights,
+  free_weights,
+  alloc_scratch,
+  free_scratch,
+}
+use models/gemma4.{Gemma4Model, Gemma4Config, Gemma4Weights, Gemma4Scratch, gemma4_31b_config}
+
+# ---- Section 1: Gemma-4 Vision Configuration & Pure-Dawn Image Preprocessor ----
+
+## Validated real-checkpoint `Gemma4VisionModel` + `Gemma4MultimodalEmbedder`
+## hyperparameters parsed from `config.json`.
+pub type Gemma4VisionConfig = {
+  num_hidden_layers: Int,
+  hidden_size: Int,
+  intermediate_size: Int,
+  num_attention_heads: Int,
+  head_dim: Int,
+  patch_size: Int,
+  pooling_kernel_size: Int,
+  position_embedding_size: Int,
+  rms_norm_eps: Float,
+  rope_theta: Float,
+  standardize: Bool,
+  text_hidden_size: Int,
+  max_soft_tokens: Int,
+  boi_token_id: Int,
+  image_token_id: Int,
+  eoi_token_id: Int,
+} derive Show
+
+## Canonical `gemma-4-31B-it` real vision tower + multimodal embedder config.
+pub fn gemma4_31b_vision_config() -> Gemma4VisionConfig = Gemma4VisionConfig {
+  num_hidden_layers = 27,
+  hidden_size = 1152,
+  intermediate_size = 4304,
+  num_attention_heads = 16,
+  head_dim = 72,
+  patch_size = 16,
+  pooling_kernel_size = 3,
+  position_embedding_size = 10240,
+  rms_norm_eps = 1.0e-6,
+  rope_theta = 100.0,
+  standardize = true,
+  text_hidden_size = 5376,
+  max_soft_tokens = 280,
+  boi_token_id = 255999,
+  image_token_id = 258880,
+  eoi_token_id = 258882,
+}
+
+fn j_int_or(m: Map[String, Json], key: String, fallback: Int) -> Int =
+  match map.get(m, key) {
+    Some(JInt(n)) -> n
+    Some(JNum(f)) -> to_int(f)
+    _ -> fallback
+  }
+
+fn j_float_or(m: Map[String, Json], key: String, fallback: Float) -> Float =
+  match map.get(m, key) {
+    Some(JNum(f)) -> f
+    Some(JInt(n)) -> to_float(n)
+    _ -> fallback
+  }
+
+fn j_bool_or(m: Map[String, Json], key: String, fallback: Bool) -> Bool =
+  match map.get(m, key) {
+    Some(JBool(b)) -> b
+    _ -> fallback
+  }
+
+## Parse `vision_config`, `text_config.hidden_size`, and image special token IDs
+## from a Gemma-4 `config.json` document.
+pub fn parse_gemma4_vision_config(raw_json: String) -> Result[Gemma4VisionConfig, String] = {
+  let root = match parse_json(raw_json, duplicates = Reject) {
+    Ok(JObj(m)) -> m
+    Ok(_) -> return Err("config.json root must be an object")
+    Err(e) -> return Err("config.json parse error: " ++ json_err_text(e))
+  }
+  let vc = match map.get(root, "vision_config") {
+    Some(JObj(m)) -> m
+    _ -> return Err("config.json missing vision_config object")
+  }
+  let tc = match map.get(root, "text_config") {
+    Some(JObj(m)) -> m
+    _ -> return Err("config.json missing text_config object")
+  }
+  let rope_theta = match map.get(vc, "rope_parameters") {
+    Some(JObj(rp)) -> j_float_or(rp, "rope_theta", 100.0)
+    _ -> 100.0
+  }
+  let cfg = Gemma4VisionConfig {
+    num_hidden_layers = j_int_or(vc, "num_hidden_layers", 27),
+    hidden_size = j_int_or(vc, "hidden_size", 1152),
+    intermediate_size = j_int_or(vc, "intermediate_size", 4304),
+    num_attention_heads = j_int_or(vc, "num_attention_heads", 16),
+    head_dim = j_int_or(vc, "head_dim", 72),
+    patch_size = j_int_or(vc, "patch_size", 16),
+    pooling_kernel_size = j_int_or(vc, "pooling_kernel_size", 3),
+    position_embedding_size = j_int_or(vc, "position_embedding_size", 10240),
+    rms_norm_eps = j_float_or(vc, "rms_norm_eps", 1.0e-6),
+    rope_theta = rope_theta,
+    standardize = j_bool_or(vc, "standardize", true),
+    text_hidden_size = j_int_or(tc, "hidden_size", 5376),
+    max_soft_tokens = j_int_or(root, "vision_soft_tokens_per_image", j_int_or(vc, "default_output_length", 280)),
+    boi_token_id = j_int_or(root, "boi_token_id", 255999),
+    image_token_id = j_int_or(root, "image_token_id", 258880),
+    eoi_token_id = j_int_or(root, "eoi_token_id", 258882),
+  }
+  validate_gemma4_vision_config(cfg)?
+  Ok(cfg)
+}
+
+## Validate a `Gemma4VisionConfig` fail-closed before recording kernels or loading weights.
+pub fn validate_gemma4_vision_config(cfg: Gemma4VisionConfig) -> Result[Unit, String] = {
+  if cfg.num_hidden_layers <= 0 || cfg.hidden_size <= 0 || cfg.hidden_size % 16 != 0 {
+    return Err("Gemma4VisionConfig invalid layers/hidden_size")
+  }
+  if cfg.num_attention_heads <= 0 || cfg.head_dim <= 0 || cfg.num_attention_heads * cfg.head_dim != cfg.hidden_size {
+    return Err("Gemma4VisionConfig num_attention_heads * head_dim != hidden_size")
+  }
+  if cfg.head_dim % 4 != 0 || cfg.head_dim > 128 {
+    return Err("Gemma4VisionConfig head_dim (${cfg.head_dim}) must be a multiple of 4 in 4..128")
+  }
+  if cfg.intermediate_size <= 0 || cfg.intermediate_size % 16 != 0 {
+    return Err("Gemma4VisionConfig intermediate_size must be a positive multiple of 16")
+  }
+  if cfg.patch_size <= 0 || (cfg.patch_size * cfg.patch_size * 3) % 16 != 0 {
+    return Err("Gemma4VisionConfig patch pixel dim must be divisible by 16")
+  }
+  if cfg.pooling_kernel_size <= 0 || cfg.text_hidden_size <= 0 || cfg.text_hidden_size % 16 != 0 {
+    return Err("Gemma4VisionConfig invalid pooling_kernel_size or text_hidden_size")
+  }
+  Ok(())
+}
+
+## Row-major `height x width x 3` uint8 RGB image buffer.
+pub type G4vRgbImage = {
+  width: Int,
+  height: Int,
+  pixels: Bytes,
+} derive Show
+
+fn ppm_is_ws(b: Int) -> Bool = b == 32 || b == 9 || b == 10 || b == 13
+
+fn ppm_next_token(raw: Bytes, start: Int) -> Option[(String, Int)] = {
+  let n = len(raw)
+  var i = start
+  while i < n {
+    let b = bytes.at(raw, i)
+    if ppm_is_ws(b) {
+      i = i + 1
+    } else if b == 35 {
+      while i < n && bytes.at(raw, i) != 10 {
+        i = i + 1
+      }
+    } else {
+      break
+    }
+  }
+  if i >= n { return None }
+  let tok_s = i
+  while i < n && not ppm_is_ws(bytes.at(raw, i)) && bytes.at(raw, i) != 35 {
+    i = i + 1
+  }
+  match bytes.decode_utf8_checked(bytes.slice(raw, tok_s, i)) {
+    Ok(s) -> Some((s, i))
+    Err(_) -> None
+  }
+}
+
+## Parse a Netpbm PPM image (binary `P6` or ASCII `P3`, maxval 255) into a
+## `G4vRgbImage` fail-closed.
+pub fn parse_ppm_bytes(raw: Bytes) -> Result[G4vRgbImage, String] = {
+  let (magic, p1) = match ppm_next_token(raw, 0) {
+    Some(x) -> x
+    None -> return Err("PPM missing magic header")
+  }
+  if magic != "P6" && magic != "P3" {
+    return Err("unsupported PPM magic '${magic}' (expected P6 or P3)")
+  }
+  let (ws, p2) = match ppm_next_token(raw, p1) {
+    Some(x) -> x
+    None -> return Err("PPM missing width")
+  }
+  let (hs, p3) = match ppm_next_token(raw, p2) {
+    Some(x) -> x
+    None -> return Err("PPM missing height")
+  }
+  let (ms, p4) = match ppm_next_token(raw, p3) {
+    Some(x) -> x
+    None -> return Err("PPM missing maxval")
+  }
+  let w = match parse_int(ws) { Some(v) if v > 0 -> v, _ -> return Err("PPM invalid width '${ws}'") }
+  let h = match parse_int(hs) { Some(v) if v > 0 -> v, _ -> return Err("PPM invalid height '${hs}'") }
+  let mv = match parse_int(ms) { Some(v) if v == 255 -> v, _ -> return Err("PPM requires maxval 255, got '${ms}'") }
+  let _ = mv
+  let expected = w * h * 3
+  if magic == "P6" {
+    if p4 >= len(raw) || not ppm_is_ws(bytes.at(raw, p4)) {
+      return Err("PPM P6 missing single whitespace separator before pixel data")
+    }
+    let data_start = p4 + 1
+    if len(raw) - data_start < expected {
+      return Err("PPM P6 truncated pixel payload: got ${len(raw) - data_start}, expected ${expected}")
+    }
+    Ok(G4vRgbImage { width = w, height = h, pixels = bytes.slice(raw, data_start, data_start + expected) })
+  } else {
+    var out = bytes.buf()
+    var pos = p4
+    var count = 0
+    while count < expected {
+      let (vs, np) = match ppm_next_token(raw, pos) {
+        Some(x) -> x
+        None -> return Err("PPM P3 truncated at value ${count}")
+      }
+      let v = match parse_int(vs) {
+        Some(n) if n >= 0 && n <= 255 -> n
+        _ -> return Err("PPM P3 invalid channel value '${vs}'")
+      }
+      out = bytes.put(out, v)
+      pos = np
+      count = count + 1
+    }
+    Ok(G4vRgbImage { width = w, height = h, pixels = bytes.freeze(out) })
+  }
+}
+
+## Encode a `G4vRgbImage` as a binary Netpbm `P6` PPM byte stream.
+pub fn encode_ppm_p6(img: G4vRgbImage) -> Bytes = {
+  let hdr = bytes.utf8("P6\n${img.width} ${img.height}\n255\n")
+  var b = bytes.buf()
+  b = bytes.put_bytes(b, hdr)
+  b = bytes.put_bytes(b, img.pixels)
+  bytes.freeze(b)
+}
+
+## Load and decode a disk `.ppm` image file in pure Dawn.
+pub fn load_ppm_file(path: String) -> Result[G4vRgbImage, String] !io = {
+  let raw = match io.with_fs_real(() => io.read_bytes(path)) {
+    Ok(b) -> b
+    Err(e) -> return Err("read_bytes(${path}): " ++ e.message)
+  }
+  parse_ppm_bytes(raw)
+}
+
+## Generate crisp, unambiguously recognizable high-contrast synthetic test images
+## (`"red_white_cross"`, `"blue_green_split"`, `"yellow_circle_navy"`) at exact
+## `size x size` resolution (default `768 x 768`, matching Gemma-4's native 1:1
+## aspect-ratio target for `max_soft_tokens = 280`).
+pub fn make_test_vlm_image(kind: String, size: Int = 768) -> Result[G4vRgbImage, String] = {
+  if size <= 0 {
+    return Err("make_test_vlm_image requires positive size")
+  }
+  let half = size / 2
+  let arm_half = size / 10
+  let arm_margin = size / 6
+  let radius = (size * 28) / 100
+  let r2 = radius * radius
+  var buf = bytes.buf()
+  var y = 0
+  while y < size {
+    var x = 0
+    while x < size {
+      let (r, g, b) = if kind == "red_white_cross" {
+        let in_v = x >= half - arm_half && x < half + arm_half && y >= arm_margin && y < size - arm_margin
+        let in_h = y >= half - arm_half && y < half + arm_half && x >= arm_margin && x < size - arm_margin
+        if in_v || in_h { (255, 255, 255) } else { (220, 20, 20) }
+      } else if kind == "blue_green_split" {
+        let border = size / 64
+        if x >= half - border && x < half + border {
+          (0, 0, 0)
+        } else if x < half {
+          (20, 80, 235)
+        } else {
+          (25, 205, 65)
+        }
+      } else if kind == "yellow_circle_navy" {
+        let dx = x - half
+        let dy = y - half
+        if dx * dx + dy * dy <= r2 {
+          (250, 225, 20)
+        } else {
+          (15, 25, 95)
+        }
+      } else {
+        return Err("unknown test VLM image kind '${kind}'")
+      }
+      buf = bytes.put(buf, r)
+      buf = bytes.put(buf, g)
+      buf = bytes.put(buf, b)
+      x = x + 1
+    }
+    y = y + 1
+  }
+  Ok(G4vRgbImage { width = size, height = size, pixels = bytes.freeze(buf) })
+}
+
+## Exact port of `Gemma4ImageProcessor.get_aspect_ratio_preserving_size`:
+## returns `(target_height, target_width)` divisible by `pooling_kernel_size * patch_size`
+## with total patches <= `max_soft_tokens * pooling_kernel_size^2`.
+pub fn gemma4_aspect_ratio_size(
+  height: Int,
+  width: Int,
+  patch_size: Int = 16,
+  max_soft_tokens: Int = 280,
+  pooling_kernel_size: Int = 3
+) -> Result[(Int, Int), String] = {
+  if height <= 0 || width <= 0 || patch_size <= 0 || max_soft_tokens <= 0 || pooling_kernel_size <= 0 {
+    return Err("gemma4_aspect_ratio_size requires positive dimensions")
+  }
+  let max_patches = max_soft_tokens * pooling_kernel_size * pooling_kernel_size
+  let total_px = to_float(height * width)
+  let target_px = to_float(max_patches * patch_size * patch_size)
+  let factor = math.sqrt(target_px / total_px)
+  let ideal_h = factor * to_float(height)
+  let ideal_w = factor * to_float(width)
+  let side_mult = pooling_kernel_size * patch_size
+  var th = to_int(math.floor(ideal_h / to_float(side_mult))) * side_mult
+  var tw = to_int(math.floor(ideal_w / to_float(side_mult))) * side_mult
+  if th == 0 && tw == 0 {
+    return Err("image aspect ratio rounds to 0x0 under side_mult=${side_mult}")
+  }
+  let max_side = (max_patches / (pooling_kernel_size * pooling_kernel_size)) * side_mult
+  if th == 0 {
+    th = side_mult
+    let cand = to_int(math.floor(to_float(width) / to_float(height))) * side_mult
+    tw = if cand < max_side { cand } else { max_side }
+  } else if tw == 0 {
+    tw = side_mult
+    let cand = to_int(math.floor(to_float(height) / to_float(width))) * side_mult
+    th = if cand < max_side { cand } else { max_side }
+  }
+  Ok((th, tw))
+}
+
+fn g4v_clamp(v: Int, lo: Int, hi: Int) -> Int =
+  if v < lo { lo } else if v > hi { hi } else { v }
+
+## Bilinear RGB resize with exact identity fast-path when dimensions already match.
+pub fn g4v_resize_rgb(img: G4vRgbImage, dst_h: Int, dst_w: Int) -> Result[G4vRgbImage, String] = {
+  if dst_h <= 0 || dst_w <= 0 {
+    return Err("g4v_resize_rgb requires positive dimensions")
+  }
+  if img.height == dst_h && img.width == dst_w {
+    return Ok(img)
+  }
+  let sw = img.width
+  let sh = img.height
+  let sx_scale = to_float(sw) / to_float(dst_w)
+  let sy_scale = to_float(sh) / to_float(dst_h)
+  var out = bytes.buf()
+  var dy = 0
+  while dy < dst_h {
+    let sy_raw = (to_float(dy) + 0.5) * sy_scale - 0.5
+    let sy = if sy_raw < 0.0 { 0.0 } else if sy_raw > to_float(sh - 1) { to_float(sh - 1) } else { sy_raw }
+    let y0 = g4v_clamp(to_int(math.floor(sy)), 0, sh - 1)
+    let y1 = g4v_clamp(y0 + 1, 0, sh - 1)
+    let wy = sy - to_float(y0)
+    let wy0 = 1.0 - wy
+    var dx = 0
+    while dx < dst_w {
+      let sx_raw = (to_float(dx) + 0.5) * sx_scale - 0.5
+      let sx = if sx_raw < 0.0 { 0.0 } else if sx_raw > to_float(sw - 1) { to_float(sw - 1) } else { sx_raw }
+      let x0 = g4v_clamp(to_int(math.floor(sx)), 0, sw - 1)
+      let x1 = g4v_clamp(x0 + 1, 0, sw - 1)
+      let wx = sx - to_float(x0)
+      let wx0 = 1.0 - wx
+      let i00 = (y0 * sw + x0) * 3
+      let i01 = (y0 * sw + x1) * 3
+      let i10 = (y1 * sw + x0) * 3
+      let i11 = (y1 * sw + x1) * 3
+      var c = 0
+      while c < 3 {
+        let v =
+          (to_float(bytes.at(img.pixels, i00 + c)) * wx0 + to_float(bytes.at(img.pixels, i01 + c)) * wx) * wy0 +
+          (to_float(bytes.at(img.pixels, i10 + c)) * wx0 + to_float(bytes.at(img.pixels, i11 + c)) * wx) * wy
+        out = bytes.put(out, g4v_clamp(to_int(math.floor(v + 0.5)), 0, 255))
+        c = c + 1
+      }
+      dx = dx + 1
+    }
+    dy = dy + 1
+  }
+  Ok(G4vRgbImage { width = dst_w, height = dst_h, pixels = bytes.freeze(out) })
+}
+
+## Extract `Gemma4ImageProcessor` patches in exact `(py, px, dy, dx, rgb)` order,
+## rescaled to `2.0 * (pixel / 255.0 - 0.5)` and encoded directly into BF16 bytes
+## (`[pH * pW, patch_size * patch_size * 3]`), returning `(pH, pW, patch_bf16_bytes)`.
+pub fn extract_gemma4_patches_bf16(
+  img: G4vRgbImage,
+  patch_size: Int = 16
+) -> Result[(Int, Int, Bytes), String] = {
+  if img.height % patch_size != 0 || img.width % patch_size != 0 {
+    return Err("image ${img.width}x${img.height} not divisible by patch_size=${patch_size}")
+  }
+  let p_h = img.height / patch_size
+  let p_w = img.width / patch_size
+  # Precompute 256-entry lookup table for exact BF16 encoding of `2 * (u8 / 255.0 - 0.5)`.
+  var lut_vals: List[Float] = []
+  var u = 0
+  while u < 256 {
+    lut_vals = lut_vals ++ [2.0 * (to_float(u) / 255.0 - 0.5)]
+    u = u + 1
+  }
+  let lut_bf16 = gpu.encode_floats("bf16", lut_vals)
+  var out = bytes.buf()
+  var py = 0
+  while py < p_h {
+    var px = 0
+    while px < p_w {
+      var dy = 0
+      while dy < patch_size {
+        let row_base = ((py * patch_size + dy) * img.width + px * patch_size) * 3
+        var dx = 0
+        while dx < patch_size * 3 {
+          let pv = bytes.at(img.pixels, row_base + dx)
+          let lo = bytes.at(lut_bf16, pv * 2)
+          let hi = bytes.at(lut_bf16, pv * 2 + 1)
+          out = bytes.put(out, lo)
+          out = bytes.put(out, hi)
+          dx = dx + 1
+        }
+        dy = dy + 1
+      }
+      px = px + 1
+    }
+    py = py + 1
+  }
+  Ok((p_h, p_w, bytes.freeze(out)))
+}
+
+## Precompute exact Gemma-4 Vision 2D axial RoPE `(cos, sin)` F32 table of shape
+## `[max_axis, 2, quarter]` (packed as `[max_axis, 2 * quarter]` where `quarter = head_dim / 4`,
+## `inv_freq[k] = 1 / theta^(2*k / (head_dim/2))`).
+pub fn pack_gemma4_vision_rope2d(head_dim: Int, theta: Float, max_axis: Int) -> Bytes = {
+  let spatial_dim = head_dim / 2
+  let quarter = head_dim / 4
+  var inv_freq: List[Float] = []
+  var k = 0
+  while k < quarter {
+    let exp_v = to_float(2 * k) / to_float(spatial_dim)
+    inv_freq = inv_freq ++ [1.0 / math.pow(theta, exp_v)]
+    k = k + 1
+  }
+  var vals: List[Float] = []
+  var pos = 0
+  while pos < max_axis {
+    let pf = to_float(pos)
+    var j = 0
+    while j < quarter {
+      vals = vals ++ [math.cos(pf * inv_freq[j])]
+      j = j + 1
+    }
+    j = 0
+    while j < quarter {
+      vals = vals ++ [math.sin(pf * inv_freq[j])]
+      j = j + 1
+    }
+    pos = pos + 1
+  }
+  gpu.encode_floats("f32", vals)
+}
+
+# ---- Section 2: Route B Entry[P] Tile IR Kernels for Gemma-4 Vision & VLM ----
+
+fn emit_g4v_linear(name: String) -> TileProg = {
+  let bm = 64
+  let bn = 64
+  let bk = 32
+  let (prog, _e) = with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "w", In(BF16, Whole), (_kb2, w) =>
+          with_arg(_kb2, "y", Shared(BF16), (_kb3, y) =>
+              with_arg(_kb3, "m_sc", Scalar(I32), (_kb4, m_sc) =>
+                  with_arg(_kb4, "n_sc", Scalar(I32), (_kb5, n_sc) =>
+                      with_arg(_kb5, "k_sc", Scalar(I32), (_kb6, k_sc) =>
+                          record_entry(_kb6, () => {
+                            let z = idx_const(0)
+                            let m_idx = idx_of(scalar(m_sc))
+                            let n_t = assume_div_by(scalar(n_sc), 16)
+                            let k_t = assume_div_by(scalar(k_sc), 16)
+                            let n_idx = idx_of(n_t)
+                            let k_idx = idx_of(k_t)
+                            let k_tiles = idx_of(div_i(add_i(k_t, i_const(bk - 1)), i_const(bk)))
+
+                            let tv_x = tensor_view_dyn(x, z, [Dyn(m_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                            let pv_x = partition_view(tv_x, [bm, bk], [0, 1], PadZero)
+                            let tv_w = tensor_view_dyn(w, z, [Dyn(n_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                            let pv_w = partition_view(tv_w, [bn, bk], [0, 1], PadZero)
+
+                            let bn_id = block_id(0)
+                            let bm_id = block_id(1)
+                            var acc: Tile[F32] = full([bm, bn], f32(0.0))
+                            for k in d_range(z, k_tiles) {
+                              let a = load_view(pv_x, [bm_id, k])
+                              let b = load_view(pv_w, [bn_id, k])
+                              acc = mma(a, transpose(b), acc)
+                            }
+                            let tv_y = tensor_view_dyn(y, z, [Dyn(m_idx), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)])
+                            let pv_y = partition_view(tv_y, [bm, bn], [0, 1], PadZero)
+                            store_view(pv_y, [bm_id, bn_id], acc.to(BF16))
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn emit_g4v_add_pos2d(name: String, hidden: Int) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "pos_table", In(BF16, Whole), (_kb2, pos_table) =>
+          with_arg(_kb2, "out", Shared(BF16), (_kb3, out) =>
+              with_arg(_kb3, "pw_sc", Scalar(I32), (_kb4, pw_sc) =>
+                  with_arg(_kb4, "pos_size_sc", Scalar(I32), (_kb5, pos_size_sc) =>
+                      record_entry(_kb5, () => {
+                        let tok_t = idx_as_tile(block_id(0))
+                        let col = coord(tile_at(block_id(1), 128), [128], 0, 1)
+                        let pw = scalar(pw_sc)
+                        let pos_sz = scalar(pos_size_sc)
+                        let px = rem_i(tok_t, pw)
+                        let py = div_i(tok_t, pw)
+
+                        let x_idx = add_i(broadcast(mul_i(tok_t, i_const(hidden)), [128]), col)
+                        let px_idx = add_i(broadcast(mul_i(px, i_const(hidden)), [128]), col)
+                        let py_idx = add_i(broadcast(mul_i(add_i(pos_sz, py), i_const(hidden)), [128]), col)
+
+                        let xv = gather(x, x_idx).to(F32)
+                        let pos_sum = (gather(pos_table, px_idx).to(F32) + gather(pos_table, py_idx).to(F32))
+                          .to(BF16)
+                          .to(F32)
+                        scatter(out, x_idx, (xv + pos_sum).to(BF16))
+                      })
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn emit_g4v_rmsnorm(name: String, hidden: Int) -> TileProg = {
+  let n_chunks = hidden / 128
+  let (prog, _e) = with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "gamma", In(BF16, Whole), (_kb2, gamma) =>
+          with_arg(_kb2, "out", Shared(BF16), (_kb3, out) =>
+              with_arg(_kb3, "eps_sc", Scalar(F32), (_kb4, eps_sc) =>
+                  record_entry(_kb4, () => {
+                    let z = idx_const(0)
+                    let row = block_id(0)
+                    let row_base = broadcast(mul_i(idx_as_tile(row), i_const(hidden)), [128])
+                    var sq: Tile[F32] = f_const(F32, f32(0.0))
+                    for c in d_range(z, idx_const(n_chunks)) {
+                      let kc = coord(tile_at(c, 128), [128], 0, 1)
+                      let h = gather(x, add_i(row_base, kc)).to(F32)
+                      sq = sq + reduce_sum(h * h, dim = 0)
+                    }
+                    let inv = div(f_const(F32, f32(1.0)), sqrt(sq / f_const(F32, f32(to_float(hidden))) + scalar(eps_sc)))
+                    for c in d_range(z, idx_const(n_chunks)) {
+                      let kc = coord(tile_at(c, 128), [128], 0, 1)
+                      let idx = add_i(row_base, kc)
+                      let h = gather(x, idx).to(F32)
+                      let g = gather(gamma, kc).to(F32)
+                      scatter(out, idx, (h * inv * g).to(BF16))
+                    }
+                  })
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn emit_g4v_post_norm_res(name: String, hidden: Int) -> TileProg = {
+  let n_chunks = hidden / 128
+  let (prog, _e) = with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "res", In(BF16, Whole), (_kb2, res) =>
+          with_arg(_kb2, "gamma", In(BF16, Whole), (_kb3, gamma) =>
+              with_arg(_kb3, "out", Shared(BF16), (_kb4, out) =>
+                  with_arg(_kb4, "eps_sc", Scalar(F32), (_kb5, eps_sc) =>
+                      record_entry(_kb5, () => {
+                        let z = idx_const(0)
+                        let row = block_id(0)
+                        let row_base = broadcast(mul_i(idx_as_tile(row), i_const(hidden)), [128])
+                        var sq: Tile[F32] = f_const(F32, f32(0.0))
+                        for c in d_range(z, idx_const(n_chunks)) {
+                          let kc = coord(tile_at(c, 128), [128], 0, 1)
+                          let h = gather(x, add_i(row_base, kc)).to(F32)
+                          sq = sq + reduce_sum(h * h, dim = 0)
+                        }
+                        let inv = div(f_const(F32, f32(1.0)), sqrt(sq / f_const(F32, f32(to_float(hidden))) + scalar(eps_sc)))
+                        for c in d_range(z, idx_const(n_chunks)) {
+                          let kc = coord(tile_at(c, 128), [128], 0, 1)
+                          let idx = add_i(row_base, kc)
+                          let h = gather(x, idx).to(F32)
+                          let g = gather(gamma, kc).to(F32)
+                          let r = gather(res, idx).to(F32)
+                          let h_norm = (h * inv * g).to(BF16).to(F32)
+                          scatter(out, idx, (r + h_norm).to(BF16))
+                        }
+                      })
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn emit_g4v_geglu(name: String) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder(name), "gate_up", In(BF16, Whole), (_kb1, gate_up) =>
+      with_arg(_kb1, "out", Shared(BF16), (_kb2, out) =>
+          with_arg(_kb2, "seq_sc", Scalar(I32), (_kb3, seq_sc) =>
+              with_arg(_kb3, "ff_sc", Scalar(I32), (_kb4, ff_sc) =>
+                  record_entry(_kb4, () => {
+                    let z = idx_const(0)
+                    let seq_idx = idx_of(scalar(seq_sc))
+                    let ff_idx = idx_of(assume_div_by(scalar(ff_sc), 16))
+                    let two_ff = idx_add(ff_idx, ff_idx)
+                    let col_blk = block_id(0)
+                    let row = block_id(1)
+
+                    let tv_g = tensor_view_dyn(gate_up, z, [Dyn(seq_idx), Dyn(ff_idx)], [Dyn(two_ff), Fixed(1)])
+                    let pv_g = partition_view(tv_g, [1, 128], [0, 1], PadZero)
+                    let tv_u = tensor_view_dyn(gate_up, ff_idx, [Dyn(seq_idx), Dyn(ff_idx)], [Dyn(two_ff), Fixed(1)])
+                    let pv_u = partition_view(tv_u, [1, 128], [0, 1], PadZero)
+                    let g = load_view(pv_g, [row, col_blk]).to(F32)
+                    let u = load_view(pv_u, [row, col_blk]).to(F32)
+                    let inner = f_const(F32, f32(0.7978845608028654)) * (g + f_const(F32, f32(0.044715)) * g * g * g)
+                    let gelu = (f_const(F32, f32(0.5)) * g * (f_const(F32, f32(1.0)) + tanh(inner)))
+                      .to(BF16)
+                      .to(F32)
+                    let tv_o = tensor_view_dyn(out, z, [Dyn(seq_idx), Dyn(ff_idx)], [Dyn(ff_idx), Fixed(1)])
+                    let pv_o = partition_view(tv_o, [1, 128], [0, 1], PadZero)
+                    store_view(pv_o, [row, col_blk], (gelu * u).to(BF16))
+                  })
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Single-pass Q/K scaled RMSNorm + 2D Axial RoPE + V unweighted RMSNorm + pad 72 -> 128.
+# Grid: gx = N, gy = num_heads. Zero overlapping scatters.
+fn emit_g4v_qkv_norm_rope2d(name: String, num_heads: Int, head_dim: Int) -> TileProg = {
+  let d_total = num_heads * head_dim
+  let d_qkv = 3 * d_total
+  let half = head_dim / 2
+  let qtr = head_dim / 4
+  let (prog, _e) = with_arg(kernel_builder(name), "qkv", In(BF16, Whole), (_kb1, qkv) =>
+      with_arg(_kb1, "qk_norm", In(BF16, Whole), (_kb2, qk_norm) =>
+          with_arg(_kb2, "rope2d", In(F32, Whole), (_kb3, rope2d) =>
+              with_arg(_kb3, "q_out", Shared(BF16), (_kb4, q_out) =>
+                  with_arg(_kb4, "k_out", Shared(BF16), (_kb5, k_out) =>
+                      with_arg(_kb5, "v_out", Shared(BF16), (_kb6, v_out) =>
+                          with_arg(_kb6, "n_sc", Scalar(I32), (_kb7, n_sc) =>
+                              with_arg(_kb7, "pw_sc", Scalar(I32), (_kb8, pw_sc) =>
+                                  with_arg(_kb8, "eps_sc", Scalar(F32), (_kb9, eps_sc) =>
+                                      record_entry(_kb9, () => {
+                                        let z = idx_const(0)
+                                        let tok_t = idx_as_tile(block_id(0))
+                                        let h_t = idx_as_tile(block_id(1))
+                                        let n_t = scalar(n_sc)
+                                        let pw = scalar(pw_sc)
+                                        let eps = scalar(eps_sc)
+                                        let px = rem_i(tok_t, pw)
+                                        let py = div_i(tok_t, pw)
+
+                                        let c = coord(z, [128], 0, 1)
+                                        let valid = lt_i(c, i_const(head_dim))
+                                        let safe_c = select(valid, c, broadcast(i_const(0), [128]))
+                                        let false_v = broadcast(lt_i(i_const(1), i_const(0)), [128])
+                                        let is_q0 = lt_i(c, i_const(qtr))
+                                        let is_q1 = select(ge_i(c, i_const(qtr)), lt_i(c, i_const(half)), false_v)
+                                        let is_q2 = select(ge_i(c, i_const(half)), lt_i(c, i_const(half + qtr)), false_v)
+                                        let is_q3 = select(ge_i(c, i_const(half + qtr)), valid, false_v)
+                                        let is_first_half = select(is_q0, broadcast(lt_i(i_const(0), i_const(1)), [128]), is_q2)
+
+                                        let p_raw = select(
+                                          is_first_half,
+                                          add_i(c, i_const(qtr)),
+                                          sub_i(c, i_const(qtr))
+                                        )
+                                        let p_idx = select(valid, p_raw, broadcast(i_const(0), [128]))
+                                        let sgn = select(is_first_half, full([128], f32(-1.0)), full([128], f32(1.0)))
+
+                                        let axis_pos = select(lt_i(c, i_const(half)), broadcast(px, [128]), broadcast(py, [128]))
+                                        let fk_1 = select(is_q1, sub_i(c, i_const(qtr)), c)
+                                        let fk_2 = select(is_q2, sub_i(c, i_const(half)), fk_1)
+                                        let fk_3 = select(is_q3, sub_i(c, i_const(half + qtr)), fk_2)
+                                        let freq_k = select(valid, fk_3, broadcast(i_const(0), [128]))
+
+                                        let r_base = mul_i(axis_pos, i_const(half))
+                                        let cos_v = gather(rope2d, add_i(r_base, freq_k))
+                                        let sin_v = gather(rope2d, add_i(add_i(r_base, i_const(qtr)), freq_k))
+
+                                        let row_qkv = mul_i(tok_t, i_const(d_qkv))
+                                        let h_off = mul_i(h_t, i_const(head_dim))
+                                        let q_base = broadcast(add_i(row_qkv, h_off), [128])
+                                        let k_base = broadcast(add_i(add_i(row_qkv, i_const(d_total)), h_off), [128])
+                                        let v_base = broadcast(add_i(add_i(row_qkv, i_const(2 * d_total)), h_off), [128])
+                                        let out_base = broadcast(mul_i(add_i(mul_i(h_t, n_t), tok_t), i_const(128)), [128])
+                                        let out_idx = add_i(out_base, c)
+
+                                        # Q: scaled RMSNorm + 2D RoPE
+                                        let q_raw = select(valid, gather(qkv, add_i(q_base, safe_c)).to(F32), full([128], f32(0.0)))
+                                        let q_inv = div(f_const(F32, f32(1.0)), sqrt(reduce_sum(q_raw * q_raw, dim = 0) / f_const(F32, f32(to_float(head_dim))) + eps))
+                                        let qg_s = select(valid, gather(qk_norm, safe_c).to(F32), full([128], f32(0.0)))
+                                        let q_s = (q_raw * q_inv * qg_s).to(BF16).to(F32)
+                                        let q_praw = select(valid, gather(qkv, add_i(q_base, p_idx)).to(F32), full([128], f32(0.0)))
+                                        let qg_p = select(valid, gather(qk_norm, p_idx).to(F32), full([128], f32(0.0)))
+                                        let q_p = (q_praw * q_inv * qg_p).to(BF16).to(F32)
+                                        let q_rot = select(valid, q_s * cos_v + sgn * q_p * sin_v, full([128], f32(0.0)))
+                                          .to(BF16)
+                                        scatter(q_out, out_idx, q_rot)
+
+                                        # K: scaled RMSNorm + 2D RoPE
+                                        let k_raw = select(valid, gather(qkv, add_i(k_base, safe_c)).to(F32), full([128], f32(0.0)))
+                                        let k_inv = div(f_const(F32, f32(1.0)), sqrt(reduce_sum(k_raw * k_raw, dim = 0) / f_const(F32, f32(to_float(head_dim))) + eps))
+                                        let kg_s = select(valid, gather(qk_norm, add_i(safe_c, i_const(head_dim))).to(F32), full([128], f32(0.0)))
+                                        let k_s = (k_raw * k_inv * kg_s).to(BF16).to(F32)
+                                        let k_praw = select(valid, gather(qkv, add_i(k_base, p_idx)).to(F32), full([128], f32(0.0)))
+                                        let kg_p = select(valid, gather(qk_norm, add_i(p_idx, i_const(head_dim))).to(F32), full([128], f32(0.0)))
+                                        let k_p = (k_praw * k_inv * kg_p).to(BF16).to(F32)
+                                        let k_rot = select(valid, k_s * cos_v + sgn * k_p * sin_v, full([128], f32(0.0)))
+                                          .to(BF16)
+                                        scatter(k_out, out_idx, k_rot)
+
+                                        # V: unweighted RMSNorm (with_scale = False), zero-padded 72 -> 128
+                                        let v_raw = select(valid, gather(qkv, add_i(v_base, safe_c)).to(F32), full([128], f32(0.0)))
+                                        let v_inv = div(f_const(F32, f32(1.0)), sqrt(reduce_sum(v_raw * v_raw, dim = 0) / f_const(F32, f32(to_float(head_dim))) + eps))
+                                        let v_norm = select(valid, v_raw * v_inv, full([128], f32(0.0)))
+                                          .to(BF16)
+                                        scatter(v_out, out_idx, v_norm)
+                                      })
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Bidirectional Tensor Core MMA FlashAttention for Vision Tower (`scaling = 1.0`, padded D = 128 -> head_dim).
+# Grid: gx = ceil_div(N, 32), gy = num_heads.
+fn emit_g4v_bidir_attn(name: String, num_heads: Int, head_dim: Int) -> TileProg = {
+  let bq = 32
+  let bk = 32
+  let d_pad = 128
+  let d_total = num_heads * head_dim
+  let log2_e = 1.4426950408889634
+  let (prog, _e) = with_arg(kernel_builder(name), "q", In(BF16, Whole), (_kb1, q) =>
+      with_arg(_kb1, "k", In(BF16, Whole), (_kb2, k) =>
+          with_arg(_kb2, "v", In(BF16, Whole), (_kb3, v) =>
+              with_arg(_kb3, "o", Shared(BF16), (_kb4, o) =>
+                  with_arg(_kb4, "n_sc", Scalar(I32), (_kb5, n_sc) =>
+                      record_entry(_kb5, () => {
+                        let z = idx_const(0)
+                        let q_blk = block_id(0)
+                        let h = block_id(1)
+                        let n_t = scalar(n_sc)
+                        let n_idx = idx_of(n_t)
+                        let h_base = idx_of(mul_i(idx_as_tile(h), mul_i(n_t, i_const(d_pad))))
+
+                        let tv_q = tensor_view_dyn(q, h_base, [Dyn(n_idx), Fixed(d_pad)], [Fixed(d_pad), Fixed(1)])
+                        let pv_q = partition_view(tv_q, [bq, d_pad], [0, 1], PadZero)
+                        let tq = load_view(pv_q, [q_blk, z])
+
+                        let tv_k = tensor_view_dyn(k, h_base, [Dyn(n_idx), Fixed(d_pad)], [Fixed(d_pad), Fixed(1)])
+                        let pv_k = partition_view(tv_k, [bk, d_pad], [0, 1], PadZero)
+                        let tv_v = tensor_view_dyn(v, h_base, [Dyn(n_idx), Fixed(d_pad)], [Fixed(d_pad), Fixed(1)])
+                        let pv_v = partition_view(tv_v, [bk, d_pad], [0, 1], PadZero)
+
+                        let n_blks = idx_of(div_i(add_i(n_t, i_const(bk - 1)), i_const(bk)))
+                        let log2_sc = f_const(F32, f32(log2_e))
+                        var m: Tile[F32] = full([bq, 1], f32(-INFINITY))
+                        var l: Tile[F32] = full([bq, 1], f32(0.0))
+                        var acc: Tile[F32] = full([bq, d_pad], f32(0.0))
+                        for j in d_range(z, n_blks) {
+                          let kt = load_view(pv_k, [j, z])
+                          let raw: Tile[F32] = mma(tq, transpose(kt), 0.0)
+                          let scores = raw * log2_sc
+                          let k_col = coord(tile_at(j, bk), [bq, bk], 1, 1)
+                          let masked = select(lt_i(k_col, n_t), scores, full([bq, bk], f32(-INFINITY)))
+                          let m_new = max(m, reduce_max(masked, keepdims = true))
+                          let p = exp2(masked - m_new, ftz = true)
+                          let alpha = exp2(m - m_new, ftz = true)
+                          l = l * alpha + reduce_sum(p, keepdims = true)
+                          let vt = load_view(pv_v, [j, z])
+                          acc = mma(p.to(BF16), vt, acc * alpha)
+                          m = m_new
+                        }
+                        let out_tile = div(acc, l).to(BF16)
+                        let tv_o = tensor_view_dyn(o, tile_at(h, head_dim), [Dyn(n_idx), Fixed(head_dim)], [Fixed(d_total), Fixed(1)])
+                        let pv_o = partition_view(tv_o, [bq, d_pad], [0, 1], PadZero)
+                        store_view(pv_o, [q_blk, z], out_tile)
+                      })
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Fused 3x3 Spatial Average Pool -> * sqrt(hidden) -> FP32 (h - std_bias) * std_scale ->
+# BF16 -> Gemma4MultimodalEmbedder unweighted RMSNorm.
+# Grid: gx = (pH / pool_k) * (pW / pool_k).
+fn emit_g4v_pool_std_norm(name: String, hidden: Int, pool_k: Int, standardize: Bool) -> TileProg = {
+  let n_chunks = hidden / 128
+  let inv_area_root = math.sqrt(to_float(hidden)) / to_float(pool_k * pool_k)
+  let (prog, _e) = with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "std_bias", In(BF16, Whole), (_kb2, std_bias) =>
+          with_arg(_kb2, "std_scale", In(BF16, Whole), (_kb3, std_scale) =>
+              with_arg(_kb3, "out", Shared(BF16), (_kb4, out) =>
+                  with_arg(_kb4, "pw_sc", Scalar(I32), (_kb5, pw_sc) =>
+                      with_arg(_kb5, "eps_sc", Scalar(F32), (_kb6, eps_sc) =>
+                          record_entry(_kb6, () => {
+                            let z = idx_const(0)
+                            let oid = idx_as_tile(block_id(0))
+                            let pw = scalar(pw_sc)
+                            let ow = div_i(pw, i_const(pool_k))
+                            let ox = rem_i(oid, ow)
+                            let oy = div_i(oid, ow)
+                            let py0 = mul_i(oy, i_const(pool_k))
+                            let px0 = mul_i(ox, i_const(pool_k))
+                            let scale_k = f_const(F32, f32(inv_area_root))
+                            let out_row = broadcast(mul_i(oid, i_const(hidden)), [128])
+
+                            var sq: Tile[F32] = f_const(F32, f32(0.0))
+                            for c in d_range(z, idx_const(n_chunks)) {
+                              let kc = coord(tile_at(c, 128), [128], 0, 1)
+                              var acc: Tile[F32] = full([128], f32(0.0))
+                              for dy in d_range(z, idx_const(pool_k)) {
+                                let py = add_i(py0, idx_as_tile(dy))
+                                let row_y = mul_i(py, pw)
+                                for dx in d_range(z, idx_const(pool_k)) {
+                                  let p_idx = add_i(row_y, add_i(px0, idx_as_tile(dx)))
+                                  let p_base = broadcast(mul_i(p_idx, i_const(hidden)), [128])
+                                  acc = acc + gather(x, add_i(p_base, kc)).to(F32)
+                                }
+                              }
+                              let pooled = acc * scale_k
+                              let h_bf16 = if standardize {
+                                let sb = gather(std_bias, kc).to(F32)
+                                let ss = gather(std_scale, kc).to(F32)
+                                ((pooled - sb) * ss).to(BF16)
+                              } else {
+                                pooled.to(BF16)
+                              }
+                              let hf = h_bf16.to(F32)
+                              sq = sq + reduce_sum(hf * hf, dim = 0)
+                            }
+                            let inv = div(f_const(F32, f32(1.0)), sqrt(sq / f_const(F32, f32(to_float(hidden))) + scalar(eps_sc)))
+                            for c in d_range(z, idx_const(n_chunks)) {
+                              let kc = coord(tile_at(c, 128), [128], 0, 1)
+                              var acc: Tile[F32] = full([128], f32(0.0))
+                              for dy in d_range(z, idx_const(pool_k)) {
+                                let py = add_i(py0, idx_as_tile(dy))
+                                let row_y = mul_i(py, pw)
+                                for dx in d_range(z, idx_const(pool_k)) {
+                                  let p_idx = add_i(row_y, add_i(px0, idx_as_tile(dx)))
+                                  let p_base = broadcast(mul_i(p_idx, i_const(hidden)), [128])
+                                  acc = acc + gather(x, add_i(p_base, kc)).to(F32)
+                                }
+                              }
+                              let pooled = acc * scale_k
+                              let h_bf16 = if standardize {
+                                let sb = gather(std_bias, kc).to(F32)
+                                let ss = gather(std_scale, kc).to(F32)
+                                ((pooled - sb) * ss).to(BF16)
+                              } else {
+                                pooled.to(BF16)
+                              }
+                              scatter(out, add_i(out_row, kc), (h_bf16.to(F32) * inv).to(BF16))
+                            }
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Overwrite `h0[img_start .. img_start + n_vis, 0 .. text_hidden)` with projected visual soft tokens.
+# Grid: gx = n_vis, gy = text_hidden / 128.
+fn emit_g4v_splice_lm_embeds(name: String, text_hidden: Int) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder(name), "vis_embeds", In(BF16, Whole), (_kb1, vis_embeds) =>
+      with_arg(_kb1, "h0", Shared(BF16), (_kb2, h0) =>
+          with_arg(_kb2, "img_start_sc", Scalar(I32), (_kb3, img_start_sc) =>
+              record_entry(_kb3, () => {
+                let v_row = idx_as_tile(block_id(0))
+                let dst_row = add_i(scalar(img_start_sc), v_row)
+                let col = coord(tile_at(block_id(1), 128), [128], 0, 1)
+                let src_idx = add_i(broadcast(mul_i(v_row, i_const(text_hidden)), [128]), col)
+                let dst_idx = add_i(broadcast(mul_i(dst_row, i_const(text_hidden)), [128]), col)
+                scatter(h0, dst_idx, gather(vis_embeds, src_idx))
+              })
+          )
+      )
+  )
+  prog
+}
+
+# Gemma-4 Multimodal Sliding-Window Prefill GQA Attention (`D = 256`, `scale = 1.0`):
+# exact `AND(sliding_window, OR(causal, both_in_[img_start, img_end)))` matching
+# `text_config.use_bidirectional_attention = "vision"` in `modeling_gemma4.py`.
+# Grid: gx = max_q_len, gy = num_seqs * hq.
+fn emit_g4v_lm_sliding_vlm_attn(
+  name: String,
+  hq: Int,
+  hkv: Int,
+  page_size: Int,
+  window: Int
+) -> TileProg = {
+  let d = 256
+  let bk = 16
+  let sub_per_page = page_size / bk
+  let group = hq / hkv
+  let q_dim = hq * d
+  let log2_e = 1.4426950408889634
+  let (prog, _e) = with_arg(kernel_builder(name), "q", In(BF16, Whole), (_kb1, q) =>
+      with_arg(_kb1, "kv_pool", In(BF16, Whole), (_kb2, kv_pool) =>
+          with_arg(_kb2, "block_tables", In(I32, Whole), (_kb3, block_tables) =>
+              with_arg(_kb3, "query_start_loc", In(I32, Whole), (_kb4, query_start_loc) =>
+                  with_arg(_kb4, "context_lens", In(I32, Whole), (_kb5, context_lens) =>
+                      with_arg(_kb5, "o", Shared(BF16), (_kb6, o) =>
+                          with_arg(_kb6, "max_blocks_sc", Scalar(I32), (_kb7, max_blocks_sc) =>
+                              with_arg(_kb7, "plane_stride_sc", Scalar(I32), (_kb8, plane_stride_sc) =>
+                                  with_arg(_kb8, "img_start_sc", Scalar(I32), (_kb9, img_start_sc) =>
+                                      with_arg(_kb9, "img_end_sc", Scalar(I32), (_kb10, img_end_sc) =>
+                                          record_entry(_kb10, () => {
+                                            let z = idx_const(0)
+                                            let tok_t = idx_as_tile(block_id(0))
+                                            let sh = idx_as_tile(block_id(1))
+                                            let seq_id = div_i(sh, i_const(hq))
+                                            let qh_t = rem_i(sh, i_const(hq))
+                                            let kvh_t = div_i(qh_t, i_const(group))
+
+                                            let q_start = reshape(gather(query_start_loc, coord(idx_of(seq_id), [1], 0, 1)), [])
+                                            let q_end = reshape(gather(query_start_loc, coord(idx_of(add_i(seq_id, i_const(1))), [1], 0, 1)), [])
+                                            let q_len = sub_i(q_end, q_start)
+                                            d_return_if(ge_i(tok_t, q_len))
+                                            let kv_t = reshape(gather(context_lens, coord(idx_of(seq_id), [1], 0, 1)), [])
+                                            d_return_if(le_i(kv_t, i_const(0)))
+
+                                            let q_pos = add_i(sub_i(kv_t, q_len), tok_t)
+                                            let img_start = scalar(img_start_sc)
+                                            let img_end = scalar(img_end_sc)
+                                            let false_sc = lt_i(i_const(1), i_const(0))
+                                            let true_sc = lt_i(i_const(0), i_const(1))
+                                            let q_in_img_sc = select(ge_i(q_pos, img_start), lt_i(q_pos, img_end), false_sc)
+                                            let causal_end = add_i(q_pos, i_const(1))
+                                            let raw_end = select(q_in_img_sc, max_i(causal_end, img_end), causal_end)
+                                            let k_start = max_i(i_const(0), sub_i(q_pos, i_const(window - 1)))
+                                            let k_end = min_i(raw_end, kv_t)
+                                            let j_start = idx_of(div_i(k_start, i_const(bk)))
+                                            let j_end = idx_of(div_i(add_i(k_end, i_const(bk - 1)), i_const(bk)))
+
+                                            let q_row = add_i(q_start, tok_t)
+                                            let q_base = idx_of(add_i(mul_i(q_row, i_const(q_dim)), mul_i(qh_t, i_const(d))))
+                                            let q_vec = gather(q, coord(q_base, [d], 0, 1))
+                                              .to(F32) * f_const(F32, f32(log2_e))
+                                            let q_b = broadcast(reshape(q_vec, [1, d]), [bk, d])
+
+                                            let bt_row_base = mul_i(seq_id, scalar(max_blocks_sc))
+                                            let plane_stride = scalar(plane_stride_sc)
+                                            let d_col = coord(z, [bk, d], 1, 1)
+                                            let local_k = coord(z, [bk, d], 0, d)
+                                            let ks_b = broadcast(k_start, [bk])
+                                            let ke_b = broadcast(k_end, [bk])
+                                            let q_pos_b = broadcast(q_pos, [bk])
+                                            let is_b = broadcast(img_start, [bk])
+                                            let ie_b = broadcast(img_end, [bk])
+                                            let q_in_img_b = broadcast(q_in_img_sc, [bk])
+                                            let false_b = broadcast(false_sc, [bk])
+                                            let true_b = broadcast(true_sc, [bk])
+
+                                            var m: Tile[F32] = f_const(F32, f32(-INFINITY))
+                                            var l: Tile[F32] = f_const(F32, f32(0.0))
+                                            var acc: Tile[F32] = full([d], f32(0.0))
+                                            for j in d_range(j_start, j_end) {
+                                              let j_t = idx_as_tile(j)
+                                              let logical_page = if sub_per_page == 1 { j_t } else { div_i(j_t, i_const(sub_per_page)) }
+                                              let sub_blk = if sub_per_page == 1 { i_const(0) } else { rem_i(j_t, i_const(sub_per_page)) }
+                                              let phys_page = reshape(gather(block_tables, coord(idx_of(add_i(bt_row_base, logical_page)), [1], 0, 1)), [])
+                                              let k_slice = add_i(mul_i(phys_page, i_const(hkv)), kvh_t)
+                                              let k_base_t = mul_i(add_i(mul_i(k_slice, i_const(page_size)), mul_i(sub_blk, i_const(bk))), i_const(d))
+                                              let v_base_t = add_i(plane_stride, k_base_t)
+                                              let k_off = add_i(add_i(broadcast(k_base_t, [bk, d]), local_k), d_col)
+                                              let v_off = add_i(add_i(broadcast(v_base_t, [bk, d]), local_k), d_col)
+
+                                              let k_col = coord(tile_at(j, bk), [bk], 0, 1)
+                                              let in_win = select(ge_i(k_col, ks_b), lt_i(k_col, ke_b), false_b)
+                                              let k_in_img = select(ge_i(k_col, is_b), lt_i(k_col, ie_b), false_b)
+                                              let both_img = select(q_in_img_b, k_in_img, false_b)
+                                              let allow_qk = select(le_i(k_col, q_pos_b), true_b, both_img)
+                                              let valid = select(in_win, allow_qk, false_b)
+
+                                              let kt = gather(kv_pool, k_off).to(F32)
+                                              let scores = reduce_sum(q_b * kt, dim = 1)
+                                              let masked = select(valid, scores, full([bk], f32(-INFINITY)))
+                                              let m_new = max(m, reduce_max(masked, dim = 0))
+                                              let p = exp2(masked - m_new, ftz = true)
+                                              let alpha = exp2(m - m_new, ftz = true)
+                                              l = l * alpha + reduce_sum(p, dim = 0)
+                                              let vt = gather(kv_pool, v_off).to(F32)
+                                              let pw = broadcast(reshape(p, [bk, 1]), [bk, d])
+                                              acc = acc * alpha + reduce_sum(pw * vt, dim = 0)
+                                              m = m_new
+                                            }
+                                            scatter(o, coord(q_base, [d], 0, 1), div(acc, l).to(BF16))
+                                          })
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+## Build the complete Route B `OpSpec` list for Gemma-4 Vision + Multimodal
+## Embedder + VLM Sliding Bidirectional Attention (9 extra kernels, composed
+## cleanly with `op_specs(Gemma4Model, ...)` without editing `gemma4.dawn`).
+pub fn gemma4_vlm_extra_op_specs(
+  vcfg: Gemma4VisionConfig,
+  lm_cfg: Gemma4Config,
+  page_size: Int = DEFAULT_PAGE_SIZE
+) -> Result[List[OpSpec], String] = {
+  validate_gemma4_vision_config(vcfg)?
+  if vcfg.hidden_size % 128 != 0 || vcfg.text_hidden_size % 128 != 0 {
+    return Err("gemma4_vlm requires vision and text hidden_size divisible by 128")
+  }
+  Ok([
+    OpSpec { name = "op_g4v_linear", prog = emit_g4v_linear("op_g4v_linear") },
+    OpSpec { name = "op_g4v_add_pos2d", prog = emit_g4v_add_pos2d("op_g4v_add_pos2d", vcfg.hidden_size) },
+    OpSpec { name = "op_g4v_rmsnorm", prog = emit_g4v_rmsnorm("op_g4v_rmsnorm", vcfg.hidden_size) },
+    OpSpec { name = "op_g4v_post_norm_res", prog = emit_g4v_post_norm_res("op_g4v_post_norm_res", vcfg.hidden_size) },
+    OpSpec { name = "op_g4v_geglu", prog = emit_g4v_geglu("op_g4v_geglu") },
+    OpSpec { name = "op_g4v_qkv_norm_rope2d", prog = emit_g4v_qkv_norm_rope2d("op_g4v_qkv_norm_rope2d", vcfg.num_attention_heads, vcfg.head_dim) },
+    OpSpec { name = "op_g4v_bidir_attn", prog = emit_g4v_bidir_attn("op_g4v_bidir_attn", vcfg.num_attention_heads, vcfg.head_dim) },
+    OpSpec { name = "op_g4v_pool_std_norm", prog = emit_g4v_pool_std_norm("op_g4v_pool_std_norm", vcfg.hidden_size, vcfg.pooling_kernel_size, vcfg.standardize) },
+    OpSpec { name = "op_g4v_splice_lm_embeds", prog = emit_g4v_splice_lm_embeds("op_g4v_splice_lm_embeds", vcfg.text_hidden_size) },
+    OpSpec {
+      name = "op_g4v_lm_sliding_vlm_attn",
+      prog = emit_g4v_lm_sliding_vlm_attn(
+        "op_g4v_lm_sliding_vlm_attn",
+        lm_cfg.num_attention_heads,
+        lm_cfg.num_key_value_heads,
+        page_size,
+        lm_cfg.sliding_window
+      ),
+    },
+  ])
+}
+
+# ---- Section 3: Vision Safetensors Loader, Workspace & GPU Forward ----
+
+## Per-layer GPU BF16 weights for one `Gemma4VisionEncoderLayer`.
+pub type Gemma4VisionLayerWeights = {
+  in_norm: DeviceBuffer[BF16],
+  post_attn_norm: DeviceBuffer[BF16],
+  pre_ff_norm: DeviceBuffer[BF16],
+  post_ff_norm: DeviceBuffer[BF16],
+  qk_norm: DeviceBuffer[BF16],
+  qkv_weight: DeviceBuffer[BF16],
+  o_weight: DeviceBuffer[BF16],
+  gate_up_weight: DeviceBuffer[BF16],
+  down_weight: DeviceBuffer[BF16],
+}
+
+## Full GPU BF16 weights for `Gemma4VisionModel` + `Gemma4MultimodalEmbedder`.
+pub type Gemma4VisionWeights = {
+  input_proj: DeviceBuffer[BF16],
+  pos_table: DeviceBuffer[BF16],
+  layers: List[Gemma4VisionLayerWeights],
+  std_bias: DeviceBuffer[BF16],
+  std_scale: DeviceBuffer[BF16],
+  embed_proj: DeviceBuffer[BF16],
+  total_bytes: Int,
+  upload_ms: Float,
+}
+
+## Reusable GPU activation scratch and 2D axial RoPE table for `Gemma4VisionModel`.
+pub type Gemma4VisionWorkspace = {
+  max_patches: Int,
+  max_soft_tokens: Int,
+  max_axis: Int,
+  patch_in: DeviceBuffer[BF16],
+  h0: DeviceBuffer[BF16],
+  h1: DeviceBuffer[BF16],
+  norm: DeviceBuffer[BF16],
+  qkv_lin: DeviceBuffer[BF16],
+  q_buf: DeviceBuffer[BF16],
+  k_buf: DeviceBuffer[BF16],
+  v_buf: DeviceBuffer[BF16],
+  attn_out: DeviceBuffer[BF16],
+  proj_out: DeviceBuffer[BF16],
+  gate_up: DeviceBuffer[BF16],
+  mlp_mid: DeviceBuffer[BF16],
+  pooled_norm: DeviceBuffer[BF16],
+  vis_embeds: DeviceBuffer[BF16],
+  rope2d: DeviceBuffer[F32],
+}
+
+fn g4v_launch(name: String, gx: Int, args: List[LaunchArg], gy: Int = 1) -> Result[Unit, ForeignError] !Gpu =
+  gpu.launch(name, gx, args, gy = gy)
+
+## Stream all 356 vision tower and multimodal embedder tensors from `src` directly
+## to GPU BF16 buffers.
+pub fn load_gemma4_vision_weights(
+  vcfg: Gemma4VisionConfig,
+  src: WeightSource
+) -> Result[Gemma4VisionWeights, ForeignError] !Gpu !io = {
+  let t0 = io.with_clock_real(() => io.now())
+  let (input_proj, b_ip) = upload_full_bf16(src, "model.vision_tower.patch_embedder.input_proj.weight")?
+  let (pos_table, b_pt) = upload_full_bf16(src, "model.vision_tower.patch_embedder.position_embedding_table")?
+  var total_b = b_ip + b_pt
+  var layers: List[Gemma4VisionLayerWeights] = []
+  var l = 0
+  while l < vcfg.num_hidden_layers {
+    let p = "model.vision_tower.encoder.layers.${l}."
+    let (in_n, b1) = upload_full_bf16(src, p ++ "input_layernorm.weight")?
+    let (pa_n, b2) = upload_full_bf16(src, p ++ "post_attention_layernorm.weight")?
+    let (pf_n, b3) = upload_full_bf16(src, p ++ "pre_feedforward_layernorm.weight")?
+    let (pff_n, b4) = upload_full_bf16(src, p ++ "post_feedforward_layernorm.weight")?
+    let (qk_n, b5) = upload_pair_bf16(src, p ++ "self_attn.q_norm.weight", p ++ "self_attn.k_norm.weight")?
+    let (qkv_w, b6) = upload_col_parallel_concat(
+      src,
+      [
+        p ++ "self_attn.q_proj.linear.weight",
+        p ++ "self_attn.k_proj.linear.weight",
+        p ++ "self_attn.v_proj.linear.weight",
+      ],
+      1,
+      0
+    )?
+    let (o_w, b7) = upload_full_bf16(src, p ++ "self_attn.o_proj.linear.weight")?
+    let (gu_w, b8) = upload_col_parallel_concat(
+      src,
+      [
+        p ++ "mlp.gate_proj.linear.weight",
+        p ++ "mlp.up_proj.linear.weight",
+      ],
+      1,
+      0
+    )?
+    let (d_w, b9) = upload_full_bf16(src, p ++ "mlp.down_proj.linear.weight")?
+    total_b = total_b + b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8 + b9
+    layers = layers ++ [Gemma4VisionLayerWeights {
+      in_norm = in_n,
+      post_attn_norm = pa_n,
+      pre_ff_norm = pf_n,
+      post_ff_norm = pff_n,
+      qk_norm = qk_n,
+      qkv_weight = qkv_w,
+      o_weight = o_w,
+      gate_up_weight = gu_w,
+      down_weight = d_w,
+    }]
+    l = l + 1
+  }
+  let (std_bias, b_sb) = upload_full_bf16(src, "model.vision_tower.std_bias")?
+  let (std_scale, b_ss) = upload_full_bf16(src, "model.vision_tower.std_scale")?
+  let (embed_proj, b_ep) = upload_full_bf16(src, "model.embed_vision.embedding_projection.weight")?
+  total_b = total_b + b_sb + b_ss + b_ep
+  let t1 = io.with_clock_real(() => io.now())
+  Ok(Gemma4VisionWeights {
+    input_proj = input_proj,
+    pos_table = pos_table,
+    layers = layers,
+    std_bias = std_bias,
+    std_scale = std_scale,
+    embed_proj = embed_proj,
+    total_bytes = total_b,
+    upload_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0,
+  })
+}
+
+## Free all GPU buffers owned by `vw`.
+pub fn free_gemma4_vision_weights(vw: Gemma4VisionWeights) -> Unit !Gpu = {
+  let _ = gpu.free(vw.input_proj)
+  let _ = gpu.free(vw.pos_table)
+  for ld in vw.layers {
+    let _ = gpu.free(ld.in_norm)
+    let _ = gpu.free(ld.post_attn_norm)
+    let _ = gpu.free(ld.pre_ff_norm)
+    let _ = gpu.free(ld.post_ff_norm)
+    let _ = gpu.free(ld.qk_norm)
+    let _ = gpu.free(ld.qkv_weight)
+    let _ = gpu.free(ld.o_weight)
+    let _ = gpu.free(ld.gate_up_weight)
+    let _ = gpu.free(ld.down_weight)
+  }
+  let _ = gpu.free(vw.std_bias)
+  let _ = gpu.free(vw.std_scale)
+  let _ = gpu.free(vw.embed_proj)
+}
+
+## Allocate reusable GPU scratch buffers and precomputed 2D RoPE table for `vcfg`.
+pub fn alloc_gemma4_vision_workspace(vcfg: Gemma4VisionConfig) -> Result[Gemma4VisionWorkspace, ForeignError] !Gpu !io = {
+  let max_patches = vcfg.max_soft_tokens * vcfg.pooling_kernel_size * vcfg.pooling_kernel_size
+  let patch_dim = vcfg.patch_size * vcfg.patch_size * 3
+  let d = vcfg.hidden_size
+  let ff = vcfg.intermediate_size
+  let h = vcfg.num_attention_heads
+  let max_axis = 256
+  let rope_buf = gpu.alloc(F32, max_axis * (vcfg.head_dim / 2))?
+  gpu.copy_bytes_from_host(rope_buf, 0, pack_gemma4_vision_rope2d(vcfg.head_dim, vcfg.rope_theta, max_axis))?
+  Ok(Gemma4VisionWorkspace {
+    max_patches = max_patches,
+    max_soft_tokens = vcfg.max_soft_tokens,
+    max_axis = max_axis,
+    patch_in = gpu.alloc(BF16, max_patches * patch_dim)?,
+    h0 = gpu.alloc(BF16, max_patches * d)?,
+    h1 = gpu.alloc(BF16, max_patches * d)?,
+    norm = gpu.alloc(BF16, max_patches * d)?,
+    qkv_lin = gpu.alloc(BF16, max_patches * 3 * d)?,
+    q_buf = gpu.alloc(BF16, h * max_patches * 128)?,
+    k_buf = gpu.alloc(BF16, h * max_patches * 128)?,
+    v_buf = gpu.alloc(BF16, h * max_patches * 128)?,
+    attn_out = gpu.alloc(BF16, max_patches * d)?,
+    proj_out = gpu.alloc(BF16, max_patches * d)?,
+    gate_up = gpu.alloc(BF16, max_patches * 2 * ff)?,
+    mlp_mid = gpu.alloc(BF16, max_patches * ff)?,
+    pooled_norm = gpu.alloc(BF16, vcfg.max_soft_tokens * d)?,
+    vis_embeds = gpu.alloc(BF16, vcfg.max_soft_tokens * vcfg.text_hidden_size)?,
+    rope2d = rope_buf,
+  })
+}
+
+## Free all GPU buffers owned by `vws`.
+pub fn free_gemma4_vision_workspace(vws: Gemma4VisionWorkspace) -> Unit !Gpu = {
+  let _ = gpu.free(vws.patch_in)
+  let _ = gpu.free(vws.h0)
+  let _ = gpu.free(vws.h1)
+  let _ = gpu.free(vws.norm)
+  let _ = gpu.free(vws.qkv_lin)
+  let _ = gpu.free(vws.q_buf)
+  let _ = gpu.free(vws.k_buf)
+  let _ = gpu.free(vws.v_buf)
+  let _ = gpu.free(vws.attn_out)
+  let _ = gpu.free(vws.proj_out)
+  let _ = gpu.free(vws.gate_up)
+  let _ = gpu.free(vws.mlp_mid)
+  let _ = gpu.free(vws.pooled_norm)
+  let _ = gpu.free(vws.vis_embeds)
+  let _ = gpu.free(vws.rope2d)
+}
+
+fn g4v_linear(
+  x: DeviceBuffer[BF16],
+  w: DeviceBuffer[BF16],
+  y: DeviceBuffer[BF16],
+  m: Int,
+  n: Int,
+  k: Int
+) -> Result[Unit, ForeignError] !Gpu =
+  g4v_launch("op_g4v_linear", ceil_div(n, 64), [buf_arg(x), buf_arg(w), buf_arg(y), i32_arg(m), i32_arg(n), i32_arg(k)], gy = ceil_div(m, 64))
+
+## Encode one preprocessed `G4vRgbImage` through the 27-layer `Gemma4VisionModel`
+## and `Gemma4MultimodalEmbedder` on `stream`, populating `vws.vis_embeds[0..n_vis, 0..text_hidden]`
+## and returning `(p_h, p_w, n_vis, preprocess_ms, vision_gpu_ms)`.
+pub fn encode_gemma4_image(
+  vcfg: Gemma4VisionConfig,
+  vw: Gemma4VisionWeights,
+  vws: Gemma4VisionWorkspace,
+  img: G4vRgbImage,
+  stream: GpuStream
+) -> Result[(Int, Int, Int, Float, Float), ForeignError] !Gpu !io = {
+  let tp0 = io.with_clock_real(() => io.now())
+  let (th, tw) = match gemma4_aspect_ratio_size(img.height, img.width, vcfg.patch_size, vcfg.max_soft_tokens, vcfg.pooling_kernel_size) {
+    Ok(x) -> x
+    Err(e) -> return Err(fe_wrap("g4v.aspect", e))
+  }
+  let resized = match g4v_resize_rgb(img, th, tw) {
+    Ok(r) -> r
+    Err(e) -> return Err(fe_wrap("g4v.resize", e))
+  }
+  let (p_h, p_w, patch_bytes) = match extract_gemma4_patches_bf16(resized, vcfg.patch_size) {
+    Ok(x) -> x
+    Err(e) -> return Err(fe_wrap("g4v.patchify", e))
+  }
+  let n_patches = p_h * p_w
+  let n_vis = (p_h / vcfg.pooling_kernel_size) * (p_w / vcfg.pooling_kernel_size)
+  if n_patches > vws.max_patches || n_vis > vws.max_soft_tokens || p_h > vws.max_axis || p_w > vws.max_axis {
+    return Err(fe_wrap("g4v.bounds", "image grid ${p_h}x${p_w} (${n_patches} patches) exceeds workspace"))
+  }
+  gpu.copy_bytes_from_host(vws.patch_in, 0, patch_bytes)?
+  let tp1 = io.with_clock_real(() => io.now())
+  let prep_ms = to_float(io.elapsed_ns(tp0, tp1)) / 1000000.0
+
+  let d = vcfg.hidden_size
+  let ff = vcfg.intermediate_size
+  let h = vcfg.num_attention_heads
+  let patch_dim = vcfg.patch_size * vcfg.patch_size * 3
+  let eps = f32_arg(vcfg.rms_norm_eps)
+
+  let ev0 = gpu.event_create()?
+  let ev1 = gpu.event_create()?
+  let run_r: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => {
+    gpu.event_record_on(ev0, stream)?
+    # Patch embedder: input_proj + 2D factorized position_embedding_table
+    g4v_linear(vws.patch_in, vw.input_proj, vws.proj_out, n_patches, d, patch_dim)?
+    g4v_launch("op_g4v_add_pos2d", n_patches, [buf_arg(vws.proj_out), buf_arg(vw.pos_table), buf_arg(vws.h0), i32_arg(p_w), i32_arg(vcfg.position_embedding_size)], gy = d / 128)?
+
+    # 27 Vision Encoder layers
+    var l = 0
+    while l < vcfg.num_hidden_layers {
+      let ld = vw.layers[l]
+      g4v_launch("op_g4v_rmsnorm", n_patches, [buf_arg(vws.h0), buf_arg(ld.in_norm), buf_arg(vws.norm), eps])?
+      g4v_linear(vws.norm, ld.qkv_weight, vws.qkv_lin, n_patches, 3 * d, d)?
+      g4v_launch(
+        "op_g4v_qkv_norm_rope2d",
+        n_patches,
+        [buf_arg(vws.qkv_lin), buf_arg(ld.qk_norm), buf_arg(vws.rope2d), buf_arg(vws.q_buf), buf_arg(vws.k_buf), buf_arg(vws.v_buf), i32_arg(n_patches), i32_arg(p_w), eps],
+        gy = h
+      )?
+      g4v_launch("op_g4v_bidir_attn", ceil_div(n_patches, 32), [buf_arg(vws.q_buf), buf_arg(vws.k_buf), buf_arg(vws.v_buf), buf_arg(vws.attn_out), i32_arg(n_patches)], gy = h)?
+      g4v_linear(vws.attn_out, ld.o_weight, vws.proj_out, n_patches, d, d)?
+      g4v_launch("op_g4v_post_norm_res", n_patches, [buf_arg(vws.proj_out), buf_arg(vws.h0), buf_arg(ld.post_attn_norm), buf_arg(vws.h1), eps])?
+
+      g4v_launch("op_g4v_rmsnorm", n_patches, [buf_arg(vws.h1), buf_arg(ld.pre_ff_norm), buf_arg(vws.norm), eps])?
+      g4v_linear(vws.norm, ld.gate_up_weight, vws.gate_up, n_patches, 2 * ff, d)?
+      g4v_launch("op_g4v_geglu", ceil_div(ff, 128), [buf_arg(vws.gate_up), buf_arg(vws.mlp_mid), i32_arg(n_patches), i32_arg(ff)], gy = n_patches)?
+      g4v_linear(vws.mlp_mid, ld.down_weight, vws.proj_out, n_patches, d, ff)?
+      g4v_launch("op_g4v_post_norm_res", n_patches, [buf_arg(vws.proj_out), buf_arg(vws.h1), buf_arg(ld.post_ff_norm), buf_arg(vws.h0), eps])?
+      l = l + 1
+    }
+
+    # 3x3 Spatial Average Pool + *sqrt(D) + Standardization + MultimodalEmbedder RMSNorm + Linear Projection
+    g4v_launch("op_g4v_pool_std_norm", n_vis, [buf_arg(vws.h0), buf_arg(vw.std_bias), buf_arg(vw.std_scale), buf_arg(vws.pooled_norm), i32_arg(p_w), eps])?
+    g4v_linear(vws.pooled_norm, vw.embed_proj, vws.vis_embeds, n_vis, vcfg.text_hidden_size, d)?
+    gpu.event_record_on(ev1, stream)?
+    Ok(())
+  })
+  match run_r {
+    Ok(Ok(_)) -> ()
+    Ok(Err(e)) -> {
+      let _ = gpu.event_destroy(ev0)
+      let _ = gpu.event_destroy(ev1)
+      return Err(e)
+    }
+    Err(e) -> {
+      let _ = gpu.event_destroy(ev0)
+      let _ = gpu.event_destroy(ev1)
+      return Err(e)
+    }
+  }
+  gpu.stream_sync(stream)?
+  let gpu_ms = gpu.event_elapsed_ms(ev0, ev1)?
+  let _ = gpu.event_destroy(ev0)
+  let _ = gpu.event_destroy(ev1)
+  Ok((p_h, p_w, n_vis, prep_ms, gpu_ms))
+}
+
+# ---- Section 4: Multimodal Gemma-4 LM Prefill, CUDA Graph Decode & Live Verify ----
+
+fn g4v_lm_linear_prefill(
+  x: DeviceBuffer[BF16],
+  w: DeviceBuffer[BF16],
+  y: DeviceBuffer[BF16],
+  m_rows: Int,
+  n_dim: Int,
+  k_dim: Int
+) -> Result[Unit, ForeignError] !Gpu =
+  if m_rows == 1 {
+    g4v_launch("op_decode_gemv_4row", n_dim / 4, [buf_arg(x), buf_arg(w), buf_arg(y), i32_arg(n_dim), i32_arg(k_dim)])
+  } else if m_rows <= 16 {
+    g4v_launch("op_decode_batched", n_dim, [buf_arg(x), buf_arg(w), buf_arg(y), i32_arg(m_rows), i32_arg(n_dim), i32_arg(k_dim)], gy = ceil_div(m_rows, 8))
+  } else {
+    g4v_launch("op_prefill_nobias_swz", ceil_div(m_rows, 64) * ceil_div(n_dim, 64), [buf_arg(x), buf_arg(w), buf_arg(y), i32_arg(m_rows), i32_arg(n_dim), i32_arg(k_dim)])
+  }
+
+fn emit_g4v_lm_prefill(
+  lm_cfg: Gemma4Config,
+  lm_w: Gemma4Weights,
+  lm_sc: Gemma4Scratch,
+  kv: KvCachePool,
+  st: BatchState,
+  vis_embeds: DeviceBuffer[BF16],
+  t_n: Int,
+  img_start: Int,
+  n_vis: Int
+) -> Result[Unit, ForeignError] !Gpu = {
+  let h = lm_cfg.hidden_size
+  let hq = lm_cfg.num_attention_heads
+  let hkv_s = lm_cfg.num_key_value_heads
+  let hkv_f = lm_cfg.num_global_key_value_heads
+  let q_s = hq * lm_cfg.head_dim
+  let qkv_s = q_s + 2 * hkv_s * lm_cfg.head_dim
+  let q_f = hq * lm_cfg.global_head_dim
+  let qk_f = q_f + hkv_f * lm_cfg.global_head_dim
+  let ff = lm_cfg.intermediate_size
+  let v_loc = lm_cfg.vocab_size
+  let esc = f32_arg(math.sqrt(to_float(h)))
+  let eps = f32_arg(lm_cfg.rms_norm_eps)
+  let mb_arg = i32_arg(st.max_blocks_per_seq)
+  let img_end = img_start + n_vis
+
+  # Embed text tokens (scaled by sqrt(5376)), then splice projected visual soft tokens verbatim.
+  g4v_launch("op_g4_embed_vp", t_n, [buf_arg(lm_w.embed_shard), buf_arg(st.input_ids), buf_arg(lm_sc.h0), i32_arg(0), i32_arg(v_loc), esc], gy = h / 128)?
+  g4v_launch("op_g4v_splice_lm_embeds", n_vis, [buf_arg(vis_embeds), buf_arg(lm_sc.h0), i32_arg(img_start)], gy = h / 128)?
+
+  var l = 0
+  while l < lm_cfg.num_hidden_layers {
+    let ld = lm_w.layers[l]
+    let kvb = kv.buffers[l]
+    let ps_arg = i32_arg(kv_layer_plane_stride(kv.layouts[l]))
+    g4v_launch("op_g4_rmsnorm", t_n, [buf_arg(lm_sc.h0), buf_arg(ld.in_norm), buf_arg(lm_sc.norm), eps])?
+    if ld.is_full {
+      g4v_lm_linear_prefill(lm_sc.norm, ld.qkv_weight, lm_sc.qkv_lin, t_n, qk_f, h)?
+      g4v_launch(
+        "op_g4_rope_full_paged",
+        t_n,
+        [buf_arg(lm_sc.qkv_lin), buf_arg(ld.qk_norm), buf_arg(lm_sc.cos_sin_full), buf_arg(st.positions), buf_arg(st.slot_mapping), buf_arg(lm_sc.q_rot), buf_arg(kvb), ps_arg],
+        gy = hq + hkv_f
+      )?
+      g4v_launch(
+        "op_g4_attn_chunked_d512",
+        t_n,
+        [buf_arg(lm_sc.q_rot), buf_arg(kvb), buf_arg(st.block_tables), buf_arg(st.query_start_loc), buf_arg(st.context_lens), buf_arg(lm_sc.attn_out), mb_arg, ps_arg],
+        gy = hq
+      )?
+      g4v_lm_linear_prefill(lm_sc.attn_out, ld.o_weight, lm_sc.proj_out, t_n, h, q_f)?
+    } else {
+      g4v_lm_linear_prefill(lm_sc.norm, ld.qkv_weight, lm_sc.qkv_lin, t_n, qkv_s, h)?
+      g4v_launch(
+        "op_g4_rope_sliding_paged",
+        t_n,
+        [buf_arg(lm_sc.qkv_lin), buf_arg(ld.qk_norm), buf_arg(lm_sc.cos_sin_sliding), buf_arg(st.positions), buf_arg(st.slot_mapping), buf_arg(lm_sc.q_rot), buf_arg(kvb), ps_arg],
+        gy = hq + hkv_s
+      )?
+      g4v_launch(
+        "op_g4v_lm_sliding_vlm_attn",
+        t_n,
+        [buf_arg(lm_sc.q_rot), buf_arg(kvb), buf_arg(st.block_tables), buf_arg(st.query_start_loc), buf_arg(st.context_lens), buf_arg(lm_sc.attn_out), mb_arg, ps_arg, i32_arg(img_start), i32_arg(img_end)],
+        gy = hq
+      )?
+      g4v_lm_linear_prefill(lm_sc.attn_out, ld.o_weight, lm_sc.proj_out, t_n, h, q_s)?
+    }
+    g4v_launch("op_g4_post_norm_res_scale", t_n, [buf_arg(lm_sc.proj_out), buf_arg(lm_sc.h0), buf_arg(ld.post_attn_norm), buf_arg(lm_sc.h1), eps, f32_arg(1.0)])?
+    g4v_launch("op_g4_rmsnorm", t_n, [buf_arg(lm_sc.h1), buf_arg(ld.pre_ff_norm), buf_arg(lm_sc.norm), eps])?
+    g4v_lm_linear_prefill(lm_sc.norm, ld.gate_up_weight, lm_sc.gate_up, t_n, 2 * ff, h)?
+    g4v_launch("op_geglu_prefill", ff / 128, [buf_arg(lm_sc.gate_up), buf_arg(lm_sc.mlp_mid), i32_arg(t_n), i32_arg(ff)], gy = t_n)?
+    g4v_lm_linear_prefill(lm_sc.mlp_mid, ld.down_weight, lm_sc.proj_out, t_n, h, ff)?
+    g4v_launch("op_g4_post_norm_res_scale", t_n, [buf_arg(lm_sc.proj_out), buf_arg(lm_sc.h1), buf_arg(ld.post_ff_norm), buf_arg(lm_sc.h0), eps, f32_arg(ld.layer_scalar)])?
+    l = l + 1
+  }
+
+  g4v_launch("op_g4_rmsnorm", t_n, [buf_arg(lm_sc.h0), buf_arg(lm_w.final_norm), buf_arg(lm_sc.norm), eps])?
+  g4v_launch("op_g4_gather_rows", 1, [buf_arg(lm_sc.norm), buf_arg(st.logits_indices), buf_arg(lm_sc.lm_in), i32_arg(1)], gy = h / 128)?
+  g4v_launch("op_g4_lm_head_softcap", v_loc / 4, [buf_arg(lm_sc.lm_in), buf_arg(lm_w.embed_shard), buf_arg(st.logits_full), i32_arg(v_loc), i32_arg(h), i32_arg(0)])?
+  g4v_launch("op_argmax_part", st.n_argmax_parts, [buf_arg(st.logits_full), buf_arg(st.part_vals), buf_arg(st.part_idxs), i32_arg(v_loc), i32_arg(v_loc), i32_arg(1)], gy = 1)?
+  g4v_launch("op_argmax_final", 1, [buf_arg(st.part_vals), buf_arg(st.part_idxs), buf_arg(st.out_toks), i32_arg(st.n_argmax_parts)], gy = 1)?
+  Ok(())
+}
+
+## Build exact Gemma-4 no-think multimodal prompt token IDs:
+## `<bos><|turn>user\n\n\n<|image><image_soft_token>*n_vis<image|>\n\n<question><turn|>\n<|turn>model\n<|channel>thought\n<channel|>`
+## returning `(prompt_ids, img_start, img_end)`.
+pub fn build_gemma4_vlm_prompt_ids(
+  tok: LmTokenizer,
+  vcfg: Gemma4VisionConfig,
+  n_vis: Int,
+  question: String
+) -> Result[(List[Int], Int, Int), String] = {
+  let prefix_ids = encode_lm(tok, "<bos><|turn>user\n\n\n", allow_special = true)?
+  let suffix_ids = encode_lm(tok, "\n\n" ++ question ++ "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>", allow_special = true)?
+  let img_start = len(prefix_ids) + 1
+  let img_end = img_start + n_vis
+  var ids = prefix_ids ++ [vcfg.boi_token_id]
+  var i = 0
+  while i < n_vis {
+    ids = ids ++ [vcfg.image_token_id]
+    i = i + 1
+  }
+  ids = ids ++ [vcfg.eoi_token_id] ++ suffix_ids
+  Ok((ids, img_start, img_end))
+}
+
+fn g4v_decode_tokens(tok: LmTokenizer, ids: List[Int]) -> Result[String, String] = {
+  var dec = lm_stream_decoder(skip_special = true)
+  var out = ""
+  for tid in ids {
+    let (nd, piece) = push_lm_token(dec, tok, tid)?
+    dec = nd
+    out = out ++ piece
+  }
+  Ok(out ++ flush_lm(dec))
+}
+
+fn g4v_int_arr(xs: List[Int]) -> Json = {
+  var a: List[Json] = []
+  for x in xs { a = a ++ [JInt(x)] }
+  JArr(a)
+}
+
+## Per-case end-to-end VLM visual QA telemetry record.
+pub type G4vCaseResult = {
+  case_id: String,
+  image_kind: String,
+  question: String,
+  p_h: Int,
+  p_w: Int,
+  n_vis: Int,
+  prompt_len: Int,
+  img_start: Int,
+  img_end: Int,
+  preprocess_ms: Float,
+  vision_gpu_ms: Float,
+  prefill_gpu_ms: Float,
+  decode_gpu_ms: Float,
+  decode_tokens: Int,
+  decode_tok_s: Float,
+  graph_steps: Int,
+  leaked_blocks: Int,
+  gen_tokens: List[Int],
+  answer_text: String,
+}
+
+fn run_one_vlm_case(
+  vcfg: Gemma4VisionConfig,
+  lm_cfg: Gemma4Config,
+  vw: Gemma4VisionWeights,
+  vws: Gemma4VisionWorkspace,
+  lm_w: Gemma4Weights,
+  lm_sc: Gemma4Scratch,
+  kv: KvCachePool,
+  st: BatchState,
+  tp: TpContext,
+  graphs: BucketGraphSet,
+  tok: LmTokenizer,
+  case_id: String,
+  image_kind: String,
+  img_path: String,
+  question: String,
+  max_new: Int,
+  num_pages: Int,
+  dump_dir: String
+) -> Result[G4vCaseResult, ForeignError] !Gpu !io = {
+  let img = match load_ppm_file(img_path) {
+    Ok(im) -> im
+    Err(e) -> return Err(fe_wrap("g4v.load_ppm", e))
+  }
+  let (p_h, p_w, n_vis, prep_ms, vision_gpu_ms) = encode_gemma4_image(vcfg, vw, vws, img, tp.stream)?
+  let (prompt_ids, img_start, img_end) = match build_gemma4_vlm_prompt_ids(tok, vcfg, n_vis, question) {
+    Ok(x) -> x
+    Err(e) -> return Err(fe_wrap("g4v.prompt", e))
+  }
+  if dump_dir != "" {
+    let vis_raw = gpu.copy_bytes_to_host(vws.vis_embeds, 0, n_vis * vcfg.text_hidden_size * 2)?
+    io.with_fs_real(() => io.write_bytes(dump_dir ++ "/vis_embeds_" ++ case_id ++ ".bf16", vis_raw))?
+  }
+
+  let eos_ids = model_meta(Gemma4Model, lm_cfg, "gemma-4-31B-it").eos_token_ids
+  let scfg = SchedulerConfig {
+    max_num_batched_tokens = 1024,
+    max_num_seqs = 4,
+    block_size = DEFAULT_PAGE_SIZE,
+    enable_prefix_cache = false,
+  }
+  var sched = match new_scheduler(scfg, num_pages) {
+    Ok(s) -> s
+    Err(e) -> return Err(fe_wrap("g4v.sched", sched_err_text(e)))
+  }
+  let (s_adm, _rid) = match admit(sched, prompt_ids, max_new, eos_token_ids = eos_ids) {
+    Ok(x) -> x
+    Err(e) -> return Err(fe_wrap("g4v.admit", sched_err_text(e)))
+  }
+  sched = s_adm
+
+  # Step 1: Multimodal Prefill with visual soft token splice + bidirectional vision sliding attention
+  let (s_pf, plan_pf) = match schedule_step(sched) {
+    Ok(x) -> x
+    Err(e) -> return Err(fe_wrap("g4v.plan_pf", sched_err_text(e)))
+  }
+  sched = s_pf
+  let meta_pf = match build_batch_step_meta(plan_pf, st.max_blocks_per_seq, [], [], 4) {
+    Ok(m) -> m
+    Err(e) -> return Err(fe_wrap("g4v.meta_pf", e))
+  }
+  upload_batch_meta(st, meta_pf)?
+
+  let ev0 = gpu.event_create()?
+  let ev1 = gpu.event_create()?
+  let pf_r: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(tp.stream, () => {
+    gpu.event_record_on(ev0, tp.stream)?
+    emit_g4v_lm_prefill(lm_cfg, lm_w, lm_sc, kv, st, vws.vis_embeds, meta_pf.args.num_tokens, img_start, n_vis)?
+    gpu.event_record_on(ev1, tp.stream)?
+    Ok(())
+  })
+  match pf_r {
+    Ok(Ok(_)) -> ()
+    Ok(Err(e)) -> {
+      let _ = gpu.event_destroy(ev0)
+      let _ = gpu.event_destroy(ev1)
+      return Err(e)
+    }
+    Err(e) -> {
+      let _ = gpu.event_destroy(ev0)
+      let _ = gpu.event_destroy(ev1)
+      return Err(e)
+    }
+  }
+  gpu.stream_sync(tp.stream)?
+  let prefill_gpu_ms = gpu.event_elapsed_ms(ev0, ev1)?
+  let _ = gpu.event_destroy(ev0)
+  let _ = gpu.event_destroy(ev1)
+
+  if dump_dir != "" {
+    let lraw = gpu.copy_bytes_to_host(st.logits_full, 0, lm_cfg.vocab_size * 4)?
+    io.with_fs_real(() => io.write_bytes(dump_dir ++ "/logits_" ++ case_id ++ ".f32", lraw))?
+  }
+
+  let pf_toks = read_out_tokens(st, 1)?
+  let first_tok = pf_toks[0]
+  var gen_tokens: List[Int] = [first_tok]
+  let s_after_pf = match complete_step(sched, [StepTokenOutput { req_id = meta_pf.logits_req_ids[0], next_token = first_tok }]) {
+    Ok(s) -> s
+    Err(e) -> return Err(fe_wrap("g4v.complete_pf", sched_err_text(e)))
+  }
+  sched = s_after_pf
+
+  # Steps 2..max_new: Reuse Gemma4Model captured B=1 CUDA Graph Decode over populated KV pages
+  let d_buckets = decode_bucket_sizes(graphs)
+  var decode_gpu_ms = 0.0
+  var decode_toks = 0
+  var graph_steps = 0
+  while has_pending_work(sched) {
+    let (s_next, plan) = match schedule_step(sched) {
+      Ok(x) -> x
+      Err(e) -> return Err(fe_wrap("g4v.plan_dec", sched_err_text(e)))
+    }
+    sched = s_next
+    let meta = match build_batch_step_meta(plan, st.max_blocks_per_seq, d_buckets, [], 4) {
+      Ok(m) -> m
+      Err(e) -> return Err(fe_wrap("g4v.meta_dec", e))
+    }
+    let (outs, _snaps, step_ms, used_g) = execute_batch_step_gpu(Gemma4Model, lm_cfg, lm_w, lm_sc, kv, st, tp, graphs, meta)?
+    decode_gpu_ms = decode_gpu_ms + step_ms
+    decode_toks = decode_toks + 1
+    if used_g { graph_steps = graph_steps + 1 }
+    let tok_id = outs[0].next_token
+    gen_tokens = gen_tokens ++ [tok_id]
+    let s_done = match complete_step(sched, outs) {
+      Ok(s) -> s
+      Err(e) -> return Err(fe_wrap("g4v.complete_dec", sched_err_text(e)))
+    }
+    sched = s_done
+    if is_eos_token(tok_id, eos_ids) { break }
+  }
+
+  let leaked = used_block_count(sched.kv_pool) + (num_pages - free_block_count(sched.kv_pool) - used_block_count(sched.kv_pool))
+  let answer = match g4v_decode_tokens(tok, gen_tokens) {
+    Ok(s) -> s
+    Err(e) -> return Err(fe_wrap("g4v.decode", e))
+  }
+  let dec_tok_s = if decode_gpu_ms > 0.0 && decode_toks > 0 { to_float(decode_toks) * 1000.0 / decode_gpu_ms } else { 0.0 }
+
+  if dump_dir != "" {
+    var mj: Map[String, Json] = map.empty()
+    mj = map.insert(mj, "case_id", JStr(case_id))
+    mj = map.insert(mj, "image_kind", JStr(image_kind))
+    mj = map.insert(mj, "image_path", JStr(img_path))
+    mj = map.insert(mj, "question", JStr(question))
+    mj = map.insert(mj, "p_h", JInt(p_h))
+    mj = map.insert(mj, "p_w", JInt(p_w))
+    mj = map.insert(mj, "n_vis", JInt(n_vis))
+    mj = map.insert(mj, "img_start", JInt(img_start))
+    mj = map.insert(mj, "img_end", JInt(img_end))
+    mj = map.insert(mj, "prompt_ids", g4v_int_arr(prompt_ids))
+    mj = map.insert(mj, "gen_tokens", g4v_int_arr(gen_tokens))
+    mj = map.insert(mj, "answer_text", JStr(answer))
+    let meta_txt = render.render(JObj(mj))
+    io.with_fs_real(() => io.write_file(dump_dir ++ "/meta_" ++ case_id ++ ".json", meta_txt))?
+  }
+
+  Ok(G4vCaseResult {
+    case_id = case_id,
+    image_kind = image_kind,
+    question = question,
+    p_h = p_h,
+    p_w = p_w,
+    n_vis = n_vis,
+    prompt_len = len(prompt_ids),
+    img_start = img_start,
+    img_end = img_end,
+    preprocess_ms = prep_ms,
+    vision_gpu_ms = vision_gpu_ms,
+    prefill_gpu_ms = prefill_gpu_ms,
+    decode_gpu_ms = decode_gpu_ms,
+    decode_tokens = decode_toks,
+    decode_tok_s = dec_tok_s,
+    graph_steps = graph_steps,
+    leaked_blocks = leaked,
+    gen_tokens = gen_tokens,
+    answer_text = answer,
+  })
+}
+
+fn case_result_json(r: G4vCaseResult) -> Json = {
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "case_id", JStr(r.case_id))
+  m = map.insert(m, "image_kind", JStr(r.image_kind))
+  m = map.insert(m, "question", JStr(r.question))
+  m = map.insert(m, "p_h", JInt(r.p_h))
+  m = map.insert(m, "p_w", JInt(r.p_w))
+  m = map.insert(m, "n_vis", JInt(r.n_vis))
+  m = map.insert(m, "prompt_len", JInt(r.prompt_len))
+  m = map.insert(m, "img_start", JInt(r.img_start))
+  m = map.insert(m, "img_end", JInt(r.img_end))
+  m = map.insert(m, "preprocess_ms", JNum(r.preprocess_ms))
+  m = map.insert(m, "vision_gpu_ms", JNum(r.vision_gpu_ms))
+  m = map.insert(m, "prefill_gpu_ms", JNum(r.prefill_gpu_ms))
+  m = map.insert(m, "decode_gpu_ms", JNum(r.decode_gpu_ms))
+  m = map.insert(m, "decode_tokens", JInt(r.decode_tokens))
+  m = map.insert(m, "decode_tok_s", JNum(r.decode_tok_s))
+  m = map.insert(m, "graph_steps", JInt(r.graph_steps))
+  m = map.insert(m, "leaked_blocks", JInt(r.leaked_blocks))
+  m = map.insert(m, "gen_tokens", g4v_int_arr(r.gen_tokens))
+  m = map.insert(m, "answer_text", JStr(r.answer_text))
+  JObj(m)
+}
+
+fn g4v_verify_on_stream(
+  vcfg: Gemma4VisionConfig,
+  lm_cfg: Gemma4Config,
+  src: WeightSource,
+  tok: LmTokenizer,
+  dev_name: String,
+  arch: String,
+  cubin_count: Int,
+  max_local: Int,
+  cache_hits: Int,
+  cache_misses: Int,
+  compile_ms: Float,
+  img_dir: String,
+  dump_dir: String,
+  max_new: Int,
+  page_size: Int,
+  max_batched_tokens: Int,
+  max_pos: Int,
+  stream: GpuStream
+) -> Result[String, ForeignError] !Gpu !io = {
+  let tp = tp_single(stream)
+  let num_pages = 128
+  let vw = load_gemma4_vision_weights(vcfg, src)?
+  let vws = alloc_gemma4_vision_workspace(vcfg)?
+  let lm_w = load_weights(Gemma4Model, lm_cfg, src, tp)?
+  let lm_sc = alloc_scratch(Gemma4Model, lm_cfg, tp, max_batched_tokens, 4, max_pos)?
+  let kv = alloc_paged_kv_pool(kv_layouts(Gemma4Model, lm_cfg, 1, page_size, num_pages))?
+  let st = alloc_batch_state(lm_cfg.vocab_size, 1, max_batched_tokens = max_batched_tokens, max_seqs = 4, max_blocks_per_seq = 128)?
+  let graphs = capture_lm_graph_set(Gemma4Model, lm_cfg, lm_w, lm_sc, kv, st, tp, [1])?
+
+  let zh_cross_q = "\u{8BF7}\u{7528}\u{4E00}\u{53E5}\u{7B80}\u{77ED}\u{7684}\u{4E2D}\u{6587}\u{63CF}\u{8FF0}\u{8FD9}\u{5F20}\u{56FE}\u{7247}\u{4E2D}\u{7684}\u{989C}\u{8272}\u{548C}\u{51E0}\u{4F55}\u{56FE}\u{6848}\u{3002}"
+  let zh_circle_q = "\u{8BF7}\u{7528}\u{4E00}\u{53E5}\u{7B80}\u{77ED}\u{7684}\u{4E2D}\u{6587}\u{8BF4}\u{660E}\u{8FD9}\u{5F20}\u{56FE}\u{7247}\u{4E2D}\u{592E}\u{662F}\u{4EC0}\u{4E48}\u{5F62}\u{72B6}\u{3001}\u{4EC0}\u{4E48}\u{989C}\u{8272}\u{FF0C}\u{80CC}\u{666F}\u{662F}\u{4EC0}\u{4E48}\u{989C}\u{8272}\u{3002}"
+  let cases = [
+    ("c1_cross_en", "red_white_cross", "Describe the shape and exact colors in this image in one short sentence."),
+    ("c2_cross_zh", "red_white_cross", zh_cross_q),
+    ("c3_split_en", "blue_green_split", "What two main colors appear on the left and right halves of this image? Answer concisely."),
+    ("c4_circle_en", "yellow_circle_navy", "What shape and colors do you see in this image? Answer in one short sentence."),
+    ("c5_circle_zh", "yellow_circle_navy", zh_circle_q),
+  ]
+  var results: List[G4vCaseResult] = []
+  var total_leaked = 0
+  for item in cases {
+    let (cid, kind, q) = item
+    let ip = img_dir ++ "/" ++ kind ++ ".ppm"
+    let r = run_one_vlm_case(
+      vcfg, lm_cfg, vw, vws, lm_w, lm_sc, kv, st, tp, graphs, tok,
+      cid, kind, ip, q, max_new, num_pages, dump_dir
+    )?
+    total_leaked = total_leaked + r.leaked_blocks
+    results = results ++ [r]
+  }
+
+  var cases_json: List[Json] = []
+  for r in results { cases_json = cases_json ++ [case_result_json(r)] }
+
+  var out: Map[String, Json] = map.empty()
+  out = map.insert(out, "mode", JStr("gemma4-vlm-verify"))
+  out = map.insert(out, "device_name", JStr(dev_name))
+  out = map.insert(out, "arch", JStr(arch))
+  out = map.insert(out, "cubin_count", JInt(cubin_count))
+  out = map.insert(out, "max_local_size_bytes", JInt(max_local))
+  out = map.insert(out, "cache_hits", JInt(cache_hits))
+  out = map.insert(out, "cache_misses", JInt(cache_misses))
+  out = map.insert(out, "compile_ms", JNum(compile_ms))
+  out = map.insert(out, "vision_weight_bytes", JInt(vw.total_bytes))
+  out = map.insert(out, "vision_upload_ms", JNum(vw.upload_ms))
+  out = map.insert(out, "lm_weight_bytes", JInt(lm_w.total_bytes))
+  out = map.insert(out, "lm_upload_ms", JNum(lm_w.upload_ms))
+  out = map.insert(out, "graph_node_count", JInt(graphs.decode_graphs[0].node_count))
+  out = map.insert(out, "total_leaked_blocks", JInt(total_leaked))
+  out = map.insert(out, "cases", JArr(cases_json))
+
+  destroy_graph_set(graphs)
+  free_batch_state(st)
+  free_kv_pool(kv)
+  free_scratch(Gemma4Model, lm_sc)
+  free_weights(Gemma4Model, lm_w)
+  free_gemma4_vision_workspace(vws)
+  free_gemma4_vision_weights(vw)
+  Ok(render.render(JObj(out)))
+}
+
+## End-to-end zero-Python real-weight `gemma-4-31B-it` multimodal visual QA
+## verification entrypoint on 1x GPU:
+## 1. Generates and writes three crisp 768x768 `.ppm` images to disk, then
+##    loads them back via `load_ppm_file` to exercise the full disk-image path.
+## 2. Compiles all 31 cubins (21 `Gemma4Model` + 10 VLM vision/multimodal ops)
+##    enforcing `local_size_bytes == 0`.
+## 3. Streams both the 27-layer vision tower + projector and 60-layer language
+##    model directly from Safetensors shards.
+## 4. Answers English and Chinese visual QA prompts across all three images and
+##    optionally dumps `vis_embeds_*.bf16`, `logits_*.f32`, and `meta_*.json`
+##    for offline reference parity checking.
+pub fn run_gemma4_vlm_verify(
+  model_dir: String,
+  cache_dir: String,
+  tileiras: String,
+  dump_dir: String = "",
+  max_new: Int = 48
+) -> Result[String, String] !io = {
+  let dev = match gpu.device_info() { Ok(d) -> d, Err(e) -> return Err("gpu.device_info: " ++ e.message) }
+  let arch = gpu.arch_name(dev)
+  let raw_cfg = match io.with_fs_real(() => io.read_file(model_dir ++ "/config.json")) {
+    Ok(s) -> s
+    Err(e) -> return Err("read config.json: " ++ e.message)
+  }
+  let vcfg = parse_gemma4_vision_config(raw_cfg)?
+  let lm_cfg = parse_model_config(Gemma4Model, raw_cfg)?
+  let page_size = DEFAULT_PAGE_SIZE
+  let max_batched_tokens = 1024
+  let max_pos = 4096
+  validate_tp(Gemma4Model, lm_cfg, 1, page_size, max_batched_tokens, max_pos)?
+
+  let tok = load_lm_tokenizer(model_dir ++ "/tokenizer.json")?
+  let src = match io.with_fs_real(() => open_weight_source(model_dir)) {
+    Ok(s) -> s
+    Err(e) -> return Err("open_weight_source: " ++ e)
+  }
+  let lm_specs = op_specs(Gemma4Model, lm_cfg, 1, page_size, max_batched_tokens, max_pos)?
+  let vlm_specs = gemma4_vlm_extra_op_specs(vcfg, lm_cfg, page_size = page_size)?
+  let all_specs = lm_specs ++ vlm_specs
+  let compiled = compile_catalog(all_specs, cache_dir, arch, tileiras)?
+
+  # Materialize real `.ppm` test images on disk before running GPU inference.
+  let img_dir = if dump_dir != "" { dump_dir } else { cache_dir ++ "/vlm_imgs" }
+  let _ = io.with_fs_real(() => io.mkdirs(img_dir))
+  let kinds = ["red_white_cross", "blue_green_split", "yellow_circle_navy"]
+  for k in kinds {
+    let im = make_test_vlm_image(k, size = 768)?
+    let p = img_dir ++ "/" ++ k ++ ".ppm"
+    match io.with_fs_real(() => io.write_bytes(p, encode_ppm_p6(im))) {
+      Ok(_) -> ()
+      Err(e) -> return Err("write ${p}: " ++ e.message)
+    }
+  }
+
+  let run_r = gpu.with_gpu_device(0, compiled.cubins, () => {
+    let inner = gpu.with_stream(stream =>
+        g4v_verify_on_stream(
+          vcfg,
+          lm_cfg,
+          src,
+          tok,
+          dev.name,
+          arch,
+          len(all_specs),
+          compiled.max_local_size_bytes,
+          compiled.cache_hits,
+          compiled.cache_misses,
+          compiled.compile_ms,
+          img_dir,
+          dump_dir,
+          max_new,
+          page_size,
+          max_batched_tokens,
+          max_pos,
+          stream
+        )
+    )?
+    inner
+  })
+  match run_r {
+    Ok(s) -> Ok(s)
+    Err(e) -> Err("gemma4-vlm-verify: " ++ e.kind ++ ": " ++ e.message)
+  }
+}
+
+# ---- Section 5: Pure-CPU Unit Tests ----
+
+test "gemma4_vlm config parsing, aspect-ratio sizing, and fail-closed validation" {
+  let raw = "{\"boi_token_id\": 255999, \"image_token_id\": 258880, \"eoi_token_id\": 258882, \"vision_soft_tokens_per_image\": 280, \"text_config\": {\"hidden_size\": 5376}, \"vision_config\": {\"num_hidden_layers\": 27, \"hidden_size\": 1152, \"intermediate_size\": 4304, \"num_attention_heads\": 16, \"head_dim\": 72, \"patch_size\": 16, \"pooling_kernel_size\": 3, \"position_embedding_size\": 10240, \"rms_norm_eps\": 1e-6, \"standardize\": true, \"rope_parameters\": {\"rope_theta\": 100.0}}}"
+  let cfg = match parse_gemma4_vision_config(raw) {
+    Ok(c) -> c
+    Err(e) -> panic(e)
+  }
+  assert cfg.num_hidden_layers == 27 && cfg.hidden_size == 1152 && cfg.head_dim == 72
+  assert cfg.intermediate_size == 4304 && cfg.text_hidden_size == 5376
+  assert cfg.boi_token_id == 255999 && cfg.image_token_id == 258880 && cfg.eoi_token_id == 258882
+
+  let (th, tw) = match gemma4_aspect_ratio_size(768, 768) { Ok(x) -> x, Err(e) -> panic(e) }
+  assert th == 768 && tw == 768
+  let (th2, tw2) = match gemma4_aspect_ratio_size(1024, 512) { Ok(x) -> x, Err(e) -> panic(e) }
+  assert th2 % 48 == 0 && tw2 % 48 == 0 && th2 > tw2
+
+  # Fail-closed negative controls
+  assert match parse_gemma4_vision_config("{\"text_config\": {}}") { Err(_) -> true, Ok(_) -> false }
+  assert match validate_gemma4_vision_config(Gemma4VisionConfig { ..cfg, head_dim = 70 }) { Err(_) -> true, Ok(_) -> false }
+  assert match gemma4_aspect_ratio_size(0, 768) { Err(_) -> true, Ok(_) -> false }
+}
+
+test "gemma4_vlm PPM P6/P3 round-trip, patchify BF16 scaling, and 2D RoPE table" {
+  let img = match make_test_vlm_image("red_white_cross", size = 32) { Ok(i) -> i, Err(e) -> panic(e) }
+  let raw_p6 = encode_ppm_p6(img)
+  let dec = match parse_ppm_bytes(raw_p6) { Ok(i) -> i, Err(e) -> panic(e) }
+  assert dec.width == 32 && dec.height == 32 && dec.pixels == img.pixels
+
+  let p3 = bytes.utf8("P3\n# comment\n2 1\n255\n255 0 128 0 255 64\n")
+  let dec3 = match parse_ppm_bytes(p3) { Ok(i) -> i, Err(e) -> panic(e) }
+  assert dec3.width == 2 && dec3.height == 1 && bytes.at(dec3.pixels, 0) == 255 && bytes.at(dec3.pixels, 5) == 64
+
+  # Fail-closed invalid PPM
+  assert match parse_ppm_bytes(bytes.utf8("P5\n2 2\n255\n")) { Err(_) -> true, Ok(_) -> false }
+  assert match parse_ppm_bytes(bytes.utf8("P6\n2 2\n255\nab")) { Err(_) -> true, Ok(_) -> false }
+
+  # Patchify 32x32 image with patch_size=16 -> 2x2 = 4 patches x 768 BF16 elements
+  let (ph, pw, pbytes) = match extract_gemma4_patches_bf16(dec, patch_size = 16) { Ok(x) -> x, Err(e) -> panic(e) }
+  assert ph == 2 && pw == 2 && len(pbytes) == 4 * 768 * 2
+  # Corner pixel (0, 0) is red (220, 20, 20): R > 0, G < 0 after 2*(x/255 - 0.5)
+  let r0 = unpack_bf16_scalar(bytes.slice(pbytes, 0, 2))
+  let g0 = unpack_bf16_scalar(bytes.slice(pbytes, 2, 4))
+  assert r0 > 0.7 && g0 < -0.8
+
+  # 2D RoPE table at pos=0: cos == 1.0, sin == 0.0
+  let rope = pack_gemma4_vision_rope2d(72, 100.0, 4)
+  assert len(rope) == 4 * 36 * 4
+  let f0 = bytes.unpack_floats(bytes.slice(rope, 0, 36 * 4), 4)
+  assert math.abs(f0[0] - 1.0) < 1.0e-6 && math.abs(f0[18]) < 1.0e-6
+}
+
+test "gemma4_vlm Route B Tile IR catalog encodes 10 non-empty bytecode streams without GPU" {
+  let vcfg = gemma4_31b_vision_config()
+  let lm_cfg = gemma4_31b_config()
+  let specs = match gemma4_vlm_extra_op_specs(vcfg, lm_cfg) {
+    Ok(s) -> s
+    Err(e) -> panic(e)
+  }
+  assert len(specs) == 10
+  for sp in specs {
+    let bc = bytecode.encode(sp.prog)
+    assert len(bc) > 32
+  }
+}
