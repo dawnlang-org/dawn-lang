@@ -11,6 +11,8 @@ struct sqlite_api {
   int (*close)(sqlite3 *);
   int (*prepare_v2)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **);
   int (*finalize)(sqlite3_stmt *);
+  int (*reset)(sqlite3_stmt *);
+  int (*clear_bindings)(sqlite3_stmt *);
   const char *(*errmsg)(sqlite3 *);
   int (*extended_errcode)(sqlite3 *);
   int (*libversion_number)(void);
