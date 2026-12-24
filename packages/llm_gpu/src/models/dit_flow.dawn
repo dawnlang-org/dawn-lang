@@ -1,0 +1,2228 @@
+# Pure-Dawn Tile IR Diffusion Transformer (DiT-XL/2 + Rectified Flow +
+# AdaLN-Zero + Classifier-Free Guidance Euler ODE Sampler) for Hopper (`sm_90`)
+# and Blackwell (`sm_100`).
+#
+# Why this module lives standalone under `packages/llm_gpu/src/models/`:
+# 1. Completes the Dawn Tile IR generative paradigm alongside Decoder-only LLM,
+#    Multimodal VLM, Encoder-only Vision/Audio, and Encoder-Decoder Cross-Attn
+#    without touching existing `tileops/*`, `runtime/*`, or `models/gemma4.dawn`.
+# 2. Implements the full DiT-XL/2 architecture (`28` layers, `D=1152`, `16`
+#    heads x `head_dim=72`, `MLP=4608`, `512x512` latent `32x32=1024` patches,
+#    `B=2` CFG=`2048` lockstep tokens, `~674M` BF16 params / `1.35 GB`) with
+#    zero-spill Route B `Entry[P]` kernels:
+#    - `op_dit_step_cond_prep`: device-resident step counter lookup + CFG
+#      latent duplication (`[N, 16] -> [2*N, 16]`) so 28 ODE steps execute
+#      back-to-back via CUDA Graph with zero host sync and zero H2D copies.
+#    - `op_dit_adaln_proj`: fused SiLU + linear conditioning projection into
+#      6 modulation vectors `(shift_msa, scale_msa, gate_msa, shift_mlp,
+#      scale_mlp, gate_mlp)` per batch branch (`b in {0, 1}`).
+#    - `op_dit_adaln_zero_mod`: affine-free LayerNorm fused with AdaLN-Zero
+#      `y = LN(x) * (1 + scale) + shift`.
+#    - `op_dit_gated_residual`: fused `out = res + gate * sublayer`.
+#    - `op_dit_gemm_bias` / `op_dit_gemm_bias_gelu`: L2-swizzled Tensor Core
+#      BF16 MMA GEMMs (`64x64x64`, `assume_div_by(16)`) with fused bias and
+#      `gelu_pytorch_tanh` epilogue.
+#    - `op_dit_qkv_rope2d` + `op_dit_bidir_attn`: 2D axial RoPE (`head_dim=64`
+#      or `72 -> 128` zero-padded) + full bidirectional Tensor Core FlashAttention.
+#    - `op_dit_cfg_euler_step` + `op_dit_unpatchify`: fused CFG combination
+#      `v = v_uncond + guidance * (v_cond - v_uncond)` + F32 Rectified Flow
+#      Euler ODE update `x_{t+1} = x_t + dt * v` + final spatial unpatchify.
+# 3. Verifies Part A (2-layer multi-step CFG ODE end-to-end parity against a
+#    pure-Dawn CPU FP64 `std/mem.F64Buf` reference oracle: AdaLN-Zero, velocity
+#    field `v_theta`, 4-step denoised latent, and unpatchified image all
+#    `cos_sim >= 0.9999`) and Part B (full 28-layer DiT-XL/2 28-step CUDA Graph
+#    latency, `images/s`, and effective `TFLOP/s`).
+
+use std/bytes
+use std/float.{INFINITY}
+use std/gpu
+use std/gpu.{Gpu, GpuStream, DeviceBuffer, LaunchArg}
+use std/int/i32.{I32}
+use std/io
+use std/map
+use std/math
+use std/mem
+use std/mem.{Mem, with_mem}
+use std/narrow.{BF16, F32, f32}
+use json/render
+use json/value.{Json, JObj, JInt, JNum, JBool, JStr}
+use tileir/bytecode
+use tileir/dev.{
+  Dev,
+  Fixed,
+  Dyn,
+  Idx,
+  PadZero,
+  Param,
+  Tile,
+  add_i,
+  assume_div_by,
+  block_id,
+  broadcast,
+  coord,
+  div,
+  div_i,
+  d_range,
+  exp,
+  exp2,
+  f_const,
+  full,
+  gather,
+  ge_i,
+  i_const,
+  idx_as_tile,
+  idx_const,
+  idx_div,
+  idx_of,
+  load_view,
+  lt_i,
+  max,
+  min_i,
+  mma,
+  mul_i,
+  partition_view,
+  reduce_max,
+  reduce_sum,
+  rem_i,
+  reshape,
+  scalar,
+  scatter,
+  select,
+  sqrt,
+  store_view,
+  sub_i,
+  tanh,
+  tensor_view_dyn,
+  tile_at,
+  to,
+  transpose,
+}
+use tileir/prog.{TileProg, In, Shared, Scalar, Whole, kernel_builder, with_arg, record_entry}
+use tileops/args.{buf_arg, i32_arg, f32_arg, ceil_div, next_pow2, unpack_bf16_scalar}
+use tileops/registry.{OpSpec, compile_catalog}
+
+# ---- Section 1: DiT-XL/2 + Rectified Flow Config, FLOPs & Conditioning ----
+
+## Validated Diffusion Transformer (DiT + Rectified Flow + AdaLN-Zero + CFG)
+## architecture and sampling configuration.
+pub type DitFlowConfig = {
+  num_layers: Int,
+  grid_h: Int,
+  grid_w: Int,
+  patch_size: Int,
+  latent_channels: Int,
+  hidden_size: Int,
+  num_heads: Int,
+  head_dim: Int,
+  mlp_dim: Int,
+  num_steps: Int,
+  guidance_scale: Float,
+  layernorm_eps: Float,
+  rope_theta: Float,
+} derive Show
+
+## Part A compact 2-layer DiT configuration for exact multi-step CFG ODE parity
+## verification against the pure-Dawn CPU FP64 reference implementation.
+pub fn dit_parity_config() -> DitFlowConfig = DitFlowConfig {
+  num_layers = 2,
+  grid_h = 8,
+  grid_w = 8,
+  patch_size = 2,
+  latent_channels = 4,
+  hidden_size = 256,
+  num_heads = 4,
+  head_dim = 64,
+  mlp_dim = 1024,
+  num_steps = 4,
+  guidance_scale = 4.5,
+  layernorm_eps = 1.0e-6,
+  rope_theta = 10000.0,
+}
+
+## Part B canonical 28-layer DiT-XL/2 (`512x512` latent `64x64x4` -> `32x32=1024`
+## patches, `B=2` CFG=`2,048` tokens, `D=1152`, `16` heads x `head_dim=72`,
+## `MLP=4608`, `28`-step Rectified Flow ODE sampling).
+pub fn dit_xl2_512_config() -> DitFlowConfig = DitFlowConfig {
+  num_layers = 28,
+  grid_h = 32,
+  grid_w = 32,
+  patch_size = 2,
+  latent_channels = 4,
+  hidden_size = 1152,
+  num_heads = 16,
+  head_dim = 72,
+  mlp_dim = 4608,
+  num_steps = 28,
+  guidance_scale = 4.5,
+  layernorm_eps = 1.0e-6,
+  rope_theta = 10000.0,
+}
+
+## Patch token count `N = grid_h * grid_w` for one image latent.
+pub fn dit_num_tokens(cfg: DitFlowConfig) -> Int = cfg.grid_h * cfg.grid_w
+
+## Flattened patch dimension `C * patch_size * patch_size`.
+pub fn dit_patch_dim(cfg: DitFlowConfig) -> Int = cfg.latent_channels * cfg.patch_size * cfg.patch_size
+
+## Validate a `DitFlowConfig` fail-closed before recording Tile IR or allocating buffers.
+pub fn validate_dit_flow_config(cfg: DitFlowConfig) -> Result[Unit, String] = {
+  if cfg.num_layers <= 0 || cfg.grid_h <= 0 || cfg.grid_w <= 0 {
+    return Err("DitFlowConfig requires positive num_layers, grid_h, and grid_w")
+  }
+  if cfg.patch_size <= 0 || cfg.latent_channels <= 0 {
+    return Err("DitFlowConfig requires positive patch_size and latent_channels")
+  }
+  let pdim = dit_patch_dim(cfg)
+  if pdim != 16 {
+    return Err("DitFlowConfig patch_dim (${pdim}) must equal 16 (4 x 2 x 2 latent patches)")
+  }
+  if cfg.hidden_size <= 0 || cfg.hidden_size % 128 != 0 {
+    return Err("DitFlowConfig hidden_size (${cfg.hidden_size}) must be a positive multiple of 128")
+  }
+  if cfg.num_heads <= 0 || cfg.head_dim <= 0 || cfg.num_heads * cfg.head_dim != cfg.hidden_size {
+    return Err("DitFlowConfig num_heads * head_dim != hidden_size")
+  }
+  if cfg.head_dim % 4 != 0 || cfg.head_dim > 128 {
+    return Err("DitFlowConfig head_dim (${cfg.head_dim}) must be a multiple of 4 in 4..128")
+  }
+  if cfg.mlp_dim <= 0 || cfg.mlp_dim % 64 != 0 {
+    return Err("DitFlowConfig mlp_dim (${cfg.mlp_dim}) must be a positive multiple of 64")
+  }
+  if cfg.num_steps <= 0 || cfg.num_steps > 256 {
+    return Err("DitFlowConfig num_steps (${cfg.num_steps}) must be in 1..256")
+  }
+  if cfg.guidance_scale < 0.0 || cfg.layernorm_eps <= 0.0 || cfg.rope_theta <= 1.0 {
+    return Err("DitFlowConfig invalid guidance_scale, layernorm_eps, or rope_theta")
+  }
+  Ok(())
+}
+
+## Exact total BF16 parameter count for a DiT-XL/2 configuration.
+pub fn dit_total_params(cfg: DitFlowConfig) -> Int = {
+  let d = cfg.hidden_size
+  let ff = cfg.mlp_dim
+  let pdim = dit_patch_dim(cfg)
+  let patch_p = d * pdim + d
+  let per_layer =
+    (6 * d * d + 6 * d) +
+    (3 * d * d + 3 * d) +
+    (d * d + d) +
+    (ff * d + ff) +
+    (d * ff + d)
+  let final_p = (2 * d * d + 2 * d) + (pdim * d + pdim)
+  patch_p + cfg.num_layers * per_layer + final_p
+}
+
+## Exact floating-point operations (FLOPs) for one `B = 2` CFG ODE step.
+pub fn dit_step_flops(cfg: DitFlowConfig) -> Float = {
+  let n = to_float(dit_num_tokens(cfg))
+  let m = 2.0 * n
+  let d = to_float(cfg.hidden_size)
+  let ff = to_float(cfg.mlp_dim)
+  let h = to_float(cfg.num_heads)
+  let dh = to_float(cfg.head_dim)
+  let pdim = to_float(dit_patch_dim(cfg))
+  let patch_fl = 2.0 * m * pdim * d
+  let per_layer_gemm =
+    2.0 * 2.0 * d * (6.0 * d) +
+    2.0 * m * d * (3.0 * d) +
+    2.0 * m * d * d +
+    2.0 * m * d * ff +
+    2.0 * m * ff * d
+  let per_layer_attn = 4.0 * 2.0 * h * n * n * dh
+  let final_fl = 2.0 * 2.0 * d * (2.0 * d) + 2.0 * m * d * pdim
+  patch_fl + to_float(cfg.num_layers) * (per_layer_gemm + per_layer_attn) + final_fl
+}
+
+## Precompute sinusoidal timestep + class-condition embeddings `[num_steps, 2, D]`
+## (branch 0 = null/unconditional class, branch 1 = target class) for Rectified
+## Flow schedule `t_s = s / num_steps`. Returns `(bf16_bytes, fp64_list)`.
+pub fn build_dit_cond_schedule(cfg: DitFlowConfig, class_id: Int = 207) -> (Bytes, List[Float]) = {
+  let d = cfg.hidden_size
+  let half = d / 2
+  let log_max = math.log(10000.0)
+  var freqs: List[Float] = []
+  var j = 0
+  while j < half {
+    freqs = freqs ++ [math.exp(-log_max * to_float(j) / to_float(half))]
+    j = j + 1
+  }
+  # Deterministic null-class (uncond) and target-class embeddings (small magnitude)
+  var c_uncond: List[Float] = []
+  var c_cond: List[Float] = []
+  var i = 0
+  while i < d {
+    let u = 1.0 * math.sin(to_float(i + 1) * 0.37)
+    let c = 1.0 * math.cos(to_float(i + 1) * 0.53 + to_float(class_id) * 0.19)
+    c_uncond = c_uncond ++ [u]
+    c_cond = c_cond ++ [c]
+    i = i + 1
+  }
+  var all_f: List[Float] = []
+  var s = 0
+  while s < cfg.num_steps {
+    let t_val = to_float(s) / to_float(cfg.num_steps) * 1000.0
+    var t_emb: List[Float] = []
+    var k = 0
+    while k < half {
+      let ang = t_val * freqs[k]
+      t_emb = t_emb ++ [math.cos(ang)]
+      k = k + 1
+    }
+    k = 0
+    while k < half {
+      let ang = t_val * freqs[k]
+      t_emb = t_emb ++ [math.sin(ang)]
+      k = k + 1
+    }
+    # Branch 0: uncond, Branch 1: cond
+    var c0 = 0
+    while c0 < d {
+      all_f = all_f ++ [0.25 * t_emb[c0] + c_uncond[c0]]
+      c0 = c0 + 1
+    }
+    var c1 = 0
+    while c1 < d {
+      all_f = all_f ++ [0.25 * t_emb[c1] + c_cond[c1]]
+      c1 = c1 + 1
+    }
+    s = s + 1
+  }
+  let raw_bf16 = gpu.encode_floats("bf16", all_f)
+  # Round-trip through BF16 so CPU FP64 oracle starts from exact GPU BF16 inputs.
+  var exact_f: List[Float] = []
+  var idx = 0
+  let total = cfg.num_steps * 2 * d
+  while idx < total {
+    exact_f = exact_f ++ [unpack_bf16_scalar(bytes.slice(raw_bf16, idx * 2, idx * 2 + 2))]
+    idx = idx + 1
+  }
+  (raw_bf16, exact_f)
+}
+
+## Precompute 2D axial RoPE `(cos, sin)` F32 table `[max_axis, head_dim / 2]`
+## (`quarter = head_dim / 4`, `inv_freq[k] = 1 / theta^(2*k / (head_dim / 2))`).
+pub fn pack_dit_rope2d(head_dim: Int, theta: Float, max_axis: Int) -> Bytes = {
+  let sp = head_dim / 2
+  let qtr = head_dim / 4
+  var inv_freq: List[Float] = []
+  var k = 0
+  while k < qtr {
+    inv_freq = inv_freq ++ [1.0 / math.pow(theta, to_float(2 * k) / to_float(sp))]
+    k = k + 1
+  }
+  var vals: List[Float] = []
+  var pos = 0
+  while pos < max_axis {
+    let pf = to_float(pos)
+    var j = 0
+    while j < qtr {
+      vals = vals ++ [math.cos(pf * inv_freq[j])]
+      j = j + 1
+    }
+    j = 0
+    while j < qtr {
+      vals = vals ++ [math.sin(pf * inv_freq[j])]
+      j = j + 1
+    }
+    pos = pos + 1
+  }
+  gpu.encode_floats("f32", vals)
+}
+
+# ---- Section 2: Route B Entry[P] Tile IR Kernel Suite for DiT-XL/2 ----
+
+# Step prologue: loads `cond_table[step_buf[0], 0..1, :] -> cond_emb[2, D]`
+# so all 28 CFG ODE steps replay via CUDA Graph with zero host copies.
+# Grid: gx = D / 128, gy = 2.
+fn emit_dit_cond_load(name: String, hidden: Int) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder(name), "cond_table", In(BF16, Whole), (_kb1, cond_table) =>
+      with_arg(_kb1, "step_buf", In(I32, Whole), (_kb2, step_buf) =>
+          with_arg(_kb2, "cond_emb", Shared(BF16), (_kb3, cond_emb) =>
+              record_entry(_kb3, () => {
+                let z = idx_const(0)
+                let col = coord(tile_at(block_id(0), 128), [128], 0, 1)
+                let b_t = idx_as_tile(block_id(1))
+                let step_t = reshape(gather(step_buf, coord(z, [1], 0, 1)), [])
+                let src_row = add_i(mul_i(step_t, i_const(2)), b_t)
+                let src_idx = add_i(broadcast(mul_i(src_row, i_const(hidden)), [128]), col)
+                let dst_idx = add_i(broadcast(mul_i(b_t, i_const(hidden)), [128]), col)
+                scatter(cond_emb, dst_idx, gather(cond_table, src_idx))
+              })
+          )
+      )
+  )
+  prog
+}
+
+# Patch embedder with CFG batch broadcast: reads F32 `x_latent [N, 16]`, writes
+# `h0 [2*N, D] = x_bf16 @ W_patch^T + b_patch` for both branches `b in {0, 1}`.
+# Grid: gx = N, gy = D / 128.
+fn emit_dit_patch_embed(name: String, hidden: Int) -> TileProg = {
+  let pdim = 16
+  let (prog, _e) = with_arg(kernel_builder(name), "x_latent", In(F32, Whole), (_kb1, x_latent) =>
+      with_arg(_kb1, "w_patch", In(BF16, Whole), (_kb2, w_patch) =>
+          with_arg(_kb2, "b_patch", In(BF16, Whole), (_kb3, b_patch) =>
+              with_arg(_kb3, "h0", Shared(BF16), (_kb4, h0) =>
+                  with_arg(_kb4, "n_sc", Scalar(I32), (_kb5, n_sc) =>
+                      record_entry(_kb5, () => {
+                        let z = idx_const(0)
+                        let tok_t = idx_as_tile(block_id(0))
+                        let col = coord(tile_at(block_id(1), 128), [128], 0, 1)
+                        let n_t = scalar(n_sc)
+                        let x_base = mul_i(tok_t, i_const(pdim))
+                        let w_row_base = mul_i(col, i_const(pdim))
+                        var acc: Tile[F32] = gather(b_patch, col).to(F32)
+                        for k in d_range(z, idx_const(pdim)) {
+                          let k_t = idx_as_tile(k)
+                          let xv = reshape(gather(x_latent, coord(idx_of(add_i(x_base, k_t)), [1], 0, 1)), [])
+                            .to(BF16)
+                            .to(F32)
+                          let wv = gather(w_patch, add_i(w_row_base, broadcast(k_t, [128]))).to(F32)
+                          acc = acc + broadcast(xv, [128]) * wv
+                        }
+                        let y = acc.to(BF16)
+                        let dst0 = add_i(broadcast(mul_i(tok_t, i_const(hidden)), [128]), col)
+                        let dst1 = add_i(broadcast(mul_i(add_i(n_t, tok_t), i_const(hidden)), [128]), col)
+                        scatter(h0, dst0, y)
+                        scatter(h0, dst1, y)
+                      })
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn dit_adaln_scatter_one(
+  b_ada: Param[BF16],
+  mod_out: Param[BF16],
+  b_row: Tile[I32],
+  oi: Tile[I32],
+  ai: Tile[F32],
+) -> Unit !Dev = {
+  let bi = reshape(gather(b_ada, coord(idx_of(oi), [1], 0, 1)), []).to(F32)
+  scatter(mod_out, coord(idx_of(add_i(b_row, oi)), [1], 0, 1), reshape((reduce_sum(ai, dim = 0) + bi).to(BF16), [1]))
+}
+
+# Fused SiLU + 4-row unrolled AdaLN-Zero linear projection:
+# `mod_out[b, o] = dot(silu(cond_emb[b, :]), W_ada[o, :]) + b_ada[o]`
+# Handles both 6*D per-layer projections and 2*D final layer projections.
+# Grid: gx = out_dim / 4, gy = 2.
+fn emit_dit_adaln_proj(name: String, hidden: Int) -> TileProg = {
+  let n_chunks = hidden / 128
+  let (prog, _e) = with_arg(kernel_builder(name), "cond_emb", In(BF16, Whole), (_kb1, cond_emb) =>
+      with_arg(_kb1, "w_ada", In(BF16, Whole), (_kb2, w_ada) =>
+          with_arg(_kb2, "b_ada", In(BF16, Whole), (_kb3, b_ada) =>
+              with_arg(_kb3, "mod_out", Shared(BF16), (_kb4, mod_out) =>
+                  with_arg(_kb4, "out_dim_sc", Scalar(I32), (_kb5, out_dim_sc) =>
+                      record_entry(_kb5, () => {
+                        let z = idx_const(0)
+                        let o0 = mul_i(idx_as_tile(block_id(0)), i_const(4))
+                        let o1 = add_i(o0, i_const(1))
+                        let o2 = add_i(o0, i_const(2))
+                        let o3 = add_i(o0, i_const(3))
+                        let b_t = idx_as_tile(block_id(1))
+                        let out_dim = scalar(out_dim_sc)
+                        let c_base = broadcast(mul_i(b_t, i_const(hidden)), [128])
+                        let w0 = broadcast(mul_i(o0, i_const(hidden)), [128])
+                        let w1 = broadcast(mul_i(o1, i_const(hidden)), [128])
+                        let w2 = broadcast(mul_i(o2, i_const(hidden)), [128])
+                        let w3 = broadcast(mul_i(o3, i_const(hidden)), [128])
+                        var a0: Tile[F32] = full([128], f32(0.0))
+                        var a1: Tile[F32] = full([128], f32(0.0))
+                        var a2: Tile[F32] = full([128], f32(0.0))
+                        var a3: Tile[F32] = full([128], f32(0.0))
+                        for c in d_range(z, idx_const(n_chunks)) {
+                          let kc = coord(tile_at(c, 128), [128], 0, 1)
+                          let cv = gather(cond_emb, add_i(c_base, kc)).to(F32)
+                          let silu = div(cv, f_const(F32, f32(1.0)) + exp(-cv))
+                          a0 = a0 + silu * gather(w_ada, add_i(w0, kc)).to(F32)
+                          a1 = a1 + silu * gather(w_ada, add_i(w1, kc)).to(F32)
+                          a2 = a2 + silu * gather(w_ada, add_i(w2, kc)).to(F32)
+                          a3 = a3 + silu * gather(w_ada, add_i(w3, kc)).to(F32)
+                        }
+                        let b_row = mul_i(b_t, out_dim)
+                        dit_adaln_scatter_one(b_ada, mod_out, b_row, o0, a0)
+                        dit_adaln_scatter_one(b_ada, mod_out, b_row, o1, a1)
+                        dit_adaln_scatter_one(b_ada, mod_out, b_row, o2, a2)
+                        dit_adaln_scatter_one(b_ada, mod_out, b_row, o3, a3)
+                      })
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Fused affine-free LayerNorm + AdaLN-Zero modulation:
+# `y[b, t, c] = LayerNorm(x[b, t, :])[c] * (1.0 + scale[b, c]) + shift[b, c]`
+# Grid: gx = 2 * N.
+fn emit_dit_adaln_zero_mod(name: String, hidden: Int) -> TileProg = {
+  let n_chunks = hidden / 128
+  let inv_d = 1.0 / to_float(hidden)
+  let (prog, _e) = with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "mod_buf", In(BF16, Whole), (_kb2, mod_buf) =>
+          with_arg(_kb2, "out", Shared(BF16), (_kb3, out) =>
+              with_arg(_kb3, "n_sc", Scalar(I32), (_kb4, n_sc) =>
+                  with_arg(_kb4, "mod_stride_sc", Scalar(I32), (_kb5, mod_stride_sc) =>
+                      with_arg(_kb5, "shift_off_sc", Scalar(I32), (_kb6, shift_off_sc) =>
+                          with_arg(_kb6, "scale_off_sc", Scalar(I32), (_kb7, scale_off_sc) =>
+                              with_arg(_kb7, "eps_sc", Scalar(F32), (_kb8, eps_sc) =>
+                                  record_entry(_kb8, () => {
+                                    let z = idx_const(0)
+                                    let row_t = idx_as_tile(block_id(0))
+                                    let n_t = scalar(n_sc)
+                                    let b_t = div_i(row_t, n_t)
+                                    let row_base = broadcast(mul_i(row_t, i_const(hidden)), [128])
+                                    let b_mod = mul_i(b_t, scalar(mod_stride_sc))
+                                    let sh_base = broadcast(add_i(b_mod, scalar(shift_off_sc)), [128])
+                                    let sc_base = broadcast(add_i(b_mod, scalar(scale_off_sc)), [128])
+
+                                    var sum_x: Tile[F32] = f_const(F32, f32(0.0))
+                                    var sum_x2: Tile[F32] = f_const(F32, f32(0.0))
+                                    for c in d_range(z, idx_const(n_chunks)) {
+                                      let kc = coord(tile_at(c, 128), [128], 0, 1)
+                                      let xv = gather(x, add_i(row_base, kc)).to(F32)
+                                      sum_x = sum_x + reduce_sum(xv, dim = 0)
+                                      sum_x2 = sum_x2 + reduce_sum(xv * xv, dim = 0)
+                                    }
+                                    let mean = sum_x * f_const(F32, f32(inv_d))
+                                    let var_v = max(sum_x2 * f_const(F32, f32(inv_d)) - mean * mean, f_const(F32, f32(0.0)))
+                                    let inv_std = div(f_const(F32, f32(1.0)), sqrt(var_v + scalar(eps_sc)))
+
+                                    for c in d_range(z, idx_const(n_chunks)) {
+                                      let kc = coord(tile_at(c, 128), [128], 0, 1)
+                                      let idx = add_i(row_base, kc)
+                                      let h = (gather(x, idx).to(F32) - mean) * inv_std
+                                      let sh = gather(mod_buf, add_i(sh_base, kc)).to(F32)
+                                      let sc = gather(mod_buf, add_i(sc_base, kc)).to(F32)
+                                      scatter(out, idx, (h * (f_const(F32, f32(1.0)) + sc) + sh).to(BF16))
+                                    }
+                                  })
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Fused AdaLN-Zero gated residual: `out[b, t, c] = res[b, t, c] + gate[b, c] * sub[b, t, c]`.
+# Grid: gx = 2 * N, gy = D / 128.
+fn emit_dit_gated_residual(name: String, hidden: Int) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder(name), "sub", In(BF16, Whole), (_kb1, sub) =>
+      with_arg(_kb1, "res", In(BF16, Whole), (_kb2, res) =>
+          with_arg(_kb2, "mod_buf", In(BF16, Whole), (_kb3, mod_buf) =>
+              with_arg(_kb3, "out", Shared(BF16), (_kb4, out) =>
+                  with_arg(_kb4, "n_sc", Scalar(I32), (_kb5, n_sc) =>
+                      with_arg(_kb5, "mod_stride_sc", Scalar(I32), (_kb6, mod_stride_sc) =>
+                          with_arg(_kb6, "gate_off_sc", Scalar(I32), (_kb7, gate_off_sc) =>
+                              record_entry(_kb7, () => {
+                                let row_t = idx_as_tile(block_id(0))
+                                let col = coord(tile_at(block_id(1), 128), [128], 0, 1)
+                                let b_t = div_i(row_t, scalar(n_sc))
+                                let idx = add_i(broadcast(mul_i(row_t, i_const(hidden)), [128]), col)
+                                let g_base = add_i(mul_i(b_t, scalar(mod_stride_sc)), scalar(gate_off_sc))
+                                let gv = gather(mod_buf, add_i(broadcast(g_base, [128]), col))
+                                  .to(F32)
+                                let sv = gather(sub, idx).to(F32)
+                                let rv = gather(res, idx).to(F32)
+                                scatter(out, idx, (rv + gv * sv).to(BF16))
+                              })
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn dit_l2_swizzle_ids(pid: Tile[I32], m_t: Tile[I32], n_t: Tile[I32], bm: Int, bn: Int, group_m: Int) -> (Idx, Idx) !Dev = {
+  let num_m = div_i(add_i(m_t, i_const(bm - 1)), i_const(bm))
+  let num_n = div_i(add_i(n_t, i_const(bn - 1)), i_const(bn))
+  let g_size = mul_i(i_const(group_m), num_n)
+  let g_id = div_i(pid, g_size)
+  let first_m = mul_i(g_id, i_const(group_m))
+  let gm_rem = min_i(sub_i(num_m, first_m), i_const(group_m))
+  let in_g = rem_i(pid, g_size)
+  (idx_of(add_i(first_m, rem_i(in_g, gm_rem))), idx_of(div_i(in_g, gm_rem)))
+}
+
+# L2-swizzled Tensor Core BF16 GEMM with fused bias and optional `gelu_pytorch_tanh`.
+# Plain bias GEMMs use `128x128x64` for peak Hopper/Blackwell MMA intensity;
+# fused GELU GEMMs use `64x128x64` to guarantee `local_size_bytes == 0`.
+fn emit_dit_gemm_bias(name: String, with_gelu: Bool) -> TileProg = {
+  let bm = if with_gelu { 64 } else { 128 }
+  let bn = 128
+  let bk = 64
+  let group_m = 8
+  let (prog, _e) = with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "w", In(BF16, Whole), (_kb2, w) =>
+          with_arg(_kb2, "bias", In(BF16, Whole), (_kb3, bias) =>
+              with_arg(_kb3, "y", Shared(BF16), (_kb4, y) =>
+                  with_arg(_kb4, "m_sc", Scalar(I32), (_kb5, m_sc) =>
+                      with_arg(_kb5, "n_sc", Scalar(I32), (_kb6, n_sc) =>
+                          with_arg(_kb6, "k_sc", Scalar(I32), (_kb7, k_sc) =>
+                              record_entry(_kb7, () => {
+                                let z = idx_const(0)
+                                let m_t = assume_div_by(scalar(m_sc), 16)
+                                let n_t = assume_div_by(scalar(n_sc), 16)
+                                let k_t = assume_div_by(scalar(k_sc), 16)
+                                let m_idx = idx_of(m_t)
+                                let n_idx = idx_of(n_t)
+                                let k_idx = idx_of(k_t)
+                                let k_tiles = idx_div(k_idx, idx_const(bk))
+                                let (bm_id, bn_id) = dit_l2_swizzle_ids(idx_as_tile(block_id(0)), m_t, n_t, bm, bn, group_m)
+
+                                let pv_x = partition_view(tensor_view_dyn(x, z, [Dyn(m_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)]), [bm, bk], [0, 1], PadZero)
+                                let pv_w = partition_view(tensor_view_dyn(w, z, [Dyn(n_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)]), [bn, bk], [0, 1], PadZero)
+
+                                var acc: Tile[F32] = full([bm, bn], f32(0.0))
+                                for k in d_range(z, k_tiles) {
+                                  acc = mma(load_view(pv_x, [bm_id, k]), transpose(load_view(pv_w, [bn_id, k])), acc)
+                                }
+                                let pv_b = partition_view(tensor_view_dyn(bias, z, [Fixed(1), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)]), [1, bn], [0, 1], PadZero)
+                                let biased = acc + broadcast(load_view(pv_b, [z, bn_id]).to(F32), [bm, bn])
+                                let out_f = if with_gelu {
+                                  let inner = f_const(F32, f32(0.7978845608028654)) * (biased + f_const(F32, f32(0.044715)) * biased * biased * biased)
+                                  f_const(F32, f32(0.5)) * biased * (f_const(F32, f32(1.0)) + tanh(inner))
+                                } else {
+                                  biased
+                                }
+                                let pv_y = partition_view(tensor_view_dyn(y, z, [Dyn(m_idx), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)]), [bm, bn], [0, 1], PadZero)
+                                store_view(pv_y, [bm_id, bn_id], out_f.to(BF16))
+                              })
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn dit_rope2d_coords_and_sincos(
+  rope2d: Param[F32],
+  c: Tile[I32],
+  px: Tile[I32],
+  py: Tile[I32],
+  head_dim: Int,
+  d_pad: Int,
+) -> (Tile[Bool], Tile[I32], Tile[I32], Tile[F32], Tile[F32], Tile[F32]) !Dev = {
+  let half = head_dim / 2
+  let qtr = head_dim / 4
+  let valid = lt_i(c, i_const(head_dim))
+  let safe_c = select(valid, c, broadcast(i_const(0), [d_pad]))
+  let false_v = broadcast(lt_i(i_const(1), i_const(0)), [d_pad])
+  let true_v = broadcast(lt_i(i_const(0), i_const(1)), [d_pad])
+  let is_q0 = lt_i(c, i_const(qtr))
+  let is_q1 = select(ge_i(c, i_const(qtr)), lt_i(c, i_const(half)), false_v)
+  let is_q2 = select(ge_i(c, i_const(half)), lt_i(c, i_const(half + qtr)), false_v)
+  let is_q3 = select(ge_i(c, i_const(half + qtr)), valid, false_v)
+  let is_first = select(is_q0, true_v, is_q2)
+
+  let p_idx = select(valid, select(is_first, add_i(c, i_const(qtr)), sub_i(c, i_const(qtr))), broadcast(i_const(0), [d_pad]))
+  let sgn = select(is_first, full([d_pad], f32(-1.0)), full([d_pad], f32(1.0)))
+  let axis_pos = select(lt_i(c, i_const(half)), broadcast(px, [d_pad]), broadcast(py, [d_pad]))
+  let fk1 = select(is_q1, sub_i(c, i_const(qtr)), c)
+  let fk2 = select(is_q2, sub_i(c, i_const(half)), fk1)
+  let fk3 = select(is_q3, sub_i(c, i_const(half + qtr)), fk2)
+  let freq_k = select(valid, fk3, broadcast(i_const(0), [d_pad]))
+
+  let r_base = mul_i(axis_pos, i_const(half))
+  let cos_v = gather(rope2d, add_i(r_base, freq_k))
+  let sin_v = gather(rope2d, add_i(add_i(r_base, i_const(qtr)), freq_k))
+  (valid, safe_c, p_idx, sgn, cos_v, sin_v)
+}
+
+fn dit_rope2d_scatter_qkv(
+  qkv: Param[BF16],
+  q_out: Param[BF16],
+  k_out: Param[BF16],
+  v_out: Param[BF16],
+  row_t: Tile[I32],
+  h_t: Tile[I32],
+  b_t: Tile[I32],
+  tok_t: Tile[I32],
+  n_t: Tile[I32],
+  c: Tile[I32],
+  valid: Tile[Bool],
+  safe_c: Tile[I32],
+  p_idx: Tile[I32],
+  sgn: Tile[F32],
+  cos_v: Tile[F32],
+  sin_v: Tile[F32],
+  num_heads: Int,
+  head_dim: Int,
+  d_pad: Int,
+) -> Unit !Dev = {
+  let d_total = num_heads * head_dim
+  let d_qkv = 3 * d_total
+  let row_qkv = mul_i(row_t, i_const(d_qkv))
+  let h_off = mul_i(h_t, i_const(head_dim))
+  let q_base = broadcast(add_i(row_qkv, h_off), [d_pad])
+  let k_base = broadcast(add_i(add_i(row_qkv, i_const(d_total)), h_off), [d_pad])
+  let v_base = broadcast(add_i(add_i(row_qkv, i_const(2 * d_total)), h_off), [d_pad])
+
+  let bh_t = add_i(mul_i(b_t, i_const(num_heads)), h_t)
+  let out_base = broadcast(mul_i(add_i(mul_i(bh_t, n_t), tok_t), i_const(d_pad)), [d_pad])
+  let out_idx = add_i(out_base, c)
+
+  let qs = gather(qkv, add_i(q_base, safe_c)).to(F32)
+  let qp = gather(qkv, add_i(q_base, p_idx)).to(F32)
+  let q_rot = select(valid, qs * cos_v + sgn * qp * sin_v, full([d_pad], f32(0.0))).to(BF16)
+  scatter(q_out, out_idx, q_rot)
+
+  let ks = gather(qkv, add_i(k_base, safe_c)).to(F32)
+  let kp = gather(qkv, add_i(k_base, p_idx)).to(F32)
+  let k_rot = select(valid, ks * cos_v + sgn * kp * sin_v, full([d_pad], f32(0.0))).to(BF16)
+  scatter(k_out, out_idx, k_rot)
+
+  let vs = select(valid, gather(qkv, add_i(v_base, safe_c)).to(F32), full([d_pad], f32(0.0)))
+    .to(BF16)
+  scatter(v_out, out_idx, vs)
+}
+
+# 2D axial RoPE on Q & K + head layout transpose `[2*N, 3*D] -> [2*H, N, d_pad]`.
+# Single non-overlapping scatter per tensor; zero-pads `head_dim -> d_pad`.
+# Grid: gx = 2 * N, gy = num_heads.
+fn emit_dit_qkv_rope2d(name: String, num_heads: Int, head_dim: Int) -> TileProg = {
+  let d_pad = next_pow2(head_dim)
+  let (prog, _e) = with_arg(kernel_builder(name), "qkv", In(BF16, Whole), (_kb1, qkv) =>
+      with_arg(_kb1, "rope2d", In(F32, Whole), (_kb2, rope2d) =>
+          with_arg(_kb2, "q_out", Shared(BF16), (_kb3, q_out) =>
+              with_arg(_kb3, "k_out", Shared(BF16), (_kb4, k_out) =>
+                  with_arg(_kb4, "v_out", Shared(BF16), (_kb5, v_out) =>
+                      with_arg(_kb5, "n_sc", Scalar(I32), (_kb6, n_sc) =>
+                          with_arg(_kb6, "gw_sc", Scalar(I32), (_kb7, gw_sc) =>
+                              record_entry(_kb7, () => {
+                                let z = idx_const(0)
+                                let row_t = idx_as_tile(block_id(0))
+                                let h_t = idx_as_tile(block_id(1))
+                                let n_t = scalar(n_sc)
+                                let gw = scalar(gw_sc)
+                                let b_t = div_i(row_t, n_t)
+                                let tok_t = rem_i(row_t, n_t)
+                                let px = rem_i(tok_t, gw)
+                                let py = div_i(tok_t, gw)
+                                let c = coord(z, [d_pad], 0, 1)
+                                let (valid, safe_c, p_idx, sgn, cos_v, sin_v) = dit_rope2d_coords_and_sincos(rope2d, c, px, py, head_dim, d_pad)
+                                dit_rope2d_scatter_qkv(qkv, q_out, k_out, v_out, row_t, h_t, b_t, tok_t, n_t, c, valid, safe_c, p_idx, sgn, cos_v, sin_v, num_heads, head_dim, d_pad)
+                              })
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Full bidirectional Tensor Core MMA FlashAttention across `[2*H, N, d_pad]` (`1/sqrt(head_dim)` scale).
+# Grid: gx = ceil_div(N, bq), gy = 2 * num_heads.
+fn emit_dit_bidir_attn(name: String, num_heads: Int, head_dim: Int) -> TileProg = {
+  let d_pad = next_pow2(head_dim)
+  let bq = 64
+  let bk = 64
+  let d_total = num_heads * head_dim
+  let log2_sc_v = 1.4426950408889634 / math.sqrt(to_float(head_dim))
+  let (prog, _e) = with_arg(kernel_builder(name), "q", In(BF16, Whole), (_kb1, q) =>
+      with_arg(_kb1, "k", In(BF16, Whole), (_kb2, k) =>
+          with_arg(_kb2, "v", In(BF16, Whole), (_kb3, v) =>
+              with_arg(_kb3, "o", Shared(BF16), (_kb4, o) =>
+                  with_arg(_kb4, "n_sc", Scalar(I32), (_kb5, n_sc) =>
+                      record_entry(_kb5, () => {
+                        let z = idx_const(0)
+                        let q_blk = block_id(0)
+                        let bh_t = idx_as_tile(block_id(1))
+                        let b_t = div_i(bh_t, i_const(num_heads))
+                        let h_t = rem_i(bh_t, i_const(num_heads))
+                        let n_t = scalar(n_sc)
+                        let n_idx = idx_of(n_t)
+                        let bh_base = idx_of(mul_i(bh_t, mul_i(n_t, i_const(d_pad))))
+
+                        let tv_q = tensor_view_dyn(q, bh_base, [Dyn(n_idx), Fixed(d_pad)], [Fixed(d_pad), Fixed(1)])
+                        let pv_q = partition_view(tv_q, [bq, d_pad], [0, 1], PadZero)
+                        let tq = load_view(pv_q, [q_blk, z])
+
+                        let tv_k = tensor_view_dyn(k, bh_base, [Dyn(n_idx), Fixed(d_pad)], [Fixed(d_pad), Fixed(1)])
+                        let pv_k = partition_view(tv_k, [bk, d_pad], [0, 1], PadZero)
+                        let tv_v = tensor_view_dyn(v, bh_base, [Dyn(n_idx), Fixed(d_pad)], [Fixed(d_pad), Fixed(1)])
+                        let pv_v = partition_view(tv_v, [bk, d_pad], [0, 1], PadZero)
+
+                        let n_blks = idx_of(div_i(add_i(n_t, i_const(bk - 1)), i_const(bk)))
+                        let log2_sc = f_const(F32, f32(log2_sc_v))
+                        var m: Tile[F32] = full([bq, 1], f32(-INFINITY))
+                        var l: Tile[F32] = full([bq, 1], f32(0.0))
+                        var acc: Tile[F32] = full([bq, d_pad], f32(0.0))
+                        for j in d_range(z, n_blks) {
+                          let kt = load_view(pv_k, [j, z])
+                          let raw: Tile[F32] = mma(tq, transpose(kt), 0.0)
+                          let scores = raw * log2_sc
+                          let k_col = coord(tile_at(j, bk), [bq, bk], 1, 1)
+                          let masked = select(lt_i(k_col, n_t), scores, full([bq, bk], f32(-INFINITY)))
+                          let m_new = max(m, reduce_max(masked, keepdims = true))
+                          let p = exp2(masked - m_new, ftz = true)
+                          let alpha = exp2(m - m_new, ftz = true)
+                          l = l * alpha + reduce_sum(p, keepdims = true)
+                          let vt = load_view(pv_v, [j, z])
+                          acc = mma(p.to(BF16), vt, acc * alpha)
+                          m = m_new
+                        }
+                        let out_tile = div(acc, l).to(BF16)
+                        let o_base = idx_of(add_i(mul_i(mul_i(b_t, n_t), i_const(d_total)), mul_i(h_t, i_const(head_dim))))
+                        let tv_o = tensor_view_dyn(o, o_base, [Dyn(n_idx), Fixed(head_dim)], [Fixed(d_total), Fixed(1)])
+                        let pv_o = partition_view(tv_o, [bq, d_pad], [0, 1], PadZero)
+                        store_view(pv_o, [q_blk, z], out_tile)
+                      })
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Final output linear projection `[2*N, D] @ [16, D]^T + b_final -> v_pred [2*N, 16]` in F32
+# (preserving full precision prior to Classifier-Free Guidance subtraction).
+# Grid: gx = 2 * N, gy = 16.
+fn emit_dit_final_linear(name: String, hidden: Int) -> TileProg = {
+  let n_chunks = hidden / 128
+  let (prog, _e) = with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "w_fin", In(BF16, Whole), (_kb2, w_fin) =>
+          with_arg(_kb2, "b_fin", In(BF16, Whole), (_kb3, b_fin) =>
+              with_arg(_kb3, "v_pred", Shared(F32), (_kb4, v_pred) =>
+                  record_entry(_kb4, () => {
+                    let z = idx_const(0)
+                    let row_t = idx_as_tile(block_id(0))
+                    let o_t = idx_as_tile(block_id(1))
+                    let x_base = broadcast(mul_i(row_t, i_const(hidden)), [128])
+                    let w_base = broadcast(mul_i(o_t, i_const(hidden)), [128])
+                    var acc: Tile[F32] = full([128], f32(0.0))
+                    for c in d_range(z, idx_const(n_chunks)) {
+                      let kc = coord(tile_at(c, 128), [128], 0, 1)
+                      acc = acc + gather(x, add_i(x_base, kc))
+                        .to(F32) * gather(w_fin, add_i(w_base, kc))
+                        .to(F32)
+                    }
+                    let bv = reshape(gather(b_fin, coord(idx_of(o_t), [1], 0, 1)), []).to(F32)
+                    let out_v = reduce_sum(acc, dim = 0) + bv
+                    let dst = idx_of(add_i(mul_i(row_t, i_const(16)), o_t))
+                    scatter(v_pred, coord(dst, [1], 0, 1), reshape(out_v, [1]))
+                  })
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Fused Classifier-Free Guidance + Rectified Flow Euler ODE step:
+# `v_cfg = v_uncond + guidance * (v_cond - v_uncond)`
+# `x_latent = x_latent + dt * v_cfg` (accumulated in F32 for multi-step accuracy).
+# Grid: gx = N.
+fn emit_dit_cfg_euler_step(name: String) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder(name), "v_pred", In(F32, Whole), (_kb1, v_pred) =>
+      with_arg(_kb1, "x_latent", Shared(F32), (_kb2, x_latent) =>
+          with_arg(_kb2, "v_cfg_out", Shared(F32), (_kb3, v_cfg_out) =>
+              with_arg(_kb3, "n_sc", Scalar(I32), (_kb4, n_sc) =>
+                  with_arg(_kb4, "guid_sc", Scalar(F32), (_kb5, guid_sc) =>
+                      with_arg(_kb5, "dt_sc", Scalar(F32), (_kb6, dt_sc) =>
+                          record_entry(_kb6, () => {
+                            let z = idx_const(0)
+                            let tok_t = idx_as_tile(block_id(0))
+                            let n_t = scalar(n_sc)
+                            let c16 = coord(z, [16], 0, 1)
+                            let u_idx = add_i(broadcast(mul_i(tok_t, i_const(16)), [16]), c16)
+                            let c_idx = add_i(broadcast(mul_i(add_i(n_t, tok_t), i_const(16)), [16]), c16)
+                            let vu = gather(v_pred, u_idx)
+                            let vc = gather(v_pred, c_idx)
+                            let v_cfg = vu + scalar(guid_sc) * (vc - vu)
+                            scatter(v_cfg_out, u_idx, v_cfg)
+                            let x_cur = gather(x_latent, u_idx)
+                            scatter(x_latent, u_idx, x_cur + scalar(dt_sc) * v_cfg)
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Increment device ODE step counter `step_buf[0] += 1` inside CUDA Graph.
+# Grid: gx = 1.
+fn emit_dit_step_bump(name: String) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder(name), "step_buf", Shared(I32), (_kb1, step_buf) =>
+      record_entry(_kb1, () => {
+        let z = idx_const(0)
+        let cur = gather(step_buf, coord(z, [1], 0, 1))
+        scatter(step_buf, coord(z, [1], 0, 1), add_i(cur, broadcast(i_const(1), [1])))
+      })
+  )
+  prog
+}
+
+# Unpatchify `[grid_h * grid_w, 16]` (`(dy, dx, c)` within `2x2x4` patch) ->
+# CHW latent image `[4, grid_h * 2, grid_w * 2]`.
+# Grid: gx = grid_h * grid_w.
+fn emit_dit_unpatchify(name: String, grid_h: Int, grid_w: Int) -> TileProg = {
+  let img_h = grid_h * 2
+  let img_w = grid_w * 2
+  let plane = img_h * img_w
+  let (prog, _e) = with_arg(kernel_builder(name), "x_latent", In(F32, Whole), (_kb1, x_latent) =>
+      with_arg(_kb1, "img_out", Shared(F32), (_kb2, img_out) =>
+          record_entry(_kb2, () => {
+            let z = idx_const(0)
+            let tok_t = idx_as_tile(block_id(0))
+            let py = div_i(tok_t, i_const(grid_w))
+            let px = rem_i(tok_t, i_const(grid_w))
+            let c16 = coord(z, [16], 0, 1)
+            let src = add_i(broadcast(mul_i(tok_t, i_const(16)), [16]), c16)
+            let vals = gather(x_latent, src)
+            # Lane layout in patch: k = (dy * 2 + dx) * 4 + ch
+            let ch = rem_i(c16, i_const(4))
+            let pix = div_i(c16, i_const(4))
+            let dy = div_i(pix, i_const(2))
+            let dx = rem_i(pix, i_const(2))
+            let oy = add_i(broadcast(mul_i(py, i_const(2)), [16]), dy)
+            let ox = add_i(broadcast(mul_i(px, i_const(2)), [16]), dx)
+            let dst = add_i(mul_i(ch, i_const(plane)), add_i(mul_i(oy, i_const(img_w)), ox))
+            scatter(img_out, dst, vals)
+          })
+      )
+  )
+  prog
+}
+
+## Build the complete 11-kernel Route B `OpSpec` catalog for `cfg`
+## (all kernels enforce `local_size_bytes == 0` under `compile_catalog`).
+pub fn build_dit_flow_catalog(cfg: DitFlowConfig) -> Result[List[OpSpec], String] = {
+  validate_dit_flow_config(cfg)?
+  Ok([
+    OpSpec { name = "op_dit_cond_load", prog = emit_dit_cond_load("op_dit_cond_load", cfg.hidden_size) },
+    OpSpec { name = "op_dit_patch_embed", prog = emit_dit_patch_embed("op_dit_patch_embed", cfg.hidden_size) },
+    OpSpec { name = "op_dit_adaln_proj", prog = emit_dit_adaln_proj("op_dit_adaln_proj", cfg.hidden_size) },
+    OpSpec { name = "op_dit_adaln_zero_mod", prog = emit_dit_adaln_zero_mod("op_dit_adaln_zero_mod", cfg.hidden_size) },
+    OpSpec { name = "op_dit_gated_residual", prog = emit_dit_gated_residual("op_dit_gated_residual", cfg.hidden_size) },
+    OpSpec { name = "op_dit_gemm_bias", prog = emit_dit_gemm_bias("op_dit_gemm_bias", false) },
+    OpSpec { name = "op_dit_gemm_bias_gelu", prog = emit_dit_gemm_bias("op_dit_gemm_bias_gelu", true) },
+    OpSpec { name = "op_dit_qkv_rope2d", prog = emit_dit_qkv_rope2d("op_dit_qkv_rope2d", cfg.num_heads, cfg.head_dim) },
+    OpSpec { name = "op_dit_bidir_attn", prog = emit_dit_bidir_attn("op_dit_bidir_attn", cfg.num_heads, cfg.head_dim) },
+    OpSpec { name = "op_dit_final_linear", prog = emit_dit_final_linear("op_dit_final_linear", cfg.hidden_size) },
+    OpSpec { name = "op_dit_cfg_euler_step", prog = emit_dit_cfg_euler_step("op_dit_cfg_euler_step") },
+    OpSpec { name = "op_dit_step_bump", prog = emit_dit_step_bump("op_dit_step_bump") },
+    OpSpec { name = "op_dit_unpatchify", prog = emit_dit_unpatchify("op_dit_unpatchify", cfg.grid_h, cfg.grid_w) },
+  ])
+}
+
+# ---- Section 3: GPU Weights, Workspace, Emitter & CUDA Graph Runner ----
+
+## Per-layer GPU BF16 weight buffers for one DiT transformer block.
+pub type DitLayerWeights = {
+  w_ada: DeviceBuffer[BF16],
+  b_ada: DeviceBuffer[BF16],
+  w_qkv: DeviceBuffer[BF16],
+  b_qkv: DeviceBuffer[BF16],
+  w_o: DeviceBuffer[BF16],
+  b_o: DeviceBuffer[BF16],
+  w_fc1: DeviceBuffer[BF16],
+  b_fc1: DeviceBuffer[BF16],
+  w_fc2: DeviceBuffer[BF16],
+  b_fc2: DeviceBuffer[BF16],
+}
+
+## Full GPU BF16 weights for a DiT-XL/2 model.
+pub type DitWeights = {
+  w_patch: DeviceBuffer[BF16],
+  b_patch: DeviceBuffer[BF16],
+  layers: List[DitLayerWeights],
+  w_fin_ada: DeviceBuffer[BF16],
+  b_fin_ada: DeviceBuffer[BF16],
+  w_fin: DeviceBuffer[BF16],
+  b_fin: DeviceBuffer[BF16],
+  total_bytes: Int,
+  upload_ms: Float,
+}
+
+## Reusable GPU activation workspace and device-resident ODE state for `B = 2` CFG.
+pub type DitWorkspace = {
+  cond_table: DeviceBuffer[BF16],
+  cond_emb: DeviceBuffer[BF16],
+  step_buf: DeviceBuffer[I32],
+  x_latent: DeviceBuffer[F32],
+  v_cfg_out: DeviceBuffer[F32],
+  img_out: DeviceBuffer[F32],
+  h0: DeviceBuffer[BF16],
+  h1: DeviceBuffer[BF16],
+  norm: DeviceBuffer[BF16],
+  mod6: DeviceBuffer[BF16],
+  mod2: DeviceBuffer[BF16],
+  qkv_lin: DeviceBuffer[BF16],
+  q_buf: DeviceBuffer[BF16],
+  k_buf: DeviceBuffer[BF16],
+  v_buf: DeviceBuffer[BF16],
+  attn_out: DeviceBuffer[BF16],
+  proj_out: DeviceBuffer[BF16],
+  mlp_mid: DeviceBuffer[BF16],
+  v_pred: DeviceBuffer[F32],
+  rope2d: DeviceBuffer[F32],
+  total_bytes: Int,
+}
+
+fn dit_launch(name: String, gx: Int, args: List[LaunchArg], gy: Int = 1) -> Result[Unit, ForeignError] !Gpu =
+  gpu.launch(name, gx, args, gy = gy)
+
+fn dit_prng_val(idx: Int, seed: Int, scale: Float) -> Float = {
+  # Deterministic LCG-style hash mapped to [-scale, +scale]
+  let h1 = ((idx * 1103515245 + seed * 12345 + 1013904223) % 65521 + 65521) % 65521
+  (to_float(h1) / 32760.5 - 1.0) * scale
+}
+
+fn dit_make_det_bf16_bytes(n_elems: Int, seed: Int, scale: Float) -> Bytes = {
+  var vals: List[Float] = []
+  var i = 0
+  while i < n_elems {
+    vals = vals ++ [dit_prng_val(i, seed, scale)]
+    i = i + 1
+  }
+  gpu.encode_floats("bf16", vals)
+}
+
+fn dit_upload_bf16_exact(raw: Bytes) -> Result[(DeviceBuffer[BF16], Int), ForeignError] !Gpu !io = {
+  let n_elems = len(raw) / 2
+  let buf = gpu.alloc(BF16, n_elems)?
+  gpu.copy_bytes_from_host(buf, 0, raw)?
+  Ok((buf, len(raw)))
+}
+
+fn dit_upload_bf16_tiled(n_elems: Int, slab: Bytes) -> Result[(DeviceBuffer[BF16], Int), ForeignError] !Gpu !io = {
+  let buf = gpu.alloc(BF16, n_elems)?
+  let total_bytes = n_elems * 2
+  let slab_bytes = len(slab)
+  var off = 0
+  while off < total_bytes {
+    let rem = total_bytes - off
+    if rem >= slab_bytes {
+      gpu.copy_bytes_from_host(buf, off, slab)?
+      off = off + slab_bytes
+    } else {
+      gpu.copy_bytes_from_host(buf, off, bytes.slice(slab, 0, rem))?
+      off = total_bytes
+    }
+  }
+  Ok((buf, total_bytes))
+}
+
+## Allocate and populate full-scale BF16 weights on GPU using a fast tiled
+## deterministic slab (used for Part B 28-layer DiT-XL/2 throughput benchmarking).
+pub fn alloc_dit_weights_tiled(cfg: DitFlowConfig) -> Result[DitWeights, ForeignError] !Gpu !io = {
+  let t0 = io.with_clock_real(() => io.now())
+  let d = cfg.hidden_size
+  let ff = cfg.mlp_dim
+  let pdim = dit_patch_dim(cfg)
+  let slab_w = dit_make_det_bf16_bytes(65536, 701, 0.015)
+  let slab_b = dit_make_det_bf16_bytes(65536, 709, 0.005)
+  let slab_ada = dit_make_det_bf16_bytes(65536, 719, 0.008)
+
+  let (w_patch, b1) = dit_upload_bf16_tiled(d * pdim, slab_w)?
+  let (b_patch, b2) = dit_upload_bf16_tiled(d, slab_b)?
+  var total_b = b1 + b2
+  var layers: List[DitLayerWeights] = []
+  var l = 0
+  while l < cfg.num_layers {
+    let (wa, la1) = dit_upload_bf16_tiled(6 * d * d, slab_ada)?
+    let (ba, la2) = dit_upload_bf16_tiled(6 * d, slab_b)?
+    let (wq, la3) = dit_upload_bf16_tiled(3 * d * d, slab_w)?
+    let (bq, la4) = dit_upload_bf16_tiled(3 * d, slab_b)?
+    let (wo, la5) = dit_upload_bf16_tiled(d * d, slab_w)?
+    let (bo, la6) = dit_upload_bf16_tiled(d, slab_b)?
+    let (wf1, la7) = dit_upload_bf16_tiled(ff * d, slab_w)?
+    let (bf1, la8) = dit_upload_bf16_tiled(ff, slab_b)?
+    let (wf2, la9) = dit_upload_bf16_tiled(d * ff, slab_w)?
+    let (bf2, la10) = dit_upload_bf16_tiled(d, slab_b)?
+    total_b = total_b + la1 + la2 + la3 + la4 + la5 + la6 + la7 + la8 + la9 + la10
+    layers = layers ++ [DitLayerWeights {
+      w_ada = wa,
+      b_ada = ba,
+      w_qkv = wq,
+      b_qkv = bq,
+      w_o = wo,
+      b_o = bo,
+      w_fc1 = wf1,
+      b_fc1 = bf1,
+      w_fc2 = wf2,
+      b_fc2 = bf2,
+    }]
+    l = l + 1
+  }
+  let (wfa, bf_a1) = dit_upload_bf16_tiled(2 * d * d, slab_ada)?
+  let (bfa, bf_a2) = dit_upload_bf16_tiled(2 * d, slab_b)?
+  let (wf, bf_w1) = dit_upload_bf16_tiled(pdim * d, slab_w)?
+  let (bf, bf_w2) = dit_upload_bf16_tiled(pdim, slab_b)?
+  total_b = total_b + bf_a1 + bf_a2 + bf_w1 + bf_w2
+  let t1 = io.with_clock_real(() => io.now())
+  Ok(DitWeights {
+    w_patch = w_patch,
+    b_patch = b_patch,
+    layers = layers,
+    w_fin_ada = wfa,
+    b_fin_ada = bfa,
+    w_fin = wf,
+    b_fin = bf,
+    total_bytes = total_b,
+    upload_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0,
+  })
+}
+
+## Free every GPU buffer owned by `w`.
+pub fn free_dit_weights(w: DitWeights) -> Unit !Gpu = {
+  let _ = gpu.free(w.w_patch)
+  let _ = gpu.free(w.b_patch)
+  for ld in w.layers {
+    let _ = gpu.free(ld.w_ada)
+    let _ = gpu.free(ld.b_ada)
+    let _ = gpu.free(ld.w_qkv)
+    let _ = gpu.free(ld.b_qkv)
+    let _ = gpu.free(ld.w_o)
+    let _ = gpu.free(ld.b_o)
+    let _ = gpu.free(ld.w_fc1)
+    let _ = gpu.free(ld.b_fc1)
+    let _ = gpu.free(ld.w_fc2)
+    let _ = gpu.free(ld.b_fc2)
+  }
+  let _ = gpu.free(w.w_fin_ada)
+  let _ = gpu.free(w.b_fin_ada)
+  let _ = gpu.free(w.w_fin)
+  let _ = gpu.free(w.b_fin)
+}
+
+## Allocate reusable `B = 2` CFG activation scratch and ODE state buffers.
+pub fn alloc_dit_workspace(cfg: DitFlowConfig, cond_bf16: Bytes) -> Result[DitWorkspace, ForeignError] !Gpu !io = {
+  let n = dit_num_tokens(cfg)
+  let m = 2 * n
+  let d = cfg.hidden_size
+  let ff = cfg.mlp_dim
+  let h = cfg.num_heads
+  let d_pad = next_pow2(cfg.head_dim)
+  let pdim = dit_patch_dim(cfg)
+  let max_axis = if cfg.grid_h > cfg.grid_w { cfg.grid_h } else { cfg.grid_w }
+  let rope_n = max_axis * (cfg.head_dim / 2)
+
+  let cond_table = gpu.alloc(BF16, cfg.num_steps * 2 * d)?
+  gpu.copy_bytes_from_host(cond_table, 0, cond_bf16)?
+  let rope2d = gpu.alloc(F32, rope_n)?
+  gpu.copy_bytes_from_host(rope2d, 0, pack_dit_rope2d(cfg.head_dim, cfg.rope_theta, max_axis))?
+
+  let cond_emb = gpu.alloc(BF16, 2 * d)?
+  let step_buf = gpu.alloc(I32, 1)?
+  let x_latent = gpu.alloc(F32, n * pdim)?
+  let v_cfg_out = gpu.alloc(F32, n * pdim)?
+  let img_out = gpu.alloc(F32, n * pdim)?
+  let h0 = gpu.alloc(BF16, m * d)?
+  let h1 = gpu.alloc(BF16, m * d)?
+  let norm = gpu.alloc(BF16, m * d)?
+  let mod6 = gpu.alloc(BF16, 2 * 6 * d)?
+  let mod2 = gpu.alloc(BF16, 2 * 2 * d)?
+  let qkv_lin = gpu.alloc(BF16, m * 3 * d)?
+  let q_buf = gpu.alloc(BF16, 2 * h * n * d_pad)?
+  let k_buf = gpu.alloc(BF16, 2 * h * n * d_pad)?
+  let v_buf = gpu.alloc(BF16, 2 * h * n * d_pad)?
+  let attn_out = gpu.alloc(BF16, m * d)?
+  let proj_out = gpu.alloc(BF16, m * d)?
+  let mlp_mid = gpu.alloc(BF16, m * ff)?
+  let v_pred = gpu.alloc(F32, m * pdim)?
+
+  let total_b =
+    (cfg.num_steps * 2 * d + 2 * d + 4 * m * d + 2 * 6 * d + 2 * 2 * d + m * 3 * d + 3 * 2 * h * n * d_pad + m * ff) * 2 +
+    (1 + 3 * n * pdim + m * pdim + rope_n) * 4
+
+  Ok(DitWorkspace {
+    cond_table = cond_table,
+    cond_emb = cond_emb,
+    step_buf = step_buf,
+    x_latent = x_latent,
+    v_cfg_out = v_cfg_out,
+    img_out = img_out,
+    h0 = h0,
+    h1 = h1,
+    norm = norm,
+    mod6 = mod6,
+    mod2 = mod2,
+    qkv_lin = qkv_lin,
+    q_buf = q_buf,
+    k_buf = k_buf,
+    v_buf = v_buf,
+    attn_out = attn_out,
+    proj_out = proj_out,
+    mlp_mid = mlp_mid,
+    v_pred = v_pred,
+    rope2d = rope2d,
+    total_bytes = total_b,
+  })
+}
+
+## Free every GPU buffer owned by `ws`.
+pub fn free_dit_workspace(ws: DitWorkspace) -> Unit !Gpu = {
+  let _ = gpu.free(ws.cond_table)
+  let _ = gpu.free(ws.cond_emb)
+  let _ = gpu.free(ws.step_buf)
+  let _ = gpu.free(ws.x_latent)
+  let _ = gpu.free(ws.v_cfg_out)
+  let _ = gpu.free(ws.img_out)
+  let _ = gpu.free(ws.h0)
+  let _ = gpu.free(ws.h1)
+  let _ = gpu.free(ws.norm)
+  let _ = gpu.free(ws.mod6)
+  let _ = gpu.free(ws.mod2)
+  let _ = gpu.free(ws.qkv_lin)
+  let _ = gpu.free(ws.q_buf)
+  let _ = gpu.free(ws.k_buf)
+  let _ = gpu.free(ws.v_buf)
+  let _ = gpu.free(ws.attn_out)
+  let _ = gpu.free(ws.proj_out)
+  let _ = gpu.free(ws.mlp_mid)
+  let _ = gpu.free(ws.v_pred)
+  let _ = gpu.free(ws.rope2d)
+}
+
+## Emit one complete `B = 2` CFG DiT + Rectified Flow Euler ODE step on the
+## active stream (100% capturable into a single CUDA Graph).
+pub fn emit_dit_cfg_ode_step(
+  cfg: DitFlowConfig,
+  w: DitWeights,
+  ws: DitWorkspace
+) -> Result[Unit, ForeignError] !Gpu = {
+  let n = dit_num_tokens(cfg)
+  let m = 2 * n
+  let d = cfg.hidden_size
+  let ff = cfg.mlp_dim
+  let h = cfg.num_heads
+  let bq = 64
+  let eps = f32_arg(cfg.layernorm_eps)
+  let dt = 1.0 / to_float(cfg.num_steps)
+
+  # 1. Load step condition embedding [2, D] & embed latent patches into [2*N, D]
+  dit_launch("op_dit_cond_load", d / 128, [buf_arg(ws.cond_table), buf_arg(ws.step_buf), buf_arg(ws.cond_emb)], gy = 2)?
+  dit_launch("op_dit_patch_embed", n, [buf_arg(ws.x_latent), buf_arg(w.w_patch), buf_arg(w.b_patch), buf_arg(ws.h0), i32_arg(n)], gy = d / 128)?
+
+  # 2. Transformer blocks with AdaLN-Zero modulation, 2D RoPE bidirectional FlashAttention, and GELU MLP
+  var l = 0
+  while l < cfg.num_layers {
+    let ld = w.layers[l]
+    dit_launch("op_dit_adaln_proj", (6 * d) / 4, [buf_arg(ws.cond_emb), buf_arg(ld.w_ada), buf_arg(ld.b_ada), buf_arg(ws.mod6), i32_arg(6 * d)], gy = 2)?
+    dit_launch("op_dit_adaln_zero_mod", m, [buf_arg(ws.h0), buf_arg(ws.mod6), buf_arg(ws.norm), i32_arg(n), i32_arg(6 * d), i32_arg(0), i32_arg(d), eps])?
+    dit_launch("op_dit_gemm_bias", ceil_div(m, 128) * ceil_div(3 * d, 128), [buf_arg(ws.norm), buf_arg(ld.w_qkv), buf_arg(ld.b_qkv), buf_arg(ws.qkv_lin), i32_arg(m), i32_arg(3 * d), i32_arg(d)])?
+    dit_launch("op_dit_qkv_rope2d", m, [buf_arg(ws.qkv_lin), buf_arg(ws.rope2d), buf_arg(ws.q_buf), buf_arg(ws.k_buf), buf_arg(ws.v_buf), i32_arg(n), i32_arg(cfg.grid_w)], gy = h)?
+    dit_launch("op_dit_bidir_attn", ceil_div(n, bq), [buf_arg(ws.q_buf), buf_arg(ws.k_buf), buf_arg(ws.v_buf), buf_arg(ws.attn_out), i32_arg(n)], gy = 2 * h)?
+    dit_launch("op_dit_gemm_bias", ceil_div(m, 128) * ceil_div(d, 128), [buf_arg(ws.attn_out), buf_arg(ld.w_o), buf_arg(ld.b_o), buf_arg(ws.proj_out), i32_arg(m), i32_arg(d), i32_arg(d)])?
+    dit_launch("op_dit_gated_residual", m, [buf_arg(ws.proj_out), buf_arg(ws.h0), buf_arg(ws.mod6), buf_arg(ws.h1), i32_arg(n), i32_arg(6 * d), i32_arg(2 * d)], gy = d / 128)?
+
+    dit_launch("op_dit_adaln_zero_mod", m, [buf_arg(ws.h1), buf_arg(ws.mod6), buf_arg(ws.norm), i32_arg(n), i32_arg(6 * d), i32_arg(3 * d), i32_arg(4 * d), eps])?
+    dit_launch("op_dit_gemm_bias_gelu", ceil_div(m, 64) * ceil_div(ff, 128), [buf_arg(ws.norm), buf_arg(ld.w_fc1), buf_arg(ld.b_fc1), buf_arg(ws.mlp_mid), i32_arg(m), i32_arg(ff), i32_arg(d)])?
+    dit_launch("op_dit_gemm_bias", ceil_div(m, 128) * ceil_div(d, 128), [buf_arg(ws.mlp_mid), buf_arg(ld.w_fc2), buf_arg(ld.b_fc2), buf_arg(ws.proj_out), i32_arg(m), i32_arg(d), i32_arg(ff)])?
+    dit_launch("op_dit_gated_residual", m, [buf_arg(ws.proj_out), buf_arg(ws.h1), buf_arg(ws.mod6), buf_arg(ws.h0), i32_arg(n), i32_arg(6 * d), i32_arg(5 * d)], gy = d / 128)?
+    l = l + 1
+  }
+
+  # 3. Final AdaLN-Zero modulation + linear velocity prediction + CFG Euler ODE update + step bump
+  dit_launch("op_dit_adaln_proj", (2 * d) / 4, [buf_arg(ws.cond_emb), buf_arg(w.w_fin_ada), buf_arg(w.b_fin_ada), buf_arg(ws.mod2), i32_arg(2 * d)], gy = 2)?
+  dit_launch("op_dit_adaln_zero_mod", m, [buf_arg(ws.h0), buf_arg(ws.mod2), buf_arg(ws.norm), i32_arg(n), i32_arg(2 * d), i32_arg(0), i32_arg(d), eps])?
+  dit_launch("op_dit_final_linear", m, [buf_arg(ws.norm), buf_arg(w.w_fin), buf_arg(w.b_fin), buf_arg(ws.v_pred)], gy = 16)?
+  dit_launch("op_dit_cfg_euler_step", n, [buf_arg(ws.v_pred), buf_arg(ws.x_latent), buf_arg(ws.v_cfg_out), i32_arg(n), f32_arg(cfg.guidance_scale), f32_arg(dt)])?
+  dit_launch("op_dit_step_bump", 1, [buf_arg(ws.step_buf)])?
+  Ok(())
+}
+
+# ---- Section 4: Pure-Dawn CPU FP64 Reference Oracle (std/mem.F64Buf) ----
+
+type DitCpuLayer = {
+  w_ada: Bytes,
+  b_ada: Bytes,
+  w_qkv: Bytes,
+  b_qkv: Bytes,
+  w_o: Bytes,
+  b_o: Bytes,
+  w_fc1: Bytes,
+  b_fc1: Bytes,
+  w_fc2: Bytes,
+  b_fc2: Bytes,
+}
+
+type DitCpuWeights = {
+  w_patch: Bytes,
+  b_patch: Bytes,
+  layers: List[DitCpuLayer],
+  w_fin_ada: Bytes,
+  b_fin_ada: Bytes,
+  w_fin: Bytes,
+  b_fin: Bytes,
+}
+
+fn make_dit_cpu_weights(cfg: DitFlowConfig) -> DitCpuWeights = {
+  let d = cfg.hidden_size
+  let ff = cfg.mlp_dim
+  let pdim = dit_patch_dim(cfg)
+  let wp = dit_make_det_bf16_bytes(d * pdim, 101, 0.08)
+  let bp = dit_make_det_bf16_bytes(d, 103, 0.02)
+  var layers: List[DitCpuLayer] = []
+  var l = 0
+  while l < cfg.num_layers {
+    let s = 200 + l * 37
+    layers = layers ++ [DitCpuLayer {
+      w_ada = dit_make_det_bf16_bytes(6 * d * d, s + 1, 0.15),
+      b_ada = dit_make_det_bf16_bytes(6 * d, s + 2, 0.10),
+      w_qkv = dit_make_det_bf16_bytes(3 * d * d, s + 3, 0.04),
+      b_qkv = dit_make_det_bf16_bytes(3 * d, s + 4, 0.02),
+      w_o = dit_make_det_bf16_bytes(d * d, s + 5, 0.04),
+      b_o = dit_make_det_bf16_bytes(d, s + 6, 0.02),
+      w_fc1 = dit_make_det_bf16_bytes(ff * d, s + 7, 0.04),
+      b_fc1 = dit_make_det_bf16_bytes(ff, s + 8, 0.02),
+      w_fc2 = dit_make_det_bf16_bytes(d * ff, s + 9, 0.04),
+      b_fc2 = dit_make_det_bf16_bytes(d, s + 10, 0.02),
+    }]
+    l = l + 1
+  }
+  DitCpuWeights {
+    w_patch = wp,
+    b_patch = bp,
+    layers = layers,
+    w_fin_ada = dit_make_det_bf16_bytes(2 * d * d, 501, 0.15),
+    b_fin_ada = dit_make_det_bf16_bytes(2 * d, 503, 0.10),
+    w_fin = dit_make_det_bf16_bytes(pdim * d, 509, 0.06),
+    b_fin = dit_make_det_bf16_bytes(pdim, 511, 0.02),
+  }
+}
+
+fn upload_dit_cpu_weights(cw: DitCpuWeights) -> Result[DitWeights, ForeignError] !Gpu !io = {
+  let t0 = io.with_clock_real(() => io.now())
+  let (wp, b1) = dit_upload_bf16_exact(cw.w_patch)?
+  let (bp, b2) = dit_upload_bf16_exact(cw.b_patch)?
+  var total = b1 + b2
+  var layers: List[DitLayerWeights] = []
+  for ld in cw.layers {
+    let (wa, a1) = dit_upload_bf16_exact(ld.w_ada)?
+    let (ba, a2) = dit_upload_bf16_exact(ld.b_ada)?
+    let (wq, a3) = dit_upload_bf16_exact(ld.w_qkv)?
+    let (bq, a4) = dit_upload_bf16_exact(ld.b_qkv)?
+    let (wo, a5) = dit_upload_bf16_exact(ld.w_o)?
+    let (bo, a6) = dit_upload_bf16_exact(ld.b_o)?
+    let (wf1, a7) = dit_upload_bf16_exact(ld.w_fc1)?
+    let (bf1, a8) = dit_upload_bf16_exact(ld.b_fc1)?
+    let (wf2, a9) = dit_upload_bf16_exact(ld.w_fc2)?
+    let (bf2, a10) = dit_upload_bf16_exact(ld.b_fc2)?
+    total = total + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10
+    layers = layers ++ [DitLayerWeights {
+      w_ada = wa,
+      b_ada = ba,
+      w_qkv = wq,
+      b_qkv = bq,
+      w_o = wo,
+      b_o = bo,
+      w_fc1 = wf1,
+      b_fc1 = bf1,
+      w_fc2 = wf2,
+      b_fc2 = bf2,
+    }]
+  }
+  let (wfa, f1) = dit_upload_bf16_exact(cw.w_fin_ada)?
+  let (bfa, f2) = dit_upload_bf16_exact(cw.b_fin_ada)?
+  let (wf, f3) = dit_upload_bf16_exact(cw.w_fin)?
+  let (bf, f4) = dit_upload_bf16_exact(cw.b_fin)?
+  total = total + f1 + f2 + f3 + f4
+  let t1 = io.with_clock_real(() => io.now())
+  Ok(DitWeights {
+    w_patch = wp,
+    b_patch = bp,
+    layers = layers,
+    w_fin_ada = wfa,
+    b_fin_ada = bfa,
+    w_fin = wf,
+    b_fin = bf,
+    total_bytes = total,
+    upload_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0,
+  })
+}
+
+fn bf16_bytes_to_f64buf[@s](raw: Bytes) -> F64Buf@s !Mem[s] = {
+  let n = len(raw) / 2
+  let buf = mem.f64_new(n)
+  var i = 0
+  while i < n {
+    let v = unpack_bf16_scalar(bytes.slice(raw, i * 2, i * 2 + 2))
+    mem.f64_set(buf, i, v)
+    i = i + 1
+  }
+  buf
+}
+
+fn cpu_gemm_bias[@s](
+  x: F64Buf@s,
+  w: F64Buf@s,
+  bias: F64Buf@s,
+  y: F64Buf@s,
+  m: Int,
+  n: Int,
+  k: Int,
+  with_gelu: Bool
+) -> Unit !Mem[s] = {
+  var r = 0
+  while r < m {
+    let rb = r * k
+    let ob = r * n
+    var c = 0
+    while c < n {
+      let wb = c * k
+      var acc = mem.f64_at(bias, c)
+      var j = 0
+      while j < k {
+        acc = acc + mem.f64_at(x, rb + j) * mem.f64_at(w, wb + j)
+        j = j + 1
+      }
+      if with_gelu {
+        let inner = 0.7978845608028654 * (acc + 0.044715 * acc * acc * acc)
+        acc = 0.5 * acc * (1.0 + math.tanh(inner))
+      }
+      mem.f64_set(y, ob + c, acc)
+      c = c + 1
+    }
+    r = r + 1
+  }
+}
+
+fn cpu_adaln_mod[@s](
+  x: F64Buf@s,
+  mod_b: F64Buf@s,
+  out: F64Buf@s,
+  n_tok: Int,
+  d: Int,
+  mod_stride: Int,
+  sh_off: Int,
+  sc_off: Int,
+  eps: Float
+) -> Unit !Mem[s] = {
+  var row = 0
+  while row < 2 * n_tok {
+    let b = row / n_tok
+    let rb = row * d
+    let mb = b * mod_stride
+    var sum = 0.0
+    var c = 0
+    while c < d {
+      sum = sum + mem.f64_at(x, rb + c)
+      c = c + 1
+    }
+    let mean = sum / to_float(d)
+    var var_s = 0.0
+    c = 0
+    while c < d {
+      let dv = mem.f64_at(x, rb + c) - mean
+      var_s = var_s + dv * dv
+      c = c + 1
+    }
+    let inv = 1.0 / math.sqrt(var_s / to_float(d) + eps)
+    c = 0
+    while c < d {
+      let h = (mem.f64_at(x, rb + c) - mean) * inv
+      let sh = mem.f64_at(mod_b, mb + sh_off + c)
+      let sc = mem.f64_at(mod_b, mb + sc_off + c)
+      mem.f64_set(out, rb + c, h * (1.0 + sc) + sh)
+      c = c + 1
+    }
+    row = row + 1
+  }
+}
+
+fn cpu_dit_apply_rope2d[@s](
+  qkv: F64Buf@s,
+  rope_cos: F64Buf@s,
+  rope_sin: F64Buf@s,
+  q_rot: F64Buf@s,
+  k_rot: F64Buf@s,
+  v_mat: F64Buf@s,
+  n: Int,
+  grid_w: Int,
+  h: Int,
+  dh: Int,
+  d: Int,
+) -> Unit !Mem[s] = {
+  let sp = dh / 2
+  let qtr = dh / 4
+  var b = 0
+  while b < 2 {
+    var tok = 0
+    while tok < n {
+      let px = tok % grid_w
+      let py = tok / grid_w
+      let row = b * n + tok
+      var hd = 0
+      while hd < h {
+        let bh_off = ((b * h + hd) * n + tok) * dh
+        let q_off = row * 3 * d + hd * dh
+        let k_off = row * 3 * d + d + hd * dh
+        let v_off = row * 3 * d + 2 * d + hd * dh
+        var kk = 0
+        while kk < qtr {
+          let cx = mem.f64_at(rope_cos, px * qtr + kk)
+          let sx = mem.f64_at(rope_sin, px * qtr + kk)
+          let cy = mem.f64_at(rope_cos, py * qtr + kk)
+          let sy = mem.f64_at(rope_sin, py * qtr + kk)
+          let q0 = mem.f64_at(qkv, q_off + kk)
+          let q1 = mem.f64_at(qkv, q_off + qtr + kk)
+          let q2 = mem.f64_at(qkv, q_off + sp + kk)
+          let q3 = mem.f64_at(qkv, q_off + sp + qtr + kk)
+          mem.f64_set(q_rot, bh_off + kk, q0 * cx - q1 * sx)
+          mem.f64_set(q_rot, bh_off + qtr + kk, q1 * cx + q0 * sx)
+          mem.f64_set(q_rot, bh_off + sp + kk, q2 * cy - q3 * sy)
+          mem.f64_set(q_rot, bh_off + sp + qtr + kk, q3 * cy + q2 * sy)
+          let k0 = mem.f64_at(qkv, k_off + kk)
+          let k1 = mem.f64_at(qkv, k_off + qtr + kk)
+          let k2 = mem.f64_at(qkv, k_off + sp + kk)
+          let k3 = mem.f64_at(qkv, k_off + sp + qtr + kk)
+          mem.f64_set(k_rot, bh_off + kk, k0 * cx - k1 * sx)
+          mem.f64_set(k_rot, bh_off + qtr + kk, k1 * cx + k0 * sx)
+          mem.f64_set(k_rot, bh_off + sp + kk, k2 * cy - k3 * sy)
+          mem.f64_set(k_rot, bh_off + sp + qtr + kk, k3 * cy + k2 * sy)
+          kk = kk + 1
+        }
+        var vd = 0
+        while vd < dh {
+          mem.f64_set(v_mat, bh_off + vd, mem.f64_at(qkv, v_off + vd))
+          vd = vd + 1
+        }
+        hd = hd + 1
+      }
+      tok = tok + 1
+    }
+    b = b + 1
+  }
+}
+
+fn cpu_dit_bidir_attn[@s](
+  q_rot: F64Buf@s,
+  k_rot: F64Buf@s,
+  v_mat: F64Buf@s,
+  scores: F64Buf@s,
+  attn_out: F64Buf@s,
+  n: Int,
+  h: Int,
+  dh: Int,
+  d: Int,
+  attn_scale: Float,
+) -> Unit !Mem[s] = {
+  var b = 0
+  while b < 2 {
+    var hd = 0
+    while hd < h {
+      let bh = b * h + hd
+      var qi = 0
+      while qi < n {
+        let qb = (bh * n + qi) * dh
+        var max_s = -1.0e30
+        var ki = 0
+        while ki < n {
+          let kb = (bh * n + ki) * dh
+          var dot = 0.0
+          var dd = 0
+          while dd < dh {
+            dot = dot + mem.f64_at(q_rot, qb + dd) * mem.f64_at(k_rot, kb + dd)
+            dd = dd + 1
+          }
+          let sc = dot * attn_scale
+          mem.f64_set(scores, ki, sc)
+          if sc > max_s { max_s = sc }
+          ki = ki + 1
+        }
+        var lsum = 0.0
+        ki = 0
+        while ki < n {
+          let p = math.exp(mem.f64_at(scores, ki) - max_s)
+          mem.f64_set(scores, ki, p)
+          lsum = lsum + p
+          ki = ki + 1
+        }
+        let ob = (b * n + qi) * d + hd * dh
+        var dd = 0
+        while dd < dh {
+          var acc = 0.0
+          ki = 0
+          while ki < n {
+            acc = acc + mem.f64_at(scores, ki) * mem.f64_at(v_mat, (bh * n + ki) * dh + dd)
+            ki = ki + 1
+          }
+          mem.f64_set(attn_out, ob + dd, acc / lsum)
+          dd = dd + 1
+        }
+        qi = qi + 1
+      }
+      hd = hd + 1
+    }
+    b = b + 1
+  }
+}
+
+fn cpu_dit_gated_res[@s](
+  res: F64Buf@s,
+  sub: F64Buf@s,
+  mod6: F64Buf@s,
+  out: F64Buf@s,
+  m: Int,
+  n: Int,
+  d: Int,
+  gate_off: Int,
+) -> Unit !Mem[s] = {
+  var row = 0
+  while row < m {
+    let br = row / n
+    var c = 0
+    while c < d {
+      let g = mem.f64_at(mod6, br * 6 * d + gate_off + c)
+      mem.f64_set(out, row * d + c, mem.f64_at(res, row * d + c) + g * mem.f64_at(sub, row * d + c))
+      c = c + 1
+    }
+    row = row + 1
+  }
+}
+
+fn cpu_dit_init_rope_tables[@s](cfg: DitFlowConfig) -> (F64Buf@s, F64Buf@s) !Mem[s] = {
+  let sp = cfg.head_dim / 2
+  let qtr = cfg.head_dim / 4
+  let max_axis = if cfg.grid_h > cfg.grid_w { cfg.grid_h } else { cfg.grid_w }
+  let rope_cos = mem.f64_new(max_axis * qtr)
+  let rope_sin = mem.f64_new(max_axis * qtr)
+  var pos = 0
+  while pos < max_axis {
+    var k = 0
+    while k < qtr {
+      let ang = to_float(pos) / math.pow(cfg.rope_theta, to_float(2 * k) / to_float(sp))
+      mem.f64_set(rope_cos, pos * qtr + k, math.cos(ang))
+      mem.f64_set(rope_sin, pos * qtr + k, math.sin(ang))
+      k = k + 1
+    }
+    pos = pos + 1
+  }
+  (rope_cos, rope_sin)
+}
+
+fn cpu_dit_unpatchify[@s](x_lat: F64Buf@s, cfg: DitFlowConfig) -> List[Float] !Mem[s] = {
+  let n = dit_num_tokens(cfg)
+  let pdim = dit_patch_dim(cfg)
+  let img_h = cfg.grid_h * 2
+  let img_w = cfg.grid_w * 2
+  let plane = img_h * img_w
+  let img_out = mem.f64_new(n * pdim)
+  var tok = 0
+  while tok < n {
+    let py = tok / cfg.grid_w
+    let px = tok % cfg.grid_w
+    var k = 0
+    while k < 16 {
+      let ch = k % 4
+      let pix = k / 4
+      let dy = pix / 2
+      let dx = pix % 2
+      let dst = ch * plane + (py * 2 + dy) * img_w + (px * 2 + dx)
+      mem.f64_set(img_out, dst, mem.f64_at(x_lat, tok * 16 + k))
+      k = k + 1
+    }
+    tok = tok + 1
+  }
+  mem.f64_to_list(img_out)
+}
+
+fn cpu_dit_euler_cfg_step[@s](
+  v_pred: F64Buf@s,
+  v_cfg: F64Buf@s,
+  x_lat: F64Buf@s,
+  n: Int,
+  pdim: Int,
+  guidance_scale: Float,
+  dt: Float,
+) -> Unit !Mem[s] = {
+  var tok = 0
+  while tok < n {
+    var c = 0
+    while c < pdim {
+      let vu = mem.f64_at(v_pred, tok * pdim + c)
+      let vc = mem.f64_at(v_pred, (n + tok) * pdim + c)
+      let vg = vu + guidance_scale * (vc - vu)
+      mem.f64_set(v_cfg, tok * pdim + c, vg)
+      mem.f64_set(x_lat, tok * pdim + c, mem.f64_at(x_lat, tok * pdim + c) + dt * vg)
+      c = c + 1
+    }
+    tok = tok + 1
+  }
+}
+
+fn cpu_dit_load_layers_attn[@s](
+  layers: List[DitCpuLayer]
+) -> (List[F64Buf@s], List[F64Buf@s], List[F64Buf@s], List[F64Buf@s], List[F64Buf@s], List[F64Buf@s]) !Mem[s] = {
+  var l_wa: List[F64Buf@s] = []
+  var l_ba: List[F64Buf@s] = []
+  var l_wq: List[F64Buf@s] = []
+  var l_bq: List[F64Buf@s] = []
+  var l_wo: List[F64Buf@s] = []
+  var l_bo: List[F64Buf@s] = []
+  for ld in layers {
+    l_wa = l_wa ++ [bf16_bytes_to_f64buf(ld.w_ada)]
+    l_ba = l_ba ++ [bf16_bytes_to_f64buf(ld.b_ada)]
+    l_wq = l_wq ++ [bf16_bytes_to_f64buf(ld.w_qkv)]
+    l_bq = l_bq ++ [bf16_bytes_to_f64buf(ld.b_qkv)]
+    l_wo = l_wo ++ [bf16_bytes_to_f64buf(ld.w_o)]
+    l_bo = l_bo ++ [bf16_bytes_to_f64buf(ld.b_o)]
+  }
+  (l_wa, l_ba, l_wq, l_bq, l_wo, l_bo)
+}
+
+fn cpu_dit_load_layers_mlp[@s](
+  layers: List[DitCpuLayer]
+) -> (List[F64Buf@s], List[F64Buf@s], List[F64Buf@s], List[F64Buf@s]) !Mem[s] = {
+  var l_wf1: List[F64Buf@s] = []
+  var l_bf1: List[F64Buf@s] = []
+  var l_wf2: List[F64Buf@s] = []
+  var l_bf2: List[F64Buf@s] = []
+  for ld in layers {
+    l_wf1 = l_wf1 ++ [bf16_bytes_to_f64buf(ld.w_fc1)]
+    l_bf1 = l_bf1 ++ [bf16_bytes_to_f64buf(ld.b_fc1)]
+    l_wf2 = l_wf2 ++ [bf16_bytes_to_f64buf(ld.w_fc2)]
+    l_bf2 = l_bf2 ++ [bf16_bytes_to_f64buf(ld.b_fc2)]
+  }
+  (l_wf1, l_bf1, l_wf2, l_bf2)
+}
+
+fn cpu_dit_ref_run(
+  cfg: DitFlowConfig,
+  cw: DitCpuWeights,
+  cond_all: List[Float],
+  x0_list: List[Float]
+) -> (List[Float], List[Float], List[Float], List[Float]) =
+  with_mem([@dit_cpu] () => {
+    let n = dit_num_tokens(cfg)
+    let m = 2 * n
+    let d = cfg.hidden_size
+    let ff = cfg.mlp_dim
+    let h = cfg.num_heads
+    let dh = cfg.head_dim
+    let pdim = dit_patch_dim(cfg)
+    let dt = 1.0 / to_float(cfg.num_steps)
+    let attn_scale = 1.0 / math.sqrt(to_float(dh))
+
+    let wp = bf16_bytes_to_f64buf(cw.w_patch)
+    let bp = bf16_bytes_to_f64buf(cw.b_patch)
+    let wfa = bf16_bytes_to_f64buf(cw.w_fin_ada)
+    let bfa = bf16_bytes_to_f64buf(cw.b_fin_ada)
+    let wf = bf16_bytes_to_f64buf(cw.w_fin)
+    let bf = bf16_bytes_to_f64buf(cw.b_fin)
+    let cond_buf = mem.f64_from_list(cond_all)
+
+    let (l_wa, l_ba, l_wq, l_bq, l_wo, l_bo) = cpu_dit_load_layers_attn(cw.layers)
+    let (l_wf1, l_bf1, l_wf2, l_bf2) = cpu_dit_load_layers_mlp(cw.layers)
+
+    let (rope_cos, rope_sin) = cpu_dit_init_rope_tables(cfg)
+    let x_lat = mem.f64_from_list(x0_list)
+    let x_pair = mem.f64_new(m * pdim)
+    let cond_silu = mem.f64_new(2 * d)
+    let h0 = mem.f64_new(m * d)
+    let h1 = mem.f64_new(m * d)
+    let norm = mem.f64_new(m * d)
+    let mod6 = mem.f64_new(2 * 6 * d)
+    let mod2 = mem.f64_new(2 * 2 * d)
+    let qkv = mem.f64_new(m * 3 * d)
+    let q_rot = mem.f64_new(2 * h * n * dh)
+    let k_rot = mem.f64_new(2 * h * n * dh)
+    let v_mat = mem.f64_new(2 * h * n * dh)
+    let attn_out = mem.f64_new(m * d)
+    let proj_out = mem.f64_new(m * d)
+    let mlp_mid = mem.f64_new(m * ff)
+    let v_pred = mem.f64_new(m * pdim)
+    let v_cfg = mem.f64_new(n * pdim)
+    let snap_adaln = mem.f64_new(m * d)
+    let snap_v0 = mem.f64_new(n * pdim)
+    let scores = mem.f64_new(n)
+
+    var s = 0
+    while s < cfg.num_steps {
+      mem.f64_copy_from(x_pair, 0, x_lat, 0, n * pdim)
+      mem.f64_copy_from(x_pair, n * pdim, x_lat, 0, n * pdim)
+      cpu_gemm_bias(x_pair, wp, bp, h0, m, d, pdim, false)
+
+      var ci = 0
+      while ci < 2 * d {
+        let cv = mem.f64_at(cond_buf, s * 2 * d + ci)
+        mem.f64_set(cond_silu, ci, cv / (1.0 + math.exp(-cv)))
+        ci = ci + 1
+      }
+
+      var l = 0
+      while l < cfg.num_layers {
+        cpu_gemm_bias(cond_silu, l_wa[l], l_ba[l], mod6, 2, 6 * d, d, false)
+        cpu_adaln_mod(h0, mod6, norm, n, d, 6 * d, 0, d, cfg.layernorm_eps)
+        if s == 0 && l == 0 {
+          mem.f64_copy_from(snap_adaln, 0, norm, 0, m * d)
+        }
+        cpu_gemm_bias(norm, l_wq[l], l_bq[l], qkv, m, 3 * d, d, false)
+        cpu_dit_apply_rope2d(qkv, rope_cos, rope_sin, q_rot, k_rot, v_mat, n, cfg.grid_w, h, dh, d)
+        cpu_dit_bidir_attn(q_rot, k_rot, v_mat, scores, attn_out, n, h, dh, d, attn_scale)
+        cpu_gemm_bias(attn_out, l_wo[l], l_bo[l], proj_out, m, d, d, false)
+        cpu_dit_gated_res(h0, proj_out, mod6, h1, m, n, d, 2 * d)
+        cpu_adaln_mod(h1, mod6, norm, n, d, 6 * d, 3 * d, 4 * d, cfg.layernorm_eps)
+        cpu_gemm_bias(norm, l_wf1[l], l_bf1[l], mlp_mid, m, ff, d, true)
+        cpu_gemm_bias(mlp_mid, l_wf2[l], l_bf2[l], proj_out, m, d, ff, false)
+        cpu_dit_gated_res(h1, proj_out, mod6, h0, m, n, d, 5 * d)
+        l = l + 1
+      }
+
+      cpu_gemm_bias(cond_silu, wfa, bfa, mod2, 2, 2 * d, d, false)
+      cpu_adaln_mod(h0, mod2, norm, n, d, 2 * d, 0, d, cfg.layernorm_eps)
+      cpu_gemm_bias(norm, wf, bf, v_pred, m, pdim, d, false)
+      cpu_dit_euler_cfg_step(v_pred, v_cfg, x_lat, n, pdim, cfg.guidance_scale, dt)
+      if s == 0 {
+        mem.f64_copy_from(snap_v0, 0, v_cfg, 0, n * pdim)
+      }
+      s = s + 1
+    }
+
+    (mem.f64_to_list(snap_adaln), mem.f64_to_list(snap_v0), mem.f64_to_list(x_lat), cpu_dit_unpatchify(x_lat, cfg))
+  })
+
+fn dit_cos_and_err(a: List[Float], b: List[Float]) -> (Float, Float, Float, Bool) = {
+  let n = len(a)
+  var dot = 0.0
+  var na = 0.0
+  var nb = 0.0
+  var max_abs = 0.0
+  var sum_abs = 0.0
+  var finite = true
+  var i = 0
+  while i < n {
+    let x = a[i]
+    let y = b[i]
+    if x != x || y != y || math.abs(x) > 1.0e20 || math.abs(y) > 1.0e20 {
+      finite = false
+    }
+    dot = dot + x * y
+    na = na + x * x
+    nb = nb + y * y
+    let d = math.abs(x - y)
+    if d > max_abs { max_abs = d }
+    sum_abs = sum_abs + d
+    i = i + 1
+  }
+  let denom = math.sqrt(na) * math.sqrt(nb)
+  let cos = if denom > 0.0 { dot / denom } else { 0.0 }
+  let mae = if n > 0 { sum_abs / to_float(n) } else { 0.0 }
+  (cos, mae, max_abs, finite)
+}
+
+fn dit_unpack_bf16_list(raw: Bytes) -> List[Float] = {
+  let n = len(raw) / 2
+  var out: List[Float] = []
+  var i = 0
+  while i < n {
+    out = out ++ [unpack_bf16_scalar(bytes.slice(raw, i * 2, i * 2 + 2))]
+    i = i + 1
+  }
+  out
+}
+
+fn dit_all_finite(xs: List[Float]) -> Bool = {
+  for x in xs {
+    if x != x || math.abs(x) > 1.0e20 { return false }
+  }
+  true
+}
+
+# ---- Section 5: Part A (Parity) + Part B (DiT-XL/2 28-Step CUDA Graph Bench) ----
+
+fn run_dit_part_a_stream(
+  cfg: DitFlowConfig,
+  stream: GpuStream
+) -> Result[Json, ForeignError] !Gpu !io = {
+  let n = dit_num_tokens(cfg)
+  let m = 2 * n
+  let d = cfg.hidden_size
+  let pdim = dit_patch_dim(cfg)
+  let (cond_bf16, cond_f) = build_dit_cond_schedule(cfg, class_id = 207)
+  let cw = make_dit_cpu_weights(cfg)
+  let w = upload_dit_cpu_weights(cw)?
+  let ws = alloc_dit_workspace(cfg, cond_bf16)?
+
+  # Initial deterministic Gaussian-like noise latent x_0 [N, 16]
+  var x0_list: List[Float] = []
+  var i = 0
+  while i < n * pdim {
+    x0_list = x0_list ++ [dit_prng_val(i, 991, 0.85)]
+    i = i + 1
+  }
+  let x0_f32 = bytes.pack_floats(x0_list, 4)
+  let x0_exact = bytes.unpack_floats(x0_f32, 4)
+
+  # Run Pure-Dawn CPU FP64 Reference Oracle
+  let (ref_adaln, ref_v0, ref_xlat, ref_img) = cpu_dit_ref_run(cfg, cw, cond_f, x0_exact)
+
+  # Step 0 single-layer AdaLN snapshot check on GPU
+  gpu.copy_bytes_from_host(ws.step_buf, 0, bytes.pack_ints([0], 4))?
+  gpu.copy_bytes_from_host(ws.x_latent, 0, x0_f32)?
+  let r_ada: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => {
+    dit_launch("op_dit_cond_load", d / 128, [buf_arg(ws.cond_table), buf_arg(ws.step_buf), buf_arg(ws.cond_emb)], gy = 2)?
+    dit_launch("op_dit_patch_embed", n, [buf_arg(ws.x_latent), buf_arg(w.w_patch), buf_arg(w.b_patch), buf_arg(ws.h0), i32_arg(n)], gy = d / 128)?
+    let ld0 = w.layers[0]
+    dit_launch("op_dit_adaln_proj", (6 * d) / 4, [buf_arg(ws.cond_emb), buf_arg(ld0.w_ada), buf_arg(ld0.b_ada), buf_arg(ws.mod6), i32_arg(6 * d)], gy = 2)?
+    dit_launch("op_dit_adaln_zero_mod", m, [buf_arg(ws.h0), buf_arg(ws.mod6), buf_arg(ws.norm), i32_arg(n), i32_arg(6 * d), i32_arg(0), i32_arg(d), f32_arg(cfg.layernorm_eps)])?
+    Ok(())
+  })
+  let _ = r_ada??
+  gpu.stream_sync(stream)?
+  let gpu_adaln = dit_unpack_bf16_list(gpu.copy_bytes_to_host(ws.norm, 0, m * d * 2)?)
+
+  # Capture 1-step B=2 CFG ODE CUDA Graph and run Step 0 + Steps 1..3
+  let r_warm: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => emit_dit_cfg_ode_step(cfg, w, ws))
+  let _ = r_warm??
+  gpu.stream_sync(stream)?
+  let g = gpu.capture_graph(stream, () => emit_dit_cfg_ode_step(cfg, w, ws))?
+  let g_nodes = gpu.graph_node_count(g)?
+
+  # Reset state and execute Step 0 via CUDA Graph
+  gpu.copy_bytes_from_host(ws.step_buf, 0, bytes.pack_ints([0], 4))?
+  gpu.copy_bytes_from_host(ws.x_latent, 0, x0_f32)?
+  gpu.graph_launch(g, stream)?
+  gpu.stream_sync(stream)?
+  let gpu_v0 = bytes.unpack_floats(gpu.copy_bytes_to_host(ws.v_cfg_out, 0, n * pdim * 4)?, 4)
+
+  # Execute remaining steps 1..num_steps-1 back-to-back with ZERO host sync between steps
+  var s = 1
+  while s < cfg.num_steps {
+    gpu.graph_launch(g, stream)?
+    s = s + 1
+  }
+  let r_unp: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () =>
+      dit_launch("op_dit_unpatchify", n, [buf_arg(ws.x_latent), buf_arg(ws.img_out)])
+  )
+  let _ = r_unp??
+  gpu.stream_sync(stream)?
+
+  let gpu_xlat = bytes.unpack_floats(gpu.copy_bytes_to_host(ws.x_latent, 0, n * pdim * 4)?, 4)
+  let gpu_img = bytes.unpack_floats(gpu.copy_bytes_to_host(ws.img_out, 0, n * pdim * 4)?, 4)
+  let final_step = bytes.unpack_ints(gpu.copy_bytes_to_host(ws.step_buf, 0, 4)?, 4, true)[0]
+
+  let (ada_cos, ada_mae, ada_max, ada_fin) = dit_cos_and_err(gpu_adaln, ref_adaln)
+  let (v0_cos, v0_mae, v0_max, v0_fin) = dit_cos_and_err(gpu_v0, ref_v0)
+  let (lat_cos, lat_mae, lat_max, lat_fin) = dit_cos_and_err(gpu_xlat, ref_xlat)
+  let (img_cos, img_mae, img_max, img_fin) = dit_cos_and_err(gpu_img, ref_img)
+
+  let _ = gpu.graph_destroy(g)
+  free_dit_workspace(ws)
+  free_dit_weights(w)
+
+  let all_fin = ada_fin && v0_fin && lat_fin && img_fin
+  let pass_all =
+    all_fin &&
+    final_step == cfg.num_steps &&
+    ada_cos >= 0.9999 &&
+    v0_cos >= 0.9999 &&
+    lat_cos >= 0.9999 &&
+    img_cos >= 0.9999
+
+  var out: Map[String, Json] = map.empty()
+  out = map.insert(out, "pass", JBool(pass_all))
+  out = map.insert(out, "all_finite", JBool(all_fin))
+  out = map.insert(out, "final_step_counter", JInt(final_step))
+  out = map.insert(out, "graph_node_count", JInt(g_nodes))
+  out = map.insert(out, "adaln_mod_cos_sim", JNum(ada_cos))
+  out = map.insert(out, "adaln_mod_mae", JNum(ada_mae))
+  out = map.insert(out, "adaln_mod_max_abs", JNum(ada_max))
+  out = map.insert(out, "step0_v_cfg_cos_sim", JNum(v0_cos))
+  out = map.insert(out, "step0_v_cfg_mae", JNum(v0_mae))
+  out = map.insert(out, "step0_v_cfg_max_abs", JNum(v0_max))
+  out = map.insert(out, "ode4_latent_cos_sim", JNum(lat_cos))
+  out = map.insert(out, "ode4_latent_mae", JNum(lat_mae))
+  out = map.insert(out, "ode4_latent_max_abs", JNum(lat_max))
+  out = map.insert(out, "unpatchify_cos_sim", JNum(img_cos))
+  out = map.insert(out, "unpatchify_mae", JNum(img_mae))
+  out = map.insert(out, "unpatchify_max_abs", JNum(img_max))
+  Ok(JObj(out))
+}
+
+fn run_dit_part_b_stream(
+  cfg: DitFlowConfig,
+  stream: GpuStream
+) -> Result[Json, ForeignError] !Gpu !io = {
+  let n = dit_num_tokens(cfg)
+  let pdim = dit_patch_dim(cfg)
+  let (cond_bf16, _cf) = build_dit_cond_schedule(cfg, class_id = 207)
+  let w = alloc_dit_weights_tiled(cfg)?
+  let ws = alloc_dit_workspace(cfg, cond_bf16)?
+
+  var x0_list: List[Float] = []
+  var i = 0
+  while i < n * pdim {
+    x0_list = x0_list ++ [dit_prng_val(i, 1337, 0.75)]
+    i = i + 1
+  }
+  let x0_f32 = bytes.pack_floats(x0_list, 4)
+
+  # Eager 1-step reference check before CUDA Graph capture
+  gpu.copy_bytes_from_host(ws.step_buf, 0, bytes.pack_ints([0], 4))?
+  gpu.copy_bytes_from_host(ws.x_latent, 0, x0_f32)?
+  let ev_e0 = gpu.event_create()?
+  let ev_e1 = gpu.event_create()?
+  let r_eager: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => {
+    gpu.event_record_on(ev_e0, stream)?
+    emit_dit_cfg_ode_step(cfg, w, ws)?
+    gpu.event_record_on(ev_e1, stream)?
+    Ok(())
+  })
+  let _ = r_eager??
+  gpu.stream_sync(stream)?
+  let eager_step_ms = gpu.event_elapsed_ms(ev_e0, ev_e1)?
+  let _ = gpu.event_destroy(ev_e0)
+  let _ = gpu.event_destroy(ev_e1)
+  let eager_v0 = bytes.unpack_floats(gpu.copy_bytes_to_host(ws.v_cfg_out, 0, n * pdim * 4)?, 4)
+
+  # Capture 1-step B=2 CFG ODE CUDA Graph (~314 nodes for 28-layer DiT-XL/2)
+  gpu.copy_bytes_from_host(ws.step_buf, 0, bytes.pack_ints([0], 4))?
+  gpu.copy_bytes_from_host(ws.x_latent, 0, x0_f32)?
+  let tc0 = io.with_clock_real(() => io.now())
+  let g = gpu.capture_graph(stream, () => emit_dit_cfg_ode_step(cfg, w, ws))?
+  let tc1 = io.with_clock_real(() => io.now())
+  let cap_ms = to_float(io.elapsed_ns(tc0, tc1)) / 1000000.0
+  let g_nodes = gpu.graph_node_count(g)?
+
+  # Verify graph vs eager Step 0 equivalence
+  gpu.copy_bytes_from_host(ws.step_buf, 0, bytes.pack_ints([0], 4))?
+  gpu.copy_bytes_from_host(ws.x_latent, 0, x0_f32)?
+  gpu.graph_launch(g, stream)?
+  gpu.stream_sync(stream)?
+  let graph_v0 = bytes.unpack_floats(gpu.copy_bytes_to_host(ws.v_cfg_out, 0, n * pdim * 4)?, 4)
+  let (eg_cos, _eg_mae, eg_max, eg_fin) = dit_cos_and_err(eager_v0, graph_v0)
+
+  # Warmup 1 full 28-step generation
+  gpu.copy_bytes_from_host(ws.step_buf, 0, bytes.pack_ints([0], 4))?
+  gpu.copy_bytes_from_host(ws.x_latent, 0, x0_f32)?
+  var s = 0
+  while s < cfg.num_steps {
+    gpu.graph_launch(g, stream)?
+    s = s + 1
+  }
+  gpu.stream_sync(stream)?
+
+  # Timed 28-step zero-host-sync CUDA Graph ODE generation + Unpatchify (3 repeats, report median)
+  var rep_ms: List[Float] = []
+  var rep = 0
+  while rep < 3 {
+    gpu.copy_bytes_from_host(ws.step_buf, 0, bytes.pack_ints([0], 4))?
+    gpu.copy_bytes_from_host(ws.x_latent, 0, x0_f32)?
+    let ev0 = gpu.event_create()?
+    let ev1 = gpu.event_create()?
+    gpu.event_record_on(ev0, stream)?
+    var st_i = 0
+    while st_i < cfg.num_steps {
+      gpu.graph_launch(g, stream)?
+      st_i = st_i + 1
+    }
+    let ru: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () =>
+        dit_launch("op_dit_unpatchify", n, [buf_arg(ws.x_latent), buf_arg(ws.img_out)])
+    )
+    let _ = ru??
+    gpu.event_record_on(ev1, stream)?
+    gpu.stream_sync(stream)?
+    let ems = gpu.event_elapsed_ms(ev0, ev1)?
+    let _ = gpu.event_destroy(ev0)
+    let _ = gpu.event_destroy(ev1)
+    rep_ms = rep_ms ++ [ems]
+    rep = rep + 1
+  }
+  # Median of 3 runs
+  let a = rep_ms[0]
+  let b = rep_ms[1]
+  let c = rep_ms[2]
+  let full_ms = if (a <= b && b <= c) || (c <= b && b <= a) {
+    b
+  } else if (b <= a && a <= c) || (c <= a && a <= b) {
+    a
+  } else {
+    c
+  }
+  let step_ms = full_ms / to_float(cfg.num_steps)
+  let imgs_per_sec = if full_ms > 0.0 { 1000.0 / full_ms } else { 0.0 }
+  let step_flops = dit_step_flops(cfg)
+  let total_tflops = (step_flops * to_float(cfg.num_steps)) / 1.0e12
+  let eff_tflops = if full_ms > 0.0 { total_tflops / (full_ms / 1000.0) } else { 0.0 }
+
+  let final_img = bytes.unpack_floats(gpu.copy_bytes_to_host(ws.img_out, 0, n * pdim * 4)?, 4)
+  let final_step = bytes.unpack_ints(gpu.copy_bytes_to_host(ws.step_buf, 0, 4)?, 4, true)[0]
+  let img_fin = dit_all_finite(final_img)
+
+  let _ = gpu.graph_destroy(g)
+  free_dit_workspace(ws)
+  free_dit_weights(w)
+
+  var out: Map[String, Json] = map.empty()
+  out = map.insert(out, "num_layers", JInt(cfg.num_layers))
+  out = map.insert(out, "hidden_size", JInt(cfg.hidden_size))
+  out = map.insert(out, "num_heads", JInt(cfg.num_heads))
+  out = map.insert(out, "head_dim", JInt(cfg.head_dim))
+  out = map.insert(out, "mlp_dim", JInt(cfg.mlp_dim))
+  out = map.insert(out, "tokens_per_image", JInt(n))
+  out = map.insert(out, "cfg_batch_tokens", JInt(2 * n))
+  out = map.insert(out, "num_steps", JInt(cfg.num_steps))
+  out = map.insert(out, "total_params", JInt(dit_total_params(cfg)))
+  out = map.insert(out, "weight_bytes", JInt(w.total_bytes))
+  out = map.insert(out, "activation_bytes", JInt(ws.total_bytes))
+  out = map.insert(out, "upload_ms", JNum(w.upload_ms))
+  out = map.insert(out, "graph_node_count", JInt(g_nodes))
+  out = map.insert(out, "graph_capture_ms", JNum(cap_ms))
+  out = map.insert(out, "eager_step_ms", JNum(eager_step_ms))
+  out = map.insert(out, "graph_step_ms", JNum(step_ms))
+  out = map.insert(out, "full_28step_ms", JNum(full_ms))
+  out = map.insert(out, "images_per_sec", JNum(imgs_per_sec))
+  out = map.insert(out, "step_tflops_work", JNum(step_flops / 1.0e12))
+  out = map.insert(out, "total_28step_tflops_work", JNum(total_tflops))
+  out = map.insert(out, "effective_tflops", JNum(eff_tflops))
+  out = map.insert(out, "eager_vs_graph_cos", JNum(eg_cos))
+  out = map.insert(out, "eager_vs_graph_max_abs", JNum(eg_max))
+  out = map.insert(out, "final_step_counter", JInt(final_step))
+  out = map.insert(out, "all_finite", JBool(img_fin && eg_fin))
+  Ok(JObj(out))
+}
+
+## End-to-end GPU verification entrypoint for Diffusion Transformer (DiT-XL/2 +
+## Rectified Flow + AdaLN-Zero + CFG ODE Sampler):
+## - Part A: 2-layer DiT (`8x8=64` tokens, `B=2` CFG, `D=256`, 4-step Euler ODE)
+##   end-to-end parity against pure-Dawn CPU FP64 reference (`cos_sim >= 0.9999`).
+## - Part B: Full 28-layer DiT-XL/2 (`512x512` latent `32x32=1024` tokens,
+##   `B=2` CFG=`2,048` tokens, `D=1152`, `16` heads x `head_dim=72`, `MLP=4608`,
+##   `28` zero-host-sync CUDA Graph ODE steps).
+pub fn run_dit_flow_verify(cache_dir: String, tileiras: String) -> Result[String, String] !io = {
+  let dev = match gpu.device_info() { Ok(d) -> d, Err(e) -> return Err("gpu.device_info: " ++ e.message) }
+  let arch = gpu.arch_name(dev)
+  let cfg_a = dit_parity_config()
+  let cfg_b = dit_xl2_512_config()
+  let specs_a = build_dit_flow_catalog(cfg_a)?
+  let specs_b = build_dit_flow_catalog(cfg_b)?
+  let comp_a = compile_catalog(specs_a, cache_dir ++ "/part_a", arch, tileiras)?
+  let comp_b = compile_catalog(specs_b, cache_dir ++ "/part_b", arch, tileiras)?
+
+  let ra = gpu.with_gpu_device(0, comp_a.cubins, () => {
+    let inner = gpu.with_stream(stream => run_dit_part_a_stream(cfg_a, stream))?
+    inner
+  })
+  let part_a_json = match ra {
+    Ok(j) -> j
+    Err(e) -> return Err("dit-flow Part A: " ++ e.kind ++ ": " ++ e.message)
+  }
+
+  let rb = gpu.with_gpu_device(0, comp_b.cubins, () => {
+    let inner = gpu.with_stream(stream => run_dit_part_b_stream(cfg_b, stream))?
+    inner
+  })
+  let part_b_json = match rb {
+    Ok(j) -> j
+    Err(e) -> return Err("dit-flow Part B: " ++ e.kind ++ ": " ++ e.message)
+  }
+
+  let max_loc = if comp_a.max_local_size_bytes > comp_b.max_local_size_bytes {
+    comp_a.max_local_size_bytes
+  } else {
+    comp_b.max_local_size_bytes
+  }
+  var out: Map[String, Json] = map.empty()
+  out = map.insert(out, "mode", JStr("dit-flow-verify"))
+  out = map.insert(out, "device_name", JStr(dev.name))
+  out = map.insert(out, "arch", JStr(arch))
+  out = map.insert(out, "part_a_cubin_count", JInt(len(specs_a)))
+  out = map.insert(out, "part_b_cubin_count", JInt(len(specs_b)))
+  out = map.insert(out, "total_cubin_count", JInt(len(specs_a) + len(specs_b)))
+  out = map.insert(out, "max_local_size_bytes", JInt(max_loc))
+  out = map.insert(out, "part_a_compile_ms", JNum(comp_a.compile_ms))
+  out = map.insert(out, "part_b_compile_ms", JNum(comp_b.compile_ms))
+  out = map.insert(out, "part_a", part_a_json)
+  out = map.insert(out, "part_b", part_b_json)
+  Ok(render.render(JObj(out)))
+}
+
+# ---- Section 6: Pure-CPU Unit Tests ----
+
+test "dit_flow config validation, parameter counts, FLOPs, and fail-closed controls" {
+  let ca = dit_parity_config()
+  let cb = dit_xl2_512_config()
+  assert match validate_dit_flow_config(ca) { Ok(_) -> true, Err(_) -> false }
+  assert match validate_dit_flow_config(cb) { Ok(_) -> true, Err(_) -> false }
+  assert dit_num_tokens(ca) == 64 && dit_num_tokens(cb) == 1024
+  assert dit_patch_dim(ca) == 16 && dit_patch_dim(cb) == 16
+  # DiT-XL/2 has ~674M parameters (~1.35 GB BF16) and ~2.10 TFLOPs per CFG step
+  let p_xl = dit_total_params(cb)
+  assert p_xl > 670000000 && p_xl < 680000000
+  let fl_xl = dit_step_flops(cb) / 1.0e12
+  assert fl_xl > 2.0 && fl_xl < 2.2
+
+  # Fail-closed negative controls
+  assert match validate_dit_flow_config(DitFlowConfig { ..cb, num_layers = 0 }) { Err(_) -> true, Ok(_) -> false }
+  assert match validate_dit_flow_config(DitFlowConfig { ..cb, hidden_size = 100 }) { Err(_) -> true, Ok(_) -> false }
+  assert match validate_dit_flow_config(DitFlowConfig { ..cb, head_dim = 70 }) { Err(_) -> true, Ok(_) -> false }
+  assert match validate_dit_flow_config(DitFlowConfig { ..cb, patch_size = 4 }) { Err(_) -> true, Ok(_) -> false }
+  assert match validate_dit_flow_config(DitFlowConfig { ..cb, num_steps = 0 }) { Err(_) -> true, Ok(_) -> false }
+}
+
+test "dit_flow conditioning schedule, 2D RoPE table, and 13-kernel Route B catalog bytecode" {
+  let ca = dit_parity_config()
+  let cb = dit_xl2_512_config()
+  let (cond_b, cond_f) = build_dit_cond_schedule(ca, class_id = 207)
+  assert len(cond_b) == ca.num_steps * 2 * ca.hidden_size * 2
+  assert len(cond_f) == ca.num_steps * 2 * ca.hidden_size
+  # Uncond (branch 0) and cond (branch 1) must differ at step 0
+  assert math.abs(cond_f[0] - cond_f[ca.hidden_size]) > 1.0e-3
+
+  let rope = pack_dit_rope2d(cb.head_dim, cb.rope_theta, cb.grid_w)
+  assert len(rope) == cb.grid_w * (cb.head_dim / 2) * 4
+  let r0 = bytes.unpack_floats(bytes.slice(rope, 0, (cb.head_dim / 2) * 4), 4)
+  assert math.abs(r0[0] - 1.0) < 1.0e-6 && math.abs(r0[cb.head_dim / 4]) < 1.0e-6
+
+  let specs_a = match build_dit_flow_catalog(ca) { Ok(s) -> s, Err(e) -> panic(e) }
+  let specs_b = match build_dit_flow_catalog(cb) { Ok(s) -> s, Err(e) -> panic(e) }
+  assert len(specs_a) == 13 && len(specs_b) == 13
+  for sp in specs_a { assert len(bytecode.encode(sp.prog)) > 32 }
+  for sp in specs_b { assert len(bytecode.encode(sp.prog)) > 32 }
+}
+
+test "dit_flow pure-Dawn CPU FP64 reference runs finite multi-step CFG ODE without GPU" {
+  let tiny = DitFlowConfig {
+    num_layers = 1,
+    grid_h = 2,
+    grid_w = 2,
+    patch_size = 2,
+    latent_channels = 4,
+    hidden_size = 128,
+    num_heads = 2,
+    head_dim = 64,
+    mlp_dim = 256,
+    num_steps = 2,
+    guidance_scale = 3.0,
+    layernorm_eps = 1.0e-6,
+    rope_theta = 10000.0,
+  }
+  let (_cb, cf) = build_dit_cond_schedule(tiny, class_id = 42)
+  let cw = make_dit_cpu_weights(tiny)
+  var x0: List[Float] = []
+  var i = 0
+  while i < 4 * 16 {
+    x0 = x0 ++ [dit_prng_val(i, 77, 0.5)]
+    i = i + 1
+  }
+  let (ada, v0, xlat, img) = cpu_dit_ref_run(tiny, cw, cf, x0)
+  assert len(ada) == 8 * 128 && dit_all_finite(ada)
+  assert len(v0) == 64 && dit_all_finite(v0)
+  assert len(xlat) == 64 && dit_all_finite(xlat)
+  assert len(img) == 64 && dit_all_finite(img)
+}
