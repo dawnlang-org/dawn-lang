@@ -11,3 +11,4 @@
 | [pkg-pgwire-design.md](../pkg-pgwire-design.md) | current | `packages/pgwire` 纯 Dawn 零 C Sans-I/O PostgreSQL v3.0 线协议编解码与 RFC 5802 / RFC 7677 SCRAM-SHA-256 双向认证状态机设计。 |
 | [pkg-raft-design.md](../pkg-raft-design.md) | current | 纯 Dawn 零外部依赖 Sans-I/O Raft 分布式共识引擎与确定性网络仿真包 `packages/raft`（`raft/raft`）：遵循 Ongaro & Ousterhout（2014）论文与 §9.6 Pre-Vote 扩展，严格落实 Election Safety、Figure 8 当前任期提交铁律、Log Matching 快速回退与 `InstallSnapshot` 快照追平，内置 `ClusterSim` 支持分区/丢包仿真与三项核心安全不变量实时校验，Native/JVM/ASan 全绿。 |
 | [pkg-redis-design.md](../pkg-redis-design.md) | current | 纯 Dawn 零依赖 Sans-I/O Redis RESP2 / RESP3 线协议编解码与管线解析包 `packages/redis`（`redis/redis`）：覆盖全部 17 种 RESP2/RESP3 类型、二进制安全载荷、三态逐字节增量拆包与经典 Inline 命令行解析、防 CRLF 注入与深层/大载荷炸弹限额、常用命令构造器及 RESP2/RESP3 双形态响应提取器，Native/JVM/ASan 全绿。 |
+| [pkg-rpc-design.md](../pkg-rpc-design.md) | current | `packages/rpc` 纯 Dawn JSON-RPC 2.0 严格编解码、Sans-I/O `Content-Length`/NDJSON 帧协议、声明式路由分发与客户端请求关联器设计。 |
