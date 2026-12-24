@@ -840,7 +840,10 @@ fn sort2[T: Ord2](xs: List[T]) -> List[T] = ...   # 约束：[T: Trait (+ Trait)
   （可直接调用祖先方法、传给 `[U: Super]` 函数及投影祖先关联类型与关联效果），编译期展开为平面擦除字典参数，不引入动态向上转型或嵌套虚表；
   带 supertrait 的 trait 允许空方法体（分组/标记 trait），公开 trait 的 supertrait 必须对相同受众可见。
   impl 写完整应用 `Measure[I64Buf@s, ^{s}]`，普通参数 bound 省去主体，写
-  `T: Measure[c] + ^{c}`。实参必须显式给全且按不变性比较；同主体的同 trait 不同实参 bound
+  `T: Measure[c] + ^{c}`。若在 impl、参数 bound、supertrait 或关联类型约束中**完全省略**捕获实参
+  （如 `impl Len[MyBox]`、`[C: Len]`、`trait Sub[T]: Len[T]`、`[T: Foo, T.Items: Len]`），
+  每个声明的 Capture 参数自动默认为 `^{}`（见 [trait-default-empty-capture-design.md](trait-default-empty-capture-design.md)）；
+  显式书写 `^{}` 仍合法，半省略（给出了部分但非全部捕获实参）拒绝；实参按不变性比较；同主体的同 trait 不同实参 bound
   拒绝，coherence 仍按 trait 与主体 head 唯一。方法进入模块函数命名空间（可直呼、可 UFCS、可管道）。
   Omitted Type value bounds in computation contracts are empty. Data
   representation parameters and generated introductions retain their own duty.
@@ -891,12 +894,12 @@ fn sort2[T: Ord2](xs: List[T]) -> List[T] = ...   # 约束：[T: Trait (+ Trait)
   and the cursor is `c`, so a caller writes `xs.iter_done(c = k)`.
 - **`Len`** declares one method and no associated types: `trait Len[C: ^{dep}, ^dep] { fn len(x: C) -> Int }`.
   `len(c)` and `c.len()` find the impl by the receiver's type; the impl for `List` ships with std,
-  and a user type gets `len` by writing `impl Len[T, ^{}]`. The name `len` is injected with the prelude
+  and a user type gets `len` by writing `impl Len[T]` (or explicitly `impl Len[T, ^{}]`). The name `len` is injected with the prelude
   (the entry above), but an `fn len` inside an impl body is not a top-level declaration of the
   module and **shadows nothing**, which is the point of it: a module may write `len` for its own
   type while `len(xs)` on a `List` in the same module keeps working. At a `List`, `Len` is the
   language's `len` primitive, not a call on the impl's method; the impl body serves only the
-  dictionary slot of a `[C: Len[^{}]]` bound, and calls an internal name (calling itself is
+  dictionary slot of a `[C: Len]` / `[C: Len[^{}]]` bound, and calls an internal name (calling itself is
   unconditional self-recursion, which the checker rejects).
 - **`Index`** declares two associated types and one method:
   `trait Index[C: ^{dep}, ^dep] { type Idx: ^{dep}  type Item: ^{dep}  fn index(c: C, i: C.Idx) -> C.Item }`.
@@ -940,8 +943,8 @@ fn sort2[T: Ord2](xs: List[T]) -> List[T] = ...   # 约束：[T: Trait (+ Trait)
   `FromInt[Float]`（不精确即 panic，与 §1.5 的编译期判据相同）与 `FromFloat[Float]`，
   不提供 `FromFloat[Int]`。泛型代码里 `[T: FromInt]` 下的 `0` 就是 `from_int(0)`。
   两个名字同样从此在 trait 与效果位置被占用。
-Each staged protocol below has one explicit Capture argument. A closed impl writes
-`^{}`. The subject value bound and associated output upper bound use this argument;
+Each staged protocol below has one Capture parameter (defaulting to `^{}` when omitted;
+a closed impl may write `^{}` or omit it). The subject value bound and associated output upper bound use this argument;
 complete subject and output support must also fit the selected witness. Cond and
 Iter callbacks use the same bound. Quantified applications solve all actual callback
 obligations jointly, while fixed applications remain invariant. Unknown support is
@@ -2047,9 +2050,9 @@ W or weaken S(Subject) contained in W. Cell writes check full delivery support,
 invariant content and the location's installation lifetime, including aliases
 and handler or staged channels. Omitted Type value bounds in computation
 contracts are now empty. Data representations and generated introductions
-retain their declared quantification. Len, Iter and Index declare explicit
-Capture arguments; their complete witness support obligation remains independent
-of an ordinary value bound.
+retain their declared quantification. Len, Iter and Index declare Capture
+parameters (defaulting to `^{}` when omitted, while partial omission is rejected);
+their complete witness support obligation remains independent of an ordinary value bound.
 
 trait 见证的静态契约含 trait identity、主体、Capture 实参与子见证。Capture 实参并集 W
 必须覆盖主体可达捕获与完整类型自由域的 support；impl 的主体/Item 上界、子见证和 Scope 键

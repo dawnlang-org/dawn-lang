@@ -36,6 +36,8 @@ prints how many there are on every run.
 
 | [supertrait-design.md](supertrait-design.md) | current | 轻量静态 Supertrait 蕴含约束（`trait Sub[T]: Super1[T] + Super2[T]`）：DAG 环检测、impl 完备性、闭包展开与零运行时字典布局变更。 |
 
+| [trait-default-empty-capture-design.md](trait-default-empty-capture-design.md) | current | Trait 捕获实参全省略默认补全 `^{}`（`resolve_trait_application` 单规则默认、K4 健全性证明、半省略拒绝与两阶段种子兼容边界）。 |
+
 | [sqlite-product-codec-design.md](sqlite-product-codec-design.md) | current | `packages/sqlite` 0.2.0 `sqlite/codec` 零宏类型安全行编解码与参数绑定设计（`derive Product` + 菱形 Supertrait `RowCodec`）。 |
 
 | [json-product-codec-design.md](json-product-codec-design.md) | current | `packages/json` 3.1.0 `json/codec` 基于 `derive Product` 与静态 Supertrait（`ToJson`/`FromJson`/`JsonCodec`）的零宏类型安全 JSON 记录编解码、嵌套严格模式与路径诊断设计。 |

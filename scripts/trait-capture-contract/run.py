@@ -151,9 +151,9 @@ EXTRA_ASSERTIONS = {'forget-support-premise': [
 # These retained sources now refuse at protocol admission. Their refusal
 # must not substitute for the whitebox content-support ownership assertions.
 EXTRA_ASSERTIONS['cell-content-V-only'] = [
-    ('staged_var_phantom', 1, 'trait `StagedVar` requires 1 Capture argument(s), got 0'),
-    ('staged_result_phantom', 1, 'trait `StagedResult` requires 1 Capture argument(s), got 0'),
-    ('staged_value_bound_only', 1, 'trait `StagedVar` requires 1 Capture argument(s), got 0'),
+    ('staged_var_phantom', 1, 'impl subject support is not covered by its trait Capture arguments'),
+    ('staged_result_phantom', 1, 'impl subject support is not covered by its trait Capture arguments'),
+    ('staged_value_bound_only', 1, 'trait witness does not cover its subject support'),
 ]
 EXTRA_ASSERTIONS['direct-drop-W'].append(
     ('phantom_regain_mem_without_witness', 1, 'argument type mismatch'))

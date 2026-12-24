@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ b2884c1a2d18d524 -->
+<!-- doc-check: translation-of docs/spec.md @ 0b8ddb9856bc2f1b -->
 
 # Dawn Language Specification
 
@@ -1065,8 +1065,11 @@ fn sort2[T: Ord2](xs: List[T]) -> List[T] = ...   # bound: [T: Trait (+ Trait)*]
   nested vtables. A trait with supertraits may have an empty body (grouping/marker trait), and every
   supertrait of a public trait must be visible to the same audience.
   An impl writes the complete application `Measure[I64Buf@s, ^{s}]`;
-  a parameter bound omits the subject: `T: Measure[c] + ^{c}`. Arguments must be explicit
-  and are invariant. Different arguments for the same trait on one subject are rejected;
+  a parameter bound omits the subject: `T: Measure[c] + ^{c}`. When all Capture arguments are
+  omitted in an impl, parameter bound, supertrait, or associated-type bound (such as
+  `impl Len[MyBox]`, `[C: Len]`, `trait Sub[T]: Len[T]`, or `[T: Foo, T.Items: Len]`), each
+  declared Capture parameter defaults to `^{}` (see [trait-default-empty-capture-design.md](trait-default-empty-capture-design.md));
+  explicit `^{}` remains valid, partial omission is rejected, and arguments remain invariant. Different arguments for the same trait on one subject are rejected;
   coherence remains unique by trait and subject head. Its methods enter the module function namespace
   (callable directly, by UFCS, or in a pipeline).
   Omitted Type value bounds in computation contracts are empty. Data
@@ -1125,12 +1128,12 @@ fn sort2[T: Ord2](xs: List[T]) -> List[T] = ...   # bound: [T: Trait (+ Trait)*]
   and the cursor is `c`, so a caller writes `xs.iter_done(c = k)`.
 - **`Len`** declares one method and no associated types: `trait Len[C: ^{dep}, ^dep] { fn len(x: C) -> Int }`.
   `len(c)` and `c.len()` find the impl by the receiver's type; the impl for `List` ships with std,
-  and a user type gets `len` by writing `impl Len[T, ^{}]`. The name `len` is injected with the prelude
+  and a user type gets `len` by writing `impl Len[T]` (or explicitly `impl Len[T, ^{}]`). The name `len` is injected with the prelude
   (the entry above), but an `fn len` inside an impl body is not a top-level declaration of the
   module and **shadows nothing**, which is the point of it: a module may write `len` for its own
   type while `len(xs)` on a `List` in the same module keeps working. At a `List`, `Len` is the
   language's `len` primitive, not a call on the impl's method; the impl body serves only the
-  dictionary slot of a `[C: Len[^{}]]` bound, and calls an internal name (calling itself is
+  dictionary slot of a `[C: Len]` / `[C: Len[^{}]]` bound, and calls an internal name (calling itself is
   unconditional self-recursion, which the checker rejects).
 - **`Index`** declares two associated types and one method:
   `trait Index[C: ^{dep}, ^dep] { type Idx: ^{dep}  type Item: ^{dep}  fn index(c: C, i: C.Idx) -> C.Item }`.
@@ -1180,8 +1183,8 @@ fn sort2[T: Ord2](xs: List[T]) -> List[T] = ...   # bound: [T: Trait (+ Trait)*]
   the compile-time rule of §1.5) and `FromFloat[Float]`, and no `FromFloat[Int]`. In generic code
   a `0` under `[T: FromInt]` is `from_int(0)`. Both names are taken in trait and effect position
   from now on as well.
-Each staged protocol below has one explicit Capture argument. A closed impl writes
-`^{}`. The subject value bound and associated output upper bound use this argument;
+Each staged protocol below has one Capture parameter (defaulting to `^{}` when omitted;
+a closed impl may write `^{}` or omit it). The subject value bound and associated output upper bound use this argument;
 complete subject and output support must also fit the selected witness. Cond and
 Iter callbacks use the same bound. Quantified applications solve all actual callback
 obligations jointly, while fixed applications remain invariant. Unknown support is
@@ -2585,9 +2588,9 @@ W or weaken S(Subject) contained in W. Cell writes check full delivery support,
 invariant content and the location's installation lifetime, including aliases
 and handler or staged channels. Omitted Type value bounds in computation
 contracts are now empty. Data representations and generated introductions
-retain their declared quantification. Len, Iter and Index declare explicit
-Capture arguments; their complete witness support obligation remains independent
-of an ordinary value bound.
+retain their declared quantification. Len, Iter and Index declare Capture
+parameters (defaulting to `^{}` when omitted, while partial omission is rejected);
+their complete witness support obligation remains independent of an ordinary value bound.
 
 A trait witness's static contract contains the trait identity, subject, Capture arguments and
 subwitnesses. The union W of Capture arguments must cover the subject's reachable captures and
