@@ -186,6 +186,10 @@ def suite(L, tmp):
                   registration=loaded.chain[2][0]['registration'])
     refuses('a rollback that restores a different seed than it names', 'lock-rollback',
             lambda: L.commit_step(scripts, loaded.chain, broken))
+    broken_seed = copy.deepcopy(hand)
+    broken_seed['seed']['sha256'] = sha('forged-rollback-seed')
+    refuses('a rollback that alters only the restored seed digest', 'lock-rollback',
+            lambda: L.commit_step(scripts, loaded.chain, broken_seed))
     refuses('a rollback without a reason keyword', 'lock-reason', lambda: L.rollback(scripts, 2, 'Bad Reason'))
     first = L.load(scripts).chain[1][0]['seed']
     L.revoke(scripts, first['sha256'], 'compromised')
@@ -449,10 +453,11 @@ def qualification_suite(tmp):
 # -------------------------------------------------------------------- mutants
 
 MUTANTS = (
-    ('monotonic promotion', "c.require(version_key(child['seed']['tag']) > newest,", "c.require(True,"),
-    ('reuse of an old seed digest', "c.require(all(child['seed']['sha256'] != s['sha256'] for s in seeds),",
-     "c.require(True,"),
-    ('revocation at load', "c.require(current['seed']['sha256'] not in revoked,", "c.require(True,"),
+    ('monotonic promotion', "c.require(version_key(child_anchor['tag']) > newest,", "c.require(True,"),
+    ('reuse of an old seed digest',
+     "c.require(all(s['sha256'] not in prior_shas for s in lock_seeds(child).values()), 'lock-version',",
+     "c.require(True, 'lock-version',"),
+    ('revocation at load', "c.require(seed['sha256'] not in revoked,", "c.require(True,"),
     ('parent digest chaining', "c.require(lineage['parent_lock_sha256'] == c.digest(parent_raw),", "c.require(True,"),
     ('sequence numbering', "c.require(child['sequence'] == index,", "c.require(True,"),
     ('canonical form', "c.require(raw == c.canonical(value), 'lock-canonical'", "c.require(True, 'lock-canonical'"),
@@ -463,7 +468,8 @@ MUTANTS = (
      "c.require(True, 'lock-qualification',"),
     ('rollback target range', "c.require(lineage['rolled_back_from'] == index - 1 and 1 <= target < index - 1,",
      "c.require(True,"),
-    ('rollback restores the seed', "c.require(child[key] == old[key], 'lock-rollback',", "c.require(True, 'lock-rollback',"),
+    ('rollback restores the seed', "c.require(lock_seeds(child) == lock_seeds(old), 'lock-rollback',",
+     "c.require(True, 'lock-rollback',"),
     ('history written before the lock', "write_atomic(record, old_raw)", "pass"),
     ('pollution of an existing record', "c.require(c.regular_bytes(record) == old_raw, 'lock-history',",
      "c.require(True, 'lock-history',"),
@@ -474,12 +480,14 @@ MUTANTS = (
      "c.require(all(loaded.revoked.get(k) == v for k, v in base_revoked.items()), 'revoked-base',",
      "c.require(True, 'revoked-base',"),
     ('revocation list order', "c.require(match[1] > previous,", "c.require(True,"),
-    ('cache re-verification', "verify_seed_bytes(c.regular_bytes(target), lock, probe_cache=probe_cache)", "pass"),
+    ('cache re-verification',
+     "verify_seed_bytes(c.regular_bytes(target_path), lock, probe_cache=probe_cache, target=seed['target'])", "pass"),
     ('seed digest', "c.require(len(data) == seed['size'] and c.digest(data) == seed['sha256'], 'seed-digest',",
      "c.require(True, 'seed-digest',"),
     ('seed identity', "c.require((version, build_id) == (seed['version'], seed['build_id']), 'seed-identity',",
      "c.require(True, 'seed-identity',"),
-    ('override must be an ELF', "c.require(head == b'\\x7fELF', 'seed-override',", "c.require(True, 'seed-override',"),
+    ('override must be an ELF', "c.require(head == platforms.ELF_MAGIC, 'seed-override',",
+     "c.require(True, 'seed-override',"),
 )
 
 

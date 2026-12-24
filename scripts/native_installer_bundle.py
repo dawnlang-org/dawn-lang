@@ -10,6 +10,7 @@ from pathlib import Path
 def source(root, repository):
     root=Path(root)
     modules=(('native_seed.policy','scripts/native_seed/policy.py'),
+             ('native_seed.platforms','scripts/native_seed/platforms.py'),
              ('fetch_transport_core','scripts/fetch_transport_core.py'))
     prelude='''# Shared source modules embedded by the release producer.
 import sys as _dawn_sys
@@ -23,6 +24,9 @@ def _dawn_embed(name, text):
     module.__file__ = __file__
     _dawn_sys.modules[name] = module
     exec(compile(text, name, 'exec'), module.__dict__)
+    if '.' in name:
+        parent, attr = name.rsplit('.', 1)
+        setattr(_dawn_sys.modules[parent], attr, module)
 '''
     for name,path in modules:
         prelude+='_dawn_embed('+repr(name)+', '+repr((root/path).read_text())+')\n'

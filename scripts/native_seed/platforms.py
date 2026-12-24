@@ -17,7 +17,13 @@ from dataclasses import dataclass
 import platform
 import struct
 
-from native_seed.contract import require
+try:
+    from native_seed.contract import require
+except ModuleNotFoundError:
+    from native_seed.policy import require as _policy_require
+
+    def require(ok, code, detail):
+        _policy_require(ok, f'{code}: {detail}')
 
 
 ELF_MAGIC = b'\x7fELF'
@@ -119,7 +125,7 @@ def detect_host_platform(system=None, machine=None):
     require(
         False,
         'native-platform',
-        f'unsupported native platform ({sys_name}, {mach}); supported platforms are '
+        f'unsupported platform ({sys_name}, {mach}); supported native platforms are '
         f'{", ".join(spec.key for spec in PLATFORMS)}; select DAWN_SEED_CHAIN=jar for other platforms',
     )
 
@@ -136,9 +142,9 @@ def verify_elf_for(data, expected_machine=EM_X86_64):
     require(kind in (2, 3) and machine == expected_machine and version == 1 and ehsize == 64,
             'seed-target', f'expected {arch_label} ELF executable (got machine={machine})')
     require(phnum > 0 and phsize == 56 and phoff + phnum * phsize <= len(data),
-            'seed-target', 'truncated program headers')
+            'seed-target', 'truncated ELF program headers')
     require(shnum > 0 and shsize == 64 and shoff + shnum * shsize <= len(data),
-            'seed-target', 'truncated section headers')
+            'seed-target', 'truncated ELF section headers')
     executable_entry = False
     for index in range(phnum):
         pkind, flags, offset, address, _, size, memsize, _ = struct.unpack_from(
