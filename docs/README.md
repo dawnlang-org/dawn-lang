@@ -488,3 +488,4 @@ GitHub URL——那套实现不在 main。
 - [Phase M4-e：全栈 3D 混合并行（`TP x PP x DP`）与 7.5B HSDP / FSDP2 扩展设计](m4e-3d-parallel-design.md)
 - [纯 Dawn 真实 31B 模型 `gemma-4-31B-it` 四卡 `TP=4` 推理设计](gemma4-real-tp4-design.md)
 - [`packages/llm` Phase M5 服务底座：块对齐 Radix 前缀缓存与统一 Token 预算连续批处理调度器设计](llm-m5-serving-design.md)
+- [Native C 后端 Tier-1b：`F64Buf`/`I64Buf` 循环边界外提与 `restrict` 自动向量化设计](emitc-autovec-tier1b-design.md)
