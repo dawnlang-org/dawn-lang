@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ 0b8ddb9856bc2f1b -->
+<!-- doc-check: translation-of docs/spec.md @ 46abb9906cebe519 -->
 
 # Dawn Language Specification
 
@@ -170,11 +170,11 @@ named `test` are both legal):
 | `java` | `use java "a.B"`: after `use`, followed by a class-name string (§9.1) |
 | `test` | at the head of a top-level declaration: `test "name" { … }` (§3.4) |
 | `assert` | at the start of a statement, followed by an expression (§3.4); in `assert = 1` and `assert.x` it is a name |
-| `with` | at the start of a statement, followed by a name or `<-` (§4.10) |
+| `with` | at the start of a statement, followed by a binder or `<-` (§4.10); `with(a, b)` and `with[0]` without a trailing `<-` remain ordinary identifiers |
 | `in` | in a `for` header, after the pattern (§4.7) |
 | `derive` | at the tail of a `type` declaration (§3.5) |
 | `as` | in the renaming position of `use` (§10.2) |
-| `handle` | after `with`, when the next token is not `<-` (§6.5) |
+| `handle` | after `with`, when the next token is neither `<-` nor `,` (§6.5) |
 | `opaque` | directly before `type`, introducing an opaque type (§2.7) |
 | `ctl` | directly before `effect`, declaring a suspendable effect (§6.5) |
 | `calls` | after an effect's name and before its `{`, directly followed by `(`: `effect E calls(enter = a, …) { … }` (§6.5) |
@@ -2204,8 +2204,11 @@ bracket(FileOutputStream.new(path), s => s.close(), f => {
   with x <- g
   var acc = base + x    # a var declared inside the sugared region is fine
   ```
-- Write one name at the binding site, with the same rules as a lambda parameter; there is no
-  `_` form (nor do lambda parameters have one).
+- The binding site accepts four orthogonal forms (design in [with-destructure-design.md](with-destructure-design.md)):
+  - **Zero-argument**: `with <- f()` desugars to `f(() => { ... })`, matching zero-argument scope handlers such as `with_fs_real` and `with_reactor`;
+  - **Single-argument discard**: `with _ <- f()` desugars to a one-parameter closure ignoring its argument; `_` does not enter scope and may repeat across slots;
+  - **Single-argument name or irrefutable pattern destructuring**: `with x <- f()`, `with (a, b) <- f()`, `with Point { x, y } <- f()`, `with [..all] <- f()`, where compound patterns desugar through a hygienic synthetic parameter to a leading `let pat = ...` inside the closure body and undergo the same irrefutability check as `let` (refutable patterns such as `with Some(x) <- f()` are rejected at compile time);
+  - **Multi-argument callback**: `with a, b <- f()` desugars to `(a, b) => { ... }`, with each comma-separated slot independently accepting an identifier, `_`, or an irrefutable pattern; parentheses always denote single-argument tuple destructuring while unparenthesised commas always denote multiple parameters. Ordinary calls `with(a, b)` and indexing `with[0]` without a trailing `<-` continue to parse as ordinary identifiers.
 
 > Why `bracket` and not `defer`: the protected interval is always exactly one closure call,
 > `return`/`break` cannot get out of it at the language level, and so the compiler owes no
