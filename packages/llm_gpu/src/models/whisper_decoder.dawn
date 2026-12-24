@@ -1,0 +1,2521 @@
+# Pure-Dawn Tile IR Encoder-Decoder Transformer Decoder for Whisper-large-v3
+# (32 layers, d_model=1280, 20 heads x 64, MLP=5120, V=51866, T_enc=1500).
+#
+# Why this module introduces a dedicated Encoder-Decoder kernel family instead
+# of forcing Whisper through CausalLM:
+# 1. Whisper Decoder interleaves causal Self-Attention (no RoPE, learned
+#    absolute positional embeddings, exact LayerNorm with gamma+beta) with
+#    non-causal Encoder-Decoder Cross-Attention over the fixed 1500-frame
+#    encoder representation (~245.76 MB of static BF16 Cross-KV across all 32
+#    layers). Projecting Cross-KV once per utterance via a fused Tensor Core
+#    MMA kernel whose N-tile matches head_dim=64 writes directly into
+#    head-major [2, H, T_enc, 64] storage with zero extra transpose kernel.
+# 2. Decoding B=1 against 1500 encoder frames across only 20 heads would leave
+#    Hopper (132 SM) and Blackwell (148 SM) GPUs largely idle without Split-KV.
+#    Splitting T_enc across num_splits partitions (e.g. 8 splits -> 160 CTAs)
+#    followed by an exact log-sum-exp reduction saturates all SMs with zero
+#    local-memory spill (local_size_bytes == 0).
+# 3. Fusing Residual+LayerNorm across sublayers, Self-QKV projection + KV cache
+#    scatter, and FC1+bias+GELU compresses a full 32-layer Whisper-large-v3
+#    autoregressive decode step (including tied V=51866 LM Head and two-stage
+#    GPU Argmax) into 389 zero-host-sync CUDA Graph nodes.
+
+use std/bytes
+use std/float
+use std/float.{INFINITY}
+use std/gpu
+use std/gpu.{Gpu, DeviceBuffer}
+use std/int/i32.{I32}
+use std/io
+use std/map
+use std/math
+use std/narrow
+use std/narrow.{BF16, F32, bf16, f32, to_f64}
+use json/render
+use json/value.{Json, JBool, JInt, JNum, JStr, JObj}
+use tileir/bytecode
+use tileir/dev.{
+  Dev,
+  Fixed,
+  Dyn,
+  Idx,
+  PadZero,
+  Param,
+  Tile,
+  add_i,
+  assume_div_by,
+  block_id,
+  broadcast,
+  coord,
+  d_range,
+  div,
+  div_i,
+  exp2,
+  f_const,
+  full,
+  gather,
+  gt,
+  i_const,
+  idx_as_tile,
+  idx_const,
+  idx_div,
+  idx_of,
+  load_view,
+  lt_i,
+  max,
+  min_i,
+  mma,
+  mul_i,
+  partition_view,
+  reduce_max,
+  reduce_sum,
+  rem_i,
+  reshape,
+  scalar,
+  scatter,
+  select,
+  sqrt,
+  store_view,
+  sub_i,
+  tanh,
+  tensor_view_dyn,
+  tile_at,
+  to,
+  transpose,
+}
+use tileir/prog.{TileProg, In, Shared, Scalar, Whole, kernel_builder, with_arg, record_entry}
+use tileauto/cache.{KernelAttrs}
+use tileops/args.{buf_arg, i32_arg, f32_arg, ceil_div, fe_wrap}
+use tileops/head.{ArgmaxSpec, ArgmaxPart, ArgmaxFinalState, record_argmax}
+use tileops/registry.{OpSpec, compile_catalog, op_cache_key}
+
+# ---- Configuration and Memory Accounting ----
+
+## Architectural configuration for a Whisper Encoder-Decoder Transformer Decoder.
+pub type WhisperDecoderConfig = {
+  name: String,
+  layers: Int,
+  d_model: Int,
+  num_heads: Int,
+  head_dim: Int,
+  mlp_dim: Int,
+  vocab_size: Int,
+  max_target_positions: Int,
+  enc_seq_len: Int,
+  ln_eps: Float,
+  cross_splits: Int,
+} derive Show
+
+## Exact Whisper-large-v3 32-layer Decoder geometry (V=51866, T_enc=1500).
+pub fn whisper_large_v3_decoder_config() -> WhisperDecoderConfig = WhisperDecoderConfig {
+  name = "whisper-large-v3-decoder",
+  layers = 32,
+  d_model = 1280,
+  num_heads = 20,
+  head_dim = 64,
+  mlp_dim = 5120,
+  vocab_size = 51866,
+  max_target_positions = 448,
+  enc_seq_len = 1500,
+  ln_eps = 0.00001,
+  cross_splits = 8,
+}
+
+## Compact 2-layer Whisper Decoder geometry used for exact 16-step CPU FP64 parity.
+pub fn whisper_parity_decoder_config() -> WhisperDecoderConfig = WhisperDecoderConfig {
+  name = "whisper-parity-2l",
+  layers = 2,
+  d_model = 256,
+  num_heads = 4,
+  head_dim = 64,
+  mlp_dim = 1024,
+  vocab_size = 512,
+  max_target_positions = 64,
+  enc_seq_len = 32,
+  ln_eps = 0.00001,
+  cross_splits = 2,
+}
+
+## Validate Whisper Decoder geometry constraints required by the Tile IR kernels.
+pub fn validate_whisper_decoder_config(cfg: WhisperDecoderConfig) -> Result[Unit, String] = {
+  if cfg.layers <= 0 {
+    return Err("WhisperDecoderConfig.layers must be positive")
+  }
+  if cfg.head_dim != 64 {
+    return Err("WhisperDecoderConfig.head_dim must be 64, got ${cfg.head_dim}")
+  }
+  if cfg.num_heads <= 0 || cfg.num_heads * cfg.head_dim != cfg.d_model {
+    return Err("d_model (${cfg.d_model}) must equal num_heads (${cfg.num_heads}) * head_dim (${cfg.head_dim})")
+  }
+  if cfg.d_model % 128 != 0 {
+    return Err("d_model (${cfg.d_model}) must be divisible by 128")
+  }
+  if cfg.mlp_dim <= 0 || cfg.mlp_dim % 128 != 0 {
+    return Err("mlp_dim (${cfg.mlp_dim}) must be a positive multiple of 128")
+  }
+  if cfg.vocab_size <= 0 {
+    return Err("vocab_size must be positive")
+  }
+  if cfg.max_target_positions <= 0 || cfg.enc_seq_len <= 0 {
+    return Err("max_target_positions and enc_seq_len must be positive")
+  }
+  if cfg.cross_splits <= 0 || cfg.cross_splits > 16 {
+    return Err("cross_splits must be in [1, 16]")
+  }
+  Ok(())
+}
+
+## Total BF16 decoder weight bytes (tied embed_tokens, embed_positions, all layers, final LN).
+pub fn whisper_decoder_weight_bytes(cfg: WhisperDecoderConfig) -> Int = {
+  let d = cfg.d_model
+  let m = cfg.mlp_dim
+  let emb = cfg.vocab_size * d * 2
+  let pos = cfg.max_target_positions * d * 2
+  let per_layer_w = (4 * d * d + 4 * d * d + 2 * m * d) * 2
+  let per_layer_b = (3 * (2 * d) + 3 * d + d + 2 * d + d + d + m + d) * 2
+  let final_ln = 2 * d * 2
+  emb + pos + cfg.layers * (per_layer_w + per_layer_b) + final_ln
+}
+
+## Total BF16 static Cross-KV cache bytes across all layers (`2 * L * T_enc * D * 2`).
+pub fn whisper_decoder_cross_kv_bytes(cfg: WhisperDecoderConfig) -> Int =
+  cfg.layers * 2 * cfg.enc_seq_len * cfg.d_model * 2
+
+## Total BF16 Self-KV cache bytes across all layers (`2 * L * max_pos * D * 2`).
+pub fn whisper_decoder_self_kv_bytes(cfg: WhisperDecoderConfig) -> Int =
+  cfg.layers * 2 * cfg.max_target_positions * cfg.d_model * 2
+
+## Expected number of CUDA Graph nodes for one zero-host-sync B=1 decode step.
+pub fn whisper_decoder_expected_graph_nodes(cfg: WhisperDecoderConfig) -> Int =
+  1 + 1 + cfg.layers * 12 + 3
+
+# ---- Tile IR Kernel Recording (Route B Entry[P] + KBuild, Zero Spill) ----
+
+fn emit_whisper_embed_pos_state(name: String) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder(name), "embed_tok", In(BF16, Whole), (_kb1, embed_tok) =>
+      with_arg(_kb1, "embed_pos", In(BF16, Whole), (_kb2, embed_pos) =>
+          with_arg(_kb2, "decode_state", In(I32, Whole), (_kb3, decode_state) =>
+              with_arg(_kb3, "out", Shared(BF16), (_kb4, out) =>
+                  with_arg(_kb4, "d_sc", Scalar(I32), (_kb5, d_sc) =>
+                      record_entry(_kb5, () => {
+                        let chunk = block_id(0)
+                        let d_t = scalar(d_sc)
+                        let tok_t = reshape(gather(decode_state, coord(idx_const(0), [1], 0, 1)), [])
+                        let pos_t = reshape(gather(decode_state, coord(idx_const(1), [1], 0, 1)), [])
+                        let cols = coord(tile_at(chunk, 128), [128], 0, 1)
+                        let tok_idx = add_i(broadcast(mul_i(tok_t, d_t), [128]), cols)
+                        let pos_idx = add_i(broadcast(mul_i(pos_t, d_t), [128]), cols)
+                        let sum_v = gather(embed_tok, tok_idx)
+                          .to(F32) + gather(embed_pos, pos_idx)
+                          .to(F32)
+                        scatter(out, cols, sum_v.to(BF16))
+                      })
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn emit_whisper_embed_pos_prefill(name: String) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder(name), "embed_tok", In(BF16, Whole), (_kb1, embed_tok) =>
+      with_arg(_kb1, "embed_pos", In(BF16, Whole), (_kb2, embed_pos) =>
+          with_arg(_kb2, "token_ids", In(I32, Whole), (_kb3, token_ids) =>
+              with_arg(_kb3, "out", Shared(BF16), (_kb4, out) =>
+                  with_arg(_kb4, "d_sc", Scalar(I32), (_kb5, d_sc) =>
+                      with_arg(_kb5, "pos0_sc", Scalar(I32), (_kb6, pos0_sc) =>
+                          record_entry(_kb6, () => {
+                            let row = block_id(0)
+                            let chunk = block_id(1)
+                            let d_t = scalar(d_sc)
+                            let row_t = idx_as_tile(row)
+                            let tok_t = reshape(gather(token_ids, coord(row, [1], 0, 1)), [])
+                            let pos_t = add_i(scalar(pos0_sc), row_t)
+                            let cols = coord(tile_at(chunk, 128), [128], 0, 1)
+                            let tok_idx = add_i(broadcast(mul_i(tok_t, d_t), [128]), cols)
+                            let pos_idx = add_i(broadcast(mul_i(pos_t, d_t), [128]), cols)
+                            let dst_idx = add_i(broadcast(mul_i(row_t, d_t), [128]), cols)
+                            let sum_v = gather(embed_tok, tok_idx)
+                              .to(F32) + gather(embed_pos, pos_idx)
+                              .to(F32)
+                            scatter(out, dst_idx, sum_v.to(BF16))
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn emit_whisper_layernorm(name: String) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "gamma", In(BF16, Whole), (_kb2, gamma) =>
+          with_arg(_kb2, "beta", In(BF16, Whole), (_kb3, beta) =>
+              with_arg(_kb3, "out", Shared(BF16), (_kb4, out) =>
+                  with_arg(_kb4, "d_sc", Scalar(I32), (_kb5, d_sc) =>
+                      with_arg(_kb5, "eps_sc", Scalar(F32), (_kb6, eps_sc) =>
+                          with_arg(_kb6, "inv_d_sc", Scalar(F32), (_kb7, inv_d_sc) =>
+                              record_entry(_kb7, () => {
+                                let z = idx_const(0)
+                                let row = block_id(0)
+                                let d_t = scalar(d_sc)
+                                let n_chunks = idx_of(div_i(d_t, i_const(128)))
+                                let row_base = broadcast(mul_i(idx_as_tile(row), d_t), [128])
+                                let inv_d = scalar(inv_d_sc)
+
+                                var sum_v: Tile[F32] = f_const(F32, f32(0.0))
+                                for c in d_range(z, n_chunks) {
+                                  let kc = coord(tile_at(c, 128), [128], 0, 1)
+                                  let xv = gather(x, add_i(row_base, kc)).to(F32)
+                                  sum_v = sum_v + reduce_sum(xv, dim = 0)
+                                }
+                                let mean = sum_v * inv_d
+                                let mean_b = broadcast(mean, [128])
+
+                                var var_s: Tile[F32] = f_const(F32, f32(0.0))
+                                for c in d_range(z, n_chunks) {
+                                  let kc = coord(tile_at(c, 128), [128], 0, 1)
+                                  let xv = gather(x, add_i(row_base, kc)).to(F32)
+                                  let diff = xv - mean_b
+                                  var_s = var_s + reduce_sum(diff * diff, dim = 0)
+                                }
+                                let inv_std = div(f_const(F32, f32(1.0)), sqrt(var_s * inv_d + scalar(eps_sc)))
+                                let inv_b = broadcast(inv_std, [128])
+
+                                for c in d_range(z, n_chunks) {
+                                  let kc = coord(tile_at(c, 128), [128], 0, 1)
+                                  let idx = add_i(row_base, kc)
+                                  let xv = gather(x, idx).to(F32)
+                                  let gv = gather(gamma, kc).to(F32)
+                                  let bv = gather(beta, kc).to(F32)
+                                  let yv = ((xv - mean_b) * inv_b) * gv + bv
+                                  scatter(out, idx, yv.to(BF16))
+                                }
+                              })
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn emit_whisper_res_layernorm(name: String) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "res", In(BF16, Whole), (_kb2, res) =>
+          with_arg(_kb2, "gamma", In(BF16, Whole), (_kb3, gamma) =>
+              with_arg(_kb3, "beta", In(BF16, Whole), (_kb4, beta) =>
+                  with_arg(_kb4, "res_out", Shared(BF16), (_kb5, res_out) =>
+                      with_arg(_kb5, "norm_out", Shared(BF16), (_kb6, norm_out) =>
+                          with_arg(_kb6, "d_sc", Scalar(I32), (_kb7, d_sc) =>
+                              with_arg(_kb7, "eps_sc", Scalar(F32), (_kb8, eps_sc) =>
+                                  with_arg(_kb8, "inv_d_sc", Scalar(F32), (_kb9, inv_d_sc) =>
+                                      record_entry(_kb9, () => {
+                                        let z = idx_const(0)
+                                        let row = block_id(0)
+                                        let d_t = scalar(d_sc)
+                                        let n_chunks = idx_of(div_i(d_t, i_const(128)))
+                                        let row_base = broadcast(mul_i(idx_as_tile(row), d_t), [128])
+                                        let inv_d = scalar(inv_d_sc)
+
+                                        var sum_v: Tile[F32] = f_const(F32, f32(0.0))
+                                        for c in d_range(z, n_chunks) {
+                                          let kc = coord(tile_at(c, 128), [128], 0, 1)
+                                          let idx = add_i(row_base, kc)
+                                          let s_bf16 = (gather(x, idx).to(F32) + gather(res, idx).to(F32))
+                                            .to(BF16)
+                                          scatter(res_out, idx, s_bf16)
+                                          sum_v = sum_v + reduce_sum(s_bf16.to(F32), dim = 0)
+                                        }
+                                        let mean = sum_v * inv_d
+                                        let mean_b = broadcast(mean, [128])
+
+                                        var var_s: Tile[F32] = f_const(F32, f32(0.0))
+                                        for c in d_range(z, n_chunks) {
+                                          let kc = coord(tile_at(c, 128), [128], 0, 1)
+                                          let idx = add_i(row_base, kc)
+                                          let hv = gather(res_out, idx).to(F32)
+                                          let diff = hv - mean_b
+                                          var_s = var_s + reduce_sum(diff * diff, dim = 0)
+                                        }
+                                        let inv_std = div(f_const(F32, f32(1.0)), sqrt(var_s * inv_d + scalar(eps_sc)))
+                                        let inv_b = broadcast(inv_std, [128])
+
+                                        for c in d_range(z, n_chunks) {
+                                          let kc = coord(tile_at(c, 128), [128], 0, 1)
+                                          let idx = add_i(row_base, kc)
+                                          let hv = gather(res_out, idx).to(F32)
+                                          let gv = gather(gamma, kc).to(F32)
+                                          let bv = gather(beta, kc).to(F32)
+                                          let yv = ((hv - mean_b) * inv_b) * gv + bv
+                                          scatter(norm_out, idx, yv.to(BF16))
+                                        }
+                                      })
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# One-shot Tensor Core MMA Cross-KV pre-projection writing directly into
+# head-major `[2, num_heads, T_enc, 64]` with zero extra transpose kernel.
+# Grid: `(num_heads, ceil_div(T_enc, 64), 2)`.
+fn emit_whisper_cross_kv_proj(name: String) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder(name), "enc_out", In(BF16, Whole), (_kb1, enc_out) =>
+      with_arg(_kb1, "w_kv", In(BF16, Whole), (_kb2, w_kv) =>
+          with_arg(_kb2, "b_kv", In(BF16, Whole), (_kb3, b_kv) =>
+              with_arg(_kb3, "cross_kv", Shared(BF16), (_kb4, cross_kv) =>
+                  with_arg(_kb4, "t_enc_sc", Scalar(I32), (_kb5, t_enc_sc) =>
+                      with_arg(_kb5, "d_sc", Scalar(I32), (_kb6, d_sc) =>
+                          with_arg(_kb6, "nh_sc", Scalar(I32), (_kb7, nh_sc) =>
+                              record_entry(_kb7, () => {
+                                let z = idx_const(0)
+                                let h_id = block_id(0)
+                                let t_blk = block_id(1)
+                                let plane = block_id(2)
+
+                                let t_t = scalar(t_enc_sc)
+                                let t_idx = idx_of(t_t)
+                                let d_t = assume_div_by(scalar(d_sc), 64)
+                                let d_idx = idx_of(d_t)
+                                let nh_t = scalar(nh_sc)
+                                let k_tiles = idx_div(d_idx, idx_const(64))
+
+                                let flat_h = add_i(mul_i(idx_as_tile(plane), nh_t), idx_as_tile(h_id))
+                                let row_off = mul_i(flat_h, i_const(64))
+                                let w_base = idx_of(mul_i(row_off, d_t))
+
+                                let tv_x = tensor_view_dyn(enc_out, z, [Dyn(t_idx), Dyn(d_idx)], [Dyn(d_idx), Fixed(1)])
+                                let pv_x = partition_view(tv_x, [64, 64], [0, 1], PadZero)
+                                let tv_w = tensor_view_dyn(w_kv, w_base, [Fixed(64), Dyn(d_idx)], [Dyn(d_idx), Fixed(1)])
+                                let pv_w = partition_view(tv_w, [64, 64], [0, 1], PadZero)
+
+                                var acc: Tile[F32] = full([64, 64], f32(0.0))
+                                for k in d_range(z, k_tiles) {
+                                  let xt = load_view(pv_x, [t_blk, k])
+                                  let wt = load_view(pv_w, [z, k])
+                                  acc = mma(xt, transpose(wt), acc)
+                                }
+                                let b_tile = gather(b_kv, coord(idx_of(row_off), [64], 0, 1))
+                                  .to(F32)
+                                let out_tile = (acc + broadcast(reshape(b_tile, [1, 64]), [64, 64]))
+                                  .to(BF16)
+
+                                let o_base = idx_of(mul_i(flat_h, mul_i(t_t, i_const(64))))
+                                let tv_o = tensor_view_dyn(cross_kv, o_base, [Dyn(t_idx), Fixed(64)], [Fixed(64), Fixed(1)])
+                                let pv_o = partition_view(tv_o, [64, 64], [0, 1], PadZero)
+                                store_view(pv_o, [t_blk, z], out_tile)
+                              })
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Shared 4-row unrolled BF16 GEMV reduction helper (keeps each kernel lambda well
+# under HotSpot's 8000-byte HugeMethodLimit without changing emitted Tile IR).
+fn emit_whisper_gemv4_accum(
+  x: Param[BF16],
+  x_base: Option[Tile[I32]],
+  w: Param[BF16],
+  r0_t: Tile[I32],
+  k_t: Tile[I32],
+  bk: Int,
+  z: Idx,
+  k_tiles: Idx
+) -> (Tile[F32], Tile[F32], Tile[F32], Tile[F32]) !Dev = {
+  let r1_t = add_i(r0_t, i_const(1))
+  let r2_t = add_i(r0_t, i_const(2))
+  let r3_t = add_i(r0_t, i_const(3))
+  let b0 = broadcast(mul_i(r0_t, k_t), [bk])
+  let b1 = broadcast(mul_i(r1_t, k_t), [bk])
+  let b2 = broadcast(mul_i(r2_t, k_t), [bk])
+  let b3 = broadcast(mul_i(r3_t, k_t), [bk])
+  var a0: Tile[F32] = full([bk], f32(0.0))
+  var a1: Tile[F32] = full([bk], f32(0.0))
+  var a2: Tile[F32] = full([bk], f32(0.0))
+  var a3: Tile[F32] = full([bk], f32(0.0))
+  for k in d_range(z, k_tiles) {
+    let kc = coord(tile_at(k, bk), [bk], 0, 1)
+    let x_idx = match x_base {
+      Some(xb) -> add_i(xb, kc)
+      None -> kc
+    }
+    let xv = gather(x, x_idx).to(F32)
+    a0 = a0 + xv * gather(w, add_i(b0, kc)).to(F32)
+    a1 = a1 + xv * gather(w, add_i(b1, kc)).to(F32)
+    a2 = a2 + xv * gather(w, add_i(b2, kc)).to(F32)
+    a3 = a3 + xv * gather(w, add_i(b3, kc)).to(F32)
+  }
+  (a0, a1, a2, a3)
+}
+
+fn emit_whisper_bias4_f32(
+  a0: Tile[F32],
+  a1: Tile[F32],
+  a2: Tile[F32],
+  a3: Tile[F32],
+  bias: Param[BF16],
+  r0_t: Tile[I32]
+) -> (Tile[F32], Tile[F32], Tile[F32], Tile[F32]) !Dev = {
+  let r1_t = add_i(r0_t, i_const(1))
+  let r2_t = add_i(r0_t, i_const(2))
+  let r3_t = add_i(r0_t, i_const(3))
+  let s0 = reduce_sum(a0, dim = 0) + reshape(gather(bias, coord(idx_of(r0_t), [1], 0, 1)).to(F32), [])
+  let s1 = reduce_sum(a1, dim = 0) + reshape(gather(bias, coord(idx_of(r1_t), [1], 0, 1)).to(F32), [])
+  let s2 = reduce_sum(a2, dim = 0) + reshape(gather(bias, coord(idx_of(r2_t), [1], 0, 1)).to(F32), [])
+  let s3 = reduce_sum(a3, dim = 0) + reshape(gather(bias, coord(idx_of(r3_t), [1], 0, 1)).to(F32), [])
+  (s0, s1, s2, s3)
+}
+
+fn emit_whisper_qkv_scatter4(
+  q_out: Param[BF16],
+  self_kv: Param[BF16],
+  seg_t: Tile[I32],
+  q_base: Tile[I32],
+  kv_base: Tile[I32],
+  s0: Tile[BF16],
+  s1: Tile[BF16],
+  s2: Tile[BF16],
+  s3: Tile[BF16]
+) -> Unit !Dev = {
+  let is_q = lt_i(seg_t, i_const(1))
+  let q_mask = broadcast(is_q, [1])
+  let kv_mask = broadcast(lt_i(i_const(0), seg_t), [1])
+  scatter(q_out, coord(idx_of(q_base), [1], 0, 1), reshape(s0, [1]), mask = Some(q_mask))
+  scatter(q_out, coord(idx_of(add_i(q_base, i_const(1))), [1], 0, 1), reshape(s1, [1]), mask = Some(q_mask))
+  scatter(q_out, coord(idx_of(add_i(q_base, i_const(2))), [1], 0, 1), reshape(s2, [1]), mask = Some(q_mask))
+  scatter(q_out, coord(idx_of(add_i(q_base, i_const(3))), [1], 0, 1), reshape(s3, [1]), mask = Some(q_mask))
+
+  let kv_i0 = coord(idx_of(select(is_q, i_const(0), kv_base)), [1], 0, 1)
+  let kv_i1 = coord(idx_of(select(is_q, i_const(0), add_i(kv_base, i_const(1)))), [1], 0, 1)
+  let kv_i2 = coord(idx_of(select(is_q, i_const(0), add_i(kv_base, i_const(2)))), [1], 0, 1)
+  let kv_i3 = coord(idx_of(select(is_q, i_const(0), add_i(kv_base, i_const(3)))), [1], 0, 1)
+  scatter(self_kv, kv_i0, reshape(s0, [1]), mask = Some(kv_mask))
+  scatter(self_kv, kv_i1, reshape(s1, [1]), mask = Some(kv_mask))
+  scatter(self_kv, kv_i2, reshape(s2, [1]), mask = Some(kv_mask))
+  scatter(self_kv, kv_i3, reshape(s3, [1]), mask = Some(kv_mask))
+}
+
+# Fused 4-row unrolled Self-QKV projection + KV cache scatter for B=1 CUDA Graph Decode.
+# Grid: `(d_model / 4, 3)` where block_id(1) in {0=Q, 1=K, 2=V}.
+fn emit_whisper_self_qkv_state(name: String) -> TileProg = {
+  let bk = 128
+  let (prog, _e) = with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "w_qkv", In(BF16, Whole), (_kb2, w_qkv) =>
+          with_arg(_kb2, "b_qkv", In(BF16, Whole), (_kb3, b_qkv) =>
+              with_arg(_kb3, "q_out", Shared(BF16), (_kb4, q_out) =>
+                  with_arg(_kb4, "self_kv", Shared(BF16), (_kb5, self_kv) =>
+                      with_arg(_kb5, "decode_state", In(I32, Whole), (_kb6, decode_state) =>
+                          with_arg(_kb6, "d_sc", Scalar(I32), (_kb7, d_sc) =>
+                              with_arg(_kb7, "nh_sc", Scalar(I32), (_kb8, nh_sc) =>
+                                  with_arg(_kb8, "mp_sc", Scalar(I32), (_kb9, mp_sc) =>
+                                      record_entry(_kb9, () => {
+                                        let z = idx_const(0)
+                                        let d_t = scalar(d_sc)
+                                        let nh_t = scalar(nh_sc)
+                                        let mp_t = scalar(mp_sc)
+                                        let k_tiles = idx_of(div_i(d_t, i_const(bk)))
+                                        let seg_t = idx_as_tile(block_id(1))
+                                        let local_r0 = mul_i(idx_as_tile(block_id(0)), i_const(4))
+                                        let r0_t = add_i(mul_i(seg_t, d_t), local_r0)
+                                        let (a0, a1, a2, a3) = emit_whisper_gemv4_accum(x, None, w_qkv, r0_t, d_t, bk, z, k_tiles)
+                                        let (f0, f1, f2, f3) = emit_whisper_bias4_f32(a0, a1, a2, a3, b_qkv, r0_t)
+                                        let pos_t = reshape(gather(decode_state, coord(idx_const(1), [1], 0, 1)), [])
+                                        let plane_t = sub_i(seg_t, i_const(1))
+                                        let h_t = div_i(local_r0, i_const(64))
+                                        let c_t = rem_i(local_r0, i_const(64))
+                                        let kv_head_off = mul_i(add_i(mul_i(plane_t, nh_t), h_t), mul_i(mp_t, i_const(64)))
+                                        let kv_base = add_i(kv_head_off, add_i(mul_i(pos_t, i_const(64)), c_t))
+                                        emit_whisper_qkv_scatter4(
+                                          q_out, self_kv, seg_t, local_r0, kv_base,
+                                          f0.to(BF16), f1.to(BF16), f2.to(BF16), f3.to(BF16)
+                                        )
+                                      })
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Fused 4-row unrolled Self-QKV projection + KV cache scatter for S-token prompt prefill.
+# Grid: `(d_model / 4, 3, S)`.
+fn emit_whisper_self_qkv_prefill(name: String) -> TileProg = {
+  let bk = 128
+  let (prog, _e) = with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "w_qkv", In(BF16, Whole), (_kb2, w_qkv) =>
+          with_arg(_kb2, "b_qkv", In(BF16, Whole), (_kb3, b_qkv) =>
+              with_arg(_kb3, "q_out", Shared(BF16), (_kb4, q_out) =>
+                  with_arg(_kb4, "self_kv", Shared(BF16), (_kb5, self_kv) =>
+                      with_arg(_kb5, "pos0_sc", Scalar(I32), (_kb6, pos0_sc) =>
+                          with_arg(_kb6, "d_sc", Scalar(I32), (_kb7, d_sc) =>
+                              with_arg(_kb7, "nh_sc", Scalar(I32), (_kb8, nh_sc) =>
+                                  with_arg(_kb8, "mp_sc", Scalar(I32), (_kb9, mp_sc) =>
+                                      record_entry(_kb9, () => {
+                                        let z = idx_const(0)
+                                        let d_t = scalar(d_sc)
+                                        let nh_t = scalar(nh_sc)
+                                        let mp_t = scalar(mp_sc)
+                                        let k_tiles = idx_of(div_i(d_t, i_const(bk)))
+                                        let seg_t = idx_as_tile(block_id(1))
+                                        let q_row = idx_as_tile(block_id(2))
+                                        let x_base = broadcast(mul_i(q_row, d_t), [bk])
+                                        let local_r0 = mul_i(idx_as_tile(block_id(0)), i_const(4))
+                                        let r0_t = add_i(mul_i(seg_t, d_t), local_r0)
+                                        let (a0, a1, a2, a3) = emit_whisper_gemv4_accum(x, Some(x_base), w_qkv, r0_t, d_t, bk, z, k_tiles)
+                                        let (f0, f1, f2, f3) = emit_whisper_bias4_f32(a0, a1, a2, a3, b_qkv, r0_t)
+                                        let pos_t = add_i(scalar(pos0_sc), q_row)
+                                        let plane_t = sub_i(seg_t, i_const(1))
+                                        let h_t = div_i(local_r0, i_const(64))
+                                        let c_t = rem_i(local_r0, i_const(64))
+                                        let kv_head_off = mul_i(add_i(mul_i(plane_t, nh_t), h_t), mul_i(mp_t, i_const(64)))
+                                        let kv_base = add_i(kv_head_off, add_i(mul_i(pos_t, i_const(64)), c_t))
+                                        let q_base = add_i(mul_i(q_row, d_t), local_r0)
+                                        emit_whisper_qkv_scatter4(
+                                          q_out, self_kv, seg_t, q_base, kv_base,
+                                          f0.to(BF16), f1.to(BF16), f2.to(BF16), f3.to(BF16)
+                                        )
+                                      })
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Causal Self-Attention Decode (B=1, state-driven kv_len = decode_state[2], head_dim=64).
+# Grid: `(num_heads, 1)`.
+fn emit_whisper_self_attn_decode_state(name: String) -> TileProg = {
+  let bk = 32
+  let d = 64
+  let log2_sc_v = (1.0 / 8.0) * 1.4426950408889634
+  let (prog, _e) = with_arg(kernel_builder(name), "q", In(BF16, Whole), (_kb1, q) =>
+      with_arg(_kb1, "self_kv", In(BF16, Whole), (_kb2, self_kv) =>
+          with_arg(_kb2, "out", Shared(BF16), (_kb3, out) =>
+              with_arg(_kb3, "decode_state", In(I32, Whole), (_kb4, decode_state) =>
+                  with_arg(_kb4, "nh_sc", Scalar(I32), (_kb5, nh_sc) =>
+                      with_arg(_kb5, "mp_sc", Scalar(I32), (_kb6, mp_sc) =>
+                          record_entry(_kb6, () => {
+                            let z = idx_const(0)
+                            let h = block_id(0)
+                            let h_t = idx_as_tile(h)
+                            let nh_t = scalar(nh_sc)
+                            let mp_t = scalar(mp_sc)
+                            let kv_t = reshape(gather(decode_state, coord(idx_const(2), [1], 0, 1)), [])
+                            let n_blks = idx_of(div_i(add_i(kv_t, i_const(bk - 1)), i_const(bk)))
+
+                            let q_base = tile_at(h, d)
+                            let q_vec = gather(q, coord(q_base, [d], 0, 1))
+                              .to(F32) * f_const(F32, f32(log2_sc_v))
+                            let q_b = broadcast(reshape(q_vec, [1, d]), [bk, d])
+
+                            let head_stride = mul_i(mp_t, i_const(d))
+                            let plane_stride = mul_i(nh_t, head_stride)
+                            let k_base = mul_i(h_t, head_stride)
+                            let v_base = add_i(plane_stride, k_base)
+                            let k_base_b = broadcast(k_base, [bk, d])
+                            let v_base_b = broadcast(v_base, [bk, d])
+                            let d_col = coord(z, [bk, d], 1, 1)
+                            let kv_b = broadcast(kv_t, [bk])
+
+                            var m: Tile[F32] = f_const(F32, f32(-INFINITY))
+                            var l: Tile[F32] = f_const(F32, f32(0.0))
+                            var acc: Tile[F32] = full([d], f32(0.0))
+                            for j in d_range(z, n_blks) {
+                              let k_col = coord(tile_at(j, bk), [bk], 0, 1)
+                              let valid = lt_i(k_col, kv_b)
+                              let safe_k = reshape(select(valid, k_col, broadcast(i_const(0), [bk])), [bk, 1])
+                              let off = add_i(mul_i(broadcast(safe_k, [bk, d]), i_const(d)), d_col)
+                              let kt = gather(self_kv, add_i(k_base_b, off)).to(F32)
+                              let raw_scores = reduce_sum(q_b * kt, dim = 1)
+                              let scores = select(valid, raw_scores, full([bk], f32(-INFINITY)))
+                              let m_new = max(m, reduce_max(scores, dim = 0))
+                              let p = exp2(scores - broadcast(m_new, [bk]), ftz = true)
+                              let alpha = exp2(m - m_new, ftz = true)
+                              l = l * alpha + reduce_sum(p, dim = 0)
+                              let vt = gather(self_kv, add_i(v_base_b, off)).to(F32)
+                              let pv = reduce_sum(broadcast(reshape(p, [bk, 1]), [bk, d]) * vt, dim = 0)
+                              acc = acc * broadcast(alpha, [d]) + pv
+                              m = m_new
+                            }
+                            let res_v = div(acc, broadcast(l, [d])).to(BF16)
+                            scatter(out, coord(q_base, [d], 0, 1), res_v)
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Causal Self-Attention Prefill for S-token prompt (`grid = (num_heads, S)`).
+fn emit_whisper_self_attn_prefill(name: String) -> TileProg = {
+  let bk = 32
+  let d = 64
+  let log2_sc_v = (1.0 / 8.0) * 1.4426950408889634
+  let (prog, _e) = with_arg(kernel_builder(name), "q", In(BF16, Whole), (_kb1, q) =>
+      with_arg(_kb1, "self_kv", In(BF16, Whole), (_kb2, self_kv) =>
+          with_arg(_kb2, "out", Shared(BF16), (_kb3, out) =>
+              with_arg(_kb3, "pos0_sc", Scalar(I32), (_kb4, pos0_sc) =>
+                  with_arg(_kb4, "nh_sc", Scalar(I32), (_kb5, nh_sc) =>
+                      with_arg(_kb5, "mp_sc", Scalar(I32), (_kb6, mp_sc) =>
+                          record_entry(_kb6, () => {
+                            let z = idx_const(0)
+                            let h = block_id(0)
+                            let q_row = block_id(1)
+                            let h_t = idx_as_tile(h)
+                            let row_t = idx_as_tile(q_row)
+                            let nh_t = scalar(nh_sc)
+                            let mp_t = scalar(mp_sc)
+                            let d_model_t = mul_i(nh_t, i_const(d))
+                            let kv_limit = add_i(add_i(scalar(pos0_sc), row_t), i_const(1))
+                            let n_blks = idx_of(div_i(add_i(kv_limit, i_const(bk - 1)), i_const(bk)))
+
+                            let q_off = add_i(mul_i(row_t, d_model_t), mul_i(h_t, i_const(d)))
+                            let q_vec = gather(q, coord(idx_of(q_off), [d], 0, 1))
+                              .to(F32) * f_const(F32, f32(log2_sc_v))
+                            let q_b = broadcast(reshape(q_vec, [1, d]), [bk, d])
+
+                            let head_stride = mul_i(mp_t, i_const(d))
+                            let plane_stride = mul_i(nh_t, head_stride)
+                            let k_base = mul_i(h_t, head_stride)
+                            let v_base = add_i(plane_stride, k_base)
+                            let k_base_b = broadcast(k_base, [bk, d])
+                            let v_base_b = broadcast(v_base, [bk, d])
+                            let d_col = coord(z, [bk, d], 1, 1)
+                            let kv_b = broadcast(kv_limit, [bk])
+
+                            var m: Tile[F32] = f_const(F32, f32(-INFINITY))
+                            var l: Tile[F32] = f_const(F32, f32(0.0))
+                            var acc: Tile[F32] = full([d], f32(0.0))
+                            for j in d_range(z, n_blks) {
+                              let k_col = coord(tile_at(j, bk), [bk], 0, 1)
+                              let valid = lt_i(k_col, kv_b)
+                              let safe_k = reshape(select(valid, k_col, broadcast(i_const(0), [bk])), [bk, 1])
+                              let off = add_i(mul_i(broadcast(safe_k, [bk, d]), i_const(d)), d_col)
+                              let kt = gather(self_kv, add_i(k_base_b, off)).to(F32)
+                              let raw_scores = reduce_sum(q_b * kt, dim = 1)
+                              let scores = select(valid, raw_scores, full([bk], f32(-INFINITY)))
+                              let m_new = max(m, reduce_max(scores, dim = 0))
+                              let p = exp2(scores - broadcast(m_new, [bk]), ftz = true)
+                              let alpha = exp2(m - m_new, ftz = true)
+                              l = l * alpha + reduce_sum(p, dim = 0)
+                              let vt = gather(self_kv, add_i(v_base_b, off)).to(F32)
+                              let pv = reduce_sum(broadcast(reshape(p, [bk, 1]), [bk, d]) * vt, dim = 0)
+                              acc = acc * broadcast(alpha, [d]) + pv
+                              m = m_new
+                            }
+                            let res_v = div(acc, broadcast(l, [d])).to(BF16)
+                            scatter(out, coord(idx_of(q_off), [d], 0, 1), res_v)
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn emit_whisper_cross_attn_loop(
+  cross_kv: Param[BF16],
+  q_b: Tile[F32],
+  k_base_b: Tile[I32],
+  v_base_b: Tile[I32],
+  d_col: Tile[I32],
+  t_b: Tile[I32],
+  j_start: Idx,
+  j_end: Idx,
+  bk: Int,
+  d: Int
+) -> (Tile[F32], Tile[F32], Tile[F32]) !Dev = {
+  var m: Tile[F32] = f_const(F32, f32(-INFINITY))
+  var l: Tile[F32] = f_const(F32, f32(0.0))
+  var acc: Tile[F32] = full([d], f32(0.0))
+  for j in d_range(j_start, j_end) {
+    let k_col = coord(tile_at(j, bk), [bk], 0, 1)
+    let valid = lt_i(k_col, t_b)
+    let safe_k = reshape(select(valid, k_col, broadcast(i_const(0), [bk])), [bk, 1])
+    let off = add_i(mul_i(broadcast(safe_k, [bk, d]), i_const(d)), d_col)
+    let kt = gather(cross_kv, add_i(k_base_b, off)).to(F32)
+    let raw_scores = reduce_sum(q_b * kt, dim = 1)
+    let scores = select(valid, raw_scores, full([bk], f32(-INFINITY)))
+    let m_new = max(m, reduce_max(scores, dim = 0))
+    let p = exp2(scores - broadcast(m_new, [bk]), ftz = true)
+    let alpha = exp2(m - m_new, ftz = true)
+    l = l * alpha + reduce_sum(p, dim = 0)
+    let vt = gather(cross_kv, add_i(v_base_b, off)).to(F32)
+    let pv = reduce_sum(broadcast(reshape(p, [bk, 1]), [bk, d]) * vt, dim = 0)
+    acc = acc * broadcast(alpha, [d]) + pv
+    m = m_new
+  }
+  (m, l, acc)
+}
+
+# Non-causal Encoder-Decoder Cross-Attention Split-KV Stage 1 (head_dim=64).
+# Handles both B=1 Decode (gz=1) and S-token prompt Prefill (gz=S).
+# Grid: `(num_heads, num_splits, seq_q)`.
+fn emit_whisper_cross_attn_split(name: String) -> TileProg = {
+  let bk = 32
+  let d = 64
+  let log2_sc_v = (1.0 / 8.0) * 1.4426950408889634
+  let (prog, _e) = with_arg(kernel_builder(name), "q", In(BF16, Whole), (_kb1, q) =>
+      with_arg(_kb1, "cross_kv", In(BF16, Whole), (_kb2, cross_kv) =>
+          with_arg(_kb2, "m_part", Shared(F32), (_kb3, m_part) =>
+              with_arg(_kb3, "l_part", Shared(F32), (_kb4, l_part) =>
+                  with_arg(_kb4, "o_part", Shared(F32), (_kb5, o_part) =>
+                      with_arg(_kb5, "nh_sc", Scalar(I32), (_kb6, nh_sc) =>
+                          with_arg(_kb6, "t_enc_sc", Scalar(I32), (_kb7, t_enc_sc) =>
+                              with_arg(_kb7, "ns_sc", Scalar(I32), (_kb8, ns_sc) =>
+                                  record_entry(_kb8, () => {
+                                    let z = idx_const(0)
+                                    let h_t = idx_as_tile(block_id(0))
+                                    let sp_t = idx_as_tile(block_id(1))
+                                    let row_t = idx_as_tile(block_id(2))
+                                    let nh_t = scalar(nh_sc)
+                                    let t_enc_t = scalar(t_enc_sc)
+                                    let ns_t = scalar(ns_sc)
+
+                                    let total_blks = div_i(add_i(t_enc_t, i_const(bk - 1)), i_const(bk))
+                                    let per_sp = div_i(add_i(total_blks, sub_i(ns_t, i_const(1))), ns_t)
+                                    let j_start = idx_of(min_i(mul_i(sp_t, per_sp), total_blks))
+                                    let j_end = idx_of(min_i(mul_i(add_i(sp_t, i_const(1)), per_sp), total_blks))
+
+                                    let d_model_t = mul_i(nh_t, i_const(d))
+                                    let q_off = add_i(mul_i(row_t, d_model_t), mul_i(h_t, i_const(d)))
+                                    let q_vec = gather(q, coord(idx_of(q_off), [d], 0, 1))
+                                      .to(F32) * f_const(F32, f32(log2_sc_v))
+                                    let q_b = broadcast(reshape(q_vec, [1, d]), [bk, d])
+
+                                    let head_stride = mul_i(t_enc_t, i_const(d))
+                                    let plane_stride = mul_i(nh_t, head_stride)
+                                    let k_base = mul_i(h_t, head_stride)
+                                    let v_base = add_i(plane_stride, k_base)
+                                    let k_base_b = broadcast(k_base, [bk, d])
+                                    let v_base_b = broadcast(v_base, [bk, d])
+                                    let d_col = coord(z, [bk, d], 1, 1)
+                                    let t_b = broadcast(t_enc_t, [bk])
+
+                                    let (m, l, acc) = emit_whisper_cross_attn_loop(
+                                      cross_kv, q_b, k_base_b, v_base_b, d_col, t_b, j_start, j_end, bk, d
+                                    )
+                                    let slot = add_i(mul_i(add_i(mul_i(row_t, nh_t), h_t), ns_t), sp_t)
+                                    let slot_idx = coord(idx_of(slot), [1], 0, 1)
+                                    scatter(m_part, slot_idx, reshape(m, [1]))
+                                    scatter(l_part, slot_idx, reshape(l, [1]))
+                                    let o_off = mul_i(slot, i_const(d))
+                                    scatter(o_part, coord(idx_of(o_off), [d], 0, 1), acc)
+                                  })
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Exact log-sum-exp Split-KV Stage 2 reduction for Cross-Attention.
+# Grid: `(num_heads, seq_q)`.
+fn emit_whisper_cross_attn_reduce(name: String) -> TileProg = {
+  let d = 64
+  let (prog, _e) = with_arg(kernel_builder(name), "m_part", In(F32, Whole), (_kb1, m_part) =>
+      with_arg(_kb1, "l_part", In(F32, Whole), (_kb2, l_part) =>
+          with_arg(_kb2, "o_part", In(F32, Whole), (_kb3, o_part) =>
+              with_arg(_kb3, "out", Shared(BF16), (_kb4, out) =>
+                  with_arg(_kb4, "nh_sc", Scalar(I32), (_kb5, nh_sc) =>
+                      with_arg(_kb5, "ns_sc", Scalar(I32), (_kb6, ns_sc) =>
+                          record_entry(_kb6, () => {
+                            let z = idx_const(0)
+                            let h_t = idx_as_tile(block_id(0))
+                            let row_t = idx_as_tile(block_id(1))
+                            let nh_t = scalar(nh_sc)
+                            let ns_t = scalar(ns_sc)
+                            let ns_idx = idx_of(ns_t)
+                            let base_slot = mul_i(add_i(mul_i(row_t, nh_t), h_t), ns_t)
+                            let zero_f = f_const(F32, f32(0.0))
+
+                            var m_max: Tile[F32] = f_const(F32, f32(-INFINITY))
+                            for s in d_range(z, ns_idx) {
+                              let slot = add_i(base_slot, idx_as_tile(s))
+                              let ms = reshape(gather(m_part, coord(idx_of(slot), [1], 0, 1)), [])
+                              let ls = reshape(gather(l_part, coord(idx_of(slot), [1], 0, 1)), [])
+                              let eff_m = select(gt(ls, zero_f), ms, f_const(F32, f32(-INFINITY)))
+                              m_max = max(m_max, eff_m)
+                            }
+
+                            var l_tot: Tile[F32] = f_const(F32, f32(0.0))
+                            var o_tot: Tile[F32] = full([d], f32(0.0))
+                            for s in d_range(z, ns_idx) {
+                              let slot = add_i(base_slot, idx_as_tile(s))
+                              let ms = reshape(gather(m_part, coord(idx_of(slot), [1], 0, 1)), [])
+                              let ls = reshape(gather(l_part, coord(idx_of(slot), [1], 0, 1)), [])
+                              let sc = select(gt(ls, zero_f), exp2(ms - m_max, ftz = true), zero_f)
+                              l_tot = l_tot + ls * sc
+                              let os = gather(o_part, coord(idx_of(mul_i(slot, i_const(d))), [d], 0, 1))
+                              o_tot = o_tot + os * broadcast(sc, [d])
+                            }
+                            let res_v = div(o_tot, broadcast(l_tot, [d])).to(BF16)
+                            let out_off = add_i(mul_i(row_t, mul_i(nh_t, i_const(d))), mul_i(h_t, i_const(d)))
+                            scatter(out, coord(idx_of(out_off), [d], 0, 1), res_v)
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn emit_whisper_gelu4(
+  s0: Tile[F32],
+  s1: Tile[F32],
+  s2: Tile[F32],
+  s3: Tile[F32]
+) -> (Tile[F32], Tile[F32], Tile[F32], Tile[F32]) !Dev = {
+  let ck = f_const(F32, f32(0.7978845608028654))
+  let ca = f_const(F32, f32(0.044715))
+  let ch = f_const(F32, f32(0.5))
+  let c1 = f_const(F32, f32(1.0))
+  let g0 = ch * s0 * (c1 + tanh(ck * (s0 + ca * s0 * s0 * s0)))
+  let g1 = ch * s1 * (c1 + tanh(ck * (s1 + ca * s1 * s1 * s1)))
+  let g2 = ch * s2 * (c1 + tanh(ck * (s2 + ca * s2 * s2 * s2)))
+  let g3 = ch * s3 * (c1 + tanh(ck * (s3 + ca * s3 * s3 * s3)))
+  (g0, g1, g2, g3)
+}
+
+fn emit_whisper_scatter4_bf16(
+  y: Param[BF16],
+  y_base: Tile[I32],
+  o0: Tile[F32],
+  o1: Tile[F32],
+  o2: Tile[F32],
+  o3: Tile[F32]
+) -> Unit !Dev = {
+  scatter(y, coord(idx_of(y_base), [1], 0, 1), reshape(o0, [1]).to(BF16))
+  scatter(y, coord(idx_of(add_i(y_base, i_const(1))), [1], 0, 1), reshape(o1, [1]).to(BF16))
+  scatter(y, coord(idx_of(add_i(y_base, i_const(2))), [1], 0, 1), reshape(o2, [1]).to(BF16))
+  scatter(y, coord(idx_of(add_i(y_base, i_const(3))), [1], 0, 1), reshape(o3, [1]).to(BF16))
+}
+
+# 4-row unrolled biased BF16 GEMV supporting both B=1 Decode (gy=1) and S-token Prefill (gy=S).
+# Grid: `(N / 4, S)`.
+fn emit_whisper_gemv4_bias(name: String, apply_gelu: Bool) -> TileProg = {
+  let bk = 128
+  let (prog, _e) = with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "w", In(BF16, Whole), (_kb2, w) =>
+          with_arg(_kb2, "b", In(BF16, Whole), (_kb3, b) =>
+              with_arg(_kb3, "y", Shared(BF16), (_kb4, y) =>
+                  with_arg(_kb4, "n_sc", Scalar(I32), (_kb5, n_sc) =>
+                      with_arg(_kb5, "k_sc", Scalar(I32), (_kb6, k_sc) =>
+                          record_entry(_kb6, () => {
+                            let z = idx_const(0)
+                            let n_t = scalar(n_sc)
+                            let k_t = scalar(k_sc)
+                            let k_tiles = idx_of(div_i(k_t, i_const(bk)))
+                            let q_row = idx_as_tile(block_id(1))
+                            let x_base = broadcast(mul_i(q_row, k_t), [bk])
+                            let r0_t = mul_i(idx_as_tile(block_id(0)), i_const(4))
+                            let (a0, a1, a2, a3) = emit_whisper_gemv4_accum(x, Some(x_base), w, r0_t, k_t, bk, z, k_tiles)
+                            let (s0, s1, s2, s3) = emit_whisper_bias4_f32(a0, a1, a2, a3, b, r0_t)
+                            let (o0, o1, o2, o3) = if apply_gelu {
+                              emit_whisper_gelu4(s0, s1, s2, s3)
+                            } else {
+                              (s0, s1, s2, s3)
+                            }
+                            let y_base = add_i(mul_i(q_row, n_t), r0_t)
+                            emit_whisper_scatter4_bf16(y, y_base, o0, o1, o2, o3)
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn emit_whisper_lm_accum4(
+  x: Param[BF16],
+  x_base: Tile[I32],
+  w: Param[BF16],
+  sr0: Tile[I32],
+  sr1: Tile[I32],
+  sr2: Tile[I32],
+  sr3: Tile[I32],
+  k_t: Tile[I32],
+  bk: Int,
+  z: Idx,
+  k_tiles: Idx
+) -> (Tile[F32], Tile[F32], Tile[F32], Tile[F32]) !Dev = {
+  let b0 = broadcast(mul_i(sr0, k_t), [bk])
+  let b1 = broadcast(mul_i(sr1, k_t), [bk])
+  let b2 = broadcast(mul_i(sr2, k_t), [bk])
+  let b3 = broadcast(mul_i(sr3, k_t), [bk])
+  var a0: Tile[F32] = full([bk], f32(0.0))
+  var a1: Tile[F32] = full([bk], f32(0.0))
+  var a2: Tile[F32] = full([bk], f32(0.0))
+  var a3: Tile[F32] = full([bk], f32(0.0))
+  for k in d_range(z, k_tiles) {
+    let kc = coord(tile_at(k, bk), [bk], 0, 1)
+    let xv = gather(x, add_i(x_base, kc)).to(F32)
+    a0 = a0 + xv * gather(w, add_i(b0, kc)).to(F32)
+    a1 = a1 + xv * gather(w, add_i(b1, kc)).to(F32)
+    a2 = a2 + xv * gather(w, add_i(b2, kc)).to(F32)
+    a3 = a3 + xv * gather(w, add_i(b3, kc)).to(F32)
+  }
+  (a0, a1, a2, a3)
+}
+
+# Bounds-guarded 4-row unrolled tied LM Head supporting arbitrary V (such as
+# Whisper-large-v3 V=51866 where V % 4 == 2) without out-of-bounds reads/writes.
+# Grid: `(ceil_div(V, 4), 1)`.
+fn emit_whisper_lm_head(name: String) -> TileProg = {
+  let bk = 128
+  let (prog, _e) = with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "w", In(BF16, Whole), (_kb2, w) =>
+          with_arg(_kb2, "logits", Shared(F32), (_kb3, logits) =>
+              with_arg(_kb3, "v_sc", Scalar(I32), (_kb4, v_sc) =>
+                  with_arg(_kb4, "k_sc", Scalar(I32), (_kb5, k_sc) =>
+                      with_arg(_kb5, "row_sc", Scalar(I32), (_kb6, row_sc) =>
+                          record_entry(_kb6, () => {
+                            let z = idx_const(0)
+                            let v_t = scalar(v_sc)
+                            let k_t = scalar(k_sc)
+                            let k_tiles = idx_of(div_i(k_t, i_const(bk)))
+                            let x_base = broadcast(mul_i(scalar(row_sc), k_t), [bk])
+
+                            let r0_t = mul_i(idx_as_tile(block_id(0)), i_const(4))
+                            let r1_t = add_i(r0_t, i_const(1))
+                            let r2_t = add_i(r0_t, i_const(2))
+                            let r3_t = add_i(r0_t, i_const(3))
+
+                            let v0 = lt_i(r0_t, v_t)
+                            let v1 = lt_i(r1_t, v_t)
+                            let v2 = lt_i(r2_t, v_t)
+                            let v3 = lt_i(r3_t, v_t)
+
+                            let sr0 = select(v0, r0_t, i_const(0))
+                            let sr1 = select(v1, r1_t, i_const(0))
+                            let sr2 = select(v2, r2_t, i_const(0))
+                            let sr3 = select(v3, r3_t, i_const(0))
+
+                            let (a0, a1, a2, a3) = emit_whisper_lm_accum4(x, x_base, w, sr0, sr1, sr2, sr3, k_t, bk, z, k_tiles)
+                            scatter(logits, coord(idx_of(sr0), [1], 0, 1), reshape(reduce_sum(a0, dim = 0), [1]), mask = Some(broadcast(v0, [1])))
+                            scatter(logits, coord(idx_of(sr1), [1], 0, 1), reshape(reduce_sum(a1, dim = 0), [1]), mask = Some(broadcast(v1, [1])))
+                            scatter(logits, coord(idx_of(sr2), [1], 0, 1), reshape(reduce_sum(a2, dim = 0), [1]), mask = Some(broadcast(v2, [1])))
+                            scatter(logits, coord(idx_of(sr3), [1], 0, 1), reshape(reduce_sum(a3, dim = 0), [1]), mask = Some(broadcast(v3, [1])))
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+## Build the complete 16-kernel Whisper Decoder Tile IR catalog (zero spill across sm_90/sm_100).
+pub fn build_whisper_decoder_catalog() -> Result[List[OpSpec], String] = {
+  let arg_part = record_argmax(ArgmaxSpec {
+    name = "op_whisper_argmax_part",
+    stage = ArgmaxPart,
+    tile_width = 1024,
+  })?
+  let arg_final = record_argmax(ArgmaxSpec {
+    name = "op_whisper_argmax_final_state",
+    stage = ArgmaxFinalState,
+    tile_width = 128,
+  })?
+  Ok([
+    OpSpec { name = "op_whisper_embed_pos_state", prog = emit_whisper_embed_pos_state("op_whisper_embed_pos_state") },
+    OpSpec { name = "op_whisper_embed_pos_prefill", prog = emit_whisper_embed_pos_prefill("op_whisper_embed_pos_prefill") },
+    OpSpec { name = "op_whisper_layernorm", prog = emit_whisper_layernorm("op_whisper_layernorm") },
+    OpSpec { name = "op_whisper_res_layernorm", prog = emit_whisper_res_layernorm("op_whisper_res_layernorm") },
+    OpSpec { name = "op_whisper_cross_kv_proj", prog = emit_whisper_cross_kv_proj("op_whisper_cross_kv_proj") },
+    OpSpec { name = "op_whisper_self_qkv_state", prog = emit_whisper_self_qkv_state("op_whisper_self_qkv_state") },
+    OpSpec { name = "op_whisper_self_qkv_prefill", prog = emit_whisper_self_qkv_prefill("op_whisper_self_qkv_prefill") },
+    OpSpec { name = "op_whisper_self_attn_decode_state", prog = emit_whisper_self_attn_decode_state("op_whisper_self_attn_decode_state") },
+    OpSpec { name = "op_whisper_self_attn_prefill", prog = emit_whisper_self_attn_prefill("op_whisper_self_attn_prefill") },
+    OpSpec { name = "op_whisper_cross_attn_split", prog = emit_whisper_cross_attn_split("op_whisper_cross_attn_split") },
+    OpSpec { name = "op_whisper_cross_attn_reduce", prog = emit_whisper_cross_attn_reduce("op_whisper_cross_attn_reduce") },
+    OpSpec { name = "op_whisper_gemv4_bias", prog = emit_whisper_gemv4_bias("op_whisper_gemv4_bias", false) },
+    OpSpec { name = "op_whisper_fc1_gelu", prog = emit_whisper_gemv4_bias("op_whisper_fc1_gelu", true) },
+    OpSpec { name = "op_whisper_lm_head", prog = emit_whisper_lm_head("op_whisper_lm_head") },
+    arg_part,
+    arg_final,
+  ])
+}
+
+# ---- Deterministic Seeded BF16 Generator & CPU FP64 Reference Decoder ----
+
+fn lcg_next(s: Int) -> Int = (s * 1103515245 + 12345) & 0x7FFFFFFF
+
+fn gen_bf16_vec(n: Int, seed0: Int, scale: Float, bias_const: Float) -> (List[Float], Bytes, Int) = {
+  var vals: List[Float] = []
+  var bits: List[Int] = []
+  var s = seed0
+  var i = 0
+  while i < n {
+    s = lcg_next(s)
+    let raw = to_float(((s >>> 16) % 2001) - 1000) / 1000.0 * scale + bias_const
+    let b = bf16(raw)
+    vals = vals ++ [to_f64(b)]
+    bits = bits ++ [narrow.bf16_bits(to_f64(b))]
+    i = i + 1
+  }
+  (vals, bytes.pack_ints(bits, 2), s)
+}
+
+fn gen_bf16_chunk_bytes(n: Int, seed0: Int, scale: Float, bias_const: Float) -> (Bytes, Int) = {
+  var bits: List[Int] = []
+  var s = seed0
+  var i = 0
+  while i < n {
+    s = lcg_next(s)
+    let raw = to_float(((s >>> 16) % 2001) - 1000) / 1000.0 * scale + bias_const
+    let b = bf16(raw)
+    bits = bits ++ [narrow.bf16_bits(to_f64(b))]
+    i = i + 1
+  }
+  (bytes.pack_ints(bits, 2), s)
+}
+
+fn repeat_bytes_to_chunk(tile: Bytes, max_chunk: Int) -> Bytes = {
+  let tl = len(tile)
+  if tl == 0 || tl >= max_chunk {
+    return tile
+  }
+  let reps = max_chunk / tl
+  var buf = bytes.buf()
+  var i = 0
+  while i < reps {
+    buf = bytes.put_bytes(buf, tile)
+    i = i + 1
+  }
+  bytes.freeze(buf)
+}
+
+fn upload_repeated_bf16(
+  buf: DeviceBuffer[BF16],
+  tile: Bytes,
+  total_bytes: Int,
+) -> Result[Unit, ForeignError] !Gpu !io = {
+  let staging = repeat_bytes_to_chunk(tile, 8388608)
+  let slen = len(staging)
+  var off = 0
+  while off < total_bytes {
+    let rem = total_bytes - off
+    let chunk = if rem >= slen { staging } else { bytes.slice(staging, 0, rem) }
+    let _ = gpu.copy_bytes_from_host(buf, off, chunk)?
+    off = off + len(chunk)
+  }
+  Ok(())
+}
+
+type CpuWhisperLayer = {
+  self_ln_w: List[Float],
+  self_ln_b: List[Float],
+  self_qkv_w: List[Float],
+  self_qkv_b: List[Float],
+  self_o_w: List[Float],
+  self_o_b: List[Float],
+  cross_ln_w: List[Float],
+  cross_ln_b: List[Float],
+  cross_kv_w: List[Float],
+  cross_kv_b: List[Float],
+  cross_q_w: List[Float],
+  cross_q_b: List[Float],
+  cross_o_w: List[Float],
+  cross_o_b: List[Float],
+  mlp_ln_w: List[Float],
+  mlp_ln_b: List[Float],
+  fc1_w: List[Float],
+  fc1_b: List[Float],
+  fc2_w: List[Float],
+  fc2_b: List[Float],
+}
+
+type CpuWhisperWeights = {
+  embed_tok: List[Float],
+  embed_tok_b: Bytes,
+  embed_pos: List[Float],
+  embed_pos_b: Bytes,
+  final_ln_w: List[Float],
+  final_ln_w_b: Bytes,
+  final_ln_b: List[Float],
+  final_ln_b_b: Bytes,
+  layers: List[CpuWhisperLayer],
+  layer_bytes: List[List[Bytes]],
+}
+
+fn build_synthetic_cpu_weights(cfg: WhisperDecoderConfig, seed0: Int) -> CpuWhisperWeights = {
+  let d = cfg.d_model
+  let m = cfg.mlp_dim
+  let inv_d = 1.0 / math.sqrt(to_float(d))
+  let inv_m = 1.0 / math.sqrt(to_float(m))
+  let (et, et_b, s1) = gen_bf16_vec(cfg.vocab_size * d, seed0, 0.25, 0.0)
+  let (ep, ep_b, s2) = gen_bf16_vec(cfg.max_target_positions * d, s1, 0.15, 0.0)
+  let (flw, flw_b, s3) = gen_bf16_vec(d, s2, 0.1, 1.0)
+  let (flb, flb_b, s4) = gen_bf16_vec(d, s3, 0.05, 0.0)
+
+  var cur_s = s4
+  var layers: List[CpuWhisperLayer] = []
+  var lbytes: List[List[Bytes]] = []
+  var l = 0
+  while l < cfg.layers {
+    let (slw, slw_b, sa) = gen_bf16_vec(d, cur_s, 0.1, 1.0)
+    let (slb, slb_b, sb) = gen_bf16_vec(d, sa, 0.04, 0.0)
+    let (sqkv_w, sqkv_wb, sc) = gen_bf16_vec(3 * d * d, sb, inv_d * 0.7, 0.0)
+    let (sqkv_b, sqkv_bb, sd) = gen_bf16_vec(3 * d, sc, 0.03, 0.0)
+    let (so_w, so_wb, se) = gen_bf16_vec(d * d, sd, inv_d * 0.5, 0.0)
+    let (so_b, so_bb, sf) = gen_bf16_vec(d, se, 0.03, 0.0)
+    let (clw, clw_b, sg) = gen_bf16_vec(d, sf, 0.1, 1.0)
+    let (clb, clb_b, sh) = gen_bf16_vec(d, sg, 0.04, 0.0)
+    let (ckv_w, ckv_wb, si) = gen_bf16_vec(2 * d * d, sh, inv_d * 0.7, 0.0)
+    let (ckv_b, ckv_bb, sj) = gen_bf16_vec(2 * d, si, 0.03, 0.0)
+    let (cq_w, cq_wb, sk) = gen_bf16_vec(d * d, sj, inv_d * 0.7, 0.0)
+    let (cq_b, cq_bb, sl) = gen_bf16_vec(d, sk, 0.03, 0.0)
+    let (co_w, co_wb, sm) = gen_bf16_vec(d * d, sl, inv_d * 0.5, 0.0)
+    let (co_b, co_bb, sn) = gen_bf16_vec(d, sm, 0.03, 0.0)
+    let (mlw, mlw_b, so) = gen_bf16_vec(d, sn, 0.1, 1.0)
+    let (mlb, mlb_b, sp) = gen_bf16_vec(d, so, 0.04, 0.0)
+    let (f1_w, f1_wb, sq) = gen_bf16_vec(m * d, sp, inv_d * 0.6, 0.0)
+    let (f1_b, f1_bb, sr) = gen_bf16_vec(m, sq, 0.03, 0.0)
+    let (f2_w, f2_wb, ss) = gen_bf16_vec(d * m, sr, inv_m * 0.5, 0.0)
+    let (f2_b, f2_bb, st) = gen_bf16_vec(d, ss, 0.03, 0.0)
+    cur_s = st
+    layers = layers ++ [CpuWhisperLayer {
+      self_ln_w = slw,
+      self_ln_b = slb,
+      self_qkv_w = sqkv_w,
+      self_qkv_b = sqkv_b,
+      self_o_w = so_w,
+      self_o_b = so_b,
+      cross_ln_w = clw,
+      cross_ln_b = clb,
+      cross_kv_w = ckv_w,
+      cross_kv_b = ckv_b,
+      cross_q_w = cq_w,
+      cross_q_b = cq_b,
+      cross_o_w = co_w,
+      cross_o_b = co_b,
+      mlp_ln_w = mlw,
+      mlp_ln_b = mlb,
+      fc1_w = f1_w,
+      fc1_b = f1_b,
+      fc2_w = f2_w,
+      fc2_b = f2_b,
+    }]
+    lbytes = lbytes ++ [[
+      slw_b, slb_b, sqkv_wb, sqkv_bb, so_wb, so_bb,
+      clw_b, clb_b, ckv_wb, ckv_bb, cq_wb, cq_bb, co_wb, co_bb,
+      mlw_b, mlb_b, f1_wb, f1_bb, f2_wb, f2_bb,
+    ]]
+    l = l + 1
+  }
+  CpuWhisperWeights {
+    embed_tok = et,
+    embed_tok_b = et_b,
+    embed_pos = ep,
+    embed_pos_b = ep_b,
+    final_ln_w = flw,
+    final_ln_w_b = flw_b,
+    final_ln_b = flb,
+    final_ln_b_b = flb_b,
+    layers = layers,
+    layer_bytes = lbytes,
+  }
+}
+
+fn cpu_layernorm(x: List[Float], w: List[Float], b: List[Float], eps: Float) -> List[Float] = {
+  let n = len(x)
+  var s = 0.0
+  for v in x { s = s + v }
+  let mean = s / to_float(n)
+  var vs = 0.0
+  for v in x {
+    let diff = v - mean
+    vs = vs + diff * diff
+  }
+  let inv = 1.0 / math.sqrt(vs / to_float(n) + eps)
+  var out: List[Float] = []
+  var i = 0
+  while i < n {
+    out = out ++ [((x[i] - mean) * inv) * w[i] + b[i]]
+    i = i + 1
+  }
+  out
+}
+
+fn cpu_linear_bias(x: List[Float], w: List[Float], b: List[Float], n: Int, k: Int) -> List[Float] = {
+  var out: List[Float] = []
+  var r = 0
+  while r < n {
+    var acc = b[r]
+    let base = r * k
+    var j = 0
+    while j < k {
+      acc = acc + x[j] * w[base + j]
+      j = j + 1
+    }
+    out = out ++ [acc]
+    r = r + 1
+  }
+  out
+}
+
+fn cpu_linear_nobias(x: List[Float], w: List[Float], n: Int, k: Int) -> List[Float] = {
+  var out: List[Float] = []
+  var r = 0
+  while r < n {
+    var acc = 0.0
+    let base = r * k
+    var j = 0
+    while j < k {
+      acc = acc + x[j] * w[base + j]
+      j = j + 1
+    }
+    out = out ++ [acc]
+    r = r + 1
+  }
+  out
+}
+
+fn cpu_gelu_tanh(v: Float) -> Float =
+  0.5 * v * (1.0 + math.tanh(0.7978845608028654 * (v + 0.044715 * v * v * v)))
+
+fn cpu_add_vec(a: List[Float], b: List[Float]) -> List[Float] = {
+  var out: List[Float] = []
+  var i = 0
+  while i < len(a) {
+    out = out ++ [a[i] + b[i]]
+    i = i + 1
+  }
+  out
+}
+
+fn cpu_mha_step(
+  q: List[Float],
+  k_hist: List[List[Float]],
+  v_hist: List[List[Float]],
+  num_heads: Int,
+  head_dim: Int,
+) -> List[Float] = {
+  let t_len = len(k_hist)
+  let scale = 1.0 / math.sqrt(to_float(head_dim))
+  var out: List[Float] = []
+  var h = 0
+  while h < num_heads {
+    let h_off = h * head_dim
+    var scores: List[Float] = []
+    var max_s = -INFINITY
+    var t = 0
+    while t < t_len {
+      let kt = k_hist[t]
+      var dot = 0.0
+      var j = 0
+      while j < head_dim {
+        dot = dot + q[h_off + j] * kt[h_off + j]
+        j = j + 1
+      }
+      let sc = dot * scale
+      if sc > max_s { max_s = sc }
+      scores = scores ++ [sc]
+      t = t + 1
+    }
+    var exps: List[Float] = []
+    var l_sum = 0.0
+    t = 0
+    while t < t_len {
+      let e = math.exp(scores[t] - max_s)
+      exps = exps ++ [e]
+      l_sum = l_sum + e
+      t = t + 1
+    }
+    var j = 0
+    while j < head_dim {
+      var acc = 0.0
+      t = 0
+      while t < t_len {
+        acc = acc + exps[t] * v_hist[t][h_off + j]
+        t = t + 1
+      }
+      out = out ++ [acc / l_sum]
+      j = j + 1
+    }
+    h = h + 1
+  }
+  out
+}
+
+fn cpu_argmax(xs: List[Float]) -> Int = {
+  var best_i = 0
+  var best_v = xs[0]
+  var i = 1
+  while i < len(xs) {
+    if xs[i] > best_v {
+      best_v = xs[i]
+      best_i = i
+    }
+    i = i + 1
+  }
+  best_i
+}
+
+type CpuParityRef = {
+  prefill_tok: Int,
+  gen_tokens: List[Int],
+  step_logits: List[List[Float]],
+}
+
+fn cpu_whisper_decode_ref(
+  cfg: WhisperDecoderConfig,
+  w: CpuWhisperWeights,
+  enc_out: List[Float],
+  prompt_ids: List[Int],
+  decode_steps: Int,
+) -> CpuParityRef = {
+  let d = cfg.d_model
+  let m = cfg.mlp_dim
+  let t_enc = cfg.enc_seq_len
+
+  # Pre-project static Cross-KV for all layers.
+  var cross_k: List[List[List[Float]]] = []
+  var cross_v: List[List[List[Float]]] = []
+  var l = 0
+  while l < cfg.layers {
+    let ly = w.layers[l]
+    var lk: List[List[Float]] = []
+    var lv: List[List[Float]] = []
+    var t = 0
+    while t < t_enc {
+      var row: List[Float] = []
+      var j = 0
+      while j < d {
+        row = row ++ [enc_out[t * d + j]]
+        j = j + 1
+      }
+      let kv = cpu_linear_bias(row, ly.cross_kv_w, ly.cross_kv_b, 2 * d, d)
+      var kr: List[Float] = []
+      var vr: List[Float] = []
+      j = 0
+      while j < d {
+        kr = kr ++ [kv[j]]
+        vr = vr ++ [kv[d + j]]
+        j = j + 1
+      }
+      lk = lk ++ [kr]
+      lv = lv ++ [vr]
+      t = t + 1
+    }
+    cross_k = cross_k ++ [lk]
+    cross_v = cross_v ++ [lv]
+    l = l + 1
+  }
+
+  let ck_all = cross_k
+  let cv_all = cross_v
+  let empty_hist: List[List[Float]] = []
+  var self_k: List[List[List[Float]]] = []
+  var self_v: List[List[List[Float]]] = []
+  l = 0
+  while l < cfg.layers {
+    self_k = self_k ++ [empty_hist]
+    self_v = self_v ++ [empty_hist]
+    l = l + 1
+  }
+
+  let run_one_token = (tok: Int, pos: Int, sk: List[List[List[Float]]], sv: List[List[List[Float]]]) => {
+    var h: List[Float] = []
+    var j = 0
+    while j < d {
+      h = h ++ [w.embed_tok[tok * d + j] + w.embed_pos[pos * d + j]]
+      j = j + 1
+    }
+    var nsk = sk
+    var nsv = sv
+    var li = 0
+    while li < cfg.layers {
+      let ly = w.layers[li]
+      let h1 = cpu_layernorm(h, ly.self_ln_w, ly.self_ln_b, cfg.ln_eps)
+      let qkv = cpu_linear_bias(h1, ly.self_qkv_w, ly.self_qkv_b, 3 * d, d)
+      var qv: List[Float] = []
+      var kv: List[Float] = []
+      var vv: List[Float] = []
+      j = 0
+      while j < d {
+        qv = qv ++ [qkv[j]]
+        kv = kv ++ [qkv[d + j]]
+        vv = vv ++ [qkv[2 * d + j]]
+        j = j + 1
+      }
+      let lk_new = nsk[li] ++ [kv]
+      let lv_new = nsv[li] ++ [vv]
+      nsk = replace_list3(nsk, li, lk_new)
+      nsv = replace_list3(nsv, li, lv_new)
+
+      let sa = cpu_mha_step(qv, lk_new, lv_new, cfg.num_heads, cfg.head_dim)
+      let so = cpu_linear_bias(sa, ly.self_o_w, ly.self_o_b, d, d)
+      let h2 = cpu_add_vec(h, so)
+
+      let h2n = cpu_layernorm(h2, ly.cross_ln_w, ly.cross_ln_b, cfg.ln_eps)
+      let cq = cpu_linear_bias(h2n, ly.cross_q_w, ly.cross_q_b, d, d)
+      let ca = cpu_mha_step(cq, ck_all[li], cv_all[li], cfg.num_heads, cfg.head_dim)
+      let co = cpu_linear_bias(ca, ly.cross_o_w, ly.cross_o_b, d, d)
+      let h3 = cpu_add_vec(h2, co)
+
+      let h3n = cpu_layernorm(h3, ly.mlp_ln_w, ly.mlp_ln_b, cfg.ln_eps)
+      let f1 = cpu_linear_bias(h3n, ly.fc1_w, ly.fc1_b, m, d)
+      var act: List[Float] = []
+      for v in f1 { act = act ++ [cpu_gelu_tanh(v)] }
+      let f2 = cpu_linear_bias(act, ly.fc2_w, ly.fc2_b, d, m)
+      h = cpu_add_vec(h3, f2)
+      li = li + 1
+    }
+    let hn = cpu_layernorm(h, w.final_ln_w, w.final_ln_b, cfg.ln_eps)
+    let logits = cpu_linear_nobias(hn, w.embed_tok, cfg.vocab_size, d)
+    (logits, nsk, nsv)
+  }
+
+  var pos = 0
+  var last_logits: List[Float] = []
+  for pt in prompt_ids {
+    let (lg, nsk, nsv) = run_one_token(pt, pos, self_k, self_v)
+    last_logits = lg
+    self_k = nsk
+    self_v = nsv
+    pos = pos + 1
+  }
+  let prefill_tok = cpu_argmax(last_logits)
+  var cur_tok = prefill_tok
+  var gen_tokens: List[Int] = []
+  var step_logits: List[List[Float]] = []
+  var step = 0
+  while step < decode_steps {
+    let (lg, nsk, nsv) = run_one_token(cur_tok, pos, self_k, self_v)
+    let next_tok = cpu_argmax(lg)
+    gen_tokens = gen_tokens ++ [next_tok]
+    step_logits = step_logits ++ [lg]
+    cur_tok = next_tok
+    self_k = nsk
+    self_v = nsv
+    pos = pos + 1
+    step = step + 1
+  }
+  CpuParityRef {
+    prefill_tok = prefill_tok,
+    gen_tokens = gen_tokens,
+    step_logits = step_logits,
+  }
+}
+
+fn replace_list3(xs: List[List[List[Float]]], idx: Int, val: List[List[Float]]) -> List[List[List[Float]]] = {
+  var out: List[List[List[Float]]] = []
+  var i = 0
+  while i < len(xs) {
+    out = out ++ [if i == idx { val } else { xs[i] }]
+    i = i + 1
+  }
+  out
+}
+
+fn parity_stats(got: List[Float], expected: List[Float]) -> (Float, Float, Bool) = {
+  var max_abs = 0.0
+  var dot = 0.0
+  var na = 0.0
+  var nb = 0.0
+  var all_finite = true
+  var i = 0
+  while i < len(got) {
+    let a = got[i]
+    let b = expected[i]
+    if not (float.is_finite(a) && float.is_finite(b)) {
+      all_finite = false
+    }
+    let d = if a >= b { a - b } else { b - a }
+    if d > max_abs { max_abs = d }
+    dot = dot + a * b
+    na = na + a * a
+    nb = nb + b * b
+    i = i + 1
+  }
+  let denom = math.sqrt(na) * math.sqrt(nb)
+  let cos_sim = if denom > 0.0 { dot / denom } else { 1.0 }
+  (max_abs, cos_sim, all_finite)
+}
+
+# ---- GPU Weights, Scratch, Prefill, Cross-KV Projection & CUDA Graph Decode ----
+
+type GpuWhisperLayer = {
+  self_ln_w: DeviceBuffer[BF16],
+  self_ln_b: DeviceBuffer[BF16],
+  self_qkv_w: DeviceBuffer[BF16],
+  self_qkv_b: DeviceBuffer[BF16],
+  self_o_w: DeviceBuffer[BF16],
+  self_o_b: DeviceBuffer[BF16],
+  cross_ln_w: DeviceBuffer[BF16],
+  cross_ln_b: DeviceBuffer[BF16],
+  cross_kv_w: DeviceBuffer[BF16],
+  cross_kv_b: DeviceBuffer[BF16],
+  cross_q_w: DeviceBuffer[BF16],
+  cross_q_b: DeviceBuffer[BF16],
+  cross_o_w: DeviceBuffer[BF16],
+  cross_o_b: DeviceBuffer[BF16],
+  mlp_ln_w: DeviceBuffer[BF16],
+  mlp_ln_b: DeviceBuffer[BF16],
+  fc1_w: DeviceBuffer[BF16],
+  fc1_b: DeviceBuffer[BF16],
+  fc2_w: DeviceBuffer[BF16],
+  fc2_b: DeviceBuffer[BF16],
+  self_kv: DeviceBuffer[BF16],
+  cross_kv: DeviceBuffer[BF16],
+}
+
+type GpuWhisperModel = {
+  cfg: WhisperDecoderConfig,
+  embed_tok: DeviceBuffer[BF16],
+  embed_pos: DeviceBuffer[BF16],
+  final_ln_w: DeviceBuffer[BF16],
+  final_ln_b: DeviceBuffer[BF16],
+  layers: List[GpuWhisperLayer],
+}
+
+type GpuWhisperScratch = {
+  enc_out: DeviceBuffer[BF16],
+  h_res: DeviceBuffer[BF16],
+  h_norm: DeviceBuffer[BF16],
+  h_sub: DeviceBuffer[BF16],
+  q_buf: DeviceBuffer[BF16],
+  attn_buf: DeviceBuffer[BF16],
+  mlp_buf: DeviceBuffer[BF16],
+  m_part: DeviceBuffer[F32],
+  l_part: DeviceBuffer[F32],
+  o_part: DeviceBuffer[F32],
+  logits: DeviceBuffer[F32],
+  arg_vals: DeviceBuffer[F32],
+  arg_idxs: DeviceBuffer[I32],
+  decode_state: DeviceBuffer[I32],
+  gen_history: DeviceBuffer[I32],
+  prompt_ids: DeviceBuffer[I32],
+  max_prefill_seq: Int,
+  scratch_bytes: Int,
+}
+
+fn free_gpu_whisper_model(m: GpuWhisperModel) -> Unit !Gpu !io = {
+  let _ = gpu.free(m.embed_tok)
+  let _ = gpu.free(m.embed_pos)
+  let _ = gpu.free(m.final_ln_w)
+  let _ = gpu.free(m.final_ln_b)
+  for ly in m.layers {
+    let _ = gpu.free(ly.self_ln_w)
+    let _ = gpu.free(ly.self_ln_b)
+    let _ = gpu.free(ly.self_qkv_w)
+    let _ = gpu.free(ly.self_qkv_b)
+    let _ = gpu.free(ly.self_o_w)
+    let _ = gpu.free(ly.self_o_b)
+    let _ = gpu.free(ly.cross_ln_w)
+    let _ = gpu.free(ly.cross_ln_b)
+    let _ = gpu.free(ly.cross_kv_w)
+    let _ = gpu.free(ly.cross_kv_b)
+    let _ = gpu.free(ly.cross_q_w)
+    let _ = gpu.free(ly.cross_q_b)
+    let _ = gpu.free(ly.cross_o_w)
+    let _ = gpu.free(ly.cross_o_b)
+    let _ = gpu.free(ly.mlp_ln_w)
+    let _ = gpu.free(ly.mlp_ln_b)
+    let _ = gpu.free(ly.fc1_w)
+    let _ = gpu.free(ly.fc1_b)
+    let _ = gpu.free(ly.fc2_w)
+    let _ = gpu.free(ly.fc2_b)
+    let _ = gpu.free(ly.self_kv)
+    let _ = gpu.free(ly.cross_kv)
+  }
+}
+
+fn alloc_gpu_whisper_scratch(cfg: WhisperDecoderConfig, max_prefill_seq: Int) -> Result[GpuWhisperScratch, ForeignError] !Gpu !io = {
+  let d = cfg.d_model
+  let m = cfg.mlp_dim
+  let nh = cfg.num_heads
+  let ns = cfg.cross_splits
+  let n_arg_parts = ceil_div(cfg.vocab_size, 1024)
+  let enc_out = gpu.alloc(BF16, cfg.enc_seq_len * d)?
+  let h_res = gpu.alloc(BF16, max_prefill_seq * d)?
+  let h_norm = gpu.alloc(BF16, max_prefill_seq * d)?
+  let h_sub = gpu.alloc(BF16, max_prefill_seq * d)?
+  let q_buf = gpu.alloc(BF16, max_prefill_seq * d)?
+  let attn_buf = gpu.alloc(BF16, max_prefill_seq * d)?
+  let mlp_buf = gpu.alloc(BF16, max_prefill_seq * m)?
+  let m_part = gpu.alloc(F32, max_prefill_seq * nh * ns)?
+  let l_part = gpu.alloc(F32, max_prefill_seq * nh * ns)?
+  let o_part = gpu.alloc(F32, max_prefill_seq * nh * ns * 64)?
+  let logits = gpu.alloc(F32, cfg.vocab_size)?
+  let arg_vals = gpu.alloc(F32, n_arg_parts)?
+  let arg_idxs = gpu.alloc(I32, n_arg_parts)?
+  let decode_state = gpu.alloc(I32, 4)?
+  let gen_history = gpu.alloc(I32, cfg.max_target_positions)?
+  let prompt_ids = gpu.alloc(I32, max_prefill_seq)?
+  let sb = (cfg.enc_seq_len * d + 5 * max_prefill_seq * d + max_prefill_seq * m) * 2 +
+    (max_prefill_seq * nh * ns * (2 + 64) + cfg.vocab_size + 2 * n_arg_parts + 4 + cfg.max_target_positions + max_prefill_seq) * 4
+  Ok(GpuWhisperScratch {
+    enc_out = enc_out,
+    h_res = h_res,
+    h_norm = h_norm,
+    h_sub = h_sub,
+    q_buf = q_buf,
+    attn_buf = attn_buf,
+    mlp_buf = mlp_buf,
+    m_part = m_part,
+    l_part = l_part,
+    o_part = o_part,
+    logits = logits,
+    arg_vals = arg_vals,
+    arg_idxs = arg_idxs,
+    decode_state = decode_state,
+    gen_history = gen_history,
+    prompt_ids = prompt_ids,
+    max_prefill_seq = max_prefill_seq,
+    scratch_bytes = sb,
+  })
+}
+
+fn free_gpu_whisper_scratch(sc: GpuWhisperScratch) -> Unit !Gpu !io = {
+  let _ = gpu.free(sc.enc_out)
+  let _ = gpu.free(sc.h_res)
+  let _ = gpu.free(sc.h_norm)
+  let _ = gpu.free(sc.h_sub)
+  let _ = gpu.free(sc.q_buf)
+  let _ = gpu.free(sc.attn_buf)
+  let _ = gpu.free(sc.mlp_buf)
+  let _ = gpu.free(sc.m_part)
+  let _ = gpu.free(sc.l_part)
+  let _ = gpu.free(sc.o_part)
+  let _ = gpu.free(sc.logits)
+  let _ = gpu.free(sc.arg_vals)
+  let _ = gpu.free(sc.arg_idxs)
+  let _ = gpu.free(sc.decode_state)
+  let _ = gpu.free(sc.gen_history)
+  let _ = gpu.free(sc.prompt_ids)
+}
+
+fn upload_exact_whisper_model(cfg: WhisperDecoderConfig, cw: CpuWhisperWeights) -> Result[GpuWhisperModel, ForeignError] !Gpu !io = {
+  let d = cfg.d_model
+  let m = cfg.mlp_dim
+  let embed_tok = gpu.alloc(BF16, cfg.vocab_size * d)?
+  let embed_pos = gpu.alloc(BF16, cfg.max_target_positions * d)?
+  let final_ln_w = gpu.alloc(BF16, d)?
+  let final_ln_b = gpu.alloc(BF16, d)?
+  let _ = gpu.copy_bytes_from_host(embed_tok, 0, cw.embed_tok_b)?
+  let _ = gpu.copy_bytes_from_host(embed_pos, 0, cw.embed_pos_b)?
+  let _ = gpu.copy_bytes_from_host(final_ln_w, 0, cw.final_ln_w_b)?
+  let _ = gpu.copy_bytes_from_host(final_ln_b, 0, cw.final_ln_b_b)?
+
+  var layers: List[GpuWhisperLayer] = []
+  var l = 0
+  while l < cfg.layers {
+    let lb = cw.layer_bytes[l]
+    let self_ln_w = gpu.alloc(BF16, d)?
+    let self_ln_b = gpu.alloc(BF16, d)?
+    let self_qkv_w = gpu.alloc(BF16, 3 * d * d)?
+    let self_qkv_b = gpu.alloc(BF16, 3 * d)?
+    let self_o_w = gpu.alloc(BF16, d * d)?
+    let self_o_b = gpu.alloc(BF16, d)?
+    let cross_ln_w = gpu.alloc(BF16, d)?
+    let cross_ln_b = gpu.alloc(BF16, d)?
+    let cross_kv_w = gpu.alloc(BF16, 2 * d * d)?
+    let cross_kv_b = gpu.alloc(BF16, 2 * d)?
+    let cross_q_w = gpu.alloc(BF16, d * d)?
+    let cross_q_b = gpu.alloc(BF16, d)?
+    let cross_o_w = gpu.alloc(BF16, d * d)?
+    let cross_o_b = gpu.alloc(BF16, d)?
+    let mlp_ln_w = gpu.alloc(BF16, d)?
+    let mlp_ln_b = gpu.alloc(BF16, d)?
+    let fc1_w = gpu.alloc(BF16, m * d)?
+    let fc1_b = gpu.alloc(BF16, m)?
+    let fc2_w = gpu.alloc(BF16, d * m)?
+    let fc2_b = gpu.alloc(BF16, d)?
+    let self_kv = gpu.alloc(BF16, 2 * cfg.max_target_positions * d)?
+    let cross_kv = gpu.alloc(BF16, 2 * cfg.enc_seq_len * d)?
+
+    let _ = gpu.copy_bytes_from_host(self_ln_w, 0, lb[0])?
+    let _ = gpu.copy_bytes_from_host(self_ln_b, 0, lb[1])?
+    let _ = gpu.copy_bytes_from_host(self_qkv_w, 0, lb[2])?
+    let _ = gpu.copy_bytes_from_host(self_qkv_b, 0, lb[3])?
+    let _ = gpu.copy_bytes_from_host(self_o_w, 0, lb[4])?
+    let _ = gpu.copy_bytes_from_host(self_o_b, 0, lb[5])?
+    let _ = gpu.copy_bytes_from_host(cross_ln_w, 0, lb[6])?
+    let _ = gpu.copy_bytes_from_host(cross_ln_b, 0, lb[7])?
+    let _ = gpu.copy_bytes_from_host(cross_kv_w, 0, lb[8])?
+    let _ = gpu.copy_bytes_from_host(cross_kv_b, 0, lb[9])?
+    let _ = gpu.copy_bytes_from_host(cross_q_w, 0, lb[10])?
+    let _ = gpu.copy_bytes_from_host(cross_q_b, 0, lb[11])?
+    let _ = gpu.copy_bytes_from_host(cross_o_w, 0, lb[12])?
+    let _ = gpu.copy_bytes_from_host(cross_o_b, 0, lb[13])?
+    let _ = gpu.copy_bytes_from_host(mlp_ln_w, 0, lb[14])?
+    let _ = gpu.copy_bytes_from_host(mlp_ln_b, 0, lb[15])?
+    let _ = gpu.copy_bytes_from_host(fc1_w, 0, lb[16])?
+    let _ = gpu.copy_bytes_from_host(fc1_b, 0, lb[17])?
+    let _ = gpu.copy_bytes_from_host(fc2_w, 0, lb[18])?
+    let _ = gpu.copy_bytes_from_host(fc2_b, 0, lb[19])?
+
+    layers = layers ++ [GpuWhisperLayer {
+      self_ln_w = self_ln_w,
+      self_ln_b = self_ln_b,
+      self_qkv_w = self_qkv_w,
+      self_qkv_b = self_qkv_b,
+      self_o_w = self_o_w,
+      self_o_b = self_o_b,
+      cross_ln_w = cross_ln_w,
+      cross_ln_b = cross_ln_b,
+      cross_kv_w = cross_kv_w,
+      cross_kv_b = cross_kv_b,
+      cross_q_w = cross_q_w,
+      cross_q_b = cross_q_b,
+      cross_o_w = cross_o_w,
+      cross_o_b = cross_o_b,
+      mlp_ln_w = mlp_ln_w,
+      mlp_ln_b = mlp_ln_b,
+      fc1_w = fc1_w,
+      fc1_b = fc1_b,
+      fc2_w = fc2_w,
+      fc2_b = fc2_b,
+      self_kv = self_kv,
+      cross_kv = cross_kv,
+    }]
+    l = l + 1
+  }
+  Ok(GpuWhisperModel {
+    cfg = cfg,
+    embed_tok = embed_tok,
+    embed_pos = embed_pos,
+    final_ln_w = final_ln_w,
+    final_ln_b = final_ln_b,
+    layers = layers,
+  })
+}
+
+# Allocate full distinct per-layer BF16 weights for 32-layer Whisper-large-v3 (~1.81 GB)
+# using fast 8 MiB repeated staging chunks so DRAM traffic is 100% genuine per-layer.
+fn alloc_full_whisper_v3_model(cfg: WhisperDecoderConfig) -> Result[(GpuWhisperModel, Float), ForeignError] !Gpu !io = {
+  let t0 = io.with_clock_real(() => io.now())
+  let d = cfg.d_model
+  let m = cfg.mlp_dim
+  let inv_d = 1.0 / math.sqrt(to_float(d))
+  let (tile_w, s1) = gen_bf16_chunk_bytes(16384, 70001, inv_d * 0.5, 0.0)
+  let (tile_ln_w, s2) = gen_bf16_chunk_bytes(d, s1, 0.05, 1.0)
+  let (tile_bias, _s3) = gen_bf16_chunk_bytes(m, s2, 0.02, 0.0)
+  let tile_bias_d = bytes.slice(tile_bias, 0, d * 2)
+
+  let embed_tok = gpu.alloc(BF16, cfg.vocab_size * d)?
+  let embed_pos = gpu.alloc(BF16, cfg.max_target_positions * d)?
+  let final_ln_w = gpu.alloc(BF16, d)?
+  let final_ln_b = gpu.alloc(BF16, d)?
+  upload_repeated_bf16(embed_tok, tile_w, cfg.vocab_size * d * 2)?
+  upload_repeated_bf16(embed_pos, tile_w, cfg.max_target_positions * d * 2)?
+  let _ = gpu.copy_bytes_from_host(final_ln_w, 0, tile_ln_w)?
+  let _ = gpu.copy_bytes_from_host(final_ln_b, 0, tile_bias_d)?
+
+  var layers: List[GpuWhisperLayer] = []
+  var l = 0
+  while l < cfg.layers {
+    let self_ln_w = gpu.alloc(BF16, d)?
+    let self_ln_b = gpu.alloc(BF16, d)?
+    let self_qkv_w = gpu.alloc(BF16, 3 * d * d)?
+    let self_qkv_b = gpu.alloc(BF16, 3 * d)?
+    let self_o_w = gpu.alloc(BF16, d * d)?
+    let self_o_b = gpu.alloc(BF16, d)?
+    let cross_ln_w = gpu.alloc(BF16, d)?
+    let cross_ln_b = gpu.alloc(BF16, d)?
+    let cross_kv_w = gpu.alloc(BF16, 2 * d * d)?
+    let cross_kv_b = gpu.alloc(BF16, 2 * d)?
+    let cross_q_w = gpu.alloc(BF16, d * d)?
+    let cross_q_b = gpu.alloc(BF16, d)?
+    let cross_o_w = gpu.alloc(BF16, d * d)?
+    let cross_o_b = gpu.alloc(BF16, d)?
+    let mlp_ln_w = gpu.alloc(BF16, d)?
+    let mlp_ln_b = gpu.alloc(BF16, d)?
+    let fc1_w = gpu.alloc(BF16, m * d)?
+    let fc1_b = gpu.alloc(BF16, m)?
+    let fc2_w = gpu.alloc(BF16, d * m)?
+    let fc2_b = gpu.alloc(BF16, d)?
+    let self_kv = gpu.alloc(BF16, 2 * cfg.max_target_positions * d)?
+    let cross_kv = gpu.alloc(BF16, 2 * cfg.enc_seq_len * d)?
+
+    let _ = gpu.copy_bytes_from_host(self_ln_w, 0, tile_ln_w)?
+    let _ = gpu.copy_bytes_from_host(self_ln_b, 0, tile_bias_d)?
+    upload_repeated_bf16(self_qkv_w, tile_w, 3 * d * d * 2)?
+    upload_repeated_bf16(self_qkv_b, tile_bias_d, 3 * d * 2)?
+    upload_repeated_bf16(self_o_w, tile_w, d * d * 2)?
+    let _ = gpu.copy_bytes_from_host(self_o_b, 0, tile_bias_d)?
+    let _ = gpu.copy_bytes_from_host(cross_ln_w, 0, tile_ln_w)?
+    let _ = gpu.copy_bytes_from_host(cross_ln_b, 0, tile_bias_d)?
+    upload_repeated_bf16(cross_kv_w, tile_w, 2 * d * d * 2)?
+    upload_repeated_bf16(cross_kv_b, tile_bias_d, 2 * d * 2)?
+    upload_repeated_bf16(cross_q_w, tile_w, d * d * 2)?
+    let _ = gpu.copy_bytes_from_host(cross_q_b, 0, tile_bias_d)?
+    upload_repeated_bf16(cross_o_w, tile_w, d * d * 2)?
+    let _ = gpu.copy_bytes_from_host(cross_o_b, 0, tile_bias_d)?
+    let _ = gpu.copy_bytes_from_host(mlp_ln_w, 0, tile_ln_w)?
+    let _ = gpu.copy_bytes_from_host(mlp_ln_b, 0, tile_bias_d)?
+    upload_repeated_bf16(fc1_w, tile_w, m * d * 2)?
+    let _ = gpu.copy_bytes_from_host(fc1_b, 0, tile_bias)?
+    upload_repeated_bf16(fc2_w, tile_w, d * m * 2)?
+    let _ = gpu.copy_bytes_from_host(fc2_b, 0, tile_bias_d)?
+
+    layers = layers ++ [GpuWhisperLayer {
+      self_ln_w = self_ln_w,
+      self_ln_b = self_ln_b,
+      self_qkv_w = self_qkv_w,
+      self_qkv_b = self_qkv_b,
+      self_o_w = self_o_w,
+      self_o_b = self_o_b,
+      cross_ln_w = cross_ln_w,
+      cross_ln_b = cross_ln_b,
+      cross_kv_w = cross_kv_w,
+      cross_kv_b = cross_kv_b,
+      cross_q_w = cross_q_w,
+      cross_q_b = cross_q_b,
+      cross_o_w = cross_o_w,
+      cross_o_b = cross_o_b,
+      mlp_ln_w = mlp_ln_w,
+      mlp_ln_b = mlp_ln_b,
+      fc1_w = fc1_w,
+      fc1_b = fc1_b,
+      fc2_w = fc2_w,
+      fc2_b = fc2_b,
+      self_kv = self_kv,
+      cross_kv = cross_kv,
+    }]
+    l = l + 1
+  }
+  let t1 = io.with_clock_real(() => io.now())
+  let upload_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0
+  Ok((GpuWhisperModel {
+    cfg = cfg,
+    embed_tok = embed_tok,
+    embed_pos = embed_pos,
+    final_ln_w = final_ln_w,
+    final_ln_b = final_ln_b,
+    layers = layers,
+  }, upload_ms))
+}
+
+fn launch_cross_kv_preproj(m: GpuWhisperModel, sc: GpuWhisperScratch) -> Result[Unit, ForeignError] !Gpu !io = {
+  let cfg = m.cfg
+  let t_blks = ceil_div(cfg.enc_seq_len, 64)
+  for ly in m.layers {
+    gpu.launch(
+      "op_whisper_cross_kv_proj",
+      cfg.num_heads,
+      [
+        buf_arg(sc.enc_out),
+        buf_arg(ly.cross_kv_w),
+        buf_arg(ly.cross_kv_b),
+        buf_arg(ly.cross_kv),
+        i32_arg(cfg.enc_seq_len),
+        i32_arg(cfg.d_model),
+        i32_arg(cfg.num_heads),
+      ],
+      gy = t_blks,
+      gz = 2,
+    )?
+  }
+  Ok(())
+}
+
+fn launch_whisper_prefill(
+  m: GpuWhisperModel,
+  sc: GpuWhisperScratch,
+  prompt_ids: List[Int],
+) -> Result[Int, ForeignError] !Gpu !io = {
+  let cfg = m.cfg
+  let s_len = len(prompt_ids)
+  let d = cfg.d_model
+  let mlp = cfg.mlp_dim
+  let inv_d = 1.0 / to_float(d)
+  let n_arg_parts = ceil_div(cfg.vocab_size, 1024)
+
+  let _ = gpu.copy_bytes_from_host(sc.prompt_ids, 0, bytes.pack_ints(prompt_ids, 4))?
+  gpu.launch(
+    "op_whisper_embed_pos_prefill",
+    s_len,
+    [buf_arg(m.embed_tok), buf_arg(m.embed_pos), buf_arg(sc.prompt_ids), buf_arg(sc.h_res), i32_arg(d), i32_arg(0)],
+    gy = ceil_div(d, 128),
+  )?
+  let ly0 = m.layers[0]
+  gpu.launch(
+    "op_whisper_layernorm",
+    s_len,
+    [buf_arg(sc.h_res), buf_arg(ly0.self_ln_w), buf_arg(ly0.self_ln_b), buf_arg(sc.h_norm), i32_arg(d), f32_arg(cfg.ln_eps), f32_arg(inv_d)],
+  )?
+
+  var l = 0
+  while l < cfg.layers {
+    let ly = m.layers[l]
+    gpu.launch(
+      "op_whisper_self_qkv_prefill",
+      d / 4,
+      [buf_arg(sc.h_norm), buf_arg(ly.self_qkv_w), buf_arg(ly.self_qkv_b), buf_arg(sc.q_buf), buf_arg(ly.self_kv), i32_arg(0), i32_arg(d), i32_arg(cfg.num_heads), i32_arg(cfg.max_target_positions)],
+      gy = 3,
+      gz = s_len,
+    )?
+    gpu.launch(
+      "op_whisper_self_attn_prefill",
+      cfg.num_heads,
+      [buf_arg(sc.q_buf), buf_arg(ly.self_kv), buf_arg(sc.attn_buf), i32_arg(0), i32_arg(cfg.num_heads), i32_arg(cfg.max_target_positions)],
+      gy = s_len,
+    )?
+    gpu.launch(
+      "op_whisper_gemv4_bias",
+      d / 4,
+      [buf_arg(sc.attn_buf), buf_arg(ly.self_o_w), buf_arg(ly.self_o_b), buf_arg(sc.h_sub), i32_arg(d), i32_arg(d)],
+      gy = s_len,
+    )?
+    gpu.launch(
+      "op_whisper_res_layernorm",
+      s_len,
+      [buf_arg(sc.h_sub), buf_arg(sc.h_res), buf_arg(ly.cross_ln_w), buf_arg(ly.cross_ln_b), buf_arg(sc.h_res), buf_arg(sc.h_norm), i32_arg(d), f32_arg(cfg.ln_eps), f32_arg(inv_d)],
+    )?
+    gpu.launch(
+      "op_whisper_gemv4_bias",
+      d / 4,
+      [buf_arg(sc.h_norm), buf_arg(ly.cross_q_w), buf_arg(ly.cross_q_b), buf_arg(sc.q_buf), i32_arg(d), i32_arg(d)],
+      gy = s_len,
+    )?
+    gpu.launch(
+      "op_whisper_cross_attn_split",
+      cfg.num_heads,
+      [buf_arg(sc.q_buf), buf_arg(ly.cross_kv), buf_arg(sc.m_part), buf_arg(sc.l_part), buf_arg(sc.o_part), i32_arg(cfg.num_heads), i32_arg(cfg.enc_seq_len), i32_arg(cfg.cross_splits)],
+      gy = cfg.cross_splits,
+      gz = s_len,
+    )?
+    gpu.launch(
+      "op_whisper_cross_attn_reduce",
+      cfg.num_heads,
+      [buf_arg(sc.m_part), buf_arg(sc.l_part), buf_arg(sc.o_part), buf_arg(sc.attn_buf), i32_arg(cfg.num_heads), i32_arg(cfg.cross_splits)],
+      gy = s_len,
+    )?
+    gpu.launch(
+      "op_whisper_gemv4_bias",
+      d / 4,
+      [buf_arg(sc.attn_buf), buf_arg(ly.cross_o_w), buf_arg(ly.cross_o_b), buf_arg(sc.h_sub), i32_arg(d), i32_arg(d)],
+      gy = s_len,
+    )?
+    gpu.launch(
+      "op_whisper_res_layernorm",
+      s_len,
+      [buf_arg(sc.h_sub), buf_arg(sc.h_res), buf_arg(ly.mlp_ln_w), buf_arg(ly.mlp_ln_b), buf_arg(sc.h_res), buf_arg(sc.h_norm), i32_arg(d), f32_arg(cfg.ln_eps), f32_arg(inv_d)],
+    )?
+    gpu.launch(
+      "op_whisper_fc1_gelu",
+      mlp / 4,
+      [buf_arg(sc.h_norm), buf_arg(ly.fc1_w), buf_arg(ly.fc1_b), buf_arg(sc.mlp_buf), i32_arg(mlp), i32_arg(d)],
+      gy = s_len,
+    )?
+    gpu.launch(
+      "op_whisper_gemv4_bias",
+      d / 4,
+      [buf_arg(sc.mlp_buf), buf_arg(ly.fc2_w), buf_arg(ly.fc2_b), buf_arg(sc.h_sub), i32_arg(d), i32_arg(mlp)],
+      gy = s_len,
+    )?
+    let (next_w, next_b) = if l + 1 < cfg.layers {
+      let nly = m.layers[l + 1]
+      (nly.self_ln_w, nly.self_ln_b)
+    } else {
+      (m.final_ln_w, m.final_ln_b)
+    }
+    gpu.launch(
+      "op_whisper_res_layernorm",
+      s_len,
+      [buf_arg(sc.h_sub), buf_arg(sc.h_res), buf_arg(next_w), buf_arg(next_b), buf_arg(sc.h_res), buf_arg(sc.h_norm), i32_arg(d), f32_arg(cfg.ln_eps), f32_arg(inv_d)],
+    )?
+    l = l + 1
+  }
+
+  gpu.launch(
+    "op_whisper_lm_head",
+    ceil_div(cfg.vocab_size, 4),
+    [buf_arg(sc.h_norm), buf_arg(m.embed_tok), buf_arg(sc.logits), i32_arg(cfg.vocab_size), i32_arg(d), i32_arg(s_len - 1)],
+  )?
+  gpu.launch(
+    "op_whisper_argmax_part",
+    n_arg_parts,
+    [buf_arg(sc.logits), buf_arg(sc.arg_vals), buf_arg(sc.arg_idxs), i32_arg(cfg.vocab_size), i32_arg(cfg.vocab_size), i32_arg(1)],
+  )?
+  let _ = gpu.copy_bytes_from_host(sc.decode_state, 0, bytes.pack_ints([0, s_len - 1, s_len, 0], 4))?
+  gpu.launch(
+    "op_whisper_argmax_final_state",
+    1,
+    [buf_arg(sc.arg_vals), buf_arg(sc.arg_idxs), buf_arg(sc.decode_state), buf_arg(sc.gen_history), i32_arg(n_arg_parts)],
+  )?
+  gpu.sync()?
+  let st_ints = bytes.unpack_ints(gpu.copy_bytes_to_host(sc.decode_state, 0, 16)?, 4, true)
+  Ok(st_ints[0])
+}
+
+fn launch_whisper_decode_step(m: GpuWhisperModel, sc: GpuWhisperScratch) -> Result[Unit, ForeignError] !Gpu !io = {
+  let cfg = m.cfg
+  let d = cfg.d_model
+  let mlp = cfg.mlp_dim
+  let inv_d = 1.0 / to_float(d)
+  let n_arg_parts = ceil_div(cfg.vocab_size, 1024)
+
+  gpu.launch(
+    "op_whisper_embed_pos_state",
+    ceil_div(d, 128),
+    [buf_arg(m.embed_tok), buf_arg(m.embed_pos), buf_arg(sc.decode_state), buf_arg(sc.h_res), i32_arg(d)],
+  )?
+  let ly0 = m.layers[0]
+  gpu.launch(
+    "op_whisper_layernorm",
+    1,
+    [buf_arg(sc.h_res), buf_arg(ly0.self_ln_w), buf_arg(ly0.self_ln_b), buf_arg(sc.h_norm), i32_arg(d), f32_arg(cfg.ln_eps), f32_arg(inv_d)],
+  )?
+
+  var l = 0
+  while l < cfg.layers {
+    let ly = m.layers[l]
+    gpu.launch(
+      "op_whisper_self_qkv_state",
+      d / 4,
+      [buf_arg(sc.h_norm), buf_arg(ly.self_qkv_w), buf_arg(ly.self_qkv_b), buf_arg(sc.q_buf), buf_arg(ly.self_kv), buf_arg(sc.decode_state), i32_arg(d), i32_arg(cfg.num_heads), i32_arg(cfg.max_target_positions)],
+      gy = 3,
+    )?
+    gpu.launch(
+      "op_whisper_self_attn_decode_state",
+      cfg.num_heads,
+      [buf_arg(sc.q_buf), buf_arg(ly.self_kv), buf_arg(sc.attn_buf), buf_arg(sc.decode_state), i32_arg(cfg.num_heads), i32_arg(cfg.max_target_positions)],
+    )?
+    gpu.launch(
+      "op_whisper_gemv4_bias",
+      d / 4,
+      [buf_arg(sc.attn_buf), buf_arg(ly.self_o_w), buf_arg(ly.self_o_b), buf_arg(sc.h_sub), i32_arg(d), i32_arg(d)],
+      gy = 1,
+    )?
+    gpu.launch(
+      "op_whisper_res_layernorm",
+      1,
+      [buf_arg(sc.h_sub), buf_arg(sc.h_res), buf_arg(ly.cross_ln_w), buf_arg(ly.cross_ln_b), buf_arg(sc.h_res), buf_arg(sc.h_norm), i32_arg(d), f32_arg(cfg.ln_eps), f32_arg(inv_d)],
+    )?
+    gpu.launch(
+      "op_whisper_gemv4_bias",
+      d / 4,
+      [buf_arg(sc.h_norm), buf_arg(ly.cross_q_w), buf_arg(ly.cross_q_b), buf_arg(sc.q_buf), i32_arg(d), i32_arg(d)],
+      gy = 1,
+    )?
+    gpu.launch(
+      "op_whisper_cross_attn_split",
+      cfg.num_heads,
+      [buf_arg(sc.q_buf), buf_arg(ly.cross_kv), buf_arg(sc.m_part), buf_arg(sc.l_part), buf_arg(sc.o_part), i32_arg(cfg.num_heads), i32_arg(cfg.enc_seq_len), i32_arg(cfg.cross_splits)],
+      gy = cfg.cross_splits,
+      gz = 1,
+    )?
+    gpu.launch(
+      "op_whisper_cross_attn_reduce",
+      cfg.num_heads,
+      [buf_arg(sc.m_part), buf_arg(sc.l_part), buf_arg(sc.o_part), buf_arg(sc.attn_buf), i32_arg(cfg.num_heads), i32_arg(cfg.cross_splits)],
+      gy = 1,
+    )?
+    gpu.launch(
+      "op_whisper_gemv4_bias",
+      d / 4,
+      [buf_arg(sc.attn_buf), buf_arg(ly.cross_o_w), buf_arg(ly.cross_o_b), buf_arg(sc.h_sub), i32_arg(d), i32_arg(d)],
+      gy = 1,
+    )?
+    gpu.launch(
+      "op_whisper_res_layernorm",
+      1,
+      [buf_arg(sc.h_sub), buf_arg(sc.h_res), buf_arg(ly.mlp_ln_w), buf_arg(ly.mlp_ln_b), buf_arg(sc.h_res), buf_arg(sc.h_norm), i32_arg(d), f32_arg(cfg.ln_eps), f32_arg(inv_d)],
+    )?
+    gpu.launch(
+      "op_whisper_fc1_gelu",
+      mlp / 4,
+      [buf_arg(sc.h_norm), buf_arg(ly.fc1_w), buf_arg(ly.fc1_b), buf_arg(sc.mlp_buf), i32_arg(mlp), i32_arg(d)],
+      gy = 1,
+    )?
+    gpu.launch(
+      "op_whisper_gemv4_bias",
+      d / 4,
+      [buf_arg(sc.mlp_buf), buf_arg(ly.fc2_w), buf_arg(ly.fc2_b), buf_arg(sc.h_sub), i32_arg(d), i32_arg(mlp)],
+      gy = 1,
+    )?
+    let (next_w, next_b) = if l + 1 < cfg.layers {
+      let nly = m.layers[l + 1]
+      (nly.self_ln_w, nly.self_ln_b)
+    } else {
+      (m.final_ln_w, m.final_ln_b)
+    }
+    gpu.launch(
+      "op_whisper_res_layernorm",
+      1,
+      [buf_arg(sc.h_sub), buf_arg(sc.h_res), buf_arg(next_w), buf_arg(next_b), buf_arg(sc.h_res), buf_arg(sc.h_norm), i32_arg(d), f32_arg(cfg.ln_eps), f32_arg(inv_d)],
+    )?
+    l = l + 1
+  }
+
+  gpu.launch(
+    "op_whisper_lm_head",
+    ceil_div(cfg.vocab_size, 4),
+    [buf_arg(sc.h_norm), buf_arg(m.embed_tok), buf_arg(sc.logits), i32_arg(cfg.vocab_size), i32_arg(d), i32_arg(0)],
+  )?
+  gpu.launch(
+    "op_whisper_argmax_part",
+    n_arg_parts,
+    [buf_arg(sc.logits), buf_arg(sc.arg_vals), buf_arg(sc.arg_idxs), i32_arg(cfg.vocab_size), i32_arg(cfg.vocab_size), i32_arg(1)],
+  )?
+  gpu.launch(
+    "op_whisper_argmax_final_state",
+    1,
+    [buf_arg(sc.arg_vals), buf_arg(sc.arg_idxs), buf_arg(sc.decode_state), buf_arg(sc.gen_history), i32_arg(n_arg_parts)],
+  )?
+  Ok(())
+}
+
+fn kernel_attrs_map_json(attrs: Map[String, KernelAttrs], specs: List[OpSpec]) -> Json = {
+  var m: Map[String, Json] = map.empty()
+  for sp in specs {
+    match map.get(attrs, sp.name) {
+      Some(ka) -> {
+        var km: Map[String, Json] = map.empty()
+        km = map.insert(km, "local_size_bytes", JInt(ka.local_size_bytes))
+        km = map.insert(km, "shared_size_bytes", JInt(ka.shared_size_bytes))
+        km = map.insert(km, "num_regs", JInt(ka.num_regs))
+        m = map.insert(m, sp.name, JObj(km))
+      }
+      None -> ()
+    }
+  }
+  JObj(m)
+}
+
+## Run full two-part live GPU verification for Whisper-large-v3 Decoder:
+## - Part A: 2-layer exact 16-step autoregressive parity against pure-Dawn CPU FP64
+##   reference (Cross-KV pre-projection + 4-token prompt + 16-step CUDA Graph decode).
+## - Part B: Full 32-layer Whisper-large-v3 Decoder (V=51866, T_enc=1500) benchmark
+##   measuring weight & Cross-KV VRAM, one-shot Cross-KV projection latency, 389-node
+##   CUDA Graph capture, and 64-step steady-state B=1 Decode latency & throughput.
+pub fn run_whisper_decoder_verify(
+  cache_dir: String,
+  tileiras_path: String,
+) -> Result[String, String] !io = {
+  let dev = match gpu.device_info() {
+    Ok(d) -> d
+    Err(e) -> return Err("gpu.device_info: " ++ e.message)
+  }
+  let arch = gpu.arch_name(dev)
+  let specs = build_whisper_decoder_catalog()?
+  let compiled = compile_catalog(specs, cache_dir, arch, tileiras_path)?
+
+  # ---- Part A: 2-layer 16-step autoregressive parity vs CPU FP64 ----
+  let cfg_a = whisper_parity_decoder_config()
+  validate_whisper_decoder_config(cfg_a)?
+  let cw_a = build_synthetic_cpu_weights(cfg_a, 424242)
+  let (enc_a, enc_a_b, _s_enc) = gen_bf16_vec(cfg_a.enc_seq_len * cfg_a.d_model, 991122, 0.3, 0.0)
+  let prompt_a = [50258 % cfg_a.vocab_size, 50259 % cfg_a.vocab_size, 50360 % cfg_a.vocab_size, 50364 % cfg_a.vocab_size]
+  let parity_steps = 16
+  let ref_a = cpu_whisper_decode_ref(cfg_a, cw_a, enc_a, prompt_a, parity_steps)
+
+  let res_a: Result[Json, ForeignError] = gpu.with_gpu_real(compiled.cubins, () => {
+    let gm = upload_exact_whisper_model(cfg_a, cw_a)?
+    let sc = alloc_gpu_whisper_scratch(cfg_a, len(prompt_a))?
+    let _ = gpu.copy_bytes_from_host(sc.enc_out, 0, enc_a_b)?
+    launch_cross_kv_preproj(gm, sc)?
+    gpu.sync()?
+
+    let gpu_prefill_tok = launch_whisper_prefill(gm, sc, prompt_a)?
+    let stream = gpu.stream_create()?
+
+    # Warm up and capture single-step autoregressive CUDA Graph on safe dummy state,
+    # then restore real post-prefill state [gpu_prefill_tok, 4, 5, 0] before running 16 steps.
+    let _ = gpu.copy_bytes_from_host(sc.decode_state, 0, bytes.pack_ints([gpu_prefill_tok, len(prompt_a), len(prompt_a) + 1, 0], 4))?
+    let warm_r = gpu.with_active_stream(stream, () => launch_whisper_decode_step(gm, sc))?
+    warm_r?
+    gpu.stream_sync(stream)?
+
+    let t_cap0 = io.with_clock_real(() => io.now())
+    let g = gpu.capture_graph(stream, () => launch_whisper_decode_step(gm, sc))?
+    let t_cap1 = io.with_clock_real(() => io.now())
+    let cap_ms = to_float(io.elapsed_ns(t_cap0, t_cap1)) / 1000000.0
+    let g_nodes = gpu.graph_node_count(g)?
+
+    # Reset state cleanly after warmup/capture so step 0 starts at pos=4, kv_len=5, out=0.
+    let _ = gpu.copy_bytes_from_host(sc.decode_state, 0, bytes.pack_ints([gpu_prefill_tok, len(prompt_a), len(prompt_a) + 1, 0], 4))?
+
+    var exact_matches = 0
+    var min_cos = 1.0
+    var max_abs_err = 0.0
+    var all_finite = true
+    var gpu_toks: List[Int] = []
+    var step = 0
+    while step < parity_steps {
+      gpu.graph_launch(g, stream)?
+      gpu.stream_sync(stream)?
+      let lg_bytes = gpu.copy_bytes_to_host(sc.logits, 0, cfg_a.vocab_size * 4)?
+      let got_lg = bytes.unpack_floats(lg_bytes, 4)
+      let st_ints = bytes.unpack_ints(gpu.copy_bytes_to_host(sc.decode_state, 0, 16)?, 4, true)
+      let got_tok = st_ints[0]
+      gpu_toks = gpu_toks ++ [got_tok]
+      if got_tok == ref_a.gen_tokens[step] {
+        exact_matches = exact_matches + 1
+      }
+      let (ma, cs, fin) = parity_stats(got_lg, ref_a.step_logits[step])
+      if ma > max_abs_err { max_abs_err = ma }
+      if cs < min_cos { min_cos = cs }
+      if not fin { all_finite = false }
+      step = step + 1
+    }
+
+    let _ = gpu.graph_destroy(g)
+    let _ = gpu.stream_destroy(stream)
+    free_gpu_whisper_scratch(sc)
+    free_gpu_whisper_model(gm)
+
+    let prefill_ok = gpu_prefill_tok == ref_a.prefill_tok
+    if not prefill_ok || exact_matches != parity_steps || not all_finite || min_cos < 0.9999 {
+      return Err(fe_wrap(
+        "whisper.parity",
+        "Part A parity failed: prefill_ok=${prefill_ok}, matches=${exact_matches}/${parity_steps}, min_cos=${min_cos}, finite=${all_finite}",
+      ))
+    }
+
+    var m: Map[String, Json] = map.empty()
+    m = map.insert(m, "layers", JInt(cfg_a.layers))
+    m = map.insert(m, "d_model", JInt(cfg_a.d_model))
+    m = map.insert(m, "enc_seq_len", JInt(cfg_a.enc_seq_len))
+    m = map.insert(m, "vocab_size", JInt(cfg_a.vocab_size))
+    m = map.insert(m, "prompt_len", JInt(len(prompt_a)))
+    m = map.insert(m, "prefill_tok_match", JBool(prefill_ok))
+    m = map.insert(m, "decode_steps", JInt(parity_steps))
+    m = map.insert(m, "exact_greedy_matches", JInt(exact_matches))
+    m = map.insert(m, "min_logits_cos_sim", JNum(min_cos))
+    m = map.insert(m, "max_logits_abs_err", JNum(max_abs_err))
+    m = map.insert(m, "all_finite", JBool(all_finite))
+    m = map.insert(m, "graph_nodes", JInt(g_nodes))
+    m = map.insert(m, "graph_capture_ms", JNum(cap_ms))
+    Ok(JObj(m))
+  })
+  let part_a_json = match res_a {
+    Ok(j) -> j
+    Err(e) -> return Err("Part A GPU error: " ++ e.message)
+  }
+
+  # ---- Part B: Full 32-layer Whisper-large-v3 Decoder (V=51866, T_enc=1500) ----
+  let cfg_b = whisper_large_v3_decoder_config()
+  validate_whisper_decoder_config(cfg_b)?
+  let prompt_b = [50258, 50259, 50360, 50364]
+  let bench_steps = 64
+
+  let res_b: Result[Json, ForeignError] = gpu.with_gpu_real(compiled.cubins, () => {
+    let (gm, upload_ms) = alloc_full_whisper_v3_model(cfg_b)?
+    let sc = alloc_gpu_whisper_scratch(cfg_b, len(prompt_b))?
+    let (enc_tile, _s) = gen_bf16_chunk_bytes(16384, 556677, 0.25, 0.0)
+    upload_repeated_bf16(sc.enc_out, enc_tile, cfg_b.enc_seq_len * cfg_b.d_model * 2)?
+
+    # Warm up and benchmark one-shot 32-layer Cross-KV pre-projection.
+    launch_cross_kv_preproj(gm, sc)?
+    gpu.sync()?
+    let kv_iters = 10
+    let (_, kv_total_ms) = gpu.time_gpu_ms(() => {
+      var i = 0
+      while i < kv_iters {
+        let _ = launch_cross_kv_preproj(gm, sc)
+        i = i + 1
+      }
+      ()
+    })?
+    let cross_kv_proj_ms = kv_total_ms / to_float(kv_iters)
+    let cross_kv_flops = 2.0 * to_float(cfg_b.layers) * 2.0 * to_float(cfg_b.enc_seq_len) * to_float(cfg_b.d_model) * to_float(cfg_b.d_model)
+    let cross_kv_tflops = if cross_kv_proj_ms > 0.0 { cross_kv_flops / (cross_kv_proj_ms * 1000000000.0) } else { 0.0 }
+
+    let first_tok = launch_whisper_prefill(gm, sc, prompt_b)?
+    let stream = gpu.stream_create()?
+    let _ = gpu.copy_bytes_from_host(sc.decode_state, 0, bytes.pack_ints([first_tok, len(prompt_b), len(prompt_b) + 1, 0], 4))?
+    let warm_r = gpu.with_active_stream(stream, () => launch_whisper_decode_step(gm, sc))?
+    warm_r?
+    gpu.stream_sync(stream)?
+
+    let t_cap0 = io.with_clock_real(() => io.now())
+    let g = gpu.capture_graph(stream, () => launch_whisper_decode_step(gm, sc))?
+    let t_cap1 = io.with_clock_real(() => io.now())
+    let cap_ms = to_float(io.elapsed_ns(t_cap0, t_cap1)) / 1000000.0
+    let g_nodes = gpu.graph_node_count(g)?
+
+    # Warm up 4 graph launches, then time 64 steady-state B=1 autoregressive steps.
+    let _ = gpu.copy_bytes_from_host(sc.decode_state, 0, bytes.pack_ints([first_tok, len(prompt_b), len(prompt_b) + 1, 0], 4))?
+    var w_i = 0
+    while w_i < 4 {
+      gpu.graph_launch(g, stream)?
+      w_i = w_i + 1
+    }
+    gpu.stream_sync(stream)?
+
+    let _ = gpu.copy_bytes_from_host(sc.decode_state, 0, bytes.pack_ints([first_tok, len(prompt_b), len(prompt_b) + 1, 0], 4))?
+    gpu.stream_sync(stream)?
+    let t_dec0 = io.with_clock_real(() => io.now())
+    var d_i = 0
+    while d_i < bench_steps {
+      gpu.graph_launch(g, stream)?
+      d_i = d_i + 1
+    }
+    let t_sub1 = io.with_clock_real(() => io.now())
+    gpu.stream_sync(stream)?
+    let t_dec1 = io.with_clock_real(() => io.now())
+    let dec_total_ms = to_float(io.elapsed_ns(t_dec0, t_dec1)) / 1000000.0
+    let host_submit_us = to_float(io.elapsed_ns(t_dec0, t_sub1)) / (1000.0 * to_float(bench_steps))
+
+    let st_end = bytes.unpack_ints(gpu.copy_bytes_to_host(sc.decode_state, 0, 16)?, 4, true)
+    let ms_per_tok = dec_total_ms / to_float(bench_steps)
+    let tok_per_s = if ms_per_tok > 0.0 { 1000.0 / ms_per_tok } else { 0.0 }
+
+    let w_bytes = whisper_decoder_weight_bytes(cfg_b)
+    let ckv_bytes = whisper_decoder_cross_kv_bytes(cfg_b)
+    let skv_bytes = whisper_decoder_self_kv_bytes(cfg_b)
+    let total_vram = w_bytes + ckv_bytes + skv_bytes + sc.scratch_bytes
+    let avg_self_kv_read = cfg_b.layers * 2 * (len(prompt_b) + bench_steps / 2) * cfg_b.d_model * 2
+    let active_bytes_per_tok = w_bytes + ckv_bytes + avg_self_kv_read
+    let eff_gbps = if ms_per_tok > 0.0 { to_float(active_bytes_per_tok) / (ms_per_tok * 1000000.0) } else { 0.0 }
+
+    let _ = gpu.graph_destroy(g)
+    let _ = gpu.stream_destroy(stream)
+    free_gpu_whisper_scratch(sc)
+    free_gpu_whisper_model(gm)
+
+    var m: Map[String, Json] = map.empty()
+    m = map.insert(m, "model", JStr(cfg_b.name))
+    m = map.insert(m, "layers", JInt(cfg_b.layers))
+    m = map.insert(m, "d_model", JInt(cfg_b.d_model))
+    m = map.insert(m, "num_heads", JInt(cfg_b.num_heads))
+    m = map.insert(m, "head_dim", JInt(cfg_b.head_dim))
+    m = map.insert(m, "mlp_dim", JInt(cfg_b.mlp_dim))
+    m = map.insert(m, "vocab_size", JInt(cfg_b.vocab_size))
+    m = map.insert(m, "enc_seq_len", JInt(cfg_b.enc_seq_len))
+    m = map.insert(m, "cross_splits", JInt(cfg_b.cross_splits))
+    m = map.insert(m, "weight_bytes", JInt(w_bytes))
+    m = map.insert(m, "weight_gb", JNum(to_float(w_bytes) / 1000000000.0))
+    m = map.insert(m, "cross_kv_bytes", JInt(ckv_bytes))
+    m = map.insert(m, "cross_kv_mb", JNum(to_float(ckv_bytes) / 1000000.0))
+    m = map.insert(m, "self_kv_bytes", JInt(skv_bytes))
+    m = map.insert(m, "self_kv_mb", JNum(to_float(skv_bytes) / 1000000.0))
+    m = map.insert(m, "total_vram_gb", JNum(to_float(total_vram) / 1000000000.0))
+    m = map.insert(m, "upload_ms", JNum(upload_ms))
+    m = map.insert(m, "cross_kv_proj_ms", JNum(cross_kv_proj_ms))
+    m = map.insert(m, "cross_kv_tflops", JNum(cross_kv_tflops))
+    m = map.insert(m, "graph_nodes", JInt(g_nodes))
+    m = map.insert(m, "expected_graph_nodes", JInt(whisper_decoder_expected_graph_nodes(cfg_b)))
+    m = map.insert(m, "graph_capture_ms", JNum(cap_ms))
+    m = map.insert(m, "decode_steps", JInt(bench_steps))
+    m = map.insert(m, "host_submit_us_per_tok", JNum(host_submit_us))
+    m = map.insert(m, "decode_ms_per_tok", JNum(ms_per_tok))
+    m = map.insert(m, "decode_tok_per_s", JNum(tok_per_s))
+    m = map.insert(m, "effective_dram_gbps", JNum(eff_gbps))
+    m = map.insert(m, "effective_dram_tbps", JNum(eff_gbps / 1000.0))
+    m = map.insert(m, "final_pos", JInt(st_end[1]))
+    m = map.insert(m, "last_sampled_tok", JInt(st_end[0]))
+    Ok(JObj(m))
+  })
+  let part_b_json = match res_b {
+    Ok(j) -> j
+    Err(e) -> return Err("Part B GPU error: " ++ e.message)
+  }
+
+  var root: Map[String, Json] = map.empty()
+  root = map.insert(root, "ok", JBool(true))
+  root = map.insert(root, "mode", JStr("whisper-dec-verify"))
+  root = map.insert(root, "device", JStr(dev.name))
+  root = map.insert(root, "arch", JStr(arch))
+  root = map.insert(root, "sm_count", JInt(dev.sm_count))
+  root = map.insert(root, "num_kernels", JInt(len(specs)))
+  root = map.insert(root, "max_local_size_bytes", JInt(compiled.max_local_size_bytes))
+  root = map.insert(root, "compile_ms", JNum(compiled.compile_ms))
+  root = map.insert(root, "kernels", kernel_attrs_map_json(compiled.attrs, specs))
+  root = map.insert(root, "part_a_2l_parity", part_a_json)
+  root = map.insert(root, "part_b_32l_whisper_v3", part_b_json)
+  Ok(render.render(JObj(root)))
+}
+
+# ---- Pure-CPU Inline Unit Tests ----
+
+test "models/whisper_decoder validates Whisper-large-v3 geometry, 16-kernel catalog, and CPU FP64 parity oracle" {
+  let cfg_v3 = whisper_large_v3_decoder_config()
+  assert match validate_whisper_decoder_config(cfg_v3) { Ok(_) -> true, Err(_) -> false }
+  let w_bytes = whisper_decoder_weight_bytes(cfg_v3)
+  let ckv_bytes = whisper_decoder_cross_kv_bytes(cfg_v3)
+  let skv_bytes = whisper_decoder_self_kv_bytes(cfg_v3)
+  assert w_bytes > 1800000000 && w_bytes < 1830000000
+  assert ckv_bytes == 245760000
+  assert skv_bytes == 73400320
+  assert whisper_decoder_expected_graph_nodes(cfg_v3) == 389
+
+  let specs = match build_whisper_decoder_catalog() {
+    Ok(s) -> s
+    Err(e) -> panic(e)
+  }
+  assert len(specs) == 16
+  for sp in specs {
+    let bc = bytecode.encode(sp.prog)
+    assert len(bc) > 64
+    let k90 = op_cache_key(sp, "sm_90")
+    let k100 = op_cache_key(sp, "sm_100")
+    assert len(k90) == 64 && len(k100) == 64 && k90 != k100
+  }
+
+  # Verify small 2-layer CPU FP64 Encoder-Decoder reference executes deterministically.
+  let cfg_tiny = WhisperDecoderConfig {
+    name = "whisper-tiny-unit",
+    layers = 2,
+    d_model = 128,
+    num_heads = 2,
+    head_dim = 64,
+    mlp_dim = 128,
+    vocab_size = 32,
+    max_target_positions = 16,
+    enc_seq_len = 8,
+    ln_eps = 0.00001,
+    cross_splits = 2,
+  }
+  assert match validate_whisper_decoder_config(cfg_tiny) { Ok(_) -> true, Err(_) -> false }
+  let cw = build_synthetic_cpu_weights(cfg_tiny, 12345)
+  let (enc, _eb, _s) = gen_bf16_vec(cfg_tiny.enc_seq_len * cfg_tiny.d_model, 67890, 0.3, 0.0)
+  let ref_res = cpu_whisper_decode_ref(cfg_tiny, cw, enc, [1, 2, 3, 4], 3)
+  assert len(ref_res.gen_tokens) == 3
+  assert len(ref_res.step_logits) == 3
+  for lg in ref_res.step_logits {
+    assert len(lg) == cfg_tiny.vocab_size
+    for v in lg { assert float.is_finite(v) }
+  }
+
+  # Verify negative geometry validation fails closed.
+  let bad_cfg = WhisperDecoderConfig { ..cfg_v3, head_dim = 128 }
+  assert match validate_whisper_decoder_config(bad_cfg) { Err(_) -> true, Ok(_) -> false }
+}
