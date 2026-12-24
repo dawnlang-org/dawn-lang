@@ -15,7 +15,7 @@
 
 ## ARC-01 — P1 — 返回类型推断把局部名字当顶层依赖（已修）
 
-<!-- audit-anchor: absent selfhost/src/check/checker.dawn | fn used_signature(cx: Cx, s: Sig) -> Cx -->
+<!-- audit-anchor: absent selfhost/src/check/checker_support.dawn | fn used_signature(cx: Cx, s: Sig) -> Cx -->
 
 > **已修（2026-09-26，[symbol-id-design.md](../symbol-id-design.md) S2）。** `name_refs` 的语法图保留，
 > 但只决定检查顺序，不再能造出错误。S1 的拓扑走完后仍没就绪的函数（在语法环上或依赖语法环）
