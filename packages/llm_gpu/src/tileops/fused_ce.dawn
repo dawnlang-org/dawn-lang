@@ -1,0 +1,2127 @@
+# Liger-style Chunked Fused Linear + Cross-Entropy (zero `[M, V]` logits/grad
+# materialization) and fused in-place RMSNorm, SwiGLU, and RoPE backward
+# kernels in pure Dawn Tile IR (`Route B Entry[P]`).
+#
+# Why chunked fused linear + cross-entropy:
+# Training modern large-vocabulary LLMs (Llama-3 128,256, Qwen2.5 151,936,
+# Gemma-4 262,144) with unfused `[M, V]` F32 logits and `[M, V]` F32 gradient
+# buffers consumes 8.6 to 17.2 GB of HBM at `M = 8,192` solely for the output
+# projection and loss. Streaming the token axis in chunks of `C = 512` or `1024`
+# tokens with a single reusable `[C, V]` F32 workspace overwritten in-place by
+# `d_logits_c` collapses working memory from `O(M * V)` to `O(C * V)` (up to
+# 32x reduction at `M = 8,192, V = 262,144`) while preserving exact F32 loss,
+# `ignore_index`, `label_smoothing`, and Gemma-style `logit_softcap` semantics.
+#
+# All 14 kernels are shape-general Route B `Entry[P]` programs compiled once
+# and reused across Part A (FP64 parity), Part B (real Qwen2.5-0.5B-Instruct
+# `V = 151,936` 10-step verification), and Part C (`128K / 152K / 262K` sweeps)
+# with strict zero local memory spill (`LOCAL_SIZE_BYTES == 0`) and zero atomics.
+
+use std/bytes
+use std/float.{INFINITY}
+use std/gpu
+use std/gpu.{Gpu, GpuStream, DeviceBuffer, LaunchArg}
+use std/int/i32.{I32}
+use std/io
+use std/map
+use std/math
+use std/narrow.{BF16, F32, f32}
+use json/render
+use json/value.{Json, JBool, JInt, JNum, JStr, JArr, JObj}
+use tileir/bytecode
+use tileir/dev.{
+  Dev,
+  Dyn,
+  Fixed,
+  Idx,
+  PadZero,
+  Param,
+  Tile,
+  abs,
+  add_i,
+  assume_div_by,
+  block_id,
+  broadcast,
+  coord,
+  d_range,
+  div,
+  div_i,
+  eq_i,
+  exp,
+  exp2,
+  f_const,
+  full,
+  gather,
+  ge,
+  gt,
+  i_const,
+  idx_as_tile,
+  idx_const,
+  idx_div,
+  idx_of,
+  int_to_float,
+  load_view,
+  log,
+  lt_i,
+  max,
+  min_i,
+  mma,
+  mul_i,
+  ne_i,
+  partition_view,
+  reduce_max,
+  reduce_sum,
+  reshape,
+  rsqrt,
+  scalar,
+  scatter,
+  select,
+  store_view,
+  sub_i,
+  tensor_view_dyn,
+  tile_at,
+  to,
+  transpose
+}
+use tileir/prog.{In, Scalar, Shared, TileProg, Whole, kernel_builder, with_arg, record_entry}
+use tileops/args.{buf_arg, i32_arg, f32_arg, ceil_div, unpack_bf16_scalar}
+use tileops/registry.{OpSpec, compile_catalog}
+use runtime/weights.{open_weight_source, weight_tensor_info, upload_full_bf16}
+
+## Default token chunk size for Liger-style chunked linear cross-entropy.
+pub const FCE_DEFAULT_CHUNK: Int = 512
+
+## GEMM tile height along token or vocab axis (zero spill on Hopper & Blackwell).
+pub const FCE_BM: Int = 64
+
+## GEMM tile width along vocab or hidden axis (zero spill on Hopper & Blackwell).
+pub const FCE_BN: Int = 128
+
+## GEMM reduction K-tile width.
+pub const FCE_BK: Int = 64
+
+## Streaming vocabulary reduction tile width for online cross-entropy.
+pub const FCE_CE_TILE: Int = 1024
+
+## Vocabulary split factor for 2D parallel online CE Pass 1 (`16 * C` CTAs).
+pub const FCE_V_SPLITS: Int = 16
+
+## Column tile width for fused in-place RMSNorm backward.
+pub const FCE_NORM_DTILE: Int = 128
+
+## Rows handled per CTA in fused in-place RMSNorm backward.
+pub const FCE_NORM_ROW_BLK: Int = 64
+
+## Column tile width for fused in-place SwiGLU backward.
+pub const FCE_SWIGLU_TILE: Int = 128
+
+## Half-head tile width for fused in-place RoPE backward (`HD = 64/128/256`).
+pub const FCE_ROPE_TILE: Int = 32
+
+## Element tile width for F32/BF16 SGD weight step kernel.
+pub const FCE_SGD_TILE: Int = 256
+
+const FCE_LOG2_E: Float = 1.4426950408889634
+
+## Configuration describing one Liger-style chunked linear cross-entropy workload.
+pub type FusedCeConfig = {
+  num_tokens: Int,
+  hidden_dim: Int,
+  vocab_size: Int,
+  chunk_size: Int,
+  ignore_index: Int,
+  label_smoothing: Float,
+  softcap: Float,
+}
+
+## Analytical HBM workspace comparison between unfused `[M, V]` and chunked `[C, V]`.
+pub type FusedCeMemoryPlan = {
+  naive_workspace_bytes: Int,
+  fused_workspace_bytes: Int,
+  memory_saving_ratio: Float,
+}
+
+## Validate chunked linear cross-entropy configuration and alignment constraints.
+pub fn validate_fused_ce_config(cfg: FusedCeConfig) -> Result[Unit, String] = {
+  if cfg.num_tokens <= 0 || cfg.num_tokens % FCE_BM != 0 {
+    return Err("num_tokens must be a positive multiple of ${FCE_BM}, got ${cfg.num_tokens}")
+  }
+  if cfg.hidden_dim <= 0 || cfg.hidden_dim % FCE_BN != 0 {
+    return Err("hidden_dim must be a positive multiple of ${FCE_BN}, got ${cfg.hidden_dim}")
+  }
+  if cfg.vocab_size <= 0 || cfg.vocab_size % FCE_BN != 0 {
+    return Err("vocab_size must be a positive multiple of ${FCE_BN}, got ${cfg.vocab_size}")
+  }
+  if cfg.chunk_size <= 0 || cfg.chunk_size % FCE_BM != 0 || cfg.num_tokens % cfg.chunk_size != 0 {
+    return Err("chunk_size must be a positive multiple of ${FCE_BM} dividing num_tokens (${cfg.num_tokens}), got ${cfg.chunk_size}")
+  }
+  if cfg.label_smoothing < 0.0 || cfg.label_smoothing >= 1.0 {
+    return Err("label_smoothing must lie in [0.0, 1.0), got ${cfg.label_smoothing}")
+  }
+  if cfg.softcap < 0.0 {
+    return Err("softcap must be >= 0.0, got ${cfg.softcap}")
+  }
+  Ok(())
+}
+
+## Compute exact logits + gradient workspace bytes for unfused `[M, V]` F32 vs
+## in-place chunked `[C, V]` F32 execution.
+pub fn fused_ce_memory_plan(cfg: FusedCeConfig) -> Result[FusedCeMemoryPlan, String] = {
+  validate_fused_ce_config(cfg)?
+  # Naive holds separate `logits[M, V]` (F32) and `d_logits[M, V]` (F32) plus
+  # `lse[M]`, `sum_z[M]`, `loss[M]` (3 * M * 4 B).
+  let naive_b = cfg.num_tokens * cfg.vocab_size * 4 * 2 + cfg.num_tokens * 4 * 3
+  # Fused holds a single reusable `[C, V]` (F32) buffer overwritten in-place
+  # with `d_logits_c`, plus `loss[M]` and tiny Split-V scratch `(4*16+1)*C*4 B`.
+  let fused_b = cfg.chunk_size * cfg.vocab_size * 4 + cfg.num_tokens * 4 + cfg.chunk_size * (4 * FCE_V_SPLITS + 1) * 4
+  Ok(FusedCeMemoryPlan {
+    naive_workspace_bytes = naive_b,
+    fused_workspace_bytes = fused_b,
+    memory_saving_ratio = to_float(naive_b) / to_float(fused_b),
+  })
+}
+
+# ---- Section 1: 12 Shape-General Route B Entry[P] Tile IR Kernels ----
+
+# Kernel 1: `op_fce_linear_fwd`
+# Computes `logits[0..C, 0..V] (F32) = H[row_off..row_off+C, 0..D] (BF16) @ W[0..V, 0..D]^T (BF16)`.
+# Grid: gx = V / 128, gy = C / 64.
+fn emit_fce_linear_fwd() -> TileProg = {
+  let bm = FCE_BM
+  let bn = FCE_BN
+  let bk = FCE_BK
+  let (prog, _e) = with_arg(kernel_builder("op_fce_linear_fwd"), "h_in", In(BF16, Whole), (_kb1, h_in) =>
+      with_arg(_kb1, "w_in", In(BF16, Whole), (_kb2, w_in) =>
+          with_arg(_kb2, "logits_out", Shared(F32), (_kb3, logits_out) =>
+              with_arg(_kb3, "row_off_sc", Scalar(I32), (_kb4, row_off_sc) =>
+                  with_arg(_kb4, "c_sc", Scalar(I32), (_kb5, c_sc) =>
+                      with_arg(_kb5, "d_sc", Scalar(I32), (_kb6, d_sc) =>
+                          with_arg(_kb6, "v_sc", Scalar(I32), (_kb7, v_sc) =>
+                              record_entry(_kb7, () => {
+                                let z = idx_const(0)
+                                let bv_id = block_id(0)
+                                let bc_id = block_id(1)
+                                let c_idx = idx_of(assume_div_by(scalar(c_sc), bm))
+                                let d_t = assume_div_by(scalar(d_sc), bk)
+                                let d_idx = idx_of(d_t)
+                                let v_idx = idx_of(assume_div_by(scalar(v_sc), bn))
+                                let h_base = idx_of(assume_div_by(mul_i(scalar(row_off_sc), d_t), bk))
+                                let d_tiles = idx_div(d_idx, idx_const(bk))
+
+                                let pv_h = partition_view(tensor_view_dyn(h_in, h_base, [Dyn(c_idx), Dyn(d_idx)], [Dyn(d_idx), Fixed(1)]), [bm, bk], [0, 1], PadZero)
+                                let pv_w = partition_view(tensor_view_dyn(w_in, z, [Dyn(v_idx), Dyn(d_idx)], [Dyn(d_idx), Fixed(1)]), [bn, bk], [0, 1], PadZero)
+                                let pv_o = partition_view(tensor_view_dyn(logits_out, z, [Dyn(c_idx), Dyn(v_idx)], [Dyn(v_idx), Fixed(1)]), [bm, bn], [0, 1], PadZero)
+
+                                var acc: Tile[F32] = full([bm, bn], f32(0.0))
+                                for dk in d_range(z, d_tiles) {
+                                  let th = load_view(pv_h, [bc_id, dk])
+                                  let tw = load_view(pv_w, [bv_id, dk])
+                                  acc = mma(th, transpose(tw), acc)
+                                }
+                                store_view(pv_o, [bc_id, bv_id], acc)
+                              })
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn fce_ce_stats_step(
+  r_raw: Tile[F32],
+  col_j: Tile[I32],
+  v_b: Tile[I32],
+  tgt_b: Tile[I32],
+  has_cap_b: Tile[Bool],
+  cap_b: Tile[F32],
+  inv_cap_b: Tile[F32],
+  m_run: Tile[F32],
+  l_run: Tile[F32],
+  sum_z: Tile[F32],
+  z_tgt: Tile[F32],
+  ct: Int,
+) -> (Tile[F32], Tile[F32], Tile[F32], Tile[F32]) !Dev = {
+  let l2e = f_const(F32, f32(FCE_LOG2_E))
+  let l2e_b = broadcast(l2e, [ct])
+  let neg2_l2e_b = full([ct], f32(0.0 - 2.0 * FCE_LOG2_E))
+  let zero_t: Tile[F32] = full([ct], f32(0.0))
+  let one_t: Tile[F32] = full([ct], f32(1.0))
+  let ninf_t: Tile[F32] = full([ct], f32(-INFINITY))
+
+  let v_ok = lt_i(col_j, v_b)
+  let x_s = r_raw * inv_cap_b
+  let e2 = exp2(abs(x_s) * neg2_l2e_b, ftz = true)
+  let th_abs = div(one_t - e2, one_t + e2)
+  let th = select(ge(x_s, zero_t), th_abs, zero_t - th_abs)
+  let zv = select(has_cap_b, cap_b * th, r_raw)
+
+  let m_blk = reduce_max(select(v_ok, zv, ninf_t), dim = 0)
+  let m_new = max(m_run, m_blk)
+  let rescale = exp2((m_run - m_new) * l2e, ftz = true)
+  let p_blk = select(v_ok, exp2((zv - broadcast(m_new, [ct])) * l2e_b, ftz = true), zero_t)
+  let l_new = l_run * rescale + reduce_sum(p_blk, dim = 0)
+  let sz_new = sum_z + reduce_sum(select(v_ok, zv, zero_t), dim = 0)
+  let is_tgt = eq_i(col_j, tgt_b)
+  let zt_new = z_tgt + reduce_sum(select(v_ok, select(is_tgt, zv, zero_t), zero_t), dim = 0)
+  (m_new, l_new, sz_new, zt_new)
+}
+
+fn fce_ce_bwd_tile(
+  r_raw: Tile[F32],
+  tb: Idx,
+  v_t: Tile[I32],
+  tgt_t: Tile[I32],
+  lse: Tile[F32],
+  is_valid: Tile[Bool],
+  cap_s: Tile[F32],
+  eps_s: Tile[F32],
+  inv_n_s: Tile[F32],
+  ct: Int,
+) -> Tile[F32] !Dev = {
+  let has_cap = gt(cap_s, f_const(F32, f32(0.0)))
+  let safe_cap = select(has_cap, cap_s, f_const(F32, f32(1.0)))
+  let inv_cap = div(f_const(F32, f32(1.0)), safe_cap)
+  let one_s = f_const(F32, f32(1.0))
+  let inv_v = div(one_s, int_to_float(v_t, F32))
+
+  let col_j = coord(tile_at(tb, ct), [ct], 0, 1)
+  let v_ok = lt_i(col_j, broadcast(v_t, [ct]))
+  let zero_t: Tile[F32] = full([ct], f32(0.0))
+  let one_t: Tile[F32] = full([ct], f32(1.0))
+  let x_s = r_raw * broadcast(inv_cap, [ct])
+  let e2 = exp2(abs(x_s) * f_const(F32, f32(0.0 - 2.0 * FCE_LOG2_E)), ftz = true)
+  let th_abs = div(one_t - e2, one_t + e2)
+  let th = select(ge(x_s, zero_t), th_abs, zero_t - th_abs)
+  let has_cap_b = broadcast(has_cap, [ct])
+  let zv = select(has_cap_b, broadcast(safe_cap, [ct]) * th, r_raw)
+  let dz_dr = select(has_cap_b, one_t - th * th, one_t)
+
+  let p = exp2((zv - broadcast(lse, [ct])) * f_const(F32, f32(FCE_LOG2_E)), ftz = true)
+  let is_tgt = eq_i(col_j, broadcast(tgt_t, [ct]))
+  let gz = (p - broadcast(eps_s * inv_v, [ct]) - select(is_tgt, broadcast(one_s - eps_s, [ct]), zero_t)) * broadcast(inv_n_s, [ct])
+  select(v_ok, select(broadcast(is_valid, [ct]), gz * dz_dr, zero_t), zero_t)
+}
+
+fn fce_ce_stats_reduce_range(
+  logits_in: Param[F32],
+  row_off_el: Idx,
+  v_idx: Idx,
+  v_t: Tile[I32],
+  tgt_t: Tile[I32],
+  cap_s: Tile[F32],
+  tb_start: Idx,
+  tb_end: Idx,
+  ct: Int,
+) -> (Tile[F32], Tile[F32], Tile[F32], Tile[F32]) !Dev = {
+  let pv_row = partition_view(tensor_view_dyn(logits_in, row_off_el, [Dyn(v_idx)], [Fixed(1)]), [ct], [0], PadZero)
+  let has_cap = gt(cap_s, f_const(F32, f32(0.0)))
+  let safe_cap = select(has_cap, cap_s, f_const(F32, f32(1.0)))
+  let inv_cap = div(f_const(F32, f32(1.0)), safe_cap)
+  let zero_s = f_const(F32, f32(0.0))
+  let v_b = broadcast(v_t, [ct])
+  let tgt_b = broadcast(tgt_t, [ct])
+  let has_cap_b = broadcast(has_cap, [ct])
+  let cap_b = broadcast(safe_cap, [ct])
+  let inv_cap_b = broadcast(inv_cap, [ct])
+
+  var m_run: Tile[F32] = f_const(F32, f32(-INFINITY))
+  var l_run: Tile[F32] = zero_s
+  var sum_z: Tile[F32] = zero_s
+  var z_tgt: Tile[F32] = zero_s
+  for tb in d_range(tb_start, tb_end) {
+    let col_j = coord(tile_at(tb, ct), [ct], 0, 1)
+    let (mn, ln, sn, zn) = fce_ce_stats_step(load_view(pv_row, [tb]), col_j, v_b, tgt_b, has_cap_b, cap_b, inv_cap_b, m_run, l_run, sum_z, z_tgt, ct)
+    m_run = mn
+    l_run = ln
+    sum_z = sn
+    z_tgt = zn
+  }
+  (m_run, l_run, sum_z, z_tgt)
+}
+
+# Kernel 2a: `op_fce_ce_stats_part` (2D Split-V Online Pass 1: `16 * C` CTAs).
+# Splits the vocabulary tiles across `FCE_V_SPLITS = 16` parallel CTAs per row
+# for full SM saturation on Hopper/Blackwell while emitting only `4 * 16 * C`
+# F32 partial statistics (`128 KB` at `C = 512`).
+# Grid: gx = FCE_V_SPLITS (16), gy = C.
+fn emit_fce_ce_stats_part() -> TileProg = {
+  let ct = FCE_CE_TILE
+  let ns = FCE_V_SPLITS
+  let (prog, _e) = with_arg(kernel_builder("op_fce_ce_stats_part"), "logits_in", In(F32, Whole), (_kb1, logits_in) =>
+      with_arg(_kb1, "targets", In(I32, Whole), (_kb2, targets) =>
+          with_arg(_kb2, "m_part", Shared(F32), (_kb3, m_part) =>
+              with_arg(_kb3, "l_part", Shared(F32), (_kb4, l_part) =>
+                  with_arg(_kb4, "sz_part", Shared(F32), (_kb5, sz_part) =>
+                      with_arg(_kb5, "zt_part", Shared(F32), (_kb6, zt_part) =>
+                          with_arg(_kb6, "row_off_sc", Scalar(I32), (_kb7, row_off_sc) =>
+                              with_arg(_kb7, "v_sc", Scalar(I32), (_kb8, v_sc) =>
+                                  with_arg(_kb8, "cap_sc", Scalar(F32), (_kb9, cap_sc) =>
+                                      record_entry(_kb9, () => {
+                                        let sp_t = idx_as_tile(block_id(0))
+                                        let row_t = idx_as_tile(block_id(1))
+                                        let global_row = add_i(scalar(row_off_sc), row_t)
+                                        let v_t = scalar(v_sc)
+                                        let v_idx = idx_of(v_t)
+                                        let n_tiles_t = div_i(add_i(v_t, i_const(ct - 1)), i_const(ct))
+                                        let t_per_sp = div_i(add_i(n_tiles_t, i_const(ns - 1)), i_const(ns))
+                                        let tb_start = min_i(mul_i(sp_t, t_per_sp), n_tiles_t)
+                                        let tb_end = min_i(add_i(tb_start, t_per_sp), n_tiles_t)
+                                        let row_off_el = idx_of(mul_i(row_t, v_t))
+                                        let tgt_t = reshape(gather(targets, coord(idx_of(global_row), [1], 0, 1)), [])
+                                        let (m_run, l_run, sum_z, z_tgt) = fce_ce_stats_reduce_range(logits_in, row_off_el, v_idx, v_t, tgt_t, scalar(cap_sc), idx_of(tb_start), idx_of(tb_end), ct)
+                                        let out_idx = coord(idx_of(add_i(mul_i(row_t, i_const(ns)), sp_t)), [1], 0, 1)
+                                        scatter(m_part, out_idx, reshape(m_run, [1]))
+                                        scatter(l_part, out_idx, reshape(l_run, [1]))
+                                        scatter(sz_part, out_idx, reshape(sum_z, [1]))
+                                        scatter(zt_part, out_idx, reshape(z_tgt, [1]))
+                                      })
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Kernel 2b: `op_fce_ce_stats_red` (Exact 16-split online LSE & loss merge).
+# Grid: gx = C.
+fn emit_fce_ce_stats_red() -> TileProg = {
+  let ns = FCE_V_SPLITS
+  let (prog, _e) = with_arg(kernel_builder("op_fce_ce_stats_red"), "m_part", In(F32, Whole), (_kb1, m_part) =>
+      with_arg(_kb1, "l_part", In(F32, Whole), (_kb2, l_part) =>
+          with_arg(_kb2, "sz_part", In(F32, Whole), (_kb3, sz_part) =>
+              with_arg(_kb3, "zt_part", In(F32, Whole), (_kb4, zt_part) =>
+                  with_arg(_kb4, "targets", In(I32, Whole), (_kb5, targets) =>
+                      with_arg(_kb5, "lse_out", Shared(F32), (_kb6, lse_out) =>
+                          with_arg(_kb6, "loss_out", Shared(F32), (_kb7, loss_out) =>
+                              with_arg(_kb7, "row_off_sc", Scalar(I32), (_kb8, row_off_sc) =>
+                                  with_arg(_kb8, "v_sc", Scalar(I32), (_kb9, v_sc) =>
+                                      with_arg(_kb9, "ignore_sc", Scalar(I32), (_kb10, ignore_sc) =>
+                                          with_arg(_kb10, "inv_n_sc", Scalar(F32), (_kb11, inv_n_sc) =>
+                                              with_arg(_kb11, "eps_sc", Scalar(F32), (_kb12, eps_sc) =>
+                                                  record_entry(_kb12, () => {
+                                                    let row_idx = block_id(0)
+                                                    let row_t = idx_as_tile(row_idx)
+                                                    let global_row = add_i(scalar(row_off_sc), row_t)
+                                                    let base = idx_of(mul_i(row_t, i_const(ns)))
+                                                    let idx = coord(base, [ns], 0, 1)
+                                                    let mv = gather(m_part, idx)
+                                                    let lv = gather(l_part, idx)
+                                                    let szv = gather(sz_part, idx)
+                                                    let ztv = gather(zt_part, idx)
+
+                                                    let m_all = reduce_max(mv, dim = 0)
+                                                    let l2e_b = full([ns], f32(FCE_LOG2_E))
+                                                    let l_all = reduce_sum(lv * exp2((mv - broadcast(m_all, [ns])) * l2e_b, ftz = true), dim = 0)
+                                                    let lse = m_all + log(l_all)
+                                                    let sum_z = reduce_sum(szv, dim = 0)
+                                                    let z_tgt = reduce_sum(ztv, dim = 0)
+
+                                                    let tgt_t = reshape(gather(targets, coord(idx_of(global_row), [1], 0, 1)), [])
+                                                    let is_valid = ne_i(tgt_t, scalar(ignore_sc))
+                                                    let one_s = f_const(F32, f32(1.0))
+                                                    let eps_s = scalar(eps_sc)
+                                                    let inv_v = div(one_s, int_to_float(scalar(v_sc), F32))
+                                                    let loss_raw = (lse - (one_s - eps_s) * z_tgt - eps_s * (sum_z * inv_v)) * scalar(inv_n_sc)
+                                                    let loss_val = select(is_valid, loss_raw, f_const(F32, f32(0.0)))
+
+                                                    scatter(lse_out, coord(row_idx, [1], 0, 1), reshape(lse, [1]))
+                                                    scatter(loss_out, coord(idx_of(global_row), [1], 0, 1), reshape(loss_val, [1]))
+                                                  })
+                                              )
+                                          )
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Kernel 2c: `op_fce_ce_bwd_inplace` (2D Full-Parallel In-Place Overwrite).
+# Reads `logits_io[row, tb]` and overwrites the SAME buffer IN-PLACE with
+# `dL / d_raw_logit[row, tb]` across `ceil_div(V, 1024) * C` parallel CTAs
+# (zero second `[C, V]` buffer, full HBM bandwidth).
+# Grid: gx = ceil_div(V, 1024), gy = C.
+fn emit_fce_ce_bwd_inplace() -> TileProg = {
+  let ct = FCE_CE_TILE
+  let (prog, _e) = with_arg(kernel_builder("op_fce_ce_bwd_inplace"), "logits_io", Shared(F32), (_kb1, logits_io) =>
+      with_arg(_kb1, "lse_in", In(F32, Whole), (_kb2, lse_in) =>
+          with_arg(_kb2, "targets", In(I32, Whole), (_kb3, targets) =>
+              with_arg(_kb3, "row_off_sc", Scalar(I32), (_kb4, row_off_sc) =>
+                  with_arg(_kb4, "v_sc", Scalar(I32), (_kb5, v_sc) =>
+                      with_arg(_kb5, "ignore_sc", Scalar(I32), (_kb6, ignore_sc) =>
+                          with_arg(_kb6, "inv_n_sc", Scalar(F32), (_kb7, inv_n_sc) =>
+                              with_arg(_kb7, "eps_sc", Scalar(F32), (_kb8, eps_sc) =>
+                                  with_arg(_kb8, "cap_sc", Scalar(F32), (_kb9, cap_sc) =>
+                                      record_entry(_kb9, () => {
+                                        let tb = block_id(0)
+                                        let row_idx = block_id(1)
+                                        let row_t = idx_as_tile(row_idx)
+                                        let global_row = add_i(scalar(row_off_sc), row_t)
+                                        let v_t = scalar(v_sc)
+                                        let v_idx = idx_of(v_t)
+                                        let row_off_el = idx_of(mul_i(row_t, v_t))
+                                        let pv_row = partition_view(tensor_view_dyn(logits_io, row_off_el, [Dyn(v_idx)], [Fixed(1)]), [ct], [0], PadZero)
+                                        let tgt_t = reshape(gather(targets, coord(idx_of(global_row), [1], 0, 1)), [])
+                                        let lse = reshape(gather(lse_in, coord(row_idx, [1], 0, 1)), [])
+                                        let is_valid = ne_i(tgt_t, scalar(ignore_sc))
+                                        let gr = fce_ce_bwd_tile(load_view(pv_row, [tb]), tb, v_t, tgt_t, lse, is_valid, scalar(cap_sc), scalar(eps_sc), scalar(inv_n_sc), ct)
+                                        store_view(pv_row, [tb], gr)
+                                      })
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Kernel 3: `op_fce_dgrad`
+# Computes `dH[row_off..row_off+C, 0..D] (BF16) = d_logits[0..C, 0..V] (F32->BF16) @ W[0..V, 0..D] (BF16)`.
+# Grid: gx = D / 128, gy = C / 64.
+fn emit_fce_dgrad() -> TileProg = {
+  let bm = FCE_BM
+  let bn = FCE_BN
+  let bk = FCE_BK
+  let (prog, _e) = with_arg(kernel_builder("op_fce_dgrad"), "dlogits_in", In(F32, Whole), (_kb1, dlogits_in) =>
+      with_arg(_kb1, "w_in", In(BF16, Whole), (_kb2, w_in) =>
+          with_arg(_kb2, "dh_out", Shared(BF16), (_kb3, dh_out) =>
+              with_arg(_kb3, "row_off_sc", Scalar(I32), (_kb4, row_off_sc) =>
+                  with_arg(_kb4, "c_sc", Scalar(I32), (_kb5, c_sc) =>
+                      with_arg(_kb5, "d_sc", Scalar(I32), (_kb6, d_sc) =>
+                          with_arg(_kb6, "v_sc", Scalar(I32), (_kb7, v_sc) =>
+                              record_entry(_kb7, () => {
+                                let z = idx_const(0)
+                                let bd_id = block_id(0)
+                                let bc_id = block_id(1)
+                                let c_idx = idx_of(assume_div_by(scalar(c_sc), bm))
+                                let d_t = assume_div_by(scalar(d_sc), bn)
+                                let d_idx = idx_of(d_t)
+                                let v_idx = idx_of(assume_div_by(scalar(v_sc), bk))
+                                let dh_base = idx_of(assume_div_by(mul_i(scalar(row_off_sc), d_t), bn))
+                                let v_tiles = idx_div(v_idx, idx_const(bk))
+
+                                let pv_dl = partition_view(tensor_view_dyn(dlogits_in, z, [Dyn(c_idx), Dyn(v_idx)], [Dyn(v_idx), Fixed(1)]), [bm, bk], [0, 1], PadZero)
+                                let pv_w = partition_view(tensor_view_dyn(w_in, z, [Dyn(v_idx), Dyn(d_idx)], [Dyn(d_idx), Fixed(1)]), [bk, bn], [0, 1], PadZero)
+                                let pv_dh = partition_view(tensor_view_dyn(dh_out, dh_base, [Dyn(c_idx), Dyn(d_idx)], [Dyn(d_idx), Fixed(1)]), [bm, bn], [0, 1], PadZero)
+
+                                var acc: Tile[F32] = full([bm, bn], f32(0.0))
+                                for vk in d_range(z, v_tiles) {
+                                  let dl = load_view(pv_dl, [bc_id, vk]).to(BF16)
+                                  let tw = load_view(pv_w, [vk, bd_id])
+                                  acc = mma(dl, tw, acc)
+                                }
+                                store_view(pv_dh, [bc_id, bd_id], acc.to(BF16))
+                              })
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Kernel 4: `op_fce_wgrad`
+# Accumulates `dW[0..V, 0..D] (F32) += d_logits[0..C, 0..V]^T (F32->BF16) @ H[row_off..row_off+C, 0..D] (BF16)`.
+# Zero atomics: when `accum_sc == 0` overwrites `dW`; when `accum_sc != 0` adds
+# to existing `dW` after the K-loop (keeps `prev` out of loop register pressure).
+# Grid: gx = D / 128, gy = V / 64.
+fn emit_fce_wgrad() -> TileProg = {
+  let bm = FCE_BM
+  let bn = FCE_BN
+  let bk = FCE_BK
+  let (prog, _e) = with_arg(kernel_builder("op_fce_wgrad"), "dlogits_in", In(F32, Whole), (_kb1, dlogits_in) =>
+      with_arg(_kb1, "h_in", In(BF16, Whole), (_kb2, h_in) =>
+          with_arg(_kb2, "dw_io", Shared(F32), (_kb3, dw_io) =>
+              with_arg(_kb3, "row_off_sc", Scalar(I32), (_kb4, row_off_sc) =>
+                  with_arg(_kb4, "c_sc", Scalar(I32), (_kb5, c_sc) =>
+                      with_arg(_kb5, "d_sc", Scalar(I32), (_kb6, d_sc) =>
+                          with_arg(_kb6, "v_sc", Scalar(I32), (_kb7, v_sc) =>
+                              with_arg(_kb7, "accum_sc", Scalar(I32), (_kb8, accum_sc) =>
+                                  record_entry(_kb8, () => {
+                                    let z = idx_const(0)
+                                    let bd_id = block_id(0)
+                                    let bv_id = block_id(1)
+                                    let c_idx = idx_of(assume_div_by(scalar(c_sc), bk))
+                                    let d_t = assume_div_by(scalar(d_sc), bn)
+                                    let d_idx = idx_of(d_t)
+                                    let v_idx = idx_of(assume_div_by(scalar(v_sc), bm))
+                                    let h_base = idx_of(assume_div_by(mul_i(scalar(row_off_sc), d_t), bn))
+                                    let c_tiles = idx_div(c_idx, idx_const(bk))
+
+                                    let pv_dl = partition_view(tensor_view_dyn(dlogits_in, z, [Dyn(c_idx), Dyn(v_idx)], [Dyn(v_idx), Fixed(1)]), [bk, bm], [0, 1], PadZero)
+                                    let pv_h = partition_view(tensor_view_dyn(h_in, h_base, [Dyn(c_idx), Dyn(d_idx)], [Dyn(d_idx), Fixed(1)]), [bk, bn], [0, 1], PadZero)
+                                    let pv_dw = partition_view(tensor_view_dyn(dw_io, z, [Dyn(v_idx), Dyn(d_idx)], [Dyn(d_idx), Fixed(1)]), [bm, bn], [0, 1], PadZero)
+
+                                    var acc: Tile[F32] = full([bm, bn], f32(0.0))
+                                    for ck in d_range(z, c_tiles) {
+                                      let dl = load_view(pv_dl, [ck, bv_id]).to(BF16)
+                                      let th = load_view(pv_h, [ck, bd_id])
+                                      acc = mma(transpose(dl), th, acc)
+                                    }
+                                    let do_acc = broadcast(ne_i(scalar(accum_sc), i_const(0)), [bm, bn])
+                                    let prev = load_view(pv_dw, [bv_id, bd_id])
+                                    store_view(pv_dw, [bv_id, bd_id], select(do_acc, acc + prev, acc))
+                                  })
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Kernel 5: `op_fce_naive_ce_fwd` (Unfused baseline Pass 1 over full `[M, V]`)
+# Reads full `logits[M, V]` (F32) and writes `lse[M]`, `loss[M]`.
+# Grid: gx = M.
+fn emit_fce_naive_ce_fwd() -> TileProg = {
+  let ct = FCE_CE_TILE
+  let (prog, _e) = with_arg(kernel_builder("op_fce_naive_ce_fwd"), "logits_in", In(F32, Whole), (_kb1, logits_in) =>
+      with_arg(_kb1, "targets", In(I32, Whole), (_kb2, targets) =>
+          with_arg(_kb2, "lse_out", Shared(F32), (_kb3, lse_out) =>
+              with_arg(_kb3, "loss_out", Shared(F32), (_kb4, loss_out) =>
+                  with_arg(_kb4, "v_sc", Scalar(I32), (_kb5, v_sc) =>
+                      with_arg(_kb5, "ignore_sc", Scalar(I32), (_kb6, ignore_sc) =>
+                          with_arg(_kb6, "inv_n_sc", Scalar(F32), (_kb7, inv_n_sc) =>
+                              with_arg(_kb7, "eps_sc", Scalar(F32), (_kb8, eps_sc) =>
+                                  with_arg(_kb8, "cap_sc", Scalar(F32), (_kb9, cap_sc) =>
+                                      record_entry(_kb9, () => {
+                                        let z = idx_const(0)
+                                        let row_idx = block_id(0)
+                                        let row_t = idx_as_tile(row_idx)
+                                        let v_t = scalar(v_sc)
+                                        let v_idx = idx_of(v_t)
+                                        let n_tiles = idx_of(div_i(add_i(v_t, i_const(ct - 1)), i_const(ct)))
+                                        let row_off_el = idx_of(mul_i(row_t, v_t))
+                                        let tgt_t = reshape(gather(targets, coord(row_idx, [1], 0, 1)), [])
+                                        let is_valid = ne_i(tgt_t, scalar(ignore_sc))
+                                        let (m_run, l_run, sum_z, z_tgt) = fce_ce_stats_reduce_range(logits_in, row_off_el, v_idx, v_t, tgt_t, scalar(cap_sc), z, n_tiles, ct)
+
+                                        let lse = m_run + log(l_run)
+                                        let zero_s = f_const(F32, f32(0.0))
+                                        let one_s = f_const(F32, f32(1.0))
+                                        let eps_s = scalar(eps_sc)
+                                        let inv_n = scalar(inv_n_sc)
+                                        let inv_v = div(one_s, int_to_float(v_t, F32))
+                                        let loss_val = select(is_valid, (lse - (one_s - eps_s) * z_tgt - eps_s * (sum_z * inv_v)) * inv_n, zero_s)
+                                        scatter(lse_out, coord(row_idx, [1], 0, 1), reshape(lse, [1]))
+                                        scatter(loss_out, coord(row_idx, [1], 0, 1), reshape(loss_val, [1]))
+                                      })
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Kernel 6: `op_fce_naive_ce_bwd` (Unfused baseline Pass 2 over full `[M, V]`)
+# Reads full `logits[M, V]` (F32) and `lse[M]` and writes a SEPARATE full
+# `d_logits[M, V]` (F32) buffer.
+# Grid: gx = ceil_div(V, 1024), gy = M.
+fn emit_fce_naive_ce_bwd() -> TileProg = {
+  let ct = FCE_CE_TILE
+  let (prog, _e) = with_arg(kernel_builder("op_fce_naive_ce_bwd"), "logits_in", In(F32, Whole), (_kb1, logits_in) =>
+      with_arg(_kb1, "lse_in", In(F32, Whole), (_kb2, lse_in) =>
+          with_arg(_kb2, "targets", In(I32, Whole), (_kb3, targets) =>
+              with_arg(_kb3, "dlogits_out", Shared(F32), (_kb4, dlogits_out) =>
+                  with_arg(_kb4, "v_sc", Scalar(I32), (_kb5, v_sc) =>
+                      with_arg(_kb5, "ignore_sc", Scalar(I32), (_kb6, ignore_sc) =>
+                          with_arg(_kb6, "inv_n_sc", Scalar(F32), (_kb7, inv_n_sc) =>
+                              with_arg(_kb7, "eps_sc", Scalar(F32), (_kb8, eps_sc) =>
+                                  with_arg(_kb8, "cap_sc", Scalar(F32), (_kb9, cap_sc) =>
+                                      record_entry(_kb9, () => {
+                                        let tb = block_id(0)
+                                        let row_idx = block_id(1)
+                                        let row_t = idx_as_tile(row_idx)
+                                        let v_t = scalar(v_sc)
+                                        let v_idx = idx_of(v_t)
+                                        let row_off_el = idx_of(mul_i(row_t, v_t))
+                                        let pv_in = partition_view(tensor_view_dyn(logits_in, row_off_el, [Dyn(v_idx)], [Fixed(1)]), [ct], [0], PadZero)
+                                        let pv_out = partition_view(tensor_view_dyn(dlogits_out, row_off_el, [Dyn(v_idx)], [Fixed(1)]), [ct], [0], PadZero)
+
+                                        let tgt_t = reshape(gather(targets, coord(row_idx, [1], 0, 1)), [])
+                                        let lse = reshape(gather(lse_in, coord(row_idx, [1], 0, 1)), [])
+                                        let is_valid = ne_i(tgt_t, scalar(ignore_sc))
+                                        let gr = fce_ce_bwd_tile(load_view(pv_in, [tb]), tb, v_t, tgt_t, lse, is_valid, scalar(cap_sc), scalar(eps_sc), scalar(inv_n_sc), ct)
+                                        store_view(pv_out, [tb], gr)
+                                      })
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Kernel 7: `op_fused_rmsnorm_bwd_prep`
+# Single-pass per-row statistics `inv_rms[M]` and `dot[M]` (`mean(dy * gamma * x)`)
+# requiring only `8 * M` bytes of scratch for arbitrary hidden dimension `D % 128 == 0`.
+# Grid: gx = M.
+fn emit_fused_rmsnorm_bwd_prep() -> TileProg = {
+  let dt = FCE_NORM_DTILE
+  let (prog, _e) = with_arg(kernel_builder("op_fused_rmsnorm_bwd_prep"), "x_in", In(BF16, Whole), (_kb1, x_in) =>
+      with_arg(_kb1, "gamma_in", In(BF16, Whole), (_kb2, gamma_in) =>
+          with_arg(_kb2, "dy_in", In(BF16, Whole), (_kb3, dy_in) =>
+              with_arg(_kb3, "inv_rms_out", Shared(F32), (_kb4, inv_rms_out) =>
+                  with_arg(_kb4, "dot_out", Shared(F32), (_kb5, dot_out) =>
+                      with_arg(_kb5, "d_sc", Scalar(I32), (_kb6, d_sc) =>
+                          with_arg(_kb6, "eps_sc", Scalar(F32), (_kb7, eps_sc) =>
+                              record_entry(_kb7, () => {
+                                let z = idx_const(0)
+                                let row_idx = block_id(0)
+                                let row_t = idx_as_tile(row_idx)
+                                let d_t = assume_div_by(scalar(d_sc), dt)
+                                let d_idx = idx_of(d_t)
+                                let n_dt = idx_div(d_idx, idx_const(dt))
+                                let row_off = idx_of(mul_i(row_t, d_t))
+
+                                let pv_x = partition_view(tensor_view_dyn(x_in, row_off, [Dyn(d_idx)], [Fixed(1)]), [dt], [0], PadZero)
+                                let pv_g = partition_view(tensor_view_dyn(gamma_in, z, [Dyn(d_idx)], [Fixed(1)]), [dt], [0], PadZero)
+                                let pv_dy = partition_view(tensor_view_dyn(dy_in, row_off, [Dyn(d_idx)], [Fixed(1)]), [dt], [0], PadZero)
+
+                                var sq: Tile[F32] = f_const(F32, f32(0.0))
+                                var dot_s: Tile[F32] = f_const(F32, f32(0.0))
+                                for db in d_range(z, n_dt) {
+                                  let xv = load_view(pv_x, [db]).to(F32)
+                                  let gv = load_view(pv_g, [db]).to(F32)
+                                  let dyv = load_view(pv_dy, [db]).to(F32)
+                                  sq = sq + reduce_sum(xv * xv, dim = 0)
+                                  dot_s = dot_s + reduce_sum(dyv * gv * xv, dim = 0)
+                                }
+                                let inv_d = div(f_const(F32, f32(1.0)), int_to_float(d_t, F32))
+                                let inv_rms = rsqrt(sq * inv_d + scalar(eps_sc))
+                                scatter(inv_rms_out, coord(row_idx, [1], 0, 1), reshape(inv_rms, [1]))
+                                scatter(dot_out, coord(row_idx, [1], 0, 1), reshape(dot_s * inv_d, [1]))
+                              })
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Kernel 8: `op_fused_rmsnorm_bwd`
+# Fused in-place RMSNorm backward: overwrites `dy_io[M, D]` IN-PLACE with `dX[M, D]`
+# (zero extra `[M, D]` gradient buffer) while simultaneously accumulating partial
+# `dgamma_part[ceil_div(M, 64), D]` in registers with zero atomics.
+# Grid: gx = D / 128, gy = ceil_div(M, 64).
+fn emit_fused_rmsnorm_bwd() -> TileProg = {
+  let dt = FCE_NORM_DTILE
+  let rb = FCE_NORM_ROW_BLK
+  let (prog, _e) = with_arg(kernel_builder("op_fused_rmsnorm_bwd"), "x_in", In(BF16, Whole), (_kb1, x_in) =>
+      with_arg(_kb1, "gamma_in", In(BF16, Whole), (_kb2, gamma_in) =>
+          with_arg(_kb2, "dy_io", Shared(BF16), (_kb3, dy_io) =>
+              with_arg(_kb3, "inv_rms_in", In(F32, Whole), (_kb4, inv_rms_in) =>
+                  with_arg(_kb4, "dot_in", In(F32, Whole), (_kb5, dot_in) =>
+                      with_arg(_kb5, "dg_part_out", Shared(F32), (_kb6, dg_part_out) =>
+                          with_arg(_kb6, "m_sc", Scalar(I32), (_kb7, m_sc) =>
+                              with_arg(_kb7, "d_sc", Scalar(I32), (_kb8, d_sc) =>
+                                  record_entry(_kb8, () => {
+                                    let z = idx_const(0)
+                                    let db_idx = block_id(0)
+                                    let rblk_idx = block_id(1)
+                                    let m_t = scalar(m_sc)
+                                    let m_idx = idx_of(m_t)
+                                    let d_t = assume_div_by(scalar(d_sc), dt)
+                                    let d_idx = idx_of(d_t)
+
+                                    let pv_x = partition_view(tensor_view_dyn(x_in, z, [Dyn(m_idx), Dyn(d_idx)], [Dyn(d_idx), Fixed(1)]), [1, dt], [0, 1], PadZero)
+                                    let pv_dy = partition_view(tensor_view_dyn(dy_io, z, [Dyn(m_idx), Dyn(d_idx)], [Dyn(d_idx), Fixed(1)]), [1, dt], [0, 1], PadZero)
+                                    let pv_g = partition_view(tensor_view_dyn(gamma_in, z, [Dyn(d_idx)], [Fixed(1)]), [dt], [0], PadZero)
+                                    let gv = load_view(pv_g, [db_idx]).to(F32)
+
+                                    let r_start = mul_i(idx_as_tile(rblk_idx), i_const(rb))
+                                    let r_end = min_i(add_i(r_start, i_const(rb)), m_t)
+                                    var dg_acc: Tile[F32] = full([dt], f32(0.0))
+
+                                    for r in d_range(idx_of(r_start), idx_of(r_end)) {
+                                      let ir = reshape(gather(inv_rms_in, coord(r, [1], 0, 1)), [])
+                                      let dt_s = reshape(gather(dot_in, coord(r, [1], 0, 1)), [])
+                                      let xv = reshape(load_view(pv_x, [r, db_idx]).to(F32), [dt])
+                                      let dyv = reshape(load_view(pv_dy, [r, db_idx]).to(F32), [dt])
+                                      let ir_b = broadcast(ir, [dt])
+                                      dg_acc = dg_acc + dyv * xv * ir_b
+                                      let sc_h = broadcast(dt_s * ir * ir * ir, [dt])
+                                      let dxv = dyv * gv * ir_b - xv * sc_h
+                                      store_view(pv_dy, [r, db_idx], reshape(dxv.to(BF16), [1, dt]))
+                                    }
+
+                                    let n_rblks = idx_of(div_i(add_i(m_t, i_const(rb - 1)), i_const(rb)))
+                                    let pv_dgp = partition_view(tensor_view_dyn(dg_part_out, z, [Dyn(n_rblks), Dyn(d_idx)], [Dyn(d_idx), Fixed(1)]), [1, dt], [0, 1], PadZero)
+                                    store_view(pv_dgp, [rblk_idx, db_idx], reshape(dg_acc, [1, dt]))
+                                  })
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Kernel 9: `op_fused_rmsnorm_bwd_dg_red`
+# Zero-atomic reduction of partial `dgamma_part[n_rblks, D] -> dgamma[D]` (F32).
+# Grid: gx = D / 128.
+fn emit_fused_rmsnorm_bwd_dg_red() -> TileProg = {
+  let dt = FCE_NORM_DTILE
+  let (prog, _e) = with_arg(kernel_builder("op_fused_rmsnorm_bwd_dg_red"), "dg_part_in", In(F32, Whole), (_kb1, dg_part_in) =>
+      with_arg(_kb1, "dg_out", Shared(F32), (_kb2, dg_out) =>
+          with_arg(_kb2, "n_rblks_sc", Scalar(I32), (_kb3, n_rblks_sc) =>
+              with_arg(_kb3, "d_sc", Scalar(I32), (_kb4, d_sc) =>
+                  record_entry(_kb4, () => {
+                    let z = idx_const(0)
+                    let db_idx = block_id(0)
+                    let nr_idx = idx_of(scalar(n_rblks_sc))
+                    let d_idx = idx_of(assume_div_by(scalar(d_sc), dt))
+                    let pv_in = partition_view(tensor_view_dyn(dg_part_in, z, [Dyn(nr_idx), Dyn(d_idx)], [Dyn(d_idx), Fixed(1)]), [1, dt], [0, 1], PadZero)
+                    let pv_out = partition_view(tensor_view_dyn(dg_out, z, [Dyn(d_idx)], [Fixed(1)]), [dt], [0], PadZero)
+                    var acc: Tile[F32] = full([dt], f32(0.0))
+                    for rb in d_range(z, nr_idx) {
+                      acc = acc + reshape(load_view(pv_in, [rb, db_idx]), [dt])
+                    }
+                    store_view(pv_out, [db_idx], acc)
+                  })
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Kernel 10: `op_fused_swiglu_bwd`
+# Fused in-place SwiGLU backward: overwrites `gate_io[M, FF]` with `d_gate` and
+# `up_io[M, FF]` with `d_up` using zero additional gradient activation buffers.
+# Grid: gx = ceil_div(FF, 128), gy = M.
+fn emit_fused_swiglu_bwd() -> TileProg = {
+  let st = FCE_SWIGLU_TILE
+  let (prog, _e) = with_arg(kernel_builder("op_fused_swiglu_bwd"), "gate_io", Shared(BF16), (_kb1, gate_io) =>
+      with_arg(_kb1, "up_io", Shared(BF16), (_kb2, up_io) =>
+          with_arg(_kb2, "dy_in", In(BF16, Whole), (_kb3, dy_in) =>
+              with_arg(_kb3, "m_sc", Scalar(I32), (_kb4, m_sc) =>
+                  with_arg(_kb4, "ff_sc", Scalar(I32), (_kb5, ff_sc) =>
+                      record_entry(_kb5, () => {
+                        let z = idx_const(0)
+                        let col_blk = block_id(0)
+                        let row = block_id(1)
+                        let m_idx = idx_of(scalar(m_sc))
+                        let ff_idx = idx_of(assume_div_by(scalar(ff_sc), st))
+
+                        let pv_g = partition_view(tensor_view_dyn(gate_io, z, [Dyn(m_idx), Dyn(ff_idx)], [Dyn(ff_idx), Fixed(1)]), [1, st], [0, 1], PadZero)
+                        let pv_u = partition_view(tensor_view_dyn(up_io, z, [Dyn(m_idx), Dyn(ff_idx)], [Dyn(ff_idx), Fixed(1)]), [1, st], [0, 1], PadZero)
+                        let pv_dy = partition_view(tensor_view_dyn(dy_in, z, [Dyn(m_idx), Dyn(ff_idx)], [Dyn(ff_idx), Fixed(1)]), [1, st], [0, 1], PadZero)
+
+                        let g = load_view(pv_g, [row, col_blk]).to(F32)
+                        let u = load_view(pv_u, [row, col_blk]).to(F32)
+                        let dout = load_view(pv_dy, [row, col_blk]).to(F32)
+
+                        let one = f_const(F32, f32(1.0))
+                        let sig = div(one, one + exp(f_const(F32, f32(0.0)) - g))
+                        let du = (dout * (g * sig)).to(BF16)
+                        let dg = (dout * u * sig * (one + g * (one - sig))).to(BF16)
+                        store_view(pv_g, [row, col_blk], dg)
+                        store_view(pv_u, [row, col_blk], du)
+                      })
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Kernel 11: `op_fused_rope_bwd`
+# Fused in-place inverse RoPE backward for both `dq_io[M, HQ, HD]` and
+# `dk_io[M, HKV, HD]` simultaneously (`lo' = lo*c + hi*s`, `hi' = hi*c - lo*s`).
+# Loops `half / 32` tiles so one cubin handles `HD = 64`, `128`, and `256`.
+# Grid: gx = M, gy = HQ + HKV.
+fn emit_fused_rope_bwd() -> TileProg = {
+  let rt = FCE_ROPE_TILE
+  let (prog, _e) = with_arg(kernel_builder("op_fused_rope_bwd"), "dq_io", Shared(BF16), (_kb1, dq_io) =>
+      with_arg(_kb1, "dk_io", Shared(BF16), (_kb2, dk_io) =>
+          with_arg(_kb2, "cos_in", In(F32, Whole), (_kb3, cos_in) =>
+              with_arg(_kb3, "sin_in", In(F32, Whole), (_kb4, sin_in) =>
+                  with_arg(_kb4, "hq_sc", Scalar(I32), (_kb5, hq_sc) =>
+                      with_arg(_kb5, "hkv_sc", Scalar(I32), (_kb6, hkv_sc) =>
+                          with_arg(_kb6, "hd_sc", Scalar(I32), (_kb7, hd_sc) =>
+                              record_entry(_kb7, () => {
+                                let z = idx_const(0)
+                                let tok_t = idx_as_tile(block_id(0))
+                                let h_t = idx_as_tile(block_id(1))
+                                let hq_t = scalar(hq_sc)
+                                let hkv_t = scalar(hkv_sc)
+                                let hd_t = scalar(hd_sc)
+                                let half_t = div_i(hd_t, i_const(2))
+                                let n_rt = idx_of(div_i(half_t, i_const(rt)))
+                                let is_q = lt_i(h_t, hq_t)
+                                let k_h = sub_i(h_t, hq_t)
+                                let q_base = mul_i(add_i(mul_i(tok_t, hq_t), select(is_q, h_t, i_const(0))), hd_t)
+                                let k_base = mul_i(add_i(mul_i(tok_t, hkv_t), select(is_q, i_const(0), k_h)), hd_t)
+                                let cs_base = mul_i(tok_t, half_t)
+
+                                for tb in d_range(z, n_rt) {
+                                  let off_lo = coord(tile_at(tb, rt), [rt], 0, 1)
+                                  let off_hi = add_i(off_lo, broadcast(half_t, [rt]))
+                                  let cs_idx = add_i(broadcast(cs_base, [rt]), off_lo)
+                                  let c_v = gather(cos_in, cs_idx)
+                                  let s_v = gather(sin_in, cs_idx)
+                                  let q_lo_idx = add_i(broadcast(q_base, [rt]), off_lo)
+                                  let q_hi_idx = add_i(broadcast(q_base, [rt]), off_hi)
+                                  let k_lo_idx = add_i(broadcast(k_base, [rt]), off_lo)
+                                  let k_hi_idx = add_i(broadcast(k_base, [rt]), off_hi)
+
+                                  let mask_q = broadcast(is_q, [rt])
+                                  let mask_k = broadcast(ne_i(select(is_q, i_const(0), i_const(1)), i_const(0)), [rt])
+                                  let lo_v = select(mask_q, gather(dq_io, q_lo_idx, mask = Some(mask_q)).to(F32), gather(dk_io, k_lo_idx, mask = Some(mask_k)).to(F32))
+                                  let hi_v = select(mask_q, gather(dq_io, q_hi_idx, mask = Some(mask_q)).to(F32), gather(dk_io, k_hi_idx, mask = Some(mask_k)).to(F32))
+                                  let out_lo = (lo_v * c_v + hi_v * s_v).to(BF16)
+                                  let out_hi = (hi_v * c_v - lo_v * s_v).to(BF16)
+                                  scatter(dq_io, q_lo_idx, out_lo, mask = Some(mask_q))
+                                  scatter(dq_io, q_hi_idx, out_hi, mask = Some(mask_q))
+                                  scatter(dk_io, k_lo_idx, out_lo, mask = Some(mask_k))
+                                  scatter(dk_io, k_hi_idx, out_hi, mask = Some(mask_k))
+                                }
+                              })
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Kernel 12: `op_fce_sgd_step`
+# In-place weight update `w_bf16 = (w_bf16 - lr * dw_f32).to(BF16)` for 10-step
+# real-weight optimization parity in Part B.
+# Grid: gx = ceil_div(n_elems, 256).
+fn emit_fce_sgd_step() -> TileProg = {
+  let st = FCE_SGD_TILE
+  let (prog, _e) = with_arg(kernel_builder("op_fce_sgd_step"), "w_io", Shared(BF16), (_kb1, w_io) =>
+      with_arg(_kb1, "dw_in", In(F32, Whole), (_kb2, dw_in) =>
+          with_arg(_kb2, "n_sc", Scalar(I32), (_kb3, n_sc) =>
+              with_arg(_kb3, "lr_sc", Scalar(F32), (_kb4, lr_sc) =>
+                  record_entry(_kb4, () => {
+                    let b = block_id(0)
+                    let idx = coord(tile_at(b, st), [st], 0, 1)
+                    let ok = lt_i(idx, broadcast(scalar(n_sc), [st]))
+                    let wv = gather(w_io, idx, mask = Some(ok)).to(F32)
+                    let dwv = gather(dw_in, idx, mask = Some(ok))
+                    let nw = (wv - broadcast(scalar(lr_sc), [st]) * dwv).to(BF16)
+                    scatter(w_io, idx, nw, mask = Some(ok))
+                  })
+              )
+          )
+      )
+  )
+  prog
+}
+
+## Build the complete 14-kernel Route B Liger-style chunked linear cross-entropy
+## and fused RMSNorm/SwiGLU/RoPE backward catalog.
+pub fn build_fused_ce_catalog() -> List[OpSpec] = [
+  OpSpec { name = "op_fce_linear_fwd", prog = emit_fce_linear_fwd() },
+  OpSpec { name = "op_fce_ce_stats_part", prog = emit_fce_ce_stats_part() },
+  OpSpec { name = "op_fce_ce_stats_red", prog = emit_fce_ce_stats_red() },
+  OpSpec { name = "op_fce_ce_bwd_inplace", prog = emit_fce_ce_bwd_inplace() },
+  OpSpec { name = "op_fce_dgrad", prog = emit_fce_dgrad() },
+  OpSpec { name = "op_fce_wgrad", prog = emit_fce_wgrad() },
+  OpSpec { name = "op_fce_naive_ce_fwd", prog = emit_fce_naive_ce_fwd() },
+  OpSpec { name = "op_fce_naive_ce_bwd", prog = emit_fce_naive_ce_bwd() },
+  OpSpec { name = "op_fused_rmsnorm_bwd_prep", prog = emit_fused_rmsnorm_bwd_prep() },
+  OpSpec { name = "op_fused_rmsnorm_bwd", prog = emit_fused_rmsnorm_bwd() },
+  OpSpec { name = "op_fused_rmsnorm_bwd_dg_red", prog = emit_fused_rmsnorm_bwd_dg_red() },
+  OpSpec { name = "op_fused_swiglu_bwd", prog = emit_fused_swiglu_bwd() },
+  OpSpec { name = "op_fused_rope_bwd", prog = emit_fused_rope_bwd() },
+  OpSpec { name = "op_fce_sgd_step", prog = emit_fce_sgd_step() },
+]
+
+# ---- Section 2: Deterministic Helpers, Launchers, and CPU FP64 Reference ----
+
+fn fce_launch(name: String, gx: Int, args: List[LaunchArg], gy: Int = 1) -> Result[Unit, ForeignError] !Gpu =
+  gpu.launch(name, gx, args, gy = gy)
+
+fn fce_det_bf16(n: Int, seed: Int, scale: Float) -> Bytes = {
+  var b = bytes.buf()
+  var st = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+  var i = 0
+  while i < n {
+    st = (st * 1103515245 + 12345) & 0x7FFFFFFF
+    let f = (to_float(st % 20001) - 10000.0) / 10000.0 * scale
+    let f32b = bytes.pack_floats([f], 4)
+    b = bytes.put(b, bytes.at(f32b, 2))
+    b = bytes.put(b, bytes.at(f32b, 3))
+    i = i + 1
+  }
+  bytes.freeze(b)
+}
+
+fn fce_upload_tiled_bf16(buf: DeviceBuffer[BF16], n_elems: Int, slab: Bytes) -> Result[Unit, ForeignError] !io = {
+  let slab_elems = len(slab) / 2
+  var done = 0
+  while done < n_elems {
+    let take = if n_elems - done > slab_elems { slab_elems } else { n_elems - done }
+    let chunk = if take == slab_elems { slab } else { bytes.slice(slab, 0, take * 2) }
+    gpu.copy_bytes_from_host(buf, done * 2, chunk)?
+    done = done + take
+  }
+  Ok(())
+}
+
+fn fce_unpack_bf16(raw: Bytes) -> List[Float] = {
+  let n = len(raw) / 2
+  var out: List[Float] = []
+  var i = 0
+  while i < n {
+    out = out ++ [unpack_bf16_scalar(bytes.slice(raw, i * 2, i * 2 + 2))]
+    i = i + 1
+  }
+  out
+}
+
+fn fce_unpack_f32(raw: Bytes) -> List[Float] =
+  bytes.unpack_floats(raw, 4)
+
+fn fce_pack_i32(xs: List[Int]) -> Bytes = {
+  var b = bytes.buf()
+  for v in xs {
+    b = bytes.put(b, v & 0xFF)
+    b = bytes.put(b, (v >> 8) & 0xFF)
+    b = bytes.put(b, (v >> 16) & 0xFF)
+    b = bytes.put(b, (v >> 24) & 0xFF)
+  }
+  bytes.freeze(b)
+}
+
+fn fce_cos_and_max(a: List[Float], b: List[Float]) -> (Float, Float, Bool) = {
+  let n = len(a)
+  var dot = 0.0
+  var na = 0.0
+  var nb = 0.0
+  var mx = 0.0
+  var fin = true
+  var i = 0
+  while i < n {
+    let x = a[i]
+    let y = b[i]
+    if x != x || y != y || math.abs(x) > 1.0e20 || math.abs(y) > 1.0e20 {
+      fin = false
+    }
+    dot = dot + x * y
+    na = na + x * x
+    nb = nb + y * y
+    let df = math.abs(x - y)
+    if df > mx { mx = df }
+    i = i + 1
+  }
+  let den = math.sqrt(na) * math.sqrt(nb)
+  let cos = if den > 0.0 { dot / den } else { 0.0 }
+  (cos, mx, fin)
+}
+
+fn fce_tanh_f64(x: Float) -> Float = {
+  let ax = math.abs(x)
+  let e = math.exp(0.0 - 2.0 * ax)
+  let th = (1.0 - e) / (1.0 + e)
+  if x >= 0.0 { th } else { 0.0 - th }
+}
+
+# Pure-Dawn CPU FP64 reference for Linear + Cross-Entropy with `ignore_index`,
+# `label_smoothing`, and optional `logit_softcap`.
+fn fce_cpu_fp64_linear_ce(
+  h: List[Float],
+  w: List[Float],
+  targets: List[Int],
+  m: Int,
+  d: Int,
+  v: Int,
+  ignore_index: Int,
+  eps: Float,
+  softcap: Float
+) -> (Float, List[Float], List[Float]) = {
+  var n_valid = 0
+  var t = 0
+  while t < m {
+    if targets[t] != ignore_index { n_valid = n_valid + 1 }
+    t = t + 1
+  }
+  let inv_n = if n_valid > 0 { 1.0 / to_float(n_valid) } else { 0.0 }
+  var gr_mat: List[Float] = []
+  var total_loss = 0.0
+  t = 0
+  while t < m {
+    let tgt = targets[t]
+    if tgt == ignore_index {
+      var j = 0
+      while j < v {
+        gr_mat = gr_mat ++ [0.0]
+        j = j + 1
+      }
+    } else {
+      var zv: List[Float] = []
+      var thv: List[Float] = []
+      var mx = -1.0e30
+      var sum_z = 0.0
+      var j = 0
+      while j < v {
+        var r = 0.0
+        var k = 0
+        while k < d {
+          r = r + h[t * d + k] * w[j * d + k]
+          k = k + 1
+        }
+        let th = if softcap > 0.0 { fce_tanh_f64(r / softcap) } else { 0.0 }
+        let z = if softcap > 0.0 { softcap * th } else { r }
+        if z > mx { mx = z }
+        sum_z = sum_z + z
+        zv = zv ++ [z]
+        thv = thv ++ [th]
+        j = j + 1
+      }
+      var l_sum = 0.0
+      j = 0
+      while j < v {
+        l_sum = l_sum + math.exp(zv[j] - mx)
+        j = j + 1
+      }
+      let lse = mx + math.log(l_sum)
+      let row_loss = (lse - (1.0 - eps) * zv[tgt] - eps * (sum_z / to_float(v))) * inv_n
+      total_loss = total_loss + row_loss
+      j = 0
+      while j < v {
+        let p = math.exp(zv[j] - lse)
+        let q = eps / to_float(v) + (if j == tgt { 1.0 - eps } else { 0.0 })
+        let dz_dr = if softcap > 0.0 { 1.0 - thv[j] * thv[j] } else { 1.0 }
+        gr_mat = gr_mat ++ [(p - q) * inv_n * dz_dr]
+        j = j + 1
+      }
+    }
+    t = t + 1
+  }
+
+  var dh: List[Float] = []
+  t = 0
+  while t < m {
+    var k = 0
+    while k < d {
+      var acc = 0.0
+      var j = 0
+      while j < v {
+        acc = acc + gr_mat[t * v + j] * w[j * d + k]
+        j = j + 1
+      }
+      dh = dh ++ [acc]
+      k = k + 1
+    }
+    t = t + 1
+  }
+
+  var dw: List[Float] = []
+  var j = 0
+  while j < v {
+    var k = 0
+    while k < d {
+      var acc = 0.0
+      t = 0
+      while t < m {
+        acc = acc + gr_mat[t * v + j] * h[t * d + k]
+        t = t + 1
+      }
+      dw = dw ++ [acc]
+      k = k + 1
+    }
+    j = j + 1
+  }
+  (total_loss, dh, dw)
+}
+
+fn fce_cpu_fp64_rmsnorm_bwd(
+  x: List[Float],
+  gamma: List[Float],
+  dy: List[Float],
+  m: Int,
+  d: Int,
+  eps: Float
+) -> (List[Float], List[Float]) = {
+  let inv_d = 1.0 / to_float(d)
+  var ir_list: List[Float] = []
+  var dx: List[Float] = []
+  var r = 0
+  while r < m {
+    var sq = 0.0
+    var dot = 0.0
+    var j = 0
+    while j < d {
+      let xv = x[r * d + j]
+      let gv = gamma[j]
+      let dyv = dy[r * d + j]
+      sq = sq + xv * xv
+      dot = dot + dyv * gv * xv
+      j = j + 1
+    }
+    let ir = 1.0 / math.sqrt(sq * inv_d + eps)
+    ir_list = ir_list ++ [ir]
+    let sc = (dot * inv_d) * ir * ir * ir
+    j = 0
+    while j < d {
+      let xv = x[r * d + j]
+      let gv = gamma[j]
+      let dyv = dy[r * d + j]
+      dx = dx ++ [dyv * gv * ir - xv * sc]
+      j = j + 1
+    }
+    r = r + 1
+  }
+  var dg: List[Float] = []
+  var j = 0
+  while j < d {
+    var acc = 0.0
+    r = 0
+    while r < m {
+      acc = acc + dy[r * d + j] * x[r * d + j] * ir_list[r]
+      r = r + 1
+    }
+    dg = dg ++ [acc]
+    j = j + 1
+  }
+  (dx, dg)
+}
+
+fn fce_cpu_fp64_swiglu_bwd(
+  gate: List[Float],
+  up: List[Float],
+  dy: List[Float]
+) -> (List[Float], List[Float]) = {
+  var dg: List[Float] = []
+  var du: List[Float] = []
+  var i = 0
+  while i < len(gate) {
+    let g = gate[i]
+    let u = up[i]
+    let d_y = dy[i]
+    let sig = 1.0 / (1.0 + math.exp(0.0 - g))
+    du = du ++ [d_y * g * sig]
+    dg = dg ++ [d_y * u * sig * (1.0 + g * (1.0 - sig))]
+    i = i + 1
+  }
+  (dg, du)
+}
+
+fn fce_cpu_fp64_rope_bwd(
+  dq: List[Float],
+  dk: List[Float],
+  cos_t: List[Float],
+  sin_t: List[Float],
+  m: Int,
+  hq: Int,
+  hkv: Int,
+  hd: Int
+) -> (List[Float], List[Float]) = {
+  let half = hd / 2
+  var oq: List[Float] = []
+  var ok: List[Float] = []
+  var t = 0
+  while t < m {
+    var h = 0
+    while h < hq {
+      let base = (t * hq + h) * hd
+      var i = 0
+      while i < half {
+        let c = cos_t[t * half + i]
+        let s = sin_t[t * half + i]
+        oq = oq ++ [dq[base + i] * c + dq[base + half + i] * s]
+        i = i + 1
+      }
+      i = 0
+      while i < half {
+        let c = cos_t[t * half + i]
+        let s = sin_t[t * half + i]
+        oq = oq ++ [dq[base + half + i] * c - dq[base + i] * s]
+        i = i + 1
+      }
+      h = h + 1
+    }
+    h = 0
+    while h < hkv {
+      let base = (t * hkv + h) * hd
+      var i = 0
+      while i < half {
+        let c = cos_t[t * half + i]
+        let s = sin_t[t * half + i]
+        ok = ok ++ [dk[base + i] * c + dk[base + half + i] * s]
+        i = i + 1
+      }
+      i = 0
+      while i < half {
+        let c = cos_t[t * half + i]
+        let s = sin_t[t * half + i]
+        ok = ok ++ [dk[base + half + i] * c - dk[base + i] * s]
+        i = i + 1
+      }
+      h = h + 1
+    }
+    t = t + 1
+  }
+  (oq, ok)
+}
+
+# Launch Liger-style chunked fused Linear + CE forward + backward (zero `[M, V]` buffer)
+# with 2D Split-V Pass 1 (`16 * C` CTAs) and 2D full-parallel in-place Pass 2.
+fn fce_run_chunked_gpu(
+  h_buf: DeviceBuffer[BF16],
+  w_buf: DeviceBuffer[BF16],
+  tgt_buf: DeviceBuffer[I32],
+  logits_c: DeviceBuffer[F32],
+  m_part: DeviceBuffer[F32],
+  l_part: DeviceBuffer[F32],
+  sz_part: DeviceBuffer[F32],
+  zt_part: DeviceBuffer[F32],
+  lse_c: DeviceBuffer[F32],
+  loss_buf: DeviceBuffer[F32],
+  dh_buf: DeviceBuffer[BF16],
+  dw_buf: DeviceBuffer[F32],
+  m: Int,
+  d: Int,
+  v: Int,
+  chunk_size: Int,
+  ignore_index: Int,
+  inv_n_valid: Float,
+  eps: Float,
+  softcap: Float
+) -> Result[Unit, ForeignError] !Gpu = {
+  let num_chunks = m / chunk_size
+  var c = 0
+  while c < num_chunks {
+    let row_off = c * chunk_size
+    fce_launch("op_fce_linear_fwd", v / FCE_BN, [buf_arg(h_buf), buf_arg(w_buf), buf_arg(logits_c), i32_arg(row_off), i32_arg(chunk_size), i32_arg(d), i32_arg(v)], gy = chunk_size / FCE_BM)?
+    fce_launch("op_fce_ce_stats_part", FCE_V_SPLITS, [buf_arg(logits_c), buf_arg(tgt_buf), buf_arg(m_part), buf_arg(l_part), buf_arg(sz_part), buf_arg(zt_part), i32_arg(row_off), i32_arg(v), f32_arg(softcap)], gy = chunk_size)?
+    fce_launch("op_fce_ce_stats_red", chunk_size, [buf_arg(m_part), buf_arg(l_part), buf_arg(sz_part), buf_arg(zt_part), buf_arg(tgt_buf), buf_arg(lse_c), buf_arg(loss_buf), i32_arg(row_off), i32_arg(v), i32_arg(ignore_index), f32_arg(inv_n_valid), f32_arg(eps)])?
+    fce_launch("op_fce_ce_bwd_inplace", ceil_div(v, FCE_CE_TILE), [buf_arg(logits_c), buf_arg(lse_c), buf_arg(tgt_buf), i32_arg(row_off), i32_arg(v), i32_arg(ignore_index), f32_arg(inv_n_valid), f32_arg(eps), f32_arg(softcap)], gy = chunk_size)?
+    fce_launch("op_fce_dgrad", d / FCE_BN, [buf_arg(logits_c), buf_arg(w_buf), buf_arg(dh_buf), i32_arg(row_off), i32_arg(chunk_size), i32_arg(d), i32_arg(v)], gy = chunk_size / FCE_BM)?
+    fce_launch("op_fce_wgrad", d / FCE_BN, [buf_arg(logits_c), buf_arg(h_buf), buf_arg(dw_buf), i32_arg(row_off), i32_arg(chunk_size), i32_arg(d), i32_arg(v), i32_arg(if c == 0 { 0 } else { 1 })], gy = v / FCE_BM)?
+    c = c + 1
+  }
+  Ok(())
+}
+
+# Launch unfused full-materialization `[M, V]` Linear + CE baseline.
+fn fce_run_naive_gpu(
+  h_buf: DeviceBuffer[BF16],
+  w_buf: DeviceBuffer[BF16],
+  tgt_buf: DeviceBuffer[I32],
+  logits_full: DeviceBuffer[F32],
+  dlogits_full: DeviceBuffer[F32],
+  lse_buf: DeviceBuffer[F32],
+  loss_buf: DeviceBuffer[F32],
+  dh_buf: DeviceBuffer[BF16],
+  dw_buf: DeviceBuffer[F32],
+  m: Int,
+  d: Int,
+  v: Int,
+  ignore_index: Int,
+  inv_n_valid: Float,
+  eps: Float,
+  softcap: Float
+) -> Result[Unit, ForeignError] !Gpu = {
+  fce_launch("op_fce_linear_fwd", v / FCE_BN, [buf_arg(h_buf), buf_arg(w_buf), buf_arg(logits_full), i32_arg(0), i32_arg(m), i32_arg(d), i32_arg(v)], gy = m / FCE_BM)?
+  fce_launch("op_fce_naive_ce_fwd", m, [buf_arg(logits_full), buf_arg(tgt_buf), buf_arg(lse_buf), buf_arg(loss_buf), i32_arg(v), i32_arg(ignore_index), f32_arg(inv_n_valid), f32_arg(eps), f32_arg(softcap)])?
+  fce_launch("op_fce_naive_ce_bwd", ceil_div(v, FCE_CE_TILE), [buf_arg(logits_full), buf_arg(lse_buf), buf_arg(tgt_buf), buf_arg(dlogits_full), i32_arg(v), i32_arg(ignore_index), f32_arg(inv_n_valid), f32_arg(eps), f32_arg(softcap)], gy = m)?
+  fce_launch("op_fce_dgrad", d / FCE_BN, [buf_arg(dlogits_full), buf_arg(w_buf), buf_arg(dh_buf), i32_arg(0), i32_arg(m), i32_arg(d), i32_arg(v)], gy = m / FCE_BM)?
+  fce_launch("op_fce_wgrad", d / FCE_BN, [buf_arg(dlogits_full), buf_arg(h_buf), buf_arg(dw_buf), i32_arg(0), i32_arg(m), i32_arg(d), i32_arg(v), i32_arg(0)], gy = v / FCE_BM)?
+  Ok(())
+}
+
+fn fce_sum_loss_buf(loss_buf: DeviceBuffer[F32], m: Int) -> Result[Float, ForeignError] !io = {
+  let raw = gpu.copy_bytes_to_host(loss_buf, 0, m * 4)?
+  let xs = fce_unpack_f32(raw)
+  var s = 0.0
+  for x in xs { s = s + x }
+  Ok(s)
+}
+
+# ---- Section 3: Part A (Strict FP64 + Naive Parity for CE & Fused Backwards) ----
+
+fn fce_part_a_swiglu_and_rope(stream: GpuStream) -> Result[((Float, Float, Bool), (Float, Float, Bool), (Float, Float, Bool), (Float, Float, Bool)), ForeignError] !Gpu !io = {
+  let sm = 128
+  let sff = 512
+  let sg_raw = fce_det_bf16(sm * sff, 59, 1.5)
+  let su_raw = fce_det_bf16(sm * sff, 61, 1.0)
+  let sdy_raw = fce_det_bf16(sm * sff, 67, 0.5)
+  let sg_io = gpu.alloc(BF16, sm * sff)?
+  let su_io = gpu.alloc(BF16, sm * sff)?
+  let sdy_buf = gpu.alloc(BF16, sm * sff)?
+  gpu.copy_bytes_from_host(sg_io, 0, sg_raw)?
+  gpu.copy_bytes_from_host(su_io, 0, su_raw)?
+  gpu.copy_bytes_from_host(sdy_buf, 0, sdy_raw)?
+
+  let ra3: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () =>
+      fce_launch("op_fused_swiglu_bwd", sff / FCE_SWIGLU_TILE, [buf_arg(sg_io), buf_arg(su_io), buf_arg(sdy_buf), i32_arg(sm), i32_arg(sff)], gy = sm)
+  )
+  let _ = ra3??
+  gpu.stream_sync(stream)?
+
+  let sg_gpu = fce_unpack_bf16(gpu.copy_bytes_to_host(sg_io, 0, sm * sff * 2)?)
+  let su_gpu = fce_unpack_bf16(gpu.copy_bytes_to_host(su_io, 0, sm * sff * 2)?)
+  let (sg_cpu, su_cpu) = fce_cpu_fp64_swiglu_bwd(fce_unpack_bf16(sg_raw), fce_unpack_bf16(su_raw), fce_unpack_bf16(sdy_raw))
+  let (sw_dg_cos, sw_dg_max, sw_dg_fin) = fce_cos_and_max(sg_gpu, sg_cpu)
+  let (sw_du_cos, sw_du_max, sw_du_fin) = fce_cos_and_max(su_gpu, su_cpu)
+  gpu.free(sg_io)?
+  gpu.free(su_io)?
+  gpu.free(sdy_buf)?
+
+  let pm = 64
+  let phq = 14
+  let phkv = 2
+  let phd = 128
+  let phalf = phd / 2
+  let pdq_raw = fce_det_bf16(pm * phq * phd, 71, 0.8)
+  let pdk_raw = fce_det_bf16(pm * phkv * phd, 73, 0.8)
+  var cos_l: List[Float] = []
+  var sin_l: List[Float] = []
+  var pt = 0
+  while pt < pm {
+    var pi = 0
+    while pi < phalf {
+      let ang = to_float(pt) / math.pow(1000000.0, to_float(2 * pi) / to_float(phd))
+      cos_l = cos_l ++ [math.cos(ang)]
+      sin_l = sin_l ++ [math.sin(ang)]
+      pi = pi + 1
+    }
+    pt = pt + 1
+  }
+  let pdq_io = gpu.alloc(BF16, pm * phq * phd)?
+  let pdk_io = gpu.alloc(BF16, pm * phkv * phd)?
+  let pcos_buf = gpu.alloc(F32, pm * phalf)?
+  let psin_buf = gpu.alloc(F32, pm * phalf)?
+  gpu.copy_bytes_from_host(pdq_io, 0, pdq_raw)?
+  gpu.copy_bytes_from_host(pdk_io, 0, pdk_raw)?
+  gpu.copy_bytes_from_host(pcos_buf, 0, bytes.pack_floats(cos_l, 4))?
+  gpu.copy_bytes_from_host(psin_buf, 0, bytes.pack_floats(sin_l, 4))?
+
+  let ra4: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () =>
+      fce_launch("op_fused_rope_bwd", pm, [buf_arg(pdq_io), buf_arg(pdk_io), buf_arg(pcos_buf), buf_arg(psin_buf), i32_arg(phq), i32_arg(phkv), i32_arg(phd)], gy = phq + phkv)
+  )
+  let _ = ra4??
+  gpu.stream_sync(stream)?
+
+  let pdq_gpu = fce_unpack_bf16(gpu.copy_bytes_to_host(pdq_io, 0, pm * phq * phd * 2)?)
+  let pdk_gpu = fce_unpack_bf16(gpu.copy_bytes_to_host(pdk_io, 0, pm * phkv * phd * 2)?)
+  let (pdq_cpu, pdk_cpu) = fce_cpu_fp64_rope_bwd(fce_unpack_bf16(pdq_raw), fce_unpack_bf16(pdk_raw), cos_l, sin_l, pm, phq, phkv, phd)
+  let (rp_dq_cos, rp_dq_max, rp_dq_fin) = fce_cos_and_max(pdq_gpu, pdq_cpu)
+  let (rp_dk_cos, rp_dk_max, rp_dk_fin) = fce_cos_and_max(pdk_gpu, pdk_cpu)
+  gpu.free(pdq_io)?
+  gpu.free(pdk_io)?
+  gpu.free(pcos_buf)?
+  gpu.free(psin_buf)?
+
+  Ok(((sw_dg_cos, sw_dg_max, sw_dg_fin), (sw_du_cos, sw_du_max, sw_du_fin), (rp_dq_cos, rp_dq_max, rp_dq_fin), (rp_dk_cos, rp_dk_max, rp_dk_fin)))
+}
+
+fn fce_part_a_parity(stream: GpuStream) -> Result[(Json, Bool), ForeignError] !Gpu !io = {
+  let m = 128
+  let chunk = 64
+  let d = 256
+  let v = 1024
+  let ignore_idx = -100
+  let eps = 0.1
+  let softcap = 30.0
+
+  let h_raw = fce_det_bf16(m * d, 17, 0.5)
+  let w_raw = fce_det_bf16(v * d, 31, 0.3)
+  var tgts: List[Int] = []
+  var n_valid = 0
+  var t = 0
+  while t < m {
+    let tv = if t % 8 == 3 { ignore_idx } else { (t * 73 + 19) % v }
+    if tv != ignore_idx { n_valid = n_valid + 1 }
+    tgts = tgts ++ [tv]
+    t = t + 1
+  }
+  let inv_n = 1.0 / to_float(n_valid)
+
+  let h_buf = gpu.alloc(BF16, m * d)?
+  let w_buf = gpu.alloc(BF16, v * d)?
+  let tgt_buf = gpu.alloc(I32, m)?
+  let logits_c = gpu.alloc(F32, chunk * v)?
+  let mp_a = gpu.alloc(F32, chunk * FCE_V_SPLITS)?
+  let lp_a = gpu.alloc(F32, chunk * FCE_V_SPLITS)?
+  let szp_a = gpu.alloc(F32, chunk * FCE_V_SPLITS)?
+  let ztp_a = gpu.alloc(F32, chunk * FCE_V_SPLITS)?
+  let lsec_a = gpu.alloc(F32, chunk)?
+  let loss_f = gpu.alloc(F32, m)?
+  let dh_f = gpu.alloc(BF16, m * d)?
+  let dw_f = gpu.alloc(F32, v * d)?
+
+  let logits_n = gpu.alloc(F32, m * v)?
+  let dlogits_n = gpu.alloc(F32, m * v)?
+  let lse_n = gpu.alloc(F32, m)?
+  let loss_n = gpu.alloc(F32, m)?
+  let dh_n = gpu.alloc(BF16, m * d)?
+  let dw_n = gpu.alloc(F32, v * d)?
+
+  gpu.copy_bytes_from_host(h_buf, 0, h_raw)?
+  gpu.copy_bytes_from_host(w_buf, 0, w_raw)?
+  gpu.copy_bytes_from_host(tgt_buf, 0, fce_pack_i32(tgts))?
+
+  let ra1: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => {
+    fce_run_chunked_gpu(h_buf, w_buf, tgt_buf, logits_c, mp_a, lp_a, szp_a, ztp_a, lsec_a, loss_f, dh_f, dw_f, m, d, v, chunk, ignore_idx, inv_n, eps, softcap)?
+    fce_run_naive_gpu(h_buf, w_buf, tgt_buf, logits_n, dlogits_n, lse_n, loss_n, dh_n, dw_n, m, d, v, ignore_idx, inv_n, eps, softcap)?
+    Ok(())
+  })
+  let _ = ra1??
+  gpu.stream_sync(stream)?
+
+  let loss_fused = fce_sum_loss_buf(loss_f, m)?
+  let loss_naive = fce_sum_loss_buf(loss_n, m)?
+  let dh_fused_l = fce_unpack_bf16(gpu.copy_bytes_to_host(dh_f, 0, m * d * 2)?)
+  let dh_naive_l = fce_unpack_bf16(gpu.copy_bytes_to_host(dh_n, 0, m * d * 2)?)
+  let dw_fused_l = fce_unpack_f32(gpu.copy_bytes_to_host(dw_f, 0, v * d * 4)?)
+  let dw_naive_l = fce_unpack_f32(gpu.copy_bytes_to_host(dw_n, 0, v * d * 4)?)
+
+  let (loss_cpu, dh_cpu, dw_cpu) = fce_cpu_fp64_linear_ce(fce_unpack_bf16(h_raw), fce_unpack_bf16(w_raw), tgts, m, d, v, ignore_idx, eps, softcap)
+  let loss_rel_cpu = math.abs(loss_fused - loss_cpu) / math.abs(loss_cpu)
+  let loss_rel_naive = math.abs(loss_fused - loss_naive) / math.abs(loss_naive)
+  let (dh_cos_cpu, dh_max_cpu, dh_fin) = fce_cos_and_max(dh_fused_l, dh_cpu)
+  let (dw_cos_cpu, dw_max_cpu, dw_fin) = fce_cos_and_max(dw_fused_l, dw_cpu)
+  let (dh_cos_naive, dh_max_naive, _) = fce_cos_and_max(dh_fused_l, dh_naive_l)
+  let (dw_cos_naive, dw_max_naive, _) = fce_cos_and_max(dw_fused_l, dw_naive_l)
+
+  gpu.free(h_buf)?
+  gpu.free(w_buf)?
+  gpu.free(tgt_buf)?
+  gpu.free(logits_c)?
+  gpu.free(mp_a)?
+  gpu.free(lp_a)?
+  gpu.free(szp_a)?
+  gpu.free(ztp_a)?
+  gpu.free(lsec_a)?
+  gpu.free(loss_f)?
+  gpu.free(dh_f)?
+  gpu.free(dw_f)?
+  gpu.free(logits_n)?
+  gpu.free(dlogits_n)?
+  gpu.free(lse_n)?
+  gpu.free(loss_n)?
+  gpu.free(dh_n)?
+  gpu.free(dw_n)?
+
+  let rm = 192
+  let rd = 896
+  let reps = 1.0e-6
+  let n_rblks = ceil_div(rm, FCE_NORM_ROW_BLK)
+  let rx_raw = fce_det_bf16(rm * rd, 41, 0.7)
+  let rg_raw = fce_det_bf16(rd, 43, 1.0)
+  let rdy_raw = fce_det_bf16(rm * rd, 47, 0.5)
+  let rx_buf = gpu.alloc(BF16, rm * rd)?
+  let rg_buf = gpu.alloc(BF16, rd)?
+  let rdy_io = gpu.alloc(BF16, rm * rd)?
+  let r_ir = gpu.alloc(F32, rm)?
+  let r_dot = gpu.alloc(F32, rm)?
+  let r_dgp = gpu.alloc(F32, n_rblks * rd)?
+  let r_dg = gpu.alloc(F32, rd)?
+  gpu.copy_bytes_from_host(rx_buf, 0, rx_raw)?
+  gpu.copy_bytes_from_host(rg_buf, 0, rg_raw)?
+  gpu.copy_bytes_from_host(rdy_io, 0, rdy_raw)?
+
+  let ra2: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => {
+    fce_launch("op_fused_rmsnorm_bwd_prep", rm, [buf_arg(rx_buf), buf_arg(rg_buf), buf_arg(rdy_io), buf_arg(r_ir), buf_arg(r_dot), i32_arg(rd), f32_arg(reps)])?
+    fce_launch("op_fused_rmsnorm_bwd", rd / FCE_NORM_DTILE, [buf_arg(rx_buf), buf_arg(rg_buf), buf_arg(rdy_io), buf_arg(r_ir), buf_arg(r_dot), buf_arg(r_dgp), i32_arg(rm), i32_arg(rd)], gy = n_rblks)?
+    fce_launch("op_fused_rmsnorm_bwd_dg_red", rd / FCE_NORM_DTILE, [buf_arg(r_dgp), buf_arg(r_dg), i32_arg(n_rblks), i32_arg(rd)])?
+    Ok(())
+  })
+  let _ = ra2??
+  gpu.stream_sync(stream)?
+
+  let r_dx_gpu = fce_unpack_bf16(gpu.copy_bytes_to_host(rdy_io, 0, rm * rd * 2)?)
+  let r_dg_gpu = fce_unpack_f32(gpu.copy_bytes_to_host(r_dg, 0, rd * 4)?)
+  let (r_dx_cpu, r_dg_cpu) = fce_cpu_fp64_rmsnorm_bwd(fce_unpack_bf16(rx_raw), fce_unpack_bf16(rg_raw), fce_unpack_bf16(rdy_raw), rm, rd, reps)
+  let (rms_dx_cos, rms_dx_max, rms_dx_fin) = fce_cos_and_max(r_dx_gpu, r_dx_cpu)
+  let (rms_dg_cos, rms_dg_max, rms_dg_fin) = fce_cos_and_max(r_dg_gpu, r_dg_cpu)
+  gpu.free(rx_buf)?
+  gpu.free(rg_buf)?
+  gpu.free(rdy_io)?
+  gpu.free(r_ir)?
+  gpu.free(r_dot)?
+  gpu.free(r_dgp)?
+  gpu.free(r_dg)?
+
+  let ((sw_dg_cos, sw_dg_max, sw_dg_fin), (sw_du_cos, sw_du_max, sw_du_fin), (rp_dq_cos, rp_dq_max, rp_dq_fin), (rp_dk_cos, rp_dk_max, rp_dk_fin)) = fce_part_a_swiglu_and_rope(stream)?
+
+  let ok = dh_fin && dw_fin && rms_dx_fin && rms_dg_fin && sw_dg_fin && sw_du_fin && rp_dq_fin && rp_dk_fin
+    && loss_rel_cpu < 1.0e-4 && loss_rel_naive < 1.0e-5
+    && dh_cos_cpu >= 0.99999 && dw_cos_cpu >= 0.99999
+    && dh_cos_naive >= 0.99999 && dw_cos_naive >= 0.99999
+    && rms_dx_cos >= 0.99999 && rms_dg_cos >= 0.99999
+    && sw_dg_cos >= 0.99999 && sw_du_cos >= 0.99999
+    && rp_dq_cos >= 0.99999 && rp_dk_cos >= 0.99999
+
+  var j: Map[String, Json] = map.empty()
+  j = map.insert(j, "pass", JBool(ok))
+  j = map.insert(j, "ce_m", JInt(m))
+  j = map.insert(j, "ce_chunk", JInt(chunk))
+  j = map.insert(j, "ce_d", JInt(d))
+  j = map.insert(j, "ce_v", JInt(v))
+  j = map.insert(j, "ce_n_valid", JInt(n_valid))
+  j = map.insert(j, "ce_label_smoothing", JNum(eps))
+  j = map.insert(j, "ce_softcap", JNum(softcap))
+  j = map.insert(j, "loss_fused", JNum(loss_fused))
+  j = map.insert(j, "loss_naive", JNum(loss_naive))
+  j = map.insert(j, "loss_cpu_fp64", JNum(loss_cpu))
+  j = map.insert(j, "loss_rel_err_vs_cpu", JNum(loss_rel_cpu))
+  j = map.insert(j, "loss_rel_err_vs_naive", JNum(loss_rel_naive))
+  j = map.insert(j, "dh_cos_vs_cpu", JNum(dh_cos_cpu))
+  j = map.insert(j, "dh_max_abs_vs_cpu", JNum(dh_max_cpu))
+  j = map.insert(j, "dw_cos_vs_cpu", JNum(dw_cos_cpu))
+  j = map.insert(j, "dw_max_abs_vs_cpu", JNum(dw_max_cpu))
+  j = map.insert(j, "dh_cos_vs_naive", JNum(dh_cos_naive))
+  j = map.insert(j, "dh_max_abs_vs_naive", JNum(dh_max_naive))
+  j = map.insert(j, "dw_cos_vs_naive", JNum(dw_cos_naive))
+  j = map.insert(j, "dw_max_abs_vs_naive", JNum(dw_max_naive))
+  j = map.insert(j, "rmsnorm_dx_cos", JNum(rms_dx_cos))
+  j = map.insert(j, "rmsnorm_dx_max_abs", JNum(rms_dx_max))
+  j = map.insert(j, "rmsnorm_dg_cos", JNum(rms_dg_cos))
+  j = map.insert(j, "rmsnorm_dg_max_abs", JNum(rms_dg_max))
+  j = map.insert(j, "swiglu_dg_cos", JNum(sw_dg_cos))
+  j = map.insert(j, "swiglu_dg_max_abs", JNum(sw_dg_max))
+  j = map.insert(j, "swiglu_du_cos", JNum(sw_du_cos))
+  j = map.insert(j, "swiglu_du_max_abs", JNum(sw_du_max))
+  j = map.insert(j, "rope_dq_cos", JNum(rp_dq_cos))
+  j = map.insert(j, "rope_dq_max_abs", JNum(rp_dq_max))
+  j = map.insert(j, "rope_dk_cos", JNum(rp_dk_cos))
+  j = map.insert(j, "rope_dk_max_abs", JNum(rp_dk_max))
+  Ok((JObj(j), ok))
+}
+
+# ---- Section 4: Part B (Real Qwen2.5-0.5B-Instruct V=151,936 10-Step Parity) ----
+
+fn fce_part_b_real_qwen25(stream: GpuStream, model_dir: String) -> Result[(Json, Bool), ForeignError] !Gpu !io = {
+  let d = 896
+  let v = 151936
+  let m = 2048
+  let chunk = 512
+  let steps = 10
+  let lr = 0.05
+  let ignore_idx = -100
+  let eps = 0.0
+  let softcap = 0.0
+
+  let src = match io.with_fs_real(() => open_weight_source(model_dir)) {
+    Ok(s) -> s
+    Err(e) -> return Err(ForeignError { kind = "fce.weights", message = e, cause = None })
+  }
+  let w_name = match weight_tensor_info(src, "lm_head.weight") {
+    Some(_) -> "lm_head.weight"
+    None -> "model.embed_tokens.weight"
+  }
+  let (w_fused, w_bytes) = upload_full_bf16(src, w_name)?
+  let (w_naive, _) = upload_full_bf16(src, w_name)?
+  let (gamma_buf, _) = upload_full_bf16(src, "model.norm.weight")?
+
+  let h_buf = gpu.alloc(BF16, m * d)?
+  let tgt_buf = gpu.alloc(I32, m)?
+  let dh_f = gpu.alloc(BF16, m * d)?
+  let dw_f = gpu.alloc(F32, v * d)?
+  let logits_c = gpu.alloc(F32, chunk * v)?
+  let mp_b = gpu.alloc(F32, chunk * FCE_V_SPLITS)?
+  let lp_b = gpu.alloc(F32, chunk * FCE_V_SPLITS)?
+  let szp_b = gpu.alloc(F32, chunk * FCE_V_SPLITS)?
+  let ztp_b = gpu.alloc(F32, chunk * FCE_V_SPLITS)?
+  let lsec_b = gpu.alloc(F32, chunk)?
+  let loss_f = gpu.alloc(F32, m)?
+
+  let dh_n = gpu.alloc(BF16, m * d)?
+  let dw_n = gpu.alloc(F32, v * d)?
+  let logits_n = gpu.alloc(F32, m * v)?
+  let dlogits_n = gpu.alloc(F32, m * v)?
+  let lse_n = gpu.alloc(F32, m)?
+  let loss_n = gpu.alloc(F32, m)?
+
+  # Also allocate RMSNorm backward scratch for real `model.norm.weight`
+  let n_rblks = ceil_div(m, FCE_NORM_ROW_BLK)
+  let r_ir = gpu.alloc(F32, m)?
+  let r_dot = gpu.alloc(F32, m)?
+  let r_dgp = gpu.alloc(F32, n_rblks * d)?
+  let r_dg_f = gpu.alloc(F32, d)?
+  let r_dg_n = gpu.alloc(F32, d)?
+
+  let h_slab = fce_det_bf16(64 * d, 101, 0.35)
+  fce_upload_tiled_bf16(h_buf, m * d, h_slab)?
+
+  var tgts: List[Int] = []
+  var n_valid = 0
+  var t = 0
+  while t < m {
+    let tv = if t % 16 == 0 { ignore_idx } else { (t * 131 + 42) % v }
+    if tv != ignore_idx { n_valid = n_valid + 1 }
+    tgts = tgts ++ [tv]
+    t = t + 1
+  }
+  let inv_n = 1.0 / to_float(n_valid)
+  gpu.copy_bytes_from_host(tgt_buf, 0, fce_pack_i32(tgts))?
+
+  # Warmup 1 step on temporary state before timing 10-step runs
+  let ev0 = gpu.event_create()?
+  let ev1 = gpu.event_create()?
+
+  # Run 10 real optimization steps with Fused Chunked CE + Fused In-Place RMSNorm Bwd
+  var fused_losses: List[Float] = []
+  var fused_ms_total = 0.0
+  var st = 0
+  while st < steps {
+    let rf: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => {
+      gpu.event_record_on(ev0, stream)?
+      fce_run_chunked_gpu(h_buf, w_fused, tgt_buf, logits_c, mp_b, lp_b, szp_b, ztp_b, lsec_b, loss_f, dh_f, dw_f, m, d, v, chunk, ignore_idx, inv_n, eps, softcap)?
+      fce_launch("op_fused_rmsnorm_bwd_prep", m, [buf_arg(h_buf), buf_arg(gamma_buf), buf_arg(dh_f), buf_arg(r_ir), buf_arg(r_dot), i32_arg(d), f32_arg(1.0e-6)])?
+      fce_launch("op_fused_rmsnorm_bwd", d / FCE_NORM_DTILE, [buf_arg(h_buf), buf_arg(gamma_buf), buf_arg(dh_f), buf_arg(r_ir), buf_arg(r_dot), buf_arg(r_dgp), i32_arg(m), i32_arg(d)], gy = n_rblks)?
+      fce_launch("op_fused_rmsnorm_bwd_dg_red", d / FCE_NORM_DTILE, [buf_arg(r_dgp), buf_arg(r_dg_f), i32_arg(n_rblks), i32_arg(d)])?
+      fce_launch("op_fce_sgd_step", ceil_div(v * d, FCE_SGD_TILE), [buf_arg(w_fused), buf_arg(dw_f), i32_arg(v * d), f32_arg(lr)])?
+      gpu.event_record_on(ev1, stream)?
+      Ok(())
+    })
+    let _ = rf??
+    gpu.stream_sync(stream)?
+    let step_ms = gpu.event_elapsed_ms(ev0, ev1)?
+    fused_ms_total = fused_ms_total + step_ms
+    fused_losses = fused_losses ++ [fce_sum_loss_buf(loss_f, m)?]
+    st = st + 1
+  }
+
+  # Run identical 10 steps with Unfused Naive `[M, V]` CE + RMSNorm Bwd
+  var naive_losses: List[Float] = []
+  var naive_ms_total = 0.0
+  st = 0
+  while st < steps {
+    let rn: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => {
+      gpu.event_record_on(ev0, stream)?
+      fce_run_naive_gpu(h_buf, w_naive, tgt_buf, logits_n, dlogits_n, lse_n, loss_n, dh_n, dw_n, m, d, v, ignore_idx, inv_n, eps, softcap)?
+      fce_launch("op_fused_rmsnorm_bwd_prep", m, [buf_arg(h_buf), buf_arg(gamma_buf), buf_arg(dh_n), buf_arg(r_ir), buf_arg(r_dot), i32_arg(d), f32_arg(1.0e-6)])?
+      fce_launch("op_fused_rmsnorm_bwd", d / FCE_NORM_DTILE, [buf_arg(h_buf), buf_arg(gamma_buf), buf_arg(dh_n), buf_arg(r_ir), buf_arg(r_dot), buf_arg(r_dgp), i32_arg(m), i32_arg(d)], gy = n_rblks)?
+      fce_launch("op_fused_rmsnorm_bwd_dg_red", d / FCE_NORM_DTILE, [buf_arg(r_dgp), buf_arg(r_dg_n), i32_arg(n_rblks), i32_arg(d)])?
+      fce_launch("op_fce_sgd_step", ceil_div(v * d, FCE_SGD_TILE), [buf_arg(w_naive), buf_arg(dw_n), i32_arg(v * d), f32_arg(lr)])?
+      gpu.event_record_on(ev1, stream)?
+      Ok(())
+    })
+    let _ = rn??
+    gpu.stream_sync(stream)?
+    let step_ms = gpu.event_elapsed_ms(ev0, ev1)?
+    naive_ms_total = naive_ms_total + step_ms
+    naive_losses = naive_losses ++ [fce_sum_loss_buf(loss_n, m)?]
+    st = st + 1
+  }
+
+  # Compare final step loss trajectory, `dh` (post RMSNorm bwd), `dgamma`, and `dw` slice
+  var max_loss_rel = 0.0
+  var mono_ok = true
+  st = 0
+  while st < steps {
+    let lf = fused_losses[st]
+    let ln = naive_losses[st]
+    let rel = math.abs(lf - ln) / math.abs(ln)
+    if rel > max_loss_rel { max_loss_rel = rel }
+    if st > 0 && lf >= fused_losses[st - 1] { mono_ok = false }
+    st = st + 1
+  }
+
+  let dh_f_sample = fce_unpack_bf16(gpu.copy_bytes_to_host(dh_f, 0, 64 * d * 2)?)
+  let dh_n_sample = fce_unpack_bf16(gpu.copy_bytes_to_host(dh_n, 0, 64 * d * 2)?)
+  let dg_f_l = fce_unpack_f32(gpu.copy_bytes_to_host(r_dg_f, 0, d * 4)?)
+  let dg_n_l = fce_unpack_f32(gpu.copy_bytes_to_host(r_dg_n, 0, d * 4)?)
+  let dw_f_sample = fce_unpack_f32(gpu.copy_bytes_to_host(dw_f, 0, 256 * d * 4)?)
+  let dw_n_sample = fce_unpack_f32(gpu.copy_bytes_to_host(dw_n, 0, 256 * d * 4)?)
+
+  let (dh10_cos, dh10_max, dh10_fin) = fce_cos_and_max(dh_f_sample, dh_n_sample)
+  let (dg10_cos, dg10_max, dg10_fin) = fce_cos_and_max(dg_f_l, dg_n_l)
+  let (dw10_cos, dw10_max, dw10_fin) = fce_cos_and_max(dw_f_sample, dw_n_sample)
+
+  gpu.event_destroy(ev0)?
+  gpu.event_destroy(ev1)?
+  gpu.free(w_fused)?
+  gpu.free(w_naive)?
+  gpu.free(gamma_buf)?
+  gpu.free(h_buf)?
+  gpu.free(tgt_buf)?
+  gpu.free(dh_f)?
+  gpu.free(dw_f)?
+  gpu.free(logits_c)?
+  gpu.free(mp_b)?
+  gpu.free(lp_b)?
+  gpu.free(szp_b)?
+  gpu.free(ztp_b)?
+  gpu.free(lsec_b)?
+  gpu.free(loss_f)?
+  gpu.free(dh_n)?
+  gpu.free(dw_n)?
+  gpu.free(logits_n)?
+  gpu.free(dlogits_n)?
+  gpu.free(lse_n)?
+  gpu.free(loss_n)?
+  gpu.free(r_ir)?
+  gpu.free(r_dot)?
+  gpu.free(r_dgp)?
+  gpu.free(r_dg_f)?
+  gpu.free(r_dg_n)?
+
+  let naive_ws_mib = to_float(m * v * 4 * 2 + m * 12) / 1048576.0
+  let fused_ws_mib = to_float(chunk * v * 4 + m * 4 + chunk * (4 * FCE_V_SPLITS + 1) * 4) / 1048576.0
+  let ok = dh10_fin && dg10_fin && dw10_fin && mono_ok && max_loss_rel < 1.0e-5 && dh10_cos >= 0.99999 && dg10_cos >= 0.99999 && dw10_cos >= 0.99999
+
+  var j: Map[String, Json] = map.empty()
+  j = map.insert(j, "pass", JBool(ok))
+  j = map.insert(j, "weight_tensor", JStr(w_name))
+  j = map.insert(j, "weight_bytes", JInt(w_bytes))
+  j = map.insert(j, "vocab_size", JInt(v))
+  j = map.insert(j, "hidden_dim", JInt(d))
+  j = map.insert(j, "num_tokens", JInt(m))
+  j = map.insert(j, "chunk_size", JInt(chunk))
+  j = map.insert(j, "steps", JInt(steps))
+  j = map.insert(j, "monotonic_loss_decrease", JBool(mono_ok))
+  j = map.insert(j, "step0_loss_fused", JNum(fused_losses[0]))
+  j = map.insert(j, "step9_loss_fused", JNum(fused_losses[steps - 1]))
+  j = map.insert(j, "step0_loss_naive", JNum(naive_losses[0]))
+  j = map.insert(j, "step9_loss_naive", JNum(naive_losses[steps - 1]))
+  j = map.insert(j, "max_step_loss_rel_diff", JNum(max_loss_rel))
+  j = map.insert(j, "step10_dh_cos", JNum(dh10_cos))
+  j = map.insert(j, "step10_dh_max_abs", JNum(dh10_max))
+  j = map.insert(j, "step10_dgamma_cos", JNum(dg10_cos))
+  j = map.insert(j, "step10_dgamma_max_abs", JNum(dg10_max))
+  j = map.insert(j, "step10_dw_cos", JNum(dw10_cos))
+  j = map.insert(j, "step10_dw_max_abs", JNum(dw10_max))
+  j = map.insert(j, "naive_workspace_mib", JNum(naive_ws_mib))
+  j = map.insert(j, "fused_workspace_mib", JNum(fused_ws_mib))
+  j = map.insert(j, "workspace_saving_ratio", JNum(naive_ws_mib / fused_ws_mib))
+  j = map.insert(j, "naive_avg_step_ms", JNum(naive_ms_total / to_float(steps)))
+  j = map.insert(j, "fused_avg_step_ms", JNum(fused_ms_total / to_float(steps)))
+  j = map.insert(j, "speedup_vs_naive", JNum(naive_ms_total / fused_ms_total))
+  Ok((JObj(j), ok))
+}
+
+# ---- Section 5: Part C (128K / 152K / 262K Large-Vocab Memory & Speed Sweep) ----
+
+fn fce_bench_one_config(
+  stream: GpuStream,
+  label: String,
+  v: Int,
+  d: Int,
+  m: Int,
+  chunk_size: Int,
+  softcap: Float
+) -> Result[Json, ForeignError] !Gpu !io = {
+  let ignore_idx = -100
+  let eps = 0.0
+  let inv_n = 1.0 / to_float(m)
+  let warmup = 2
+  let iters = 6
+
+  let h_buf = gpu.alloc(BF16, m * d)?
+  let w_buf = gpu.alloc(BF16, v * d)?
+  let tgt_buf = gpu.alloc(I32, m)?
+  let dh_buf = gpu.alloc(BF16, m * d)?
+  let dw_buf = gpu.alloc(F32, v * d)?
+  let loss_buf = gpu.alloc(F32, m)?
+
+  let slab = fce_det_bf16(64 * d, 211, 0.25)
+  fce_upload_tiled_bf16(h_buf, m * d, slab)?
+  fce_upload_tiled_bf16(w_buf, v * d, slab)?
+  var tgts: List[Int] = []
+  var i = 0
+  while i < m {
+    tgts = tgts ++ [(i * 97 + 13) % v]
+    i = i + 1
+  }
+  gpu.copy_bytes_from_host(tgt_buf, 0, fce_pack_i32(tgts))?
+
+  let ev0 = gpu.event_create()?
+  let ev1 = gpu.event_create()?
+
+  # 1. Measure Fused Chunked CE (only `[chunk_size, V]` F32 buffer + 130 KB Split-V scratch!)
+  let logits_c = gpu.alloc(F32, chunk_size * v)?
+  let mp_c = gpu.alloc(F32, chunk_size * FCE_V_SPLITS)?
+  let lp_c = gpu.alloc(F32, chunk_size * FCE_V_SPLITS)?
+  let szp_c = gpu.alloc(F32, chunk_size * FCE_V_SPLITS)?
+  let ztp_c = gpu.alloc(F32, chunk_size * FCE_V_SPLITS)?
+  let lsec_c = gpu.alloc(F32, chunk_size)?
+  let rw1: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => {
+    var k = 0
+    while k < warmup {
+      fce_run_chunked_gpu(h_buf, w_buf, tgt_buf, logits_c, mp_c, lp_c, szp_c, ztp_c, lsec_c, loss_buf, dh_buf, dw_buf, m, d, v, chunk_size, ignore_idx, inv_n, eps, softcap)?
+      k = k + 1
+    }
+    Ok(())
+  })
+  let _ = rw1??
+  gpu.stream_sync(stream)?
+  let rt1: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => {
+    gpu.event_record_on(ev0, stream)?
+    var k = 0
+    while k < iters {
+      fce_run_chunked_gpu(h_buf, w_buf, tgt_buf, logits_c, mp_c, lp_c, szp_c, ztp_c, lsec_c, loss_buf, dh_buf, dw_buf, m, d, v, chunk_size, ignore_idx, inv_n, eps, softcap)?
+      k = k + 1
+    }
+    gpu.event_record_on(ev1, stream)?
+    Ok(())
+  })
+  let _ = rt1??
+  gpu.stream_sync(stream)?
+  let fused_ms = gpu.event_elapsed_ms(ev0, ev1)? / to_float(iters)
+  let fused_loss = fce_sum_loss_buf(loss_buf, m)?
+  gpu.free(logits_c)?
+  gpu.free(mp_c)?
+  gpu.free(lp_c)?
+  gpu.free(szp_c)?
+  gpu.free(ztp_c)?
+  gpu.free(lsec_c)?
+
+  # 2. Measure Unfused Naive `[M, V]` CE (`logits[M, V]` + `d_logits[M, V]`)
+  let logits_n = gpu.alloc(F32, m * v)?
+  let dlogits_n = gpu.alloc(F32, m * v)?
+  let lse_n = gpu.alloc(F32, m)?
+  let rw2: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => {
+    var k = 0
+    while k < warmup {
+      fce_run_naive_gpu(h_buf, w_buf, tgt_buf, logits_n, dlogits_n, lse_n, loss_buf, dh_buf, dw_buf, m, d, v, ignore_idx, inv_n, eps, softcap)?
+      k = k + 1
+    }
+    Ok(())
+  })
+  let _ = rw2??
+  gpu.stream_sync(stream)?
+  let rt2: Result[Result[Unit, ForeignError], ForeignError] = gpu.with_active_stream(stream, () => {
+    gpu.event_record_on(ev0, stream)?
+    var k = 0
+    while k < iters {
+      fce_run_naive_gpu(h_buf, w_buf, tgt_buf, logits_n, dlogits_n, lse_n, loss_buf, dh_buf, dw_buf, m, d, v, ignore_idx, inv_n, eps, softcap)?
+      k = k + 1
+    }
+    gpu.event_record_on(ev1, stream)?
+    Ok(())
+  })
+  let _ = rt2??
+  gpu.stream_sync(stream)?
+  let naive_ms = gpu.event_elapsed_ms(ev0, ev1)? / to_float(iters)
+  let naive_loss = fce_sum_loss_buf(loss_buf, m)?
+  gpu.free(logits_n)?
+  gpu.free(dlogits_n)?
+  gpu.free(lse_n)?
+
+  gpu.event_destroy(ev0)?
+  gpu.event_destroy(ev1)?
+  gpu.free(h_buf)?
+  gpu.free(w_buf)?
+  gpu.free(tgt_buf)?
+  gpu.free(dh_buf)?
+  gpu.free(dw_buf)?
+  gpu.free(loss_buf)?
+
+  let naive_ws_mib = to_float(m * v * 4 * 2 + m * 12) / 1048576.0
+  let fused_ws_mib = to_float(chunk_size * v * 4 + m * 4 + chunk_size * (4 * FCE_V_SPLITS + 1) * 4) / 1048576.0
+  let total_flops = 6.0 * to_float(m) * to_float(d) * to_float(v)
+
+  var j: Map[String, Json] = map.empty()
+  j = map.insert(j, "model_family", JStr(label))
+  j = map.insert(j, "vocab_size", JInt(v))
+  j = map.insert(j, "hidden_dim", JInt(d))
+  j = map.insert(j, "num_tokens", JInt(m))
+  j = map.insert(j, "chunk_size", JInt(chunk_size))
+  j = map.insert(j, "softcap", JNum(softcap))
+  j = map.insert(j, "naive_workspace_mib", JNum(naive_ws_mib))
+  j = map.insert(j, "fused_workspace_mib", JNum(fused_ws_mib))
+  j = map.insert(j, "memory_saving_ratio", JNum(naive_ws_mib / fused_ws_mib))
+  j = map.insert(j, "naive_fwd_bwd_ms", JNum(naive_ms))
+  j = map.insert(j, "fused_fwd_bwd_ms", JNum(fused_ms))
+  j = map.insert(j, "speedup_vs_naive", JNum(naive_ms / fused_ms))
+  j = map.insert(j, "fused_tok_s", JNum(to_float(m) * 1000.0 / fused_ms))
+  j = map.insert(j, "fused_tflops", JNum(total_flops / (fused_ms * 1.0e9)))
+  j = map.insert(j, "loss_rel_diff", JNum(math.abs(fused_loss - naive_loss) / math.abs(naive_loss)))
+  Ok(JObj(j))
+}
+
+fn fce_part_c_sweep(stream: GpuStream) -> Result[Json, ForeignError] !Gpu !io = {
+  # Sweep Llama-3 (128,256), Qwen2.5 (151,936), and Gemma-4 (262,144, softcap=30)
+  # across M = 2048, 4096, 8192 with C = 512 (achieving 8x / 16x / 32x workspace savings).
+  let d = 896
+  let chunk = 512
+  var rows: List[Json] = []
+  let families: List[(String, Int, Float)] = [
+    ("Llama-3_128K", 128256, 0.0),
+    ("Qwen2.5_152K", 151936, 0.0),
+    ("Gemma-4_262K_softcap30", 262144, 30.0),
+  ]
+  let ms: List[Int] = [2048, 4096, 8192]
+  for fam in families {
+    let (lbl, vsz, cap) = fam
+    for m in ms {
+      rows = rows ++ [fce_bench_one_config(stream, lbl, vsz, d, m, chunk, cap)?]
+    }
+  }
+  # Also measure `C = 1024` at `M = 8192, V = 262,144` (16x memory saving, half the dW sweeps)
+  rows = rows ++ [fce_bench_one_config(stream, "Gemma-4_262K_softcap30_C1024", 262144, d, 8192, 1024, 30.0)?]
+  Ok(JArr(rows))
+}
+
+fn fce_verify_stream(stream: GpuStream, qwen25_dir: String) -> Result[(Json, Json, Json, Bool), ForeignError] !Gpu !io = {
+  let (pa_j, pa_ok) = fce_part_a_parity(stream)?
+  let (pb_j, pb_ok) = fce_part_b_real_qwen25(stream, qwen25_dir)?
+  let pc_j = fce_part_c_sweep(stream)?
+  Ok((pa_j, pb_j, pc_j, pa_ok && pb_ok))
+}
+
+## Run the full 3-part GPU verification suite (`fused-ce-verify`) covering
+## zero-spill 14-kernel compilation, Part A FP64/naive parity for CE + RMSNorm
+## + SwiGLU + RoPE backward, Part B real Qwen2.5-0.5B-Instruct `V = 151,936`
+## 10-step optimization parity, and Part C `128K / 152K / 262K` sweeps.
+pub fn run_fused_ce_verify(cache_dir: String, tileiras_path: String, qwen25_dir: String) -> Result[String, String] !io = {
+  let dev = match gpu.device_info() {
+    Ok(d) -> d
+    Err(e) -> return Err("gpu.device_info: " ++ e.message)
+  }
+  let arch = gpu.arch_name(dev)
+  let specs = build_fused_ce_catalog()
+  let comp = compile_catalog(specs, cache_dir ++ "/fce", arch, tileiras_path)?
+
+  let res = gpu.with_gpu_device(0, comp.cubins, () => {
+    let inner = gpu.with_stream(stream => fce_verify_stream(stream, qwen25_dir))?
+    inner
+  })
+  let (pa_j, pb_j, pc_j, ok_ab) = match res {
+    Ok(v) -> v
+    Err(e) -> return Err("fused-ce-verify GPU run: " ++ e.kind ++ ": " ++ e.message)
+  }
+
+  let all_ok = comp.max_local_size_bytes == 0 && ok_ab
+  var out: Map[String, Json] = map.empty()
+  out = map.insert(out, "mode", JStr("fused-ce-verify"))
+  out = map.insert(out, "pass", JBool(all_ok))
+  out = map.insert(out, "device_name", JStr(dev.name))
+  out = map.insert(out, "arch", JStr(arch))
+  out = map.insert(out, "sm_count", JInt(dev.sm_count))
+  out = map.insert(out, "total_cubin_count", JInt(len(specs)))
+  out = map.insert(out, "max_local_size_bytes", JInt(comp.max_local_size_bytes))
+  out = map.insert(out, "compile_ms", JNum(comp.compile_ms))
+  out = map.insert(out, "part_a", pa_j)
+  out = map.insert(out, "part_b", pb_j)
+  out = map.insert(out, "part_c", pc_j)
+  Ok(render.render(JObj(out)))
+}
+
+# ---- Section 6: Pure-CPU Unit Tests (No GPU Required) ----
+
+test "fused_ce config validation and 32x workspace savings at M=8192 V=262144" {
+  let cfg = FusedCeConfig {
+    num_tokens = 8192,
+    hidden_dim = 2048,
+    vocab_size = 262144,
+    chunk_size = 512,
+    ignore_index = -100,
+    label_smoothing = 0.1,
+    softcap = 30.0,
+  }
+  let plan = match fused_ce_memory_plan(cfg) {
+    Ok(p) -> p
+    Err(e) -> panic(e)
+  }
+  assert (plan.naive_workspace_bytes > 17000000000)
+  assert (plan.fused_workspace_bytes < 540000000)
+  assert (plan.memory_saving_ratio > 31.9 && plan.memory_saving_ratio < 32.1)
+
+  let bad = FusedCeConfig { ..cfg, label_smoothing = 1.0 }
+  match validate_fused_ce_config(bad) {
+    Ok(_) -> panic("expected invalid label_smoothing refusal")
+    Err(_) -> ()
+  }
+}
+
+test "fused_ce CPU FP64 linear+CE (ignore_index + smoothing + softcap) and fused backwards match finite differences" {
+  let m = 4
+  let d = 4
+  let v = 6
+  let eps = 0.1
+  let softcap = 15.0
+  let h: List[Float] = [
+    0.3, -0.4, 0.5, -0.2,
+    -0.1, 0.6, -0.3, 0.4,
+    0.5, 0.2, -0.6, 0.1,
+    -0.4, -0.2, 0.3, 0.7,
+  ]
+  let w: List[Float] = [
+    0.4, -0.2, 0.1, 0.3,
+    -0.3, 0.5, -0.4, 0.2,
+    0.2, 0.3, 0.6, -0.5,
+    -0.5, -0.1, 0.2, 0.4,
+    0.1, -0.6, 0.3, 0.2,
+    0.3, 0.2, -0.2, -0.4,
+  ]
+  let tgts: List[Int] = [2, -100, 5, 0]
+  let (_loss, dh, _dw) = fce_cpu_fp64_linear_ce(h, w, tgts, m, d, v, -100, eps, softcap)
+  # Ignored row 1 must have exact zero gradient
+  assert (dh[4] == 0.0 && dh[5] == 0.0 && dh[6] == 0.0 && dh[7] == 0.0)
+  # Finite-difference check on h[0]
+  let delta = 1.0e-5
+  let hp: List[Float] = [
+    h[0] + delta, h[1], h[2], h[3],
+    h[4], h[5], h[6], h[7],
+    h[8], h[9], h[10], h[11],
+    h[12], h[13], h[14], h[15],
+  ]
+  let hm: List[Float] = [
+    h[0] - delta, h[1], h[2], h[3],
+    h[4], h[5], h[6], h[7],
+    h[8], h[9], h[10], h[11],
+    h[12], h[13], h[14], h[15],
+  ]
+  let (lp, _, _) = fce_cpu_fp64_linear_ce(hp, w, tgts, m, d, v, -100, eps, softcap)
+  let (lm, _, _) = fce_cpu_fp64_linear_ce(hm, w, tgts, m, d, v, -100, eps, softcap)
+  let fd = (lp - lm) / (2.0 * delta)
+  assert (math.abs(dh[0] - fd) < 1.0e-7)
+
+  # Finite-difference check on SwiGLU backward
+  let (sg, su) = fce_cpu_fp64_swiglu_bwd([0.7], [-0.4], [1.2])
+  let sw_p = 1.2 * ((0.7 + delta) / (1.0 + math.exp(0.0 - (0.7 + delta)))) * (-0.4)
+  let sw_m = 1.2 * ((0.7 - delta) / (1.0 + math.exp(0.0 - (0.7 - delta)))) * (-0.4)
+  assert (math.abs(sg[0] - (sw_p - sw_m) / (2.0 * delta)) < 1.0e-7)
+  assert (math.abs(su[0] - 1.2 * (0.7 / (1.0 + math.exp(-0.7)))) < 1.0e-9)
+}
+
+test "fused_ce 14-kernel Route B catalog encodes cleanly to Tile IR bytecode" {
+  let specs = build_fused_ce_catalog()
+  assert (len(specs) == 14)
+  for s in specs {
+    let bc = bytecode.encode(s.prog)
+    assert (len(bc) > 64)
+  }
+}
