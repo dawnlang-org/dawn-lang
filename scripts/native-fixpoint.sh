@@ -56,6 +56,17 @@ if [ -n "$emit_stage2" ]; then
   esac
 fi
 
+# Honor DAWN_CC_JOBS on non-qualification runs when CC_JOBS is unset; fail
+# closed on non-positive or malformed values.
+if [ "${#qualification[@]}" -eq 0 ] && [ -z "${CC_JOBS:-}" ] && [ -n "${DAWN_CC_JOBS:-}" ]; then
+  case "$DAWN_CC_JOBS" in
+    ''|*[!0-9]*|0*)
+      echo "FAIL: DAWN_CC_JOBS must be a positive integer, got '$DAWN_CC_JOBS'" >&2
+      exit 2 ;;
+  esac
+  export CC_JOBS="$DAWN_CC_JOBS"
+fi
+
 # Each generation's C is also written as translation units (`--split`), and
 # the units compile in parallel (scripts/cc-units.sh; docs/c-tu-split-design.md).
 # The whole text is still what A == B == C compares; the units are compared

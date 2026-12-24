@@ -310,6 +310,31 @@ def main():
         else:
             raise AssertionError('control missed: nonrecursive filter removed')
         source_patch.stop()
+        # Concurrency boundary controls: development builds honor DAWN_CC_JOBS
+        # or default to min(available_cpus, 8), while release/qualification
+        # paths remain pinned to CC_JOBS=1 and fail closed on invalid values.
+        assert 1 <= builder.dev_jobs({}) <= builder.DEV_CC_JOBS_CAP
+        assert builder.dev_jobs({'DAWN_CC_JOBS': ''}) == builder.dev_jobs({})
+        assert builder.dev_jobs({'DAWN_CC_JOBS': '1'}) == 1
+        assert builder.dev_jobs({'DAWN_CC_JOBS': '4'}) == 4
+        assert builder.dev_jobs({'DAWN_CC_JOBS': '16'}) == 16
+        for bad in ('0', '-1', '01', ' 4', '4 ', 'abc', '4.0'):
+            refused(lambda value=bad: builder.dev_jobs({'DAWN_CC_JOBS': value}),
+                    f'invalid DAWN_CC_JOBS={bad!r}')
+        refused(lambda: builder.build(ROOT, lock_path, b, None, work / 'rel-j2',
+                                      '/usr/lib/llvm-18/bin/clang', jobs=2, release=True),
+                'release build with jobs=2')
+        refused(lambda: builder.build(ROOT, lock_path, b, None, work / 'qual-j2',
+                                      '/usr/lib/llvm-18/bin/clang', jobs=2, release=True, qualification_only=True),
+                'qualification build with jobs=2')
+        for bad_jobs in (0, -2, True, '4'):
+            refused(lambda j=bad_jobs: builder.build(ROOT, lock_path, b, None, work / 'dev-bad-jobs',
+                                                     '/usr/lib/llvm-18/bin/clang', jobs=j, release=False),
+                    f'development build with invalid jobs={bad_jobs!r}')
+            refused(lambda j=bad_jobs: builder.run_stage(b, work, work, work, work / 'stage-bad-jobs',
+                                                         '/usr/lib/llvm-18/bin/clang', j),
+                    f'run_stage with invalid jobs={bad_jobs!r}')
+        print('OK development concurrency and release CC_JOBS=1 boundaries')
     print('OK native builder receipt and compilation controls')
     return 0
 

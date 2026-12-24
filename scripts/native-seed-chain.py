@@ -111,7 +111,7 @@ def main():
     parser.add_argument('--seed-tree', type=Path)
     parser.add_argument('--out', type=Path)
     parser.add_argument('--cc', default='/usr/lib/llvm-18/bin/clang')
-    parser.add_argument('--jobs', type=int, choices=(1,), default=1)
+    parser.add_argument('--jobs', type=int, default=None)
     parser.add_argument('--live', action='store_true')
     parser.add_argument('--development-cc', action='store_true')
     args = parser.parse_args()
@@ -157,8 +157,9 @@ def main():
             print(args.out)
         elif args.command == 'build':
             c.require(args.lock and args.seed_elf and args.out, 'arguments', '--lock, --seed-elf and --out required')
+            jobs = builder.dev_jobs() if args.jobs is None else args.jobs
             receipt = builder.build(HERE.parent, args.lock, args.seed_elf, args.seed_tree, args.out,
-                                    args.cc, args.jobs, live=args.live, development_cc=args.development_cc)
+                                    args.cc, jobs, live=args.live, development_cc=args.development_cc)
             print(c.digest(c.canonical(receipt)))
         elif args.command == 'contract-fixture':
             c.require(args.directory is not None, 'arguments', 'a destination directory is required')
