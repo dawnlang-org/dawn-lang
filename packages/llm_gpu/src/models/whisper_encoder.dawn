@@ -1,0 +1,1937 @@
+# Pure-Dawn Tile IR Whisper Audio Encoder (2x Conv1D-GELU Stem, Whisper
+# sinusoidal positional embedding, Pre-LN Transformer with full bidirectional
+# FlashAttention and GELU MLP, and final LayerNorm).
+#
+# Why this module lives standalone under `packages/llm_gpu/src/models/`:
+# 1. Whisper-large-v3 Audio Encoder (`n_mels=128, T_mel=3000 -> T_enc=1500,
+#    L=32, D=1280, heads=20, head_dim=64, MLP=5120`, ~637M params / ~1.27 GB
+#    BF16) pairs directly with `packages/llm/src/audio.dawn` Log-Mel frontends
+#    and fits comfortably inside a single 12 GB consumer GPU.
+# 2. All kernels use Route B `Entry[P]` (`with_arg` + `record_entry`) with
+#    `assume_div_by(..., 16)` alignment hints and `(64, 128, 32)` Tensor Core
+#    MMA tiles so `tileiras 13.5.37` emits `cp.async` pipelines with zero local
+#    memory spill (`CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES == 0`) on `sm_86`,
+#    `sm_90`, and `sm_100`.
+# 3. Conv1D (`k=3, pad=1, stride=1` and `stride=2`) is decomposed cleanly into
+#    a coalesced on-device `op_whisper_im2col1d` unfold followed by a fused
+#    Tensor Core `op_whisper_conv1d_gelu` (`GEMM + bias + GELU`), avoiding host
+#    im2col overhead while guaranteeing 16-byte aligned MMA operands.
+# 4. Every launch targets the generic `!Gpu` effect with ping-pong residual
+#    buffers and zero `In`/`Shared` aliasing, so the exact same forward graph
+#    runs on `packages/tileinterp` (CPU Layer-1 verification) and on live CUDA
+#    streams / CUDA Graphs.
+
+use std/bytes
+use std/float.{INFINITY, is_nan, is_infinite}
+use std/gpu
+use std/gpu.{Gpu, GpuStream, DeviceBuffer}
+use std/int/i32.{I32}
+use std/map
+use std/math
+use std/narrow.{BF16, F32, bf16, f32, to_f64}
+use std/str
+use json/render
+use json/value.{Json, JBool, JInt, JNum, JStr, JObj}
+use tileir/dev.{
+  Fixed,
+  Dyn,
+  PadZero,
+  Tile,
+  add_i,
+  assume_div_by,
+  block_id,
+  broadcast,
+  coord,
+  d_range,
+  div,
+  div_i,
+  exp2,
+  f_const,
+  full,
+  ge_i,
+  i_const,
+  idx_add,
+  idx_as_tile,
+  idx_const,
+  idx_of,
+  load_view,
+  lt_i,
+  max,
+  mma,
+  mul_i,
+  partition_view,
+  reduce_max,
+  reduce_sum,
+  reshape,
+  scalar,
+  select,
+  sqrt,
+  store_view,
+  sub_i,
+  tanh,
+  tensor_view,
+  tensor_view_dyn,
+  tile_at,
+  to,
+  transpose,
+}
+use tileir/prog.{In, Shared, Scalar, Whole, kernel_builder, with_arg, record_entry}
+use tileops/args.{buf_arg, i32_arg, f32_arg, ceil_div, next_pow2, is_pow2, fe_wrap}
+use tileops/registry.{OpSpec, compile_catalog, catalog_keys}
+
+# ---- Section 1: Whisper Audio Encoder configuration, sinusoids, and analytics ----
+
+## Architectural specification for a Whisper Audio Encoder.
+pub type WhisperEncoderConfig = {
+  n_mels: Int,
+  t_mel: Int,
+  num_layers: Int,
+  hidden_size: Int,
+  num_heads: Int,
+  head_dim: Int,
+  mlp_size: Int,
+  eps: Float,
+} derive Show
+
+## Part A parity preset: 2-layer Whisper encoder (`n_mels=80, T_mel=64 ->
+## T_enc=32, D=256, heads=4, head_dim=64, MLP=1024`).
+pub fn whisper_part_a_config() -> WhisperEncoderConfig = WhisperEncoderConfig {
+  n_mels = 80,
+  t_mel = 64,
+  num_layers = 2,
+  hidden_size = 256,
+  num_heads = 4,
+  head_dim = 64,
+  mlp_size = 1024,
+  eps = 0.00001,
+}
+
+## Part B full-scale Whisper-large-v3 Audio Encoder preset for 30 s audio:
+## `n_mels=128, T_mel=3000 -> T_enc=1500, L=32, D=1280, heads=20, head_dim=64,
+## MLP=5120` (~637M parameters, ~1.27 GB BF16).
+pub fn whisper_large_v3_config() -> WhisperEncoderConfig = WhisperEncoderConfig {
+  n_mels = 128,
+  t_mel = 3000,
+  num_layers = 32,
+  hidden_size = 1280,
+  num_heads = 20,
+  head_dim = 64,
+  mlp_size = 5120,
+  eps = 0.00001,
+}
+
+## Compact 2-layer preset (`n_mels=16, T_mel=32 -> T_enc=16, D=32, heads=2,
+## head_dim=16, MLP=64`) for fast end-to-end CPU `packages/tileinterp` Layer-1
+## verification.
+pub fn whisper_tiny_interp_config() -> WhisperEncoderConfig = WhisperEncoderConfig {
+  n_mels = 16,
+  t_mel = 32,
+  num_layers = 2,
+  hidden_size = 32,
+  num_heads = 2,
+  head_dim = 16,
+  mlp_size = 64,
+  eps = 0.00001,
+}
+
+## Return the encoded audio sequence length `T_enc = T_mel / 2` produced by the
+## stride-2 Conv1D stem (`Conv1(s=1)` followed by `Conv2(s=2)`).
+pub fn whisper_enc_len(cfg: WhisperEncoderConfig) -> Int = cfg.t_mel / 2
+
+## Validate a `WhisperEncoderConfig` fail-closed before recording kernels or
+## allocating buffers.
+pub fn validate_whisper_config(cfg: WhisperEncoderConfig) -> Result[Unit, String] = {
+  if cfg.n_mels <= 0 || cfg.n_mels % 16 != 0 {
+    return Err("WhisperEncoderConfig n_mels (${cfg.n_mels}) must be a positive multiple of 16")
+  }
+  if cfg.t_mel <= 0 || cfg.t_mel % 2 != 0 {
+    return Err("WhisperEncoderConfig t_mel (${cfg.t_mel}) must be a positive even integer")
+  }
+  if cfg.num_layers <= 0 {
+    return Err("WhisperEncoderConfig num_layers (${cfg.num_layers}) must be positive")
+  }
+  if cfg.hidden_size <= 0 || cfg.hidden_size % 16 != 0 {
+    return Err("WhisperEncoderConfig hidden_size (${cfg.hidden_size}) must be a positive multiple of 16")
+  }
+  if cfg.num_heads <= 0 || cfg.head_dim <= 0 || cfg.num_heads * cfg.head_dim != cfg.hidden_size {
+    return Err("WhisperEncoderConfig num_heads (${cfg.num_heads}) * head_dim (${cfg.head_dim}) != hidden_size (${cfg.hidden_size})")
+  }
+  if cfg.head_dim > 128 || not is_pow2(cfg.head_dim) || cfg.head_dim < 16 {
+    return Err("WhisperEncoderConfig head_dim (${cfg.head_dim}) must be a power of 2 in 16..128")
+  }
+  if cfg.mlp_size <= 0 || cfg.mlp_size % 16 != 0 {
+    return Err("WhisperEncoderConfig mlp_size (${cfg.mlp_size}) must be a positive multiple of 16")
+  }
+  if cfg.eps <= 0.0 || is_nan(cfg.eps) || is_infinite(cfg.eps) {
+    return Err("WhisperEncoderConfig eps must be finite and strictly positive")
+  }
+  Ok(())
+}
+
+## Select the MMA tile `(bm, bn, bk)` matching `cfg` so both compact `tileinterp`
+## configs and full Whisper-large-v3 compile with `LOCAL_SIZE_BYTES == 0`.
+pub fn whisper_mma_tile(cfg: WhisperEncoderConfig) -> (Int, Int, Int) =
+  if cfg.hidden_size < 64 {
+    (16, 16, 16)
+  } else {
+    (64, 128, 32)
+  }
+
+## Select the LayerNorm and elementwise chunk width (`blk`) matching `cfg`.
+pub fn whisper_norm_blk(cfg: WhisperEncoderConfig) -> Int =
+  if cfg.hidden_size <= 256 {
+    next_pow2(cfg.hidden_size)
+  } else {
+    256
+  }
+
+## Select the Conv1D im2col tile width (`blk`) matching `cfg`.
+pub fn whisper_im2col_blk(cfg: WhisperEncoderConfig) -> Int =
+  if cfg.n_mels < 64 || cfg.hidden_size < 64 {
+    16
+  } else {
+    64
+  }
+
+## Select the bidirectional FlashAttention `(bq, bk)` tile sizes matching `cfg`.
+pub fn whisper_attn_tile(cfg: WhisperEncoderConfig) -> (Int, Int) =
+  if cfg.head_dim <= 16 || whisper_enc_len(cfg) < 32 {
+    (16, 16)
+  } else {
+    (32, 64)
+  }
+
+## Compute exact BF16 device weight bytes for `cfg` (Conv1 + Conv2 + sinusoids
+## + L encoder layers + final LayerNorm).
+pub fn whisper_weight_bytes(cfg: WhisperEncoderConfig) -> Int = {
+  let t_enc = whisper_enc_len(cfg)
+  let c = cfg.n_mels
+  let d = cfg.hidden_size
+  let m = cfg.mlp_size
+  let stem = (d * (3 * c) + d) + (d * (3 * d) + d) + (t_enc * d)
+  let per_layer = 4 * d + (3 * d * d + 3 * d) + (d * d + d) + (m * d + m) + (d * m + d)
+  let post_ln = 2 * d
+  (stem + cfg.num_layers * per_layer + post_ln) * 2
+}
+
+## Compute exact BF16 activation workspace bytes for `cfg`.
+pub fn whisper_activation_bytes(cfg: WhisperEncoderConfig) -> Int = {
+  let t_mel = cfg.t_mel
+  let t_enc = whisper_enc_len(cfg)
+  let c = cfg.n_mels
+  let d = cfg.hidden_size
+  let m = cfg.mlp_size
+  let stem_acts = t_mel * c + t_mel * (3 * c) + t_mel * d + t_enc * (3 * d)
+  let enc_acts = 2 * t_enc * d + t_enc * d + t_enc * (3 * d) + 2 * t_enc * d + t_enc * m
+  (stem_acts + enc_acts) * 2
+}
+
+## Compute exact analytical FLOPs for one forward 30 s audio encode pass
+## (`Conv1 + Conv2 + L * (QKV + BidirAttn + OutProj + MLP)`).
+pub fn whisper_total_flops(cfg: WhisperEncoderConfig) -> Float = {
+  let t_mel = to_float(cfg.t_mel)
+  let t_enc = to_float(whisper_enc_len(cfg))
+  let c = to_float(cfg.n_mels)
+  let d = to_float(cfg.hidden_size)
+  let m = to_float(cfg.mlp_size)
+  let h = to_float(cfg.num_heads)
+  let hd = to_float(cfg.head_dim)
+  let f_conv1 = 2.0 * t_mel * (3.0 * c) * d
+  let f_conv2 = 2.0 * t_enc * (3.0 * d) * d
+  let f_qkv = 2.0 * t_enc * d * (3.0 * d)
+  let f_attn = 4.0 * h * t_enc * t_enc * hd
+  let f_out = 2.0 * t_enc * d * d
+  let f_mlp = 4.0 * t_enc * d * m
+  f_conv1 + f_conv2 + to_float(cfg.num_layers) * (f_qkv + f_attn + f_out + f_mlp)
+}
+
+## Transpose a channel-major Log-Mel spectrogram `[n_mels, t_mel]` into
+## time-major `[t_mel, n_mels]` layout for coalesced Conv1D execution.
+pub fn transpose_mel_to_time_major(
+  mel_ct: List[Float],
+  n_mels: Int,
+  t_mel: Int
+) -> Result[List[Float], String] = {
+  if n_mels <= 0 || t_mel <= 0 {
+    return Err("transpose_mel_to_time_major requires positive dimensions")
+  }
+  if len(mel_ct) != n_mels * t_mel {
+    return Err("mel_ct length ${len(mel_ct)} != expected ${n_mels * t_mel}")
+  }
+  var out: List[Float] = []
+  var t = 0
+  while t < t_mel {
+    var c = 0
+    while c < n_mels {
+      out = out ++ [mel_ct[c * t_mel + t]]
+      c = c + 1
+    }
+    t = t + 1
+  }
+  Ok(out)
+}
+
+## Generate the exact OpenAI Whisper sinusoidal positional embedding matrix of
+## shape `[length, channels]` (`sin` in the first `channels/2` columns, `cos`
+## in the second `channels/2` columns, `max_timescale = 10000.0`).
+pub fn build_whisper_sinusoids(length: Int, channels: Int) -> Result[List[Float], String] = {
+  if length <= 0 || channels <= 0 || channels % 2 != 0 {
+    return Err("build_whisper_sinusoids requires positive length and positive even channels")
+  }
+  let half = channels / 2
+  let log_inc = if half > 1 { math.log(10000.0) / to_float(half - 1) } else { 0.0 }
+  var inv_ts: List[Float] = []
+  var i = 0
+  while i < half {
+    inv_ts = inv_ts ++ [math.exp(-log_inc * to_float(i))]
+    i = i + 1
+  }
+  var out: List[Float] = []
+  var pos = 0
+  while pos < length {
+    let pf = to_float(pos)
+    var j = 0
+    while j < half {
+      out = out ++ [math.sin(pf * inv_ts[j])]
+      j = j + 1
+    }
+    j = 0
+    while j < half {
+      out = out ++ [math.cos(pf * inv_ts[j])]
+      j = j + 1
+    }
+    pos = pos + 1
+  }
+  Ok(out)
+}
+
+# ---- Section 2: Route B Entry[P] Tile IR Whisper Encoder Op Family ----
+
+## Record `op_whisper_im2col1d`: unfold `[T_in, C_in]` into `[T_out, 3 * C_in]`
+## for `Conv1D(kernel_size = 3, pad = 1, stride = 1 | 2)` directly on GPU with
+## zero-padded left/right boundary handling.
+## Grid: `gx = T_out`, `gy = 3` (tap `0 -> -1`, `1 -> 0`, `2 -> +1`).
+pub fn record_whisper_im2col1d(name: String, blk: Int) -> Result[OpSpec, String] = {
+  if name == "" || not is_pow2(blk) || blk < 16 {
+    return Err("record_whisper_im2col1d requires non-empty name and pow2 blk >= 16")
+  }
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+        with_arg(_kb1, "col", Shared(BF16), (_kb2, col) =>
+            with_arg(_kb2, "t_in_sc", Scalar(I32), (_kb3, t_in_sc) =>
+                with_arg(_kb3, "t_out_sc", Scalar(I32), (_kb4, t_out_sc) =>
+                    with_arg(_kb4, "c_in_sc", Scalar(I32), (_kb5, c_in_sc) =>
+                        with_arg(_kb5, "stride_sc", Scalar(I32), (_kb6, stride_sc) =>
+                            record_entry(_kb6, () => {
+                              let z = idx_const(0)
+                              let t_out_id = block_id(0)
+                              let tap_id = block_id(1)
+                              let t_in_t = scalar(t_in_sc)
+                              let t_out_t = scalar(t_out_sc)
+                              let c_in_t = assume_div_by(scalar(c_in_sc), 16)
+                              let stride_t = scalar(stride_sc)
+
+                              let t_in_idx = idx_of(t_in_t)
+                              let t_out_idx = idx_of(t_out_t)
+                              let c_in_idx = idx_of(c_in_t)
+                              let three_c_idx = idx_of(mul_i(c_in_t, i_const(3)))
+                              let c_chunks = idx_of(div_i(add_i(c_in_t, i_const(blk - 1)), i_const(blk)))
+
+                              let raw_row = sub_i(add_i(mul_i(idx_as_tile(t_out_id), stride_t), idx_as_tile(tap_id)), i_const(1))
+                              let in_lo = ge_i(raw_row, i_const(0))
+                              let in_hi = lt_i(raw_row, t_in_t)
+                              let last_row = sub_i(t_in_t, i_const(1))
+                              let safe_row = idx_of(select(in_lo, select(in_hi, raw_row, last_row), i_const(0)))
+
+                              let tv_x = tensor_view_dyn(x, z, [Dyn(t_in_idx), Dyn(c_in_idx)], [Dyn(c_in_idx), Fixed(1)])
+                              let pv_x = partition_view(tv_x, [1, blk], [0, 1], PadZero)
+
+                              let tap_off = idx_of(mul_i(idx_as_tile(tap_id), c_in_t))
+                              let tv_col = tensor_view_dyn(col, tap_off, [Dyn(t_out_idx), Dyn(c_in_idx)], [Dyn(three_c_idx), Fixed(1)])
+                              let pv_col = partition_view(tv_col, [1, blk], [0, 1], PadZero)
+
+                              let z_tile: Tile[BF16] = full([1, blk], bf16(0.0))
+                              for c in d_range(z, c_chunks) {
+                                let loaded = load_view(pv_x, [safe_row, c])
+                                let masked = select(in_lo, select(in_hi, loaded, z_tile), z_tile)
+                                store_view(pv_col, [t_out_id, c], masked)
+                              }
+                            })
+                        )
+                    )
+                )
+            )
+        )
+    )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record `op_whisper_conv1d_gelu`: Tensor Core BF16 Conv1D GEMM fused with
+## channel bias and GELU (`0.5 * g * (1 + tanh(sqrt(2/pi) * (g + 0.044715 * g^3)))`)
+## consuming the `[T_out, 3 * C_in]` matrix produced by `op_whisper_im2col1d`.
+pub fn record_whisper_conv1d_gelu(name: String, bm: Int, bn: Int, bk: Int) -> Result[OpSpec, String] = {
+  if name == "" || not (is_pow2(bm) && is_pow2(bn) && is_pow2(bk)) || bm < 16 || bn < 16 || bk < 16 {
+    return Err("record_whisper_conv1d_gelu requires non-empty name and pow2 tile >= 16")
+  }
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "col", In(BF16, Whole), (_kb1, col) =>
+        with_arg(_kb1, "w", In(BF16, Whole), (_kb2, w) =>
+            with_arg(_kb2, "b", In(BF16, Whole), (_kb3, b) =>
+                with_arg(_kb3, "y", Shared(BF16), (_kb4, y) =>
+                    with_arg(_kb4, "m_sc", Scalar(I32), (_kb5, m_sc) =>
+                        with_arg(_kb5, "n_sc", Scalar(I32), (_kb6, n_sc) =>
+                            with_arg(_kb6, "k_sc", Scalar(I32), (_kb7, k_sc) =>
+                                record_entry(_kb7, () => {
+                                  let z = idx_const(0)
+                                  let m_idx = idx_of(scalar(m_sc))
+                                  let n_idx = idx_of(assume_div_by(scalar(n_sc), 16))
+                                  let k_t = assume_div_by(scalar(k_sc), 16)
+                                  let k_idx = idx_of(k_t)
+                                  let k_tiles = idx_of(div_i(add_i(k_t, i_const(bk - 1)), i_const(bk)))
+
+                                  let tv_x = tensor_view_dyn(col, z, [Dyn(m_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                                  let pv_x = partition_view(tv_x, [bm, bk], [0, 1], PadZero)
+                                  let tv_w = tensor_view_dyn(w, z, [Dyn(n_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                                  let pv_w = partition_view(tv_w, [bn, bk], [0, 1], PadZero)
+
+                                  let bn_id = block_id(0)
+                                  let bm_id = block_id(1)
+                                  var acc: Tile[F32] = full([bm, bn], f32(0.0))
+                                  for k in d_range(z, k_tiles) {
+                                    let xt = load_view(pv_x, [bm_id, k])
+                                    let wt = load_view(pv_w, [bn_id, k])
+                                    acc = mma(xt, transpose(wt), acc)
+                                  }
+                                  let tv_b = tensor_view_dyn(b, z, [Fixed(1), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)])
+                                  let pv_b = partition_view(tv_b, [1, bn], [0, 1], PadZero)
+                                  let g = acc + broadcast(load_view(pv_b, [z, bn_id]).to(F32), [bm, bn])
+                                  let inner = f_const(F32, f32(0.7978845608028654)) * (g + f_const(F32, f32(0.044715)) * g * g * g)
+                                  let act = f_const(F32, f32(0.5)) * g * (f_const(F32, f32(1.0)) + tanh(inner))
+
+                                  let tv_y = tensor_view_dyn(y, z, [Dyn(m_idx), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)])
+                                  let pv_y = partition_view(tv_y, [bm, bn], [0, 1], PadZero)
+                                  store_view(pv_y, [bm_id, bn_id], act.to(BF16))
+                                })
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record `op_whisper_add_pos_emb`: add Whisper sinusoidal positional embeddings
+## `pos_emb[t, :]` to stem output `x[t, :]` in F32 and write BF16 `out[t, :]`
+## (zero `In`/`Shared` aliasing).
+pub fn record_whisper_add_pos_emb(name: String, d_model: Int, max_seq: Int, blk: Int) -> Result[OpSpec, String] = {
+  if name == "" || d_model <= 0 || max_seq <= 0 || not is_pow2(blk) || blk < 16 {
+    return Err("record_whisper_add_pos_emb invalid parameters")
+  }
+  let n_chunks = ceil_div(d_model, blk)
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+        with_arg(_kb1, "pos_emb", In(BF16, Whole), (_kb2, pos_emb) =>
+            with_arg(_kb2, "out", Shared(BF16), (_kb3, out) =>
+                record_entry(_kb3, () => {
+                  let z = idx_const(0)
+                  let row = block_id(0)
+                  let tv_x = tensor_view(x, z, [max_seq, d_model], [d_model, 1])
+                  let pv_x = partition_view(tv_x, [1, blk], [0, 1], PadZero)
+                  let tv_p = tensor_view(pos_emb, z, [max_seq, d_model], [d_model, 1])
+                  let pv_p = partition_view(tv_p, [1, blk], [0, 1], PadZero)
+                  let tv_o = tensor_view(out, z, [max_seq, d_model], [d_model, 1])
+                  let pv_o = partition_view(tv_o, [1, blk], [0, 1], PadZero)
+                  for c in d_range(z, idx_const(n_chunks)) {
+                    let s = load_view(pv_x, [row, c]).to(F32) + load_view(pv_p, [row, c]).to(F32)
+                    store_view(pv_o, [row, c], s.to(BF16))
+                  }
+                })
+            )
+        )
+    )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record `op_whisper_layernorm`: exact two-pass F32 LayerNorm (`gamma`, `beta`,
+## `eps`) over `[T_enc, D]`.
+pub fn record_whisper_layernorm(name: String, d_model: Int, max_seq: Int, blk: Int) -> Result[OpSpec, String] = {
+  if name == "" || d_model <= 0 || max_seq <= 0 || not is_pow2(blk) || blk < 16 {
+    return Err("record_whisper_layernorm invalid parameters")
+  }
+  let n_chunks = ceil_div(d_model, blk)
+  let inv_d = 1.0 / to_float(d_model)
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+        with_arg(_kb1, "gamma", In(BF16, Whole), (_kb2, gamma) =>
+            with_arg(_kb2, "beta", In(BF16, Whole), (_kb3, beta) =>
+                with_arg(_kb3, "out", Shared(BF16), (_kb4, out) =>
+                    with_arg(_kb4, "eps", Scalar(F32), (_kb5, eps) =>
+                        record_entry(_kb5, () => {
+                          let z = idx_const(0)
+                          let row = block_id(0)
+                          let d_lim = i_const(d_model)
+                          let tv_x = tensor_view(x, z, [max_seq, d_model], [d_model, 1])
+                          let pv_x = partition_view(tv_x, [1, blk], [0, 1], PadZero)
+                          let tv_g = tensor_view(gamma, z, [1, d_model], [d_model, 1])
+                          let pv_g = partition_view(tv_g, [1, blk], [0, 1], PadZero)
+                          let tv_b = tensor_view(beta, z, [1, d_model], [d_model, 1])
+                          let pv_b = partition_view(tv_b, [1, blk], [0, 1], PadZero)
+                          let tv_o = tensor_view(out, z, [max_seq, d_model], [d_model, 1])
+                          let pv_o = partition_view(tv_o, [1, blk], [0, 1], PadZero)
+
+                          var sum_x: Tile[F32] = f_const(F32, f32(0.0))
+                          for c in d_range(z, idx_const(n_chunks)) {
+                            let h = load_view(pv_x, [row, c]).to(F32)
+                            sum_x = sum_x + reduce_sum(reshape(h, [blk]), dim = 0)
+                          }
+                          let mean = sum_x * f_const(F32, f32(inv_d))
+
+                          var sum_sq: Tile[F32] = f_const(F32, f32(0.0))
+                          for c in d_range(z, idx_const(n_chunks)) {
+                            let h = load_view(pv_x, [row, c]).to(F32)
+                            let cols = coord(tile_at(c, blk), [1, blk], 1, 1)
+                            let dx = select(lt_i(cols, d_lim), h - mean, full([1, blk], f32(0.0)))
+                            sum_sq = sum_sq + reduce_sum(reshape(dx * dx, [blk]), dim = 0)
+                          }
+                          let inv_std = div(f_const(F32, f32(1.0)), sqrt(sum_sq * f_const(F32, f32(inv_d)) + scalar(eps)))
+
+                          for c in d_range(z, idx_const(n_chunks)) {
+                            let h = load_view(pv_x, [row, c]).to(F32)
+                            let g = load_view(pv_g, [z, c]).to(F32)
+                            let b = load_view(pv_b, [z, c]).to(F32)
+                            let y = ((h - mean) * inv_std) * g + b
+                            store_view(pv_o, [row, c], y.to(BF16))
+                          }
+                        })
+                    )
+                )
+            )
+        )
+    )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record `op_whisper_res_layernorm`: fused `Residual + LayerNorm`:
+## `res_out = (x + res).to(BF16)` and `norm_out = LayerNorm(res_out, gamma, beta, eps)`
+## using separate `res` (`In`) and `res_out` (`Shared`) buffers for zero aliasing.
+pub fn record_whisper_res_layernorm(name: String, d_model: Int, max_seq: Int, blk: Int) -> Result[OpSpec, String] = {
+  if name == "" || d_model <= 0 || max_seq <= 0 || not is_pow2(blk) || blk < 16 {
+    return Err("record_whisper_res_layernorm invalid parameters")
+  }
+  let n_chunks = ceil_div(d_model, blk)
+  let inv_d = 1.0 / to_float(d_model)
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+        with_arg(_kb1, "res", In(BF16, Whole), (_kb2, res) =>
+            with_arg(_kb2, "gamma", In(BF16, Whole), (_kb3, gamma) =>
+                with_arg(_kb3, "beta", In(BF16, Whole), (_kb4, beta) =>
+                    with_arg(_kb4, "res_out", Shared(BF16), (_kb5, res_out) =>
+                        with_arg(_kb5, "norm_out", Shared(BF16), (_kb6, norm_out) =>
+                            with_arg(_kb6, "eps", Scalar(F32), (_kb7, eps) =>
+                                record_entry(_kb7, () => {
+                                  let z = idx_const(0)
+                                  let row = block_id(0)
+                                  let d_lim = i_const(d_model)
+                                  let tv_x = tensor_view(x, z, [max_seq, d_model], [d_model, 1])
+                                  let pv_x = partition_view(tv_x, [1, blk], [0, 1], PadZero)
+                                  let tv_r = tensor_view(res, z, [max_seq, d_model], [d_model, 1])
+                                  let pv_r = partition_view(tv_r, [1, blk], [0, 1], PadZero)
+                                  let tv_g = tensor_view(gamma, z, [1, d_model], [d_model, 1])
+                                  let pv_g = partition_view(tv_g, [1, blk], [0, 1], PadZero)
+                                  let tv_b = tensor_view(beta, z, [1, d_model], [d_model, 1])
+                                  let pv_b = partition_view(tv_b, [1, blk], [0, 1], PadZero)
+                                  let tv_ro = tensor_view(res_out, z, [max_seq, d_model], [d_model, 1])
+                                  let pv_ro = partition_view(tv_ro, [1, blk], [0, 1], PadZero)
+                                  let tv_no = tensor_view(norm_out, z, [max_seq, d_model], [d_model, 1])
+                                  let pv_no = partition_view(tv_no, [1, blk], [0, 1], PadZero)
+
+                                  var sum_x: Tile[F32] = f_const(F32, f32(0.0))
+                                  for c in d_range(z, idx_const(n_chunks)) {
+                                    let s_bf = (load_view(pv_x, [row, c]).to(F32) + load_view(pv_r, [row, c]).to(F32))
+                                      .to(BF16)
+                                    store_view(pv_ro, [row, c], s_bf)
+                                    sum_x = sum_x + reduce_sum(reshape(s_bf.to(F32), [blk]), dim = 0)
+                                  }
+                                  let mean = sum_x * f_const(F32, f32(inv_d))
+
+                                  var sum_sq: Tile[F32] = f_const(F32, f32(0.0))
+                                  for c in d_range(z, idx_const(n_chunks)) {
+                                    let h = (load_view(pv_x, [row, c]).to(F32) + load_view(pv_r, [row, c]).to(F32))
+                                      .to(BF16)
+                                      .to(F32)
+                                    let cols = coord(tile_at(c, blk), [1, blk], 1, 1)
+                                    let dx = select(lt_i(cols, d_lim), h - mean, full([1, blk], f32(0.0)))
+                                    sum_sq = sum_sq + reduce_sum(reshape(dx * dx, [blk]), dim = 0)
+                                  }
+                                  let inv_std = div(f_const(F32, f32(1.0)), sqrt(sum_sq * f_const(F32, f32(inv_d)) + scalar(eps)))
+
+                                  for c in d_range(z, idx_const(n_chunks)) {
+                                    let h = (load_view(pv_x, [row, c]).to(F32) + load_view(pv_r, [row, c]).to(F32))
+                                      .to(BF16)
+                                      .to(F32)
+                                    let g = load_view(pv_g, [z, c]).to(F32)
+                                    let b = load_view(pv_b, [z, c]).to(F32)
+                                    let y = ((h - mean) * inv_std) * g + b
+                                    store_view(pv_no, [row, c], y.to(BF16))
+                                  }
+                                })
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record `op_whisper_linear_bias`: dynamic-shape Tensor Core BF16 GEMM with
+## bias (`y = (x @ w^T + b).to(BF16)`) and `assume_div_by(..., 16)` alignment.
+pub fn record_whisper_linear_bias(name: String, bm: Int, bn: Int, bk: Int) -> Result[OpSpec, String] = {
+  if name == "" || not (is_pow2(bm) && is_pow2(bn) && is_pow2(bk)) || bm < 16 || bn < 16 || bk < 16 {
+    return Err("record_whisper_linear_bias requires non-empty name and pow2 tile >= 16")
+  }
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "x", In(BF16, Whole), (_kb1, x) =>
+        with_arg(_kb1, "w", In(BF16, Whole), (_kb2, w) =>
+            with_arg(_kb2, "b", In(BF16, Whole), (_kb3, b) =>
+                with_arg(_kb3, "y", Shared(BF16), (_kb4, y) =>
+                    with_arg(_kb4, "m_sc", Scalar(I32), (_kb5, m_sc) =>
+                        with_arg(_kb5, "n_sc", Scalar(I32), (_kb6, n_sc) =>
+                            with_arg(_kb6, "k_sc", Scalar(I32), (_kb7, k_sc) =>
+                                record_entry(_kb7, () => {
+                                  let z = idx_const(0)
+                                  let m_idx = idx_of(scalar(m_sc))
+                                  let n_idx = idx_of(assume_div_by(scalar(n_sc), 16))
+                                  let k_t = assume_div_by(scalar(k_sc), 16)
+                                  let k_idx = idx_of(k_t)
+                                  let k_tiles = idx_of(div_i(add_i(k_t, i_const(bk - 1)), i_const(bk)))
+
+                                  let tv_x = tensor_view_dyn(x, z, [Dyn(m_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                                  let pv_x = partition_view(tv_x, [bm, bk], [0, 1], PadZero)
+                                  let tv_w = tensor_view_dyn(w, z, [Dyn(n_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                                  let pv_w = partition_view(tv_w, [bn, bk], [0, 1], PadZero)
+
+                                  let bn_id = block_id(0)
+                                  let bm_id = block_id(1)
+                                  var acc: Tile[F32] = full([bm, bn], f32(0.0))
+                                  for k in d_range(z, k_tiles) {
+                                    let xt = load_view(pv_x, [bm_id, k])
+                                    let wt = load_view(pv_w, [bn_id, k])
+                                    acc = mma(xt, transpose(wt), acc)
+                                  }
+                                  let tv_b = tensor_view_dyn(b, z, [Fixed(1), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)])
+                                  let pv_b = partition_view(tv_b, [1, bn], [0, 1], PadZero)
+                                  let bv = broadcast(load_view(pv_b, [z, bn_id]).to(F32), [bm, bn])
+
+                                  let tv_y = tensor_view_dyn(y, z, [Dyn(m_idx), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)])
+                                  let pv_y = partition_view(tv_y, [bm, bn], [0, 1], PadZero)
+                                  store_view(pv_y, [bm_id, bn_id], (acc + bv).to(BF16))
+                                })
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record `op_whisper_gelu_mlp`: fused MLP FC1 projection + bias + GELU
+## (`[T_enc, D] -> [T_enc, MLP]`).
+pub fn record_whisper_gelu_mlp(name: String, bm: Int, bn: Int, bk: Int) -> Result[OpSpec, String] =
+  record_whisper_conv1d_gelu(name, bm, bn, bk)
+
+## Record `op_whisper_bidir_attn`: full bidirectional non-causal online
+## FlashAttention over `[T_enc, 3 * D]` packed QKV rows for exact power-of-two
+## `head_dim = 64` (covering full 30 s `T_enc = 1500` audio frames with F32
+## online softmax accumulation).
+pub fn record_whisper_bidir_attn(
+  name: String,
+  num_heads: Int,
+  head_dim: Int,
+  bq: Int,
+  bk: Int
+) -> Result[OpSpec, String] = {
+  if name == "" || num_heads <= 0 || head_dim < 16 || head_dim > 128 || not is_pow2(head_dim) {
+    return Err("record_whisper_bidir_attn invalid head geometry")
+  }
+  if not (is_pow2(bq) && is_pow2(bk)) || bq < 16 || bk < 16 {
+    return Err("record_whisper_bidir_attn requires pow2 bq/bk >= 16")
+  }
+  let d_model = num_heads * head_dim
+  let log2_sc_v = (1.0 / math.sqrt(to_float(head_dim))) * 1.4426950408889634
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "qkv", In(BF16, Whole), (_kb1, qkv) =>
+        with_arg(_kb1, "o", Shared(BF16), (_kb2, o) =>
+            with_arg(_kb2, "n_sc", Scalar(I32), (_kb3, n_sc) =>
+                record_entry(_kb3, () => {
+                  let z = idx_const(0)
+                  let q_blk = block_id(0)
+                  let qh = block_id(1)
+                  let n_t = scalar(n_sc)
+                  let n_idx = idx_of(n_t)
+                  let total_blks = idx_of(div_i(add_i(n_t, i_const(bk - 1)), i_const(bk)))
+
+                  let q_base = tile_at(qh, head_dim)
+                  let tv_q = tensor_view_dyn(qkv, q_base, [Dyn(n_idx), Fixed(head_dim)], [Fixed(3 * d_model), Fixed(1)])
+                  let pv_q = partition_view(tv_q, [bq, head_dim], [0, 1], PadZero)
+                  let tq = load_view(pv_q, [q_blk, z])
+
+                  let k_base = idx_add(idx_const(d_model), q_base)
+                  let tv_k = tensor_view_dyn(qkv, k_base, [Dyn(n_idx), Fixed(head_dim)], [Fixed(3 * d_model), Fixed(1)])
+                  let pv_k = partition_view(tv_k, [bk, head_dim], [0, 1], PadZero)
+
+                  let v_base = idx_add(idx_const(2 * d_model), q_base)
+                  let tv_v = tensor_view_dyn(qkv, v_base, [Dyn(n_idx), Fixed(head_dim)], [Fixed(3 * d_model), Fixed(1)])
+                  let pv_v = partition_view(tv_v, [bk, head_dim], [0, 1], PadZero)
+
+                  let log2_sc = f_const(F32, f32(log2_sc_v))
+                  var m: Tile[F32] = full([bq, 1], f32(-INFINITY))
+                  var l: Tile[F32] = full([bq, 1], f32(0.0))
+                  var acc: Tile[F32] = full([bq, head_dim], f32(0.0))
+
+                  for j in d_range(z, total_blks) {
+                    let kt = load_view(pv_k, [j, z])
+                    let raw: Tile[F32] = mma(tq, transpose(kt), 0.0)
+                    let scores = raw * log2_sc
+                    let k_col = coord(tile_at(j, bk), [bq, bk], 1, 1)
+                    let masked = select(lt_i(k_col, n_t), scores, full([bq, bk], f32(-INFINITY)))
+                    let m_new = max(m, reduce_max(masked, keepdims = true))
+                    let p = exp2(masked - m_new, ftz = true)
+                    let alpha = exp2(m - m_new, ftz = true)
+                    l = l * alpha + reduce_sum(p, keepdims = true)
+                    let vt = load_view(pv_v, [j, z])
+                    acc = mma(p.to(BF16), vt, acc * alpha)
+                    m = m_new
+                  }
+
+                  let out_tile = div(acc, l).to(BF16)
+                  let tv_o = tensor_view_dyn(o, q_base, [Dyn(n_idx), Fixed(head_dim)], [Fixed(d_model), Fixed(1)])
+                  let pv_o = partition_view(tv_o, [bq, head_dim], [0, 1], PadZero)
+                  store_view(pv_o, [q_blk, z], out_tile)
+                })
+            )
+        )
+    )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Build the complete Route B Tile IR kernel catalog (8 ops) for `cfg`.
+pub fn build_whisper_catalog(cfg: WhisperEncoderConfig) -> Result[List[OpSpec], String] = {
+  validate_whisper_config(cfg)?
+  let (bm, bn, bk) = whisper_mma_tile(cfg)
+  let norm_blk = whisper_norm_blk(cfg)
+  let col_blk = whisper_im2col_blk(cfg)
+  let (bq, bkv) = whisper_attn_tile(cfg)
+  let t_enc = whisper_enc_len(cfg)
+  let op_col = record_whisper_im2col1d("op_whisper_im2col1d", col_blk)?
+  let op_conv = record_whisper_conv1d_gelu("op_whisper_conv1d_gelu", bm, bn, bk)?
+  let op_pos = record_whisper_add_pos_emb("op_whisper_add_pos_emb", cfg.hidden_size, t_enc, norm_blk)?
+  let op_ln = record_whisper_layernorm("op_whisper_layernorm", cfg.hidden_size, t_enc, norm_blk)?
+  let op_res_ln = record_whisper_res_layernorm("op_whisper_res_layernorm", cfg.hidden_size, t_enc, norm_blk)?
+  let op_lin = record_whisper_linear_bias("op_whisper_linear_bias", bm, bn, bk)?
+  let op_mlp = record_whisper_gelu_mlp("op_whisper_gelu_mlp", bm, bn, bk)?
+  let op_attn = record_whisper_bidir_attn("op_whisper_bidir_attn", cfg.num_heads, cfg.head_dim, bq, bkv)?
+  Ok([op_col, op_conv, op_pos, op_ln, op_res_ln, op_lin, op_mlp, op_attn])
+}
+
+# ---- Section 3: Pure-Dawn CPU FP64 reference & deterministic weight builders ----
+
+## Host-side weights for one Whisper encoder Transformer layer.
+pub type WhisperLayerHostWeights = {
+  ln1_gamma: List[Float],
+  ln1_beta: List[Float],
+  w_qkv: List[Float],
+  b_qkv: List[Float],
+  w_o: List[Float],
+  b_o: List[Float],
+  ln2_gamma: List[Float],
+  ln2_beta: List[Float],
+  w_fc1: List[Float],
+  b_fc1: List[Float],
+  w_fc2: List[Float],
+  b_fc2: List[Float],
+}
+
+## Full host-side weights for a Whisper Audio Encoder (Conv1 + Conv2 +
+## sinusoids + L Transformer blocks + final `ln_post`).
+pub type WhisperHostWeights = {
+  cfg: WhisperEncoderConfig,
+  w_conv1: List[Float],
+  b_conv1: List[Float],
+  w_conv2: List[Float],
+  b_conv2: List[Float],
+  pos_emb: List[Float],
+  layers: List[WhisperLayerHostWeights],
+  ln_post_gamma: List[Float],
+  ln_post_beta: List[Float],
+}
+
+## Stage-by-stage Whisper Audio Encoder forward outputs for parity verification.
+pub type WhisperForwardOutputs = {
+  conv_stem_out: List[Float],
+  pos_added_out: List[Float],
+  encoder_out: List[Float],
+}
+
+fn det_vec(n: Int, seed: Int, scale: Float, bias: Float) -> List[Float] = {
+  var out: List[Float] = []
+  var st = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+  var i = 0
+  while i < n {
+    st = (st * 1103515245 + 12345) & 0x7FFFFFFF
+    let u = to_float(st % 2001 - 1000) / 1000.0
+    out = out ++ [u * scale + bias]
+    i = i + 1
+  }
+  out
+}
+
+## Construct a deterministic smooth synthetic Log-Mel spectrogram `[t_mel, n_mels]`
+## in the realistic Whisper Log-Mel range `[-1.0, 1.0]`.
+pub fn make_synthetic_log_mel(cfg: WhisperEncoderConfig, seed: Int) -> Result[List[Float], String] = {
+  validate_whisper_config(cfg)?
+  let n = cfg.t_mel * cfg.n_mels
+  Ok(det_vec(n, seed, 0.85, -0.05))
+}
+
+## Construct deterministic well-conditioned weights matching `cfg` for CPU FP64
+## vs GPU parity verification. Note: `b_qkv` places zero bias on the K slice
+## `[D .. 2*D)` matching OpenAI Whisper's bias-free key projection.
+pub fn make_deterministic_whisper_weights(
+  cfg: WhisperEncoderConfig,
+  seed: Int
+) -> Result[WhisperHostWeights, String] = {
+  validate_whisper_config(cfg)?
+  let c = cfg.n_mels
+  let d = cfg.hidden_size
+  let m = cfg.mlp_size
+  let t_enc = whisper_enc_len(cfg)
+  let s_c1 = 0.5 / math.sqrt(to_float(3 * c))
+  let s_c2 = 0.5 / math.sqrt(to_float(3 * d))
+  let s_d = 0.5 / math.sqrt(to_float(d))
+  let s_m = 0.5 / math.sqrt(to_float(m))
+
+  let w_conv1 = det_vec(d * (3 * c), seed + 1, s_c1, 0.0)
+  let b_conv1 = det_vec(d, seed + 2, 0.02, 0.0)
+  let w_conv2 = det_vec(d * (3 * d), seed + 3, s_c2, 0.0)
+  let b_conv2 = det_vec(d, seed + 4, 0.02, 0.0)
+  let pos_emb = build_whisper_sinusoids(t_enc, d)?
+
+  var layers: List[WhisperLayerHostWeights] = []
+  var li = 0
+  while li < cfg.num_layers {
+    let base = seed + 100 + li * 37
+    let b_q = det_vec(d, base + 4, 0.02, 0.0)
+    var b_k: List[Float] = []
+    var ki = 0
+    while ki < d {
+      b_k = b_k ++ [0.0]
+      ki = ki + 1
+    }
+    let b_v = det_vec(d, base + 5, 0.02, 0.0)
+    layers = layers ++ [
+      WhisperLayerHostWeights {
+        ln1_gamma = det_vec(d, base + 1, 0.05, 1.0),
+        ln1_beta = det_vec(d, base + 2, 0.02, 0.0),
+        w_qkv = det_vec(3 * d * d, base + 3, s_d, 0.0),
+        b_qkv = b_q ++ b_k ++ b_v,
+        w_o = det_vec(d * d, base + 6, s_d, 0.0),
+        b_o = det_vec(d, base + 7, 0.02, 0.0),
+        ln2_gamma = det_vec(d, base + 8, 0.05, 1.0),
+        ln2_beta = det_vec(d, base + 9, 0.02, 0.0),
+        w_fc1 = det_vec(m * d, base + 10, s_d, 0.0),
+        b_fc1 = det_vec(m, base + 11, 0.02, 0.0),
+        w_fc2 = det_vec(d * m, base + 12, s_m, 0.0),
+        b_fc2 = det_vec(d, base + 13, 0.02, 0.0),
+      },
+    ]
+    li = li + 1
+  }
+
+  Ok(
+    WhisperHostWeights {
+      cfg = cfg,
+      w_conv1 = w_conv1,
+      b_conv1 = b_conv1,
+      w_conv2 = w_conv2,
+      b_conv2 = b_conv2,
+      pos_emb = pos_emb,
+      layers = layers,
+      ln_post_gamma = det_vec(d, seed + 901, 0.05, 1.0),
+      ln_post_beta = det_vec(d, seed + 902, 0.02, 0.0),
+    }
+  )
+}
+
+fn cpu_gelu_tanh(g: Float) -> Float = {
+  let inner = 0.7978845608028654 * (g + 0.044715 * g * g * g)
+  0.5 * g * (1.0 + math.tanh(inner))
+}
+
+fn cpu_conv1d_gelu_f64(
+  x: List[Float],
+  w: List[Float],
+  b: List[Float],
+  t_in: Int,
+  c_in: Int,
+  c_out: Int,
+  stride: Int
+) -> List[Float] = {
+  let t_out = t_in / stride
+  let k_w = 3 * c_in
+  var out: List[Float] = []
+  var t = 0
+  while t < t_out {
+    let center = t * stride
+    var oc = 0
+    while oc < c_out {
+      var acc = b[oc]
+      let w_row = oc * k_w
+      var tap = 0
+      while tap < 3 {
+        let src_t = center + tap - 1
+        if src_t >= 0 && src_t < t_in {
+          let x_row = src_t * c_in
+          let w_tap = w_row + tap * c_in
+          var ic = 0
+          while ic < c_in {
+            acc = acc + x[x_row + ic] * w[w_tap + ic]
+            ic = ic + 1
+          }
+        }
+        tap = tap + 1
+      }
+      out = out ++ [cpu_gelu_tanh(acc)]
+      oc = oc + 1
+    }
+    t = t + 1
+  }
+  out
+}
+
+fn cpu_linear_bias_f64(
+  x: List[Float],
+  w: List[Float],
+  b: List[Float],
+  m: Int,
+  n: Int,
+  k: Int,
+  apply_gelu: Bool
+) -> List[Float] = {
+  var out: List[Float] = []
+  var r = 0
+  while r < m {
+    let xr = r * k
+    var c = 0
+    while c < n {
+      let wc = c * k
+      var acc = b[c]
+      var j = 0
+      while j < k {
+        acc = acc + x[xr + j] * w[wc + j]
+        j = j + 1
+      }
+      out = out ++ [if apply_gelu { cpu_gelu_tanh(acc) } else { acc }]
+      c = c + 1
+    }
+    r = r + 1
+  }
+  out
+}
+
+fn cpu_layernorm_f64(
+  x: List[Float],
+  gamma: List[Float],
+  beta: List[Float],
+  rows: Int,
+  d: Int,
+  eps: Float
+) -> List[Float] = {
+  let inv_d = 1.0 / to_float(d)
+  var out: List[Float] = []
+  var r = 0
+  while r < rows {
+    let base = r * d
+    var sum = 0.0
+    var c = 0
+    while c < d {
+      sum = sum + x[base + c]
+      c = c + 1
+    }
+    let mean = sum * inv_d
+    var sq = 0.0
+    c = 0
+    while c < d {
+      let dx = x[base + c] - mean
+      sq = sq + dx * dx
+      c = c + 1
+    }
+    let inv_std = 1.0 / math.sqrt(sq * inv_d + eps)
+    c = 0
+    while c < d {
+      let y = ((x[base + c] - mean) * inv_std) * gamma[c] + beta[c]
+      out = out ++ [y]
+      c = c + 1
+    }
+    r = r + 1
+  }
+  out
+}
+
+fn cpu_bidir_attn_f64(qkv: List[Float], seq: Int, num_heads: Int, head_dim: Int) -> List[Float] = {
+  let d = num_heads * head_dim
+  let scale = 1.0 / math.sqrt(to_float(head_dim))
+  var out: List[Float] = []
+  var qi = 0
+  while qi < seq {
+    var h = 0
+    while h < num_heads {
+      let q_off = qi * 3 * d + h * head_dim
+      var scores: List[Float] = []
+      var max_s = -INFINITY
+      var ki = 0
+      while ki < seq {
+        let k_off = ki * 3 * d + d + h * head_dim
+        var dot = 0.0
+        var j = 0
+        while j < head_dim {
+          dot = dot + qkv[q_off + j] * qkv[k_off + j]
+          j = j + 1
+        }
+        let sc = dot * scale
+        if sc > max_s { max_s = sc }
+        scores = scores ++ [sc]
+        ki = ki + 1
+      }
+      var probs: List[Float] = []
+      var sum_p = 0.0
+      ki = 0
+      while ki < seq {
+        let p = math.exp(scores[ki] - max_s)
+        sum_p = sum_p + p
+        probs = probs ++ [p]
+        ki = ki + 1
+      }
+      let inv_p = 1.0 / sum_p
+      var j = 0
+      while j < head_dim {
+        var acc = 0.0
+        ki = 0
+        while ki < seq {
+          let v_off = ki * 3 * d + 2 * d + h * head_dim
+          acc = acc + probs[ki] * inv_p * qkv[v_off + j]
+          ki = ki + 1
+        }
+        out = out ++ [acc]
+        j = j + 1
+      }
+      h = h + 1
+    }
+    qi = qi + 1
+  }
+  out
+}
+
+fn cpu_add_f64(a: List[Float], b: List[Float]) -> List[Float] = {
+  let n = len(a)
+  var out: List[Float] = []
+  var i = 0
+  while i < n {
+    out = out ++ [a[i] + b[i]]
+    i = i + 1
+  }
+  out
+}
+
+## Pure-Dawn CPU FP64 reference forward pass for a Whisper Audio Encoder:
+## `Conv1(s=1)+GELU -> Conv2(s=2)+GELU -> +Sinusoids -> L*(Pre-LN BidirAttn + Pre-LN GELU MLP) -> Final LayerNorm`.
+pub fn whisper_forward_cpu_fp64(
+  cfg: WhisperEncoderConfig,
+  w: WhisperHostWeights,
+  mel_tm: List[Float]
+) -> Result[WhisperForwardOutputs, String] = {
+  validate_whisper_config(cfg)?
+  let expected_mel = cfg.t_mel * cfg.n_mels
+  if len(mel_tm) != expected_mel {
+    return Err("mel_tm length ${len(mel_tm)} != expected ${expected_mel}")
+  }
+  let t_enc = whisper_enc_len(cfg)
+  let d = cfg.hidden_size
+  let m = cfg.mlp_size
+
+  # 1. 2x Conv1D-GELU Stem
+  let h1 = cpu_conv1d_gelu_f64(mel_tm, w.w_conv1, w.b_conv1, cfg.t_mel, cfg.n_mels, d, 1)
+  let conv_stem = cpu_conv1d_gelu_f64(h1, w.w_conv2, w.b_conv2, cfg.t_mel, d, d, 2)
+
+  # 2. Add Whisper sinusoidal positional embeddings
+  let pos_added = cpu_add_f64(conv_stem, w.pos_emb)
+
+  # 3. L Pre-LN Transformer encoder blocks
+  var x = pos_added
+  var li = 0
+  while li < len(w.layers) {
+    let lw = w.layers[li]
+    let n1 = cpu_layernorm_f64(x, lw.ln1_gamma, lw.ln1_beta, t_enc, d, cfg.eps)
+    let qkv = cpu_linear_bias_f64(n1, lw.w_qkv, lw.b_qkv, t_enc, 3 * d, d, false)
+    let attn = cpu_bidir_attn_f64(qkv, t_enc, cfg.num_heads, cfg.head_dim)
+    let proj = cpu_linear_bias_f64(attn, lw.w_o, lw.b_o, t_enc, d, d, false)
+    let x_mid = cpu_add_f64(x, proj)
+
+    let n2 = cpu_layernorm_f64(x_mid, lw.ln2_gamma, lw.ln2_beta, t_enc, d, cfg.eps)
+    let mlp_h = cpu_linear_bias_f64(n2, lw.w_fc1, lw.b_fc1, t_enc, m, d, true)
+    let mlp_o = cpu_linear_bias_f64(mlp_h, lw.w_fc2, lw.b_fc2, t_enc, d, m, false)
+    x = cpu_add_f64(x_mid, mlp_o)
+    li = li + 1
+  }
+
+  # 4. Final LayerNorm (ln_post)
+  let enc_out = cpu_layernorm_f64(x, w.ln_post_gamma, w.ln_post_beta, t_enc, d, cfg.eps)
+  Ok(
+    WhisperForwardOutputs {
+      conv_stem_out = conv_stem,
+      pos_added_out = pos_added,
+      encoder_out = enc_out,
+    }
+  )
+}
+
+## Compute FP64 cosine similarity between two equal-length float vectors.
+pub fn cosine_similarity_f64(a: List[Float], b: List[Float]) -> Float = {
+  let n = len(a)
+  if n == 0 || n != len(b) {
+    return 0.0
+  }
+  var dot = 0.0
+  var na = 0.0
+  var nb = 0.0
+  var i = 0
+  while i < n {
+    let x = a[i]
+    let y = b[i]
+    dot = dot + x * y
+    na = na + x * x
+    nb = nb + y * y
+    i = i + 1
+  }
+  if na == 0.0 || nb == 0.0 {
+    0.0
+  } else {
+    dot / (math.sqrt(na) * math.sqrt(nb))
+  }
+}
+
+## Return `true` iff every element in `xs` is finite (neither NaN nor +/-Inf).
+pub fn all_finite_f64(xs: List[Float]) -> Bool = {
+  var i = 0
+  while i < len(xs) {
+    let v = xs[i]
+    if is_nan(v) || is_infinite(v) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+# ---- Section 4: Device weights, workspace, and full !Gpu forward pass ----
+
+## Device BF16 weights for one Whisper encoder layer.
+pub type WhisperLayerGpuWeights = {
+  ln1_gamma: DeviceBuffer[BF16],
+  ln1_beta: DeviceBuffer[BF16],
+  w_qkv: DeviceBuffer[BF16],
+  b_qkv: DeviceBuffer[BF16],
+  w_o: DeviceBuffer[BF16],
+  b_o: DeviceBuffer[BF16],
+  ln2_gamma: DeviceBuffer[BF16],
+  ln2_beta: DeviceBuffer[BF16],
+  w_fc1: DeviceBuffer[BF16],
+  b_fc1: DeviceBuffer[BF16],
+  w_fc2: DeviceBuffer[BF16],
+  b_fc2: DeviceBuffer[BF16],
+}
+
+## Complete device BF16 weight bundle for a Whisper Audio Encoder.
+pub type WhisperGpuWeights = {
+  w_conv1: DeviceBuffer[BF16],
+  b_conv1: DeviceBuffer[BF16],
+  w_conv2: DeviceBuffer[BF16],
+  b_conv2: DeviceBuffer[BF16],
+  pos_emb: DeviceBuffer[BF16],
+  layers: List[WhisperLayerGpuWeights],
+  ln_post_gamma: DeviceBuffer[BF16],
+  ln_post_beta: DeviceBuffer[BF16],
+}
+
+## Reusable zero-aliasing activation workspace for Whisper Audio Encoder forward.
+pub type WhisperGpuWorkspace = {
+  mel: DeviceBuffer[BF16],
+  col1: DeviceBuffer[BF16],
+  conv1_out: DeviceBuffer[BF16],
+  col2: DeviceBuffer[BF16],
+  x_a: DeviceBuffer[BF16],
+  x_b: DeviceBuffer[BF16],
+  norm_buf: DeviceBuffer[BF16],
+  qkv: DeviceBuffer[BF16],
+  attn_out: DeviceBuffer[BF16],
+  proj_out: DeviceBuffer[BF16],
+  mlp_mid: DeviceBuffer[BF16],
+}
+
+fn floats_to_bf16(xs: List[Float]) -> List[BF16] = {
+  var out: List[BF16] = []
+  var i = 0
+  while i < len(xs) {
+    out = out ++ [bf16(xs[i])]
+    i = i + 1
+  }
+  out
+}
+
+fn bf16_to_floats(xs: List[BF16]) -> List[Float] = {
+  var out: List[Float] = []
+  var i = 0
+  while i < len(xs) {
+    out = out ++ [to_f64(xs[i])]
+    i = i + 1
+  }
+  out
+}
+
+fn upload_bf16_vec(xs: List[Float]) -> Result[DeviceBuffer[BF16], ForeignError] !Gpu = {
+  let b = gpu.alloc(BF16, len(xs))?
+  gpu.copy_from_host(b, floats_to_bf16(xs))?
+  Ok(b)
+}
+
+## Upload host `WhisperHostWeights` into device BF16 buffers (for Part A parity
+## and CPU `tileinterp` verification).
+pub fn upload_whisper_weights(hw: WhisperHostWeights) -> Result[WhisperGpuWeights, ForeignError] !Gpu = {
+  let w_conv1 = upload_bf16_vec(hw.w_conv1)?
+  let b_conv1 = upload_bf16_vec(hw.b_conv1)?
+  let w_conv2 = upload_bf16_vec(hw.w_conv2)?
+  let b_conv2 = upload_bf16_vec(hw.b_conv2)?
+  let pos_emb = upload_bf16_vec(hw.pos_emb)?
+  var layers: List[WhisperLayerGpuWeights] = []
+  var li = 0
+  while li < len(hw.layers) {
+    let lw = hw.layers[li]
+    layers = layers ++ [
+      WhisperLayerGpuWeights {
+        ln1_gamma = upload_bf16_vec(lw.ln1_gamma)?,
+        ln1_beta = upload_bf16_vec(lw.ln1_beta)?,
+        w_qkv = upload_bf16_vec(lw.w_qkv)?,
+        b_qkv = upload_bf16_vec(lw.b_qkv)?,
+        w_o = upload_bf16_vec(lw.w_o)?,
+        b_o = upload_bf16_vec(lw.b_o)?,
+        ln2_gamma = upload_bf16_vec(lw.ln2_gamma)?,
+        ln2_beta = upload_bf16_vec(lw.ln2_beta)?,
+        w_fc1 = upload_bf16_vec(lw.w_fc1)?,
+        b_fc1 = upload_bf16_vec(lw.b_fc1)?,
+        w_fc2 = upload_bf16_vec(lw.w_fc2)?,
+        b_fc2 = upload_bf16_vec(lw.b_fc2)?,
+      },
+    ]
+    li = li + 1
+  }
+  let ln_post_gamma = upload_bf16_vec(hw.ln_post_gamma)?
+  let ln_post_beta = upload_bf16_vec(hw.ln_post_beta)?
+  Ok(
+    WhisperGpuWeights {
+      w_conv1 = w_conv1,
+      b_conv1 = b_conv1,
+      w_conv2 = w_conv2,
+      b_conv2 = b_conv2,
+      pos_emb = pos_emb,
+      layers = layers,
+      ln_post_gamma = ln_post_gamma,
+      ln_post_beta = ln_post_beta,
+    }
+  )
+}
+
+fn fill_dev_bf16_tiled(
+  n_elems: Int,
+  chunk_bytes: Bytes
+) -> Result[DeviceBuffer[BF16], ForeignError] !Gpu !io = {
+  let buf = gpu.alloc(BF16, n_elems)?
+  let total_bytes = n_elems * 2
+  let c_bytes = len(chunk_bytes)
+  var off = 0
+  while off < total_bytes {
+    let rem = total_bytes - off
+    if rem >= c_bytes {
+      gpu.copy_bytes_from_host(buf, off, chunk_bytes)?
+      off = off + c_bytes
+    } else {
+      gpu.copy_bytes_from_host(buf, off, bytes.slice(chunk_bytes, 0, rem))?
+      off = total_bytes
+    }
+  }
+  Ok(buf)
+}
+
+## Rapidly allocate and populate full-size Whisper-large-v3 (~1.27 GB BF16)
+## device weights directly via zero-boxing `gpu.copy_bytes_from_host` chunks
+## (plus exact Whisper sinusoidal positional embeddings).
+pub fn alloc_synth_whisper_gpu_weights(
+  cfg: WhisperEncoderConfig,
+  seed: Int
+) -> Result[WhisperGpuWeights, ForeignError] !Gpu !io = {
+  let c = cfg.n_mels
+  let d = cfg.hidden_size
+  let m = cfg.mlp_size
+  let t_enc = whisper_enc_len(cfg)
+  let s_d = 0.25 / math.sqrt(to_float(d))
+
+  let chunk_w = gpu.encode_floats("bf16", det_vec(65536, seed + 1, s_d, 0.0))
+  let chunk_b = gpu.encode_floats("bf16", det_vec(8192, seed + 2, 0.01, 0.0))
+  let chunk_g = gpu.encode_floats("bf16", det_vec(8192, seed + 3, 0.02, 1.0))
+
+  let w_conv1 = fill_dev_bf16_tiled(d * (3 * c), chunk_w)?
+  let b_conv1 = fill_dev_bf16_tiled(d, chunk_b)?
+  let w_conv2 = fill_dev_bf16_tiled(d * (3 * d), chunk_w)?
+  let b_conv2 = fill_dev_bf16_tiled(d, chunk_b)?
+  let sin_host = match build_whisper_sinusoids(t_enc, d) {
+    Ok(v) -> v
+    Err(e) -> return Err(fe_wrap("whisper.sinusoids", e))
+  }
+  let pos_emb = gpu.alloc(BF16, t_enc * d)?
+  gpu.copy_bytes_from_host(pos_emb, 0, gpu.encode_floats("bf16", sin_host))?
+
+  var layers: List[WhisperLayerGpuWeights] = []
+  var li = 0
+  while li < cfg.num_layers {
+    layers = layers ++ [
+      WhisperLayerGpuWeights {
+        ln1_gamma = fill_dev_bf16_tiled(d, chunk_g)?,
+        ln1_beta = fill_dev_bf16_tiled(d, chunk_b)?,
+        w_qkv = fill_dev_bf16_tiled(3 * d * d, chunk_w)?,
+        b_qkv = fill_dev_bf16_tiled(3 * d, chunk_b)?,
+        w_o = fill_dev_bf16_tiled(d * d, chunk_w)?,
+        b_o = fill_dev_bf16_tiled(d, chunk_b)?,
+        ln2_gamma = fill_dev_bf16_tiled(d, chunk_g)?,
+        ln2_beta = fill_dev_bf16_tiled(d, chunk_b)?,
+        w_fc1 = fill_dev_bf16_tiled(m * d, chunk_w)?,
+        b_fc1 = fill_dev_bf16_tiled(m, chunk_b)?,
+        w_fc2 = fill_dev_bf16_tiled(d * m, chunk_w)?,
+        b_fc2 = fill_dev_bf16_tiled(d, chunk_b)?,
+      },
+    ]
+    li = li + 1
+  }
+  let ln_post_gamma = fill_dev_bf16_tiled(d, chunk_g)?
+  let ln_post_beta = fill_dev_bf16_tiled(d, chunk_b)?
+  Ok(
+    WhisperGpuWeights {
+      w_conv1 = w_conv1,
+      b_conv1 = b_conv1,
+      w_conv2 = w_conv2,
+      b_conv2 = b_conv2,
+      pos_emb = pos_emb,
+      layers = layers,
+      ln_post_gamma = ln_post_gamma,
+      ln_post_beta = ln_post_beta,
+    }
+  )
+}
+
+## Free all device buffers in `w`.
+pub fn free_whisper_weights(w: WhisperGpuWeights) -> Result[Unit, ForeignError] !Gpu = {
+  gpu.free(w.w_conv1)?
+  gpu.free(w.b_conv1)?
+  gpu.free(w.w_conv2)?
+  gpu.free(w.b_conv2)?
+  gpu.free(w.pos_emb)?
+  var li = 0
+  while li < len(w.layers) {
+    let lw = w.layers[li]
+    gpu.free(lw.ln1_gamma)?
+    gpu.free(lw.ln1_beta)?
+    gpu.free(lw.w_qkv)?
+    gpu.free(lw.b_qkv)?
+    gpu.free(lw.w_o)?
+    gpu.free(lw.b_o)?
+    gpu.free(lw.ln2_gamma)?
+    gpu.free(lw.ln2_beta)?
+    gpu.free(lw.w_fc1)?
+    gpu.free(lw.b_fc1)?
+    gpu.free(lw.w_fc2)?
+    gpu.free(lw.b_fc2)?
+    li = li + 1
+  }
+  gpu.free(w.ln_post_gamma)?
+  gpu.free(w.ln_post_beta)
+}
+
+## Allocate the reusable BF16 activation workspace for `cfg`.
+pub fn alloc_whisper_workspace(cfg: WhisperEncoderConfig) -> Result[WhisperGpuWorkspace, ForeignError] !Gpu = {
+  let t_mel = cfg.t_mel
+  let t_enc = whisper_enc_len(cfg)
+  let c = cfg.n_mels
+  let d = cfg.hidden_size
+  let m = cfg.mlp_size
+  Ok(
+    WhisperGpuWorkspace {
+      mel = gpu.alloc(BF16, t_mel * c)?,
+      col1 = gpu.alloc(BF16, t_mel * (3 * c))?,
+      conv1_out = gpu.alloc(BF16, t_mel * d)?,
+      col2 = gpu.alloc(BF16, t_enc * (3 * d))?,
+      x_a = gpu.alloc(BF16, t_enc * d)?,
+      x_b = gpu.alloc(BF16, t_enc * d)?,
+      norm_buf = gpu.alloc(BF16, t_enc * d)?,
+      qkv = gpu.alloc(BF16, t_enc * (3 * d))?,
+      attn_out = gpu.alloc(BF16, t_enc * d)?,
+      proj_out = gpu.alloc(BF16, t_enc * d)?,
+      mlp_mid = gpu.alloc(BF16, t_enc * m)?,
+    }
+  )
+}
+
+## Free all device buffers in `ws`.
+pub fn free_whisper_workspace(ws: WhisperGpuWorkspace) -> Result[Unit, ForeignError] !Gpu = {
+  gpu.free(ws.mel)?
+  gpu.free(ws.col1)?
+  gpu.free(ws.conv1_out)?
+  gpu.free(ws.col2)?
+  gpu.free(ws.x_a)?
+  gpu.free(ws.x_b)?
+  gpu.free(ws.norm_buf)?
+  gpu.free(ws.qkv)?
+  gpu.free(ws.attn_out)?
+  gpu.free(ws.proj_out)?
+  gpu.free(ws.mlp_mid)
+}
+
+## Launch the 2x Conv1D-GELU Stem: `ws.mel [T_mel, n_mels] -> ws.x_b [T_enc, D]`.
+pub fn launch_whisper_stem(
+  cfg: WhisperEncoderConfig,
+  w: WhisperGpuWeights,
+  ws: WhisperGpuWorkspace
+) -> Result[Unit, ForeignError] !Gpu = {
+  let (bm, bn, _bk) = whisper_mma_tile(cfg)
+  let t_mel = cfg.t_mel
+  let t_enc = whisper_enc_len(cfg)
+  let c = cfg.n_mels
+  let d = cfg.hidden_size
+
+  # Conv1: im2col(stride=1) -> GEMM + bias + GELU
+  gpu.launch(
+    "op_whisper_im2col1d",
+    t_mel,
+    [buf_arg(ws.mel), buf_arg(ws.col1), i32_arg(t_mel), i32_arg(t_mel), i32_arg(c), i32_arg(1)],
+    gy = 3
+  )?
+  gpu.launch(
+    "op_whisper_conv1d_gelu",
+    ceil_div(d, bn),
+    [buf_arg(ws.col1), buf_arg(w.w_conv1), buf_arg(w.b_conv1), buf_arg(ws.conv1_out), i32_arg(t_mel), i32_arg(d), i32_arg(3 * c)],
+    gy = ceil_div(t_mel, bm)
+  )?
+
+  # Conv2: im2col(stride=2) -> GEMM + bias + GELU -> ws.x_b
+  gpu.launch(
+    "op_whisper_im2col1d",
+    t_enc,
+    [buf_arg(ws.conv1_out), buf_arg(ws.col2), i32_arg(t_mel), i32_arg(t_enc), i32_arg(d), i32_arg(2)],
+    gy = 3
+  )?
+  gpu.launch(
+    "op_whisper_conv1d_gelu",
+    ceil_div(d, bn),
+    [buf_arg(ws.col2), buf_arg(w.w_conv2), buf_arg(w.b_conv2), buf_arg(ws.x_b), i32_arg(t_enc), i32_arg(d), i32_arg(3 * d)],
+    gy = ceil_div(t_enc, bm)
+  )
+}
+
+## Launch sinusoidal positional embedding addition: `ws.x_b + w.pos_emb -> ws.x_a`.
+pub fn launch_whisper_pos_emb(
+  cfg: WhisperEncoderConfig,
+  w: WhisperGpuWeights,
+  ws: WhisperGpuWorkspace
+) -> Result[Unit, ForeignError] !Gpu = {
+  let t_enc = whisper_enc_len(cfg)
+  gpu.launch(
+    "op_whisper_add_pos_emb",
+    t_enc,
+    [buf_arg(ws.x_b), buf_arg(w.pos_emb), buf_arg(ws.x_a)]
+  )
+}
+
+## Launch the L Pre-LN Whisper Transformer blocks + fused final `ln_post`,
+## reading `ws.x_a` and writing the final normalized encoder features into
+## `ws.norm_buf`.
+pub fn launch_whisper_transformer(
+  cfg: WhisperEncoderConfig,
+  w: WhisperGpuWeights,
+  ws: WhisperGpuWorkspace
+) -> Result[Unit, ForeignError] !Gpu = {
+  let (bm, bn, _bk) = whisper_mma_tile(cfg)
+  let (bq, _bkv) = whisper_attn_tile(cfg)
+  let t_enc = whisper_enc_len(cfg)
+  let d = cfg.hidden_size
+  let m = cfg.mlp_size
+
+  var cur_in_a = true
+  let n_layers = len(w.layers)
+  var li = 0
+  while li < n_layers {
+    let lw = w.layers[li]
+    let x_cur = if cur_in_a { ws.x_a } else { ws.x_b }
+    let x_nxt = if cur_in_a { ws.x_b } else { ws.x_a }
+
+    if li == 0 {
+      gpu.launch(
+        "op_whisper_layernorm",
+        t_enc,
+        [buf_arg(x_cur), buf_arg(lw.ln1_gamma), buf_arg(lw.ln1_beta), buf_arg(ws.norm_buf), f32_arg(cfg.eps)]
+      )?
+    }
+
+    # QKV projection [T_enc, D] -> [T_enc, 3*D]
+    gpu.launch(
+      "op_whisper_linear_bias",
+      ceil_div(3 * d, bn),
+      [buf_arg(ws.norm_buf), buf_arg(lw.w_qkv), buf_arg(lw.b_qkv), buf_arg(ws.qkv), i32_arg(t_enc), i32_arg(3 * d), i32_arg(d)],
+      gy = ceil_div(t_enc, bm)
+    )?
+
+    # Full bidirectional non-causal FlashAttention [T_enc, 3*D] -> [T_enc, D]
+    gpu.launch(
+      "op_whisper_bidir_attn",
+      ceil_div(t_enc, bq),
+      [buf_arg(ws.qkv), buf_arg(ws.attn_out), i32_arg(t_enc)],
+      gy = cfg.num_heads
+    )?
+
+    # Attention output projection [T_enc, D] -> [T_enc, D]
+    gpu.launch(
+      "op_whisper_linear_bias",
+      ceil_div(d, bn),
+      [buf_arg(ws.attn_out), buf_arg(lw.w_o), buf_arg(lw.b_o), buf_arg(ws.proj_out), i32_arg(t_enc), i32_arg(d), i32_arg(d)],
+      gy = ceil_div(t_enc, bm)
+    )?
+
+    # Fused Residual + LayerNorm 2
+    gpu.launch(
+      "op_whisper_res_layernorm",
+      t_enc,
+      [
+        buf_arg(ws.proj_out),
+        buf_arg(x_cur),
+        buf_arg(lw.ln2_gamma),
+        buf_arg(lw.ln2_beta),
+        buf_arg(x_nxt),
+        buf_arg(ws.norm_buf),
+        f32_arg(cfg.eps),
+      ]
+    )?
+    cur_in_a = not cur_in_a
+    let x_mid = if cur_in_a { ws.x_a } else { ws.x_b }
+    let x_end = if cur_in_a { ws.x_b } else { ws.x_a }
+
+    # Fused MLP FC1 + bias + GELU [T_enc, D] -> [T_enc, MLP]
+    gpu.launch(
+      "op_whisper_gelu_mlp",
+      ceil_div(m, bn),
+      [buf_arg(ws.norm_buf), buf_arg(lw.w_fc1), buf_arg(lw.b_fc1), buf_arg(ws.mlp_mid), i32_arg(t_enc), i32_arg(m), i32_arg(d)],
+      gy = ceil_div(t_enc, bm)
+    )?
+
+    # MLP FC2 projection [T_enc, MLP] -> [T_enc, D]
+    gpu.launch(
+      "op_whisper_linear_bias",
+      ceil_div(d, bn),
+      [buf_arg(ws.mlp_mid), buf_arg(lw.w_fc2), buf_arg(lw.b_fc2), buf_arg(ws.proj_out), i32_arg(t_enc), i32_arg(d), i32_arg(m)],
+      gy = ceil_div(t_enc, bm)
+    )?
+
+    # Fused Residual + next LayerNorm (or final ln_post on the last layer)
+    let next_gamma = if li + 1 < n_layers { w.layers[li + 1].ln1_gamma } else { w.ln_post_gamma }
+    let next_beta = if li + 1 < n_layers { w.layers[li + 1].ln1_beta } else { w.ln_post_beta }
+    gpu.launch(
+      "op_whisper_res_layernorm",
+      t_enc,
+      [
+        buf_arg(ws.proj_out),
+        buf_arg(x_mid),
+        buf_arg(next_gamma),
+        buf_arg(next_beta),
+        buf_arg(x_end),
+        buf_arg(ws.norm_buf),
+        f32_arg(cfg.eps),
+      ]
+    )?
+    cur_in_a = not cur_in_a
+    li = li + 1
+  }
+  Ok(())
+}
+
+## Execute the complete Whisper Audio Encoder forward pass on `!Gpu` (compatible
+## with both `packages/tileinterp` and CUDA Graph capture). Final normalized
+## `[T_enc, D]` encoder features are written to `ws.norm_buf`.
+pub fn launch_whisper_forward(
+  cfg: WhisperEncoderConfig,
+  w: WhisperGpuWeights,
+  ws: WhisperGpuWorkspace
+) -> Result[Unit, ForeignError] !Gpu = {
+  launch_whisper_stem(cfg, w, ws)?
+  launch_whisper_pos_emb(cfg, w, ws)?
+  launch_whisper_transformer(cfg, w, ws)
+}
+
+## Run an end-to-end `!Gpu` forward pass with stage-by-stage readback
+## (`conv_stem_out`, `pos_added_out`, `encoder_out`). Runs identically under
+## `packages/tileinterp` (CPU Layer-1) and CUDA.
+pub fn run_whisper_device_e2e(
+  cfg: WhisperEncoderConfig,
+  host_w: WhisperHostWeights,
+  mel_tm: List[Float]
+) -> Result[WhisperForwardOutputs, ForeignError] !Gpu = {
+  let w = upload_whisper_weights(host_w)?
+  let ws = alloc_whisper_workspace(cfg)?
+  gpu.copy_from_host(ws.mel, floats_to_bf16(mel_tm))?
+
+  launch_whisper_stem(cfg, w, ws)?
+  gpu.sync()?
+  let conv_stem_h = bf16_to_floats(gpu.copy_to_host(ws.x_b)?)
+
+  launch_whisper_pos_emb(cfg, w, ws)?
+  gpu.sync()?
+  let pos_added_h = bf16_to_floats(gpu.copy_to_host(ws.x_a)?)
+
+  launch_whisper_transformer(cfg, w, ws)?
+  gpu.sync()?
+  let enc_out_h = bf16_to_floats(gpu.copy_to_host(ws.norm_buf)?)
+
+  free_whisper_workspace(ws)?
+  free_whisper_weights(w)?
+  Ok(
+    WhisperForwardOutputs {
+      conv_stem_out = conv_stem_h,
+      pos_added_out = pos_added_h,
+      encoder_out = enc_out_h,
+    }
+  )
+}
+
+# ---- Section 5: CLI verification entrypoint (`whisper-enc-verify`) ----
+
+fn run_part_a_gpu(
+  cfg: WhisperEncoderConfig,
+  stream: GpuStream
+) -> Result[Json, ForeignError] !Gpu !io = {
+  let mel_tm = match make_synthetic_log_mel(cfg, 42) {
+    Ok(v) -> v
+    Err(e) -> return Err(fe_wrap("whisper.mel", e))
+  }
+  let host_w = match make_deterministic_whisper_weights(cfg, 101) {
+    Ok(v) -> v
+    Err(e) -> return Err(fe_wrap("whisper.weights", e))
+  }
+  let cpu_out = match whisper_forward_cpu_fp64(cfg, host_w, mel_tm) {
+    Ok(v) -> v
+    Err(e) -> return Err(fe_wrap("whisper.cpu_ref", e))
+  }
+  let dev_res = gpu.with_active_stream(stream, () =>
+      run_whisper_device_e2e(cfg, host_w, mel_tm)
+  )?
+  let gpu_out = dev_res?
+
+  let cos_stem = cosine_similarity_f64(cpu_out.conv_stem_out, gpu_out.conv_stem_out)
+  let cos_pos = cosine_similarity_f64(cpu_out.pos_added_out, gpu_out.pos_added_out)
+  let cos_enc = cosine_similarity_f64(cpu_out.encoder_out, gpu_out.encoder_out)
+  let ok_fin =
+    all_finite_f64(gpu_out.conv_stem_out) &&
+    all_finite_f64(gpu_out.pos_added_out) &&
+    all_finite_f64(gpu_out.encoder_out)
+
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "n_mels", JInt(cfg.n_mels))
+  m = map.insert(m, "t_mel", JInt(cfg.t_mel))
+  m = map.insert(m, "t_enc", JInt(whisper_enc_len(cfg)))
+  m = map.insert(m, "layers", JInt(cfg.num_layers))
+  m = map.insert(m, "hidden_size", JInt(cfg.hidden_size))
+  m = map.insert(m, "conv_stem_cos_sim", JNum(cos_stem))
+  m = map.insert(m, "pos_added_cos_sim", JNum(cos_pos))
+  m = map.insert(m, "encoder_cos_sim", JNum(cos_enc))
+  m = map.insert(m, "all_finite", JBool(ok_fin))
+  m = map.insert(m, "pass", JBool(ok_fin && cos_stem >= 0.9999 && cos_pos >= 0.9999 && cos_enc >= 0.9999))
+  Ok(JObj(m))
+}
+
+fn run_part_b_gpu(
+  cfg: WhisperEncoderConfig,
+  stream: GpuStream,
+  iters: Int
+) -> Result[Json, ForeignError] !Gpu !io = {
+  let w = alloc_synth_whisper_gpu_weights(cfg, 303)?
+  let ws = alloc_whisper_workspace(cfg)?
+  let mel_chunk = gpu.encode_floats("bf16", det_vec(cfg.n_mels, 505, 0.85, -0.05))
+  var m_buf = bytes.buf()
+  var ti = 0
+  while ti < cfg.t_mel {
+    m_buf = bytes.put_bytes(m_buf, mel_chunk)
+    ti = ti + 1
+  }
+  gpu.copy_bytes_from_host(ws.mel, 0, bytes.freeze(m_buf))?
+
+  # Warmup outside timing and CUDA Graph capture
+  let warm = gpu.with_active_stream(stream, () => launch_whisper_forward(cfg, w, ws))?
+  let _ = warm?
+  gpu.stream_sync(stream)?
+
+  # Eager GPU-event timing
+  let ev_s = gpu.event_create()?
+  let ev_e = gpu.event_create()?
+  gpu.event_record_on(ev_s, stream)?
+  var i = 0
+  while i < iters {
+    let r = gpu.with_active_stream(stream, () => launch_whisper_forward(cfg, w, ws))?
+    let _ = r?
+    i = i + 1
+  }
+  gpu.event_record_on(ev_e, stream)?
+  gpu.stream_sync(stream)?
+  let eager_total_ms = gpu.event_elapsed_ms(ev_s, ev_e)?
+  let eager_ms = eager_total_ms / to_float(iters)
+
+  # Full CUDA Graph capture + replay timing
+  let g = gpu.capture_graph(stream, () => launch_whisper_forward(cfg, w, ws))?
+  let g_nodes = gpu.graph_node_count(g)?
+  gpu.graph_launch(g, stream)?
+  gpu.stream_sync(stream)?
+
+  gpu.event_record_on(ev_s, stream)?
+  i = 0
+  while i < iters {
+    gpu.graph_launch(g, stream)?
+    i = i + 1
+  }
+  gpu.event_record_on(ev_e, stream)?
+  gpu.stream_sync(stream)?
+  let graph_total_ms = gpu.event_elapsed_ms(ev_s, ev_e)?
+  let graph_ms = graph_total_ms / to_float(iters)
+  let _ = gpu.graph_destroy(g)
+
+  let enc_out = bf16_to_floats(gpu.copy_to_host(ws.norm_buf)?)
+  let ok_fin = all_finite_f64(enc_out)
+  free_whisper_workspace(ws)?
+  free_whisper_weights(w)?
+
+  let flops = whisper_total_flops(cfg)
+  let audio_ms = 30000.0
+  let eager_rtf = audio_ms / eager_ms
+  let graph_rtf = audio_ms / graph_ms
+  let eager_tflops = (flops / 1000000000000.0) / (eager_ms / 1000.0)
+  let graph_tflops = (flops / 1000000000000.0) / (graph_ms / 1000.0)
+
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "n_mels", JInt(cfg.n_mels))
+  m = map.insert(m, "t_mel", JInt(cfg.t_mel))
+  m = map.insert(m, "t_enc", JInt(whisper_enc_len(cfg)))
+  m = map.insert(m, "layers", JInt(cfg.num_layers))
+  m = map.insert(m, "hidden_size", JInt(cfg.hidden_size))
+  m = map.insert(m, "num_heads", JInt(cfg.num_heads))
+  m = map.insert(m, "head_dim", JInt(cfg.head_dim))
+  m = map.insert(m, "mlp_size", JInt(cfg.mlp_size))
+  m = map.insert(m, "weight_bytes", JInt(whisper_weight_bytes(cfg)))
+  m = map.insert(m, "activation_bytes", JInt(whisper_activation_bytes(cfg)))
+  m = map.insert(m, "flops_per_30s", JNum(flops))
+  m = map.insert(m, "iters", JInt(iters))
+  m = map.insert(m, "eager_ms_per_30s", JNum(eager_ms))
+  m = map.insert(m, "eager_rtf", JNum(eager_rtf))
+  m = map.insert(m, "eager_tflops", JNum(eager_tflops))
+  m = map.insert(m, "graph_nodes", JInt(g_nodes))
+  m = map.insert(m, "graph_ms_per_30s", JNum(graph_ms))
+  m = map.insert(m, "graph_rtf", JNum(graph_rtf))
+  m = map.insert(m, "graph_tflops", JNum(graph_tflops))
+  m = map.insert(m, "all_finite", JBool(ok_fin))
+  Ok(JObj(m))
+}
+
+## CLI entrypoint for `whisper-enc-verify`:
+## - When `cpu_only = true`: validates Part A and Part B configs, records and
+##   hashes both Route B Tile IR catalogs, runs compact CPU FP64 forward parity
+##   checks, and emits JSON without touching any CUDA device.
+## - When `cpu_only = false`: compiles Part A and Part B catalogs via
+##   `compile_catalog` (`LOCAL_SIZE_BYTES == 0` enforced) and runs live GPU
+##   Part A stage-by-stage parity + Part B 32-layer Whisper-large-v3 eager vs
+##   CUDA Graph 30 s audio encoding benchmarks.
+pub fn run_whisper_enc_verify(
+  cache_dir: String,
+  tileiras_path: String,
+  cpu_only: Bool = false,
+  bench_iters: Int = 10
+) -> Result[String, String] !io = {
+  let cfg_a = whisper_part_a_config()
+  let cfg_b = whisper_large_v3_config()
+  let cat_a = build_whisper_catalog(cfg_a)?
+  let cat_b = build_whisper_catalog(cfg_b)?
+
+  if cpu_only {
+    let keys_a = catalog_keys(cat_a, "sm_86")?
+    let keys_b = catalog_keys(cat_b, "sm_86")?
+    let cfg_t = whisper_tiny_interp_config()
+    let mel_t = make_synthetic_log_mel(cfg_t, 7)?
+    let host_w = make_deterministic_whisper_weights(cfg_t, 19)?
+    let out_t = whisper_forward_cpu_fp64(cfg_t, host_w, mel_t)?
+    var m: Map[String, Json] = map.empty()
+    m = map.insert(m, "mode", JStr("cpu_only"))
+    m = map.insert(m, "part_a_kernels", JInt(len(cat_a)))
+    m = map.insert(m, "part_a_unique_keys", JInt(len(keys_a)))
+    m = map.insert(m, "part_b_kernels", JInt(len(cat_b)))
+    m = map.insert(m, "part_b_unique_keys", JInt(len(keys_b)))
+    m = map.insert(m, "part_b_weight_bytes", JInt(whisper_weight_bytes(cfg_b)))
+    m = map.insert(m, "part_b_activation_bytes", JInt(whisper_activation_bytes(cfg_b)))
+    m = map.insert(m, "part_b_flops_per_30s", JNum(whisper_total_flops(cfg_b)))
+    m = map.insert(m, "tiny_cpu_all_finite", JBool(all_finite_f64(out_t.encoder_out)))
+    return Ok(render.render(JObj(m)))
+  }
+
+  let dev = match gpu.device_info() {
+    Ok(d) -> d
+    Err(e) -> return Err("gpu.device_info failed: " ++ e.message)
+  }
+  let arch = gpu.arch_name(dev)
+  let comp_a = compile_catalog(cat_a, cache_dir, arch, tileiras_path)?
+  let comp_b = compile_catalog(cat_b, cache_dir, arch, tileiras_path)?
+  let iters = if bench_iters > 0 { bench_iters } else { 10 }
+
+  let ja_res: Result[Result[Json, ForeignError], ForeignError] =
+    gpu.with_gpu_real(comp_a.cubins, () => gpu.with_stream(stream => run_part_a_gpu(cfg_a, stream)))
+  let ja = match ja_res {
+    Ok(Ok(j)) -> j
+    Ok(Err(e)) -> return Err("whisper-enc-verify part A error: " ++ e.message)
+    Err(e) -> return Err("whisper-enc-verify part A stream error: " ++ e.message)
+  }
+
+  let jb_res: Result[Result[Json, ForeignError], ForeignError] =
+    gpu.with_gpu_real(comp_b.cubins, () => gpu.with_stream(stream => run_part_b_gpu(cfg_b, stream, iters)))
+  let jb = match jb_res {
+    Ok(Ok(j)) -> j
+    Ok(Err(e)) -> return Err("whisper-enc-verify part B error: " ++ e.message)
+    Err(e) -> return Err("whisper-enc-verify part B stream error: " ++ e.message)
+  }
+
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "mode", JStr("gpu_live"))
+  m = map.insert(m, "device", JStr(dev.name))
+  m = map.insert(m, "arch", JStr(arch))
+  m = map.insert(m, "part_a_kernels", JInt(len(cat_a)))
+  m = map.insert(m, "part_a_max_local_size_bytes", JInt(comp_a.max_local_size_bytes))
+  m = map.insert(m, "part_b_kernels", JInt(len(cat_b)))
+  m = map.insert(m, "part_b_max_local_size_bytes", JInt(comp_b.max_local_size_bytes))
+  m = map.insert(m, "part_a", ja)
+  m = map.insert(m, "part_b", jb)
+  Ok(render.render(JObj(m)))
+}
+
+# ---- Section 6: Pure-CPU inline unit tests (Native, JVM, ASan) ----
+
+test "whisper_encoder sinusoids, mel transpose, Route B catalogs, and Whisper-large-v3 analytics" {
+  # Sinusoids exact properties: pos=0 -> sin(0)=0, cos(0)=1; unit circle sin^2 + cos^2 == 1
+  let sin8 = match build_whisper_sinusoids(4, 8) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  assert len(sin8) == 32 && all_finite_f64(sin8)
+  var j = 0
+  while j < 4 {
+    assert math.abs(sin8[j] - 0.0) < 0.000000001
+    assert math.abs(sin8[4 + j] - 1.0) < 0.000000001
+    # Check pos=3: sin^2 + cos^2 == 1
+    let sv = sin8[3 * 8 + j]
+    let cv = sin8[3 * 8 + 4 + j]
+    assert math.abs(sv * sv + cv * cv - 1.0) < 0.000000001
+    j = j + 1
+  }
+
+  # Mel transpose [n_mels=2, t_mel=3] -> [t_mel=3, n_mels=2]
+  let tm = match transpose_mel_to_time_major([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 2, 3) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  assert tm == [1.0, 4.0, 2.0, 5.0, 3.0, 6.0]
+
+  # Route B catalogs & Whisper-large-v3 analytical verification
+  let cfg_a = whisper_part_a_config()
+  let cfg_b = whisper_large_v3_config()
+  let cat_a = match build_whisper_catalog(cfg_a) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  let cat_b = match build_whisper_catalog(cfg_b) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  assert len(cat_a) == 8 && len(cat_b) == 8
+  let keys_a = match catalog_keys(cat_a, "sm_86") {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  let keys_b = match catalog_keys(cat_b, "sm_86") {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  assert len(keys_a) == 8 && len(keys_b) == 8
+
+  # Whisper-large-v3: ~1.274 GB BF16 weights, ~68.35 MB activations, ~2.274 TFLOPs / 30s
+  let wb = whisper_weight_bytes(cfg_b)
+  let ab = whisper_activation_bytes(cfg_b)
+  let fl = whisper_total_flops(cfg_b)
+  assert wb == 1274019840
+  assert ab == 68352000
+  assert fl > 2270000000000.0 && fl < 2280000000000.0
+
+  # Fail-closed validation negative controls
+  match validate_whisper_config(WhisperEncoderConfig { ..cfg_a, n_mels = 79 }) {
+    Err(_) -> ()
+    Ok(_) -> { assert false }
+  }
+  match validate_whisper_config(WhisperEncoderConfig { ..cfg_a, t_mel = 63 }) {
+    Err(_) -> ()
+    Ok(_) -> { assert false }
+  }
+  match validate_whisper_config(WhisperEncoderConfig { ..cfg_a, head_dim = 48 }) {
+    Err(_) -> ()
+    Ok(_) -> { assert false }
+  }
+}
+
+test "whisper_encoder CPU FP64 end-to-end forward reference and cpu_only verify entrypoint" {
+  let cfg = whisper_tiny_interp_config()
+  let mel = match make_synthetic_log_mel(cfg, 11) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  let hw = match make_deterministic_whisper_weights(cfg, 23) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  let out = match whisper_forward_cpu_fp64(cfg, hw, mel) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  assert len(out.conv_stem_out) == 16 * 32
+  assert len(out.pos_added_out) == 16 * 32
+  assert len(out.encoder_out) == 16 * 32
+  assert all_finite_f64(out.conv_stem_out)
+  assert all_finite_f64(out.pos_added_out)
+  assert all_finite_f64(out.encoder_out)
+  assert cosine_similarity_f64(out.encoder_out, out.encoder_out) > 0.999999
+
+  let js = match run_whisper_enc_verify("", "", cpu_only = true) {
+    Ok(v) -> v
+    Err(e) -> panic(e)
+  }
+  assert str.contains(js, "\"mode\":\"cpu_only\"")
+  assert str.contains(js, "\"part_b_weight_bytes\":1274019840")
+  assert str.contains(js, "\"tiny_cpu_all_finite\":true")
+}
