@@ -1,0 +1,1536 @@
+# Unified single-port OpenAI-compatible multi-capability router and registry
+# for `dawn-serve` (`packages/llm_gpu`).
+#
+# Why this module exists separately from `serve_lm.dawn`, `gemma4_vlm.dawn`,
+# and `embed_rerank.dawn`:
+# 1. Track A previously ran separate `web/reactor_server` instances per
+#    capability (chat, VLM, Whisper ASR, embeddings/rerank). Centralizing all
+#    eight OpenAI HTTP/1.1 routes onto one `ReactorRoutes` table lets a single
+#    native ELF serve every loaded capability on one port while answering
+#    standard OpenAI `404` (unknown model) or `501` (unloaded capability) JSON
+#    envelopes for anything not mounted.
+# 2. Capability handlers (`chat_handler`, `audio_handler`, `embed_handler`,
+#    `rerank_handler`) and cross-cutting hooks (`auth_hook`, `rate_hook`) are
+#    injected as plain function values in `DawnServeRegistry`, so Phase A2/A3
+#    model runners and Track B security/observability packages (`jose`,
+#    `authz`, `resilience`, `trace`, `log`) plug in with zero edits to this
+#    router and zero extra package dependencies.
+# 3. Live Prometheus `/metrics` state is owned by one cooperative
+#    `std/domain.Channel` metrics collector fiber started with the server and
+#    cleanly joined/dropped on `stop_dawn_serve`, guaranteeing zero global
+#    mutable state and zero memory leaks under ASan+UBSan+LSan.
+
+use std/bytes
+use std/domain
+use std/domain.{Channel, channel_id, channel_from_id}
+use std/io
+use std/list
+use std/map
+use std/net.{
+  Fiber,
+  FiberId,
+  Net,
+  Timer,
+  fiber_join,
+  fiber_spawn,
+  with_reactor,
+}
+use std/str
+use json/parser.{parse as json_parse, Reject}
+use json/render.{render as json_render}
+use json/value.{Json, JArr, JBool, JInt, JObj, JStr, error_text as json_error_text}
+use web/types.{
+  HttpError,
+  Middleware,
+  Request,
+  Response,
+  body_text,
+  header,
+  param,
+  query,
+  raw as raw_resp,
+  response_status,
+  valid_header_value,
+  with_header,
+}
+use web/router.{Route}
+use web/sse.{SseEvent, SseWriter, send_data, write_chunk_text}
+use web/reactor_server.{
+  AsyncRoute,
+  ChunkedStream,
+  ReactorRoutes,
+  ServerConfig,
+  ServerHandle,
+  SseStream,
+  StreamHandler,
+  StreamRoute,
+  async_route_get,
+  async_route_post,
+  default_server_config,
+  reactor_routes,
+  server_port,
+  start_tcp_routes,
+  stop_server,
+  stream_route_post,
+  with_async_routes,
+  with_stream_routes,
+}
+use web/reactor_client.{
+  ClientConfig,
+  ClientEndpoint,
+  TcpEndpoint,
+  client_body_text,
+  client_get,
+  client_header,
+  client_post_text,
+  default_client_config,
+  request as http_request,
+  request_sse,
+  with_client_header,
+}
+
+# ---- Section 1: Capabilities, ModelCard, OpenAI Errors, and Hooks ----
+
+## Serving capability advertised by a registered model.
+pub type ModelCapability =
+  | CapChat
+  | CapAudio
+  | CapEmbeddings
+  | CapRerank
+derive Show
+
+## Public model metadata card returned by `GET /v1/models` and
+## `GET /v1/models/{id}` and consulted during capability routing.
+pub type ModelCard = {
+  id: String,
+  capability: ModelCapability,
+  owned_by: String,
+  created: Int,
+  context_length: Int,
+  supports_vision: Bool,
+  supports_tools: Bool,
+  supports_audio: Bool,
+} derive Show
+
+## Standardized OpenAI JSON error envelope (`{"error":{"message","type","code"}}`)
+## paired with its HTTP status code and optional response headers.
+pub type OpenAiError = {
+  status: Int,
+  message: String,
+  err_type: String,
+  code: String,
+  headers: List[(String, String)],
+} derive Show
+
+## Construct a `400 Bad Request` OpenAI invalid-request error.
+pub fn openai_bad_request(message: String, code: String = "invalid_request") -> OpenAiError =
+  OpenAiError {
+    status = 400,
+    message = message,
+    err_type = "invalid_request_error",
+    code = code,
+    headers = [],
+  }
+
+## Construct a `401 Unauthorized` OpenAI authentication error with
+## `WWW-Authenticate: Bearer`.
+pub fn openai_unauthorized(message: String) -> OpenAiError =
+  OpenAiError {
+    status = 401,
+    message = message,
+    err_type = "authentication_error",
+    code = "unauthorized",
+    headers = [("WWW-Authenticate", "Bearer realm=\"dawn-serve\"")],
+  }
+
+## Construct a `403 Forbidden` OpenAI permission error.
+pub fn openai_forbidden(message: String) -> OpenAiError =
+  OpenAiError {
+    status = 403,
+    message = message,
+    err_type = "permission_error",
+    code = "forbidden",
+    headers = [],
+  }
+
+## Construct a `404 Not Found` OpenAI missing-resource error.
+pub fn openai_not_found(message: String, code: String = "model_not_found") -> OpenAiError =
+  OpenAiError {
+    status = 404,
+    message = message,
+    err_type = "invalid_request_error",
+    code = code,
+    headers = [],
+  }
+
+## Construct a `429 Too Many Requests` OpenAI rate-limit error with
+## `Retry-After`.
+pub fn openai_rate_limited(retry_after_sec: Int, message: String = "rate limit exceeded") -> OpenAiError = {
+  let secs = if retry_after_sec < 1 { 1 } else { retry_after_sec }
+  OpenAiError {
+    status = 429,
+    message = message,
+    err_type = "rate_limit_error",
+    code = "rate_limit_exceeded",
+    headers = [("Retry-After", "${secs}")],
+  }
+}
+
+## Construct a `500 Internal Server Error` OpenAI server error without leaking
+## internal stack traces.
+pub fn openai_internal_error(message: String = "internal server error") -> OpenAiError =
+  OpenAiError {
+    status = 500,
+    message = message,
+    err_type = "server_error",
+    code = "internal_error",
+    headers = [],
+  }
+
+## Construct a `501 Not Implemented` OpenAI capability-unloaded error.
+pub fn openai_not_implemented(message: String, code: String = "capability_not_loaded") -> OpenAiError =
+  OpenAiError {
+    status = 501,
+    message = message,
+    err_type = "not_implemented_error",
+    code = code,
+    headers = [],
+  }
+
+## Render an [OpenAiError] as canonical OpenAI JSON
+## `{"error":{"message":"...","type":"...","code":"..."}}`.
+pub fn render_openai_error_json(err: OpenAiError) -> String = {
+  var inner: Map[String, Json] = map.empty()
+  inner = map.insert(inner, "message", JStr(err.message))
+  inner = map.insert(inner, "type", JStr(err.err_type))
+  inner = map.insert(inner, "code", JStr(err.code))
+  var root: Map[String, Json] = map.empty()
+  root = map.insert(root, "error", JObj(inner))
+  json_render(JObj(root))
+}
+
+## Outcome produced by a `POST /v1/chat/completions` capability handler slot:
+## either a buffered JSON response or a streaming Server-Sent Events emitter.
+pub type ChatOutcome =
+  | ChatJson(status: Int, body: String, headers: List[(String, String)])
+  | ChatSse(headers: List[(String, String)], emit: fn(SseWriter) -> Unit !Fiber !Timer !Net !io)
+
+## Pluggable `POST /v1/chat/completions` handler slot receiving the HTTP
+## request, matched [ModelCard], parsed JSON body, and requested `stream` flag.
+pub alias ChatSlot =
+  fn(Request, ModelCard, Json, Bool) -> Result[ChatOutcome, OpenAiError] !Fiber !Timer !Net !io
+
+## Pluggable `POST /v1/audio/transcriptions` handler slot receiving the HTTP
+## request and optional matched [ModelCard].
+pub alias AudioSlot =
+  fn(Request, Option[ModelCard]) -> Result[Response, OpenAiError] !Fiber !Timer !Net !io
+
+## Pluggable `POST /v1/embeddings` handler slot.
+pub alias EmbedSlot =
+  fn(Request, ModelCard, Json) -> Result[Response, OpenAiError] !Fiber !Timer !Net !io
+
+## Pluggable `POST /v1/rerank` handler slot.
+pub alias RerankSlot =
+  fn(Request, ModelCard, Json) -> Result[Response, OpenAiError] !Fiber !Timer !Net !io
+
+## Decision returned by a pluggable authentication/authorization hook.
+pub type AuthDecision =
+  | AuthAllow(subject: String)
+  | AuthUnauthorized(message: String)
+  | AuthForbidden(message: String)
+derive Show
+
+## Decision returned by a pluggable rate-limiting or bulkhead hook.
+pub type RateDecision =
+  | RateAllow
+  | RateLimited(retry_after_sec: Int, message: String)
+derive Show
+
+## Cross-cutting authentication/authorization hook invoked with
+## `(request, endpoint_label, optional_model_id)`.
+pub alias AuthHook = fn(Request, String, Option[String]) -> AuthDecision !io
+
+## Cross-cutting rate-limit/bulkhead hook invoked with
+## `(request, endpoint_label, optional_subject)`.
+pub alias RateHook = fn(Request, String, Option[String]) -> RateDecision !io
+
+## Unified capability and model registry powering a single-port `dawn-serve`
+## router instance.
+pub type DawnServeRegistry = {
+  models: Map[String, ModelCard],
+  model_order: List[String],
+  chat_handler: Option[ChatSlot],
+  audio_handler: Option[AudioSlot],
+  embed_handler: Option[EmbedSlot],
+  rerank_handler: Option[RerankSlot],
+  auth_hook: Option[AuthHook],
+  rate_hook: Option[RateHook],
+}
+
+## Construct an empty [DawnServeRegistry] with no models, no loaded slots, and
+## no cross-cutting hooks.
+pub fn new_registry() -> DawnServeRegistry = DawnServeRegistry {
+  models = map.empty(),
+  model_order = [],
+  chat_handler = None,
+  audio_handler = None,
+  embed_handler = None,
+  rerank_handler = None,
+  auth_hook = None,
+  rate_hook = None,
+}
+
+## Register (or replace metadata for) a [ModelCard] in `reg`, preserving
+## first-registration ordering in `GET /v1/models`.
+pub fn register_model(reg: DawnServeRegistry, card: ModelCard) -> DawnServeRegistry = {
+  let next_order = if map.has(reg.models, card.id) {
+    reg.model_order
+  } else {
+    reg.model_order ++ [card.id]
+  }
+  DawnServeRegistry {
+    ..reg,
+    models = map.insert(reg.models, card.id, card),
+    model_order = next_order,
+  }
+}
+
+## Attach a `POST /v1/chat/completions` capability handler slot to `reg`.
+pub fn with_chat_slot(reg: DawnServeRegistry, handler: ChatSlot) -> DawnServeRegistry =
+  DawnServeRegistry { ..reg, chat_handler = Some(handler) }
+
+## Attach a `POST /v1/audio/transcriptions` capability handler slot to `reg`.
+pub fn with_audio_slot(reg: DawnServeRegistry, handler: AudioSlot) -> DawnServeRegistry =
+  DawnServeRegistry { ..reg, audio_handler = Some(handler) }
+
+## Attach a `POST /v1/embeddings` capability handler slot to `reg`.
+pub fn with_embed_slot(reg: DawnServeRegistry, handler: EmbedSlot) -> DawnServeRegistry =
+  DawnServeRegistry { ..reg, embed_handler = Some(handler) }
+
+## Attach a `POST /v1/rerank` capability handler slot to `reg`.
+pub fn with_rerank_slot(reg: DawnServeRegistry, handler: RerankSlot) -> DawnServeRegistry =
+  DawnServeRegistry { ..reg, rerank_handler = Some(handler) }
+
+## Attach a cross-cutting authentication/authorization hook to `reg`.
+pub fn with_auth_hook(reg: DawnServeRegistry, hook: AuthHook) -> DawnServeRegistry =
+  DawnServeRegistry { ..reg, auth_hook = Some(hook) }
+
+## Attach a cross-cutting rate-limit/bulkhead hook to `reg`.
+pub fn with_rate_hook(reg: DawnServeRegistry, hook: RateHook) -> DawnServeRegistry =
+  DawnServeRegistry { ..reg, rate_hook = Some(hook) }
+
+## Look up a registered [ModelCard] by ID, or `None`.
+pub fn lookup_model(reg: DawnServeRegistry, id: String) -> Option[ModelCard] =
+  map.get(reg.models, id)
+
+## Return all registered [ModelCard]s in registration order.
+pub fn list_models(reg: DawnServeRegistry) -> List[ModelCard] = {
+  var out: List[ModelCard] = []
+  for id in reg.model_order {
+    match map.get(reg.models, id) {
+      Some(c) -> { out = out ++ [c] }
+      None -> ()
+    }
+  }
+  out
+}
+
+## Wire label of a [ModelCapability] (`"chat"`, `"audio"`, `"embeddings"`,
+## `"rerank"`).
+pub fn capability_wire_name(cap: ModelCapability) -> String =
+  match cap {
+    CapChat -> "chat"
+    CapAudio -> "audio"
+    CapEmbeddings -> "embeddings"
+    CapRerank -> "rerank"
+  }
+
+fn capability_eq(a: ModelCapability, b: ModelCapability) -> Bool =
+  capability_wire_name(a) == capability_wire_name(b)
+
+# ---- Section 2: Request ID & W3C traceparent propagation ----
+
+fn is_lower_hex_bytes(b: Bytes, lo: Int, hi: Int) -> Bool = {
+  var i = lo
+  while i < hi {
+    let c = bytes.at(b, i)
+    let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+    if not ok { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn is_all_zero_bytes(b: Bytes, lo: Int, hi: Int) -> Bool = {
+  var i = lo
+  while i < hi {
+    if bytes.at(b, i) != 48 { return false }
+    i = i + 1
+  }
+  true
+}
+
+## Validate a W3C Trace Context `traceparent` header
+## (`00-<32 lower hex>-<16 lower hex>-<2 lower hex>`, rejecting all-zero IDs).
+pub fn is_valid_traceparent(v: String) -> Bool = {
+  let raw = bytes.utf8(v)
+  if len(raw) != 55 {
+    return false
+  }
+  if bytes.at(raw, 0) != 48 || bytes.at(raw, 1) != 48 ||
+    bytes.at(raw, 2) != 45 || bytes.at(raw, 35) != 45 || bytes.at(raw, 52) != 45 {
+    return false
+  }
+  if not is_lower_hex_bytes(raw, 3, 35) || is_all_zero_bytes(raw, 3, 35) {
+    return false
+  }
+  if not is_lower_hex_bytes(raw, 36, 52) || is_all_zero_bytes(raw, 36, 52) {
+    return false
+  }
+  is_lower_hex_bytes(raw, 53, 55)
+}
+
+fn hex_pad(val: Int, width: Int) -> String = {
+  let digits = "0123456789abcdef"
+  var v = if val < 0 { 0 - val } else { val }
+  var out = ""
+  var i = 0
+  while i < width {
+    let nib = v & 0xF
+    out = str.slice(digits, nib, nib + 1) ++ out
+    v = v >>> 4
+    i = i + 1
+  }
+  out
+}
+
+## Synthesize a valid W3C `traceparent` header from a monotonic request
+## sequence number and wall-clock/monotonic timestamp.
+pub fn synthesize_traceparent(seq: Int, stamp_ns: Int) -> String = {
+  let hi = ((stamp_ns ^ 0x517CC1B727220A95) & 0x7FFFFFFFFFFFFFFF) | 1
+  let lo = ((seq * 2654435761 + 17) & 0x7FFFFFFFFFFFFFFF) | 1
+  let span = (((stamp_ns >>> 8) ^ (seq * 0x5E2D58D8B3BCDAF)) & 0x7FFFFFFFFFFFFFFF) | 1
+  "00-" ++ hex_pad(hi, 16) ++ hex_pad(lo, 16) ++ "-" ++ hex_pad(span, 16) ++ "-01"
+}
+
+fn resolve_trace_headers(req: Request, seq: Int, stamp_ns: Int) -> (String, String) = {
+  let req_id = match header(req, "x-request-id") {
+    Some(v) -> {
+      let t = str.trim(v)
+      if t != "" && len(t) <= 128 && valid_header_value(t) { t } else { "req-${seq}" }
+    }
+    None -> "req-${seq}"
+  }
+  let tp = match header(req, "traceparent") {
+    Some(v) -> {
+      let t = str.trim(v)
+      if is_valid_traceparent(t) { t } else { synthesize_traceparent(seq, stamp_ns) }
+    }
+    None -> synthesize_traceparent(seq, stamp_ns)
+  }
+  (req_id, tp)
+}
+
+fn attach_trace_headers(resp: Response, req_id: String, tp: String) -> Response =
+  with_header(with_header(resp, "X-Request-Id", req_id), "traceparent", tp)
+
+fn merge_headers(
+  base: List[(String, String)],
+  req_id: String,
+  tp: String,
+) -> List[(String, String)] =
+  base ++ [("X-Request-Id", req_id), ("traceparent", tp)]
+
+# ---- Section 3: Pure & Live Prometheus Metrics ----
+
+## Immutable snapshot of `dawn-serve` Prometheus counters and gauges.
+pub type ServeMetricsSnapshot = {
+  requests_by_ep_status: Map[String, Int],
+  latency_ms_sum_by_ep: Map[String, Int],
+  auth_rejected_by_reason: Map[String, Int],
+  rate_limited_total: Int,
+  active_requests: Int,
+  total_requests: Int,
+} derive Show
+
+## Create an empty [ServeMetricsSnapshot].
+pub fn metrics_new() -> ServeMetricsSnapshot = ServeMetricsSnapshot {
+  requests_by_ep_status = map.empty(),
+  latency_ms_sum_by_ep = map.empty(),
+  auth_rejected_by_reason = map.empty(),
+  rate_limited_total = 0,
+  active_requests = 0,
+  total_requests = 0,
+}
+
+fn map_inc(m: Map[String, Int], k: String, delta: Int) -> Map[String, Int] = {
+  let cur = match map.get(m, k) {
+    Some(v) -> v
+    None -> 0
+  }
+  map.insert(m, k, cur + delta)
+}
+
+## Record the start of an active request in `snap`.
+pub fn metrics_enter(snap: ServeMetricsSnapshot) -> ServeMetricsSnapshot =
+  ServeMetricsSnapshot { ..snap, active_requests = snap.active_requests + 1 }
+
+## Record completion of one request for `endpoint` with HTTP `status` and
+## elapsed `duration_ms` (and decrement active request gauge).
+pub fn metrics_finish(
+  snap: ServeMetricsSnapshot,
+  endpoint: String,
+  status: Int,
+  duration_ms: Int,
+) -> ServeMetricsSnapshot = {
+  let key = endpoint ++ "|" ++ "${status}"
+  let dur = if duration_ms < 0 { 0 } else { duration_ms }
+  let next_active = if snap.active_requests > 0 { snap.active_requests - 1 } else { 0 }
+  let next_auth = if status == 401 {
+    map_inc(snap.auth_rejected_by_reason, "unauthorized", 1)
+  } else if status == 403 {
+    map_inc(snap.auth_rejected_by_reason, "forbidden", 1)
+  } else {
+    snap.auth_rejected_by_reason
+  }
+  let next_rl = if status == 429 { snap.rate_limited_total + 1 } else { snap.rate_limited_total }
+  ServeMetricsSnapshot {
+    requests_by_ep_status = map_inc(snap.requests_by_ep_status, key, 1),
+    latency_ms_sum_by_ep = map_inc(snap.latency_ms_sum_by_ep, endpoint, dur),
+    auth_rejected_by_reason = next_auth,
+    rate_limited_total = next_rl,
+    active_requests = next_active,
+    total_requests = snap.total_requests + 1,
+  }
+}
+
+## Render a [ServeMetricsSnapshot] and [DawnServeRegistry] status in Prometheus
+## exposition format (`text/plain; version=0.0.4`).
+pub fn render_prometheus_metrics(
+  snap: ServeMetricsSnapshot,
+  reg: DawnServeRegistry,
+) -> String = {
+  var out = ""
+  out = out ++ "# HELP dawn_serve_requests_total Total HTTP requests handled by endpoint and status.\n"
+  out = out ++ "# TYPE dawn_serve_requests_total counter\n"
+  let req_keys = list.sort(map.keys(snap.requests_by_ep_status))
+  for k in req_keys {
+    let v = unwrap_or(map.get(snap.requests_by_ep_status, k), 0)
+    match str.split_once(k, "|") {
+      Some((ep, st)) -> {
+        out = out ++ "dawn_serve_requests_total{endpoint=\"" ++ ep ++ "\",status=\"" ++ st ++ "\"} ${v}\n"
+      }
+      None -> ()
+    }
+  }
+  out = out ++ "# HELP dawn_serve_request_duration_ms_sum Cumulative request latency in milliseconds by endpoint.\n"
+  out = out ++ "# TYPE dawn_serve_request_duration_ms_sum counter\n"
+  let lat_keys = list.sort(map.keys(snap.latency_ms_sum_by_ep))
+  for ep in lat_keys {
+    let v = unwrap_or(map.get(snap.latency_ms_sum_by_ep, ep), 0)
+    out = out ++ "dawn_serve_request_duration_ms_sum{endpoint=\"" ++ ep ++ "\"} ${v}\n"
+  }
+  out = out ++ "# HELP dawn_serve_auth_rejected_total Total authentication and authorization rejections.\n"
+  out = out ++ "# TYPE dawn_serve_auth_rejected_total counter\n"
+  let unauth = unwrap_or(map.get(snap.auth_rejected_by_reason, "unauthorized"), 0)
+  let forb = unwrap_or(map.get(snap.auth_rejected_by_reason, "forbidden"), 0)
+  out = out ++ "dawn_serve_auth_rejected_total{reason=\"unauthorized\"} ${unauth}\n"
+  out = out ++ "dawn_serve_auth_rejected_total{reason=\"forbidden\"} ${forb}\n"
+  out = out ++ "# HELP dawn_serve_rate_limited_total Total requests rejected by rate limiting.\n"
+  out = out ++ "# TYPE dawn_serve_rate_limited_total counter\n"
+  out = out ++ "dawn_serve_rate_limited_total ${snap.rate_limited_total}\n"
+  out = out ++ "# HELP dawn_serve_active_requests In-flight requests across all endpoints.\n"
+  out = out ++ "# TYPE dawn_serve_active_requests gauge\n"
+  out = out ++ "dawn_serve_active_requests ${snap.active_requests}\n"
+  out = out ++ "# HELP dawn_serve_models_registered Registered model cards.\n"
+  out = out ++ "# TYPE dawn_serve_models_registered gauge\n"
+  out = out ++ "dawn_serve_models_registered ${len(reg.model_order)}\n"
+  out = out ++ "# HELP dawn_serve_capability_loaded Whether a capability slot is mounted (1 or 0).\n"
+  out = out ++ "# TYPE dawn_serve_capability_loaded gauge\n"
+  let c_chat = match reg.chat_handler { Some(_) -> 1, None -> 0 }
+  let c_audio = match reg.audio_handler { Some(_) -> 1, None -> 0 }
+  let c_embed = match reg.embed_handler { Some(_) -> 1, None -> 0 }
+  let c_rerank = match reg.rerank_handler { Some(_) -> 1, None -> 0 }
+  out = out ++ "dawn_serve_capability_loaded{capability=\"chat\"} ${c_chat}\n"
+  out = out ++ "dawn_serve_capability_loaded{capability=\"audio\"} ${c_audio}\n"
+  out = out ++ "dawn_serve_capability_loaded{capability=\"embeddings\"} ${c_embed}\n"
+  out = out ++ "dawn_serve_capability_loaded{capability=\"rerank\"} ${c_rerank}\n"
+  out
+}
+
+# ---- Internal cooperative metrics actor over std/domain.Channel ----
+
+const MET_TAG_ENTER: Int = 1
+const MET_TAG_FINISH: Int = 2
+const MET_TAG_QUERY: Int = 3
+const MET_TAG_STOP: Int = 4
+
+fn close_drop_chan(ch: Channel) -> Unit !io = {
+  let _ = domain.with_domain_real(() => {
+    let _ = domain.chan_close(ch)
+    let _ = domain.chan_drop(ch)
+    ()
+  })
+}
+
+fn send_metrics_enter(inbox: Channel) -> Unit !io = {
+  let frame = bytes.pack_ints([MET_TAG_ENTER], 4)
+  let _ = domain.with_domain_real(() => domain.chan_try_send_bytes(inbox, frame))
+  ()
+}
+
+fn send_metrics_finish(inbox: Channel, endpoint: String, status: Int, duration_ms: Int) -> Unit !io = {
+  let hdr = bytes.pack_ints([MET_TAG_FINISH, status, duration_ms], 4)
+  let frame = hdr ++ bytes.utf8(endpoint)
+  let _ = domain.with_domain_real(() => domain.chan_try_send_bytes(inbox, frame))
+  ()
+}
+
+fn query_live_metrics(inbox: Channel) -> Result[String, String] !Fiber !Timer !Net !io = {
+  let reply_ch = match domain.with_domain_real(() => domain.chan_new(0)) {
+    Ok(c) -> c
+    Err(e) -> return Err("alloc metrics reply channel: " ++ e.message)
+  }
+  with rc <- bracket(reply_ch, c => close_drop_chan(c))
+  match domain.with_domain_real(() => domain.chan_clone(rc)) {
+    Err(e) -> Err("clone metrics reply channel: " ++ e.message)
+    Ok(cloned) -> {
+      let frame = bytes.pack_ints([MET_TAG_QUERY], 4) ++ bytes.pack_ints([channel_id(cloned)], 8)
+      match domain.with_domain_real(() => domain.chan_try_send_bytes(inbox, frame)) {
+        Ok(true) ->
+          match domain.with_domain_real(() => domain.chan_recv_bytes_async(rc)) {
+            Ok(Some(raw)) -> Ok(bytes.decode_utf8_lossy(raw))
+            Ok(None) -> Err("metrics reply channel closed")
+            Err(e) -> Err("recv metrics reply: " ++ e.message)
+          }
+        Ok(false) -> {
+          close_drop_chan(cloned)
+          Err("metrics actor inbox closed")
+        }
+        Err(e) -> {
+          close_drop_chan(cloned)
+          Err("send metrics query: " ++ e.message)
+        }
+      }
+    }
+  }
+}
+
+fn metrics_actor_loop(inbox: Channel, reg: DawnServeRegistry) -> Unit !Fiber !Timer !Net !io = {
+  var snap = metrics_new()
+  var running = true
+  while running {
+    match domain.with_domain_real(() => domain.chan_recv_bytes_async(inbox)) {
+      Ok(Some(frame)) ->
+        if len(frame) >= 4 {
+          let tag = bytes.unpack_ints(bytes.slice(frame, 0, 4), 4, true)[0]
+          if tag == MET_TAG_STOP {
+            running = false
+          } else if tag == MET_TAG_ENTER {
+            snap = metrics_enter(snap)
+          } else if tag == MET_TAG_FINISH && len(frame) >= 12 {
+            let vals = bytes.unpack_ints(bytes.slice(frame, 4, 12), 4, true)
+            let ep = bytes.decode_utf8_lossy(bytes.slice(frame, 12, len(frame)))
+            snap = metrics_finish(snap, ep, vals[0], vals[1])
+          } else if tag == MET_TAG_QUERY && len(frame) >= 12 {
+            let cid = bytes.unpack_ints(bytes.slice(frame, 4, 12), 8, true)[0]
+            let rch = channel_from_id(cid)
+            let body = bytes.utf8(render_prometheus_metrics(snap, reg))
+            let _ = domain.with_domain_real(() => domain.chan_try_send_bytes(rch, body))
+            close_drop_chan(rch)
+          }
+        }
+      _ -> {
+        running = false
+      }
+    }
+  }
+}
+
+# ---- Section 4: OpenAI Response Builders & Unified 8-Route Dispatcher ----
+
+fn model_card_to_json(c: ModelCard) -> Json = {
+  var obj: Map[String, Json] = map.empty()
+  obj = map.insert(obj, "id", JStr(c.id))
+  obj = map.insert(obj, "object", JStr("model"))
+  obj = map.insert(obj, "created", JInt(c.created))
+  obj = map.insert(obj, "owned_by", JStr(c.owned_by))
+  obj = map.insert(obj, "capability", JStr(capability_wire_name(c.capability)))
+  obj = map.insert(obj, "context_length", JInt(c.context_length))
+  obj = map.insert(obj, "supports_vision", JBool(c.supports_vision))
+  obj = map.insert(obj, "supports_tools", JBool(c.supports_tools))
+  obj = map.insert(obj, "supports_audio", JBool(c.supports_audio))
+  JObj(obj)
+}
+
+## Render `GET /v1/models` OpenAI model list JSON.
+pub fn render_models_list_json(reg: DawnServeRegistry) -> String = {
+  var items: List[Json] = []
+  for c in list_models(reg) {
+    items = items ++ [model_card_to_json(c)]
+  }
+  var root: Map[String, Json] = map.empty()
+  root = map.insert(root, "object", JStr("list"))
+  root = map.insert(root, "data", JArr(items))
+  json_render(JObj(root))
+}
+
+## Render `GET /healthz` / `GET /health` JSON reporting loaded capability slots.
+pub fn render_healthz_json(reg: DawnServeRegistry) -> String = {
+  var caps: Map[String, Json] = map.empty()
+  caps = map.insert(caps, "chat", JBool(match reg.chat_handler { Some(_) -> true, None -> false }))
+  caps = map.insert(caps, "audio", JBool(match reg.audio_handler { Some(_) -> true, None -> false }))
+  caps = map.insert(caps, "embeddings", JBool(match reg.embed_handler { Some(_) -> true, None -> false }))
+  caps = map.insert(caps, "rerank", JBool(match reg.rerank_handler { Some(_) -> true, None -> false }))
+  var root: Map[String, Json] = map.empty()
+  root = map.insert(root, "status", JStr("ok"))
+  root = map.insert(root, "ok", JBool(true))
+  root = map.insert(root, "models", JInt(len(reg.model_order)))
+  root = map.insert(root, "capabilities", JObj(caps))
+  json_render(JObj(root))
+}
+
+fn openai_error_response(err: OpenAiError, req_id: String, tp: String) -> Response = {
+  var r = raw_resp(err.status, "application/json", render_openai_error_json(err))
+  for h in err.headers {
+    let (k, v) = h
+    r = with_header(r, k, v)
+  }
+  attach_trace_headers(r, req_id, tp)
+}
+
+fn openai_error_stream(err: OpenAiError, req_id: String, tp: String) -> StreamHandler = {
+  let body = render_openai_error_json(err)
+  let hdrs = merge_headers(err.headers, req_id, tp)
+  ChunkedStream(err.status, "application/json", hdrs, (_req, cw) => {
+    let _ = write_chunk_text(cw, body)
+    ()
+  })
+}
+
+fn run_hooks(
+  reg: DawnServeRegistry,
+  req: Request,
+  endpoint: String,
+  model_id: Option[String],
+) -> Result[Option[String], OpenAiError] !io = {
+  let subject: Option[String] = match reg.auth_hook {
+    None -> None
+    Some(auth_fn) ->
+      match catch_panic(() => auth_fn(req, endpoint, model_id)) {
+        Err(_) -> return Err(openai_internal_error())
+        Ok(AuthAllow(sub)) -> Some(sub)
+        Ok(AuthUnauthorized(msg)) -> return Err(openai_unauthorized(msg))
+        Ok(AuthForbidden(msg)) -> return Err(openai_forbidden(msg))
+      }
+  }
+  match reg.rate_hook {
+    None -> Ok(subject)
+    Some(rate_fn) ->
+      match catch_panic(() => rate_fn(req, endpoint, subject)) {
+        Err(_) -> Err(openai_internal_error())
+        Ok(RateAllow) -> Ok(subject)
+        Ok(RateLimited(secs, msg)) -> Err(openai_rate_limited(secs, message = msg))
+      }
+  }
+}
+
+fn parse_json_object_body(req: Request) -> Result[Map[String, Json], OpenAiError] = {
+  let txt = match body_text(req) {
+    Ok(s) -> s
+    Err(_) -> return Err(openai_bad_request("request body must be valid UTF-8"))
+  }
+  if str.trim(txt) == "" {
+    return Err(openai_bad_request("request body must not be empty"))
+  }
+  match json_parse(txt, duplicates = Reject) {
+    Ok(JObj(m)) -> Ok(m)
+    Ok(_) -> Err(openai_bad_request("request body must be a JSON object"))
+    Err(e) -> Err(openai_bad_request("malformed JSON body: " ++ json_error_text(e)))
+  }
+}
+
+fn require_model_field(obj: Map[String, Json]) -> Result[String, OpenAiError] =
+  match map.get(obj, "model") {
+    Some(JStr(m)) ->
+      if str.trim(m) == "" {
+        Err(openai_bad_request("field 'model' must be a non-empty string"))
+      } else {
+        Ok(m)
+      }
+    Some(_) -> Err(openai_bad_request("field 'model' must be a string"))
+    None -> Err(openai_bad_request("missing required field 'model'"))
+  }
+
+fn parse_stream_flag(obj: Map[String, Json]) -> Result[Bool, OpenAiError] =
+  match map.get(obj, "stream") {
+    None -> Ok(false)
+    Some(JBool(b)) -> Ok(b)
+    Some(_) -> Err(openai_bad_request("field 'stream' must be a boolean"))
+  }
+
+fn resolve_model_for_cap(
+  reg: DawnServeRegistry,
+  model_id: String,
+  want: ModelCapability,
+) -> Result[ModelCard, OpenAiError] =
+  match lookup_model(reg, model_id) {
+    None -> Err(openai_not_found("model '${model_id}' not found"))
+    Some(card) ->
+      if capability_eq(card.capability, want) {
+        Ok(card)
+      } else {
+        Err(openai_bad_request(
+          "model '${model_id}' has capability '${capability_wire_name(card.capability)}', expected '${capability_wire_name(want)}'",
+          code = "unsupported_capability",
+        ))
+      }
+  }
+
+fn elapsed_ms_since(t0: io.Instant) -> Int !io =
+  io.with_clock_real(() => io.elapsed_ns(t0, io.now()) / 1000000)
+
+fn stamp_now_ns() -> Int !io =
+  io.with_clock_real(() => io.now_wall_ns())
+
+fn finish_async_resp(
+  inbox: Channel,
+  endpoint: String,
+  t0: io.Instant,
+  resp: Response,
+) -> Response !io = {
+  let dur = elapsed_ms_since(t0)
+  send_metrics_finish(inbox, endpoint, response_status(resp), dur)
+  resp
+}
+
+fn handle_chat_completions(
+  reg: DawnServeRegistry,
+  inbox: Channel,
+  req: Request,
+) -> Result[StreamHandler, HttpError] !Fiber !Timer !Net !io = {
+  let ep = "/v1/chat/completions"
+  let t0 = io.with_clock_real(() => io.now())
+  let stamp = stamp_now_ns()
+  let (req_id, tp) = resolve_trace_headers(req, stamp & 0xFFFFFF, stamp)
+  send_metrics_enter(inbox)
+
+  let obj = match parse_json_object_body(req) {
+    Ok(m) -> m
+    Err(e) -> {
+      send_metrics_finish(inbox, ep, e.status, elapsed_ms_since(t0))
+      return Ok(openai_error_stream(e, req_id, tp))
+    }
+  }
+  let model_id = match require_model_field(obj) {
+    Ok(m) -> m
+    Err(e) -> {
+      send_metrics_finish(inbox, ep, e.status, elapsed_ms_since(t0))
+      return Ok(openai_error_stream(e, req_id, tp))
+    }
+  }
+  let is_stream = match parse_stream_flag(obj) {
+    Ok(b) -> b
+    Err(e) -> {
+      send_metrics_finish(inbox, ep, e.status, elapsed_ms_since(t0))
+      return Ok(openai_error_stream(e, req_id, tp))
+    }
+  }
+  match run_hooks(reg, req, ep, Some(model_id)) {
+    Err(e) -> {
+      send_metrics_finish(inbox, ep, e.status, elapsed_ms_since(t0))
+      return Ok(openai_error_stream(e, req_id, tp))
+    }
+    Ok(_) -> ()
+  }
+  let slot = match reg.chat_handler {
+    Some(h) -> h
+    None -> {
+      let e = openai_not_implemented("chat completions capability is not loaded")
+      send_metrics_finish(inbox, ep, e.status, elapsed_ms_since(t0))
+      return Ok(openai_error_stream(e, req_id, tp))
+    }
+  }
+  let card = match resolve_model_for_cap(reg, model_id, CapChat) {
+    Ok(c) -> c
+    Err(e) -> {
+      send_metrics_finish(inbox, ep, e.status, elapsed_ms_since(t0))
+      return Ok(openai_error_stream(e, req_id, tp))
+    }
+  }
+  let outcome: Result[ChatOutcome, OpenAiError] = match catch_panic(() => slot(req, card, JObj(obj), is_stream)) {
+    Err(_) -> Err(openai_internal_error())
+    Ok(r) -> r
+  }
+  match outcome {
+    Err(e) -> {
+      send_metrics_finish(inbox, ep, e.status, elapsed_ms_since(t0))
+      Ok(openai_error_stream(e, req_id, tp))
+    }
+    Ok(ChatJson(status, body, hdrs)) -> {
+      send_metrics_finish(inbox, ep, status, elapsed_ms_since(t0))
+      Ok(ChunkedStream(status, "application/json", merge_headers(hdrs, req_id, tp), (_r, cw) => {
+        let _ = write_chunk_text(cw, body)
+        ()
+      }))
+    }
+    Ok(ChatSse(hdrs, emit_fn)) -> {
+      Ok(SseStream(merge_headers(hdrs, req_id, tp), (_r, sw) => {
+        let _ = catch_panic(() => emit_fn(sw))
+        send_metrics_finish(inbox, ep, 200, elapsed_ms_since(t0))
+      }))
+    }
+  }
+}
+
+fn handle_audio_transcriptions(
+  reg: DawnServeRegistry,
+  inbox: Channel,
+  req: Request,
+) -> Response !Fiber !Timer !Net !io = {
+  let ep = "/v1/audio/transcriptions"
+  let t0 = io.with_clock_real(() => io.now())
+  let stamp = stamp_now_ns()
+  let (req_id, tp) = resolve_trace_headers(req, stamp & 0xFFFFFF, stamp)
+  send_metrics_enter(inbox)
+
+  # Optional model hint via query parameter `?model=` or JSON body `model`.
+  let opt_model: Option[String] = match query(req, "model") {
+    Some(m) if str.trim(m) != "" -> Some(str.trim(m))
+    _ ->
+      match body_text(req) {
+        Ok(s) ->
+          match json_parse(s, duplicates = Reject) {
+            Ok(JObj(m)) ->
+              match map.get(m, "model") {
+                Some(JStr(mid)) if str.trim(mid) != "" -> Some(str.trim(mid))
+                _ -> None
+              }
+            _ -> None
+          }
+        Err(_) -> None
+      }
+  }
+  match run_hooks(reg, req, ep, opt_model) {
+    Err(e) -> return finish_async_resp(inbox, ep, t0, openai_error_response(e, req_id, tp))
+    Ok(_) -> ()
+  }
+  let slot = match reg.audio_handler {
+    Some(h) -> h
+    None ->
+      return finish_async_resp(
+        inbox,
+        ep,
+        t0,
+        openai_error_response(openai_not_implemented("audio transcriptions capability is not loaded"), req_id, tp),
+      )
+  }
+  let matched_card: Option[ModelCard] = match opt_model {
+    None -> None
+    Some(mid) ->
+      match resolve_model_for_cap(reg, mid, CapAudio) {
+        Ok(c) -> Some(c)
+        Err(e) -> return finish_async_resp(inbox, ep, t0, openai_error_response(e, req_id, tp))
+      }
+  }
+  let res: Result[Response, OpenAiError] = match catch_panic(() => slot(req, matched_card)) {
+    Err(_) -> Err(openai_internal_error())
+    Ok(r) -> r
+  }
+  let resp = match res {
+    Ok(r) -> attach_trace_headers(r, req_id, tp)
+    Err(e) -> openai_error_response(e, req_id, tp)
+  }
+  finish_async_resp(inbox, ep, t0, resp)
+}
+
+fn handle_json_model_slot(
+  reg: DawnServeRegistry,
+  inbox: Channel,
+  req: Request,
+  ep: String,
+  cap: ModelCapability,
+  slot_opt: Option[fn(Request, ModelCard, Json) -> Result[Response, OpenAiError] !Fiber !Timer !Net !io],
+  unloaded_msg: String,
+) -> Response !Fiber !Timer !Net !io = {
+  let t0 = io.with_clock_real(() => io.now())
+  let stamp = stamp_now_ns()
+  let (req_id, tp) = resolve_trace_headers(req, stamp & 0xFFFFFF, stamp)
+  send_metrics_enter(inbox)
+
+  let obj = match parse_json_object_body(req) {
+    Ok(m) -> m
+    Err(e) -> return finish_async_resp(inbox, ep, t0, openai_error_response(e, req_id, tp))
+  }
+  let model_id = match require_model_field(obj) {
+    Ok(m) -> m
+    Err(e) -> return finish_async_resp(inbox, ep, t0, openai_error_response(e, req_id, tp))
+  }
+  match run_hooks(reg, req, ep, Some(model_id)) {
+    Err(e) -> return finish_async_resp(inbox, ep, t0, openai_error_response(e, req_id, tp))
+    Ok(_) -> ()
+  }
+  let slot = match slot_opt {
+    Some(h) -> h
+    None ->
+      return finish_async_resp(
+        inbox,
+        ep,
+        t0,
+        openai_error_response(openai_not_implemented(unloaded_msg), req_id, tp),
+      )
+  }
+  let card = match resolve_model_for_cap(reg, model_id, cap) {
+    Ok(c) -> c
+    Err(e) -> return finish_async_resp(inbox, ep, t0, openai_error_response(e, req_id, tp))
+  }
+  let res: Result[Response, OpenAiError] = match catch_panic(() => slot(req, card, JObj(obj))) {
+    Err(_) -> Err(openai_internal_error())
+    Ok(r) -> r
+  }
+  let resp = match res {
+    Ok(r) -> attach_trace_headers(r, req_id, tp)
+    Err(e) -> openai_error_response(e, req_id, tp)
+  }
+  finish_async_resp(inbox, ep, t0, resp)
+}
+
+fn handle_models_list(
+  reg: DawnServeRegistry,
+  inbox: Channel,
+  req: Request,
+) -> Response !Fiber !Timer !Net !io = {
+  let ep = "/v1/models"
+  let t0 = io.with_clock_real(() => io.now())
+  let stamp = stamp_now_ns()
+  let (req_id, tp) = resolve_trace_headers(req, stamp & 0xFFFFFF, stamp)
+  send_metrics_enter(inbox)
+  match run_hooks(reg, req, ep, None) {
+    Err(e) -> return finish_async_resp(inbox, ep, t0, openai_error_response(e, req_id, tp))
+    Ok(_) -> ()
+  }
+  let resp = attach_trace_headers(raw_resp(200, "application/json", render_models_list_json(reg)), req_id, tp)
+  finish_async_resp(inbox, ep, t0, resp)
+}
+
+fn handle_model_get(
+  reg: DawnServeRegistry,
+  inbox: Channel,
+  req: Request,
+) -> Response !Fiber !Timer !Net !io = {
+  let ep = "/v1/models/{id}"
+  let t0 = io.with_clock_real(() => io.now())
+  let stamp = stamp_now_ns()
+  let (req_id, tp) = resolve_trace_headers(req, stamp & 0xFFFFFF, stamp)
+  send_metrics_enter(inbox)
+  let id = match param(req, "id") {
+    Ok(s) -> s
+    Err(_) -> return finish_async_resp(inbox, ep, t0, openai_error_response(openai_bad_request("missing model id"), req_id, tp))
+  }
+  match run_hooks(reg, req, ep, Some(id)) {
+    Err(e) -> return finish_async_resp(inbox, ep, t0, openai_error_response(e, req_id, tp))
+    Ok(_) -> ()
+  }
+  let resp = match lookup_model(reg, id) {
+    Some(card) -> attach_trace_headers(raw_resp(200, "application/json", json_render(model_card_to_json(card))), req_id, tp)
+    None -> openai_error_response(openai_not_found("model '${id}' not found"), req_id, tp)
+  }
+  finish_async_resp(inbox, ep, t0, resp)
+}
+
+fn handle_healthz(
+  reg: DawnServeRegistry,
+  inbox: Channel,
+  req: Request,
+) -> Response !Fiber !Timer !Net !io = {
+  let ep = "/healthz"
+  let t0 = io.with_clock_real(() => io.now())
+  let stamp = stamp_now_ns()
+  let (req_id, tp) = resolve_trace_headers(req, stamp & 0xFFFFFF, stamp)
+  send_metrics_enter(inbox)
+  let resp = attach_trace_headers(raw_resp(200, "application/json", render_healthz_json(reg)), req_id, tp)
+  finish_async_resp(inbox, ep, t0, resp)
+}
+
+fn handle_metrics(
+  inbox: Channel,
+  req: Request,
+) -> Response !Fiber !Timer !Net !io = {
+  let ep = "/metrics"
+  let t0 = io.with_clock_real(() => io.now())
+  let stamp = stamp_now_ns()
+  let (req_id, tp) = resolve_trace_headers(req, stamp & 0xFFFFFF, stamp)
+  send_metrics_enter(inbox)
+  let resp = match query_live_metrics(inbox) {
+    Ok(txt) -> attach_trace_headers(raw_resp(200, "text/plain; version=0.0.4; charset=utf-8", txt), req_id, tp)
+    Err(_) -> openai_error_response(openai_internal_error("metrics collector unavailable"), req_id, tp)
+  }
+  finish_async_resp(inbox, ep, t0, resp)
+}
+
+fn build_dawn_serve_routes(reg: DawnServeRegistry, inbox: Channel) -> ReactorRoutes = {
+  let empty_sync: List[Route] = []
+  let s_routes: List[StreamRoute] = [
+    stream_route_post("/v1/chat/completions", req => handle_chat_completions(reg, inbox, req)),
+  ]
+  let a_routes: List[AsyncRoute] = [
+    async_route_post("/v1/audio/transcriptions", req => handle_audio_transcriptions(reg, inbox, req)),
+    async_route_post("/v1/embeddings", req =>
+        handle_json_model_slot(reg, inbox, req, "/v1/embeddings", CapEmbeddings, reg.embed_handler, "embeddings capability is not loaded")
+    ),
+    async_route_post("/v1/rerank", req =>
+        handle_json_model_slot(reg, inbox, req, "/v1/rerank", CapRerank, reg.rerank_handler, "rerank capability is not loaded")
+    ),
+    async_route_get("/v1/models", req => handle_models_list(reg, inbox, req)),
+    async_route_get("/v1/models/{id}", req => handle_model_get(reg, inbox, req)),
+    async_route_get("/healthz", req => handle_healthz(reg, inbox, req)),
+    async_route_get("/health", req => handle_healthz(reg, inbox, req)),
+    async_route_get("/metrics", req => handle_metrics(inbox, req)),
+  ]
+  with_async_routes(with_stream_routes(reactor_routes(empty_sync), s_routes), a_routes)
+}
+
+# ---- Section 5: Server Lifecycle Handle ----
+
+## Running unified `dawn-serve` HTTP/1.1 server handle owning both the
+## `web/reactor_server` listener and the cooperative metrics collector fiber.
+pub type DawnServeHandle = {
+  server: ServerHandle,
+  metrics_inbox: Channel,
+  metrics_fiber: FiberId,
+}
+
+## Bound TCP port of a running [DawnServeHandle] (useful when started on port 0).
+pub fn dawn_serve_port(h: DawnServeHandle) -> Int = server_port(h.server)
+
+## Start a unified single-port `dawn-serve` TCP server inside an active
+## `std/net.with_reactor` scope. Stop cleanly with [stop_dawn_serve].
+pub fn start_dawn_serve(
+  host: String,
+  port: Int,
+  cfg: ServerConfig,
+  reg: DawnServeRegistry,
+) -> Result[DawnServeHandle, ForeignError] !Fiber !Timer !Net !io = {
+  let inbox = match domain.with_domain_real(() => domain.chan_new(0)) {
+    Ok(c) -> c
+    Err(e) -> return Err(e)
+  }
+  let actor_inbox = match domain.with_domain_real(() => domain.chan_clone(inbox)) {
+    Ok(c) -> c
+    Err(e) -> {
+      close_drop_chan(inbox)
+      return Err(e)
+    }
+  }
+  let mf = fiber_spawn(() => {
+    metrics_actor_loop(actor_inbox, reg)
+    close_drop_chan(actor_inbox)
+  })
+  let routes = build_dawn_serve_routes(reg, inbox)
+  let empty_mw: List[Middleware] = []
+  match start_tcp_routes(host, port, cfg, routes, empty_mw) {
+    Ok(srv) -> Ok(DawnServeHandle { server = srv, metrics_inbox = inbox, metrics_fiber = mf })
+    Err(e) -> {
+      let _ = domain.with_domain_real(() => domain.chan_try_send_bytes(inbox, bytes.pack_ints([MET_TAG_STOP], 4)))
+      let _ = fiber_join(mf)
+      close_drop_chan(inbox)
+      Err(e)
+    }
+  }
+}
+
+## Stop a running [DawnServeHandle], cleanly terminating the HTTP listener and
+## joining and releasing the metrics collector fiber and channel.
+pub fn stop_dawn_serve(h: DawnServeHandle) -> Unit !Fiber !Net !io = {
+  stop_server(h.server)
+  let _ = domain.with_domain_real(() => domain.chan_try_send_bytes(h.metrics_inbox, bytes.pack_ints([MET_TAG_STOP], 4)))
+  let _ = fiber_join(h.metrics_fiber)
+  close_drop_chan(h.metrics_inbox)
+}
+
+## Run a unified single-port `dawn-serve` TCP server until interrupted.
+pub fn run_dawn_serve(
+  host: String,
+  port: Int,
+  cfg: ServerConfig,
+  reg: DawnServeRegistry,
+) -> Result[Unit, ForeignError] !io = {
+  let inner: Result[Result[Unit, ForeignError], ForeignError] = with_reactor(() => {
+    match start_dawn_serve(host, port, cfg, reg) {
+      Err(e) -> Err(e)
+      Ok(h) -> {
+        let _ = fiber_join(h.metrics_fiber)
+        stop_server(h.server)
+        close_drop_chan(h.metrics_inbox)
+        Ok(())
+      }
+    }
+  })
+  match inner {
+    Ok(r) -> r
+    Err(e) -> Err(e)
+  }
+}
+
+# ---- Pure-CPU unit tests & live loopback HTTP/1.1 end-to-end verification ----
+
+fn mock_card(id: String, cap: ModelCapability, vision: Bool, tools: Bool, audio: Bool) -> ModelCard =
+  ModelCard {
+    id = id,
+    capability = cap,
+    owned_by = "dawn-serve",
+    created = 1735000000,
+    context_length = 32768,
+    supports_vision = vision,
+    supports_tools = tools,
+    supports_audio = audio,
+  }
+
+test "DawnServeRegistry model cards, traceparent validation, OpenAI error envelope, and Prometheus metrics" {
+  var reg = new_registry()
+  reg = register_model(reg, mock_card("gemma-4-31b-it", CapChat, true, true, false))
+  reg = register_model(reg, mock_card("whisper-large-v3", CapAudio, false, false, true))
+  reg = register_model(reg, mock_card("bge-m3", CapEmbeddings, false, false, false))
+  assert len(list_models(reg)) == 3
+  assert lookup_model(reg, "whisper-large-v3") != None
+  assert lookup_model(reg, "missing") == None
+
+  # W3C traceparent validation & synthesis
+  let good_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+  assert is_valid_traceparent(good_tp)
+  assert not is_valid_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01")
+  assert not is_valid_traceparent("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+  assert not is_valid_traceparent("garbage")
+  let synth = synthesize_traceparent(42, 1735000000123456)
+  assert is_valid_traceparent(synth)
+
+  # OpenAI error envelope structure
+  let e404 = openai_not_found("model 'x' not found")
+  match json_parse(render_openai_error_json(e404), duplicates = Reject) {
+    Ok(JObj(root)) ->
+      match map.get(root, "error") {
+        Some(JObj(inner)) -> {
+          assert map.get(inner, "message") == Some(JStr("model 'x' not found"))
+          assert map.get(inner, "type") == Some(JStr("invalid_request_error"))
+          assert map.get(inner, "code") == Some(JStr("model_not_found"))
+        }
+        _ -> panic("missing error object")
+      }
+    _ -> panic("invalid OpenAI error JSON")
+  }
+
+  # Prometheus metrics snapshot formatting
+  var snap = metrics_new()
+  snap = metrics_enter(snap)
+  snap = metrics_finish(snap, "/v1/chat/completions", 200, 12)
+  snap = metrics_enter(snap)
+  snap = metrics_finish(snap, "/v1/chat/completions", 401, 1)
+  snap = metrics_enter(snap)
+  snap = metrics_finish(snap, "/v1/embeddings", 429, 0)
+  let prom = render_prometheus_metrics(snap, reg)
+  assert str.contains(prom, "dawn_serve_requests_total{endpoint=\"/v1/chat/completions\",status=\"200\"} 1\n")
+  assert str.contains(prom, "dawn_serve_auth_rejected_total{reason=\"unauthorized\"} 1\n")
+  assert str.contains(prom, "dawn_serve_rate_limited_total 1\n")
+  assert str.contains(prom, "dawn_serve_active_requests 0\n")
+  assert str.contains(prom, "dawn_serve_models_registered 3\n")
+  assert str.contains(prom, "dawn_serve_capability_loaded{capability=\"chat\"} 0\n")
+}
+
+fn check_serve(cond: Bool, msg: String) -> Unit =
+  if not cond {
+    panic("dawn-serve test failed: " ++ msg)
+  }
+
+fn verify_health_auth_models(
+  ep: ClientEndpoint,
+  ccfg: ClientConfig,
+  valid_tp: String,
+) -> Unit !Fiber !Timer !Net !io = {
+  # 1. GET /healthz and /health (no auth required)
+  let r_hz = match http_request(ep, with_client_header(client_get("/healthz"), "traceparent", valid_tp), ccfg) {
+    Ok(r) -> r
+    Err(e) -> panic("GET /healthz failed: " ++ e.message)
+  }
+  check_serve(r_hz.status == 200, "GET /healthz status != 200")
+  check_serve(client_header(r_hz, "traceparent") == Some(valid_tp), "traceparent not echoed")
+  check_serve(client_header(r_hz, "x-request-id") != None, "missing x-request-id")
+  check_serve(str.contains(client_body_text(r_hz), "\"chat\":true"), "missing chat:true")
+  check_serve(str.contains(client_body_text(r_hz), "\"rerank\":false"), "missing rerank:false")
+
+  let r_h = match http_request(ep, client_get("/health"), ccfg) {
+    Ok(r) -> r
+    Err(e) -> panic("GET /health failed: " ++ e.message)
+  }
+  check_serve(r_h.status == 200, "GET /health status != 200")
+
+  # 2. Auth negative controls: 401 unauthorized & 403 forbidden
+  let r_401 = match http_request(ep, client_get("/v1/models"), ccfg) {
+    Ok(r) -> r
+    Err(e) -> panic("401 test failed: " ++ e.message)
+  }
+  check_serve(r_401.status == 401, "expected 401")
+  check_serve(str.contains(client_body_text(r_401), "\"code\":\"unauthorized\""), "missing unauthorized code")
+
+  let r_403 = match http_request(ep, with_client_header(client_get("/v1/models"), "Authorization", "Bearer denied-token"), ccfg) {
+    Ok(r) -> r
+    Err(e) -> panic("403 test failed: " ++ e.message)
+  }
+  check_serve(r_403.status == 403, "expected 403")
+  check_serve(str.contains(client_body_text(r_403), "\"code\":\"forbidden\""), "missing forbidden code")
+
+  # 3. Rate limit 429 with Retry-After
+  let req_429 = with_client_header(
+    with_client_header(client_get("/v1/models"), "Authorization", "Bearer ok-token"),
+    "X-Force-429",
+    "1",
+  )
+  let r_429 = match http_request(ep, req_429, ccfg) {
+    Ok(r) -> r
+    Err(e) -> panic("429 test failed: " ++ e.message)
+  }
+  check_serve(r_429.status == 429, "expected 429")
+  check_serve(client_header(r_429, "retry-after") == Some("3"), "missing retry-after=3")
+
+  # 4. GET /v1/models & GET /v1/models/{id} (200 & 404)
+  let r_models = match http_request(ep, with_client_header(client_get("/v1/models"), "Authorization", "Bearer ok-token"), ccfg) {
+    Ok(r) -> r
+    Err(e) -> panic("GET /v1/models failed: " ++ e.message)
+  }
+  check_serve(r_models.status == 200, "GET /v1/models status != 200")
+  check_serve(str.contains(client_body_text(r_models), "\"id\":\"dawn-chat\""), "missing dawn-chat")
+  check_serve(str.contains(client_body_text(r_models), "\"id\":\"whisper-v3\""), "missing whisper-v3")
+
+  let r_m1 = match http_request(ep, with_client_header(client_get("/v1/models/dawn-chat"), "Authorization", "Bearer ok-token"), ccfg) {
+    Ok(r) -> r
+    Err(e) -> panic("GET /v1/models/dawn-chat failed: " ++ e.message)
+  }
+  check_serve(r_m1.status == 200, "GET /v1/models/dawn-chat status != 200")
+  check_serve(str.contains(client_body_text(r_m1), "\"supports_vision\":true"), "missing supports_vision")
+
+  let r_m404 = match http_request(ep, with_client_header(client_get("/v1/models/no-such-model"), "Authorization", "Bearer ok-token"), ccfg) {
+    Ok(r) -> r
+    Err(e) -> panic("GET /v1/models/no-such-model failed: " ++ e.message)
+  }
+  check_serve(r_m404.status == 404, "expected 404 for unknown model")
+  check_serve(str.contains(client_body_text(r_m404), "\"code\":\"model_not_found\""), "missing model_not_found code")
+}
+
+fn verify_chat_sse_and_panic(
+  ep: ClientEndpoint,
+  ccfg: ClientConfig,
+) -> Unit !Fiber !Timer !Net !io = {
+  # 5. POST /v1/chat/completions (non-streaming JSON, 404 unknown model, and live SSE)
+  let chat_req = with_client_header(
+    client_post_text(
+      "/v1/chat/completions",
+      "{\"model\":\"dawn-chat\",\"stream\":false,\"messages\":[]}",
+      content_type = "application/json",
+    ),
+    "Authorization",
+    "Bearer ok-token",
+  )
+  let r_chat = match http_request(ep, chat_req, ccfg) {
+    Ok(r) -> r
+    Err(e) -> panic("POST /v1/chat/completions failed: " ++ e.message)
+  }
+  check_serve(r_chat.status == 200, "chat status != 200")
+  check_serve(str.contains(client_body_text(r_chat), "\"model\":\"dawn-chat\""), "chat model mismatch")
+
+  let chat_404 = with_client_header(
+    client_post_text(
+      "/v1/chat/completions",
+      "{\"model\":\"unknown\",\"stream\":false}",
+      content_type = "application/json",
+    ),
+    "Authorization",
+    "Bearer ok-token",
+  )
+  let r_c404 = match http_request(ep, chat_404, ccfg) {
+    Ok(r) -> r
+    Err(e) -> panic("chat 404 failed: " ++ e.message)
+  }
+  check_serve(r_c404.status == 404, "chat unknown model != 404")
+
+  let sse_req = with_client_header(
+    client_post_text(
+      "/v1/chat/completions",
+      "{\"model\":\"dawn-chat\",\"stream\":true}",
+      content_type = "application/json",
+    ),
+    "Authorization",
+    "Bearer ok-token",
+  )
+  let init_evs: List[String] = []
+  let (sse_resp, sse_events) = match request_sse(ep, sse_req, ccfg, init_evs, (acc, ev: SseEvent) => (acc ++ [ev.data], true)) {
+    Ok(pair) -> pair
+    Err(e) -> panic("SSE chat failed: " ++ e.message)
+  }
+  check_serve(sse_resp.status == 200, "SSE status != 200")
+  check_serve(len(sse_events) == 3, "SSE event count != 3")
+  check_serve(str.contains(sse_events[0], "Hello"), "SSE chunk 0 mismatch")
+  check_serve(str.contains(sse_events[1], "Dawn"), "SSE chunk 1 mismatch")
+  check_serve(sse_events[2] == "[DONE]", "SSE final marker mismatch")
+
+  # 5b. Panic isolation: slot panic yields 500 without leaking panic text
+  let panic_req = with_client_header(
+    with_client_header(
+      client_post_text(
+        "/v1/chat/completions",
+        "{\"model\":\"dawn-chat\",\"stream\":false}",
+        content_type = "application/json",
+      ),
+      "Authorization",
+      "Bearer ok-token",
+    ),
+    "X-Force-Panic",
+    "1",
+  )
+  let r_500 = match http_request(ep, panic_req, ccfg) {
+    Ok(r) -> r
+    Err(e) -> panic("panic isolation test failed: " ++ e.message)
+  }
+  check_serve(r_500.status == 500, "panic isolation status != 500")
+  let body_500 = client_body_text(r_500)
+  check_serve(str.contains(body_500, "\"code\":\"internal_error\""), "missing internal_error code")
+  check_serve(not str.contains(body_500, "secret internal stack"), "panic message leaked")
+}
+
+fn verify_audio_embed_rerank_metrics(
+  ep: ClientEndpoint,
+  ccfg: ClientConfig,
+) -> Unit !Fiber !Timer !Net !io = {
+  # 6. POST /v1/audio/transcriptions, POST /v1/embeddings, POST /v1/rerank (501 unloaded)
+  let audio_req = with_client_header(
+    client_post_text(
+      "/v1/audio/transcriptions?model=whisper-v3",
+      "RIFF",
+      content_type = "application/octet-stream",
+    ),
+    "Authorization",
+    "Bearer ok-token",
+  )
+  let r_aud = match http_request(ep, audio_req, ccfg) {
+    Ok(r) -> r
+    Err(e) -> panic("POST /v1/audio/transcriptions failed: " ++ e.message)
+  }
+  check_serve(r_aud.status == 200, "audio status != 200")
+  check_serve(str.contains(client_body_text(r_aud), "whisper-v3"), "audio model mismatch")
+
+  let emb_req = with_client_header(
+    client_post_text(
+      "/v1/embeddings",
+      "{\"model\":\"dawn-embed\",\"input\":\"hello\"}",
+      content_type = "application/json",
+    ),
+    "Authorization",
+    "Bearer ok-token",
+  )
+  let r_emb = match http_request(ep, emb_req, ccfg) {
+    Ok(r) -> r
+    Err(e) -> panic("POST /v1/embeddings failed: " ++ e.message)
+  }
+  check_serve(r_emb.status == 200, "embeddings status != 200")
+  check_serve(str.contains(client_body_text(r_emb), "\"model\":\"dawn-embed\""), "embed model mismatch")
+
+  let rr_req = with_client_header(
+    client_post_text(
+      "/v1/rerank",
+      "{\"model\":\"dawn-rerank\",\"query\":\"q\",\"documents\":[\"d\"]}",
+      content_type = "application/json",
+    ),
+    "Authorization",
+    "Bearer ok-token",
+  )
+  let r_rr = match http_request(ep, rr_req, ccfg) {
+    Ok(r) -> r
+    Err(e) -> panic("POST /v1/rerank failed: " ++ e.message)
+  }
+  check_serve(r_rr.status == 501, "unloaded rerank status != 501")
+  check_serve(str.contains(client_body_text(r_rr), "\"code\":\"capability_not_loaded\""), "missing capability_not_loaded")
+
+  # 7. GET /metrics verifies Prometheus exposition & live counters
+  let r_met = match http_request(ep, client_get("/metrics"), ccfg) {
+    Ok(r) -> r
+    Err(e) -> panic("GET /metrics failed: " ++ e.message)
+  }
+  check_serve(r_met.status == 200, "metrics status != 200")
+  let met_txt = client_body_text(r_met)
+  check_serve(str.contains(met_txt, "dawn_serve_requests_total{endpoint=\"/v1/chat/completions\",status=\"200\"} 2\n"), "chat 200 count")
+  check_serve(str.contains(met_txt, "dawn_serve_requests_total{endpoint=\"/v1/chat/completions\",status=\"404\"} 1\n"), "chat 404 count")
+  check_serve(str.contains(met_txt, "dawn_serve_requests_total{endpoint=\"/v1/audio/transcriptions\",status=\"200\"} 1\n"), "audio 200 count")
+  check_serve(str.contains(met_txt, "dawn_serve_requests_total{endpoint=\"/v1/embeddings\",status=\"200\"} 1\n"), "embed 200 count")
+  check_serve(str.contains(met_txt, "dawn_serve_requests_total{endpoint=\"/v1/rerank\",status=\"501\"} 1\n"), "rerank 501 count")
+  check_serve(str.contains(met_txt, "dawn_serve_auth_rejected_total{reason=\"unauthorized\"} 1\n"), "auth 401 count")
+  check_serve(str.contains(met_txt, "dawn_serve_auth_rejected_total{reason=\"forbidden\"} 1\n"), "auth 403 count")
+  check_serve(str.contains(met_txt, "dawn_serve_rate_limited_total 1\n"), "rate limit count")
+  check_serve(str.contains(met_txt, "dawn_serve_capability_loaded{capability=\"chat\"} 1\n"), "chat loaded gauge")
+  check_serve(str.contains(met_txt, "dawn_serve_capability_loaded{capability=\"rerank\"} 0\n"), "rerank loaded gauge")
+}
+
+test "live loopback dawn-serve dispatches all 8 OpenAI routes, SSE, auth, rate-limit, 404/501, and /metrics cleanly" {
+  let valid_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+  var reg = new_registry()
+  reg = register_model(reg, mock_card("dawn-chat", CapChat, true, true, false))
+  reg = register_model(reg, mock_card("whisper-v3", CapAudio, false, false, true))
+  reg = register_model(reg, mock_card("dawn-embed", CapEmbeddings, false, false, false))
+  reg = register_model(reg, mock_card("dawn-rerank", CapRerank, false, false, false))
+
+  # Mount chat, audio, and embeddings; intentionally leave rerank UNLOADED to test 501.
+  reg = with_chat_slot(reg, (req, card, _body, is_stream) => {
+    if header(req, "x-force-panic") == Some("1") {
+      panic("synthetic secret internal stack detail")
+    }
+    if is_stream {
+      Ok(ChatSse([], sw => {
+        let _ = send_data(sw, "{\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}")
+        let _ = send_data(sw, "{\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"content\":\" Dawn\"}}]}")
+        let _ = send_data(sw, "[DONE]")
+        ()
+      }))
+    } else {
+      Ok(ChatJson(200, "{\"id\":\"chatcmpl-1\",\"model\":\"" ++ card.id ++ "\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}", []))
+    }
+  })
+  reg = with_audio_slot(reg, (_req, card_opt) => {
+    let mid = match card_opt { Some(c) -> c.id, None -> "whisper-v3" }
+    Ok(raw_resp(200, "application/json", "{\"text\":\"transcribed by " ++ mid ++ "\"}"))
+  })
+  reg = with_embed_slot(reg, (_req, card, _body) =>
+      Ok(raw_resp(200, "application/json", "{\"object\":\"list\",\"model\":\"" ++ card.id ++ "\",\"data\":[{\"embedding\":[0.5,0.25]}]}"))
+  )
+
+  # Auth hook: allow Bearer ok-token, 403 on Bearer denied-token, 401 otherwise.
+  reg = with_auth_hook(reg, (req, _ep, _model) =>
+      match header(req, "authorization") {
+        Some("Bearer ok-token") -> AuthAllow("user-1")
+        Some("Bearer denied-token") -> AuthForbidden("model access denied")
+        _ -> AuthUnauthorized("missing or invalid bearer token")
+      }
+  )
+  # Rate hook: trigger 429 when header X-Force-429: 1 is present.
+  reg = with_rate_hook(reg, (req, _ep, _sub) =>
+      match header(req, "x-force-429") {
+        Some("1") -> RateLimited(3, "tenant quota exhausted")
+        _ -> RateAllow
+      }
+  )
+
+  let srv_reg = reg
+  match with_reactor(() => {
+    let cfg = ServerConfig { ..default_server_config(), reuse_port = false }
+    let h = match start_dawn_serve("127.0.0.1", 0, cfg, srv_reg) {
+      Ok(x) -> x
+      Err(e) -> panic("start_dawn_serve failed: " ++ e.message)
+    }
+    with _guard <- bracket(h, x => stop_dawn_serve(x))
+    let port = dawn_serve_port(h)
+    let ep = TcpEndpoint("127.0.0.1", port)
+    let ccfg = default_client_config()
+    verify_health_auth_models(ep, ccfg, valid_tp)
+    verify_chat_sse_and_panic(ep, ccfg)
+    verify_audio_embed_rerank_metrics(ep, ccfg)
+  }) {
+    Ok(_) -> ()
+    Err(e) -> { assert e.kind == "io.unsupported_backend" }
+  }
+}
