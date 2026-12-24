@@ -62,22 +62,26 @@ def split(text: str, limit: int) -> list[str]:
     line boundaries and balanced so the pieces come out about even."""
     raw = len(text.encode("utf-8"))
     parts = max(1, -(-raw // limit))
-    target = -(-raw // parts)
-    out: list[str] = []
-    cur: list[str] = []
-    n = 0
-    for line in text.splitlines(keepends=True):
-        w = len(line.encode("utf-8"))
-        if n > 0 and n + w > target and len(out) < parts - 1:
-            out.append("".join(cur))
-            cur, n = [], 0
-        cur.append(line)
-        n += w
-    out.append("".join(cur))
-    for piece in out:
-        if len(piece.encode("utf-8")) > limit:
+    lines = text.splitlines(keepends=True)
+    for line in lines:
+        if len(line.encode("utf-8")) > limit:
             sys.exit(f"a single line exceeds the {limit}-byte literal budget")
-    return out
+    while True:
+        target = -(-raw // parts)
+        out: list[str] = []
+        cur: list[str] = []
+        n = 0
+        for line in lines:
+            w = len(line.encode("utf-8"))
+            if n > 0 and n + w > target and len(out) < parts - 1:
+                out.append("".join(cur))
+                cur, n = [], 0
+            cur.append(line)
+            n += w
+        out.append("".join(cur))
+        if all(len(piece.encode("utf-8")) <= limit for piece in out):
+            return out
+        parts += 1
 
 
 def render() -> str:
