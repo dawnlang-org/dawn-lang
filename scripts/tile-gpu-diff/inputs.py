@@ -551,6 +551,7 @@ def dirty_paths_for(
     watch.update(manifest["shared_base_tile"])
     watch.add(MANIFEST_REL)
     watch.add("runtime/c/dawn_rt.c")
+    watch.add(GPU_RT_REL)
     watch.add(f"scripts/tile-golden/{toolchain}")
     watch.add("scripts/tile-golden/toolchain.txt")
     watch.update(owned)
