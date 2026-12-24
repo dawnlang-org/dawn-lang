@@ -133,11 +133,11 @@ true false not
 | `java` | `use java "a.B"`：`use` 之后且后面跟类名字符串（§9.1） |
 | `test` | 顶层声明首：`test "名字" { … }`（§3.4） |
 | `assert` | 语句首且后面跟一个表达式（§3.4）；`assert = 1`、`assert.x` 里是名字 |
-| `with` | 语句首且后面跟一个名字或 `<-`（§4.10） |
+| `with` | 语句首且后面跟绑定器或 `<-`（§4.10）；`with(a, b)` 与 `with[0]` 后无 `<-` 时仍为普通标识符 |
 | `in` | `for` 头里 pattern 之后（§4.7） |
 | `derive` | `type` 声明尾部（§3.5） |
 | `as` | `use` 的重命名位（§10.2） |
-| `handle` | `with` 之后且下一个 token 不是 `<-`（§6.5） |
+| `handle` | `with` 之后且下一个 token 不是 `<-` 或 `,`（§6.5） |
 | `opaque` | 紧接 `type`，引入不透明类型（§2.7） |
 | `ctl` | 紧接 `effect`，声明可挂起的效果（§6.5） |
 | `calls` | 效果名之后、`{` 之前且后面紧跟 `(`：`effect E calls(enter = a, …) { … }`（§6.5） |
@@ -1728,7 +1728,11 @@ bracket(FileOutputStream.new(path), s => s.close(), f => {
   with x <- g
   var acc = base + x    # 糖区里自己声明的 var 正常
   ```
-- 绑定处写一个名字，规则同 lambda 形参；没有 `_` 形式（lambda 形参也没有）。
+- 绑定处支持四种正交形态（设计见 [with-destructure-design.md](with-destructure-design.md)）：
+  - **零参**：`with <- f()` 脱糖为 `f(() => { ... })`，适配 `with_fs_real`、`with_reactor` 等零参作用域处理器；
+  - **单参丢弃**：`with _ <- f()` 脱糖为忽略参数的单参闭包，`_` 不进入作用域且可重复出现；
+  - **单参命名或不可反驳模式解构**：`with x <- f()`、`with (a, b) <- f()`、`with Point { x, y } <- f()`、`with [..all] <- f()`，其中复合模式经卫生合成参数脱糖为闭包体头部的 `let pat = ...` 并执行与 `let` 相同的不可反驳性检查（可反驳模式如 `with Some(x) <- f()` 编译期报错）；
+  - **多参回调**：`with a, b <- f()` 脱糖为 `(a, b) => { ... }`，每个逗号分隔槽位均独立支持标识符、`_` 或不可反驳模式；圆括号始终表示单参元组解构，无括号逗号始终表示多参数列表。普通调用 `with(a, b)` 与下标 `with[0]` 后不跟 `<-` 时仍按普通标识符解析。
 
 > 为什么是 `bracket` 而不是 `defer`：受保护的区间恒为一次闭包调用，
 > `return`/`break` 在语言层面就跨不出去，编译器因此不欠一套逃逸改写。
