@@ -51,6 +51,7 @@ owner spelled `test:<module> :: <name>` is a selfhost test instead, run with
 import concurrent.futures
 import json
 import os
+import re
 
 # JAR build or JVM artifact oracle; keep this consumer independent of the default chain.
 os.environ["DAWN_SEED_CHAIN"] = "jar"
@@ -966,10 +967,28 @@ def mutant_tree(work, name):
     return d
 
 
+def write_owning_test_companion(root_dir, module, test, name):
+    """Write a throwaway `<module>.test.dawn` companion holding only `test`."""
+    mod_file = os.path.join(root_dir, "selfhost", "src", module + ".dawn")
+    companion_file = os.path.join(root_dir, "selfhost", "src", module + ".test.dawn")
+    if os.path.exists(companion_file):
+        raise RuntimeError("%s: companion file already exists: %s" % (name, companion_file))
+    companion_src = extract_owning_test_companion(mod_file, test)
+    with open(companion_file, "w", encoding="utf-8") as f:
+        f.write(companion_src)
+    return companion_file
+
+
+def _owning_test_failed(rc, out, module, test):
+    return rc != 0 and (
+        ("FAIL  %s" % test) in out or ("FAIL  %s :: %s" % (module, test)) in out
+    )
+
+
 def test_owner_red(builder, work, name, owner, stop):
-    """Run the owning selfhost test's module in the mutant's tree; True when
-    that very test is reported failed. A module that does not compile is
-    not a negative control."""
+    """Run only the owning selfhost test in the mutant's tree via a throwaway
+    `.test.dawn` companion file; True when that very test is reported failed.
+    A module that does not compile is not a negative control."""
     if stop.is_set():
         return False
     _, _, test_prefix, test_env = builder
@@ -978,14 +997,14 @@ def test_owner_red(builder, work, name, owner, stop):
     try:
         if stop.is_set():
             return False
-        rc, out = _run_managed([*test_prefix, "test", os.path.join(d, "selfhost", "src", module + ".dawn")],
-                               test_env)
-        if "test(s)" not in out:
+        companion_file = write_owning_test_companion(d, module, test, name)
+        rc, out = _run_managed([*test_prefix, "test", companion_file], test_env)
+        if "1 test(s)" not in out:
             if stop.is_set():
                 return False
             sys.stderr.write(out)
-            raise RuntimeError("%s: mutant's tests did not run" % name)
-        return rc != 0 and ("FAIL  %s :: %s" % (module, test)) in out
+            raise RuntimeError("%s: mutant's isolated owning test did not run" % name)
+        return _owning_test_failed(rc, out, module, test)
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -1024,7 +1043,286 @@ def native_mutant_tree(work, name):
     return d, src_root, entry
 
 
-def test_owner_red_native(dawnc, work, name, owner, stop):
+def _decode_dawn_string(raw):
+    """Decode the inside of a Dawn double-quoted string literal (no interpolation)."""
+    out = []
+    i = 0
+    n = len(raw)
+    escapes = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "$": "$"}
+    while i < n:
+        ch = raw[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = raw[i + 1]
+            if nxt in escapes:
+                out.append(escapes[nxt])
+                i += 2
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _scan_dawn_string(src, i):
+    """Advance past a Dawn string starting at `i` (at opening `"`); collect code slices inside `${...}`."""
+    n = len(src)
+    interp_slices = []
+    if src[i:i + 3] == '"""':
+        j = i + 3
+        while j < n:
+            if src[j] == "\\":
+                j += 2
+                continue
+            if src[j:j + 3] == '"""':
+                return j + 3, interp_slices
+            j += 1
+        return n, interp_slices
+    j = i + 1
+    while j < n:
+        ch = src[j]
+        if ch == "\\":
+            j += 2
+            continue
+        if ch == "$" and j + 1 < n and src[j + 1] == "{":
+            k = j + 2
+            depth = 1
+            while k < n and depth > 0:
+                c = src[k]
+                if c == '"':
+                    k, nested = _scan_dawn_string(src, k)
+                    interp_slices.extend(nested)
+                    continue
+                if c == "'":
+                    k = _scan_dawn_char(src, k)
+                    continue
+                if c == "#":
+                    nl = src.find("\n", k)
+                    k = n if nl < 0 else nl + 1
+                    continue
+                if c == "{":
+                    depth += 1
+                elif c == "}":
+                    depth -= 1
+                    if depth == 0:
+                        interp_slices.append(src[j + 2:k])
+                        k += 1
+                        break
+                k += 1
+            j = k
+            continue
+        if ch == '"':
+            return j + 1, interp_slices
+        j += 1
+    return n, interp_slices
+
+
+def _scan_dawn_char(src, i):
+    """Advance past a Dawn char literal starting at `i` (at opening `'`)."""
+    n = len(src)
+    j = i + 1
+    while j < n:
+        if src[j] == "\\":
+            j += 2
+            continue
+        if src[j] == "'":
+            return j + 1
+        j += 1
+    return n
+
+
+def _collect_code_idents(src):
+    """Collect identifier tokens in Dawn code, skipping comments and literal text."""
+    idents = set()
+    queue = [src]
+    while queue:
+        text = queue.pop()
+        i = 0
+        n = len(text)
+        prev_tok = ""
+        while i < n:
+            ch = text[i]
+            if ch in " \t\r\n":
+                i += 1
+                continue
+            if ch == "#":
+                nl = text.find("\n", i)
+                i = n if nl < 0 else nl + 1
+                continue
+            if ch == '"':
+                i, interps = _scan_dawn_string(text, i)
+                queue.extend(interps)
+                prev_tok = "STR"
+                continue
+            if ch == "'":
+                i = _scan_dawn_char(text, i)
+                prev_tok = "CHR"
+                continue
+            if ch == "." and i + 1 < n and text[i + 1] == ".":
+                prev_tok = ".."
+                i += 2
+                continue
+            if ch.isalpha() or ch == "_":
+                j = i + 1
+                while j < n and (text[j].isalnum() or text[j] == "_"):
+                    j += 1
+                tok = text[i:j]
+                if prev_tok != ".":
+                    idents.add(tok)
+                prev_tok = tok
+                i = j
+                continue
+            prev_tok = ch
+            i += 1
+    return idents
+
+
+def _extract_top_level_uses_and_test(src, test_name):
+    """Extract top-level `use` declarations and the exact `test "<test_name>" { ... }` block."""
+    uses = []
+    matches = []
+    i = 0
+    n = len(src)
+    depth = 0
+    while i < n:
+        ch = src[i]
+        if ch in " \t\r\n":
+            i += 1
+            continue
+        if ch == "#":
+            nl = src.find("\n", i)
+            i = n if nl < 0 else nl + 1
+            continue
+        if ch == '"':
+            i, _ = _scan_dawn_string(src, i)
+            continue
+        if ch == "'":
+            i = _scan_dawn_char(src, i)
+            continue
+        if depth == 0 and (i == 0 or src[i - 1] == "\n"):
+            if src.startswith("use ", i) or src.startswith("pub use ", i):
+                start = i
+                j = i
+                u_depth = 0
+                while j < n:
+                    c = src[j]
+                    if c == "#":
+                        nl = src.find("\n", j)
+                        j = n if nl < 0 else nl + 1
+                        if u_depth == 0:
+                            break
+                        continue
+                    if c == "{":
+                        u_depth += 1
+                    elif c == "}":
+                        u_depth = max(0, u_depth - 1)
+                    elif c == "\n" and u_depth == 0:
+                        j += 1
+                        break
+                    j += 1
+                uses.append(src[start:j].strip())
+                i = j
+                continue
+            if src.startswith("test ", i):
+                j = i + 5
+                while j < n and src[j] in " \t":
+                    j += 1
+                if j < n and src[j] == '"':
+                    str_end, _ = _scan_dawn_string(src, j)
+                    found_name = _decode_dawn_string(src[j + 1:str_end - 1])
+                    k = str_end
+                    while k < n and src[k] in " \t\r\n":
+                        k += 1
+                    if k < n and src[k] == "{":
+                        block_end = k + 1
+                        b_depth = 1
+                        while block_end < n and b_depth > 0:
+                            c = src[block_end]
+                            if c == "#":
+                                nl = src.find("\n", block_end)
+                                block_end = n if nl < 0 else nl + 1
+                                continue
+                            if c == '"':
+                                block_end, _ = _scan_dawn_string(src, block_end)
+                                continue
+                            if c == "'":
+                                block_end = _scan_dawn_char(src, block_end)
+                                continue
+                            if c == "{":
+                                b_depth += 1
+                            elif c == "}":
+                                b_depth -= 1
+                            block_end += 1
+                        if found_name == test_name:
+                            matches.append(src[i:block_end])
+                        i = block_end
+                        continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+        i += 1
+    if len(matches) != 1:
+        raise RuntimeError(
+            "expected 1 test block named %r, found %d" % (test_name, len(matches))
+        )
+    return uses, matches[0]
+
+
+def _filter_use_decl(use_decl, body_idents):
+    """Keep only imports from `use_decl` whose local name is referenced in `body_idents`."""
+    stmt = re.sub(r"#[^\n]*", "", use_decl).strip()
+    if stmt.startswith("pub "):
+        stmt = stmt[4:].strip()
+    m = re.match(r"^use\s+([A-Za-z0-9_/]+)\.\{(.*)\}$", stmt, re.DOTALL)
+    if m:
+        mod_path, inner = m.group(1), m.group(2)
+        kept = []
+        for raw_item in inner.split(","):
+            item = raw_item.strip()
+            if not item:
+                continue
+            as_m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s+as\s+([A-Za-z_][A-Za-z0-9_]*)$", item)
+            local = as_m.group(2) if as_m else item
+            if local in body_idents:
+                kept.append(item)
+        if not kept:
+            return None
+        return "use %s.{%s}" % (mod_path, ", ".join(kept))
+    m_star = re.match(r"^use\s+([A-Za-z0-9_/]+)\.\*$", stmt)
+    if m_star:
+        return stmt
+    m_as = re.match(r"^use\s+([A-Za-z0-9_/]+)\s+as\s+([A-Za-z_][A-Za-z0-9_]*)$", stmt)
+    if m_as:
+        return stmt if m_as.group(2) in body_idents else None
+    m_plain = re.match(r"^use\s+([A-Za-z0-9_/]+)$", stmt)
+    if m_plain:
+        local = m_plain.group(1).rsplit("/", 1)[-1]
+        return stmt if local in body_idents else None
+    return stmt
+
+
+def extract_owning_test_companion(mod_path, test_name):
+    """Build a `.test.dawn` companion file containing only `test_name` from `mod_path`.
+
+    `dawn test <module>.test.dawn` sets `only_companion = true` (both native
+    `nmain.dawn` and JVM `main.dawn`), so the compiler builds and runs only
+    this single owning test block (with full white-box visibility into
+    `<module>.dawn`) instead of compiling and executing all 1,200+ tests
+    across `selfhost` and its transitive imports.
+    """
+    with open(mod_path, encoding="utf-8") as f:
+        src = f.read()
+    uses, test_block = _extract_top_level_uses_and_test(src, test_name)
+    body_idents = _collect_code_idents(test_block)
+    kept_uses = []
+    for u in uses:
+        filtered = _filter_use_decl(u, body_idents)
+        if filtered:
+            kept_uses.append(filtered)
+    parts = kept_uses + ["", test_block, ""]
+    return "\n".join(parts)
+
+
+def test_owner_red_native(dawnc, work, name, owner, stop, workers, test_cache_dir, test_cache_lock):
     if stop.is_set():
         return False
     module, _, test = owner[len(TEST_OWNER):].partition(" :: ")
@@ -1032,20 +1330,27 @@ def test_owner_red_native(dawnc, work, name, owner, stop):
     try:
         if stop.is_set():
             return False
+        companion_file = write_owning_test_companion(src_root, module, test, name)
         test_env = dict(os.environ)
         test_env.pop("DAWN_SEED_CHAIN", None)
         test_env.pop("DAWN_SEED", None)
         test_env.setdefault("DAWN_STD", os.path.join(ROOT, "std"))
-        rc, out = _run_managed(
-            [dawnc, "test", os.path.join(src_root, "selfhost", "src", module + ".dawn")],
-            test_env,
-        )
-        if "test(s)" not in out:
+        test_env["DAWN_CC_CACHE_DIR"] = test_cache_dir
+        cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+        test_env["DAWN_CC_JOBS"] = str(max(1, min(8, cpus // max(1, workers))))
+        # Serialize native companion-test builds against the shared -O0 object
+        # cache so the second server.dawn mutant reuses unchanged TU objects
+        # and dawn_rt.o instead of compiling them twice concurrently.
+        with test_cache_lock:
+            if stop.is_set():
+                return False
+            rc, out = _run_managed([dawnc, "test", "-O0", companion_file], test_env)
+        if "1 test(s)" not in out:
             if stop.is_set():
                 return False
             sys.stderr.write(out)
-            raise RuntimeError("%s: mutant's tests did not run" % name)
-        return rc != 0 and ("FAIL  %s :: %s" % (module, test)) in out
+            raise RuntimeError("%s: mutant's isolated owning test did not run" % name)
+        return _owning_test_failed(rc, out, module, test)
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -1187,20 +1492,26 @@ def main():
     work = tempfile.mkdtemp(prefix="lsp-semantic-tokens-mutants.")
     stop = threading.Event()
     cache_dir, rt_obj = prepare_native_mutant_cache(work) if dawnc else (None, None)
+    test_cache_dir = os.path.join(work, "test-cc-cache") if dawnc else None
+    if test_cache_dir:
+        os.makedirs(test_cache_dir, exist_ok=True)
+    test_cache_lock = threading.Lock()
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
     try:
-        # Schedule the longer selfhost module test mutants first (LPT) so they
-        # overlap with the 6 mutant compiler builds on the remaining cores,
-        # while collecting and reporting results in exact MUTANTS order.
+        # Submit all mutants in MUTANTS order so early build mutants unblock
+        # contract() on the main thread right away while the first test mutant
+        # warms the shared -O0 DAWN_CC_CACHE_DIR for the later test mutant.
         futs = {}
         for idx, (name, owner) in enumerate(MUTANTS):
             if owner.startswith(TEST_OWNER):
                 if dawnc:
-                    futs[idx] = pool.submit(test_owner_red_native, dawnc, work, name, owner, stop)
+                    futs[idx] = pool.submit(
+                        test_owner_red_native, dawnc, work, name, owner, stop,
+                        workers, test_cache_dir, test_cache_lock,
+                    )
                 else:
                     futs[idx] = pool.submit(test_owner_red, builder, work, name, owner, stop)
-        for idx, (name, owner) in enumerate(MUTANTS):
-            if not owner.startswith(TEST_OWNER):
+            else:
                 if dawnc:
                     futs[idx] = pool.submit(build_native_mutant, dawnc, work, name, stop, workers, cache_dir, rt_obj)
                 else:
