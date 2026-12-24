@@ -6,3 +6,4 @@
 |---|---|---|
 | [pkg-aes-design.md](../pkg-aes-design.md) | current | 纯 Dawn 零外部依赖对称密码包 `packages/aes`（`aes/aes`）：实现 FIPS 197 AES-128/192/256 分组密码、NIST SP 800-38D AES-GCM AEAD（$GF(2^{128})$ GHASH、96-bit 与任意非空 Nonce `J0` 推导、常量时间 16 字节标签校验）、NIST SP 800-38A AES-CTR 与 PKCS#7 AES-CBC，全量通过 FIPS 197 C.1/C.2/C.3 与 NIST GCM/CTR 官方向量，Native/JVM/ASan 全绿。 |
 | [pkg-blake3-design.md](../pkg-blake3-design.md) | current | 纯 Dawn 零外部依赖官方 BLAKE3 密码哈希包 `packages/blake3`（`blake3/blake3`）：完整实现 7 轮压缩、1,024 字节 Chunk 状态机、二元 Merkle 树归并栈、`hash`/`keyed_hash`/`derive_key` 三模式、任意长度 XOF 流式 `Hasher` 与常量时间比较，逐比特通过 15 组官方长度向量与 131 字节 XOF 校验，Native/JVM/ASan 全绿。 |
+| [pkg-checksum-design.md](../pkg-checksum-design.md) | current | `packages/checksum` 纯 Dawn 零外部依赖校验和与非加密哈希包设计。 |
