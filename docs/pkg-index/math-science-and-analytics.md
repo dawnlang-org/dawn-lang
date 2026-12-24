@@ -11,3 +11,4 @@
 | [pkg-df-design.md](../pkg-df-design.md) | current | 纯 Dawn 零依赖列式 DataFrame 与关系分析引擎包 `packages/df`（`df/df`）：提供类型化可空列存（`Int`/`Float`/`String`/`Bool`）、投影/过滤/去重、$O(n \log n)$ 稳定多键归并排序（含 `nulls_last`）、首次出现序分组聚合（`Count`/`CountNonNull`/`Sum`/`Mean`/`Min`/`Max`）、1:N/M:N 哈希连接（`Inner`/`Left`/`Right` 含 `_right` 后缀防冲突）、数值 `df_describe` 摘要及 ASCII/Markdown/RFC 4180 CSV 格式化，Native/JVM/ASan 全绿。 |
 | [pkg-geo-design.md](../pkg-geo-design.md) | current | 纯 Dawn 零外部依赖 WGS-84 球面测地、Geohash 空间索引与地理几何包 `packages/geo`（`geo/geo`）：覆盖经纬度校验与包围盒、Haversine 测地距离/方位角/目标点/中点、Niemeyer Base32 Geohash（`1..12` 位）与整数网格精确 8 邻域、射线法凹凸多边形内外判定、球面面积与 Ramer-Douglas-Peucker 折线抽稀，Native/JVM/ASan 全绿。 |
 | [pkg-spatial-design.md](../pkg-spatial-design.md) | current | `packages/spatial` 纯 Dawn 零外部依赖 2D 计算几何（凸包/多边形/线段/RDP）与平衡 KD-Tree / BVH 空间索引设计。 |
+| [pkg-tsdb-design.md](../pkg-tsdb-design.md) | current | `packages/tsdb` 纯 Dawn 零外部依赖 Gorilla 位级无损时序压缩、LTTB 降采样、翻转窗口聚合、Prometheus 计数器率与异常检测设计。 |
