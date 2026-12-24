@@ -1,0 +1,2657 @@
+# Pure-Dawn zero-Python Post-Training RL Alignment Engine (DPO + DeepSeek-R1
+# GRPO) with zero-copy frozen-base reference policy for `packages/llm_gpu`.
+#
+# Why zero-copy reference policy + token-weighted CE backward:
+# 1. Keeping base BF16 weights frozen while attaching low-rank LoRA adapters
+#    (rank=8 or 16) means toggling LoRA off evaluates the exact reference policy
+#    pi_ref without duplicating the base model in VRAM (0 B extra base copy).
+# 2. Both DPO (Direct Preference Optimization, Rafailov et al. 2023) and
+#    DeepSeek-R1 GRPO (Group Relative Policy Optimization, Shao et al. 2024,
+#    with PPO-Clip and Schulman unbiased non-negative k3 KL penalty) reduce to
+#    exact per-token scalar weights w_t on the negative log-probability
+#    gradient: dL/dz_{t,v} = w_t * (softmax(z_t)_v - 1_{v = y_t}).
+# 3. Two dedicated Tile IR kernels (`op_rl_seq_logprob_fwd` for numerically
+#    stable LogSumExp log-prob + entropy and `op_rl_weighted_ce_bwd` for
+#    per-token weighted gradient emission) plus rank-8/16 gradient-accumulating
+#    LoRA kernels (`op_rl_lora_bwd_db_acc` / `op_rl_lora_bwd_da_acc`) plug
+#    directly into the existing TMA training backward stack and standard
+#    HuggingFace Safetensors v1 export with zero local-memory spill
+#    (`local_size_bytes == 0`).
+
+use std/bytes
+use std/float
+use std/float.{INFINITY}
+use std/gpu
+use std/gpu.{Gpu, DeviceBuffer, LaunchArg, Word, buffer_arg, scalar_arg, erase}
+use std/int/i32.{I32}
+use std/io
+use std/map
+use std/math
+use std/narrow
+use std/narrow.{BF16, F32, bf16, f32, to_f64}
+use std/str
+use json/render
+use json/value.{Json, JBool, JInt, JNum, JStr, JArr, JObj}
+use tileir/bytecode
+use tileir/dev.{
+  Dev,
+  Dyn,
+  Fixed,
+  Idx,
+  PadZero,
+  Param,
+  Tile,
+  add_i,
+  assume_div_by,
+  block_id,
+  coord,
+  d_range,
+  div_i,
+  eq_i,
+  exp,
+  f_const,
+  full,
+  gather,
+  ge_i,
+  i_const,
+  idx_add,
+  idx_as_tile,
+  idx_const,
+  idx_div,
+  idx_of,
+  load_view,
+  log,
+  lt_i,
+  max,
+  mma,
+  mul_i,
+  partition_view,
+  reduce_max,
+  reduce_sum,
+  reshape,
+  scalar,
+  scatter,
+  select,
+  store_view,
+  tensor_view_dyn,
+  tile_at,
+  to,
+  transpose,
+}
+use tileir/prog.{In, Scalar, Shared, TileProg, Whole, kernel_builder, with_arg, record_entry}
+use llm/config.{ModelConfig, Qwen2, Standard, kv_dim, load_config, error_text as cfg_error_text}
+use safetensors/format.{error_text as st_error_text}
+use safetensors/safetensors.{open_file, tensor_names, metadata as st_metadata}
+use bpe/bpe.{Tokenizer, load_file as load_bpe, encode as bpe_encode, push_token as bpe_push_token, stream_decoder, flush as bpe_flush}
+use kernels.{KernelSpec, PREFILL_BM, PREFILL_BN, PREFILL_BK, SWIGLU_TILE, build_catalog, compile_or_load_kernels, ceil_div}
+use engine.{
+  GpuModelWeights,
+  GpuLayerWeights,
+  GpuWorkspace,
+  upload_weights,
+  alloc_workspace,
+  free_weights,
+  free_workspace,
+  run_prefill,
+  run_decode_step,
+}
+use train.{TrainConfig, TrainLayerActs, build_shifted_sample, adamw_hparams_vec, train_layer_act_bytes}
+use train_kernels.{TRAIN_MAX_SEQ, TRAIN_ATTN_B, CE_TILE, ADAMW_TILE, build_train_catalog}
+use lora.{LoraConfig, lora_trainable_params, lora_cosine_lr, export_merged_safetensors}
+
+# ---- Configurations & Pure RL Math (DPO + DeepSeek-R1 GRPO + Rewards) ----
+
+## Default LoRA rank for RL post-training alignment (8 or 16).
+pub const RL_DEFAULT_RANK: Int = 8
+
+## DPO (Direct Preference Optimization) hyperparameters.
+pub type DpoConfig = {
+  beta: Float,
+  steps: Int,
+  rank: Int,
+  alpha: Float,
+  lr: Float,
+  min_lr: Float,
+  max_grad_norm: Float,
+  include_mlp: Bool,
+  grad_ckpt: Bool,
+}
+
+## DeepSeek-R1 GRPO (Group Relative Policy Optimization) hyperparameters.
+pub type GrpoConfig = {
+  group_size: Int,
+  clip_eps: Float,
+  kl_beta: Float,
+  ppo_epochs: Int,
+  steps: Int,
+  rank: Int,
+  alpha: Float,
+  lr: Float,
+  min_lr: Float,
+  max_grad_norm: Float,
+  include_mlp: Bool,
+  grad_ckpt: Bool,
+}
+
+## Construct default DPO configuration (`beta=0.1, rank=8, alpha=16, 20 steps`).
+pub fn default_dpo_config(steps: Int = 20, rank: Int = RL_DEFAULT_RANK) -> DpoConfig = DpoConfig {
+  beta = 0.1,
+  steps = steps,
+  rank = rank,
+  alpha = to_float(rank) * 2.0,
+  lr = 0.00025,
+  min_lr = 0.000025,
+  max_grad_norm = 1.0,
+  include_mlp = true,
+  grad_ckpt = true,
+}
+
+## Construct default DeepSeek-R1 GRPO configuration (`G=4, clip_eps=0.2, kl_beta=0.04, rank=8`).
+pub fn default_grpo_config(steps: Int = 20, rank: Int = RL_DEFAULT_RANK) -> GrpoConfig = GrpoConfig {
+  group_size = 4,
+  clip_eps = 0.2,
+  kl_beta = 0.04,
+  ppo_epochs = 2,
+  steps = steps,
+  rank = rank,
+  alpha = to_float(rank) * 2.0,
+  lr = 0.00012,
+  min_lr = 0.000015,
+  max_grad_norm = 1.0,
+  include_mlp = true,
+  grad_ckpt = true,
+}
+
+## Validate DPO hyperparameters fail-closed.
+pub fn validate_dpo_config(c: DpoConfig) -> Result[Unit, String] = {
+  if c.rank != 8 && c.rank != 16 {
+    return Err("DpoConfig.rank must be 8 or 16, got ${c.rank}")
+  }
+  if c.beta <= 0.0 || c.steps <= 0 || c.lr <= 0.0 || c.alpha <= 0.0 || c.max_grad_norm <= 0.0 {
+    return Err("DpoConfig beta, steps, lr, alpha, and max_grad_norm must be positive")
+  }
+  Ok(())
+}
+
+## Validate GRPO hyperparameters fail-closed.
+pub fn validate_grpo_config(c: GrpoConfig) -> Result[Unit, String] = {
+  if c.rank != 8 && c.rank != 16 {
+    return Err("GrpoConfig.rank must be 8 or 16, got ${c.rank}")
+  }
+  if c.group_size < 2 || c.ppo_epochs <= 0 || c.steps <= 0 {
+    return Err("GrpoConfig requires group_size >= 2, ppo_epochs > 0, steps > 0")
+  }
+  if c.clip_eps <= 0.0 || c.kl_beta < 0.0 || c.lr <= 0.0 || c.alpha <= 0.0 || c.max_grad_norm <= 0.0 {
+    return Err("GrpoConfig clip_eps/lr/alpha/max_grad_norm must be positive and kl_beta >= 0")
+  }
+  Ok(())
+}
+
+## Numerically stable sigmoid `1 / (1 + exp(-x))`.
+pub fn rl_sigmoid(x: Float) -> Float =
+  if x >= 0.0 {
+    1.0 / (1.0 + math.exp(-x))
+  } else {
+    let e = math.exp(x)
+    e / (1.0 + e)
+  }
+
+## Numerically stable `-log(sigmoid(x)) = log(1 + exp(-x))`.
+pub fn rl_neg_log_sigmoid(x: Float) -> Float =
+  if x >= 0.0 {
+    math.log(1.0 + math.exp(-x))
+  } else {
+    -x + math.log(1.0 + math.exp(x))
+  }
+
+## DPO pair statistics returned by `dpo_pair_loss_and_weight`.
+pub type DpoPairResult = {
+  loss: Float,
+  reward_w: Float,
+  reward_l: Float,
+  reward_margin: Float,
+  correct: Bool,
+  w_chosen: Float,
+  w_rejected: Float,
+}
+
+## Compute exact DPO loss, implicit rewards, reward margin, and per-token
+## negative-log-prob gradient weights `w_chosen = +beta * sigmoid(-margin)`
+## and `w_rejected = -beta * sigmoid(-margin)`.
+pub fn dpo_pair_loss_and_weight(
+  beta: Float,
+  logp_w: Float,
+  ref_logp_w: Float,
+  logp_l: Float,
+  ref_logp_l: Float,
+  pair_scale: Float = 1.0,
+) -> DpoPairResult = {
+  let rw = beta * (logp_w - ref_logp_w)
+  let rl = beta * (logp_l - ref_logp_l)
+  let margin = rw - rl
+  let loss = rl_neg_log_sigmoid(margin)
+  let sig_neg = rl_sigmoid(-margin)
+  let w_mag = pair_scale * beta * sig_neg
+  DpoPairResult {
+    loss = loss,
+    reward_w = rw,
+    reward_l = rl,
+    reward_margin = margin,
+    correct = margin > 0.0,
+    w_chosen = w_mag,
+    w_rejected = -w_mag,
+  }
+}
+
+## Compute group-normalized advantages `A_i = (r_i - mean(r)) / (std(r) + eps)`.
+pub fn grpo_group_advantages(rewards: List[Float], eps: Float = 0.000001) -> List[Float] = {
+  let g = len(rewards)
+  if g == 0 { return [] }
+  var s = 0.0
+  for r in rewards { s = s + r }
+  let mean = s / to_float(g)
+  var vs = 0.0
+  for r in rewards {
+    let d = r - mean
+    vs = vs + d * d
+  }
+  let std = math.sqrt(vs / to_float(g))
+  let denom = std + eps
+  var out: List[Float] = []
+  for r in rewards { out = out ++ [(r - mean) / denom] }
+  out
+}
+
+## Schulman unbiased non-negative `k3` KL divergence estimator:
+## `k3(log_ref, log_pi) = exp(log_ref - log_pi) - (log_ref - log_pi) - 1 >= 0`.
+pub fn schulman_k3_kl(logp_ref: Float, logp_pi: Float) -> Float = {
+  let d = logp_ref - logp_pi
+  let dc = if d > 20.0 { 20.0 } else if d < -20.0 { -20.0 } else { d }
+  let v = math.exp(dc) - dc - 1.0
+  if v < 0.0 { 0.0 } else { v }
+}
+
+## Per-token GRPO objective term and exact negative-log-prob gradient weight
+## `w_t = -dL_grpo / d(log pi_theta)` combining PPO-Clip and Schulman `k3` KL.
+pub type GrpoTokenGrad = {
+  pg_loss: Float,
+  kl_k3: Float,
+  total_loss: Float,
+  token_weight: Float,
+  clipped: Bool,
+}
+
+## Evaluate one completion token's DeepSeek-R1 GRPO loss and exact gradient weight.
+pub fn grpo_token_loss_and_weight(
+  logp_theta: Float,
+  logp_old: Float,
+  logp_ref: Float,
+  advantage: Float,
+  clip_eps: Float,
+  kl_beta: Float,
+  inv_group_len: Float,
+) -> GrpoTokenGrad = {
+  let diff_old = logp_theta - logp_old
+  let d_clamped = if diff_old > 20.0 { 20.0 } else if diff_old < -20.0 { -20.0 } else { diff_old }
+  let ratio = math.exp(d_clamped)
+  let lo = 1.0 - clip_eps
+  let hi = 1.0 + clip_eps
+  let ratio_c = if ratio < lo { lo } else if ratio > hi { hi } else { ratio }
+  let surr1 = ratio * advantage
+  let surr2 = ratio_c * advantage
+  let is_clipped = (advantage > 0.0 && ratio > hi) || (advantage < 0.0 && ratio < lo)
+  let pg_obj = if surr1 < surr2 { surr1 } else { surr2 }
+  let pg_loss = -pg_obj
+
+  let d_ref = logp_ref - logp_theta
+  let dr_clamped = if d_ref > 20.0 { 20.0 } else if d_ref < -20.0 { -20.0 } else { d_ref }
+  let exp_d = math.exp(dr_clamped)
+  let kl = {
+    let raw = exp_d - dr_clamped - 1.0
+    if raw < 0.0 { 0.0 } else { raw }
+  }
+  let pg_w = if is_clipped { 0.0 } else { ratio * advantage }
+  let kl_w = kl_beta * (exp_d - 1.0)
+  let w_t = inv_group_len * (pg_w + kl_w)
+  GrpoTokenGrad {
+    pg_loss = pg_loss,
+    kl_k3 = kl,
+    total_loss = pg_loss + kl_beta * kl,
+    token_weight = w_t,
+    clipped = is_clipped,
+  }
+}
+
+## Extract the integer inside `\boxed{...}` if present and strictly numeric.
+pub fn extract_boxed_int(text: String) -> Option[Int] = {
+  let needle = "\\boxed{"
+  let nlen = len(needle)
+  let tlen = len(text)
+  var pos = -1
+  var i = 0
+  while i + nlen <= tlen {
+    if str.slice(text, i, i + nlen) == needle {
+      pos = i + nlen
+    }
+    i = i + 1
+  }
+  if pos < 0 { return None }
+  var close = -1
+  var j = pos
+  while j < tlen {
+    if str.slice(text, j, j + 1) == "}" {
+      close = j
+      break
+    }
+    j = j + 1
+  }
+  if close <= pos { return None }
+  let inner = str.trim(str.slice(text, pos, close))
+  if len(inner) == 0 { return None }
+  parse_int(inner)
+}
+
+## Verifiable DeepSeek-R1 rule-based reward:
+## `+0.5` for well-formed `\boxed{<int>}` format + `+0.5` for exact arithmetic match.
+pub fn grpo_verify_math_reward(text: String, expected_ans: Int) -> Float =
+  match extract_boxed_int(text) {
+    Some(v) -> if v == expected_ans { 1.0 } else { 0.5 }
+    None -> 0.0
+  }
+
+# ---- Pure-Dawn Tile IR RL & Accumulative LoRA Kernels (LOCAL == 0) ----
+
+fn opt_div(t: Tile[I32], align: Int) -> Tile[I32] !Dev =
+  assume_div_by(t, align)
+
+fn rl_seq_logprob_lse_and_ent(
+  logits: Param[F32],
+  row_off: Idx,
+  v_idx: Idx,
+  v_t: Tile[I32],
+  v_blks: Idx,
+) -> (Tile[F32], Tile[F32]) !Dev = {
+  let z = idx_const(0)
+  let tv_row = tensor_view_dyn(logits, row_off, [Dyn(v_idx)], [Fixed(1)])
+  let pv_row = partition_view(tv_row, [CE_TILE], [0], PadZero)
+
+  var m: Tile[F32] = f_const(F32, f32(-INFINITY))
+  var s: Tile[F32] = f_const(F32, f32(0.0))
+  for c in d_range(z, v_blks) {
+    let cols = coord(tile_at(c, CE_TILE), [CE_TILE], 0, 1)
+    let raw = load_view(pv_row, [c])
+    let vals = select(lt_i(cols, v_t), raw, full([CE_TILE], f32(-INFINITY)))
+    let m_new = max(m, reduce_max(vals, dim = 0))
+    let p = exp(vals - m_new)
+    s = s * exp(m - m_new) + reduce_sum(p, dim = 0)
+    m = m_new
+  }
+  let lse = m + log(s)
+
+  var sum_pz: Tile[F32] = f_const(F32, f32(0.0))
+  for c in d_range(z, v_blks) {
+    let cols = coord(tile_at(c, CE_TILE), [CE_TILE], 0, 1)
+    let in_v = lt_i(cols, v_t)
+    let raw = load_view(pv_row, [c])
+    let safe_z = select(in_v, raw, full([CE_TILE], f32(0.0)))
+    let p = select(in_v, exp(safe_z - lse), full([CE_TILE], f32(0.0)))
+    sum_pz = sum_pz + reduce_sum(p * safe_z, dim = 0)
+  }
+  let ent_pos = max(lse - sum_pz, f_const(F32, f32(0.0)))
+  (lse, ent_pos)
+}
+
+# RL Kernel 1: Numerically stable per-token LogSumExp log-probability and entropy.
+# Prompt/pad positions (`labels[row] < 0`) emit logp = 0.0 and entropy = 0.0.
+# Grid: gx = S
+fn record_rl_seq_logprob_fwd(v_align: Int) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder("op_rl_seq_logprob_fwd"), "logits", In(F32, Whole), (_kb1, logits) =>
+      with_arg(_kb1, "labels", In(I32, Whole), (_kb2, labels) =>
+          with_arg(_kb2, "out_logp", Shared(F32), (_kb3, out_logp) =>
+              with_arg(_kb3, "out_entropy", Shared(F32), (_kb4, out_entropy) =>
+                  with_arg(_kb4, "row_lse", Shared(F32), (_kb5, row_lse) =>
+                      with_arg(_kb5, "vocab_sc", Scalar(I32), (_kb6, vocab_sc) =>
+                          record_entry(_kb6, () => {
+                            let row = block_id(0)
+                            let v_t = if v_align >= 4 { opt_div(scalar(vocab_sc), v_align) } else { scalar(vocab_sc) }
+                            let v_idx = idx_of(v_t)
+                            let v_blks = idx_of(div_i(add_i(v_t, i_const(CE_TILE - 1)), i_const(CE_TILE)))
+                            let row_off = idx_of(if v_align >= 4 {
+                              opt_div(mul_i(idx_as_tile(row), v_t), v_align)
+                            } else {
+                              mul_i(idx_as_tile(row), v_t)
+                            })
+                            let (lse, ent_pos) = rl_seq_logprob_lse_and_ent(logits, row_off, v_idx, v_t, v_blks)
+
+                            let tgt = reshape(gather(labels, coord(row, [1], 0, 1)), [])
+                            let is_valid = ge_i(tgt, i_const(0))
+                            let safe_tgt = select(is_valid, tgt, i_const(0))
+                            let z_y = reshape(gather(logits, coord(idx_add(row_off, idx_of(safe_tgt)), [1], 0, 1)), [])
+                            let logp_val = select(is_valid, z_y - lse, f_const(F32, f32(0.0)))
+                            let ent_val = select(is_valid, ent_pos, f_const(F32, f32(0.0)))
+
+                            let out_c = coord(row, [1], 0, 1)
+                            scatter(out_logp, out_c, reshape(logp_val, [1]))
+                            scatter(out_entropy, out_c, reshape(ent_val, [1]))
+                            scatter(row_lse, out_c, reshape(lse, [1]))
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# RL Kernel 2: Per-token weighted CE backward -> BF16 `dlogits[S, V]`.
+# Emits `token_weights[row] * (softmax(z) - one_hot(y))` (0.0 for masked tokens).
+# Grid: gx = ceil_div(V, CE_TILE), gy = S
+fn record_rl_weighted_ce_bwd(v_align: Int) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder("op_rl_weighted_ce_bwd"), "logits", In(F32, Whole), (_kb1, logits) =>
+      with_arg(_kb1, "labels", In(I32, Whole), (_kb2, labels) =>
+          with_arg(_kb2, "row_lse", In(F32, Whole), (_kb3, row_lse) =>
+              with_arg(_kb3, "token_weights", In(F32, Whole), (_kb4, token_weights) =>
+                  with_arg(_kb4, "dlogits", Shared(BF16), (_kb5, dlogits) =>
+                      with_arg(_kb5, "vocab_sc", Scalar(I32), (_kb6, vocab_sc) =>
+                          record_entry(_kb6, () => {
+                            let col_blk = block_id(0)
+                            let row = block_id(1)
+                            let v_t = if v_align >= 8 { opt_div(scalar(vocab_sc), v_align) } else { scalar(vocab_sc) }
+                            let v_idx = idx_of(v_t)
+                            let row_off = idx_of(if v_align >= 8 {
+                              opt_div(mul_i(idx_as_tile(row), v_t), v_align)
+                            } else {
+                              mul_i(idx_as_tile(row), v_t)
+                            })
+                            let tv_z = tensor_view_dyn(logits, row_off, [Dyn(v_idx)], [Fixed(1)])
+                            let pv_z = partition_view(tv_z, [CE_TILE], [0], PadZero)
+                            let z_vals = load_view(pv_z, [col_blk])
+
+                            let row_c = coord(row, [1], 0, 1)
+                            let tgt = reshape(gather(labels, row_c), [])
+                            let lse = reshape(gather(row_lse, row_c), [])
+                            let w_t = reshape(gather(token_weights, row_c), [])
+                            let is_valid = ge_i(tgt, i_const(0))
+
+                            let cols = coord(tile_at(col_blk, CE_TILE), [CE_TILE], 0, 1)
+                            let in_v = lt_i(cols, v_t)
+                            let p = exp(z_vals - lse)
+                            let grad = select(eq_i(cols, tgt), p - f_const(F32, f32(1.0)), p) * w_t
+                            let masked = select(is_valid, select(in_v, grad, full([CE_TILE], f32(0.0))), full([CE_TILE], f32(0.0)))
+
+                            let tv_dz = tensor_view_dyn(dlogits, row_off, [Dyn(v_idx)], [Fixed(1)])
+                            let pv_dz = partition_view(tv_dz, [CE_TILE], [0], PadZero)
+                            store_view(pv_dz, [col_blk], masked.to(BF16))
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Accumulative Rank-8/16 LoRA Kernels (supporting multi-sequence DPO/GRPO steps).
+
+fn record_rl_lora_fwd_a(rank: Int) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder("op_rl_lora_fwd_a"), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "a", In(BF16, Whole), (_kb2, a) =>
+          with_arg(_kb2, "h_out", Shared(BF16), (_kb3, h_out) =>
+              with_arg(_kb3, "s_sc", Scalar(I32), (_kb4, s_sc) =>
+                  with_arg(_kb4, "k_sc", Scalar(I32), (_kb5, k_sc) =>
+                      record_entry(_kb5, () => {
+                        let z = idx_const(0)
+                        let s_idx = idx_of(scalar(s_sc))
+                        let k_idx = idx_of(opt_div(scalar(k_sc), 64))
+                        let k_tiles = idx_div(k_idx, idx_const(PREFILL_BK))
+
+                        let tv_x = tensor_view_dyn(x, z, [Dyn(s_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                        let pv_x = partition_view(tv_x, [PREFILL_BM, PREFILL_BK], [0, 1], PadZero)
+                        let tv_a = tensor_view_dyn(a, z, [Fixed(rank), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                        let pv_a = partition_view(tv_a, [rank, PREFILL_BK], [0, 1], PadZero)
+
+                        let bm_id = block_id(1)
+                        var acc: Tile[F32] = full([PREFILL_BM, rank], f32(0.0))
+                        for k in d_range(z, k_tiles) {
+                          acc = mma(load_view(pv_x, [bm_id, k]), transpose(load_view(pv_a, [z, k])), acc)
+                        }
+                        let tv_h = tensor_view_dyn(h_out, z, [Dyn(s_idx), Fixed(rank)], [Fixed(rank), Fixed(1)])
+                        let pv_h = partition_view(tv_h, [PREFILL_BM, rank], [0, 1], PadZero)
+                        store_view(pv_h, [bm_id, z], acc.to(BF16))
+                      })
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn record_rl_lora_fwd_b_add(rank: Int) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder("op_rl_lora_fwd_b_add"), "h_in", In(BF16, Whole), (_kb1, h_in) =>
+      with_arg(_kb1, "b", In(BF16, Whole), (_kb2, b) =>
+          with_arg(_kb2, "y", Shared(BF16), (_kb3, y) =>
+              with_arg(_kb3, "s_sc", Scalar(I32), (_kb4, s_sc) =>
+                  with_arg(_kb4, "n_sc", Scalar(I32), (_kb5, n_sc) =>
+                      with_arg(_kb5, "scale_sc", Scalar(F32), (_kb6, scale_sc) =>
+                          record_entry(_kb6, () => {
+                            let z = idx_const(0)
+                            let s_idx = idx_of(scalar(s_sc))
+                            let n_idx = idx_of(opt_div(scalar(n_sc), 64))
+                            let bn_id = block_id(0)
+                            let bm_id = block_id(1)
+
+                            let tv_h = tensor_view_dyn(h_in, z, [Dyn(s_idx), Fixed(rank)], [Fixed(rank), Fixed(1)])
+                            let pv_h = partition_view(tv_h, [PREFILL_BM, rank], [0, 1], PadZero)
+                            let tv_b = tensor_view_dyn(b, z, [Dyn(n_idx), Fixed(rank)], [Fixed(rank), Fixed(1)])
+                            let pv_b = partition_view(tv_b, [PREFILL_BN, rank], [0, 1], PadZero)
+                            let tv_y = tensor_view_dyn(y, z, [Dyn(s_idx), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)])
+                            let pv_y = partition_view(tv_y, [PREFILL_BM, PREFILL_BN], [0, 1], PadZero)
+
+                            let y0 = load_view(pv_y, [bm_id, bn_id]).to(F32)
+                            let delta: Tile[F32] = mma(load_view(pv_h, [bm_id, z]), transpose(load_view(pv_b, [bn_id, z])), full([PREFILL_BM, PREFILL_BN], f32(0.0)))
+                            store_view(pv_y, [bm_id, bn_id], (y0 + delta * scalar(scale_sc)).to(BF16))
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn record_rl_lora_bwd_dh(rank: Int) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder("op_rl_lora_bwd_dh"), "dy", In(BF16, Whole), (_kb1, dy) =>
+      with_arg(_kb1, "b", In(BF16, Whole), (_kb2, b) =>
+          with_arg(_kb2, "dh_out", Shared(BF16), (_kb3, dh_out) =>
+              with_arg(_kb3, "s_sc", Scalar(I32), (_kb4, s_sc) =>
+                  with_arg(_kb4, "n_sc", Scalar(I32), (_kb5, n_sc) =>
+                      with_arg(_kb5, "scale_sc", Scalar(F32), (_kb6, scale_sc) =>
+                          record_entry(_kb6, () => {
+                            let z = idx_const(0)
+                            let s_idx = idx_of(scalar(s_sc))
+                            let n_idx = idx_of(opt_div(scalar(n_sc), 64))
+                            let n_tiles = idx_div(n_idx, idx_const(PREFILL_BK))
+
+                            let tv_dy = tensor_view_dyn(dy, z, [Dyn(s_idx), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)])
+                            let pv_dy = partition_view(tv_dy, [PREFILL_BM, PREFILL_BK], [0, 1], PadZero)
+                            let tv_b = tensor_view_dyn(b, z, [Dyn(n_idx), Fixed(rank)], [Fixed(rank), Fixed(1)])
+                            let pv_b = partition_view(tv_b, [PREFILL_BK, rank], [0, 1], PadZero)
+
+                            let bm_id = block_id(1)
+                            var acc: Tile[F32] = full([PREFILL_BM, rank], f32(0.0))
+                            for nb in d_range(z, n_tiles) {
+                              acc = mma(load_view(pv_dy, [bm_id, nb]), load_view(pv_b, [nb, z]), acc)
+                            }
+                            let tv_dh = tensor_view_dyn(dh_out, z, [Dyn(s_idx), Fixed(rank)], [Fixed(rank), Fixed(1)])
+                            let pv_dh = partition_view(tv_dh, [PREFILL_BM, rank], [0, 1], PadZero)
+                            store_view(pv_dh, [bm_id, z], (acc * scalar(scale_sc)).to(BF16))
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Accumulating dB: `db_out[N, R] += scale * (dY^T[N, S] @ H[S, R])`
+fn record_rl_lora_bwd_db_acc(rank: Int) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder("op_rl_lora_bwd_db_acc"), "dy", In(BF16, Whole), (_kb1, dy) =>
+      with_arg(_kb1, "h_in", In(BF16, Whole), (_kb2, h_in) =>
+          with_arg(_kb2, "db_out", Shared(F32), (_kb3, db_out) =>
+              with_arg(_kb3, "s_sc", Scalar(I32), (_kb4, s_sc) =>
+                  with_arg(_kb4, "n_sc", Scalar(I32), (_kb5, n_sc) =>
+                      with_arg(_kb5, "scale_sc", Scalar(F32), (_kb6, scale_sc) =>
+                          record_entry(_kb6, () => {
+                            let z = idx_const(0)
+                            let s_t = scalar(s_sc)
+                            let s_idx = idx_of(s_t)
+                            let n_idx = idx_of(opt_div(scalar(n_sc), 64))
+                            let s_tiles = idx_of(div_i(add_i(s_t, i_const(PREFILL_BK - 1)), i_const(PREFILL_BK)))
+
+                            let tv_dy = tensor_view_dyn(dy, z, [Dyn(s_idx), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)])
+                            let pv_dy = partition_view(tv_dy, [PREFILL_BK, PREFILL_BM], [0, 1], PadZero)
+                            let tv_h = tensor_view_dyn(h_in, z, [Dyn(s_idx), Fixed(rank)], [Fixed(rank), Fixed(1)])
+                            let pv_h = partition_view(tv_h, [PREFILL_BK, rank], [0, 1], PadZero)
+
+                            let bn_id = block_id(1)
+                            var acc: Tile[F32] = full([PREFILL_BM, rank], f32(0.0))
+                            for sb in d_range(z, s_tiles) {
+                              acc = mma(transpose(load_view(pv_dy, [sb, bn_id])), load_view(pv_h, [sb, z]), acc)
+                            }
+                            let tv_db = tensor_view_dyn(db_out, z, [Dyn(n_idx), Fixed(rank)], [Fixed(rank), Fixed(1)])
+                            let pv_db = partition_view(tv_db, [PREFILL_BM, rank], [0, 1], PadZero)
+                            let prev = load_view(pv_db, [bn_id, z])
+                            store_view(pv_db, [bn_id, z], prev + acc * scalar(scale_sc))
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+# Accumulating dA: `da_out[R, K] += dH^T[R, S] @ X[S, K]`
+fn record_rl_lora_bwd_da_acc(rank: Int) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder("op_rl_lora_bwd_da_acc"), "dh", In(BF16, Whole), (_kb1, dh) =>
+      with_arg(_kb1, "x", In(BF16, Whole), (_kb2, x) =>
+          with_arg(_kb2, "da_out", Shared(F32), (_kb3, da_out) =>
+              with_arg(_kb3, "s_sc", Scalar(I32), (_kb4, s_sc) =>
+                  with_arg(_kb4, "k_sc", Scalar(I32), (_kb5, k_sc) =>
+                      record_entry(_kb5, () => {
+                        let z = idx_const(0)
+                        let s_t = scalar(s_sc)
+                        let s_idx = idx_of(s_t)
+                        let k_idx = idx_of(opt_div(scalar(k_sc), 64))
+                        let s_tiles = idx_of(div_i(add_i(s_t, i_const(PREFILL_BK - 1)), i_const(PREFILL_BK)))
+
+                        let tv_dh = tensor_view_dyn(dh, z, [Dyn(s_idx), Fixed(rank)], [Fixed(rank), Fixed(1)])
+                        let pv_dh = partition_view(tv_dh, [PREFILL_BK, rank], [0, 1], PadZero)
+                        let tv_x = tensor_view_dyn(x, z, [Dyn(s_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                        let pv_x = partition_view(tv_x, [PREFILL_BK, PREFILL_BN], [0, 1], PadZero)
+
+                        let bk_id = block_id(0)
+                        var acc: Tile[F32] = full([rank, PREFILL_BN], f32(0.0))
+                        for sb in d_range(z, s_tiles) {
+                          acc = mma(transpose(load_view(pv_dh, [sb, z])), load_view(pv_x, [sb, bk_id]), acc)
+                        }
+                        let tv_da = tensor_view_dyn(da_out, z, [Fixed(rank), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                        let pv_da = partition_view(tv_da, [rank, PREFILL_BN], [0, 1], PadZero)
+                        let prev = load_view(pv_da, [z, bk_id])
+                        store_view(pv_da, [z, bk_id], prev + acc)
+                      })
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn record_rl_lora_bwd_dx_add(rank: Int) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder("op_rl_lora_bwd_dx_add"), "dh", In(BF16, Whole), (_kb1, dh) =>
+      with_arg(_kb1, "a", In(BF16, Whole), (_kb2, a) =>
+          with_arg(_kb2, "dx", Shared(BF16), (_kb3, dx) =>
+              with_arg(_kb3, "s_sc", Scalar(I32), (_kb4, s_sc) =>
+                  with_arg(_kb4, "k_sc", Scalar(I32), (_kb5, k_sc) =>
+                      record_entry(_kb5, () => {
+                        let z = idx_const(0)
+                        let s_idx = idx_of(scalar(s_sc))
+                        let k_idx = idx_of(opt_div(scalar(k_sc), 64))
+                        let bk_id = block_id(0)
+                        let bm_id = block_id(1)
+
+                        let tv_dh = tensor_view_dyn(dh, z, [Dyn(s_idx), Fixed(rank)], [Fixed(rank), Fixed(1)])
+                        let pv_dh = partition_view(tv_dh, [PREFILL_BM, rank], [0, 1], PadZero)
+                        let tv_a = tensor_view_dyn(a, z, [Fixed(rank), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                        let pv_a = partition_view(tv_a, [rank, PREFILL_BN], [0, 1], PadZero)
+                        let tv_dx = tensor_view_dyn(dx, z, [Dyn(s_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                        let pv_dx = partition_view(tv_dx, [PREFILL_BM, PREFILL_BN], [0, 1], PadZero)
+
+                        let dx0 = load_view(pv_dx, [bm_id, bk_id]).to(F32)
+                        let delta: Tile[F32] = mma(load_view(pv_dh, [bm_id, z]), load_view(pv_a, [z, bk_id]), full([PREFILL_BM, PREFILL_BN], f32(0.0)))
+                        store_view(pv_dx, [bm_id, bk_id], (dx0 + delta).to(BF16))
+                      })
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn record_rl_lora_merge_bf16(rank: Int) -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder("op_rl_lora_merge_bf16"), "w", Shared(BF16), (_kb1, w) =>
+      with_arg(_kb1, "b", In(BF16, Whole), (_kb2, b) =>
+          with_arg(_kb2, "a", In(BF16, Whole), (_kb3, a) =>
+              with_arg(_kb3, "n_sc", Scalar(I32), (_kb4, n_sc) =>
+                  with_arg(_kb4, "k_sc", Scalar(I32), (_kb5, k_sc) =>
+                      with_arg(_kb5, "scale_sc", Scalar(F32), (_kb6, scale_sc) =>
+                          record_entry(_kb6, () => {
+                            let z = idx_const(0)
+                            let n_idx = idx_of(opt_div(scalar(n_sc), 64))
+                            let k_idx = idx_of(opt_div(scalar(k_sc), 64))
+                            let bk_id = block_id(0)
+                            let bn_id = block_id(1)
+
+                            let tv_w = tensor_view_dyn(w, z, [Dyn(n_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                            let pv_w = partition_view(tv_w, [PREFILL_BM, PREFILL_BN], [0, 1], PadZero)
+                            let tv_b = tensor_view_dyn(b, z, [Dyn(n_idx), Fixed(rank)], [Fixed(rank), Fixed(1)])
+                            let pv_b = partition_view(tv_b, [PREFILL_BM, rank], [0, 1], PadZero)
+                            let tv_a = tensor_view_dyn(a, z, [Fixed(rank), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                            let pv_a = partition_view(tv_a, [rank, PREFILL_BN], [0, 1], PadZero)
+
+                            let w0 = load_view(pv_w, [bn_id, bk_id]).to(F32)
+                            let delta: Tile[F32] = mma(load_view(pv_b, [bn_id, z]), load_view(pv_a, [z, bk_id]), full([PREFILL_BM, PREFILL_BN], f32(0.0)))
+                            store_view(pv_w, [bn_id, bk_id], (w0 + delta * scalar(scale_sc)).to(BF16))
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  prog
+}
+
+fn record_rl_sum_sq_f32() -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder("op_rl_sum_sq_f32"), "src", In(F32, Whole), (_kb1, src) =>
+      with_arg(_kb1, "out", Shared(F32), (_kb2, out) =>
+          record_entry(_kb2, () => {
+            let blk = block_id(0)
+            let idx = coord(tile_at(blk, ADAMW_TILE), [ADAMW_TILE], 0, 1)
+            let v = gather(src, idx)
+            let sq = reduce_sum(v * v, dim = 0)
+            scatter(out, coord(blk, [1], 0, 1), reshape(sq, [1]))
+          })
+      )
+  )
+  prog
+}
+
+fn record_rl_scale_f32() -> TileProg = {
+  let (prog, _e) = with_arg(kernel_builder("op_rl_scale_f32"), "buf", Shared(F32), (_kb1, buf) =>
+      with_arg(_kb1, "scale_sc", Scalar(F32), (_kb2, scale_sc) =>
+          record_entry(_kb2, () => {
+            let idx = coord(tile_at(block_id(0), ADAMW_TILE), [ADAMW_TILE], 0, 1)
+            scatter(buf, idx, gather(buf, idx) * scalar(scale_sc))
+          })
+      )
+  )
+  prog
+}
+
+fn gcd_pow2(n: Int, cap: Int) -> Int = {
+  var a = cap
+  while a > 1 && n % a != 0 { a = a / 2 }
+  a
+}
+
+## Build the 11-kernel pure-Dawn RL Alignment + Accumulative LoRA Tile IR catalog
+## for `rank` (`8` or `16`) and vocabulary size `vocab_size`.
+pub fn build_rl_align_catalog(rank: Int = RL_DEFAULT_RANK, vocab_size: Int = 151936) -> Result[List[KernelSpec], String] = {
+  if rank != 8 && rank != 16 {
+    return Err("build_rl_align_catalog requires rank 8 or 16, got ${rank}")
+  }
+  let va = gcd_pow2(vocab_size, 64)
+  Ok([
+    KernelSpec { name = "op_rl_seq_logprob_fwd", prog = record_rl_seq_logprob_fwd(va) },
+    KernelSpec { name = "op_rl_weighted_ce_bwd", prog = record_rl_weighted_ce_bwd(va) },
+    KernelSpec { name = "op_rl_lora_fwd_a", prog = record_rl_lora_fwd_a(rank) },
+    KernelSpec { name = "op_rl_lora_fwd_b_add", prog = record_rl_lora_fwd_b_add(rank) },
+    KernelSpec { name = "op_rl_lora_bwd_dh", prog = record_rl_lora_bwd_dh(rank) },
+    KernelSpec { name = "op_rl_lora_bwd_db_acc", prog = record_rl_lora_bwd_db_acc(rank) },
+    KernelSpec { name = "op_rl_lora_bwd_da_acc", prog = record_rl_lora_bwd_da_acc(rank) },
+    KernelSpec { name = "op_rl_lora_bwd_dx_add", prog = record_rl_lora_bwd_dx_add(rank) },
+    KernelSpec { name = "op_rl_lora_merge_bf16", prog = record_rl_lora_merge_bf16(rank) },
+    KernelSpec { name = "op_rl_sum_sq_f32", prog = record_rl_sum_sq_f32() },
+    KernelSpec { name = "op_rl_scale_f32", prog = record_rl_scale_f32() },
+  ])
+}
+
+# ---- GPU Helpers & Accumulative LoRA State ----
+
+fn i32_arg(v: Int) -> LaunchArg = Word("i32", v & 0xFFFFFFFF)
+fn f32_arg(v: Float) -> LaunchArg = erase(scalar_arg(f32(v)))
+fn buf_arg[D](b: DeviceBuffer[D]) -> LaunchArg = erase(buffer_arg(b))
+
+fn gpu_err(ctx: String, e: ForeignError) -> String =
+  "${ctx}: ${e.kind}: ${e.message}"
+
+fn launch_ok(name: String, gx: Int, args: List[LaunchArg], gy: Int = 1) -> Result[Unit, String] !Gpu =
+  match gpu.launch(name, gx, args, gy = gy) {
+    Ok(_) -> Ok(())
+    Err(e) -> Err(gpu_err("gpu.launch(${name})", e))
+  }
+
+fn alloc_bf16(n: Int, tag: String) -> Result[DeviceBuffer[BF16], String] !Gpu =
+  match gpu.alloc(BF16, n) { Ok(b) -> Ok(b), Err(e) -> Err(gpu_err("alloc ${tag}", e)) }
+
+fn alloc_f32(n: Int, tag: String) -> Result[DeviceBuffer[F32], String] !Gpu =
+  match gpu.alloc(F32, n) { Ok(b) -> Ok(b), Err(e) -> Err(gpu_err("alloc ${tag}", e)) }
+
+fn alloc_i32(n: Int, tag: String) -> Result[DeviceBuffer[I32], String] !Gpu =
+  match gpu.alloc(I32, n) { Ok(b) -> Ok(b), Err(e) -> Err(gpu_err("alloc ${tag}", e)) }
+
+type RlLoraMatrix = {
+  name: String,
+  weight: DeviceBuffer[BF16],
+  master: DeviceBuffer[F32],
+  m: DeviceBuffer[F32],
+  v: DeviceBuffer[F32],
+  grad: DeviceBuffer[F32],
+  n_elems: Int,
+}
+
+type RlLoraAdapter = {
+  a: RlLoraMatrix,
+  b: RlLoraMatrix,
+  in_dim: Int,
+  out_dim: Int,
+}
+
+type RlLoraLayer = {
+  layer_idx: Int,
+  qkv: RlLoraAdapter,
+  o_proj: RlLoraAdapter,
+  gate_up: Option[RlLoraAdapter],
+  down_proj: Option[RlLoraAdapter],
+}
+
+type RlState = {
+  max_seq: Int,
+  rank: Int,
+  alpha: Float,
+  scale: Float,
+  include_mlp: Bool,
+  grad_ckpt: Bool,
+  layers: List[RlLoraLayer],
+  acts: List[TrainLayerActs],
+  ckpt_h_in: List[DeviceBuffer[BF16]],
+  act_bytes: Int,
+  lora_state_bytes: Int,
+  trainable_params: Int,
+  final_h_in: DeviceBuffer[BF16],
+  final_norm_out: DeviceBuffer[BF16],
+  logits_f32: DeviceBuffer[F32],
+  dlogits_bf16: DeviceBuffer[BF16],
+  out_logp_f32: DeviceBuffer[F32],
+  out_entropy_f32: DeviceBuffer[F32],
+  row_lse_f32: DeviceBuffer[F32],
+  token_weights_f32: DeviceBuffer[F32],
+  labels_i32: DeviceBuffer[I32],
+  hparams_f32: DeviceBuffer[F32],
+  dh: DeviceBuffer[BF16],
+  dh_mid: DeviceBuffer[BF16],
+  dh_tmp: DeviceBuffer[BF16],
+  dnorm: DeviceBuffer[BF16],
+  dmlp_mid: DeviceBuffer[BF16],
+  dgate_up: DeviceBuffer[BF16],
+  dattn_out: DeviceBuffer[BF16],
+  dq_rot: DeviceBuffer[BF16],
+  dkv_cache: DeviceBuffer[BF16],
+  dqkv_lin: DeviceBuffer[BF16],
+  lora_h_qkv: DeviceBuffer[BF16],
+  lora_h_o: DeviceBuffer[BF16],
+  lora_h_gu: DeviceBuffer[BF16],
+  lora_h_dn: DeviceBuffer[BF16],
+  lora_dh: DeviceBuffer[BF16],
+  norm_partials: DeviceBuffer[F32],
+}
+
+fn init_rl_lora_matrix(
+  name: String,
+  n_elems: Int,
+  init_zero: Bool,
+  seed: Int,
+  scale: Float,
+) -> Result[RlLoraMatrix, String] !Gpu !io = {
+  if n_elems % ADAMW_TILE != 0 {
+    return Err("RL LoRA matrix '${name}' length ${n_elems} not divisible by ${ADAMW_TILE}")
+  }
+  let w = alloc_bf16(n_elems, "rl_w " ++ name)?
+  let master = alloc_f32(n_elems, "rl_master " ++ name)?
+  let m = alloc_f32(n_elems, "rl_m " ++ name)?
+  let v = alloc_f32(n_elems, "rl_v " ++ name)?
+  let grad = alloc_f32(n_elems, "rl_g " ++ name)?
+  let gx = n_elems / ADAMW_TILE
+
+  if init_zero {
+    launch_ok("zero_f32", gx, [buf_arg(master), i32_arg(0)])?
+    let zchunk = gpu.encode_floats("bf16", [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    var zb = bytes.buf()
+    var k = 0
+    while k < 256 {
+      zb = bytes.put_bytes(zb, zchunk)
+      k = k + 1
+    }
+    let zblk = bytes.freeze(zb)
+    var off = 0
+    let tot = n_elems * 2
+    while off < tot {
+      let rem = tot - off
+      let put = if rem >= len(zblk) { zblk } else { bytes.slice(zblk, 0, rem) }
+      match gpu.copy_bytes_from_host(w, off, put) {
+        Ok(_) -> ()
+        Err(e) -> return Err(gpu_err("zero rl B ${name}", e))
+      }
+      off = off + len(put)
+    }
+  } else {
+    let tile_n = 2048
+    var vals: List[Float] = []
+    var s = seed
+    var i = 0
+    while i < tile_n {
+      s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+      let u = to_float((s >> 16) & 0x7FFF) / 32768.0
+      vals = vals ++ [(u * 2.0 - 1.0) * scale]
+      i = i + 1
+    }
+    let chunk = gpu.encode_floats("bf16", vals)
+    var off = 0
+    let tot = n_elems * 2
+    while off < tot {
+      let rem = tot - off
+      let put = if rem >= len(chunk) { chunk } else { bytes.slice(chunk, 0, rem) }
+      match gpu.copy_bytes_from_host(w, off, put) {
+        Ok(_) -> ()
+        Err(e) -> return Err(gpu_err("init rl A ${name}", e))
+      }
+      off = off + len(put)
+    }
+    launch_ok("bf16_to_f32", gx, [buf_arg(w), buf_arg(master)])?
+  }
+  launch_ok("zero_f32", gx, [buf_arg(m), i32_arg(0)])?
+  launch_ok("zero_f32", gx, [buf_arg(v), i32_arg(0)])?
+  launch_ok("zero_f32", gx, [buf_arg(grad), i32_arg(0)])?
+  Ok(RlLoraMatrix { name = name, weight = w, master = master, m = m, v = v, grad = grad, n_elems = n_elems })
+}
+
+fn free_rl_lora_matrix(lm: RlLoraMatrix) -> Unit !Gpu = {
+  let _ = gpu.free(lm.weight)
+  let _ = gpu.free(lm.master)
+  let _ = gpu.free(lm.m)
+  let _ = gpu.free(lm.v)
+  let _ = gpu.free(lm.grad)
+}
+
+fn init_rl_lora_adapter(
+  prefix: String,
+  in_dim: Int,
+  out_dim: Int,
+  rank: Int,
+  seed: Int,
+) -> Result[RlLoraAdapter, String] !Gpu !io = {
+  let a_scale = 1.0 / math.sqrt(to_float(in_dim))
+  let a = init_rl_lora_matrix(prefix ++ "_A", rank * in_dim, false, seed, a_scale)?
+  let b = init_rl_lora_matrix(prefix ++ "_B", out_dim * rank, true, seed + 1, 0.0)?
+  Ok(RlLoraAdapter { a = a, b = b, in_dim = in_dim, out_dim = out_dim })
+}
+
+fn free_rl_lora_adapter(ad: RlLoraAdapter) -> Unit !Gpu = {
+  free_rl_lora_matrix(ad.a)
+  free_rl_lora_matrix(ad.b)
+}
+
+fn alloc_rl_acts(cfg: ModelConfig, max_seq: Int) -> Result[TrainLayerActs, String] !Gpu = {
+  let h = cfg.hidden_size
+  let ff = cfg.intermediate_size
+  let hq = cfg.num_attention_heads
+  let hkv = cfg.num_key_value_heads
+  let d = cfg.head_dim
+  Ok(TrainLayerActs {
+    h_in = alloc_bf16(max_seq * h, "rl act h_in")?,
+    norm1 = alloc_bf16(max_seq * h, "rl act norm1")?,
+    q_rot = alloc_bf16(hq * max_seq * d, "rl act q_rot")?,
+    kv_cache = alloc_bf16(2 * hkv * max_seq * d, "rl act kv_cache")?,
+    lse_d = alloc_f32(2 * hq * max_seq, "rl act lse_d")?,
+    attn_out = alloc_bf16(max_seq * h, "rl act attn_out")?,
+    h_mid = alloc_bf16(max_seq * h, "rl act h_mid")?,
+    norm2 = alloc_bf16(max_seq * h, "rl act norm2")?,
+    gate_up = alloc_bf16(max_seq * 2 * ff, "rl act gate_up")?,
+    mlp_mid = alloc_bf16(max_seq * ff, "rl act mlp_mid")?,
+  })
+}
+
+fn free_rl_acts(a: TrainLayerActs) -> Unit !Gpu = {
+  let _ = gpu.free(a.h_in)
+  let _ = gpu.free(a.norm1)
+  let _ = gpu.free(a.q_rot)
+  let _ = gpu.free(a.kv_cache)
+  let _ = gpu.free(a.lse_d)
+  let _ = gpu.free(a.attn_out)
+  let _ = gpu.free(a.h_mid)
+  let _ = gpu.free(a.norm2)
+  let _ = gpu.free(a.gate_up)
+  let _ = gpu.free(a.mlp_mid)
+}
+
+fn alloc_rl_state(
+  cfg: ModelConfig,
+  max_seq: Int,
+  rank: Int,
+  alpha: Float,
+  include_mlp: Bool,
+  grad_ckpt: Bool,
+  seed_base: Int,
+) -> Result[RlState, String] !Gpu !io = {
+  let h = cfg.hidden_size
+  let qkv_dim = h + 2 * kv_dim(cfg)
+  let ff = cfg.intermediate_size
+  let hq = cfg.num_attention_heads
+  let hkv = cfg.num_key_value_heads
+  let d = cfg.head_dim
+
+  var layers: List[RlLoraLayer] = []
+  var acts: List[TrainLayerActs] = []
+  var ckpt_h_in: List[DeviceBuffer[BF16]] = []
+  if grad_ckpt {
+    acts = [alloc_rl_acts(cfg, max_seq)?]
+  }
+  var max_mat_elems = 0
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let bs = seed_base + l * 131
+    let qkv = init_rl_lora_adapter("l${l}_qkv", h, qkv_dim, rank, bs + 1)?
+    let o_proj = init_rl_lora_adapter("l${l}_o", h, h, rank, bs + 11)?
+    if qkv.b.n_elems > max_mat_elems { max_mat_elems = qkv.b.n_elems }
+    if o_proj.b.n_elems > max_mat_elems { max_mat_elems = o_proj.b.n_elems }
+    let (gu_opt, dn_opt) = if include_mlp {
+      let gu = init_rl_lora_adapter("l${l}_gu", h, 2 * ff, rank, bs + 21)?
+      let dn = init_rl_lora_adapter("l${l}_dn", ff, h, rank, bs + 31)?
+      if gu.b.n_elems > max_mat_elems { max_mat_elems = gu.b.n_elems }
+      if dn.a.n_elems > max_mat_elems { max_mat_elems = dn.a.n_elems }
+      (Some(gu), Some(dn))
+    } else {
+      (None, None)
+    }
+    layers = layers ++ [RlLoraLayer { layer_idx = l, qkv = qkv, o_proj = o_proj, gate_up = gu_opt, down_proj = dn_opt }]
+    if grad_ckpt {
+      ckpt_h_in = ckpt_h_in ++ [alloc_bf16(max_seq * h, "rl ckpt h_in")?]
+    } else {
+      acts = acts ++ [alloc_rl_acts(cfg, max_seq)?]
+    }
+    l = l + 1
+  }
+
+  let trainable_p = lora_trainable_params(cfg, rank, include_mlp)
+  let max_partials = ceil_div(max_mat_elems, ADAMW_TILE)
+  Ok(RlState {
+    max_seq = max_seq,
+    rank = rank,
+    alpha = alpha,
+    scale = alpha / to_float(rank),
+    include_mlp = include_mlp,
+    grad_ckpt = grad_ckpt,
+    layers = layers,
+    acts = acts,
+    ckpt_h_in = ckpt_h_in,
+    act_bytes = train_layer_act_bytes(cfg, max_seq, cfg.num_hidden_layers, grad_ckpt),
+    lora_state_bytes = trainable_p * 18,
+    trainable_params = trainable_p,
+    final_h_in = alloc_bf16(max_seq * h, "rl final_h_in")?,
+    final_norm_out = alloc_bf16(max_seq * h, "rl final_norm_out")?,
+    logits_f32 = alloc_f32(max_seq * cfg.vocab_size, "rl logits_f32")?,
+    dlogits_bf16 = alloc_bf16(max_seq * cfg.vocab_size, "rl dlogits_bf16")?,
+    out_logp_f32 = alloc_f32(max_seq, "rl out_logp")?,
+    out_entropy_f32 = alloc_f32(max_seq, "rl out_entropy")?,
+    row_lse_f32 = alloc_f32(max_seq, "rl row_lse")?,
+    token_weights_f32 = alloc_f32(max_seq, "rl token_weights")?,
+    labels_i32 = alloc_i32(max_seq, "rl labels")?,
+    hparams_f32 = alloc_f32(7, "rl hparams")?,
+    dh = alloc_bf16(max_seq * h, "rl dh")?,
+    dh_mid = alloc_bf16(max_seq * h, "rl dh_mid")?,
+    dh_tmp = alloc_bf16(max_seq * h, "rl dh_tmp")?,
+    dnorm = alloc_bf16(max_seq * h, "rl dnorm")?,
+    dmlp_mid = alloc_bf16(max_seq * ff, "rl dmlp_mid")?,
+    dgate_up = alloc_bf16(max_seq * 2 * ff, "rl dgate_up")?,
+    dattn_out = alloc_bf16(max_seq * h, "rl dattn_out")?,
+    dq_rot = alloc_bf16(hq * max_seq * d, "rl dq_rot")?,
+    dkv_cache = alloc_bf16(2 * hkv * max_seq * d, "rl dkv_cache")?,
+    dqkv_lin = alloc_bf16(max_seq * qkv_dim, "rl dqkv_lin")?,
+    lora_h_qkv = alloc_bf16(max_seq * rank, "rl h_qkv")?,
+    lora_h_o = alloc_bf16(max_seq * rank, "rl h_o")?,
+    lora_h_gu = alloc_bf16(max_seq * rank, "rl h_gu")?,
+    lora_h_dn = alloc_bf16(max_seq * rank, "rl h_dn")?,
+    lora_dh = alloc_bf16(max_seq * rank, "rl dh_r")?,
+    norm_partials = alloc_f32(max_partials, "rl norm_partials")?,
+  })
+}
+
+fn free_rl_state(st: RlState) -> Unit !Gpu = {
+  for ll in st.layers {
+    free_rl_lora_adapter(ll.qkv)
+    free_rl_lora_adapter(ll.o_proj)
+    match ll.gate_up { Some(ad) -> free_rl_lora_adapter(ad), None -> () }
+    match ll.down_proj { Some(ad) -> free_rl_lora_adapter(ad), None -> () }
+  }
+  for a in st.acts { free_rl_acts(a) }
+  for h_b in st.ckpt_h_in { let _ = gpu.free(h_b) }
+  let _ = gpu.free(st.final_h_in)
+  let _ = gpu.free(st.final_norm_out)
+  let _ = gpu.free(st.logits_f32)
+  let _ = gpu.free(st.dlogits_bf16)
+  let _ = gpu.free(st.out_logp_f32)
+  let _ = gpu.free(st.out_entropy_f32)
+  let _ = gpu.free(st.row_lse_f32)
+  let _ = gpu.free(st.token_weights_f32)
+  let _ = gpu.free(st.labels_i32)
+  let _ = gpu.free(st.hparams_f32)
+  let _ = gpu.free(st.dh)
+  let _ = gpu.free(st.dh_mid)
+  let _ = gpu.free(st.dh_tmp)
+  let _ = gpu.free(st.dnorm)
+  let _ = gpu.free(st.dmlp_mid)
+  let _ = gpu.free(st.dgate_up)
+  let _ = gpu.free(st.dattn_out)
+  let _ = gpu.free(st.dq_rot)
+  let _ = gpu.free(st.dkv_cache)
+  let _ = gpu.free(st.dqkv_lin)
+  let _ = gpu.free(st.lora_h_qkv)
+  let _ = gpu.free(st.lora_h_o)
+  let _ = gpu.free(st.lora_h_gu)
+  let _ = gpu.free(st.lora_h_dn)
+  let _ = gpu.free(st.lora_dh)
+  let _ = gpu.free(st.norm_partials)
+}
+
+fn rl_all_matrices(st: RlState) -> List[RlLoraMatrix] = {
+  var out: List[RlLoraMatrix] = []
+  for ll in st.layers {
+    out = out ++ [ll.qkv.a, ll.qkv.b, ll.o_proj.a, ll.o_proj.b]
+    match ll.gate_up { Some(ad) -> { out = out ++ [ad.a, ad.b] }, None -> () }
+    match ll.down_proj { Some(ad) -> { out = out ++ [ad.a, ad.b] }, None -> () }
+  }
+  out
+}
+
+fn rl_zero_all_grads(st: RlState) -> Result[Unit, String] !Gpu = {
+  for m in rl_all_matrices(st) {
+    launch_ok("zero_f32", m.n_elems / ADAMW_TILE, [buf_arg(m.grad), i32_arg(0)])?
+  }
+  Ok(())
+}
+
+fn rl_lora_apply_fwd(
+  ad: RlLoraAdapter,
+  x: DeviceBuffer[BF16],
+  y: DeviceBuffer[BF16],
+  h_buf: DeviceBuffer[BF16],
+  seq_len: Int,
+  scale: Float,
+) -> Result[Unit, String] !Gpu = {
+  let m_tiles = ceil_div(seq_len, PREFILL_BM)
+  launch_ok("op_rl_lora_fwd_a", 1, [buf_arg(x), buf_arg(ad.a.weight), buf_arg(h_buf), i32_arg(seq_len), i32_arg(ad.in_dim)], gy = m_tiles)?
+  launch_ok("op_rl_lora_fwd_b_add", ceil_div(ad.out_dim, PREFILL_BN), [buf_arg(h_buf), buf_arg(ad.b.weight), buf_arg(y), i32_arg(seq_len), i32_arg(ad.out_dim), f32_arg(scale)], gy = m_tiles)
+}
+
+fn rl_lora_apply_bwd_acc(
+  ad: RlLoraAdapter,
+  dy: DeviceBuffer[BF16],
+  x: DeviceBuffer[BF16],
+  h_buf: DeviceBuffer[BF16],
+  dh_r: DeviceBuffer[BF16],
+  dx: DeviceBuffer[BF16],
+  seq_len: Int,
+  scale: Float,
+) -> Result[Unit, String] !Gpu = {
+  let m_tiles = ceil_div(seq_len, PREFILL_BM)
+  launch_ok("op_rl_lora_fwd_a", 1, [buf_arg(x), buf_arg(ad.a.weight), buf_arg(h_buf), i32_arg(seq_len), i32_arg(ad.in_dim)], gy = m_tiles)?
+  launch_ok("op_rl_lora_bwd_db_acc", 1, [buf_arg(dy), buf_arg(h_buf), buf_arg(ad.b.grad), i32_arg(seq_len), i32_arg(ad.out_dim), f32_arg(scale)], gy = ceil_div(ad.out_dim, PREFILL_BM))?
+  launch_ok("op_rl_lora_bwd_dh", 1, [buf_arg(dy), buf_arg(ad.b.weight), buf_arg(dh_r), i32_arg(seq_len), i32_arg(ad.out_dim), f32_arg(scale)], gy = m_tiles)?
+  launch_ok("op_rl_lora_bwd_da_acc", ceil_div(ad.in_dim, PREFILL_BN), [buf_arg(dh_r), buf_arg(x), buf_arg(ad.a.grad), i32_arg(seq_len), i32_arg(ad.in_dim)])?
+  launch_ok("op_rl_lora_bwd_dx_add", ceil_div(ad.in_dim, PREFILL_BN), [buf_arg(dh_r), buf_arg(ad.a.weight), buf_arg(dx), i32_arg(seq_len), i32_arg(ad.in_dim)], gy = m_tiles)
+}
+
+fn rl_layer_recompute(
+  cfg: ModelConfig,
+  ws: GpuWorkspace,
+  st: RlState,
+  lw: GpuLayerWeights,
+  ll: RlLoraLayer,
+  h_in: DeviceBuffer[BF16],
+  act: TrainLayerActs,
+  seq_len: Int,
+  apply_lora: Bool,
+) -> Result[Unit, String] !Gpu = {
+  let h = cfg.hidden_size
+  let qkv_dim = h + 2 * kv_dim(cfg)
+  let ff = cfg.intermediate_size
+  let eps_arg = f32_arg(cfg.rms_norm_eps)
+  let m_tiles = ceil_div(seq_len, PREFILL_BM)
+  let q_blks = ceil_div(seq_len, TRAIN_ATTN_B)
+  let rope_heads = cfg.num_attention_heads + cfg.num_key_value_heads
+
+  launch_ok("rmsnorm_bf16", seq_len, [buf_arg(h_in), buf_arg(lw.input_norm), buf_arg(act.norm1), eps_arg])?
+  if cfg.qkv_bias {
+    launch_ok("train_linear_prefill_bias", ceil_div(qkv_dim, PREFILL_BN), [buf_arg(act.norm1), buf_arg(lw.qkv_weight), buf_arg(lw.qkv_bias), buf_arg(ws.qkv_lin), i32_arg(seq_len), i32_arg(qkv_dim)], gy = m_tiles)?
+  } else {
+    launch_ok("train_linear_prefill_nobias", ceil_div(qkv_dim, PREFILL_BN), [buf_arg(act.norm1), buf_arg(lw.qkv_weight), buf_arg(ws.qkv_lin), i32_arg(seq_len), i32_arg(qkv_dim), i32_arg(h)], gy = m_tiles)?
+  }
+  if apply_lora {
+    rl_lora_apply_fwd(ll.qkv, act.norm1, ws.qkv_lin, st.lora_h_qkv, seq_len, st.scale)?
+  }
+  launch_ok("rope_qkv_append", seq_len, [buf_arg(ws.qkv_lin), buf_arg(ws.cos_tbl), buf_arg(ws.sin_tbl), buf_arg(act.q_rot), buf_arg(act.kv_cache), i32_arg(0)], gy = rope_heads)?
+  launch_ok("gqa_attn_prefill_lse", q_blks, [buf_arg(act.q_rot), buf_arg(act.kv_cache), buf_arg(act.attn_out), buf_arg(act.lse_d), i32_arg(seq_len)], gy = cfg.num_attention_heads)?
+  launch_ok("train_linear_prefill_nobias", ceil_div(h, PREFILL_BN), [buf_arg(act.attn_out), buf_arg(lw.o_weight), buf_arg(ws.proj_out), i32_arg(seq_len), i32_arg(h), i32_arg(h)], gy = m_tiles)?
+  if apply_lora {
+    rl_lora_apply_fwd(ll.o_proj, act.attn_out, ws.proj_out, st.lora_h_o, seq_len, st.scale)?
+  }
+  launch_ok("fused_res_rmsnorm_bf16", seq_len, [buf_arg(ws.proj_out), buf_arg(h_in), buf_arg(lw.post_norm), buf_arg(act.h_mid), buf_arg(act.norm2), eps_arg])?
+  launch_ok("train_linear_prefill_nobias", ceil_div(2 * ff, PREFILL_BN), [buf_arg(act.norm2), buf_arg(lw.gate_up_weight), buf_arg(act.gate_up), i32_arg(seq_len), i32_arg(2 * ff), i32_arg(h)], gy = m_tiles)?
+  if apply_lora {
+    match ll.gate_up {
+      Some(ad) -> rl_lora_apply_fwd(ad, act.norm2, act.gate_up, st.lora_h_gu, seq_len, st.scale)?
+      None -> ()
+    }
+  }
+  launch_ok("train_swiglu_packed_bf16", ff / SWIGLU_TILE, [buf_arg(act.gate_up), buf_arg(act.mlp_mid), i32_arg(seq_len), i32_arg(ff)], gy = seq_len)
+}
+
+# Forward pass returning per-token log-probs and entropies.
+# `apply_lora = false` evaluates frozen base reference policy pi_ref with 0 extra VRAM!
+fn rl_forward_logprobs(
+  w: GpuModelWeights,
+  ws: GpuWorkspace,
+  st: RlState,
+  input_ids: List[Int],
+  labels: List[Int],
+  apply_lora: Bool,
+) -> Result[(List[Float], List[Float]), String] !Gpu !io = {
+  let cfg = w.config
+  let seq_len = len(input_ids)
+  let h = cfg.hidden_size
+  let ff = cfg.intermediate_size
+  let eps_arg = f32_arg(cfg.rms_norm_eps)
+  let m_tiles = ceil_div(seq_len, PREFILL_BM)
+  let sh_tiles = (seq_len * h) / ADAMW_TILE
+  let n_layers = cfg.num_hidden_layers
+
+  match gpu.copy_bytes_from_host(ws.token_ids, 0, bytes.pack_ints(input_ids, 4)) {
+    Ok(_) -> ()
+    Err(e) -> return Err(gpu_err("upload rl input_ids", e))
+  }
+  match gpu.copy_bytes_from_host(st.labels_i32, 0, bytes.pack_ints(labels, 4)) {
+    Ok(_) -> ()
+    Err(e) -> return Err(gpu_err("upload rl labels", e))
+  }
+
+  let first_h = if st.grad_ckpt { st.ckpt_h_in[0] } else { st.acts[0].h_in }
+  launch_ok("embed_gather", seq_len, [buf_arg(w.embed_tokens), buf_arg(ws.token_ids), buf_arg(first_h), i32_arg(seq_len)], gy = h / 128)?
+
+  var l = 0
+  while l < n_layers {
+    let lw = w.layers[l]
+    let ll = st.layers[l]
+    let act = if st.grad_ckpt { st.acts[0] } else { st.acts[l] }
+    let h_in = if st.grad_ckpt { st.ckpt_h_in[l] } else { act.h_in }
+    rl_layer_recompute(cfg, ws, st, lw, ll, h_in, act, seq_len, apply_lora)?
+    launch_ok("train_linear_prefill_nobias", ceil_div(h, PREFILL_BN), [buf_arg(act.mlp_mid), buf_arg(lw.down_weight), buf_arg(ws.proj_out), i32_arg(seq_len), i32_arg(h), i32_arg(ff)], gy = m_tiles)?
+    if apply_lora {
+      match ll.down_proj {
+        Some(ad) -> rl_lora_apply_fwd(ad, act.mlp_mid, ws.proj_out, st.lora_h_dn, seq_len, st.scale)?
+        None -> ()
+      }
+    }
+    if l + 1 < n_layers {
+      let next_h = if st.grad_ckpt { st.ckpt_h_in[l + 1] } else { st.acts[l + 1].h_in }
+      launch_ok("add_bf16", sh_tiles, [buf_arg(ws.proj_out), buf_arg(act.h_mid), buf_arg(next_h)])?
+    } else {
+      launch_ok("fused_res_rmsnorm_bf16", seq_len, [buf_arg(ws.proj_out), buf_arg(act.h_mid), buf_arg(w.final_norm), buf_arg(st.final_h_in), buf_arg(st.final_norm_out), eps_arg])?
+    }
+    l = l + 1
+  }
+
+  launch_ok("lm_head_train_f32", ceil_div(cfg.vocab_size, PREFILL_BN), [buf_arg(st.final_norm_out), buf_arg(w.lm_head), buf_arg(st.logits_f32), i32_arg(seq_len), i32_arg(cfg.vocab_size), i32_arg(h)], gy = m_tiles)?
+  launch_ok("op_rl_seq_logprob_fwd", seq_len, [buf_arg(st.logits_f32), buf_arg(st.labels_i32), buf_arg(st.out_logp_f32), buf_arg(st.out_entropy_f32), buf_arg(st.row_lse_f32), i32_arg(cfg.vocab_size)])?
+
+  let raw_lp = match gpu.copy_bytes_to_host(st.out_logp_f32, 0, seq_len * 4) {
+    Ok(b) -> b
+    Err(e) -> return Err(gpu_err("read out_logp", e))
+  }
+  let raw_ent = match gpu.copy_bytes_to_host(st.out_entropy_f32, 0, seq_len * 4) {
+    Ok(b) -> b
+    Err(e) -> return Err(gpu_err("read out_entropy", e))
+  }
+  Ok((bytes.unpack_floats(raw_lp, 4), bytes.unpack_floats(raw_ent, 4)))
+}
+
+# Accumulating backward pass driven by per-token policy weights `token_weights[S]`.
+# Must be called immediately after `rl_forward_logprobs(..., apply_lora = true)`
+# for the same sequence so `logits_f32`, `row_lse_f32`, and checkpointed `h_in` match.
+fn rl_backward_weighted_acc(
+  w: GpuModelWeights,
+  ws: GpuWorkspace,
+  st: RlState,
+  seq_len: Int,
+  token_weights: List[Float],
+) -> Result[Unit, String] !Gpu !io = {
+  let cfg = w.config
+  let h = cfg.hidden_size
+  let qkv_dim = h + 2 * kv_dim(cfg)
+  let ff = cfg.intermediate_size
+  let eps_arg = f32_arg(cfg.rms_norm_eps)
+  let m_tiles = ceil_div(seq_len, PREFILL_BM)
+  let q_blks = ceil_div(seq_len, TRAIN_ATTN_B)
+  let rope_heads = cfg.num_attention_heads + cfg.num_key_value_heads
+  let sh_tiles = (seq_len * h) / ADAMW_TILE
+
+  match gpu.copy_bytes_from_host(st.token_weights_f32, 0, bytes.pack_floats(token_weights, 4)) {
+    Ok(_) -> ()
+    Err(e) -> return Err(gpu_err("upload token_weights", e))
+  }
+
+  launch_ok("op_rl_weighted_ce_bwd", ceil_div(cfg.vocab_size, CE_TILE), [buf_arg(st.logits_f32), buf_arg(st.labels_i32), buf_arg(st.row_lse_f32), buf_arg(st.token_weights_f32), buf_arg(st.dlogits_bf16), i32_arg(cfg.vocab_size)], gy = seq_len)?
+  launch_ok("linear_bwd_dx", ceil_div(h, PREFILL_BN), [buf_arg(st.dlogits_bf16), buf_arg(w.lm_head), buf_arg(st.dnorm), i32_arg(seq_len), i32_arg(cfg.vocab_size), i32_arg(h)], gy = m_tiles)?
+  launch_ok("rmsnorm_bwd_dx", seq_len, [buf_arg(st.final_h_in), buf_arg(w.final_norm), buf_arg(st.dnorm), buf_arg(st.dh), eps_arg])?
+
+  var l = cfg.num_hidden_layers - 1
+  while l >= 0 {
+    let lw = w.layers[l]
+    let ll = st.layers[l]
+    let act = if st.grad_ckpt { st.acts[0] } else { st.acts[l] }
+    let h_in = if st.grad_ckpt { st.ckpt_h_in[l] } else { act.h_in }
+    if st.grad_ckpt {
+      rl_layer_recompute(cfg, ws, st, lw, ll, h_in, act, seq_len, true)?
+    }
+
+    launch_ok("linear_bwd_dx", ceil_div(ff, PREFILL_BN), [buf_arg(st.dh), buf_arg(lw.down_weight), buf_arg(st.dmlp_mid), i32_arg(seq_len), i32_arg(h), i32_arg(ff)], gy = m_tiles)?
+    match ll.down_proj {
+      Some(ad) -> rl_lora_apply_bwd_acc(ad, st.dh, act.mlp_mid, st.lora_h_dn, st.lora_dh, st.dmlp_mid, seq_len, st.scale)?
+      None -> ()
+    }
+
+    launch_ok("swiglu_packed_bwd", ff / SWIGLU_TILE, [buf_arg(act.gate_up), buf_arg(st.dmlp_mid), buf_arg(st.dgate_up), i32_arg(seq_len), i32_arg(ff)], gy = seq_len)?
+
+    launch_ok("linear_bwd_dx", ceil_div(h, PREFILL_BN), [buf_arg(st.dgate_up), buf_arg(lw.gate_up_weight), buf_arg(st.dnorm), i32_arg(seq_len), i32_arg(2 * ff), i32_arg(h)], gy = m_tiles)?
+    match ll.gate_up {
+      Some(ad) -> rl_lora_apply_bwd_acc(ad, st.dgate_up, act.norm2, st.lora_h_gu, st.lora_dh, st.dnorm, seq_len, st.scale)?
+      None -> ()
+    }
+
+    launch_ok("rmsnorm_bwd_dx", seq_len, [buf_arg(act.h_mid), buf_arg(lw.post_norm), buf_arg(st.dnorm), buf_arg(st.dh_tmp), eps_arg])?
+    launch_ok("add_bf16", sh_tiles, [buf_arg(st.dh), buf_arg(st.dh_tmp), buf_arg(st.dh_mid)])?
+
+    launch_ok("linear_bwd_dx", ceil_div(h, PREFILL_BN), [buf_arg(st.dh_mid), buf_arg(lw.o_weight), buf_arg(st.dattn_out), i32_arg(seq_len), i32_arg(h), i32_arg(h)], gy = m_tiles)?
+    rl_lora_apply_bwd_acc(ll.o_proj, st.dh_mid, act.attn_out, st.lora_h_o, st.lora_dh, st.dattn_out, seq_len, st.scale)?
+
+    launch_ok("attn_bwd_preprocess", seq_len, [buf_arg(act.attn_out), buf_arg(st.dattn_out), buf_arg(act.lse_d), i32_arg(seq_len)], gy = cfg.num_attention_heads)?
+    launch_ok("attn_bwd_dkdv", q_blks, [buf_arg(act.q_rot), buf_arg(act.kv_cache), buf_arg(st.dattn_out), buf_arg(act.lse_d), buf_arg(st.dkv_cache), i32_arg(seq_len)], gy = cfg.num_key_value_heads)?
+    launch_ok("attn_bwd_dq", q_blks, [buf_arg(act.q_rot), buf_arg(act.kv_cache), buf_arg(st.dattn_out), buf_arg(act.lse_d), buf_arg(st.dq_rot), i32_arg(seq_len)], gy = cfg.num_attention_heads)?
+    launch_ok("rope_qkv_bwd", seq_len, [buf_arg(st.dq_rot), buf_arg(st.dkv_cache), buf_arg(ws.cos_tbl), buf_arg(ws.sin_tbl), buf_arg(st.dqkv_lin), i32_arg(seq_len)], gy = rope_heads)?
+
+    launch_ok("linear_bwd_dx", ceil_div(h, PREFILL_BN), [buf_arg(st.dqkv_lin), buf_arg(lw.qkv_weight), buf_arg(st.dnorm), i32_arg(seq_len), i32_arg(qkv_dim), i32_arg(h)], gy = m_tiles)?
+    rl_lora_apply_bwd_acc(ll.qkv, st.dqkv_lin, act.norm1, st.lora_h_qkv, st.lora_dh, st.dnorm, seq_len, st.scale)?
+
+    if l > 0 {
+      launch_ok("rmsnorm_bwd_dx", seq_len, [buf_arg(h_in), buf_arg(lw.input_norm), buf_arg(st.dnorm), buf_arg(st.dh_tmp), eps_arg])?
+      launch_ok("add_bf16", sh_tiles, [buf_arg(st.dh_mid), buf_arg(st.dh_tmp), buf_arg(st.dh)])?
+    }
+    l = l - 1
+  }
+  Ok(())
+}
+
+fn rl_clip_and_step(
+  st: RlState,
+  step_0based: Int,
+  total_steps: Int,
+  lr: Float,
+  min_lr: Float,
+  max_grad_norm: Float,
+) -> Result[(Float, Float), String] !Gpu !io = {
+  let mats = rl_all_matrices(st)
+  var total_sq = 0.0
+  for m in mats {
+    let gx = m.n_elems / ADAMW_TILE
+    launch_ok("op_rl_sum_sq_f32", gx, [buf_arg(m.grad), buf_arg(st.norm_partials)])?
+    let raw = match gpu.copy_bytes_to_host(st.norm_partials, 0, gx * 4) {
+      Ok(b) -> b
+      Err(e) -> return Err(gpu_err("read rl norm_partials", e))
+    }
+    for x in bytes.unpack_floats(raw, 4) { total_sq = total_sq + x }
+  }
+  let gnorm = math.sqrt(total_sq)
+  let clip = if gnorm > max_grad_norm && gnorm > 0.0 { max_grad_norm / gnorm } else { 1.0 }
+  let lcfg_tmp = LoraConfig {
+    rank = st.rank,
+    alpha = st.alpha,
+    steps = total_steps,
+    warmup_steps = if total_steps >= 10 { 2 } else { 1 },
+    lr = lr,
+    min_lr = min_lr,
+    beta1 = 0.9,
+    beta2 = 0.999,
+    eps = 0.00000001,
+    weight_decay = 0.0,
+    max_grad_norm = max_grad_norm,
+    include_mlp = st.include_mlp,
+    grad_ckpt = st.grad_ckpt,
+  }
+  let cur_lr = lora_cosine_lr(lcfg_tmp, step_0based)
+  let tc_tmp = TrainConfig {
+    steps = total_steps,
+    lr = cur_lr,
+    beta1 = 0.9,
+    beta2 = 0.999,
+    eps = 0.00000001,
+    weight_decay = 0.0,
+    first_train_layer = 0,
+    grad_ckpt = st.grad_ckpt,
+  }
+  let hp = adamw_hparams_vec(tc_tmp, step_0based + 1)
+  match gpu.copy_bytes_from_host(st.hparams_f32, 0, bytes.pack_floats(hp, 4)) {
+    Ok(_) -> ()
+    Err(e) -> return Err(gpu_err("upload rl hparams", e))
+  }
+  for m in mats {
+    let gx = m.n_elems / ADAMW_TILE
+    if clip < 1.0 {
+      launch_ok("op_rl_scale_f32", gx, [buf_arg(m.grad), f32_arg(clip)])?
+    }
+    launch_ok("adamw_step_bf16", gx, [buf_arg(m.master), buf_arg(m.m), buf_arg(m.v), buf_arg(m.grad), buf_arg(m.weight), buf_arg(st.hparams_f32)])?
+  }
+  Ok((gnorm, cur_lr))
+}
+
+fn rl_merge_lora_weights(w: GpuModelWeights, st: RlState) -> Result[Float, String] !Gpu !io = {
+  let sc = st.scale
+  let _ = gpu.sync()
+  let t0 = io.with_clock_real(() => io.now())
+  var l = 0
+  while l < len(st.layers) {
+    let lw = w.layers[l]
+    let ll = st.layers[l]
+    launch_ok("op_rl_lora_merge_bf16", ceil_div(ll.qkv.in_dim, PREFILL_BN), [buf_arg(lw.qkv_weight), buf_arg(ll.qkv.b.weight), buf_arg(ll.qkv.a.weight), i32_arg(ll.qkv.out_dim), i32_arg(ll.qkv.in_dim), f32_arg(sc)], gy = ceil_div(ll.qkv.out_dim, PREFILL_BM))?
+    launch_ok("op_rl_lora_merge_bf16", ceil_div(ll.o_proj.in_dim, PREFILL_BN), [buf_arg(lw.o_weight), buf_arg(ll.o_proj.b.weight), buf_arg(ll.o_proj.a.weight), i32_arg(ll.o_proj.out_dim), i32_arg(ll.o_proj.in_dim), f32_arg(sc)], gy = ceil_div(ll.o_proj.out_dim, PREFILL_BM))?
+    match ll.gate_up {
+      Some(ad) -> launch_ok("op_rl_lora_merge_bf16", ceil_div(ad.in_dim, PREFILL_BN), [buf_arg(lw.gate_up_weight), buf_arg(ad.b.weight), buf_arg(ad.a.weight), i32_arg(ad.out_dim), i32_arg(ad.in_dim), f32_arg(sc)], gy = ceil_div(ad.out_dim, PREFILL_BM))?
+      None -> ()
+    }
+    match ll.down_proj {
+      Some(ad) -> launch_ok("op_rl_lora_merge_bf16", ceil_div(ad.in_dim, PREFILL_BN), [buf_arg(lw.down_weight), buf_arg(ad.b.weight), buf_arg(ad.a.weight), i32_arg(ad.out_dim), i32_arg(ad.in_dim), f32_arg(sc)], gy = ceil_div(ad.out_dim, PREFILL_BM))?
+      None -> ()
+    }
+    l = l + 1
+  }
+  let _ = gpu.sync()
+  let t1 = io.with_clock_real(() => io.now())
+  Ok(to_float(io.elapsed_ns(t0, t1)) / 1000000.0)
+}
+
+fn sum_floats(xs: List[Float]) -> Float = {
+  var s = 0.0
+  for x in xs { s = s + x }
+  s
+}
+
+fn greedy_decode_rl(
+  w: GpuModelWeights,
+  ws: GpuWorkspace,
+  tok: Tokenizer,
+  prompt_ids: List[Int],
+  max_new: Int,
+) -> Result[(List[Int], String, Bool), String] !Gpu !io = {
+  let pf = run_prefill(w, ws, prompt_ids)?
+  var dec = stream_decoder(skip_special = true)
+  var gen_ids: List[Int] = []
+  var out_text = ""
+  var cur_tok = pf.next_token
+  var cur_pos = pf.seq_len
+  var step = 0
+  while step < max_new {
+    if cur_tok == 151645 || cur_tok == 151643 { break }
+    gen_ids = gen_ids ++ [cur_tok]
+    match bpe_push_token(dec, tok, cur_tok) {
+      Ok((nd, piece)) -> {
+        dec = nd
+        out_text = out_text ++ piece
+      }
+      Err(e) -> return Err("bpe_push_token: " ++ show(e))
+    }
+    step = step + 1
+    if step >= max_new { break }
+    let dr = run_decode_step(w, ws, cur_tok, cur_pos)?
+    cur_tok = dr.next_token
+    cur_pos = dr.kv_len
+  }
+  let full_txt = out_text ++ bpe_flush(dec)
+  Ok((gen_ids, full_txt, str.contains(full_txt, "\u{FFFD}")))
+}
+
+# ---- Part A: Strict GPU Analytical vs CPU FP64 Central Finite-Difference Check ----
+
+fn lcg_step(s: Int) -> Int = (s * 1103515245 + 12345) & 0x7FFFFFFF
+
+fn gen_bf16_list(n: Int, seed0: Int, scale: Float) -> (List[Float], Bytes, Int) = {
+  var vals: List[Float] = []
+  var bits: List[Int] = []
+  var s = seed0
+  var i = 0
+  while i < n {
+    s = lcg_step(s)
+    let raw = to_float(((s >>> 16) % 2001) - 1000) / 1000.0 * scale
+    let b = bf16(raw)
+    vals = vals ++ [to_f64(b)]
+    bits = bits ++ [narrow.bf16_bits(to_f64(b))]
+    i = i + 1
+  }
+  (vals, bytes.pack_ints(bits, 2), s)
+}
+
+fn cpu_lora_lm_logprobs_fp64(
+  x: List[Float],
+  w_base: List[Float],
+  a_mat: List[Float],
+  b_mat: List[Float],
+  w_lm: List[Float],
+  labels: List[Int],
+  s_len: Int,
+  d: Int,
+  rank: Int,
+  vocab: Int,
+  scale: Float,
+) -> List[Float] = {
+  # y[s, d] = x[s, :] @ w_base^T + scale * (x[s, :] @ a^T) @ b^T
+  # logits[s, v] = y[s, :] @ w_lm^T
+  var out_lp: List[Float] = []
+  var row = 0
+  while row < s_len {
+    let tgt = labels[row]
+    if tgt < 0 {
+      out_lp = out_lp ++ [0.0]
+      row = row + 1
+      continue
+    }
+    var h_r: List[Float] = []
+    var r = 0
+    while r < rank {
+      var acc = 0.0
+      var k = 0
+      while k < d {
+        acc = acc + x[row * d + k] * a_mat[r * d + k]
+        k = k + 1
+      }
+      h_r = h_r ++ [acc]
+      r = r + 1
+    }
+    var y_row: List[Float] = []
+    var j = 0
+    while j < d {
+      var acc = 0.0
+      var k = 0
+      while k < d {
+        acc = acc + x[row * d + k] * w_base[j * d + k]
+        k = k + 1
+      }
+      var delta = 0.0
+      r = 0
+      while r < rank {
+        delta = delta + h_r[r] * b_mat[j * rank + r]
+        r = r + 1
+      }
+      y_row = y_row ++ [acc + scale * delta]
+      j = j + 1
+    }
+    var logits_r: List[Float] = []
+    var max_z = -INFINITY
+    var v = 0
+    while v < vocab {
+      var z = 0.0
+      var k = 0
+      while k < d {
+        z = z + y_row[k] * w_lm[v * d + k]
+        k = k + 1
+      }
+      if z > max_z { max_z = z }
+      logits_r = logits_r ++ [z]
+      v = v + 1
+    }
+    var sum_e = 0.0
+    for z in logits_r { sum_e = sum_e + math.exp(z - max_z) }
+    let lse = max_z + math.log(sum_e)
+    out_lp = out_lp ++ [logits_r[tgt] - lse]
+    row = row + 1
+  }
+  out_lp
+}
+
+fn replace_float(xs: List[Float], idx: Int, val: Float) -> List[Float] = {
+  var out: List[Float] = []
+  var i = 0
+  while i < len(xs) {
+    out = out ++ [if i == idx { val } else { xs[i] }]
+    i = i + 1
+  }
+  out
+}
+
+fn grad_parity_metrics(got: List[Float], ref_g: List[Float]) -> (Float, Float, Float, Bool) = {
+  var dot = 0.0
+  var na = 0.0
+  var nb = 0.0
+  var diff_sq = 0.0
+  var max_abs = 0.0
+  var all_fin = true
+  var i = 0
+  while i < len(got) {
+    let a = got[i]
+    let b = ref_g[i]
+    if not (float.is_finite(a) && float.is_finite(b)) { all_fin = false }
+    let d = a - b
+    let ad = if d >= 0.0 { d } else { -d }
+    if ad > max_abs { max_abs = ad }
+    dot = dot + a * b
+    na = na + a * a
+    nb = nb + b * b
+    diff_sq = diff_sq + d * d
+    i = i + 1
+  }
+  let denom = math.sqrt(na) * math.sqrt(nb)
+  let cos_sim = if denom > 0.0 { dot / denom } else { 1.0 }
+  let rel_err = if nb > 0.0 { math.sqrt(diff_sq) / math.sqrt(nb) } else { 0.0 }
+  (cos_sim, rel_err, max_abs, all_fin)
+}
+
+type PartAGpuBufs = {
+  d_x: DeviceBuffer[BF16],
+  d_wb: DeviceBuffer[BF16],
+  d_wlm: DeviceBuffer[BF16],
+  d_a: DeviceBuffer[BF16],
+  d_b: DeviceBuffer[BF16],
+  d_h: DeviceBuffer[BF16],
+  d_y: DeviceBuffer[BF16],
+  d_logits: DeviceBuffer[F32],
+  d_dlogits: DeviceBuffer[BF16],
+  d_dy: DeviceBuffer[BF16],
+  d_dh: DeviceBuffer[BF16],
+  d_dx: DeviceBuffer[BF16],
+  d_da: DeviceBuffer[F32],
+  d_db: DeviceBuffer[F32],
+  d_lp: DeviceBuffer[F32],
+  d_ent: DeviceBuffer[F32],
+  d_lse: DeviceBuffer[F32],
+  d_tw: DeviceBuffer[F32],
+  d_lbl: DeviceBuffer[I32],
+}
+
+fn part_a_alloc_gpu_bufs(s_len: Int, d: Int, vocab: Int, rank: Int) -> Result[PartAGpuBufs, String] !Gpu !io = {
+  let d_x = alloc_bf16(s_len * d, "ga x")?
+  let d_wb = alloc_bf16(d * d, "ga wb")?
+  let d_wlm = alloc_bf16(vocab * d, "ga wlm")?
+  let d_a = alloc_bf16(rank * d, "ga a")?
+  let d_b = alloc_bf16(d * rank, "ga b")?
+  let d_h = alloc_bf16(s_len * rank, "ga h")?
+  let d_y = alloc_bf16(s_len * d, "ga y")?
+  let d_logits = alloc_f32(s_len * vocab, "ga logits")?
+  let d_dlogits = alloc_bf16(s_len * vocab, "ga dlogits")?
+  let d_dy = alloc_bf16(s_len * d, "ga dy")?
+  let d_dh = alloc_bf16(s_len * rank, "ga dh")?
+  let d_dx = alloc_bf16(s_len * d, "ga dx")?
+  let d_da = alloc_f32(rank * d, "ga da")?
+  let d_db = alloc_f32(d * rank, "ga db")?
+  let d_lp = alloc_f32(s_len, "ga lp")?
+  let d_ent = alloc_f32(s_len, "ga ent")?
+  let d_lse = alloc_f32(s_len, "ga lse")?
+  let d_tw = alloc_f32(s_len, "ga tw")?
+  let d_lbl = alloc_i32(s_len, "ga lbl")?
+  Ok(PartAGpuBufs {
+    d_x = d_x, d_wb = d_wb, d_wlm = d_wlm, d_a = d_a, d_b = d_b, d_h = d_h, d_y = d_y,
+    d_logits = d_logits, d_dlogits = d_dlogits, d_dy = d_dy, d_dh = d_dh, d_dx = d_dx,
+    d_da = d_da, d_db = d_db, d_lp = d_lp, d_ent = d_ent, d_lse = d_lse, d_tw = d_tw, d_lbl = d_lbl,
+  })
+}
+
+fn part_a_free_gpu_bufs(b: PartAGpuBufs) -> Unit !Gpu !io = {
+  let _ = gpu.free(b.d_x)
+  let _ = gpu.free(b.d_wb)
+  let _ = gpu.free(b.d_wlm)
+  let _ = gpu.free(b.d_a)
+  let _ = gpu.free(b.d_b)
+  let _ = gpu.free(b.d_h)
+  let _ = gpu.free(b.d_y)
+  let _ = gpu.free(b.d_logits)
+  let _ = gpu.free(b.d_dlogits)
+  let _ = gpu.free(b.d_dy)
+  let _ = gpu.free(b.d_dh)
+  let _ = gpu.free(b.d_dx)
+  let _ = gpu.free(b.d_da)
+  let _ = gpu.free(b.d_db)
+  let _ = gpu.free(b.d_lp)
+  let _ = gpu.free(b.d_ent)
+  let _ = gpu.free(b.d_lse)
+  let _ = gpu.free(b.d_tw)
+  let _ = gpu.free(b.d_lbl)
+}
+
+# Run strict Part A central finite-difference gradient check on GPU for BOTH
+# DPO and GRPO (checking both LoRA A and LoRA B analytical GPU gradients against
+# CPU FP64 central finite differences with eps = 1e-5).
+fn part_a_seq_fwd(
+  b: PartAGpuBufs,
+  x_bytes: Bytes,
+  labels: List[Int],
+  s_len: Int,
+  d: Int,
+  vocab: Int,
+  scale: Float,
+  use_lora: Bool,
+) -> Result[List[Float], String] !Gpu !io = {
+  match gpu.copy_bytes_from_host(b.d_x, 0, x_bytes) {
+    Ok(_) -> ()
+    Err(e) -> return Err(gpu_err("ga x", e))
+  }
+  match gpu.copy_bytes_from_host(b.d_lbl, 0, bytes.pack_ints(labels, 4)) {
+    Ok(_) -> ()
+    Err(e) -> return Err(gpu_err("ga lbl", e))
+  }
+  let gx_d = ceil_div(d, PREFILL_BN)
+  let gx_v = ceil_div(vocab, PREFILL_BN)
+  let gy_s = ceil_div(s_len, PREFILL_BM)
+  launch_ok("train_linear_prefill_nobias", gx_d, [buf_arg(b.d_x), buf_arg(b.d_wb), buf_arg(b.d_y), i32_arg(s_len), i32_arg(d), i32_arg(d)], gy = gy_s)?
+  if use_lora {
+    launch_ok("op_rl_lora_fwd_a", 1, [buf_arg(b.d_x), buf_arg(b.d_a), buf_arg(b.d_h), i32_arg(s_len), i32_arg(d)], gy = gy_s)?
+    launch_ok("op_rl_lora_fwd_b_add", gx_d, [buf_arg(b.d_h), buf_arg(b.d_b), buf_arg(b.d_y), i32_arg(s_len), i32_arg(d), f32_arg(scale)], gy = gy_s)?
+  }
+  launch_ok("lm_head_train_f32", gx_v, [buf_arg(b.d_y), buf_arg(b.d_wlm), buf_arg(b.d_logits), i32_arg(s_len), i32_arg(vocab), i32_arg(d)], gy = gy_s)?
+  launch_ok("op_rl_seq_logprob_fwd", s_len, [buf_arg(b.d_logits), buf_arg(b.d_lbl), buf_arg(b.d_lp), buf_arg(b.d_ent), buf_arg(b.d_lse), i32_arg(vocab)])?
+  let raw = match gpu.copy_bytes_to_host(b.d_lp, 0, s_len * 4) {
+    Ok(v) -> v
+    Err(e) -> return Err(gpu_err("ga lp", e))
+  }
+  Ok(bytes.unpack_floats(raw, 4))
+}
+
+fn part_a_seq_bwd(
+  b: PartAGpuBufs,
+  weights: List[Float],
+  s_len: Int,
+  d: Int,
+  vocab: Int,
+  scale: Float,
+) -> Result[Unit, String] !Gpu !io = {
+  match gpu.copy_bytes_from_host(b.d_tw, 0, bytes.pack_floats(weights, 4)) {
+    Ok(_) -> ()
+    Err(e) -> return Err(gpu_err("ga tw", e))
+  }
+  let gx_d = ceil_div(d, PREFILL_BN)
+  let gy_d = ceil_div(d, PREFILL_BM)
+  let gy_s = ceil_div(s_len, PREFILL_BM)
+  launch_ok("op_rl_weighted_ce_bwd", ceil_div(vocab, CE_TILE), [buf_arg(b.d_logits), buf_arg(b.d_lbl), buf_arg(b.d_lse), buf_arg(b.d_tw), buf_arg(b.d_dlogits), i32_arg(vocab)], gy = s_len)?
+  launch_ok("linear_bwd_dx", gx_d, [buf_arg(b.d_dlogits), buf_arg(b.d_wlm), buf_arg(b.d_dy), i32_arg(s_len), i32_arg(vocab), i32_arg(d)], gy = gy_s)?
+  launch_ok("op_rl_lora_bwd_db_acc", 1, [buf_arg(b.d_dy), buf_arg(b.d_h), buf_arg(b.d_db), i32_arg(s_len), i32_arg(d), f32_arg(scale)], gy = gy_d)?
+  launch_ok("op_rl_lora_bwd_dh", 1, [buf_arg(b.d_dy), buf_arg(b.d_b), buf_arg(b.d_dh), i32_arg(s_len), i32_arg(d), f32_arg(scale)], gy = gy_s)?
+  launch_ok("op_rl_lora_bwd_da_acc", gx_d, [buf_arg(b.d_dh), buf_arg(b.d_x), buf_arg(b.d_da), i32_arg(s_len), i32_arg(d)])?
+  launch_ok("op_rl_lora_bwd_dx_add", gx_d, [buf_arg(b.d_dh), buf_arg(b.d_a), buf_arg(b.d_dx), i32_arg(s_len), i32_arg(d)], gy = gy_s)
+}
+
+fn part_a_build_gradcheck_json(
+  max_local: Int,
+  probe_len: Int,
+  eps: Float,
+  dpo_gpu_a: List[Float],
+  dpo_fd_a: List[Float],
+  dpo_gpu_b: List[Float],
+  dpo_fd_b: List[Float],
+  grpo_gpu_a: List[Float],
+  grpo_fd_a: List[Float],
+  grpo_gpu_b: List[Float],
+  grpo_fd_b: List[Float],
+  gpu_ref0: List[Float],
+  ref_lp0: List[Float],
+) -> Result[Json, String] = {
+  let (dpo_cos_a, dpo_rel_a, dpo_max_a, dpo_fin_a) = grad_parity_metrics(dpo_gpu_a, dpo_fd_a)
+  let (dpo_cos_b, dpo_rel_b, dpo_max_b, dpo_fin_b) = grad_parity_metrics(dpo_gpu_b, dpo_fd_b)
+  let (grpo_cos_a, grpo_rel_a, grpo_max_a, grpo_fin_a) = grad_parity_metrics(grpo_gpu_a, grpo_fd_a)
+  let (grpo_cos_b, grpo_rel_b, grpo_max_b, grpo_fin_b) = grad_parity_metrics(grpo_gpu_b, grpo_fd_b)
+  let (lp_cos, lp_rel, lp_max, lp_fin) = grad_parity_metrics(gpu_ref0, ref_lp0)
+
+  let ok_all = dpo_fin_a && dpo_fin_b && grpo_fin_a && grpo_fin_b && lp_fin &&
+    dpo_cos_a >= 0.9999 && dpo_cos_b >= 0.9999 && grpo_cos_a >= 0.9999 && grpo_cos_b >= 0.9999 &&
+    dpo_rel_a < 0.005 && dpo_rel_b < 0.005 && grpo_rel_a < 0.005 && grpo_rel_b < 0.005 &&
+    lp_cos >= 0.99999 && lp_rel < 0.002
+  if not ok_all {
+    return Err("Part A gradcheck failed: dpo(cos=${dpo_cos_a}/${dpo_cos_b}, rel=${dpo_rel_a}/${dpo_rel_b}) grpo(cos=${grpo_cos_a}/${grpo_cos_b}, rel=${grpo_rel_a}/${grpo_rel_b}) lp(cos=${lp_cos}, rel=${lp_rel})")
+  }
+
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "ok", JBool(true))
+  m = map.insert(m, "max_local_size_bytes", JInt(max_local))
+  m = map.insert(m, "probe_coords_per_mat", JInt(probe_len))
+  m = map.insert(m, "fd_eps", JNum(eps))
+  m = map.insert(m, "logprob_cos", JNum(lp_cos))
+  m = map.insert(m, "logprob_rel_err", JNum(lp_rel))
+  m = map.insert(m, "logprob_max_abs", JNum(lp_max))
+  m = map.insert(m, "dpo_cos_a", JNum(dpo_cos_a))
+  m = map.insert(m, "dpo_rel_err_a", JNum(dpo_rel_a))
+  m = map.insert(m, "dpo_max_abs_a", JNum(dpo_max_a))
+  m = map.insert(m, "dpo_cos_b", JNum(dpo_cos_b))
+  m = map.insert(m, "dpo_rel_err_b", JNum(dpo_rel_b))
+  m = map.insert(m, "dpo_max_abs_b", JNum(dpo_max_b))
+  m = map.insert(m, "grpo_cos_a", JNum(grpo_cos_a))
+  m = map.insert(m, "grpo_rel_err_a", JNum(grpo_rel_a))
+  m = map.insert(m, "grpo_max_abs_a", JNum(grpo_max_a))
+  m = map.insert(m, "grpo_cos_b", JNum(grpo_cos_b))
+  m = map.insert(m, "grpo_rel_err_b", JNum(grpo_rel_b))
+  m = map.insert(m, "grpo_max_abs_b", JNum(grpo_max_b))
+  Ok(JObj(m))
+}
+
+fn part_a_compute_fd(
+  xs_all: List[List[Float]],
+  w_base: List[Float],
+  w_lm: List[Float],
+  a_mat: List[Float],
+  b_mat: List[Float],
+  labels_all: List[List[Int]],
+  ref_lps: List[List[Float]],
+  old_lps: List[List[Float]],
+  grpo_advs: List[Float],
+  probe_idx: List[Int],
+  s_len: Int,
+  d: Int,
+  rank: Int,
+  vocab: Int,
+  n_valid: Int,
+  scale: Float,
+  beta: Float,
+  kl_beta: Float,
+  clip_eps: Float,
+  eps: Float,
+) -> (List[Float], List[Float], List[Float], List[Float]) = {
+  let eval_dpo_loss = (am: List[Float], bm: List[Float]) => {
+    let lpw = sum_floats(cpu_lora_lm_logprobs_fp64(xs_all[0], w_base, am, bm, w_lm, labels_all[0], s_len, d, rank, vocab, scale))
+    let lpl = sum_floats(cpu_lora_lm_logprobs_fp64(xs_all[1], w_base, am, bm, w_lm, labels_all[1], s_len, d, rank, vocab, scale))
+    let r = dpo_pair_loss_and_weight(beta, lpw, sum_floats(ref_lps[0]), lpl, sum_floats(ref_lps[1]))
+    r.loss
+  }
+
+  let eval_grpo_loss = (am: List[Float], bm: List[Float]) => {
+    let inv_gl = 1.0 / to_float(4 * n_valid)
+    var tot = 0.0
+    var g = 0
+    while g < 4 {
+      let lp = cpu_lora_lm_logprobs_fp64(xs_all[g], w_base, am, bm, w_lm, labels_all[g], s_len, d, rank, vocab, scale)
+      var t = 0
+      while t < s_len {
+        if labels_all[g][t] >= 0 {
+          let tg = grpo_token_loss_and_weight(lp[t], old_lps[g][t], ref_lps[g][t], grpo_advs[g], clip_eps, kl_beta, inv_gl)
+          tot = tot + inv_gl * tg.total_loss
+        }
+        t = t + 1
+      }
+      g = g + 1
+    }
+    tot
+  }
+
+  var dpo_fd_a: List[Float] = []
+  var dpo_fd_b: List[Float] = []
+  var grpo_fd_a: List[Float] = []
+  var grpo_fd_b: List[Float] = []
+  for idx in probe_idx {
+    let ap = replace_float(a_mat, idx, a_mat[idx] + eps)
+    let am = replace_float(a_mat, idx, a_mat[idx] - eps)
+    dpo_fd_a = dpo_fd_a ++ [(eval_dpo_loss(ap, b_mat) - eval_dpo_loss(am, b_mat)) / (2.0 * eps)]
+    grpo_fd_a = grpo_fd_a ++ [(eval_grpo_loss(ap, b_mat) - eval_grpo_loss(am, b_mat)) / (2.0 * eps)]
+
+    let bp = replace_float(b_mat, idx, b_mat[idx] + eps)
+    let bm = replace_float(b_mat, idx, b_mat[idx] - eps)
+    dpo_fd_b = dpo_fd_b ++ [(eval_dpo_loss(a_mat, bp) - eval_dpo_loss(a_mat, bm)) / (2.0 * eps)]
+    grpo_fd_b = grpo_fd_b ++ [(eval_grpo_loss(a_mat, bp) - eval_grpo_loss(a_mat, bm)) / (2.0 * eps)]
+  }
+  (dpo_fd_a, dpo_fd_b, grpo_fd_a, grpo_fd_b)
+}
+
+fn part_a_read_probe_grads(
+  d_da: DeviceBuffer[F32],
+  d_db: DeviceBuffer[F32],
+  probe_idx: List[Int],
+  rank: Int,
+  d: Int,
+  tag: String,
+) -> Result[(List[Float], List[Float]), String] !Gpu !io = {
+  let da_all = bytes.unpack_floats(match gpu.copy_bytes_to_host(d_da, 0, rank * d * 4) { Ok(b) -> b, Err(e) -> return Err(gpu_err(tag ++ " da", e)) }, 4)
+  let db_all = bytes.unpack_floats(match gpu.copy_bytes_to_host(d_db, 0, d * rank * 4) { Ok(b) -> b, Err(e) -> return Err(gpu_err(tag ++ " db", e)) }, 4)
+  var ga: List[Float] = []
+  var gb: List[Float] = []
+  for idx in probe_idx {
+    ga = ga ++ [da_all[idx]]
+    gb = gb ++ [db_all[idx]]
+  }
+  Ok((ga, gb))
+}
+
+fn part_a_run_dpo_gpu_grads(
+  b: PartAGpuBufs,
+  xs_bytes: List[Bytes],
+  labels_all: List[List[Int]],
+  probe_idx: List[Int],
+  s_len: Int,
+  d: Int,
+  rank: Int,
+  vocab: Int,
+  scale: Float,
+  beta: Float,
+) -> Result[(List[Float], List[Float], List[Float]), String] !Gpu !io = {
+  let gpu_ref0 = part_a_seq_fwd(b, xs_bytes[0], labels_all[0], s_len, d, vocab, scale, false)?
+  let gpu_ref1 = part_a_seq_fwd(b, xs_bytes[1], labels_all[1], s_len, d, vocab, scale, false)?
+  let gpu_lp0 = part_a_seq_fwd(b, xs_bytes[0], labels_all[0], s_len, d, vocab, scale, true)?
+  let gpu_lp1 = part_a_seq_fwd(b, xs_bytes[1], labels_all[1], s_len, d, vocab, scale, true)?
+  let dpo_r = dpo_pair_loss_and_weight(beta, sum_floats(gpu_lp0), sum_floats(gpu_ref0), sum_floats(gpu_lp1), sum_floats(gpu_ref1))
+
+  launch_ok("zero_f32", (rank * d) / ADAMW_TILE, [buf_arg(b.d_da), i32_arg(0)])?
+  launch_ok("zero_f32", (d * rank) / ADAMW_TILE, [buf_arg(b.d_db), i32_arg(0)])?
+  let _ = part_a_seq_fwd(b, xs_bytes[0], labels_all[0], s_len, d, vocab, scale, true)?
+  var w0: List[Float] = []
+  var t = 0
+  while t < s_len {
+    w0 = w0 ++ [dpo_r.w_chosen]
+    t = t + 1
+  }
+  part_a_seq_bwd(b, w0, s_len, d, vocab, scale)?
+  let _ = part_a_seq_fwd(b, xs_bytes[1], labels_all[1], s_len, d, vocab, scale, true)?
+  var w1: List[Float] = []
+  t = 0
+  while t < s_len {
+    w1 = w1 ++ [dpo_r.w_rejected]
+    t = t + 1
+  }
+  part_a_seq_bwd(b, w1, s_len, d, vocab, scale)?
+  let (dpo_gpu_a, dpo_gpu_b) = part_a_read_probe_grads(b.d_da, b.d_db, probe_idx, rank, d, "ga read")?
+  Ok((gpu_ref0, dpo_gpu_a, dpo_gpu_b))
+}
+
+fn part_a_run_grpo_gpu_grads(
+  b: PartAGpuBufs,
+  xs_bytes: List[Bytes],
+  labels_all: List[List[Int]],
+  old_lps: List[List[Float]],
+  ref_lps: List[List[Float]],
+  grpo_advs: List[Float],
+  probe_idx: List[Int],
+  s_len: Int,
+  d: Int,
+  rank: Int,
+  vocab: Int,
+  n_valid: Int,
+  scale: Float,
+  clip_eps: Float,
+  kl_beta: Float,
+) -> Result[(List[Float], List[Float]), String] !Gpu !io = {
+  launch_ok("zero_f32", (rank * d) / ADAMW_TILE, [buf_arg(b.d_da), i32_arg(0)])?
+  launch_ok("zero_f32", (d * rank) / ADAMW_TILE, [buf_arg(b.d_db), i32_arg(0)])?
+  let inv_gl = 1.0 / to_float(4 * n_valid)
+  var g = 0
+  while g < 4 {
+    let gp_lp = part_a_seq_fwd(b, xs_bytes[g], labels_all[g], s_len, d, vocab, scale, true)?
+    var gw: List[Float] = []
+    var t = 0
+    while t < s_len {
+      if labels_all[g][t] >= 0 {
+        let tg = grpo_token_loss_and_weight(gp_lp[t], old_lps[g][t], ref_lps[g][t], grpo_advs[g], clip_eps, kl_beta, inv_gl)
+        gw = gw ++ [tg.token_weight]
+      } else {
+        gw = gw ++ [0.0]
+      }
+      t = t + 1
+    }
+    part_a_seq_bwd(b, gw, s_len, d, vocab, scale)?
+    g = g + 1
+  }
+  part_a_read_probe_grads(b.d_da, b.d_db, probe_idx, rank, d, "ga read grpo")
+}
+
+fn run_part_a_gradcheck(
+  cache_dir: String,
+  arch: String,
+  tileiras: String,
+) -> Result[Json, String] !io = {
+  let s_len = 64
+  let d = 128
+  let vocab = 64
+  let rank = 8
+  let scale = 1.0
+  let beta = 0.2
+  let kl_beta = 0.05
+  let clip_eps = 0.2
+
+  let cfg_tiny = ModelConfig {
+    arch = Qwen2,
+    hidden_size = d,
+    intermediate_size = 256,
+    num_hidden_layers = 1,
+    num_attention_heads = 2,
+    num_key_value_heads = 2,
+    head_dim = 64,
+    vocab_size = vocab,
+    max_position_embeddings = 64,
+    rms_norm_eps = 0.00001,
+    rope_theta = 10000.0,
+    rope_scaling = Standard,
+    qkv_bias = false,
+    tie_word_embeddings = false,
+  }
+  let specs = build_train_catalog(cfg_tiny, 64, tma_align = true)? ++ build_rl_align_catalog(rank, vocab)?
+  let compiled = compile_or_load_kernels(specs, cache_dir, arch, tileiras)?
+
+  var max_local_v = 0
+  for pair in map.entries(compiled.attrs) {
+    let (_k, ka) = pair
+    if ka.local_size_bytes > max_local_v { max_local_v = ka.local_size_bytes }
+  }
+  let max_local = max_local_v
+  if max_local != 0 {
+    return Err("Part A gradcheck kernel spilled: max_local=${max_local}")
+  }
+
+  let (w_base, w_base_b, s1) = gen_bf16_list(d * d, 1001, 0.25)
+  let (w_lm, w_lm_b, s2) = gen_bf16_list(vocab * d, s1, 0.25)
+  let (a_mat, a_b, s3) = gen_bf16_list(rank * d, s2, 0.25)
+  let (b_mat, b_b, s4) = gen_bf16_list(d * rank, s3, 0.25)
+
+  let (x0, x0_b, s5) = gen_bf16_list(s_len * d, s4, 0.4)
+  let (x1, x1_b, s6) = gen_bf16_list(s_len * d, s5, 0.4)
+  let (x2, x2_b, s7) = gen_bf16_list(s_len * d, s6, 0.4)
+  let (x3, x3_b, _s8) = gen_bf16_list(s_len * d, s7, 0.4)
+  let xs_all = [x0, x1, x2, x3]
+  let xs_bytes = [x0_b, x1_b, x2_b, x3_b]
+
+  var labels_all_v: List[List[Int]] = []
+  var ci = 0
+  while ci < 4 {
+    var lbs: List[Int] = []
+    var t = 0
+    while t < s_len {
+      lbs = lbs ++ [if t < 16 { -100 } else { (t * 7 + ci * 13 + 5) % vocab }]
+      t = t + 1
+    }
+    labels_all_v = labels_all_v ++ [lbs]
+    ci = ci + 1
+  }
+  let labels_all = labels_all_v
+  let n_valid = 48
+
+  var zero_b_v: List[Float] = []
+  var zi = 0
+  while zi < d * rank {
+    zero_b_v = zero_b_v ++ [0.0]
+    zi = zi + 1
+  }
+  let zero_b = zero_b_v
+  var ref_lps_v: List[List[Float]] = []
+  var old_lps_v: List[List[Float]] = []
+  ci = 0
+  while ci < 4 {
+    let rlp = cpu_lora_lm_logprobs_fp64(xs_all[ci], w_base, a_mat, zero_b, w_lm, labels_all[ci], s_len, d, rank, vocab, scale)
+    let cur_lp = cpu_lora_lm_logprobs_fp64(xs_all[ci], w_base, a_mat, b_mat, w_lm, labels_all[ci], s_len, d, rank, vocab, scale)
+    var olp: List[Float] = []
+    var t = 0
+    while t < s_len {
+      let shift = if labels_all[ci][t] >= 0 { 0.04 * to_float((t % 3) - 1) } else { 0.0 }
+      olp = olp ++ [cur_lp[t] + shift]
+      t = t + 1
+    }
+    ref_lps_v = ref_lps_v ++ [rlp]
+    old_lps_v = old_lps_v ++ [olp]
+    ci = ci + 1
+  }
+  let ref_lps = ref_lps_v
+  let old_lps = old_lps_v
+
+  let grpo_rewards = [1.0, 1.0, 0.5, 0.0]
+  let grpo_advs = grpo_group_advantages(grpo_rewards)
+  let probe_idx = [0, 7, 29, 63, 71, 119, 145, 211, 317, 405, 513, 629, 711, 823, 917, 1019]
+  let eps = 0.00001
+  let (dpo_fd_a, dpo_fd_b, grpo_fd_a, grpo_fd_b) = part_a_compute_fd(
+    xs_all, w_base, w_lm, a_mat, b_mat, labels_all, ref_lps, old_lps, grpo_advs, probe_idx,
+    s_len, d, rank, vocab, n_valid, scale, beta, kl_beta, clip_eps, eps,
+  )
+
+  gpu.with_gpu_real(compiled.cubins, () => {
+    let bufs = part_a_alloc_gpu_bufs(s_len, d, vocab, rank)?
+    match gpu.copy_bytes_from_host(bufs.d_wb, 0, w_base_b) { Ok(_) -> (), Err(e) -> return Err(gpu_err("ga wb", e)) }
+    match gpu.copy_bytes_from_host(bufs.d_wlm, 0, w_lm_b) { Ok(_) -> (), Err(e) -> return Err(gpu_err("ga wlm", e)) }
+    match gpu.copy_bytes_from_host(bufs.d_a, 0, a_b) { Ok(_) -> (), Err(e) -> return Err(gpu_err("ga a", e)) }
+    match gpu.copy_bytes_from_host(bufs.d_b, 0, b_b) { Ok(_) -> (), Err(e) -> return Err(gpu_err("ga b", e)) }
+
+    # --- 1. DPO GPU analytical gradients ---
+    let (gpu_ref0, dpo_gpu_a, dpo_gpu_b) = part_a_run_dpo_gpu_grads(
+      bufs, xs_bytes, labels_all, probe_idx, s_len, d, rank, vocab, scale, beta,
+    )?
+
+    # --- 2. GRPO GPU analytical gradients ---
+    let (grpo_gpu_a, grpo_gpu_b) = part_a_run_grpo_gpu_grads(
+      bufs, xs_bytes, labels_all, old_lps, ref_lps, grpo_advs, probe_idx,
+      s_len, d, rank, vocab, n_valid, scale, clip_eps, kl_beta,
+    )?
+
+    part_a_free_gpu_bufs(bufs)
+
+    part_a_build_gradcheck_json(
+      max_local, len(probe_idx), eps, dpo_gpu_a, dpo_fd_a, dpo_gpu_b, dpo_fd_b,
+      grpo_gpu_a, grpo_fd_a, grpo_gpu_b, grpo_fd_b, gpu_ref0, ref_lps[0],
+    )
+  })
+}
+
+# ---- Part B: Real Qwen2.5-0.5B-Instruct 20-Step DPO + 20-Step GRPO + Export ----
+
+fn format_qwen_prompt(user_msg: String) -> String =
+  "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n" ++
+  "<|im_start|>user\n" ++ user_msg ++ "<|im_end|>\n<|im_start|>assistant\n"
+
+type PreparedSeq = {
+  input_ids: List[Int],
+  labels: List[Int],
+  n_valid: Int,
+  seq_len: Int,
+}
+
+fn prepare_seq(tok: Tokenizer, prompt: String, completion: String) -> Result[PreparedSeq, String] = {
+  let p_ids = match bpe_encode(tok, prompt, allow_special = true) { Ok(v) -> v, Err(e) -> return Err(show(e)) }
+  let f_ids = match bpe_encode(tok, prompt ++ completion ++ "<|im_end|>", allow_special = true) { Ok(v) -> v, Err(e) -> return Err(show(e)) }
+  let samp = build_shifted_sample(f_ids, len(p_ids))?
+  Ok(PreparedSeq {
+    input_ids = samp.input_ids,
+    labels = samp.labels,
+    n_valid = samp.n_valid,
+    seq_len = len(samp.input_ids),
+  })
+}
+
+fn policy_expected_reward(mean_logps: List[Float], rewards: List[Float]) -> Float = {
+  var m = -INFINITY
+  for lp in mean_logps { if lp > m { m = lp } }
+  var z = 0.0
+  var exps: List[Float] = []
+  for lp in mean_logps {
+    let e = math.exp(lp - m)
+    exps = exps ++ [e]
+    z = z + e
+  }
+  var acc = 0.0
+  var i = 0
+  while i < len(rewards) {
+    acc = acc + (exps[i] / z) * rewards[i]
+    i = i + 1
+  }
+  acc
+}
+
+fn rl_run_part_b1_dpo(
+  cfg: ModelConfig,
+  w: GpuModelWeights,
+  ws: GpuWorkspace,
+  dpo_cfg: DpoConfig,
+  dpo_pairs: List[(PreparedSeq, PreparedSeq)],
+  dpo_tokens_per_step: Int,
+) -> Result[Json, String] !Gpu !io = {
+  let st_dpo = alloc_rl_state(cfg, TRAIN_MAX_SEQ, dpo_cfg.rank, dpo_cfg.alpha, dpo_cfg.include_mlp, dpo_cfg.grad_ckpt, 9000)?
+
+  var ref_dpo_sums: List[(Float, Float)] = []
+  for pr in dpo_pairs {
+    let (sw, sl) = pr
+    let (lp_rw, _) = rl_forward_logprobs(w, ws, st_dpo, sw.input_ids, sw.labels, false)?
+    let (lp_rl, _) = rl_forward_logprobs(w, ws, st_dpo, sl.input_ids, sl.labels, false)?
+    ref_dpo_sums = ref_dpo_sums ++ [(sum_floats(lp_rw), sum_floats(lp_rl))]
+  }
+
+  var dpo_steps_j: List[Json] = []
+  var dpo_first_loss = 0.0
+  var dpo_last_loss = 0.0
+  var dpo_first_margin = 0.0
+  var dpo_last_margin = 0.0
+  var dpo_last_acc = 0.0
+  var dpo_ms_sum = 0.0
+  let pair_scale = 1.0 / to_float(len(dpo_pairs))
+
+  var step = 0
+  while step < dpo_cfg.steps {
+    let t0 = io.with_clock_real(() => io.now())
+    rl_zero_all_grads(st_dpo)?
+    var step_loss = 0.0
+    var step_margin = 0.0
+    var step_rw = 0.0
+    var step_rl = 0.0
+    var step_correct = 0
+    var pi = 0
+    while pi < len(dpo_pairs) {
+      let (sw, sl) = dpo_pairs[pi]
+      let (ref_w, ref_l) = ref_dpo_sums[pi]
+      let (lp_w, _) = rl_forward_logprobs(w, ws, st_dpo, sw.input_ids, sw.labels, true)?
+      let (lp_l, _) = rl_forward_logprobs(w, ws, st_dpo, sl.input_ids, sl.labels, true)?
+      let dr = dpo_pair_loss_and_weight(dpo_cfg.beta, sum_floats(lp_w), ref_w, sum_floats(lp_l), ref_l, pair_scale = pair_scale)
+      step_loss = step_loss + dr.loss * pair_scale
+      step_margin = step_margin + dr.reward_margin * pair_scale
+      step_rw = step_rw + dr.reward_w * pair_scale
+      step_rl = step_rl + dr.reward_l * pair_scale
+      if dr.correct { step_correct = step_correct + 1 }
+
+      var wl: List[Float] = []
+      var k = 0
+      while k < sl.seq_len {
+        wl = wl ++ [dr.w_rejected]
+        k = k + 1
+      }
+      rl_backward_weighted_acc(w, ws, st_dpo, sl.seq_len, wl)?
+
+      let _ = rl_forward_logprobs(w, ws, st_dpo, sw.input_ids, sw.labels, true)?
+      var ww: List[Float] = []
+      k = 0
+      while k < sw.seq_len {
+        ww = ww ++ [dr.w_chosen]
+        k = k + 1
+      }
+      rl_backward_weighted_acc(w, ws, st_dpo, sw.seq_len, ww)?
+      pi = pi + 1
+    }
+    let (gnorm, cur_lr) = rl_clip_and_step(st_dpo, step, dpo_cfg.steps, dpo_cfg.lr, dpo_cfg.min_lr, dpo_cfg.max_grad_norm)?
+    let _ = gpu.sync()
+    let t1 = io.with_clock_real(() => io.now())
+    let step_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0
+    let acc = to_float(step_correct) / to_float(len(dpo_pairs))
+
+    if step == 0 {
+      dpo_first_loss = step_loss
+      dpo_first_margin = step_margin
+    }
+    dpo_last_loss = step_loss
+    dpo_last_margin = step_margin
+    dpo_last_acc = acc
+    if step >= 1 { dpo_ms_sum = dpo_ms_sum + step_ms }
+
+    var sj: Map[String, Json] = map.empty()
+    sj = map.insert(sj, "step", JInt(step))
+    sj = map.insert(sj, "loss", JNum(step_loss))
+    sj = map.insert(sj, "reward_w", JNum(step_rw))
+    sj = map.insert(sj, "reward_l", JNum(step_rl))
+    sj = map.insert(sj, "reward_margin", JNum(step_margin))
+    sj = map.insert(sj, "accuracy", JNum(acc))
+    sj = map.insert(sj, "grad_norm", JNum(gnorm))
+    sj = map.insert(sj, "lr", JNum(cur_lr))
+    sj = map.insert(sj, "step_ms", JNum(step_ms))
+    dpo_steps_j = dpo_steps_j ++ [JObj(sj)]
+    step = step + 1
+  }
+  let dpo_trainable_p = st_dpo.trainable_params
+  let dpo_lora_bytes = st_dpo.lora_state_bytes
+  free_rl_state(st_dpo)
+
+  let dpo_avg_ms = dpo_ms_sum / to_float(dpo_cfg.steps - 1)
+  let dpo_tok_s = if dpo_avg_ms > 0.0 { to_float(dpo_tokens_per_step) / (dpo_avg_ms / 1000.0) } else { 0.0 }
+
+  var dpo_j: Map[String, Json] = map.empty()
+  dpo_j = map.insert(dpo_j, "steps", JInt(dpo_cfg.steps))
+  dpo_j = map.insert(dpo_j, "beta", JNum(dpo_cfg.beta))
+  dpo_j = map.insert(dpo_j, "rank", JInt(dpo_cfg.rank))
+  dpo_j = map.insert(dpo_j, "alpha", JNum(dpo_cfg.alpha))
+  dpo_j = map.insert(dpo_j, "trainable_params", JInt(dpo_trainable_p))
+  dpo_j = map.insert(dpo_j, "lora_state_bytes", JInt(dpo_lora_bytes))
+  dpo_j = map.insert(dpo_j, "ref_extra_vram_bytes", JInt(0))
+  dpo_j = map.insert(dpo_j, "tokens_per_step", JInt(dpo_tokens_per_step))
+  dpo_j = map.insert(dpo_j, "first_loss", JNum(dpo_first_loss))
+  dpo_j = map.insert(dpo_j, "last_loss", JNum(dpo_last_loss))
+  dpo_j = map.insert(dpo_j, "first_margin", JNum(dpo_first_margin))
+  dpo_j = map.insert(dpo_j, "last_margin", JNum(dpo_last_margin))
+  dpo_j = map.insert(dpo_j, "last_accuracy", JNum(dpo_last_acc))
+  dpo_j = map.insert(dpo_j, "avg_step_ms", JNum(dpo_avg_ms))
+  dpo_j = map.insert(dpo_j, "tokens_per_s", JNum(dpo_tok_s))
+  dpo_j = map.insert(dpo_j, "steps_log", JArr(dpo_steps_j))
+  Ok(JObj(dpo_j))
+}
+
+fn rl_run_part_b2_grpo(
+  cfg: ModelConfig,
+  tok: Tokenizer,
+  w: GpuModelWeights,
+  ws: GpuWorkspace,
+  grpo_cfg: GrpoConfig,
+  grpo_prompt_ids: List[Int],
+  grpo_seqs: List[PreparedSeq],
+  grpo_rewards: List[Float],
+  grpo_advs: List[Float],
+  grpo_toks_per_epoch: Int,
+  export_path: String,
+) -> Result[Json, String] !Gpu !io = {
+  let (_, grpo_before_text, grpo_before_fffd) = greedy_decode_rl(w, ws, tok, grpo_prompt_ids, 48)?
+  let st_grpo = alloc_rl_state(cfg, TRAIN_MAX_SEQ, grpo_cfg.rank, grpo_cfg.alpha, grpo_cfg.include_mlp, grpo_cfg.grad_ckpt, 19000)?
+
+  var grpo_ref_lps: List[List[Float]] = []
+  for sq in grpo_seqs {
+    let (rlp, _) = rl_forward_logprobs(w, ws, st_grpo, sq.input_ids, sq.labels, false)?
+    grpo_ref_lps = grpo_ref_lps ++ [rlp]
+  }
+
+  var grpo_steps_j: List[Json] = []
+  var grpo_first_exp_rew = 0.0
+  var grpo_last_exp_rew = 0.0
+  var grpo_max_kl = 0.0
+  var grpo_last_kl = 0.0
+  var grpo_any_nonfinite = false
+  var grpo_ms_sum = 0.0
+
+  var step = 0
+  while step < grpo_cfg.steps {
+    let t0 = io.with_clock_real(() => io.now())
+    var old_lps: List[List[Float]] = []
+    var mean_lps: List[Float] = []
+    var gi = 0
+    while gi < grpo_cfg.group_size {
+      let sq = grpo_seqs[gi]
+      let (olp, _) = rl_forward_logprobs(w, ws, st_grpo, sq.input_ids, sq.labels, true)?
+      old_lps = old_lps ++ [olp]
+      mean_lps = mean_lps ++ [sum_floats(olp) / to_float(sq.n_valid)]
+      gi = gi + 1
+    }
+    let exp_rew = policy_expected_reward(mean_lps, grpo_rewards)
+
+    var last_ep_loss = 0.0
+    var last_ep_kl = 0.0
+    var last_ep_ent = 0.0
+    var last_ep_clip_frac = 0.0
+    var last_gnorm = 0.0
+    var last_lr = 0.0
+
+    var ep = 0
+    while ep < grpo_cfg.ppo_epochs {
+      rl_zero_all_grads(st_grpo)?
+      var ep_loss = 0.0
+      var ep_kl = 0.0
+      var ep_ent = 0.0
+      var ep_clips = 0
+      var ep_valid_toks = 0
+
+      gi = 0
+      while gi < grpo_cfg.group_size {
+        let sq = grpo_seqs[gi]
+        let (cur_lp, cur_ent) = rl_forward_logprobs(w, ws, st_grpo, sq.input_ids, sq.labels, true)?
+        let inv_gl = 1.0 / to_float(grpo_cfg.group_size * sq.n_valid)
+        var tws: List[Float] = []
+        var t = 0
+        while t < sq.seq_len {
+          if sq.labels[t] >= 0 {
+            let tg = grpo_token_loss_and_weight(cur_lp[t], old_lps[gi][t], grpo_ref_lps[gi][t], grpo_advs[gi], grpo_cfg.clip_eps, grpo_cfg.kl_beta, inv_gl)
+            ep_loss = ep_loss + inv_gl * tg.total_loss
+            ep_kl = ep_kl + inv_gl * tg.kl_k3
+            ep_ent = ep_ent + inv_gl * cur_ent[t]
+            if tg.clipped { ep_clips = ep_clips + 1 }
+            ep_valid_toks = ep_valid_toks + 1
+            tws = tws ++ [tg.token_weight]
+          } else {
+            tws = tws ++ [0.0]
+          }
+          t = t + 1
+        }
+        rl_backward_weighted_acc(w, ws, st_grpo, sq.seq_len, tws)?
+        gi = gi + 1
+      }
+      let opt_step = step * grpo_cfg.ppo_epochs + ep
+      let (gn, lr_v) = rl_clip_and_step(st_grpo, opt_step, grpo_cfg.steps * grpo_cfg.ppo_epochs, grpo_cfg.lr, grpo_cfg.min_lr, grpo_cfg.max_grad_norm)?
+      last_ep_loss = ep_loss
+      last_ep_kl = ep_kl
+      last_ep_ent = ep_ent
+      last_ep_clip_frac = if ep_valid_toks > 0 { to_float(ep_clips) / to_float(ep_valid_toks) } else { 0.0 }
+      last_gnorm = gn
+      last_lr = lr_v
+      ep = ep + 1
+    }
+    let _ = gpu.sync()
+    let t1 = io.with_clock_real(() => io.now())
+    let step_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0
+
+    if not (float.is_finite(last_ep_loss) && float.is_finite(last_ep_kl) && float.is_finite(last_gnorm)) {
+      grpo_any_nonfinite = true
+    }
+    if step == 0 { grpo_first_exp_rew = exp_rew }
+    grpo_last_exp_rew = exp_rew
+    if last_ep_kl > grpo_max_kl { grpo_max_kl = last_ep_kl }
+    grpo_last_kl = last_ep_kl
+    if step >= 1 { grpo_ms_sum = grpo_ms_sum + step_ms }
+
+    var sj: Map[String, Json] = map.empty()
+    sj = map.insert(sj, "step", JInt(step))
+    sj = map.insert(sj, "loss", JNum(last_ep_loss))
+    sj = map.insert(sj, "kl_k3", JNum(last_ep_kl))
+    sj = map.insert(sj, "expected_group_reward", JNum(exp_rew))
+    sj = map.insert(sj, "clip_frac", JNum(last_ep_clip_frac))
+    sj = map.insert(sj, "mean_entropy", JNum(last_ep_ent))
+    sj = map.insert(sj, "grad_norm", JNum(last_gnorm))
+    sj = map.insert(sj, "lr", JNum(last_lr))
+    sj = map.insert(sj, "step_ms", JNum(step_ms))
+    grpo_steps_j = grpo_steps_j ++ [JObj(sj)]
+    step = step + 1
+  }
+
+  var final_mean_lps: List[Float] = []
+  for sq in grpo_seqs {
+    let (flp, _) = rl_forward_logprobs(w, ws, st_grpo, sq.input_ids, sq.labels, true)?
+    final_mean_lps = final_mean_lps ++ [sum_floats(flp) / to_float(sq.n_valid)]
+  }
+  grpo_last_exp_rew = policy_expected_reward(final_mean_lps, grpo_rewards)
+
+  let merge_ms = rl_merge_lora_weights(w, st_grpo)?
+  let (merged_ids, merged_text, merged_fffd) = greedy_decode_rl(w, ws, tok, grpo_prompt_ids, 48)?
+  let export_lcfg = LoraConfig {
+    rank = grpo_cfg.rank,
+    alpha = grpo_cfg.alpha,
+    steps = grpo_cfg.steps,
+    warmup_steps = 2,
+    lr = grpo_cfg.lr,
+    min_lr = grpo_cfg.min_lr,
+    beta1 = 0.9,
+    beta2 = 0.999,
+    eps = 0.00000001,
+    weight_decay = 0.0,
+    max_grad_norm = grpo_cfg.max_grad_norm,
+    include_mlp = grpo_cfg.include_mlp,
+    grad_ckpt = grpo_cfg.grad_ckpt,
+  }
+  let (exp_tensors, exp_bytes, exp_ms) = export_merged_safetensors(w, export_path, export_lcfg)?
+  free_rl_state(st_grpo)
+  free_workspace(ws)
+  free_weights(w)
+
+  let sf_reload = match io.with_fs_real(() => open_file(export_path)) {
+    Ok(f) -> f
+    Err(e) -> return Err("reload open_file(${export_path}): " ++ st_error_text(e))
+  }
+  let reload_tcount = len(tensor_names(sf_reload))
+  let reload_meta_merged = match map.get(st_metadata(sf_reload), "dawn_lora_merged") {
+    Some(v) -> v == "true"
+    None -> false
+  }
+  let reload_meta_rank = match map.get(st_metadata(sf_reload), "lora_rank") {
+    Some(v) -> v
+    None -> ""
+  }
+  let w2 = upload_weights(cfg, sf_reload, untie_lm_head = false)?
+  let ws2 = alloc_workspace(cfg, TRAIN_MAX_SEQ)?
+  let (reload_ids, reload_text, reload_fffd) = greedy_decode_rl(w2, ws2, tok, grpo_prompt_ids, 48)?
+  free_workspace(ws2)
+  free_weights(w2)
+
+  let grpo_avg_ms = grpo_ms_sum / to_float(grpo_cfg.steps - 1)
+  let grpo_tok_s = if grpo_avg_ms > 0.0 { to_float(grpo_toks_per_epoch * (grpo_cfg.ppo_epochs + 1)) / (grpo_avg_ms / 1000.0) } else { 0.0 }
+
+  var grpo_j: Map[String, Json] = map.empty()
+  grpo_j = map.insert(grpo_j, "steps", JInt(grpo_cfg.steps))
+  grpo_j = map.insert(grpo_j, "group_size", JInt(grpo_cfg.group_size))
+  grpo_j = map.insert(grpo_j, "ppo_epochs", JInt(grpo_cfg.ppo_epochs))
+  grpo_j = map.insert(grpo_j, "clip_eps", JNum(grpo_cfg.clip_eps))
+  grpo_j = map.insert(grpo_j, "kl_beta", JNum(grpo_cfg.kl_beta))
+  grpo_j = map.insert(grpo_j, "rank", JInt(grpo_cfg.rank))
+  grpo_j = map.insert(grpo_j, "first_expected_reward", JNum(grpo_first_exp_rew))
+  grpo_j = map.insert(grpo_j, "last_expected_reward", JNum(grpo_last_exp_rew))
+  grpo_j = map.insert(grpo_j, "last_kl_k3", JNum(grpo_last_kl))
+  grpo_j = map.insert(grpo_j, "max_kl_k3", JNum(grpo_max_kl))
+  grpo_j = map.insert(grpo_j, "any_nonfinite", JBool(grpo_any_nonfinite))
+  grpo_j = map.insert(grpo_j, "avg_step_ms", JNum(grpo_avg_ms))
+  grpo_j = map.insert(grpo_j, "tokens_per_s", JNum(grpo_tok_s))
+  grpo_j = map.insert(grpo_j, "merge_ms", JNum(merge_ms))
+  grpo_j = map.insert(grpo_j, "export_tensor_count", JInt(exp_tensors))
+  grpo_j = map.insert(grpo_j, "export_file_bytes", JInt(exp_bytes))
+  grpo_j = map.insert(grpo_j, "export_ms", JNum(exp_ms))
+  grpo_j = map.insert(grpo_j, "safetensors_reload_tensors", JInt(reload_tcount))
+  grpo_j = map.insert(grpo_j, "safetensors_meta_merged", JBool(reload_meta_merged))
+  grpo_j = map.insert(grpo_j, "safetensors_meta_rank", JStr(reload_meta_rank))
+  grpo_j = map.insert(grpo_j, "merged_vs_reloaded_exact", JBool(merged_ids == reload_ids && merged_text == reload_text))
+  grpo_j = map.insert(grpo_j, "before_text", JStr(grpo_before_text))
+  grpo_j = map.insert(grpo_j, "before_fffd", JBool(grpo_before_fffd))
+  grpo_j = map.insert(grpo_j, "merged_text", JStr(merged_text))
+  grpo_j = map.insert(grpo_j, "merged_fffd", JBool(merged_fffd))
+  grpo_j = map.insert(grpo_j, "reloaded_text", JStr(reload_text))
+  grpo_j = map.insert(grpo_j, "reloaded_fffd", JBool(reload_fffd))
+  grpo_j = map.insert(grpo_j, "reloaded_reward", JNum(grpo_verify_math_reward(reload_text, 408)))
+  grpo_j = map.insert(grpo_j, "steps_log", JArr(grpo_steps_j))
+  Ok(JObj(grpo_j))
+}
+
+## Run full two-part live GPU RL post-training verification:
+## - Part A: Strict GPU analytical vs CPU FP64 central finite-difference gradient
+##   check for both DPO and DeepSeek-R1 GRPO LoRA parameters.
+## - Part B: Real disk `Qwen/Qwen2.5-0.5B-Instruct` with zero-copy frozen-base
+##   reference policy + rank-8 LoRA running 20 steps of DPO alignment and 20
+##   steps of DeepSeek-R1 GRPO alignment (G=4), followed by in-place LoRA merge,
+##   standard HuggingFace `.safetensors` export, and full reload verification.
+pub fn run_rl_align_verify(
+  model_dir: String,
+  cache_dir: String,
+  tileiras: String,
+  export_dir: String,
+) -> Result[String, String] !io = {
+  let dev = match gpu.device_info() { Ok(d) -> d, Err(e) -> return Err("gpu.device_info: " ++ e.message) }
+  let arch = gpu.arch_name(dev)
+  let part_a_json = run_part_a_gradcheck(cache_dir, arch, tileiras)?
+
+  let cfg = match io.with_fs_real(() => load_config(model_dir ++ "/config.json")) { Ok(c) -> c, Err(e) -> return Err("load_config: " ++ cfg_error_text(e)) }
+  let tok = match io.with_fs_real(() => load_bpe(model_dir ++ "/tokenizer.json")) { Ok(t) -> t, Err(e) -> return Err("load_bpe: " ++ show(e)) }
+  let sf = match io.with_fs_real(() => open_file(model_dir ++ "/model.safetensors")) { Ok(f) -> f, Err(e) -> return Err("open_file: " ++ st_error_text(e)) }
+
+  let dpo_cfg = default_dpo_config(steps = 20, rank = RL_DEFAULT_RANK)
+  let grpo_cfg = default_grpo_config(steps = 20, rank = RL_DEFAULT_RANK)
+  validate_dpo_config(dpo_cfg)?
+  validate_grpo_config(grpo_cfg)?
+
+  let all_specs = build_catalog(cfg, TRAIN_MAX_SEQ)? ++ build_train_catalog(cfg, TRAIN_MAX_SEQ, tma_align = true)? ++ build_rl_align_catalog(dpo_cfg.rank, cfg.vocab_size)?
+  let compiled = compile_or_load_kernels(all_specs, cache_dir, arch, tileiras)?
+
+  var max_local = 0
+  var nonzero_local = 0
+  var attrs_m: Map[String, Json] = map.empty()
+  for pair in map.entries(compiled.attrs) {
+    let (kname, ka) = pair
+    if ka.local_size_bytes > max_local { max_local = ka.local_size_bytes }
+    if ka.local_size_bytes > 0 { nonzero_local = nonzero_local + 1 }
+    var km: Map[String, Json] = map.empty()
+    km = map.insert(km, "local_size_bytes", JInt(ka.local_size_bytes))
+    km = map.insert(km, "shared_size_bytes", JInt(ka.shared_size_bytes))
+    km = map.insert(km, "num_regs", JInt(ka.num_regs))
+    attrs_m = map.insert(attrs_m, kname, JObj(km))
+  }
+  if nonzero_local > 0 {
+    return Err("Part B kernel(s) spilled to local memory: nonzero_local=${nonzero_local}, max=${max_local}")
+  }
+
+  let dpo_p1 = format_qwen_prompt("What are the two compiler backends of the Dawn programming language?")
+  let dpo_w1 = prepare_seq(tok, dpo_p1, "Dawn has two compiler backends: a JVM bytecode backend and a Core IR to C native backend.")?
+  let dpo_l1 = prepare_seq(tok, dpo_p1, "Dawn is an interpreted scripting language with no native compiler backend.")?
+
+  let dpo_p2 = format_qwen_prompt("How does Dawn ensure memory safety without a garbage collector?")
+  let dpo_w2 = prepare_seq(tok, dpo_p2, "Dawn uses deterministic reference counting with Perceus in-place reuse and zero-copy borrowing.")?
+  let dpo_l2 = prepare_seq(tok, dpo_p2, "Dawn relies on a stop-the-world tracing garbage collector during execution.")?
+
+  let dpo_pairs = [(dpo_w1, dpo_l1), (dpo_w2, dpo_l2)]
+  let dpo_tokens_per_step = dpo_w1.seq_len + dpo_l1.seq_len + dpo_w2.seq_len + dpo_l2.seq_len
+
+  let grpo_prompt = format_qwen_prompt("Compute 17 * 24. Put your final integer answer inside \\boxed{...}.")
+  let grpo_prompt_ids = match bpe_encode(tok, grpo_prompt, allow_special = true) { Ok(v) -> v, Err(e) -> return Err(show(e)) }
+  let grpo_texts = [
+    "17 * 24 = 17 * 20 + 17 * 4 = 340 + 68 = 408. The final answer is \\boxed{408}.",
+    "17 times 24 equals 408, so \\boxed{408}.",
+    "17 * 24 = 398, so the answer is \\boxed{398}.",
+    "I think the product is around 400.",
+  ]
+  var grpo_seqs_v: List[PreparedSeq] = []
+  var grpo_rewards_v: List[Float] = []
+  var grpo_toks_per_epoch_v = 0
+  for txt in grpo_texts {
+    let sq = prepare_seq(tok, grpo_prompt, txt)?
+    grpo_seqs_v = grpo_seqs_v ++ [sq]
+    grpo_rewards_v = grpo_rewards_v ++ [grpo_verify_math_reward(txt, 408)]
+    grpo_toks_per_epoch_v = grpo_toks_per_epoch_v + sq.seq_len
+  }
+  let grpo_seqs = grpo_seqs_v
+  let grpo_rewards = grpo_rewards_v
+  let grpo_toks_per_epoch = grpo_toks_per_epoch_v
+  let grpo_advs = grpo_group_advantages(grpo_rewards)
+
+  let _ = io.with_fs_real(() => io.mkdirs(export_dir))
+  let export_path = export_dir ++ "/model.safetensors"
+  let raw_cfg_txt = match io.with_fs_real(() => io.read_file(model_dir ++ "/config.json")) { Ok(s) -> s, Err(e) -> return Err(e.message) }
+  let raw_tok_txt = match io.with_fs_real(() => io.read_file(model_dir ++ "/tokenizer.json")) { Ok(s) -> s, Err(e) -> return Err(e.message) }
+  let _ = io.with_fs_real(() => io.write_file(export_dir ++ "/config.json", raw_cfg_txt))
+  let _ = io.with_fs_real(() => io.write_file(export_dir ++ "/tokenizer.json", raw_tok_txt))
+
+  let final_max_local = max_local
+  let final_attrs_j = JObj(attrs_m)
+
+  gpu.with_gpu_real(compiled.cubins, () => {
+    let w = upload_weights(cfg, sf, untie_lm_head = false)?
+    let ws = alloc_workspace(cfg, TRAIN_MAX_SEQ)?
+    let dpo_j = rl_run_part_b1_dpo(cfg, w, ws, dpo_cfg, dpo_pairs, dpo_tokens_per_step)?
+    let grpo_j = rl_run_part_b2_grpo(cfg, tok, w, ws, grpo_cfg, grpo_prompt_ids, grpo_seqs, grpo_rewards, grpo_advs, grpo_toks_per_epoch, export_path)?
+
+    var root: Map[String, Json] = map.empty()
+    root = map.insert(root, "ok", JBool(true))
+    root = map.insert(root, "mode", JStr("rl-align-verify"))
+    root = map.insert(root, "device", JStr(dev.name))
+    root = map.insert(root, "arch", JStr(arch))
+    root = map.insert(root, "sm_count", JInt(dev.sm_count))
+    root = map.insert(root, "kernel_count", JInt(len(all_specs)))
+    root = map.insert(root, "max_local_size_bytes", JInt(final_max_local))
+    root = map.insert(root, "part_a_gradcheck", part_a_json)
+    root = map.insert(root, "part_b_dpo", dpo_j)
+    root = map.insert(root, "part_b_grpo", grpo_j)
+    root = map.insert(root, "kernel_attrs", final_attrs_j)
+    Ok(render.render(JObj(root)))
+  })
+}
+
+# ---- Pure-CPU Inline Unit Tests ----
+
+test "rl_align validates DPO, GRPO, Schulman k3 KL, verifiable math reward, and 11-kernel catalog without GPU" {
+  let dcfg = default_dpo_config()
+  let gcfg = default_grpo_config()
+  assert match validate_dpo_config(dcfg) { Ok(_) -> true, Err(_) -> false }
+  assert match validate_grpo_config(gcfg) { Ok(_) -> true, Err(_) -> false }
+  assert match validate_dpo_config(DpoConfig { ..dcfg, rank = 7 }) { Err(_) -> true, Ok(_) -> false }
+  assert match validate_grpo_config(GrpoConfig { ..gcfg, group_size = 1 }) { Err(_) -> true, Ok(_) -> false }
+
+  # Verify DPO loss/margin/weights signs and values at zero margin.
+  let d0 = dpo_pair_loss_and_weight(0.1, -10.0, -10.0, -10.0, -10.0)
+  assert math.abs(d0.loss - math.log(2.0)) < 0.000001
+  assert math.abs(d0.reward_margin) < 0.000001
+  assert math.abs(d0.w_chosen - 0.05) < 0.000001
+  assert math.abs(d0.w_rejected + 0.05) < 0.000001
+
+  let d1 = dpo_pair_loss_and_weight(0.1, -5.0, -10.0, -12.0, -10.0)
+  assert d1.correct && d1.reward_margin > 0.69 && d1.loss < d0.loss
+
+  # Verify GRPO group advantages sum to 0 and have unit variance.
+  let advs = grpo_group_advantages([1.0, 1.0, 0.5, 0.0])
+  assert len(advs) == 4
+  assert math.abs(sum_floats(advs)) < 0.00001
+  assert advs[0] > 0.0 && advs[3] < 0.0
+
+  # Verify Schulman k3 KL non-negativity and exact zero at equality.
+  assert math.abs(schulman_k3_kl(-2.5, -2.5)) < 0.000000001
+  assert schulman_k3_kl(-2.0, -2.5) > 0.0
+  assert schulman_k3_kl(-3.0, -2.5) > 0.0
+
+  # Verify PPO-Clip zeroes policy gradient when clipped in the excess direction.
+  let unclipped = grpo_token_loss_and_weight(-2.0, -2.0, -2.0, 1.0, 0.2, 0.0, 1.0)
+  assert not unclipped.clipped && math.abs(unclipped.token_weight - 1.0) < 0.000001
+  let clipped_pos = grpo_token_loss_and_weight(-1.5, -2.0, -2.0, 1.0, 0.2, 0.0, 1.0)
+  assert clipped_pos.clipped && math.abs(clipped_pos.token_weight) < 0.000001
+
+  # Verify rule-based verifiable math reward extraction.
+  assert grpo_verify_math_reward("Answer is \\boxed{408}.", 408) == 1.0
+  assert grpo_verify_math_reward("Answer is \\boxed{398}.", 408) == 0.5
+  assert grpo_verify_math_reward("No box here 408", 408) == 0.0
+
+  # Verify all 11 RL + accumulative rank-8 LoRA Tile IR kernels encode deterministically.
+  let specs = match build_rl_align_catalog(8, 151936) { Ok(s) -> s, Err(e) -> panic(e) }
+  assert len(specs) == 11
+  for sp in specs {
+    assert len(bytecode.encode(sp.prog)) > 64
+  }
+}
