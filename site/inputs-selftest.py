@@ -549,10 +549,13 @@ def main():
         m.plan = lambda project: manifest
         m.commit = lambda: '1' * 40
         lock = m.check_prepared()
-        for name in lock['packages']:
+        live_packages = sorted(p.parent.name for p in (original / 'packages').glob('*/dawn.toml'))
+        for name in live_packages:
             directory = m.ROOT / 'packages' / name
             directory.mkdir(parents=True)
             shutil.copy(original / 'packages' / name / 'dawn.toml', directory / 'dawn.toml')
+        discovered = m.discover_packages()
+        m.require(discovered == live_packages, 'discovered packages disagree with fixture tree')
         bundle = m.ROOT / 'bundle'
         (bundle / 'packages').mkdir(parents=True)
         m.write_json(bundle / 'stdlib.json', {'groups': [], 'traits': [], 'modules': []})
@@ -566,7 +569,7 @@ def main():
             'java_manifest_sha256': m.sha(m.DATA.read_bytes()),
             'stdlib_sha256': m.identity(m.tree_records(m.ROOT / 'std')),
             'stdlib_argv': ['doc', '--stdlib'], 'stdlib_doc_schema': 'dawn-doc-stdlib-v1',
-            'package_inventory_sha256': m.identity(lock['packages']),
+            'package_inventory_sha256': m.identity(discovered),
             'targets': items, 'outputs': m.tree_records(bundle),
         }
         m.write_json(bundle / 'receipt.json', receipt)
@@ -598,6 +601,75 @@ def main():
             first.write_bytes(saved)
             m.write_json(bundle / 'receipt.json', receipt)
         refused('JSON schema with matching hash', invalid_schema, restore_schema, 'documentation schema')
+
+        # Auto-discovery positive and negative controls: adding a valid package
+        # must be picked up automatically without editing java-metadata.lock.json
+        # (and must invalidate an older bundle receipt), while invalid entries
+        # under packages/ or tampered java_targets must fail closed.
+        auto_pkg = m.ROOT / 'packages' / 'zz_auto_pkg'
+        auto_pkg.mkdir()
+        (auto_pkg / 'dawn.toml').write_text(
+            'schema = 1\nname = "zz_auto_pkg"\nversion = "0.1.0"\n', encoding='utf-8'
+        )
+        try:
+            auto_names = m.discover_packages()
+            m.require('zz_auto_pkg' in auto_names, 'auto-added package not discovered')
+            auto_targets = m.targets(lock)
+            auto_entry = next(item for item in auto_targets if item['directory'] == 'packages/zz_auto_pkg')
+            m.require(auto_entry['argv'] == ['doc', 'packages/zz_auto_pkg'],
+                      'non-Java auto-added package received unexpected argv')
+            try:
+                m.check_bundle(bundle)
+            except ValueError as error:
+                m.require('doc package inventory changed' in str(error),
+                          'auto-added package bundle invalidation wrong diagnostic: ' + str(error))
+            else:
+                raise AssertionError('auto-added package did not invalidate stale bundle receipt')
+        finally:
+            shutil.rmtree(auto_pkg)
+        m.check_bundle(bundle)
+        passed.append('auto-discovered package picked up and invalidates stale bundle')
+
+        missing_manifest_dir = m.ROOT / 'packages' / 'broken_pkg'
+        refused('package dir missing dawn.toml',
+                missing_manifest_dir.mkdir,
+                missing_manifest_dir.rmdir,
+                'package directory missing dawn.toml')
+
+        stray_file = m.ROOT / 'packages' / 'stray.txt'
+        refused('non-directory under packages/',
+                lambda: stray_file.write_text('x\n', encoding='utf-8'),
+                stray_file.unlink,
+                'unexpected non-directory under packages/')
+
+        symlink_pkg = m.ROOT / 'packages' / 'sym_pkg'
+        refused('symlinked package directory',
+                lambda: symlink_pkg.symlink_to(m.ROOT / 'packages' / live_packages[0]),
+                symlink_pkg.unlink,
+                'symbolic input')
+
+        bad_java_lock = copy.deepcopy(lock)
+        bad_java_lock['java_targets'] = list(lock['java_targets']) + ['unknown-java-pkg']
+        try:
+            m.targets(bad_java_lock)
+        except ValueError as error:
+            m.require('unknown Java documentation target' in str(error),
+                      'tampered java_targets wrong diagnostic: ' + str(error))
+        else:
+            raise AssertionError('tampered java_targets was accepted')
+        passed.append('tampered java_targets refused')
+
+        dup_java_lock = copy.deepcopy(lock)
+        dup_java_lock['java_targets'] = list(lock['java_targets']) + list(lock['java_targets'])
+        try:
+            m.targets(dup_java_lock)
+        except ValueError as error:
+            m.require('invalid Java documentation target list' in str(error),
+                      'duplicate java_targets wrong diagnostic: ' + str(error))
+        else:
+            raise AssertionError('duplicate java_targets was accepted')
+        passed.append('duplicate java_targets refused')
+
         for label in passed:
             print('PASS: ' + label)
         print('OK: ' + str(len(passed)) + ' site input refusal controls')

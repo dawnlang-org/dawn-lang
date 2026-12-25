@@ -591,17 +591,36 @@ def prepare(jdk):
     print('OK: native site tool and locked raw Java metadata prepared')
 
 
+def discover_packages():
+    packages_dir = safe(ROOT / 'packages')
+    require(packages_dir.is_dir(), 'missing packages directory')
+    found = []
+    for entry in sorted(packages_dir.iterdir(), key=lambda p: p.name):
+        safe(entry)
+        require(entry.is_dir(), 'unexpected non-directory under packages/: ' + entry.name)
+        manifest = entry / 'dawn.toml'
+        require(manifest.is_file(), 'package directory missing dawn.toml: packages/' + entry.name)
+        safe(manifest)
+        found.append(entry.name)
+    require(bool(found), 'no packages found under packages/')
+    return found
+
+
 def targets(lock):
-    actual = sorted(path.parent.name for path in (ROOT / 'packages').glob('*/dawn.toml'))
-    require(actual == lock['packages'], 'site package inventory differs from reviewed lock')
-    require(set(lock['java_targets']) <= set(actual), 'unknown Java documentation target')
+    actual = discover_packages()
+    java_targets = lock['java_targets']
+    require(isinstance(java_targets, list)
+            and all(isinstance(name, str) for name in java_targets)
+            and len(java_targets) == len(set(java_targets)),
+            'invalid Java documentation target list')
+    require(set(java_targets) <= set(actual), 'unknown Java documentation target')
     result = []
     for name in actual:
         directory = 'packages/' + name
         manifest = tomllib.loads((ROOT / directory / 'dawn.toml').read_text())
         inputs = plan(directory)
         argv = ['doc']
-        if name in lock['java_targets']:
+        if name in java_targets:
             argv += ['--java-signatures', str(DATA)]
         argv += [directory]
         result.append({
@@ -642,21 +661,22 @@ def generate_packages(items, directory):
 
 def check_bundle(directory):
     lock = check_prepared()
+    packages = discover_packages()
     receipt = read_json(directory / 'receipt.json')
     require(receipt['schema'] == 'dawn-doc-bundle-v1', 'unsupported doc bundle receipt')
     require(receipt['source_commit'] == commit(), 'doc bundle source commit changed')
     require(receipt['tool_identity_sha256'] == file_sha(TOOL), 'doc tool identity changed')
     require(receipt['java_manifest_sha256'] == file_sha(DATA), 'doc Java identity changed')
     require(receipt['stdlib_sha256'] == identity(tree_records(ROOT / 'std')), 'doc stdlib changed')
-    require(receipt['package_inventory_sha256'] == identity(lock['packages']),
+    require(receipt['package_inventory_sha256'] == identity(packages),
             'doc package inventory changed')
     items = receipt['targets']
-    require([item['directory'] for item in items] == ['packages/' + n for n in lock['packages']],
+    require([item['directory'] for item in items] == ['packages/' + n for n in packages],
             'doc target inventory mismatch')
     for item, actual in zip(items, targets(lock)):
         require(item == dict(actual, doc_schema='dawn-doc-project-v1'),
                 'doc target identity mismatch: ' + item['directory'])
-    expected = {'stdlib.json'} | {'packages/' + n + '.json' for n in lock['packages']}
+    expected = {'stdlib.json'} | {'packages/' + n + '.json' for n in packages}
     actual = {r['path'] for r in tree_records(directory)}
     require(actual == expected | {'receipt.json'}, 'doc output inventory mismatch')
     records = [file_record(directory / name, name) for name in sorted(expected)]
@@ -670,6 +690,7 @@ def check_bundle(directory):
 
 def bundle(destination):
     lock = check_prepared()
+    packages = discover_packages()
     require(not destination.exists(), 'doc destination must be fresh: ' + str(destination))
     destination.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix='.docs-', dir=destination.parent))
@@ -685,7 +706,7 @@ def bundle(destination):
             'java_manifest_sha256': file_sha(DATA),
             'stdlib_sha256': identity(tree_records(ROOT / 'std')),
             'stdlib_argv': ['doc', '--stdlib'], 'stdlib_doc_schema': std_schema,
-            'package_inventory_sha256': identity(lock['packages']),
+            'package_inventory_sha256': identity(packages),
             'targets': items, 'outputs': outputs,
         })
         check_bundle(staging)
