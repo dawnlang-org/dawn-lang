@@ -70,16 +70,71 @@ syntax_pool_prepare "$work" "${shard_rest[1]}"
 # plan_test.py's mock tree, which intentionally omits bin/dawn).
 if [ -n "$dawnc" ]; then
   cc_bin="${CC:-cc}"
-  shared_cc_cache="${SYNTAX_POOL_OBJ_CACHE:-${DAWN_MUTANT_CC_CACHE:-$work/mutant-cc-cache}}"
-  mkdir -p "$shared_cc_cache"
+  if [ -n "${SYNTAX_POOL_OBJ_CACHE:-}" ]; then
+    shared_cc_cache="$SYNTAX_POOL_OBJ_CACHE"
+  elif [ -n "${DAWN_MUTANT_CC_CACHE:-}" ]; then
+    shared_cc_cache="$DAWN_MUTANT_CC_CACHE"
+  elif [ -n "${RUNNER_TEMP:-}" ]; then
+    shared_cc_cache="$RUNNER_TEMP/syntax-pool-cc-cache"
+  else
+    shared_cc_cache="$work/mutant-cc-cache"
+  fi
+  mkdir -p "$shared_cc_cache" "$shared_cc_cache/runtime-run"
   export SYNTAX_POOL_OBJ_CACHE="$shared_cc_cache"
   export DAWN_MUTANT_CC_CACHE="$shared_cc_cache"
+  export DAWN_SYNTAX_POOL_RUNTIME_CC_CACHE="$shared_cc_cache/runtime-run"
   rt_obj_o0="$work/dawn_rt_o0.o"
-  rt_obj_o2="$work/dawn_rt_o2.o"
   CC="$cc_bin" python3 -B "$root/scripts/cc-mutant-units.py" \
     --opt O0 --runtime "$root/runtime/c" --compile-rt-obj "$rt_obj_o0"
-  CC="$cc_bin" python3 -B "$root/scripts/cc-mutant-units.py" \
-    --opt O2 --runtime "$root/runtime/c" --compile-rt-obj "$rt_obj_o2"
+  # Pre-warm the content-addressed .o cache once with all available cores
+  # before launching 4 parallel mutant lanes, eliminating the 4-way cold-cache
+  # thundering herd and reusing warm .o entries across shards via RUNNER_TEMP.
+  warm_key="$(python3 -B - "$dawnc" "$cc_bin" "$syntax_pool_input" <<'PY'
+import hashlib, os, sys
+h = hashlib.sha256()
+for part in sys.argv[1:]:
+    h.update(part.encode("utf-8"))
+    h.update(b"\0")
+st = os.stat(sys.argv[1])
+h.update(f"{st.st_size}:{st.st_mtime_ns}:O0".encode("utf-8"))
+print(h.hexdigest())
+PY
+)"
+  warm_stamp="$shared_cc_cache/.warmed-$warm_key"
+  if [ ! -f "$warm_stamp" ]; then
+    warm_jobs="$(python3 -c 'import os
+c = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+print(max(1, min(c, 8)))')"
+    warm_tree="$work/warmup-tree"
+    warm_units="$work/warmup.units"
+    warm_bin="$work/warmup-dawnc"
+    mkdir -p "$warm_tree"
+    cp -R "$root/selfhost" "$warm_tree/selfhost"
+    cp -R "$root/compiler-plan" "$warm_tree/compiler-plan"
+    ln -s "$root/packages" "$warm_tree/packages"
+    python3 - "$warm_tree/selfhost/dawn.toml" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+out = []
+skipping = False
+for line in p.read_text(encoding="utf-8").splitlines(True):
+    s = line.strip()
+    if s.startswith("["):
+        skipping = (s == "[java-deps]")
+    if not skipping:
+        out.append(line)
+p.write_text("".join(out), encoding="utf-8")
+PY
+    "$dawnc" emitc "$warm_tree/selfhost/src/nmain.dawn" --split "$warm_units" --std "$root/std" \
+      > "$work/warmup-emit.out" 2>&1
+    CC="$cc_bin" python3 -B "$root/scripts/cc-mutant-units.py" \
+      --opt O0 --cache-dir "$shared_cc_cache" --rt-obj "$rt_obj_o0" \
+      --jobs "$warm_jobs" --runtime "$root/runtime/c" -o "$warm_bin" "$warm_units" \
+      > "$work/warmup-cc.out" 2>&1
+    rm -rf "$warm_tree" "$warm_units" "$warm_bin"
+    : > "$warm_stamp"
+  fi
 elif [ -z "${DAWN_BIN:-}" ] && [ -x "$root/bin/dawn" ]; then
   DAWN_SEED_CHAIN=jar "$root/bin/dawn" --version > /dev/null
   DAWN_SYNTAX_POOL_JAVA="$(DAWN_SEED_CHAIN=jar DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn")"
@@ -183,7 +238,7 @@ syntax_pool_case() {
       ;;
     pattern-or-contract)
       if [ -n "$dawnc" ]; then
-        DAWN_MUTANT_RT_OBJ="$rt_obj_o2" DAWN_PATTERN_OR_JOBS=1 \
+        DAWN_MUTANT_RT_OBJ="$rt_obj_o0" DAWN_PATTERN_OR_JOBS=1 \
           "$root/scripts/pattern-or-contract/run.sh" --dawnc "$dawnc" --case-only "$2"
       else
         "$root/scripts/pattern-or-contract/run.sh" --case-only "$2"
@@ -191,7 +246,7 @@ syntax_pool_case() {
       ;;
     for-pattern-contract)
       if [ -n "$dawnc" ]; then
-        DAWN_MUTANT_RT_OBJ="$rt_obj_o2" DAWN_FOR_PATTERN_JOBS=1 \
+        DAWN_MUTANT_RT_OBJ="$rt_obj_o0" DAWN_FOR_PATTERN_JOBS=1 \
           "$root/scripts/for-pattern-contract/run.sh" --dawnc "$dawnc" --case-only "$2"
       else
         "$root/scripts/for-pattern-contract/run.sh" --case-only "$2"

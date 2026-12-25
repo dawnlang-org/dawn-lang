@@ -55,106 +55,174 @@ done
 if [ -n "$dawnc" ]; then
   dawnc="$(dawn_resolve_native_driver "$repo_root" "$dawnc")"
   unset DAWN_SEED_CHAIN DAWN_SEED
-  compiler="$dawnc"
+  run_compiler() {
+    "$dawnc" "$@"
+  }
 else
-  ./bin/dawn --version > /dev/null
-  compiler="./bin/dawn"
+  if [ -z "${DAWN_GRAMMAR_CORPUS_JAVA:-}" ]; then
+    ./bin/dawn --version > /dev/null
+    DAWN_GRAMMAR_CORPUS_JAVA="$(DAWN_LAUNCHER_PRINT_JAVA=1 ./bin/dawn)"
+    export DAWN_GRAMMAR_CORPUS_JAVA
+  fi
+  grammar_jvm_opts=(-XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g)
+  run_compiler() {
+    DAWN_SELFHOST_CP="" "$DAWN_GRAMMAR_CORPUS_JAVA" "${grammar_jvm_opts[@]}" \
+      -jar "$repo_root/build/dawn-selfhost.jar" "$@"
+  }
 fi
 
-# The leading run of `# expect: ` lines, in order. It stops at the first line
-# that is not one, so the prose comment every fixture carries below the header
-# cannot be mistaken for an expectation.
-read_expectations() { # file -> lines on stdout
-  while IFS= read -r line; do
-    case "$line" in
-      "# expect: "*) printf '%s\n' "${line#\# expect: }" ;;
-      *) break ;;
-    esac
-  done < "$1"
-}
+shopt -s nullglob
+acc=("$here"/accept/*.dawn)
+rej=("$here"/reject/*.dawn)
+shopt -u nullglob
 
+# Batch all accept and reject files through multi-file `__parse` (just like
+# `__marks` below) instead of paying ~133 cold JVM startups in a shell loop,
+# while holding every case to the exact diagnostic text, count, and order.
 fail=0
 n_ok=0
-for f in "$here"/accept/*.dawn; do
-  [ -e "$f" ] || continue
-  out=$("$compiler" __parse "$f" 2>&1)
-  if grep -q '^!' <<<"$out"; then
-    echo "FAIL accept $(basename "$f") did not parse:" >&2
-    printf '%s\n' "$out" | grep '^!' | sed -n '1,5p' >&2
+if [ "${#acc[@]}" -gt 0 ]; then
+  acc_out="$(mktemp)"
+  run_compiler __parse "${acc[@]}" > "$acc_out" 2>&1 || true
+  if ! n_ok="$(python3 -B - "$acc_out" "${acc[@]}" <<'PY'
+from pathlib import Path
+import sys
+
+out_path = Path(sys.argv[1])
+files = sys.argv[2:]
+lines = out_path.read_text(encoding="utf-8", errors="replace").splitlines()
+sections = []
+cur = None
+idx = 0
+for line in lines:
+    if idx < len(files) and line == f"== {files[idx]} ==":
+        if cur is not None:
+            sections.append(cur)
+        cur = []
+        idx += 1
+    elif cur is not None:
+        cur.append(line)
+if cur is not None:
+    sections.append(cur)
+if len(sections) != len(files):
+    print(f"FAIL accept: expected {len(files)} parse sections, got {len(sections)}", file=sys.stderr)
+    sys.exit(1)
+
+fail = 0
+ok = 0
+for f, body in zip(files, sections):
+    diags = [ln for ln in body if ln.startswith("!")]
+    if diags:
+        print(f"FAIL accept {Path(f).name} did not parse:", file=sys.stderr)
+        for d in diags[:5]:
+            print(d, file=sys.stderr)
+        fail = 1
+    else:
+        ok += 1
+print(ok)
+sys.exit(fail)
+PY
+)"; then
     fail=1
-  else
-    n_ok=$((n_ok + 1))
   fi
-done
+  rm -f "$acc_out"
+fi
 
 n_rej=0
-for f in "$here"/reject/*.dawn; do
-  [ -e "$f" ] || continue
-  name=$(basename "$f")
-  mapfile -t want < <(read_expectations "$f")
-  if [ "${#want[@]}" -eq 0 ]; then
-    echo "FAIL reject $name has no leading '# expect: <substring>' line" >&2
+if [ "${#rej[@]}" -gt 0 ]; then
+  rej_out="$(mktemp)"
+  run_compiler __parse "${rej[@]}" > "$rej_out" 2>&1 || true
+  if ! n_rej="$(python3 -B - "$rej_out" "${rej[@]}" <<'PY'
+from pathlib import Path
+import sys
+
+out_path = Path(sys.argv[1])
+files = sys.argv[2:]
+lines = out_path.read_text(encoding="utf-8", errors="replace").splitlines()
+sections = []
+cur = None
+idx = 0
+for line in lines:
+    if idx < len(files) and line == f"== {files[idx]} ==":
+        if cur is not None:
+            sections.append(cur)
+        cur = []
+        idx += 1
+    elif cur is not None:
+        cur.append(line)
+if cur is not None:
+    sections.append(cur)
+if len(sections) != len(files):
+    print(f"FAIL reject: expected {len(files)} parse sections, got {len(sections)}", file=sys.stderr)
+    sys.exit(1)
+
+fail = 0
+ok = 0
+for f, body in zip(files, sections):
+    p = Path(f)
+    name = p.name
+    want = []
+    for raw in p.read_text(encoding="utf-8").splitlines():
+        if raw.startswith("# expect: "):
+            want.append(raw[len("# expect: "):])
+        else:
+            break
+    if not want:
+        print(f"FAIL reject {name} has no leading '# expect: <substring>' line", file=sys.stderr)
+        fail = 1
+        continue
+    got = [ln for ln in body if ln.startswith("!")]
+    if not got:
+        print(f"FAIL reject {name} parsed cleanly; it must be rejected", file=sys.stderr)
+        fail = 1
+        continue
+    if len(got) != len(want):
+        print(f"FAIL reject {name} reported {len(got)} diagnostic(s), the header declares {len(want)}", file=sys.stderr)
+        print("     a cascade or a new error is a change to what this case claims; declare every", file=sys.stderr)
+        print("     diagnostic with its own '# expect:' line, in order, or fix the parser", file=sys.stderr)
+        for g in got:
+            print(f"     got: {g}", file=sys.stderr)
+        fail = 1
+        continue
+    mismatch = 0
+    for i, (w, g) in enumerate(zip(want, got), 1):
+        if w not in g:
+            print(f"FAIL reject {name} diagnostic {i} is not the one declared", file=sys.stderr)
+            print(f"     want a diagnostic containing: {w}", file=sys.stderr)
+            print(f"     got: {g}", file=sys.stderr)
+            mismatch = 1
+    if mismatch:
+        fail = 1
+    else:
+        ok += 1
+print(ok)
+sys.exit(fail)
+PY
+)"; then
     fail=1
-    continue
   fi
-  mapfile -t got < <("$compiler" __parse "$f" 2>&1 | grep '^!' || true)
-  if [ "${#got[@]}" -eq 0 ]; then
-    echo "FAIL reject $name parsed cleanly; it must be rejected" >&2
-    fail=1
-    continue
-  fi
-  if [ "${#got[@]}" -ne "${#want[@]}" ]; then
-    echo "FAIL reject $name reported ${#got[@]} diagnostic(s), the header declares ${#want[@]}" >&2
-    echo "     a cascade or a new error is a change to what this case claims; declare every" >&2
-    echo "     diagnostic with its own '# expect:' line, in order, or fix the parser" >&2
-    printf '     got: %s\n' "${got[@]}" >&2
-    fail=1
-    continue
-  fi
-  mismatch=0
-  i=0
-  while [ "$i" -lt "${#want[@]}" ]; do
-    case "${got[$i]}" in
-      *"${want[$i]}"*) ;;
-      *)
-        echo "FAIL reject $name diagnostic $((i + 1)) is not the one declared" >&2
-        echo "     want a diagnostic containing: ${want[$i]}" >&2
-        echo "     got: ${got[$i]}" >&2
-        mismatch=1
-        ;;
-    esac
-    i=$((i + 1))
-  done
-  if [ "$mismatch" != 0 ]; then
-    fail=1
-  else
-    n_rej=$((n_rej + 1))
-  fi
-done
+  rm -f "$rej_out"
+fi
 
 # The parser's repair marks (docs/parser-recovery-design.md section 6): a file
 # that parses cleanly was never repaired, and a rejected one was repaired or
 # lost something. `__marks` prints one line per file, so one call covers each
 # directory.
 marks_clean='damaged=	lost=false'
-shopt -s nullglob
-acc=("$here"/accept/*.dawn)
-rej=("$here"/reject/*.dawn)
-shopt -u nullglob
 if [ "${#acc[@]}" -gt 0 ]; then
   while IFS= read -r line; do
     case "$line" in
       *"$marks_clean") ;;
       *) echo "FAIL accept ${line%%	*} carries a repair mark: ${line#*	}" >&2; fail=1 ;;
     esac
-  done < <("$compiler" __marks "${acc[@]}" 2>&1)
+  done < <(run_compiler __marks "${acc[@]}" 2>&1)
 fi
 if [ "${#rej[@]}" -gt 0 ]; then
   while IFS= read -r line; do
     case "$line" in
       *"$marks_clean") echo "FAIL reject ${line%%	*} carries no repair mark" >&2; fail=1 ;;
     esac
-  done < <("$compiler" __marks "${rej[@]}" 2>&1)
+  done < <(run_compiler __marks "${rej[@]}" 2>&1)
 fi
 
 if [ "$fail" != 0 ]; then
