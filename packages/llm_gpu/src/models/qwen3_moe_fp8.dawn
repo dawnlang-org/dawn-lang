@@ -1,0 +1,1492 @@
+# Phase M5-c + M5-d confluence: pure-Dawn `Qwen3-30B-A3B-FP8` (48 layers,
+# hidden=2048, 32Q/4KV QK-Norm GQA, E=128 experts, K=8 active, I=768)
+# end-to-end FP8 Blockwise (`128x128`) sparse MoE inference over M5-a Paged KV
+# (`KvCachePool` + `BatchState`), multi-shard HuggingFace FP8 Safetensors
+# loader, and same-GPU BF16 vs FP8 A/B benchmark.
+#
+# Weight quantization layout matches HuggingFace `Qwen/Qwen3-30B-A3B-FP8`:
+#   - Quantized (`F8E4M3FN` + `F32` `128x128` `weight_scale_inv`):
+#       * Attention `qkv_proj` (`[5120, 2048]`, scales `[40, 16]`)
+#       * Attention `o_proj` (`[2048, 4096]`, scales `[16, 32]`)
+#       * 128 MoE experts `gate_proj` + `up_proj` (`[128, 1536, 2048]`,
+#         scales `[128, 12, 16]` i.e. `[6, 16]` per gate and `[6, 16]` per up)
+#       * 128 MoE experts `down_proj` (`[128, 2048, 768]`, scales `[128, 16, 6]`)
+#   - Unquantized BF16 (`modules_to_not_convert`):
+#       * `embed_tokens`, `lm_head`, norms, `q_norm`/`k_norm`, `mlp.gate` router.
+#
+# Full 48-layer weight VRAM drops from 61.06 GB (BF16) to 31.18 GB (FP8, 1.96x
+# total / 2.00x linear+expert reduction), running comfortably on a single H200
+# or B200 with zero register spill (`LOCAL_SIZE_BYTES == 0`), zero atomics, and
+# zero host synchronization inside the captured M5-a Paged Decode CUDA Graph.
+
+use std/bytes
+use std/gpu
+use std/gpu.{Gpu, GpuStream, DeviceBuffer, LaunchArg}
+use std/io
+use std/io.{Fs}
+use std/map
+use std/math
+use std/narrow.{BF16, F32, F8E4M3FN}
+use json/render
+use json/value.{Json, JBool, JInt, JNum, JStr, JObj}
+use safetensors/dtype.{
+  BF16 as ST_BF16,
+  F32 as ST_F32,
+  F8_E4M3 as ST_F8_E4M3,
+}
+use safetensors/format.{TensorData, error_text as st_error_text}
+use safetensors/safetensors.{write_file as st_write_file}
+use safetensors/sharded.{
+  ShardedSafe,
+  open_checkpoint,
+  has_tensor,
+  read_tensor_bytes,
+  tensor_info as sharded_tensor_info,
+}
+use llm/moe.{MoeConfig}
+use llm/quant.{f64_to_fp8_e4m3}
+use tileops/args.{buf_arg, i32_arg, f32_arg, ceil_div, fe_wrap}
+use tileops/registry.{OpSpec, compile_catalog}
+use tileops/moe.{MOE_BLOCK_SIZE, moe_max_tiles}
+use tileops/moe_fp8.{build_moe_fp8_catalog}
+use tileops/quant_linear.{
+  QuantLinearSpec,
+  Bf16ToFp81x128,
+  RmsNormToFp81x128,
+  QuantWeightFp8128,
+  Fp8BlockGemm,
+  Fp8BlockDecode,
+  record_quant_linear,
+}
+use runtime/tp.{TpContext, tp_single}
+use runtime/kv.{
+  DEFAULT_PAGE_SIZE,
+  KvCachePool,
+  kv_layer_plane_stride,
+  alloc_paged_kv_pool,
+  free_kv_pool,
+}
+use runtime/state.{
+  BatchState,
+  BatchStepArgs,
+  BatchStepMeta,
+  alloc_batch_state,
+  free_batch_state,
+  upload_batch_meta,
+  read_out_tokens,
+}
+use runtime/graph.{
+  CapturedGraph,
+  capture_batch_graph,
+  destroy_captured_graph,
+  destroy_graph_set,
+  empty_graph_set,
+  find_decode_graph,
+}
+use runtime/runner.{capture_lm_graph_set, execute_batch_step_gpu}
+use models/causal_lm.{
+  op_specs,
+  kv_layouts,
+  free_weights as free_lm_weights,
+  alloc_scratch,
+  free_scratch,
+}
+use models/qwen3_moe.{
+  Qwen3MoeModel,
+  Qwen3MoeConfig,
+  Qwen3MoeWeights,
+  Qwen3MoeScratch,
+  qwen3_moe_30b_a3b_config,
+  alloc_det_qwen3_moe_weights,
+}
+
+## Per-layer FP8 Blockwise (`128x128`) weights for one `Qwen3-30B-A3B-FP8` block.
+pub type Qwen3MoeFp8LayerWeights = {
+  input_norm: DeviceBuffer[BF16],
+  qkv_weight: DeviceBuffer[F8E4M3FN],
+  qkv_scales: DeviceBuffer[F32],
+  qk_norm: DeviceBuffer[BF16],
+  o_weight: DeviceBuffer[F8E4M3FN],
+  o_scales: DeviceBuffer[F32],
+  post_norm: DeviceBuffer[BF16],
+  router_weight: DeviceBuffer[BF16],
+  experts_gate_up: DeviceBuffer[F8E4M3FN],
+  experts_gate_up_scales: DeviceBuffer[F32],
+  experts_down: DeviceBuffer[F8E4M3FN],
+  experts_down_scales: DeviceBuffer[F32],
+}
+
+## Full single-GPU FP8 Blockwise weights for `Qwen3-30B-A3B-FP8`.
+pub type Qwen3MoeFp8Weights = {
+  embed_tokens: DeviceBuffer[BF16],
+  layers: List[Qwen3MoeFp8LayerWeights],
+  final_norm: DeviceBuffer[BF16],
+  lm_head: DeviceBuffer[BF16],
+  linear_vram_bytes: Int,
+  moe_vram_bytes: Int,
+  total_vram_bytes: Int,
+  init_ms: Float,
+}
+
+## Reusable FP8 activation scratch paired with `Qwen3MoeScratch`.
+pub type Qwen3MoeFp8Scratch = {
+  a_fp8: DeviceBuffer[F8E4M3FN],
+  a_scales: DeviceBuffer[F32],
+  mid_fp8: DeviceBuffer[F8E4M3FN],
+  mid_scales: DeviceBuffer[F32],
+}
+
+fn fp8_launch(name: String, gx: Int, args: List[LaunchArg], gy: Int = 1) -> Result[Unit, ForeignError] !Gpu =
+  gpu.launch(name, gx, args, gy = gy)
+
+## Build the minimal 12-kernel FP8 linear + sparse MoE op supplement layered on
+## top of `op_specs(Qwen3MoeModel, ...)`.
+pub fn build_qwen3_moe_fp8_extra_specs(cfg: Qwen3MoeConfig) -> Result[List[OpSpec], String] = {
+  let lin_ops = [
+    record_quant_linear(QuantLinearSpec { name = "op_m5c_bf16_to_fp8_1x128", mode = Bf16ToFp81x128, has_bias = false, has_residual = false })?,
+    record_quant_linear(QuantLinearSpec { name = "op_m5c_rmsnorm_to_fp8_1x128", mode = RmsNormToFp81x128(false, false), has_bias = false, has_residual = false })?,
+    record_quant_linear(QuantLinearSpec { name = "op_m5c_res_rmsnorm_to_fp8_1x128", mode = RmsNormToFp81x128(true, false), has_bias = false, has_residual = false })?,
+    record_quant_linear(QuantLinearSpec { name = "op_m5c_quantize_w_fp8_128x128", mode = QuantWeightFp8128, has_bias = false, has_residual = false })?,
+    record_quant_linear(QuantLinearSpec { name = "op_m5c_fp8_gemm_64x64", mode = Fp8BlockGemm(64, 64), has_bias = false, has_residual = false })?,
+    record_quant_linear(QuantLinearSpec { name = "op_m5c_fp8_gemm_128x64", mode = Fp8BlockGemm(128, 64), has_bias = false, has_residual = false })?,
+    record_quant_linear(QuantLinearSpec { name = "op_m5c_fp8_decode16", mode = Fp8BlockDecode(16), has_bias = false, has_residual = false })?,
+  ]
+  let moe_ops = build_moe_fp8_catalog(cfg.hidden_size, cfg.moe.moe_intermediate_size, block_size = MOE_BLOCK_SIZE)?
+  Ok(lin_ops ++ moe_ops)
+}
+
+## Allocate FP8 activation scratch buffers matching `max_batched_tokens` and `cfg`.
+pub fn alloc_qwen3_moe_fp8_scratch(cfg: Qwen3MoeConfig, max_batched_tokens: Int) -> Result[Qwen3MoeFp8Scratch, ForeignError] !Gpu !io = {
+  let q_dim = cfg.num_attention_heads * cfg.head_dim
+  let max_k = if q_dim > cfg.hidden_size { q_dim } else { cfg.hidden_size }
+  let max_tiles = moe_max_tiles(max_batched_tokens, cfg.moe.num_experts_per_tok, cfg.moe.num_experts, MOE_BLOCK_SIZE)
+  let m_pad = max_tiles * MOE_BLOCK_SIZE
+  let i_dim = cfg.moe.moe_intermediate_size
+  Ok(Qwen3MoeFp8Scratch {
+    a_fp8 = gpu.alloc(F8E4M3FN, max_batched_tokens * max_k)?,
+    a_scales = gpu.alloc(F32, max_batched_tokens * ceil_div(max_k, 128))?,
+    mid_fp8 = gpu.alloc(F8E4M3FN, m_pad * i_dim)?,
+    mid_scales = gpu.alloc(F32, m_pad * ceil_div(i_dim, 128))?,
+  })
+}
+
+## Free FP8 activation scratch buffers.
+pub fn free_qwen3_moe_fp8_scratch(fsc: Qwen3MoeFp8Scratch) -> Unit !Gpu = {
+  let _ = gpu.free(fsc.a_fp8)
+  let _ = gpu.free(fsc.a_scales)
+  let _ = gpu.free(fsc.mid_fp8)
+  let _ = gpu.free(fsc.mid_scales)
+}
+
+## Free all GPU buffers owned by `Qwen3MoeFp8Weights`.
+pub fn free_qwen3_moe_fp8_weights(w: Qwen3MoeFp8Weights) -> Unit !Gpu = {
+  let _ = gpu.free(w.embed_tokens)
+  let _ = gpu.free(w.final_norm)
+  let _ = gpu.free(w.lm_head)
+  for lw in w.layers {
+    let _ = gpu.free(lw.input_norm)
+    let _ = gpu.free(lw.qkv_weight)
+    let _ = gpu.free(lw.qkv_scales)
+    let _ = gpu.free(lw.qk_norm)
+    let _ = gpu.free(lw.o_weight)
+    let _ = gpu.free(lw.o_scales)
+    let _ = gpu.free(lw.post_norm)
+    let _ = gpu.free(lw.router_weight)
+    let _ = gpu.free(lw.experts_gate_up)
+    let _ = gpu.free(lw.experts_gate_up_scales)
+    let _ = gpu.free(lw.experts_down)
+    let _ = gpu.free(lw.experts_down_scales)
+  }
+}
+
+# ---- Deterministic On-GPU Initializer + Instant 128x128 FP8 Quantizer ----
+
+fn q3f_fill_2d(
+  buf: DeviceBuffer[BF16],
+  rows: Int,
+  cols: Int,
+  dst_row_off: Int,
+  seed: Int,
+  scale: Float,
+  bias: Float
+) -> Result[Unit, ForeignError] !Gpu =
+  fp8_launch(
+    "op_q3m_det_fill_2d",
+    rows,
+    [
+      buf_arg(buf),
+      i32_arg(cols),
+      i32_arg(0),
+      i32_arg(0),
+      i32_arg(cols),
+      i32_arg(dst_row_off),
+      i32_arg(seed),
+      f32_arg(scale),
+      f32_arg(bias),
+    ],
+    gy = ceil_div(cols, 256)
+  )
+
+fn q3f_fill_3d(
+  buf: DeviceBuffer[BF16],
+  e_cnt: Int,
+  r_loc: Int,
+  c_loc: Int,
+  dst_r_stride: Int,
+  dst_r_off: Int,
+  seed: Int,
+  scale: Float
+) -> Result[Unit, ForeignError] !Gpu =
+  fp8_launch(
+    "op_q3m_det_fill_3d",
+    e_cnt * r_loc,
+    [
+      buf_arg(buf),
+      i32_arg(r_loc),
+      i32_arg(c_loc),
+      i32_arg(dst_r_stride),
+      i32_arg(dst_r_off),
+      i32_arg(0),
+      i32_arg(0),
+      i32_arg(0),
+      i32_arg(r_loc),
+      i32_arg(c_loc),
+      i32_arg(seed),
+      f32_arg(scale),
+    ],
+    gy = ceil_div(c_loc, 256)
+  )
+
+fn q3f_quantize_2d_fp8(
+  src_bf16: DeviceBuffer[BF16],
+  rows: Int,
+  cols: Int
+) -> Result[(DeviceBuffer[F8E4M3FN], DeviceBuffer[F32], Int), ForeignError] !Gpu !io = {
+  let rb = ceil_div(rows, 128)
+  let cb = ceil_div(cols, 128)
+  let w_q = gpu.alloc(F8E4M3FN, rows * cols)?
+  let w_s = gpu.alloc(F32, rb * cb)?
+  fp8_launch(
+    "op_m5c_quantize_w_fp8_128x128",
+    cb,
+    [buf_arg(src_bf16), buf_arg(w_q), buf_arg(w_s), i32_arg(rows), i32_arg(cols)],
+    gy = rb
+  )?
+  Ok((w_q, w_s, rows * cols + rb * cb * 4))
+}
+
+## Allocate and deterministically initialize full `Qwen3-30B-A3B-FP8` weights on
+## GPU using the exact same deterministic seeds as `alloc_det_qwen3_moe_weights`,
+## quantizing attention and all 128 experts per layer on GPU to `128x128` FP8
+## using a single reusable layer staging buffer (~1.25 GB temporary overhead).
+pub fn alloc_det_qwen3_moe_fp8_weights(
+  cfg: Qwen3MoeConfig,
+  stream: GpuStream
+) -> Result[Qwen3MoeFp8Weights, ForeignError] !Gpu !io = {
+  let t0 = io.with_clock_real(() => io.now())
+  let h = cfg.hidden_size
+  let q_dim = cfg.num_attention_heads * cfg.head_dim
+  let kv_dim = cfg.num_key_value_heads * cfg.head_dim
+  let qkv_dim = q_dim + 2 * kv_dim
+  let e_cnt = cfg.moe.num_experts
+  let i_dim = cfg.moe.moe_intermediate_size
+
+  let embed = gpu.alloc(BF16, cfg.vocab_size * h)?
+  q3f_fill_2d(embed, cfg.vocab_size, h, 0, 10007, 0.02, 0.0)?
+  var total_b = cfg.vocab_size * h * 2
+  var linear_b = 0
+  var moe_b = 0
+
+  # Single reusable per-layer BF16 staging buffers (freed right after loop)
+  let qkv_tmp = gpu.alloc(BF16, qkv_dim * h)?
+  let o_tmp = gpu.alloc(BF16, h * q_dim)?
+  let gu_tmp = gpu.alloc(BF16, e_cnt * 2 * i_dim * h)?
+  let dn_tmp = gpu.alloc(BF16, e_cnt * h * i_dim)?
+
+  var layers: List[Qwen3MoeFp8LayerWeights] = []
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let base_seed = 20011 + l * 997
+    let in_n = gpu.alloc(BF16, h)?
+    q3f_fill_2d(in_n, 1, h, 0, base_seed + 1, 0.05, 1.0)?
+
+    q3f_fill_2d(qkv_tmp, q_dim, h, 0, base_seed + 2, 0.02, 0.0)?
+    q3f_fill_2d(qkv_tmp, kv_dim, h, q_dim, base_seed + 3, 0.02, 0.0)?
+    q3f_fill_2d(qkv_tmp, kv_dim, h, q_dim + kv_dim, base_seed + 4, 0.02, 0.0)?
+    let (qkv_q, qkv_s, qkv_b) = q3f_quantize_2d_fp8(qkv_tmp, qkv_dim, h)?
+
+    let qk_n = gpu.alloc(BF16, 2 * cfg.head_dim)?
+    q3f_fill_2d(qk_n, 1, cfg.head_dim, 0, base_seed + 5, 0.05, 1.0)?
+    q3f_fill_2d(qk_n, 1, cfg.head_dim, 1, base_seed + 6, 0.05, 1.0)?
+
+    q3f_fill_2d(o_tmp, h, q_dim, 0, base_seed + 7, 0.02, 0.0)?
+    let (o_q, o_s, o_b) = q3f_quantize_2d_fp8(o_tmp, h, q_dim)?
+
+    let post_n = gpu.alloc(BF16, h)?
+    q3f_fill_2d(post_n, 1, h, 0, base_seed + 8, 0.05, 1.0)?
+
+    let r_w = gpu.alloc(BF16, e_cnt * h)?
+    q3f_fill_2d(r_w, e_cnt, h, 0, base_seed + 9, 0.25, 0.0)?
+
+    # Every expert gate [768, 2048] and up [768, 2048] is 6*128 rows: flat 2D
+    # 128x128 quantization produces exact [E, 2*6, 16] F32 weight_scale_inv.
+    q3f_fill_3d(gu_tmp, e_cnt, i_dim, h, 2 * i_dim, 0, base_seed + 10, 0.02)?
+    q3f_fill_3d(gu_tmp, e_cnt, i_dim, h, 2 * i_dim, i_dim, base_seed + 11, 0.02)?
+    let (gu_q, gu_s, gu_b) = q3f_quantize_2d_fp8(gu_tmp, e_cnt * 2 * i_dim, h)?
+
+    q3f_fill_3d(dn_tmp, e_cnt, h, i_dim, h, 0, base_seed + 12, 0.02)?
+    let (dn_q, dn_s, dn_b) = q3f_quantize_2d_fp8(dn_tmp, e_cnt * h, i_dim)?
+
+    let r_b = e_cnt * h * 2
+    let norm_b = (h + 2 * cfg.head_dim + h) * 2
+    linear_b = linear_b + qkv_b + o_b + gu_b + dn_b
+    moe_b = moe_b + r_b + gu_b + dn_b
+    total_b = total_b + norm_b + r_b + qkv_b + o_b + gu_b + dn_b
+    layers = layers ++ [Qwen3MoeFp8LayerWeights {
+      input_norm = in_n,
+      qkv_weight = qkv_q,
+      qkv_scales = qkv_s,
+      qk_norm = qk_n,
+      o_weight = o_q,
+      o_scales = o_s,
+      post_norm = post_n,
+      router_weight = r_w,
+      experts_gate_up = gu_q,
+      experts_gate_up_scales = gu_s,
+      experts_down = dn_q,
+      experts_down_scales = dn_s,
+    }]
+    l = l + 1
+  }
+
+  let _ = gpu.free(qkv_tmp)
+  let _ = gpu.free(o_tmp)
+  let _ = gpu.free(gu_tmp)
+  let _ = gpu.free(dn_tmp)
+
+  let fnorm = gpu.alloc(BF16, h)?
+  q3f_fill_2d(fnorm, 1, h, 0, 90001, 0.05, 1.0)?
+  total_b = total_b + h * 2
+
+  let lm_head = gpu.alloc(BF16, cfg.vocab_size * h)?
+  q3f_fill_2d(lm_head, cfg.vocab_size, h, 0, 90007, 0.02, 0.0)?
+  total_b = total_b + cfg.vocab_size * h * 2
+
+  gpu.stream_sync(stream)?
+  let t1 = io.with_clock_real(() => io.now())
+  Ok(Qwen3MoeFp8Weights {
+    embed_tokens = embed,
+    layers = layers,
+    final_norm = fnorm,
+    lm_head = lm_head,
+    linear_vram_bytes = linear_b,
+    moe_vram_bytes = moe_b,
+    total_vram_bytes = total_b,
+    init_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0,
+  })
+}
+
+# ---- Real Multi-Shard HuggingFace `Qwen/Qwen3-30B-A3B-FP8` Loader ----
+
+fn sharded_check_fp8_tensor(
+  ckpt: ShardedSafe,
+  w_name: String,
+  s_name: String,
+  exp_rows: Int,
+  exp_cols: Int
+) -> Result[Unit, String] = {
+  let wi = match sharded_tensor_info(ckpt, w_name) {
+    Some(info) -> info
+    None -> return Err("missing '${w_name}'")
+  }
+  if wi.dtype != ST_F8_E4M3 || wi.shape != [exp_rows, exp_cols] {
+    return Err("'${w_name}' expected F8_E4M3 [${exp_rows}, ${exp_cols}], got ${show(wi.dtype)} ${show(wi.shape)}")
+  }
+  let si = match sharded_tensor_info(ckpt, s_name) {
+    Some(info) -> info
+    None -> return Err("missing '${s_name}'")
+  }
+  let sr = ceil_div(exp_rows, 128)
+  let sc = ceil_div(exp_cols, 128)
+  if si.dtype != ST_F32 || si.shape != [sr, sc] {
+    return Err("'${s_name}' expected F32 [${sr}, ${sc}], got ${show(si.dtype)} ${show(si.shape)}")
+  }
+  Ok(())
+}
+
+## Validate a multi-shard HuggingFace `Qwen3-30B-A3B-FP8` checkpoint's tensor
+## names, `F8_E4M3` weight shapes, and `F32` `weight_scale_inv` block shapes
+## (`[6, 16]` for gate/up and `[16, 6]` for down) without touching the GPU.
+pub fn validate_qwen3_moe_fp8_checkpoint(cfg: Qwen3MoeConfig, ckpt: ShardedSafe) -> Result[Int, String] = {
+  let h = cfg.hidden_size
+  let q_dim = cfg.num_attention_heads * cfg.head_dim
+  let kv_dim = cfg.num_key_value_heads * cfg.head_dim
+  let i_dim = cfg.moe.moe_intermediate_size
+  let e_cnt = cfg.moe.num_experts
+  var checked = 0
+  if not has_tensor(ckpt, "model.embed_tokens.weight") || not has_tensor(ckpt, "model.norm.weight") || not has_tensor(ckpt, "lm_head.weight") {
+    return Err("FP8 MoE checkpoint missing embed_tokens, model.norm, or lm_head")
+  }
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let p = "model.layers.${l}."
+    sharded_check_fp8_tensor(ckpt, p ++ "self_attn.q_proj.weight", p ++ "self_attn.q_proj.weight_scale_inv", q_dim, h)?
+    sharded_check_fp8_tensor(ckpt, p ++ "self_attn.k_proj.weight", p ++ "self_attn.k_proj.weight_scale_inv", kv_dim, h)?
+    sharded_check_fp8_tensor(ckpt, p ++ "self_attn.v_proj.weight", p ++ "self_attn.v_proj.weight_scale_inv", kv_dim, h)?
+    sharded_check_fp8_tensor(ckpt, p ++ "self_attn.o_proj.weight", p ++ "self_attn.o_proj.weight_scale_inv", h, q_dim)?
+    checked = checked + 4
+    var e = 0
+    while e < e_cnt {
+      let ep = p ++ "mlp.experts.${e}."
+      sharded_check_fp8_tensor(ckpt, ep ++ "gate_proj.weight", ep ++ "gate_proj.weight_scale_inv", i_dim, h)?
+      sharded_check_fp8_tensor(ckpt, ep ++ "up_proj.weight", ep ++ "up_proj.weight_scale_inv", i_dim, h)?
+      sharded_check_fp8_tensor(ckpt, ep ++ "down_proj.weight", ep ++ "down_proj.weight_scale_inv", h, i_dim)?
+      checked = checked + 3
+      e = e + 1
+    }
+    l = l + 1
+  }
+  Ok(checked)
+}
+
+fn upload_sharded_bf16_full(ckpt: ShardedSafe, name: String) -> Result[(DeviceBuffer[BF16], Int), ForeignError] !Gpu !io = {
+  let raw = match io.with_fs_real(() => read_tensor_bytes(ckpt, name)) {
+    Ok(b) -> b
+    Err(e) -> return Err(fe_wrap("q3fp8.bf16", st_error_text(e)))
+  }
+  let nb = len(raw)
+  let buf = gpu.alloc(BF16, nb / 2)?
+  gpu.copy_bytes_from_host(buf, 0, raw)?
+  Ok((buf, nb))
+}
+
+fn upload_sharded_bf16_pair(ckpt: ShardedSafe, name_a: String, name_b: String) -> Result[(DeviceBuffer[BF16], Int), ForeignError] !Gpu !io = {
+  let ra = match io.with_fs_real(() => read_tensor_bytes(ckpt, name_a)) {
+    Ok(b) -> b
+    Err(e) -> return Err(fe_wrap("q3fp8.pair_a", st_error_text(e)))
+  }
+  let rb = match io.with_fs_real(() => read_tensor_bytes(ckpt, name_b)) {
+    Ok(b) -> b
+    Err(e) -> return Err(fe_wrap("q3fp8.pair_b", st_error_text(e)))
+  }
+  let buf = gpu.alloc(BF16, (len(ra) + len(rb)) / 2)?
+  gpu.copy_bytes_from_host(buf, 0, ra)?
+  gpu.copy_bytes_from_host(buf, len(ra), rb)?
+  Ok((buf, len(ra) + len(rb)))
+}
+
+fn read_ckpt_bytes(ckpt: ShardedSafe, tag: String, name: String) -> Result[Bytes, ForeignError] !io =
+  match io.with_fs_real(() => read_tensor_bytes(ckpt, name)) {
+    Ok(b) -> Ok(b)
+    Err(e) -> Err(fe_wrap(tag, st_error_text(e)))
+  }
+
+fn load_sharded_fp8_layer(
+  cfg: Qwen3MoeConfig,
+  ckpt: ShardedSafe,
+  layer_idx: Int
+) -> Result[(Qwen3MoeFp8LayerWeights, Int, Int, Int), ForeignError] !Gpu !io = {
+  let h = cfg.hidden_size
+  let q_dim = cfg.num_attention_heads * cfg.head_dim
+  let kv_dim = cfg.num_key_value_heads * cfg.head_dim
+  let qkv_dim = q_dim + 2 * kv_dim
+  let e_cnt = cfg.moe.num_experts
+  let i_dim = cfg.moe.moe_intermediate_size
+  let h_blks = ceil_div(h, 128)
+  let i_blks = ceil_div(i_dim, 128)
+  let q_blks = ceil_div(q_dim, 128)
+  let qkv_blks = ceil_div(qkv_dim, 128)
+  let p = "model.layers.${layer_idx}."
+
+  let (in_n, b_in) = upload_sharded_bf16_full(ckpt, p ++ "input_layernorm.weight")?
+  let (qk_n, b_qk) = upload_sharded_bf16_pair(ckpt, p ++ "self_attn.q_norm.weight", p ++ "self_attn.k_norm.weight")?
+  let (post_n, b_pn) = upload_sharded_bf16_full(ckpt, p ++ "post_attention_layernorm.weight")?
+  let (r_w, b_rw) = upload_sharded_bf16_full(ckpt, p ++ "mlp.gate.weight")?
+
+  let qkv_q = gpu.alloc(F8E4M3FN, qkv_dim * h)?
+  let qkv_s = gpu.alloc(F32, qkv_blks * h_blks)?
+  let rq = read_ckpt_bytes(ckpt, "q3fp8.q", p ++ "self_attn.q_proj.weight")?
+  let rk = read_ckpt_bytes(ckpt, "q3fp8.k", p ++ "self_attn.k_proj.weight")?
+  let rv = read_ckpt_bytes(ckpt, "q3fp8.v", p ++ "self_attn.v_proj.weight")?
+  gpu.copy_bytes_from_host(qkv_q, 0, rq)?
+  gpu.copy_bytes_from_host(qkv_q, len(rq), rk)?
+  gpu.copy_bytes_from_host(qkv_q, len(rq) + len(rk), rv)?
+  let sq = read_ckpt_bytes(ckpt, "q3fp8.qs", p ++ "self_attn.q_proj.weight_scale_inv")?
+  let sk = read_ckpt_bytes(ckpt, "q3fp8.ks", p ++ "self_attn.k_proj.weight_scale_inv")?
+  let sv = read_ckpt_bytes(ckpt, "q3fp8.vs", p ++ "self_attn.v_proj.weight_scale_inv")?
+  gpu.copy_bytes_from_host(qkv_s, 0, sq)?
+  gpu.copy_bytes_from_host(qkv_s, len(sq), sk)?
+  gpu.copy_bytes_from_host(qkv_s, len(sq) + len(sk), sv)?
+  let qkv_b = len(rq) + len(rk) + len(rv) + len(sq) + len(sk) + len(sv)
+
+  let o_q = gpu.alloc(F8E4M3FN, h * q_dim)?
+  let o_s = gpu.alloc(F32, h_blks * q_blks)?
+  let ro = read_ckpt_bytes(ckpt, "q3fp8.o", p ++ "self_attn.o_proj.weight")?
+  let so = read_ckpt_bytes(ckpt, "q3fp8.os", p ++ "self_attn.o_proj.weight_scale_inv")?
+  gpu.copy_bytes_from_host(o_q, 0, ro)?
+  gpu.copy_bytes_from_host(o_s, 0, so)?
+  let o_b = len(ro) + len(so)
+
+  let gu_q = gpu.alloc(F8E4M3FN, e_cnt * 2 * i_dim * h)?
+  let gu_s = gpu.alloc(F32, e_cnt * 2 * i_blks * h_blks)?
+  let dn_q = gpu.alloc(F8E4M3FN, e_cnt * h * i_dim)?
+  let dn_s = gpu.alloc(F32, e_cnt * h_blks * i_blks)?
+  let gu_exp_b = 2 * i_dim * h
+  let gu_sc_exp_b = 2 * i_blks * h_blks * 4
+  let dn_exp_b = h * i_dim
+  let dn_sc_exp_b = h_blks * i_blks * 4
+  var e = 0
+  while e < e_cnt {
+    let ep = p ++ "mlp.experts.${e}."
+    let rg = read_ckpt_bytes(ckpt, "q3fp8.eg", ep ++ "gate_proj.weight")?
+    let ru = read_ckpt_bytes(ckpt, "q3fp8.eu", ep ++ "up_proj.weight")?
+    let sg = read_ckpt_bytes(ckpt, "q3fp8.egs", ep ++ "gate_proj.weight_scale_inv")?
+    let su = read_ckpt_bytes(ckpt, "q3fp8.eus", ep ++ "up_proj.weight_scale_inv")?
+    gpu.copy_bytes_from_host(gu_q, e * gu_exp_b, rg)?
+    gpu.copy_bytes_from_host(gu_q, e * gu_exp_b + len(rg), ru)?
+    gpu.copy_bytes_from_host(gu_s, e * gu_sc_exp_b, sg)?
+    gpu.copy_bytes_from_host(gu_s, e * gu_sc_exp_b + len(sg), su)?
+
+    let rd = read_ckpt_bytes(ckpt, "q3fp8.ed", ep ++ "down_proj.weight")?
+    let sd = read_ckpt_bytes(ckpt, "q3fp8.eds", ep ++ "down_proj.weight_scale_inv")?
+    gpu.copy_bytes_from_host(dn_q, e * dn_exp_b, rd)?
+    gpu.copy_bytes_from_host(dn_s, e * dn_sc_exp_b, sd)?
+    e = e + 1
+  }
+  let gu_b = e_cnt * (gu_exp_b + gu_sc_exp_b)
+  let dn_b = e_cnt * (dn_exp_b + dn_sc_exp_b)
+  let lin_b = qkv_b + o_b + gu_b + dn_b
+  let moe_b = b_rw + gu_b + dn_b
+  let tot_b = b_in + b_qk + b_pn + b_rw + lin_b
+  let lw = Qwen3MoeFp8LayerWeights {
+    input_norm = in_n,
+    qkv_weight = qkv_q,
+    qkv_scales = qkv_s,
+    qk_norm = qk_n,
+    o_weight = o_q,
+    o_scales = o_s,
+    post_norm = post_n,
+    router_weight = r_w,
+    experts_gate_up = gu_q,
+    experts_gate_up_scales = gu_s,
+    experts_down = dn_q,
+    experts_down_scales = dn_s,
+  }
+  Ok((lw, lin_b, moe_b, tot_b))
+}
+
+## Stream-load a real multi-shard HuggingFace `Qwen/Qwen3-30B-A3B-FP8`
+## checkpoint (`model.safetensors.index.json` or `model.safetensors`) directly
+## into GPU `F8E4M3FN` + `F32` `weight_scale_inv` buffers with zero transpose.
+pub fn load_qwen3_moe_fp8_sharded(
+  cfg: Qwen3MoeConfig,
+  model_dir: String
+) -> Result[Qwen3MoeFp8Weights, ForeignError] !Gpu !io = {
+  let t0 = io.with_clock_real(() => io.now())
+  let ckpt = match io.with_fs_real(() => open_checkpoint(model_dir)) {
+    Ok(c) -> c
+    Err(e) -> return Err(fe_wrap("q3fp8.open", st_error_text(e)))
+  }
+  match validate_qwen3_moe_fp8_checkpoint(cfg, ckpt) {
+    Ok(_) -> ()
+    Err(msg) -> return Err(fe_wrap("q3fp8.validate", msg))
+  }
+  let (embed, eb) = upload_sharded_bf16_full(ckpt, "model.embed_tokens.weight")?
+  var total_b = eb
+  var linear_b = 0
+  var moe_b = 0
+  var layers: List[Qwen3MoeFp8LayerWeights] = []
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let (lw, lb, mb, tb) = load_sharded_fp8_layer(cfg, ckpt, l)?
+    linear_b = linear_b + lb
+    moe_b = moe_b + mb
+    total_b = total_b + tb
+    layers = layers ++ [lw]
+    l = l + 1
+  }
+  let (fnorm, fb) = upload_sharded_bf16_full(ckpt, "model.norm.weight")?
+  let (lm_head, lmb) = upload_sharded_bf16_full(ckpt, "lm_head.weight")?
+  total_b = total_b + fb + lmb
+  let t1 = io.with_clock_real(() => io.now())
+  Ok(Qwen3MoeFp8Weights {
+    embed_tokens = embed,
+    layers = layers,
+    final_norm = fnorm,
+    lm_head = lm_head,
+    linear_vram_bytes = linear_b,
+    moe_vram_bytes = moe_b,
+    total_vram_bytes = total_b,
+    init_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0,
+  })
+}
+
+# ---- M5-a Paged BatchState FP8 Blockwise Prefill & CUDA Graph Decode ----
+
+fn emit_fp8_attn_linear(
+  a_fp8: DeviceBuffer[F8E4M3FN],
+  a_scales: DeviceBuffer[F32],
+  w_q: DeviceBuffer[F8E4M3FN],
+  w_s: DeviceBuffer[F32],
+  y: DeviceBuffer[BF16],
+  m: Int,
+  n: Int,
+  k: Int
+) -> Result[Unit, ForeignError] !Gpu = {
+  let args = [buf_arg(a_fp8), buf_arg(a_scales), buf_arg(w_q), buf_arg(w_s), buf_arg(y), i32_arg(m), i32_arg(n), i32_arg(k)]
+  if m == 1 {
+    if n >= 2048 {
+      fp8_launch("op_m5c_fp8_gemm_64x64", ceil_div(n, 64), args, gy = 1)
+    } else {
+      fp8_launch("op_m5c_fp8_decode16", n / 16, args, gy = 1)
+    }
+  } else if m >= 128 {
+    fp8_launch("op_m5c_fp8_gemm_128x64", ceil_div(n, 64), args, gy = ceil_div(m, 128))
+  } else {
+    fp8_launch("op_m5c_fp8_gemm_64x64", ceil_div(n, 64), args, gy = ceil_div(m, 64))
+  }
+}
+
+fn emit_fp8_router_linear(
+  x: DeviceBuffer[BF16],
+  w: DeviceBuffer[BF16],
+  y: DeviceBuffer[BF16],
+  m_rows: Int,
+  n_dim: Int,
+  k_dim: Int
+) -> Result[Unit, ForeignError] !Gpu =
+  if m_rows == 1 && n_dim % 4 == 0 {
+    fp8_launch("op_decode_gemv_4row", n_dim / 4, [buf_arg(x), buf_arg(w), buf_arg(y), i32_arg(n_dim), i32_arg(k_dim)])
+  } else if m_rows == 1 {
+    fp8_launch("op_decode_nobias", n_dim, [buf_arg(x), buf_arg(w), buf_arg(y), i32_arg(n_dim), i32_arg(k_dim)])
+  } else {
+    fp8_launch("op_q3m_prefill_linear", ceil_div(n_dim, 64), [buf_arg(x), buf_arg(w), buf_arg(y), i32_arg(m_rows), i32_arg(n_dim), i32_arg(k_dim)], gy = ceil_div(m_rows, 64))
+  }
+
+fn emit_fp8_lm_head_and_argmax(
+  cfg: Qwen3MoeConfig,
+  w: Qwen3MoeFp8Weights,
+  sc: Qwen3MoeScratch,
+  st: BatchState,
+  args: BatchStepArgs
+) -> Result[Unit, ForeignError] !Gpu = {
+  if args.num_logits <= 0 {
+    return Ok(())
+  }
+  let h = cfg.hidden_size
+  let v = cfg.vocab_size
+  if args.num_logits == 1 {
+    if args.num_tokens == 1 && args.is_decode_only {
+      fp8_launch("op_lm_head", v / 4, [buf_arg(sc.norm), buf_arg(w.lm_head), buf_arg(st.logits_full), i32_arg(v), i32_arg(h), i32_arg(0)])?
+    } else {
+      fp8_launch("op_q3m_gather_rows", 1, [buf_arg(sc.norm), buf_arg(st.logits_indices), buf_arg(sc.lm_in), i32_arg(1)], gy = h / 128)?
+      fp8_launch("op_lm_head", v / 4, [buf_arg(sc.lm_in), buf_arg(w.lm_head), buf_arg(st.logits_full), i32_arg(v), i32_arg(h), i32_arg(0)])?
+    }
+  } else {
+    let lm_src = if args.is_decode_only {
+      sc.norm
+    } else {
+      fp8_launch("op_q3m_gather_rows", args.num_logits, [buf_arg(sc.norm), buf_arg(st.logits_indices), buf_arg(sc.lm_in), i32_arg(args.num_logits)], gy = h / 128)?
+      sc.lm_in
+    }
+    fp8_launch(
+      "op_lm_head_batched",
+      v,
+      [buf_arg(lm_src), buf_arg(w.lm_head), buf_arg(st.logits_full), i32_arg(args.num_logits), i32_arg(v), i32_arg(h)],
+      gy = ceil_div(args.num_logits, 8)
+    )?
+  }
+  fp8_launch("op_argmax_part", st.n_argmax_parts, [buf_arg(st.logits_full), buf_arg(st.part_vals), buf_arg(st.part_idxs), i32_arg(v), i32_arg(v), i32_arg(args.num_logits)], gy = args.num_logits)?
+  fp8_launch("op_argmax_final", 1, [buf_arg(st.part_vals), buf_arg(st.part_idxs), buf_arg(st.out_toks), i32_arg(st.n_argmax_parts)], gy = args.num_logits)
+}
+
+## Emit one unified M5-a Paged `BatchState` FP8 Blockwise `Qwen3-30B-A3B-FP8`
+## step (Prefill, Chunked Prefill, Mixed Batch, or CUDA-Graph-capturable Decode)
+## on the active stream (`5 + 14 * num_layers = 677` nodes for `B=1` 48-layer
+## Decode with zero host synchronization and zero atomics).
+pub fn emit_qwen3_moe_fp8_batch_step(
+  cfg: Qwen3MoeConfig,
+  w: Qwen3MoeFp8Weights,
+  sc: Qwen3MoeScratch,
+  fsc: Qwen3MoeFp8Scratch,
+  kv: KvCachePool,
+  st: BatchState,
+  args: BatchStepArgs
+) -> Result[Unit, ForeignError] !Gpu = {
+  let t_n = args.num_tokens
+  let s_n = args.num_seqs
+  let h = cfg.hidden_size
+  let hq = cfg.num_attention_heads
+  let hkv = cfg.num_key_value_heads
+  let q_dim = hq * cfg.head_dim
+  let qkv_dim = q_dim + 2 * hkv * cfg.head_dim
+  let e_cnt = cfg.moe.num_experts
+  let i_dim = cfg.moe.moe_intermediate_size
+  let top_k = cfg.moe.num_experts_per_tok
+  let max_tiles = moe_max_tiles(t_n, top_k, e_cnt, MOE_BLOCK_SIZE)
+  let m_padded = max_tiles * MOE_BLOCK_SIZE
+  let eps = f32_arg(cfg.rms_norm_eps)
+  let mb_arg = i32_arg(st.max_blocks_per_seq)
+  let q_blks = ceil_div(args.max_q_len, 64)
+
+  fp8_launch("op_q3m_embed", t_n, [buf_arg(w.embed_tokens), buf_arg(st.input_ids), buf_arg(sc.h0), i32_arg(t_n)], gy = h / 128)?
+  fp8_launch("op_m5c_rmsnorm_to_fp8_1x128", t_n, [buf_arg(sc.h0), buf_arg(w.layers[0].input_norm), buf_arg(fsc.a_fp8), buf_arg(fsc.a_scales), i32_arg(t_n), i32_arg(h), eps])?
+
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let lw = w.layers[l]
+    let kv_buf = kv.buffers[l]
+    let ps_arg = i32_arg(kv_layer_plane_stride(kv.layouts[l]))
+
+    # FP8 Attention QKV -> QK-Norm Paged RoPE -> Paged GQA -> FP8 O
+    emit_fp8_attn_linear(fsc.a_fp8, fsc.a_scales, lw.qkv_weight, lw.qkv_scales, sc.qkv_lin, t_n, qkv_dim, h)?
+    fp8_launch(
+      "op_q3m_rope_kv_paged",
+      t_n,
+      [buf_arg(sc.qkv_lin), buf_arg(lw.qk_norm), buf_arg(sc.cos_sin_tbl), buf_arg(st.positions), buf_arg(st.slot_mapping), buf_arg(sc.q_rot), buf_arg(kv_buf), ps_arg],
+      gy = hq + hkv
+    )?
+    if args.is_decode_only {
+      fp8_launch(
+        "op_q3m_attn_paged_decode",
+        hkv,
+        [buf_arg(sc.q_rot), buf_arg(kv_buf), buf_arg(st.block_tables), buf_arg(st.context_lens), buf_arg(sc.attn_out), mb_arg, ps_arg],
+        gy = s_n
+      )?
+    } else {
+      fp8_launch(
+        "op_q3m_attn_paged_chunked",
+        q_blks,
+        [buf_arg(sc.q_rot), buf_arg(kv_buf), buf_arg(st.block_tables), buf_arg(st.query_start_loc), buf_arg(st.context_lens), buf_arg(sc.attn_out), mb_arg, ps_arg],
+        gy = s_n * hq
+      )?
+    }
+    fp8_launch("op_m5c_bf16_to_fp8_1x128", q_dim / 128, [buf_arg(sc.attn_out), buf_arg(fsc.a_fp8), buf_arg(fsc.a_scales), i32_arg(t_n), i32_arg(q_dim)], gy = t_n)?
+    emit_fp8_attn_linear(fsc.a_fp8, fsc.a_scales, lw.o_weight, lw.o_scales, sc.proj_out, t_n, h, q_dim)?
+
+    # Single fused Res+RMSNorm emitting BOTH BF16 `sc.norm` (router) and FP8 `a_fp8/a_scales` (experts)
+    fp8_launch("op_m5cd_res_rmsnorm_bf16_fp8", t_n, [buf_arg(sc.proj_out), buf_arg(sc.h0), buf_arg(lw.post_norm), buf_arg(sc.h1), buf_arg(sc.norm), buf_arg(fsc.a_fp8), buf_arg(fsc.a_scales), i32_arg(t_n), i32_arg(h), eps])?
+
+    # BF16 Router + Zero-atomic GPU align + FP8 Sparse MoE
+    emit_fp8_router_linear(sc.norm, lw.router_weight, sc.router_logits, t_n, e_cnt, h)?
+    fp8_launch("op_q3m_moe_route", t_n, [buf_arg(sc.router_logits), buf_arg(sc.topk_ids), buf_arg(sc.topk_weights)])?
+    fp8_launch("op_q3m_moe_align_counts", 1, [buf_arg(sc.topk_ids), buf_arg(sc.expert_counts), buf_arg(sc.expert_tile_starts), buf_arg(sc.num_active_tiles), i32_arg(t_n * top_k), i32_arg(0)])?
+    fp8_launch("op_q3m_moe_align_scatter", e_cnt + 1, [buf_arg(sc.topk_ids), buf_arg(sc.expert_counts), buf_arg(sc.expert_tile_starts), buf_arg(sc.num_active_tiles), buf_arg(sc.sorted_src), buf_arg(sc.token_slots), buf_arg(sc.tile_eids), i32_arg(t_n), i32_arg(0), i32_arg(max_tiles)])?
+    if t_n == 1 {
+      fp8_launch("op_m5cd_moe_fp8_dec_gate_up", i_dim / 2, [buf_arg(fsc.a_fp8), buf_arg(fsc.a_scales), buf_arg(lw.experts_gate_up), buf_arg(lw.experts_gate_up_scales), buf_arg(sc.sorted_src), buf_arg(sc.tile_eids), buf_arg(sc.mid_sorted)], gy = max_tiles)?
+      fp8_launch("op_m5cd_moe_fp8_dec_down", h / 4, [buf_arg(sc.mid_sorted), buf_arg(lw.experts_down), buf_arg(lw.experts_down_scales), buf_arg(sc.tile_eids), buf_arg(sc.down_sorted)], gy = max_tiles)?
+    } else {
+      fp8_launch("op_m5cd_moe_fp8_pf_gate_up", max_tiles, [buf_arg(fsc.a_fp8), buf_arg(fsc.a_scales), buf_arg(lw.experts_gate_up), buf_arg(lw.experts_gate_up_scales), buf_arg(sc.sorted_src), buf_arg(sc.tile_eids), buf_arg(fsc.mid_fp8), buf_arg(fsc.mid_scales), i32_arg(t_n), i32_arg(m_padded)], gy = i_dim / 128)?
+      fp8_launch("op_m5cd_moe_fp8_pf_down", max_tiles, [buf_arg(fsc.mid_fp8), buf_arg(fsc.mid_scales), buf_arg(lw.experts_down), buf_arg(lw.experts_down_scales), buf_arg(sc.tile_eids), buf_arg(sc.down_sorted), i32_arg(m_padded)], gy = h / 64)?
+    }
+    fp8_launch("op_q3m_moe_combine", ceil_div(h, 256), [buf_arg(sc.down_sorted), buf_arg(sc.token_slots), buf_arg(sc.topk_weights), buf_arg(sc.proj_out), i32_arg(t_n), i32_arg(m_padded)], gy = t_n)?
+
+    if l + 1 < cfg.num_hidden_layers {
+      fp8_launch("op_m5c_res_rmsnorm_to_fp8_1x128", t_n, [buf_arg(sc.proj_out), buf_arg(sc.h1), buf_arg(w.layers[l + 1].input_norm), buf_arg(sc.h0), buf_arg(fsc.a_fp8), buf_arg(fsc.a_scales), i32_arg(t_n), i32_arg(h), eps])?
+    } else {
+      fp8_launch("op_q3m_fused_res_rmsnorm", t_n, [buf_arg(sc.proj_out), buf_arg(sc.h1), buf_arg(w.final_norm), buf_arg(sc.h0), buf_arg(sc.norm), eps])?
+    }
+    l = l + 1
+  }
+
+  emit_fp8_lm_head_and_argmax(cfg, w, sc, st, args)
+}
+
+## Minimum CUDA Graph node count for a `B=1` FP8 Blockwise Decode step.
+pub fn qwen3_moe_fp8_decode_min_nodes(cfg: Qwen3MoeConfig) -> Int =
+  5 + 14 * cfg.num_hidden_layers
+
+# ---- Paged BatchState Metadata Builders & Replay Helpers ----
+
+fn q3f_synth_ids(n: Int) -> List[Int] = {
+  var xs: List[Int] = []
+  var i = 0
+  while i < n {
+    xs = xs ++ [100 + (i * 97) % 10000]
+    i = i + 1
+  }
+  xs
+}
+
+fn q3f_b1_block_table(max_blocks: Int) -> List[Int] = {
+  var bt: List[Int] = []
+  var i = 0
+  while i < max_blocks {
+    bt = bt ++ [i]
+    i = i + 1
+  }
+  bt
+}
+
+fn q3f_b1_prefill_meta(prompt_ids: List[Int], max_blocks: Int) -> BatchStepMeta = {
+  let plen = len(prompt_ids)
+  var pos: List[Int] = []
+  var slots: List[Int] = []
+  var i = 0
+  while i < plen {
+    pos = pos ++ [i]
+    slots = slots ++ [i]
+    i = i + 1
+  }
+  BatchStepMeta {
+    args = BatchStepArgs {
+      num_tokens = plen,
+      num_seqs = 1,
+      num_logits = 1,
+      is_decode_only = false,
+      max_q_len = plen,
+    },
+    decode_bucket = None,
+    mixed_bucket = None,
+    input_ids = prompt_ids,
+    positions = pos,
+    slot_mapping = slots,
+    block_tables = q3f_b1_block_table(max_blocks),
+    context_lens = [plen],
+    query_start_loc = [0, plen],
+    logits_indices = [plen - 1],
+    logits_req_ids = [0],
+    cow_copies = [],
+  }
+}
+
+fn q3f_b1_decode_meta(tok: Int, pos: Int, max_blocks: Int) -> BatchStepMeta =
+  BatchStepMeta {
+    args = BatchStepArgs {
+      num_tokens = 1,
+      num_seqs = 1,
+      num_logits = 1,
+      is_decode_only = true,
+      max_q_len = 1,
+    },
+    decode_bucket = Some(1),
+    mixed_bucket = None,
+    input_ids = [tok],
+    positions = [pos],
+    slot_mapping = [pos],
+    block_tables = q3f_b1_block_table(max_blocks),
+    context_lens = [pos + 1],
+    query_start_loc = [0, 1],
+    logits_indices = [0],
+    logits_req_ids = [0],
+    cow_copies = [],
+  }
+
+fn q3f_read_logits(st: BatchState, vocab: Int) -> Result[List[Float], ForeignError] !io = {
+  let raw = gpu.copy_bytes_to_host(st.logits_full, 0, vocab * 4)?
+  Ok(bytes.unpack_floats(raw, 4))
+}
+
+fn q3f_calc_parity(a: List[Float], b: List[Float]) -> (Float, Float) = {
+  let n = len(a)
+  var dot = 0.0
+  var na = 0.0
+  var nb = 0.0
+  var ma = 0.0
+  var i = 0
+  while i < n {
+    let va = a[i]
+    let vb = b[i]
+    dot = dot + va * vb
+    na = na + va * va
+    nb = nb + vb * vb
+    let d = va - vb
+    let ad = if d < 0.0 { 0.0 - d } else { d }
+    if ad > ma { ma = ad }
+    i = i + 1
+  }
+  let den = math.sqrt(na) * math.sqrt(nb)
+  let cos = if den == 0.0 { 0.0 } else { dot / den }
+  (cos, ma)
+}
+
+fn q3f_replay_b1_graph(
+  st: BatchState,
+  cg: CapturedGraph,
+  stream: GpuStream,
+  first_tok: Int,
+  start_pos: Int,
+  steps: Int
+) -> Result[(List[Int], Float, Float), ForeignError] !Gpu !io = {
+  var toks: List[Int] = []
+  var cur = first_tok
+  var total_gpu_ms = 0.0
+  let ev0 = gpu.event_create()?
+  let ev1 = gpu.event_create()?
+  let t0 = io.with_clock_real(() => io.now())
+  var s = 0
+  while s < steps {
+    let meta = q3f_b1_decode_meta(cur, start_pos + s, st.max_blocks_per_seq)
+    upload_batch_meta(st, meta)?
+    gpu.event_record_on(ev0, stream)?
+    gpu.graph_launch(cg.graph, stream)?
+    gpu.event_record_on(ev1, stream)?
+    gpu.stream_sync(stream)?
+    total_gpu_ms = total_gpu_ms + gpu.event_elapsed_ms(ev0, ev1)?
+    let out = read_out_tokens(st, 1)?
+    cur = out[0]
+    toks = toks ++ [cur]
+    s = s + 1
+  }
+  let t1 = io.with_clock_real(() => io.now())
+  let _ = gpu.event_destroy(ev0)
+  let _ = gpu.event_destroy(ev1)
+  let host_ms = to_float(io.elapsed_ns(t0, t1)) / 1000000.0
+  let host_tok_s = if host_ms > 0.0 { to_float(steps) * 1000.0 / host_ms } else { 0.0 }
+  let gpu_tok_s = if total_gpu_ms > 0.0 { to_float(steps) * 1000.0 / total_gpu_ms } else { 0.0 }
+  Ok((toks, host_tok_s, gpu_tok_s))
+}
+
+fn q3f_run_bf16_prefill(
+  cfg: Qwen3MoeConfig,
+  w: Qwen3MoeWeights,
+  sc: Qwen3MoeScratch,
+  kv: KvCachePool,
+  st: BatchState,
+  tp: TpContext,
+  prompt_ids: List[Int]
+) -> Result[(Int, Float), ForeignError] !Gpu !io = {
+  let meta = q3f_b1_prefill_meta(prompt_ids, st.max_blocks_per_seq)
+  let (outs, _snaps, gpu_ms, _) = execute_batch_step_gpu(Qwen3MoeModel, cfg, w, sc, kv, st, tp, empty_graph_set(), meta, [])?
+  Ok((outs[0].next_token, gpu_ms))
+}
+
+fn q3f_run_fp8_prefill(
+  cfg: Qwen3MoeConfig,
+  w: Qwen3MoeFp8Weights,
+  sc: Qwen3MoeScratch,
+  fsc: Qwen3MoeFp8Scratch,
+  kv: KvCachePool,
+  st: BatchState,
+  stream: GpuStream,
+  prompt_ids: List[Int]
+) -> Result[(Int, Float), ForeignError] !Gpu !io = {
+  let meta = q3f_b1_prefill_meta(prompt_ids, st.max_blocks_per_seq)
+  upload_batch_meta(st, meta)?
+  let ev0 = gpu.event_create()?
+  let ev1 = gpu.event_create()?
+  let r: Result[Result[Unit, ForeignError], ForeignError] =
+    gpu.with_active_stream(stream, () => {
+      gpu.event_record_on(ev0, stream)?
+      emit_qwen3_moe_fp8_batch_step(cfg, w, sc, fsc, kv, st, meta.args)?
+      gpu.event_record_on(ev1, stream)?
+      Ok(())
+    })
+  match r {
+    Ok(Ok(_)) -> ()
+    Ok(Err(e)) -> {
+      let _ = gpu.event_destroy(ev0)
+      let _ = gpu.event_destroy(ev1)
+      return Err(e)
+    }
+    Err(e) -> {
+      let _ = gpu.event_destroy(ev0)
+      let _ = gpu.event_destroy(ev1)
+      return Err(e)
+    }
+  }
+  gpu.stream_sync(stream)?
+  let gpu_ms = gpu.event_elapsed_ms(ev0, ev1)?
+  let _ = gpu.event_destroy(ev0)
+  let _ = gpu.event_destroy(ev1)
+  let outs = read_out_tokens(st, 1)?
+  Ok((outs[0], gpu_ms))
+}
+
+fn q3f_make_bf16_bytes(elems: Int, val_b0: Int, val_b1: Int) -> Bytes = {
+  var b = bytes.buf()
+  var i = 0
+  while i < elems {
+    b = bytes.put(b, val_b0)
+    b = bytes.put(b, val_b1)
+    i = i + 1
+  }
+  bytes.freeze(b)
+}
+
+fn q3f_make_fp8_bytes(elems: Int, seed: Int) -> Bytes = {
+  var b = bytes.buf()
+  let p_len = if elems < 256 { elems } else { 256 }
+  var pat_b = bytes.buf()
+  var j = 0
+  while j < p_len {
+    let v = to_float(((j * 17 + seed) % 31) - 15) * 0.5
+    pat_b = bytes.put(pat_b, f64_to_fp8_e4m3(v))
+    j = j + 1
+  }
+  let pat = bytes.freeze(pat_b)
+  var off = 0
+  while off < elems {
+    let take = if elems - off < p_len { elems - off } else { p_len }
+    b = bytes.put_bytes(b, if take == p_len { pat } else { bytes.slice(pat, 0, take) })
+    off = off + take
+  }
+  bytes.freeze(b)
+}
+
+fn q3f_make_f32_scale_bytes(elems: Int, val: Float) -> Bytes = {
+  var xs: List[Float] = []
+  var i = 0
+  while i < elems {
+    xs = xs ++ [val]
+    i = i + 1
+  }
+  bytes.pack_floats(xs, 4)
+}
+
+## Build a synthetic 2-shard HuggingFace `Qwen3-30B-A3B-FP8`-format Safetensors
+## directory (exact `[768, 2048]` `F8_E4M3` + `[6, 16]` `F32` `weight_scale_inv`
+## and `[2048, 768]` + `[16, 6]` shapes) for multi-shard loader verification.
+fn write_synth_2shard_fp8_moe_ckpt(
+  dir: String,
+  cfg: Qwen3MoeConfig
+) -> Result[Unit, String] !Fs = {
+  let h = cfg.hidden_size
+  let q_dim = cfg.num_attention_heads * cfg.head_dim
+  let kv_dim = cfg.num_key_value_heads * cfg.head_dim
+  let i_dim = cfg.moe.moe_intermediate_size
+  let e_cnt = cfg.moe.num_experts
+  let h_blks = ceil_div(h, 128)
+  let i_blks = ceil_div(i_dim, 128)
+  let q_blks = ceil_div(q_dim, 128)
+  let kv_blks = ceil_div(kv_dim, 128)
+  let p = "model.layers.0."
+
+  let s1_name = "model-00001-of-00002.safetensors"
+  let s2_name = "model-00002-of-00002.safetensors"
+  let t1 = [
+    TensorData { name = "model.embed_tokens.weight", dtype = ST_BF16, shape = [cfg.vocab_size, h], data = q3f_make_bf16_bytes(cfg.vocab_size * h, 0x00, 0x3C) },
+    TensorData { name = p ++ "input_layernorm.weight", dtype = ST_BF16, shape = [h], data = q3f_make_bf16_bytes(h, 0x80, 0x3F) },
+    TensorData { name = p ++ "self_attn.q_proj.weight", dtype = ST_F8_E4M3, shape = [q_dim, h], data = q3f_make_fp8_bytes(q_dim * h, 1) },
+    TensorData { name = p ++ "self_attn.q_proj.weight_scale_inv", dtype = ST_F32, shape = [q_blks, h_blks], data = q3f_make_f32_scale_bytes(q_blks * h_blks, 0.005) },
+    TensorData { name = p ++ "self_attn.k_proj.weight", dtype = ST_F8_E4M3, shape = [kv_dim, h], data = q3f_make_fp8_bytes(kv_dim * h, 2) },
+    TensorData { name = p ++ "self_attn.k_proj.weight_scale_inv", dtype = ST_F32, shape = [kv_blks, h_blks], data = q3f_make_f32_scale_bytes(kv_blks * h_blks, 0.005) },
+    TensorData { name = p ++ "self_attn.v_proj.weight", dtype = ST_F8_E4M3, shape = [kv_dim, h], data = q3f_make_fp8_bytes(kv_dim * h, 3) },
+    TensorData { name = p ++ "self_attn.v_proj.weight_scale_inv", dtype = ST_F32, shape = [kv_blks, h_blks], data = q3f_make_f32_scale_bytes(kv_blks * h_blks, 0.005) },
+    TensorData { name = p ++ "self_attn.q_norm.weight", dtype = ST_BF16, shape = [cfg.head_dim], data = q3f_make_bf16_bytes(cfg.head_dim, 0x80, 0x3F) },
+    TensorData { name = p ++ "self_attn.k_norm.weight", dtype = ST_BF16, shape = [cfg.head_dim], data = q3f_make_bf16_bytes(cfg.head_dim, 0x80, 0x3F) },
+    TensorData { name = p ++ "self_attn.o_proj.weight", dtype = ST_F8_E4M3, shape = [h, q_dim], data = q3f_make_fp8_bytes(h * q_dim, 4) },
+    TensorData { name = p ++ "self_attn.o_proj.weight_scale_inv", dtype = ST_F32, shape = [h_blks, q_blks], data = q3f_make_f32_scale_bytes(h_blks * q_blks, 0.005) },
+    TensorData { name = p ++ "post_attention_layernorm.weight", dtype = ST_BF16, shape = [h], data = q3f_make_bf16_bytes(h, 0x80, 0x3F) },
+    TensorData { name = p ++ "mlp.gate.weight", dtype = ST_BF16, shape = [e_cnt, h], data = q3f_make_bf16_bytes(e_cnt * h, 0x00, 0x3C) },
+    TensorData { name = "model.norm.weight", dtype = ST_BF16, shape = [h], data = q3f_make_bf16_bytes(h, 0x80, 0x3F) },
+    TensorData { name = "lm_head.weight", dtype = ST_BF16, shape = [cfg.vocab_size, h], data = q3f_make_bf16_bytes(cfg.vocab_size * h, 0x00, 0x3C) },
+  ]
+  match st_write_file(dir ++ "/" ++ s1_name, t1, map.empty()) {
+    Ok(_) -> ()
+    Err(e) -> return Err(st_error_text(e))
+  }
+
+  var t2: List[TensorData] = []
+  var wmap: Map[String, Json] = map.empty()
+  for td in t1 {
+    wmap = map.insert(wmap, td.name, JStr(s1_name))
+  }
+  let g_b = q3f_make_fp8_bytes(i_dim * h, 11)
+  let g_s = q3f_make_f32_scale_bytes(i_blks * h_blks, 0.004)
+  let u_b = q3f_make_fp8_bytes(i_dim * h, 13)
+  let u_s = q3f_make_f32_scale_bytes(i_blks * h_blks, 0.004)
+  let d_b = q3f_make_fp8_bytes(h * i_dim, 17)
+  let d_s = q3f_make_f32_scale_bytes(h_blks * i_blks, 0.004)
+  var e = 0
+  while e < e_cnt {
+    let ep = p ++ "mlp.experts.${e}."
+    let names = [
+      ep ++ "gate_proj.weight",
+      ep ++ "gate_proj.weight_scale_inv",
+      ep ++ "up_proj.weight",
+      ep ++ "up_proj.weight_scale_inv",
+      ep ++ "down_proj.weight",
+      ep ++ "down_proj.weight_scale_inv",
+    ]
+    t2 = t2 ++ [
+      TensorData { name = names[0], dtype = ST_F8_E4M3, shape = [i_dim, h], data = g_b },
+      TensorData { name = names[1], dtype = ST_F32, shape = [i_blks, h_blks], data = g_s },
+      TensorData { name = names[2], dtype = ST_F8_E4M3, shape = [i_dim, h], data = u_b },
+      TensorData { name = names[3], dtype = ST_F32, shape = [i_blks, h_blks], data = u_s },
+      TensorData { name = names[4], dtype = ST_F8_E4M3, shape = [h, i_dim], data = d_b },
+      TensorData { name = names[5], dtype = ST_F32, shape = [h_blks, i_blks], data = d_s },
+    ]
+    for nm in names {
+      wmap = map.insert(wmap, nm, JStr(s2_name))
+    }
+    e = e + 1
+  }
+  match st_write_file(dir ++ "/" ++ s2_name, t2, map.empty()) {
+    Ok(_) -> ()
+    Err(e2) -> return Err(st_error_text(e2))
+  }
+  var idx_root: Map[String, Json] = map.empty()
+  idx_root = map.insert(idx_root, "metadata", JObj(map.empty()))
+  idx_root = map.insert(idx_root, "weight_map", JObj(wmap))
+  match io.write_file(dir ++ "/model.safetensors.index.json", render.render(JObj(idx_root))) {
+    Ok(_) -> Ok(())
+    Err(e3) -> Err(e3.message)
+  }
+}
+
+fn verify_sharded_fp8_moe_gpu_smoke(stream: GpuStream) -> Result[(Bool, Int, Int), ForeignError] !Gpu !io = {
+  let cfg0 = qwen3_moe_30b_a3b_config(num_layers = 1, use_ep = false, tma_align = true)
+  let cfg = Qwen3MoeConfig {
+    vocab_size = 256,
+    hidden_size = cfg0.hidden_size,
+    num_hidden_layers = 1,
+    num_attention_heads = cfg0.num_attention_heads,
+    num_key_value_heads = cfg0.num_key_value_heads,
+    head_dim = cfg0.head_dim,
+    rms_norm_eps = cfg0.rms_norm_eps,
+    rope_theta = cfg0.rope_theta,
+    tie_word_embeddings = false,
+    moe = cfg0.moe,
+    use_ep = false,
+    tma_align = true,
+  }
+  let tmp = match io.with_fs_real(() => io.temp_dir("", "dawn_m5cd_sharded_")) {
+    Ok(d) -> d
+    Err(e) -> return Err(fe_wrap("q3fp8.tmpdir", e.message))
+  }
+  match io.with_fs_real(() => write_synth_2shard_fp8_moe_ckpt(tmp, cfg)) {
+    Ok(_) -> ()
+    Err(msg) -> return Err(fe_wrap("q3fp8.write_ckpt", msg))
+  }
+  let page_size = DEFAULT_PAGE_SIZE
+  let num_pages = 2
+  let max_pos = num_pages * page_size
+  let w = load_qwen3_moe_fp8_sharded(cfg, tmp)?
+  let tp = tp_single(stream)
+  let sc = alloc_scratch(Qwen3MoeModel, cfg, tp, 32, 1, max_pos)?
+  let fsc = alloc_qwen3_moe_fp8_scratch(cfg, 32)?
+  let kv = alloc_paged_kv_pool(kv_layouts(Qwen3MoeModel, cfg, 1, page_size, num_pages))?
+  let st = alloc_batch_state(cfg.vocab_size, 1, 32, 1, num_pages)?
+  let (tok0, _) = q3f_run_fp8_prefill(cfg, w, sc, fsc, kv, st, stream, [1, 2, 3, 4])?
+  let vram = w.total_vram_bytes
+  free_batch_state(st)
+  free_kv_pool(kv)
+  free_qwen3_moe_fp8_scratch(fsc)
+  free_scratch(Qwen3MoeModel, sc)
+  free_qwen3_moe_fp8_weights(w)
+  io.with_fs_real(() => {
+    let _ = io.delete(tmp ++ "/model-00001-of-00002.safetensors")
+    let _ = io.delete(tmp ++ "/model-00002-of-00002.safetensors")
+    let _ = io.delete(tmp ++ "/model.safetensors.index.json")
+    let _ = io.delete(tmp)
+  })
+  Ok((tok0 >= 0 && tok0 < cfg.vocab_size, tok0, vram))
+}
+
+type Bf16BaselineSummary = {
+  json: Json,
+  ref_logits: List[Float],
+  pf32_tok: Int,
+  pf32_ms: Float,
+  pf128_ms: Float,
+  pf512_ms: Float,
+  lin_bytes: Int,
+  moe_bytes: Int,
+  tot_bytes: Int,
+  tok_s: Float,
+}
+
+fn m5cd_run_bf16_baseline(
+  cfg: Qwen3MoeConfig,
+  sc: Qwen3MoeScratch,
+  kv: KvCachePool,
+  st: BatchState,
+  tp: TpContext,
+  decode_steps: Int
+) -> Result[Bf16BaselineSummary, ForeignError] !Gpu !io = {
+  let w_inner = gpu.with_active_stream(tp.stream, () => alloc_det_qwen3_moe_weights(cfg, tp))?
+  let w_bf = w_inner?
+  let _ = q3f_run_bf16_prefill(cfg, w_bf, sc, kv, st, tp, q3f_synth_ids(16))?
+  let gset_bf = capture_lm_graph_set(Qwen3MoeModel, cfg, w_bf, sc, kv, st, tp, [1])?
+  let cg_bf = match find_decode_graph(gset_bf, 1) {
+    Some(g) -> g
+    None -> {
+      destroy_graph_set(gset_bf)
+      free_lm_weights(Qwen3MoeModel, w_bf)
+      return Err(fe_wrap("q3fp8.bf_graph", "missing B=1 BF16 decode graph"))
+    }
+  }
+  let (pf32_tok_bf, pf32_bf_ms) = q3f_run_bf16_prefill(cfg, w_bf, sc, kv, st, tp, q3f_synth_ids(32))?
+  let ref_logits = q3f_read_logits(st, cfg.vocab_size)?
+  let (_, pf128_bf_ms) = q3f_run_bf16_prefill(cfg, w_bf, sc, kv, st, tp, q3f_synth_ids(128))?
+  let (_, pf512_bf_ms) = q3f_run_bf16_prefill(cfg, w_bf, sc, kv, st, tp, q3f_synth_ids(512))?
+
+  let (pfs_bf, _) = q3f_run_bf16_prefill(cfg, w_bf, sc, kv, st, tp, q3f_synth_ids(32))?
+  let (sm_toks, sm_tok_s, _) = q3f_replay_b1_graph(st, cg_bf, tp.stream, pfs_bf, 32, decode_steps)?
+  let (pfb_bf, _) = q3f_run_bf16_prefill(cfg, w_bf, sc, kv, st, tp, q3f_synth_ids(32))?
+  let (bm_toks, bm_tok_s, bm_gpu_tok_s) = q3f_replay_b1_graph(st, cg_bf, tp.stream, pfb_bf, 32, decode_steps)?
+
+  let h = cfg.hidden_size
+  let q_dim = cfg.num_attention_heads * cfg.head_dim
+  let qkv_dim = q_dim + 2 * cfg.num_key_value_heads * cfg.head_dim
+  let i_dim = cfg.moe.moe_intermediate_size
+  let bf_active_dec_bytes = cfg.num_hidden_layers * (qkv_dim * h + h * q_dim + cfg.moe.num_experts_per_tok * (2 * i_dim * h + h * i_dim)) * 2 + cfg.vocab_size * h * 2
+  let bf_tot_b = w_bf.total_bytes
+  let bf_moe_b = w_bf.moe_bytes
+  let bf_lin_b = cfg.num_hidden_layers * (qkv_dim * h + h * q_dim + cfg.moe.num_experts * (2 * i_dim * h + h * i_dim)) * 2
+
+  var bf_m: Map[String, Json] = map.empty()
+  bf_m = map.insert(bf_m, "quant_mode", JStr("bf16"))
+  bf_m = map.insert(bf_m, "init_ms", JNum(w_bf.upload_ms))
+  bf_m = map.insert(bf_m, "linear_vram_bytes", JInt(bf_lin_b))
+  bf_m = map.insert(bf_m, "moe_vram_bytes", JInt(bf_moe_b))
+  bf_m = map.insert(bf_m, "total_vram_bytes", JInt(bf_tot_b))
+  bf_m = map.insert(bf_m, "graph_node_count", JInt(cg_bf.node_count))
+  bf_m = map.insert(bf_m, "graph_capture_ms", JNum(cg_bf.capture_ms))
+  bf_m = map.insert(bf_m, "prefill_32_gpu_ms", JNum(pf32_bf_ms))
+  bf_m = map.insert(bf_m, "prefill_128_gpu_ms", JNum(pf128_bf_ms))
+  bf_m = map.insert(bf_m, "prefill_512_gpu_ms", JNum(pf512_bf_ms))
+  bf_m = map.insert(bf_m, "decode_stream_tok_s", JNum(sm_tok_s))
+  bf_m = map.insert(bf_m, "decode_batch_tok_s", JNum(bm_tok_s))
+  bf_m = map.insert(bf_m, "decode_batch_gpu_tok_s", JNum(bm_gpu_tok_s))
+  bf_m = map.insert(bf_m, "decode_active_bw_gbs", JNum(to_float(bf_active_dec_bytes) * bm_gpu_tok_s / 1.0e9))
+  bf_m = map.insert(bf_m, "decode_batch_exact", JBool(sm_toks == bm_toks))
+
+  destroy_graph_set(gset_bf)
+  free_lm_weights(Qwen3MoeModel, w_bf)
+  Ok(Bf16BaselineSummary {
+    json = JObj(bf_m),
+    ref_logits = ref_logits,
+    pf32_tok = pf32_tok_bf,
+    pf32_ms = pf32_bf_ms,
+    pf128_ms = pf128_bf_ms,
+    pf512_ms = pf512_bf_ms,
+    lin_bytes = bf_lin_b,
+    moe_bytes = bf_moe_b,
+    tot_bytes = bf_tot_b,
+    tok_s = bm_tok_s,
+  })
+}
+
+fn m5cd_run_fp8_candidate(
+  cfg: Qwen3MoeConfig,
+  sc: Qwen3MoeScratch,
+  fsc: Qwen3MoeFp8Scratch,
+  kv: KvCachePool,
+  st: BatchState,
+  stream: GpuStream,
+  decode_steps: Int,
+  bf: Bf16BaselineSummary
+) -> Result[Json, ForeignError] !Gpu !io = {
+  let w_inner = gpu.with_active_stream(stream, () => alloc_det_qwen3_moe_fp8_weights(cfg, stream))?
+  let w_fp8 = w_inner?
+  let _ = q3f_run_fp8_prefill(cfg, w_fp8, sc, fsc, kv, st, stream, q3f_synth_ids(16))?
+  let dec_args = BatchStepArgs {
+    num_tokens = 1,
+    num_seqs = 1,
+    num_logits = 1,
+    is_decode_only = true,
+    max_q_len = 1,
+  }
+  let cg_fp8 = capture_batch_graph(
+    st,
+    stream,
+    1,
+    dec_args,
+    qwen3_moe_fp8_decode_min_nodes(cfg),
+    () => emit_qwen3_moe_fp8_batch_step(cfg, w_fp8, sc, fsc, kv, st, dec_args)
+  )?
+  let (pf32_tok_fp8, pf32_fp8_ms) = q3f_run_fp8_prefill(cfg, w_fp8, sc, fsc, kv, st, stream, q3f_synth_ids(32))?
+  let fp8_logits = q3f_read_logits(st, cfg.vocab_size)?
+  let (cos_sim, max_abs) = q3f_calc_parity(fp8_logits, bf.ref_logits)
+  let (_, pf128_fp8_ms) = q3f_run_fp8_prefill(cfg, w_fp8, sc, fsc, kv, st, stream, q3f_synth_ids(128))?
+  let (_, pf512_fp8_ms) = q3f_run_fp8_prefill(cfg, w_fp8, sc, fsc, kv, st, stream, q3f_synth_ids(512))?
+
+  let (pfs_fp8, _) = q3f_run_fp8_prefill(cfg, w_fp8, sc, fsc, kv, st, stream, q3f_synth_ids(32))?
+  let (sm_toks, sm_tok_s, _) = q3f_replay_b1_graph(st, cg_fp8, stream, pfs_fp8, 32, decode_steps)?
+  let (pfb_fp8, _) = q3f_run_fp8_prefill(cfg, w_fp8, sc, fsc, kv, st, stream, q3f_synth_ids(32))?
+  let (bm_toks, bm_tok_s, bm_gpu_tok_s) = q3f_replay_b1_graph(st, cg_fp8, stream, pfb_fp8, 32, decode_steps)?
+
+  let h = cfg.hidden_size
+  let q_dim = cfg.num_attention_heads * cfg.head_dim
+  let qkv_dim = q_dim + 2 * cfg.num_key_value_heads * cfg.head_dim
+  let i_dim = cfg.moe.moe_intermediate_size
+  let fp8_active_dec_bytes = cfg.num_hidden_layers * (qkv_dim * h + h * q_dim + cfg.moe.num_experts_per_tok * (2 * i_dim * h + h * i_dim)) + cfg.vocab_size * h * 2
+
+  var fp8_m: Map[String, Json] = map.empty()
+  fp8_m = map.insert(fp8_m, "quant_mode", JStr("fp8_blockwise_moe"))
+  fp8_m = map.insert(fp8_m, "init_and_quant_ms", JNum(w_fp8.init_ms))
+  fp8_m = map.insert(fp8_m, "linear_vram_bytes", JInt(w_fp8.linear_vram_bytes))
+  fp8_m = map.insert(fp8_m, "linear_vram_reduction", JNum(to_float(bf.lin_bytes) / to_float(w_fp8.linear_vram_bytes)))
+  fp8_m = map.insert(fp8_m, "moe_vram_bytes", JInt(w_fp8.moe_vram_bytes))
+  fp8_m = map.insert(fp8_m, "moe_vram_reduction", JNum(to_float(bf.moe_bytes) / to_float(w_fp8.moe_vram_bytes)))
+  fp8_m = map.insert(fp8_m, "total_vram_bytes", JInt(w_fp8.total_vram_bytes))
+  fp8_m = map.insert(fp8_m, "total_vram_reduction", JNum(to_float(bf.tot_bytes) / to_float(w_fp8.total_vram_bytes)))
+  fp8_m = map.insert(fp8_m, "graph_node_count", JInt(cg_fp8.node_count))
+  fp8_m = map.insert(fp8_m, "graph_capture_ms", JNum(cg_fp8.capture_ms))
+  fp8_m = map.insert(fp8_m, "prefill_32_gpu_ms", JNum(pf32_fp8_ms))
+  fp8_m = map.insert(fp8_m, "prefill_32_speedup", JNum(bf.pf32_ms / pf32_fp8_ms))
+  fp8_m = map.insert(fp8_m, "prefill_128_gpu_ms", JNum(pf128_fp8_ms))
+  fp8_m = map.insert(fp8_m, "prefill_128_speedup", JNum(bf.pf128_ms / pf128_fp8_ms))
+  fp8_m = map.insert(fp8_m, "prefill_512_gpu_ms", JNum(pf512_fp8_ms))
+  fp8_m = map.insert(fp8_m, "prefill_512_speedup", JNum(bf.pf512_ms / pf512_fp8_ms))
+  fp8_m = map.insert(fp8_m, "decode_stream_tok_s", JNum(sm_tok_s))
+  fp8_m = map.insert(fp8_m, "decode_batch_tok_s", JNum(bm_tok_s))
+  fp8_m = map.insert(fp8_m, "decode_batch_gpu_tok_s", JNum(bm_gpu_tok_s))
+  fp8_m = map.insert(fp8_m, "decode_speedup_vs_bf16", JNum(bm_tok_s / bf.tok_s))
+  fp8_m = map.insert(fp8_m, "decode_active_bw_gbs", JNum(to_float(fp8_active_dec_bytes) * bm_gpu_tok_s / 1.0e9))
+  fp8_m = map.insert(fp8_m, "decode_batch_exact", JBool(sm_toks == bm_toks))
+  fp8_m = map.insert(fp8_m, "logits_cos_sim", JNum(cos_sim))
+  fp8_m = map.insert(fp8_m, "logits_max_abs", JNum(max_abs))
+  fp8_m = map.insert(fp8_m, "top1_match", JBool(pf32_tok_fp8 == bf.pf32_tok))
+
+  destroy_captured_graph(cg_fp8)
+  free_qwen3_moe_fp8_weights(w_fp8)
+  Ok(JObj(fp8_m))
+}
+
+fn m5cd_on_stream(
+  cfg: Qwen3MoeConfig,
+  max_seq: Int,
+  decode_steps: Int,
+  dev: gpu.DeviceInfo,
+  arch: String,
+  spec_count: Int,
+  cache_hits: Int,
+  cache_misses: Int,
+  max_local: Int,
+  compile_ms: Float,
+  stream: GpuStream
+) -> Result[String, ForeignError] !Gpu !io = {
+  let page_size = DEFAULT_PAGE_SIZE
+  let num_pages = ceil_div(max_seq + decode_steps + 64, page_size)
+  let max_pos = num_pages * page_size
+  let tp = tp_single(stream)
+  let sc = alloc_scratch(Qwen3MoeModel, cfg, tp, max_seq, 1, max_pos)?
+  let fsc = alloc_qwen3_moe_fp8_scratch(cfg, max_seq)?
+  let kv = alloc_paged_kv_pool(kv_layouts(Qwen3MoeModel, cfg, 1, page_size, num_pages))?
+  let st = alloc_batch_state(cfg.vocab_size, 1, max_seq, 1, num_pages)?
+
+  let bf = m5cd_run_bf16_baseline(cfg, sc, kv, st, tp, decode_steps)?
+  let fp8_j = m5cd_run_fp8_candidate(cfg, sc, fsc, kv, st, stream, decode_steps, bf)?
+
+  free_batch_state(st)
+  free_kv_pool(kv)
+  free_qwen3_moe_fp8_scratch(fsc)
+  free_scratch(Qwen3MoeModel, sc)
+
+  let (sh_ok, sh_tok, sh_vram) = verify_sharded_fp8_moe_gpu_smoke(stream)?
+
+  var root: Map[String, Json] = map.empty()
+  root = map.insert(root, "mode", JStr("m5cd-qwen3-fp8"))
+  root = map.insert(root, "device", JStr(dev.name))
+  root = map.insert(root, "arch", JStr(arch))
+  root = map.insert(root, "num_layers", JInt(cfg.num_hidden_layers))
+  root = map.insert(root, "decode_steps", JInt(decode_steps))
+  root = map.insert(root, "spec", JStr("Qwen3-30B-A3B-FP8 (E=128, K=8, H=2048, I=768, 32Q/4KV, V=151936)"))
+  root = map.insert(root, "kernel_count", JInt(spec_count))
+  root = map.insert(root, "cache_hits", JInt(cache_hits))
+  root = map.insert(root, "cache_misses", JInt(cache_misses))
+  root = map.insert(root, "max_local_size_bytes", JInt(max_local))
+  root = map.insert(root, "nonzero_local_count", JInt(if max_local == 0 { 0 } else { 1 }))
+  root = map.insert(root, "compile_ms", JNum(compile_ms))
+  root = map.insert(root, "bf16", bf.json)
+  root = map.insert(root, "fp8_moe", fp8_j)
+  root = map.insert(root, "sharded_fp8_ckpt_verified", JBool(sh_ok))
+  root = map.insert(root, "sharded_fp8_ckpt_tok0", JInt(sh_tok))
+  root = map.insert(root, "sharded_fp8_ckpt_vram_bytes", JInt(sh_vram))
+  Ok(render.render(JObj(root)))
+}
+
+## Run the full 48-layer (or configurable `num_layers`) `Qwen3-30B-A3B` BF16 vs
+## FP8 Blockwise MoE same-GPU A/B benchmark over M5-a Paged KV plus multi-shard
+## FP8 Safetensors checkpoint verification.
+pub fn run_m5cd_qwen3_fp8(
+  cache_dir: String,
+  tileiras: String,
+  num_layers: Int = 48,
+  decode_steps: Int = 64
+) -> Result[String, String] !io = {
+  let dev = match gpu.device_info() {
+    Ok(d) -> d
+    Err(e) -> return Err("gpu.device_info: " ++ e.message)
+  }
+  let arch = gpu.arch_name(dev)
+  let cfg = qwen3_moe_30b_a3b_config(num_layers = num_layers, use_ep = false, tma_align = true)
+  let max_seq = 1024
+  let page_size = DEFAULT_PAGE_SIZE
+  let num_pages = ceil_div(max_seq + decode_steps + 64, page_size)
+  let max_pos = num_pages * page_size
+  let base_specs = op_specs(Qwen3MoeModel, cfg, 1, page_size, max_seq, max_pos)?
+  let fp8_specs = build_qwen3_moe_fp8_extra_specs(cfg)?
+  let specs = base_specs ++ fp8_specs
+  let compiled = compile_catalog(specs, cache_dir, arch, tileiras)?
+
+  let run_r = gpu.with_gpu_device(0, compiled.cubins, () => {
+    let inner = gpu.with_stream(stream =>
+        m5cd_on_stream(
+          cfg, max_seq, decode_steps, dev, arch,
+          len(specs), compiled.cache_hits, compiled.cache_misses,
+          compiled.max_local_size_bytes, compiled.compile_ms, stream
+        )
+    )?
+    inner
+  })
+  match run_r {
+    Ok(s) -> Ok(s)
+    Err(e) -> Err("m5cd-qwen3-fp8 GPU failed: " ++ e.kind ++ ": " ++ e.message)
+  }
+}
+
+# ---- Pure CPU / filesystem unit tests (zero GPU required) ----
+
+test "models/qwen3_moe_fp8 builds M5-a paged 41-op catalog and validates 2-shard HF FP8 MoE checkpoint without GPU" {
+  let cfg = qwen3_moe_30b_a3b_config(num_layers = 48, use_ep = false, tma_align = true)
+  let base_ops = match op_specs(Qwen3MoeModel, cfg, 1, DEFAULT_PAGE_SIZE, 1024, 2048) { Ok(v) -> v, Err(e) -> panic(e) }
+  let extra_ops = match build_qwen3_moe_fp8_extra_specs(cfg) { Ok(v) -> v, Err(e) -> panic(e) }
+  assert len(base_ops) == 29
+  assert len(extra_ops) == 12
+  assert len(base_ops ++ extra_ops) == 41
+  assert qwen3_moe_fp8_decode_min_nodes(cfg) == 677
+
+  let pf_meta = q3f_b1_prefill_meta([11, 22, 33, 44], 8)
+  assert pf_meta.args.num_tokens == 4 && pf_meta.args.num_seqs == 1 && not pf_meta.args.is_decode_only
+  assert pf_meta.logits_indices == [3] && pf_meta.context_lens == [4]
+  let dec_meta = q3f_b1_decode_meta(55, 4, 8)
+  assert dec_meta.args.num_tokens == 1 && dec_meta.args.is_decode_only && dec_meta.context_lens == [5]
+  let (cos_id, err_id) = q3f_calc_parity([1.0, -2.0, 0.5], [1.0, -2.0, 0.5])
+  assert cos_id > 0.999999 && err_id == 0.0
+
+  # Verify multi-shard HuggingFace Qwen3-30B-A3B-FP8 layout ([768, 2048] + [6, 16] F32)
+  let mini = Qwen3MoeConfig {
+    vocab_size = 256,
+    hidden_size = 2048,
+    num_hidden_layers = 1,
+    num_attention_heads = 32,
+    num_key_value_heads = 4,
+    head_dim = 128,
+    rms_norm_eps = 0.000001,
+    rope_theta = 1000000.0,
+    tie_word_embeddings = false,
+    moe = MoeConfig {
+      num_experts = 4,
+      num_experts_per_tok = 2,
+      moe_intermediate_size = 768,
+      norm_topk_prob = true,
+      decoder_sparse_step = 1,
+      mlp_only_layers = [],
+      shared_expert_intermediate_size = 0,
+    },
+    use_ep = false,
+    tma_align = true,
+  }
+  io.with_fs_real(() => {
+    let tmp = match io.temp_dir("", "dawn_m5cd_cpu_") { Ok(d) -> d, Err(e) -> panic(e.message) }
+    match write_synth_2shard_fp8_moe_ckpt(tmp, mini) { Ok(_) -> (), Err(e) -> panic(e) }
+    let ckpt = match open_checkpoint(tmp) { Ok(c) -> c, Err(e) -> panic(st_error_text(e)) }
+    let checked = match validate_qwen3_moe_fp8_checkpoint(mini, ckpt) { Ok(n) -> n, Err(e) -> panic(e) }
+    # 4 attention projections + 4 experts * 3 projections = 16 FP8 tensors validated
+    assert checked == 16
+    # Negative control: mismatched layer count fails closed
+    let bad_cfg = Qwen3MoeConfig { ..mini, num_hidden_layers = 2 }
+    match validate_qwen3_moe_fp8_checkpoint(bad_cfg, ckpt) {
+      Err(_) -> ()
+      Ok(_) -> { assert false }
+    }
+    let _ = io.delete(tmp ++ "/model-00001-of-00002.safetensors")
+    let _ = io.delete(tmp ++ "/model-00002-of-00002.safetensors")
+    let _ = io.delete(tmp ++ "/model.safetensors.index.json")
+    let _ = io.delete(tmp)
+  })
+}
