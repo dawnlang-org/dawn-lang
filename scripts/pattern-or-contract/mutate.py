@@ -100,8 +100,8 @@ MUTATIONS = {
     "duplicate-arm-test": (
         "src/ir/lower.dawn",
         ((
-            "    body = body ++ setup ++ [CSIf(cond, inner, None)]",
-            "    body = body ++ setup ++ [CSIf(cond, inner, None), CSIf(cond, inner, None)]",
+            "    body = body ++ [CSIf(cond, inner, None)]",
+            "    body = body ++ [CSIf(cond, inner, None), CSIf(cond, inner, None)]",
         ),),
     ),
     "duplicate-arm-body": (

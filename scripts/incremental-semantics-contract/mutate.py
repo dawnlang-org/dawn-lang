@@ -45,9 +45,13 @@ SAME_INPUT = "-> Bool = LoadedModule { ..a, line_starts = b.line_starts } == b\n
 SAME_SURFACE = "-> Bool =\n  a == b &&\n"
 CUTOFF = "              Some(before) -> if same_surface(own, before) {"
 PROJECTED = "return ProjectedEffect(i, parts[1])"
-DENSIFY = ("  dense_expr(dense_params(dense_params(dense_params(dense_params(d, f.captures),\n"
-           "    f.params), f.dicts), f.evs), f.body)")
-MOVED = "      Some(next) -> { moved_syms = map.insert(moved_syms, next, s) }"
+DENSIFY = ("  let caps1 = renumber_params(dt, f.captures)\n"
+           "  let ps1 = renumber_params(dt, f.params)\n"
+           "  let ds1 = renumber_params(dt, f.dicts)\n"
+           "  let evs1 = renumber_params(dt, f.evs)\n"
+           "  let body1 = renumber_expr(dt, f.body)\n"
+           "  CFun { ..f, captures = caps1, params = ps1, dicts = ds1, evs = evs1, body = body1 }")
+MOVED = "          Some(s) -> { moved_syms = map.insert(moved_syms, mem.at(seen_new, si), s) }"
 PARSE_HEADERS = "    cx = Cx { ..headers.cx, diags = [] }\n"
 INTERN = "(Cx { ..cx, identities = map.insert(cx.identities, id, decl) }, id)"
 MINT = 'interned(cx, minted(cx.owner_class.unwrap_or(""), kind, name), lo, hi)'
@@ -325,15 +329,26 @@ MUTATIONS = {
     # identity.py: lowering's dense renumbering of the packed keys, the
     # other end of the same numbering (ir/lower.dawn).
     "identity/densify-skips-the-captures": ((LOWER, DENSIFY,
-        "  dense_expr(dense_params(dense_params(dense_params(d,\n"
-        "    f.params), f.dicts), f.evs), f.body)"),),
+        "  let ps1 = renumber_params(dt, f.params)\n"
+        "  let ds1 = renumber_params(dt, f.dicts)\n"
+        "  let evs1 = renumber_params(dt, f.evs)\n"
+        "  let body1 = renumber_expr(dt, f.body)\n"
+        "  CFun { ..f, params = ps1, dicts = ds1, evs = evs1, body = body1 }"),),
     "identity/densify-numbers-the-captures-last": ((LOWER, DENSIFY,
-        "  dense_expr(dense_params(dense_params(dense_params(dense_params(d,\n"
-        "    f.params), f.dicts), f.evs), f.captures), f.body)"),),
+        "  let ps1 = renumber_params(dt, f.params)\n"
+        "  let ds1 = renumber_params(dt, f.dicts)\n"
+        "  let evs1 = renumber_params(dt, f.evs)\n"
+        "  let caps1 = renumber_params(dt, f.captures)\n"
+        "  let body1 = renumber_expr(dt, f.body)\n"
+        "  CFun { ..f, captures = caps1, params = ps1, dicts = ds1, evs = evs1, body = body1 }"),),
     "identity/symbol-table-keeps-the-packed-keys": ((LOWER, MOVED,
-        "      Some(next) -> { moved_syms = map.insert(moved_syms, id, s) }"),),
-    "identity/symbol-table-carries-what-the-module-never-names": ((LOWER, MOVED + "\n      None -> ()",
-        MOVED + "\n      None -> { moved_syms = map.insert(moved_syms, id, s) }"),),
+        "          Some(s) -> { moved_syms = map.insert(moved_syms, orig_id, s) }"),),
+    "identity/symbol-table-carries-what-the-module-never-names": ((LOWER,
+        MOVED + "\n          None -> ()\n        }\n        si = si + 1\n      }",
+        MOVED + "\n          None -> ()\n        }\n        si = si + 1\n      }\n"
+        "      for (k, s) in map.entries(syms) {\n"
+        "        if not map.has(moved_syms, k) { moved_syms = map.insert(moved_syms, k, s) }\n"
+        "      }"),),
     # identity.py: the minting end, `cx.mint` and `enter_decl` (check/cx.dawn).
     "identity/intern-collision-ignored": ((CX, "Some(other) -> if other != decl {", "Some(other) -> if false {"),),
     "identity/intern-not-recorded": ((CX, INTERN, "(cx, id)"),),

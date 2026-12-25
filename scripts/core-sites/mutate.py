@@ -38,7 +38,7 @@ DUMP = "selfhost/src/ir/coredump.dawn"
 MUTATIONS = {
     "absolute": ((
         LOWER,
-        "CAt(lo - st.base, hi - st.base, start - st.base,",
+        "CAt(lo - st.frame.base, hi - st.frame.base, start - st.frame.base,",
         "CAt(lo, hi, start,",
     ),),
     "nlo": ((
