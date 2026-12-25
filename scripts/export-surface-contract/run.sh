@@ -34,6 +34,9 @@ task_tmp="$work"
 java_cmd=java
 head_jar=
 jobs=1
+template_root=
+selfhost_template=
+batch_diags_dir=
 head_jvm_opts=(-XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Dsun.zip.disableMemoryMapping=true)
 mutant_jvm_opts=(-XX:-UsePerfData -Xss512m -Xmx1536m -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Dsun.zip.disableMemoryMapping=true)
 # `mutant_diverges` deliberately triggers infinite recursion in the checker;
@@ -137,6 +140,30 @@ warm_compiler() {
     CC="$cc_bin" python3 -B "$root/scripts/cc-mutant-units.py" \
       --opt O0 --runtime "$root/runtime/c" \
       --compile-rt-obj "$work/dawn_rt_o0.o"
+    # Stage one clean, [java-deps]-stripped selfhost template once so 30
+    # mutant builds do not each copy build/.dawn or spawn Python to edit
+    # dawn.toml. Guarded by template_root == root so --self-test overrides
+    # of $root continue copying from the test scratch tree directly.
+    template_root="$root"
+    selfhost_template="$work/selfhost-template"
+    python3 -B - "$root/selfhost" "$selfhost_template" <<'PY'
+from pathlib import Path
+import shutil
+import sys
+
+src, dst = Path(sys.argv[1]), Path(sys.argv[2])
+shutil.copytree(src, dst, ignore=shutil.ignore_patterns("build", ".dawn", "__pycache__"))
+manifest = dst / "dawn.toml"
+out = []
+skipping = False
+for line in manifest.read_text(encoding="utf-8").splitlines(True):
+    s = line.strip()
+    if s.startswith("["):
+        skipping = (s == "[java-deps]")
+    if not skipping:
+        out.append(line)
+manifest.write_text("".join(out), encoding="utf-8")
+PY
   elif [ -z "${DAWN_BIN:-}" ]; then
     "$dawn" --version > /dev/null
     local resolved
@@ -259,7 +286,14 @@ run_parallel_tasks() {
 
 # every `D` line of a single-file check, tab-separated
 diags_of() {
-  local compiler=$1 source=$2 out
+  local compiler=$1 source=$2 out cached
+  if [ -n "$batch_diags_dir" ] && [ "$compiler" = "$dawn" ]; then
+    cached="$batch_diags_dir/$(basename "$source").diags"
+    if [ -f "$cached" ]; then
+      cat "$cached"
+      return 0
+    fi
+  fi
   out=$(mktemp "$task_tmp/diags.XXXXXX")
   run_dawn "$compiler" __check "$source" > "$out" 2>&1 || true
   # A compiler that cannot load the bundled std prints one `error:` line and
@@ -269,6 +303,61 @@ diags_of() {
   # refuse them by name below.
   grep '^D' "$out" || grep '^error:' "$out" || true
   rm -f "$out"
+}
+
+precompute_fixture_diags() {
+  local batch_out="$work/fixture-batch.out"
+  local out_dir="$work/fixture-batch-diags"
+  local -a names=(
+    accepted accept_private_impl accept_recursive_adt
+    reject_alias reject_private_opaque reject_opaque_arg reject_adt_arg
+    reject_adt_field reject_const reject_trait_constraint reject_trait_method
+    reject_effect_op reject_private_effect reject_assoc_binding
+    reject_impl_constraint reject_assoc_trait reject_list_element
+    reject_map_key reject_map_value reject_set_element reject_tuple_element
+    reject_fn_param reject_fn_return unused_export reject_two_occurrences
+    main_effect order_before_body
+    pkg_accepted pkg_reject_public_leak pkg_reject_private_leak
+    pkg_reject_impl_assoc
+  )
+  local -a paths=()
+  local nm
+  for nm in "${names[@]}"; do
+    paths+=("$cases/$nm.dawn")
+  done
+  if ! run_dawn "$dawn" __check "${paths[@]}" > "$batch_out" 2>&1; then
+    return 0
+  fi
+  mkdir -p "$out_dir"
+  if python3 -B - "$batch_out" "$out_dir" "${paths[@]}" <<'PY'
+from pathlib import Path
+import sys
+
+batch_out = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+out_dir = Path(sys.argv[2])
+paths = sys.argv[3:]
+by_header = {f"== {p} ==": p for p in paths}
+sections: dict[str, list[str]] = {}
+current: str | None = None
+for line in batch_out.splitlines():
+    if line in by_header:
+        current = by_header[line]
+        sections[current] = []
+    elif current is not None:
+        sections[current].append(line)
+if not all(p in sections for p in paths):
+    raise SystemExit(1)
+for p in paths:
+    lines = sections[p]
+    picked = [ln for ln in lines if ln.startswith("D")]
+    if not picked:
+        picked = [ln for ln in lines if ln.startswith("error:")]
+    text = ("\n".join(picked) + "\n") if picked else ""
+    (out_dir / (Path(p).name + ".diags")).write_text(text, encoding="utf-8")
+PY
+  then
+    batch_diags_dir="$out_dir"
+  fi
 }
 
 refuse_std_break() {
@@ -292,9 +381,15 @@ build_mutant() {
   # value instead of `$1` and collapses every parallel worker into one directory.
   local mutation=$1
   local dir="$work/$mutation"
+  local used_template=0
   mkdir -p "$dir"
-  cp -R "$root/selfhost" "$dir/selfhost"
-  rm -rf "$dir/selfhost/build" "$dir/selfhost/.dawn"
+  if [ -n "$selfhost_template" ] && [ -d "$selfhost_template" ] && [ "$root" = "$template_root" ]; then
+    cp -R "$selfhost_template" "$dir/selfhost"
+    used_template=1
+  else
+    cp -R "$root/selfhost" "$dir/selfhost"
+    rm -rf "$dir/selfhost/build" "$dir/selfhost/.dawn"
+  fi
   ln -s "$root/packages" "$dir/packages"
   ln -s "$root/compiler-plan" "$dir/compiler-plan"
   # mutate.py's exit status, before anything is built. An anchor that has
@@ -311,7 +406,8 @@ build_mutant() {
   if [ -n "$dawnc" ]; then
     local c_dir="$dir/units"
     rm -rf "$c_dir"
-    python3 - "$dir/selfhost/dawn.toml" <<'PY'
+    if [ "$used_template" -eq 0 ]; then
+      python3 - "$dir/selfhost/dawn.toml" <<'PY'
 from pathlib import Path
 import sys
 p = Path(sys.argv[1])
@@ -325,6 +421,7 @@ for line in p.read_text(encoding="utf-8").splitlines(True):
         out.append(line)
 p.write_text("".join(out), encoding="utf-8")
 PY
+    fi
     if ! "$dawnc" emitc "$dir/selfhost/src/nmain.dawn" --split "$c_dir" --std "$root/std" \
         > "$dir/build.out" 2>&1; then
       cat "$dir/build.out" >&2
@@ -659,6 +756,7 @@ EOF
 
 detect_jobs
 warm_compiler
+precompute_fixture_diags
 
 # Every name `dawn doc` publishes for one module, sorted, one per line.
 doc_names() {

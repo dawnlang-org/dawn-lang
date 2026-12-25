@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 NATIVE_DRIVER_CONTRACT = ROOT / "scripts/native_driver_contract.py"
 NATIVE_SOURCE_TREE = ROOT / "scripts/native-source-tree.py"
-CC_UNITS = ROOT / "scripts/cc-units.sh"
+CC_MUTANT_UNITS = ROOT / "scripts/cc-mutant-units.py"
 
 
 def resolve_native_driver(raw_dawnc):
@@ -39,15 +39,15 @@ def resolve_native_driver(raw_dawnc):
     return probe.stdout.strip()
 
 
-def run(cmd, ok=True):
-    p = subprocess.run(list(map(str, cmd)), cwd=ROOT, text=True,
+def run(cmd, ok=True, env=None):
+    p = subprocess.run(list(map(str, cmd)), cwd=ROOT, env=env, text=True,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     assert (p.returncode == 0) == ok, (cmd, p.returncode, p.stdout)
     return p.stdout
 
 
-def refusal(cmd, reason):
-    text = run(cmd, ok=False)
+def refusal(cmd, reason, env=None):
+    text = run(cmd, ok=False, env=env)
     assert reason in text, (cmd, reason, text)
     return text
 
@@ -73,13 +73,20 @@ def jvm_payload(path):
 
 def probe(work, cmd, native=False):
     app, dep, leaf = fixture(work)
-    assert run(cmd + ['check', app]).strip() == 'ok'
-    assert run(cmd + ['run', app]).strip() == '42'
-    report = run(cmd + ['test', app])
+    penv = None
+    if native:
+        penv = dict(os.environ)
+        if not penv.get('DAWN_CC_CACHE_DIR'):
+            cc_cache = work / 'cc-cache'
+            cc_cache.mkdir(parents=True, exist_ok=True)
+            penv['DAWN_CC_CACHE_DIR'] = str(cc_cache)
+    assert run(cmd + ['check', app], env=penv).strip() == 'ok'
+    assert run(cmd + ['run', app], env=penv).strip() == '42'
+    report = run(cmd + ['test', app], env=penv)
     for marker in ('R3_OWN_TEST_BODY', 'R3_DEP_TEST_BODY', 'R3_LEAF_TEST_BODY', 'example value'):
         assert marker in report, (marker, report)
     out = work / ('product' if native else 'product.jar')
-    run(cmd + ['build', app, '-o', out])
+    run(cmd + ['build', app, '-o', out], env=penv)
     if native:
         assert run([out]).strip() == '42'
         payload = out.read_bytes()
@@ -96,35 +103,35 @@ def probe(work, cmd, native=False):
             if 'dawn$pkg$' in str(p):
                 assert b'dawn$test$' not in p.read_bytes(), p
     cfile = work / 'product.c'
-    run(cmd + [('emitc' if native else '__emitc'), app, '-o', cfile])
+    run(cmd + [('emitc' if native else '__emitc'), app, '-o', cfile], env=penv)
     for marker in ('R3_DEP_TEST_BODY', 'R3_LEAF_TEST_BODY'):
         assert marker not in cfile.read_text(), marker
     # A failing test in either dependency still executes and fails the suite.
     for package, original, label in (('dep', dep, 'dependency test'), ('leaf', leaf, 'transitive test')):
         file = work / package / 'src/lib.dawn'
         file.write_text(original.replace('assert true', 'assert false'))
-        failed = run(cmd + ['test', app], ok=False)
+        failed = run(cmd + ['test', app], ok=False, env=penv)
         assert label in failed and 'FAIL' in failed, failed
         file.write_text(original)
     # Only test bodies are excluded. Syntax and ordinary declarations retain diagnostics.
     file = work / 'dep/src/lib.dawn'
     file.write_text(dep + 'test "type error" { let x: Int = "bad"\n  assert x == 0 }\n')
-    assert run(cmd + ['check', app]).strip() == 'ok'
-    assert run(cmd + ['run', app]).strip() == '42'
-    run(cmd + ['build', app, '-o', out])
-    run(cmd + [('emitc' if native else '__emitc'), app, '-o', cfile])
-    refusal(cmd + ['test', app], 'annotated type is Int but the initializer is String')
+    assert run(cmd + ['check', app], env=penv).strip() == 'ok'
+    assert run(cmd + ['run', app], env=penv).strip() == '42'
+    run(cmd + ['build', app, '-o', out], env=penv)
+    run(cmd + [('emitc' if native else '__emitc'), app, '-o', cfile], env=penv)
+    refusal(cmd + ['test', app], 'annotated type is Int but the initializer is String', env=penv)
     file.write_text(dep + 'test missing { assert true }\n')
-    assert run(cmd + ['check', app]).strip() == 'ok'
-    assert 'missing' in run(cmd + ['test', app], ok=False)
+    assert run(cmd + ['check', app], env=penv).strip() == 'ok'
+    assert 'missing' in run(cmd + ['test', app], ok=False, env=penv)
     file.write_text(dep + 'fn broken() -> Int = "bad"\n')
-    refusal(cmd + ['check', app], 'function `broken` declares return type Int but its body is String')
+    refusal(cmd + ['check', app], 'function `broken` declares return type Int but its body is String', env=penv)
     file.write_text(dep + 'test "syntax error" { let x = }\n')
-    run(cmd + ['check', app], ok=False)
+    run(cmd + ['check', app], ok=False, env=penv)
     file.write_text(dep)
     # The same package as the target owns its tests and checks their bodies.
     file.write_text(dep + 'test "type error" { let x: Int = "bad"\n  assert x == 0 }\n')
-    refusal(cmd + ['check', work / 'dep'], 'annotated type is Int but the initializer is String')
+    refusal(cmd + ['check', work / 'dep'], 'annotated type is Int but the initializer is String', env=penv)
     file.write_text(dep)
     print('PASS dependency products, test discovery, execution and diagnostic boundaries', flush=True)
 
@@ -152,6 +159,14 @@ def mutant(work):
     print('PASS retain-dependency-tests mutant builds and turns both owning oracles red', flush=True)
 
 
+def resolve_mutant_cc_jobs():
+    raw = os.environ.get('DAWN_CC_JOBS', '').strip()
+    if raw.isdigit() and int(raw) >= 1:
+        return int(raw)
+    avail = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
+    return max(1, min(avail, 4))
+
+
 def mutant_native(work, dawnc):
     tree = work / 'mutant'
     native_entry = run([sys.executable, '-B', NATIVE_SOURCE_TREE, tree]).strip()
@@ -160,12 +175,22 @@ def mutant_native(work, dawnc):
     cdir.mkdir(parents=True, exist_ok=True)
     mutant_bin = tree / 'dawnc-mutant'
     run([dawnc, 'emitc', native_entry, '--split', cdir])
-    avail = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
-    cc_jobs = str(max(1, min(avail, 8)))
-    p = subprocess.run([str(CC_UNITS), '-o', str(mutant_bin), str(cdir)], cwd=ROOT, text=True,
-                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                       env=dict(os.environ, CC_JOBS=cc_jobs))
+    cc_jobs = str(resolve_mutant_cc_jobs())
+    p = subprocess.run(
+        [
+            sys.executable, '-B', str(CC_MUTANT_UNITS),
+            '--opt', 'O0',
+            '--runtime', str(ROOT / 'runtime/c'),
+            '--jobs', cc_jobs,
+            '-o', str(mutant_bin), str(cdir),
+        ],
+        cwd=ROOT,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
     assert p.returncode == 0, p.stdout
+    shutil.rmtree(cdir, ignore_errors=True)
     cmd = [mutant_bin]
     app, dep, _ = fixture(work / 'mutant-fixture')
     # The native emitter omits test bodies by construction; its owning red oracle

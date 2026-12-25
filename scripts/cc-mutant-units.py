@@ -190,17 +190,19 @@ def lock_is_stale(lock_path: Path) -> bool:
     return False
 
 
-def acquire_key_lock(cache_dir: Path, key: str) -> tuple[bool, Path]:
-    """Try to acquire per-key lock or wait for an in-flight peer to finish.
+def try_acquire_key_lock(cache_dir: Path, key: str) -> tuple[str, Path]:
+    """Non-blocking cache probe / per-key lock acquisition.
 
-    Returns (owned_lock, lock_path). If owned_lock is False, the cached object
-    already exists on disk and the caller should copy it directly.
+    Returns `(state, lock_path)` where `state` is:
+      - `"hit"`: cached `.o` already exists on disk;
+      - `"owned"`: caller created `lock_path` and must compile + release it;
+      - `"busy"`: another live worker holds `lock_path` right now.
     """
     cached = cache_dir / f"{key}.o"
     lock_path = cache_dir / f"{key}.lock"
     while True:
         if cached.is_file():
-            return False, lock_path
+            return "hit", lock_path
         try:
             fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         except OSError as exc:
@@ -212,8 +214,7 @@ def acquire_key_lock(cache_dir: Path, key: str) -> tuple[bool, Path]:
                 except FileNotFoundError:
                     pass
                 continue
-            time.sleep(LOCK_POLL_SECONDS)
-            continue
+            return "busy", lock_path
         try:
             os.write(fd, f"{os.getpid()}\n".encode("ascii"))
         finally:
@@ -223,8 +224,57 @@ def acquire_key_lock(cache_dir: Path, key: str) -> tuple[bool, Path]:
                 lock_path.unlink()
             except FileNotFoundError:
                 pass
+            return "hit", lock_path
+        return "owned", lock_path
+
+
+def acquire_key_lock(cache_dir: Path, key: str) -> tuple[bool, Path]:
+    """Try to acquire per-key lock or wait for an in-flight peer to finish.
+
+    Returns (owned_lock, lock_path). If owned_lock is False, the cached object
+    already exists on disk and the caller should reuse it directly.
+    """
+    while True:
+        state, lock_path = try_acquire_key_lock(cache_dir, key)
+        if state == "hit":
             return False, lock_path
-        return True, lock_path
+        if state == "owned":
+            return True, lock_path
+        time.sleep(LOCK_POLL_SECONDS)
+
+
+def compile_cached_owned(
+    cc_path: str,
+    compile_flags: list[str],
+    src: Path,
+    cache_dir: Path,
+    key: str,
+    lock_path: Path,
+) -> tuple[str, int, str, Path]:
+    cached = cache_dir / f"{key}.o"
+    tmp_cache = cache_dir / f"{key}.{os.getpid()}.{time.time_ns()}.tmp"
+    try:
+        proc = subprocess.run(
+            [cc_path, *compile_flags, "-c", str(src), "-o", str(tmp_cache)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+        )
+        if proc.returncode != 0:
+            return ("miss", proc.returncode, proc.stdout, cached)
+        os.replace(tmp_cache, cached)
+        return ("miss", 0, "", cached)
+    finally:
+        if tmp_cache.exists():
+            try:
+                tmp_cache.unlink()
+            except OSError:
+                pass
+        try:
+            lock_path.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def compile_one(
@@ -234,42 +284,15 @@ def compile_one(
     obj_dst: Path,
     cache_dir: Path | None,
     key: str | None,
-) -> tuple[str, int, str]:
+) -> tuple[str, int, str, Path]:
     if cache_dir is not None and key is not None:
         cached = cache_dir / f"{key}.o"
         if cached.is_file():
-            shutil.copy2(cached, obj_dst)
-            return ("hit", 0, "")
+            return ("hit", 0, "", cached)
         owned, lock_path = acquire_key_lock(cache_dir, key)
         if not owned:
-            shutil.copy2(cached, obj_dst)
-            return ("hit", 0, "")
-        try:
-            proc = subprocess.run(
-                [cc_path, *compile_flags, "-c", str(src), "-o", str(obj_dst)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                errors="replace",
-            )
-            if proc.returncode != 0:
-                return ("miss", proc.returncode, proc.stdout)
-            tmp_cache = cache_dir / f"{key}.{os.getpid()}.{time.time_ns()}.tmp"
-            try:
-                shutil.copy2(obj_dst, tmp_cache)
-                os.replace(tmp_cache, cached)
-            finally:
-                if tmp_cache.exists():
-                    try:
-                        tmp_cache.unlink()
-                    except OSError:
-                        pass
-            return ("miss", 0, "")
-        finally:
-            try:
-                lock_path.unlink()
-            except FileNotFoundError:
-                pass
+            return ("hit", 0, "", cached)
+        return compile_cached_owned(cc_path, compile_flags, src, cache_dir, key, lock_path)
 
     proc = subprocess.run(
         [cc_path, *compile_flags, "-c", str(src), "-o", str(obj_dst)],
@@ -278,7 +301,7 @@ def compile_one(
         text=True,
         errors="replace",
     )
-    return ("nocache", proc.returncode, proc.stdout if proc.returncode != 0 else "")
+    return ("nocache", proc.returncode, proc.stdout if proc.returncode != 0 else "", obj_dst)
 
 
 def compile_rt_obj(cc_path: str, opt: str, rt_dir: Path, out_obj: Path) -> None:
@@ -341,63 +364,118 @@ def build_units(
     with tempfile.TemporaryDirectory(prefix="cc-mutant-units-") as td:
         objdir = Path(td)
         # Build fixed link order: tu*.c (ASCII sorted), then dawn_rt.o, then extra C files.
+        # Each task entry is `(size, order_pos, src, obj_dst, key)`.
         compile_tasks: list[tuple[int, int, Path, Path, str | None]] = []
-        ordered_objs: list[Path] = []
+        ordered_objs: list[Path | None] = []
 
         for idx, src in enumerate(unit_srcs):
             obj = objdir / f"u_{idx:04d}.o"
+            order_pos = len(ordered_objs)
             ordered_objs.append(obj)
             key = (
                 unit_cache_key(cc_fp, opt, sorted_sem, hdr_digest, src)
                 if (cache_dir is not None and cc_fp is not None and hdr_digest is not None)
                 else None
             )
-            compile_tasks.append((src.stat().st_size, idx, src, obj, key))
+            compile_tasks.append((src.stat().st_size, order_pos, src, obj, key))
 
         if rt_obj is not None:
             ordered_objs.append(rt_obj)
         else:
             rt_c = runtime_dir / "dawn_rt.c"
             obj = objdir / "rt.o"
+            order_pos = len(ordered_objs)
             ordered_objs.append(obj)
             key = (
                 unit_cache_key(cc_fp, opt, sorted_sem, hdr_digest, rt_c)
                 if (cache_dir is not None and cc_fp is not None and hdr_digest is not None)
                 else None
             )
-            compile_tasks.append((rt_c.stat().st_size, len(unit_srcs), rt_c, obj, key))
+            compile_tasks.append((rt_c.stat().st_size, order_pos, rt_c, obj, key))
 
         for e_idx, extra in enumerate(extra_srcs):
             obj = objdir / f"x_{e_idx:04d}.o"
+            order_pos = len(ordered_objs)
             ordered_objs.append(obj)
             key = (
                 unit_cache_key(cc_fp, opt, sorted_sem, hdr_digest, extra)
                 if (cache_dir is not None and cc_fp is not None and hdr_digest is not None)
                 else None
             )
-            compile_tasks.append((extra.stat().st_size, len(unit_srcs) + 1 + e_idx, extra, obj, key))
+            compile_tasks.append((extra.stat().st_size, order_pos, extra, obj, key))
 
         # LPT scheduling for compile; link order stays strictly `ordered_objs`.
         compile_tasks.sort(key=lambda item: (-item[0], item[1]))
 
-        def run_item(item: tuple[int, int, Path, Path, str | None]) -> tuple[str, int, str]:
-            _, _, src, obj, key = item
-            return compile_one(cc_path, compile_flags, src, obj, cache_dir, key)
+        def run_item(item: tuple[int, int, Path, Path, str | None]) -> tuple[int, str, int, str, Path]:
+            _, pos, src, obj, key = item
+            st, rc, err, out_obj = compile_one(cc_path, compile_flags, src, obj, cache_dir, key)
+            return pos, st, rc, err, out_obj
 
+        results: list[tuple[int, str, int, str, Path]] = []
         if jobs == 1 or len(compile_tasks) <= 1:
-            results = [run_item(it) for it in compile_tasks]
+            if cache_dir is not None:
+                # Non-blocking first pass avoids lock-convoy serialization when
+                # multiple `--jobs 1` mutant workers start on a cold shared cache:
+                # if another worker is already compiling key A, skip A and compile
+                # unlocked key B immediately, then revisit deferred keys.
+                deferred: list[tuple[int, int, Path, Path, str]] = []
+                for item in compile_tasks:
+                    _, pos, src, obj, key = item
+                    if key is None:
+                        results.append(run_item(item))
+                        continue
+                    state, lock_path = try_acquire_key_lock(cache_dir, key)
+                    if state == "hit":
+                        results.append((pos, "hit", 0, "", cache_dir / f"{key}.o"))
+                    elif state == "owned":
+                        st, rc, err, out_obj = compile_cached_owned(
+                            cc_path, compile_flags, src, cache_dir, key, lock_path
+                        )
+                        results.append((pos, st, rc, err, out_obj))
+                        if rc != 0:
+                            break
+                    else:
+                        deferred.append((item[0], pos, src, obj, key))
+                if not any(rc != 0 for _, _, rc, _, _ in results):
+                    while deferred:
+                        still_busy: list[tuple[int, int, Path, Path, str]] = []
+                        progressed = False
+                        for item in deferred:
+                            _, pos, src, obj, key = item
+                            state, lock_path = try_acquire_key_lock(cache_dir, key)
+                            if state == "hit":
+                                results.append((pos, "hit", 0, "", cache_dir / f"{key}.o"))
+                                progressed = True
+                            elif state == "owned":
+                                st, rc, err, out_obj = compile_cached_owned(
+                                    cc_path, compile_flags, src, cache_dir, key, lock_path
+                                )
+                                results.append((pos, st, rc, err, out_obj))
+                                progressed = True
+                                if rc != 0:
+                                    still_busy = []
+                                    break
+                            else:
+                                still_busy.append(item)
+                        deferred = still_busy
+                        if deferred and not progressed:
+                            time.sleep(LOCK_POLL_SECONDS)
+            else:
+                results = [run_item(it) for it in compile_tasks]
         else:
             with ThreadPoolExecutor(max_workers=jobs) as pool:
                 results = list(pool.map(run_item, compile_tasks))
 
-        for _, rc, err in results:
+        for pos, _, rc, err, out_obj in results:
             if rc != 0:
                 if err:
                     sys.stderr.write(err)
                 fail(f"compiling the units in {units_dir}", code=1)
+            ordered_objs[pos] = out_obj
 
-        hits = sum(1 for st, _, _ in results if st == "hit")
-        misses = sum(1 for st, _, _ in results if st != "hit")
+        hits = sum(1 for _, st, _, _, _ in results if st == "hit")
+        misses = sum(1 for _, st, _, _, _ in results if st != "hit")
 
         out_bin.parent.mkdir(parents=True, exist_ok=True)
         link = subprocess.run(
@@ -551,6 +629,42 @@ def run_self_test() -> int:
             list(pool.map(run_worker, conc_dirs))
         leftover_locks = list(conc_cache.glob("*.lock")) + list(conc_cache.glob("*.tmp"))
         assert not leftover_locks, f"leftover lock/tmp files: {leftover_locks}"
+
+        # 6b. Non-blocking deferral under --jobs 1: a live peer holding tu00's
+        # lock must not block compilation of unlocked tu01 first.
+        def_cache = work / "defer_cache"
+        def_cache.mkdir()
+        u_def = work / "u_def"
+        write_units(u_def, hdr_val=9, u0_val=4, u1_val=5)
+        sem_o0 = sorted(semantic_flags("O0"))
+        hdr_def = header_bundle_digest(u_def, rt)
+        k_u0 = unit_cache_key(cc_fingerprint(cc_path), "O0", sem_o0, hdr_def, u_def / "tu00.c")
+        k_u1 = unit_cache_key(cc_fingerprint(cc_path), "O0", sem_o0, hdr_def, u_def / "tu01.c")
+        lock_u0 = def_cache / f"{k_u0}.lock"
+        lock_u0.write_text(f"{os.getpid()}\n", encoding="ascii")
+        b_def = work / "bin_def"
+        def_proc = subprocess.Popen(
+            [
+                sys.executable, "-B", str(script_path),
+                "--opt", "O0", "--cache-dir", str(def_cache),
+                "--rt-obj", str(rt_o), "--runtime", str(rt), "--jobs", "1",
+                "-o", str(b_def), str(u_def),
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.time() + 10.0
+            while not (def_cache / f"{k_u1}.o").is_file():
+                assert time.time() < deadline, "deferred worker stalled instead of compiling unlocked tu01 first"
+                time.sleep(0.02)
+        finally:
+            try:
+                lock_u0.unlink()
+            except FileNotFoundError:
+                pass
+        def_out, def_err = def_proc.communicate(timeout=30)
+        assert def_proc.returncode == 0, f"deferred build failed: {def_out}{def_err}"
+        assert run_bin(b_def) == "118"
 
         # 7. Fail-closed negative controls (bad opt, bad jobs, missing rt, empty units, broken C).
         bad_units = work / "bad_c"

@@ -25,6 +25,7 @@ from mutate import MUTATIONS, apply
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 NATIVE_DRIVER_CONTRACT = ROOT / "scripts/native_driver_contract.py"
+CC_MUTANT_UNITS = ROOT / "scripts/cc-mutant-units.py"
 
 JAVA = None
 JAR = ROOT / "build/dawn-selfhost.jar"
@@ -111,14 +112,37 @@ def build_mutant_compiler(work, tree):
     return mutant_jar
 
 
-def build_mutant_compiler_native(work, native_entry, dawnc, jobs):
+def precompile_rt_obj(rt_obj):
+    run(
+        [
+            sys.executable, "-B", CC_MUTANT_UNITS,
+            "--opt", "O0",
+            "--runtime", ROOT / "runtime/c",
+            "--compile-rt-obj", rt_obj,
+        ]
+    )
+    return rt_obj
+
+
+def build_mutant_compiler_native(work, native_entry, dawnc, cc_jobs, cache_dir, rt_obj):
     cdir = work / "c"
     cdir.mkdir(parents=True, exist_ok=True)
     mutant_bin = work / "dawnc-mutant"
     run([dawnc, "emitc", native_entry, "--split", cdir],
         output=work / "emit.log")
-    run([ROOT / "scripts/cc-units.sh", "-o", mutant_bin, cdir],
-        output=work / "build.log", env={**os.environ, "CC_JOBS": str(jobs)})
+    run(
+        [
+            sys.executable, "-B", CC_MUTANT_UNITS,
+            "--opt", "O0",
+            "--cache-dir", cache_dir,
+            "--rt-obj", rt_obj,
+            "--jobs", str(cc_jobs),
+            "--runtime", ROOT / "runtime/c",
+            "-o", mutant_bin, cdir,
+        ],
+        output=work / "build.log",
+    )
+    shutil.rmtree(cdir, ignore_errors=True)
     run([mutant_bin, "--version"], output=work / "version.log")
     return mutant_bin
 
@@ -199,10 +223,18 @@ def main():
     with tempfile.TemporaryDirectory(prefix="mem-scope-contract-") as temporary:
         out = args.out or Path(temporary)
         out.mkdir(parents=True, exist_ok=True)
+        run_cc_cache = out / "run-cc-cache"
+        mutant_cache = out / "mutant-o0-cache"
+        rt_obj = out / "dawn_rt_o0.o"
 
         def run_scope_case(source, expected):
-            cmd = [dawnc, "run", HERE / source] if dawnc else [*PROBE_JVM, JAR, "run", HERE / source]
-            result = run(cmd, output=out / (source + ".log"))
+            if dawnc:
+                cmd = [dawnc, "run", "-O0", HERE / source]
+                env = {**os.environ, "DAWN_CC_CACHE_DIR": str(run_cc_cache), "DAWN_CC_JOBS": "1"}
+                result = run(cmd, output=out / (source + ".log"), env=env)
+            else:
+                cmd = [*PROBE_JVM, JAR, "run", HERE / source]
+                result = run(cmd, output=out / (source + ".log"))
             if result.stdout != expected:
                 raise RuntimeError(f"{source}: unexpected stdout {result.stdout!r}")
 
@@ -215,14 +247,26 @@ def main():
         cbase = out / "native-base"
         cbase.mkdir()
 
+        if dawnc:
+            run_cc_cache.mkdir(parents=True, exist_ok=True)
+            # Pre-warm shared -O0 runtime .o cache with one tiny run before
+            # launching sibling runs concurrently.
+            run_scope_case("scope_ok.dawn", "10\n11\n2\n")
+
         with ThreadPoolExecutor(max_workers=jobs) as pool:
+            f_rt_obj = None
+            if dawnc and args.selftest and not jvm_only:
+                mutant_cache.mkdir(parents=True, exist_ok=True)
+                f_rt_obj = pool.submit(precompile_rt_obj, rt_obj)
+
+            remaining_runs = (
+                (("scope_alias.dawn", "7\n"), ("scope_wide.dawn", "36\n"))
+                if dawnc
+                else (("scope_ok.dawn", "10\n11\n2\n"), ("scope_alias.dawn", "7\n"), ("scope_wide.dawn", "36\n"))
+            )
             f_runs = [
                 pool.submit(run_scope_case, source, expected)
-                for source, expected in (
-                    ("scope_ok.dawn", "10\n11\n2\n"),
-                    ("scope_alias.dawn", "7\n"),
-                    ("scope_wide.dawn", "36\n"),
-                )
+                for source, expected in remaining_runs
             ]
             f_esc = None if jvm_only else pool.submit(check_refusal, "scope_escape.dawn", "escape.log", "escapes its scoped callback")
             f_rel = None if jvm_only else pool.submit(check_refusal, "scope_relabel.dawn", "relabel.log", "I64Buf@outer but the initializer is I64Buf@inner")
@@ -244,6 +288,8 @@ def main():
                 f_esc.result()
             if f_rel is not None:
                 f_rel.result()
+            if f_rt_obj is not None:
+                f_rt_obj.result()
 
             if f_jbase is not None:
                 jres = f_jbase.result()
@@ -265,6 +311,9 @@ def main():
             else:
                 active_mutations = list(MUTATIONS)
 
+            checker_mutants = sum(1 for m in active_mutations if not m.startswith(("jvm-", "native-")))
+            mutant_cc_jobs = max(1, jobs // max(1, checker_mutants)) if checker_mutants else 1
+
             def run_mutant(name):
                 work = out / name
                 work.mkdir()
@@ -283,7 +332,9 @@ def main():
                     killed = c_probe(work, mtree).returncode != 0
                 else:
                     if dawnc:
-                        mutant = build_mutant_compiler_native(work, native_entry, dawnc, jobs)
+                        mutant = build_mutant_compiler_native(
+                            work, native_entry, dawnc, mutant_cc_jobs, mutant_cache, rt_obj
+                        )
                     else:
                         mutant = build_mutant_compiler(work, mtree)
                     source = "scope_escape.dawn" if name == "allow-scope-escape" else "scope_relabel.dawn"
