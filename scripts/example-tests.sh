@@ -140,7 +140,7 @@ fi
 run_unit() {
   local u="$1"
   if [ -n "$dawnc" ]; then
-    "$dawnc" test "$u"
+    "$dawnc" test -O0 "$u"
   elif [ -n "$head_cli" ]; then
     "$head_cli" test "$u"
   else
@@ -163,6 +163,11 @@ if [ -n "$dawnc" ] && [ "${#skipped_java[@]}" -gt 0 ]; then
   done
 fi
 
+if [ -n "$dawnc" ]; then
+  export DAWN_CC_CACHE_DIR="$work/cc-cache"
+  mkdir -p "$DAWN_CC_CACHE_DIR"
+fi
+
 if [ "$jobs" -le 1 ] || [ "${#run_units[@]}" -le 1 ]; then
   for u in "${run_units[@]}"; do
     echo "== $u"
@@ -171,9 +176,42 @@ if [ "$jobs" -le 1 ] || [ "${#run_units[@]}" -le 1 ]; then
     fi
   done
 else
+  # Dispatch in LPT order (largest .dawn byte count first) so multi-module
+  # project suites do not sit at the tail; under --dawnc, pre-warm the shared
+  # -O0 runtime .o cache once on the smallest unit first so every parallel
+  # worker hits cached dawn_rt.o with zero redundant compilations.
+  dispatch_indices=()
+  if command -v python3 >/dev/null 2>&1; then
+    while IFS= read -r idx; do
+      dispatch_indices+=("$idx")
+    done < <(python3 -c '
+import pathlib, sys
+def weight(p):
+    root = pathlib.Path(p)
+    if root.is_file():
+        return root.stat().st_size
+    return sum(f.stat().st_size for f in root.rglob("*.dawn") if f.is_file())
+order = sorted(range(len(sys.argv) - 1), key=lambda i: weight(sys.argv[i + 1]), reverse=True)
+for i in order:
+    print(i)
+' "${run_units[@]}")
+  else
+    for i in "${!run_units[@]}"; do dispatch_indices+=("$i"); done
+  fi
+
+  prewarm_idx=-1
+  if [ -n "$dawnc" ] && [ "${#dispatch_indices[@]}" -gt 1 ]; then
+    last_pos=$(( ${#dispatch_indices[@]} - 1 ))
+    prewarm_idx="${dispatch_indices[$last_pos]}"
+    unset 'dispatch_indices[$last_pos]'
+    rc=0
+    DAWN_CC_JOBS=1 run_unit "${run_units[$prewarm_idx]}" > "$work/$prewarm_idx.out" 2>&1 || rc=$?
+    printf '%s\n' "$rc" > "$work/$prewarm_idx.rc"
+  fi
+
   pool_pids=()
   pool_running=0
-  for idx in "${!run_units[@]}"; do
+  for idx in "${dispatch_indices[@]}"; do
     u="${run_units[$idx]}"
     while [ "$pool_running" -ge "$jobs" ]; do
       wait -n || true
@@ -181,7 +219,11 @@ else
     done
     (
       rc=0
-      run_unit "$u" > "$work/$idx.out" 2>&1 || rc=$?
+      if [ -n "$dawnc" ]; then
+        DAWN_CC_JOBS=1 run_unit "$u" > "$work/$idx.out" 2>&1 || rc=$?
+      else
+        run_unit "$u" > "$work/$idx.out" 2>&1 || rc=$?
+      fi
       printf '%s\n' "$rc" > "$work/$idx.rc"
     ) &
     pool_pids+=("$!")

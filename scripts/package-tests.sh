@@ -145,8 +145,12 @@ fi
 
 run_pkg_unit() {
   local u="$1"
-  if [ -n "$dawnc" ] && [ "$u" = "playground" ] && [ -z "${PLAY_JAVA:-}" ]; then
-    PLAY_JAVA="$play_java_probe" "$head_cli" test "$u"
+  if [ -n "$dawnc" ]; then
+    if [ "$u" = "playground" ] && [ -z "${PLAY_JAVA:-}" ]; then
+      PLAY_JAVA="$play_java_probe" "$head_cli" test -O0 "$u"
+    else
+      "$head_cli" test -O0 "$u"
+    fi
   else
     "$head_cli" test "$u"
   fi
@@ -167,6 +171,11 @@ if [ -n "$dawnc" ] && [ "${#skipped_java[@]}" -gt 0 ]; then
   done
 fi
 
+if [ -n "$dawnc" ]; then
+  export DAWN_CC_CACHE_DIR="$work/cc-cache"
+  mkdir -p "$DAWN_CC_CACHE_DIR"
+fi
+
 dep_ran_in_pool=0
 if [ "$jobs" -le 1 ] || [ "${#run_units[@]}" -le 1 ]; then
   for u in "${run_units[@]}"; do
@@ -178,7 +187,9 @@ if [ "$jobs" -le 1 ] || [ "${#run_units[@]}" -le 1 ]; then
 else
   # Schedule dependency-test-contract (heaviest, independent product ownership
   # contract) alongside the package suites in LPT order, replaying all logs in
-  # exact original order.
+  # exact original order. Under --dawnc, pre-warm the shared -O0 runtime .o
+  # cache once on the smallest package before launching concurrent workers so
+  # every worker hits cached dawn_rt.o and avoids oversubscribing clang.
   dispatch_indices=()
   if command -v python3 >/dev/null 2>&1; then
     while IFS= read -r idx; do
@@ -196,12 +207,26 @@ for i in order:
     for i in "${!run_units[@]}"; do dispatch_indices+=("$i"); done
   fi
 
+  prewarm_idx=-1
+  if [ -n "$dawnc" ] && [ "${#dispatch_indices[@]}" -gt 1 ]; then
+    last_pos=$(( ${#dispatch_indices[@]} - 1 ))
+    prewarm_idx="${dispatch_indices[$last_pos]}"
+    unset 'dispatch_indices[$last_pos]'
+    rc=0
+    DAWN_CC_JOBS=1 run_pkg_unit "${run_units[$prewarm_idx]}" > "$work/$prewarm_idx.out" 2>&1 || rc=$?
+    printf '%s\n' "$rc" > "$work/$prewarm_idx.rc"
+  fi
+
   pool_pids=()
   pool_running=0
   dep_ran_in_pool=1
   (
     rc=0
-    "${dep_cmd[@]}" > "$work/dep.out" 2>&1 || rc=$?
+    if [ -n "$dawnc" ]; then
+      DAWN_CC_JOBS=1 "${dep_cmd[@]}" > "$work/dep.out" 2>&1 || rc=$?
+    else
+      "${dep_cmd[@]}" > "$work/dep.out" 2>&1 || rc=$?
+    fi
     printf '%s\n' "$rc" > "$work/dep.rc"
   ) &
   pool_pids+=("$!")
@@ -215,7 +240,11 @@ for i in order:
     done
     (
       rc=0
-      run_pkg_unit "$u" > "$work/$idx.out" 2>&1 || rc=$?
+      if [ -n "$dawnc" ]; then
+        DAWN_CC_JOBS=1 run_pkg_unit "$u" > "$work/$idx.out" 2>&1 || rc=$?
+      else
+        run_pkg_unit "$u" > "$work/$idx.out" 2>&1 || rc=$?
+      fi
       printf '%s\n' "$rc" > "$work/$idx.rc"
     ) &
     pool_pids+=("$!")

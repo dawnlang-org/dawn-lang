@@ -316,11 +316,15 @@ def strip_java_deps(manifest: Path) -> None:
     manifest.write_text("".join(out), encoding="utf-8")
 
 
-def run_mutant(name: str, expected: str) -> tuple[str, int, str]:
+def run_mutant(name: str, expected: str, cc_cache: Path | None, cc_jobs: int) -> tuple[str, int, str]:
     mdir = Path(work) / f"mutant-{name}"
     scratch = Path(work) / f"tmp-{name}"
     scratch.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(selfhost_dir, mdir)
+    shutil.copytree(
+        selfhost_dir,
+        mdir,
+        ignore=shutil.ignore_patterns("build", ".dawn", "__pycache__"),
+    )
     mutate_interp(name, mdir / "src/ir/interp.dawn")
     isolate_scratch_paths(mdir, scratch)
 
@@ -329,6 +333,9 @@ def run_mutant(name: str, expected: str) -> tuple[str, int, str]:
 
     if native_mode:
         strip_java_deps(mdir / "dawn.toml")
+        if cc_cache is not None:
+            env["DAWN_CC_CACHE_DIR"] = str(cc_cache)
+        env["DAWN_CC_JOBS"] = str(cc_jobs)
         cmd = [dawnc_bin, "test", "-O0", "--std", std_dir, str(mdir / "src/ir/interp_test.dawn")]
     elif not custom_dawn and dawn_jar:
         cmd = [
@@ -357,6 +364,36 @@ def run_mutant(name: str, expected: str) -> tuple[str, int, str]:
     return name, proc.returncode, proc.stdout
 
 
+def prewarm_native_cache(cc_cache: Path, cc_jobs: int) -> None:
+    """Compile and run unmutated interp_test.dawn once to populate shared -O0 .o cache."""
+    bdir = Path(work) / "baseline-prewarm"
+    scratch = Path(work) / "tmp-prewarm"
+    scratch.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(
+        selfhost_dir,
+        bdir,
+        ignore=shutil.ignore_patterns("build", ".dawn", "__pycache__"),
+    )
+    strip_java_deps(bdir / "dawn.toml")
+    env = os.environ.copy()
+    env["TMPDIR"] = str(scratch)
+    env["DAWN_CC_CACHE_DIR"] = str(cc_cache)
+    env["DAWN_CC_JOBS"] = str(cc_jobs)
+    proc = subprocess.run(
+        [dawnc_bin, "test", "-O0", "--std", std_dir, str(bdir / "src/ir/interp_test.dawn")],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+        env=env,
+    )
+    shutil.rmtree(bdir, ignore_errors=True)
+    shutil.rmtree(scratch, ignore_errors=True)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stdout)
+        fail("baseline interp_test.dawn failed while warming shared -O0 object cache")
+
+
 def main() -> None:
     if only:
         selected = [(n, e) for n, e in MUTANTS if n == only]
@@ -366,8 +403,20 @@ def main() -> None:
         selected = list(MUTANTS)
 
     jobs = min(resolve_jobs(), len(selected))
+    cc_cache: Path | None = None
+    mutant_cc_jobs = jobs
+    if native_mode:
+        cc_cache = Path(work) / "cc-cache"
+        cc_cache.mkdir(parents=True, exist_ok=True)
+        if len(selected) > 1:
+            prewarm_native_cache(cc_cache, jobs)
+            mutant_cc_jobs = 1
+
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        futs = [(name, expected, pool.submit(run_mutant, name, expected)) for name, expected in selected]
+        futs = [
+            (name, expected, pool.submit(run_mutant, name, expected, cc_cache, mutant_cc_jobs))
+            for name, expected in selected
+        ]
         for name, expected, fut in futs:
             _, rc, out = fut.result()
             if rc == 0:

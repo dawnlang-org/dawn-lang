@@ -224,6 +224,7 @@ PROBE_JVM_FLAGS = [
 VERSION_RE = re.compile(r"^dawnc [^\s]" if native_mode else r"^dawn [^\s]", re.MULTILINE)
 RT_OBJ = str(Path(work) / "dawn_rt_o0.o")
 CACHE_DIR = Path(work) / "mutant-o0-cache"
+RUN_CC_CACHE = Path(work) / "run-cc-cache"
 
 
 def strip_java_deps(manifest: Path) -> None:
@@ -339,11 +340,17 @@ def eval_check_batch(compiler: str) -> dict[str, bool]:
 def eval_run_case(compiler: str, name: str) -> dict[str, bool]:
     src = os.path.join(cases, f"{name}.dawn")
     expect = Path(cases) / f"{name}.expect"
-    cmd = [compiler, "run", "-O0", "--std", std_dir, src] if native_mode else [compiler, "run", "--std", std_dir, src]
+    if native_mode:
+        cmd = [compiler, "run", "-O0", "--std", std_dir, src]
+        env = {**os.environ, "DAWN_CC_CACHE_DIR": str(RUN_CC_CACHE), "DAWN_CC_JOBS": "1"}
+    else:
+        cmd = [compiler, "run", "--std", std_dir, src]
+        env = None
     proc = subprocess.run(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
+        env=env,
     )
     ok = proc.returncode == 0 and proc.stdout == expect.read_bytes()
     return {name: ok}
@@ -359,7 +366,11 @@ def assess_tasks(compiler: str) -> list[tuple]:
 def build_mutant(mutation: str, cc_jobs: int = 1) -> str:
     mdir = Path(work) / mutation
     mdir.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(selfhost_dir, mdir / "selfhost")
+    shutil.copytree(
+        selfhost_dir,
+        mdir / "selfhost",
+        ignore=shutil.ignore_patterns("build", ".dawn", "__pycache__"),
+    )
     os.symlink(packages_dir, mdir / "packages")
     os.symlink(plan_dir, mdir / "compiler-plan")
 
@@ -466,7 +477,7 @@ def main() -> None:
 
     jobs = resolve_jobs()
     if native_mode:
-        precompile_rt()
+        RUN_CC_CACHE.mkdir(parents=True, exist_ok=True)
         baseline_compiler = dawnc_bin
     elif not custom_dawn and dawn_jar:
         baseline_compiler = write_driver(Path(work) / "baseline-dawn", dawn_jar)
@@ -476,9 +487,28 @@ def main() -> None:
     # ---- baseline contract ------------------------------------------------
     baseline_results: dict[str, bool] = {}
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        futs = [pool.submit(fn, *args) for fn, args in assess_tasks(baseline_compiler)]
-        for fut in futs:
-            baseline_results.update(fut.result())
+        if native_mode:
+            # Pre-warm RUN_CC_CACHE with CONTROL while precompiling dawn_rt_o0.o
+            # and running the batched check probe concurrently, so all subsequent
+            # eval_run_case calls (2 remaining baseline + 30 mutant runs) hit the
+            # cached dawn_rt.o instead of recompiling it 33 times.
+            f_rt = pool.submit(precompile_rt)
+            f_chk = pool.submit(eval_check_batch, baseline_compiler)
+            f_ctrl = pool.submit(eval_run_case, baseline_compiler, CONTROL)
+            baseline_results.update(f_ctrl.result())
+            f_rest = [
+                pool.submit(eval_run_case, baseline_compiler, name)
+                for name in RUN
+                if name != CONTROL
+            ]
+            baseline_results.update(f_chk.result())
+            for fut in f_rest:
+                baseline_results.update(fut.result())
+            f_rt.result()
+        else:
+            futs = [pool.submit(fn, *args) for fn, args in assess_tasks(baseline_compiler)]
+            for fut in futs:
+                baseline_results.update(fut.result())
 
     for name in ASSERTION_ORDER:
         if not baseline_results.get(name, False):
