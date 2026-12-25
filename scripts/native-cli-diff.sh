@@ -97,7 +97,7 @@ detect_jobs() {
   elif command -v nproc >/dev/null 2>&1; then
     n="$(nproc 2>/dev/null || echo 4)"
   fi
-  [ "$n" -gt 4 ] && n=4
+  [ "$n" -gt 8 ] && n=8
   [ "$n" -lt 1 ] && n=1
   printf '%s\n' "$n"
 }
@@ -256,6 +256,12 @@ batch_wait
 # The leg that tests the resolution itself sets the variable per command.
 DAWN_STD="$ROOT/std"
 export DAWN_STD
+# Share one throwaway content-addressed .o cache across the native run/build/test
+# invocations below (cleared with $OUT on exit); kept after fp-contract so the
+# CC adapter leg always runs uncached.
+DAWN_CC_CACHE_DIR="$OUT/cc-cache"
+mkdir -p "$DAWN_CC_CACHE_DIR"
+export DAWN_CC_CACHE_DIR
 
 fail=0
 PAIR_J=0
@@ -427,6 +433,15 @@ leg0_build_one_target() {
   fi
 }
 
+# ---- leg 0 + 0b + 0c fixtures ----
+# In full runs (no *_ONLY selector), run legs 0, 0b, and 0c in one bounded
+# batch so leg 0b/0c overlap behind leg 0's `test --stdlib` while replaying
+# every banner and result in the original order.
+leg0_combined=0
+if [ "${NATIVE_CLI_ARITY_ONLY:-}" != 1 ] && [ "${NATIVE_CLI_RUN_ONLY:-}" != 1 ] && [ "${NATIVE_CLI_STD_ONLY:-}" != 1 ]; then
+  leg0_combined=1
+fi
+
 # ---- leg 0: positional arity, against absolute contracts ----
 echo "== command arity, JVM and native vs absolute contracts =="
 ARITY_A="$OUT/arity_a.dawn"
@@ -481,7 +496,9 @@ batch_spawn_at 12 emitc_expect_error \
   "emitc (multiple targets)" "$ARITY_A" "$ARITY_B"
 batch_spawn_at 13 pair_expect_exit 0 "fmt (one target)" fmt --check "$ARITY_A"
 batch_spawn_at 14 pair_expect_exit 0 "fmt (multiple targets)" fmt --check "$ARITY_A" "$ARITY_B"
-batch_wait
+if [ "$leg0_combined" = 0 ]; then
+  batch_wait
+fi
 
 if [ "${NATIVE_CLI_ARITY_ONLY:-}" = 1 ]; then
   [ "$fail" = 0 ] || { echo "FAIL: command arity contract"; exit 1; }
@@ -490,7 +507,6 @@ if [ "${NATIVE_CLI_ARITY_ONLY:-}" = 1 ]; then
 fi
 
 # ---- leg 0b: run argv boundary, against absolute contracts ----
-echo "== run argv boundary, JVM and native vs absolute contracts =="
 RUN_ARGV="$OUT/run_argv.dawn"
 cat > "$RUN_ARGV" <<'EOF'
 pub fn main() -> Unit !io = {
@@ -506,14 +522,25 @@ EOF
 RUN_EMPTY=$'argc=0\n'
 RUN_OPTION_LIKE=$'argc=9\n0|0|\n1|2|--\n2|9|--closure\n3|2|-o\n4|6|--help\n5|4|--cp\n6|8|--native\n7|11|with spaces\n8|17|--java-signatures\n'
 
-batch_init
-batch_spawn_at 1 run_expect 0 "$RUN_EMPTY" "" "run (empty argv, omitted separator)" run "$RUN_ARGV"
-batch_spawn_at 2 run_expect 0 "$RUN_EMPTY" "" "run (empty argv, explicit separator)" run "$RUN_ARGV" --
-batch_spawn_at 3 run_expect 0 "$RUN_OPTION_LIKE" "" "run (opaque option-like and empty argv)" \
-  run "$RUN_ARGV" -- "" -- --closure -o --help --cp --native "with spaces" --java-signatures
-batch_spawn_at 4 run_expect 0 "$RUN_EMPTY" "" "run (compiler option before target)" \
-  run --std "$ROOT/std" "$RUN_ARGV"
-batch_wait
+if [ "$leg0_combined" = 0 ]; then
+  echo "== run argv boundary, JVM and native vs absolute contracts =="
+  batch_init
+  batch_spawn_at 1 run_expect 0 "$RUN_EMPTY" "" "run (empty argv, omitted separator)" run "$RUN_ARGV"
+  batch_spawn_at 2 run_expect 0 "$RUN_EMPTY" "" "run (empty argv, explicit separator)" run "$RUN_ARGV" --
+  batch_spawn_at 3 run_expect 0 "$RUN_OPTION_LIKE" "" "run (opaque option-like and empty argv)" \
+    run "$RUN_ARGV" -- "" -- --closure -o --help --cp --native "with spaces" --java-signatures
+  batch_spawn_at 4 run_expect 0 "$RUN_EMPTY" "" "run (compiler option before target)" \
+    run --std "$ROOT/std" "$RUN_ARGV"
+  batch_wait
+else
+  batch_emit_at 15 "== run argv boundary, JVM and native vs absolute contracts =="
+  batch_spawn_at 16 run_expect 0 "$RUN_EMPTY" "" "run (empty argv, omitted separator)" run "$RUN_ARGV"
+  batch_spawn_at 17 run_expect 0 "$RUN_EMPTY" "" "run (empty argv, explicit separator)" run "$RUN_ARGV" --
+  batch_spawn_at 18 run_expect 0 "$RUN_OPTION_LIKE" "" "run (opaque option-like and empty argv)" \
+    run "$RUN_ARGV" -- "" -- --closure -o --help --cp --native "with spaces" --java-signatures
+  batch_spawn_at 19 run_expect 0 "$RUN_EMPTY" "" "run (compiler option before target)" \
+    run --std "$ROOT/std" "$RUN_ARGV"
+fi
 
 if [ "${NATIVE_CLI_RUN_ONLY:-}" = 1 ]; then
   [ "$fail" = 0 ] || { echo "FAIL: run argv boundary contract"; exit 1; }
@@ -536,7 +563,6 @@ fi
 # The JVM side runs the jar directly, not ./bin/dawn: the launcher exports
 # DAWN_STD from its own location, so "neither" cannot be said through it.
 # `env -u` takes away the DAWN_STD this script exported above.
-echo "== std resolution, JVM and native vs absolute contracts =="
 STDRES="$OUT/stdres"
 mkdir -p "$STDRES/cwd" "$STDRES/elsewhere"
 cp -R "$ROOT/std" "$STDRES/cwd/std"
@@ -589,23 +615,39 @@ std_expect() { # want label dir env-args -- dawn-args...
 }
 
 UP="$STDRES/cwd/up.dawn"
-batch_init
-# the #291 acceptance: a complete std under the working directory changes nothing
-batch_spawn_at 1 std_expect HELLO "std (neither: the embedded copy, not ./std)" "$STDRES/cwd" \
-  -u DAWN_STD -- run "$UP"
-# an empty DAWN_STD names no directory
-batch_spawn_at 2 std_expect HELLO "std (empty DAWN_STD: the embedded copy)" "$STDRES/cwd" \
-  DAWN_STD= -- run "$UP"
-# DAWN_STD selects that directory, from a cwd with no std/ of its own, so the
-# answer can only have come from the variable
-batch_spawn_at 3 std_expect hello "std (DAWN_STD selects its directory)" "$STDRES/elsewhere" \
-  DAWN_STD="$LOWERING_STD" -- run "$UP"
-# and --std overrides it, in both directions
-batch_spawn_at 4 std_expect HELLO "std (--std overrides DAWN_STD)" "$STDRES/elsewhere" \
-  DAWN_STD="$LOWERING_STD" -- run --std "$ROOT/std" "$UP"
-batch_spawn_at 5 std_expect hello "std (--std overrides DAWN_STD, the other way)" "$STDRES/elsewhere" \
-  DAWN_STD="$ROOT/std" -- run --std "$LOWERING_STD" "$UP"
-batch_wait
+if [ "$leg0_combined" = 0 ]; then
+  echo "== std resolution, JVM and native vs absolute contracts =="
+  batch_init
+  # the #291 acceptance: a complete std under the working directory changes nothing
+  batch_spawn_at 1 std_expect HELLO "std (neither: the embedded copy, not ./std)" "$STDRES/cwd" \
+    -u DAWN_STD -- run "$UP"
+  # an empty DAWN_STD names no directory
+  batch_spawn_at 2 std_expect HELLO "std (empty DAWN_STD: the embedded copy)" "$STDRES/cwd" \
+    DAWN_STD= -- run "$UP"
+  # DAWN_STD selects that directory, from a cwd with no std/ of its own, so the
+  # answer can only have come from the variable
+  batch_spawn_at 3 std_expect hello "std (DAWN_STD selects its directory)" "$STDRES/elsewhere" \
+    DAWN_STD="$LOWERING_STD" -- run "$UP"
+  # and --std overrides it, in both directions
+  batch_spawn_at 4 std_expect HELLO "std (--std overrides DAWN_STD)" "$STDRES/elsewhere" \
+    DAWN_STD="$LOWERING_STD" -- run --std "$ROOT/std" "$UP"
+  batch_spawn_at 5 std_expect hello "std (--std overrides DAWN_STD, the other way)" "$STDRES/elsewhere" \
+    DAWN_STD="$ROOT/std" -- run --std "$LOWERING_STD" "$UP"
+  batch_wait
+else
+  batch_emit_at 20 "== std resolution, JVM and native vs absolute contracts =="
+  batch_spawn_at 21 std_expect HELLO "std (neither: the embedded copy, not ./std)" "$STDRES/cwd" \
+    -u DAWN_STD -- run "$UP"
+  batch_spawn_at 22 std_expect HELLO "std (empty DAWN_STD: the embedded copy)" "$STDRES/cwd" \
+    DAWN_STD= -- run "$UP"
+  batch_spawn_at 23 std_expect hello "std (DAWN_STD selects its directory)" "$STDRES/elsewhere" \
+    DAWN_STD="$LOWERING_STD" -- run "$UP"
+  batch_spawn_at 24 std_expect HELLO "std (--std overrides DAWN_STD)" "$STDRES/elsewhere" \
+    DAWN_STD="$LOWERING_STD" -- run --std "$ROOT/std" "$UP"
+  batch_spawn_at 25 std_expect hello "std (--std overrides DAWN_STD, the other way)" "$STDRES/elsewhere" \
+    DAWN_STD="$ROOT/std" -- run --std "$LOWERING_STD" "$UP"
+  batch_wait
+fi
 
 if [ "${NATIVE_CLI_STD_ONLY:-}" = 1 ]; then
   [ "$fail" = 0 ] || { echo "FAIL: std resolution contract"; exit 1; }

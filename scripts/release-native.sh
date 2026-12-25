@@ -140,8 +140,36 @@ NATIVE_ENTRY=$(python3 scripts/native-source-tree.py "$WORK/source")
 # --inline-rc, so the nightly "inline-rc" gate is what proves this configuration.
 INLINE_RC=(--inline-rc)
 if [ -n "${DAWN_NO_INLINE_RC:-}" ]; then INLINE_RC=(); fi
-scripts/cc-units.sh --static "${INLINE_RC[@]+"${INLINE_RC[@]}"}" -o "$CANDIDATE_A" "$WORK/units" "$WORK/build_info.c"
-scripts/cc-units.sh --static "${INLINE_RC[@]+"${INLINE_RC[@]}"}" -o "$CANDIDATE_B" "$WORK/units" "$WORK/build_info.c"
+# Overlap the two independent static builds when >= 2 cores are available so
+# their straggler TUs and static links run concurrently rather than back-to-back.
+# Each invocation keeps its own fresh objdir and shares nothing.
+TOTAL_CC_JOBS="${CC_JOBS:-$(nproc 2>/dev/null || echo 4)}"
+HALF_CC_JOBS=$(( (TOTAL_CC_JOBS + 1) / 2 ))
+[ "$HALF_CC_JOBS" -ge 1 ] || HALF_CC_JOBS=1
+(
+  export CC_JOBS="$HALF_CC_JOBS"
+  scripts/cc-units.sh --static "${INLINE_RC[@]+"${INLINE_RC[@]}"}" -o "$CANDIDATE_A" "$WORK/units" "$WORK/build_info.c"
+) > "$WORK/build-a.log" 2>&1 &
+BUILD_A_PID=$!
+build_a_rc=0
+if [ "$TOTAL_CC_JOBS" -le 1 ]; then
+  wait "$BUILD_A_PID" || build_a_rc=$?
+fi
+(
+  export CC_JOBS="$HALF_CC_JOBS"
+  scripts/cc-units.sh --static "${INLINE_RC[@]+"${INLINE_RC[@]}"}" -o "$CANDIDATE_B" "$WORK/units" "$WORK/build_info.c"
+) > "$WORK/build-b.log" 2>&1 &
+BUILD_B_PID=$!
+build_b_rc=0
+if [ "$TOTAL_CC_JOBS" -gt 1 ]; then
+  wait "$BUILD_A_PID" || build_a_rc=$?
+fi
+wait "$BUILD_B_PID" || build_b_rc=$?
+[ -s "$WORK/build-a.log" ] && cat "$WORK/build-a.log"
+[ -s "$WORK/build-b.log" ] && cat "$WORK/build-b.log"
+if [ "$build_a_rc" -ne 0 ] || [ "$build_b_rc" -ne 0 ]; then
+  exit 1
+fi
 
 for candidate in "$CANDIDATE_A" "$CANDIDATE_B"; do
   if [ ! -s "$candidate" ] || [ ! -x "$candidate" ]; then
@@ -236,6 +264,28 @@ echo "OK   the artifact exists ($(wc -c < "$ARTIFACT") bytes)"
 
 fail=0
 
+# Overlap the read-only artifact probes (check 3 bare-directory smoke and check 4
+# self-emit) with check 2 / check 2b while reporting results in the original order.
+SMOKE="$WORK/smoke"
+mkdir -p "$SMOKE"
+cat > "$SMOKE/hello.dawn" <<'EOF'
+use std/str
+
+pub fn main() -> Unit !io = {
+  println(join(map(sort([3, 1, 2]), x => "${x}"), ","))
+  println(str.to_upper("release"))
+}
+EOF
+printf '1,2,3\nRELEASE\n' > "$WORK/smoke.expect"
+(
+  cd "$SMOKE" && "$ARTIFACT" run hello.dawn
+) > "$WORK/smoke.out" 2>&1 &
+SMOKE_PID=$!
+(
+  "$ARTIFACT" emitc "$NATIVE_ENTRY" -o "$WORK/self.c"
+) > "$WORK/self.log" 2>&1 &
+SELF_PID=$!
+
 # ---- check 2: it runs, and it is this tree's version ----
 set +e
 got=$("$ARTIFACT" version 2>&1)
@@ -273,19 +323,8 @@ fi
 # merely answers `version`. Deliberately the same shape as the smoke program in
 # scripts/native-fixpoint.sh; the expectation is written down, not obtained
 # from the other backend.
-SMOKE="$WORK/smoke"
-mkdir -p "$SMOKE"
-cat > "$SMOKE/hello.dawn" <<'EOF'
-use std/str
-
-pub fn main() -> Unit !io = {
-  println(join(map(sort([3, 1, 2]), x => "${x}"), ","))
-  println(str.to_upper("release"))
-}
-EOF
-printf '1,2,3\nRELEASE\n' > "$WORK/smoke.expect"
 set +e
-(cd "$SMOKE" && "$ARTIFACT" run hello.dawn) > "$WORK/smoke.out" 2>&1
+wait "$SMOKE_PID"
 rc=$?
 set -e
 if [ "$rc" != 0 ]; then
@@ -302,7 +341,7 @@ fi
 
 # ---- check 4: it agrees with the toolchain that built it ----
 set +e
-"$ARTIFACT" emitc "$NATIVE_ENTRY" -o "$WORK/self.c" > "$WORK/self.log" 2>&1
+wait "$SELF_PID"
 rc=$?
 set -e
 if [ "$rc" != 0 ]; then

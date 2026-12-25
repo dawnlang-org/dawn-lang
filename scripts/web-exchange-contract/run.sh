@@ -45,18 +45,158 @@ trap 'rm -rf "${OUT:?}"' EXIT
 
 JAVA=$(DAWN_LAUNCHER_PRINT_JAVA=1 ./bin/dawn)
 
+detect_cpus() {
+  local n=4
+  if command -v python3 >/dev/null 2>&1; then
+    n="$(python3 -c 'import os; print(len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))' 2>/dev/null || echo 4)"
+  elif command -v nproc >/dev/null 2>&1; then
+    n="$(nproc 2>/dev/null || echo 4)"
+  fi
+  [ "$n" -ge 1 ] || n=1
+  printf '%s\n' "$n"
+}
+
+detect_jobs() {
+  local raw="${WEB_EXCHANGE_JOBS:-}"
+  if [ -n "$raw" ]; then
+    case "$raw" in
+      ''|*[!0-9]*) echo "error: WEB_EXCHANGE_JOBS must be a positive integer: $raw" >&2; exit 2 ;;
+    esac
+    [ "$raw" -ge 1 ] || { echo "error: WEB_EXCHANGE_JOBS must be >= 1: $raw" >&2; exit 2; }
+    printf '%s\n' "$raw"
+    return
+  fi
+  local n="$1"
+  [ "$n" -gt 8 ] && n=8
+  [ "$n" -lt 1 ] && n=1
+  printf '%s\n' "$n"
+}
+
+CPUS="$(detect_cpus)"
+JOBS="$(detect_jobs "$CPUS")"
+CTL_CC_JOBS=$(( CPUS / JOBS ))
+[ "$CTL_CC_JOBS" -ge 1 ] || CTL_CC_JOBS=1
+CC_CACHE="$OUT/cc-cache"
+mkdir -p "$CC_CACHE"
+
+BATCH_SEQ=0
+BATCH_DIR=""
+BATCH_PIDS=()
+BATCH_RUNNING=0
+BATCH_MAX_SLOT=0
+
+batch_init() {
+  BATCH_SEQ=$((BATCH_SEQ + 1))
+  BATCH_DIR="$OUT/batch-$BATCH_SEQ"
+  mkdir -p "$BATCH_DIR"
+  BATCH_PIDS=()
+  BATCH_RUNNING=0
+  BATCH_MAX_SLOT=0
+}
+
+batch_spawn_at() { # slot_idx fn args...
+  local idx=$1
+  shift
+  if [ "$idx" -gt "$BATCH_MAX_SLOT" ]; then
+    BATCH_MAX_SLOT=$idx
+  fi
+  local slot="$BATCH_DIR/s-$idx"
+  mkdir -p "$slot"
+  if [ "$JOBS" -le 1 ]; then
+    (
+      SLOT="$slot"
+      rc=0
+      "$@" > "$slot/stdout" 2>&1 || rc=$?
+      printf '%s\n' "$rc" > "$slot/rc"
+    )
+    return 0
+  fi
+  while [ "$BATCH_RUNNING" -ge "$JOBS" ]; do
+    wait -n || true
+    BATCH_RUNNING=$((BATCH_RUNNING - 1))
+  done
+  (
+    SLOT="$slot"
+    rc=0
+    "$@" > "$slot/stdout" 2>&1 || rc=$?
+    printf '%s\n' "$rc" > "$slot/rc"
+  ) &
+  BATCH_PIDS+=("$!")
+  BATCH_RUNNING=$((BATCH_RUNNING + 1))
+}
+
+batch_emit_at() { # slot_idx text
+  local idx=$1
+  local text=$2
+  if [ "$idx" -gt "$BATCH_MAX_SLOT" ]; then
+    BATCH_MAX_SLOT=$idx
+  fi
+  local slot="$BATCH_DIR/s-$idx"
+  mkdir -p "$slot"
+  printf '%s\n' "$text" > "$slot/stdout"
+  printf '0\n' > "$slot/rc"
+}
+
+batch_wait() {
+  local pid i slot rc failed=0
+  for pid in "${BATCH_PIDS[@]+"${BATCH_PIDS[@]}"}"; do
+    wait "$pid" || true
+  done
+  BATCH_PIDS=()
+  BATCH_RUNNING=0
+  for ((i = 1; i <= BATCH_MAX_SLOT; i++)); do
+    slot="$BATCH_DIR/s-$i"
+    if [ -s "$slot/stdout" ]; then
+      cat "$slot/stdout"
+    fi
+    if [ -f "$slot/rc" ]; then
+      rc=$(cat "$slot/rc")
+      if [ "$rc" != 0 ]; then
+        failed=1
+      fi
+    elif [ -d "$slot" ]; then
+      echo "FAIL: batch slot $i exited without recording status"
+      failed=1
+    fi
+  done
+  [ "$failed" = 0 ] || exit 1
+}
+
+build_jvm_side() {
+  ./bin/dawn build "$HERE/jvm" -o "$OUT/jvm.jar" > "$OUT/jvm-build.txt" 2>&1 || { cat "$OUT/jvm-build.txt"; echo "FAIL: JVM side did not build"; exit 1; }
+}
+
+build_native_side() {
+  DAWN_CC_CACHE_DIR="$CC_CACHE" "$DAWNC" build "$HERE/native" -o "$OUT/native" > "$OUT/native-build.txt" 2>&1 || { cat "$OUT/native-build.txt"; echo "FAIL: native side did not build"; exit 1; }
+}
+
 echo "== build both sides of the contract application =="
-./bin/dawn build "$HERE/jvm" -o "$OUT/jvm.jar" > "$OUT/jvm-build.txt" 2>&1 || { cat "$OUT/jvm-build.txt"; echo "FAIL: JVM side did not build"; exit 1; }
-"$DAWNC" build "$HERE/native" -o "$OUT/native" > "$OUT/native-build.txt" 2>&1 || { cat "$OUT/native-build.txt"; echo "FAIL: native side did not build"; exit 1; }
+batch_init
+batch_spawn_at 1 build_jvm_side
+batch_spawn_at 2 build_native_side
+batch_wait
+
+# Phase 1 built build/dawn-selfhost.jar; invoke it directly for parallel JVM
+# negative controls so concurrent slots avoid Python launcher startup overhead.
+run_jvm_build() {
+  if [ -f "$ROOT/build/dawn-selfhost.jar" ]; then
+    DAWN_STD="$ROOT/std" "$JAVA" -XX:-UsePerfData -Xss512m -Xmx2g \
+      -XX:+UseSerialGC -XX:TieredStopAtLevel=1 \
+      -jar "$ROOT/build/dawn-selfhost.jar" build "$@"
+  else
+    ./bin/dawn build "$@"
+  fi
+}
+
+run_spill() {
+  mkdir -p "$SLOT/tmp"
+  TMPDIR="$SLOT/tmp" python3 -I "$HERE/spill_memory.py" "$OUT/native" "$@"
+}
 
 echo "== the contract: one set of raw requests, both servers =="
-python3 -I "$HERE/contract.py" --java "$JAVA" --jvm "$OUT/jvm.jar" --native "$OUT/native"
 # These drivers share the fixture application but have independent oracles:
 # offsets and close events, then bounded memory and a bidirectional digest.
-python3 "$HERE/positions.py" --java "$JAVA" --jvm "$OUT/jvm.jar" --native "$OUT/native"
-python3 -I "$HERE/finish_stdio.py" "$OUT/native"
-python3 -I "$HERE/transfer_memory.py" --java "$JAVA" --jvm "$OUT/jvm.jar" --native "$OUT/native" --mb "${WEB_SPILL_MB:-256}"
-
+#
 # The memory of an upload. A "stream-body" route's body is appended to a temp
 # file in 64 KiB pieces, so the resident set of the process is a few pieces and
 # not the body (the adapter used to read it whole and write the file once). 256
@@ -65,10 +205,16 @@ python3 -I "$HERE/transfer_memory.py" --java "$JAVA" --jvm "$OUT/jvm.jar" --nati
 # holds it in memory, and its peak has to be over 200 MiB, which is what shows
 # the bound above can be exceeded.
 SPILL_MB=${WEB_SPILL_MB:-256}
-echo "== a ${SPILL_MB} MiB upload through a stream-body route stays small =="
-python3 -I "$HERE/spill_memory.py" "$OUT/native" --mb "$SPILL_MB" --route /spill-size --max-rss-mb 32
-python3 -I "$HERE/spill_memory.py" "$OUT/native" --mb "$SPILL_MB" --route /spill-size --chunked --max-rss-mb 32
-python3 -I "$HERE/spill_memory.py" "$OUT/native" --mb "$SPILL_MB" --route /hold-size --min-rss-mb 200
+batch_init
+batch_spawn_at 4 python3 -I "$HERE/transfer_memory.py" --java "$JAVA" --jvm "$OUT/jvm.jar" --native "$OUT/native" --mb "$SPILL_MB"
+batch_spawn_at 6 run_spill --mb "$SPILL_MB" --route /spill-size --max-rss-mb 32
+batch_spawn_at 7 run_spill --mb "$SPILL_MB" --route /spill-size --chunked --max-rss-mb 32
+batch_spawn_at 8 run_spill --mb "$SPILL_MB" --route /hold-size --min-rss-mb 200
+batch_spawn_at 1 python3 -I "$HERE/contract.py" --java "$JAVA" --jvm "$OUT/jvm.jar" --native "$OUT/native"
+batch_spawn_at 2 python3 "$HERE/positions.py" --java "$JAVA" --jvm "$OUT/jvm.jar" --native "$OUT/native"
+batch_spawn_at 3 python3 -I "$HERE/finish_stdio.py" "$OUT/native"
+batch_emit_at 5 "== a ${SPILL_MB} MiB upload through a stream-body route stays small =="
+batch_wait
 echo "OK   control: the same body held in memory exceeds the bound"
 
 # A copy of the tree the native side builds from, with one rule of the adapter
@@ -81,7 +227,8 @@ control() {
   cp -R packages/web packages/json "$t/packages/"
   cp -R "$HERE/app" "$HERE/native" "$t/scripts/web-exchange-contract/"
   python3 -I "$HERE/mutate.py" "$mutation" "$t"
-  "$DAWNC" build "$t/scripts/web-exchange-contract/native" -o "$t/native" > "$t/build.txt" 2>&1 || { cat "$t/build.txt"; echo "FAIL: control $mutation did not build"; exit 1; }
+  DAWN_CC_CACHE_DIR="$CC_CACHE" DAWN_CC_JOBS="$CTL_CC_JOBS" \
+    "$DAWNC" build "$t/scripts/web-exchange-contract/native" -o "$t/native" > "$t/build.txt" 2>&1 || { cat "$t/build.txt"; echo "FAIL: control $mutation did not build"; exit 1; }
   if python3 -I "$HERE/contract.py" --java "$JAVA" --jvm "$OUT/jvm.jar" --native "$t/native" --only "$expect" > "$t/run.txt" 2>&1; then
     cat "$t/run.txt"
     echo "FAIL: control $mutation: the contract stayed green with the adapter broken"
@@ -94,11 +241,6 @@ control() {
   echo "OK   control: $mutation turns the contract red ($expect)"
 }
 
-echo "== negative controls =="
-control no-chunked-decoding "chunked-two-chunks,chunked-binary,chunked-over-ceiling"
-control head-writes-its-body "head-hello,head-stream-sized"
-control no-dot-segment-check "dot-segment-plain,dot-segment-encoded"
-control guard-not-consulted "guard-refuses,guard-refuses-without-reading"
 # Position faults are built in each backend. In particular an InputStream
 # alone cannot reveal the JVM pump supplying the wrong offset.
 position_control() {
@@ -111,10 +253,11 @@ position_control() {
   local jar="$OUT/jvm.jar" binary="$OUT/native"
   if [ "$side" = jvm ]; then
     jar="$t/jvm.jar"
-    ./bin/dawn build "$t/scripts/web-exchange-contract/jvm" -o "$jar" > "$t/build.txt" 2>&1 || { cat "$t/build.txt"; exit 1; }
+    run_jvm_build "$t/scripts/web-exchange-contract/jvm" -o "$jar" > "$t/build.txt" 2>&1 || { cat "$t/build.txt"; exit 1; }
   else
     binary="$t/native"
-    "$DAWNC" build "$t/scripts/web-exchange-contract/native" -o "$binary" > "$t/build.txt" 2>&1 || { cat "$t/build.txt"; exit 1; }
+    DAWN_CC_CACHE_DIR="$CC_CACHE" DAWN_CC_JOBS="$CTL_CC_JOBS" \
+      "$DAWNC" build "$t/scripts/web-exchange-contract/native" -o "$binary" > "$t/build.txt" 2>&1 || { cat "$t/build.txt"; exit 1; }
   fi
   if python3 "$HERE/positions.py" --java "$JAVA" --jvm "$jar" --native "$binary" --only "$fixture" > "$t/run.txt" 2>&1; then
     cat "$t/run.txt"
@@ -124,12 +267,7 @@ position_control() {
   grep -q "^FAIL $fixture: $side " "$t/run.txt" || { cat "$t/run.txt"; echo "FAIL: missing dedicated failure"; exit 1; }
   echo "OK   control: $side-$mutation turns $fixture red"
 }
-for side in native jvm; do
-  position_control "$side" offset-stuck offset-advances
-  position_control "$side" offset-plus-one offset-starts-at-zero
-  position_control "$side" no-source-close close-success
-  position_control "$side" head-reads-source head-never-reads
-done
+
 finish_control() {
   local mutation=$1 case_name=$2
   local t="$OUT/ctl-$mutation"
@@ -137,7 +275,8 @@ finish_control() {
   cp -R packages/web packages/json "$t/packages/"
   cp -R "$HERE/app" "$HERE/native" "$t/scripts/web-exchange-contract/"
   python3 -I "$HERE/mutate.py" "$mutation" "$t"
-  "$DAWNC" build "$t/scripts/web-exchange-contract/native" -o "$t/native" > "$t/build.txt" 2>&1 || { cat "$t/build.txt"; echo "FAIL: control $mutation did not build"; exit 1; }
+  DAWN_CC_CACHE_DIR="$CC_CACHE" DAWN_CC_JOBS="$CTL_CC_JOBS" \
+    "$DAWNC" build "$t/scripts/web-exchange-contract/native" -o "$t/native" > "$t/build.txt" 2>&1 || { cat "$t/build.txt"; echo "FAIL: control $mutation did not build"; exit 1; }
   if python3 -I "$HERE/finish_stdio.py" "$t/native" --only "$case_name" > "$t/run.txt" 2>&1; then
     cat "$t/run.txt"
     echo "FAIL: control $mutation: finish_stdio stayed green without half-close"
@@ -146,5 +285,21 @@ finish_control() {
   grep -q "^FAIL $case_name:" "$t/run.txt" || { cat "$t/run.txt"; echo "FAIL: control $mutation: missing dedicated failure"; exit 1; }
   echo "OK   control: $mutation turns $case_name red"
 }
-finish_control no-finish-halfclose halfclose-drain
+
+echo "== negative controls =="
+batch_init
+batch_spawn_at 1 control no-chunked-decoding "chunked-two-chunks,chunked-binary,chunked-over-ceiling"
+batch_spawn_at 2 control head-writes-its-body "head-hello,head-stream-sized"
+batch_spawn_at 3 control no-dot-segment-check "dot-segment-plain,dot-segment-encoded"
+batch_spawn_at 4 control guard-not-consulted "guard-refuses,guard-refuses-without-reading"
+batch_spawn_at 5 position_control native offset-stuck offset-advances
+batch_spawn_at 6 position_control native offset-plus-one offset-starts-at-zero
+batch_spawn_at 7 position_control native no-source-close close-success
+batch_spawn_at 8 position_control native head-reads-source head-never-reads
+batch_spawn_at 13 finish_control no-finish-halfclose halfclose-drain
+batch_spawn_at 9 position_control jvm offset-stuck offset-advances
+batch_spawn_at 10 position_control jvm offset-plus-one offset-starts-at-zero
+batch_spawn_at 11 position_control jvm no-source-close close-success
+batch_spawn_at 12 position_control jvm head-reads-source head-never-reads
+batch_wait
 echo "web exchange contract: OK (wall $((SECONDS - contract_started))s)"
