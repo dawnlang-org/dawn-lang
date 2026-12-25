@@ -112,7 +112,25 @@ PY
     fail "selfhost without the eval_closed barrier stayed green"
   fi
 else
-  if "$dawn" test "$mutant" > "$work/mutant.out" 2>&1; then
+  # Test the ir/interp_test.dawn closure directly (matching --dawnc), using
+  # the warmed build/dawn-selfhost.jar with C1 compiler + DAWN_SELFHOST_CP=""
+  # (skipping redundant maybe_with_deps re-exec while keeping C2 on TestMain).
+  mkdir -p "$work/tmp"
+  if [ -z "${DAWN_BIN:-}" ]; then
+    "$dawn" --version > /dev/null
+    java_bin=$(DAWN_LAUNCHER_PRINT_JAVA=1 "$dawn" | tail -n 1)
+    if [ -n "$java_bin" ] && [ -x "$java_bin" ] && [ -f "$root/build/dawn-selfhost.jar" ]; then
+      if TMPDIR="$work/tmp" DAWN_STD="$root/std" DAWN_SELFHOST_CP="" \
+          "$java_bin" -XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 \
+          -Djava.io.tmpdir="$work/tmp" -Xss512m -Xmx2g \
+          -jar "$root/build/dawn-selfhost.jar" test "$mutant/src/ir/interp_test.dawn" \
+          > "$work/mutant.out" 2>&1; then
+        fail "selfhost without the eval_closed barrier stayed green"
+      fi
+    elif TMPDIR="$work/tmp" "$dawn" test "$mutant/src/ir/interp_test.dawn" > "$work/mutant.out" 2>&1; then
+      fail "selfhost without the eval_closed barrier stayed green"
+    fi
+  elif TMPDIR="$work/tmp" "$dawn" test "$mutant/src/ir/interp_test.dawn" > "$work/mutant.out" 2>&1; then
     fail "selfhost without the eval_closed barrier stayed green"
   fi
 fi
