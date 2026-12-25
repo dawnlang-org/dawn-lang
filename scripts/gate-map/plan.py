@@ -1033,6 +1033,7 @@ def wiring_selftest():
     other = jobs[2][0]
     victim_at = gates_text.index(f"\n  {victim}:\n")
     tail = gates_text[victim_at:]
+    test_at = ci_text.index("\n  test:\n")
     need = "    needs: [plan]\n"
     own = f"contains(fromJSON(needs.plan.outputs.jobs), '{victim}')"
     mutants = [
@@ -1061,7 +1062,7 @@ def wiring_selftest():
         ("the plan job without `statuses: read`",
          gates_text.replace("      statuses: read", "      statuses: none", 1), ci_text),
         ("ci.yml's test job without `actions: read`",
-         gates_text, ci_text.replace("      actions: read\n", "", 1)),
+         gates_text, ci_text[:test_at] + ci_text[test_at:].replace("      actions: read\n", "", 1)),
     ]
     for label, g, c in mutants:
         if g == gates_text and c == ci_text:
