@@ -211,6 +211,22 @@ class Scheduling(unittest.TestCase):
             root = Path(directory)
             for part in ("selfhost", "compiler-plan", "std", "packages"):
                 (root / part).mkdir()
+            by_module = {}
+            for name in names:
+                if name in harness.CASE_OWNERS:
+                    continue
+                module = harness.MODULES.get(
+                    name, "ir/lower" if name in harness.LOWER_OWNERS else "check/trait_capture_test"
+                )
+                by_module.setdefault(module, [])
+                for test_name in harness._owning_test_names(name):
+                    if test_name not in by_module[module]:
+                        by_module[module].append(test_name)
+            for module, test_names in by_module.items():
+                mod_file = root / "selfhost/src" / (module + ".dawn")
+                mod_file.parent.mkdir(parents=True, exist_ok=True)
+                blocks = [f'test {json.dumps(t)} {{\n  assert true\n}}\n' for t in test_names]
+                mod_file.write_text("\n".join(blocks), encoding="utf-8")
             out = root / "out"
             out.mkdir()
 
@@ -221,8 +237,20 @@ class Scheduling(unittest.TestCase):
                     built.append((output.parent.name, args[-1]))
                 if output.name == "test.log":
                     name = output.parent.name
-                    module = harness.MODULES.get(name, "check/trait_capture_test")
-                    text = ("PASS  " if broken else "FAIL  ") + module + " :: " + harness.OWNERS[name]
+                    module = harness.MODULES.get(
+                        name, "ir/lower" if name in harness.LOWER_OWNERS else "check/trait_capture_test"
+                    )
+                    owning_tests = harness._owning_test_names(name)
+                    companion = Path(args[-1])
+                    self.assertTrue(companion.name.endswith(".test.dawn"))
+                    self.assertTrue(companion.is_file())
+                    text = (
+                        ("PASS  " if broken else "FAIL  ")
+                        + module
+                        + " :: "
+                        + harness.OWNERS[name]
+                        + f"\n1 of {len(owning_tests)} test(s) failed\n"
+                    )
                     code = 1
                 else:
                     code = expected
@@ -254,6 +282,73 @@ class Scheduling(unittest.TestCase):
     def test_unrelated_red_cannot_replace_the_owning_failure(self):
         with self.assertRaisesRegex(RuntimeError, "owning executed test did not fail"):
             self.controls(broken=True)
+
+    def test_owning_tests_companion_extracts_filtered_uses_and_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tree = Path(directory)
+            mod_file = tree / "selfhost/src/check/sample_mod.dawn"
+            mod_file.parent.mkdir(parents=True)
+            mod_file.write_text(
+                "\n".join([
+                    "use std/str",
+                    "use std/map as m",
+                    "use std/list.{head, tail}",
+                    "use std/set.{empty}",
+                    "",
+                    'test "kept owner" {',
+                    "  let _ = head([1])",
+                    "  let _ = m.empty()",
+                    "}",
+                    "",
+                    'test "unrelated sibling" {',
+                    "  let _ = str.len(\"x\")",
+                    "  let _ = empty()",
+                    "}",
+                    "",
+                ]),
+                encoding="utf-8",
+            )
+            companion = harness.write_owning_tests_companion(
+                tree, "check/sample_mod", ["kept owner"], "sample-mutant"
+            )
+            self.assertEqual(companion, tree / "selfhost/src/check/sample_mod.test.dawn")
+            rendered = companion.read_text(encoding="utf-8")
+            self.assertIn("use std/map as m", rendered)
+            self.assertIn("use std/list.{head}", rendered)
+            self.assertNotIn("tail", rendered)
+            self.assertNotIn("use std/str", rendered)
+            self.assertNotIn("use std/set", rendered)
+            self.assertIn('test "kept owner"', rendered)
+            self.assertNotIn('test "unrelated sibling"', rendered)
+
+            # Fail closed: existing companion file must not be overwritten.
+            with self.assertRaisesRegex(RuntimeError, "companion file already exists"):
+                harness.write_owning_tests_companion(
+                    tree, "check/sample_mod", ["kept owner"], "sample-mutant"
+                )
+            companion.unlink()
+
+            # Fail closed: missing owning test name is refused.
+            with self.assertRaisesRegex(RuntimeError, "expected 1 test block"):
+                harness.write_owning_tests_companion(
+                    tree, "check/sample_mod", ["missing owner"], "sample-mutant"
+                )
+
+            # Fail closed: duplicate test name is refused.
+            mod_file.write_text(
+                mod_file.read_text(encoding="utf-8") + '\ntest "kept owner" {\n  assert true\n}\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "expected 1 test block"):
+                harness.write_owning_tests_companion(
+                    tree, "check/sample_mod", ["kept owner"], "sample-mutant"
+                )
+
+            # Fail closed: missing source module raises FileNotFoundError.
+            with self.assertRaises(FileNotFoundError):
+                harness.write_owning_tests_companion(
+                    tree, "check/no_such_module", ["kept owner"], "sample-mutant"
+                )
 
     def exercise(self, broken=None):
         cases = {f"case_{i}": ({"exit": 0, "stdout": f"value {i}\n"} if i % 2 == 0
