@@ -91,6 +91,8 @@ Playground 补全生成入口：[play-ui-builtins-design.md](play-ui-builtins-de
 
 原生模块化 C 运行时预编译归档与校验清单设计（Stage 1）：[rt-prebuilt-archive-design.md](rt-prebuilt-archive-design.md)。
 
+原生构建目标微架构（`--cpu=native`）与 ThinLTO（`--lto=thin`）调优设计：[native-build-tuning-design.md](native-build-tuning-design.md)。
+
 C 后端直接自尾调用循环化与 Perceus 槽位瘦身设计：[self-tail-call-design.md](self-tail-call-design.md)。
 
 | 文档 | 生命周期 | 说明 |
