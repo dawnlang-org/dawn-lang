@@ -569,19 +569,60 @@ def prepare_tool():
     check_tool()
 
 
+def _detect_cpus():
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return max(1, os.cpu_count() or 1)
+
+
+def _doc_jobs():
+    raw = os.environ.get('SITE_DOC_JOBS')
+    if raw is None:
+        return min(_detect_cpus(), 4)
+    jobs = int(raw)
+    require(1 <= jobs <= 8, 'SITE_DOC_JOBS must be between 1 and 8')
+    return jobs
+
+
+def _source_weight(rel_dir):
+    base = ROOT / rel_dir
+    src = base / 'src'
+    walk_root = src if src.is_dir() else base
+    total = 0
+    if not walk_root.is_dir():
+        return 0
+    for dirpath, _dirs, files in os.walk(walk_root):
+        for name in files:
+            if name.endswith('.dawn'):
+                try:
+                    total += os.path.getsize(os.path.join(dirpath, name))
+                except OSError:
+                    pass
+    return total
+
+
 def prepare(jdk):
     with prepare_lock():
-        prepare_tool()
         if DATA.parent.exists():
+            prepare_tool()
             check_data()
         else:
             require(jdk is not None, 'metadata preparation requires --jdk or JAVA_HOME')
-            spec = importlib.util.spec_from_file_location(
-                'java_prepare', ROOT / 'scripts/java-metadata/prepare.py')
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            module.prepare(jdk, DATA.parent)
-            check_data()
+
+            def _prepare_java():
+                spec = importlib.util.spec_from_file_location(
+                    'java_prepare', ROOT / 'scripts/java-metadata/prepare.py')
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                module.prepare(jdk, DATA.parent)
+                check_data()
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+                tool_fut = executor.submit(prepare_tool)
+                java_fut = executor.submit(_prepare_java)
+                tool_fut.result()
+                java_fut.result()
         atomic_write_json(PREPARED, {
             'schema': PREPARED_SCHEMA,
             'tool_identity_sha256': file_sha(TOOL),
@@ -614,28 +655,35 @@ def targets(lock):
             and len(java_targets) == len(set(java_targets)),
             'invalid Java documentation target list')
     require(set(java_targets) <= set(actual), 'unknown Java documentation target')
-    result = []
-    for name in actual:
+    java_set = set(java_targets)
+
+    def build_target(name):
         directory = 'packages/' + name
         manifest = tomllib.loads((ROOT / directory / 'dawn.toml').read_text())
         inputs = plan(directory)
         argv = ['doc']
-        if name in java_targets:
+        if name in java_set:
             argv += ['--java-signatures', str(DATA)]
         argv += [directory]
-        result.append({
+        return {
             'directory': directory, 'name': manifest['name'],
             'version': manifest.get('version'), 'use_as': name.replace('-', '_'),
             'argv': argv, 'source_inputs': inputs,
             'source_inputs_sha256': source_state(inputs),
             'output': 'packages/' + name + '.json',
-        })
-    return result
+        }
+
+    workers = max(1, min(len(actual), min(_detect_cpus(), 4)))
+    if workers == 1:
+        return [build_target(name) for name in actual]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+        return list(executor.map(build_target, actual))
 
 
-def doc(argv, path):
+def doc(argv, path, *, binary=None):
+    exe = tool_binary() if binary is None else binary
     with path.open('wb') as out:
-        run([tool_binary(), *argv], stdout=out)
+        run([exe, *argv], stdout=out)
     value = read_json(path)
     schema = 'dawn-doc-stdlib-v1' if argv == ['doc', '--stdlib'] else 'dawn-doc-project-v1'
     check_doc(value, schema)
@@ -649,14 +697,32 @@ def check_doc(value, schema):
             and all(isinstance(value[k], list) for k in keys), 'invalid documentation schema')
 
 
-def generate_packages(items, directory):
+def _generate_docs(items, directory, *, stdlib_out=None):
     directory.mkdir(parents=True, exist_ok=False)
-    def generate(item):
-        item['doc_schema'] = doc(item['argv'], directory / Path(item['output']).name)
-    jobs = int(os.environ.get('SITE_DOC_JOBS', '2'))
-    require(1 <= jobs <= 2, 'SITE_DOC_JOBS must be 1 or 2')
-    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as executor:
-        list(executor.map(generate, items))
+    jobs = _doc_jobs()
+    binary = tool_binary()
+    tasks = []
+    if stdlib_out is not None:
+        tasks.append((_source_weight('std'), -1, ['doc', '--stdlib'], stdlib_out))
+    for idx, item in enumerate(items):
+        tasks.append((_source_weight(item['directory']), idx, item['argv'],
+                      directory / Path(item['output']).name))
+    tasks.sort(key=lambda t: (-t[0], t[1]))
+    std_schema = None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(len(tasks), jobs))) as executor:
+        futs = [(idx, executor.submit(doc, argv, out_path, binary=binary))
+                for _w, idx, argv, out_path in tasks]
+        for idx, fut in futs:
+            schema = fut.result()
+            if idx == -1:
+                std_schema = schema
+            else:
+                items[idx]['doc_schema'] = schema
+    return std_schema
+
+
+def generate_packages(items, directory):
+    _generate_docs(items, directory)
 
 
 def check_bundle(directory):
@@ -679,13 +745,21 @@ def check_bundle(directory):
     expected = {'stdlib.json'} | {'packages/' + n + '.json' for n in packages}
     actual = {r['path'] for r in tree_records(directory)}
     require(actual == expected | {'receipt.json'}, 'doc output inventory mismatch')
-    records = [file_record(directory / name, name) for name in sorted(expected)]
+    sorted_expected = sorted(expected)
+    checked = []
+    for name in sorted_expected:
+        path = safe(directory / name)
+        require(path.is_file(), 'missing regular input: ' + str(path))
+        raw = path.read_bytes()
+        record = {'path': name, 'size': len(raw), 'sha256': sha(raw)}
+        schema = 'dawn-doc-stdlib-v1' if name == 'stdlib.json' else 'dawn-doc-project-v1'
+        checked.append((record, raw, schema))
+    records = [rec for rec, _raw, _schema in checked]
     require(receipt['outputs'] == records, 'doc output bytes changed')
     require(receipt['stdlib_argv'] == ['doc', '--stdlib']
             and receipt['stdlib_doc_schema'] == 'dawn-doc-stdlib-v1', 'doc stdlib identity mismatch')
-    for record in records:
-        schema = 'dawn-doc-stdlib-v1' if record['path'] == 'stdlib.json' else 'dawn-doc-project-v1'
-        check_doc(read_json(directory / record['path']), schema)
+    for _rec, raw, schema in checked:
+        check_doc(read_json_bytes(raw), schema)
 
 
 def bundle(destination):
@@ -697,8 +771,8 @@ def bundle(destination):
     try:
         items = targets(lock)
         source_commit = commit()
-        std_schema = doc(['doc', '--stdlib'], staging / 'stdlib.json')
-        generate_packages(items, staging / 'packages')
+        std_schema = _generate_docs(items, staging / 'packages',
+                                    stdlib_out=staging / 'stdlib.json')
         outputs = sorted(tree_records(staging), key=lambda item: item['path'])
         write_json(staging / 'receipt.json', {
             'schema': 'dawn-doc-bundle-v1', 'source_commit': source_commit,
