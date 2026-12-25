@@ -15,9 +15,9 @@ outside it is an error before any job starts:
 
   * top-level keys: name, on, jobs
   * job keys: runs-on (ubuntu-24.04, ubuntu-latest for historical commits, or
-    HEAVY_RUNNER_EXPR with ubuntu-24.04 fallback on standalone gate jobs only;
-    plan, native-stage-b, native-stage-b consumers, native-seed-push, and
-    tree-policy stay strictly on hosted ubuntu runners),
+    HEAVY_RUNNER_EXPR with ubuntu-24.04 fallback on gate jobs including
+    native-stage-b and its consumers; plan, native-seed-push, and tree-policy
+    stay strictly on hosted ubuntu runners),
     timeout-minutes, steps, needs, and an `if:` of exactly one of the shapes
     in JOB_CONDITIONS
   * step keys: name, id, run, uses, with, env, and an `if:` of the one shape
@@ -121,7 +121,6 @@ PLAN_REPLACEMENT = "external-all"
 PRODUCER_JOB = "native-stage-b"
 HOSTED_ONLY_JOBS = frozenset({
     PLAN_JOB,
-    PRODUCER_JOB,
     "native-seed-push",
     "tree-policy",
 })
@@ -376,7 +375,7 @@ def parse(gates_text, action_text=None):
         if isinstance(raw_needs, str):
             raw_needs = [raw_needs]
         needs = list(raw_needs)
-        hosted_only = job_id in HOSTED_ONLY_JOBS or PRODUCER_JOB in needs
+        hosted_only = job_id in HOSTED_ONLY_JOBS
         admitted_runners = HOSTED_RUNNERS if hosted_only else ADMITTED_GATE_RUNNERS
         if job.get("runs-on") not in admitted_runners:
             raise PlanError(f"{where}: runs-on {job.get('runs-on')!r}")
@@ -697,6 +696,23 @@ def self_test(repo):
     except PlanError as error:
         failures.append(f"refused the plan-selected-with-producer DAG: {error}")
 
+    # Three-layer DAG with heavy-runner expression on producer and consumer.
+    heavy_producer_dag = doc({
+        "plan": plan_job,
+        PRODUCER_JOB: job([{"run": "echo build-b"}], needs=["plan"],
+                          **{"if": selected(PRODUCER_JOB),
+                             "runs-on": HEAVY_RUNNER_EXPR}),
+        "consumer": job([{"run": "echo use-b"}], needs=["plan", PRODUCER_JOB],
+                        **{"if": selected("consumer"),
+                           "runs-on": HEAVY_RUNNER_EXPR}),
+    })
+    try:
+        plan = parse(heavy_producer_dag, ok_action)
+        if [j["id"] for j in plan] != [PRODUCER_JOB, "consumer"]:
+            failures.append(f"heavy producer DAG jobs mismatch: {[j['id'] for j in plan]}")
+    except PlanError as error:
+        failures.append(f"refused heavy runner on producer/consumer DAG: {error}")
+
     # Conditional adjustment rows: present exactly when gates.yml gives them
     # something to act on.
     def subjects(text):
@@ -727,16 +743,6 @@ def self_test(repo):
             plan=dict(plan_job, **{"runs-on": "${{ matrix.os }}"})),
         "a plan job on heavy runner expression": tier_with(
             plan=dict(plan_job, **{"runs-on": HEAVY_RUNNER_EXPR})),
-        "native-stage-b producer on heavy runner expression": tier_with(
-            **{PRODUCER_JOB: job([{"run": "echo b"}], needs=["plan"],
-                                 **{"if": selected(PRODUCER_JOB),
-                                    "runs-on": HEAVY_RUNNER_EXPR})}),
-        "native-stage-b consumer on heavy runner expression": tier_with(
-            **{PRODUCER_JOB: job([{"run": "echo b"}], needs=["plan"],
-                                 **{"if": selected(PRODUCER_JOB)}),
-               "c": job([{"run": "echo c"}], needs=["plan", PRODUCER_JOB],
-                        **{"if": selected("c"),
-                           "runs-on": HEAVY_RUNNER_EXPR})}),
         "native-seed-push on heavy runner expression": tier_with(
             **{"native-seed-push": job([{"run": "echo s"}], needs=["plan"],
                                        **{"if": selected("native-seed-push"),
