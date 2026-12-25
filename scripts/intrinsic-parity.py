@@ -229,6 +229,7 @@ def interp_arms():
     for helper, dispatch in (
         ("call_bytes", 'str.starts_with(name, "bytes_")'),
         ("call_array", 'str.starts_with(name, "array_") || name == "list_to_array"'),
+        ("call_simd_lane", 'str.starts_with(name, "simd_")'),
     ):
         source = "\n".join(chain)
         if dispatch not in source or f"{helper}(st, env, name, args)" not in source:
@@ -236,6 +237,12 @@ def interp_arms():
         arms |= set(names(body(lines, f"fn {helper}(", "interp.dawn"),
                           r'(?<![\w.\]])name == "([A-Za-z_0-9]+)"',
                           "interp.dawn", f"arms in {helper}"))
+    simd_lane_src = "\n".join(body(lines, "fn call_simd_lane(", "interp.dawn"))
+    if "call_simd_ops(st, env, name, args)" not in simd_lane_src:
+        fail("interp.dawn: call_simd_lane no longer dispatches to call_simd_ops")
+    arms |= set(names(body(lines, "fn call_simd_ops(", "interp.dawn"),
+                      r'(?<![\w.\]])name == "([A-Za-z_0-9]+)"',
+                      "interp.dawn", "arms in call_simd_ops"))
     listed = set(
         names(
             body(lines, "fn interp_arms()", "interp.dawn"),

@@ -97,6 +97,8 @@ Playground 补全生成入口：[play-ui-builtins-design.md](play-ui-builtins-de
 
 C 后端直接自尾调用循环化与 Perceus 槽位瘦身设计：[self-tail-call-design.md](self-tail-call-design.md)。
 
+CPU SIMD Tier-2（`std/simd`）可移植固定宽度向量与三端运行时设计：[simd-tier2-design.md](simd-tier2-design.md)。
+
 | 文档 | 生命周期 | 说明 |
 |---|---|---|
 | [codebase-audit-v2.md](codebase-audit-v2.md) | current | v0.60 冻结严重度与证据、机器权威的当前四状态分区、冻结 P1 映射和执行顺序。 |
@@ -321,6 +323,7 @@ comptime 字节常量设计：[comptime-bytes-design.md](comptime-bytes-design.m
 | [listarr-design.md](listarr-design.md) | current | List 与 Array 的 std 可见互转：internal 原语 `list_to_array` / `array_to_list` 进共享 list primitive 表，等于 `pvec.to_array` / `from_array`，`from_array` 改按 32 块建；`std/bytes` 与 `std/mem` 的转换循环删除；1M 元素实测与目标线对照。 |
 | [mem-capture-scope-design.md](mem-capture-scope-design.md) | current | #847 的 K1 至 K4 与 R4 语义和 oracle：有限捕获作用域类型、受限 Scope binder、按域消解 Mem、控制边界与 Java SAM 捕获闭合（13/13 `mem_k1_*` 全翻转）。 |
 | [mem-buffer-design.md](mem-buffer-design.md) | proposed | 平铺数值缓冲与 `Mem` 效果（可变数组线 K1）：bcrypt 在 JVM 慢约 10 倍的根因是读写都装箱且无 O(1) 按位置写，装箱数组即使就地写也只有约 2.6 倍。方案 = `std/mem` 的 `I64Buf`（JVM `long[]`、native `int64_t[]` 的 RC 对象，借用形参）加 `Mem` 效果，`with_mem` 内部消解所以对外纯；不改 `Array`/pvec。逃逸四规则（结果类型不得提及缓冲、用户不能装 `Mem` handler、缓冲不入 effect 操作签名与 handler `var`、不过 `use java`）与十条变异体负控；越界两后端同文案 panic；native 用头文件 `static inline` 而不开 LTO；与批量打包线的缓冲端点；bcrypt 迁移草图；K2 到 K6 刀表与验收（JVM <= 1.5 倍、native <= 1.2 倍 jBCrypt）、7 个待裁、14 条不做。引 K0 实测（JVM 约 1.05 倍、native 无 LTO 约 1.7 倍），并写明 K0 未覆盖的五处。 |
+| [simd-tier2-design.md](simd-tier2-design.md) | **current** | CPU SIMD Tier-2（`std/simd`）Cut 1 架构与实测：9 个 128/256-bit 固定宽度零 RC 值类型、`RtSimd` 140 项最小正交原语、按需 `dawn_rt_simd.h`（x86_64 SSE2 基线零未守卫 AVX2 / aarch64 NEON / wasm32 SIMD128 与标量）、JVM 阶段 1 不可变值类、编译期逐比特求值及 Balanced 全频真实 Dawn Roofline 实测。 |
 | [flash-attn-ideal-audit.md](flash-attn-ideal-audit.md) | current | flash_attn 对照理想写法与 Triton 教程的逐行复核：scale 迁成运行期标量参数的前后对照，A2 后的共享泛型主体与两套固定数值策略、P4-c 尺寸工厂、P3 exp2 状态及保留的历史问题。 |
 | [flash-generic-merge-design.md](flash-generic-merge-design.md) | current | A2 后保语义合并 flash 主体、闭包与录制组装；固定两套数值策略及严格静态实例调用图。 |
 | [flash-attn-bf16-front-design.md](flash-attn-bf16-front-design.md) | current | 读者面只展示 BF16/F32，小布局录制、独立数值检查、严格来源与历史性能归档。 |
