@@ -538,17 +538,21 @@ static int dawn_sl_extend(dawn_sl_slab *s, size_t cls) {
     return 0;
   }
   char *first = start + old_blocks * bsize;
-  size_t bytes = (new_blocks - old_blocks) * bsize;
+  size_t count = new_blocks - old_blocks;
+  size_t bytes = count * bsize;
   ASAN_UNPOISON_MEMORY_REGION(first, bytes);
-  void *fl = NULL;
-  /* Backwards, so this tranche's list comes out in address order. */
-  for (size_t i = new_blocks; i-- > old_blocks;) {
-    void *b = start + i * bsize;
-    *(void **)b = fl;
-    fl = b;
+  /* Forward pointer-increment linking builds the same address-ordered free
+   * list without a per-block multiply and matches the hardware stream
+   * prefetcher's ascending stride. */
+  char *cur = first;
+  for (size_t i = 1; i < count; i++) {
+    char *nxt = cur + bsize;
+    *(void **)cur = nxt;
+    cur = nxt;
   }
+  *(void **)cur = NULL;
   ASAN_POISON_MEMORY_REGION(first, bytes);
-  s->freelist = fl;
+  s->freelist = first;
   s->batches = (uint8_t)new_batches;
   return 1;
 }
@@ -574,15 +578,17 @@ static void dawn_sl_init(dawn_sl_slab *s, size_t cls) {
 static void dawn_sl_layout(dawn_sl_slab *s, size_t cls) {
   size_t bsize = cls * DAWN_SL_GRAIN;
   char *start = dawn_sl_addr(s);
+  size_t count = DAWN_SL_SIZE / bsize;
   ASAN_UNPOISON_MEMORY_REGION(start, DAWN_SL_SIZE);
-  void *fl = NULL;
-  for (size_t i = DAWN_SL_SIZE / bsize; i-- > 0;) {
-    void *b = start + i * bsize;
-    *(void **)b = fl;
-    fl = b;
+  char *cur = start;
+  for (size_t i = 1; i < count; i++) {
+    char *nxt = cur + bsize;
+    *(void **)cur = nxt;
+    cur = nxt;
   }
+  *(void **)cur = NULL;
   ASAN_POISON_MEMORY_REGION(start, DAWN_SL_SIZE);
-  s->freelist = fl;
+  s->freelist = start;
   s->used = 0;
   s->cls = (uint16_t)cls;
   s->batches = (uint8_t)DAWN_SL_BATCHES;
@@ -610,7 +616,7 @@ static dawn_sl_slab *dawn_sl_carve(size_t cls) {
   return s;
 }
 
-static void dawn_sl_reserve(void) {
+__attribute__((noinline, cold)) static void dawn_sl_reserve(void) {
   size_t grid_bytes = (size_t)DAWN_SL_SLOTS * sizeof(dawn_sl_slab);
   dawn_sl_slab *grid = (dawn_sl_slab *)mmap(
       NULL, grid_bytes, PROT_READ | PROT_WRITE,
@@ -646,8 +652,10 @@ __attribute__((noinline)) static void dawn_sl_tick(void);
  * hand out its first block. Reached on the first allocation of every class
  * too, which is where the reserve gets made. */
 __attribute__((noinline)) static void *dawn_sl_slow(size_t cls, size_t n) {
-  dawn_sl_tick();
-  if (dawn_sl_span == 0) {
+  if (__builtin_expect(dawn_sl_sweep_ms == 0 || (++dawn_sl_pulse & 31u) == 0, 0)) {
+    dawn_sl_tick();
+  }
+  if (__builtin_expect(dawn_sl_span == 0, 0)) {
     if (dawn_sl_refused) {
       return malloc(n);
     }
@@ -670,8 +678,7 @@ __attribute__((noinline)) static void *dawn_sl_slow(size_t cls, size_t n) {
       return b;
     }
   }
-  s = dawn_sl_partial[cls];
-  if (s != NULL) {
+  if ((s = dawn_sl_partial[cls]) != NULL) {
     dawn_sl_unlink(&dawn_sl_partial[cls], s);
   } else if ((s = dawn_sl_empty[cls]) != NULL) {
     dawn_sl_unlink(&dawn_sl_empty[cls], s);
@@ -704,21 +711,39 @@ __attribute__((noinline)) static void *dawn_sl_slow(size_t cls, size_t n) {
   return b;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+#define DAWN_PREFETCH_R(p) __builtin_prefetch((p), 0, 0)
+#define DAWN_PREFETCH_W_L1(p) __builtin_prefetch((p), 1, 3)
+#else
+#define DAWN_PREFETCH_R(p) ((void)0)
+#define DAWN_PREFETCH_W_L1(p) ((void)0)
+#endif
+
+__attribute__((noinline, cold)) static void *dawn_sl_oversize(size_t n) {
+  return malloc(n);
+}
+
 static inline void *dawn_sl_get(size_t n) {
   size_t cls = (n + (DAWN_SL_GRAIN - 1)) / DAWN_SL_GRAIN;
   if (cls == 0) {
     cls = 1; /* a zero-byte request still answers a distinct address */
   }
-  if (cls >= DAWN_SL_CLASSES) {
-    return malloc(n);
+  if (__builtin_expect(cls >= DAWN_SL_CLASSES, 0)) {
+    return dawn_sl_oversize(n);
   }
-  void *b = dawn_sl_head[cls];
-  if (b == NULL) {
+  dawn_domain *dom = DAWN_DOM();
+  void *b = dom->head.sl_head[cls];
+  if (__builtin_expect(b == NULL, 0)) {
     return dawn_sl_slow(cls, n);
   }
   ASAN_UNPOISON_MEMORY_REGION(b, cls * DAWN_SL_GRAIN);
-  dawn_sl_head[cls] = *(void **)b;
-  dawn_sl_cur[cls]->used++;
+  void *next = *(void **)b;
+  dom->head.sl_head[cls] = next;
+  dom->sl_cur[cls]->used++;
+  /* Prefetch the next block on this class's free list into L1d with write
+   * intent so the following allocation hits L1 on both its freelist link
+   * read and its object-header initialization. Prefetch of NULL is a NOP. */
+  DAWN_PREFETCH_W_L1(next);
   return b;
 }
 
@@ -863,11 +888,7 @@ static void *dawn_sl_realloc(void *p, size_t n) {
   return q;
 }
 
-void dawn_free(void *p) {
-  if (DAWN_SL_MINE(p)) {
-    dawn_sl_put(p);
-    return;
-  }
+__attribute__((noinline, cold)) static void dawn_free_external(void *p) {
   if (p != NULL &&
       __builtin_expect(
           __atomic_load_n(&dawn_active_domains, __ATOMIC_ACQUIRE) > 1u ||
@@ -877,6 +898,16 @@ void dawn_free(void *p) {
   }
   free(p);
 }
+
+static inline void dawn_free_in(void *p) {
+  if (__builtin_expect(DAWN_SL_MINE(p), 1)) {
+    dawn_sl_put(p);
+    return;
+  }
+  dawn_free_external(p);
+}
+
+void dawn_free(void *p) { dawn_free_in(p); }
 
 bool dawn_slab_owns(const void *p) { return DAWN_SL_MINE(p); }
 
@@ -925,9 +956,15 @@ size_t dawn_slab_materialized_bytes(const void *p) {
  * not in it. */
 #define malloc(n) dawn_sl_get(n)
 #define realloc(p, n) dawn_sl_realloc((p), (n))
-#define free(p) dawn_free(p)
+#define free(p) dawn_free_in(p)
 
 #else
+
+#if defined(__GNUC__) || defined(__clang__)
+#define DAWN_PREFETCH_R(p) __builtin_prefetch((p), 0, 0)
+#else
+#define DAWN_PREFETCH_R(p) ((void)0)
+#endif
 
 void dawn_free(void *p) { free(p); }
 
@@ -1195,14 +1232,20 @@ int dawn_rt_main(int argc, char **argv, void (*entry)(void)) {
 }
 #endif
 
-void *dawn_alloc(size_t n) {
+__attribute__((noinline, cold, noreturn)) static void dawn_oom(void) {
+  fputs("dawn: out of memory\n", stderr);
+  exit(1);
+}
+
+static inline void *dawn_alloc_in(size_t n) {
   void *p = malloc(n);
-  if (p == NULL) {
-    fputs("dawn: out of memory\n", stderr);
-    exit(1);
+  if (__builtin_expect(p == NULL, 0)) {
+    dawn_oom();
   }
   return p;
 }
+
+void *dawn_alloc(size_t n) { return dawn_alloc_in(n); }
 
 /* Every heap object is born with one reference: the one the caller is holding
  * when the constructor returns. */
@@ -1215,7 +1258,7 @@ static void dawn_hdr_init(dawn_hdr *h, int32_t kind) {
 dawn_str dawn_str_empty_obj = {{DAWN_IMMORTAL, DAWN_K_STR}, 0, ""};
 
 dawn_str *dawn_str_new(int64_t len) {
-  dawn_str *s = (dawn_str *)dawn_alloc(sizeof(dawn_str) + (size_t)len + 1);
+  dawn_str *s = (dawn_str *)dawn_alloc_in(sizeof(dawn_str) + (size_t)len + 1);
   dawn_hdr_init(&s->h, DAWN_K_STR);
   s->len = len;
   s->p = (const char *)(s + 1);
@@ -1253,7 +1296,7 @@ dawn_adt *dawn_adt_new(int32_t tag, int32_t nfields, uint64_t mask) {
   dawn_adt_allocs++;
 #endif
   dawn_adt *a =
-      (dawn_adt *)dawn_alloc(sizeof(dawn_adt) + (size_t)nfields * sizeof(dawn_slot));
+      (dawn_adt *)dawn_alloc_in(sizeof(dawn_adt) + (size_t)nfields * sizeof(dawn_slot));
   dawn_hdr_init(&a->h, DAWN_K_ADT);
   a->tag = tag;
   a->nfields = nfields;
@@ -1293,7 +1336,7 @@ dawn_adt *dawn_adt_new_wide(int32_t tag, int32_t nfields, const uint64_t *mask) 
   dawn_adt_allocs++;
 #endif
   dawn_adt *a =
-      (dawn_adt *)dawn_alloc(sizeof(dawn_adt) + (size_t)nfields * sizeof(dawn_slot));
+      (dawn_adt *)dawn_alloc_in(sizeof(dawn_adt) + (size_t)nfields * sizeof(dawn_slot));
   dawn_hdr_init(&a->h, DAWN_K_ADT);
   a->tag = tag;
   a->nfields = nfields;
@@ -1415,7 +1458,7 @@ dawn_adt *dawn_adt_reuse(dawn_adt *tok, int32_t tag, int32_t nfields, uint64_t m
 
 dawn_clo *dawn_clo_new(void *fn, int32_t ncap, uint64_t mask) {
   dawn_clo *c =
-      (dawn_clo *)dawn_alloc(sizeof(dawn_clo) + (size_t)ncap * sizeof(dawn_slot));
+      (dawn_clo *)dawn_alloc_in(sizeof(dawn_clo) + (size_t)ncap * sizeof(dawn_slot));
   dawn_hdr_init(&c->h, DAWN_K_CLO);
   c->fn = fn;
   c->ncap = ncap;
@@ -1425,7 +1468,7 @@ dawn_clo *dawn_clo_new(void *fn, int32_t ncap, uint64_t mask) {
 
 dawn_clo *dawn_clo_new_wide(void *fn, int32_t ncap, const uint64_t *mask) {
   dawn_clo *c =
-      (dawn_clo *)dawn_alloc(sizeof(dawn_clo) + (size_t)ncap * sizeof(dawn_slot));
+      (dawn_clo *)dawn_alloc_in(sizeof(dawn_clo) + (size_t)ncap * sizeof(dawn_slot));
   dawn_hdr_init(&c->h, DAWN_K_CLO);
   c->fn = fn;
   c->ncap = ncap;
@@ -1562,7 +1605,7 @@ dawn_dict *dawn_dict_new(const dawn_dict *tmpl, int32_t nargs,
 }
 
 static dawn_box *dawn_box_new(void) {
-  dawn_box *b = (dawn_box *)dawn_alloc(sizeof(dawn_box));
+  dawn_box *b = (dawn_box *)dawn_alloc_in(sizeof(dawn_box));
   dawn_hdr_init(&b->h, DAWN_K_BOX);
   return b;
 }
@@ -1681,20 +1724,22 @@ typedef struct {
   void **items;
   size_t len;
   size_t cap;
+  void *next;
   bool drop;
   void *inline_items[DAWN_WS_INLINE];
 } dawn_ws;
 
-static void dawn_ws_init(dawn_ws *s, bool drop) {
+static inline void dawn_ws_init(dawn_ws *s, bool drop) {
   s->items = s->inline_items;
   s->len = 0;
   s->cap = DAWN_WS_INLINE;
+  s->next = NULL;
   s->drop = drop;
 }
 
-static void dawn_ws_grow(dawn_ws *s) {
+__attribute__((noinline, cold)) static void dawn_ws_grow(dawn_ws *s) {
   size_t cap = s->cap * 2;
-  void **grown = (void **)dawn_alloc(cap * sizeof(void *));
+  void **grown = (void **)dawn_alloc_in(cap * sizeof(void *));
   memcpy(grown, s->items, s->len * sizeof(void *));
   if (s->items != s->inline_items) {
     free(s->items);
@@ -1703,14 +1748,23 @@ static void dawn_ws_grow(dawn_ws *s) {
   s->cap = cap;
 }
 
+__attribute__((noinline, cold, noreturn)) static void dawn_drop_bad_rc(const dawn_hdr *h) {
+  fprintf(stderr, "dawn: drop of a value with rc=%d (kind %d)\n", h->rc, h->kind);
+  exit(1);
+}
+
+__attribute__((noinline, cold, noreturn)) static void dawn_drop_bad_kind(const dawn_hdr *h) {
+  fprintf(stderr, "dawn: drop of an unheaded pointer (kind %d)\n", h->kind);
+  exit(1);
+}
+
 /* Keep the exact signature line below for imm-contract's anchor while
  * inlining into both `dawn_drop_slow` and `dawn_immortal` so `s->drop`
  * constant-folds away at each call site. On the drop path (`s->drop == true`),
- * shared children (`rc > 1`) decrement in place and dying leaf objects
- * (`rc == 1` strings, boxes, byte slices, I64/F64 buffers, pointer-free narrow
- * ADTs/closures, and array wrappers whose buffer is shared) release directly
- * without entering the work list, eliminating both the out-of-line call and
- * work-list push/pop round trip on the common case. */
+ * shared children (`rc > 1`) decrement in place, dying leaf objects release
+ * directly without touching the work list, and the first dying non-leaf child
+ * hands off via `s->next` with `rc = 0` already written so chains/spines avoid
+ * work-list push/pop traffic and redundant refcount re-checks. */
 static inline void dawn_ws_push(dawn_ws *s, void *p) __attribute__((always_inline));
 static void dawn_ws_push(dawn_ws *s, void *p) {
   if ((p == NULL) | dawn_is_imm(p)) {
@@ -1718,13 +1772,14 @@ static void dawn_ws_push(dawn_ws *s, void *p) {
   }
   if (s->drop) {
     dawn_hdr *h = (dawn_hdr *)p;
-    if (__builtin_expect(h->rc > 1, 1)) {
-      if (h->rc != DAWN_IMMORTAL) {
-        h->rc--;
+    int32_t rc = h->rc;
+    if (__builtin_expect(rc > 1, 1)) {
+      if (rc != DAWN_IMMORTAL) {
+        h->rc = rc - 1;
       }
       return;
     }
-    if (__builtin_expect(h->rc == 1, 1)) {
+    if (__builtin_expect(rc == 1, 1)) {
       switch (h->kind) {
         case DAWN_K_STR:
         case DAWN_K_BOX:
@@ -1774,13 +1829,28 @@ static void dawn_ws_push(dawn_ws *s, void *p) {
             }
             return;
           }
+          if (__builtin_expect(buf->h.rc <= 0, 0)) {
+            dawn_drop_bad_rc(&buf->h);
+          }
           p = buf;
+          h = &buf->h;
           break;
         }
         default:
           break;
       }
+      h->rc = 0;
+      if (__builtin_expect(s->next == NULL, 1)) {
+        s->next = p;
+        return;
+      }
+      if (__builtin_expect(s->len == s->cap, 0)) {
+        dawn_ws_grow(s);
+      }
+      s->items[s->len++] = p;
+      return;
     }
+    dawn_drop_bad_rc(h);
   }
   if (__builtin_expect(s->len == s->cap, 0)) {
     dawn_ws_grow(s);
@@ -1788,34 +1858,48 @@ static void dawn_ws_push(dawn_ws *s, void *p) {
   s->items[s->len++] = p;
 }
 
-static void dawn_ws_free(dawn_ws *s) {
-  if (s->items != s->inline_items) {
+static inline void dawn_ws_free(dawn_ws *s) {
+  if (__builtin_expect(s->items != s->inline_items, 0)) {
     free(s->items);
   }
 }
 
-static inline void dawn_ws_push_masked(dawn_ws *s, const dawn_mask *mask,
-                                       int32_t n, const dawn_slot *slots) {
-  if (n <= 64) {
+__attribute__((noinline)) static void dawn_ws_push_masked_wide(
+    dawn_ws *s, const dawn_mask *mask, int32_t n, const dawn_slot *slots) {
+  int32_t words = (n + 63) >> 6;
+  for (int32_t w = 0; w < words; w++) {
+    uint64_t m = mask->wide[w];
+    int32_t base = w << 6;
+    while (m != 0) {
+      int32_t i = base + dawn_ctz64(m);
+      m &= m - 1;
+      if (i < n) {
+        dawn_ws_push(s, slots[i].p);
+      }
+    }
+  }
+}
+
+static inline __attribute__((always_inline)) void dawn_ws_push_masked(
+    dawn_ws *s, const dawn_mask *mask, int32_t n, const dawn_slot *slots) {
+  if (__builtin_expect(n <= 64, 1)) {
     uint64_t m = dawn_narrow_mask(mask->narrow, n);
+    /* Single-pass 1-ahead read prefetch overlaps DRAM/L3 misses across sibling
+     * children with a single `dawn_ws_push` site and no write-intent MESI
+     * traffic on immortal singletons. */
     while (m != 0) {
       int32_t i = dawn_ctz64(m);
       m &= m - 1;
+      if (s->drop && m != 0) {
+        void *nxt = slots[dawn_ctz64(m)].p;
+        if (!((nxt == NULL) | dawn_is_imm(nxt))) {
+          DAWN_PREFETCH_R(nxt);
+        }
+      }
       dawn_ws_push(s, slots[i].p);
     }
   } else {
-    int32_t words = (n + 63) >> 6;
-    for (int32_t w = 0; w < words; w++) {
-      uint64_t m = mask->wide[w];
-      int32_t base = w << 6;
-      while (m != 0) {
-        int32_t i = base + dawn_ctz64(m);
-        m &= m - 1;
-        if (i < n) {
-          dawn_ws_push(s, slots[i].p);
-        }
-      }
-    }
+    dawn_ws_push_masked_wide(s, mask, n, slots);
   }
 }
 
@@ -1876,8 +1960,97 @@ void dawn_immortal(void *p) {
  * suspended before its own struct goes, and that runs on another stack; see
  * "one-shot resumption" below. Declared here because the walk is above it. */
 #ifndef __wasi__
-static void dawn_ctl_dispose(void *p);
+__attribute__((noinline, cold)) static void dawn_ctl_dispose(void *p);
 #endif
+
+/* Iterative work-list walker for dying multi-child nodes, split out of
+ * `dawn_drop_slow` so the entry point pays zero `dawn_ws` stack frame or
+ * callee-saved register spills on `rc > 1`, leaf frees, `ARRAY` unwraps, and
+ * single-pointer-field ADT chains. Caller has already validated `rc == 1` and
+ * written `h->rc = 0`. */
+__attribute__((noinline)) static void dawn_drop_walk(void *q) {
+  dawn_ws s;
+  dawn_ws_init(&s, true);
+  for (;;) {
+    dawn_hdr *h = (dawn_hdr *)q;
+    switch (h->kind) {
+      case DAWN_K_ADT:
+      case DAWN_K_CLO: {
+        const dawn_mask *mask;
+        int32_t n;
+        const dawn_slot *slots;
+        if (__builtin_expect(h->kind == DAWN_K_ADT, 1)) {
+          dawn_adt *a = (dawn_adt *)q;
+          mask = &a->ptrmask;
+          n = a->nfields;
+          slots = a->fields;
+        } else {
+          dawn_clo *c = (dawn_clo *)q;
+          mask = &c->capmask;
+          n = c->ncap;
+          slots = c->caps;
+        }
+        dawn_ws_push_masked(&s, mask, n, slots);
+        break;
+      }
+      case DAWN_K_ARRAY:
+        dawn_ws_push(&s, ((dawn_array *)q)->buf);
+        break;
+      case DAWN_K_ARRAY_BUF: {
+        /* to `high`, not `len`: `len` is one version's length, `high` is every
+         * slot this buffer ever handed out, which is what it actually holds */
+        dawn_array_buf *b = (dawn_array_buf *)q;
+        int32_t hi = b->high;
+        void **data = b->data;
+        for (int32_t i = 0; i < hi; i++) {
+          if (i + 4 < hi) {
+            void *pf = data[i + 4];
+            if (!((pf == NULL) | dawn_is_imm(pf))) {
+              DAWN_PREFETCH_R(pf);
+            }
+          }
+          dawn_ws_push(&s, data[i]);
+        }
+        free(data);
+        break;
+      }
+      case DAWN_K_BOX:
+        break; /* a scalar; a reference never went through a box */
+      case DAWN_K_BYTES:
+        /* every constructor allocates the buffer fresh, so it goes with the
+         * struct -- the leaked-by-contract era ended with counted strings */
+        free((void *)((dawn_bytes *)q)->p);
+        break;
+      case DAWN_K_STR:
+        break; /* one block: the bytes sit right after the header */
+      case DAWN_K_I64BUF:
+      case DAWN_K_F64BUF:
+        break; /* one block, and the elements are plain numbers */
+#ifndef __wasi__
+      case DAWN_K_CTL:
+        /* Not pushed onto the work list like every other child: the frames
+         * this holds have to be unwound on their own stack, and their drops
+         * run there rather than here. */
+        dawn_ctl_dispose(q);
+        break;
+#endif
+      default:
+        dawn_drop_bad_kind(h);
+    }
+    DAWN_LEDGER_DEATH();
+    free(q);
+    if (s.next != NULL) {
+      q = s.next;
+      s.next = NULL;
+      continue;
+    }
+    if (s.len == 0) {
+      break;
+    }
+    q = s.items[--s.len];
+  }
+  dawn_ws_free(&s);
+}
 
 /* With -DDAWN_RT_INLINE_RC this is the cold half of `dawn_drop` (dawn_rt.h
  * holds the inline fast path); without it, the whole of it. Either way it
@@ -1896,162 +2069,87 @@ void dawn_drop(void *p) {
    * most of what those drops cost. rc > 1 means nothing dies and no child is
    * visited, so decrement and return. Immortal headers return here too --
    * DAWN_IMMORTAL reads as a large rc, so the guard keeps them unwritten.
-   * Leaf objects at rc == 1 and array wrappers pointing at a shared buffer
-   * also release directly without touching the work list. */
-  {
-    dawn_hdr *h0 = (dawn_hdr *)p;
-    if (h0->rc > 1) {
-      if (h0->rc != DAWN_IMMORTAL) {
-        h0->rc--;
+   * Leaf objects at rc == 1, array wrappers, and single-pointer-field ADT
+   * chains release directly without allocating the work-list frame; multi-
+   * child roots tail-call `dawn_drop_walk`. */
+  for (;;) {
+    dawn_hdr *h = (dawn_hdr *)p;
+    int32_t rc = h->rc;
+    if (rc > 1) {
+      if (rc != DAWN_IMMORTAL) {
+        h->rc = rc - 1;
       }
       return;
     }
-    if (h0->rc == 1) {
-      switch (h0->kind) {
-        case DAWN_K_STR:
-        case DAWN_K_BOX:
-        case DAWN_K_I64BUF:
-        case DAWN_K_F64BUF:
-          h0->rc = 0;
-          DAWN_LEDGER_DEATH();
-          free(p);
-          return;
-        case DAWN_K_BYTES:
-          h0->rc = 0;
-          free((void *)((dawn_bytes *)p)->p);
-          DAWN_LEDGER_DEATH();
-          free(p);
-          return;
-        case DAWN_K_ADT: {
-          dawn_adt *a = (dawn_adt *)p;
-          if (a->nfields <= 64 && dawn_narrow_mask(a->ptrmask.narrow, a->nfields) == 0) {
-            h0->rc = 0;
-            DAWN_LEDGER_DEATH();
-            free(p);
-            return;
-          }
-          break;
-        }
-        case DAWN_K_CLO: {
-          dawn_clo *c = (dawn_clo *)p;
-          if (c->ncap <= 64 && dawn_narrow_mask(c->capmask.narrow, c->ncap) == 0) {
-            h0->rc = 0;
-            DAWN_LEDGER_DEATH();
-            free(p);
-            return;
-          }
-          break;
-        }
-        case DAWN_K_ARRAY: {
-          dawn_array_buf *buf = ((dawn_array *)p)->buf;
-          h0->rc = 0;
-          DAWN_LEDGER_DEATH();
-          free(p);
-          if (buf == NULL) {
-            return;
-          }
-          if (buf->h.rc > 1) {
-            if (buf->h.rc != DAWN_IMMORTAL) {
-              buf->h.rc--;
-            }
-            return;
-          }
-          p = buf;
-          break;
-        }
-        default:
-          break;
-      }
+    if (__builtin_expect(rc <= 0, 0)) {
+      dawn_drop_bad_rc(h);
     }
-  }
-  dawn_ws s;
-  dawn_ws_init(&s, true);
-  /* Fast path for a dying narrow ADT root: drain its masked pointer fields
-   * inline via `dawn_ws_push_masked` and return without entering the work-list
-   * loop whenever every child was shared or freed directly as a leaf. */
-  {
-    dawn_hdr *h0 = (dawn_hdr *)p;
-    if (__builtin_expect(h0->rc == 1 && h0->kind == DAWN_K_ADT, 1)) {
-      dawn_adt *a0 = (dawn_adt *)p;
-      if (__builtin_expect(a0->nfields <= 64, 1)) {
-        h0->rc = 0;
-        dawn_ws_push_masked(&s, &a0->ptrmask, a0->nfields, a0->fields);
+    switch (h->kind) {
+      case DAWN_K_STR:
+      case DAWN_K_BOX:
+      case DAWN_K_I64BUF:
+      case DAWN_K_F64BUF:
+      free_leaf:
+        h->rc = 0;
         DAWN_LEDGER_DEATH();
         free(p);
-        if (__builtin_expect(s.len == 0, 1)) {
+        return;
+      case DAWN_K_BYTES:
+        h->rc = 0;
+        free((void *)((dawn_bytes *)p)->p);
+        DAWN_LEDGER_DEATH();
+        free(p);
+        return;
+      case DAWN_K_ADT: {
+        dawn_adt *a = (dawn_adt *)p;
+        if (__builtin_expect(a->nfields <= 64, 1)) {
+          uint64_t m = dawn_narrow_mask(a->ptrmask.narrow, a->nfields);
+          if (m == 0) {
+            goto free_leaf;
+          }
+          if ((m & (m - 1)) == 0) {
+            void *child = a->fields[dawn_ctz64(m)].p;
+            h->rc = 0;
+            DAWN_LEDGER_DEATH();
+            free(p);
+            if ((child == NULL) | dawn_is_imm(child)) {
+              return;
+            }
+            p = child;
+            continue;
+          }
+        }
+        h->rc = 0;
+        dawn_drop_walk(p);
+        return;
+      }
+      case DAWN_K_CLO: {
+        dawn_clo *c = (dawn_clo *)p;
+        if (__builtin_expect(c->ncap <= 64, 1) &&
+            dawn_narrow_mask(c->capmask.narrow, c->ncap) == 0) {
+          goto free_leaf;
+        }
+        h->rc = 0;
+        dawn_drop_walk(p);
+        return;
+      }
+      case DAWN_K_ARRAY: {
+        dawn_array_buf *buf = ((dawn_array *)p)->buf;
+        h->rc = 0;
+        DAWN_LEDGER_DEATH();
+        free(p);
+        if (buf == NULL) {
           return;
         }
-        p = s.items[--s.len];
+        p = buf;
+        continue;
       }
+      default:
+        h->rc = 0;
+        dawn_drop_walk(p);
+        return;
     }
   }
-  void *q = p;
-  for (;;) {
-    dawn_hdr *h = (dawn_hdr *)q;
-    if (h->rc != DAWN_IMMORTAL) {
-      if (h->rc <= 0) {
-        fprintf(stderr, "dawn: drop of a value with rc=%d (kind %d)\n", h->rc, h->kind);
-        exit(1);
-      }
-      if (--h->rc == 0) {
-        switch (h->kind) {
-          case DAWN_K_ADT: {
-            dawn_adt *a = (dawn_adt *)q;
-            dawn_ws_push_masked(&s, &a->ptrmask, a->nfields, a->fields);
-            break;
-          }
-          case DAWN_K_CLO: {
-            dawn_clo *c = (dawn_clo *)q;
-            dawn_ws_push_masked(&s, &c->capmask, c->ncap, c->caps);
-            break;
-          }
-          case DAWN_K_ARRAY:
-            dawn_ws_push(&s, ((dawn_array *)q)->buf);
-            break;
-          case DAWN_K_ARRAY_BUF: {
-            /* to `high`, not `len`: `len` is one version's length, `high` is every
-             * slot this buffer ever handed out, which is what it actually holds */
-            dawn_array_buf *b = (dawn_array_buf *)q;
-            for (int32_t i = 0; i < b->high; i++) {
-              dawn_ws_push(&s, b->data[i]);
-            }
-            free(b->data);
-            break;
-          }
-          case DAWN_K_BOX:
-            break; /* a scalar; a reference never went through a box */
-          case DAWN_K_BYTES:
-            /* every constructor allocates the buffer fresh, so it goes with the
-             * struct -- the leaked-by-contract era ended with counted strings */
-            free((void *)((dawn_bytes *)q)->p);
-            break;
-          case DAWN_K_STR:
-            break; /* one block: the bytes sit right after the header */
-          case DAWN_K_I64BUF:
-          case DAWN_K_F64BUF:
-            break; /* one block, and the elements are plain numbers */
-#ifndef __wasi__
-          case DAWN_K_CTL:
-            /* Not pushed onto the work list like every other child: the frames
-             * this holds have to be unwound on their own stack, and their drops
-             * run there rather than here. */
-            dawn_ctl_dispose(q);
-            break;
-#endif
-          default:
-            fprintf(stderr, "dawn: drop of an unheaded pointer (kind %d)\n", h->kind);
-            exit(1);
-        }
-        DAWN_LEDGER_DEATH();
-        free(q);
-      }
-    }
-    if (s.len == 0) {
-      break;
-    }
-    q = s.items[--s.len];
-  }
-  dawn_ws_free(&s);
 }
 
 dawn_adt *dawn_some(void *boxed) {
@@ -3939,7 +4037,7 @@ static void dawn_ctl_carrier_reclaim(dawn_carrier *c, bool run_releases) {
  * and `bubbling` is exactly it. `walking` rather than `discarding` is the test
  * for the same reason: a continuation dropped by ordinary code inside a
  * release is a bare drop like any other. */
-static void dawn_ctl_dispose(void *p) {
+__attribute__((noinline, cold)) static void dawn_ctl_dispose(void *p) {
   dawn_ctl *f = (dawn_ctl *)p;
   dawn_ctl *saved_top = dawn_ctl_top;
   dawn_ctl *saved_pending = dawn_ctl_pending;
@@ -4366,19 +4464,19 @@ bool dawn_char_is_space(int64_t c) {
 #define DAWN_ARRAY_MIN_CAP 8
 
 static dawn_array_buf *dawn_array_buf_new(int32_t cap) {
-  dawn_array_buf *b = (dawn_array_buf *)dawn_alloc(sizeof(dawn_array_buf));
+  dawn_array_buf *b = (dawn_array_buf *)dawn_alloc_in(sizeof(dawn_array_buf));
   dawn_hdr_init(&b->h, DAWN_K_ARRAY_BUF);
   if (cap < DAWN_ARRAY_MIN_CAP) {
     cap = DAWN_ARRAY_MIN_CAP;
   }
-  b->data = (void **)dawn_alloc((size_t)cap * sizeof(void *));
+  b->data = (void **)dawn_alloc_in((size_t)cap * sizeof(void *));
   b->cap = cap;
   b->high = 0;
   return b;
 }
 
 static dawn_array *dawn_array_of(dawn_array_buf *b, int32_t len) {
-  dawn_array *a = (dawn_array *)dawn_alloc(sizeof(dawn_array));
+  dawn_array *a = (dawn_array *)dawn_alloc_in(sizeof(dawn_array));
   dawn_hdr_init(&a->h, DAWN_K_ARRAY);
   a->buf = b;
   a->len = len;
@@ -5094,7 +5192,7 @@ dawn_str *dawn_join(dawn_array *parts, dawn_str *sep) {
 /* ---- bytes ---- */
 
 dawn_bytes *dawn_bytes_of(const unsigned char *p, int64_t len) {
-  dawn_bytes *b = (dawn_bytes *)dawn_alloc(sizeof(dawn_bytes));
+  dawn_bytes *b = (dawn_bytes *)dawn_alloc_in(sizeof(dawn_bytes));
   dawn_hdr_init(&b->h, DAWN_K_BYTES);
   b->p = p;
   b->len = len;
