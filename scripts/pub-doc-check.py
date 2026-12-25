@@ -48,30 +48,327 @@ built. The measured wall clock is in the comment above the step in gates.yml.
 """
 
 import argparse
+import base64
 import concurrent.futures
 import json
 import os
 
 # JVM CLI regression oracle; keep this consumer independent of the default chain.
 os.environ["DAWN_SEED_CHAIN"] = "jar"
+import queue
+import selectors
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
+import uuid
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KINDS = ("fns", "types", "consts", "traits", "effects")
-# Each `dawn doc` is a JVM that type-checks std plus one package and exits in
-# about two seconds, so most of its CPU is the C2 compiler warming code it
-# never gets to use: tileir measured 9.3s of CPU for 3.3s of wall clock with
-# bin/dawn's flags, 3.4s of CPU for the same wall clock at C1 only. C1 is set
-# here and not in bin/dawn, whose header gives the reasons it stays out of
-# the default (10% slower at selfhost scale, an unverified -Xss interaction);
-# neither applies to a dump this script parses and rejects if it is not JSON.
-# Concurrency is capped because eleven 2g-heap JVMs at once on a 16-core,
-# 15GB machine took 87s where one after another took 28s.
-JVM_OPTS = "-Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1"
-JOBS = min(4, os.cpu_count() or 1)
+# Persistent warm JVM workers keep C1-only tiering (-XX:TieredStopAtLevel=1)
+# with bounded ActiveProcessorCount=2: C1 compiles the compiler once per worker
+# in milliseconds without paying C2/Graal JIT CPU contention across 4 workers,
+# while eliminating per-package JVM startup, classloading, and launcher hashing.
+JVM_OPTS = "-Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:ActiveProcessorCount=2"
+WORKER_JVM_OPTS = JVM_OPTS
+ADD_EXPORTS_OPTS = ["--add-exports=java.base/jdk.internal.vm=ALL-UNNAMED"]
+
+_DAWN_WORKER_SRC = """\
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+
+public final class DawnWorker {
+  public static void main(String[] ignored) throws Exception {
+    Method mainMethod = Class.forName("main").getMethod("main", String[].class);
+    BufferedReader in = new BufferedReader(
+        new InputStreamReader(System.in, StandardCharsets.UTF_8));
+    String token;
+    while ((token = in.readLine()) != null) {
+      String countLine = in.readLine();
+      if (countLine == null) {
+        break;
+      }
+      int n = Integer.parseInt(countLine.trim());
+      String[] argv = new String[n];
+      for (int i = 0; i < n; i++) {
+        String b64 = in.readLine();
+        if (b64 == null) {
+          return;
+        }
+        argv[i] = new String(Base64.getDecoder().decode(b64), StandardCharsets.UTF_8);
+      }
+      int code = 0;
+      try {
+        mainMethod.invoke(null, (Object) argv);
+      } catch (InvocationTargetException e) {
+        Throwable cause = e.getCause();
+        if (cause != null) {
+          cause.printStackTrace(System.err);
+        } else {
+          e.printStackTrace(System.err);
+        }
+        code = 1;
+      }
+      System.out.flush();
+      System.err.flush();
+      byte[] marker = (token + ":" + code + "\\n").getBytes(StandardCharsets.UTF_8);
+      System.out.write(marker);
+      System.out.flush();
+      System.err.write(marker);
+      System.err.flush();
+    }
+  }
+}
+"""
+
+
+def detect_cpus():
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return max(1, os.cpu_count() or 1)
+
+
+JOBS = min(4, detect_cpus())
+
+
+def package_weight(root, pkg):
+    """Estimate `dawn doc` cost from source bytes so heavy packages start first."""
+    src_dir = os.path.join(root, "packages", pkg, "src")
+    total = 0
+    if not os.path.isdir(src_dir):
+        return 0
+    for dirpath, _dirs, files in os.walk(src_dir):
+        for name in files:
+            if name.endswith(".dawn"):
+                try:
+                    total += os.path.getsize(os.path.join(dirpath, name))
+                except OSError:
+                    pass
+    return total
+
+
+def std_weight(root):
+    """Estimate `dawn doc --stdlib` cost from std/*.dawn source bytes."""
+    std_dir = os.path.join(root, "std")
+    total = 0
+    if not os.path.isdir(std_dir):
+        return 0
+    for dirpath, _dirs, files in os.walk(std_dir):
+        for name in files:
+            if name.endswith(".dawn"):
+                try:
+                    total += os.path.getsize(os.path.join(dirpath, name))
+                except OSError:
+                    pass
+    return total
+
+
+def resolve_warmed_jvm(root=ROOT):
+    """Resolve the launcher's Java binary and warmed selfhost JAR once."""
+    env = {**os.environ, "DAWN_LAUNCHER_PRINT_JAVA": "1", "DAWN_SEED_CHAIN": "jar"}
+    probe = subprocess.run([os.path.join(root, "bin", "dawn")],
+                           cwd=root, env=env, capture_output=True, text=True)
+    if probe.returncode != 0:
+        return None, None
+    lines = [line.strip() for line in probe.stdout.splitlines() if line.strip()]
+    jar = os.path.join(root, "build", "dawn-selfhost.jar")
+    if not lines or not os.path.isfile(jar):
+        return None, None
+    return lines[-1], jar
+
+
+class _DawnWorker:
+    """One persistent JVM process invoking `main.main(String[])` sequentially."""
+
+    def __init__(self, java_bin, selfhost_jar, classes_dir, jvm_opts, root, env_base):
+        self._tmp = tempfile.TemporaryDirectory(prefix="pub-doc-worker-")
+        env = {**env_base, "TMPDIR": self._tmp.name}
+        cmd = [
+            java_bin,
+            *jvm_opts,
+            *ADD_EXPORTS_OPTS,
+            "-XX:-UsePerfData",
+            f"-Djava.io.tmpdir={self._tmp.name}",
+            "-cp",
+            f"{selfhost_jar}{os.pathsep}{classes_dir}",
+            "DawnWorker",
+        ]
+        self.proc = subprocess.Popen(
+            cmd,
+            cwd=root,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+            start_new_session=True,
+        )
+        os.set_blocking(self.proc.stdout.fileno(), False)
+        os.set_blocking(self.proc.stderr.fileno(), False)
+        self.alive = True
+
+    def run(self, argv):
+        token = f"__DAWN_WORKER_DONE_{uuid.uuid4().hex}__"
+        token_b = (token + ":").encode("utf-8")
+        lines = [token, str(len(argv))]
+        for arg in argv:
+            lines.append(base64.b64encode(arg.encode("utf-8")).decode("ascii"))
+        payload = ("\n".join(lines) + "\n").encode("utf-8")
+        self.proc.stdin.write(payload)
+        self.proc.stdin.flush()
+
+        out_fd = self.proc.stdout.fileno()
+        err_fd = self.proc.stderr.fileno()
+        out_buf = bytearray()
+        err_buf = bytearray()
+        out_code = None
+        err_code = None
+        out_end = None
+        err_end = None
+
+        sel = selectors.DefaultSelector()
+        sel.register(out_fd, selectors.EVENT_READ, "out")
+        sel.register(err_fd, selectors.EVENT_READ, "err")
+        try:
+            while sel.get_map() and (out_code is None or err_code is None):
+                for key, _mask in sel.select():
+                    fd = key.fd
+                    tag = key.data
+                    buf = out_buf if tag == "out" else err_buf
+                    eof = False
+                    while True:
+                        try:
+                            chunk = os.read(fd, 65536)
+                        except BlockingIOError:
+                            break
+                        if not chunk:
+                            eof = True
+                            break
+                        buf.extend(chunk)
+                    pos = buf.find(token_b)
+                    if pos != -1:
+                        nl = buf.find(b"\n", pos + len(token_b))
+                        if nl != -1:
+                            code_val = int(buf[pos + len(token_b):nl].decode("ascii"))
+                            if tag == "out":
+                                out_code = code_val
+                                out_end = pos
+                            else:
+                                err_code = code_val
+                                err_end = pos
+                            sel.unregister(fd)
+                            continue
+                    if eof:
+                        sel.unregister(fd)
+        finally:
+            sel.close()
+
+        if out_code is not None and err_code is not None:
+            out_text = out_buf[:out_end].decode("utf-8", errors="replace")
+            err_text = err_buf[:err_end].decode("utf-8", errors="replace")
+            return subprocess.CompletedProcess(argv, out_code, out_text, err_text)
+
+        self.alive = False
+        rc = self.proc.wait()
+        out_text = out_buf.decode("utf-8", errors="replace")
+        err_text = err_buf.decode("utf-8", errors="replace")
+        return subprocess.CompletedProcess(argv, rc, out_text, err_text)
+
+    def close(self):
+        self.alive = False
+        try:
+            if self.proc.stdin is not None:
+                self.proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
+            except OSError:
+                self.proc.kill()
+            self.proc.wait()
+        for stream in (self.proc.stdout, self.proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        self._tmp.cleanup()
+
+
+class _DawnWorkerPool:
+    """Bounded pool of warm JVM workers; amortizes classloading and C2 JIT."""
+
+    def __init__(self, java_bin, selfhost_jar, root):
+        self.java_bin = java_bin
+        self.selfhost_jar = selfhost_jar
+        self.root = root
+        self.jvm_opts = shlex.split(os.environ.get("DAWN_JVM_OPTS", WORKER_JVM_OPTS))
+        self.env_base = dict(os.environ)
+        std_dir = os.path.join(root, "std")
+        if not self.env_base.get("DAWN_STD") and os.path.isdir(std_dir):
+            self.env_base["DAWN_STD"] = std_dir
+        self._dir = None
+        self._classes = None
+        self._idle = queue.LifoQueue()
+        self.ready = False
+
+    def __enter__(self):
+        javac = os.path.join(os.path.dirname(self.java_bin), "javac")
+        if not os.path.isfile(javac) or not os.access(javac, os.X_OK):
+            return self
+        self._dir = tempfile.TemporaryDirectory(prefix="pub-doc-worker-cls-")
+        src = os.path.join(self._dir.name, "DawnWorker.java")
+        with open(src, "w", encoding="utf-8") as f:
+            f.write(_DAWN_WORKER_SRC)
+        built = subprocess.run([javac, "-d", self._dir.name, src],
+                               capture_output=True, text=True)
+        if built.returncode == 0:
+            self._classes = self._dir.name
+            self.ready = True
+        return self
+
+    def run(self, argv):
+        worker = None
+        try:
+            worker = self._idle.get_nowait()
+        except queue.Empty:
+            worker = _DawnWorker(self.java_bin, self.selfhost_jar, self._classes,
+                                 self.jvm_opts, self.root, self.env_base)
+        try:
+            try:
+                res = worker.run(argv)
+            except (BrokenPipeError, OSError):
+                worker.close()
+                worker = _DawnWorker(self.java_bin, self.selfhost_jar, self._classes,
+                                     self.jvm_opts, self.root, self.env_base)
+                res = worker.run(argv)
+            if worker.alive:
+                self._idle.put(worker)
+                worker = None
+            return res
+        finally:
+            if worker is not None:
+                worker.close()
+
+    def __exit__(self, *_exc):
+        while True:
+            try:
+                worker = self._idle.get_nowait()
+            except queue.Empty:
+                break
+            worker.close()
+        if self._dir is not None:
+            self._dir.cleanup()
+            self._dir = None
 
 
 def missing(label, dump):
@@ -117,32 +414,58 @@ def java_signature_inputs(specs, valid_targets):
     return inputs
 
 
-def run_doc(args, *, root=ROOT, dawnc=None):
-    if dawnc is not None:
-        cmd = [dawnc, "doc", *args]
-        env = dict(os.environ)
-        env.pop("DAWN_SEED_CHAIN", None)
-        std_dir = os.path.join(root, "std")
-        if not env.get("DAWN_STD") and os.path.isdir(std_dir):
-            env["DAWN_STD"] = std_dir
-    else:
-        cmd = [os.path.join(root, "bin", "dawn"), "doc", *args]
-        env = {**os.environ, "DAWN_JVM_OPTS": os.environ.get("DAWN_JVM_OPTS", JVM_OPTS)}
-    p = subprocess.run(cmd, cwd=root, capture_output=True, text=True, env=env)
-    if p.returncode != 0:
-        raise RuntimeError(
-            f"`{' '.join(cmd)}` exited {p.returncode}:\n{p.stderr}")
-    return json.loads(p.stdout)
+def run_doc(args, *, root=ROOT, dawnc=None, java_bin=None, selfhost_jar=None,
+            worker_pool=None):
+    if dawnc is None and worker_pool is not None and worker_pool.ready:
+        p = worker_pool.run(["doc", *args])
+        if p.returncode != 0:
+            raise RuntimeError(
+                f"`dawn doc {' '.join(args)}` exited {p.returncode}:\n{p.stderr}")
+        return json.loads(p.stdout)
+    with tempfile.TemporaryDirectory(prefix="pub-doc-task-") as task_tmp:
+        if dawnc is not None:
+            cmd = [dawnc, "doc", *args]
+            env = {**os.environ, "TMPDIR": task_tmp}
+            env.pop("DAWN_SEED_CHAIN", None)
+            std_dir = os.path.join(root, "std")
+            if not env.get("DAWN_STD") and os.path.isdir(std_dir):
+                env["DAWN_STD"] = std_dir
+        elif java_bin is not None and selfhost_jar is not None:
+            jvm_opts = shlex.split(os.environ.get("DAWN_JVM_OPTS", JVM_OPTS))
+            cmd = [java_bin, *jvm_opts, "-XX:-UsePerfData",
+                   "-jar", selfhost_jar, "doc", *args]
+            env = {**os.environ, "TMPDIR": task_tmp}
+            std_dir = os.path.join(root, "std")
+            if not env.get("DAWN_STD") and os.path.isdir(std_dir):
+                env["DAWN_STD"] = std_dir
+        else:
+            cmd = [os.path.join(root, "bin", "dawn"), "doc", *args]
+            env = {**os.environ, "TMPDIR": task_tmp,
+                   "DAWN_JVM_OPTS": os.environ.get("DAWN_JVM_OPTS", JVM_OPTS)}
+        p = subprocess.run(cmd, cwd=root, capture_output=True, text=True, env=env)
+        if p.returncode != 0:
+            raise RuntimeError(
+                f"`{' '.join(cmd)}` exited {p.returncode}:\n{p.stderr}")
+        return json.loads(p.stdout)
 
 
-def check(jobs, workers=JOBS):
-    """jobs: (label, thunk producing the dump)."""
+def check(jobs, workers=JOBS, *, weights=None):
+    """jobs: (label, thunk producing the dump). Reports in deterministic input order."""
     failures = []
+    if not jobs:
+        return failures
     workers = max(1, min(len(jobs), workers))
+    if weights is None:
+        order = list(range(len(jobs)))
+    else:
+        order = sorted(range(len(jobs)), key=lambda i: (-weights[i], i))
+    futs = [None] * len(jobs)
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = [(label, ex.submit(thunk)) for label, thunk in jobs]
-        for label, fut in futs:
-            failures += missing(label, fut.result())
+        for idx in order:
+            _label, thunk = jobs[idx]
+            futs[idx] = ex.submit(thunk)
+        for idx, (label, _thunk) in enumerate(jobs):
+            failures += missing(label, futs[idx].result())
     return failures
 
 
@@ -182,6 +505,18 @@ def self_test():
            missing("std", {"modules": [{"path": "std/gpu", "fns": [], "types": [
                {"name": "RefFn", "doc": None}], "consts": [], "traits": [],
                "effects": []}]}), ["std/gpu.RefFn"])
+    # LPT scheduling must still report failures in deterministic input order.
+    import time
+    lpt_jobs = [
+        ("alpha", lambda: (time.sleep(0.04), bare)[1]),
+        ("beta", lambda: (time.sleep(0.02), bare)[1]),
+        ("gamma", lambda: bare),
+    ]
+    expect("LPT parallel reporting keeps deterministic input order",
+           check(lpt_jobs, workers=3, weights=[10, 50, 100]),
+           ["alpha/m.f", "alpha/m.T", "alpha/m.E",
+            "beta/m.f", "beta/m.T", "beta/m.E",
+            "gamma/m.f", "gamma/m.T", "gamma/m.E"])
     try:
         missing("p", {"modules": [{"path": "m", "fns": []}]})
         expect("a dump without a kind is refused", "accepted", "refused")
@@ -357,6 +692,8 @@ def main():
         print(f"pub-doc-check: {exc}", file=sys.stderr)
         return 2
     dawnc = None
+    java_bin = None
+    selfhost_jar = None
     if a.dawnc is not None:
         dawnc = a.dawnc if os.path.isabs(a.dawnc) else os.path.abspath(a.dawnc)
         if not os.path.isfile(dawnc) or not os.access(dawnc, os.X_OK):
@@ -368,13 +705,33 @@ def main():
         # (measured: 63s instead of 8s after a std edit). One run first, alone.
         subprocess.run([os.path.join(root, "bin", "dawn"), "--version"],
                        cwd=root, check=True, stdout=subprocess.DEVNULL)
-    jobs = [("std", lambda: run_doc(["--stdlib"], root=root, dawnc=dawnc))]
-    for pkg in pkgs:
-        rel = os.path.join("packages", pkg)
-        doc_args = ["--java-signatures", java_sigs[rel], rel] if rel in java_sigs else [rel]
-        jobs.append((pkg, (lambda doc_args=doc_args: run_doc(doc_args, root=root, dawnc=dawnc))))
+        java_bin, selfhost_jar = resolve_warmed_jvm(root)
     try:
-        return report(check(jobs, a.jobs), len(jobs))
+        pool_ctx = (
+            _DawnWorkerPool(java_bin, selfhost_jar, root)
+            if dawnc is None and java_bin is not None and selfhost_jar is not None
+            else None
+        )
+        if pool_ctx is not None:
+            pool_ctx.__enter__()
+        try:
+            jobs = [("std", lambda: run_doc(
+                ["--stdlib"], root=root, dawnc=dawnc,
+                java_bin=java_bin, selfhost_jar=selfhost_jar,
+                worker_pool=pool_ctx))]
+            weights = [std_weight(root)]
+            for pkg in pkgs:
+                rel = os.path.join("packages", pkg)
+                doc_args = ["--java-signatures", java_sigs[rel], rel] if rel in java_sigs else [rel]
+                jobs.append((pkg, (lambda doc_args=doc_args: run_doc(
+                    doc_args, root=root, dawnc=dawnc,
+                    java_bin=java_bin, selfhost_jar=selfhost_jar,
+                    worker_pool=pool_ctx))))
+                weights.append(package_weight(root, pkg))
+            return report(check(jobs, a.jobs, weights=weights), len(jobs))
+        finally:
+            if pool_ctx is not None:
+                pool_ctx.__exit__(None, None, None)
     except (RuntimeError, ValueError) as exc:
         print(f"pub-doc-check: {exc}", file=sys.stderr)
         return 1

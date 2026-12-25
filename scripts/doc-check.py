@@ -249,6 +249,8 @@ gone blind, and this repository has been bitten by that difference.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+import base64
+import contextlib
 import fnmatch
 import hashlib
 import importlib.util
@@ -257,22 +259,284 @@ import os
 # JVM C emitter and independent native oracle; keep this consumer independent of the default chain.
 os.environ["DAWN_SEED_CHAIN"] = "jar"
 import pathlib
+import queue
 import re
+import selectors
 import shlex
 import signal
 import subprocess
 import sys
 import tempfile
+import time
+import uuid
 
 import repo_env  # scripts/repo_env.py, the reader of scripts/repo.env
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DAWN = ROOT / "bin" / "dawn"
 SELFHOST_JAR = ROOT / "build" / "dawn-selfhost.jar"
+ADD_EXPORTS_OPTS = ["--add-exports=java.base/jdk.internal.vm=ALL-UNNAMED"]
 
 _DAWN_CMD_PREFIX: list[str] | None = None
+_DAWN_WORKER_JVM_OPTS: list[str] | None = None
 _DAWN_JAVA: str | None = None
 _DAWNC_BIN: str | None = None
+_WORKER_POOL: "_DawnWorkerPool | None" = None
+
+
+def _clear_worker_pool() -> None:
+    global _WORKER_POOL
+    _WORKER_POOL = None
+
+_DAWN_WORKER_SRC = """\
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+
+public final class DawnWorker {
+  public static void main(String[] ignored) throws Exception {
+    Method mainMethod = Class.forName("main").getMethod("main", String[].class);
+    BufferedReader in = new BufferedReader(
+        new InputStreamReader(System.in, StandardCharsets.UTF_8));
+    String token;
+    while ((token = in.readLine()) != null) {
+      String countLine = in.readLine();
+      if (countLine == null) {
+        break;
+      }
+      int n = Integer.parseInt(countLine.trim());
+      String[] argv = new String[n];
+      for (int i = 0; i < n; i++) {
+        String b64 = in.readLine();
+        if (b64 == null) {
+          return;
+        }
+        argv[i] = new String(Base64.getDecoder().decode(b64), StandardCharsets.UTF_8);
+      }
+      int code = 0;
+      try {
+        mainMethod.invoke(null, (Object) argv);
+      } catch (InvocationTargetException e) {
+        Throwable cause = e.getCause();
+        if (cause != null) {
+          cause.printStackTrace(System.err);
+        } else {
+          e.printStackTrace(System.err);
+        }
+        code = 1;
+      }
+      System.out.flush();
+      System.err.flush();
+      byte[] marker = (token + ":" + code + "\\n").getBytes(StandardCharsets.UTF_8);
+      System.out.write(marker);
+      System.out.flush();
+      System.err.write(marker);
+      System.err.flush();
+    }
+  }
+}
+"""
+
+
+class _DawnWorker:
+    """One persistent JVM worker invoking `main.main(String[])` sequentially."""
+
+    def __init__(self, java_bin: str, selfhost_jar: pathlib.Path,
+                 classes_dir: str, jvm_opts: list[str], cwd: pathlib.Path) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="doc-check-worker-")
+        env = {**os.environ, "TMPDIR": self._tmp.name}
+        cmd = [
+            java_bin,
+            *jvm_opts,
+            *ADD_EXPORTS_OPTS,
+            "-XX:-UsePerfData",
+            f"-Djava.io.tmpdir={self._tmp.name}",
+            "-cp",
+            f"{selfhost_jar}{os.pathsep}{classes_dir}",
+            "DawnWorker",
+        ]
+        self.proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+            start_new_session=True,
+        )
+        os.set_blocking(self.proc.stdout.fileno(), False)
+        os.set_blocking(self.proc.stderr.fileno(), False)
+        self.alive = True
+
+    def run(self, argv: list[str], cmd_display: list[str], timeout: float):
+        token = f"__DAWN_WORKER_DONE_{uuid.uuid4().hex}__"
+        token_b = (token + ":").encode("utf-8")
+        lines = [token, str(len(argv))]
+        for arg in argv:
+            lines.append(base64.b64encode(arg.encode("utf-8")).decode("ascii"))
+        payload = ("\n".join(lines) + "\n").encode("utf-8")
+        self.proc.stdin.write(payload)
+        self.proc.stdin.flush()
+
+        out_fd = self.proc.stdout.fileno()
+        err_fd = self.proc.stderr.fileno()
+        out_buf = bytearray()
+        err_buf = bytearray()
+        out_code: int | None = None
+        err_code: int | None = None
+        out_end: int | None = None
+        err_end: int | None = None
+        deadline = time.monotonic() + timeout
+
+        sel = selectors.DefaultSelector()
+        sel.register(out_fd, selectors.EVENT_READ, "out")
+        sel.register(err_fd, selectors.EVENT_READ, "err")
+        try:
+            while sel.get_map() and (out_code is None or err_code is None):
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    self._kill_group()
+                    return None
+                events = sel.select(rem)
+                if not events:
+                    self._kill_group()
+                    return None
+                for key, _mask in events:
+                    fd = key.fd
+                    tag = key.data
+                    buf = out_buf if tag == "out" else err_buf
+                    eof = False
+                    while True:
+                        try:
+                            chunk = os.read(fd, 65536)
+                        except BlockingIOError:
+                            break
+                        if not chunk:
+                            eof = True
+                            break
+                        buf.extend(chunk)
+                    pos = buf.find(token_b)
+                    if pos != -1:
+                        nl = buf.find(b"\n", pos + len(token_b))
+                        if nl != -1:
+                            code_val = int(buf[pos + len(token_b):nl].decode("ascii"))
+                            if tag == "out":
+                                out_code = code_val
+                                out_end = pos
+                            else:
+                                err_code = code_val
+                                err_end = pos
+                            sel.unregister(fd)
+                            continue
+                    if eof:
+                        sel.unregister(fd)
+        finally:
+            sel.close()
+
+        if out_code is not None and err_code is not None:
+            out_text = out_buf[:out_end].decode("utf-8", errors="replace")
+            err_text = err_buf[:err_end].decode("utf-8", errors="replace")
+            return subprocess.CompletedProcess(cmd_display, out_code, out_text, err_text)
+
+        self.alive = False
+        rc = self.proc.wait()
+        out_text = out_buf.decode("utf-8", errors="replace")
+        err_text = err_buf.decode("utf-8", errors="replace")
+        return subprocess.CompletedProcess(cmd_display, rc, out_text, err_text)
+
+    def _kill_group(self) -> None:
+        self.alive = False
+        try:
+            os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
+        except OSError:
+            self.proc.kill()
+        self.proc.wait()
+
+    def close(self) -> None:
+        self.alive = False
+        try:
+            if self.proc.stdin is not None:
+                self.proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self._kill_group()
+        for stream in (self.proc.stdout, self.proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        self._tmp.cleanup()
+
+
+class _DawnWorkerPool:
+    """Bounded pool of warm C2 JVM workers for selfhost CLI invocations."""
+
+    def __init__(self, java_bin: str, selfhost_jar: pathlib.Path,
+                 jvm_opts: list[str], cwd: pathlib.Path) -> None:
+        self.java_bin = java_bin
+        self.selfhost_jar = selfhost_jar
+        self.jvm_opts = jvm_opts
+        self.cwd = cwd
+        self._dir: tempfile.TemporaryDirectory[str] | None = None
+        self._classes: str | None = None
+        self._idle: queue.LifoQueue[_DawnWorker] = queue.LifoQueue()
+        self.ready = False
+
+    def __enter__(self) -> "_DawnWorkerPool":
+        javac = pathlib.Path(self.java_bin).with_name("javac")
+        if not javac.is_file() or not os.access(javac, os.X_OK):
+            return self
+        self._dir = tempfile.TemporaryDirectory(prefix="doc-check-worker-cls-")
+        src = pathlib.Path(self._dir.name) / "DawnWorker.java"
+        src.write_text(_DAWN_WORKER_SRC, encoding="utf-8")
+        built = subprocess.run([str(javac), "-d", self._dir.name, str(src)],
+                               capture_output=True, text=True)
+        if built.returncode == 0:
+            self._classes = self._dir.name
+            self.ready = True
+        return self
+
+    def run(self, argv: list[str], cmd_display: list[str], timeout: float):
+        worker = None
+        try:
+            worker = self._idle.get_nowait()
+        except queue.Empty:
+            worker = _DawnWorker(self.java_bin, self.selfhost_jar, self._classes,
+                                 self.jvm_opts, self.cwd)
+        try:
+            try:
+                res = worker.run(argv, cmd_display, timeout)
+            except (BrokenPipeError, OSError):
+                worker.close()
+                worker = _DawnWorker(self.java_bin, self.selfhost_jar, self._classes,
+                                     self.jvm_opts, self.cwd)
+                res = worker.run(argv, cmd_display, timeout)
+            if res is not None and worker.alive:
+                self._idle.put(worker)
+                worker = None
+            return res
+        finally:
+            if worker is not None:
+                worker.close()
+
+    def __exit__(self, *_exc) -> None:
+        while True:
+            try:
+                worker = self._idle.get_nowait()
+            except queue.Empty:
+                break
+            worker.close()
+        if self._dir is not None:
+            self._dir.cleanup()
+            self._dir = None
 
 
 def configure_native_driver(candidate: str) -> None:
@@ -746,6 +1010,12 @@ def run_example(cmd: list[str], **kw):
     one orphan per hang, each burning a core until somebody noticed. The bound
     has to reap what it bounded; same rule as scripts/native-cli-diff.sh and
     scripts/lsp-liveness.py."""
+    if (_WORKER_POOL is not None and _WORKER_POOL.ready
+            and _DAWN_CMD_PREFIX is not None
+            and cmd[:len(_DAWN_CMD_PREFIX)] == _DAWN_CMD_PREFIX
+            and not kw.get("env")
+            and kw.get("cwd") in (None, ROOT, str(ROOT))):
+        return _WORKER_POOL.run(cmd[len(_DAWN_CMD_PREFIX):], cmd, EXAMPLE_TIMEOUT)
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          text=True, start_new_session=True, **kw)
     try:
@@ -918,10 +1188,11 @@ def check_flash_runtime_guards(text: str) -> list[str]:
             java = dawn_java()
             if not java:
                 return ["flash_attn: runtime guard probe has no matching JVM"]
-            exec_prefix = [java, "-XX:-UsePerfData", "-Xss512m", "-Xmx256m", "-jar", str(jar)]
+            exec_prefix = [java, "-XX:+UseSerialGC", "-XX:ActiveProcessorCount=1",
+                           "-XX:-UsePerfData", "-Xss512m", "-Xmx256m", "-jar", str(jar)]
         cases = [("nan", "non-finite result"), ("inf", "non-finite result"),
                  ("wrong", "mixed precision tolerance")]
-        with ThreadPoolExecutor(max_workers=min(len(cases), doc_check_workers())) as pool:
+        with ThreadPoolExecutor(max_workers=min(len(cases), 2, doc_check_workers())) as pool:
             futs = [
                 (mode, oracle, pool.submit(
                     run_example,
@@ -5351,9 +5622,9 @@ def _collect_unique_block_jobs(texts: dict[pathlib.Path, str],
                 priority = 2 if mode == "run" else 3
             native_java_only = _DAWNC_BIN is not None and USE_JAVA_BLOCK_RE.search(body) is not None
             cmd = dawn_cmd("check" if (mode != "run" or native_java_only) else "run", str(src))
-            jobs.append((priority, key, cmd))
-    jobs.sort(key=lambda item: item[0])
-    return jobs
+            jobs.append((priority, -len(deps), -len(body), key, cmd))
+    jobs.sort(key=lambda item: (item[0], item[1], item[2]))
+    return [(priority, key, cmd) for priority, _nd, _nb, key, cmd in jobs]
 
 
 def warm_toolchain() -> list[str]:
@@ -5372,7 +5643,7 @@ def warm_toolchain() -> list[str]:
     So the build gets its own step with no bound on it, and a toolchain that
     will not build is one named failure instead of a cascade of wrong ones.
     """
-    global _DAWN_CMD_PREFIX
+    global _DAWN_CMD_PREFIX, _DAWN_WORKER_JVM_OPTS
     if _DAWNC_BIN is not None:
         return []
     p = subprocess.run([str(ROOT / "bin" / "dawn"), "--version"],
@@ -5382,16 +5653,19 @@ def warm_toolchain() -> list[str]:
         return ["the toolchain would not build, so no example could have run:\n"
                 + detail]
     # Once the launcher has verified/built build/dawn-selfhost.jar, resolve the
-    # exact JVM binary once so subsequent example runs skip redundant launcher
-    # shell + full-tree stamp re-hashing. Each doc-check compiler invocation is
-    # a 1-3s one-shot compile; C1-only tiering (-XX:TieredStopAtLevel=1) avoids
-    # C2/Graal JIT thread contention across parallel workers without altering
-    # emitted bytecode or child JVM flags.
+    # exact JVM binary once so subsequent runs skip redundant launcher shell +
+    # full-tree stamp re-hashing. Persistent warm workers keep C1-only tiering
+    # (-XX:TieredStopAtLevel=1) with bounded ActiveProcessorCount=2: C1 compiles
+    # the compiler once per worker without C2/Graal JIT thread contention across
+    # parallel workers, while eliminating per-example JVM startup & classloading.
     java = dawn_java()
     if java and SELFHOST_JAR.is_file():
-        jvm_opts = _launcher_compile_jvm_opts()
+        base_opts = _launcher_compile_jvm_opts()
         if not os.environ.get("DAWN_JVM_OPTS", "").strip():
-            jvm_opts = [*jvm_opts, "-XX:TieredStopAtLevel=1"]
+            jvm_opts = [*base_opts, "-XX:TieredStopAtLevel=1", "-XX:ActiveProcessorCount=2"]
+        else:
+            jvm_opts = list(base_opts)
+        _DAWN_WORKER_JVM_OPTS = list(jvm_opts)
         _DAWN_CMD_PREFIX = [java, *jvm_opts, "-XX:-UsePerfData",
                             "-jar", str(SELFHOST_JAR)]
     return []
@@ -5439,10 +5713,17 @@ def main() -> None:
     anchors = {p: anchor_index(t) for p, t in texts.items()}
     sections = {p: section_index(t) for p, t in texts.items()}
 
-    with tempfile.TemporaryDirectory() as tmp:
+    global _WORKER_POOL
+    with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
         work = pathlib.Path(tmp)
         site_bad_pre, pages_seen, site_specs = _prepare_site_pages()
         block_jobs = _collect_unique_block_jobs(texts, work)
+
+        if (_DAWNC_BIN is None and _DAWN_JAVA is not None
+                and _DAWN_WORKER_JVM_OPTS is not None and SELFHOST_JAR.is_file()):
+            _WORKER_POOL = stack.enter_context(
+                _DawnWorkerPool(_DAWN_JAVA, SELFHOST_JAR, _DAWN_WORKER_JVM_OPTS, ROOT))
+            stack.callback(_clear_worker_pool)
 
         # Schedule all independent JVM runs (site pages, flash guards, effect
         # probe, and unique doc blocks) into one bounded pool in LPT order while
