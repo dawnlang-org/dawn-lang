@@ -22,11 +22,11 @@ def quoted(text):
 def generate(out):
     (out / "src").mkdir(parents=True)
     manifest = (HERE / "dawn.toml").read_text()
-    for alias in ("sha2", "inflate"):
+    for alias, pkg_dir in (("sha2", ROOT / "packages/sha2"), ("inflate", ROOT / "packages/inflate")):
         relative = quoted(f"../../packages/{alias}")
         if manifest.count(relative) != 1:
             raise RuntimeError(f"template must name exactly one {alias} dependency")
-        manifest = manifest.replace(relative, quoted(str(ROOT / "packages" / alias)), 1)
+        manifest = manifest.replace(relative, quoted(str(pkg_dir)), 1)
     (out / "dawn.toml").write_text(manifest)
     (out / "src/data.dawn").write_text((HERE / "src/data.dawn").read_text())
     source = (HERE / "src/main.dawn").read_text()

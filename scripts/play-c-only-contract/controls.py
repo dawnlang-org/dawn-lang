@@ -43,7 +43,9 @@ with tempfile.TemporaryDirectory(prefix='play-c-controls.') as work:
         dest = Path(work) / name
         dest.mkdir(parents=True, exist_ok=True)
         shutil.copytree(root / 'playground', dest / 'playground', ignore=shutil.ignore_patterns('build', '__pycache__'))
-        (dest / 'packages').symlink_to(root / 'packages', target_is_directory=True)
+        (dest / 'packages').mkdir(parents=True, exist_ok=True)
+        for dep, src in (('json', root / 'packages/json'), ('sha2', root / 'packages/sha2'), ('xmap', root / 'packages/xmap')):
+            (dest / 'packages' / dep).symlink_to(src, target_is_directory=True)
         subprocess.run([sys.executable, root / 'scripts/play-c-only-contract/mutate.py', name, dest], check=True)
         binary = dest / 'play'
         built = subprocess.run([dawnc, 'build', dest / 'playground', '-o', binary], capture_output=True, timeout=180)

@@ -153,8 +153,8 @@ def main():
         guard = re.search(r'^      - name: native seed records only grow from the event base\n'
                           r'(.*?)(?=^      - |\Z)', plan_block, re.M | re.S)
         ci_text = (ROOT / '.github/workflows/ci.yml').read_text()
-        expect('push and PR event base wiring', subprocess.CompletedProcess([], 0 if
-               "github.event.pull_request.base.sha || github.event.before" in ci_text else 1, '', ''), True)
+        expect('push, merge_group, and PR event base wiring', subprocess.CompletedProcess([], 0 if
+               "github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.before" in ci_text else 1, '', ''), True)
         if guard is None:
             expect('event guard exists before evidence tier', subprocess.CompletedProcess([], 1, '', 'missing guard'), True)
         else:
@@ -165,6 +165,7 @@ def main():
             expect('event guard precedes evidence unconditionally', subprocess.CompletedProcess([], 0 if wiring else 1, '', ''), True)
             script = re.search(r'^        run: (.+)$', body, re.M)[1]
             for event, predecessor, accepted in [('pull_request', base, True), ('push', base, True),
+                    ('merge_group', base, True), ('merge_group', '', False),
                     ('push', '', False), ('pull_request', '', False), ('push', '0' * 40, False),
                     ('push', 'f' * 40, False), ('workflow_dispatch', base, False)]:
                 env = dict(os.environ, EVENT=event, BASE=predecessor, ACCEPTED='true')

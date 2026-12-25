@@ -126,7 +126,7 @@ with workspace() as work:
     present = subprocess.run(['git', '-C', ROOT, 'cat-file', '-e', BASE + '^{commit}'], capture_output=True)
     if present.returncode != 0:
         run(['git', '-C', ROOT, 'fetch', '--no-tags', '--depth=1', 'origin', BASE])
-    data = run(['git', '-C', ROOT, 'archive', BASE, 'playground', 'packages'])
+    data = run(['git', '-C', ROOT, 'archive', BASE, 'playground', 'packages/json', 'packages/sha2', 'packages/xmap'])
     with tarfile.open(fileobj=io.BytesIO(data)) as archive:
         archive.extractall(baseline, filter='data')
     old = w / 'old-play'
@@ -179,8 +179,12 @@ with workspace() as work:
             if project:
                 (raw / 'src').mkdir()
                 target = raw / 'src/main.dawn'
-                (raw / 'dawn.toml').write_text('schema = 1\nname = "tile"\nversion = "0.0.0"\n[deps]\n' +
-                    ''.join(f'{dep} = "{ROOT / "packages" / dep}"\n' for dep in ('tileir', 'tileref', 'tileinterp')))
+                (raw / 'dawn.toml').write_text(
+                    'schema = 1\nname = "tile"\nversion = "0.0.0"\n[deps]\n'
+                    f'tileir = "{ROOT / "packages/tileir"}"\n'
+                    f'tileref = "{ROOT / "packages/tileref"}"\n'
+                    f'tileinterp = "{ROOT / "packages/tileinterp"}"\n'
+                )
             target.write_text(code)
             target = raw if project else target
             if source.stem != 'tile_broken':

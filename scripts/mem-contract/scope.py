@@ -90,7 +90,10 @@ def copy_selfhost_tree(target):
     target.mkdir(parents=True, exist_ok=True)
     shutil.copytree(ROOT / "selfhost", target / "selfhost",
                     ignore=shutil.ignore_patterns("build", ".dawn", "__pycache__"))
-    (target / "packages").symlink_to(ROOT / "packages", target_is_directory=True)
+    subprocess.run(
+        [sys.executable, "-B", str(ROOT / "scripts/native-source-tree.py"), "--link-compiler-packages", str(target)],
+        check=True, stdout=subprocess.DEVNULL,
+    )
     (target / "compiler-plan").symlink_to(ROOT / "compiler-plan", target_is_directory=True)
 
 

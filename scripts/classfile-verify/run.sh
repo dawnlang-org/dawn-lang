@@ -234,7 +234,7 @@ new_never_mutant() {
   mkdir -p "$never_mutant"
   cp -R "$root/selfhost" "$never_mutant/selfhost"
   cp -R "$root/compiler-plan" "$never_mutant/compiler-plan"
-  ln -s "$root/packages" "$never_mutant/packages"
+  python3 -B "$root/scripts/native-source-tree.py" --link-compiler-packages "$never_mutant" > /dev/null
   # Every mutant compiler is one registered mutation of the same name. The
   # anchors live in mutate.py so mutation-anchor-preflight.py proves each one
   # matches exactly once before any build, not only when this contract runs.

@@ -100,11 +100,10 @@ def target_of(prog, work):
         proj = work / "proj"
         (proj / "src").mkdir(parents=True)
         shutil.copy(src, proj / "src" / "main.dawn")
-        packages = ROOT / "packages"
         (proj / "dawn.toml").write_text(
             f'schema = 1\nname = "tile"\nversion = "0.0.0"\n\n[deps]\n'
-            f'tileir = "{packages}/tileir"\ntileref = "{packages}/tileref"\n'
-            f'tileinterp = "{packages}/tileinterp"\n',
+            f'tileir = "{ROOT / "packages/tileir"}"\ntileref = "{ROOT / "packages/tileref"}"\n'
+            f'tileinterp = "{ROOT / "packages/tileinterp"}"\n',
             encoding="utf-8",
         )
         return proj, "main"

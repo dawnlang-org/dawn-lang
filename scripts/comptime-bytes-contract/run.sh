@@ -56,7 +56,7 @@ done
 
 if [ "$mode" = all ]; then
   cp -R "$root/compiler-plan" "$work/compiler-plan"
-  ln -s "$root/packages" "$work/packages"
+  python3 -B "$root/scripts/native-source-tree.py" --link-compiler-packages "$work" > /dev/null
   for mutation in allocation-guard byte-emitter; do
     rm -rf "$work/selfhost"
     cp -R "$root/selfhost" "$work/selfhost"
