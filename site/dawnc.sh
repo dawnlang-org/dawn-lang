@@ -49,6 +49,10 @@ site_native_progs=site/native-progs.txt
 # It no longer moves on every change under selfhost/, only on one that reaches
 # the native build closure.
 site_dawnc_stamp() {
+  if [ -n "${_SITE_DAWNC_STAMP_CACHE:-}" ]; then
+    printf '%s\n' "$_SITE_DAWNC_STAMP_CACHE"
+    return 0
+  fi
   python3 site/native_tool.py capture |
     python3 -c 'import json, sys; print(json.load(sys.stdin)["compilation_without_toolchain_sha256"])'
 }

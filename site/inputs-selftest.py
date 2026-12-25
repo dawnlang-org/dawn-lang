@@ -11,6 +11,7 @@ someone remembers to run it is not a contract (docs/site-prepare-native-design.m
 import copy
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -177,8 +178,12 @@ def cache_key_recipe_controls(original):
         for name in ('cache-keys.sh', 'dawnc.sh', 'inputs.py'):
             shutil.copy2(original / 'site' / name, root / 'site' / name)
         (root / 'site/native_tool.py').write_text(
-            'import json\n'
-            'print(json.dumps({"compilation_without_toolchain_sha256": "' + 'a' * 64 + '"}))\n'
+            'import json, os\n'
+            'print(json.dumps({\n'
+            '    "compilation_without_toolchain_sha256": "' + 'a' * 64 + '",\n'
+            '    "compilation_sha256": os.environ.get("FIXTURE_COMP_SHA", "' + 'b' * 64 + '"),\n'
+            '    "development_cc": os.environ.get("FIXTURE_DEV_CC", "0") == "1",\n'
+            '}))\n'
         )
         (root / 'site/native-progs.txt').write_text('demo prog\n')
         (root / 'prog/src').mkdir(parents=True)
@@ -192,8 +197,12 @@ def cache_key_recipe_controls(original):
         unrelated = root / 'unrelated.txt'
         unrelated.write_text('hello\n')
 
-        def run_key(script):
-            res = subprocess.run(['bash', str(script)], cwd=root, capture_output=True, text=True, check=True)
+        def run_key(script, extra_env=None):
+            env = dict(os.environ)
+            if extra_env:
+                env.update(extra_env)
+            res = subprocess.run(['bash', str(script)], cwd=root, env=env,
+                                 capture_output=True, text=True, check=True)
             out = res.stdout.strip()
             m.require(key_re.fullmatch(out) is not None, 'unexpected cache-keys output: ' + repr(out))
             return out
@@ -210,6 +219,14 @@ def cache_key_recipe_controls(original):
             finally:
                 target.write_bytes(before)
             m.require(run_key(script) == baseline, 'cache key did not restore after reverting: ' + rel)
+
+        # Toolchain digest and development_cc changes must move the primary key
+        # even when compilation_without_toolchain_sha256 is unchanged, preventing
+        # cross-host cache poisoning between runners with different clang builds.
+        m.require(run_key(script, {'FIXTURE_COMP_SHA': 'c' * 64}) != baseline,
+                  'cache key did not move when host toolchain compilation_sha256 changed')
+        m.require(run_key(script, {'FIXTURE_DEV_CC': '1'}) != baseline,
+                  'cache key did not move when development_cc changed')
 
         # Non-recipe, non-program files must leave the primary key untouched.
         unrelated.write_text('changed\n')
@@ -240,7 +257,17 @@ def cache_key_recipe_controls(original):
             m.require(run_key(mutant) == mutant_base, 'mutant unexpectedly saw recipe edit')
         finally:
             probe_target.write_bytes(probe_before)
-    print('OK: ' + str(len(m.RECIPE)) + ' recipe cache-key controls + stability + negative control')
+
+        # Negative control: stripping the host-bound full compilation key must
+        # lose sensitivity to compilation_sha256 drift across hosts.
+        full_snippet = '"$_site_tool_full_key"'
+        m.require(full_snippet in script_text, 'expected full compilation key in site/cache-keys.sh')
+        mutant_host = root / 'site/cache-keys-host-mutant.sh'
+        mutant_host.write_text(script_text.replace(full_snippet, '', 1))
+        mutant_host_base = run_key(mutant_host)
+        m.require(run_key(mutant_host, {'FIXTURE_COMP_SHA': 'c' * 64}) == mutant_host_base,
+                  'host mutant unexpectedly saw compilation_sha256 drift')
+    print('OK: ' + str(len(m.RECIPE)) + ' recipe + 2 host-toolchain cache-key controls + stability + negative controls')
 
 
 def main():
@@ -669,6 +696,25 @@ def main():
         else:
             raise AssertionError('duplicate java_targets was accepted')
         passed.append('duplicate java_targets refused')
+
+        # SITE_DOC_JOBS bounds and parallel target ordering controls.
+        for bad_jobs in ('0', '-1', '9'):
+            with patch.dict(os.environ, {'SITE_DOC_JOBS': bad_jobs}):
+                try:
+                    m._doc_jobs()
+                except ValueError as error:
+                    m.require('SITE_DOC_JOBS' in str(error),
+                              'bad SITE_DOC_JOBS wrong diagnostic: ' + str(error))
+                else:
+                    raise AssertionError('bad SITE_DOC_JOBS was accepted: ' + bad_jobs)
+        with patch.dict(os.environ, {'SITE_DOC_JOBS': '4'}):
+            m.require(m._doc_jobs() == 4, 'SITE_DOC_JOBS=4 not honored')
+            par_targets = m.targets(lock)
+        with patch.dict(os.environ, {'SITE_DOC_JOBS': '1'}):
+            m.require(m._doc_jobs() == 1, 'SITE_DOC_JOBS=1 not honored')
+            ser_targets = m.targets(lock)
+        m.require(par_targets == ser_targets, 'parallel targets() order or content drifted from serial')
+        passed.append('SITE_DOC_JOBS bounds and parallel targets determinism')
 
         for label in passed:
             print('PASS: ' + label)
