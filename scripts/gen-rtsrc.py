@@ -29,6 +29,7 @@ FILES = [
     "dawn_rt_gpu_cuda.c",
     "dawn_rt_domain.c",
     "dawn_rt.h",
+    "dawn_rt_simd.h",
     "dawn_ffi.h",
     "dawn_rt_wasi_eh.cc",
     "dawn_rt_wasi_tag.c",

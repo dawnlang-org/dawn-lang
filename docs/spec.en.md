@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ 46abb9906cebe519 -->
+<!-- doc-check: translation-of docs/spec.md @ 79bae7ea5d9710b5 -->
 
 # Dawn Language Specification
 
@@ -4747,6 +4747,10 @@ two together; one module too many or too few fails it):
 - `std/domain`: share-nothing multi-core domains, off-heap atomic refc `SharedBytes`, and
   `eventfd`-integrated MPMC channels (`Domain` effect and `with_domain_real`); its design
   is in [`std-domain-design.md`](std-domain-design.md)
+- `std/simd`: fixed-width portable CPU SIMD vectors (128-bit and 256-bit zero-heap non-pointer
+  value types `U8x16`, `I32x4`, `U32x4`, `F32x4`, `F64x2`, `U8x32`, `U32x8`, `F32x8`, `F64x4`,
+  plus block bounds-checked memory loads/stores, masks, swizzle, FMA, and fixed binary-tree
+  reductions); its design is in [`simd-tier2-design.md`](simd-tier2-design.md)
 
 `std/hamt` and `std/pvec` are **internal modules** — the representations
 of `Map`/`Set`/`List` (§11). They are bundled along with std and reference each other
