@@ -289,14 +289,45 @@ def install_probe(root, modules, entry="reference", fixture=None):
     return fixture
 
 
-def run(*args, timeout=300, tiered_c1=True):
+def run(*args, timeout=300, tiered_c1=True, compiler_c1=None, extra_cp=None, tmp_dir=None, skip_dep_reexec=False):
     cmd_prefix, env, _ = _ensure_warm()
-    run_env = env
+    cmd = list(cmd_prefix)
+    run_env = env.copy()
+    use_compiler_c1 = tiered_c1 if compiler_c1 is None else compiler_c1
     if not tiered_c1 and "JDK_JAVA_OPTIONS" not in os.environ:
-        run_env = env.copy()
         run_env.pop("JDK_JAVA_OPTIONS", None)
+    if _NATIVE_DAWNC is None and "DAWN_BIN" not in os.environ:
+        if use_compiler_c1 and "-XX:TieredStopAtLevel=1" not in cmd:
+            cmd.insert(1, "-XX:TieredStopAtLevel=1")
+        if tmp_dir is not None:
+            tmp_path = Path(tmp_dir)
+            tmp_path.mkdir(parents=True, exist_ok=True)
+            run_env["TMPDIR"] = str(tmp_path)
+            cmd.insert(1, f"-Djava.io.tmpdir={tmp_path}")
+        if extra_cp is not None:
+            extra_entries = [str(p) for p in extra_cp] if isinstance(extra_cp, (list, tuple)) else [str(extra_cp)]
+            if "-cp" in cmd:
+                cp_idx = cmd.index("-cp") + 1
+                cmd[cp_idx] = cmd[cp_idx] + os.pathsep + os.pathsep.join(extra_entries)
+            elif "-jar" in cmd:
+                jar_idx = cmd.index("-jar")
+                jar_path = cmd[jar_idx + 1]
+                cmd[jar_idx:jar_idx + 2] = [
+                    "--add-exports", "java.base/jdk.internal.vm=ALL-UNNAMED",
+                    "-cp", os.pathsep.join([jar_path, *extra_entries]), "main",
+                ]
+        # `dawn test` executes against host_classpath() (build/dawn-selfhost.jar
+        # already bundles ASM/coursier inside the fat jar) and does not copy
+        # [java-deps] into an output lib/ directory, so pre-setting
+        # DAWN_SELFHOST_CP="" skips the redundant maybe_with_deps re-exec JVM.
+        if (skip_dep_reexec or (args and str(args[0]) == "test")) and "DAWN_SELFHOST_CP" not in run_env:
+            run_env["DAWN_SELFHOST_CP"] = ""
+    elif tmp_dir is not None:
+        tmp_path = Path(tmp_dir)
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        run_env["TMPDIR"] = str(tmp_path)
     proc = subprocess.Popen(
-        [*cmd_prefix, *map(str, args)],
+        [*cmd, *map(str, args)],
         cwd=ROOT, env=run_env, text=True,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         start_new_session=True,
