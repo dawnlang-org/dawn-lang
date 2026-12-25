@@ -62,7 +62,10 @@ def run_one_mutant(jar, verifier, variant):
         work = Path(tmp)
         for directory in ("selfhost", "compiler-plan"):
             shutil.copytree(ROOT / directory, work / directory)
-        (work / "packages").symlink_to(ROOT / "packages", target_is_directory=True)
+        require(
+            [sys.executable, "-B", str(ROOT / "scripts/native-source-tree.py"), "--link-compiler-packages", str(work)],
+            "link compiler packages",
+        )
         source = work / "selfhost/src" / relative
         text = source.read_text()
         for old, new in edits:

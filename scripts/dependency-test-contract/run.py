@@ -134,7 +134,7 @@ def mutant(work):
     tree.mkdir()
     shutil.copytree(ROOT / 'selfhost', tree / 'selfhost')
     shutil.copytree(ROOT / 'compiler-plan', tree / 'compiler-plan')
-    (tree / 'packages').symlink_to(ROOT / 'packages', target_is_directory=True)
+    run([sys.executable, '-B', NATIVE_SOURCE_TREE, '--link-compiler-packages', tree])
     run(['python3', HERE / 'mutate.py', 'retain-dependency-tests', tree])
     jar = tree / 'compiler.jar'
     run([ROOT / 'bin/dawn', 'build', tree / 'selfhost', '-o', jar,

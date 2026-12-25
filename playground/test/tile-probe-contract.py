@@ -89,7 +89,11 @@ with tempfile.TemporaryDirectory(prefix='tile-probe-contract.') as tmp:
     dawn = Path(os.environ.get('DAWN_BIN', ROOT / 'bin/dawn')).resolve()
     dawnc = args.dawnc.resolve()
     runner = str(args.runner.resolve())
-    env = dict(os.environ, PLAY_UNSAFE_LOCAL='1', PLAY_PACKAGES=str(ROOT / 'packages'),
+    tile_pkgs = work / 'tile-pkgs'
+    tile_pkgs.mkdir()
+    for dep, src in (('tileir', ROOT / 'packages/tileir'), ('tileref', ROOT / 'packages/tileref'), ('tileinterp', ROOT / 'packages/tileinterp')):
+        (tile_pkgs / dep).symlink_to(src, target_is_directory=True)
+    env = dict(os.environ, PLAY_UNSAFE_LOCAL='1', PLAY_PACKAGES=str(tile_pkgs),
                PLAY_WORK_ROOT=str(work / 'work'), PLAY_SLOT_DIR=str(work / 'slots'),
                PLAY_ANSWERS=str(work / 'empty'))
     if not env.get('PLAY_TOOLCHAIN_ID'):

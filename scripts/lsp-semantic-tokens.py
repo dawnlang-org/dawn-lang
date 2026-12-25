@@ -961,7 +961,10 @@ def mutant_tree(work, name):
     os.makedirs(d)
     shutil.copytree(os.path.join(ROOT, "selfhost"), os.path.join(d, "selfhost"),
                     ignore=shutil.ignore_patterns("build", ".dawn"))
-    os.symlink(os.path.join(ROOT, "packages"), os.path.join(d, "packages"))
+    subprocess.run(
+        [sys.executable, "-B", os.path.join(ROOT, "scripts", "native-source-tree.py"), "--link-compiler-packages", d],
+        check=True, stdout=subprocess.DEVNULL,
+    )
     os.symlink(os.path.join(ROOT, "compiler-plan"), os.path.join(d, "compiler-plan"))
     subprocess.run([sys.executable, MUTATE, name, d], check=True)
     return d

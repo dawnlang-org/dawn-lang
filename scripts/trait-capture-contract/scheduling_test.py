@@ -207,6 +207,7 @@ class Scheduling(unittest.TestCase):
         names = list(harness.MUTATIONS)[:4]
         first_wave = threading.Barrier(4, timeout=3)
         built = []
+        linked = []
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for part in ("selfhost", "compiler-plan", "std", "packages"):
@@ -232,6 +233,9 @@ class Scheduling(unittest.TestCase):
 
             def command(args, output, expected=0, **kwargs):
                 text = ""
+                if output.name == "link-packages.log":
+                    self.assertIn("--link-compiler-packages", [str(a) for a in args])
+                    linked.append(output.parent.name)
                 if output.name == "build.log":
                     first_wave.wait()
                     built.append((output.parent.name, args[-1]))
@@ -266,6 +270,7 @@ class Scheduling(unittest.TestCase):
                 harness.controls(out, names, 4)
             rows = json.loads((out / "results.json").read_text())
             self.assertEqual([r["name"] for r in rows], names)
+            self.assertCountEqual(linked, names)
             self.assertCountEqual([n for n, _ in built], names)
             self.assertEqual(len({p for _, p in built}), 4, "private compilers cannot share an output")
             self.assertTrue(all(r["compiler_built"] and r["owning_test_failed"] for r in rows))

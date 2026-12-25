@@ -21,7 +21,7 @@ def main():
     parser.add_argument('--base', required=True)
     args = parser.parse_args()
     try:
-        if args.event not in ('pull_request', 'push'):
+        if args.event not in ('pull_request', 'push', 'merge_group'):
             raise ValueError(f'unsupported event {args.event!r}')
         if not re.fullmatch('[0-9a-f]{40}', args.base) or args.base == '0' * 40:
             raise ValueError('a nonzero full predecessor SHA is required; zero or missing base cannot prove prior state')

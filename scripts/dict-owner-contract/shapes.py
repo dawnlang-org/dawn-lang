@@ -78,7 +78,10 @@ def main():
         for directory in ('selfhost', 'compiler-plan'):
             shutil.copytree(ROOT / directory, root / directory,
                             ignore=shutil.ignore_patterns('build', '.dawn'))
-        (root / 'packages').symlink_to(ROOT / 'packages', target_is_directory=True)
+        subprocess.run(
+            [sys.executable, '-B', str(ROOT / 'scripts/native-source-tree.py'), '--link-compiler-packages', str(root)],
+            check=True, stdout=subprocess.DEVNULL,
+        )
         if dawnc is not None:
             strip_java_deps(root / 'selfhost' / 'dawn.toml')
         for name, source in subjects:

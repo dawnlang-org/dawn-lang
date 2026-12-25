@@ -682,7 +682,10 @@ def controls(out, names, jobs, dawnc=""):
         for part in ["selfhost", "compiler-plan", "std"]:
             shutil.copytree(ROOT / part, tree / part,
                 ignore=shutil.ignore_patterns("build", ".dawn", "__pycache__"))
-        (tree / "packages").symlink_to(ROOT / "packages", target_is_directory=True)
+        run(
+            [sys.executable, "-B", ROOT / "scripts/native-source-tree.py", "--link-compiler-packages", tree],
+            work / "link-packages.log",
+        )
         apply(name, tree)
         # Compiler faults use the ordinary embedded std path, which prunes
         # unrelated modules. A std source fault needs its edited directory.

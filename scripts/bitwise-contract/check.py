@@ -51,9 +51,12 @@ def cross_layer(work):
     packages = work / "packages"
     packages.mkdir()
     (packages / "tileir").symlink_to(ROOT / "packages/tileir", target_is_directory=True)
-    for package, module in [("tileinterp", "interp"), ("tileref", "ref")]:
+    for package, src_dir, module in [
+        ("tileinterp", ROOT / "packages/tileinterp", "interp"),
+        ("tileref", ROOT / "packages/tileref", "ref"),
+    ]:
         target = packages / package
-        shutil.copytree(ROOT / "packages" / package, target)
+        shutil.copytree(src_dir, target)
         tests = []
         for w in [8, 16, 32, 64]:
             counts, rows = ORACLE.bitwise_vectors(w, True)
@@ -151,7 +154,7 @@ def controls(work, only):
         tree = work / name
         for part in ["selfhost", "compiler-plan", "std"]:
             shutil.copytree(ROOT / part, tree / part, ignore=shutil.ignore_patterns("build", ".dawn"))
-        (tree / "packages").symlink_to(ROOT / "packages", target_is_directory=True)
+        run([sys.executable, "-B", ROOT / "scripts/native-source-tree.py", "--link-compiler-packages", tree])
         run([sys.executable, MUTATOR, name, tree])
         if name in PROBES:
             (tree / "scripts").mkdir()

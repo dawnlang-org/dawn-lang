@@ -197,7 +197,10 @@ def make_slot_tree(slot_root):
     for directory in ("selfhost", "compiler-plan"):
         shutil.copytree(ROOT / directory, slot_root / directory,
                         ignore=shutil.ignore_patterns("build", ".dawn"))
-    (slot_root / "packages").symlink_to(ROOT / "packages", target_is_directory=True)
+    subprocess.run(
+        [sys.executable, "-B", str(ROOT / "scripts/native-source-tree.py"), "--link-compiler-packages", str(slot_root)],
+        check=True, stdout=subprocess.DEVNULL,
+    )
     return slot_root
 
 

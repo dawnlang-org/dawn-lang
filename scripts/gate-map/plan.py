@@ -55,11 +55,16 @@ it and requiring some case to go red.
              a merge-ref oddity or a base that already contains the head, and
              neither is a reason to skip every gate.
   forced     The diff touches a path whose effect gatemap cannot bound:
-               selfhost/, std/, compiler-plan/, packages/, bin/
+               selfhost/, std/, compiler-plan/, bin/, and the compiler's
+               transitive package dependencies (packages/fspath/,
+               packages/json/, packages/sha2/, packages/inflate/)
                    the compiler, its standard library, its planner and the
-                   packages it bundles. Every gate runs a compiler built from
-                   these (the dawn-toolchain action builds it), so the honest
-                   answer is every gate even where gatemap names fewer.
+                   packages it actually bundles. Every gate runs a compiler
+                   built from these (the dawn-toolchain action builds it), so
+                   the honest answer is every gate even where gatemap names
+                   fewer. Non-compiler packages under packages/ are planned
+                   precisely through gatemap on pull requests and checked in
+                   full on merge_group / push.
                .github/
                    the workflows and the toolchain action define the gates
                    themselves. gatemap reads its gate list out of them, so a
@@ -130,12 +135,14 @@ reddens nothing on its own; the tier just stops happening.
 """
 
 import argparse
+from collections import deque
 import fnmatch
 import json
 import re
 import signal
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -159,7 +166,10 @@ FORCED = (
     ("selfhost/", "the compiler every gate runs"),
     ("std/", "the standard library every compiled program links"),
     ("compiler-plan/", "the compiler's source and package planner"),
-    ("packages/", "packages the compiler and its gates build"),
+    ("packages/fspath/", "compiler transitive dependency (selfhost, compiler-plan)"),
+    ("packages/json/", "compiler transitive dependency (selfhost)"),
+    ("packages/sha2/", "compiler transitive dependency (selfhost, compiler-plan)"),
+    ("packages/inflate/", "compiler transitive dependency (compiler-plan)"),
     ("bin/", "the launcher every gate starts the compiler through"),
     (".github/", "the workflows and actions that define the gates"),
     ("scripts/gate-map/", "the planner and the map it reads"),
@@ -173,6 +183,45 @@ RULES = ("event", "base", "diff", "empty", "forced", "gatemap", "unseen", "delet
 
 class MapTimeout(Exception):
     pass
+
+
+def compiler_dep_packages(root=ROOT):
+    """Derive every `packages/<name>/` transitively required by selfhost or compiler-plan."""
+    root = Path(root).resolve()
+    queue = deque([root / "selfhost", root / "compiler-plan"])
+    seen = set()
+    pkgs = set()
+    while queue:
+        proj = queue.popleft().resolve()
+        rel = proj.relative_to(root).as_posix()
+        if rel in seen:
+            continue
+        seen.add(rel)
+        parts = rel.split("/")
+        if len(parts) == 2 and parts[0] == "packages":
+            pkgs.add(rel + "/")
+        manifest = tomllib.loads((proj / "dawn.toml").read_text(encoding="utf-8"))
+        deps = manifest.get("deps")
+        if isinstance(deps, dict):
+            for spec in deps.values():
+                dep_rel = spec if isinstance(spec, str) else (
+                    spec.get("path") if isinstance(spec, dict) else None
+                )
+                if isinstance(dep_rel, str):
+                    queue.append((proj / dep_rel).resolve())
+    return sorted(pkgs)
+
+
+def compiler_forced_problems(root=ROOT):
+    """Fail closed if any transitive compiler package dependency escapes FORCED."""
+    problems = []
+    for pkg in compiler_dep_packages(root):
+        if forced_reason(pkg + "dawn.toml") is None:
+            problems.append(
+                f"FORCED omits compiler transitive dependency `{pkg}` "
+                "(declared via selfhost/dawn.toml or compiler-plan/dawn.toml)"
+            )
+    return problems
 
 
 def forced_reason(path):
@@ -348,6 +397,7 @@ def wiring_problems(gates_text, ci_text):
         if not re.search(r"^\s+" + re.escape(needle), head, re.M):
             problems.append(f"{GATES}: workflow_call declares no `{needle}`")
     problems += evidence_problems(gates_text, ci_text)
+    problems += compiler_forced_problems(ROOT)
     return problems
 
 
@@ -360,6 +410,7 @@ def wiring_problems(gates_text, ci_text):
 # read fails and counts as no evidence. That is why it is held here.
 EVENT_INPUT = ("event: ${{ github.event_name == 'workflow_dispatch' && 'push' || github.event_name }}")
 BASE_INPUT = ("base: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha "
+              "|| github.event_name == 'merge_group' && github.event.merge_group.base_sha "
               "|| github.event.before || inputs.base }}")
 # A dispatch calibrates the full push shape, with an explicit predecessor.
 # The real Actions event stays dispatch and head remains PR-only, so neither
@@ -760,11 +811,15 @@ def selftest():
         ("docs-only diff", PR, "b", docs, None, real_map,
          {"all": False, "jobs": ["docs"]}, "subset"),
         ("a push", "push", "b", docs, None, real_map, ALL, "event"),
+        ("a merge_group", "merge_group", "b", ["packages/web/src/router.dawn"],
+         None, real_map, ALL, "event"),
         ("no base sha", PR, "", docs, None, real_map, ALL, "base"),
         ("git diff failed", PR, "b", None, "git diff failed (simulated)",
          real_map, ALL, "diff"),
         ("empty diff", PR, "b", [], None, real_map, ALL, "empty"),
         ("selfhost/src", PR, "b", docs + ["selfhost/src/main.dawn"], None,
+         real_map, ALL, "forced"),
+        ("compiler package dep (packages/json)", PR, "b", ["packages/json/src/render.dawn"], None,
          real_map, ALL, "forced"),
         (".github", PR, "b", [".github/workflows/gates.yml"], None,
          real_map, ALL, "forced"),
@@ -956,6 +1011,7 @@ def selftest():
             print(f"SELFTEST FAIL: accepted {label}", file=sys.stderr)
 
     failures += wiring_selftest()
+    failures += compiler_forced_selftest()
     failures += evidence_step_selftest()
     if failures:
         return 1
@@ -1016,6 +1072,38 @@ def wiring_selftest():
             failures.append(label)
         else:
             print(f"  refused: {label}")
+    return failures
+
+
+def compiler_forced_selftest():
+    """Verify FORCED covers all compiler transitive deps and fails closed on an unforced dep."""
+    import tempfile
+
+    failures = []
+    clean = compiler_forced_problems(ROOT)
+    if clean:
+        for p in clean:
+            print(f"SELFTEST FAIL: {p}", file=sys.stderr)
+        return ["compiler-forced-clean"]
+    with tempfile.TemporaryDirectory(prefix="plan-forced-") as tmp:
+        root = Path(tmp)
+        for rel in ("selfhost", "compiler-plan", "packages/fspath", "packages/new_compiler_dep"):
+            (root / rel).mkdir(parents=True)
+            (root / rel / "dawn.toml").write_text('schema = 1\nname = "x"\n', encoding="utf-8")
+        (root / "selfhost/dawn.toml").write_text(
+            'schema = 1\nname = "selfhost"\n[deps]\nc = "../compiler-plan"\nf = "../packages/fspath"\n',
+            encoding="utf-8",
+        )
+        (root / "compiler-plan/dawn.toml").write_text(
+            'schema = 1\nname = "compiler_plan"\n[deps]\nn = "../packages/new_compiler_dep"\n',
+            encoding="utf-8",
+        )
+        probs = compiler_forced_problems(root)
+        if not any("packages/new_compiler_dep/" in p for p in probs):
+            failures.append("compiler-forced-mutant")
+            print("SELFTEST FAIL: uncovered compiler package dep was not refused", file=sys.stderr)
+        else:
+            print("  refused: uncovered compiler transitive package dependency in FORCED")
     return failures
 
 
@@ -1115,6 +1203,10 @@ def evidence_step_selftest():
         ("a push, head empty", "push", "", good, False,
          "evidence: not a pull request; planning as usual"),
         ("a push with a head and good evidence", "push", sha, good, False,
+         "evidence: not a pull request; planning as usual"),
+        ("a merge_group, head empty", "merge_group", "", good, False,
+         "evidence: not a pull request; planning as usual"),
+        ("a merge_group with a head and good evidence", "merge_group", sha, good, False,
          "evidence: not a pull request; planning as usual"),
     ]
     with tempfile.TemporaryDirectory() as tmp:
