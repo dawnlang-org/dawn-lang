@@ -33,6 +33,8 @@ records (the programs the 256 goldens pin), and for a kernel that records more
 than one program it sees the one `trace` returns.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import importlib.util
 import json
 import os
 
@@ -43,6 +45,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -211,8 +214,97 @@ def sample_main(path):
         "  println(match prog.producer {\n    Some(s) -> s\n    None -> \"NOROWS\"\n  })\n}\n"
 
 
-def build_variant(work, variant, main_src, tree, prog_patch=True, dev_source=None):
-    root = work / variant
+_JVM_WARM_LOCK = threading.Lock()
+_JVM_WARM = None
+
+
+def _available_cpus():
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:
+        return os.cpu_count() or 1
+
+
+def detect_jobs(explicit=None):
+    if explicit is not None:
+        if explicit < 1:
+            fail("--jobs must be >= 1")
+        return explicit
+    raw = os.environ.get("DAWN_CALL_RECORDS_JOBS", "").strip()
+    if raw:
+        try:
+            jobs = int(raw)
+        except ValueError:
+            fail("DAWN_CALL_RECORDS_JOBS must be a positive integer: " + raw)
+        if jobs < 1:
+            fail("DAWN_CALL_RECORDS_JOBS must be >= 1")
+        return jobs
+    return max(1, min(4, _available_cpus()))
+
+
+def _std_embedded_matches():
+    std_dir = ROOT / "std"
+    embed_path = ROOT / "selfhost" / "src" / "embed" / "stdsrc.dawn"
+    gen_path = ROOT / "scripts" / "gen-stdsrc.py"
+    if not (std_dir / "modules.txt").is_file() or not embed_path.is_file() or not gen_path.is_file():
+        return False
+    spec = importlib.util.spec_from_file_location("_call_records_gen_stdsrc", gen_path)
+    gen = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gen)
+    gen.STD = std_dir
+    idx_text = (std_dir / "modules.txt").read_text(encoding="utf-8")
+    names = gen.index_names(idx_text)
+    files = ["modules.txt"] + [n + ".dawn" for n in names]
+    embed_text = embed_path.read_text(encoding="utf-8")
+    for fname in files:
+        fpath = std_dir / fname
+        if not fpath.is_file():
+            return False
+        snippet = f'name == "{fname}" {{\n    Some("{gen.esc(fpath.read_text(encoding="utf-8"))}")'
+        if snippet not in embed_text:
+            return False
+    return f'"{gen.esc(gen.moved_rows(names))}"' in embed_text
+
+
+def ensure_jvm_warm():
+    """Warm ROOT/bin/dawn once and return (cmd_prefix, base_env) using C1+SerialGC."""
+    global _JVM_WARM
+    if _JVM_WARM is not None:
+        return _JVM_WARM
+    with _JVM_WARM_LOCK:
+        if _JVM_WARM is not None:
+            return _JVM_WARM
+        env = dict(os.environ)
+        env["DAWN_SEED_CHAIN"] = "jar"
+        ver = subprocess.run([str(ROOT / "bin" / "dawn"), "--version"], cwd=ROOT, env=env,
+                             capture_output=True, text=True)
+        if ver.returncode != 0:
+            fail("bin/dawn --version failed:\n" + (ver.stderr or ver.stdout)[-2000:])
+        java_proc = subprocess.run([str(ROOT / "bin" / "dawn")], cwd=ROOT,
+                                   env={**env, "DAWN_LAUNCHER_PRINT_JAVA": "1"},
+                                   capture_output=True, text=True)
+        if java_proc.returncode != 0 or not java_proc.stdout.strip():
+            fail("could not resolve launcher java:\n" + (java_proc.stderr or java_proc.stdout)[-1000:])
+        java_bin = java_proc.stdout.strip().splitlines()[-1].strip()
+        jar = ROOT / "build" / "dawn-selfhost.jar"
+        run_env = dict(env)
+        if _std_embedded_matches():
+            run_env.pop("DAWN_STD", None)
+        else:
+            run_env["DAWN_STD"] = str(ROOT / "std")
+        if "JDK_JAVA_OPTIONS" not in run_env:
+            run_env["JDK_JAVA_OPTIONS"] = "-XX:TieredStopAtLevel=1"
+        cmd_prefix = [
+            java_bin, "-XX:-UsePerfData", "-Xss512m", "-Xmx2g",
+            "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-jar", str(jar),
+        ]
+        _JVM_WARM = (cmd_prefix, run_env)
+        return _JVM_WARM
+
+
+def prepare_shared_pkgs(work, tag, tree, prog_patch=True, dev_source=None):
+    """Prepare one read-only patched copy of tileir + tileinterp shared across projects."""
+    root = work / ("pkgs-" + tag)
     if root.exists():
         shutil.rmtree(root)
     pkg = root / "tileir"
@@ -223,24 +315,53 @@ def build_variant(work, variant, main_src, tree, prog_patch=True, dev_source=Non
         prog.write_text(sub_once(prog.read_text(encoding="utf-8"), PROG_EDIT[0], PROG_EDIT[1], "prog.dawn edit"), encoding="utf-8")
     if dev_source is not None:
         (pkg / "src" / "dev.dawn").write_text(dev_source, encoding="utf-8")
+    return pkg, root / "tileinterp"
+
+
+def build_variant(work, variant, main_src, tree, prog_patch=True, dev_source=None, shared_pkgs=None):
+    root = work / variant
+    if root.exists():
+        shutil.rmtree(root)
+    if shared_pkgs is not None:
+        pkg, tileinterp = shared_pkgs
+    else:
+        pkg = root / "tileir"
+        tileinterp = root / "tileinterp"
+        shutil.copytree(tree.tileir, pkg, ignore=shutil.ignore_patterns(".dawn", "target"))
+        shutil.copytree(tree.tileinterp, tileinterp, ignore=shutil.ignore_patterns(".dawn", "target"))
+        if prog_patch:
+            prog = pkg / "src" / "prog.dawn"
+            prog.write_text(sub_once(prog.read_text(encoding="utf-8"), PROG_EDIT[0], PROG_EDIT[1], "prog.dawn edit"), encoding="utf-8")
+        if dev_source is not None:
+            (pkg / "src" / "dev.dawn").write_text(dev_source, encoding="utf-8")
     proj = root / "proj"
     (proj / "src").mkdir(parents=True)
     (proj / "src" / "main.dawn").write_text(main_src, encoding="utf-8")
     (proj / "dawn.toml").write_text(
         'schema = 1\nname = "call_records_contract"\n\n[deps]\ntileir = "%s"\ntileref = "%s"\ntileinterp = "%s"\n' % (
-            pkg, tree.tileref, root / "tileinterp"), encoding="utf-8")
+            pkg, tree.tileref, tileinterp), encoding="utf-8")
     return proj
 
 
-def run_project(proj, label, native=None, tree=None, opt_zero=False):
+def run_project(proj, label, native=None, tree=None, opt_zero=False, tmp_dir=None):
     """Run a recording project with the tree's own toolchain: a pre-deletion
     baseline needs the compiler of its day (its `staged_for` has no `at`)."""
-    env = dict(os.environ)
     home = tree.root if tree else ROOT
     if native:
+        env = dict(os.environ)
         exe = [native, "run"] + (["-O0"] if opt_zero else []) + ["--std", str(home / "std")]
+    elif home == ROOT:
+        cmd_prefix, base_env = ensure_jvm_warm()
+        env = dict(base_env)
+        exe = list(cmd_prefix) + ["run"]
     else:
+        env = dict(os.environ)
         exe = [str(home / "bin" / "dawn"), "run"]
+    if tmp_dir is not None:
+        Path(tmp_dir).mkdir(parents=True, exist_ok=True)
+        env["TMPDIR"] = str(tmp_dir)
+        if not native and home == ROOT:
+            exe.insert(1, f"-Djava.io.tmpdir={tmp_dir}")
     r = subprocess.run(exe + [str(proj)], capture_output=True, text=True, cwd=home, env=env)
     if r.returncode != 0:
         fail("%s did not run:\n%s" % (label, (r.stderr or r.stdout)[-3000:]))
@@ -383,32 +504,89 @@ CASES = HERE / "cases"
 REJECT = HERE / "reject"
 
 
-def run_cases(native=None, native_only=False):
+def _run_cases_tasks(work, native=None, native_only=False):
+    """Return ordered list of callables, each returning a list of (key, msg) problems."""
+    if native:
+        run_env = dict(os.environ)
+        exe = [native, "run", "-O0", "--std", str(ROOT / "std")] if native_only else [native, "run"]
+        if native_only:
+            check_cmd = [native, "check", "--std", str(ROOT / "std")]
+            check_env = dict(os.environ)
+        else:
+            jvm_prefix, jvm_env = ensure_jvm_warm()
+            check_cmd = list(jvm_prefix) + ["check"]
+            check_env = dict(jvm_env)
+    else:
+        jvm_prefix, jvm_env = ensure_jvm_warm()
+        exe = list(jvm_prefix) + ["run"]
+        run_env = dict(jvm_env)
+        check_cmd = list(jvm_prefix) + ["check"]
+        check_env = dict(jvm_env)
+
+    tag = "native" if native else "jvm"
+
+    def run_records():
+        tdir = work / f"tmp-cases-{tag}-records"
+        tdir.mkdir(parents=True, exist_ok=True)
+        env = dict(run_env, TMPDIR=str(tdir))
+        cmd = list(exe)
+        if not native:
+            cmd.insert(1, f"-Djava.io.tmpdir={tdir}")
+        r = subprocess.run(cmd + [str(CASES / "records.dawn")], capture_output=True, text=True, cwd=ROOT, env=env)
+        want = (CASES / "records.expected").read_text()
+        if r.returncode != 0:
+            return [("cases/records.dawn", "did not run: " + (r.stderr or r.stdout)[-600:])]
+        if r.stdout != want:
+            got, exp = r.stdout.splitlines(), want.splitlines()
+            first = next((i for i, (a, b) in enumerate(zip(got, exp)) if a != b), min(len(got), len(exp)))
+            return [("cases/records.dawn", "transcript differs at line %d: got %r, want %r" % (
+                first + 1, got[first] if first < len(got) else None, exp[first] if first < len(exp) else None))]
+        return []
+
+    def make_reject(f):
+        def run_one():
+            tdir = work / f"tmp-cases-{tag}-reject-{f.stem}"
+            tdir.mkdir(parents=True, exist_ok=True)
+            env = dict(check_env, TMPDIR=str(tdir))
+            cmd = list(check_cmd)
+            if not (native and native_only):
+                cmd.insert(1, f"-Djava.io.tmpdir={tdir}")
+            expect = f.read_text().splitlines()[0].split("# expect: ", 1)[1]
+            r = subprocess.run(cmd + [str(f)], capture_output=True, text=True, cwd=ROOT, env=env)
+            if r.returncode == 0 or expect not in (r.stdout + r.stderr):
+                return [("reject/" + f.name, "expected a refusal containing %r, got exit %d: %s" % (
+                    expect, r.returncode, (r.stdout + r.stderr)[:300]))]
+            return []
+        return run_one
+
+    tasks = [run_records]
+    for f in sorted(REJECT.glob("*.dawn")):
+        tasks.append(make_reject(f))
+    return tasks
+
+
+def run_cases(native=None, native_only=False, jobs=1, work=None):
     """The transcript cases and the refusals; on the JVM, and again natively
     when a native driver is given (or natively only under --dawnc). Returns the
-    problem list."""
-    problems = []
-    if native:
-        exe = [native, "run", "-O0", "--std", str(ROOT / "std")] if native_only else [native, "run"]
-    else:
-        exe = [str(ROOT / "bin" / "dawn"), "run"]
-    r = subprocess.run(exe + [str(CASES / "records.dawn")], capture_output=True, text=True, cwd=ROOT)
-    want = (CASES / "records.expected").read_text()
-    if r.returncode != 0:
-        problems.append(("cases/records.dawn", "did not run: " + (r.stderr or r.stdout)[-600:]))
-    elif r.stdout != want:
-        got, exp = r.stdout.splitlines(), want.splitlines()
-        first = next((i for i, (a, b) in enumerate(zip(got, exp)) if a != b), min(len(got), len(exp)))
-        problems.append(("cases/records.dawn", "transcript differs at line %d: got %r, want %r" % (
-            first + 1, got[first] if first < len(got) else None, exp[first] if first < len(exp) else None)))
-    check_cmd = [native, "check", "--std", str(ROOT / "std")] if (native and native_only) else [str(ROOT / "bin" / "dawn"), "check"]
-    for f in sorted(REJECT.glob("*.dawn")):
-        expect = f.read_text().splitlines()[0].split("# expect: ", 1)[1]
-        r = subprocess.run(check_cmd + [str(f)], capture_output=True, text=True, cwd=ROOT)
-        if r.returncode == 0 or expect not in (r.stdout + r.stderr):
-            problems.append(("reject/" + f.name, "expected a refusal containing %r, got exit %d: %s" % (
-                expect, r.returncode, (r.stdout + r.stderr)[:300])))
-    return problems
+    problem list in deterministic order."""
+    tmp_ctx = None
+    if work is None:
+        tmp_ctx = tempfile.TemporaryDirectory(prefix="call-records-cases.")
+        work = Path(tmp_ctx.name)
+    try:
+        tasks = _run_cases_tasks(work, native=native, native_only=native_only)
+        problems = []
+        if jobs <= 1 or len(tasks) <= 1:
+            for fn in tasks:
+                problems.extend(fn())
+        else:
+            with ThreadPoolExecutor(max_workers=min(jobs, len(tasks))) as pool:
+                for res in pool.map(lambda fn: fn(), tasks):
+                    problems.extend(res)
+        return problems
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
 
 
 def main():
@@ -426,7 +604,9 @@ def main():
     ap.add_argument("--dev", help="use this dev.dawn instead of the tree's (negative controls)")
     ap.add_argument("--kernel-edit", nargs=2, metavar=("OLD", "NEW"), help="replace one occurrence of OLD by NEW in the kernels' source (negative controls)")
     ap.add_argument("--dump", help="write the parsed table here as text")
+    ap.add_argument("--jobs", type=int, default=None, help="bounded parallel workers (default: min(cpus, 4))")
     args = ap.parse_args()
+    jobs = detect_jobs(args.jobs)
     dawnc = None
     explicit_mode = bool(args.native or args.native_build or args.baseline)
     if args.dawnc is not None and explicit_mode:
@@ -443,13 +623,15 @@ def main():
     work.mkdir(parents=True, exist_ok=True)
     if args.native_build:
         args.native = build_native(work)
+    if not dawnc:
+        ensure_jvm_warm()
     if args.cases:
         if dawnc:
-            probs = run_cases(dawnc, native_only=True)
+            probs = run_cases(dawnc, native_only=True, jobs=jobs, work=work)
         else:
-            probs = run_cases(None)
+            probs = run_cases(None, jobs=jobs, work=work)
             if args.native:
-                probs += run_cases(args.native)
+                probs += run_cases(args.native, jobs=jobs, work=work)
         for k, m in probs:
             print("DIFF %s: %s" % (k, m))
         print("%d problems" % len(probs))
@@ -463,20 +645,55 @@ def main():
         if args.kernel_edit:
             programs = [(programs[0][0], sub_once(programs[0][1], args.kernel_edit[0], args.kernel_edit[1], "--kernel-edit"))] + programs[1:]
     dev = Path(args.dev).read_text(encoding="utf-8") if args.dev else None
-    got_out, native_problems = "", []
-    for label, main_src in programs:
-        proj = build_variant(work, "run-" + label, main_src, tree, dev_source=dev)
+    shared_pkgs = prepare_shared_pkgs(work, "run", tree, dev_source=dev)
+    built_projs = [
+        (label, build_variant(work, "run-" + label, main_src, tree, dev_source=dev, shared_pkgs=shared_pkgs))
+        for label, main_src in programs
+    ]
+    run_cases_inline = not (args.samples or args.no_cases)
+    case_tasks = []
+    if run_cases_inline:
         if dawnc:
-            out = run_project(proj, label + " (native)", native=dawnc, opt_zero=True)
+            case_tasks = _run_cases_tasks(work, dawnc, native_only=True)
         else:
-            out = run_project(proj, label)
-        got_out += out
+            case_tasks = _run_cases_tasks(work, None)
+            if args.native:
+                case_tasks += _run_cases_tasks(work, args.native)
+
+    def run_one_prog(item):
+        label, proj = item
+        tdir = work / ("tmp-run-" + label)
+        if dawnc:
+            out = run_project(proj, label + " (native)", native=dawnc, opt_zero=True, tmp_dir=tdir)
+        else:
+            out = run_project(proj, label, tmp_dir=tdir)
+        nprobs = []
         if args.native:
-            nat = parse(run_project(proj, label + " (native)", native=args.native))
+            nat = parse(run_project(proj, label + " (native)", native=args.native, tmp_dir=work / ("tmp-nat-" + label)))
             jvm = parse(out)
             for k, v in nat.items():
                 if jvm.get(k) != v:
-                    native_problems.append((k, "native and JVM record different tables"))
+                    nprobs.append((k, "native and JVM record different tables"))
+        return out, nprobs
+
+    got_out, native_problems, cases = "", [], []
+    if jobs <= 1 or (len(built_projs) + len(case_tasks)) <= 1:
+        for item in built_projs:
+            out, nprobs = run_one_prog(item)
+            got_out += out
+            native_problems.extend(nprobs)
+        for fn in case_tasks:
+            cases.extend(fn())
+    else:
+        with ThreadPoolExecutor(max_workers=min(jobs, len(built_projs) + len(case_tasks))) as pool:
+            prog_futs = [pool.submit(run_one_prog, item) for item in built_projs]
+            case_futs = [pool.submit(fn) for fn in case_tasks]
+            for fut in prog_futs:
+                out, nprobs = fut.result()
+                got_out += out
+                native_problems.extend(nprobs)
+            for fut in case_futs:
+                cases.extend(fut.result())
     got = parse(got_out)
     (work / "run.out").write_text(table_text(got))
     if args.dump:
@@ -528,12 +745,6 @@ def main():
     problems += native_problems
     if args.native:
         print("native run compared with the JVM run: %d kernels, %d disagree" % (len(got), len(native_problems)))
-    if args.samples or args.no_cases:
-        cases = []
-    elif dawnc:
-        cases = run_cases(dawnc, native_only=True)
-    else:
-        cases = run_cases(None) + (run_cases(args.native) if args.native else [])
     for k, m in cases:
         print("DIFF %s: %s" % (k, m))
     problems += cases

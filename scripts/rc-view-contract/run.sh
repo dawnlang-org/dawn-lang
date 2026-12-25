@@ -73,8 +73,83 @@ fail() {
   exit 1
 }
 
+default_jobs() {
+  python3 - <<'PY'
+import os
+try:
+    n = len(os.sched_getaffinity(0))
+except AttributeError:
+    n = os.cpu_count() or 1
+print(max(1, min(4, n)))
+PY
+}
+
+jobs="${DAWN_RC_VIEW_JOBS:-$(default_jobs)}"
+case "$jobs" in
+  ''|*[!0-9]*|0) fail "invalid DAWN_RC_VIEW_JOBS: $jobs (must be a positive integer)" ;;
+esac
+
+if [ "${BASH_VERSINFO[0]:-0}" -gt 4 ] || \
+    { [ "${BASH_VERSINFO[0]:-0}" -eq 4 ] && [ "${BASH_VERSINFO[1]:-0}" -ge 3 ]; }; then
+  has_wait_n=1
+else
+  has_wait_n=0
+fi
+
+pool_pids=()
+
+pool_wait_one() {
+  while [ "${#pool_pids[@]}" -ge "$jobs" ]; do
+    if [ "$has_wait_n" = 1 ]; then
+      wait -n 2>/dev/null || true
+    else
+      sleep 0.1
+    fi
+    local alive=() pid
+    for pid in "${pool_pids[@]}"; do
+      if kill -0 "$pid" 2>/dev/null; then
+        alive+=("$pid")
+      fi
+    done
+    pool_pids=("${alive[@]}")
+  done
+}
+
+pool_spawn() {
+  local dir=$1
+  shift
+  mkdir -p "$dir/tmp"
+  pool_wait_one
+  (
+    set +e
+    (
+      set -euo pipefail
+      export TMPDIR="$dir/tmp"
+      "$@"
+    ) > "$dir/out" 2> "$dir/err"
+    printf '%s\n' "$?" > "$dir/rc"
+  ) &
+  pool_pids+=("$!")
+}
+
+pool_drain() {
+  local pid
+  for pid in "${pool_pids[@]}"; do
+    wait "$pid" 2>/dev/null || true
+  done
+  pool_pids=()
+}
+
 observed="$work/observed.txt"
 : > "$observed"
+
+cc_asan_flags=(-std=c11 -g -O0 -fno-omit-frame-pointer -fwrapv -fexceptions
+  -fno-strict-aliasing -ffp-contract=off -fsanitize=address -pthread -w)
+
+# Precompile untouched dawn_rt.c once with ASan so clean + all 5 mutant legs
+# link it directly without rebuilding dawn_rt.c six separate times.
+"$cc_bin" "${cc_asan_flags[@]}" -I "$root/runtime/c" \
+  -c -o "$work/dawn_rt_asan.o" "$root/runtime/c/dawn_rt.c"
 
 # The three emitted symbols. Module `probe`, and std/pvec's `leaf_for`, whose
 # `_` is escaped to `_1` by the emitter's mangling.
@@ -82,11 +157,13 @@ SUM_SYM=dawn_probe__sum
 WRAP_SYM=dawn_probe__read_1wrap
 LEAF_SYM=dawn_std_2pvec__leaf_1for
 
-# judge <label> <compiler> <outdir>: one leg. Appends `red <label> <assertion>`
-# lines to $observed for the mutants, and fails the script on a red clean leg.
+# judge <label> <compiler> <outdir> <obs-file>: one leg. Appends
+# `red <label> <assertion>` lines to <obs-file> for the mutants, and fails on
+# a red clean leg.
 judge() {
-  local label="$1" compiler="$2" dir="$3"
+  local label="$1" compiler="$2" dir="$3" obs="$4"
   mkdir -p "$dir"
+  : > "$obs"
   local red_or_fail
   red_or_fail() {
     local assertion="$1" detail="$2"
@@ -96,7 +173,7 @@ judge() {
       fail "$assertion is red on the production compiler"
     fi
     echo "     $assertion  red"
-    printf 'red\t%s\t%s\n' "$label" "$assertion" >> "$observed"
+    printf 'red\t%s\t%s\n' "$label" "$assertion" >> "$obs"
   }
 
   if ! "$compiler" "$emitc_subcmd" "$here/probe.dawn" -o "$dir/probe.c" > "$dir/emit.out" 2>&1; then
@@ -105,9 +182,8 @@ judge() {
   fi
   echo "     emits  ok"
 
-  if ! "$cc_bin" -std=c11 -g -O0 -fno-omit-frame-pointer -fwrapv -fexceptions \
-      -fno-strict-aliasing -ffp-contract=off -fsanitize=address -pthread -w \
-      -I "$root/runtime/c" -o "$dir/probe" "$dir/probe.c" "$root/runtime/c/dawn_rt.c" -lm \
+  if ! "$cc_bin" "${cc_asan_flags[@]}" \
+      -I "$root/runtime/c" -o "$dir/probe" "$dir/probe.c" "$work/dawn_rt_asan.o" -lm \
       > "$dir/cc.out" 2>&1; then
     red_or_fail output "$(tail -5 "$dir/cc.out")"
   else
@@ -151,83 +227,98 @@ printf '%s\n' "${mutations[@]}" > "$work/mutants.ran.txt"
 diff -u "$work/mutants.txt" "$work/mutants.ran.txt" ||
   fail "matrix.txt names a different mutant roster than run.sh executes"
 
-# Every private compiler is built first, side by side: each is one copy of the
-# compiler's own sources with one anchor edited, and a build is the slow part.
 if [ -n "$dawnc" ]; then
+  compiler_cli="$dawnc"
   mkdir -p "$work/mutant-o0-cache"
   CC="$cc_bin" python3 -B "$root/scripts/cc-mutant-units.py" \
     --opt O0 --runtime "$root/runtime/c" \
     --compile-rt-obj "$work/dawn_rt_o0.o"
-  for m in "${mutations[@]}"; do
-    mdir="$work/$m/compiler"
-    mkdir -p "$mdir"
-    native_entry="$(python3 -B "$root/scripts/native-source-tree.py" "$mdir/src")"
-    printf '%s\n' "$native_entry" > "$mdir/entry.txt"
-    python3 "$here/mutate.py" "$m" "$mdir/src"
-  done
-  avail_cpus="$(python3 -c 'import os; print(len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))' 2>/dev/null || echo 4)"
-  workers=$avail_cpus
-  [ "$workers" -lt 1 ] && workers=1
-  [ "$workers" -gt 4 ] && workers=4
-  build_one_native() {
-    local m="$1" work_dir="$2" repo_root="$3" driver="$4" cc_prog="$5"
-    local mdir="$work_dir/$m/compiler"
+else
+  # Warm the selfhost JAR once and launch it directly with C1+SerialGC to avoid
+  # repeated launcher checksums and C2 contention across mutant builds.
+  "$root/bin/dawn" --version > /dev/null
+  java_bin="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn" --version 2>/dev/null || true)"
+  compiler_cli="$root/bin/dawn"
+  if [ -n "$java_bin" ] && [ -x "$java_bin" ] && [ -f "$root/build/dawn-selfhost.jar" ]; then
+    compiler_cli="$work/compiler-cli"
+    cat > "$compiler_cli" <<EOF
+#!/bin/sh
+export DAWN_STD="$root/std"
+export JDK_JAVA_OPTIONS="\${JDK_JAVA_OPTIONS:--XX:TieredStopAtLevel=1}"
+exec "$java_bin" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Djava.io.tmpdir="\${TMPDIR:-$work}" -jar "$root/build/dawn-selfhost.jar" "\$@"
+EOF
+    chmod +x "$compiler_cli"
+  else
+    java_bin="java"
+  fi
+fi
+
+run_mutant_task() {
+  local m="$1" mdir="$work/$1/compiler"
+  mkdir -p "$mdir" "$work/$m/task"
+  if [ -n "$dawnc" ]; then
     local entry
-    entry="$(cat "$mdir/entry.txt")"
+    entry="$(python3 -B "$root/scripts/native-source-tree.py" "$mdir/src")"
+    python3 "$here/mutate.py" "$m" "$mdir/src"
     mkdir -p "$mdir/c"
-    if ! "$driver" emitc "$entry" --split "$mdir/c" > "$mdir/build.out" 2>&1 ||
-        ! CC="$cc_prog" python3 -B "$repo_root/scripts/cc-mutant-units.py" \
-          --opt O0 --cache-dir "$work_dir/mutant-o0-cache" \
-          --rt-obj "$work_dir/dawn_rt_o0.o" --jobs 1 \
-          --runtime "$repo_root/runtime/c" -o "$mdir/dawn" "$mdir/c" \
+    if ! "$dawnc" emitc "$entry" --split "$mdir/c" > "$mdir/build.out" 2>&1 ||
+        ! CC="$cc_bin" python3 -B "$root/scripts/cc-mutant-units.py" \
+          --opt O0 --cache-dir "$work/mutant-o0-cache" \
+          --rt-obj "$work/dawn_rt_o0.o" --jobs 1 \
+          --runtime "$root/runtime/c" -o "$mdir/dawn" "$mdir/c" \
           >> "$mdir/build.out" 2>&1; then
       cat "$mdir/build.out" >&2
       echo "FAIL: $m did not compile" >&2
       return 1
     fi
     rm -rf "$mdir/c" "$mdir/src"
-  }
-  export -f build_one_native
-  printf '%s\n' "${mutations[@]}" | xargs -P "$workers" -I{} bash -c 'build_one_native "$1" "$2" "$3" "$4" "$5"' _ {} "$work" "$root" "$dawnc" "$cc_bin" ||
-    fail "a mutant compiler did not build"
-else
-  for m in "${mutations[@]}"; do
-    mdir="$work/$m/compiler"
-    mkdir -p "$mdir"
+  else
     cp -R "$root/selfhost" "$mdir/selfhost"
     cp -R "$root/compiler-plan" "$mdir/compiler-plan"
     ln -s "$root/packages" "$mdir/packages"
     python3 "$here/mutate.py" "$m" "$mdir"
-  done
-  build_one() {
-    local m="$1" mdir="$2/$1/compiler"
-    if ! "$3/bin/dawn" build "$mdir/selfhost" -o "$mdir/compiler.jar" > "$mdir/build.out" 2>&1; then
+    if ! "$compiler_cli" build "$mdir/selfhost" -o "$mdir/compiler.jar" > "$mdir/build.out" 2>&1; then
       cat "$mdir/build.out" >&2
       echo "FAIL: $m did not compile" >&2
       return 1
     fi
-  }
-  export -f build_one
-  printf '%s\n' "${mutations[@]}" | xargs -P 5 -I{} bash -c 'build_one "$1" "$2" "$3"' _ {} "$work" "$root" ||
-    fail "a mutant compiler did not build"
-  for m in "${mutations[@]}"; do
-    mdir="$work/$m/compiler"
-    printf '#!/bin/sh\nexec java -XX:-UsePerfData -Xss512m -Xmx2g -jar "%s" "$@"\n' "$mdir/compiler.jar" > "$mdir/dawn"
+    printf '#!/bin/sh\nexport DAWN_STD="%s"\nexec "%s" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Djava.io.tmpdir="${TMPDIR:-%s}" -jar "%s" "$@"\n' \
+      "$root/std" "$java_bin" "$work" "$mdir/compiler.jar" > "$mdir/dawn"
     chmod +x "$mdir/dawn"
-  done
-fi
+  fi
+  judge "$m" "$mdir/dawn" "$work/$m/out" "$work/$m/task/obs.txt"
+}
+
+run_clean_task() {
+  mkdir -p "$work/clean-task"
+  judge "" "$compiler_cli" "$work/clean" "$work/clean-task/obs.txt"
+}
+
+# Launch all 5 mutant build+judge tasks first (longest), then the clean judge
+# task inside the bounded worker pool; replay logs and merge observed red sets
+# in exact original declaration order.
+for m in "${mutations[@]}"; do
+  pool_spawn "$work/$m/task" run_mutant_task "$m"
+done
+pool_spawn "$work/clean-task" run_clean_task
+pool_drain
 
 echo "== clean =="
-if [ -n "$dawnc" ]; then
-  judge "" "$dawnc" "$work/clean"
-else
-  judge "" "$root/bin/dawn" "$work/clean"
+if [ -s "$work/clean-task/out" ]; then cat "$work/clean-task/out"; fi
+if [ -s "$work/clean-task/err" ]; then cat "$work/clean-task/err" >&2; fi
+if [ ! -f "$work/clean-task/rc" ] || [ "$(cat "$work/clean-task/rc")" != 0 ]; then
+  fail "clean leg failed"
 fi
 
 echo "== mutants =="
 for m in "${mutations[@]}"; do
   echo "  $m"
-  judge "$m" "$work/$m/compiler/dawn" "$work/$m/out"
+  if [ -s "$work/$m/task/out" ]; then cat "$work/$m/task/out"; fi
+  if [ -s "$work/$m/task/err" ]; then cat "$work/$m/task/err" >&2; fi
+  if [ ! -f "$work/$m/task/rc" ] || [ "$(cat "$work/$m/task/rc")" != 0 ]; then
+    fail "mutant $m failed"
+  fi
+  cat "$work/$m/task/obs.txt" >> "$observed"
   # a mutant that emitted C must have emitted different C
   if [ -f "$work/$m/out/probe.c" ] && cmp -s "$work/clean/probe.c" "$work/$m/out/probe.c"; then
     fail "$m changed no emitted C: the mutation never engaged"

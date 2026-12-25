@@ -13,6 +13,8 @@ Author layer: the library or a kernel is changed so that a function is no
 longer recorded, which is the new spelling of "delete the hand-written mark". Compiler layer: one insertion the compiler
 makes is removed or bent, in a copy-and-restore of the compiler's own source.
 """
+from concurrent.futures import ThreadPoolExecutor
+import os
 import re
 import shutil
 import subprocess
@@ -74,24 +76,57 @@ def run(args):
     return r.returncode, r.stdout + r.stderr
 
 
+def _available_cpus():
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:
+        return os.cpu_count() or 1
+
+
 def author():
     ok = True
     dev = (ROOT / "packages/tileir/src/dev.dawn").read_text()
+    total_jobs = max(1, min(4, _available_cpus()))
+    child_jobs = max(1, total_jobs // max(1, len(AUTHOR)))
+    tmp_files = []
+    specs = []
     for name, which, old, new, rx in AUTHOR:
         if which == "dev":
             if dev.count(old) != 1:
-                print("MUTANT %s: anchor %r not found" % (name, old))
-                ok = False
+                specs.append((name, None, f"anchor {old!r} not found", rx))
                 continue
             with tempfile.NamedTemporaryFile("w", suffix=".dawn", delete=False) as f:
                 f.write(dev.replace(old, new, 1))
-            args = ["--only", SUBSET, "--no-cases", "--dev", f.name]
+                tmp_files.append(f.name)
+            args = ["--only", SUBSET, "--no-cases", "--jobs", str(child_jobs), "--dev", f.name]
         else:
-            args = ["--only", SUBSET, "--no-cases", "--kernel-edit", old, new]
+            args = ["--only", SUBSET, "--no-cases", "--jobs", str(child_jobs), "--kernel-edit", old, new]
+        specs.append((name, args, None, rx))
+
+    def run_one(spec):
+        name, args, err, rx = spec
+        if err is not None:
+            return name, False, f"MUTANT {name}: {err}"
         code, out = run(args)
-        red = code != 0 and re.search(rx, out)
-        print("MUTANT %s: %s" % (name, "red for the right reason" if red else "NOT RED (exit %d)\n%s" % (code, out[-1500:])))
-        ok = ok and bool(red)
+        red = bool(code != 0 and re.search(rx, out))
+        msg = "MUTANT %s: %s" % (name, "red for the right reason" if red else "NOT RED (exit %d)\n%s" % (code, out[-1500:]))
+        return name, red, msg
+
+    try:
+        if total_jobs > 1 and len(specs) > 1:
+            with ThreadPoolExecutor(max_workers=min(total_jobs, len(specs))) as pool:
+                results = list(pool.map(run_one, specs))
+        else:
+            results = [run_one(s) for s in specs]
+        for _name, red, msg in results:
+            print(msg, flush=True)
+            ok = ok and red
+    finally:
+        for path in tmp_files:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
     return ok
 
 
