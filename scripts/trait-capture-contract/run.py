@@ -234,13 +234,20 @@ def std_embedded_matches():
     return True
 
 
-def embedded_env():
-    return {k: v for k, v in os.environ.items() if k != "DAWN_STD"}
+def embedded_env(extra=None):
+    env = {k: v for k, v in os.environ.items() if k != "DAWN_STD"}
+    if extra:
+        env.update(extra)
+    return env
 
 
-def compiler_jvm_args(java):
-    return [java, "-XX:-UsePerfData", "-Xss512m", "-Xmx2g", "-XX:+UseSerialGC",
-            "-XX:TieredStopAtLevel=1", "-jar"]
+def compiler_jvm_args(java, tmpdir=None):
+    args = [java, "-XX:-UsePerfData", "-Xss512m", "-Xmx2g", "-XX:+UseSerialGC",
+            "-XX:TieredStopAtLevel=1"]
+    if tmpdir is not None:
+        args.append(f"-Djava.io.tmpdir={tmpdir}")
+    args.append("-jar")
+    return args
 
 
 def strip_java_deps(manifest):
@@ -658,12 +665,13 @@ def controls(out, names, jobs, dawnc=""):
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
     cc_jobs = max(1, min(8, cpus // max(1, jobs)))
     test_cache_dir = out / "test-cc-cache"
+    use_embedded = std_embedded_matches()
     if dawnc:
         cache_dir, rt_obj = prepare_native_mutant_cache(out)
         test_cache_dir.mkdir(parents=True, exist_ok=True)
+        java = None
         jvm = None
         host_jar = None
-        host_std_env = None
     else:
         cache_dir, rt_obj = None, None
         # Warm the shared launcher before workers build independent compiler trees.
@@ -672,12 +680,19 @@ def controls(out, names, jobs, dawnc=""):
         java = subprocess.check_output([ROOT / "bin/dawn"], cwd=ROOT, env=env, text=True).strip()
         jvm = compiler_jvm_args(java)
         host_jar = ROOT / "build/dawn-selfhost.jar"
-        host_std_env = {**os.environ, "DAWN_STD": str(ROOT / "std")}
+
+    def jvm_host_env(tmpdir, embedded_std):
+        extra = {"DAWN_SELFHOST_CP": "", "TMPDIR": str(tmpdir)}
+        if embedded_std:
+            return embedded_env(extra)
+        return {**os.environ, "DAWN_STD": str(ROOT / "std"), **extra}
 
     def control(name):
         started = time.monotonic()
         work = out / name
         work.mkdir()
+        task_tmp = work / "tmp"
+        task_tmp.mkdir()
         tree = work / "tree"
         for part in ["selfhost", "compiler-plan", "std"]:
             shutil.copytree(ROOT / part, tree / part,
@@ -690,45 +705,88 @@ def controls(out, names, jobs, dawnc=""):
         # Compiler faults use the ordinary embedded std path, which prunes
         # unrelated modules. A std source fault needs its edited directory.
         embedded = not any(path.startswith("std/") for path, _, _ in MUTATIONS[name])
-        if dawnc:
-            mutant_bin = work / "dawnc"
-            _, build_time = build_native_mutant(dawnc, tree, mutant_bin, cache_dir, rt_obj, cc_jobs, work / "build.log")
-            mutant_cmd = [mutant_bin]
+        is_whitebox = name not in CASE_OWNERS
+        overlap_whitebox = is_whitebox and not dawnc and cpus >= max(2, jobs * 2)
+        if is_whitebox:
+            module = MODULES.get(name, "ir/lower" if name in LOWER_OWNERS else "check/trait_capture_test")
+            owning_tests = _owning_test_names(name)
+            companion_file = write_owning_tests_companion(tree, module, owning_tests, name)
+
+        def run_build_and_version():
+            if dawnc:
+                m_bin = work / "dawnc"
+                _, b_time = build_native_mutant(dawnc, tree, m_bin, cache_dir, rt_obj, cc_jobs, work / "build.log")
+                m_cmd = [m_bin]
+                c_env = _native_clean_env({"TMPDIR": str(task_tmp)})
+                if embedded:
+                    c_env.pop("DAWN_STD", None)
+            else:
+                jar = work / "compiler.jar"
+                task_jvm = compiler_jvm_args(java, tmpdir=task_tmp)
+                # Keep build single-JVM (C1 + SerialGC) by skipping Maven re-exec
+                # and vendoring ASM + Coursier directly from the warmed host jar.
+                _, b_time = run(
+                    [*task_jvm, host_jar, "build", "--vendor", "org/objectweb/asm",
+                     "--vendor", "coursierapi", tree / "selfhost", "-o", jar],
+                    work / "build.log",
+                    env=jvm_host_env(task_tmp, use_embedded),
+                )
+                m_bin = None
+                m_cmd = [*task_jvm, jar]
+                c_env = jvm_host_env(task_tmp, embedded)
+            run([*m_cmd, "--version"], work / "version.log", env=c_env)
+            if name == "ignore-subwitness-support":
+                # This declaration has no other refusal. Removing the support
+                # check must actually admit it, independently of diagnostic text.
+                run([*m_cmd, "check", "--std", tree / "std", PROBE], work / "subwitness.log", env=c_env)
+            return m_bin, m_cmd, c_env, b_time
+
+        def run_whitebox_test():
+            # The test program imports the mutated implementation. Keep its
+            # compilation independent of that implementation's fault; all CLI
+            # controls above and below still use the built mutant compiler.
+            test_tmp = work / "test-tmp"
+            test_tmp.mkdir()
+            if dawnc:
+                test_cmd = [dawnc, "test", "-O0", "--std", tree / "std", companion_file]
+                test_env = _native_clean_env({
+                    "DAWN_CC_CACHE_DIR": str(test_cache_dir),
+                    "DAWN_CC_JOBS": str(cc_jobs),
+                    "TMPDIR": str(test_tmp),
+                })
+                return run(test_cmd, work / "test.log", expected=None, env=test_env)
+            test_use_embedded = embedded and use_embedded
+            std_args = [] if test_use_embedded else ["--std", tree / "std"]
+            test_jvm = compiler_jvm_args(java, tmpdir=test_tmp)
+            test_cmd = [*test_jvm, host_jar, "test", *std_args, companion_file]
+            return run(
+                test_cmd, work / "test.log", expected=None,
+                env=jvm_host_env(test_tmp, test_use_embedded),
+            )
+
+        if overlap_whitebox:
+            # `dawn build` ignores `*.test.dawn` companion files, and the
+            # whitebox test compiles with the unmutated host jar, so overlapping
+            # them fills 4 vCPUs cleanly under `--jobs 2`.
+            with ThreadPoolExecutor(max_workers=2) as pair:
+                build_fut = pair.submit(run_build_and_version)
+                test_fut = pair.submit(run_whitebox_test)
+                mutant_bin, mutant_cmd, case_env, build_time = build_fut.result()
+                result, test_time = test_fut.result()
         else:
-            jar = work / "compiler.jar"
-            _, build_time = run([*jvm, host_jar, "build", tree / "selfhost", "-o", jar],
-                                work / "build.log", env=host_std_env)
-            mutant_cmd = [*jvm, jar]
-        run([*mutant_cmd, "--version"], work / "version.log")
-        if name == "ignore-subwitness-support":
-            # This declaration has no other refusal. Removing the support
-            # check must actually admit it, independently of diagnostic text.
-            run([*mutant_cmd, "check", "--std", tree / "std", PROBE], work / "subwitness.log")
+            mutant_bin, mutant_cmd, case_env, build_time = run_build_and_version()
+            if is_whitebox:
+                result, test_time = run_whitebox_test()
+
         if name in CASE_OWNERS:
             test_time = 0
             for case, expected, diagnostic in CASE_OWNERS[name]:
                 begin = time.monotonic()
                 observe(run, mutant_cmd, case, work / (case + ".log"),
                         expected=expected, diagnostic=diagnostic, std=tree / "std",
-                        embedded=embedded)
+                        embedded=embedded, env=case_env)
                 test_time += time.monotonic() - begin
         else:
-            module = MODULES.get(name, "ir/lower" if name in LOWER_OWNERS else "check/trait_capture_test")
-            owning_tests = _owning_test_names(name)
-            companion_file = write_owning_tests_companion(tree, module, owning_tests, name)
-            # The test program imports the mutated implementation. Keep its
-            # compilation independent of that implementation's fault; all CLI
-            # controls above and below still use the built mutant compiler.
-            if dawnc:
-                test_cmd = [dawnc, "test", "-O0", "--std", tree / "std", companion_file]
-                test_env = _native_clean_env({
-                    "DAWN_CC_CACHE_DIR": str(test_cache_dir),
-                    "DAWN_CC_JOBS": str(cc_jobs),
-                })
-                result, test_time = run(test_cmd, work / "test.log", expected=None, env=test_env)
-            else:
-                test_cmd = [ROOT / "bin/dawn", "test", "--std", tree / "std", companion_file]
-                result, test_time = run(test_cmd, work / "test.log", expected=None)
             expected_count = f"{len(owning_tests)} test(s)"
             if (result.returncode != 1 or expected_count not in result.stdout or
                     not _test_status_present(result.stdout, "FAIL", module, OWNERS[name])):
@@ -750,10 +808,10 @@ def controls(out, names, jobs, dawnc=""):
                     raise RuntimeError("the invariant mutation must fail both constant and parameterized witness tests")
         for case in EXTRA_CASES.get(name, []):
             observe(run, mutant_cmd, case, work / (case + ".log"), expected=0,
-                    std=tree / "std", embedded=embedded)
+                    std=tree / "std", embedded=embedded, env=case_env)
         for case, expected, diagnostic in EXTRA_ASSERTIONS.get(name, []):
             observe(run, mutant_cmd, case, work / (case + ".log"), expected=expected,
-                    diagnostic=diagnostic, std=tree / "std", embedded=embedded)
+                    diagnostic=diagnostic, std=tree / "std", embedded=embedded, env=case_env)
         shutil.rmtree(tree)
         if dawnc:
             mutant_bin.unlink(missing_ok=True)
@@ -776,36 +834,67 @@ def controls(out, names, jobs, dawnc=""):
     print("CAPTURE_TELEMETRY " + json.dumps(dict(phase="private_results", seconds=telemetry_seconds)), flush=True)
     # Check the unmutated implementation after proving that the oracles fail.
     common_start = time.monotonic()
-    completed_tests = []
+    completed_tests = [
+        TEST,
+        "selfhost/src/check/data_capture_test.dawn",
+        "selfhost/src/ir/lower.dawn",
+    ]
+    base_tmp_root = out / "baseline-tmp"
+    base_tmp_root.mkdir()
+    baseline_workers = max(jobs, min(cpus, 4)) if not dawnc else jobs
     if dawnc:
         entry = Path(subprocess.check_output([
             sys.executable, ROOT / "scripts/native-source-tree.py", out / "baseline-native-source"
         ], text=True).strip())
         src_root = entry.parent
-        baseline_env = _native_clean_env({
-            "DAWN_CC_CACHE_DIR": str(test_cache_dir),
-            "DAWN_CC_JOBS": str(max(1, min(8, cpus))),
-        })
-        run([dawnc, "test", "-O0", "--std", ROOT / "std", src_root / "check/trait_capture_test.dawn"],
-            out / "baseline.log", env=baseline_env)
-        completed_tests.append(TEST)
-        run([dawnc, "test", "-O0", "--std", ROOT / "std", src_root / "check/data_capture_test.dawn"],
-            out / "data-baseline.log", env=baseline_env)
-        completed_tests.append("selfhost/src/check/data_capture_test.dawn")
-        run([dawnc, "test", "-O0", "--std", ROOT / "std", src_root / "ir/lower.dawn"],
-            out / "lower-baseline.log", env=baseline_env)
-        completed_tests.append("selfhost/src/ir/lower.dawn")
-        result, _ = run([dawnc, "check", "--std", ROOT / "std", PROBE], out / "subwitness-baseline.log", expected=1)
+        baseline_specs = [
+            ("trait", [dawnc, "test", "-O0", "--std", ROOT / "std", src_root / "check/trait_capture_test.dawn"],
+             out / "baseline.log", 0),
+            ("data", [dawnc, "test", "-O0", "--std", ROOT / "std", src_root / "check/data_capture_test.dawn"],
+             out / "data-baseline.log", 0),
+            ("lower", [dawnc, "test", "-O0", "--std", ROOT / "std", src_root / "ir/lower.dawn"],
+             out / "lower-baseline.log", 0),
+            ("subwitness", [dawnc, "check", "--std", ROOT / "std", PROBE],
+             out / "subwitness-baseline.log", 1),
+        ]
+
+        def run_baseline_spec(spec):
+            tag, cmd, log_path, exp = spec
+            tdir = base_tmp_root / tag
+            tdir.mkdir()
+            benv = _native_clean_env({
+                "DAWN_CC_CACHE_DIR": str(test_cache_dir),
+                "DAWN_CC_JOBS": str(cc_jobs),
+                "TMPDIR": str(tdir),
+            })
+            return tag, run(cmd, log_path, expected=exp, env=benv)[0]
+
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            base_results = dict(pool.map(run_baseline_spec, baseline_specs))
+        result = base_results["subwitness"]
         baseline_cmd = [dawnc]
     else:
-        run([ROOT / "bin/dawn", "test", ROOT / TEST], out / "baseline.log")
-        completed_tests.append(TEST)
-        run([ROOT / "bin/dawn", "test", ROOT / "selfhost/src/check/data_capture_test.dawn"], out / "data-baseline.log")
-        completed_tests.append("selfhost/src/check/data_capture_test.dawn")
-        run([ROOT / "bin/dawn", "test", ROOT / "selfhost/src/ir/lower.dawn"], out / "lower-baseline.log")
-        completed_tests.append("selfhost/src/ir/lower.dawn")
-        result, _ = run([ROOT / "bin/dawn", "check", PROBE], out / "subwitness-baseline.log", expected=1)
-        baseline_cmd = [*jvm, ROOT / "build/dawn-selfhost.jar"]
+        std_args = [] if use_embedded else ["--std", ROOT / "std"]
+        baseline_specs = [
+            ("trait", ["test", *std_args, ROOT / TEST], out / "baseline.log", 0),
+            ("data", ["test", *std_args, ROOT / "selfhost/src/check/data_capture_test.dawn"],
+             out / "data-baseline.log", 0),
+            ("lower", ["test", *std_args, ROOT / "selfhost/src/ir/lower.dawn"],
+             out / "lower-baseline.log", 0),
+            ("subwitness", ["check", *std_args, PROBE], out / "subwitness-baseline.log", 1),
+        ]
+
+        def run_baseline_spec(spec):
+            tag, tail, log_path, exp = spec
+            tdir = base_tmp_root / tag
+            tdir.mkdir()
+            cmd = [*compiler_jvm_args(java, tmpdir=tdir), host_jar, *tail]
+            return tag, run(cmd, log_path, expected=exp, env=jvm_host_env(tdir, use_embedded))[0]
+
+        with ThreadPoolExecutor(max_workers=baseline_workers) as pool:
+            base_results = dict(pool.map(run_baseline_spec, baseline_specs))
+        result = base_results["subwitness"]
+        baseline_cmd = [*jvm, host_jar]
     if result.stdout.count("error:") != 1 or "impl subwitness support is not covered" not in result.stdout:
         raise RuntimeError("the subwitness probe must isolate exactly one contract refusal")
     print("CAPTURE_BASELINE " + json.dumps(dict(phase="common", seconds=time.monotonic() - common_start)), flush=True)
@@ -818,10 +907,7 @@ def controls(out, names, jobs, dawnc=""):
         cases.update(case for case, _, _ in EXTRA_ASSERTIONS.get(name, []))
     original = out / "case-baseline"
     original.mkdir()
-    completed_cases = []
-    for case in sorted(cases):
-        observe(run, baseline_cmd, case, original / (case + ".log"))
-        completed_cases.append(case)
+    completed_cases = sorted(cases)
     embedded_cases = set()
     for name in names:
         cases.update(BASELINE_CASES.get(name, []))
@@ -830,11 +916,29 @@ def controls(out, names, jobs, dawnc=""):
             embedded_cases.update(case for case, _, _ in CASE_OWNERS.get(name, []))
             embedded_cases.update(EXTRA_CASES.get(name, []))
             embedded_cases.update(case for case, _, _ in EXTRA_ASSERTIONS.get(name, []))
-    completed_embedded = []
-    for case in sorted(embedded_cases):
-        observe(run, baseline_cmd, case,
-                original / (case + "-embedded.log"), embedded=True)
-        completed_embedded.append(case)
+    completed_embedded = sorted(embedded_cases)
+    baseline_case_work = (
+        [(case, False) for case in completed_cases]
+        + [(case, True) for case in completed_embedded]
+    )
+
+    def run_baseline_case(item):
+        case, is_embedded = item
+        suffix = "-embedded.log" if is_embedded else ".log"
+        tdir = original / (case + ("-embedded-tmp" if is_embedded else "-tmp"))
+        tdir.mkdir()
+        if dawnc:
+            benv = _native_clean_env({"TMPDIR": str(tdir)})
+            if is_embedded:
+                benv.pop("DAWN_STD", None)
+            cmd = baseline_cmd
+        else:
+            benv = jvm_host_env(tdir, is_embedded)
+            cmd = [*compiler_jvm_args(java, tmpdir=tdir), host_jar]
+        observe(run, cmd, case, original / (case + suffix), embedded=is_embedded, env=benv)
+
+    with ThreadPoolExecutor(max_workers=baseline_workers) as pool:
+        list(pool.map(run_baseline_case, baseline_case_work))
     print("PASS trait Capture contracts: unmutated tests green", flush=True)
     print("CAPTURE_BASELINE " + json.dumps(dict(phase="cases", seconds=time.monotonic() - cases_start)), flush=True)
     return dict(mutants=[{key: row[key] for key in
@@ -847,7 +951,12 @@ def calls(out, backend=None, jobs=1, names=None, dawnc=""):
     """Build this tree's native compiler before using its checker and runner."""
     compilers = []
     use_embedded = std_embedded_matches()
-    case_env = embedded_env() if use_embedded else None
+    native_cc_cache = out / "native-cc-cache"
+    case_extra = {"DAWN_SELFHOST_CP": ""}
+    if backend != "jvm":
+        native_cc_cache.mkdir(parents=True, exist_ok=True)
+        case_extra["DAWN_CC_CACHE_DIR"] = str(native_cc_cache)
+    case_env = embedded_env(case_extra) if use_embedded else {**os.environ, **case_extra}
     prelude_task = None
     if not dawnc and backend != "native":
         baseline_start = time.monotonic()
@@ -864,16 +973,27 @@ def calls(out, backend=None, jobs=1, names=None, dawnc=""):
         if dawnc:
             native = Path(dawnc)
         else:
+            cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+            cc_jobs = max(1, min(8, cpus))
             run([ROOT / "bin/dawn", "--version"], out / "native-host-version.log")
             java = subprocess.check_output([ROOT / "bin/dawn"], cwd=ROOT,
                 env={**os.environ, "DAWN_LAUNCHER_PRINT_JAVA": "1"}, text=True).strip()
-            host_std_env = {**os.environ, "DAWN_STD": str(ROOT / "std")}
+            emit_env = embedded_env({"DAWN_SELFHOST_CP": ""}) if use_embedded else {
+                **os.environ, "DAWN_STD": str(ROOT / "std"), "DAWN_SELFHOST_CP": ""
+            }
             units = out / "native-units"
             native = out / "dawnc"
             run([*compiler_jvm_args(java), ROOT / "build/dawn-selfhost.jar",
                  "__emitc", ROOT / "selfhost/src/nmain.dawn", "--split", units],
-                out / "native-emit.log", env=host_std_env)
-            run([ROOT / "scripts/cc-units.sh", "-o", native, units], out / "native-build.log")
+                out / "native-emit.log", env=emit_env)
+            # Compile the throwaway native oracle binary at -O1 via the shared
+            # unit compiler instead of -O2: much faster build on 4 vCPUs while
+            # keeping all small capture fixture runs fast and bit-identical.
+            run([
+                sys.executable, "-B", ROOT / "scripts/cc-mutant-units.py",
+                "--opt", "O1", "--jobs", str(cc_jobs),
+                "-o", native, units,
+            ], out / "native-build.log")
         std_args = [] if use_embedded else ["--std", ROOT / "std"]
         for action in ("check", "run"):
             cmd = [native, action]
