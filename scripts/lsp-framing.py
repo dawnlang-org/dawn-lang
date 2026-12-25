@@ -10,6 +10,7 @@ Usage: scripts/lsp-framing.py [--dawnc PATH | server command...]  (default: ./bi
        scripts/lsp-framing.py --self-test [--dawnc PATH]
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import array
 import fcntl
@@ -558,13 +559,42 @@ def expect_open_fatal(cmd, payload, request_id, flood_body=False):
             writer.join(timeout=1)
 
 
-def run_check(results, label, action):
-    print("CHECK " + label, flush=True)
+def detect_jobs():
+    raw = os.environ.get("LSP_FRAMING_JOBS", "")
+    if raw:
+        if not raw.isdigit() or int(raw) < 1:
+            raise ValueError("LSP_FRAMING_JOBS must be a positive integer: %r" % raw)
+        return int(raw)
+    if hasattr(os, "sched_getaffinity"):
+        cpus = len(os.sched_getaffinity(0))
+    else:
+        cpus = os.cpu_count() or 1
+    return max(1, min(cpus, 8))
+
+
+def exec_check(label, action):
     try:
         detail = action()
-        results.append((label, True, detail or "ok"))
+        return (label, True, detail or "ok")
     except (AssertionError, BrokenPipeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
-        results.append((label, False, str(error)))
+        return (label, False, str(error))
+
+
+def run_check(results, label, action):
+    print("CHECK " + label, flush=True)
+    results.append(exec_check(label, action))
+
+
+def run_checks_parallel(results, specs, jobs):
+    if jobs <= 1 or len(specs) <= 1:
+        for label, action in specs:
+            run_check(results, label, action)
+        return
+    with ThreadPoolExecutor(max_workers=min(jobs, len(specs))) as pool:
+        futures = [pool.submit(exec_check, label, action) for label, action in specs]
+        for (label, _), future in zip(specs, futures):
+            print("CHECK " + label, flush=True)
+            results.append(future.result())
 
 
 def expect_parsed_frames(data, expected):
@@ -838,6 +868,7 @@ def parse_args(argv):
 def main():
     try:
         self_test_only, cmd, is_native = parse_args(sys.argv[1:])
+        jobs = detect_jobs()
     except ValueError as exc:
         print("lsp-framing: %s" % exc, file=sys.stderr)
         return 2
@@ -854,27 +885,28 @@ def main():
 
     label = os.environ.get("LSP_FRAMING_LABEL", os.path.basename(cmd[0]))
     results = []
+    checks = []
 
-    run_check(results, "clean EOF", lambda: expect_frames(cmd, b"", []))
+    checks.append(("clean EOF", lambda: expect_frames(cmd, b"", [])))
 
     exact_id = 701
     exact_body = initialize(exact_id)
-    run_check(results, "8192-byte completed header", lambda:
-              expect_initialize(cmd, padded_header(HEADER_MAX_BYTES, exact_body), exact_id))
-    run_check(results, "8193-byte completed header", lambda:
-              expect_fixed_fatal(cmd, padded_header(HEADER_MAX_BYTES + 1, exact_body)))
+    checks.append(("8192-byte completed header", lambda:
+              expect_initialize(cmd, padded_header(HEADER_MAX_BYTES, exact_body), exact_id)))
+    checks.append(("8193-byte completed header", lambda:
+              expect_fixed_fatal(cmd, padded_header(HEADER_MAX_BYTES + 1, exact_body))))
 
     zero_id = 702
-    run_check(results, "zero length is recoverable JSON", lambda:
-              expect_recovery(cmd, b"", zero_id))
+    checks.append(("zero length is recoverable JSON", lambda:
+              expect_recovery(cmd, b"", zero_id)))
 
     leading_zero_initialize = initialize(42)
-    run_check(results, "leading-zero length", lambda: expect_initialize(
+    checks.append(("leading-zero length", lambda: expect_initialize(
         cmd,
         frame(leading_zero_initialize, value="%05d" % len(leading_zero_initialize),
               name=b"cOnTeNt-LeNgTh"),
         42,
-    ))
+    )))
 
     bad_values = [
         "", "+1", "-0", "1.0", "1e2", "1_0", "４",
@@ -882,47 +914,51 @@ def main():
     ]
     for bad_value in bad_values:
         payload = frame(exact_body, value=bad_value) + frame(initialize(9999))
-        run_check(results, "invalid length %r" % bad_value,
-                  lambda payload=payload: expect_fixed_fatal(cmd, payload))
+        checks.append(("invalid length %r" % bad_value,
+                  lambda payload=payload: expect_fixed_fatal(cmd, payload)))
 
     same_header = (
         b"Content-Length: %d\r\nCONTENT-LENGTH:\t%05d \t\r\n\r\n"
         % (len(exact_body), len(exact_body))
     )
-    run_check(results, "duplicate equal lengths", lambda:
-              expect_initialize(cmd, same_header + exact_body, exact_id))
+    checks.append(("duplicate equal lengths", lambda:
+              expect_initialize(cmd, same_header + exact_body, exact_id)))
 
     conflict_header = (
         b"Content-Length: 1\r\ncontent-length: %d\r\n\r\n" % len(exact_body)
     )
-    run_check(results, "duplicate conflicting lengths", lambda:
-              expect_fixed_fatal(cmd, conflict_header + exact_body + frame(initialize(9999))))
+    checks.append(("duplicate conflicting lengths", lambda:
+              expect_fixed_fatal(cmd, conflict_header + exact_body + frame(initialize(9999)))))
 
     invalid_duplicate = (
         b"Content-Length: %d\r\ncontent-length: +%d\r\n\r\n"
         % (len(exact_body), len(exact_body))
     )
-    run_check(results, "duplicate with one invalid length", lambda:
-              expect_fixed_fatal(cmd, invalid_duplicate + exact_body + frame(initialize(9999))))
+    checks.append(("duplicate with one invalid length", lambda:
+              expect_fixed_fatal(cmd, invalid_duplicate + exact_body + frame(initialize(9999)))))
 
-    run_check(results, "missing Content-Length", lambda:
-              expect_fixed_fatal(cmd, b"X-Test: value\r\n\r\n" + frame(initialize(9999))))
+    checks.append(("missing Content-Length", lambda:
+              expect_fixed_fatal(cmd, b"X-Test: value\r\n\r\n" + frame(initialize(9999)))))
     for malformed_line in [b"NoColon", b": value", b"Bad Name: value", b"Bad(Name): value"]:
         malformed_header = (
             malformed_line + b"\r\nContent-Length: %d\r\n\r\n" % len(exact_body)
         )
         payload = malformed_header + exact_body + frame(initialize(9999))
-        run_check(results, "malformed header line %r" % malformed_line,
-                  lambda payload=payload: expect_fixed_fatal(cmd, payload))
-    run_check(results, "partial header", lambda:
-              expect_fixed_fatal(cmd, b"Content-Len"))
-    run_check(results, "partial body", lambda:
-              expect_fixed_fatal(cmd, b"Content-Length: 2\r\n\r\n{"))
-    run_check(results, "malformed JSON continues", lambda:
-              expect_recovery(cmd, b"{", 703))
-    run_check(results, "invalid UTF-8 continues", lambda:
-              expect_recovery(cmd, b'"\x80"', 706))
+        checks.append(("malformed header line %r" % malformed_line,
+                  lambda payload=payload: expect_fixed_fatal(cmd, payload)))
+    checks.append(("partial header", lambda:
+              expect_fixed_fatal(cmd, b"Content-Len")))
+    checks.append(("partial body", lambda:
+              expect_fixed_fatal(cmd, b"Content-Length: 2\r\n\r\n{")))
+    checks.append(("malformed JSON continues", lambda:
+              expect_recovery(cmd, b"{", 703)))
+    checks.append(("invalid UTF-8 continues", lambda:
+              expect_recovery(cmd, b'"\x80"', 706)))
 
+    run_checks_parallel(results, checks, jobs)
+
+    # Keep the two open-stream RSS-sampling checks isolated from worker-thread
+    # contention so fatal RSS spikes remain deterministically observable.
     run_check(results, "incomplete header stops at 8192", lambda:
               expect_open_fatal(cmd, b"x" * HEADER_MAX_BYTES, 704))
     run_check(results, "oversized body rejects before allocation", lambda:

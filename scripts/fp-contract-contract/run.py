@@ -9,6 +9,7 @@ captured arguments must fail the same assembly check. Native/JVM execution
 and an explicit libc fma provide an independent numerical witness.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import ctypes.util
 import json
@@ -99,15 +100,26 @@ def capture(command, work, clang):
         [sys.executable, str(Path(__file__).resolve()), "--cc"]) + ' "$@"\n')
     adapter.chmod(0o755)
     env = dict(os.environ, CC=str(adapter), DAWN_WASM_CC=str(adapter),
-               FP_CONTRACT_WORK=str(work), FP_CONTRACT_CLANG=clang, CC_JOBS="1")
+               FP_CONTRACT_WORK=str(work), FP_CONTRACT_CLANG=clang, CC_JOBS="1",
+               DAWN_NO_CC_CACHE="1")
     output = run(command, env=env)
     calls = [json.loads(line) for line in (work / "argv.jsonl").read_text().splitlines()]
     assert calls, "no compiler invocation captured"
     for argv in calls:
         assert argv.count(FLAG) == 1, f"compile/link missing its rounding flag: {argv}"
     assert (work / "arithmetic.s").is_file(), "no emitted C was assembled"
-    print(output, end="")
-    return calls
+    return calls, output
+
+
+def detect_jobs():
+    raw = os.environ.get("DAWN_NATIVE_CLI_DIFF_JOBS", "")
+    if raw and raw.isdigit() and int(raw) >= 1:
+        return int(raw)
+    if hasattr(os, "sched_getaffinity"):
+        cpus = len(os.sched_getaffinity(0))
+    else:
+        cpus = os.cpu_count() or 1
+    return max(1, min(cpus, 5))
 
 
 def main():
@@ -127,22 +139,45 @@ def main():
                 env=dict(os.environ, CC=clang))
             driver = str(work / "dawnc")
         driver = str(Path(shutil.which(driver) or driver).resolve())
-        for target in ["native", "wasm"]:
+
+        def check_target(target):
             options = [] if target == "native" else ["--target", "wasm"]
-            calls = capture([driver, "build", *options, HERE / "arithmetic.dawn",
-                             "-o", work / "unused"], work / target, clang)
+            calls, output = capture([driver, "build", *options, HERE / "arithmetic.dawn",
+                                     "-o", work / f"unused-{target}"], work / target, clang)
             assert len(calls) == (1 if target == "native" else 3), calls
-            print(f"PASS driver: {target} compile arguments")
-        units = work / "units"
-        units.mkdir()
-        run([driver, "emitc", HERE / "arithmetic.dawn", "-o", units / "main.c"])
-        capture([ROOT / "scripts/cc-units.sh", "-o", work / "unused", units],
-                work / "split", clang)
-        print("PASS cc-units: emitted C compile arguments")
-        for command in [[ROOT / "bin/dawn", "run"], [driver, "run"]]:
+            return output + f"PASS driver: {target} compile arguments\n"
+
+        def check_split():
+            units = work / "units"
+            units.mkdir()
+            run([driver, "emitc", HERE / "arithmetic.dawn", "-o", units / "main.c"])
+            _, output = capture([ROOT / "scripts/cc-units.sh", "-o", work / "unused-split", units],
+                                work / "split", clang)
+            return output + "PASS cc-units: emitted C compile arguments\n"
+
+        def check_run(command):
             actual = run([*command, HERE / "arithmetic.dawn", "--", *INPUTS],
                          env=dict(os.environ, CC=clang))
             assert actual == EXPECTED, actual
+            return ""
+
+        tasks = [
+            lambda: check_target("native"),
+            lambda: check_target("wasm"),
+            check_split,
+            lambda: check_run([ROOT / "bin/dawn", "run"]),
+            lambda: check_run([driver, "run"]),
+        ]
+        jobs = min(detect_jobs(), len(tasks))
+        if jobs <= 1:
+            outputs = [task() for task in tasks]
+        else:
+            with ThreadPoolExecutor(max_workers=jobs) as pool:
+                futures = [pool.submit(task) for task in tasks]
+                outputs = [future.result() for future in futures]
+        for out in outputs:
+            if out:
+                print(out, end="")
         # b*c = 1 - 2^-54 before rounding. Separate operations give +0;
         # fma(-b,c,1) gives +2^-54, fma(b,c,-1) gives -2^-54 exactly.
         libm = ctypes.CDLL(ctypes.util.find_library("m") or None)

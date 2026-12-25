@@ -28,7 +28,7 @@ def detect_jobs():
         cpus = len(os.sched_getaffinity(0))
     else:
         cpus = os.cpu_count() or 1
-    return max(1, min(cpus, 4))
+    return max(1, min(cpus, 8))
 
 
 def command_help(help_text, command):

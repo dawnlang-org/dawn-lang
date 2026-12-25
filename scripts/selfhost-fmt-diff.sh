@@ -47,7 +47,7 @@ detect_jobs() {
   elif command -v nproc >/dev/null 2>&1; then
     n="$(nproc 2>/dev/null || echo 4)"
   fi
-  [ "$n" -gt 4 ] && n=4
+  [ "$n" -gt 8 ] && n=8
   [ "$n" -lt 1 ] && n=1
   printf '%s\n' "$n"
 }
@@ -94,8 +94,11 @@ previous_only=$(comm -13 "$CURRENT" "$PREVIOUS" | wc -l | tr -d ' ')
 
 SHARDS=1
 if [ "$JOBS" -ge 4 ]; then
-  SHARDS=2
-  mkdir -p "$OUT/k/s0" "$OUT/k/s1" "$OUT/d/s0" "$OUT/d/s1"
+  SHARDS=$((JOBS / 2))
+  [ "$SHARDS" -gt 4 ] && SHARDS=4
+  for ((s = 0; s < SHARDS; s++)); do
+    mkdir -p "$OUT/k/s$s" "$OUT/d/s$s"
+  done
 fi
 
 # Copy and mangle every shared file in one Python pass instead of spawning
@@ -147,24 +150,30 @@ PY
 k_status=0
 d_status=0
 if [ "$SHARDS" -gt 1 ]; then
-  for s in 0 1; do
+  k_pids=()
+  d_pids=()
+  for ((s = 0; s < SHARDS; s++)); do
     (
       rc=0
       "$DAWN" fmt "$OUT/k/s$s" > "$OUT/k-s$s.log" 2>&1 || rc=$?
       printf '%s\n' "$rc" > "$OUT/k-s$s.status"
     ) &
-    eval "k_pid_$s=$!"
+    k_pids+=("$!")
     (
       rc=0
       "${SELF_RUN[@]}" fmt "$OUT/d/s$s" > "$OUT/d-s$s.log" 2>&1 || rc=$?
       printf '%s\n' "$rc" > "$OUT/d-s$s.status"
     ) &
-    eval "d_pid_$s=$!"
+    d_pids+=("$!")
   done
-  wait "$k_pid_0" "$k_pid_1" "$d_pid_0" "$d_pid_1" || true
-  cat "$OUT/k-s0.log" "$OUT/k-s1.log" > "$OUT/k.log"
-  cat "$OUT/d-s0.log" "$OUT/d-s1.log" > "$OUT/d.log"
-  for s in 0 1; do
+  for pid in "${k_pids[@]}" "${d_pids[@]}"; do
+    wait "$pid" || true
+  done
+  : > "$OUT/k.log"
+  : > "$OUT/d.log"
+  for ((s = 0; s < SHARDS; s++)); do
+    cat "$OUT/k-s$s.log" >> "$OUT/k.log"
+    cat "$OUT/d-s$s.log" >> "$OUT/d.log"
     ks="$(cat "$OUT/k-s$s.status")"
     ds="$(cat "$OUT/d-s$s.status")"
     if [ "$ks" -ne "$ds" ]; then
@@ -229,8 +238,8 @@ fi
 . scripts/emitchange.sh
 emitchange_load
 logs_differ=0
-sed -e "s|$OUT/k/s[01]/|<corpus>/|g" -e "s|$OUT/k/|<corpus>/|g" "$OUT/k.log" | grep -v '^formatted <corpus>/' > "$OUT/k.log.norm" || true
-sed -e "s|$OUT/d/s[01]/|<corpus>/|g" -e "s|$OUT/d/|<corpus>/|g" "$OUT/d.log" | grep -v '^formatted <corpus>/' > "$OUT/d.log.norm" || true
+sed -e "s|$OUT/k/s[0-9][0-9]*/|<corpus>/|g" -e "s|$OUT/k/|<corpus>/|g" "$OUT/k.log" | grep -v '^formatted <corpus>/' > "$OUT/k.log.norm" || true
+sed -e "s|$OUT/d/s[0-9][0-9]*/|<corpus>/|g" -e "s|$OUT/d/|<corpus>/|g" "$OUT/d.log" | grep -v '^formatted <corpus>/' > "$OUT/d.log.norm" || true
 if ! diff "$OUT/k.log.norm" "$OUT/d.log.norm" > "$OUT/log-diff.txt"; then
   logs_differ=1
   emit_gate "fmt" 1 "diagnostics" || {
