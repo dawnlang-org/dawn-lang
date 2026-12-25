@@ -42,6 +42,8 @@ prints how many there are on every run.
 
 | [json-product-codec-design.md](json-product-codec-design.md) | current | `packages/json` 3.1.0 `json/codec` 基于 `derive Product` 与静态 Supertrait（`ToJson`/`FromJson`/`JsonCodec`）的零宏类型安全 JSON 记录编解码、嵌套严格模式与路径诊断设计。 |
 
+| [simd-tier1a-bytes-design.md](simd-tier1a-bytes-design.md) | current | CPU 向量化 Tier-1a：5 个双端 `RtBytes` 字节块原语与 `std/bytes` 公开包装（`index_of_byte`/`index_of`/`is_ascii`/`xor_repeating`/`crc32_ieee`），运行期守卫 AVX2/PCLMULQDQ、JVM `CRC32` 4 字节初态恒等式与 Roofline 实测。 |
+
 ## 权威规范
 
 | 文档 | 生命周期 | 说明 |

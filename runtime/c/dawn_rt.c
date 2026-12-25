@@ -41,6 +41,11 @@
 #include <sys/wait.h>
 #include <unwind.h>
 #endif
+#if defined(__x86_64__) && !defined(__wasi__) && !defined(__wasm__) && \
+    (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define DAWN_HAVE_X86_SIMD 1
+#endif
 
 #ifdef __wasi__
 /* ---- wasm32-wasi ------------------------------------------------------
@@ -5392,6 +5397,392 @@ dawn_bytes *dawn_bytes_slice(const dawn_bytes *b, int64_t from, int64_t to) {
   unsigned char *buf = (unsigned char *)dawn_alloc((size_t)(to - from) + 1);
   if (to > from) memcpy(buf, b->p + from, (size_t)(to - from));
   return dawn_bytes_of(buf, to - from);
+}
+
+/* ---- Tier-1a bulk byte primitives (docs/simd-tier1a-bytes-design.md) ----
+ *
+ * Portable ISO C11 by default; x86_64 AVX2 and PCLMULQDQ fast paths are
+ * compiled with explicit function target attributes and gated at runtime by
+ * __builtin_cpu_supports so default binaries stay portable across x86_64,
+ * aarch64 and wasm32-wasi. */
+#ifdef DAWN_HAVE_X86_SIMD
+static pthread_once_t dawn_simd_once = PTHREAD_ONCE_INIT;
+static int dawn_cpu_has_avx2 = 0;
+static int dawn_cpu_has_pclmul = 0;
+
+static void dawn_simd_init(void) {
+#if defined(__GNUC__) && !defined(__clang__)
+  __builtin_cpu_init();
+#endif
+  dawn_cpu_has_avx2 = __builtin_cpu_supports("avx2") ? 1 : 0;
+  dawn_cpu_has_pclmul =
+      (__builtin_cpu_supports("pclmul") && __builtin_cpu_supports("sse4.1")) ? 1 : 0;
+}
+
+static inline void dawn_simd_ensure(void) {
+  pthread_once(&dawn_simd_once, dawn_simd_init);
+}
+
+static __attribute__((target("avx2"))) bool
+dawn_is_ascii_avx2(const unsigned char *p, size_t n) {
+  __m256i acc = _mm256_setzero_si256();
+  while (n >= 128) {
+    __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)p);
+    __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(p + 32));
+    __m256i v2 = _mm256_loadu_si256((const __m256i *)(const void *)(p + 64));
+    __m256i v3 = _mm256_loadu_si256((const __m256i *)(const void *)(p + 96));
+    __m256i o = _mm256_or_si256(_mm256_or_si256(v0, v1), _mm256_or_si256(v2, v3));
+    if (_mm256_movemask_epi8(o) != 0) return false;
+    p += 128;
+    n -= 128;
+  }
+  while (n >= 32) {
+    __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)p);
+    acc = _mm256_or_si256(acc, v);
+    p += 32;
+    n -= 32;
+  }
+  if (_mm256_movemask_epi8(acc) != 0) return false;
+  while (n > 0) {
+    if (*p++ & 0x80U) return false;
+    n--;
+  }
+  return true;
+}
+
+static __attribute__((target("avx2"))) void
+dawn_xor_block32_avx2(unsigned char * restrict dst, const unsigned char * restrict src,
+                      const unsigned char key32[32], size_t n) {
+  __m256i kv = _mm256_loadu_si256((const __m256i *)(const void *)key32);
+  size_t i = 0;
+  for (; i + 128 <= n; i += 128) {
+    __m256i v0 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(const void *)(src + i)), kv);
+    __m256i v1 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(const void *)(src + i + 32)), kv);
+    __m256i v2 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(const void *)(src + i + 64)), kv);
+    __m256i v3 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(const void *)(src + i + 96)), kv);
+    _mm256_storeu_si256((__m256i *)(void *)(dst + i), v0);
+    _mm256_storeu_si256((__m256i *)(void *)(dst + i + 32), v1);
+    _mm256_storeu_si256((__m256i *)(void *)(dst + i + 64), v2);
+    _mm256_storeu_si256((__m256i *)(void *)(dst + i + 96), v3);
+  }
+  for (; i + 32 <= n; i += 32) {
+    __m256i v = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(const void *)(src + i)), kv);
+    _mm256_storeu_si256((__m256i *)(void *)(dst + i), v);
+  }
+  for (; i < n; i++) {
+    dst[i] = src[i] ^ key32[i & 31U];
+  }
+}
+
+static __attribute__((target("avx2"))) void
+dawn_xor_slice_avx2(unsigned char * restrict dst, const unsigned char * restrict src,
+                    const unsigned char * restrict key, size_t n) {
+  size_t i = 0;
+  for (; i + 32 <= n; i += 32) {
+    __m256i vs = _mm256_loadu_si256((const __m256i *)(const void *)(src + i));
+    __m256i vk = _mm256_loadu_si256((const __m256i *)(const void *)(key + i));
+    _mm256_storeu_si256((__m256i *)(void *)(dst + i), _mm256_xor_si256(vs, vk));
+  }
+  for (; i < n; i++) {
+    dst[i] = src[i] ^ key[i];
+  }
+}
+#endif
+
+static void dawn_xor_slice_swar(unsigned char * restrict dst, const unsigned char * restrict src,
+                                const unsigned char * restrict key, size_t n) {
+  size_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    uint64_t a, b;
+    memcpy(&a, src + i, 8);
+    memcpy(&b, key + i, 8);
+    uint64_t c = a ^ b;
+    memcpy(dst + i, &c, 8);
+  }
+  for (; i < n; i++) {
+    dst[i] = src[i] ^ key[i];
+  }
+}
+
+static uint32_t dawn_crc32_tables[8][256];
+#ifndef __wasi__
+static pthread_once_t dawn_crc32_once = PTHREAD_ONCE_INIT;
+#else
+static int dawn_crc32_ready = 0;
+#endif
+
+static void dawn_crc32_init_tables(void) {
+  for (uint32_t i = 0; i < 256; i++) {
+    uint32_t c = i;
+    for (int k = 0; k < 8; k++) {
+      c = (c >> 1) ^ (UINT32_C(0xEDB88320) & -(c & 1U));
+    }
+    dawn_crc32_tables[0][i] = c;
+  }
+  for (int t = 1; t < 8; t++) {
+    for (uint32_t i = 0; i < 256; i++) {
+      uint32_t c = dawn_crc32_tables[t - 1][i];
+      dawn_crc32_tables[t][i] = dawn_crc32_tables[0][c & 0xFFU] ^ (c >> 8);
+    }
+  }
+}
+
+static inline void dawn_crc32_ensure_tables(void) {
+#ifndef __wasi__
+  pthread_once(&dawn_crc32_once, dawn_crc32_init_tables);
+#else
+  if (!dawn_crc32_ready) {
+    dawn_crc32_init_tables();
+    dawn_crc32_ready = 1;
+  }
+#endif
+}
+
+static uint32_t dawn_crc32_sb8(uint32_t crc, const unsigned char *p, size_t n) {
+  dawn_crc32_ensure_tables();
+  crc = ~crc;
+  while (n >= 8) {
+    uint32_t lo = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                  ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    uint32_t hi = (uint32_t)p[4] | ((uint32_t)p[5] << 8) |
+                  ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 24);
+    lo ^= crc;
+    crc = dawn_crc32_tables[7][lo & 0xFFU] ^
+          dawn_crc32_tables[6][(lo >> 8) & 0xFFU] ^
+          dawn_crc32_tables[5][(lo >> 16) & 0xFFU] ^
+          dawn_crc32_tables[4][(lo >> 24) & 0xFFU] ^
+          dawn_crc32_tables[3][hi & 0xFFU] ^
+          dawn_crc32_tables[2][(hi >> 8) & 0xFFU] ^
+          dawn_crc32_tables[1][(hi >> 16) & 0xFFU] ^
+          dawn_crc32_tables[0][(hi >> 24) & 0xFFU];
+    p += 8;
+    n -= 8;
+  }
+  while (n > 0) {
+    crc = dawn_crc32_tables[0][(crc ^ *p++) & 0xFFU] ^ (crc >> 8);
+    n--;
+  }
+  return ~crc;
+}
+
+#ifdef DAWN_HAVE_X86_SIMD
+static __attribute__((target("pclmul,sse4.1"))) uint32_t
+dawn_crc32_pclmul(uint32_t crc, const unsigned char *p, size_t n) {
+  __m128i x0 = _mm_loadu_si128((const __m128i *)(const void *)p);
+  __m128i x1 = _mm_loadu_si128((const __m128i *)(const void *)(p + 16));
+  __m128i x2 = _mm_loadu_si128((const __m128i *)(const void *)(p + 32));
+  __m128i x3 = _mm_loadu_si128((const __m128i *)(const void *)(p + 48));
+  x0 = _mm_xor_si128(x0, _mm_cvtsi32_si128((int)(~crc)));
+  p += 64;
+  n -= 64;
+
+  const __m128i k12 = _mm_set_epi64x((long long)UINT64_C(0x1c6e41596),
+                                     (long long)UINT64_C(0x154442bd4));
+  while (n >= 64) {
+    __m128i t0 = _mm_clmulepi64_si128(x0, k12, 0x00);
+    __m128i t1 = _mm_clmulepi64_si128(x1, k12, 0x00);
+    __m128i t2 = _mm_clmulepi64_si128(x2, k12, 0x00);
+    __m128i t3 = _mm_clmulepi64_si128(x3, k12, 0x00);
+    x0 = _mm_xor_si128(_mm_clmulepi64_si128(x0, k12, 0x11),
+                       _mm_xor_si128(t0, _mm_loadu_si128((const __m128i *)(const void *)p)));
+    x1 = _mm_xor_si128(_mm_clmulepi64_si128(x1, k12, 0x11),
+                       _mm_xor_si128(t1, _mm_loadu_si128((const __m128i *)(const void *)(p + 16))));
+    x2 = _mm_xor_si128(_mm_clmulepi64_si128(x2, k12, 0x11),
+                       _mm_xor_si128(t2, _mm_loadu_si128((const __m128i *)(const void *)(p + 32))));
+    x3 = _mm_xor_si128(_mm_clmulepi64_si128(x3, k12, 0x11),
+                       _mm_xor_si128(t3, _mm_loadu_si128((const __m128i *)(const void *)(p + 48))));
+    p += 64;
+    n -= 64;
+  }
+
+  const __m128i k34 = _mm_set_epi64x((long long)UINT64_C(0x0ccaa009e),
+                                     (long long)UINT64_C(0x1751997d0));
+  x1 = _mm_xor_si128(x1, _mm_xor_si128(_mm_clmulepi64_si128(x0, k34, 0x00),
+                                       _mm_clmulepi64_si128(x0, k34, 0x11)));
+  x2 = _mm_xor_si128(x2, _mm_xor_si128(_mm_clmulepi64_si128(x1, k34, 0x00),
+                                       _mm_clmulepi64_si128(x1, k34, 0x11)));
+  x3 = _mm_xor_si128(x3, _mm_xor_si128(_mm_clmulepi64_si128(x2, k34, 0x00),
+                                       _mm_clmulepi64_si128(x2, k34, 0x11)));
+
+  while (n >= 16) {
+    __m128i nx = _mm_loadu_si128((const __m128i *)(const void *)p);
+    x3 = _mm_xor_si128(nx, _mm_xor_si128(_mm_clmulepi64_si128(x3, k34, 0x00),
+                                         _mm_clmulepi64_si128(x3, k34, 0x11)));
+    p += 16;
+    n -= 16;
+  }
+
+  __m128i k5 = _mm_set_epi64x((long long)UINT64_C(0x163cd6124),
+                              (long long)UINT64_C(0x0ccaa009e));
+  __m128i r = _mm_xor_si128(_mm_clmulepi64_si128(x3, k5, 0x00), _mm_srli_si128(x3, 8));
+  __m128i mask32 = _mm_set_epi32(0, -1, 0, -1);
+  __m128i r_lo32 = _mm_and_si128(r, _mm_set_epi32(0, 0, 0, -1));
+  r = _mm_xor_si128(_mm_srli_si128(r, 4), _mm_clmulepi64_si128(r_lo32, k5, 0x10));
+
+  __m128i mu_p = _mm_set_epi64x((long long)UINT64_C(0x1db710641),
+                                (long long)UINT64_C(0x1f7011641));
+  __m128i t1 = _mm_clmulepi64_si128(_mm_and_si128(r, mask32), mu_p, 0x00);
+  __m128i t2 = _mm_clmulepi64_si128(_mm_and_si128(t1, mask32), mu_p, 0x10);
+  uint32_t res = ~(uint32_t)_mm_extract_epi32(_mm_xor_si128(r, t2), 1);
+  if (n > 0) return dawn_crc32_sb8(res, p, n);
+  return res;
+}
+#endif
+
+int64_t dawn_bytes_index_of_byte(const dawn_bytes *b, int64_t byte, int64_t from) {
+  if (byte < 0 || byte > 255) return -1;
+  if (from >= b->len) return -1;
+  int64_t start = from < 0 ? 0 : from;
+  const void *hit = memchr(b->p + start, (int)byte, (size_t)(b->len - start));
+  if (!hit) return -1;
+  return (int64_t)((const unsigned char *)hit - b->p);
+}
+
+int64_t dawn_bytes_index_of(const dawn_bytes *b, const dawn_bytes *sub, int64_t from) {
+  if (from > b->len) return -1;
+  int64_t start = from < 0 ? 0 : from;
+  int64_t nlen = sub->len;
+  if (nlen == 0) return start;
+  if (nlen > b->len - start) return -1;
+  if (nlen == 1) {
+    const void *hit = memchr(b->p + start, (int)sub->p[0], (size_t)(b->len - start));
+    return hit ? (int64_t)((const unsigned char *)hit - b->p) : -1;
+  }
+  unsigned char first = sub->p[0];
+  unsigned char last = sub->p[nlen - 1];
+  int64_t last_start = b->len - nlen;
+  int64_t pos = start;
+  while (pos <= last_start) {
+    const unsigned char *hit = (const unsigned char *)memchr(
+        b->p + pos + nlen - 1, (int)last, (size_t)(last_start - pos + 1));
+    if (!hit) return -1;
+    int64_t cand = (int64_t)(hit - b->p) - (nlen - 1);
+    if (b->p[cand] == first &&
+        (nlen == 2 || memcmp(b->p + cand + 1, sub->p + 1, (size_t)(nlen - 2)) == 0)) {
+      return cand;
+    }
+    pos = cand + 1;
+  }
+  return -1;
+}
+
+bool dawn_bytes_is_ascii(const dawn_bytes *b, int64_t from, int64_t to) {
+  if (from < 0) from = 0;
+  if (from > b->len) from = b->len;
+  if (to < 0) to = 0;
+  if (to > b->len) to = b->len;
+  if (from >= to) return true;
+  const unsigned char *p = b->p + from;
+  size_t n = (size_t)(to - from);
+#ifdef DAWN_HAVE_X86_SIMD
+  if (n >= 32) {
+    dawn_simd_ensure();
+    if (dawn_cpu_has_avx2) return dawn_is_ascii_avx2(p, n);
+  }
+#endif
+  while (n >= 8) {
+    uint64_t w;
+    memcpy(&w, p, 8);
+    if (w & UINT64_C(0x8080808080808080)) return false;
+    p += 8;
+    n -= 8;
+  }
+  while (n > 0) {
+    if (*p++ & 0x80U) return false;
+    n--;
+  }
+  return true;
+}
+
+dawn_bytes *dawn_bytes_xor_repeating(const dawn_bytes *b, const dawn_bytes *key) {
+  int64_t n = b->len;
+  unsigned char *out = (unsigned char *)dawn_alloc((size_t)n + 1);
+  if (n == 0) return dawn_bytes_of(out, 0);
+  int64_t klen = key->len;
+  if (klen == 0) {
+    memcpy(out, b->p, (size_t)n);
+    return dawn_bytes_of(out, n);
+  }
+  size_t un = (size_t)n;
+  size_t uk = (size_t)klen;
+  if (uk <= 32 && (32U % uk) == 0) {
+    unsigned char k32[32];
+    for (size_t i = 0; i < 32; i++) k32[i] = key->p[i % uk];
+#ifdef DAWN_HAVE_X86_SIMD
+    if (un >= 32) {
+      dawn_simd_ensure();
+      if (dawn_cpu_has_avx2) {
+        dawn_xor_block32_avx2(out, b->p, k32, un);
+        return dawn_bytes_of(out, n);
+      }
+    }
+#endif
+    uint64_t kw[4];
+    memcpy(kw, k32, 32);
+    size_t i = 0;
+    for (; i + 32 <= un; i += 32) {
+      uint64_t v0, v1, v2, v3;
+      memcpy(&v0, b->p + i, 8);
+      memcpy(&v1, b->p + i + 8, 8);
+      memcpy(&v2, b->p + i + 16, 8);
+      memcpy(&v3, b->p + i + 24, 8);
+      v0 ^= kw[0];
+      v1 ^= kw[1];
+      v2 ^= kw[2];
+      v3 ^= kw[3];
+      memcpy(out + i, &v0, 8);
+      memcpy(out + i + 8, &v1, 8);
+      memcpy(out + i + 16, &v2, 8);
+      memcpy(out + i + 24, &v3, 8);
+    }
+    for (; i < un; i++) out[i] = b->p[i] ^ k32[i & 31U];
+    return dawn_bytes_of(out, n);
+  }
+  if (uk < 32) {
+    unsigned char tile[64];
+    size_t tlen = (64U / uk) * uk;
+    for (size_t i = 0; i < tlen; i += uk) memcpy(tile + i, key->p, uk);
+    size_t off = 0;
+    while (off < un) {
+      size_t chunk = un - off < tlen ? un - off : tlen;
+      dawn_xor_slice_swar(out + off, b->p + off, tile, chunk);
+      off += chunk;
+    }
+    return dawn_bytes_of(out, n);
+  }
+  size_t off = 0;
+#ifdef DAWN_HAVE_X86_SIMD
+  dawn_simd_ensure();
+  if (dawn_cpu_has_avx2) {
+    while (off < un) {
+      size_t chunk = un - off < uk ? un - off : uk;
+      dawn_xor_slice_avx2(out + off, b->p + off, key->p, chunk);
+      off += chunk;
+    }
+    return dawn_bytes_of(out, n);
+  }
+#endif
+  while (off < un) {
+    size_t chunk = un - off < uk ? un - off : uk;
+    dawn_xor_slice_swar(out + off, b->p + off, key->p, chunk);
+    off += chunk;
+  }
+  return dawn_bytes_of(out, n);
+}
+
+int64_t dawn_bytes_crc32_ieee(const dawn_bytes *b, int64_t init) {
+  uint32_t init32 = (uint32_t)(uint64_t)init;
+  size_t n = (size_t)b->len;
+  if (n == 0) return (int64_t)(uint64_t)init32;
+#ifdef DAWN_HAVE_X86_SIMD
+  if (n >= 64) {
+    dawn_simd_ensure();
+    if (dawn_cpu_has_pclmul) {
+      return (int64_t)(uint64_t)dawn_crc32_pclmul(init32, b->p, n);
+    }
+  }
+#endif
+  return (int64_t)(uint64_t)dawn_crc32_sb8(init32, b->p, n);
 }
 
 /* ---- Int <-> bytes, one loop per call (docs/bulk-array-bytes-design.md) ----
