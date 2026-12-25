@@ -1622,16 +1622,54 @@ def check_status_selftest() -> tuple[list[str], int]:
     return [], 2
 
 
-def check_index_coverage(texts: dict) -> tuple[list[str], int]:
-    """Every document under docs/ is linked from docs/README.md.
+PKG_INDEX_DIR = "pkg-index"
+PKG_INDEX_README = "pkg-index/README.md"
+
+
+def is_pkg_index_shard(path: pathlib.Path, root: pathlib.Path = ROOT) -> bool:
+    """Whether `path` is an auto-discovered package index shard under docs/pkg-index/."""
+    pkg_index_root = root / "docs" / PKG_INDEX_DIR
+    return (path.is_relative_to(pkg_index_root)
+            and path.suffix == ".md"
+            and path.name != "README.md")
+
+
+def resolve_doc_target(source_rel: str, raw_target: str) -> str | None:
+    """Resolve a Markdown relative link inside docs/ to a normalized docs-relative path.
+
+    Returns None if the link escapes docs/ or is absolute."""
+    if not raw_target or raw_target.startswith("/") or "\\" in raw_target:
+        return None
+    parts = [p for p in source_rel.split("/")[:-1] if p]
+    for seg in raw_target.split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            if not parts:
+                return None
+            parts.pop()
+        else:
+            parts.append(seg)
+    return "/".join(parts) if parts else None
+
+
+def index_coverage_problems(texts: dict[pathlib.Path, str],
+                            root: pathlib.Path = ROOT) -> tuple[list[str], int]:
+    """Every document under docs/ is linked from docs/README.md or a pkg-index shard.
 
     The index is where this repository makes each document discoverable, so a
     document missing from it also hides its authoritative lifecycle header:
     twelve were missing when this was written. The count check alone would not
     have found them -- 58 documents and 46 index entries both read as "some
-    number" to a human, and the number was 43."""
-    index = ROOT / "docs" / "README.md"
-    linked = set()
+    number" to a human, and the number was 43.
+
+    Shards under docs/pkg-index/*.md (other than docs/pkg-index/README.md) are
+    auto-discovered secondary index pages so independent package PRs do not
+    contend on the tail of docs/README.md. Inside a shard, only tabulated
+    lifecycle rows count toward coverage."""
+    docs_root = root / "docs"
+    index = docs_root / "README.md"
+    linked: set[pathlib.Path] = set()
     for target in LINK.findall(prose_only(texts[index])):
         t = target.strip().split("#", 1)[0]
         if not t or t.startswith(("http://", "https://", "mailto:")):
@@ -1639,16 +1677,31 @@ def check_index_coverage(texts: dict) -> tuple[list[str], int]:
         if re.search(r"[\s\[\]]", t):
             continue
         linked.add((index.parent / t).resolve())
+    for path, text in texts.items():
+        if not is_pkg_index_shard(path, root):
+            continue
+        shard_rel = path.relative_to(docs_root).as_posix()
+        for raw_target, _cell in INDEX_LIFECYCLE_ROW.findall(prose_only(text)):
+            resolved = resolve_doc_target(shard_rel, raw_target.strip())
+            if resolved is not None:
+                linked.add((docs_root / resolved).resolve())
     bad = []
     seen = 0
     for path in texts:
-        if path == index or not path.is_relative_to(ROOT / "docs"):
+        if path == index or not path.is_relative_to(docs_root):
+            continue
+        if is_pkg_index_shard(path, root):
             continue
         seen += 1
-        if path not in linked:
-            bad.append(f"{path.relative_to(ROOT)}: not linked from docs/README.md "
+        if path.resolve() not in linked:
+            bad.append(f"{path.relative_to(root)}: not linked from docs/README.md "
+                       f"or any docs/pkg-index/*.md shard "
                        f"(the index is where a document and its lifecycle are discovered)")
     return bad, seen
+
+
+def check_index_coverage(texts: dict) -> tuple[list[str], int]:
+    return index_coverage_problems(texts, ROOT)
 
 
 def translation_digest(text: str) -> str:
@@ -4432,6 +4485,173 @@ def check_index_lifecycle_selftest() -> tuple[list[str], int]:
     return [], len(INDEX_LIFECYCLE_MUTANTS)
 
 
+def pkg_index_shard_problems(readme_text: str,
+                             shards: dict[str, str],
+                             documents: dict[str, str]) -> tuple[list[str], int]:
+    """Validate every docs/pkg-index/*.md shard for structure, lifecycle, and uniqueness."""
+    bad: list[str] = []
+    checked = 0
+    seen_by: dict[str, str] = {}
+    for raw_target, _cell in INDEX_LIFECYCLE_ROW.findall(prose_only(readme_text)):
+        resolved = resolve_doc_target("README.md", raw_target.strip())
+        if resolved is not None and resolved not in seen_by:
+            seen_by[resolved] = "docs/README.md"
+
+    for shard_rel in sorted(shards):
+        prose = prose_only(shards[shard_rel])
+        rows = INDEX_LIFECYCLE_ROW.findall(prose)
+        if not rows:
+            bad.append(f"docs/{shard_rel}: package index shard has no lifecycle "
+                       f"table rows [pkg_index_empty]")
+            continue
+        row_raw_targets = {raw.strip() for raw, _cell in rows}
+        for raw_link in dict.fromkeys(INDEX_SECTION_DOC_LINK.findall(prose)):
+            if raw_link.strip() not in row_raw_targets:
+                bad.append(
+                    f"docs/{shard_rel}: links {raw_link} outside a lifecycle "
+                    f"table row [pkg_index_tabulated]")
+        for raw_target, cell in rows:
+            target = resolve_doc_target(shard_rel, raw_target.strip())
+            if (target is None or target == "README.md"
+                    or target.startswith(PKG_INDEX_DIR + "/")
+                    or target not in documents):
+                bad.append(
+                    f"docs/{shard_rel}: lifecycle row target {raw_target} does "
+                    f"not resolve to an indexable document under docs/ "
+                    f"[pkg_index_broken_link]")
+                continue
+            if target in seen_by:
+                bad.append(
+                    f"docs/{shard_rel}: docs/{target} is already indexed in "
+                    f"{seen_by[target]} [pkg_index_duplicate]")
+                continue
+            seen_by[target] = f"docs/{shard_rel}"
+            claimed = document_lifecycle(documents[target])
+            if claimed is None:
+                bad.append(
+                    f"docs/{shard_rel}: calls docs/{target} {cell}, but its "
+                    f"status line names no lifecycle "
+                    f"[pkg_index_lifecycle_unstated]")
+                continue
+            if claimed != cell:
+                bad.append(
+                    f"docs/{shard_rel}: calls docs/{target} {cell}, but that "
+                    f"document's own status line says {claimed} "
+                    f"[pkg_index_lifecycle_agrees]")
+                continue
+            checked += 1
+    return bad, checked
+
+
+def check_pkg_index_shards(texts: dict[pathlib.Path, str]) -> tuple[list[str], int]:
+    docs_root = ROOT / "docs"
+    readme_text = texts[docs_root / "README.md"]
+    shards: dict[str, str] = {}
+    documents: dict[str, str] = {}
+    for path, text in texts.items():
+        if not path.is_relative_to(docs_root):
+            continue
+        rel = path.relative_to(docs_root).as_posix()
+        documents[rel] = text
+        if is_pkg_index_shard(path, ROOT):
+            shards[rel] = text
+    return pkg_index_shard_problems(readme_text, shards, documents)
+
+
+def check_pkg_index_shards_selftest() -> tuple[list[str], int]:
+    """Positive and fail-closed negative controls for docs/pkg-index/*.md shards."""
+    fake_root = pathlib.Path("/tmp/dawn-pkg-index-selftest")
+    docs_root = fake_root / "docs"
+    readme = (
+        "# docs/ 索引\n\n> 状态：**current**\n\n"
+        "| 文档 | 生命周期 | 说明 |\n|---|---|---|\n"
+        "| [existing.md](existing.md) | current | existing |\n"
+        "| [pkg-index/README.md](pkg-index/README.md) | current | shard rules |\n"
+    )
+    existing_doc = "# Existing\n\n> 状态：**current** —— existing.\n"
+    pkg_readme = "# Rules\n\n> 状态：**current** —— rules.\n"
+    sample_doc = "# Sample\n\n> 状态：**current** —— sample pkg.\n"
+    valid_shard = (
+        "# Sample Shard\n\n> 状态：**current** —— sample shard.\n\n"
+        "| 文档 | 生命周期 | 说明 |\n|---|---|---|\n"
+        "| [pkg-sample-design.md](../pkg-sample-design.md) | current | sample pkg. |\n"
+    )
+    base_docs = {
+        "README.md": readme,
+        "existing.md": existing_doc,
+        PKG_INDEX_README: pkg_readme,
+        "pkg-sample-design.md": sample_doc,
+        "pkg-index/sample.md": valid_shard,
+    }
+    base_shards = {"pkg-index/sample.md": valid_shard}
+
+    # 1. Positive control: valid shard passes both shard checks and coverage
+    bad, checked = pkg_index_shard_problems(readme, base_shards, base_docs)
+    if bad or checked != 1:
+        return [f"pkg-index self-test: valid shard failed: {bad} (checked={checked})"], 0
+    fake_texts = {docs_root / rel: txt for rel, txt in base_docs.items()}
+    cov_bad, cov_seen = index_coverage_problems(fake_texts, fake_root)
+    if cov_bad or cov_seen != 3:
+        return [f"pkg-index self-test: valid shard coverage failed: {cov_bad} (seen={cov_seen})"], 0
+
+    # 2..8. Negative controls on shard validation
+    cases = (
+        ("duplicate-with-readme",
+         {"pkg-index/dup.md": (
+             "# Dup\n\n> 状态：**current**\n\n"
+             "| [existing.md](../existing.md) | current | dup |\n"
+         )},
+         base_docs, "pkg_index_duplicate"),
+        ("duplicate-across-shards",
+         {
+             "pkg-index/a.md": valid_shard,
+             "pkg-index/b.md": valid_shard,
+         },
+         dict(base_docs, **{"pkg-index/a.md": valid_shard, "pkg-index/b.md": valid_shard}),
+         "pkg_index_duplicate"),
+        ("lifecycle-mismatch",
+         base_shards,
+         dict(base_docs, **{"pkg-sample-design.md": "# Sample\n\n> 状态：**historical** —— old.\n"}),
+         "pkg_index_lifecycle_agrees"),
+        ("missing-status-lifecycle",
+         base_shards,
+         dict(base_docs, **{"pkg-sample-design.md": "# Sample\n\n> 状态：**已落地**。\n"}),
+         "pkg_index_lifecycle_unstated"),
+        ("broken-link",
+         {"pkg-index/bad.md": (
+             "# Bad\n\n> 状态：**current**\n\n"
+             "| [pkg-missing-design.md](../pkg-missing-design.md) | current | missing |\n"
+         )},
+         base_docs, "pkg_index_broken_link"),
+        ("untabulated-prose-link",
+         {"pkg-index/prose.md": (
+             "# Prose\n\n> 状态：**current**\n\n"
+             "参见 [existing.md](../existing.md)。\n\n"
+             "| [pkg-sample-design.md](../pkg-sample-design.md) | current | ok |\n"
+         )},
+         base_docs, "pkg_index_tabulated"),
+        ("empty-shard",
+         {"pkg-index/empty.md": "# Empty\n\n> 状态：**current**\n\nNothing yet.\n"},
+         base_docs, "pkg_index_empty"),
+    )
+    for name, shards_in, docs_in, expected in cases:
+        bad, _ = pkg_index_shard_problems(readme, shards_in, docs_in)
+        seen = {label for problem in bad
+                for label in re.findall(r"\[(\w+)\]", problem)}
+        if seen != {expected}:
+            return [f"pkg-index self-test: mutant {name} reddened "
+                    f"{sorted(seen) or 'nothing'}, expected exactly [{expected}]"], 0
+
+    # 9. Orphan doc still caught when shards exist
+    orphan_texts = dict(fake_texts)
+    orphan_texts[docs_root / "pkg-orphan-design.md"] = "# Orphan\n\n> 状态：**current**\n"
+    orphan_bad, _ = index_coverage_problems(orphan_texts, fake_root)
+    if not orphan_bad or "pkg-orphan-design.md" not in orphan_bad[0]:
+        return [f"pkg-index self-test: orphan doc escaped coverage check: {orphan_bad}"], 0
+
+    return [], len(cases) + 2
+
+
 def audit_counts(states: dict[str, set[str]]) -> dict[str, int]:
     return {status: len(ids) for status, ids in states.items()}
 
@@ -5344,6 +5564,12 @@ def main() -> None:
             post_probe_bad += bad
             indexed_seen += n
             bad, n = check_index_lifecycle_block_selftest()
+            post_probe_bad += bad
+            selftests_seen += n
+            bad, n = check_pkg_index_shards(texts)
+            post_probe_bad += bad
+            indexed_seen += n
+            bad, n = check_pkg_index_shards_selftest()
             post_probe_bad += bad
             selftests_seen += n
             bad, n = check_historical_audit_status_selftest()

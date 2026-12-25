@@ -350,6 +350,7 @@ comptime 字节常量设计：[comptime-bytes-design.md](comptime-bytes-design.m
 | 文档 | 生命周期 | 说明 |
 |---|---|---|
 | [package-design.md](package-design.md) | current | 源码包（`[deps]`）与 Maven 依赖（`[java-deps]`）的清单与解析。 |
+| [pkg-index/README.md](pkg-index/README.md) | current | 包设计文档分片索引规则（`docs/pkg-index/*.md`），由 `scripts/doc-check.py` 自动发现汇总并校对生命周期与去重，消除多支新包分支并发修改本表的合并冲突。 |
 | [clock-design.md](clock-design.md) | current | 时钟：两个读数原语 `io_clock_wall_ns`（纪元纳秒，可倒退）与 `io_clock_mono_ns`（单调，两后端同为 `CLOCK_MONOTONIC`/`nanoTime`），std-only、comptime 拒绝；std/io 第六个效果 `Clock`，单调读数是 opaque 的 `Instant`、`elapsed_ns` 饱和到 0、`instant_at_ns` 供假 handler；tea-dom 浏览器垫片补 `clock_time_get`。不做 sleep、BOOTTIME、毫秒、元组返回。 |
 | [random-effect-design.md](random-effect-design.md) | current | 随机字节：原语 `io_random_bytes(n) -> Bytes`（JVM `SecureRandom.nextBytes`，native `getrandom(2)` 仅 `ENOSYS` 回落 `/dev/urandom`，失败 `dawn_fault`，`n < 0` panic），std-only、comptime 拒绝；std/io 的 `Random` 效果只有一个操作 `random_bytes`，生产 handler `with_random_real`，测试装确定性 handler；tea-dom 浏览器垫片补 `random_get`。不做 UUID/UUIDv7、`Entropy` 名、`Result` 返回、整数浮点原语。 |
 | [io-prims-design.md](io-prims-design.md) | current | native B2 的 io 原语一批：`write_stdout`/`flush_stdout`（缓冲、结束与 `io_run` 前送达，不进 `Console` 的理由）、`append_bytes`（路径追加对写句柄，选无状态）、`read_range`（越界为空，负参数 panic）、`file_size`（只认常规文件）、`disk_space`（statvfs 对 `Proc.run df`，选 statvfs）、`sleep_ns`（进 `Clock`）；`Fs` 15 到 20 个操作、`Clock` 2 到 3 个；契约 `scripts/io-prims-contract` 的三后端对拍、256 MiB 内存实测与负控；web 的 `stdio_transport` 与块式 `stream-body`。 |
