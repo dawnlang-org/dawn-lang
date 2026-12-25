@@ -4,12 +4,15 @@ A deployed launcher and a recording Java stand-in expose the actual arguments,
 inherited CPU allowance, bytes and status. Running this before qualification
 keeps caller JVM settings from silently restoring a host-sized compiler pool.
 """
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
 import shutil
 import sys
 import tempfile
+import time
 from unittest.mock import patch
 
 
@@ -133,7 +136,59 @@ def verify_discovery(discover):
     print('OK doc package discovery: auto-add/remove and 9 fail-closed refusal controls')
 
 
+def verify_parallel_determinism(run_ordered, detect_jobs):
+    # Deliberately invert task sleep durations so concurrent completion order
+    # reverses input order; output ordering must stay identical to jobs=1.
+    delays = [0.06, 0.04, 0.02, 0.0]
+
+    def make_tasks():
+        return [
+            (lambda idx=idx, d=d: (time.sleep(d), f'pkg-{idx}')[1])
+            for idx, d in enumerate(delays)
+        ]
+
+    serial = run_ordered(make_tasks(), 1)
+    parallel = run_ordered(make_tasks(), 4)
+    assert serial == parallel == ['pkg-0', 'pkg-1', 'pkg-2', 'pkg-3'], (serial, parallel)
+
+    # First-failure reporting stays deterministic in input order even when a
+    # later task fails faster than an earlier failing task.
+    def fail_early():
+        time.sleep(0.05)
+        raise ValueError('first-failure')
+
+    def fail_fast():
+        raise ValueError('later-faster-failure')
+
+    for workers in (1, 4):
+        try:
+            run_ordered([lambda: 'ok', fail_early, fail_fast], workers)
+        except ValueError as error:
+            assert str(error) == 'first-failure', (workers, str(error))
+        else:
+            raise AssertionError(f'expected deterministic failure under jobs={workers}')
+
+    # Verify both env knobs and refusal of invalid values.
+    with patch.dict(os.environ, {'DAWN_DOC_METADATA_JOBS': '6', 'DOC_METADATA_JOBS': '3'}):
+        assert detect_jobs() == 6
+    with patch.dict(os.environ, {'DAWN_DOC_METADATA_JOBS': '', 'DOC_METADATA_JOBS': '5'}):
+        assert detect_jobs() == 5
+    for var in ('DAWN_DOC_METADATA_JOBS', 'DOC_METADATA_JOBS'):
+        for bad in ('0', '-2', 'abc'):
+            env = {'DAWN_DOC_METADATA_JOBS': '', 'DOC_METADATA_JOBS': ''}
+            env[var] = bad
+            with patch.dict(os.environ, env), contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    detect_jobs()
+                except SystemExit as exc:
+                    assert exc.code == 2, (var, bad, exc.code)
+                else:
+                    raise AssertionError(f'accepted invalid {var}={bad!r}')
+    print('OK doc metadata concurrency: deterministic ordering, failure priority, job validation')
+
+
 if __name__ == '__main__':
-    from doc_metadata import ROOT, discover_packages, jvm_oracle
+    from doc_metadata import ROOT, detect_jobs, discover_packages, jvm_oracle, run_ordered
     verify_oracle(jvm_oracle, ROOT)
     verify_discovery(discover_packages)
+    verify_parallel_determinism(run_ordered, detect_jobs)

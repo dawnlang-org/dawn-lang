@@ -21,7 +21,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts/java-metadata'))
 from prepare import prepare
 from semantic import source_cases
-from doc_metadata_test import verify_discovery, verify_oracle
+from doc_metadata_test import (
+    verify_discovery, verify_oracle, verify_parallel_determinism,
+)
 
 # Only packages that import Java classes need a --java-signatures manifest.
 # Pure-Dawn packages are discovered directly from packages/*/dawn.toml.
@@ -72,16 +74,43 @@ def discover_packages(root=ROOT):
 
 
 def detect_jobs():
-    raw = os.environ.get('DAWN_DOC_METADATA_JOBS', '')
-    if raw:
-        if not raw.isdigit() or int(raw) < 1:
-            print(f'error: DAWN_DOC_METADATA_JOBS must be a positive integer: {raw}',
-                  file=sys.stderr)
-            raise SystemExit(2)
-        return int(raw)
+    for var in ('DAWN_DOC_METADATA_JOBS', 'DOC_METADATA_JOBS'):
+        raw = os.environ.get(var, '')
+        if raw:
+            if not raw.isdigit() or int(raw) < 1:
+                print(f'error: {var} must be a positive integer: {raw}',
+                      file=sys.stderr)
+                raise SystemExit(2)
+            return int(raw)
     cpus = (len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity')
             else (os.cpu_count() or 1))
-    return max(1, min(cpus, 4))
+    return max(1, min(cpus, 8))
+
+
+def run_ordered(tasks, jobs):
+    """Run independent zero-arg callables with bounded concurrency in order.
+
+    Submits every task up to `jobs` workers and collects results in input
+    order so outputs and first-failure diagnostics remain deterministic
+    regardless of completion order.
+    """
+    if jobs <= 1 or len(tasks) <= 1:
+        return [task() for task in tasks]
+    with ThreadPoolExecutor(max_workers=min(jobs, len(tasks))) as pool:
+        futures = [pool.submit(task) for task in tasks]
+        return [future.result() for future in futures]
+
+
+def package_weight(root, name):
+    """Estimate package doc cost from source byte size for LPT scheduling."""
+    src_dir = Path(root) / 'packages' / name / 'src'
+    total = 0
+    for path in src_dir.rglob('*.dawn'):
+        try:
+            total += path.stat().st_size
+        except OSError:
+            pass
+    return total
 
 
 def resolve_warmed_jvm():
@@ -113,14 +142,26 @@ def jvm_oracle(command):
 
 def check(binary, work):
     jobs = detect_jobs()
-    verify_oracle(jvm_oracle, ROOT)
-    verify_discovery(discover_packages)
+    verify_parallel_determinism(run_ordered, detect_jobs)
     work = work.resolve()
     work.mkdir(parents=True, exist_ok=True)
-    # Keep launcher rebuild messages outside the oracle's diagnostic channel.
-    subprocess.run([str(ROOT / 'bin/dawn'), '--version'], cwd=ROOT, check=True,
-                   stdout=subprocess.DEVNULL)
-    head_java, head_jar = resolve_warmed_jvm()
+    metadata = work / 'metadata'
+
+    def warm_jvm():
+        # Keep launcher rebuild messages outside the oracle's diagnostic channel.
+        subprocess.run([str(ROOT / 'bin/dawn'), '--version'], cwd=ROOT, check=True,
+                       stdout=subprocess.DEVNULL)
+        return resolve_warmed_jvm()
+
+    # Overlap independent startup checks, JDK metadata preparation, and JVM
+    # warmup while preserving exact fail-closed verification.
+    startup = run_ordered([
+        lambda: verify_oracle(jvm_oracle, ROOT),
+        lambda: verify_discovery(discover_packages),
+        warm_jvm,
+        lambda: prepare(os.environ['JAVA_HOME'], metadata),
+    ], jobs)
+    head_java, head_jar = startup[2]
     warm_jvm_env = dict(os.environ, DAWN_STD=str(ROOT / 'std'))
 
     def run_jvm_doc(target):
@@ -132,8 +173,6 @@ def check(binary, work):
                 'doc', '--std', str(ROOT / 'std'), str(target),
             ]),
             cwd=ROOT, env=warm_jvm_env, capture_output=True)
-    metadata = work / 'metadata'
-    prepare(os.environ['JAVA_HOME'], metadata)
     manifest = metadata / 'manifest.json'
     tools = work / 'tools'
     tools.mkdir()
@@ -168,15 +207,7 @@ def check(binary, work):
         assert not log.exists(), label
         return result
 
-    def native(label, args, code=0, fragment=None):
-        nonlocal count
-        result = run_native(label, args, code, fragment)
-        count += 1
-        return result
-
-    def compare_one(label, target, args, code=0, fragment=None):
-        result = run_native(label, args, code, fragment)
-        oracle = run_jvm_doc(target)
+    def verify_pair(label, result, oracle, code=0):
         (work / (label + '.jvm.stdout')).write_bytes(oracle.stdout)
         (work / (label + '.jvm.stderr')).write_bytes(oracle.stderr)
         (work / (label + '.jvm.rc')).write_text(str(oracle.returncode) + '\n')
@@ -185,11 +216,10 @@ def check(binary, work):
         return dict(label=label, code=code, size=len(result.stdout),
                     sha256=hashlib.sha256(result.stdout).hexdigest())
 
-    def compare(label, target, args, code=0, fragment=None):
-        nonlocal count
-        item = compare_one(label, target, args, code, fragment)
-        count += 1
-        comparisons.append(item)
+    def compare_one(label, target, args, code=0, fragment=None):
+        result = run_native(label, args, code, fragment)
+        oracle = run_jvm_doc(target)
+        return verify_pair(label, result, oracle, code)
 
     inventory = discover_packages(ROOT)
     compare_tasks = []
@@ -200,18 +230,33 @@ def check(binary, work):
         # to a pure package and compares its already captured byte oracle.
         args = ([target, '--java-signatures', manifest]
                 if name in JAVA_SIGNATURE_PACKAGES else [target])
-        compare_tasks.append((name, target, args))
-    compare_tasks.append(('stdlib', '--stdlib', ['--stdlib']))
+        compare_tasks.append((name, target, args, package_weight(ROOT, name)))
+    compare_tasks.append(('stdlib', '--stdlib', ['--stdlib'], 1 << 60))
+
     if jobs <= 1 or len(compare_tasks) <= 1:
-        for label, target, args in compare_tasks:
-            compare(label, target, args)
+        for label, target, args, _ in compare_tasks:
+            comparisons.append(compare_one(label, target, args))
+            count += 1
     else:
+        # Schedule heaviest targets first (stdlib and large packages) and submit
+        # native and JVM invocations independently into the bounded pool so no
+        # single straggler serializes native -> JVM at the tail. Collect and
+        # verify strictly in original sorted order.
+        order = sorted(range(len(compare_tasks)),
+                       key=lambda idx: (-compare_tasks[idx][3], idx))
+        native_futs = [None] * len(compare_tasks)
+        jvm_futs = [None] * len(compare_tasks)
         with ThreadPoolExecutor(max_workers=jobs) as pool:
-            futs = [pool.submit(compare_one, label, target, args)
-                    for label, target, args in compare_tasks]
-            for fut in futs:
-                comparisons.append(fut.result())
+            for idx in order:
+                label, target, args, _ = compare_tasks[idx]
+                native_futs[idx] = pool.submit(run_native, label, args)
+                jvm_futs[idx] = pool.submit(run_jvm_doc, target)
+            for idx, (label, _target, _args, _) in enumerate(compare_tasks):
+                result = native_futs[idx].result()
+                oracle = jvm_futs[idx].result()
+                comparisons.append(verify_pair(label, result, oracle))
                 count += 1
+
     web = json.loads((work / 'web-jvm.native.stdout').read_bytes())['modules']
     assert len(web) == 1 and web[0]['path'] == 'server', web
     functions = {item['name']: item for item in web[0]['fns']}
@@ -224,46 +269,29 @@ def check(binary, work):
     assert [field['name'] for field in types['ServerConfig']['ctors'][0]['fields']] == [
         'host', 'port', 'max_body', 'errors']
     assert types['ServerHandle']['ctors'] == [], types['ServerHandle']
-    # Caller-relative manifest; its class paths still resolve from its directory.
-    relative = native('relative', ['--java-signatures', 'metadata/manifest.json',
-                                   ROOT / 'packages/sha2'])
-    assert relative.stdout == (work / 'sha2.jvm.stdout').read_bytes()
-    native('missing-value', ['--java-signatures'], 2, '--java-signatures needs a path')
-    native('duplicate', ['--java-signatures', manifest, '--java-signatures', manifest],
-           2, '--java-signatures may only be specified once')
-    for mode in ('--stdlib', '--builtins'):
-        native(mode[2:] + '-conflict', [mode, '--java-signatures', manifest],
-               2, '--java-signatures requires a source target')
-    source = work / 'plain.dawn'
-    source.write_text('pub fn visible() -> Int = 1\n')
-    for label, value in [('empty', ''), ('absent', 'absent.json'), ('help-value', '--help')]:
-        native(label, ['--java-signatures', value, source], 2, 'error: Java metadata path:')
+
+    # Prepare isolated fixture files/directories so all CLI refusal, source-case,
+    # and coordinate-priority checks can execute safely in parallel while
+    # preserving deterministic ordering and exact invocation/assertion counts.
+    plain_valid = work / 'plain_valid.dawn'
+    plain_valid.write_text('pub fn visible() -> Int = 1\n')
     invalid = work / 'invalid.json'
     invalid.write_text('{')
-    native('invalid-json', ['--java-signatures', invalid, source], 2,
-           'error: Java metadata schema:')
     changed = work / 'changed'
     shutil.copytree(metadata, changed)
     table = json.loads((changed / 'manifest.json').read_bytes())
     class_file = changed / table['classes'][0]['path']
     class_file.write_bytes(b'bad')
-    native('changed-class', ['--java-signatures', changed / 'manifest.json', source],
-           2, 'error: Java metadata identity:')
-    source.write_text('use java "absent.NotInTheManifest"\npub fn visible() -> Int = 1\n')
-    native('missing-import', ['--java-signatures', manifest, source], 2,
-           'reference absent.NotInTheManifest')
-    source.write_text('use java "java.lang.String"\npub fn visible() -> Int = 1\n')
-    native('implicit-refusal', [source], 1, '`use java` is not available in this compiler')
-    for flag in ('--cp', '--closure', '--native', '--vendor'):
-        args = ['--java-signatures', manifest, flag]
-        if flag == '--cp':
-            args.append(str(metadata))
-        native(flag[2:] + '-refusal', args + [source], 2,
-               flag + ' is not supported by the native compiler')
+    plain_missing = work / 'plain_missing_import.dawn'
+    plain_missing.write_text('use java "absent.NotInTheManifest"\npub fn visible() -> Int = 1\n')
+    plain_implicit = work / 'plain_implicit.dawn'
+    plain_implicit.write_text('use java "java.lang.String"\npub fn visible() -> Int = 1\n')
+
     cases = source_cases(work)
     # The platform pack suffices for these cases; custom Java fixtures remain
     # in the existing semantic-host gate rather than being compiled again here.
     grouped = []
+    doc_error_cases = []
     app = work / 'app'
     for case in cases:
         if case['name'] in ('bridges', 'arrays', 'sam', 'bad-array', 'bad-sam'):
@@ -271,15 +299,111 @@ def check(binary, work):
         target = Path(case['path'])
         if case['expected'] == 'doc-error':
             # Writer failures need a program without checker errors.
-            compare(case['name'], target, [target], 1, case['contains'])
+            doc_error_cases.append((case['name'], target, [target], 1, case['contains']))
         elif case['name'] == 'bad-dependency-test':
             grouped.append({**case, 'path': str(work / 'dependency/src/lib.dawn')})
         else:
             destination = app / 'src' / target.name
             shutil.copyfile(target, destination)
             grouped.append({**case, 'path': str(destination)})
-    compare('source-analysis', app, ['--java-signatures', manifest, app],
-            1, 'missingDependencyMember')
+
+    dep = work / 'coordinate_dep'
+    (dep / 'src').mkdir(parents=True)
+    (dep / 'src/lib.dawn').write_text('pub fn value() -> Int = 1\n')
+    header = 'schema = 1\nname = "app"\n'
+    java = '[java-deps]\napi = "fixture:api:1"\n'
+    (dep / 'dawn.toml').write_text('schema = 1\nname = "dep"\n' + java)
+
+    def make_coord_app(dirname, manifest_text):
+        capp = work / dirname
+        (capp / 'src').mkdir(parents=True)
+        (capp / 'src/main.dawn').write_text('pub fn main() -> Unit !io = ()\n')
+        (capp / 'dawn.toml').write_text(manifest_text)
+        return capp
+
+    coord_direct = make_coord_app('coordinate_app_direct', header + java)
+    coord_transitive = make_coord_app(
+        'coordinate_app_transitive', header + '[deps]\ndep = "../coordinate_dep"\n')
+    coord_bad_name = make_coord_app(
+        'coordinate_app_bad_name', 'schema = 1\nname = "Bad-Name"\n' + java)
+
+    # Caller-relative manifest; its class paths still resolve from its directory.
+    tail_native_specs = [
+        ('relative', ['--java-signatures', 'metadata/manifest.json', ROOT / 'packages/sha2'], 0, None),
+        ('missing-value', ['--java-signatures'], 2, '--java-signatures needs a path'),
+        ('duplicate', ['--java-signatures', manifest, '--java-signatures', manifest],
+         2, '--java-signatures may only be specified once'),
+        ('stdlib-conflict', ['--stdlib', '--java-signatures', manifest],
+         2, '--java-signatures requires a source target'),
+        ('builtins-conflict', ['--builtins', '--java-signatures', manifest],
+         2, '--java-signatures requires a source target'),
+        ('empty', ['--java-signatures', '', plain_valid], 2, 'error: Java metadata path:'),
+        ('absent', ['--java-signatures', 'absent.json', plain_valid], 2, 'error: Java metadata path:'),
+        ('help-value', ['--java-signatures', '--help', plain_valid], 2, 'error: Java metadata path:'),
+        ('invalid-json', ['--java-signatures', invalid, plain_valid],
+         2, 'error: Java metadata schema:'),
+        ('changed-class', ['--java-signatures', changed / 'manifest.json', plain_valid],
+         2, 'error: Java metadata identity:'),
+        ('missing-import', ['--java-signatures', manifest, plain_missing],
+         2, 'reference absent.NotInTheManifest'),
+        ('implicit-refusal', [plain_implicit], 1, '`use java` is not available in this compiler'),
+    ]
+    for flag in ('--cp', '--closure', '--native', '--vendor'):
+        args = ['--java-signatures', manifest, flag]
+        if flag == '--cp':
+            args.append(str(metadata))
+        tail_native_specs.append((
+            flag[2:] + '-refusal', args + [plain_implicit], 2,
+            flag + ' is not supported by the native compiler'))
+
+    tail_compare_specs = doc_error_cases + [
+        ('source-analysis', app, ['--java-signatures', manifest, app], 1, 'missingDependencyMember'),
+    ]
+    tail_coord_specs = [
+        ('coordinates-False', ['--java-signatures', invalid, coord_direct], 2, 'fixture:api:1'),
+        ('coordinates-True', ['--java-signatures', invalid, coord_transitive], 2, 'fixture:api:1'),
+        ('plan-priority', ['--java-signatures', invalid, coord_bad_name],
+         1, 'invalid package name `Bad-Name`'),
+    ]
+
+    if jobs <= 1:
+        rel_result = run_native(*tail_native_specs[0])
+        count += 1
+        assert rel_result.stdout == (work / 'sha2.jvm.stdout').read_bytes()
+        for spec in tail_native_specs[1:]:
+            run_native(*spec)
+            count += 1
+        for label, target, args, code, fragment in tail_compare_specs:
+            comparisons.append(compare_one(label, target, args, code, fragment))
+            count += 1
+        for spec in tail_coord_specs:
+            run_native(*spec)
+            count += 1
+    else:
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            # Submit heavier JVM+native comparisons first so they overlap with
+            # the fast native-only refusal checks.
+            cmp_futs = [
+                (label, code, pool.submit(run_native, label, args, code, fragment),
+                 pool.submit(run_jvm_doc, target))
+                for label, target, args, code, fragment in tail_compare_specs
+            ]
+            nat_futs = [pool.submit(run_native, *spec) for spec in tail_native_specs]
+            coord_futs = [pool.submit(run_native, *spec) for spec in tail_coord_specs]
+
+            rel_result = nat_futs[0].result()
+            count += 1
+            assert rel_result.stdout == (work / 'sha2.jvm.stdout').read_bytes()
+            for fut in nat_futs[1:]:
+                fut.result()
+                count += 1
+            for label, code, nfut, jfut in cmp_futs:
+                comparisons.append(verify_pair(label, nfut.result(), jfut.result(), code))
+                count += 1
+            for fut in coord_futs:
+                fut.result()
+                count += 1
+
     diagnostics = (work / 'source-analysis.native.stderr').read_bytes()
     for case in grouped:
         path = case['path'].encode()
@@ -287,23 +411,6 @@ def check(binary, work):
             assert path not in diagnostics, case
         else:
             assert path in diagnostics and case['contains'].encode() in diagnostics, case
-    app = work / 'coordinate_app'
-    dep = work / 'coordinate_dep'
-    (app / 'src').mkdir(parents=True)
-    (dep / 'src').mkdir(parents=True)
-    (app / 'src/main.dawn').write_text('pub fn main() -> Unit !io = ()\n')
-    (dep / 'src/lib.dawn').write_text('pub fn value() -> Int = 1\n')
-    header = 'schema = 1\nname = "app"\n'
-    java = '[java-deps]\napi = "fixture:api:1"\n'
-    for transitive in (False, True):
-        (app / 'dawn.toml').write_text(header + (
-            '[deps]\ndep = "../coordinate_dep"\n' if transitive else java))
-        (dep / 'dawn.toml').write_text('schema = 1\nname = "dep"\n' + java)
-        native('coordinates-' + str(transitive), ['--java-signatures', invalid, app],
-               2, 'fixture:api:1')
-    (app / 'dawn.toml').write_text('schema = 1\nname = "Bad-Name"\n' + java)
-    native('plan-priority', ['--java-signatures', invalid, app],
-           1, 'invalid package name `Bad-Name`')
     (work / 'summary.json').write_text(json.dumps(dict(
         packages=inventory, comparisons=comparisons,
         native_assertions=count + len(grouped) - 1, native_invocations=count,
