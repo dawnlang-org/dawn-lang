@@ -217,7 +217,7 @@ use models/causal_lm.{
   free_scratch,
 }
 use models/qwen2.{Qwen2Model}
-use models/llama3.{Llama3Model, Llama3LayerWeights, Llama3Weights}
+use models/llama3.{Llama3Model, Llama3LayerWeights, Llama3Weights, Llama3Scratch}
 
 ## Binary control-plane wire magic identifying Dawn PD handoff frames (`"PDKV"`).
 pub const PD_WIRE_MAGIC: Int = 0x50444B56
@@ -1531,6 +1531,290 @@ fn pd_run_qwen_proof1(
   Ok((JObj(res), port_cur))
 }
 
+fn pd_run_llama8b_bw_sweep(
+  comm: NcclComm,
+  rank: Int,
+  master_addr: String,
+  kv: KvCachePool,
+  xf: PdXferBuffers,
+  compute_stream: GpuStream,
+  comm_stream: GpuStream,
+  psize: Int,
+  num_pages: Int,
+  bstep_init: Int
+) -> Result[(List[Json], Int), ForeignError] !Gpu !io = {
+  var bw_jsons: List[Json] = []
+  var bstep = bstep_init
+  for seq_n in [512, 2048, 8192] {
+    let n_pages = seq_n / psize
+    var src_p: List[Int] = []
+    var dst_p: List[Int] = []
+    var pi = 0
+    while pi < n_pages {
+      src_p = src_p ++ [(pi * 7 + 3) % num_pages]
+      dst_p = dst_p ++ [(pi * 11 + 5) % num_pages]
+      pi = pi + 1
+    }
+    let _ = match tp_barrier(master_addr, 2, rank, bstep) { Ok(_) -> (), Err(e) -> return Err(fe_wrap("pd.bw_bar", e)) }
+    bstep = bstep + 1
+    var wi = 0
+    while wi < 2 {
+      if rank == 0 {
+        let _ = pd_send_kv_pages(comm, kv, xf, compute_stream, comm_stream, src_p)?
+      } else {
+        let _ = pd_recv_kv_pages(comm, kv, xf, compute_stream, comm_stream, dst_p)?
+      }
+      wi = wi + 1
+    }
+    let _ = match tp_barrier(master_addr, 2, rank, bstep) { Ok(_) -> (), Err(e) -> return Err(fe_wrap("pd.bw_bar2", e)) }
+    bstep = bstep + 1
+    var nccl_samples: List[Float] = []
+    var e2e_samples: List[Float] = []
+    var bytes_one = 0
+    var it = 0
+    while it < 5 {
+      if rank == 0 {
+        let (nb, nms, ems) = pd_send_kv_pages(comm, kv, xf, compute_stream, comm_stream, src_p)?
+        bytes_one = nb
+        nccl_samples = nccl_samples ++ [nms]
+        e2e_samples = e2e_samples ++ [ems]
+      } else {
+        let (nb, nms, ems) = pd_recv_kv_pages(comm, kv, xf, compute_stream, comm_stream, dst_p)?
+        bytes_one = nb
+        nccl_samples = nccl_samples ++ [nms]
+        e2e_samples = e2e_samples ++ [ems]
+      }
+      it = it + 1
+    }
+    let n_med = compute_tpot_stats(nccl_samples).p50_ms
+    let e_med = compute_tpot_stats(e2e_samples).p50_ms
+    let n_gbs = if n_med > 0.0 { to_float(bytes_one) / (n_med * 1000000.0) } else { 0.0 }
+    let e_gbs = if e_med > 0.0 { to_float(bytes_one) / (e_med * 1000000.0) } else { 0.0 }
+    var bm: Map[String, Json] = map.empty()
+    bm = map.insert(bm, "seq_len", JInt(seq_n))
+    bm = map.insert(bm, "num_pages", JInt(n_pages))
+    bm = map.insert(bm, "kv_bytes", JInt(bytes_one))
+    bm = map.insert(bm, "nccl_median_ms", JNum(n_med))
+    bm = map.insert(bm, "nccl_gb_s", JNum(n_gbs))
+    bm = map.insert(bm, "e2e_median_ms", JNum(e_med))
+    bm = map.insert(bm, "e2e_gb_s", JNum(e_gbs))
+    bw_jsons = bw_jsons ++ [JObj(bm)]
+  }
+  Ok((bw_jsons, bstep))
+}
+
+fn pd_run_llama8b_rank1_decode_loop(
+  cfg: ModelConfig,
+  w: Llama3Weights,
+  sc: Llama3Scratch,
+  kv: KvCachePool,
+  st: BatchState,
+  tp: TpContext,
+  graphs: BucketGraphSet,
+  comm: NcclComm,
+  xf: PdXferBuffers,
+  compute_stream: GpuStream,
+  comm_stream: GpuStream,
+  host: String,
+  port_init: Int,
+  psize: Int,
+  pool_init: KvPool,
+  r1_sids: List[Int],
+  r1_toks_init: List[Int],
+  r1_pos_init: List[Int],
+  decode_steps_target: Int
+) -> Result[(KvPool, Int, TpotStats, Int, Int, Int), ForeignError] !Gpu !io = {
+  var pool = pool_init
+  var port_cur = port_init
+  var r1_toks = r1_toks_init
+  var r1_pos = r1_pos_init
+  var pd_kv_bytes_migrated = 0
+  var pd_graph_decode_steps = 0
+  let d_buckets = decode_bucket_sizes(graphs)
+  let m_buckets = mixed_bucket_sizes(graphs)
+  var pd_tpots: List[Float] = []
+  var received_prefills = 0
+  var step = 0
+  var last_ts = io.with_clock_real(() => io.now())
+  while step < decode_steps_target {
+    if received_prefills < 4 && (step == 15 || step == 30 || step == 45 || step == 58) {
+      let (hdr, pay) = match pd_ctrl_rank1_exchange(host, port_cur, 28, (h, p) => {
+        let hm = decode_pd_handoff(h, p)?
+        let tot_p = (hm.prompt_len + psize - 1) / psize
+        Ok(encode_pd_ack(PdAckMsg { req_id = hm.req_id, decode_matched_pages = 0, delta_pages = tot_p }))
+      }) {
+        Ok(v) -> v
+        Err(e) -> return Err(fe_wrap("pd.p3_c1", e))
+      }
+      port_cur = port_cur + 1
+      let hm = match decode_pd_handoff(hdr, pay) { Ok(v) -> v, Err(e) -> return Err(fe_wrap("pd.p3_hm1", e)) }
+      let (p_s, new_sid) = create_sequence(pool)
+      let (p_a, ap) = match append_tokens(p_s, new_sid, hm.prompt_len) {
+        Ok(pair) -> pair
+        Err(e) -> return Err(fe_wrap("pd.p3_app1", kv_error_text(e)))
+      }
+      pool = p_a
+      let (recv_b, _nms, _ems) = pd_recv_kv_pages(comm, kv, xf, compute_stream, comm_stream, ap.block_table)?
+      pd_kv_bytes_migrated = pd_kv_bytes_migrated + recv_b
+      pool = match free_sequence(pool, new_sid) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("pd.p3_fr1", kv_error_text(e))) }
+      received_prefills = received_prefills + 1
+    }
+
+    var sched_seqs: List[ScheduledSeq] = []
+    var si = 0
+    while si < 4 {
+      let (p_next, ap) = match append_tokens(pool, r1_sids[si], 1) {
+        Ok(pair) -> pair
+        Err(e) -> return Err(fe_wrap("pd.p3_da", kv_error_text(e)))
+      }
+      pool = p_next
+      sched_seqs = sched_seqs ++ [ScheduledSeq {
+        req_id = si,
+        seq_id = r1_sids[si],
+        token_offset = r1_pos[si],
+        num_tokens = 1,
+        token_ids = [r1_toks[si]],
+        is_prefill_chunk = false,
+        block_table = ap.block_table,
+        slot_mapping = ap.slots,
+        cow_copy = ap.cow_copy,
+        needs_logits = true,
+      }]
+      si = si + 1
+    }
+    let plan = BatchStepPlan {
+      step_id = step,
+      scheduled = sched_seqs,
+      total_tokens = 4,
+      preempted_req_ids = [],
+      evicted_cache_blocks = 0,
+      is_decode_only = true,
+    }
+    let meta = match build_batch_step_meta(plan, st.max_blocks_per_seq, d_buckets, m_buckets, graphs.mixed_seqs_cap) {
+      Ok(mt) -> mt
+      Err(e) -> return Err(fe_wrap("pd.p3_dm", e))
+    }
+    let (outs, _sn, _gms, used_g) = execute_batch_step_gpu(Llama3Model, cfg, w, sc, kv, st, tp, graphs, meta)?
+    if used_g { pd_graph_decode_steps = pd_graph_decode_steps + 1 }
+    let now_ts = io.with_clock_real(() => io.now())
+    let dt_ms = to_float(io.elapsed_ns(last_ts, now_ts)) / 1000000.0
+    pd_tpots = pd_tpots ++ [dt_ms]
+    last_ts = now_ts
+
+    var next_toks: List[Int] = []
+    var next_pos: List[Int] = []
+    var ui = 0
+    while ui < 4 {
+      next_toks = next_toks ++ [outs[ui].next_token]
+      next_pos = next_pos ++ [r1_pos[ui] + 1]
+      ui = ui + 1
+    }
+    r1_toks = next_toks
+    r1_pos = next_pos
+    step = step + 1
+  }
+  for sid in r1_sids {
+    pool = match free_sequence(pool, sid) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("pd.p3_frb", kv_error_text(e))) }
+  }
+  Ok((pool, port_cur, compute_tpot_stats(pd_tpots), received_prefills, pd_kv_bytes_migrated, pd_graph_decode_steps))
+}
+
+fn pd_run_llama8b_colocated_jitter(
+  cfg: ModelConfig,
+  w: Llama3Weights,
+  sc: Llama3Scratch,
+  kv: KvCachePool,
+  st: BatchState,
+  tp: TpContext,
+  graphs: BucketGraphSet,
+  psize: Int,
+  num_pages: Int,
+  dec_prompts: List[List[Int]],
+  long_prefills: List[List[Int]],
+  decode_steps_target: Int
+) -> Result[(TpotStats, TpotStats, Int), ForeignError] !Gpu !io = {
+  var colo_stats = compute_tpot_stats([])
+  var colo_2048_stats = compute_tpot_stats([])
+  var colo_leaked = 0
+  for c_budget in [1024, 2048] {
+    var c_sched = match new_scheduler(SchedulerConfig { max_num_batched_tokens = c_budget, max_num_seqs = 16, block_size = psize, enable_prefix_cache = false }, num_pages) {
+      Ok(s) -> s
+      Err(e) -> return Err(fe_wrap("pd.c3_sched", sched_error_text(e)))
+    }
+    var base_rids: List[Int] = []
+    for dp in dec_prompts {
+      let (s1, rid) = match admit(c_sched, dp, decode_steps_target + 1, eos_token_ids = []) {
+        Ok(p) -> p
+        Err(e) -> return Err(fe_wrap("pd.c3_admit", sched_error_text(e)))
+      }
+      c_sched = s1
+      base_rids = base_rids ++ [rid]
+    }
+    let d_buckets = decode_bucket_sizes(graphs)
+    let m_buckets = mixed_bucket_sizes(graphs)
+    var pref_done = false
+    while not pref_done {
+      let (s1, plan) = match schedule_step(c_sched) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("pd.c3_sp", sched_error_text(e))) }
+      let meta = match build_batch_step_meta(plan, st.max_blocks_per_seq, d_buckets, m_buckets, graphs.mixed_seqs_cap) {
+        Ok(mt) -> mt
+        Err(e) -> return Err(fe_wrap("pd.c3_m", e))
+      }
+      let (outs, _sn, _gms, _ug) = execute_batch_step_gpu(Llama3Model, cfg, w, sc, kv, st, tp, graphs, meta)?
+      c_sched = match complete_step(s1, outs) { Ok(s) -> s, Err(e) -> return Err(fe_wrap("pd.c3_cp", sched_error_text(e))) }
+      if len(outs) == 4 { pref_done = true }
+    }
+    var colo_tpots: List[Float] = []
+    var dec_emitted = 0
+    var next_inj = 0
+    var last_dec_ts = io.with_clock_real(() => io.now())
+    while has_pending_work(c_sched) && dec_emitted < decode_steps_target {
+      if next_inj < 4 && dec_emitted == (8 + next_inj * 12) {
+        let (s_inj, _irid) = match admit(c_sched, long_prefills[next_inj], 1, eos_token_ids = []) {
+          Ok(p) -> p
+          Err(e) -> return Err(fe_wrap("pd.c3_inj", sched_error_text(e)))
+        }
+        c_sched = s_inj
+        next_inj = next_inj + 1
+      }
+      let (s1, plan) = match schedule_step(c_sched) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("pd.c3_s2", sched_error_text(e))) }
+      let meta = match build_batch_step_meta(plan, st.max_blocks_per_seq, d_buckets, m_buckets, graphs.mixed_seqs_cap) {
+        Ok(mt) -> mt
+        Err(e) -> return Err(fe_wrap("pd.c3_m2", e))
+      }
+      let (outs, _sn, _gms, _ug) = execute_batch_step_gpu(Llama3Model, cfg, w, sc, kv, st, tp, graphs, meta)?
+      c_sched = match complete_step(s1, outs) { Ok(s) -> s, Err(e) -> return Err(fe_wrap("pd.c3_c2", sched_error_text(e))) }
+      var base_hit = false
+      for o in outs {
+        if o.req_id == base_rids[0] { base_hit = true }
+      }
+      if base_hit {
+        let now_ts = io.with_clock_real(() => io.now())
+        let dt_ms = to_float(io.elapsed_ns(last_dec_ts, now_ts)) / 1000000.0
+        colo_tpots = colo_tpots ++ [dt_ms]
+        last_dec_ts = now_ts
+        dec_emitted = dec_emitted + 1
+      }
+    }
+    while has_pending_work(c_sched) {
+      let (s1, plan) = match schedule_step(c_sched) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("pd.c3_sd", sched_error_text(e))) }
+      let meta = match build_batch_step_meta(plan, st.max_blocks_per_seq, d_buckets, m_buckets, graphs.mixed_seqs_cap) {
+        Ok(mt) -> mt
+        Err(e) -> return Err(fe_wrap("pd.c3_md", e))
+      }
+      let (outs, _sn, _gms, _ug) = execute_batch_step_gpu(Llama3Model, cfg, w, sc, kv, st, tp, graphs, meta)?
+      c_sched = match complete_step(s1, outs) { Ok(s) -> s, Err(e) -> return Err(fe_wrap("pd.c3_cd", sched_error_text(e))) }
+    }
+    let (c_flushed, _ev) = match flush_prefix_cache(c_sched) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("pd.c3_fl", sched_error_text(e))) }
+    colo_leaked = colo_leaked + used_block_count(c_flushed.kv_pool)
+    if c_budget == 1024 {
+      colo_stats = compute_tpot_stats(colo_tpots)
+    } else {
+      colo_2048_stats = compute_tpot_stats(colo_tpots)
+    }
+  }
+  Ok((colo_stats, colo_2048_stats, colo_leaked))
+}
+
 # ---- Iron Proofs 1b, 2, 3: 32-Layer Llama-3-8B Parity + NVLink BW + TPOT Jitter ----
 
 fn pd_run_llama8b_proofs(
@@ -1701,65 +1985,10 @@ fn pd_run_llama8b_proofs(
   tree = t_dr
 
   # ---- Proof 2a: 32L Llama-3-8B NVLink KV Migration Bandwidth Sweep (seq = 512 / 2048 / 8192) ----
-  var bw_jsons: List[Json] = []
-  var bstep = 10
-  for seq_n in [512, 2048, 8192] {
-    let n_pages = seq_n / psize
-    var src_p: List[Int] = []
-    var dst_p: List[Int] = []
-    var pi = 0
-    while pi < n_pages {
-      # Non-contiguous shuffled physical page indices on Rank 0 vs Rank 1
-      src_p = src_p ++ [(pi * 7 + 3) % num_pages]
-      dst_p = dst_p ++ [(pi * 11 + 5) % num_pages]
-      pi = pi + 1
-    }
-    let _ = match tp_barrier(master_addr, 2, rank, bstep) { Ok(_) -> (), Err(e) -> return Err(fe_wrap("pd.bw_bar", e)) }
-    bstep = bstep + 1
-    # 2 warmup + 5 timed iterations
-    var wi = 0
-    while wi < 2 {
-      if rank == 0 {
-        let _ = pd_send_kv_pages(comm, kv, xf, compute_stream, comm_stream, src_p)?
-      } else {
-        let _ = pd_recv_kv_pages(comm, kv, xf, compute_stream, comm_stream, dst_p)?
-      }
-      wi = wi + 1
-    }
-    let _ = match tp_barrier(master_addr, 2, rank, bstep) { Ok(_) -> (), Err(e) -> return Err(fe_wrap("pd.bw_bar2", e)) }
-    bstep = bstep + 1
-    var nccl_samples: List[Float] = []
-    var e2e_samples: List[Float] = []
-    var bytes_one = 0
-    var it = 0
-    while it < 5 {
-      if rank == 0 {
-        let (nb, nms, ems) = pd_send_kv_pages(comm, kv, xf, compute_stream, comm_stream, src_p)?
-        bytes_one = nb
-        nccl_samples = nccl_samples ++ [nms]
-        e2e_samples = e2e_samples ++ [ems]
-      } else {
-        let (nb, nms, ems) = pd_recv_kv_pages(comm, kv, xf, compute_stream, comm_stream, dst_p)?
-        bytes_one = nb
-        nccl_samples = nccl_samples ++ [nms]
-        e2e_samples = e2e_samples ++ [ems]
-      }
-      it = it + 1
-    }
-    let n_med = compute_tpot_stats(nccl_samples).p50_ms
-    let e_med = compute_tpot_stats(e2e_samples).p50_ms
-    let n_gbs = if n_med > 0.0 { to_float(bytes_one) / (n_med * 1000000.0) } else { 0.0 }
-    let e_gbs = if e_med > 0.0 { to_float(bytes_one) / (e_med * 1000000.0) } else { 0.0 }
-    var bm: Map[String, Json] = map.empty()
-    bm = map.insert(bm, "seq_len", JInt(seq_n))
-    bm = map.insert(bm, "num_pages", JInt(n_pages))
-    bm = map.insert(bm, "kv_bytes", JInt(bytes_one))
-    bm = map.insert(bm, "nccl_median_ms", JNum(n_med))
-    bm = map.insert(bm, "nccl_gb_s", JNum(n_gbs))
-    bm = map.insert(bm, "e2e_median_ms", JNum(e_med))
-    bm = map.insert(bm, "e2e_gb_s", JNum(e_gbs))
-    bw_jsons = bw_jsons ++ [JObj(bm)]
-  }
+  let (bw_jsons, bstep_after_bw) = pd_run_llama8b_bw_sweep(
+    comm, rank, master_addr, kv, xf, compute_stream, comm_stream, psize, num_pages, 10
+  )?
+  var bstep = bstep_after_bw
 
   # ---- Proof 3: 32L Llama-3-8B Colocated vs 2x H200 PD Disaggregated TPOT Jitter ----
   # Workload: 4 active Decode requests (256-token context, 64 decode steps each) +
@@ -1783,83 +2012,12 @@ fn pd_run_llama8b_proofs(
   var colo_2048_stats = compute_tpot_stats([])
   var colo_leaked = 0
   if rank == 0 {
-    for c_budget in [1024, 2048] {
-      var c_sched = match new_scheduler(SchedulerConfig { max_num_batched_tokens = c_budget, max_num_seqs = 16, block_size = psize, enable_prefix_cache = false }, num_pages) {
-        Ok(s) -> s
-        Err(e) -> return Err(fe_wrap("pd.c3_sched", sched_error_text(e)))
-      }
-      var base_rids: List[Int] = []
-      for dp in dec_prompts {
-        let (s1, rid) = match admit(c_sched, dp, decode_steps_target + 1, eos_token_ids = []) {
-          Ok(p) -> p
-          Err(e) -> return Err(fe_wrap("pd.c3_admit", sched_error_text(e)))
-        }
-        c_sched = s1
-        base_rids = base_rids ++ [rid]
-      }
-      let d_buckets = decode_bucket_sizes(graphs)
-      let m_buckets = mixed_bucket_sizes(graphs)
-      var pref_done = false
-      while not pref_done {
-        let (s1, plan) = match schedule_step(c_sched) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("pd.c3_sp", sched_error_text(e))) }
-        let meta = match build_batch_step_meta(plan, st.max_blocks_per_seq, d_buckets, m_buckets, graphs.mixed_seqs_cap) {
-          Ok(mt) -> mt
-          Err(e) -> return Err(fe_wrap("pd.c3_m", e))
-        }
-        let (outs, _sn, _gms, _ug) = execute_batch_step_gpu(Llama3Model, cfg, w, sc, kv, st, tp, graphs, meta)?
-        c_sched = match complete_step(s1, outs) { Ok(s) -> s, Err(e) -> return Err(fe_wrap("pd.c3_cp", sched_error_text(e))) }
-        if len(outs) == 4 { pref_done = true }
-      }
-
-      var colo_tpots: List[Float] = []
-      var dec_emitted = 0
-      var next_inj = 0
-      var last_dec_ts = io.with_clock_real(() => io.now())
-      while has_pending_work(c_sched) && dec_emitted < decode_steps_target {
-        if next_inj < 4 && dec_emitted == (8 + next_inj * 12) {
-          let (s_inj, _irid) = match admit(c_sched, long_prefills[next_inj], 1, eos_token_ids = []) {
-            Ok(p) -> p
-            Err(e) -> return Err(fe_wrap("pd.c3_inj", sched_error_text(e)))
-          }
-          c_sched = s_inj
-          next_inj = next_inj + 1
-        }
-        let (s1, plan) = match schedule_step(c_sched) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("pd.c3_s2", sched_error_text(e))) }
-        let meta = match build_batch_step_meta(plan, st.max_blocks_per_seq, d_buckets, m_buckets, graphs.mixed_seqs_cap) {
-          Ok(mt) -> mt
-          Err(e) -> return Err(fe_wrap("pd.c3_m2", e))
-        }
-        let (outs, _sn, _gms, _ug) = execute_batch_step_gpu(Llama3Model, cfg, w, sc, kv, st, tp, graphs, meta)?
-        c_sched = match complete_step(s1, outs) { Ok(s) -> s, Err(e) -> return Err(fe_wrap("pd.c3_c2", sched_error_text(e))) }
-        var base_hit = false
-        for o in outs {
-          if o.req_id == base_rids[0] { base_hit = true }
-        }
-        if base_hit {
-          let now_ts = io.with_clock_real(() => io.now())
-          let dt_ms = to_float(io.elapsed_ns(last_dec_ts, now_ts)) / 1000000.0
-          colo_tpots = colo_tpots ++ [dt_ms]
-          last_dec_ts = now_ts
-          dec_emitted = dec_emitted + 1
-        }
-      }
-      while has_pending_work(c_sched) {
-        let (s1, plan) = match schedule_step(c_sched) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("pd.c3_sd", sched_error_text(e))) }
-        let meta = match build_batch_step_meta(plan, st.max_blocks_per_seq, d_buckets, m_buckets, graphs.mixed_seqs_cap) {
-          Ok(mt) -> mt
-          Err(e) -> return Err(fe_wrap("pd.c3_md", e))
-        }
-        let (outs, _sn, _gms, _ug) = execute_batch_step_gpu(Llama3Model, cfg, w, sc, kv, st, tp, graphs, meta)?
-        c_sched = match complete_step(s1, outs) { Ok(s) -> s, Err(e) -> return Err(fe_wrap("pd.c3_cd", sched_error_text(e))) }
-      }
-      let (c_flushed, _ev) = match flush_prefix_cache(c_sched) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("pd.c3_fl", sched_error_text(e))) }
-      colo_leaked = colo_leaked + used_block_count(c_flushed.kv_pool)
-      if c_budget == 1024 {
-        colo_stats = compute_tpot_stats(colo_tpots)
-      } else {
-        colo_2048_stats = compute_tpot_stats(colo_tpots)
-      }
-    }
+    let (cs1, cs2, clk) = pd_run_llama8b_colocated_jitter(
+      cfg, w, sc, kv, st, tp, graphs, psize, num_pages, dec_prompts, long_prefills, decode_steps_target
+    )?
+    colo_stats = cs1
+    colo_2048_stats = cs2
+    colo_leaked = clk
   }
 
   # Phase 3B: 2x H200 NV18 PD Disaggregated (Rank 0 = Prefill, Rank 1 = Decode)
@@ -1911,100 +2069,16 @@ fn pd_run_llama8b_proofs(
       k = k + 1
     }
   } else {
-    # Rank 1 continuously runs B=4 CUDA Graph Decode for 64 steps, accepting each
-    # migrated 256 MiB KV cache over NVLink on comm_stream at 4 handoff checkpoints
-    # (steps 15, 30, 45, 58) with ZERO Prefill compute on GPU 1!
-    let d_buckets = decode_bucket_sizes(graphs)
-    let m_buckets = mixed_bucket_sizes(graphs)
-    var pd_tpots: List[Float] = []
-    var received_prefills = 0
-    var step = 0
-    var last_ts = io.with_clock_real(() => io.now())
-    while step < decode_steps_target {
-      # Accept incoming NVLink KV migration at checkpoints (Rank 0 prefill already completed on GPU 0)
-      if received_prefills < 4 && (step == 15 || step == 30 || step == 45 || step == 58) {
-        let (hdr, pay) = match pd_ctrl_rank1_exchange(host, port_cur, 28, (h, p) => {
-          let hm = decode_pd_handoff(h, p)?
-          let tot_p = (hm.prompt_len + psize - 1) / psize
-          Ok(encode_pd_ack(PdAckMsg { req_id = hm.req_id, decode_matched_pages = 0, delta_pages = tot_p }))
-        }) {
-          Ok(v) -> v
-          Err(e) -> return Err(fe_wrap("pd.p3_c1", e))
-        }
-        port_cur = port_cur + 1
-        let hm = match decode_pd_handoff(hdr, pay) { Ok(v) -> v, Err(e) -> return Err(fe_wrap("pd.p3_hm1", e)) }
-        let (p_s, new_sid) = create_sequence(pool)
-        let (p_a, ap) = match append_tokens(p_s, new_sid, hm.prompt_len) {
-          Ok(pair) -> pair
-          Err(e) -> return Err(fe_wrap("pd.p3_app1", kv_error_text(e)))
-        }
-        pool = p_a
-        let (recv_b, _nms, _ems) = pd_recv_kv_pages(comm, kv, xf, compute_stream, comm_stream, ap.block_table)?
-        pd_kv_bytes_migrated = pd_kv_bytes_migrated + recv_b
-        # Release the transferred verification sequence immediately after landing into KvPool
-        pool = match free_sequence(pool, new_sid) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("pd.p3_fr1", kv_error_text(e))) }
-        received_prefills = received_prefills + 1
-      }
-
-      # Execute B=4 pure Decode CUDA Graph step on GPU 1
-      var sched_seqs: List[ScheduledSeq] = []
-      var si = 0
-      while si < 4 {
-        let (p_next, ap) = match append_tokens(pool, r1_sids[si], 1) {
-          Ok(pair) -> pair
-          Err(e) -> return Err(fe_wrap("pd.p3_da", kv_error_text(e)))
-        }
-        pool = p_next
-        sched_seqs = sched_seqs ++ [ScheduledSeq {
-          req_id = si,
-          seq_id = r1_sids[si],
-          token_offset = r1_pos[si],
-          num_tokens = 1,
-          token_ids = [r1_toks[si]],
-          is_prefill_chunk = false,
-          block_table = ap.block_table,
-          slot_mapping = ap.slots,
-          cow_copy = ap.cow_copy,
-          needs_logits = true,
-        }]
-        si = si + 1
-      }
-      let plan = BatchStepPlan {
-        step_id = step,
-        scheduled = sched_seqs,
-        total_tokens = 4,
-        preempted_req_ids = [],
-        evicted_cache_blocks = 0,
-        is_decode_only = true,
-      }
-      let meta = match build_batch_step_meta(plan, st.max_blocks_per_seq, d_buckets, m_buckets, graphs.mixed_seqs_cap) {
-        Ok(mt) -> mt
-        Err(e) -> return Err(fe_wrap("pd.p3_dm", e))
-      }
-      let (outs, _sn, _gms, used_g) = execute_batch_step_gpu(Llama3Model, cfg, w, sc, kv, st, tp, graphs, meta)?
-      if used_g { pd_graph_decode_steps = pd_graph_decode_steps + 1 }
-      let now_ts = io.with_clock_real(() => io.now())
-      let dt_ms = to_float(io.elapsed_ns(last_ts, now_ts)) / 1000000.0
-      pd_tpots = pd_tpots ++ [dt_ms]
-      last_ts = now_ts
-
-      var next_toks: List[Int] = []
-      var next_pos: List[Int] = []
-      var ui = 0
-      while ui < 4 {
-        next_toks = next_toks ++ [outs[ui].next_token]
-        next_pos = next_pos ++ [r1_pos[ui] + 1]
-        ui = ui + 1
-      }
-      r1_toks = next_toks
-      r1_pos = next_pos
-      step = step + 1
-    }
-    for sid in r1_sids {
-      pool = match free_sequence(pool, sid) { Ok(p) -> p, Err(e) -> return Err(fe_wrap("pd.p3_frb", kv_error_text(e))) }
-    }
-    pd_stats = compute_tpot_stats(pd_tpots)
-    pd_prefills_done = received_prefills
+    let (p_r1, port_r1, st_r1, pref_r1, kvb_r1, gsteps_r1) = pd_run_llama8b_rank1_decode_loop(
+      cfg, w, sc, kv, st, tp, graphs, comm, xf, compute_stream, comm_stream,
+      host, port_cur, psize, pool, r1_sids, r1_toks, r1_pos, decode_steps_target
+    )?
+    pool = p_r1
+    port_cur = port_r1
+    pd_stats = st_r1
+    pd_prefills_done = pref_r1
+    pd_kv_bytes_migrated = kvb_r1
+    pd_graph_decode_steps = gsteps_r1
   }
 
   let (_pf2, _tf2, leaked_final) = match drain_pool_and_radix(pool, tree) {
