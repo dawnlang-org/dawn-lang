@@ -19,6 +19,7 @@ static dawn_adt *unsupported(void) {
 #include <dlfcn.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include "sqlite_api.h"
 
@@ -90,6 +91,7 @@ struct stmt_cache {
   struct stmt_cache_entry slots[STMT_CACHE_CAP];
   uint64_t seen_hashes[STMT_SEEN_CAP];
   unsigned seen_pos;
+  int last_hit;
   uint64_t tick;
 };
 
@@ -97,6 +99,7 @@ struct handle {
   int64_t token, parent;
   int kind, state;
   bool is_ddl;
+  int last_err_rc;
   union { sqlite3 *db; sqlite3_stmt *stmt; } ptr;
   struct stmt_cache *cache;
   struct stmt_cache_entry *slot;
@@ -202,10 +205,16 @@ static bool stmt_cache_should_admit(struct stmt_cache *cache, uint64_t h) {
 
 static struct stmt_cache_entry *stmt_cache_find(
     struct stmt_cache *cache, uint64_t h, const char *sql, size_t len) {
+  struct stmt_cache_entry *mru = &cache->slots[cache->last_hit];
+  if (mru->stmt && !mru->invalidated && mru->hash == h && mru->sql_len == len &&
+      memcmp(mru->sql, sql, len) == 0) {
+    return mru;
+  }
   for (int i = 0; i < STMT_CACHE_CAP; i++) {
     struct stmt_cache_entry *e = &cache->slots[i];
     if (e->stmt && !e->invalidated && e->hash == h && e->sql_len == len &&
         memcmp(e->sql, sql, len) == 0) {
+      cache->last_hit = i;
       return e;
     }
   }
@@ -660,5 +669,267 @@ dawn_adt *DAWN_EXTERN(sqlite_load_extension)(int64_t db, dawn_str *path, dawn_ad
   int disabled = api.db_config(d->ptr.db, 1005, 0, NULL);
   if (error) return error; /* Preserve the load failure after closing the C gate. */
   return disabled ? failure(d->ptr.db, disabled) : unit();
+#endif
+}
+
+/* ---- Direct unboxed hot-path helpers (strictly additive) ----------------- */
+#ifndef __wasi__
+static void (*sqlite_transient_dtor(void))(void *) {
+  return (void (*)(void *))(intptr_t)(-1);
+}
+#endif
+
+int64_t DAWN_EXTERN(sqlite_prepare_raw)(int64_t db, dawn_str *sql) {
+#ifdef __wasi__
+  (void)db; (void)sql;
+  return 0;
+#else
+  struct handle *h = find_handle(db, 1);
+  if (!h || !h->cache) return 0;
+  const char *sql_cstr = dawn_ffi_cstr(sql);
+  if (!sql_cstr) return 0;
+  size_t sql_len = (size_t)dawn_ffi_str_len(sql);
+  if (sql_len == 0 || sql_len > STMT_CACHE_MAX_SQL) return 0;
+  uint64_t hash = sql_hash(sql_cstr, sql_len);
+  struct stmt_cache_entry *hit = stmt_cache_find(h->cache, hash, sql_cstr, sql_len);
+  if (!hit || hit->in_use) return 0;
+  struct handle *s = new_handle(2, db);
+  if (!s) return 0;
+  hit->in_use = true;
+  hit->lru_tick = ++h->cache->tick;
+  s->ptr.stmt = hit->stmt;
+  s->slot = hit;
+  return s->token;
+#endif
+}
+
+int64_t DAWN_EXTERN(sqlite_finalize_raw)(int64_t db, int64_t stmt) {
+#ifdef __wasi__
+  (void)db; (void)stmt;
+  return 1;
+#else
+  struct handle *h = statement(db, stmt);
+  if (!h || h->is_ddl || !h->slot || h->state == 3 || h->slot->invalidated) return 1;
+  struct handle *d = find_handle(db, 1);
+  int r_rc = api.reset(h->ptr.stmt);
+  int cb_rc = r_rc == 0 ? api.clear_bindings(h->ptr.stmt) : r_rc;
+  if (r_rc == 0 && cb_rc == 0) {
+    h->slot->in_use = false;
+    if (d && d->cache) h->slot->lru_tick = ++d->cache->tick;
+    forget(h);
+    return 0;
+  }
+  return 1;
+#endif
+}
+
+int64_t DAWN_EXTERN(sqlite_bind_count_raw)(int64_t db, int64_t stmt) {
+#ifdef __wasi__
+  (void)db; (void)stmt;
+  return -100;
+#else
+  struct handle *s = statement(db, stmt);
+  if (!s) return -1;
+  return (int64_t)api.bind_parameter_count(s->ptr.stmt);
+#endif
+}
+
+int64_t DAWN_EXTERN(sqlite_column_count_raw)(int64_t db, int64_t stmt) {
+#ifdef __wasi__
+  (void)db; (void)stmt;
+  return -100;
+#else
+  struct handle *s = statement(db, stmt);
+  if (!s) return -1;
+  return (int64_t)api.column_count(s->ptr.stmt);
+#endif
+}
+
+int64_t DAWN_EXTERN(sqlite_bind_int_raw)(int64_t db, int64_t stmt, int64_t index, int64_t v) {
+#ifdef __wasi__
+  (void)db; (void)stmt; (void)index; (void)v;
+  return -100;
+#else
+  struct handle *s = statement(db, stmt);
+  if (!s) return -1;
+  if (s->state != 0) return -2;
+  if (index < 1 || index > api.bind_parameter_count(s->ptr.stmt)) return -4;
+  int rc = api.bind_int64(s->ptr.stmt, (int)index, v);
+  if (rc) { s->last_err_rc = rc; return -3; }
+  return 0;
+#endif
+}
+
+int64_t DAWN_EXTERN(sqlite_bind_float_raw)(int64_t db, int64_t stmt, int64_t index, double v) {
+#ifdef __wasi__
+  (void)db; (void)stmt; (void)index; (void)v;
+  return -100;
+#else
+  struct handle *s = statement(db, stmt);
+  if (!s) return -1;
+  if (s->state != 0) return -2;
+  if (index < 1 || index > api.bind_parameter_count(s->ptr.stmt)) return -4;
+  int rc = api.bind_double(s->ptr.stmt, (int)index, v);
+  if (rc) { s->last_err_rc = rc; return -3; }
+  return 0;
+#endif
+}
+
+int64_t DAWN_EXTERN(sqlite_bind_null_raw)(int64_t db, int64_t stmt, int64_t index) {
+#ifdef __wasi__
+  (void)db; (void)stmt; (void)index;
+  return -100;
+#else
+  struct handle *s = statement(db, stmt);
+  if (!s) return -1;
+  if (s->state != 0) return -2;
+  if (index < 1 || index > api.bind_parameter_count(s->ptr.stmt)) return -4;
+  int rc = api.bind_null(s->ptr.stmt, (int)index);
+  if (rc) { s->last_err_rc = rc; return -3; }
+  return 0;
+#endif
+}
+
+int64_t DAWN_EXTERN(sqlite_bind_text_raw)(int64_t db, int64_t stmt, int64_t index, dawn_str *v) {
+#ifdef __wasi__
+  (void)db; (void)stmt; (void)index; (void)v;
+  return -100;
+#else
+  struct handle *s = statement(db, stmt);
+  if (!s) return -1;
+  if (s->state != 0) return -2;
+  if (index < 1 || index > api.bind_parameter_count(s->ptr.stmt)) return -4;
+  int64_t n = dawn_ffi_str_len(v);
+  if (n > INT_MAX) return -4;
+  int rc = api.bind_text(s->ptr.stmt, (int)index, dawn_ffi_str_data(v), (int)n, sqlite_transient_dtor());
+  if (rc) { s->last_err_rc = rc; return -3; }
+  return 0;
+#endif
+}
+
+int64_t DAWN_EXTERN(sqlite_step_raw)(int64_t db, int64_t stmt) {
+#ifdef __wasi__
+  (void)db; (void)stmt;
+  return -100;
+#else
+  struct handle *s = statement(db, stmt);
+  if (!s) return -1;
+  if (s->state > 1) return -2;
+  int rc = api.step(s->ptr.stmt);
+  s->state = rc == 100 ? 1 : rc == 101 ? 2 : 3;
+  if (rc == 100 || rc == 101) return (int64_t)rc;
+  if ((rc & 255) == 17) {
+    struct handle *d = find_handle(db, 1);
+    if (d && d->cache) stmt_cache_invalidate_all(d->cache);
+  }
+  s->last_err_rc = rc;
+  return -3;
+#endif
+}
+
+dawn_adt *DAWN_EXTERN(sqlite_stmt_error)(int64_t db, int64_t stmt, int64_t code) {
+#ifdef __wasi__
+  (void)db; (void)stmt; (void)code;
+  return unsupported();
+#else
+  if (code == -100) return dawn_ffi_err("sqlite.unsupported_backend", "unsupported backend");
+  if (code == -1) return invalid();
+  if (code == -2) return state_error();
+  if (code == -4) return range_error();
+  struct handle *s = statement(db, stmt);
+  if (!s) return invalid();
+  struct handle *d = find_handle(db, 1);
+  return failure(d ? d->ptr.db : NULL, s->last_err_rc);
+#endif
+}
+
+int64_t DAWN_EXTERN(sqlite_col_type_raw)(int64_t db, int64_t stmt, int64_t index) {
+#ifdef __wasi__
+  (void)db; (void)stmt; (void)index;
+  return -100;
+#else
+  struct handle *s = statement(db, stmt);
+  if (!s) return -1;
+  if (s->state != 1) return -2;
+  if (index < 0 || index >= api.column_count(s->ptr.stmt)) return -4;
+  return (int64_t)api.column_type(s->ptr.stmt, (int)index);
+#endif
+}
+
+dawn_adt *DAWN_EXTERN(sqlite_col_int_direct)(int64_t db, int64_t stmt, int64_t index) {
+#ifdef __wasi__
+  (void)db; (void)stmt; (void)index;
+  return unsupported();
+#else
+  struct handle *s = statement(db, stmt);
+  if (!s) return invalid();
+  if (s->state != 1) return state_error();
+  if (index < 0 || index >= api.column_count(s->ptr.stmt)) return range_error();
+  if (api.column_type(s->ptr.stmt, (int)index) == 5) {
+    return dawn_ffi_err("sqlite.type_mismatch", "expected Int, got Null");
+  }
+  return integer(api.column_int64(s->ptr.stmt, (int)index));
+#endif
+}
+
+dawn_adt *DAWN_EXTERN(sqlite_col_float_direct)(int64_t db, int64_t stmt, int64_t index) {
+#ifdef __wasi__
+  (void)db; (void)stmt; (void)index;
+  return unsupported();
+#else
+  struct handle *s = statement(db, stmt);
+  if (!s) return invalid();
+  if (s->state != 1) return state_error();
+  if (index < 0 || index >= api.column_count(s->ptr.stmt)) return range_error();
+  if (api.column_type(s->ptr.stmt, (int)index) == 5) {
+    return dawn_ffi_err("sqlite.type_mismatch", "expected Float, got Null");
+  }
+  return dawn_ffi_ok(dawn_ffi_box_float(api.column_double(s->ptr.stmt, (int)index)));
+#endif
+}
+
+dawn_adt *DAWN_EXTERN(sqlite_col_bool_direct)(int64_t db, int64_t stmt, int64_t index) {
+#ifdef __wasi__
+  (void)db; (void)stmt; (void)index;
+  return unsupported();
+#else
+  struct handle *s = statement(db, stmt);
+  if (!s) return invalid();
+  if (s->state != 1) return state_error();
+  if (index < 0 || index >= api.column_count(s->ptr.stmt)) return range_error();
+  if (api.column_type(s->ptr.stmt, (int)index) == 5) {
+    return dawn_ffi_err("sqlite.type_mismatch", "expected Bool, got Null");
+  }
+  long long n = api.column_int64(s->ptr.stmt, (int)index);
+  if (n == 0 || n == 1) {
+    return dawn_ffi_ok(dawn_ffi_box_bool(n != 0));
+  }
+  char msg[96];
+  snprintf(msg, sizeof(msg), "expected Bool (0 or 1), got Integer(%lld)", n);
+  return dawn_ffi_err("sqlite.type_mismatch", msg);
+#endif
+}
+
+dawn_adt *DAWN_EXTERN(sqlite_col_text_direct)(int64_t db, int64_t stmt, int64_t index) {
+#ifdef __wasi__
+  (void)db; (void)stmt; (void)index;
+  return unsupported();
+#else
+  struct handle *s = statement(db, stmt);
+  if (!s) return invalid();
+  if (s->state != 1) return state_error();
+  if (index < 0 || index >= api.column_count(s->ptr.stmt)) return range_error();
+  if (api.column_type(s->ptr.stmt, (int)index) == 5) {
+    return dawn_ffi_err("sqlite.type_mismatch", "expected String, got Null");
+  }
+  const unsigned char *raw = api.column_text(s->ptr.stmt, (int)index);
+  int nbytes = api.column_bytes(s->ptr.stmt, (int)index);
+  if (!raw) return failure(find_handle(db, 1)->ptr.db, 7);
+  if (!valid_utf8(raw, nbytes)) {
+    return dawn_ffi_err("sqlite.invalid_utf8", "column is not valid UTF-8");
+  }
+  /* Copy immediately so subsequent step or finalize never invalidates the string. */
+  dawn_str *copied = dawn_ffi_str_copy((const char *)raw, nbytes);
+  return dawn_ffi_ok(copied);
 #endif
 }

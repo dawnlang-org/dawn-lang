@@ -346,25 +346,41 @@ def fallback_package(work, name):
     shutil.copytree(PACKAGE, pkg)
     source = pkg / "src/sqlite.dawn"
     text = source.read_text()
-    entries = re.findall(r'fn (sq_[a-z_]+)\(([^\n]*)\) -> Result\[([^\n]+), ForeignError\] !io =\s*extern c "(sqlite_[a-z_]+)" else', text)
+    entries = re.findall(
+        r'fn (sq_[a-z_]+)\(([^\n]*)\) -> (Result\[[^\n]+, ForeignError\]|Int) !io =\s*extern c "(sqlite_[a-z_]+)" else ([^\n]+)',
+        text,
+    )
     c_symbols = set(re.findall(r'DAWN_EXTERN\((sqlite_[a-z_]+)\)', (pkg / "src/sqlite_stub.c").read_text()))
-    assert entries and {row[3] for row in entries} == c_symbols, "every extern and C entry must be covered"
+    assert entries and {row[3] for row in entries} == c_symbols, (
+        "every extern and C entry must be covered",
+        {row[3] for row in entries} ^ c_symbols,
+    )
     calls = []
-    for fn, params, ret, symbol in entries:
+    for fn, params, ret, symbol, fallback_expr in entries:
         args = []
         for param in params.split(", "):
             typ = param.split(": ", 1)[1]
             args.append({"Int": "123", "Float": "1.5", "Bool": "false", "String": '"value"', "Option[String]": "None"}[typ])
-        calls.append('  refuse(' + fn + '(' + ", ".join(args) + '), "' + symbol + '")')
+        if ret == "Int":
+            expected_code = fallback_expr.strip()
+            assert re.fullmatch(r'-?[0-9]+', expected_code), (symbol, expected_code)
+            calls.append('  refuse_raw(' + fn + '(' + ", ".join(args) + '), ' + expected_code + ', "' + symbol + '")')
+        else:
+            calls.append('  refuse(' + fn + '(' + ", ".join(args) + '), "' + symbol + '")')
     extra = '''
 fn refuse[T](result: Result[T, ForeignError], label: String) -> Unit = match result {
   Err(e) -> if e.kind != "sqlite.unsupported_backend" { panic(label ++ ": " ++ e.kind) }
   Ok(_) -> panic(label ++ ": unsupported entry returned Ok")
 }
+fn refuse_raw(got: Int, expected: Int, label: String) -> Unit =
+  if got != expected { panic(label ++ ": expected " ++ show(expected) ++ ", got " ++ show(got)) }
 fn empty_result() -> Result[Unit, ForeignError] = Ok(())
 pub fn main() -> Unit !io = {
-'''+ "\n".join(calls) + '''
+''' + "\n".join(calls) + '''
   refuse(query(123, "select 1", [], [ColInt]), "public-query")
+  refuse(query_rows(123, "select 1", [], 1, (_c, _i) => empty_result()), "public-query-rows")
+  refuse(query_one_row(123, "select 1", [], 1, (_c, _i) => empty_result()), "public-query-one-row")
+  refuse(query_opt_row(123, "select 1", [], 1, (_c, _i) => empty_result()), "public-query-opt-row")
   refuse(execute(123, "select 1", []), "public-execute")
   refuse(execute_changes(123, "insert into t values(1)", []), "public-changes")
   refuse(last_id(123), "public-last-id")
