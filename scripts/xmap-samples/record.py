@@ -29,6 +29,7 @@ two programs and its Tile IR half went with it.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+import importlib.util
 from pathlib import Path
 import os
 
@@ -38,6 +39,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 
 ROOT = Path(__file__).resolve().parents[2]
 DAWN = os.environ.get("DAWN_BIN", str(ROOT / "bin" / "dawn"))
@@ -69,11 +71,95 @@ def fail(msg):
     sys.exit(1)
 
 
-def run(cmd, cwd=ROOT):
-    r = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd)
+_WARM_LOCK = threading.Lock()
+_WARM = None
+
+
+def _available_cpus():
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:
+        return os.cpu_count() or 1
+
+
+def detect_jobs():
+    raw = os.environ.get("DAWN_XMAP_SAMPLES_JOBS", "").strip()
+    if raw:
+        try:
+            jobs = int(raw)
+        except ValueError:
+            fail(f"DAWN_XMAP_SAMPLES_JOBS must be a positive integer: {raw}")
+        if jobs < 1:
+            fail(f"DAWN_XMAP_SAMPLES_JOBS must be >= 1: {raw}")
+        return jobs
+    return max(1, min(4, _available_cpus()))
+
+
+def _std_embedded_matches():
+    std_dir = ROOT / "std"
+    embed_path = ROOT / "selfhost" / "src" / "embed" / "stdsrc.dawn"
+    gen_path = ROOT / "scripts" / "gen-stdsrc.py"
+    if not (std_dir / "modules.txt").is_file() or not embed_path.is_file() or not gen_path.is_file():
+        return False
+    spec = importlib.util.spec_from_file_location("_xmap_record_gen_stdsrc", gen_path)
+    gen = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gen)
+    gen.STD = std_dir
+    idx_text = (std_dir / "modules.txt").read_text(encoding="utf-8")
+    names = gen.index_names(idx_text)
+    files = ["modules.txt"] + [n + ".dawn" for n in names]
+    embed_text = embed_path.read_text(encoding="utf-8")
+    for fname in files:
+        fpath = std_dir / fname
+        if not fpath.is_file():
+            return False
+        snippet = f'name == "{fname}" {{\n    Some("{gen.esc(fpath.read_text(encoding="utf-8"))}")'
+        if snippet not in embed_text:
+            return False
+    return f'"{gen.esc(gen.moved_rows(names))}"' in embed_text
+
+
+def ensure_warm():
+    global _WARM
+    if _WARM is not None:
+        return _WARM
+    with _WARM_LOCK:
+        if _WARM is not None:
+            return _WARM
+        env = dict(os.environ, DAWN_SEED_CHAIN="jar")
+        run([DAWN, "--version"], env=env)
+        if "DAWN_BIN" not in os.environ and (ROOT / "build" / "dawn-selfhost.jar").is_file():
+            java_bin = run([DAWN], env={**env, "DAWN_LAUNCHER_PRINT_JAVA": "1"}).stdout.strip().splitlines()[-1].strip()
+            run_env = dict(env)
+            if _std_embedded_matches():
+                run_env.pop("DAWN_STD", None)
+            else:
+                run_env["DAWN_STD"] = str(ROOT / "std")
+            cmd_prefix = [
+                java_bin, "-XX:-UsePerfData", "-Xss512m", "-Xmx2g",
+                "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1",
+                "-jar", str(ROOT / "build" / "dawn-selfhost.jar"),
+            ]
+            _WARM = (cmd_prefix, run_env, True)
+        else:
+            _WARM = ([DAWN], env, False)
+        return _WARM
+
+
+def run(cmd, cwd=ROOT, env=None):
+    r = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd, env=env)
     if r.returncode != 0:
         fail(f"`{' '.join(str(c) for c in cmd)}` failed:\n" + (r.stderr + r.stdout)[-3000:])
     return r
+
+
+def run_dawn(args, tmp_dir):
+    cmd_prefix, base_env, is_java = ensure_warm()
+    env = dict(base_env, TMPDIR=str(tmp_dir))
+    cmd = list(cmd_prefix)
+    if is_java:
+        cmd.insert(1, f"-Djava.io.tmpdir={tmp_dir}")
+    return run(cmd + [str(a) for a in args], env=env)
 
 
 def javap_binary():
@@ -119,8 +205,8 @@ def write_raw(prog, outdir):
     with tempfile.TemporaryDirectory(prefix="xmap-samples.") as w:
         work = Path(w)
         target, module = target_of(prog, work)
-        run([DAWN, "__emitc", str(target), "-o", str(d / "out.c"), "--map", str(d / "c.dawnmap")])
-        run([DAWN, "__emit", str(target), "-o", str(work / "classes"), "--map", str(d / "jvm.dawnmap")])
+        run_dawn(["__emitc", str(target), "-o", str(d / "out.c"), "--map", str(d / "c.dawnmap")], work)
+        run_dawn(["__emit", str(target), "-o", str(work / "classes"), "--map", str(d / "jvm.dawnmap")], work)
         listing = run([javap_binary(), "-J-XX:-UsePerfData", "-c", "-p", "-s", str(work / "classes" / f"{module}.class")]).stdout
     (d / "javap.txt").write_text(listing, encoding="utf-8")
     spec = [f"source {prog['source']}", f"module {module}"]
@@ -131,10 +217,12 @@ def main_raw(out, progs):
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
-    # each program is its own pair of compiler runs and its own directory, so
-    # they go three at a time; the files and the order of programs.txt are the
-    # same as one at a time
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    ensure_warm()
+    workers = detect_jobs()
+    # Each program is its own pair of compiler runs and its own directory, so
+    # they run concurrently in a bounded worker pool while preserving exact
+    # output and programs.txt ordering.
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         for prog, _ in zip(progs, pool.map(lambda p: write_raw(p, out), progs)):
             print(f"xmap-samples: {prog['name']}: recorded")
     names = [p["name"] for p in progs]

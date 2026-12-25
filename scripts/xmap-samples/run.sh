@@ -52,39 +52,137 @@ trap 'rm -rf "${W:?}"' EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
-# One run of the checker over one raw directory, into one output directory.
-# $1 = checker project, $2 = raw dir, $3 = out dir, then its flags.
+default_jobs() {
+  python3 - <<'PY'
+import os
+try:
+    n = len(os.sched_getaffinity(0))
+except AttributeError:
+    n = os.cpu_count() or 1
+print(max(1, min(4, n)))
+PY
+}
+
+jobs="${DAWN_XMAP_SAMPLES_JOBS:-$(default_jobs)}"
+case "$jobs" in
+  ''|*[!0-9]*|0) fail "invalid DAWN_XMAP_SAMPLES_JOBS: $jobs" ;;
+esac
+
+if [ "${BASH_VERSINFO[0]:-0}" -gt 4 ] || \
+    { [ "${BASH_VERSINFO[0]:-0}" -eq 4 ] && [ "${BASH_VERSINFO[1]:-0}" -ge 3 ]; }; then
+  has_wait_n=1
+else
+  has_wait_n=0
+fi
+
+pool_pids=()
+
+pool_wait_one() {
+  while [ "${#pool_pids[@]}" -ge "$jobs" ]; do
+    if [ "$has_wait_n" = 1 ]; then
+      wait -n 2>/dev/null || true
+    else
+      sleep 0.1
+    fi
+    local alive=() pid
+    for pid in "${pool_pids[@]}"; do
+      if kill -0 "$pid" 2>/dev/null; then
+        alive+=("$pid")
+      fi
+    done
+    pool_pids=("${alive[@]}")
+  done
+}
+
+pool_spawn() {
+  local dir=$1
+  shift
+  mkdir -p "$dir/tmp"
+  pool_wait_one
+  (
+    set +e
+    (
+      set -euo pipefail
+      export TMPDIR="$dir/tmp"
+      "$@"
+    ) > "$dir/out" 2> "$dir/err"
+    printf '%s\n' "$?" > "$dir/rc"
+  ) &
+  pool_pids+=("$!")
+}
+
+pool_drain() {
+  local pid
+  for pid in "${pool_pids[@]}"; do
+    wait "$pid" 2>/dev/null || true
+  done
+  pool_pids=()
+}
+
+task_replay() {
+  local dir=$1 label=$2 rc=""
+  if [ -f "$dir/rc" ]; then rc="$(cat "$dir/rc")"; fi
+  if [ -s "$dir/out" ]; then cat "$dir/out"; fi
+  if [ -s "$dir/err" ]; then cat "$dir/err" >&2; fi
+  if [ "$rc" != 0 ]; then
+    fail "xmap-samples task $label exited with status ${rc:-missing}"
+  fi
+}
+
+# Warm build/dawn-selfhost.jar once and run with C1 + SerialGC to avoid
+# repeated launcher checksums and C2 thread contention.
+"$DAWN" --version > /dev/null
+java_bin="${JAVA_HOME:+$JAVA_HOME/bin/}java"
+command -v "$java_bin" > /dev/null || java_bin="java"
+compiler_cli="$DAWN"
+use_direct_jar=0
+if [ -z "${DAWN_BIN:-}" ] && [ -f "$ROOT/build/dawn-selfhost.jar" ]; then
+  resolved="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$DAWN" | tail -n 1)"
+  if [ -n "$resolved" ] && [ -x "$resolved" ]; then
+    java_bin="$resolved"
+    use_direct_jar=1
+    compiler_cli="$W/compiler-cli"
+    cat > "$compiler_cli" <<EOF
+#!/bin/sh
+export DAWN_STD="$ROOT/std"
+exec "$java_bin" -XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Djava.io.tmpdir="\${TMPDIR:-$W}" -Xss512m -Xmx2g -jar "$ROOT/build/dawn-selfhost.jar" "\$@"
+EOF
+    chmod +x "$compiler_cli"
+  fi
+fi
+
+# Compile scripts/xmap-samples once into a reusable JAR so all 6 unmutated
+# invocations (mod, c-only, whole, moved, pc, renamed) execute directly without
+# recompiling packages/xmap six times.
+xmap_jar="$W/xmap-cli.jar"
+run_xmap_jar() {
+  local raw="$1" out="$2"
+  shift 2
+  mkdir -p "$out"
+  "$java_bin" -XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 \
+    -Djava.io.tmpdir="${TMPDIR:-$W}" -Xss512m -Xmx2g \
+    -jar "$xmap_jar" "$raw" "$out" "$@"
+}
+
+# One run of a mutated checker project over one raw directory.
 check_run() {
   local proj="$1" raw="$2" out="$3"
   shift 3
   mkdir -p "$out"
-  "$DAWN" run "$proj" -- "$raw" "$out" "$@"
+  "$compiler_cli" run "$proj" -- "$raw" "$out" "$@"
 }
 
 echo "== recording the Playground's starter programs =="
+# Build xmap-cli.jar in parallel with sample recording (or right after).
+( "$compiler_cli" build scripts/xmap-samples -o "$xmap_jar" > "$W/xmap-build.log" 2>&1 ) &
+build_pid=$!
 python3 scripts/xmap-samples/record.py --samples "$W/raw"
+if ! wait "$build_pid"; then
+  cat "$W/xmap-build.log" >&2
+  fail "could not build scripts/xmap-samples"
+fi
 
-echo "== every program maps with no gap =="
-check_run scripts/xmap-samples "$W/raw" "$W/mod" --strict >"$W/mod.log" ||
-  { cat "$W/mod.log" >&2; fail "the package refuses a program (a gap, or an unreadable map)"; }
-grep -q '^gaps .* [1-9]' "$W/mod.log" && fail "a program has gaps"
-N="$(grep -c '^gaps .* 0$' "$W/mod.log")"
-WANT="$(find site/play-ui/samples -maxdepth 1 -name '*.dawn' | wc -l | tr -d ' ')"
-[ "$N" = "$WANT" ] || fail "expected $WANT programs with no gap, got $N"
-echo "ok: $N programs, no gap"
-
-echo "== C-only tables map independently with no gap =="
-check_run scripts/xmap-samples "$W/raw" "$W/c-only" --strict --c-only >"$W/c-only.log" ||
-  { cat "$W/c-only.log" >&2; fail "C-only mapping has a local gap"; }
-python3 scripts/xmap-samples/compare-c.py "$W/mod" "$W/c-only"
-
-
-[ "$CONTROLS" = 0 ] && { echo "OK: every program maps with no gap (controls skipped)"; exit 0; }
-
-# ---- the controls ----
-# A copy of the package with one text changed, and a copy of the checker that
-# uses it. $1 = name, $2 = file of the package (under src/), $3 = text to
-# find, $4 = text to put.
+# ---- prepare mutated copies & defective inputs upfront ----------------------
 mutated() {
   local name="$1" file="$2" from="$3" to="$4"
   mkdir -p "$W/$name/pkg" "$W/$name/cli"
@@ -101,21 +199,6 @@ open(p, "w", encoding="utf-8").write(s.replace(a, b))
 PY
 }
 
-# the package drops the `out` row of call 1 of every pane: its tests, which
-# hold the `.xmap` of a small program, have to notice
-mutated drop xmap.dawn \
-  '      rows = rows ++ [out_row(p.kind, c.id, p.outs[c.id])]' \
-  '      let kept: List[String] = if c.id == 1 { [] } else { [out_row(p.kind, c.id, p.outs[c.id])] }
-      rows = rows ++ kept'
-if "$DAWN" test "$W/drop/pkg" >"$W/drop.log" 2>&1; then
-  fail "control: a package that drops an out row still passes its tests"
-fi
-grep -q 'FAIL' "$W/drop.log" || { cat "$W/drop.log" >&2; fail "control: the mutated package did not fail by a test"; }
-echo "ok: a package that drops an out row fails its own tests"
-
-# A raw directory holding the shapes sample with one defect put in some of its maps.
-# $1 = name, $2 = the maps to damage, $3 = python run over each map's rows
-# with `lo0` bound to the place of the first call of shapes in the C map.
 defective() {
   local name="$1" files="$2" py="$3"
   mkdir -p "$W/$name"
@@ -136,57 +219,117 @@ PY
   done
 }
 
-# the first call of shapes: moved one place in the C map only
-defective moved c.dawnmap "mine[0][6] = str(int(lo0) + 1)"
-# its pc range ends past its method's code
-defective pc jvm.dawnmap "mine[0][3] = '100000'"
-# its name is said to be at its last character, in both maps, where a closing
-# parenthesis is and no identifier starts
-defective renamed "c.dawnmap jvm.dawnmap" "
-for r in mine:
-    r[8] = str(int(r[7]) - 1)"
+run_mod_task() {
+  run_xmap_jar "$W/raw" "$W/mod" --strict >"$W/mod.log" || {
+    cat "$W/mod.log" >&2
+    fail "the package refuses a program (a gap, or an unreadable map)"
+  }
+  grep -q '^gaps .* [1-9]' "$W/mod.log" && fail "a program has gaps"
+  local n want
+  n="$(grep -c '^gaps .* 0$' "$W/mod.log")"
+  want="$(find site/play-ui/samples -maxdepth 1 -name '*.dawn' | wc -l | tr -d ' ')"
+  [ "$n" = "$want" ] || fail "expected $want programs with no gap, got $n"
+  echo "ok: $n programs, no gap"
+}
 
-expect_refused() {
+run_c_only_task() {
+  run_xmap_jar "$W/raw" "$W/c-only" --strict --c-only >"$W/c-only.log" || {
+    cat "$W/c-only.log" >&2
+    fail "C-only mapping has a local gap"
+  }
+}
+
+run_drop_task() {
+  if "$compiler_cli" test "$W/drop/pkg" >"$W/drop.log" 2>&1; then
+    fail "control: a package that drops an out row still passes its tests"
+  fi
+  grep -q 'FAIL' "$W/drop.log" || { cat "$W/drop.log" >&2; fail "control: the mutated package did not fail by a test"; }
+  echo "ok: a package that drops an out row fails its own tests"
+}
+
+run_whole_task() {
+  run_xmap_jar "$W/whole" "$W/out-whole" --strict >/dev/null 2>&1 || fail "the undamaged input was refused"
+}
+
+run_refused_task() {
   local label="$1" words="$2"
-  if check_run scripts/xmap-samples "$W/$label" "$W/out-$label" --strict >"$W/$label.log" 2>&1; then
+  if run_xmap_jar "$W/$label" "$W/out-$label" --strict >"$W/$label.log" 2>&1; then
     fail "control $label: the defective input was not refused"
   fi
   grep -q "$words" "$W/$label.log" || { cat "$W/$label.log" >&2; fail "control $label: refused, but not in the words '$words'"; }
   echo "ok: $label is refused ($words)"
 }
 
-# the positive control: the same program, undamaged, passes
-mkdir -p "$W/whole"
-printf 'shapes\n' >"$W/whole/programs.txt"
-cp -R "$W/raw/shapes" "$W/whole/shapes"
-check_run scripts/xmap-samples "$W/whole" "$W/out-whole" --strict >/dev/null 2>&1 || fail "the undamaged input was refused"
-expect_refused moved "and not in the other"
-expect_refused pc "are outside its method's code"
-expect_refused renamed "which is no identifier"
+run_noop_task() {
+  if check_run "$W/noop/cli" "$W/attn" "$W/out-noop" --strict >"$W/noop.log" 2>&1; then
+    fail "control: a package that does not name an operator call still maps the flash attention sample"
+  fi
+  grep -q "which is no identifier" "$W/noop.log" || { cat "$W/noop.log" >&2; fail "control: refused, but not in the words 'which is no identifier'"; }
+  echo "ok: a package that does not name an operator call refuses the flash attention sample"
+}
 
-# the package no longer names an operator or a literal the maps record as a
-# call: the tileir sample, whose kernel is written with them, is refused (the
-# same sample under the checked-in package passed above, among all of them)
-[ -d "$W/raw/flash_attn" ] || fail "the flash attention sample was not recorded"
-mutated noop table.dawn \
-  'let named: Option[(String, Int)] = if cw != "" && cw == what_of(j_what(j, module, k)) { unspelled_name(src, lo, hi, nlo, cw) } else { None }' \
-  'let named: Option[(String, Int)] = None'
-mkdir -p "$W/attn"
-printf 'flash_attn\n' >"$W/attn/programs.txt"
-cp -R "$W/raw/flash_attn" "$W/attn/flash_attn"
-if check_run "$W/noop/cli" "$W/attn" "$W/out-noop" --strict >"$W/noop.log" 2>&1; then
-  fail "control: a package that does not name an operator call still maps the flash attention sample"
-fi
-grep -q "which is no identifier" "$W/noop.log" || { cat "$W/noop.log" >&2; fail "control: refused, but not in the words 'which is no identifier'"; }
-echo "ok: a package that does not name an operator call refuses the flash attention sample"
+run_lax_task() {
+  if check_run "$W/lax/cli" "$W/moved" "$W/out-lax" --strict >/dev/null 2>&1; then
+    echo "ok: with the strict entry weakened, a defective input is no longer refused (so the controls above can see it)"
+  else
+    fail "control: a weakened strict entry still refuses the defective input"
+  fi
+}
 
-# the package's strict entry stops refusing
-mutated lax xmap.dawn \
-  'pub fn strict(b: Built) -> Result[Built, String] = if len(b.gaps) == 0 { Ok(b) } else { Err(b.gaps[0]) }' \
-  'pub fn strict(b: Built) -> Result[Built, String] = Ok(b)'
-if check_run "$W/lax/cli" "$W/moved" "$W/out-lax" --strict >/dev/null 2>&1; then
-  echo "ok: with the strict entry weakened, a defective input is no longer refused (so the controls above can see it)"
+tasks_dir="$W/tasks"
+
+if [ "$CONTROLS" = 1 ]; then
+  mutated drop xmap.dawn \
+    '      rows = rows ++ [out_row(p.kind, c.id, p.outs[c.id])]' \
+    '      let kept: List[String] = if c.id == 1 { [] } else { [out_row(p.kind, c.id, p.outs[c.id])] }
+      rows = rows ++ kept'
+  defective moved c.dawnmap "mine[0][6] = str(int(lo0) + 1)"
+  defective pc jvm.dawnmap "mine[0][3] = '100000'"
+  defective renamed "c.dawnmap jvm.dawnmap" "
+for r in mine:
+    r[8] = str(int(r[7]) - 1)"
+  mkdir -p "$W/whole"
+  printf 'shapes\n' >"$W/whole/programs.txt"
+  cp -R "$W/raw/shapes" "$W/whole/shapes"
+  [ -d "$W/raw/flash_attn" ] || fail "the flash attention sample was not recorded"
+  mutated noop table.dawn \
+    'let named: Option[(String, Int)] = if cw != "" && cw == what_of(j_what(j, module, k)) { unspelled_name(src, lo, hi, nlo, cw) } else { None }' \
+    'let named: Option[(String, Int)] = None'
+  mkdir -p "$W/attn"
+  printf 'flash_attn\n' >"$W/attn/programs.txt"
+  cp -R "$W/raw/flash_attn" "$W/attn/flash_attn"
+  mutated lax xmap.dawn \
+    'pub fn strict(b: Built) -> Result[Built, String] = if len(b.gaps) == 0 { Ok(b) } else { Err(b.gaps[0]) }' \
+    'pub fn strict(b: Built) -> Result[Built, String] = Ok(b)'
+
+  # Schedule the 3 mutated package builds/tests first (longest), alongside all
+  # 6 precompiled xmap-cli.jar runs; replay outputs in exact original order.
+  pool_spawn "$tasks_dir/drop" run_drop_task
+  pool_spawn "$tasks_dir/noop" run_noop_task
+  pool_spawn "$tasks_dir/lax" run_lax_task
+  pool_spawn "$tasks_dir/mod" run_mod_task
+  pool_spawn "$tasks_dir/c-only" run_c_only_task
+  pool_spawn "$tasks_dir/whole" run_whole_task
+  pool_spawn "$tasks_dir/moved" run_refused_task moved "and not in the other"
+  pool_spawn "$tasks_dir/pc" run_refused_task pc "are outside its method's code"
+  pool_spawn "$tasks_dir/renamed" run_refused_task renamed "which is no identifier"
 else
-  fail "control: a weakened strict entry still refuses the defective input"
+  pool_spawn "$tasks_dir/mod" run_mod_task
+  pool_spawn "$tasks_dir/c-only" run_c_only_task
 fi
+
+pool_drain
+
+echo "== every program maps with no gap =="
+task_replay "$tasks_dir/mod" mod
+
+echo "== C-only tables map independently with no gap =="
+task_replay "$tasks_dir/c-only" c-only
+python3 scripts/xmap-samples/compare-c.py "$W/mod" "$W/c-only"
+
+[ "$CONTROLS" = 0 ] && { echo "OK: every program maps with no gap (controls skipped)"; exit 0; }
+
+for t in drop whole moved pc renamed noop lax; do
+  task_replay "$tasks_dir/$t" "$t"
+done
 echo "OK: every program maps with no gap, and each control went red"
