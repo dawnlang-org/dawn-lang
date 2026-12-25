@@ -109,6 +109,7 @@ WEEK = timedelta(days=7)
 # after it that concluded success ran all seven anyway. The eighth
 # (2026-10-10) is left out for the same reason.
 TILE_SHARDS = tuple(f"tile-golden-{i}" for i in range(1, 7))
+CI_DEDUPED_ONLY_JOBS = frozenset({"secrets"})
 GATES = ".github/workflows/gates.yml"
 HERE = Path(__file__).resolve().parent
 
@@ -151,6 +152,12 @@ def ran_shards(run):
     return all(job in run.get("jobs", {}) for job in TILE_SHARDS)
 
 
+def is_mq_deduped(run):
+    """A ci.yml push run that skipped `test` because merge_group already verified it."""
+    jobs = run.get("jobs", {})
+    return bool(jobs) and set(jobs) <= CI_DEDUPED_ONLY_JOBS
+
+
 def median(values):
     return statistics.median(values) if values else None
 
@@ -188,7 +195,10 @@ class DeclaredAt:
 
 
 def summarise(ci_runs, tile_runs, declared):
-    full = [run for run in ci_runs if run.get("conclusion") == "success"]
+    full = [run for run in ci_runs
+            if run.get("conclusion") == "success" and not is_mq_deduped(run)]
+    ci_deduped = [run for run in ci_runs
+                  if run.get("conclusion") == "success" and is_mq_deduped(run)]
     totals = [sum(run["jobs"].values()) for run in full]
     spans = [run["span"] for run in full if run.get("span") is not None]
     shares = dict.fromkeys(FAMILIES, 0)
@@ -208,6 +218,7 @@ def summarise(ci_runs, tile_runs, declared):
     return {
         "pushes": len(ci_runs),
         "full": full,
+        "ci_deduped": len(ci_deduped),
         "median_total": median(totals),
         "median_span": median(spans),
         "family_seconds": shares,
@@ -236,7 +247,8 @@ def shape_changes(ci_runs, declared):
     """`shape changed at <sha>: N->M jobs, declared X->Y`, oldest first."""
     lines = []
     previous = None
-    full = sorted((run for run in ci_runs if run.get("conclusion") == "success"),
+    full = sorted((run for run in ci_runs
+                   if run.get("conclusion") == "success" and not is_mq_deduped(run)),
                   key=lambda run: when(run["created"]))
     for run in full:
         if previous is not None and shape(run) != shape(previous):
@@ -320,6 +332,8 @@ def table(this, last, start, now):
         "|---|---|---|",
         f"| pushes | {this['pushes']} | {last['pushes']} |",
         f"| successful (full-set) runs | {len(this['full'])} | {len(last['full'])} |",
+        f"| ci.yml push runs skipped as already verified by merge_group |"
+        f" {this['ci_deduped']} | {last['ci_deduped']} |",
         f"| median job-seconds per successful push |"
         f" {number(this['median_total'])} | {number(last['median_total'])} |",
         f"| median of job-seconds / declared push-total |"
@@ -566,6 +580,20 @@ def selftest():
     if ("| tile.yml push runs skipped as an already verified tree | 3 | 0 |" not in text
             or "| tile.yml push runs that ran the shards | 1 (9%)" not in text):
         failures.append("deduplicated tile runs are counted as triggers:\n" + text)
+    # MQ-deduped main push runs (only `secrets` ran) must count as pushes and
+    # appear in their own row without polluting full-set medians or shapes.
+    ci_mq, tile_mq = _weeks(21600, 21600)
+    for k in range(4):
+        ci_mq["per_run"].append(
+            _run(0.1 + k * 0.05, 8, jobs={"secrets": 8}, sha=f"{9000 + k:040d}"))
+    text_mq, reasons_mq = report(ci_mq, tile_mq, NOW, _declared(40000))
+    if (reasons_mq
+            or "| pushes | 15 | 10 |" not in text_mq
+            or "| successful (full-set) runs | 10 | 10 |" not in text_mq
+            or "| ci.yml push runs skipped as already verified by merge_group | 4 | 0 |" not in text_mq
+            or "| median job-seconds per successful push | 21,600 | 21,600 |" not in text_mq
+            or "shape changed" in text_mq):
+        failures.append("MQ-deduped ci runs polluted full-set totals or shapes:\n" + text_mq)
     wanted = {"incremental-7-2": "incremental", "builtin-type-1": "mutants",
               "classfile-never-mutants": "mutants", "prev-diff-native": "native",
               "prev-diff": "other", "contracts-2": "contracts",
