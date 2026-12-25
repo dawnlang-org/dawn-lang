@@ -174,9 +174,18 @@ b near scripts/tile-gpu-diff/red_diff.dawn
 #     declaration head, `== test` parses as a valid expression ending
 #     `u64_eq_pair`, leaving the test title string at module top level so the
 #     `test` block is lost, #1298).
+#   tar: property too strict (inserting `}` before `?` in
+#     `let p = decode_utf8_no_nul(val_bytes, "PAX path") } ?` at line 436
+#     legally closes the inner `else { ... }` block and attaches postfix `?`
+#     to the `if ... else { ... }` expression, which is grammatically valid
+#     Dawn syntax per spec §4.6/§8.1; line 437 (`st = ...`) and line 438 (`}`)
+#     then parse cleanly inside the outer `if key == "path" { ... }` block, so
+#     the surplus `}` cannot be diagnosed until `} else if` at line 439,
+#     3 lines away, #1327).
 KNOWN_DEFECTS = """\
 b near examples/traits/traits.dawn
 b near packages/bpe/src/bpe.dawn
+b near packages/inflate/src/tar.dawn
 b near packages/llm/src/quant.dawn
 b near packages/llm_gpu/src/tileops/head.dawn
 b near packages/llm_gpu/src/tileops/kv_ops.dawn
