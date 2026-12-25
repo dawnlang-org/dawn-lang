@@ -291,7 +291,7 @@ PY
     fail "$label compiler did not emit C"
   fi
   if ! CC="$cc_bin" python3 -B "$root/scripts/cc-mutant-units.py" \
-      --opt O2 --cache-dir "$mutant_cc_cache" \
+      --opt O0 --cache-dir "$mutant_cc_cache" \
       --rt-obj "$mutant_rt_obj" --jobs "$cc_jobs" \
       --runtime "$root/runtime/c" -o "$output" "$c_dir" \
       >> "$work/$label-build.out" 2>&1; then
@@ -310,8 +310,10 @@ build_compiler() {
     return
   fi
   if [ "$use_direct_jar" = 1 ]; then
-    if ! DAWN_STD="$root/std" "$java_bin" "${compiler_jvm_opts[@]}" \
-        -jar "$root/build/dawn-selfhost.jar" build "$source" -o "$output" \
+    if ! DAWN_SELFHOST_CP="" DAWN_STD="$root/std" "$java_bin" "${compiler_jvm_opts[@]}" \
+        -jar "$root/build/dawn-selfhost.jar" build \
+        --vendor org/objectweb/asm --vendor coursierapi \
+        "$source" -o "$output" \
         > "$work/$label-build.out" 2>&1; then
       cat "$work/$label-build.out" >&2
       fail "$label compiler did not compile"
@@ -463,7 +465,9 @@ probe_compiler() {
   fi
 
   if [ -n "$dawnc" ]; then
-    if ! record_status "$output/runtime" timeout --kill-after=5s 45s "$jar" run -O0 "$runtime" \
+    local rt_cache="${DAWN_SYNTAX_POOL_RUNTIME_CC_CACHE:-$work/runtime-cc-cache}"
+    mkdir -p "$rt_cache"
+    if ! record_status "$output/runtime" env DAWN_CC_CACHE_DIR="$rt_cache" timeout --kill-after=5s 45s "$jar" run -O0 "$runtime" \
         > "$output/runtime.out" 2> "$output/runtime.err" ||
         ! cmp -s "$runtime_expected" "$output/runtime.out" ||
         [ -s "$output/runtime.err" ]; then
@@ -586,12 +590,12 @@ fi
 if [ "$syntax_phase" = fixtures ]; then exit 0; fi
 
 if [ -n "$dawnc" ]; then
-  mutant_cc_cache="${DAWN_MUTANT_CC_CACHE:-$work/mutant-o2-cache}"
-  mutant_rt_obj="${DAWN_MUTANT_RT_OBJ:-$work/dawn_rt_o2.o}"
+  mutant_cc_cache="${SYNTAX_POOL_OBJ_CACHE:-${DAWN_MUTANT_CC_CACHE:-$work/mutant-o0-cache}}"
+  mutant_rt_obj="${DAWN_MUTANT_RT_OBJ:-$work/dawn_rt_o0.o}"
   mkdir -p "$mutant_cc_cache"
   if [ ! -f "$mutant_rt_obj" ]; then
     CC="$cc_bin" python3 -B "$root/scripts/cc-mutant-units.py" \
-      --opt O2 --runtime "$root/runtime/c" \
+      --opt O0 --runtime "$root/runtime/c" \
       --compile-rt-obj "$mutant_rt_obj"
   fi
 fi
