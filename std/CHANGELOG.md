@@ -3,6 +3,12 @@
 The standard library ships with the compiler release. Source package versions
 are recorded separately in their own changelogs.
 
+## 0.109.0 (release preparation)
+
+- **Breaking:** replace fixed-arity `std/gpu` `Entry1`..`Entry6` and `trace1`..`trace6` host launch APIs with record-driven Route B `Entry[P]` and `KBuild`.
+- Add non-blocking CUDA stream, CUDA Graph capture/replay, and multi-device Primary Context primitives to `std/gpu`.
+- Compact cancelled timer entries in the `std/net` reactor heap in `O(n)` via bottom-up heapify so long-lived timeout workloads stay bounded at `O(live)` memory.
+
 ## 0.108.0 (release preparation)
 
 - **Breaking:** `std/mem` capture checking now rejects escaping `Mem[@s]` buffers across `ctl` continuations and Java SAM boundaries, and `discard` tracks callback captures.
