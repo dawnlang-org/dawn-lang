@@ -149,6 +149,35 @@ def javap(class_file):
     return proc.stdout if proc.returncode == 0 else ""
 
 
+def javap_batch(class_files):
+    """Disassemble several class files in one javap JVM, falling back per file."""
+    paths = [Path(p) for p in class_files]
+    if not paths:
+        return {}
+    if len(paths) == 1:
+        return {paths[0]: javap(paths[0])}
+    proc = run([
+        JAVAP,
+        "-J-XX:-UsePerfData",
+        "-J-XX:+UseSerialGC",
+        "-J-XX:TieredStopAtLevel=1",
+        "-c",
+        "-p",
+        *[str(p) for p in paths],
+    ])
+    if proc.returncode == 0:
+        sections = []
+        current = []
+        for line in proc.stdout.splitlines():
+            current.append(line)
+            if line == "}":
+                sections.append("\n".join(current) + "\n")
+                current = []
+        if len(sections) == len(paths) and not any(s.strip() for s in current):
+            return dict(zip(paths, sections))
+    return {p: javap(p) for p in paths}
+
+
 def terminates(body, call, discarded):
     expected = []
     if discarded:
@@ -188,7 +217,21 @@ def core_shapes(core):
 # (types.fn_arity). The interface name and the erased `apply` descriptor below
 # are that fact spelled for javap.
 def structural_results(out_dir):
-    main = javap(out_dir / "never_calls.class")
+    main_file = out_dir / "never_calls.class"
+    dict_files = list((out_dir / "dawn" / "dict").glob("never_calls$dict*.class"))
+    closure_files = sorted((out_dir / "dawn" / "fn").glob("never_calls$*.class"))
+    sam_files = list((out_dir / "dawn" / "sam").glob("never_calls$*.class"))
+
+    batch = [main_file]
+    if len(dict_files) == 1:
+        batch.append(dict_files[0])
+    if len(closure_files) == 3:
+        batch.extend(closure_files)
+    if len(sam_files) == 1:
+        batch.append(sam_files[0])
+    dis = javap_batch(batch)
+
+    main = dis.get(main_file, "")
     direct = terminates(
         method_body(main, "long via_direct(boolean)"),
         "Method direct_halt:()V",
@@ -225,20 +268,18 @@ def structural_results(out_dir):
         False,
     )
 
-    dict_files = list((out_dir / "dawn" / "dict").glob("never_calls$dict*.class"))
     dictionary = len(dict_files) == 1
     if dictionary:
-        disassembly = javap(dict_files[0])
+        disassembly = dis.get(dict_files[0], "")
         dictionary = all([
             terminates(method_body(disassembly, "void required("), "invokestatic", False),
             terminates(method_body(disassembly, "void defaulted("), "invokestatic", False),
         ])
 
-    closure_files = sorted((out_dir / "dawn" / "fn").glob("never_calls$*.class"))
     closure = len(closure_files) == 3
     if closure:
         closure = all(
-            terminates(method_body(javap(path), "apply("), "invokestatic", True)
+            terminates(method_body(dis.get(path, ""), "apply("), "invokestatic", True)
             for path in closure_files
         )
 
@@ -247,11 +288,10 @@ def structural_results(out_dir):
         "Fn1.apply:(Ljava/lang/Object;)Ljava/lang/Object;",
         True,
     )
-    sam_files = list((out_dir / "dawn" / "sam").glob("never_calls$*.class"))
     sam_adapter = len(sam_files) == 1
     if sam_adapter:
         sam_adapter = terminates(
-            method_body(javap(sam_files[0]), "java.lang.Object get()"),
+            method_body(dis.get(sam_files[0], ""), "java.lang.Object get()"),
             "invokestatic",
             True,
         )

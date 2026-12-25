@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check accepted callback values by executing verified classes, not only linking."""
 from concurrent.futures import ThreadPoolExecutor
+import os
 import sys
 import shutil
 import tempfile
@@ -25,8 +26,8 @@ MUTANT_VARIANTS = [
 ]
 
 
-def require(command, label, expected=None):
-    result = run(command)
+def require(command, label, expected=None, env=None):
+    result = run(command, env=env)
     if result.returncode or (expected is not None and result.stdout != expected):
         raise RuntimeError(f"ASSERT: {label}\n{result.stdout}\n{result.stderr}")
     return result
@@ -74,7 +75,17 @@ def run_one_mutant(jar, verifier, variant):
             text = text.replace(old, new)
         source.write_text(text)
         mutant = work / "compiler.jar"
-        require(compiler_command(jar, "build", str(work / "selfhost"), "-o", str(mutant)), "SAM_MUTANT_COMPILE")
+        build_env = {**os.environ, "DAWN_SELFHOST_CP": ""}
+        if os.environ.get("DAWN_CLASSFILE_VERIFY_EMBEDDED_STD") == "1":
+            build_env.pop("DAWN_STD", None)
+        require(
+            compiler_command(
+                jar, "build", "--vendor", "org/objectweb/asm", "--vendor", "coursierapi",
+                str(work / "selfhost"), "-o", str(mutant),
+            ),
+            "SAM_MUTANT_COMPILE",
+            env=build_env,
+        )
         result = run([sys.executable, str(Path(__file__).resolve()), str(mutant), str(verifier)])
         if result.returncode == 0 or f"RuntimeError: ASSERT: {marker}\n" not in result.stderr:
             raise RuntimeError(f"{name} mutant missed owning assertion\n{result.stdout}\n{result.stderr}")

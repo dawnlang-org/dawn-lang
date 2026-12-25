@@ -91,12 +91,57 @@ fi
 export DAWN_CLASSFILE_VERIFY_JAVA="$java_bin"
 export DAWN_CLASSFILE_VERIFY_JAVAP="$javap_bin"
 
+# Check once whether embedded stdsrc matches std/ byte-for-byte; when true,
+# omitting DAWN_STD lets the compiler load only referenced std modules.
+use_embedded_std=0
+if python3 -B - "$root" <<'PY'
+import importlib.util
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+std_dir = root / "std"
+embed_path = root / "selfhost" / "src" / "embed" / "stdsrc.dawn"
+gen_path = root / "scripts" / "gen-stdsrc.py"
+if not (std_dir / "modules.txt").is_file() or not embed_path.is_file() or not gen_path.is_file():
+    raise SystemExit(1)
+spec = importlib.util.spec_from_file_location("_classfile_gen_stdsrc", gen_path)
+gen = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gen)
+gen.STD = std_dir
+idx_text = (std_dir / "modules.txt").read_text(encoding="utf-8")
+names = gen.index_names(idx_text)
+files = ["modules.txt"] + [n + ".dawn" for n in names]
+embed_text = embed_path.read_text(encoding="utf-8")
+for fname in files:
+    fpath = std_dir / fname
+    if not fpath.is_file():
+        raise SystemExit(1)
+    snippet = f'name == "{fname}" {{\n    Some("{gen.esc(fpath.read_text(encoding="utf-8"))}")'
+    if snippet not in embed_text:
+        raise SystemExit(1)
+if f'"{gen.esc(gen.moved_rows(names))}"' not in embed_text:
+    raise SystemExit(1)
+PY
+then
+  use_embedded_std=1
+fi
+export DAWN_CLASSFILE_VERIFY_EMBEDDED_STD="$use_embedded_std"
+
 # Compiler-only JVM flags: C1 + SerialGC measured fastest under 4-way
 # concurrency while emitting byte-identical classfiles. Verify,
 # ControlFreightCheck, and emitted-program executions keep their original flags.
 compiler_jvm_opts=(-XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g)
 run_dawn() {
-  DAWN_STD="$root/std" "$java_bin" "${compiler_jvm_opts[@]}" -jar "$root/build/dawn-selfhost.jar" "$@"
+  local extra_opts=()
+  if [ -n "${TMPDIR:-}" ]; then
+    extra_opts+=("-Djava.io.tmpdir=$TMPDIR")
+  fi
+  if [ "$use_embedded_std" = 1 ]; then
+    env -u DAWN_STD "$java_bin" "${compiler_jvm_opts[@]}" "${extra_opts[@]}" -jar "$root/build/dawn-selfhost.jar" "$@"
+  else
+    DAWN_STD="$root/std" "$java_bin" "${compiler_jvm_opts[@]}" "${extra_opts[@]}" -jar "$root/build/dawn-selfhost.jar" "$@"
+  fi
 }
 
 detect_cpus() {
@@ -159,11 +204,11 @@ pool_wait_one() {
 pool_spawn() {
   local dir=$1
   shift
-  mkdir -p "$dir"
+  mkdir -p "$dir/tmp"
   pool_wait_one
   (
     set +e
-    ( set -euo pipefail; "$@" ) > "$dir/out" 2> "$dir/err"
+    ( set -euo pipefail; export TMPDIR="$dir/tmp"; "$@" ) > "$dir/out" 2> "$dir/err"
     printf '%s\n' "$?" > "$dir/rc"
   ) &
   pool_pids+=("$!")
@@ -242,12 +287,17 @@ new_never_mutant() {
 }
 
 build_never_mutant() {
-  if ! run_dawn build "$never_mutant/selfhost" -o "$never_mutant/compiler.jar" \
+  # Skip Maven re-exec and stay in the C1+SerialGC host JVM by vendoring ASM
+  # and Coursier directly from the warmed toolchain jar.
+  if ! DAWN_SELFHOST_CP="" run_dawn build \
+      --vendor org/objectweb/asm --vendor coursierapi \
+      "$never_mutant/selfhost" -o "$never_mutant/compiler.jar" \
       > "$never_mutant/build.out" 2>&1; then
     cat "$never_mutant/build.out" >&2
     never_die "$1 mutant did not compile"
   fi
-  if ! "$java_bin" -XX:-UsePerfData -jar "$never_mutant/compiler.jar" --version \
+  if ! "$java_bin" -XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 \
+      -jar "$never_mutant/compiler.jar" --version \
       > "$never_mutant/version.out" 2>&1; then
     cat "$never_mutant/version.out" >&2
     never_die "$1 mutant jar did not answer --version"
@@ -352,8 +402,15 @@ build_operand_mutant() {
 expect_operand_frame_failure() {
   local fixture="$1"
   local output="$never_mutant/$(basename "$fixture").out"
-  if "$java_bin" "${compiler_jvm_opts[@]}" -jar "$never_mutant/compiler.jar" __emit \
-      --std "$root/std" "$fixture" -o "$never_mutant/emit" > "$output" 2>&1; then
+  local std_args=()
+  local env_cmd=(env)
+  if [ "$use_embedded_std" = 1 ]; then
+    env_cmd+=(-u DAWN_STD)
+  else
+    std_args=(--std "$root/std")
+  fi
+  if "${env_cmd[@]}" "$java_bin" "${compiler_jvm_opts[@]}" -jar "$never_mutant/compiler.jar" __emit \
+      "${std_args[@]}" "$fixture" -o "$never_mutant/emit" > "$output" 2>&1; then
     never_die "LOOP_OPERAND_STACK: the unspilled emitter accepted $fixture"
   fi
   if ! grep -q 'java.lang.ArrayIndexOutOfBoundsException' "$output" || \
@@ -384,9 +441,16 @@ run_operand_mutant_task() {
 
 run_init_clean_task() {
   local init_fixture="$1"
-  "$java_bin" "${compiler_jvm_opts[@]}" "${add_exports[@]}" \
+  local std_args=()
+  local env_cmd=(env)
+  if [ "$use_embedded_std" = 1 ]; then
+    env_cmd+=(-u DAWN_STD)
+  else
+    std_args=(--std "$root/std")
+  fi
+  "${env_cmd[@]}" "$java_bin" "${compiler_jvm_opts[@]}" "${add_exports[@]}" \
     -cp "$root/build/dawn-selfhost.jar:$work/operand-probe.jar" main \
-    __emit --std "$root/std" "$init_fixture" -o "$work/init-classes" > /dev/null
+    __emit "${std_args[@]}" "$init_fixture" -o "$work/init-classes" > /dev/null
   "$java_bin" -XX:-UsePerfData "${add_exports[@]}" \
     -cp "$work:$root/build/dawn-selfhost.jar:$work/operand-probe.jar" \
     Verify "$work/init-classes"
