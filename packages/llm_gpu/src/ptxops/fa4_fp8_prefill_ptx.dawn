@@ -1,0 +1,1743 @@
+# Blackwell (`sm_100a`) FA4 Ping-Pong FP8 FlashAttention & Flagship MLA / Wide-Head
+# Prefill PTX kernels (`K4A` D=128, `K4B-MLA` d_qk=192/d_v=128, `K4B-Qwen4` D=256)
+# launched through `packages/cudax`.
+#
+# Why this module uses 2-CTA `tcgen05.mma.cta_group::2.kind::f8f6f4` + TMEM-resident P:
+# 1. Tile IR 13.4 cannot express Blackwell 2-CTA `cta_group::2` cluster MMA,
+#    explicit `setmaxnreg` warp specialization, TMEM-resident FP8 `P` operands
+#    (`STTM` -> `UTCQMMA [tmem_p]`), exact `tau = 1.5` conditional warp-level
+#    `O` rescaling, interleaved 37.5% zero-CVT `FFMA2` poly-`exp2`, or
+#    persistent Snake-LPT tile scheduling with cross-tile `Q`/`QK[0]` overlap.
+# 2. On Blackwell `sm_100a`, `2-CTA cta_group::2` reaches full Tensor Core
+#    throughput (`~3,620 TF`). Using `BN=256` for `D=128` and MLA
+#    (`d_qk=192, d_v=128`) drives full `256x256` QK MMA with 512 TMEM columns
+#    partitioned as `O(128) + S(256) + P0(64) + P1(64)`, releasing `S` right
+#    after `LDTM` so `QK[j+1]` overlaps Softmax[j] and `PV[j]` overlaps Softmax[j+1].
+#    For Qwen4 `D=256`, `BN=128` drives full `256x256` PV MMA with 512 TMEM
+#    columns partitioned as `O(256) + S0(128) + S1(128)`.
+# 3. Persistent 74-cluster (148-SM) execution amortizes `tcgen05.alloc`/`dealloc`,
+#    overlaps `Q(t+1)` and `QK[0](t+1)` with `Epilogue(t)` via `mb_q_emp`, uses
+#    hardware-sleep `mbarrier.try_wait` (`10ms` suspend hint), and applies
+#    boustrophedon Snake-LPT scheduling on causal masks for `< 2%` wave imbalance.
+
+use std/gpu.{DeviceBuffer, GpuStream}
+use std/narrow.{BF16, F32, F8E4M3FN}
+use std/str
+use cudax/cudax.{
+  CudaModule,
+  CudaKernel,
+  KernelAttrs,
+  TensorMap,
+  TmaU8,
+  TmaSwizzle64B,
+  TmaSwizzle128B,
+  TmaL2_256B,
+  cuda_launch,
+  load_cuda_cubin,
+  unload_cuda_module,
+  get_cuda_kernel,
+  cuda_kernel_attrs,
+  launch_cuda,
+  encode_tma_tiled_2d,
+  arg_buf,
+  arg_i32,
+  arg_f32,
+  arg_tma,
+}
+use cudax/ptx.{compile_ptx}
+use ptxops/dsv41_fp8_gemm_ptx.{tcgen05_f8f6f4_idesc}
+
+## Loaded Blackwell `sm_100a` K4 FA4 FP8 FlashAttention bundle covering
+## `D=128` (K4A, `BN=256`), `d_qk=192, d_v=128` DeepSeek-V4.1 MLA (K4B-MLA,
+## `BN=256`), and `D=256` Qwen4 wide-head (K4B-D256, `BN=128`) prefill kernels.
+pub type Fa4Fp8PrefillBundle = {
+  target_arch: String,
+  ptxas_version: String,
+  d128_mod: CudaModule,
+  d128_kern: CudaKernel,
+  d128_attrs: KernelAttrs,
+  mla_mod: CudaModule,
+  mla_kern: CudaKernel,
+  mla_attrs: KernelAttrs,
+  d256_mod: CudaModule,
+  d256_kern: CudaKernel,
+  d256_attrs: KernelAttrs,
+}
+
+fn fa4_hex32(v: Int) -> String = {
+  let digits = "0123456789ABCDEF"
+  var out = "0x"
+  var sh = 28
+  while sh >= 0 {
+    let nib = (v >>> sh) & 15
+    out = out ++ str.slice(digits, nib, nib + 1)
+    sh = sh - 4
+  }
+  out
+}
+
+fn fa4_mbar_wait(mb_reg: String, phase_reg: String, lbl: String) -> String =
+  lbl ++ ":\n" ++
+  "  mbarrier.try_wait.parity.shared::cta.b64 %p_mb, [" ++ mb_reg ++ "], " ++ phase_reg ++ ", 10000000;\n" ++
+  "  @!%p_mb bra " ++ lbl ++ ";\n"
+
+fn fa4_reg_list(prefix: String, start: Int, count: Int) -> String = {
+  var out = ""
+  var i = 0
+  while i < count {
+    out = out ++ (if i == 0 { "" } else { ", " }) ++ prefix ++ to_string(start + i)
+    i = i + 1
+  }
+  out
+}
+
+## Dynamic shared memory bytes per CTA for 2-CTA FA4 `D=128` (`BN=256`, `4` KV
+## stages) and `d_qk=192, d_v=128` MLA (`BN=256`, `3` KV stages).
+pub fn fa4_2cta_d128_mla_smem_bytes(d_qk: Int) -> Int =
+  if d_qk == 192 {
+    24576 + 3 * 40960 + 2048
+  } else {
+    16384 + 4 * 32768 + 2048
+  }
+
+## Dynamic shared memory bytes per CTA for 2-CTA FA4 `D=256` (`BN=128`, `4` KV stages).
+pub fn fa4_2cta_d256_smem_bytes() -> Int =
+  32768 + 4 * 32768 + 1024
+
+# ---- Shared Persistent Snake-LPT Tile Decoder & Softmax / Epilogue Builders ----
+
+# Decode `wave_reg` -> `tile_idx` (with Snake-LPT for causal, L2-contiguous for
+# non-causal). Jumps to `done_lbl` when `tile_idx >= total_tiles`. Computes
+# `hq_reg`, `hkv_reg`, `q0_reg`, and `lb_reg` for `bn_shift` (`8` for BN=256,
+# `7` for BN=128).
+fn fa4_decode_persistent_tile(
+  pfx: String,
+  wave_reg: String,
+  bn_shift: Int,
+  done_lbl: String,
+  hq_reg: String,
+  hkv_reg: String,
+  q0_reg: String,
+  lb_reg: String
+) -> String = {
+  let bn = 1 << bn_shift
+  "  ld.param.u32 %r_seq, [seq_len];\n" ++
+    "  ld.param.u32 %r_grp, [gqa_group];\n" ++
+    "  ld.param.u32 %r_causal, [is_causal];\n" ++
+    "  ld.param.u32 %r_gpair, [gqa_pair];\n" ++
+    "  ld.param.u32 %r_nhy, [n_hy];\n" ++
+    "  mov.u32 %r_cid, %clusterid.x;\n" ++
+    "  mov.u32 %r_ncl, %nclusterid.x;\n" ++
+    "  shr.u32 %r_tot_blk, %r_seq, " ++ to_string(bn_shift) ++ ";\n" ++
+    "  setp.ne.u32 %p0, %r_gpair, 0;\n" ++
+    "  shr.u32 %r_tmp, %r_seq, 7;\n" ++
+    "  shr.u32 %r_td0, %r_seq, 8;\n" ++
+    "  selp.u32 %r_nqblk, %r_tmp, %r_td0, %p0;\n" ++
+    "  mul.lo.u32 %r_tot_tiles, %r_nqblk, %r_nhy;\n" ++
+    "  mul.lo.u32 %r_tmp, " ++ wave_reg ++ ", %r_ncl;\n" ++
+    "  setp.ne.u32 %p0, %r_causal, 0;\n" ++
+    "  and.b32 %r_td0, " ++ wave_reg ++ ", 1;\n" ++
+    "  setp.ne.u32 %p1, %r_td0, 0;\n" ++
+    "  and.pred %p0, %p0, %p1;\n" ++
+    "  sub.u32 %r_td0, %r_ncl, 1;\n" ++
+    "  sub.u32 %r_td0, %r_td0, %r_cid;\n" ++
+    "  selp.u32 %r_td0, %r_td0, %r_cid, %p0;\n" ++
+    "  add.u32 %r_tile, %r_tmp, %r_td0;\n" ++
+    "  setp.ge.u32 %p0, %r_tile, %r_tot_tiles;\n" ++
+    "  @%p0 bra " ++ done_lbl ++ ";\n" ++
+    "  setp.ne.u32 %p0, %r_causal, 0;\n" ++
+    "  @%p0 bra " ++ pfx ++ "_CAUSAL_MAP;\n" ++
+    "  div.u32 %r_hy, %r_tile, %r_nqblk;\n" ++
+    "  rem.u32 %r_qblk, %r_tile, %r_nqblk;\n" ++
+    "  bra " ++ pfx ++ "_MAP_DONE;\n" ++
+    pfx ++ "_CAUSAL_MAP:\n" ++
+    "  div.u32 %r_td0, %r_tile, %r_nhy;\n" ++
+    "  rem.u32 %r_hy, %r_tile, %r_nhy;\n" ++
+    "  sub.u32 %r_qblk, %r_nqblk, 1;\n" ++
+    "  sub.u32 %r_qblk, %r_qblk, %r_td0;\n" ++
+    pfx ++ "_MAP_DONE:\n" ++
+    "  setp.ne.u32 %p0, %r_gpair, 0;\n" ++
+    "  @!%p0 bra " ++ pfx ++ "_MHA;\n" ++
+    "  shl.b32 " ++ hq_reg ++ ", %r_hy, 1;\n" ++
+    "  add.u32 " ++ hq_reg ++ ", " ++ hq_reg ++ ", %r_crank;\n" ++
+    "  div.u32 " ++ hkv_reg ++ ", " ++ hq_reg ++ ", %r_grp;\n" ++
+    "  shl.b32 " ++ q0_reg ++ ", %r_qblk, 7;\n" ++
+    "  add.u32 %r_qmax, " ++ q0_reg ++ ", 127;\n" ++
+    "  bra " ++ pfx ++ "_LIM;\n" ++
+    pfx ++ "_MHA:\n" ++
+    "  mov.u32 " ++ hq_reg ++ ", %r_hy;\n" ++
+    "  div.u32 " ++ hkv_reg ++ ", " ++ hq_reg ++ ", %r_grp;\n" ++
+    "  shl.b32 %r_td0, %r_qblk, 8;\n" ++
+    "  shl.b32 " ++ q0_reg ++ ", %r_crank, 7;\n" ++
+    "  add.u32 " ++ q0_reg ++ ", %r_td0, " ++ q0_reg ++ ";\n" ++
+    "  add.u32 %r_qmax, %r_td0, 255;\n" ++
+    pfx ++ "_LIM:\n" ++
+    "  setp.ne.u32 %p0, %r_causal, 0;\n" ++
+    "  @!%p0 bra " ++ pfx ++ "_NC;\n" ++
+    "  add.u32 %r_td0, %r_qmax, " ++ to_string(bn) ++ ";\n" ++
+    "  shr.u32 " ++ lb_reg ++ ", %r_td0, " ++ to_string(bn_shift) ++ ";\n" ++
+    "  min.u32 " ++ lb_reg ++ ", " ++ lb_reg ++ ", %r_tot_blk;\n" ++
+    "  bra " ++ pfx ++ "_DONE;\n" ++
+    pfx ++ "_NC:\n" ++
+    "  mov.u32 " ++ lb_reg ++ ", %r_tot_blk;\n" ++
+    pfx ++ "_DONE:\n"
+}
+
+fn fa4_mask_scores_128(lim_reg: String) -> String = {
+  var s = ""
+  var i = 0
+  while i < 128 {
+    let r = "%fs" ++ to_string(i)
+    s = s ++
+      "  setp.gt.s32 %p_m, " ++ to_string(i) ++ ", " ++ lim_reg ++ ";\n" ++
+      "  selp.f32 " ++ r ++ ", 0fFF800000, " ++ r ++ ", %p_m;\n"
+    i = i + 1
+  }
+  s
+}
+
+fn fa4_row_max_128(out_reg: String) -> String = {
+  var s =
+    "  max.f32 %f_mx0, %fs0, %fs1;\n" ++
+    "  max.f32 %f_mx1, %fs2, %fs3;\n" ++
+    "  max.f32 %f_mx2, %fs4, %fs5;\n" ++
+    "  max.f32 %f_mx3, %fs6, %fs7;\n"
+  var i = 8
+  while i < 128 {
+    s = s ++
+      "  max.f32 %f_mx0, %f_mx0, %fs" ++ to_string(i) ++ ";\n" ++
+      "  max.f32 %f_mx1, %f_mx1, %fs" ++ to_string(i + 1) ++ ";\n" ++
+      "  max.f32 %f_mx2, %f_mx2, %fs" ++ to_string(i + 2) ++ ";\n" ++
+      "  max.f32 %f_mx3, %f_mx3, %fs" ++ to_string(i + 3) ++ ";\n"
+    i = i + 4
+  }
+  s ++
+    "  max.f32 %f_mx0, %f_mx0, %f_mx1;\n" ++
+    "  max.f32 %f_mx2, %f_mx2, %f_mx3;\n" ++
+    "  max.f32 " ++ out_reg ++ ", %f_mx0, %f_mx2;\n"
+}
+
+fn fa4_poly_deg2_pair(f0: String, f1: String) -> String =
+  "  max.f32 " ++ f0 ++ ", " ++ f0 ++ ", 0fC2FA0000;\n" ++
+  "  max.f32 " ++ f1 ++ ", " ++ f1 ++ ", 0fC2FA0000;\n" ++
+  "  mov.b64 %rd_v0, {" ++ f0 ++ ", " ++ f1 ++ "};\n" ++
+  "  add.rn.f32x2 %rd_v1, %rd_v0, %rd_magic;\n" ++
+  "  add.rn.f32x2 %rd_pf, %rd_v1, %rd_nmagic;\n" ++
+  "  sub.rn.f32x2 %rd_pf, %rd_v0, %rd_pf;\n" ++
+  "  fma.rn.f32x2 %rd_v0, %rd_c2, %rd_pf, %rd_c1;\n" ++
+  "  fma.rn.f32x2 %rd_v0, %rd_v0, %rd_pf, %rd_c0;\n" ++
+  "  mov.b64 {%r_ni, %r_pb}, %rd_v1;\n" ++
+  "  mov.b64 {%r_p0, %r_p1}, %rd_v0;\n" ++
+  "  shl.b32 %r_ni, %r_ni, 23;\n" ++
+  "  shl.b32 %r_pb, %r_pb, 23;\n" ++
+  "  add.u32 %r_p0, %r_p0, %r_ni;\n" ++
+  "  add.u32 %r_p1, %r_p1, %r_pb;\n" ++
+  "  mov.b32 " ++ f0 ++ ", %r_p0;\n" ++
+  "  mov.b32 " ++ f1 ++ ", %r_p1;\n"
+
+# Exact Blackwell MUFU/FMA pipe balance: interleaved 37.5% (3/8 groups: 1, 4, 6)
+# zero-CVT minimax degree-2 FFMA2 poly-exp2 + 62.5% hardware MUFU.EX2.
+fn fa4_exp2_pack_chunk(start: Int, count: Int, hybrid_exp2: Bool) -> String = {
+  var s = ""
+  var i = start
+  let stop = start + count
+  while i < stop {
+    let f0 = "%fs" ++ to_string(i)
+    let f1 = "%fs" ++ to_string(i + 1)
+    let f2 = "%fs" ++ to_string(i + 2)
+    let f3 = "%fs" ++ to_string(i + 3)
+    let p_reg = "%rp" ++ to_string(i / 4)
+    let grp = (i / 4) & 7
+    let use_poly = hybrid_exp2 && (grp == 1 || grp == 4 || grp == 6)
+    s = s ++
+      "  mov.b64 %rd_v0, {" ++ f0 ++ ", " ++ f1 ++ "};\n" ++
+      "  fma.rn.f32x2 %rd_v0, %rd_v0, %rd_l2s, %rd_sh;\n" ++
+      "  mov.b64 {" ++ f0 ++ ", " ++ f1 ++ "}, %rd_v0;\n" ++
+      "  mov.b64 %rd_v1, {" ++ f2 ++ ", " ++ f3 ++ "};\n" ++
+      "  fma.rn.f32x2 %rd_v1, %rd_v1, %rd_l2s, %rd_sh;\n" ++
+      "  mov.b64 {" ++ f2 ++ ", " ++ f3 ++ "}, %rd_v1;\n"
+    if use_poly {
+      s = s ++
+        fa4_poly_deg2_pair(f0, f1) ++
+        fa4_poly_deg2_pair(f2, f3)
+    } else {
+      s = s ++
+        "  ex2.approx.ftz.f32 " ++ f0 ++ ", " ++ f0 ++ ";\n" ++
+        "  ex2.approx.ftz.f32 " ++ f1 ++ ", " ++ f1 ++ ";\n" ++
+        "  ex2.approx.ftz.f32 " ++ f2 ++ ", " ++ f2 ++ ";\n" ++
+        "  ex2.approx.ftz.f32 " ++ f3 ++ ", " ++ f3 ++ ";\n"
+    }
+    s = s ++
+      "  mov.b64 %rd_v0, {" ++ f0 ++ ", " ++ f1 ++ "};\n" ++
+      "  add.rn.f32x2 %rd_sum0, %rd_sum0, %rd_v0;\n" ++
+      "  mov.b64 %rd_v1, {" ++ f2 ++ ", " ++ f3 ++ "};\n" ++
+      "  add.rn.f32x2 %rd_sum1, %rd_sum1, %rd_v1;\n" ++
+      "  cvt.rn.satfinite.e4m3x2.f32 %rh0, " ++ f1 ++ ", " ++ f0 ++ ";\n" ++
+      "  cvt.rn.satfinite.e4m3x2.f32 %rh1, " ++ f3 ++ ", " ++ f2 ++ ";\n" ++
+      "  mov.b32 " ++ p_reg ++ ", {%rh0, %rh1};\n"
+    i = i + 4
+  }
+  s
+}
+
+fn fa4_exp2_pack_128(hybrid_exp2: Bool, reset_sum: Bool) -> String =
+  (if reset_sum {
+    "  mov.b64 %rd_sum0, 0;\n  mov.b64 %rd_sum1, 0;\n"
+  } else {
+    ""
+  }) ++
+  fa4_exp2_pack_chunk(0, 32, hybrid_exp2) ++
+  fa4_exp2_pack_chunk(32, 32, hybrid_exp2) ++
+  fa4_exp2_pack_chunk(64, 32, hybrid_exp2) ++
+  fa4_exp2_pack_chunk(96, 32, hybrid_exp2)
+
+fn fa4_finish_rsum() -> String =
+  "  add.rn.f32x2 %rd_sum0, %rd_sum0, %rd_sum1;\n" ++
+  "  mov.b64 {%f_mx0, %f_mx1}, %rd_sum0;\n" ++
+  "  add.f32 %f_rsum, %f_mx0, %f_mx1;\n"
+
+fn fa4_poly_const_init(hybrid_exp2: Bool) -> String =
+  if hybrid_exp2 {
+    "  mov.b32 %r_p0, 0x4B400000; mov.b64 %rd_magic, {%r_p0, %r_p0};\n" ++
+      "  mov.b32 %r_p0, 0xCB400000; mov.b64 %rd_nmagic, {%r_p0, %r_p0};\n" ++
+      "  mov.b32 %r_p0, 0x3E7876C4; mov.b64 %rd_c2, {%r_p0, %r_p0};\n" ++
+      "  mov.b32 %r_p0, 0x3F3504F3; mov.b64 %rd_c1, {%r_p0, %r_p0};\n" ++
+      "  mov.b32 %r_p0, 0x3F800000; mov.b64 %rd_c0, {%r_p0, %r_p0};\n"
+  } else {
+    ""
+  }
+
+fn fa4_zero_rp32() -> String = {
+  var s = ""
+  var i = 0
+  while i < 32 {
+    s = s ++ "  mov.b32 %rp" ++ to_string(i) ++ ", 0;\n"
+    i = i + 1
+  }
+  s
+}
+
+fn fa4_rescale_o_chunk64(col_off: Int) -> String = {
+  let ld64 = fa4_reg_list("%fs", 0, 64)
+  var s =
+    "  add.u32 %r_tcol, %r_tmem_row_o, " ++ to_string(col_off) ++ ";\n" ++
+    "  tcgen05.ld.sync.aligned.32x32b.x64.b32 {" ++ ld64 ++ "}, [%r_tcol];\n" ++
+    "  tcgen05.wait::ld.sync.aligned;\n"
+  var i = 0
+  while i < 64 {
+    let a = "%fs" ++ to_string(i)
+    let b = "%fs" ++ to_string(i + 1)
+    s = s ++
+      "  mov.b64 %rd_v0, {" ++ a ++ ", " ++ b ++ "};\n" ++
+      "  mul.rn.f32x2 %rd_v0, %rd_v0, %rd_alp;\n" ++
+      "  mov.b64 {" ++ a ++ ", " ++ b ++ "}, %rd_v0;\n"
+    i = i + 2
+  }
+  s ++
+    "  tcgen05.st.sync.aligned.32x32b.x64.b32 [%r_tcol], {" ++ ld64 ++ "};\n"
+}
+
+fn fa4_rescale_o(d_v: Int) -> String = {
+  var s = ""
+  var col = 0
+  while col < d_v {
+    s = s ++ fa4_rescale_o_chunk64(col)
+    col = col + 64
+  }
+  s
+}
+
+fn fa4_epilogue_chunk64(col_off: Int) -> String = {
+  let ld64 = fa4_reg_list("%fs", 0, 64)
+  var s =
+    "  add.u32 %r_tcol, %r_tmem_row_o, " ++ to_string(col_off) ++ ";\n" ++
+    "  tcgen05.ld.sync.aligned.32x32b.x64.b32 {" ++ ld64 ++ "}, [%r_tcol];\n" ++
+    "  tcgen05.wait::ld.sync.aligned;\n"
+  var i = 0
+  while i < 32 {
+    let a = "%fs" ++ to_string(i * 2)
+    let b = "%fs" ++ to_string(i * 2 + 1)
+    s = s ++
+      "  mov.b64 %rd_v0, {" ++ a ++ ", " ++ b ++ "};\n" ++
+      "  mul.rn.f32x2 %rd_v0, %rd_v0, %rd_inv;\n" ++
+      "  mov.b64 {" ++ a ++ ", " ++ b ++ "}, %rd_v0;\n" ++
+      "  cvt.rn.bf16x2.f32 %rp" ++ to_string(i) ++ ", " ++ b ++ ", " ++ a ++ ";\n"
+    i = i + 1
+  }
+  var g = 0
+  while g < 8 {
+    let byte_off = col_off * 2 + g * 16
+    s = s ++
+      "  st.global.cs.v4.b32 [%rd_orow+" ++ to_string(byte_off) ++ "], {%rp" ++
+      to_string(g * 4) ++ ", %rp" ++ to_string(g * 4 + 1) ++ ", %rp" ++
+      to_string(g * 4 + 2) ++ ", %rp" ++ to_string(g * 4 + 3) ++ "};\n"
+    g = g + 1
+  }
+  s
+}
+
+fn fa4_epilogue_store_bf16(d_v: Int) -> String = {
+  var s =
+    "  div.approx.f32 %f_inv, %f_vsc, %f_l;\n" ++
+    "  mov.b64 %rd_inv, {%f_inv, %f_inv};\n"
+  var col = 0
+  while col < d_v {
+    s = s ++ fa4_epilogue_chunk64(col)
+    col = col + 64
+  }
+  s
+}
+
+# ---- Engine 1: Persistent 2-CTA BN=256 FA4 for D=128 & MLA (192/128) ----
+
+fn fa4_bn256_init_mbars(stages: Int) -> String = {
+  var s = ""
+  var i = 0
+  while i < stages {
+    s = s ++
+      "  mbarrier.init.shared::cta.b64 [%r_meta+" ++ to_string(i * 8) ++ "], 1;\n" ++
+      "  mbarrier.init.shared::cta.b64 [%r_meta+" ++ to_string(64 + i * 8) ++ "], 1;\n" ++
+      "  mbarrier.init.shared::cta.b64 [%r_meta+" ++ to_string(128 + i * 8) ++ "], 1;\n" ++
+      "  mbarrier.init.shared::cta.b64 [%r_meta+" ++ to_string(192 + i * 8) ++ "], 1;\n"
+    i = i + 1
+  }
+  # +256: mb_q_full (1), +264: mb_q_emp (1), +272: mb_sf (1), +280: mb_se (2),
+  # +288/296: mb_pr[0..1] (2), +304: mb_pvd (1).
+  s ++
+    "  mbarrier.init.shared::cta.b64 [%r_meta+256], 1;\n" ++
+    "  mbarrier.init.shared::cta.b64 [%r_meta+264], 1;\n" ++
+    "  mbarrier.init.shared::cta.b64 [%r_meta+272], 1;\n" ++
+    "  mbarrier.init.shared::cta.b64 [%r_meta+280], 2;\n" ++
+    "  mbarrier.init.shared::cta.b64 [%r_meta+288], 2;\n" ++
+    "  mbarrier.init.shared::cta.b64 [%r_meta+296], 2;\n" ++
+    "  mbarrier.init.shared::cta.b64 [%r_meta+304], 1;\n"
+}
+
+fn fa4_bn256_softmax_wg(hybrid_exp2: Bool) -> String = {
+  let ld64_0 = fa4_reg_list("%fs", 0, 64)
+  let ld64_1 = fa4_reg_list("%fs", 64, 64)
+  let st32_p = fa4_reg_list("%rp", 0, 32)
+  "ROLE_SOFTMAX:\n" ++
+    "  setmaxnreg.inc.sync.aligned.u32 232;\n" ++
+    "  shr.u32 %r_wg, %r_tid, 7;\n" ++
+    "  and.b32 %r_tid_wg, %r_tid, 127;\n" ++
+    "  and.b32 %r_tmp, %r_warp, 3;\n" ++
+    "  shl.b32 %r_wshift, %r_tmp, 21;\n" ++
+    "  shl.b32 %r_tmp, %r_wg, 6;\n" ++
+    "  add.u32 %r_tmem_row_o, %r_tmem_base, %r_tmp;\n" ++
+    "  or.b32 %r_tmem_row_o, %r_tmem_row_o, %r_wshift;\n" ++
+    "  shl.b32 %r_tmp, %r_wg, 7;\n" ++
+    "  add.u32 %r_tmem_row_s, %r_tmem_base, 128;\n" ++
+    "  add.u32 %r_tmem_row_s, %r_tmem_row_s, %r_tmp;\n" ++
+    "  or.b32 %r_tmem_row_s, %r_tmem_row_s, %r_wshift;\n" ++
+    "  shl.b32 %r_p_off, %r_wg, 5;\n" ++
+    "  shl.b32 %r_tmp, %r_tid_wg, 2;\n" ++
+    "  shl.b32 %r_slot, %r_wg, 9;\n" ++
+    "  add.u32 %r_exch_w, %r_meta, 512;\n" ++
+    "  add.u32 %r_exch_w, %r_exch_w, %r_slot;\n" ++
+    "  add.u32 %r_exch_w, %r_exch_w, %r_tmp;\n" ++
+    "  xor.b32 %r_slot, %r_slot, 512;\n" ++
+    "  add.u32 %r_exch_r, %r_meta, 512;\n" ++
+    "  add.u32 %r_exch_r, %r_exch_r, %r_slot;\n" ++
+    "  add.u32 %r_exch_r, %r_exch_r, %r_tmp;\n" ++
+    "  add.u32 %r_mb_sf, %r_meta, 272;\n" ++
+    "  add.u32 %r_mb_se, %r_meta, 280;\n" ++
+    "  mapa.shared::cluster.u32 %r_mb_se_c0, %r_mb_se, 0;\n" ++
+    "  add.u32 %r_mb_pvd, %r_meta, 304;\n" ++
+    fa4_poly_const_init(hybrid_exp2) ++
+    "  mov.u32 %r_w, 0;\n" ++
+    "  mov.u32 %r_gkv, 0;\n" ++
+    "SMN_TILE_LOOP:\n" ++
+    fa4_decode_persistent_tile("SMNTD", "%r_w", 8, "ALL_DONE", "%r_hq", "%r_hkv", "%r_q0_row", "%r_lb") ++
+    "  add.u32 %r_qrow, %r_q0_row, %r_tid_wg;\n" ++
+    "  setp.ne.u32 %p1, %r_causal, 0;\n" ++
+    "  sub.u32 %r_tmp, %r_seq, 1;\n" ++
+    "  selp.u32 %r_elim, %r_qrow, %r_tmp, %p1;\n" ++
+    "  shr.u32 %r_fblk, %r_q0_row, 8;\n" ++
+    "  selp.u32 %r_fblk, %r_fblk, %r_lb, %p1;\n" ++
+    "  min.u32 %r_fblk, %r_fblk, %r_lb;\n" ++
+    "  ld.param.u64 %rd_tmp, [p_qsc];\n" ++
+    "  cvt.u64.u32 %rd_p, %r_hq;\n" ++
+    "  shl.b64 %rd_p, %rd_p, 2;\n" ++
+    "  add.u64 %rd_p, %rd_tmp, %rd_p;\n" ++
+    "  ld.global.nc.f32 %f_qsc, [%rd_p];\n" ++
+    "  ld.param.u64 %rd_tmp, [p_ksc];\n" ++
+    "  cvt.u64.u32 %rd_p, %r_hkv;\n" ++
+    "  shl.b64 %rd_p, %rd_p, 2;\n" ++
+    "  add.u64 %rd_p, %rd_tmp, %rd_p;\n" ++
+    "  ld.global.nc.f32 %f_ksc, [%rd_p];\n" ++
+    "  ld.param.f32 %f_sm, [sm_scale];\n" ++
+    "  mul.f32 %f_l2s, %f_qsc, %f_ksc;\n" ++
+    "  mul.f32 %f_l2s, %f_l2s, %f_sm;\n" ++
+    "  mul.f32 %f_l2s, %f_l2s, 0f3FB8AA3B;\n" ++
+    "  mov.b64 %rd_l2s, {%f_l2s, %f_l2s};\n" ++
+    "  mov.f32 %f_m, 0fFF800000;\n" ++
+    "  mov.f32 %f_l, 0f00000000;\n" ++
+    "  mov.u32 %r_j, 0;\n" ++
+    "SMN_LOOP:\n" ++
+    "  setp.ge.u32 %p0, %r_j, %r_lb;\n" ++
+    "  @%p0 bra SMN_EPI;\n" ++
+    "  and.b32 %r_slot, %r_gkv, 1;\n" ++
+    "  shl.b32 %r_tmp, %r_slot, 6;\n" ++
+    "  add.u32 %r_tmem_row_p, %r_tmem_base, 384;\n" ++
+    "  add.u32 %r_tmem_row_p, %r_tmem_row_p, %r_tmp;\n" ++
+    "  add.u32 %r_tmem_row_p, %r_tmem_row_p, %r_p_off;\n" ++
+    "  or.b32 %r_tmem_row_p, %r_tmem_row_p, %r_wshift;\n" ++
+    "  shl.b32 %r_tmp, %r_slot, 3;\n" ++
+    "  add.u32 %r_mb_pr, %r_meta, 288;\n" ++
+    "  add.u32 %r_mb_pr, %r_mb_pr, %r_tmp;\n" ++
+    "  mapa.shared::cluster.u32 %r_mb_pr_c0, %r_mb_pr, 0;\n" ++
+    fa4_mbar_wait("%r_mb_sf", "%r_slot", "SMN_WAIT_SF") ++
+    "  tcgen05.fence::after_thread_sync;\n" ++
+    "  tcgen05.ld.sync.aligned.32x32b.x64.b32 {" ++ ld64_0 ++ "}, [%r_tmem_row_s];\n" ++
+    "  add.u32 %r_tcol, %r_tmem_row_s, 64;\n" ++
+    "  tcgen05.ld.sync.aligned.32x32b.x64.b32 {" ++ ld64_1 ++ "}, [%r_tcol];\n" ++
+    "  tcgen05.wait::ld.sync.aligned;\n" ++
+    "  tcgen05.fence::before_thread_sync;\n" ++
+    "  bar.sync 1, 256;\n" ++
+    "  setp.ne.u32 %p0, %r_tid, 0;\n" ++
+    "  @%p0 bra SMN_MASK;\n" ++
+    "  mbarrier.arrive.shared::cluster.b64 _, [%r_mb_se_c0];\n" ++
+    "SMN_MASK:\n" ++
+    "  setp.lt.u32 %p_unm, %r_j, %r_fblk;\n" ++
+    "  @%p_unm bra SMN_UNM;\n" ++
+    "  shl.b32 %r_tmp, %r_j, 8;\n" ++
+    "  shl.b32 %r_llim1, %r_wg, 7;\n" ++
+    "  add.u32 %r_tmp, %r_tmp, %r_llim1;\n" ++
+    "  sub.s32 %r_llim0, %r_elim, %r_tmp;\n" ++
+    "  setp.ge.s32 %p0, %r_llim0, 127;\n" ++
+    "  @%p0 bra SMN_UNM;\n" ++
+    "  setp.lt.s32 %p0, %r_llim0, 0;\n" ++
+    "  @%p0 bra SMN_ALLMASK_HALF;\n" ++
+    fa4_mask_scores_128("%r_llim0") ++
+    "SMN_UNM:\n" ++
+    fa4_row_max_128("%f_rmax0") ++
+    "  bra SMN_EXCH_MAX;\n" ++
+    "SMN_ALLMASK_HALF:\n" ++
+    "  mov.f32 %f_rmax0, 0fFF800000;\n" ++
+    "SMN_EXCH_MAX:\n" ++
+    "  st.shared.f32 [%r_exch_w], %f_rmax0;\n" ++
+    "  bar.sync 1, 256;\n" ++
+    "  ld.shared.f32 %f_rmax1, [%r_exch_r];\n" ++
+    "  max.f32 %f_rmax, %f_rmax0, %f_rmax1;\n" ++
+    "  setp.eq.f32 %p_allm, %f_rmax, 0fFF800000;\n" ++
+    "  @%p_allm bra SMN_ROW_ALLMASK;\n" ++
+    "  mul.f32 %f_mcand, %f_rmax, %f_l2s;\n" ++
+    "  sub.f32 %f_mdiff, %f_mcand, %f_m;\n" ++
+    "  setp.gt.f32 %p_upd, %f_mdiff, 0f3FC00000;\n" ++
+    "  setp.eq.u32 %p_first, %r_j, 0;\n" ++
+    "  or.pred %p_upd, %p_upd, %p_first;\n" ++
+    "  selp.f32 %f_mnew, %f_mcand, %f_m, %p_upd;\n" ++
+    "  sub.f32 %f_mdiff, %f_m, %f_mnew;\n" ++
+    "  ex2.approx.ftz.f32 %f_alp, %f_mdiff;\n" ++
+    "  selp.f32 %f_alp, %f_alp, 0f3F800000, %p_upd;\n" ++
+    "  selp.f32 %f_alp, 0f00000000, %f_alp, %p_first;\n" ++
+    "  not.pred %p_same, %p_upd;\n" ++
+    "  sub.f32 %f_sh, 0f40E00000, %f_mnew;\n" ++
+    "  mov.b64 %rd_sh, {%f_sh, %f_sh};\n" ++
+    "  setp.eq.f32 %p0, %f_rmax0, 0fFF800000;\n" ++
+    "  @%p0 bra SMN_HALF_ZERO;\n" ++
+    fa4_exp2_pack_128(hybrid_exp2, true) ++
+    fa4_finish_rsum() ++
+    "  fma.rn.f32 %f_l, %f_l, %f_alp, %f_rsum;\n" ++
+    "  mov.f32 %f_m, %f_mnew;\n" ++
+    "  bra SMN_STORE_P;\n" ++
+    "SMN_HALF_ZERO:\n" ++
+    "  mul.f32 %f_l, %f_l, %f_alp;\n" ++
+    "  mov.f32 %f_m, %f_mnew;\n" ++
+    fa4_zero_rp32() ++
+    "  bra SMN_STORE_P;\n" ++
+    "SMN_ROW_ALLMASK:\n" ++
+    "  setp.eq.u32 %p_same, %r_j, %r_j;\n" ++
+    "  mov.f32 %f_alp, 0f3F800000;\n" ++
+    fa4_zero_rp32() ++
+    "SMN_STORE_P:\n" ++
+    "  tcgen05.st.sync.aligned.32x32b.x32.b32 [%r_tmem_row_p], {" ++ st32_p ++ "};\n" ++
+    "  setp.eq.u32 %p0, %r_j, 0;\n" ++
+    "  @%p0 bra SMN_SKIP_RESCALE;\n" ++
+    "  sub.u32 %r_tmp, %r_gkv, 1;\n" ++
+    "  and.b32 %r_pph, %r_tmp, 1;\n" ++
+    fa4_mbar_wait("%r_mb_pvd", "%r_pph", "SMN_WAIT_PVD") ++
+    "  tcgen05.fence::after_thread_sync;\n" ++
+    "  vote.sync.all.pred %p0, %p_same, 0xFFFFFFFF;\n" ++
+    "  @%p0 bra SMN_SKIP_RESCALE;\n" ++
+    "  mov.b64 %rd_alp, {%f_alp, %f_alp};\n" ++
+    fa4_rescale_o_chunk64(0) ++
+    "SMN_SKIP_RESCALE:\n" ++
+    "  tcgen05.wait::st.sync.aligned;\n" ++
+    "  tcgen05.fence::before_thread_sync;\n" ++
+    "  bar.sync 1, 256;\n" ++
+    "  setp.ne.u32 %p0, %r_tid, 0;\n" ++
+    "  @%p0 bra SMN_NEXT;\n" ++
+    "  mbarrier.arrive.shared::cluster.b64 _, [%r_mb_pr_c0];\n" ++
+    "SMN_NEXT:\n" ++
+    "  add.u32 %r_gkv, %r_gkv, 1;\n" ++
+    "  add.u32 %r_j, %r_j, 1;\n" ++
+    "  bra SMN_LOOP;\n" ++
+    "SMN_EPI:\n" ++
+    "  st.shared.f32 [%r_exch_w], %f_l;\n" ++
+    "  bar.sync 1, 256;\n" ++
+    "  ld.shared.f32 %f_rmax1, [%r_exch_r];\n" ++
+    "  add.f32 %f_l, %f_l, %f_rmax1;\n" ++
+    "  sub.u32 %r_tmp, %r_gkv, 1;\n" ++
+    "  and.b32 %r_pph, %r_tmp, 1;\n" ++
+    fa4_mbar_wait("%r_mb_pvd", "%r_pph", "SMN_WAIT_FINAL") ++
+    "  tcgen05.fence::after_thread_sync;\n" ++
+    "  ld.param.u64 %rd_o, [p_o];\n" ++
+    "  ld.param.u32 %r_seq, [seq_len];\n" ++
+    "  ld.param.u64 %rd_tmp, [p_vsc];\n" ++
+    "  cvt.u64.u32 %rd_p, %r_hkv;\n" ++
+    "  shl.b64 %rd_p, %rd_p, 2;\n" ++
+    "  add.u64 %rd_p, %rd_tmp, %rd_p;\n" ++
+    "  ld.global.nc.f32 %f_vsc, [%rd_p];\n" ++
+    "  mul.wide.u32 %rd_p, %r_hq, %r_seq;\n" ++
+    "  cvt.u64.u32 %rd_tmp, %r_qrow;\n" ++
+    "  add.u64 %rd_p, %rd_p, %rd_tmp;\n" ++
+    "  shl.b64 %rd_p, %rd_p, 8;\n" ++
+    "  shl.b32 %r_tmp, %r_wg, 7;\n" ++
+    "  cvt.u64.u32 %rd_tmp, %r_tmp;\n" ++
+    "  add.u64 %rd_p, %rd_p, %rd_tmp;\n" ++
+    "  add.u64 %rd_orow, %rd_o, %rd_p;\n" ++
+    "  div.approx.f32 %f_inv, %f_vsc, %f_l;\n" ++
+    "  mov.b64 %rd_inv, {%f_inv, %f_inv};\n" ++
+    fa4_epilogue_chunk64(0) ++
+    "  add.u32 %r_w, %r_w, 1;\n" ++
+    "  bra SMN_TILE_LOOP;\n"
+}
+
+fn fa4_bn256_tma_role(d_qk: Int) -> String = {
+  let stages = if d_qk == 192 { 3 } else { 4 }
+  let q_bytes = 128 * d_qk
+  let k_half_bytes = 128 * d_qk
+  let vt_half_bytes = 64 * 256
+  let stage_bytes = k_half_bytes + vt_half_bytes
+  let q_loads = if d_qk == 192 {
+    "  cp.async.bulk.tensor.2d.cta_group::2.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm0], [%rd_tq, {0, %r_q0g}], [%r_mb_q0_c0];\n" ++
+      "  add.u32 %r_sm_tmp, %r_sm0, 8192;\n" ++
+      "  cp.async.bulk.tensor.2d.cta_group::2.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_tmp], [%rd_tq, {64, %r_q0g}], [%r_mb_q0_c0];\n" ++
+      "  add.u32 %r_sm_tmp, %r_sm0, 16384;\n" ++
+      "  cp.async.bulk.tensor.2d.cta_group::2.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_tmp], [%rd_tq, {128, %r_q0g}], [%r_mb_q0_c0];\n"
+  } else {
+    "  cp.async.bulk.tensor.2d.cta_group::2.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm0], [%rd_tq, {0, %r_q0g}], [%r_mb_q0_c0];\n"
+  }
+  let k_loads = if d_qk == 192 {
+    "  cp.async.bulk.tensor.2d.cta_group::2.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_st], [%rd_tk, {0, %r_krow}], [%r_mb_kf_c0];\n" ++
+      "  add.u32 %r_sm_tmp, %r_sm_st, 8192;\n" ++
+      "  cp.async.bulk.tensor.2d.cta_group::2.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_tmp], [%rd_tk, {64, %r_krow}], [%r_mb_kf_c0];\n" ++
+      "  add.u32 %r_sm_tmp, %r_sm_st, 16384;\n" ++
+      "  cp.async.bulk.tensor.2d.cta_group::2.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_tmp], [%rd_tk, {128, %r_krow}], [%r_mb_kf_c0];\n"
+  } else {
+    "  cp.async.bulk.tensor.2d.cta_group::2.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_st], [%rd_tk, {0, %r_krow}], [%r_mb_kf_c0];\n"
+  }
+  "ROLE_TMA:\n" ++
+    "  setp.ne.u32 %p0, %r_lane, 0;\n" ++
+    "  @%p0 bra ALL_DONE;\n" ++
+    "  mov.b64 %rd_tq, tmap_q;\n" ++
+    "  cvta.param.u64 %rd_tq, %rd_tq;\n" ++
+    "  mov.b64 %rd_tk, tmap_k;\n" ++
+    "  cvta.param.u64 %rd_tk, %rd_tk;\n" ++
+    "  mov.b64 %rd_tv, tmap_v;\n" ++
+    "  cvta.param.u64 %rd_tv, %rd_tv;\n" ++
+    "  griddepcontrol.wait;\n" ++
+    "  add.u32 %r_mb_q0, %r_meta, 256;\n" ++
+    "  mapa.shared::cluster.u32 %r_mb_q0_c0, %r_mb_q0, 0;\n" ++
+    "  add.u32 %r_mb_qe, %r_meta, 264;\n" ++
+    "  mov.u32 %r_w, 0;\n" ++
+    "  mov.u32 %r_gkv, 0;\n" ++
+    "  mov.u32 %r_st, 0;\n" ++
+    "  mov.u32 %r_ph, 0;\n" ++
+    "TMAN_TILE_LOOP:\n" ++
+    fa4_decode_persistent_tile("TMANTD", "%r_w", 8, "ALL_DONE", "%r_hq", "%r_hkv", "%r_q0_row", "%r_lb") ++
+    "  setp.eq.u32 %p0, %r_w, 0;\n" ++
+    "  @%p0 bra TMAN_Q_READY;\n" ++
+    "  sub.u32 %r_tmp, %r_w, 1;\n" ++
+    "  and.b32 %r_wph, %r_tmp, 1;\n" ++
+    fa4_mbar_wait("%r_mb_qe", "%r_wph", "TMAN_WAIT_QE") ++
+    "TMAN_Q_READY:\n" ++
+    "  mul.lo.u32 %r_tmp, %r_hq, %r_seq;\n" ++
+    "  add.u32 %r_q0g, %r_tmp, %r_q0_row;\n" ++
+    "  setp.ne.u32 %p0, %r_crank, 0;\n" ++
+    "  @%p0 bra TMAN_ISSUE_Q;\n" ++
+    "  mbarrier.arrive.expect_tx.shared::cta.b64 %rd_tok, [%r_mb_q0], " ++ to_string(2 * q_bytes) ++ ";\n" ++
+    "TMAN_ISSUE_Q:\n" ++
+    q_loads ++
+    "  mul.lo.u32 %r_kv_base, %r_hkv, %r_seq;\n" ++
+    "  shl.b32 %r_tmp, %r_crank, 7;\n" ++
+    "  add.u32 %r_kv_base, %r_kv_base, %r_tmp;\n" ++
+    "  shl.b32 %r_vt_row, %r_hkv, 7;\n" ++
+    "  shl.b32 %r_tmp, %r_crank, 6;\n" ++
+    "  add.u32 %r_vt_row, %r_vt_row, %r_tmp;\n" ++
+    "  mov.u32 %r_j, 0;\n" ++
+    "TMAN_KV_LOOP:\n" ++
+    "  setp.ge.u32 %p0, %r_j, %r_lb;\n" ++
+    "  @%p0 bra TMAN_TILE_NEXT;\n" ++
+    "  shl.b32 %r_tmp, %r_st, 3;\n" ++
+    "  add.u32 %r_mb_kf, %r_meta, %r_tmp;\n" ++
+    "  add.u32 %r_mb_ke, %r_meta, 64;\n" ++
+    "  add.u32 %r_mb_ke, %r_mb_ke, %r_tmp;\n" ++
+    "  add.u32 %r_mb_vf, %r_meta, 128;\n" ++
+    "  add.u32 %r_mb_vf, %r_mb_vf, %r_tmp;\n" ++
+    "  add.u32 %r_mb_ve, %r_meta, 192;\n" ++
+    "  add.u32 %r_mb_ve, %r_mb_ve, %r_tmp;\n" ++
+    "  mapa.shared::cluster.u32 %r_mb_kf_c0, %r_mb_kf, 0;\n" ++
+    "  mapa.shared::cluster.u32 %r_mb_vf_c0, %r_mb_vf, 0;\n" ++
+    "  mul.lo.u32 %r_tmp, %r_st, " ++ to_string(stage_bytes) ++ ";\n" ++
+    "  add.u32 %r_sm_st, %r_sm0, " ++ to_string(q_bytes) ++ ";\n" ++
+    "  add.u32 %r_sm_st, %r_sm_st, %r_tmp;\n" ++
+    "  setp.lt.u32 %p0, %r_gkv, " ++ to_string(stages) ++ ";\n" ++
+    "  @%p0 bra TMAN_DO_K;\n" ++
+    "  xor.b32 %r_wph, %r_ph, 1;\n" ++
+    fa4_mbar_wait("%r_mb_ke", "%r_wph", "TMAN_WAIT_KE") ++
+    "TMAN_DO_K:\n" ++
+    "  setp.ne.u32 %p0, %r_crank, 0;\n" ++
+    "  @%p0 bra TMAN_ISSUE_K;\n" ++
+    "  mbarrier.arrive.expect_tx.shared::cta.b64 %rd_tok, [%r_mb_kf], " ++ to_string(2 * k_half_bytes) ++ ";\n" ++
+    "TMAN_ISSUE_K:\n" ++
+    "  shl.b32 %r_tmp, %r_j, 8;\n" ++
+    "  add.u32 %r_krow, %r_kv_base, %r_tmp;\n" ++
+    k_loads ++
+    "  setp.lt.u32 %p0, %r_gkv, " ++ to_string(stages) ++ ";\n" ++
+    "  @%p0 bra TMAN_DO_V;\n" ++
+    "  xor.b32 %r_wph, %r_ph, 1;\n" ++
+    fa4_mbar_wait("%r_mb_ve", "%r_wph", "TMAN_WAIT_VE") ++
+    "TMAN_DO_V:\n" ++
+    "  setp.ne.u32 %p0, %r_crank, 0;\n" ++
+    "  @%p0 bra TMAN_ISSUE_V;\n" ++
+    "  mbarrier.arrive.expect_tx.shared::cta.b64 %rd_tok, [%r_mb_vf], " ++ to_string(2 * vt_half_bytes) ++ ";\n" ++
+    "TMAN_ISSUE_V:\n" ++
+    "  shl.b32 %r_vcol, %r_j, 8;\n" ++
+    "  add.u32 %r_sm_tmp, %r_sm_st, " ++ to_string(k_half_bytes) ++ ";\n" ++
+    "  cp.async.bulk.tensor.2d.cta_group::2.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_tmp], [%rd_tv, {%r_vcol, %r_vt_row}], [%r_mb_vf_c0];\n" ++
+    "  add.u32 %r_vcol, %r_vcol, 128;\n" ++
+    "  add.u32 %r_sm_tmp, %r_sm_tmp, 8192;\n" ++
+    "  cp.async.bulk.tensor.2d.cta_group::2.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_tmp], [%rd_tv, {%r_vcol, %r_vt_row}], [%r_mb_vf_c0];\n" ++
+    "  add.u32 %r_st, %r_st, 1;\n" ++
+    "  setp.eq.u32 %p0, %r_st, " ++ to_string(stages) ++ ";\n" ++
+    "  selp.u32 %r_st, 0, %r_st, %p0;\n" ++
+    "  @%p0 xor.b32 %r_ph, %r_ph, 1;\n" ++
+    "  add.u32 %r_gkv, %r_gkv, 1;\n" ++
+    "  add.u32 %r_j, %r_j, 1;\n" ++
+    "  bra TMAN_KV_LOOP;\n" ++
+    "TMAN_TILE_NEXT:\n" ++
+    "  add.u32 %r_w, %r_w, 1;\n" ++
+    "  bra TMAN_TILE_LOOP;\n"
+}
+
+fn fa4_emit_qk_mma_256x256(d_qk: Int, s_tmem_reg: String, k_smem_reg: String) -> String = {
+  let id_256x256 = fa4_hex32(tcgen05_f8f6f4_idesc(256, 256))
+  if d_qk == 192 {
+    var s =
+      "  shr.u32 %r_loq, %r_sm0, 4; and.b32 %r_loq, %r_loq, 0x3FFF; or.b32 %r_loq, %r_loq, 0x00010000;\n" ++
+      "  shr.u32 %r_lok, " ++ k_smem_reg ++ ", 4; and.b32 %r_lok, %r_lok, 0x3FFF; or.b32 %r_lok, %r_lok, 0x00010000;\n"
+    var ch = 0
+    while ch < 3 {
+      var sub = 0
+      while sub < 2 {
+        let add_o = ch * 512 + sub * 2
+        let acc = if ch == 0 && sub == 0 { "%p_zero" } else { "%p_one" }
+        s = s ++
+          "  add.u32 %r_tmp, %r_loq, " ++ to_string(add_o) ++ "; mov.b64 %rd_da, {%r_tmp, %r_hi_64};\n" ++
+          "  add.u32 %r_tmp, %r_lok, " ++ to_string(add_o) ++ "; mov.b64 %rd_db, {%r_tmp, %r_hi_64};\n" ++
+          "  tcgen05.mma.cta_group::2.kind::f8f6f4 [" ++ s_tmem_reg ++ "], %rd_da, %rd_db, " ++ id_256x256 ++ ", " ++ acc ++ ";\n"
+        sub = sub + 1
+      }
+      ch = ch + 1
+    }
+    s
+  } else {
+    var s =
+      "  shr.u32 %r_loq, %r_sm0, 4; and.b32 %r_loq, %r_loq, 0x3FFF; or.b32 %r_loq, %r_loq, 0x00010000;\n" ++
+      "  shr.u32 %r_lok, " ++ k_smem_reg ++ ", 4; and.b32 %r_lok, %r_lok, 0x3FFF; or.b32 %r_lok, %r_lok, 0x00010000;\n"
+    var sub = 0
+    while sub < 4 {
+      let acc = if sub == 0 { "%p_zero" } else { "%p_one" }
+      s = s ++
+        "  add.u32 %r_tmp, %r_loq, " ++ to_string(sub * 2) ++ "; mov.b64 %rd_da, {%r_tmp, %r_hi_128};\n" ++
+        "  add.u32 %r_tmp, %r_lok, " ++ to_string(sub * 2) ++ "; mov.b64 %rd_db, {%r_tmp, %r_hi_128};\n" ++
+        "  tcgen05.mma.cta_group::2.kind::f8f6f4 [" ++ s_tmem_reg ++ "], %rd_da, %rd_db, " ++ id_256x256 ++ ", " ++ acc ++ ";\n"
+      sub = sub + 1
+    }
+    s
+  }
+}
+
+fn fa4_emit_pv_mma_bn256(o_tmem_reg: String, p_tmem_reg: String, vt_smem_reg: String, acc0_pred: String) -> String = {
+  let id_pv = fa4_hex32(tcgen05_f8f6f4_idesc(256, 128))
+  var s =
+    "  shr.u32 %r_lov, " ++ vt_smem_reg ++ ", 4; and.b32 %r_lov, %r_lov, 0x3FFF; or.b32 %r_lov, %r_lov, 0x00010000;\n"
+  var ch = 0
+  while ch < 2 {
+    var sub = 0
+    while sub < 4 {
+      let p_col = ch * 32 + sub * 8
+      let v_add = ch * 512 + sub * 2
+      let acc = if ch == 0 && sub == 0 { acc0_pred } else { "%p_one" }
+      s = s ++
+        "  add.u32 %r_tp, " ++ p_tmem_reg ++ ", " ++ to_string(p_col) ++ ";\n" ++
+        "  add.u32 %r_tmp, %r_lov, " ++ to_string(v_add) ++ "; mov.b64 %rd_db, {%r_tmp, %r_hi_128};\n" ++
+        "  tcgen05.mma.cta_group::2.kind::f8f6f4 [" ++ o_tmem_reg ++ "], [%r_tp], %rd_db, " ++ id_pv ++ ", " ++ acc ++ ";\n"
+      sub = sub + 1
+    }
+    ch = ch + 1
+  }
+  s
+}
+
+fn fa4_bn256_mma_role(d_qk: Int) -> String = {
+  let stages = if d_qk == 192 { 3 } else { 4 }
+  let q_bytes = 128 * d_qk
+  let k_half_bytes = 128 * d_qk
+  let vt_half_bytes = 64 * 256
+  let stage_bytes = k_half_bytes + vt_half_bytes
+  "ROLE_MMA:\n" ++
+    "  setp.ne.u32 %p0, %r_lane, 0;\n" ++
+    "  @%p0 bra ALL_DONE;\n" ++
+    "  setp.ne.u32 %p0, %r_crank, 0;\n" ++
+    "  @%p0 bra ALL_DONE;\n" ++
+    "  mov.b32 %r_hi_128, 0x40004040;\n" ++
+    "  mov.b32 %r_hi_64, 0x80004020;\n" ++
+    "  mov.b16 %rh_mask, 3;\n" ++
+    "  setp.ne.u32 %p_zero, %r_lane, %r_lane;\n" ++
+    "  setp.eq.u32 %p_one, %r_lane, %r_lane;\n" ++
+    "  mov.u32 %r_tm_o0, %r_tmem_base;\n" ++
+    "  add.u32 %r_tm_s0, %r_tmem_base, 128;\n" ++
+    "  add.u32 %r_mb_q0, %r_meta, 256;\n" ++
+    "  add.u32 %r_mb_qe, %r_meta, 264;\n" ++
+    "  add.u32 %r_mb_sf, %r_meta, 272;\n" ++
+    "  add.u32 %r_mb_se, %r_meta, 280;\n" ++
+    "  add.u32 %r_mb_pvd, %r_meta, 304;\n" ++
+    "  mov.u32 %r_w, 0;\n" ++
+    fa4_decode_persistent_tile("MMAN0", "%r_w", 8, "ALL_DONE", "%r_hq", "%r_hkv", "%r_q0_row", "%r_lb") ++
+    "  mov.u32 %r_ph0, 0;\n" ++
+    fa4_mbar_wait("%r_mb_q0", "%r_ph0", "MMAN_WAIT_Q0") ++
+    fa4_mbar_wait("%r_meta", "%r_ph0", "MMAN_WAIT_K0") ++
+    "  add.u32 %r_sm_k0, %r_sm0, " ++ to_string(q_bytes) ++ ";\n" ++
+    fa4_emit_qk_mma_256x256(d_qk, "%r_tm_s0", "%r_sm_k0") ++
+    "  tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_mb_sf], %rh_mask;\n" ++
+    "  add.u32 %r_mb_ke0, %r_meta, 64;\n" ++
+    "  tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_mb_ke0], %rh_mask;\n" ++
+    "  setp.ne.u32 %p0, %r_lb, 1;\n" ++
+    "  @%p0 bra MMAN_START_LOOP;\n" ++
+    "  tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_mb_qe], %rh_mask;\n" ++
+    "MMAN_START_LOOP:\n" ++
+    "  mov.u32 %r_gkv, 0;\n" ++
+    "  mov.u32 %r_st, 0;\n" ++
+    "  mov.u32 %r_ph, 0;\n" ++
+    "  mov.u32 %r_st_n, 1;\n" ++
+    "  mov.u32 %r_ph_n, 0;\n" ++
+    "MMAN_TILE_LOOP:\n" ++
+    "  mov.u32 %r_j, 0;\n" ++
+    "  mov.u32 %r_lb_next, 0;\n" ++
+    "MMAN_LOOP:\n" ++
+    "  setp.ge.u32 %p0, %r_j, %r_lb;\n" ++
+    "  @%p0 bra MMAN_TILE_NEXT;\n" ++
+    "  and.b32 %r_slot, %r_gkv, 1;\n" ++
+    "  add.u32 %r_jn, %r_j, 1;\n" ++
+    "  setp.ge.u32 %p0, %r_jn, %r_lb;\n" ++
+    "  @%p0 bra MMAN_TRY_NEXT_TILE_QK;\n" ++
+    "  shl.b32 %r_tmp, %r_st_n, 3;\n" ++
+    "  add.u32 %r_mb_kfn, %r_meta, %r_tmp;\n" ++
+    "  add.u32 %r_mb_ken, %r_meta, 64;\n" ++
+    "  add.u32 %r_mb_ken, %r_mb_ken, %r_tmp;\n" ++
+    fa4_mbar_wait("%r_mb_se", "%r_slot", "MMAN_WAIT_SE") ++
+    fa4_mbar_wait("%r_mb_kfn", "%r_ph_n", "MMAN_WAIT_KFN") ++
+    "  tcgen05.fence::after_thread_sync;\n" ++
+    "  mul.lo.u32 %r_tmp, %r_st_n, " ++ to_string(stage_bytes) ++ ";\n" ++
+    "  add.u32 %r_sm_kn, %r_sm0, " ++ to_string(q_bytes) ++ ";\n" ++
+    "  add.u32 %r_sm_kn, %r_sm_kn, %r_tmp;\n" ++
+    fa4_emit_qk_mma_256x256(d_qk, "%r_tm_s0", "%r_sm_kn") ++
+    "  tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_mb_sf], %rh_mask;\n" ++
+    "  tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_mb_ken], %rh_mask;\n" ++
+    "  add.u32 %r_tmp, %r_jn, 1;\n" ++
+    "  setp.ne.u32 %p0, %r_tmp, %r_lb;\n" ++
+    "  @%p0 bra MMAN_DO_PV;\n" ++
+    "  tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_mb_qe], %rh_mask;\n" ++
+    "  bra MMAN_DO_PV;\n" ++
+    "MMAN_TRY_NEXT_TILE_QK:\n" ++
+    "  add.u32 %r_wn, %r_w, 1;\n" ++
+    fa4_decode_persistent_tile("MMANNX", "%r_wn", 8, "MMAN_DO_PV", "%r_hq", "%r_hkv", "%r_q0_row", "%r_lb_next") ++
+    "  shl.b32 %r_tmp, %r_st_n, 3;\n" ++
+    "  add.u32 %r_mb_kfn, %r_meta, %r_tmp;\n" ++
+    "  add.u32 %r_mb_ken, %r_meta, 64;\n" ++
+    "  add.u32 %r_mb_ken, %r_mb_ken, %r_tmp;\n" ++
+    "  and.b32 %r_qnph, %r_wn, 1;\n" ++
+    fa4_mbar_wait("%r_mb_se", "%r_slot", "MMAN_WAIT_SE_NX") ++
+    fa4_mbar_wait("%r_mb_q0", "%r_qnph", "MMAN_WAIT_QN") ++
+    fa4_mbar_wait("%r_mb_kfn", "%r_ph_n", "MMAN_WAIT_KFN_NX") ++
+    "  tcgen05.fence::after_thread_sync;\n" ++
+    "  mul.lo.u32 %r_tmp, %r_st_n, " ++ to_string(stage_bytes) ++ ";\n" ++
+    "  add.u32 %r_sm_kn, %r_sm0, " ++ to_string(q_bytes) ++ ";\n" ++
+    "  add.u32 %r_sm_kn, %r_sm_kn, %r_tmp;\n" ++
+    fa4_emit_qk_mma_256x256(d_qk, "%r_tm_s0", "%r_sm_kn") ++
+    "  tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_mb_sf], %rh_mask;\n" ++
+    "  tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_mb_ken], %rh_mask;\n" ++
+    "  setp.ne.u32 %p0, %r_lb_next, 1;\n" ++
+    "  @%p0 bra MMAN_DO_PV;\n" ++
+    "  tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_mb_qe], %rh_mask;\n" ++
+    "MMAN_DO_PV:\n" ++
+    "  shr.u32 %r_sph, %r_gkv, 1;\n" ++
+    "  and.b32 %r_sph, %r_sph, 1;\n" ++
+    "  shl.b32 %r_tmp, %r_slot, 3;\n" ++
+    "  add.u32 %r_mb_pr, %r_meta, 288;\n" ++
+    "  add.u32 %r_mb_pr, %r_mb_pr, %r_tmp;\n" ++
+    "  shl.b32 %r_tmp, %r_st, 3;\n" ++
+    "  add.u32 %r_mb_vf, %r_meta, 128;\n" ++
+    "  add.u32 %r_mb_vf, %r_mb_vf, %r_tmp;\n" ++
+    "  add.u32 %r_mb_ve, %r_meta, 192;\n" ++
+    "  add.u32 %r_mb_ve, %r_mb_ve, %r_tmp;\n" ++
+    fa4_mbar_wait("%r_mb_pr", "%r_sph", "MMAN_WAIT_PR") ++
+    fa4_mbar_wait("%r_mb_vf", "%r_ph", "MMAN_WAIT_VF") ++
+    "  tcgen05.fence::after_thread_sync;\n" ++
+    "  shl.b32 %r_tmp, %r_slot, 6;\n" ++
+    "  add.u32 %r_tm_sp, %r_tmem_base, 384;\n" ++
+    "  add.u32 %r_tm_sp, %r_tm_sp, %r_tmp;\n" ++
+    "  mul.lo.u32 %r_tmp, %r_st, " ++ to_string(stage_bytes) ++ ";\n" ++
+    "  add.u32 %r_sm_vt, %r_sm0, " ++ to_string(q_bytes + k_half_bytes) ++ ";\n" ++
+    "  add.u32 %r_sm_vt, %r_sm_vt, %r_tmp;\n" ++
+    "  setp.ne.u32 %p_acc, %r_j, 0;\n" ++
+    fa4_emit_pv_mma_bn256("%r_tm_o0", "%r_tm_sp", "%r_sm_vt", "%p_acc") ++
+    "  tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_mb_ve], %rh_mask;\n" ++
+    "  tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_mb_pvd], %rh_mask;\n" ++
+    "  mov.u32 %r_st, %r_st_n;\n" ++
+    "  mov.u32 %r_ph, %r_ph_n;\n" ++
+    "  add.u32 %r_st_n, %r_st_n, 1;\n" ++
+    "  setp.eq.u32 %p0, %r_st_n, " ++ to_string(stages) ++ ";\n" ++
+    "  selp.u32 %r_st_n, 0, %r_st_n, %p0;\n" ++
+    "  @%p0 xor.b32 %r_ph_n, %r_ph_n, 1;\n" ++
+    "  add.u32 %r_gkv, %r_gkv, 1;\n" ++
+    "  add.u32 %r_j, %r_j, 1;\n" ++
+    "  bra MMAN_LOOP;\n" ++
+    "MMAN_TILE_NEXT:\n" ++
+    "  setp.eq.u32 %p0, %r_lb_next, 0;\n" ++
+    "  @%p0 bra ALL_DONE;\n" ++
+    "  add.u32 %r_w, %r_w, 1;\n" ++
+    "  mov.u32 %r_lb, %r_lb_next;\n" ++
+    "  bra MMAN_TILE_LOOP;\n"
+}
+
+## Generate Blackwell `sm_100a` persistent 2-CTA (`cta_group::2`, `BN=256`,
+## full `256x256` QK MMA) Ping-Pong FP8 FlashAttention PTX source for
+## `d_qk = 128, d_v = 128` (K4A) or `d_qk = 192, d_v = 128` DeepSeek-V4.1 MLA.
+pub fn ptx_fa4_2cta_d128_mla_src(d_qk: Int = 128, hybrid_exp2: Bool = false) -> String = {
+  let stages = if d_qk == 192 { 3 } else { 4 }
+  let meta_off = fa4_2cta_d128_mla_smem_bytes(d_qk) - 2048
+  let entry_name = if d_qk == 192 { "ptx_fa4_2cta_mla_192_128" } else { "ptx_fa4_2cta_d128" }
+  ".version 8.8\n" ++
+    ".target sm_100a\n" ++
+    ".address_size 64\n" ++
+    ".extern .shared .align 1024 .b8 smem[];\n" ++
+    ".visible .entry " ++ entry_name ++ "(\n" ++
+    "  .param .align 64 .b8 tmap_q[128],\n" ++
+    "  .param .align 64 .b8 tmap_k[128],\n" ++
+    "  .param .align 64 .b8 tmap_v[128],\n" ++
+    "  .param .u64 p_o,\n" ++
+    "  .param .u64 p_qsc,\n" ++
+    "  .param .u64 p_ksc,\n" ++
+    "  .param .u64 p_vsc,\n" ++
+    "  .param .u32 seq_len,\n" ++
+    "  .param .u32 gqa_group,\n" ++
+    "  .param .u32 is_causal,\n" ++
+    "  .param .u32 gqa_pair,\n" ++
+    "  .param .u32 n_hy,\n" ++
+    "  .param .f32 sm_scale\n" ++
+    ")\n" ++
+    ".reqnctapercluster 2, 1, 1\n" ++
+    ".maxntid 384, 1, 1\n" ++
+    ".minnctapersm 1\n" ++
+    "{\n" ++
+    "  .reg .pred %p_mb, %p_m, %p_unm, %p_allm, %p_first, %p_upd, %p_same, %p_acc, %p_zero, %p_one, %p0, %p1;\n" ++
+    "  .reg .b16 %rh0, %rh1, %rh_mask;\n" ++
+    "  .reg .b32 %r_tid, %r_warp, %r_lane, %r_crank, %r_sm0, %r_meta, %r_tmem_base;\n" ++
+    "  .reg .b32 %r_wg, %r_tid_wg, %r_p_off, %r_exch_w, %r_exch_r;\n" ++
+    "  .reg .b32 %r_seq, %r_grp, %r_causal, %r_gpair, %r_nhy, %r_cid, %r_ncl, %r_nqblk, %r_tot_tiles;\n" ++
+    "  .reg .b32 %r_w, %r_wn, %r_tile, %r_hy, %r_qblk, %r_td0, %r_qmax, %r_gkv, %r_qnph;\n" ++
+    "  .reg .b32 %r_hq, %r_hkv, %r_q0_row, %r_tot_blk, %r_lb, %r_lb_next;\n" ++
+    "  .reg .b32 %r_qrow, %r_elim, %r_fblk, %r_llim0, %r_llim1, %r_wshift;\n" ++
+    "  .reg .b32 %r_tmem_row_o, %r_tmem_row_s, %r_tmem_row_p, %r_tcol, %r_tmp, %r_ni, %r_pb, %r_p0, %r_p1;\n" ++
+    "  .reg .b32 %r_slot, %r_sph, %r_pph, %r_mb_sf, %r_mb_se, %r_mb_se_c0, %r_mb_pr, %r_mb_pr_c0, %r_mb_pvd;\n" ++
+    "  .reg .b32 %r_j, %r_jn, %r_ph, %r_wph, %r_ph0, %r_st, %r_st_n, %r_ph_n;\n" ++
+    "  .reg .b32 %r_q0g, %r_kv_base, %r_vt_row, %r_krow, %r_vcol;\n" ++
+    "  .reg .b32 %r_mb_q0, %r_mb_q0_c0, %r_mb_qe, %r_mb_kf, %r_mb_ke, %r_mb_vf, %r_mb_ve, %r_mb_kf_c0, %r_mb_vf_c0;\n" ++
+    "  .reg .b32 %r_mb_ke0, %r_mb_kfn, %r_mb_ken;\n" ++
+    "  .reg .b32 %r_sm_st, %r_sm_tmp, %r_sm_k0, %r_sm_kn, %r_sm_vt;\n" ++
+    "  .reg .b32 %r_hi_128, %r_hi_64, %r_loq, %r_lok, %r_lov, %r_tp, %r_tm_o0, %r_tm_s0, %r_tm_sp;\n" ++
+    "  .reg .b32 %rp<32>;\n" ++
+    "  .reg .f32 %fs<128>;\n" ++
+    "  .reg .f32 %f_qsc, %f_ksc, %f_vsc, %f_sm, %f_l2s, %f_m, %f_l, %f_mcand, %f_mnew, %f_mdiff, %f_alp, %f_sh, %f_inv;\n" ++
+    "  .reg .f32 %f_mx0, %f_mx1, %f_mx2, %f_mx3, %f_rmax0, %f_rmax1, %f_rmax, %f_rsum;\n" ++
+    "  .reg .u64 %rd_tq, %rd_tk, %rd_tv, %rd_o, %rd_orow, %rd_p, %rd_tmp;\n" ++
+    "  .reg .b64 %rd_tok, %rd_da, %rd_db, %rd_l2s, %rd_sh, %rd_alp, %rd_inv, %rd_v0, %rd_v1, %rd_pf, %rd_sum0, %rd_sum1;\n" ++
+    "  .reg .b64 %rd_magic, %rd_nmagic, %rd_c2, %rd_c1, %rd_c0;\n" ++
+    "  mov.u32 %r_tid, %tid.x;\n" ++
+    "  shr.u32 %r_warp, %r_tid, 5;\n" ++
+    "  and.b32 %r_lane, %r_tid, 31;\n" ++
+    "  mov.u32 %r_crank, %cluster_ctarank;\n" ++
+    "  mov.u32 %r_sm0, smem;\n" ++
+    "  add.u32 %r_meta, %r_sm0, " ++ to_string(meta_off) ++ ";\n" ++
+    "  setp.ne.u32 %p0, %r_tid, 0;\n" ++
+    "  @%p0 bra SKIP_MB_INIT;\n" ++
+    fa4_bn256_init_mbars(stages) ++
+    "  fence.mbarrier_init.release.cluster;\n" ++
+    "SKIP_MB_INIT:\n" ++
+    "  setp.ne.u32 %p0, %r_warp, 0;\n" ++
+    "  @%p0 bra SKIP_TMEM_ALLOC;\n" ++
+    "  tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%r_meta+320], 512;\n" ++
+    "SKIP_TMEM_ALLOC:\n" ++
+    "  bar.sync 0;\n" ++
+    "  barrier.cluster.arrive.aligned;\n" ++
+    "  barrier.cluster.wait.aligned;\n" ++
+    "  ld.shared.u32 %r_tmem_base, [%r_meta+320];\n" ++
+    "  setp.ge.u32 %p0, %r_warp, 8;\n" ++
+    "  @%p0 bra WG2_DISP;\n" ++
+    fa4_bn256_softmax_wg(hybrid_exp2) ++
+    "WG2_DISP:\n" ++
+    "  setmaxnreg.dec.sync.aligned.u32 40;\n" ++
+    "  setp.eq.u32 %p0, %r_warp, 8;\n" ++
+    "  @%p0 bra ROLE_TMA;\n" ++
+    "  setp.eq.u32 %p0, %r_warp, 9;\n" ++
+    "  @%p0 bra ROLE_MMA;\n" ++
+    "  bra ALL_DONE;\n" ++
+    fa4_bn256_tma_role(d_qk) ++
+    fa4_bn256_mma_role(d_qk) ++
+    "ALL_DONE:\n" ++
+    "  bar.sync 0;\n" ++
+    "  barrier.cluster.arrive.aligned;\n" ++
+    "  barrier.cluster.wait.aligned;\n" ++
+    "  setp.ne.u32 %p0, %r_warp, 0;\n" ++
+    "  @%p0 bra EXIT_NOW;\n" ++
+    "  tcgen05.dealloc.cta_group::2.sync.aligned.b32 %r_tmem_base, 512;\n" ++
+    "EXIT_NOW:\n" ++
+    "  ret;\n" ++
+    "}\n"
+}
+
+# ---- Engine 2: Persistent 2-CTA FA4 for Qwen4 Wide-Head D=256 (O=256 + S0/S1) ----
+
+fn fa4_2cta_d256_init_mbars() -> String = {
+  var s = ""
+  var i = 0
+  while i < 4 {
+    s = s ++
+      "  mbarrier.init.shared::cta.b64 [%r_meta+" ++ to_string(i * 8) ++ "], 1;\n" ++
+      "  mbarrier.init.shared::cta.b64 [%r_meta+" ++ to_string(64 + i * 8) ++ "], 1;\n" ++
+      "  mbarrier.init.shared::cta.b64 [%r_meta+" ++ to_string(128 + i * 8) ++ "], 1;\n" ++
+      "  mbarrier.init.shared::cta.b64 [%r_meta+" ++ to_string(192 + i * 8) ++ "], 1;\n"
+    i = i + 1
+  }
+  s ++
+    "  mbarrier.init.shared::cta.b64 [%r_meta+256], 1;\n" ++
+    "  mbarrier.init.shared::cta.b64 [%r_meta+264], 1;\n" ++
+    "  mbarrier.init.shared::cta.b64 [%r_meta+272], 1;\n" ++
+    "  mbarrier.init.shared::cta.b64 [%r_meta+280], 1;\n" ++
+    "  mbarrier.init.shared::cta.b64 [%r_meta+288], 2;\n" ++
+    "  mbarrier.init.shared::cta.b64 [%r_meta+296], 2;\n" ++
+    "  mbarrier.init.shared::cta.b64 [%r_meta+304], 1;\n"
+}
+
+fn fa4_2cta_d256_softmax_wg(hybrid_exp2: Bool) -> String = {
+  let ld64_0 = fa4_reg_list("%fs", 0, 64)
+  let ld64_1 = fa4_reg_list("%fs", 64, 64)
+  let st32_p = fa4_reg_list("%rp", 0, 32)
+  "ROLE_SOFTMAX:\n" ++
+    "  setmaxnreg.inc.sync.aligned.u32 232;\n" ++
+    "  shl.b32 %r_wshift, %r_warp, 21;\n" ++
+    "  or.b32 %r_tmem_row_o, %r_tmem_base, %r_wshift;\n" ++
+    "  add.u32 %r_mb_pvd, %r_meta, 304;\n" ++
+    fa4_poly_const_init(hybrid_exp2) ++
+    "  mov.u32 %r_w, 0;\n" ++
+    "  mov.u32 %r_gkv, 0;\n" ++
+    "SM256_TILE_LOOP:\n" ++
+    fa4_decode_persistent_tile("SM256TD", "%r_w", 7, "ALL_DONE", "%r_hq", "%r_hkv", "%r_q0_row", "%r_lb") ++
+    "  add.u32 %r_qrow, %r_q0_row, %r_tid;\n" ++
+    "  setp.ne.u32 %p1, %r_causal, 0;\n" ++
+    "  sub.u32 %r_tmp, %r_seq, 1;\n" ++
+    "  selp.u32 %r_elim, %r_qrow, %r_tmp, %p1;\n" ++
+    "  shr.u32 %r_fblk, %r_q0_row, 7;\n" ++
+    "  selp.u32 %r_fblk, %r_fblk, %r_lb, %p1;\n" ++
+    "  min.u32 %r_fblk, %r_fblk, %r_lb;\n" ++
+    "  ld.param.u64 %rd_tmp, [p_qsc];\n" ++
+    "  cvt.u64.u32 %rd_p, %r_hq;\n" ++
+    "  shl.b64 %rd_p, %rd_p, 2;\n" ++
+    "  add.u64 %rd_p, %rd_tmp, %rd_p;\n" ++
+    "  ld.global.nc.f32 %f_qsc, [%rd_p];\n" ++
+    "  ld.param.u64 %rd_tmp, [p_ksc];\n" ++
+    "  cvt.u64.u32 %rd_p, %r_hkv;\n" ++
+    "  shl.b64 %rd_p, %rd_p, 2;\n" ++
+    "  add.u64 %rd_p, %rd_tmp, %rd_p;\n" ++
+    "  ld.global.nc.f32 %f_ksc, [%rd_p];\n" ++
+    "  ld.param.f32 %f_sm, [sm_scale];\n" ++
+    "  mul.f32 %f_l2s, %f_qsc, %f_ksc;\n" ++
+    "  mul.f32 %f_l2s, %f_l2s, %f_sm;\n" ++
+    "  mul.f32 %f_l2s, %f_l2s, 0f3FB8AA3B;\n" ++
+    "  mov.b64 %rd_l2s, {%f_l2s, %f_l2s};\n" ++
+    "  mov.f32 %f_m, 0fFF800000;\n" ++
+    "  mov.f32 %f_l, 0f00000000;\n" ++
+    "  mov.u32 %r_j, 0;\n" ++
+    "SM256_LOOP:\n" ++
+    "  setp.ge.u32 %p0, %r_j, %r_lb;\n" ++
+    "  @%p0 bra SM256_EPI;\n" ++
+    "  and.b32 %r_slot, %r_gkv, 1;\n" ++
+    "  shr.u32 %r_sph, %r_gkv, 1;\n" ++
+    "  and.b32 %r_sph, %r_sph, 1;\n" ++
+    "  shl.b32 %r_tmp, %r_slot, 3;\n" ++
+    "  add.u32 %r_mb_sf, %r_meta, 272;\n" ++
+    "  add.u32 %r_mb_sf, %r_mb_sf, %r_tmp;\n" ++
+    "  add.u32 %r_mb_pr, %r_meta, 288;\n" ++
+    "  add.u32 %r_mb_pr, %r_mb_pr, %r_tmp;\n" ++
+    "  mapa.shared::cluster.u32 %r_mb_pr_c0, %r_mb_pr, 0;\n" ++
+    "  shl.b32 %r_tmp, %r_slot, 7;\n" ++
+    "  add.u32 %r_tmem_row_s, %r_tmem_base, 256;\n" ++
+    "  add.u32 %r_tmem_row_s, %r_tmem_row_s, %r_tmp;\n" ++
+    "  or.b32 %r_tmem_row_s, %r_tmem_row_s, %r_wshift;\n" ++
+    fa4_mbar_wait("%r_mb_sf", "%r_sph", "SM256_WAIT_SF") ++
+    "  tcgen05.fence::after_thread_sync;\n" ++
+    "  tcgen05.ld.sync.aligned.32x32b.x64.b32 {" ++ ld64_0 ++ "}, [%r_tmem_row_s];\n" ++
+    "  add.u32 %r_tcol, %r_tmem_row_s, 64;\n" ++
+    "  tcgen05.ld.sync.aligned.32x32b.x64.b32 {" ++ ld64_1 ++ "}, [%r_tcol];\n" ++
+    "  tcgen05.wait::ld.sync.aligned;\n" ++
+    "  setp.lt.u32 %p0, %r_j, %r_fblk;\n" ++
+    "  @%p0 bra SM256_UNMASKED;\n" ++
+    "  shl.b32 %r_tmp, %r_j, 7;\n" ++
+    "  sub.s32 %r_llim, %r_elim, %r_tmp;\n" ++
+    "  setp.ge.s32 %p0, %r_llim, 127;\n" ++
+    "  @%p0 bra SM256_UNMASKED;\n" ++
+    "  setp.lt.s32 %p0, %r_llim, 0;\n" ++
+    "  @%p0 bra SM256_ALL_MASKED;\n" ++
+    fa4_mask_scores_128("%r_llim") ++
+    "SM256_UNMASKED:\n" ++
+    fa4_row_max_128("%f_rmax") ++
+    "  mul.f32 %f_mcand, %f_rmax, %f_l2s;\n" ++
+    "  sub.f32 %f_mdiff, %f_mcand, %f_m;\n" ++
+    "  setp.gt.f32 %p_upd, %f_mdiff, 0f3FC00000;\n" ++
+    "  setp.eq.u32 %p_first, %r_j, 0;\n" ++
+    "  or.pred %p_upd, %p_upd, %p_first;\n" ++
+    "  selp.f32 %f_mnew, %f_mcand, %f_m, %p_upd;\n" ++
+    "  sub.f32 %f_mdiff, %f_m, %f_mnew;\n" ++
+    "  ex2.approx.ftz.f32 %f_alp, %f_mdiff;\n" ++
+    "  selp.f32 %f_alp, %f_alp, 0f3F800000, %p_upd;\n" ++
+    "  selp.f32 %f_alp, 0f00000000, %f_alp, %p_first;\n" ++
+    "  not.pred %p_same, %p_upd;\n" ++
+    "  sub.f32 %f_sh, 0f40E00000, %f_mnew;\n" ++
+    "  mov.b64 %rd_sh, {%f_sh, %f_sh};\n" ++
+    fa4_exp2_pack_128(hybrid_exp2, true) ++
+    fa4_finish_rsum() ++
+    "  fma.rn.f32 %f_l, %f_l, %f_alp, %f_rsum;\n" ++
+    "  mov.f32 %f_m, %f_mnew;\n" ++
+    "  bra SM256_STORE_P;\n" ++
+    "SM256_ALL_MASKED:\n" ++
+    "  setp.eq.u32 %p_same, %r_j, %r_j;\n" ++
+    "  mov.f32 %f_alp, 0f3F800000;\n" ++
+    fa4_zero_rp32() ++
+    "SM256_STORE_P:\n" ++
+    "  tcgen05.st.sync.aligned.32x32b.x32.b32 [%r_tmem_row_s], {" ++ st32_p ++ "};\n" ++
+    "  setp.eq.u32 %p0, %r_j, 0;\n" ++
+    "  @%p0 bra SM256_SKIP_RESCALE;\n" ++
+    "  sub.u32 %r_tmp, %r_gkv, 1;\n" ++
+    "  and.b32 %r_pph, %r_tmp, 1;\n" ++
+    fa4_mbar_wait("%r_mb_pvd", "%r_pph", "SM256_WAIT_PVD") ++
+    "  tcgen05.fence::after_thread_sync;\n" ++
+    "  vote.sync.all.pred %p0, %p_same, 0xFFFFFFFF;\n" ++
+    "  @%p0 bra SM256_SKIP_RESCALE;\n" ++
+    "  mov.b64 %rd_alp, {%f_alp, %f_alp};\n" ++
+    fa4_rescale_o(256) ++
+    "SM256_SKIP_RESCALE:\n" ++
+    "  tcgen05.wait::st.sync.aligned;\n" ++
+    "  tcgen05.fence::before_thread_sync;\n" ++
+    "  bar.sync 1, 128;\n" ++
+    "  setp.ne.u32 %p0, %r_tid, 0;\n" ++
+    "  @%p0 bra SM256_NEXT;\n" ++
+    "  mbarrier.arrive.shared::cluster.b64 _, [%r_mb_pr_c0];\n" ++
+    "SM256_NEXT:\n" ++
+    "  add.u32 %r_gkv, %r_gkv, 1;\n" ++
+    "  add.u32 %r_j, %r_j, 1;\n" ++
+    "  bra SM256_LOOP;\n" ++
+    "SM256_EPI:\n" ++
+    "  sub.u32 %r_tmp, %r_gkv, 1;\n" ++
+    "  and.b32 %r_pph, %r_tmp, 1;\n" ++
+    fa4_mbar_wait("%r_mb_pvd", "%r_pph", "SM256_WAIT_FINAL") ++
+    "  tcgen05.fence::after_thread_sync;\n" ++
+    "  ld.param.u64 %rd_o, [p_o];\n" ++
+    "  ld.param.u32 %r_seq, [seq_len];\n" ++
+    "  ld.param.u64 %rd_tmp, [p_vsc];\n" ++
+    "  cvt.u64.u32 %rd_p, %r_hkv;\n" ++
+    "  shl.b64 %rd_p, %rd_p, 2;\n" ++
+    "  add.u64 %rd_p, %rd_tmp, %rd_p;\n" ++
+    "  ld.global.nc.f32 %f_vsc, [%rd_p];\n" ++
+    "  mul.wide.u32 %rd_p, %r_hq, %r_seq;\n" ++
+    "  cvt.u64.u32 %rd_tmp, %r_qrow;\n" ++
+    "  add.u64 %rd_p, %rd_p, %rd_tmp;\n" ++
+    "  shl.b64 %rd_p, %rd_p, 9;\n" ++
+    "  add.u64 %rd_orow, %rd_o, %rd_p;\n" ++
+    fa4_epilogue_store_bf16(256) ++
+    "  add.u32 %r_w, %r_w, 1;\n" ++
+    "  bra SM256_TILE_LOOP;\n"
+}
+
+fn fa4_2cta_d256_tma_role() -> String =
+  "ROLE_TMA:\n" ++
+  "  setp.ne.u32 %p0, %r_lane, 0;\n" ++
+  "  @%p0 bra ALL_DONE;\n" ++
+  "  mov.b64 %rd_tq, tmap_q;\n" ++
+  "  cvta.param.u64 %rd_tq, %rd_tq;\n" ++
+  "  mov.b64 %rd_tk, tmap_k;\n" ++
+  "  cvta.param.u64 %rd_tk, %rd_tk;\n" ++
+  "  mov.b64 %rd_tv, tmap_v;\n" ++
+  "  cvta.param.u64 %rd_tv, %rd_tv;\n" ++
+  "  griddepcontrol.wait;\n" ++
+  "  add.u32 %r_mb_q0, %r_meta, 256;\n" ++
+  "  mapa.shared::cluster.u32 %r_mb_q0_c0, %r_mb_q0, 0;\n" ++
+  "  add.u32 %r_mb_qe, %r_meta, 264;\n" ++
+  "  mov.u32 %r_w, 0;\n" ++
+  "  mov.u32 %r_gkv, 0;\n" ++
+  "  mov.u32 %r_st, 0;\n" ++
+  "  mov.u32 %r_ph, 0;\n" ++
+  "TMA256_TILE_LOOP:\n" ++
+  fa4_decode_persistent_tile("TMA256TD", "%r_w", 7, "ALL_DONE", "%r_hq", "%r_hkv", "%r_q0_row", "%r_lb") ++
+  "  setp.eq.u32 %p0, %r_w, 0;\n" ++
+  "  @%p0 bra TMA256_Q_READY;\n" ++
+  "  sub.u32 %r_tmp, %r_w, 1;\n" ++
+  "  and.b32 %r_wph, %r_tmp, 1;\n" ++
+  fa4_mbar_wait("%r_mb_qe", "%r_wph", "TMA256_WAIT_QE") ++
+  "TMA256_Q_READY:\n" ++
+  "  mul.lo.u32 %r_tmp, %r_hq, %r_seq;\n" ++
+  "  add.u32 %r_q0g, %r_tmp, %r_q0_row;\n" ++
+  "  setp.ne.u32 %p0, %r_crank, 0;\n" ++
+  "  @%p0 bra TMA256_ISSUE_Q;\n" ++
+  "  mbarrier.arrive.expect_tx.shared::cta.b64 %rd_tok, [%r_mb_q0], 65536;\n" ++
+  "TMA256_ISSUE_Q:\n" ++
+  "  cp.async.bulk.tensor.2d.cta_group::2.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm0], [%rd_tq, {0, %r_q0g}], [%r_mb_q0_c0];\n" ++
+  "  add.u32 %r_sm_tmp, %r_sm0, 16384;\n" ++
+  "  cp.async.bulk.tensor.2d.cta_group::2.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_tmp], [%rd_tq, {128, %r_q0g}], [%r_mb_q0_c0];\n" ++
+  "  mul.lo.u32 %r_kv_base, %r_hkv, %r_seq;\n" ++
+  "  shl.b32 %r_tmp, %r_crank, 6;\n" ++
+  "  add.u32 %r_kv_base, %r_kv_base, %r_tmp;\n" ++
+  "  shl.b32 %r_vt_row, %r_hkv, 8;\n" ++
+  "  shl.b32 %r_tmp, %r_crank, 7;\n" ++
+  "  add.u32 %r_vt_row, %r_vt_row, %r_tmp;\n" ++
+  "  mov.u32 %r_j, 0;\n" ++
+  "TMA256_KV_LOOP:\n" ++
+  "  setp.ge.u32 %p0, %r_j, %r_lb;\n" ++
+  "  @%p0 bra TMA256_TILE_NEXT;\n" ++
+  "  shl.b32 %r_tmp, %r_st, 3;\n" ++
+  "  add.u32 %r_mb_kf, %r_meta, %r_tmp;\n" ++
+  "  add.u32 %r_mb_ke, %r_meta, 64;\n" ++
+  "  add.u32 %r_mb_ke, %r_mb_ke, %r_tmp;\n" ++
+  "  add.u32 %r_mb_vf, %r_meta, 128;\n" ++
+  "  add.u32 %r_mb_vf, %r_mb_vf, %r_tmp;\n" ++
+  "  add.u32 %r_mb_ve, %r_meta, 192;\n" ++
+  "  add.u32 %r_mb_ve, %r_mb_ve, %r_tmp;\n" ++
+  "  mapa.shared::cluster.u32 %r_mb_kf_c0, %r_mb_kf, 0;\n" ++
+  "  mapa.shared::cluster.u32 %r_mb_vf_c0, %r_mb_vf, 0;\n" ++
+  "  shl.b32 %r_tmp, %r_st, 15;\n" ++
+  "  add.u32 %r_sm_st, %r_sm0, 32768;\n" ++
+  "  add.u32 %r_sm_st, %r_sm_st, %r_tmp;\n" ++
+  "  setp.lt.u32 %p0, %r_gkv, 4;\n" ++
+  "  @%p0 bra TMA256_DO_K;\n" ++
+  "  xor.b32 %r_wph, %r_ph, 1;\n" ++
+  fa4_mbar_wait("%r_mb_ke", "%r_wph", "TMA256_WAIT_KE") ++
+  "TMA256_DO_K:\n" ++
+  "  setp.ne.u32 %p0, %r_crank, 0;\n" ++
+  "  @%p0 bra TMA256_ISSUE_K;\n" ++
+  "  mbarrier.arrive.expect_tx.shared::cta.b64 %rd_tok, [%r_mb_kf], 32768;\n" ++
+  "TMA256_ISSUE_K:\n" ++
+  "  shl.b32 %r_tmp, %r_j, 7;\n" ++
+  "  add.u32 %r_krow, %r_kv_base, %r_tmp;\n" ++
+  "  cp.async.bulk.tensor.2d.cta_group::2.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_st], [%rd_tk, {0, %r_krow}], [%r_mb_kf_c0];\n" ++
+  "  add.u32 %r_sm_tmp, %r_sm_st, 8192;\n" ++
+  "  cp.async.bulk.tensor.2d.cta_group::2.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_tmp], [%rd_tk, {128, %r_krow}], [%r_mb_kf_c0];\n" ++
+  "  setp.lt.u32 %p0, %r_gkv, 4;\n" ++
+  "  @%p0 bra TMA256_DO_V;\n" ++
+  "  xor.b32 %r_wph, %r_ph, 1;\n" ++
+  fa4_mbar_wait("%r_mb_ve", "%r_wph", "TMA256_WAIT_VE") ++
+  "TMA256_DO_V:\n" ++
+  "  setp.ne.u32 %p0, %r_crank, 0;\n" ++
+  "  @%p0 bra TMA256_ISSUE_V;\n" ++
+  "  mbarrier.arrive.expect_tx.shared::cta.b64 %rd_tok, [%r_mb_vf], 32768;\n" ++
+  "TMA256_ISSUE_V:\n" ++
+  "  shl.b32 %r_vcol, %r_j, 7;\n" ++
+  "  add.u32 %r_sm_tmp, %r_sm_st, 16384;\n" ++
+  "  cp.async.bulk.tensor.2d.cta_group::2.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_tmp], [%rd_tv, {%r_vcol, %r_vt_row}], [%r_mb_vf_c0];\n" ++
+  "  add.u32 %r_st, %r_st, 1;\n" ++
+  "  and.b32 %r_st, %r_st, 3;\n" ++
+  "  setp.eq.u32 %p0, %r_st, 0;\n" ++
+  "  @%p0 xor.b32 %r_ph, %r_ph, 1;\n" ++
+  "  add.u32 %r_gkv, %r_gkv, 1;\n" ++
+  "  add.u32 %r_j, %r_j, 1;\n" ++
+  "  bra TMA256_KV_LOOP;\n" ++
+  "TMA256_TILE_NEXT:\n" ++
+  "  add.u32 %r_w, %r_w, 1;\n" ++
+  "  bra TMA256_TILE_LOOP;\n"
+
+fn fa4_emit_qk_mma_d256(s_tmem_reg: String, k_smem_reg: String) -> String = {
+  let id_256x128 = fa4_hex32(tcgen05_f8f6f4_idesc(256, 128))
+  var s =
+    "  shr.u32 %r_loq, %r_sm0, 4; and.b32 %r_loq, %r_loq, 0x3FFF; or.b32 %r_loq, %r_loq, 0x00010000;\n" ++
+    "  shr.u32 %r_lok, " ++ k_smem_reg ++ ", 4; and.b32 %r_lok, %r_lok, 0x3FFF; or.b32 %r_lok, %r_lok, 0x00010000;\n"
+  var ch = 0
+  while ch < 2 {
+    var sub = 0
+    while sub < 4 {
+      let q_add = ch * 1024 + sub * 2
+      let k_add = ch * 512 + sub * 2
+      let acc = if ch == 0 && sub == 0 { "%p_zero" } else { "%p_one" }
+      s = s ++
+        "  add.u32 %r_tmp, %r_loq, " ++ to_string(q_add) ++ "; mov.b64 %rd_da, {%r_tmp, %r_hi_128};\n" ++
+        "  add.u32 %r_tmp, %r_lok, " ++ to_string(k_add) ++ "; mov.b64 %rd_db, {%r_tmp, %r_hi_128};\n" ++
+        "  tcgen05.mma.cta_group::2.kind::f8f6f4 [" ++ s_tmem_reg ++ "], %rd_da, %rd_db, " ++ id_256x128 ++ ", " ++ acc ++ ";\n"
+      sub = sub + 1
+    }
+    ch = ch + 1
+  }
+  s
+}
+
+fn fa4_emit_pv_mma_d256(o_tmem_reg: String, p_tmem_reg: String, vt_smem_reg: String, acc0_pred: String) -> String = {
+  let id_pv = fa4_hex32(tcgen05_f8f6f4_idesc(256, 256))
+  var s =
+    "  shr.u32 %r_lov, " ++ vt_smem_reg ++ ", 4; and.b32 %r_lov, %r_lov, 0x3FFF; or.b32 %r_lov, %r_lov, 0x00010000;\n"
+  var sub = 0
+  while sub < 4 {
+    let acc = if sub == 0 { acc0_pred } else { "%p_one" }
+    s = s ++
+      "  add.u32 %r_tp, " ++ p_tmem_reg ++ ", " ++ to_string(sub * 8) ++ ";\n" ++
+      "  add.u32 %r_tmp, %r_lov, " ++ to_string(sub * 2) ++ "; mov.b64 %rd_db, {%r_tmp, %r_hi_128};\n" ++
+      "  tcgen05.mma.cta_group::2.kind::f8f6f4 [" ++ o_tmem_reg ++ "], [%r_tp], %rd_db, " ++ id_pv ++ ", " ++ acc ++ ";\n"
+    sub = sub + 1
+  }
+  s
+}
+
+fn fa4_2cta_d256_mma_role() -> String =
+  "ROLE_MMA:\n" ++
+  "  setp.ne.u32 %p0, %r_lane, 0;\n" ++
+  "  @%p0 bra ALL_DONE;\n" ++
+  "  setp.ne.u32 %p0, %r_crank, 0;\n" ++
+  "  @%p0 bra ALL_DONE;\n" ++
+  "  mov.b32 %r_hi_128, 0x40004040;\n" ++
+  "  mov.b16 %rh_mask, 3;\n" ++
+  "  setp.ne.u32 %p_zero, %r_lane, %r_lane;\n" ++
+  "  setp.eq.u32 %p_one, %r_lane, %r_lane;\n" ++
+  "  mov.u32 %r_tm_o0, %r_tmem_base;\n" ++
+  "  add.u32 %r_tm_s0, %r_tmem_base, 256;\n" ++
+  "  add.u32 %r_mb_q0, %r_meta, 256;\n" ++
+  "  add.u32 %r_mb_qe, %r_meta, 264;\n" ++
+  "  add.u32 %r_mb_pvd, %r_meta, 304;\n" ++
+  "  mov.u32 %r_w, 0;\n" ++
+  fa4_decode_persistent_tile("MMA256_0", "%r_w", 7, "ALL_DONE", "%r_hq", "%r_hkv", "%r_q0_row", "%r_lb") ++
+  "  mov.u32 %r_ph0, 0;\n" ++
+  fa4_mbar_wait("%r_mb_q0", "%r_ph0", "MMA256_WAIT_Q0") ++
+  fa4_mbar_wait("%r_meta", "%r_ph0", "MMA256_WAIT_K0") ++
+  "  add.u32 %r_sm_k0, %r_sm0, 32768;\n" ++
+  fa4_emit_qk_mma_d256("%r_tm_s0", "%r_sm_k0") ++
+  "  add.u32 %r_mb_sf, %r_meta, 272;\n" ++
+  "  tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_mb_sf], %rh_mask;\n" ++
+  "  add.u32 %r_mb_ke0, %r_meta, 64;\n" ++
+  "  tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_mb_ke0], %rh_mask;\n" ++
+  "  setp.ne.u32 %p0, %r_lb, 1;\n" ++
+  "  @%p0 bra MMA256_START_LOOP;\n" ++
+  "  tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_mb_qe], %rh_mask;\n" ++
+  "MMA256_START_LOOP:\n" ++
+  "  mov.u32 %r_gkv, 0;\n" ++
+  "  mov.u32 %r_st, 0;\n" ++
+  "  mov.u32 %r_ph, 0;\n" ++
+  "  mov.u32 %r_st_n, 1;\n" ++
+  "  mov.u32 %r_ph_n, 0;\n" ++
+  "MMA256_TILE_LOOP:\n" ++
+  "  mov.u32 %r_j, 0;\n" ++
+  "  mov.u32 %r_lb_next, 0;\n" ++
+  "MMA256_LOOP:\n" ++
+  "  setp.ge.u32 %p0, %r_j, %r_lb;\n" ++
+  "  @%p0 bra MMA256_TILE_NEXT;\n" ++
+  "  add.u32 %r_jn, %r_j, 1;\n" ++
+  "  setp.ge.u32 %p0, %r_jn, %r_lb;\n" ++
+  "  @%p0 bra MMA256_TRY_NEXT_TILE_QK;\n" ++
+  "  shl.b32 %r_tmp, %r_st_n, 3;\n" ++
+  "  add.u32 %r_mb_kfn, %r_meta, %r_tmp;\n" ++
+  "  add.u32 %r_mb_ken, %r_meta, 64;\n" ++
+  "  add.u32 %r_mb_ken, %r_mb_ken, %r_tmp;\n" ++
+  fa4_mbar_wait("%r_mb_kfn", "%r_ph_n", "MMA256_WAIT_KFN") ++
+  "  shl.b32 %r_tmp, %r_st_n, 15;\n" ++
+  "  add.u32 %r_sm_kn, %r_sm0, 32768;\n" ++
+  "  add.u32 %r_sm_kn, %r_sm_kn, %r_tmp;\n" ++
+  "  add.u32 %r_tmp, %r_gkv, 1;\n" ++
+  "  and.b32 %r_slot_n, %r_tmp, 1;\n" ++
+  "  shl.b32 %r_tmp, %r_slot_n, 7;\n" ++
+  "  add.u32 %r_tm_sn, %r_tmem_base, 256;\n" ++
+  "  add.u32 %r_tm_sn, %r_tm_sn, %r_tmp;\n" ++
+  fa4_emit_qk_mma_d256("%r_tm_sn", "%r_sm_kn") ++
+  "  shl.b32 %r_tmp, %r_slot_n, 3;\n" ++
+  "  add.u32 %r_mb_sfn, %r_meta, 272;\n" ++
+  "  add.u32 %r_mb_sfn, %r_mb_sfn, %r_tmp;\n" ++
+  "  tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_mb_sfn], %rh_mask;\n" ++
+  "  tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_mb_ken], %rh_mask;\n" ++
+  "  add.u32 %r_tmp, %r_jn, 1;\n" ++
+  "  setp.ne.u32 %p0, %r_tmp, %r_lb;\n" ++
+  "  @%p0 bra MMA256_DO_PV;\n" ++
+  "  tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_mb_qe], %rh_mask;\n" ++
+  "  bra MMA256_DO_PV;\n" ++
+  "MMA256_TRY_NEXT_TILE_QK:\n" ++
+  "  add.u32 %r_wn, %r_w, 1;\n" ++
+  fa4_decode_persistent_tile("MMA256NX", "%r_wn", 7, "MMA256_DO_PV", "%r_hq", "%r_hkv", "%r_q0_row", "%r_lb_next") ++
+  "  shl.b32 %r_tmp, %r_st_n, 3;\n" ++
+  "  add.u32 %r_mb_kfn, %r_meta, %r_tmp;\n" ++
+  "  add.u32 %r_mb_ken, %r_meta, 64;\n" ++
+  "  add.u32 %r_mb_ken, %r_mb_ken, %r_tmp;\n" ++
+  "  and.b32 %r_qnph, %r_wn, 1;\n" ++
+  fa4_mbar_wait("%r_mb_q0", "%r_qnph", "MMA256_WAIT_QN") ++
+  fa4_mbar_wait("%r_mb_kfn", "%r_ph_n", "MMA256_WAIT_KFN_NX") ++
+  "  shl.b32 %r_tmp, %r_st_n, 15;\n" ++
+  "  add.u32 %r_sm_kn, %r_sm0, 32768;\n" ++
+  "  add.u32 %r_sm_kn, %r_sm_kn, %r_tmp;\n" ++
+  "  add.u32 %r_tmp, %r_gkv, 1;\n" ++
+  "  and.b32 %r_slot_n, %r_tmp, 1;\n" ++
+  "  shl.b32 %r_tmp, %r_slot_n, 7;\n" ++
+  "  add.u32 %r_tm_sn, %r_tmem_base, 256;\n" ++
+  "  add.u32 %r_tm_sn, %r_tm_sn, %r_tmp;\n" ++
+  fa4_emit_qk_mma_d256("%r_tm_sn", "%r_sm_kn") ++
+  "  shl.b32 %r_tmp, %r_slot_n, 3;\n" ++
+  "  add.u32 %r_mb_sfn, %r_meta, 272;\n" ++
+  "  add.u32 %r_mb_sfn, %r_mb_sfn, %r_tmp;\n" ++
+  "  tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_mb_sfn], %rh_mask;\n" ++
+  "  tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_mb_ken], %rh_mask;\n" ++
+  "  setp.ne.u32 %p0, %r_lb_next, 1;\n" ++
+  "  @%p0 bra MMA256_DO_PV;\n" ++
+  "  tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_mb_qe], %rh_mask;\n" ++
+  "MMA256_DO_PV:\n" ++
+  "  and.b32 %r_slot, %r_gkv, 1;\n" ++
+  "  shr.u32 %r_sph, %r_gkv, 1;\n" ++
+  "  and.b32 %r_sph, %r_sph, 1;\n" ++
+  "  shl.b32 %r_tmp, %r_slot, 3;\n" ++
+  "  add.u32 %r_mb_pr, %r_meta, 288;\n" ++
+  "  add.u32 %r_mb_pr, %r_mb_pr, %r_tmp;\n" ++
+  "  shl.b32 %r_tmp, %r_st, 3;\n" ++
+  "  add.u32 %r_mb_vf, %r_meta, 128;\n" ++
+  "  add.u32 %r_mb_vf, %r_mb_vf, %r_tmp;\n" ++
+  "  add.u32 %r_mb_ve, %r_meta, 192;\n" ++
+  "  add.u32 %r_mb_ve, %r_mb_ve, %r_tmp;\n" ++
+  fa4_mbar_wait("%r_mb_pr", "%r_sph", "MMA256_WAIT_PR") ++
+  fa4_mbar_wait("%r_mb_vf", "%r_ph", "MMA256_WAIT_VF") ++
+  "  tcgen05.fence::after_thread_sync;\n" ++
+  "  shl.b32 %r_tmp, %r_slot, 7;\n" ++
+  "  add.u32 %r_tm_sp, %r_tmem_base, 256;\n" ++
+  "  add.u32 %r_tm_sp, %r_tm_sp, %r_tmp;\n" ++
+  "  shl.b32 %r_tmp, %r_st, 15;\n" ++
+  "  add.u32 %r_sm_vt, %r_sm0, 49152;\n" ++
+  "  add.u32 %r_sm_vt, %r_sm_vt, %r_tmp;\n" ++
+  "  setp.ne.u32 %p_acc, %r_j, 0;\n" ++
+  fa4_emit_pv_mma_d256("%r_tm_o0", "%r_tm_sp", "%r_sm_vt", "%p_acc") ++
+  "  tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_mb_ve], %rh_mask;\n" ++
+  "  tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_mb_pvd], %rh_mask;\n" ++
+  "  mov.u32 %r_st, %r_st_n;\n" ++
+  "  mov.u32 %r_ph, %r_ph_n;\n" ++
+  "  add.u32 %r_st_n, %r_st_n, 1;\n" ++
+  "  and.b32 %r_st_n, %r_st_n, 3;\n" ++
+  "  setp.eq.u32 %p0, %r_st_n, 0;\n" ++
+  "  @%p0 xor.b32 %r_ph_n, %r_ph_n, 1;\n" ++
+  "  add.u32 %r_gkv, %r_gkv, 1;\n" ++
+  "  add.u32 %r_j, %r_j, 1;\n" ++
+  "  bra MMA256_LOOP;\n" ++
+  "MMA256_TILE_NEXT:\n" ++
+  "  setp.eq.u32 %p0, %r_lb_next, 0;\n" ++
+  "  @%p0 bra ALL_DONE;\n" ++
+  "  add.u32 %r_w, %r_w, 1;\n" ++
+  "  mov.u32 %r_lb, %r_lb_next;\n" ++
+  "  bra MMA256_TILE_LOOP;\n"
+
+## Generate Blackwell `sm_100a` persistent 2-CTA (`cta_group::2`) FP8
+## FlashAttention PTX source for Qwen4 wide-head `D = 256` (`256x256` PV +
+## double-buffered `S0`/`S1`).
+pub fn ptx_fa4_2cta_d256_src(hybrid_exp2: Bool = false) -> String = {
+  let meta_off = fa4_2cta_d256_smem_bytes() - 1024
+  ".version 8.8\n" ++
+    ".target sm_100a\n" ++
+    ".address_size 64\n" ++
+    ".extern .shared .align 1024 .b8 smem[];\n" ++
+    ".visible .entry ptx_fa4_2cta_d256(\n" ++
+    "  .param .align 64 .b8 tmap_q[128],\n" ++
+    "  .param .align 64 .b8 tmap_k[128],\n" ++
+    "  .param .align 64 .b8 tmap_v[128],\n" ++
+    "  .param .u64 p_o,\n" ++
+    "  .param .u64 p_qsc,\n" ++
+    "  .param .u64 p_ksc,\n" ++
+    "  .param .u64 p_vsc,\n" ++
+    "  .param .u32 seq_len,\n" ++
+    "  .param .u32 gqa_group,\n" ++
+    "  .param .u32 is_causal,\n" ++
+    "  .param .u32 gqa_pair,\n" ++
+    "  .param .u32 n_hy,\n" ++
+    "  .param .f32 sm_scale\n" ++
+    ")\n" ++
+    ".reqnctapercluster 2, 1, 1\n" ++
+    ".maxntid 256, 1, 1\n" ++
+    ".minnctapersm 1\n" ++
+    "{\n" ++
+    "  .reg .pred %p_mb, %p_m, %p_first, %p_upd, %p_same, %p_acc, %p_zero, %p_one, %p0, %p1;\n" ++
+    "  .reg .b16 %rh0, %rh1, %rh_mask;\n" ++
+    "  .reg .b32 %r_tid, %r_warp, %r_lane, %r_crank, %r_sm0, %r_meta, %r_tmem_base;\n" ++
+    "  .reg .b32 %r_seq, %r_grp, %r_causal, %r_gpair, %r_nhy, %r_cid, %r_ncl, %r_nqblk, %r_tot_tiles;\n" ++
+    "  .reg .b32 %r_w, %r_wn, %r_tile, %r_hy, %r_qblk, %r_td0, %r_qmax, %r_gkv, %r_qnph;\n" ++
+    "  .reg .b32 %r_hq, %r_hkv, %r_q0_row, %r_tot_blk, %r_lb, %r_lb_next;\n" ++
+    "  .reg .b32 %r_qrow, %r_elim, %r_fblk, %r_llim, %r_wshift;\n" ++
+    "  .reg .b32 %r_tmem_row_o, %r_tmem_row_s, %r_tcol, %r_tmp, %r_ni, %r_pb, %r_p0, %r_p1;\n" ++
+    "  .reg .b32 %r_slot, %r_slot_n, %r_sph, %r_pph, %r_mb_sf, %r_mb_sfn, %r_mb_pr, %r_mb_pr_c0, %r_mb_pvd;\n" ++
+    "  .reg .b32 %r_j, %r_jn, %r_ph, %r_wph, %r_ph0, %r_st, %r_st_n, %r_ph_n;\n" ++
+    "  .reg .b32 %r_q0g, %r_kv_base, %r_vt_row, %r_krow, %r_vcol;\n" ++
+    "  .reg .b32 %r_mb_q0, %r_mb_q0_c0, %r_mb_qe, %r_mb_kf, %r_mb_ke, %r_mb_vf, %r_mb_ve, %r_mb_kf_c0, %r_mb_vf_c0;\n" ++
+    "  .reg .b32 %r_mb_ke0, %r_mb_kfn, %r_mb_ken;\n" ++
+    "  .reg .b32 %r_sm_st, %r_sm_tmp, %r_sm_k0, %r_sm_kn, %r_sm_vt;\n" ++
+    "  .reg .b32 %r_hi_128, %r_loq, %r_lok, %r_lov, %r_tp, %r_tm_o0, %r_tm_s0, %r_tm_sn, %r_tm_sp;\n" ++
+    "  .reg .b32 %rp<32>;\n" ++
+    "  .reg .f32 %fs<128>;\n" ++
+    "  .reg .f32 %f_qsc, %f_ksc, %f_vsc, %f_sm, %f_l2s, %f_m, %f_l, %f_mcand, %f_mnew, %f_mdiff, %f_alp, %f_sh, %f_inv;\n" ++
+    "  .reg .f32 %f_mx0, %f_mx1, %f_mx2, %f_mx3, %f_rmax, %f_rsum;\n" ++
+    "  .reg .u64 %rd_tq, %rd_tk, %rd_tv, %rd_o, %rd_orow, %rd_p, %rd_tmp;\n" ++
+    "  .reg .b64 %rd_tok, %rd_da, %rd_db, %rd_l2s, %rd_sh, %rd_alp, %rd_inv, %rd_v0, %rd_v1, %rd_pf, %rd_sum0, %rd_sum1;\n" ++
+    "  .reg .b64 %rd_magic, %rd_nmagic, %rd_c2, %rd_c1, %rd_c0;\n" ++
+    "  mov.u32 %r_tid, %tid.x;\n" ++
+    "  shr.u32 %r_warp, %r_tid, 5;\n" ++
+    "  and.b32 %r_lane, %r_tid, 31;\n" ++
+    "  mov.u32 %r_crank, %cluster_ctarank;\n" ++
+    "  mov.u32 %r_sm0, smem;\n" ++
+    "  add.u32 %r_meta, %r_sm0, " ++ to_string(meta_off) ++ ";\n" ++
+    "  setp.ne.u32 %p0, %r_tid, 0;\n" ++
+    "  @%p0 bra SKIP_MB_INIT;\n" ++
+    fa4_2cta_d256_init_mbars() ++
+    "  fence.mbarrier_init.release.cluster;\n" ++
+    "SKIP_MB_INIT:\n" ++
+    "  setp.ne.u32 %p0, %r_warp, 0;\n" ++
+    "  @%p0 bra SKIP_TMEM_ALLOC;\n" ++
+    "  tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%r_meta+320], 512;\n" ++
+    "SKIP_TMEM_ALLOC:\n" ++
+    "  bar.sync 0;\n" ++
+    "  barrier.cluster.arrive.aligned;\n" ++
+    "  barrier.cluster.wait.aligned;\n" ++
+    "  ld.shared.u32 %r_tmem_base, [%r_meta+320];\n" ++
+    "  setp.ge.u32 %p0, %r_warp, 4;\n" ++
+    "  @%p0 bra WG1_DISP;\n" ++
+    fa4_2cta_d256_softmax_wg(hybrid_exp2) ++
+    "WG1_DISP:\n" ++
+    "  setmaxnreg.dec.sync.aligned.u32 40;\n" ++
+    "  setp.eq.u32 %p0, %r_warp, 4;\n" ++
+    "  @%p0 bra ROLE_TMA;\n" ++
+    "  setp.eq.u32 %p0, %r_warp, 5;\n" ++
+    "  @%p0 bra ROLE_MMA;\n" ++
+    "  bra ALL_DONE;\n" ++
+    fa4_2cta_d256_tma_role() ++
+    fa4_2cta_d256_mma_role() ++
+    "ALL_DONE:\n" ++
+    "  bar.sync 0;\n" ++
+    "  barrier.cluster.arrive.aligned;\n" ++
+    "  barrier.cluster.wait.aligned;\n" ++
+    "  setp.ne.u32 %p0, %r_warp, 0;\n" ++
+    "  @%p0 bra EXIT_NOW;\n" ++
+    "  tcgen05.dealloc.cta_group::2.sync.aligned.b32 %r_tmem_base, 512;\n" ++
+    "EXIT_NOW:\n" ++
+    "  ret;\n" ++
+    "}\n"
+}
+
+# ---- TMA Descriptor Encoders & Host Compilation / Launch API ----
+
+## Encode 2D TMA descriptor for `Q` (`[bhq * seq, d_qk]` FP8 E4M3FN) with
+## `SWIZZLE_128B` (`d_qk = 128/256`) or `SWIZZLE_64B` (`d_qk = 192`).
+pub fn encode_fa4_tmap_q(
+  q: DeviceBuffer[F8E4M3FN],
+  bhq: Int,
+  seq: Int,
+  d_qk: Int
+) -> Result[TensorMap, ForeignError] !io = {
+  let box_c = if d_qk == 192 { 64 } else { 128 }
+  let swz = if d_qk == 192 { TmaSwizzle64B } else { TmaSwizzle128B }
+  encode_tma_tiled_2d(q, TmaU8, d_qk, bhq * seq, d_qk, box_c, 128, swizzle = swz, l2_promo = TmaL2_256B)
+}
+
+## Encode 2D TMA descriptor for `K` (`[bhkv * seq, d_qk]` FP8 E4M3FN) with
+## `box_rows = 128` (`BN=256` for `d_qk = 128/192`) or `box_rows = 64` (`BN=128`
+## for `d_qk = 256`) per CTA in 2-CTA `cta_group::2` mode.
+pub fn encode_fa4_tmap_k(
+  k: DeviceBuffer[F8E4M3FN],
+  bhkv: Int,
+  seq: Int,
+  d_qk: Int
+) -> Result[TensorMap, ForeignError] !io = {
+  let box_c = if d_qk == 192 { 64 } else { 128 }
+  let box_r = if d_qk == 256 { 64 } else { 128 }
+  let swz = if d_qk == 192 { TmaSwizzle64B } else { TmaSwizzle128B }
+  encode_tma_tiled_2d(k, TmaU8, d_qk, bhkv * seq, d_qk, box_c, box_r, swizzle = swz, l2_promo = TmaL2_256B)
+}
+
+## Encode 2D TMA descriptor for `V^T` (`[bhkv * d_v, seq]` FP8 E4M3FN) with
+## `box_rows = d_v / 2` (`64` for `d_v = 128`, `128` for `d_v = 256`) and
+## `box_cols = 128` (`SWIZZLE_128B`).
+pub fn encode_fa4_tmap_vt(
+  vt: DeviceBuffer[F8E4M3FN],
+  bhkv: Int,
+  d_v: Int,
+  seq: Int
+) -> Result[TensorMap, ForeignError] !io =
+  encode_tma_tiled_2d(vt, TmaU8, seq, bhkv * d_v, seq, 128, d_v / 2, swizzle = TmaSwizzle128B, l2_promo = TmaL2_256B)
+
+## Compile and load all three Blackwell `sm_100a` FA4 Ping-Pong FP8 FlashAttention
+## PTX kernels (`D=128`, `d_qk=192/d_v=128` MLA, `D=256` Qwen4) via `ptxas`.
+pub fn compile_fa4_fp8_prefill_ptx(
+  cache_dir: String,
+  arch: String = "sm_100a",
+  hybrid_exp2: Bool = false
+) -> Result[Fa4Fp8PrefillBundle, ForeignError] !io = {
+  let d128_res = compile_ptx(ptx_fa4_2cta_d128_mla_src(128, hybrid_exp2), "ptx_fa4_2cta_d128", arch, Some(cache_dir))?
+  let mla_res = compile_ptx(ptx_fa4_2cta_d128_mla_src(192, hybrid_exp2), "ptx_fa4_2cta_mla_192_128", arch, Some(cache_dir))?
+  let d256_res = compile_ptx(ptx_fa4_2cta_d256_src(hybrid_exp2), "ptx_fa4_2cta_d256", arch, Some(cache_dir))?
+  let d128_mod = load_cuda_cubin(d128_res.cubin)?
+  let d128_kern = get_cuda_kernel(d128_mod, "ptx_fa4_2cta_d128")?
+  let d128_attrs = cuda_kernel_attrs(d128_kern)?
+  let mla_mod = load_cuda_cubin(mla_res.cubin)?
+  let mla_kern = get_cuda_kernel(mla_mod, "ptx_fa4_2cta_mla_192_128")?
+  let mla_attrs = cuda_kernel_attrs(mla_kern)?
+  let d256_mod = load_cuda_cubin(d256_res.cubin)?
+  let d256_kern = get_cuda_kernel(d256_mod, "ptx_fa4_2cta_d256")?
+  let d256_attrs = cuda_kernel_attrs(d256_kern)?
+  Ok(Fa4Fp8PrefillBundle {
+    target_arch = arch,
+    ptxas_version = d128_res.ptxas_version,
+    d128_mod = d128_mod,
+    d128_kern = d128_kern,
+    d128_attrs = d128_attrs,
+    mla_mod = mla_mod,
+    mla_kern = mla_kern,
+    mla_attrs = mla_attrs,
+    d256_mod = d256_mod,
+    d256_kern = d256_kern,
+    d256_attrs = d256_attrs,
+  })
+}
+
+## Unload all CUDA modules owned by a [`Fa4Fp8PrefillBundle`].
+pub fn unload_fa4_fp8_prefill_ptx(b: Fa4Fp8PrefillBundle) -> Result[Unit, ForeignError] !io = {
+  unload_cuda_module(b.d128_mod)?
+  unload_cuda_module(b.mla_mod)?
+  unload_cuda_module(b.d256_mod)?
+  Ok(())
+}
+
+fn fa4_persistent_clusters(total_tiles: Int) -> Int =
+  if total_tiles < 74 { total_tiles } else { 74 }
+
+## Launch persistent 2-CTA `BN=256` FA4 FP8 FlashAttention for `D=128`
+## (`d_qk=128`) or DeepSeek-V4.1 MLA (`d_qk=192, d_v=128`) on `stream`
+## (CUDA-Graph capturable).
+pub fn launch_fa4_2cta_d128_mla(
+  b: Fa4Fp8PrefillBundle,
+  stream: GpuStream,
+  tmap_q: TensorMap,
+  tmap_k: TensorMap,
+  tmap_v: TensorMap,
+  o_out: DeviceBuffer[BF16],
+  q_scale: DeviceBuffer[F32],
+  k_scale: DeviceBuffer[F32],
+  v_scale: DeviceBuffer[F32],
+  bhq: Int,
+  bhkv: Int,
+  seq_len: Int,
+  d_qk: Int,
+  causal: Bool,
+  sm_scale: Float,
+  pdl: Bool = false
+) -> Result[Unit, ForeignError] !io = {
+  let group = bhq / bhkv
+  let gqa_pair = if (group % 2) == 0 && (bhq % 2) == 0 { 1 } else { 0 }
+  let n_qblk = if gqa_pair == 1 { seq_len / 128 } else { seq_len / 256 }
+  let n_hy = if gqa_pair == 1 { bhq / 2 } else { bhq }
+  let gx = fa4_persistent_clusters(n_qblk * n_hy) * 2
+  let kern = if d_qk == 192 { b.mla_kern } else { b.d128_kern }
+  let smem = fa4_2cta_d128_mla_smem_bytes(d_qk)
+  let cfg = cuda_launch(gx, 384, gy = 1, smem_bytes = smem, cluster = Some((2, 1, 1)), pdl = pdl)
+  let a_o = arg_buf(o_out)?
+  let a_qs = arg_buf(q_scale)?
+  let a_ks = arg_buf(k_scale)?
+  let a_vs = arg_buf(v_scale)?
+  launch_cuda(kern, stream, cfg, [
+    arg_tma(tmap_q),
+    arg_tma(tmap_k),
+    arg_tma(tmap_v),
+    a_o,
+    a_qs,
+    a_ks,
+    a_vs,
+    arg_i32(seq_len),
+    arg_i32(group),
+    arg_i32(if causal { 1 } else { 0 }),
+    arg_i32(gqa_pair),
+    arg_i32(n_hy),
+    arg_f32(sm_scale),
+  ])
+}
+
+## Launch persistent 2-CTA FA4 FP8 FlashAttention for Qwen4 wide-head `D=256`
+## on `stream` (CUDA-Graph capturable).
+pub fn launch_fa4_2cta_d256(
+  b: Fa4Fp8PrefillBundle,
+  stream: GpuStream,
+  tmap_q: TensorMap,
+  tmap_k: TensorMap,
+  tmap_v: TensorMap,
+  o_out: DeviceBuffer[BF16],
+  q_scale: DeviceBuffer[F32],
+  k_scale: DeviceBuffer[F32],
+  v_scale: DeviceBuffer[F32],
+  bhq: Int,
+  bhkv: Int,
+  seq_len: Int,
+  causal: Bool,
+  sm_scale: Float,
+  pdl: Bool = false
+) -> Result[Unit, ForeignError] !io = {
+  let group = bhq / bhkv
+  let gqa_pair = if (group % 2) == 0 && (bhq % 2) == 0 { 1 } else { 0 }
+  let n_qblk = if gqa_pair == 1 { seq_len / 128 } else { seq_len / 256 }
+  let n_hy = if gqa_pair == 1 { bhq / 2 } else { bhq }
+  let gx = fa4_persistent_clusters(n_qblk * n_hy) * 2
+  let smem = fa4_2cta_d256_smem_bytes()
+  let cfg = cuda_launch(gx, 256, gy = 1, smem_bytes = smem, cluster = Some((2, 1, 1)), pdl = pdl)
+  let a_o = arg_buf(o_out)?
+  let a_qs = arg_buf(q_scale)?
+  let a_ks = arg_buf(k_scale)?
+  let a_vs = arg_buf(v_scale)?
+  launch_cuda(b.d256_kern, stream, cfg, [
+    arg_tma(tmap_q),
+    arg_tma(tmap_k),
+    arg_tma(tmap_v),
+    a_o,
+    a_qs,
+    a_ks,
+    a_vs,
+    arg_i32(seq_len),
+    arg_i32(group),
+    arg_i32(if causal { 1 } else { 0 }),
+    arg_i32(gqa_pair),
+    arg_i32(n_hy),
+    arg_f32(sm_scale),
+  ])
+}
+
+test "fa4_2cta PTX generators emit valid sm_100a tcgen05 instructions for D=128, MLA 192/128, and D=256" {
+  let s128 = ptx_fa4_2cta_d128_mla_src(128, false)
+  let s128h = ptx_fa4_2cta_d128_mla_src(128, true)
+  let smla = ptx_fa4_2cta_d128_mla_src(192, false)
+  let s256 = ptx_fa4_2cta_d256_src(false)
+  assert str.contains(s128, ".target sm_100a")
+  assert str.contains(s128, ".reqnctapercluster 2, 1, 1")
+  assert str.contains(s128, "tcgen05.mma.cta_group::2.kind::f8f6f4")
+  assert str.contains(s128, "tcgen05.st.sync.aligned.32x32b.x32.b32")
+  assert str.contains(s128, "setmaxnreg.inc.sync.aligned.u32 232;")
+  assert str.contains(s128, "vote.sync.all.pred")
+  assert str.contains(s128, "cp.async.bulk.tensor.2d.cta_group::2")
+  assert str.contains(s128, "10000000;")
+  assert str.contains(s128h, "0x4B400000")
+  assert str.contains(smla, "ptx_fa4_2cta_mla_192_128")
+  assert str.contains(smla, "0x80004020")
+  assert str.contains(s256, "ptx_fa4_2cta_d256")
+  assert str.contains(s256, "setmaxnreg.inc.sync.aligned.u32 232;")
+  assert fa4_2cta_d128_mla_smem_bytes(128) == 149504
+  assert fa4_2cta_d128_mla_smem_bytes(192) == 149504
+  assert fa4_2cta_d256_smem_bytes() == 164864
+}
