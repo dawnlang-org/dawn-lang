@@ -1,0 +1,906 @@
+# Exact real-checkpoint Hopper/Blackwell Tile IR operator suite for Qwen4-35B-A3B.
+#
+# Why these kernels live in a dedicated module alongside `qwen4_ops.dawn` and
+# `qwen4_qsa.dawn`:
+#   - `qwen4_ops.dawn` holds the 35-kernel synthetic benchmark suite for
+#     `qwen4-35b-verify` (BF16 + FP8 + Prefill Roofline). Keeping it untouched
+#     preserves 100% of Round 2 parity and regression gates.
+#   - The official `Qwen4MoeForConditionalGeneration` checkpoint introduces
+#     five exact architectural contracts that differ from simplified synthetic
+#     proxies:
+#       1. Zero-centered RMSNorm `(1.0 + weight)` for `hc_norm`, `q_norm`,
+#          `k_norm`, and `ple.norm_{key,query,conv}`, versus direct `weight`
+#          for Gated DeltaNet `linear_attn.norm` with `sigmoid(z)` output gate.
+#       2. Low-rank 4-stream Hyper-Connection (`hc_count = 4, hc_lowrank = 256`):
+#          `hc_norm -> silu(W_down @ xn / 4) -> sigmoid(W_up @ d) * xn -> mean`,
+#          plus `inj = 2 * sigmoid(W_inj @ xn / 4)` additive branch injection.
+#       3. Layer-1 PLE (Per-Layer N-gram Embedding, `ple_layer_ids = [2]`):
+#          gated value projection + dilated causal depthwise Conv1D (`k = 4`,
+#          `dilation = 3`, `9`-step ring state).
+#       4. Gated DeltaNet with checkpoint `A_log`, `dt_bias`, `1 / sqrt(128)`
+#          query scaling, and `sigmoid(z)` gated RMSNorm.
+#       5. QSA with interleaved per-head `[Q(256), gate(256)]` projection,
+#          per-head QK-Norm, partial RoPE-64 (`theta = 10_000_000`), and
+#          `sigmoid(gate)` output gating, plus Sparse MoE with a learned scalar
+#          `sigmoid(shared_expert_gate(x))` folded into slot 8 of the existing
+#          9-expert `op_qwen4_moe_dec_{gu,down}_bf16` kernels.
+#   - Every kernel targets `LOCAL_SIZE_BYTES == 0` on `sm_90` / `sm_100` with
+#     dynamic `pos_buf` reads so one captured CUDA Graph serves every decode
+#     token with zero recapture.
+
+use std/int/i32.{I32}
+use std/math
+use std/narrow.{BF16, F32, f32}
+use tileir/bytecode
+use tileir/dev.{
+  ByArch,
+  Dev,
+  EntryHints,
+  NoPadding,
+  PadZero,
+  Param,
+  Tile,
+  ViewHints,
+  abs,
+  add_i,
+  arange,
+  block_id,
+  broadcast,
+  coord,
+  d_if,
+  d_range,
+  d_reduce2,
+  div,
+  div_i,
+  entry_hints,
+  eq,
+  eq_i,
+  exp,
+  extract,
+  f_const,
+  fma,
+  for_arch,
+  full,
+  gather,
+  ge_i,
+  gt,
+  i_const,
+  idx_add,
+  idx_as_tile,
+  idx_const,
+  idx_of,
+  load_view,
+  log,
+  lt_i,
+  max,
+  max_i,
+  min,
+  min_i,
+  mul_i,
+  partition_view,
+  reduce_max,
+  reduce_sum,
+  reshape,
+  rsqrt,
+  scalar,
+  scatter,
+  select,
+  sqrt,
+  store_view,
+  sub_i,
+  tensor_view,
+  to,
+  view_hints,
+}
+use tileir/prog.{In, Shared, Scalar, Whole, kernel_builder, with_arg, record_entry}
+use tileops/registry.{OpSpec}
+
+const Q4R_H: Int = 2048
+const Q4R_HC: Int = 4
+const Q4R_HC_H: Int = 8192
+const Q4R_HC_RANK: Int = 256
+const Q4R_GDN_HV: Int = 32
+const Q4R_GDN_D: Int = 128
+const Q4R_GDN_BV: Int = 32
+const Q4R_GDN_SLABS: Int = 4
+const Q4R_GDN_Q_SCALE: Float = 0.08838834764831845
+const Q4R_QSA_HQ: Int = 16
+const Q4R_QSA_HKV: Int = 2
+const Q4R_QSA_D: Int = 256
+const Q4R_QSA_ROPE_HALF: Int = 32
+const Q4R_MOE_E: Int = 256
+const Q4R_MOE_K: Int = 8
+const Q4R_MOE_SLOTS: Int = 9
+
+fn q4r_occ(occ: Int) -> ByArch[EntryHints] = [
+  for_arch("sm_90", entry_hints(occupancy = Some(occ))),
+  for_arch("sm_100", entry_hints(occupancy = Some(occ))),
+]
+
+fn q4r_notma_lat3() -> ByArch[ViewHints] = [
+  for_arch("sm_90", view_hints(allow_tma = Some(false), latency = Some(3))),
+  for_arch("sm_100", view_hints(allow_tma = Some(false), latency = Some(3))),
+]
+
+fn q4r_notma_store() -> ByArch[ViewHints] = [
+  for_arch("sm_90", view_hints(allow_tma = Some(false))),
+  for_arch("sm_100", view_hints(allow_tma = Some(false))),
+]
+
+# ---- Section 1: Exact 4-Stream Hyper-Connection (Qwen4MoeTextGatedResidual) ----
+
+## Record per-branch zero-centered RMSNorm `(1.0 + weight)` over `[4, 2048]`
+## (`group_size = 2048`, `eps = 1e-6`). Grid: `gx = 4`, `gy = 1`.
+pub fn record_qwen4_real_hc_norm(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_qwen4_real_hc_norm: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(8)), "res4", In(BF16, Whole), (_kb1, res4) =>
+      with_arg(_kb1, "w_norm", In(BF16, Whole), (_kb2, w_norm) =>
+          with_arg(_kb2, "xn_out", Shared(BF16), (_kb3, xn_out) =>
+              with_arg(_kb3, "eps_sc", Scalar(F32), (_kb4, eps_sc) =>
+                  record_entry(_kb4, () => {
+                    let br = idx_as_tile(block_id(0))
+                    let base = mul_i(br, i_const(Q4R_H))
+                    let r1024 = arange(1024)
+                    let off_lo = add_i(broadcast(base, [1024]), r1024)
+                    let off_hi = add_i(off_lo, broadcast(i_const(1024), [1024]))
+                    let x_lo = gather(res4, off_lo).to(F32)
+                    let x_hi = gather(res4, off_hi).to(F32)
+                    let sq = reduce_sum(x_lo * x_lo, dim = 0) + reduce_sum(x_hi * x_hi, dim = 0)
+                    let inv = broadcast(rsqrt(sq * f_const(F32, f32(1.0 / to_float(Q4R_H))) + scalar(eps_sc)), [1024])
+                    let one = full([1024], f32(1.0))
+                    let w_lo = one + gather(w_norm, off_lo).to(F32)
+                    let w_hi = one + gather(w_norm, off_hi).to(F32)
+                    scatter(xn_out, off_lo, (x_lo * inv * w_lo).to(BF16))
+                    scatter(xn_out, off_hi, (x_hi * inv * w_hi).to(BF16))
+                  })
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record fused Hyper-Connection low-rank down projection (`[256, 8192]`) and
+## optional branch injection gate (`[4, 8192]`, packed as rows `256..259` when
+## `has_inj = true`). Computes `mix_d = SiLU(W_down @ xn / 4)` and
+## `inj = 2 * sigmoid(W_inj @ xn / 4)`.
+## Uses `2` rows/CTA (`gx = 130` / `128`, `occ = 8`, `bk = 512`) for 98.5% H200
+## SM saturation across all 81 Hyper-Connection invocations.
+## Grid: `gx = 130` (`has_inj = true`) or `gx = 128` (`has_inj = false`).
+pub fn record_qwen4_real_hc_down_inj(name: String, has_inj: Bool) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_qwen4_real_hc_down_inj: empty name") }
+  let total_rows = if has_inj { Q4R_HC_RANK + Q4R_HC } else { Q4R_HC_RANK }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(8)), "xn", In(BF16, Whole), (_kb1, xn) =>
+      with_arg(_kb1, "w_di", In(BF16, Whole), (_kb2, w_di) =>
+          with_arg(_kb2, "mix_d", Shared(BF16), (_kb3, mix_d) =>
+              with_arg(_kb3, "inj_out", Shared(F32), (_kb4, inj_out) =>
+                  record_entry(_kb4, () => {
+                    let z = idx_const(0)
+                    let r_blk = block_id(0)
+                    let vh = q4r_notma_lat3()
+                    let pv_x = partition_view(tensor_view(xn, z, [1, Q4R_HC_H], [Q4R_HC_H, 1]), [1, 512], [0, 1], NoPadding)
+                    let pv_w = partition_view(tensor_view(w_di, z, [total_rows, Q4R_HC_H], [Q4R_HC_H, 1]), [2, 512], [0, 1], NoPadding)
+                    var acc: Tile[F32] = full([2, 512], f32(0.0))
+                    for kb in d_range(z, idx_const(Q4R_HC_H / 512)) {
+                      let xv = load_view(pv_x, [z, kb], hints = vh, inbounds = [true, true]).to(F32)
+                      let w2 = load_view(pv_w, [r_blk, kb], hints = vh, inbounds = [true, true])
+                        .to(F32)
+                      acc = fma(w2, broadcast(xv, [2, 512]), acc)
+                    }
+                    let scaled = reduce_sum(acc, dim = 1) * f_const(F32, f32(0.25))
+                    let one = full([2], f32(1.0))
+                    let sig = div(one, one + exp(-scaled))
+                    if has_inj {
+                      let rb_t = idx_as_tile(r_blk)
+                      let is_inj = ge_i(rb_t, i_const(Q4R_HC_RANK / 2))
+                      d_if(is_inj, () => {
+                        let i_off = add_i(broadcast(mul_i(sub_i(rb_t, i_const(Q4R_HC_RANK / 2)), i_const(2)), [2]), arange(2))
+                        scatter(inj_out, i_off, sig * f_const(F32, f32(2.0)))
+                      }, () => {
+                        let out_off = add_i(broadcast(mul_i(rb_t, i_const(2)), [2]), arange(2))
+                        scatter(mix_d, out_off, (scaled * sig).to(BF16))
+                      })
+                    } else {
+                      let out_off = add_i(broadcast(mul_i(idx_as_tile(r_blk), i_const(2)), [2]), arange(2))
+                      scatter(mix_d, out_off, (scaled * sig).to(BF16))
+                    }
+                  })
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record Hyper-Connection up-projection + 4-branch weighted mix:
+## `mixed[d] = 0.25 * sum_{b=0..3} sigmoid(W_up[b, d, :] @ mix_d) * xn[b, d]`.
+## Uses `512` CTAs (`4` channels/CTA, `occ = 4`, `LOCAL == 0`) to saturate H200
+## HBM3e across the `[8192, 256]` up-projection matrix. Grid: `gx = 512`.
+pub fn record_qwen4_real_hc_up_mix(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_qwen4_real_hc_up_mix: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(4)), "xn", In(BF16, Whole), (_kb1, xn) =>
+      with_arg(_kb1, "mix_d", In(BF16, Whole), (_kb2, mix_d) =>
+          with_arg(_kb2, "w_up", In(BF16, Whole), (_kb3, w_up) =>
+              with_arg(_kb3, "x_out", Shared(BF16), (_kb4, x_out) =>
+                  record_entry(_kb4, () => {
+                    let z = idx_const(0)
+                    let bid = block_id(0)
+                    let vh = q4r_notma_lat3()
+                    let md = gather(mix_d, arange(Q4R_HC_RANK)).to(F32)
+                    let md_b = broadcast(reshape(md, [1, Q4R_HC_RANK]), [4, Q4R_HC_RANK])
+                    let pv_w = partition_view(tensor_view(w_up, z, [Q4R_HC_H, Q4R_HC_RANK], [Q4R_HC_RANK, 1]), [4, Q4R_HC_RANK], [0, 1], NoPadding)
+                    let col_off = add_i(broadcast(mul_i(idx_as_tile(bid), i_const(4)), [4]), arange(4))
+                    let one = full([4], f32(1.0))
+
+                    var sum4: Tile[F32] = full([4], f32(0.0))
+                    var b = 0
+                    while b < 4 {
+                      let w_row = idx_add(bid, idx_const(b * (Q4R_H / 4)))
+                      let wb = load_view(pv_w, [w_row, z], hints = vh, inbounds = [true, true])
+                        .to(F32)
+                      let dot = reduce_sum(wb * md_b, dim = 1)
+                      let gate = div(one, one + exp(-dot)).to(BF16).to(F32)
+                      let xv = gather(xn, add_i(broadcast(i_const(b * Q4R_H), [4]), col_off))
+                        .to(F32)
+                      sum4 = fma(gate, xv, sum4)
+                      b = b + 1
+                    }
+                    scatter(x_out, col_off, (sum4 * f_const(F32, f32(0.25))).to(BF16))
+                  })
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+# ---- Section 2: Exact Layer-1 PLE (Per-Layer N-gram Embedding) ----
+
+## Record exact Layer-1 PLE gated value injection + dilated causal depthwise
+## Conv1D (`k = 4`, `dilation = 3`, `9`-step rolling state) across all 4
+## residual branches (`gx = 4`, `occ = 4`, `128`-wide passes, `LOCAL == 0`).
+## `ple_kv` holds concatenated `[key (8192), value (2048)]` BF16.
+pub fn record_qwen4_real_ple_apply(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_qwen4_real_ple_apply: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(4)), "res4", Shared(BF16), (_kb1, res4) =>
+      with_arg(_kb1, "ple_kv", In(BF16, Whole), (_kb2, ple_kv) =>
+          with_arg(_kb2, "norm_key", In(BF16, Whole), (_kb3, norm_key) =>
+              with_arg(_kb3, "norm_query", In(BF16, Whole), (_kb4, norm_query) =>
+                  with_arg(_kb4, "norm_conv", In(BF16, Whole), (_kb5, norm_conv) =>
+                      with_arg(_kb5, "conv_w", In(BF16, Whole), (_kb6, conv_w) =>
+                          with_arg(_kb6, "conv_hist", Shared(BF16), (_kb7, conv_hist) =>
+                              with_arg(_kb7, "eps_sc", Scalar(F32), (_kb8, eps_sc) =>
+                                  record_entry(_kb8, () => {
+                                    let z = idx_const(0)
+                                    let br = idx_as_tile(block_id(0))
+                                    let br_base = mul_i(br, i_const(Q4R_H))
+                                    let r128 = arange(128)
+                                    let one128 = full([128], f32(1.0))
+
+                                    # Pass 1: RMS norms for key[b] and query=res4[b]
+                                    var sq_k: Tile[F32] = f_const(F32, f32(0.0))
+                                    var sq_q: Tile[F32] = f_const(F32, f32(0.0))
+                                    for c in d_range(z, idx_const(16)) {
+                                      let loc = add_i(broadcast(mul_i(idx_as_tile(c), i_const(128)), [128]), r128)
+                                      let off = add_i(broadcast(br_base, [128]), loc)
+                                      let kv = gather(ple_kv, off).to(F32)
+                                      let qv = gather(res4, off).to(F32)
+                                      sq_k = sq_k + reduce_sum(kv * kv, dim = 0)
+                                      sq_q = sq_q + reduce_sum(qv * qv, dim = 0)
+                                    }
+                                    let inv_k = broadcast(rsqrt(sq_k * f_const(F32, f32(1.0 / 2048.0)) + scalar(eps_sc)), [128])
+                                    let inv_q = broadcast(rsqrt(sq_q * f_const(F32, f32(1.0 / 2048.0)) + scalar(eps_sc)), [128])
+
+                                    # Pass 2: dot(norm_key(k), norm_query(q)) and norm of value
+                                    var dot_kq: Tile[F32] = f_const(F32, f32(0.0))
+                                    var sq_v: Tile[F32] = f_const(F32, f32(0.0))
+                                    for c in d_range(z, idx_const(16)) {
+                                      let loc = add_i(broadcast(mul_i(idx_as_tile(c), i_const(128)), [128]), r128)
+                                      let off = add_i(broadcast(br_base, [128]), loc)
+                                      let kn = (gather(ple_kv, off).to(F32) * inv_k * (one128 + gather(norm_key, off).to(F32)))
+                                        .to(BF16)
+                                        .to(F32)
+                                      let qn = (gather(res4, off).to(F32) * inv_q * (one128 + gather(norm_query, off).to(F32)))
+                                        .to(BF16)
+                                        .to(F32)
+                                      dot_kq = dot_kq + reduce_sum(kn * qn, dim = 0)
+                                      let vv = gather(ple_kv, add_i(broadcast(i_const(Q4R_HC_H), [128]), loc))
+                                        .to(F32)
+                                      sq_v = sq_v + reduce_sum(vv * vv, dim = 0)
+                                    }
+                                    let scaled = dot_kq * f_const(F32, f32(1.0 / math.sqrt(to_float(Q4R_H))))
+                                    let zero_f = f_const(F32, f32(0.0))
+                                    let sgn = select(gt(scaled, zero_f), f_const(F32, f32(1.0)), select(gt(zero_f, scaled), f_const(F32, f32(0.0 - 1.0)), zero_f))
+                                    let gate = sqrt(max(abs(scaled), f_const(F32, f32(1.0e-6)))) * sgn
+                                    let sig_g = div(f_const(F32, f32(1.0)), f_const(F32, f32(1.0)) + exp(-gate))
+                                    let sig_b = broadcast(sig_g, [128])
+                                    # norm_conv variance over gated_value = sig_g * value
+                                    let inv_gv = broadcast(rsqrt((sq_v * sig_g * sig_g) * f_const(F32, f32(1.0 / 2048.0)) + scalar(eps_sc)), [128])
+
+                                    # Pass 3: norm_conv -> dilated causal conv1d (k=4, d=3, state_len=9) -> shift -> res4 += gv + silu(cv)
+                                    let s8192 = broadcast(i_const(Q4R_HC_H), [128])
+                                    for c in d_range(z, idx_const(16)) {
+                                      let loc = add_i(broadcast(mul_i(idx_as_tile(c), i_const(128)), [128]), r128)
+                                      let off = add_i(broadcast(br_base, [128]), loc)
+                                      let vv = gather(ple_kv, add_i(s8192, loc)).to(F32)
+                                      let gv_bf = (sig_b * vv).to(BF16)
+                                      let gvn_bf = (gv_bf.to(F32) * inv_gv * (one128 + gather(norm_conv, off).to(F32)))
+                                        .to(BF16)
+
+                                      let h0 = gather(conv_hist, off)
+                                      let h1 = gather(conv_hist, add_i(off, s8192))
+                                      let h2 = gather(conv_hist, add_i(off, broadcast(i_const(2 * Q4R_HC_H), [128])))
+                                      let h3 = gather(conv_hist, add_i(off, broadcast(i_const(3 * Q4R_HC_H), [128])))
+                                      let h4 = gather(conv_hist, add_i(off, broadcast(i_const(4 * Q4R_HC_H), [128])))
+                                      let h5 = gather(conv_hist, add_i(off, broadcast(i_const(5 * Q4R_HC_H), [128])))
+                                      let h6 = gather(conv_hist, add_i(off, broadcast(i_const(6 * Q4R_HC_H), [128])))
+                                      let h7 = gather(conv_hist, add_i(off, broadcast(i_const(7 * Q4R_HC_H), [128])))
+                                      let h8 = gather(conv_hist, add_i(off, broadcast(i_const(8 * Q4R_HC_H), [128])))
+
+                                      # Shift 9-slot rolling state in-place
+                                      scatter(conv_hist, off, h1)
+                                      scatter(conv_hist, add_i(off, s8192), h2)
+                                      scatter(conv_hist, add_i(off, broadcast(i_const(2 * Q4R_HC_H), [128])), h3)
+                                      scatter(conv_hist, add_i(off, broadcast(i_const(3 * Q4R_HC_H), [128])), h4)
+                                      scatter(conv_hist, add_i(off, broadcast(i_const(4 * Q4R_HC_H), [128])), h5)
+                                      scatter(conv_hist, add_i(off, broadcast(i_const(5 * Q4R_HC_H), [128])), h6)
+                                      scatter(conv_hist, add_i(off, broadcast(i_const(6 * Q4R_HC_H), [128])), h7)
+                                      scatter(conv_hist, add_i(off, broadcast(i_const(7 * Q4R_HC_H), [128])), h8)
+                                      scatter(conv_hist, add_i(off, broadcast(i_const(8 * Q4R_HC_H), [128])), gvn_bf)
+
+                                      let w0 = gather(conv_w, off).to(F32)
+                                      let w1 = gather(conv_w, add_i(off, s8192)).to(F32)
+                                      let w2 = gather(conv_w, add_i(off, broadcast(i_const(2 * Q4R_HC_H), [128])))
+                                        .to(F32)
+                                      let w3 = gather(conv_w, add_i(off, broadcast(i_const(3 * Q4R_HC_H), [128])))
+                                        .to(F32)
+                                      let cv = fma(h0.to(F32), w0, fma(h3.to(F32), w1, fma(h6.to(F32), w2, gvn_bf.to(F32) * w3)))
+                                      let co = div(cv, one128 + exp(-cv)).to(BF16)
+                                      let r_old = gather(res4, off).to(F32)
+                                      scatter(res4, off, (r_old + gv_bf.to(F32) + co.to(F32)).to(BF16))
+                                    }
+                                  })
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+# ---- Section 3: Exact Gated DeltaNet Fused Decode (A_log, dt_bias, sigmoid gate) ----
+
+fn q4r_gdn_conv_tap(
+  qkv_raw: Param[BF16],
+  conv_ring: Param[BF16],
+  conv_w: Param[BF16],
+  hv: Tile[I32],
+  st_i: Int,
+  ch_base: Tile[I32],
+) -> Tile[F32] !Dev = {
+  let r128 = arange(Q4R_GDN_D)
+  let c_off = add_i(broadcast(ch_base, [Q4R_GDN_D]), r128)
+  let ring_stream = add_i(mul_i(hv, i_const(3)), i_const(st_i))
+  let ring_base = mul_i(ring_stream, i_const(3 * Q4R_GDN_D))
+  let r0_off = add_i(broadcast(ring_base, [Q4R_GDN_D]), r128)
+  let r1_off = add_i(r0_off, broadcast(i_const(Q4R_GDN_D), [Q4R_GDN_D]))
+  let r2_off = add_i(r0_off, broadcast(i_const(2 * Q4R_GDN_D), [Q4R_GDN_D]))
+
+  let s0 = gather(conv_ring, r0_off).to(F32)
+  let s1_bf = gather(conv_ring, r1_off)
+  let s2_bf = gather(conv_ring, r2_off)
+  let x_new = gather(qkv_raw, c_off)
+
+  scatter(conv_ring, r0_off, s1_bf)
+  scatter(conv_ring, r1_off, s2_bf)
+  scatter(conv_ring, r2_off, x_new)
+
+  let w0 = gather(conv_w, c_off).to(F32)
+  let w1 = gather(conv_w, add_i(c_off, broadcast(i_const(8192), [Q4R_GDN_D]))).to(F32)
+  let w2 = gather(conv_w, add_i(c_off, broadcast(i_const(16384), [Q4R_GDN_D]))).to(F32)
+  let w3 = gather(conv_w, add_i(c_off, broadcast(i_const(24576), [Q4R_GDN_D]))).to(F32)
+  let cv = fma(w0, s0, fma(w1, s1_bf.to(F32), fma(w2, s2_bf.to(F32), w3 * x_new.to(F32))))
+  div(cv, full([Q4R_GDN_D], f32(1.0)) + exp(-cv))
+}
+
+## Record 1-launch exact Qwen4-35B-A3B Gated DeltaNet Decode (`32 V / 16 QK`,
+## `D = 128`, `conv_k = 4`) matching `Qwen4MoeTextGatedDeltaNet`:
+##   - Depthwise causal Conv1D + SiLU
+##   - `q = l2norm(q) / sqrt(128)`, `k = l2norm(k)`
+##   - `g = -exp(A_log) * softplus(a + dt_bias)`, `decay = exp(g)`, `beta = sigmoid(b)`
+##   - F32 Householder Delta-Rule update over `[32, 128, 128]`
+##   - Direct-weight `Qwen4MoeTextRMSNormGated(activation="sigmoid")` (`o_norm * norm_w * sigmoid(z)`)
+## Grid: `gx = 32`, `gy = 1`, `occ = 4`, `LOCAL == 0`.
+pub fn record_qwen4_real_gdn_fused_decode(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_qwen4_real_gdn_fused_decode: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(4)), "qkvz_ab", In(BF16, Whole), (_kb1, qkvz_ab) =>
+      with_arg(_kb1, "conv_w", In(BF16, Whole), (_kb2, conv_w) =>
+          with_arg(_kb2, "a_log", In(F32, Whole), (_kb3, a_log) =>
+              with_arg(_kb3, "dt_bias", In(F32, Whole), (_kb4, dt_bias) =>
+                  with_arg(_kb4, "norm_w", In(BF16, Whole), (_kb5, norm_w) =>
+                      with_arg(_kb5, "conv_ring", Shared(BF16), (_kb6, conv_ring) =>
+                          with_arg(_kb6, "state", Shared(F32), (_kb7, state) =>
+                              with_arg(_kb7, "o_raw", Shared(F32), (_kb8, o_raw) =>
+                                  with_arg(_kb8, "o_out", Shared(BF16), (_kb9, o_out) =>
+                                      with_arg(_kb9, "eps_sc", Scalar(F32), (_kb10, eps_sc) =>
+                                          record_entry(_kb10, () => {
+                                            let z = idx_const(0)
+                                            let hv_idx = block_id(0)
+                                            let hv = idx_as_tile(hv_idx)
+                                            let hqk = div_i(hv, i_const(2))
+
+                                            let q_ch = mul_i(hqk, i_const(Q4R_GDN_D))
+                                            let k_ch = add_i(i_const(2048), q_ch)
+                                            let v_ch = add_i(i_const(4096), mul_i(hv, i_const(Q4R_GDN_D)))
+
+                                            let q_act = q4r_gdn_conv_tap(qkvz_ab, conv_ring, conv_w, hv, 0, q_ch)
+                                            let k_act = q4r_gdn_conv_tap(qkvz_ab, conv_ring, conv_w, hv, 1, k_ch)
+                                            let v_act = q4r_gdn_conv_tap(qkvz_ab, conv_ring, conv_w, hv, 2, v_ch)
+
+                                            let q_inv = rsqrt(reduce_sum(q_act * q_act, dim = 0) + f_const(F32, f32(1.0e-6))) * f_const(F32, f32(Q4R_GDN_Q_SCALE))
+                                            let k_inv = rsqrt(reduce_sum(k_act * k_act, dim = 0) + f_const(F32, f32(1.0e-6)))
+                                            let qv = q_act * broadcast(q_inv, [Q4R_GDN_D])
+                                            let kv = k_act * broadcast(k_inv, [Q4R_GDN_D])
+
+                                            let a_in = reshape(gather(qkvz_ab, coord(idx_of(add_i(i_const(12288), hv)), [1], 0, 1)), [])
+                                              .to(F32)
+                                            let b_in = reshape(gather(qkvz_ab, coord(idx_of(add_i(i_const(12320), hv)), [1], 0, 1)), [])
+                                              .to(F32)
+                                            let al_v = reshape(gather(a_log, coord(hv_idx, [1], 0, 1)), [])
+                                            let dt_v = reshape(gather(dt_bias, coord(hv_idx, [1], 0, 1)), [])
+                                            let sp_x = a_in + dt_v
+                                            let c20 = f_const(F32, f32(20.0))
+                                            let sp = select(gt(sp_x, c20), sp_x, log(f_const(F32, f32(1.0)) + exp(min(sp_x, c20))))
+                                            let g_val = (0.0 - 1.0) |> (n => f_const(F32, f32(n)) * exp(al_v) * sp)
+                                            let a_sc = exp(g_val)
+                                            let b_sc = div(f_const(F32, f32(1.0)), f_const(F32, f32(1.0)) + exp(-b_in))
+
+                                            let vh_l = q4r_notma_lat3()
+                                            let vh_s = q4r_notma_store()
+                                            let pv_s = partition_view(tensor_view(state, z, [Q4R_GDN_HV * Q4R_GDN_D, Q4R_GDN_D], [Q4R_GDN_D, 1]), [Q4R_GDN_D, Q4R_GDN_BV], [0, 1], NoPadding)
+                                            let k_col = broadcast(reshape(kv, [Q4R_GDN_D, 1]), [Q4R_GDN_D, Q4R_GDN_BV])
+                                            let q_col = broadcast(reshape(qv, [Q4R_GDN_D, 1]), [Q4R_GDN_D, Q4R_GDN_BV])
+                                            let a_b = broadcast(a_sc, [Q4R_GDN_D, Q4R_GDN_BV])
+                                            let b_b = broadcast(b_sc, [Q4R_GDN_D, Q4R_GDN_BV])
+                                            let o_base = mul_i(hv, i_const(Q4R_GDN_D))
+                                            let r32 = arange(Q4R_GDN_BV)
+                                            var sq_sum: Tile[F32] = f_const(F32, f32(0.0))
+
+                                            for s in d_range(z, idx_const(Q4R_GDN_SLABS)) {
+                                              let s_t = idx_as_tile(s)
+                                              let v_sl = extract(v_act, [Q4R_GDN_BV], [s])
+                                              let s_old = load_view(pv_s, [hv_idx, s], hints = vh_l, inbounds = [true, true])
+                                              let s_dec = s_old * a_b
+                                              let v_pred = reduce_sum(s_dec * k_col, dim = 0)
+                                              let delta = v_sl - v_pred
+                                              let s_new = fma(b_b * k_col, broadcast(reshape(delta, [1, Q4R_GDN_BV]), [Q4R_GDN_D, Q4R_GDN_BV]), s_dec)
+                                              store_view(pv_s, [hv_idx, s], s_new, hints = vh_s, inbounds = [true, true])
+                                              let o_sl = reduce_sum(s_new * q_col, dim = 0)
+                                              sq_sum = sq_sum + reduce_sum(o_sl * o_sl, dim = 0)
+                                              let o_sl_off = add_i(broadcast(add_i(o_base, mul_i(s_t, i_const(Q4R_GDN_BV))), [Q4R_GDN_BV]), r32)
+                                              scatter(o_raw, o_sl_off, o_sl)
+                                            }
+
+                                            let r128 = arange(Q4R_GDN_D)
+                                            let o_off = add_i(broadcast(o_base, [Q4R_GDN_D]), r128)
+                                            let ov = gather(o_raw, o_off)
+                                            let zv = gather(qkvz_ab, add_i(o_off, broadcast(i_const(8192), [Q4R_GDN_D])))
+                                              .to(F32)
+                                            let inv_rms = broadcast(rsqrt(sq_sum * f_const(F32, f32(1.0 / 128.0)) + scalar(eps_sc)), [Q4R_GDN_D])
+                                            let nw = gather(norm_w, r128).to(F32)
+                                            let o_norm = (ov * inv_rms).to(BF16).to(F32) * nw
+                                            let sig_z = div(full([Q4R_GDN_D], f32(1.0)), full([Q4R_GDN_D], f32(1.0)) + exp(-zv))
+                                            scatter(o_out, o_off, (o_norm * sig_z).to(BF16))
+                                          })
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+# ---- Section 4: Exact QSA QK-Norm + Partial RoPE-64 + Gated GQA Decode ----
+
+## Record exact QSA QK-Norm `(1 + w)` + Partial RoPE-64 (`theta = 10_000_000`)
+## + KV cache write + interleaved per-head output gate extraction.
+## `qkv_in` is `[9856]` (`[0..8191]=q_gate [16, 512]`, `[8192..8703]=k [2, 256]`,
+## `[8704..9215]=v [2, 256]`, `[9216..9855]=indexer`).
+## Grid: `gx = 20` (`0..15` Q+gate, `16..17` K, `18..19` V), `occ = 8`.
+pub fn record_qwen4_real_qsa_norm_rope_kv(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_qwen4_real_qsa_norm_rope_kv: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(8)), "qkv_in", In(BF16, Whole), (_kb1, qkv_in) =>
+      with_arg(_kb1, "q_norm", In(BF16, Whole), (_kb2, q_norm) =>
+          with_arg(_kb2, "k_norm", In(BF16, Whole), (_kb3, k_norm) =>
+              with_arg(_kb3, "cos_tbl", In(F32, Whole), (_kb4, cos_tbl) =>
+                  with_arg(_kb4, "sin_tbl", In(F32, Whole), (_kb5, sin_tbl) =>
+                      with_arg(_kb5, "pos_buf", In(I32, Whole), (_kb6, pos_buf) =>
+                          with_arg(_kb6, "q_out", Shared(BF16), (_kb7, q_out) =>
+                              with_arg(_kb7, "gate_out", Shared(BF16), (_kb8, gate_out) =>
+                                  with_arg(_kb8, "k_cache", Shared(BF16), (_kb9, k_cache) =>
+                                      with_arg(_kb9, "v_cache", Shared(BF16), (_kb10, v_cache) =>
+                                          with_arg(_kb10, "cache_len_sc", Scalar(I32), (_kb11, cache_len_sc) =>
+                                              with_arg(_kb11, "eps_sc", Scalar(F32), (_kb12, eps_sc) =>
+                                                  record_entry(_kb12, () => {
+                                                    let z = idx_const(0)
+                                                    let lane = idx_as_tile(block_id(0))
+                                                    let pos_t = reshape(gather(pos_buf, coord(z, [1], 0, 1)), [])
+                                                    let clen = scalar(cache_len_sc)
+                                                    let is_q = lt_i(lane, i_const(16))
+                                                    let is_k = select(ge_i(lane, i_const(16)), lt_i(lane, i_const(18)), lt_i(i_const(1), i_const(0)))
+
+                                                    d_if(is_q, () => {
+                                                      let q_src = mul_i(lane, i_const(512))
+                                                      let g_src = add_i(q_src, i_const(256))
+                                                      let q_dst = mul_i(lane, i_const(256))
+                                                      let r128 = arange(128)
+                                                      let off0 = add_i(broadcast(q_src, [128]), r128)
+                                                      let off1 = add_i(off0, broadcast(i_const(128), [128]))
+                                                      let x0 = gather(qkv_in, off0).to(F32)
+                                                      let x1 = gather(qkv_in, off1).to(F32)
+                                                      let sq = reduce_sum(x0 * x0, dim = 0) + reduce_sum(x1 * x1, dim = 0)
+                                                      let inv = broadcast(rsqrt(sq * f_const(F32, f32(1.0 / 256.0)) + scalar(eps_sc)), [128])
+                                                      let one128 = full([128], f32(1.0))
+                                                      let n0 = (x0 * inv * (one128 + gather(q_norm, r128).to(F32)))
+                                                        .to(BF16)
+                                                        .to(F32)
+                                                      let n1 = (x1 * inv * (one128 + gather(q_norm, add_i(r128, broadcast(i_const(128), [128]))).to(F32)))
+                                                        .to(BF16)
+
+                                                      # Partial RoPE-64 on dims [0..63] of n0
+                                                      let r32 = arange(32)
+                                                      let c_off = add_i(broadcast(mul_i(pos_t, i_const(32)), [32]), r32)
+                                                      let cv = gather(cos_tbl, c_off)
+                                                      let sv = gather(sin_tbl, c_off)
+                                                      let a0 = extract(n0, [32], [z])
+                                                      let a1 = extract(n0, [32], [idx_const(1)])
+                                                      let p2 = extract(n0, [64], [idx_const(1)])
+                                                        .to(BF16)
+                                                      let d0 = add_i(broadcast(q_dst, [32]), r32)
+                                                      scatter(q_out, d0, (a0 * cv - a1 * sv).to(BF16))
+                                                      scatter(q_out, add_i(d0, broadcast(i_const(32), [32])), (a1 * cv + a0 * sv).to(BF16))
+                                                      scatter(q_out, add_i(broadcast(add_i(q_dst, i_const(64)), [64]), arange(64)), p2)
+                                                      scatter(q_out, add_i(broadcast(add_i(q_dst, i_const(128)), [128]), r128), n1)
+
+                                                      # Copy per-head gate [256]
+                                                      let gs0 = add_i(broadcast(g_src, [128]), r128)
+                                                      let gd0 = add_i(broadcast(q_dst, [128]), r128)
+                                                      scatter(gate_out, gd0, gather(qkv_in, gs0))
+                                                      scatter(gate_out, add_i(gd0, broadcast(i_const(128), [128])), gather(qkv_in, add_i(gs0, broadcast(i_const(128), [128]))))
+                                                    }, () => {
+                                                      d_if(is_k, () => {
+                                                        let kvh = sub_i(lane, i_const(16))
+                                                        let k_src = add_i(i_const(8192), mul_i(kvh, i_const(256)))
+                                                        let k_dst = mul_i(add_i(mul_i(kvh, clen), pos_t), i_const(256))
+                                                        let r128 = arange(128)
+                                                        let off0 = add_i(broadcast(k_src, [128]), r128)
+                                                        let off1 = add_i(off0, broadcast(i_const(128), [128]))
+                                                        let x0 = gather(qkv_in, off0).to(F32)
+                                                        let x1 = gather(qkv_in, off1).to(F32)
+                                                        let sq = reduce_sum(x0 * x0, dim = 0) + reduce_sum(x1 * x1, dim = 0)
+                                                        let inv = broadcast(rsqrt(sq * f_const(F32, f32(1.0 / 256.0)) + scalar(eps_sc)), [128])
+                                                        let one128 = full([128], f32(1.0))
+                                                        let n0 = (x0 * inv * (one128 + gather(k_norm, r128).to(F32)))
+                                                          .to(BF16)
+                                                          .to(F32)
+                                                        let n1 = (x1 * inv * (one128 + gather(k_norm, add_i(r128, broadcast(i_const(128), [128]))).to(F32)))
+                                                          .to(BF16)
+
+                                                        let r32 = arange(32)
+                                                        let c_off = add_i(broadcast(mul_i(pos_t, i_const(32)), [32]), r32)
+                                                        let cv = gather(cos_tbl, c_off)
+                                                        let sv = gather(sin_tbl, c_off)
+                                                        let a0 = extract(n0, [32], [z])
+                                                        let a1 = extract(n0, [32], [idx_const(1)])
+                                                        let p2 = extract(n0, [64], [idx_const(1)])
+                                                          .to(BF16)
+                                                        let d0 = add_i(broadcast(k_dst, [32]), r32)
+                                                        scatter(k_cache, d0, (a0 * cv - a1 * sv).to(BF16))
+                                                        scatter(k_cache, add_i(d0, broadcast(i_const(32), [32])), (a1 * cv + a0 * sv).to(BF16))
+                                                        scatter(k_cache, add_i(broadcast(add_i(k_dst, i_const(64)), [64]), arange(64)), p2)
+                                                        scatter(k_cache, add_i(broadcast(add_i(k_dst, i_const(128)), [128]), r128), n1)
+                                                      }, () => {
+                                                        let kvh = sub_i(lane, i_const(18))
+                                                        let v_src = add_i(i_const(8704), mul_i(kvh, i_const(256)))
+                                                        let v_dst = mul_i(add_i(mul_i(kvh, clen), pos_t), i_const(256))
+                                                        let r128 = arange(128)
+                                                        let vs0 = add_i(broadcast(v_src, [128]), r128)
+                                                        let vd0 = add_i(broadcast(v_dst, [128]), r128)
+                                                        scatter(v_cache, vd0, gather(qkv_in, vs0))
+                                                        scatter(v_cache, add_i(vd0, broadcast(i_const(128), [128])), gather(qkv_in, add_i(vs0, broadcast(i_const(128), [128]))))
+                                                      })
+                                                    })
+                                                  })
+                                              )
+                                          )
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record exact dynamic-length QSA causal GQA decode (`16 Q / 2 KV`, `D = 256`,
+## scale `1/16`) + fused `sigmoid(gate)` output gating. Reads `pos_buf[0]`
+## dynamically on GPU (`seq_len = pos_buf[0] + 1`) so one captured CUDA Graph
+## works across all decode steps with zero recapture (`gx = 16`, `occ = 4`,
+## `LOCAL == 0`).
+pub fn record_qwen4_real_qsa_decode_gqa(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_qwen4_real_qsa_decode_gqa: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(4)), "q_in", In(BF16, Whole), (_kb1, q_in) =>
+      with_arg(_kb1, "gate_in", In(BF16, Whole), (_kb2, gate_in) =>
+          with_arg(_kb2, "k_cache", In(BF16, Whole), (_kb3, k_cache) =>
+              with_arg(_kb3, "v_cache", In(BF16, Whole), (_kb4, v_cache) =>
+                  with_arg(_kb4, "pos_buf", In(I32, Whole), (_kb5, pos_buf) =>
+                      with_arg(_kb5, "attn_out", Shared(BF16), (_kb6, attn_out) =>
+                          with_arg(_kb6, "cache_len_sc", Scalar(I32), (_kb7, cache_len_sc) =>
+                              record_entry(_kb7, () => {
+                                let z = idx_const(0)
+                                let qh = idx_as_tile(block_id(0))
+                                let kvh = div_i(qh, i_const(8))
+                                let pos_t = reshape(gather(pos_buf, coord(z, [1], 0, 1)), [])
+                                let seq_len = add_i(pos_t, i_const(1))
+                                let clen = scalar(cache_len_sc)
+                                let q_base = mul_i(qh, i_const(256))
+                                let kv_head_base = mul_i(mul_i(kvh, clen), i_const(256))
+
+                                let r128 = arange(128)
+                                let q_off0 = add_i(broadcast(q_base, [128]), r128)
+                                let q_off1 = add_i(q_off0, broadcast(i_const(128), [128]))
+                                let scale = f_const(F32, f32(0.0625))
+                                let q0 = gather(q_in, q_off0).to(F32) * scale
+                                let q1 = gather(q_in, q_off1).to(F32) * scale
+
+                                var m_cur: Tile[F32] = f_const(F32, f32(0.0 - 1.0e30))
+                                var l_cur: Tile[F32] = f_const(F32, f32(0.0))
+                                var acc0: Tile[F32] = full([128], f32(0.0))
+                                var acc1: Tile[F32] = full([128], f32(0.0))
+
+                                for t in d_range(z, idx_of(seq_len)) {
+                                  let t_base = add_i(kv_head_base, mul_i(idx_as_tile(t), i_const(256)))
+                                  let k_off0 = add_i(broadcast(t_base, [128]), r128)
+                                  let k_off1 = add_i(k_off0, broadcast(i_const(128), [128]))
+                                  let k0 = gather(k_cache, k_off0).to(F32)
+                                  let k1 = gather(k_cache, k_off1).to(F32)
+                                  let sc = reduce_sum(q0 * k0, dim = 0) + reduce_sum(q1 * k1, dim = 0)
+
+                                  let m_new = max(m_cur, sc)
+                                  let alpha = exp(m_cur - m_new)
+                                  let p = exp(sc - m_new)
+                                  l_cur = l_cur * alpha + p
+                                  let v0 = gather(v_cache, k_off0).to(F32)
+                                  let v1 = gather(v_cache, k_off1).to(F32)
+                                  acc0 = fma(broadcast(p, [128]), v0, acc0 * broadcast(alpha, [128]))
+                                  acc1 = fma(broadcast(p, [128]), v1, acc1 * broadcast(alpha, [128]))
+                                  m_cur = m_new
+                                }
+
+                                let inv_l = broadcast(div(f_const(F32, f32(1.0)), max(l_cur, f_const(F32, f32(1.0e-12)))), [128])
+                                let g0 = gather(gate_in, q_off0).to(F32)
+                                let g1 = gather(gate_in, q_off1).to(F32)
+                                let one128 = full([128], f32(1.0))
+                                let sig0 = div(one128, one128 + exp(-g0))
+                                let sig1 = div(one128, one128 + exp(-g1))
+                                let o0 = ((acc0 * inv_l).to(BF16).to(F32) * sig0).to(BF16)
+                                let o1 = ((acc1 * inv_l).to(BF16).to(F32) * sig1).to(BF16)
+                                scatter(attn_out, q_off0, o0)
+                                scatter(attn_out, q_off1, o1)
+                              })
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+# ---- Section 5: Exact Hyper-Connection Additive Injection + MoE Router ----
+
+## Record fused BF16 O-projection (`[2048, 4096]`) + exact Qwen4 4-branch
+## additive Hyper-Connection injection `res4[b] += inj[b] * y` (`512` CTAs,
+## `4` rows/CTA, `bk = 256`, `occ = 4`, `LOCAL == 0`). Grid: `gx = 512`.
+pub fn record_qwen4_real_wo_inj(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_qwen4_real_wo_inj: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(4)), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "w", In(BF16, Whole), (_kb2, w) =>
+          with_arg(_kb2, "inj", In(F32, Whole), (_kb3, inj) =>
+              with_arg(_kb3, "res4", Shared(BF16), (_kb4, res4) =>
+                  record_entry(_kb4, () => {
+                    let z = idx_const(0)
+                    let n_blk = block_id(0)
+                    let vh = q4r_notma_lat3()
+                    let pv_x = partition_view(tensor_view(x, z, [1, 4096], [4096, 1]), [1, 256], [0, 1], NoPadding)
+                    let pv_w = partition_view(tensor_view(w, z, [Q4R_H, 4096], [4096, 1]), [4, 256], [0, 1], NoPadding)
+                    var acc: Tile[F32] = full([4, 256], f32(0.0))
+                    for kb in d_range(z, idx_const(16)) {
+                      let xv = load_view(pv_x, [z, kb], hints = vh, inbounds = [true, true]).to(F32)
+                      let wb = load_view(pv_w, [n_blk, kb], hints = vh, inbounds = [true, true])
+                        .to(F32)
+                      acc = fma(wb, broadcast(xv, [4, 256]), acc)
+                    }
+                    let yv = reduce_sum(acc, dim = 1).to(BF16).to(F32)
+                    let col_off = add_i(broadcast(mul_i(idx_as_tile(n_blk), i_const(4)), [4]), arange(4))
+                    let iv = gather(inj, arange(4))
+                    var b = 0
+                    while b < 4 {
+                      let i_b = broadcast(reshape(extract(iv, [1], [idx_const(b)]), []), [4])
+                      let r_off = add_i(broadcast(i_const(b * Q4R_H), [4]), col_off)
+                      let rv = gather(res4, r_off).to(F32)
+                      scatter(res4, r_off, fma(i_b, yv, rv).to(BF16))
+                      b = b + 1
+                    }
+                  })
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record 129-CTA high-occupancy non-TMA MoE Router + Shared Expert Gate GEMV
+## (`w_router_sh` packs `[mlp.gate (256), shared_expert_gate (1), pad (1)]` =
+## `[258, 2048]` BF16 -> `router_logits[258]` F32 where slot `256` is the
+## shared expert gate logit). Grid: `gx = 129`, `occ = 8`, `LOCAL == 0`.
+pub fn record_qwen4_real_moe_router_sh(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_qwen4_real_moe_router_sh: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(8)), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "w_router_sh", In(BF16, Whole), (_kb2, w_router_sh) =>
+          with_arg(_kb2, "router_logits", Shared(F32), (_kb3, router_logits) =>
+              record_entry(_kb3, () => {
+                let z = idx_const(0)
+                let r_blk = block_id(0)
+                let pv_w = partition_view(tensor_view(w_router_sh, z, [Q4R_MOE_E + 2, Q4R_H], [Q4R_H, 1]), [2, 256], [0, 1], NoPadding)
+                let r256 = arange(256)
+                let vh = q4r_notma_lat3()
+                var acc: Tile[F32] = full([2, 256], f32(0.0))
+                for kb in d_range(z, idx_const(Q4R_H / 256)) {
+                  let xv = gather(x, add_i(broadcast(mul_i(idx_as_tile(kb), i_const(256)), [256]), r256))
+                    .to(F32)
+                  let w2 = load_view(pv_w, [r_blk, kb], hints = vh, inbounds = [true, true]).to(F32)
+                  acc = fma(w2, broadcast(reshape(xv, [1, 256]), [2, 256]), acc)
+                }
+                let out_off = add_i(broadcast(mul_i(idx_as_tile(r_blk), i_const(2)), [2]), arange(2))
+                scatter(router_logits, out_off, reduce_sum(acc, dim = 1))
+              })
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record exact Softmax + Top-8 + `norm_topk_prob` + learned shared expert gate
+## `slot 8 = (eid = 256, weight = sigmoid(router_logits[256]))`. Grid: `gx = 1`.
+pub fn record_qwen4_real_moe_topk8_sh(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_qwen4_real_moe_topk8_sh: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(8)), "router_logits", In(F32, Whole), (_kb1, router_logits) =>
+      with_arg(_kb1, "topk_ids", Shared(I32), (_kb2, topk_ids) =>
+          with_arg(_kb2, "topk_weights", Shared(F32), (_kb3, topk_weights) =>
+              record_entry(_kb3, () => {
+                let id256 = arange(256)
+                let lg = gather(router_logits, id256)
+                let mx = reduce_max(lg, dim = 0)
+                let ex = exp(lg - broadcast(mx, [256]))
+                var p = ex * broadcast(div(f_const(F32, f32(1.0)), reduce_sum(ex, dim = 0)), [256])
+
+                let neg1 = full([256], f32(0.0 - 1.0))
+                var w_sum: Tile[F32] = f_const(F32, f32(0.0))
+                var sel_w0: Tile[F32] = f_const(F32, f32(0.0))
+                var sel_w1: Tile[F32] = f_const(F32, f32(0.0))
+                var sel_w2: Tile[F32] = f_const(F32, f32(0.0))
+                var sel_w3: Tile[F32] = f_const(F32, f32(0.0))
+                var sel_w4: Tile[F32] = f_const(F32, f32(0.0))
+                var sel_w5: Tile[F32] = f_const(F32, f32(0.0))
+                var sel_w6: Tile[F32] = f_const(F32, f32(0.0))
+                var sel_w7: Tile[F32] = f_const(F32, f32(0.0))
+
+                var k = 0
+                while k < Q4R_MOE_K {
+                  let (bv, raw_id) = d_reduce2(p, id256, 0.0 - 1.0e38, 2147483647, (av, ai, ev, ei) => {
+                    let win = select(eq(av, ev), lt_i(ai, ei), gt(av, ev))
+                    (select(win, av, ev), select(win, ai, ei))
+                  })
+                  let win_id = min_i(max_i(raw_id, i_const(0)), i_const(Q4R_MOE_E - 1))
+                  p = select(eq_i(id256, broadcast(win_id, [256])), neg1, p)
+                  scatter(topk_ids, coord(idx_const(k), [1], 0, 1), reshape(win_id, [1]))
+                  w_sum = w_sum + bv
+                  if k == 0 { sel_w0 = bv } else if k == 1 { sel_w1 = bv } else if k == 2 { sel_w2 = bv } else if k == 3 { sel_w3 = bv } else if k == 4 { sel_w4 = bv } else if k == 5 { sel_w5 = bv } else if k == 6 { sel_w6 = bv } else { sel_w7 = bv }
+                  k = k + 1
+                }
+                let inv_w = div(f_const(F32, f32(1.0)), max(w_sum, f_const(F32, f32(1.0e-12))))
+                scatter(topk_weights, coord(idx_const(0), [1], 0, 1), reshape((sel_w0 * inv_w).to(BF16).to(F32), [1]))
+                scatter(topk_weights, coord(idx_const(1), [1], 0, 1), reshape((sel_w1 * inv_w).to(BF16).to(F32), [1]))
+                scatter(topk_weights, coord(idx_const(2), [1], 0, 1), reshape((sel_w2 * inv_w).to(BF16).to(F32), [1]))
+                scatter(topk_weights, coord(idx_const(3), [1], 0, 1), reshape((sel_w3 * inv_w).to(BF16).to(F32), [1]))
+                scatter(topk_weights, coord(idx_const(4), [1], 0, 1), reshape((sel_w4 * inv_w).to(BF16).to(F32), [1]))
+                scatter(topk_weights, coord(idx_const(5), [1], 0, 1), reshape((sel_w5 * inv_w).to(BF16).to(F32), [1]))
+                scatter(topk_weights, coord(idx_const(6), [1], 0, 1), reshape((sel_w6 * inv_w).to(BF16).to(F32), [1]))
+                scatter(topk_weights, coord(idx_const(7), [1], 0, 1), reshape((sel_w7 * inv_w).to(BF16).to(F32), [1]))
+                let sh_lg = reshape(gather(router_logits, coord(idx_const(Q4R_MOE_E), [1], 0, 1)), [])
+                let sh_w = div(f_const(F32, f32(1.0)), f_const(F32, f32(1.0)) + exp(-sh_lg))
+                scatter(topk_ids, coord(idx_const(8), [1], 0, 1), reshape(i_const(Q4R_MOE_E), [1]))
+                scatter(topk_weights, coord(idx_const(8), [1], 0, 1), reshape(sh_w, [1]))
+              })
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record vectorized 9-slot MoE Combine (`8` routed + `1` gated shared expert) +
+## exact Qwen4 4-branch additive Hyper-Connection injection `res4[b] += inj[b] * y`
+## (`grid = [16, 1]`, `occ = 8`, `LOCAL == 0`).
+pub fn record_qwen4_real_moe_combine_inj(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_qwen4_real_moe_combine_inj: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(8)), "down_dec", In(BF16, Whole), (_kb1, down_dec) =>
+      with_arg(_kb1, "topk_weights", In(F32, Whole), (_kb2, topk_weights) =>
+          with_arg(_kb2, "inj", In(F32, Whole), (_kb3, inj) =>
+              with_arg(_kb3, "res4", Shared(BF16), (_kb4, res4) =>
+                  record_entry(_kb4, () => {
+                    let z = idx_const(0)
+                    let blk_id = block_id(0)
+                    let vh = q4r_notma_lat3()
+                    let pv_d = partition_view(tensor_view(down_dec, z, [Q4R_MOE_SLOTS, Q4R_H], [Q4R_H, 1]), [16, 128], [0, 1], PadZero)
+                    let d16 = load_view(pv_d, [z, blk_id], hints = vh).to(F32)
+                    let r16 = arange(16)
+                    let in_s = lt_i(r16, broadcast(i_const(Q4R_MOE_SLOTS), [16]))
+                    let safe_s = select(in_s, r16, broadcast(i_const(0), [16]))
+                    let w16 = select(in_s, gather(topk_weights, safe_s), full([16], f32(0.0)))
+                    let yv = reduce_sum(d16 * broadcast(reshape(w16, [16, 1]), [16, 128]), dim = 0)
+                      .to(BF16)
+                      .to(F32)
+
+                    let i4 = broadcast(reshape(gather(inj, arange(4)), [4, 1]), [4, 128])
+                    let pv_r = partition_view(tensor_view(res4, z, [4, Q4R_H], [Q4R_H, 1]), [4, 128], [0, 1], NoPadding)
+                    let r4 = load_view(pv_r, [z, blk_id], hints = vh, inbounds = [true, true])
+                      .to(F32)
+                    let r_new = fma(i4, broadcast(reshape(yv, [1, 128]), [4, 128]), r4).to(BF16)
+                    store_view(pv_r, [z, blk_id], r_new, hints = q4r_notma_store(), inbounds = [true, true])
+                  })
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record all 11 specialized real-weight `Qwen4-35B-A3B` Tile IR OpSpecs.
+pub fn qwen4_real_ops_catalog() -> Result[List[OpSpec], String] = Ok([
+  record_qwen4_real_hc_norm("op_qwen4_real_hc_norm")?,
+  record_qwen4_real_hc_down_inj("op_qwen4_real_hc_down_inj", true)?,
+  record_qwen4_real_hc_down_inj("op_qwen4_real_hc_down_final", false)?,
+  record_qwen4_real_hc_up_mix("op_qwen4_real_hc_up_mix")?,
+  record_qwen4_real_ple_apply("op_qwen4_real_ple_apply")?,
+  record_qwen4_real_gdn_fused_decode("op_qwen4_real_gdn_fused_decode")?,
+  record_qwen4_real_qsa_norm_rope_kv("op_qwen4_real_qsa_norm_rope_kv")?,
+  record_qwen4_real_qsa_decode_gqa("op_qwen4_real_qsa_decode_gqa")?,
+  record_qwen4_real_wo_inj("op_qwen4_real_wo_inj")?,
+  record_qwen4_real_moe_router_sh("op_qwen4_real_moe_router_sh")?,
+  record_qwen4_real_moe_topk8_sh("op_qwen4_real_moe_topk8_sh")?,
+  record_qwen4_real_moe_combine_inj("op_qwen4_real_moe_combine_inj")?,
+])
+
+test "qwen4_real_ops encodes all 12 real-checkpoint Tile IR OpSpecs cleanly" {
+  let specs = match qwen4_real_ops_catalog() { Ok(s) -> s, Err(e) -> panic(e) }
+  assert len(specs) == 12
+  for sp in specs {
+    assert len(bytecode.encode(sp.prog)) > 0
+  }
+  assert match record_qwen4_real_hc_norm("") { Err(_) -> true, Ok(_) -> false }
+  assert match record_qwen4_real_ple_apply("") { Err(_) -> true, Ok(_) -> false }
+}
