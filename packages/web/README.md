@@ -167,11 +167,11 @@ site, including through nested constructors. Wrappers declare and forward
 attributes an illegal error header to the rendering call. Returned 400 errors
 keep their wording; `json_ok` and `try_with_header` keep their signatures.
 
-The package identity is `web10` 10.2.0; the source callback remains the version 8
+The package identity is `web` 10.2.0; the source callback remains the version 8
 `read(pos, n)` protocol and `Transport.write` takes `(pos, b)` with the
-cumulative response wire offset. The JVM adapter remains `web_jvm2` 2.0.1.
-Upgrade both from the same release tag; keep the dependency aliases `web` and
-`web_jvm`. See [migration](MIGRATION.md).
+cumulative response wire offset. The JVM adapter is `web_jvm` 2.0.1.
+Upgrade both from the same release tag; imports remain `use web/...` and
+`use web_jvm/...`. See [migration](MIGRATION.md).
 
 An `HttpError` whose status is outside `200..599` is answered as the neutral
 `500`, keeping its headers.
