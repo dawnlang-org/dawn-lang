@@ -1,0 +1,1274 @@
+## DeepSeek-V4.1 (`dsv41`) Phase 2D (`K3`) Hardware Thread-Block-Cluster DSMEM
+## Sparse Indexer, BF16-Partial Unrolled MLA Combine, and Register-Sinkhorn mHC
+## PTX Micro-Kernels (targeting BOTH Hopper `sm_90a` and Blackwell `sm_100a`).
+##
+## Why this lives in a dedicated `ptxops` module via `packages/cudax`:
+##   - In Phase 2A (`dsv41_moe_mxfp4_ptx.dawn`), K1A PTX pushed 40L MXFP4 MoE
+##     Decode to 80%-84% of physical `copy_` roof (`25.9 us/L` B200, `39.4 us/L`
+##     H200), leaving non-MoE ops (CSA2 Indexer + MLA + mHC) at ~40% of total
+##     Decode latency and 240 of 323 CUDA Graph nodes.
+##   - `ptx_dsv41_csa2_indexer_fused` (`K3A`): collapses all 4 Tile IR indexer
+##     launches (`l1`, `l1_topk`, `l2`, `l2_select`) into 1 single 8-CTA
+##     Hardware Thread Block Cluster (`cluster = (8, 1, 1)`) using DSMEM
+##     (`mapa.shared::cluster.u32` + `barrier.cluster.{arrive,wait}.aligned`),
+##     pre-wait `w_idx` & `k_coarse` preload, register-resident Top-8
+##     (`nb <= 512`), lane-sum + 5-`shfl` 24-iter bisection, and early PDL
+##     (`-60` Graph nodes on 40L CED).
+##   - `ptx_dsv41_csa2_mla_combine_bf16` & `ptx_dsv41_csa2_mla_combine` (`K3B`):
+##     128-CTA (`(64, 2, 1)`) 1-wave unrolled 10-split LSE combiners reading
+##     compact BF16 (2x less global traffic, `1 x ld.global.nc.v4.b32`/split) or
+##     F32 partials with early PDL, pairing directly with Tile IR's `tcgen05` +
+##     TMA MLA decode.
+##   - `ptx_dsv41_mhc_pre`, `ptx_dsv41_mhc_post_pre_*`, and
+##     `ptx_dsv41_moe_down_combine_mhc_post_pre_*` (`K3C`): 40-CTA 1-warp/CTA
+##     vectorized (`v2.b32` / `v4.f32`) PTX micro-kernels running zero-`shfl`
+##     16-register Sinkhorn AND pre-wait `x_streams` loads BEFORE
+##     `griddepcontrol.wait`, cutting 80L online Sinkhorn from `312.7 -> 86.1 us`
+##     (`3.63x`, matching L1 pre-projected latency!) and paired with early-PDL
+##     K1A MoE kernels (`gu_epdl` / `dn_epdl`, `25.35 us/L` = `5,192 GB/s`).
+##   - All kernels enforce `LOCAL == 0` and `STACK == 0` on `sm_90a` and `sm_100a`.
+
+use std/gpu.{DeviceBuffer, GpuStream}
+use std/int/i32.{I32}
+use std/narrow.{BF16, F32, F8E4M3FN}
+use std/str
+use cudax/cudax.{
+  CudaKernel,
+  CudaModule,
+  KernelAttrs,
+  arg_buf,
+  arg_i32,
+  cuda_kernel_attrs,
+  cuda_launch,
+  get_cuda_kernel,
+  launch_cuda,
+  load_cuda_cubin,
+  unload_cuda_module,
+}
+use cudax/ptx.{compile_ptx}
+use ptxops/dsv41_moe_mxfp4_ptx.{ptx_dsv41_moe_down_src, ptx_dsv41_moe_gu_swiglu_src}
+use tileops/args.{ceil_div}
+
+## Compiled `KernelAttrs` summary for all 10 K3 micro-kernels.
+pub type Dsv41K3Attrs = {
+  indexer: KernelAttrs,
+  mla_comb: KernelAttrs,
+  mla_comb_bf16: KernelAttrs,
+  mhc_pre: KernelAttrs,
+  mhc_post_online: KernelAttrs,
+  mhc_post_l1: KernelAttrs,
+  moe_comb_online: KernelAttrs,
+  moe_comb_l1: KernelAttrs,
+  gu_epdl: KernelAttrs,
+  dn_epdl: KernelAttrs,
+}
+
+## Compiled and loaded DeepSeek-V4.1 K3 PTX micro-kernel bundle (`sm_90a` / `sm_100a`).
+pub type Dsv41K3PtxBundle = {
+  target_arch: String,
+  ptxas_version: String,
+  idx_mod: CudaModule,
+  idx_kern: CudaKernel,
+  mla_comb_mod: CudaModule,
+  mla_comb_kern: CudaKernel,
+  mla_comb_bf16_mod: CudaModule,
+  mla_comb_bf16_kern: CudaKernel,
+  mhc_pre_mod: CudaModule,
+  mhc_pre_kern: CudaKernel,
+  mhc_post_on_mod: CudaModule,
+  mhc_post_on_kern: CudaKernel,
+  mhc_post_l1_mod: CudaModule,
+  mhc_post_l1_kern: CudaKernel,
+  moe_comb_on_mod: CudaModule,
+  moe_comb_on_kern: CudaKernel,
+  moe_comb_l1_mod: CudaModule,
+  moe_comb_l1_kern: CudaKernel,
+  gu_epdl_mod: CudaModule,
+  gu_epdl_kern: CudaKernel,
+  dn_epdl_mod: CudaModule,
+  dn_epdl_kern: CudaKernel,
+  attrs: Dsv41K3Attrs,
+}
+
+fn k3_ptx_hdr(arch: String) -> String = {
+  let is_sm100 = str.starts_with(arch, "sm_100")
+  if is_sm100 {
+    ".version 9.2\n.target sm_100a\n.address_size 64\n\n"
+  } else {
+    ".version 8.5\n.target sm_90a\n.address_size 64\n\n"
+  }
+}
+
+fn k3_emit_bf16x2_to_f16x2(dst_b: String, src_b: String) -> String =
+  "  shl.b32 %ru_cv, " ++ src_b ++ ", 16; mov.b32 %ft_c0, %ru_cv;\n" ++
+  "  and.b32 %ru_cv, " ++ src_b ++ ", 0xFFFF0000; mov.b32 %ft_c1, %ru_cv;\n" ++
+  "  cvt.rn.f16x2.f32 " ++ dst_b ++ ", %ft_c1, %ft_c0;\n"
+
+# ---- K3A: 8-CTA Hardware Cluster + DSMEM Fused CSA2 2-Level Sparse Indexer ----
+
+fn k3_idx_emit_prologue() -> String =
+  "  mov.u32 %r_tid, %tid.x;\n" ++
+  "  mov.u32 %r_bid, %cluster_ctarank;\n" ++
+  "  shr.u32 %r_wid, %r_tid, 5;\n" ++
+  "  and.b32 %r_lane, %r_tid, 31;\n" ++
+  "  shr.u32 %r_gid, %r_lane, 2;\n" ++
+  "  and.b32 %r_tig, %r_lane, 3;\n" ++
+  "  ld.param.u64 %rd_q, [p_q_idx];\n" ++
+  "  ld.param.u64 %rd_w, [p_w_idx];\n" ++
+  "  ld.param.u64 %rd_kc, [p_k_coarse];\n" ++
+  "  ld.param.u64 %rd_kf8, [p_k_idx_f8];\n" ++
+  "  ld.param.u64 %rd_ksc, [p_k_idx_sc];\n" ++
+  "  ld.param.u64 %rd_ab, [p_active_blocks];\n" ++
+  "  ld.param.u64 %rd_km, [p_tok_keep_mask];\n" ++
+  "  ld.param.s32 %r_seq, [p_seq_len];\n" ++
+  "  ld.param.s32 %r_nb, [p_nb];\n" ++
+  "  ld.param.s32 %r_tslots, [p_total_slots];\n" ++
+  "  sub.s32 %r_lstart, %r_seq, 128; max.s32 %r_lstart, %r_lstart, 0;\n" ++
+  "  shr.s32 %r_lblk, %r_lstart, 6;\n" ++
+  "  add.s32 %r_tblks, %r_seq, 63; shr.s32 %r_tblks, %r_tblks, 6;\n" ++
+  "  mov.u32 %r_smem, smem;\n" ++
+  "  mapa.shared::cluster.u32 %r_sm0, %r_smem, 0;\n" ++
+  # Pre-wait loads of read-only w_idx[16] and first-wave k_coarse (independent of producer!)
+  "  setp.lt.u32 %p0, %r_tid, 16; @!%p0 bra L_idx_pwk;\n" ++
+  "  shl.b32 %r4, %r_tid, 2; cvt.u64.u32 %rd2, %r4; add.u64 %rd3, %rd_w, %rd2;\n" ++
+  "  ld.global.nc.f32 %f0, [%rd3]; add.u32 %r5, %r_smem, %r4; st.shared.f32 [%r5 + 4096], %f0;\n" ++
+  "L_idx_pwk:\n" ++
+  "  shl.b32 %r_blk, %r_bid, 6; shl.b32 %r0, %r_wid, 3; add.s32 %r_blk, %r_blk, %r0;\n" ++
+  "  add.s32 %r_bcur, %r_blk, %r_gid; setp.lt.s32 %p1, %r_bcur, %r_nb; selp.s32 %r_bsafe, %r_bcur, 0, %p1;\n" ++
+  "  mul.wide.s32 %rd0, %r_bsafe, 128; shl.b32 %r0, %r_tig, 2; cvt.u64.u32 %rd1, %r0;\n" ++
+  "  add.u64 %rd_krow, %rd_kc, %rd0; add.u64 %rd_krow, %rd_krow, %rd1;\n" ++
+  "  ld.global.nc.b32 %rb0, [%rd_krow + 0];  ld.global.nc.b32 %rb1, [%rd_krow + 16];\n" ++
+  "  ld.global.nc.b32 %rb2, [%rd_krow + 32]; ld.global.nc.b32 %rb3, [%rd_krow + 48];\n" ++
+  "  ld.global.nc.b32 %rb4, [%rd_krow + 64]; ld.global.nc.b32 %rb5, [%rd_krow + 80];\n" ++
+  "  ld.global.nc.b32 %rb6, [%rd_krow + 96]; ld.global.nc.b32 %rb7, [%rd_krow + 112];\n" ++
+  "  griddepcontrol.wait;\n" ++
+  "  griddepcontrol.launch_dependents;\n" ++
+  "  shl.b32 %r0, %r_tid, 3; cvt.u64.u32 %rd0, %r0; add.u64 %rd1, %rd_q, %rd0;\n" ++
+  "  ld.global.nc.v2.b32 {%rq0, %rq1}, [%rd1];\n" ++
+  "  add.u32 %r3, %r_smem, %r0;\n" ++
+  "  st.shared.v2.b32 [%r3 + 0], {%rq0, %rq1};\n" ++
+  k3_emit_bf16x2_to_f16x2("%rq0", "%rq0") ++
+  k3_emit_bf16x2_to_f16x2("%rq1", "%rq1") ++
+  "  st.shared.v2.b32 [%r3 + 2048], {%rq0, %rq1};\n" ++
+  "  bar.sync 0;\n" ++
+  "  shl.b32 %r0, %r_gid, 2; add.u32 %r1, %r_smem, %r0;\n" ++
+  "  ld.shared.f32 %fw0, [%r1 + 4096]; ld.shared.f32 %fw1, [%r1 + 4128];\n" ++
+  "  shl.b32 %r_qoff, %r_gid, 7; shl.b32 %r2, %r_tig, 2; add.u32 %r_qoff, %r_qoff, %r2; add.u32 %r_qoff, %r_smem, %r_qoff;\n" ++
+  "  ld.shared.b32 %ra0,  [%r_qoff + 0];    ld.shared.b32 %ra1,  [%r_qoff + 1024];\n" ++
+  "  ld.shared.b32 %ra2,  [%r_qoff + 16];   ld.shared.b32 %ra3,  [%r_qoff + 1040];\n" ++
+  "  ld.shared.b32 %ra4,  [%r_qoff + 32];   ld.shared.b32 %ra5,  [%r_qoff + 1056];\n" ++
+  "  ld.shared.b32 %ra6,  [%r_qoff + 48];   ld.shared.b32 %ra7,  [%r_qoff + 1072];\n" ++
+  "  ld.shared.b32 %ra8,  [%r_qoff + 64];   ld.shared.b32 %ra9,  [%r_qoff + 1088];\n" ++
+  "  ld.shared.b32 %ra10, [%r_qoff + 80];   ld.shared.b32 %ra11, [%r_qoff + 1104];\n" ++
+  "  ld.shared.b32 %ra12, [%r_qoff + 96];   ld.shared.b32 %ra13, [%r_qoff + 1120];\n" ++
+  "  ld.shared.b32 %ra14, [%r_qoff + 112];  ld.shared.b32 %ra15, [%r_qoff + 1136];\n"
+
+fn k3_idx_emit_argmax_step(delta: Int) -> String = {
+  let d = to_string(delta)
+  "  shfl.sync.bfly.b32 %fsh, %f_bsc, " ++ d ++ ", 31, 0xFFFFFFFF;\n" ++
+    "  shfl.sync.bfly.b32 %rsh, %r_best, " ++ d ++ ", 31, 0xFFFFFFFF;\n" ++
+    "  setp.gt.f32 %p0, %fsh, %f_bsc; setp.eq.f32 %p1, %fsh, %f_bsc; setp.lt.s32 %p2, %rsh, %r_best;\n" ++
+    "  and.pred %p1, %p1, %p2; or.pred %p0, %p0, %p1;\n" ++
+    "  selp.f32 %f_bsc, %fsh, %f_bsc, %p0; selp.s32 %r_best, %rsh, %r_best, %p0;\n"
+}
+
+fn k3_idx_emit_topk_reg512() -> String = {
+  var ld = "  shl.b32 %r0, %r_lane, 2; add.u32 %r0, %r_smem, %r0;\n"
+  var j = 0
+  while j < 16 {
+    let js = to_string(j)
+    let base = to_string(j * 32)
+    let off = to_string(4160 + j * 128)
+    ld = ld ++
+      "  add.s32 %r1, %r_lane, " ++ base ++ "; setp.lt.s32 %p1, %r1, %r_nb;\n" ++
+      "  mov.f32 %fs" ++ js ++ ", 0fFF800000; @%p1 ld.shared.f32 %fs" ++ js ++ ", [%r0 + " ++ off ++ "];\n"
+    j = j + 1
+  }
+  var cmp = "  mov.f32 %f_bsc, %fs0; mov.s32 %r_best, %r_lane;\n"
+  j = 1
+  while j < 16 {
+    let js = to_string(j)
+    let base = to_string(j * 32)
+    cmp = cmp ++
+      "  setp.gt.f32 %p1, %fs" ++ js ++ ", %f_bsc;\n" ++
+      "  add.s32 %r1, %r_lane, " ++ base ++ ";\n" ++
+      "  selp.f32 %f_bsc, %fs" ++ js ++ ", %f_bsc, %p1; selp.s32 %r_best, %r1, %r_best, %p1;\n"
+    j = j + 1
+  }
+  var mask_win = ""
+  j = 0
+  while j < 16 {
+    let js = to_string(j)
+    let base = to_string(j * 32)
+    mask_win = mask_win ++
+      "  add.s32 %r1, %r_lane, " ++ base ++ "; setp.eq.s32 %p1, %r1, %r_best;\n" ++
+      "  selp.f32 %fs" ++ js ++ ", 0fFF800000, %fs" ++ js ++ ", %p1;\n"
+    j = j + 1
+  }
+  ld ++
+    "  mov.s32 %r_kstep, 0;\n" ++
+    "L_tkr_loop:\n" ++
+    "  setp.ge.s32 %p0, %r_kstep, 8; @%p0 bra L_topk_sync;\n" ++
+    cmp ++
+    k3_idx_emit_argmax_step(16) ++
+    k3_idx_emit_argmax_step(8) ++
+    k3_idx_emit_argmax_step(4) ++
+    k3_idx_emit_argmax_step(2) ++
+    k3_idx_emit_argmax_step(1) ++
+    "  setp.gt.f32 %p2, %f_bsc, 0fF1800000; selp.s32 %r_out, %r_best, -1, %p2;\n" ++
+    "  setp.eq.u32 %p0, %r_lane, 0; @!%p0 bra L_tkr_m;\n" ++
+    "  shl.b32 %r2, %r_kstep, 2; add.u32 %r2, %r_smem, %r2; st.shared.s32 [%r2 + 12352], %r_out;\n" ++
+    "L_tkr_m:\n" ++
+    mask_win ++
+    "  add.s32 %r_kstep, %r_kstep, 1; bra L_tkr_loop;\n"
+}
+
+fn k3_idx_emit_l1_and_topk() -> String =
+  "  setp.ge.s32 %p0, %r_blk, %r_nb; @%p0 bra L_l1_done;\n" ++
+  "  bra L_l1_mma;\n" ++
+  "L_l1_loop:\n" ++
+  "  setp.ge.s32 %p0, %r_blk, %r_nb; @%p0 bra L_l1_done;\n" ++
+  "  add.s32 %r_bcur, %r_blk, %r_gid;\n" ++
+  "  setp.lt.s32 %p1, %r_bcur, %r_nb; selp.s32 %r_bsafe, %r_bcur, 0, %p1;\n" ++
+  "  mul.wide.s32 %rd0, %r_bsafe, 128; shl.b32 %r0, %r_tig, 2; cvt.u64.u32 %rd1, %r0;\n" ++
+  "  add.u64 %rd_krow, %rd_kc, %rd0; add.u64 %rd_krow, %rd_krow, %rd1;\n" ++
+  "  ld.global.nc.b32 %rb0, [%rd_krow + 0];  ld.global.nc.b32 %rb1, [%rd_krow + 16];\n" ++
+  "  ld.global.nc.b32 %rb2, [%rd_krow + 32]; ld.global.nc.b32 %rb3, [%rd_krow + 48];\n" ++
+  "  ld.global.nc.b32 %rb4, [%rd_krow + 64]; ld.global.nc.b32 %rb5, [%rd_krow + 80];\n" ++
+  "  ld.global.nc.b32 %rb6, [%rd_krow + 96]; ld.global.nc.b32 %rb7, [%rd_krow + 112];\n" ++
+  "L_l1_mma:\n" ++
+  "  mov.f32 %fd0, 0f00000000; mov.f32 %fd1, 0f00000000; mov.f32 %fd2, 0f00000000; mov.f32 %fd3, 0f00000000;\n" ++
+  "  mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%fd0,%fd1,%fd2,%fd3}, {%ra0,%ra1,%ra2,%ra3}, {%rb0,%rb1}, {%fd0,%fd1,%fd2,%fd3};\n" ++
+  "  mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%fd0,%fd1,%fd2,%fd3}, {%ra4,%ra5,%ra6,%ra7}, {%rb2,%rb3}, {%fd0,%fd1,%fd2,%fd3};\n" ++
+  "  mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%fd0,%fd1,%fd2,%fd3}, {%ra8,%ra9,%ra10,%ra11}, {%rb4,%rb5}, {%fd0,%fd1,%fd2,%fd3};\n" ++
+  "  mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%fd0,%fd1,%fd2,%fd3}, {%ra12,%ra13,%ra14,%ra15}, {%rb6,%rb7}, {%fd0,%fd1,%fd2,%fd3};\n" ++
+  "  max.f32 %fd0, %fd0, 0f00000000; max.f32 %fd1, %fd1, 0f00000000;\n" ++
+  "  max.f32 %fd2, %fd2, 0f00000000; max.f32 %fd3, %fd3, 0f00000000;\n" ++
+  "  mul.f32 %fv0, %fd0, %fw0; fma.rn.f32 %fv0, %fd2, %fw1, %fv0;\n" ++
+  "  mul.f32 %fv1, %fd1, %fw0; fma.rn.f32 %fv1, %fd3, %fw1, %fv1;\n" ++
+  "  shfl.sync.bfly.b32 %fsh, %fv0, 4, 31, 0xFFFFFFFF; add.f32 %fv0, %fv0, %fsh;\n" ++
+  "  shfl.sync.bfly.b32 %fsh, %fv0, 8, 31, 0xFFFFFFFF; add.f32 %fv0, %fv0, %fsh;\n" ++
+  "  shfl.sync.bfly.b32 %fsh, %fv0, 16, 31, 0xFFFFFFFF; add.f32 %fv0, %fv0, %fsh;\n" ++
+  "  shfl.sync.bfly.b32 %fsh, %fv1, 4, 31, 0xFFFFFFFF; add.f32 %fv1, %fv1, %fsh;\n" ++
+  "  shfl.sync.bfly.b32 %fsh, %fv1, 8, 31, 0xFFFFFFFF; add.f32 %fv1, %fv1, %fsh;\n" ++
+  "  shfl.sync.bfly.b32 %fsh, %fv1, 16, 31, 0xFFFFFFFF; add.f32 %fv1, %fv1, %fsh;\n" ++
+  "  setp.eq.u32 %p2, %r_gid, 0; @!%p2 bra L_l1_next;\n" ++
+  "  shl.b32 %r1, %r_tig, 1; add.s32 %r_id0, %r_blk, %r1; add.s32 %r_id1, %r_id0, 1;\n" ++
+  "  setp.lt.s32 %p3, %r_id0, %r_lblk; selp.f32 %fv0, %fv0, 0fFF800000, %p3;\n" ++
+  "  setp.lt.s32 %p4, %r_id0, %r_nb; @!%p4 bra L_l1_w1;\n" ++
+  "  shl.b32 %r2, %r_id0, 2; add.u32 %r2, %r_sm0, %r2; st.shared::cluster.f32 [%r2 + 4160], %fv0;\n" ++
+  "L_l1_w1:\n" ++
+  "  setp.lt.s32 %p3, %r_id1, %r_lblk; selp.f32 %fv1, %fv1, 0fFF800000, %p3;\n" ++
+  "  setp.lt.s32 %p4, %r_id1, %r_nb; @!%p4 bra L_l1_next;\n" ++
+  "  shl.b32 %r2, %r_id1, 2; add.u32 %r2, %r_sm0, %r2; st.shared::cluster.f32 [%r2 + 4160], %fv1;\n" ++
+  "L_l1_next:\n" ++
+  "  add.s32 %r_blk, %r_blk, 512; bra L_l1_loop;\n" ++
+  "L_l1_done:\n" ++
+  "  barrier.cluster.arrive.aligned;\n" ++
+  "  barrier.cluster.wait.aligned;\n" ++
+  "  setp.eq.u32 %p0, %r_bid, 0; @!%p0 bra L_topk_sync;\n" ++
+  "  setp.eq.u32 %p1, %r_wid, 0; @!%p1 bra L_topk_sync;\n" ++
+  "  setp.le.s32 %p0, %r_nb, 512; @!%p0 bra L_topk_big;\n" ++
+  k3_idx_emit_topk_reg512() ++
+  "L_topk_big:\n" ++
+  "  mov.s32 %r_kstep, 0;\n" ++
+  "L_topk_loop:\n" ++
+  "  setp.ge.s32 %p0, %r_kstep, 8; @%p0 bra L_topk_sync;\n" ++
+  "  mov.f32 %f_bsc, 0fFF800000; mov.s32 %r_best, 1000000000; mov.s32 %r_i, %r_lane;\n" ++
+  "L_topk_scan:\n" ++
+  "  setp.ge.s32 %p0, %r_i, %r_nb; @%p0 bra L_topk_red;\n" ++
+  "  shl.b32 %r0, %r_i, 2; add.u32 %r0, %r_smem, %r0; ld.shared.f32 %f0, [%r0 + 4160];\n" ++
+  "  setp.gt.f32 %p1, %f0, %f_bsc; setp.eq.f32 %p2, %f0, %f_bsc; setp.lt.s32 %p3, %r_i, %r_best;\n" ++
+  "  and.pred %p2, %p2, %p3; or.pred %p1, %p1, %p2;\n" ++
+  "  selp.f32 %f_bsc, %f0, %f_bsc, %p1; selp.s32 %r_best, %r_i, %r_best, %p1;\n" ++
+  "  add.s32 %r_i, %r_i, 32; bra L_topk_scan;\n" ++
+  "L_topk_red:\n" ++
+  k3_idx_emit_argmax_step(16) ++
+  k3_idx_emit_argmax_step(8) ++
+  k3_idx_emit_argmax_step(4) ++
+  k3_idx_emit_argmax_step(2) ++
+  k3_idx_emit_argmax_step(1) ++
+  "  setp.eq.u32 %p0, %r_lane, 0; @!%p0 bra L_topk_ws;\n" ++
+  "  setp.gt.f32 %p2, %f_bsc, 0fF1800000; selp.s32 %r_out, %r_best, -1, %p2;\n" ++
+  "  shl.b32 %r2, %r_kstep, 2; add.u32 %r2, %r_smem, %r2; st.shared.s32 [%r2 + 12352], %r_out;\n" ++
+  "  @!%p2 bra L_topk_ws;\n" ++
+  "  shl.b32 %r3, %r_best, 2; add.u32 %r3, %r_smem, %r3; st.shared.f32 [%r3 + 4160], 0fFF800000;\n" ++
+  "L_topk_ws:\n" ++
+  "  bar.warp.sync 0xFFFFFFFF; add.s32 %r_kstep, %r_kstep, 1; bra L_topk_loop;\n" ++
+  "L_topk_sync:\n" ++
+  "  barrier.cluster.arrive.aligned;\n" ++
+  "  barrier.cluster.wait.aligned;\n"
+
+fn k3_idx_emit_l2_and_select(top_tokens: Int) -> String = {
+  let tk = to_string(top_tokens)
+  var load_16 =
+    "  shl.b32 %r0, %r_lane, 2; add.u32 %r0, %r_smem, %r0;\n" ++
+    "  mov.s32 %r_vcnt, 0; mov.f32 %f_hi, 0f00000000;\n"
+  var j = 0
+  while j < 16 {
+    let js = to_string(j)
+    let off = to_string(12384 + j * 128)
+    load_16 = load_16 ++
+      "  ld.shared.f32 %fs" ++ js ++ ", [%r0 + " ++ off ++ "];\n" ++
+      "  setp.gt.f32 %p1, %fs" ++ js ++ ", 0fF1800000;\n" ++
+      "  selp.s32 %r1, 1, 0, %p1; add.s32 %r_vcnt, %r_vcnt, %r1;\n" ++
+      "  selp.f32 %f0, %fs" ++ js ++ ", 0f00000000, %p1; max.f32 %f_hi, %f_hi, %f0;\n"
+    j = j + 1
+  }
+  load_16 = load_16 ++
+    "  shfl.sync.bfly.b32 %r1, %r_vcnt, 16, 31, 0xFFFFFFFF; add.s32 %r_vcnt, %r_vcnt, %r1;\n" ++
+    "  shfl.sync.bfly.b32 %r1, %r_vcnt, 8,  31, 0xFFFFFFFF; add.s32 %r_vcnt, %r_vcnt, %r1;\n" ++
+    "  shfl.sync.bfly.b32 %r1, %r_vcnt, 4,  31, 0xFFFFFFFF; add.s32 %r_vcnt, %r_vcnt, %r1;\n" ++
+    "  shfl.sync.bfly.b32 %r1, %r_vcnt, 2,  31, 0xFFFFFFFF; add.s32 %r_vcnt, %r_vcnt, %r1;\n" ++
+    "  shfl.sync.bfly.b32 %r1, %r_vcnt, 1,  31, 0xFFFFFFFF; add.s32 %r_vcnt, %r_vcnt, %r1;\n"
+  var cnt_16 = "  mov.s32 %r_cnt, 0;\n"
+  j = 0
+  while j < 16 {
+    let js = to_string(j)
+    cnt_16 = cnt_16 ++
+      "  setp.gt.f32 %p1, %fs" ++ js ++ ", %f_mid; selp.s32 %r1, 1, 0, %p1; add.s32 %r_cnt, %r_cnt, %r1;\n"
+    j = j + 1
+  }
+  cnt_16 = cnt_16 ++
+    "  shfl.sync.bfly.b32 %r1, %r_cnt, 16, 31, 0xFFFFFFFF; add.s32 %r_cnt, %r_cnt, %r1;\n" ++
+    "  shfl.sync.bfly.b32 %r1, %r_cnt, 8,  31, 0xFFFFFFFF; add.s32 %r_cnt, %r_cnt, %r1;\n" ++
+    "  shfl.sync.bfly.b32 %r1, %r_cnt, 4,  31, 0xFFFFFFFF; add.s32 %r_cnt, %r_cnt, %r1;\n" ++
+    "  shfl.sync.bfly.b32 %r1, %r_cnt, 2,  31, 0xFFFFFFFF; add.s32 %r_cnt, %r_cnt, %r1;\n" ++
+    "  shfl.sync.bfly.b32 %r1, %r_cnt, 1,  31, 0xFFFFFFFF; add.s32 %r_cnt, %r_cnt, %r1;\n"
+  var st_16 = "  mul.wide.u32 %rd0, %r_lane, 4; add.u64 %rd1, %rd_km, %rd0;\n"
+  j = 0
+  while j < 16 {
+    let js = to_string(j)
+    let off = to_string(j * 128)
+    st_16 = st_16 ++
+      "  setp.gt.f32 %p1, %fs" ++ js ++ ", 0fF1800000;\n" ++
+      "  setp.ge.f32 %p2, %fs" ++ js ++ ", %f_hi; and.pred %p1, %p1, %p2;\n" ++
+      "  selp.f32 %f0, 0f3F800000, 0f00000000, %p1;\n" ++
+      "  st.global.f32 [%rd1 + " ++ off ++ "], %f0;\n"
+    j = j + 1
+  }
+  "  ld.shared.b32 %ra0,  [%r_qoff + 2048]; ld.shared.b32 %ra1,  [%r_qoff + 3072];\n" ++
+    "  ld.shared.b32 %ra2,  [%r_qoff + 2064]; ld.shared.b32 %ra3,  [%r_qoff + 3088];\n" ++
+    "  ld.shared.b32 %ra4,  [%r_qoff + 2080]; ld.shared.b32 %ra5,  [%r_qoff + 3104];\n" ++
+    "  ld.shared.b32 %ra6,  [%r_qoff + 2096]; ld.shared.b32 %ra7,  [%r_qoff + 3120];\n" ++
+    "  ld.shared.b32 %ra8,  [%r_qoff + 2112]; ld.shared.b32 %ra9,  [%r_qoff + 3136];\n" ++
+    "  ld.shared.b32 %ra10, [%r_qoff + 2128]; ld.shared.b32 %ra11, [%r_qoff + 3152];\n" ++
+    "  ld.shared.b32 %ra12, [%r_qoff + 2144]; ld.shared.b32 %ra13, [%r_qoff + 3168];\n" ++
+    "  ld.shared.b32 %ra14, [%r_qoff + 2160]; ld.shared.b32 %ra15, [%r_qoff + 3184];\n" ++
+    "  shl.b32 %r0, %r_bid, 2; add.u32 %r0, %r_sm0, %r0; ld.shared::cluster.s32 %r_phys, [%r0 + 12352];\n" ++
+    "  setp.lt.s32 %p0, %r_phys, 0; @!%p0 bra L_l2_valid;\n" ++
+    "  setp.lt.u32 %p1, %r_tid, 64; @!%p1 bra L_l2_sync;\n" ++
+    "  shl.b32 %r0, %r_bid, 6; add.u32 %r0, %r0, %r_tid; shl.b32 %r0, %r0, 2; add.u32 %r0, %r_sm0, %r0;\n" ++
+    "  st.shared::cluster.f32 [%r0 + 12384], 0fFF800000; bra L_l2_sync;\n" ++
+    "L_l2_valid:\n" ++
+    "  shl.b32 %r_pbase, %r_phys, 6; shl.b32 %r_sub, %r_wid, 3;\n" ++
+    "  add.s32 %r_tcur, %r_pbase, %r_sub; add.s32 %r_tcur, %r_tcur, %r_gid;\n" ++
+    "  setp.lt.s32 %p1, %r_tcur, %r_tslots; selp.s32 %r_tsafe, %r_tcur, 0, %p1;\n" ++
+    "  mul.wide.s32 %rd0, %r_tsafe, 64; shl.b32 %r0, %r_tig, 1; cvt.u64.u32 %rd1, %r0;\n" ++
+    "  add.u64 %rd_krow, %rd_kf8, %rd0; add.u64 %rd_krow, %rd_krow, %rd1;\n" ++
+    "  ld.global.nc.b16 %rh_f0, [%rd_krow + 0];  ld.global.nc.b16 %rh_f1, [%rd_krow + 8];\n" ++
+    "  ld.global.nc.b16 %rh_f2, [%rd_krow + 16]; ld.global.nc.b16 %rh_f3, [%rd_krow + 24];\n" ++
+    "  ld.global.nc.b16 %rh_f4, [%rd_krow + 32]; ld.global.nc.b16 %rh_f5, [%rd_krow + 40];\n" ++
+    "  ld.global.nc.b16 %rh_f6, [%rd_krow + 48]; ld.global.nc.b16 %rh_f7, [%rd_krow + 56];\n" ++
+    "  shl.b32 %r1, %r_tig, 1; add.s32 %r_off0, %r_sub, %r1;\n" ++
+    "  add.s32 %r_pos0, %r_pbase, %r_off0; add.s32 %r_pos1, %r_pos0, 1;\n" ++
+    "  setp.lt.s32 %p3, %r_pos0, %r_lstart; selp.s32 %r_s0, %r_pos0, 0, %p3;\n" ++
+    "  setp.lt.s32 %p4, %r_pos1, %r_lstart; selp.s32 %r_s1, %r_pos1, 0, %p4;\n" ++
+    "  setp.eq.u32 %p2, %r_gid, 0;\n" ++
+    "  mul.wide.s32 %rd2, %r_s0, 4; add.u64 %rd2, %rd_ksc, %rd2;\n" ++
+    "  mul.wide.s32 %rd3, %r_s1, 4; add.u64 %rd3, %rd_ksc, %rd3;\n" ++
+    "  @%p2 ld.global.nc.f32 %f0, [%rd2]; @%p2 ld.global.nc.f32 %f1, [%rd3];\n" ++
+    "  mov.f32 %fd0, 0f00000000; mov.f32 %fd1, 0f00000000; mov.f32 %fd2, 0f00000000; mov.f32 %fd3, 0f00000000;\n" ++
+    "  cvt.rn.f16x2.e4m3x2 %rb0, %rh_f0; cvt.rn.f16x2.e4m3x2 %rb1, %rh_f1;\n" ++
+    "  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%fd0,%fd1,%fd2,%fd3}, {%ra0,%ra1,%ra2,%ra3}, {%rb0,%rb1}, {%fd0,%fd1,%fd2,%fd3};\n" ++
+    "  cvt.rn.f16x2.e4m3x2 %rb0, %rh_f2; cvt.rn.f16x2.e4m3x2 %rb1, %rh_f3;\n" ++
+    "  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%fd0,%fd1,%fd2,%fd3}, {%ra4,%ra5,%ra6,%ra7}, {%rb0,%rb1}, {%fd0,%fd1,%fd2,%fd3};\n" ++
+    "  cvt.rn.f16x2.e4m3x2 %rb0, %rh_f4; cvt.rn.f16x2.e4m3x2 %rb1, %rh_f5;\n" ++
+    "  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%fd0,%fd1,%fd2,%fd3}, {%ra8,%ra9,%ra10,%ra11}, {%rb0,%rb1}, {%fd0,%fd1,%fd2,%fd3};\n" ++
+    "  cvt.rn.f16x2.e4m3x2 %rb0, %rh_f6; cvt.rn.f16x2.e4m3x2 %rb1, %rh_f7;\n" ++
+    "  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%fd0,%fd1,%fd2,%fd3}, {%ra12,%ra13,%ra14,%ra15}, {%rb0,%rb1}, {%fd0,%fd1,%fd2,%fd3};\n" ++
+    "  max.f32 %fd0, %fd0, 0f00000000; max.f32 %fd1, %fd1, 0f00000000;\n" ++
+    "  max.f32 %fd2, %fd2, 0f00000000; max.f32 %fd3, %fd3, 0f00000000;\n" ++
+    "  mul.f32 %fv0, %fd0, %fw0; fma.rn.f32 %fv0, %fd2, %fw1, %fv0;\n" ++
+    "  mul.f32 %fv1, %fd1, %fw0; fma.rn.f32 %fv1, %fd3, %fw1, %fv1;\n" ++
+    "  shfl.sync.bfly.b32 %fsh, %fv0, 4, 31, 0xFFFFFFFF; add.f32 %fv0, %fv0, %fsh;\n" ++
+    "  shfl.sync.bfly.b32 %fsh, %fv0, 8, 31, 0xFFFFFFFF; add.f32 %fv0, %fv0, %fsh;\n" ++
+    "  shfl.sync.bfly.b32 %fsh, %fv0, 16, 31, 0xFFFFFFFF; add.f32 %fv0, %fv0, %fsh;\n" ++
+    "  shfl.sync.bfly.b32 %fsh, %fv1, 4, 31, 0xFFFFFFFF; add.f32 %fv1, %fv1, %fsh;\n" ++
+    "  shfl.sync.bfly.b32 %fsh, %fv1, 8, 31, 0xFFFFFFFF; add.f32 %fv1, %fv1, %fsh;\n" ++
+    "  shfl.sync.bfly.b32 %fsh, %fv1, 16, 31, 0xFFFFFFFF; add.f32 %fv1, %fv1, %fsh;\n" ++
+    "  @!%p2 bra L_l2_sync;\n" ++
+    "  mul.f32 %fv0, %fv0, %f0; selp.f32 %fv0, %fv0, 0fFF800000, %p3;\n" ++
+    "  mul.f32 %fv1, %fv1, %f1; selp.f32 %fv1, %fv1, 0fFF800000, %p4;\n" ++
+    "  shl.b32 %r2, %r_bid, 6; add.u32 %r2, %r2, %r_off0; shl.b32 %r2, %r2, 2; add.u32 %r2, %r_sm0, %r2;\n" ++
+    "  st.shared::cluster.v2.f32 [%r2 + 12384], {%fv0, %fv1};\n" ++
+    "L_l2_sync:\n" ++
+    "  barrier.cluster.arrive.aligned;\n" ++
+    "  barrier.cluster.wait.aligned;\n" ++
+    "  setp.eq.u32 %p0, %r_bid, 0; @%p0 bra L_stage4;\n" ++
+    "  ret;\n" ++
+    "L_stage4:\n" ++
+    "  setp.eq.u32 %p0, %r_wid, 0; @!%p0 bra L_sel_other;\n" ++
+    load_16 ++
+    "  shfl.sync.bfly.b32 %fsh, %f_hi, 16, 31, 0xFFFFFFFF; max.f32 %f_hi, %f_hi, %fsh;\n" ++
+    "  shfl.sync.bfly.b32 %fsh, %f_hi, 8, 31, 0xFFFFFFFF;  max.f32 %f_hi, %f_hi, %fsh;\n" ++
+    "  shfl.sync.bfly.b32 %fsh, %f_hi, 4, 31, 0xFFFFFFFF;  max.f32 %f_hi, %f_hi, %fsh;\n" ++
+    "  shfl.sync.bfly.b32 %fsh, %f_hi, 2, 31, 0xFFFFFFFF;  max.f32 %f_hi, %f_hi, %fsh;\n" ++
+    "  shfl.sync.bfly.b32 %fsh, %f_hi, 1, 31, 0xFFFFFFFF;  max.f32 %f_hi, %f_hi, %fsh;\n" ++
+    "  min.s32 %r_tk, %r_vcnt, " ++ tk ++ "; mov.f32 %f_lo, 0f00000000; mov.s32 %r_bit, 0;\n" ++
+    "L_bisect:\n" ++
+    "  setp.ge.s32 %p0, %r_bit, 24; @%p0 bra L_bisect_done;\n" ++
+    "  add.f32 %f_mid, %f_lo, %f_hi; mul.f32 %f_mid, %f_mid, 0f3F000000;\n" ++
+    cnt_16 ++
+    "  setp.gt.s32 %p4, %r_cnt, %r_tk;\n" ++
+    "  selp.f32 %f_lo, %f_mid, %f_lo, %p4; selp.f32 %f_hi, %f_hi, %f_mid, %p4;\n" ++
+    "  add.s32 %r_bit, %r_bit, 1; bra L_bisect;\n" ++
+    "L_bisect_done:\n" ++
+    st_16 ++
+    "  ret;\n" ++
+    "L_sel_other:\n" ++
+    "  sub.u32 %r0, %r_tid, 32; setp.lt.u32 %p0, %r0, 128; @!%p0 bra L_out_ab;\n" ++
+    "  shr.u32 %r1, %r0, 6; add.s32 %r2, %r_lblk, %r1;\n" ++
+    "  and.b32 %r3, %r0, 63; shl.b32 %r4, %r2, 6; add.s32 %r4, %r4, %r3;\n" ++
+    "  setp.lt.s32 %p1, %r2, %r_tblks; setp.ge.s32 %p2, %r4, %r_lstart; setp.lt.s32 %p3, %r4, %r_seq;\n" ++
+    "  and.pred %p1, %p1, %p2; and.pred %p1, %p1, %p3;\n" ++
+    "  selp.f32 %f2, 0f3F800000, 0f00000000, %p1;\n" ++
+    "  mul.wide.u32 %rd0, %r0, 4; add.u64 %rd1, %rd_km, %rd0; st.global.f32 [%rd1 + 2048], %f2;\n" ++
+    "  ret;\n" ++
+    "L_out_ab:\n" ++
+    "  setp.eq.u32 %p0, %r_wid, 5; @!%p0 bra L_idx_exit;\n" ++
+    "  setp.lt.u32 %p0, %r_lane, 10; @!%p0 bra L_idx_exit;\n" ++
+    "  setp.lt.u32 %p1, %r_lane, 8; @!%p1 bra L_ab_loc;\n" ++
+    "  shl.b32 %r0, %r_lane, 2; add.u32 %r0, %r_smem, %r0; ld.shared.s32 %r_out, [%r0 + 12352]; bra L_ab_st;\n" ++
+    "L_ab_loc:\n" ++
+    "  sub.s32 %r2, %r_lane, 8; add.s32 %r2, %r_lblk, %r2;\n" ++
+    "  setp.lt.s32 %p2, %r2, %r_tblks; selp.s32 %r_out, %r2, -1, %p2;\n" ++
+    "L_ab_st:\n" ++
+    "  mul.wide.u32 %rd0, %r_lane, 4; add.u64 %rd1, %rd_ab, %rd0; st.global.s32 [%rd1], %r_out;\n" ++
+    "L_idx_exit:\n" ++
+    "  ret;\n"
+}
+
+## Generate 8-CTA Hardware Cluster + DSMEM fused CSA2 2-level sparse indexer +
+## Top-`top_tokens` mask PTX (`ptx_dsv41_csa2_indexer_fused`) for `sm_90a` and `sm_100a`.
+pub fn ptx_dsv41_csa2_indexer_fused_src(arch: String, top_tokens: Int = 384) -> String =
+  k3_ptx_hdr(arch) ++
+  ".visible .entry ptx_dsv41_csa2_indexer_fused(\n" ++
+  "  .param .u64 p_q_idx,\n" ++
+  "  .param .u64 p_w_idx,\n" ++
+  "  .param .u64 p_k_coarse,\n" ++
+  "  .param .u64 p_k_idx_f8,\n" ++
+  "  .param .u64 p_k_idx_sc,\n" ++
+  "  .param .u64 p_active_blocks,\n" ++
+  "  .param .u64 p_tok_keep_mask,\n" ++
+  "  .param .s32 p_seq_len,\n" ++
+  "  .param .s32 p_nb,\n" ++
+  "  .param .s32 p_total_slots\n" ++
+  ") .reqntid 256, 1, 1 {\n" ++
+  "  .shared .align 16 .b8 smem[14464];\n" ++
+  "  .reg .pred %p<6>;\n" ++
+  "  .reg .b16 %rh_f<8>;\n" ++
+  "  .reg .u32 %r<8>, %r_tid, %r_bid, %r_wid, %r_lane, %r_gid, %r_tig, %r_smem, %r_sm0, %r_qoff, %ru_cv;\n" ++
+  "  .reg .s32 %r_seq, %r_nb, %r_tslots, %r_lstart, %r_lblk, %r_tblks;\n" ++
+  "  .reg .s32 %r_blk, %r_bcur, %r_bsafe, %r_id0, %r_id1, %r_kstep, %r_i, %r_best, %rsh, %r_out;\n" ++
+  "  .reg .s32 %r_phys, %r_pbase, %r_sub, %r_tcur, %r_tsafe, %r_off0, %r_pos0, %r_pos1, %r_s0, %r_s1;\n" ++
+  "  .reg .s32 %r_vcnt, %r_tk, %r_bit, %r_cnt;\n" ++
+  "  .reg .b32 %ra<16>, %rb<8>, %rq0, %rq1;\n" ++
+  "  .reg .f32 %f<4>, %fw0, %fw1, %fd0, %fd1, %fd2, %fd3, %fv0, %fv1, %fsh, %f_bsc;\n" ++
+  "  .reg .f32 %ft_c0, %ft_c1, %fs<16>, %f_lo, %f_hi, %f_mid;\n" ++
+  "  .reg .u64 %rd<6>, %rd_q, %rd_w, %rd_kc, %rd_kf8, %rd_ksc, %rd_ab, %rd_km, %rd_krow;\n" ++
+  k3_idx_emit_prologue() ++
+  k3_idx_emit_l1_and_topk() ++
+  k3_idx_emit_l2_and_select(top_tokens) ++
+  "}\n"
+
+# ---- K3B: 128-CTA 1-Wave Unrolled MLA Split-K LSE Combiners (BF16 & F32) ----
+
+fn k3_bf16_unpack_fma(b_reg: String, a_lo: String, a_hi: String) -> String =
+  "  shl.b32 %ru_tmp, " ++ b_reg ++ ", 16; mov.b32 %ft0, %ru_tmp; fma.rn.f32 " ++ a_lo ++ ", %ft0, %f1, " ++ a_lo ++ ";\n" ++
+  "  and.b32 %ru_tmp, " ++ b_reg ++ ", 0xFFFF0000; mov.b32 %ft1, %ru_tmp; fma.rn.f32 " ++ a_hi ++ ", %ft1, %f1, " ++ a_hi ++ ";\n"
+
+## Generate 128-CTA `(64, 2, 1)` 1-wave unrolled compact-BF16 Split-K LSE
+## combiner PTX (`ptx_dsv41_csa2_mla_combine_bf16`). Reads `1 x ld.global.nc.v4.b32`
+## per split (2x lower global traffic than F32 `o_part`).
+pub fn ptx_dsv41_csa2_mla_combine_bf16_src(arch: String) -> String = {
+  var ld_lse = "  mov.f32 %f_mmax, 0fFF800000;\n"
+  var sp = 0
+  while sp < 10 {
+    let ss = to_string(sp)
+    let loff = to_string(sp * 256)
+    ld_lse = ld_lse ++
+      "  ld.global.nc.f32 %fl" ++ ss ++ ", [%rd_lph + " ++ loff ++ "]; max.f32 %f_mmax, %f_mmax, %fl" ++ ss ++ ";\n"
+    sp = sp + 1
+  }
+  var acc_s =
+    "  mov.f32 %f_den, 0f00000000;\n" ++
+    "  mov.f32 %fa0, 0f00000000; mov.f32 %fa1, 0f00000000; mov.f32 %fa2, 0f00000000; mov.f32 %fa3, 0f00000000;\n" ++
+    "  mov.f32 %fa4, 0f00000000; mov.f32 %fa5, 0f00000000; mov.f32 %fa6, 0f00000000; mov.f32 %fa7, 0f00000000;\n"
+  sp = 0
+  while sp < 10 {
+    let ss = to_string(sp)
+    let o0 = to_string(sp * 65536)
+    acc_s = acc_s ++
+      "  setp.gt.f32 %p1, %fl" ++ ss ++ ", 0fF1800000; @!%p1 bra L_mcb_s" ++ ss ++ ";\n" ++
+      "  sub.f32 %f1, %fl" ++ ss ++ ", %f_mmax; ex2.approx.ftz.f32 %f1, %f1; add.f32 %f_den, %f_den, %f1;\n" ++
+      "  ld.global.nc.v4.b32 {%rb0,%rb1,%rb2,%rb3}, [%rd_oph + " ++ o0 ++ "];\n" ++
+      k3_bf16_unpack_fma("%rb0", "%fa0", "%fa1") ++
+      k3_bf16_unpack_fma("%rb1", "%fa2", "%fa3") ++
+      k3_bf16_unpack_fma("%rb2", "%fa4", "%fa5") ++
+      k3_bf16_unpack_fma("%rb3", "%fa6", "%fa7") ++
+      "L_mcb_s" ++ ss ++ ":\n"
+    sp = sp + 1
+  }
+  k3_ptx_hdr(arch) ++
+    ".visible .entry ptx_dsv41_csa2_mla_combine_bf16(\n" ++
+    "  .param .u64 p_o_part,\n" ++
+    "  .param .u64 p_lse_part,\n" ++
+    "  .param .u64 p_o_lat\n" ++
+    ") .reqntid 32, 1, 1 {\n" ++
+    "  .reg .pred %p<3>;\n" ++
+    "  .reg .u32 %r_lane, %r_h, %r_half, %r_col, %r0, %ru_tmp;\n" ++
+    "  .reg .b32 %rb<4>, %rq<4>;\n" ++
+    "  .reg .f32 %f0, %f1, %ft0, %ft1, %f_mmax, %f_den, %f_inv, %fl<10>, %fa<8>;\n" ++
+    "  .reg .u64 %rd0, %rd1, %rd_op, %rd_lp, %rd_ol, %rd_lph, %rd_oph;\n" ++
+    "  mov.u32 %r_lane, %tid.x; mov.u32 %r_h, %ctaid.x; mov.u32 %r_half, %ctaid.y;\n" ++
+    "  shl.b32 %r_col, %r_half, 8; shl.b32 %r0, %r_lane, 3; add.u32 %r_col, %r_col, %r0;\n" ++
+    "  ld.param.u64 %rd_op, [p_o_part]; ld.param.u64 %rd_lp, [p_lse_part]; ld.param.u64 %rd_ol, [p_o_lat];\n" ++
+    "  mul.wide.u32 %rd0, %r_h, 4; add.u64 %rd_lph, %rd_lp, %rd0;\n" ++
+    "  shl.b32 %r0, %r_h, 9; add.u32 %r0, %r0, %r_col; mul.wide.u32 %rd0, %r0, 2; add.u64 %rd_oph, %rd_op, %rd0;\n" ++
+    "  griddepcontrol.launch_dependents;\n" ++
+    "  griddepcontrol.wait;\n" ++
+    ld_lse ++
+    acc_s ++
+    "  setp.gt.f32 %p0, %f_den, 0f00000000; rcp.rn.f32 %f0, %f_den; selp.f32 %f_inv, %f0, 0f00000000, %p0;\n" ++
+    "  mul.f32 %fa0, %fa0, %f_inv; mul.f32 %fa1, %fa1, %f_inv; mul.f32 %fa2, %fa2, %f_inv; mul.f32 %fa3, %fa3, %f_inv;\n" ++
+    "  mul.f32 %fa4, %fa4, %f_inv; mul.f32 %fa5, %fa5, %f_inv; mul.f32 %fa6, %fa6, %f_inv; mul.f32 %fa7, %fa7, %f_inv;\n" ++
+    "  cvt.rn.bf16x2.f32 %rq0, %fa1, %fa0; cvt.rn.bf16x2.f32 %rq1, %fa3, %fa2;\n" ++
+    "  cvt.rn.bf16x2.f32 %rq2, %fa5, %fa4; cvt.rn.bf16x2.f32 %rq3, %fa7, %fa6;\n" ++
+    "  add.u64 %rd1, %rd_ol, %rd0;\n" ++
+    "  st.global.v4.b32 [%rd1], {%rq0,%rq1,%rq2,%rq3};\n" ++
+    "  ret;\n}\n"
+}
+
+## Generate 128-CTA `(64, 2, 1)` 1-wave unrolled F32 Split-K LSE combiner PTX
+## (`ptx_dsv41_csa2_mla_combine`) for `sm_90a` and `sm_100a`.
+pub fn ptx_dsv41_csa2_mla_combine_src(arch: String) -> String = {
+  var ld_lse = "  mov.f32 %f_mmax, 0fFF800000;\n"
+  var sp = 0
+  while sp < 10 {
+    let ss = to_string(sp)
+    let loff = to_string(sp * 256)
+    ld_lse = ld_lse ++
+      "  ld.global.nc.f32 %fl" ++ ss ++ ", [%rd_lph + " ++ loff ++ "]; max.f32 %f_mmax, %f_mmax, %fl" ++ ss ++ ";\n"
+    sp = sp + 1
+  }
+  var acc_s =
+    "  mov.f32 %f_den, 0f00000000;\n" ++
+    "  mov.f32 %fa0, 0f00000000; mov.f32 %fa1, 0f00000000; mov.f32 %fa2, 0f00000000; mov.f32 %fa3, 0f00000000;\n" ++
+    "  mov.f32 %fa4, 0f00000000; mov.f32 %fa5, 0f00000000; mov.f32 %fa6, 0f00000000; mov.f32 %fa7, 0f00000000;\n"
+  sp = 0
+  while sp < 10 {
+    let ss = to_string(sp)
+    let o0 = to_string(sp * 131072)
+    let o1 = to_string(sp * 131072 + 16)
+    acc_s = acc_s ++
+      "  setp.gt.f32 %p1, %fl" ++ ss ++ ", 0fF1800000; @!%p1 bra L_mc_s" ++ ss ++ ";\n" ++
+      "  sub.f32 %f1, %fl" ++ ss ++ ", %f_mmax; ex2.approx.ftz.f32 %f1, %f1; add.f32 %f_den, %f_den, %f1;\n" ++
+      "  ld.global.nc.v4.f32 {%fp0,%fp1,%fp2,%fp3}, [%rd_oph + " ++ o0 ++ "];\n" ++
+      "  fma.rn.f32 %fa0, %fp0, %f1, %fa0; fma.rn.f32 %fa1, %fp1, %f1, %fa1;\n" ++
+      "  fma.rn.f32 %fa2, %fp2, %f1, %fa2; fma.rn.f32 %fa3, %fp3, %f1, %fa3;\n" ++
+      "  ld.global.nc.v4.f32 {%fp0,%fp1,%fp2,%fp3}, [%rd_oph + " ++ o1 ++ "];\n" ++
+      "  fma.rn.f32 %fa4, %fp0, %f1, %fa4; fma.rn.f32 %fa5, %fp1, %f1, %fa5;\n" ++
+      "  fma.rn.f32 %fa6, %fp2, %f1, %fa6; fma.rn.f32 %fa7, %fp3, %f1, %fa7;\n" ++
+      "L_mc_s" ++ ss ++ ":\n"
+    sp = sp + 1
+  }
+  k3_ptx_hdr(arch) ++
+    ".visible .entry ptx_dsv41_csa2_mla_combine(\n" ++
+    "  .param .u64 p_o_part,\n" ++
+    "  .param .u64 p_lse_part,\n" ++
+    "  .param .u64 p_o_lat\n" ++
+    ") .reqntid 32, 1, 1 {\n" ++
+    "  .reg .pred %p<3>;\n" ++
+    "  .reg .u32 %r_lane, %r_h, %r_half, %r_col, %r0;\n" ++
+    "  .reg .b32 %rq<4>;\n" ++
+    "  .reg .f32 %f0, %f1, %f_mmax, %f_den, %f_inv, %fl<10>, %fp<4>, %fa<8>;\n" ++
+    "  .reg .u64 %rd0, %rd1, %rd_op, %rd_lp, %rd_ol, %rd_lph, %rd_oph;\n" ++
+    "  mov.u32 %r_lane, %tid.x; mov.u32 %r_h, %ctaid.x; mov.u32 %r_half, %ctaid.y;\n" ++
+    "  shl.b32 %r_col, %r_half, 8; shl.b32 %r0, %r_lane, 3; add.u32 %r_col, %r_col, %r0;\n" ++
+    "  ld.param.u64 %rd_op, [p_o_part]; ld.param.u64 %rd_lp, [p_lse_part]; ld.param.u64 %rd_ol, [p_o_lat];\n" ++
+    "  mul.wide.u32 %rd0, %r_h, 4; add.u64 %rd_lph, %rd_lp, %rd0;\n" ++
+    "  shl.b32 %r0, %r_h, 9; add.u32 %r0, %r0, %r_col; mul.wide.u32 %rd0, %r0, 4; add.u64 %rd_oph, %rd_op, %rd0;\n" ++
+    "  griddepcontrol.wait;\n" ++
+    "  griddepcontrol.launch_dependents;\n" ++
+    ld_lse ++
+    acc_s ++
+    "  setp.gt.f32 %p0, %f_den, 0f00000000; rcp.rn.f32 %f0, %f_den; selp.f32 %f_inv, %f0, 0f00000000, %p0;\n" ++
+    "  mul.f32 %fa0, %fa0, %f_inv; mul.f32 %fa1, %fa1, %f_inv; mul.f32 %fa2, %fa2, %f_inv; mul.f32 %fa3, %fa3, %f_inv;\n" ++
+    "  mul.f32 %fa4, %fa4, %f_inv; mul.f32 %fa5, %fa5, %f_inv; mul.f32 %fa6, %fa6, %f_inv; mul.f32 %fa7, %fa7, %f_inv;\n" ++
+    "  cvt.rn.bf16x2.f32 %rq0, %fa1, %fa0; cvt.rn.bf16x2.f32 %rq1, %fa3, %fa2;\n" ++
+    "  cvt.rn.bf16x2.f32 %rq2, %fa5, %fa4; cvt.rn.bf16x2.f32 %rq3, %fa7, %fa6;\n" ++
+    "  shl.b32 %r0, %r_h, 9; add.u32 %r0, %r0, %r_col; mul.wide.u32 %rd0, %r0, 2; add.u64 %rd1, %rd_ol, %rd0;\n" ++
+    "  st.global.v4.b32 [%rd1], {%rq0,%rq1,%rq2,%rq3};\n" ++
+    "  ret;\n}\n"
+}
+
+# ---- K3C: 40-CTA 1-Warp/CTA Vectorized Pre-Wait-X + Register-Sinkhorn mHC ----
+
+fn k3_mhc_emit_bf16x2_unpack(v_reg: String, f_lo: String, f_hi: String) -> String =
+  "  shl.b32 %ru_tmp, " ++ v_reg ++ ", 16; mov.b32 " ++ f_lo ++ ", %ru_tmp;\n" ++
+  "  and.b32 %ru_tmp, " ++ v_reg ++ ", 0xFFFF0000; mov.b32 " ++ f_hi ++ ", %ru_tmp;\n"
+
+fn k3_mhc_emit_sk_step() -> String =
+  "  add.f32 %fs0, %fhr0, %fhr1; add.f32 %fs1, %fhr2, %fhr3; add.f32 %fs0, %fs0, %fs1; max.f32 %fs0, %fs0, 0f2B8CBCCC; rcp.approx.ftz.f32 %fs0, %fs0;\n" ++
+  "  add.f32 %fs1, %fhr4, %fhr5; add.f32 %fs2, %fhr6, %fhr7; add.f32 %fs1, %fs1, %fs2; max.f32 %fs1, %fs1, 0f2B8CBCCC; rcp.approx.ftz.f32 %fs1, %fs1;\n" ++
+  "  add.f32 %fs2, %fhr8, %fhr9; add.f32 %fs3, %fhr10, %fhr11; add.f32 %fs2, %fs2, %fs3; max.f32 %fs2, %fs2, 0f2B8CBCCC; rcp.approx.ftz.f32 %fs2, %fs2;\n" ++
+  "  add.f32 %fs3, %fhr12, %fhr13; add.f32 %f_mx, %fhr14, %fhr15; add.f32 %fs3, %fs3, %f_mx; max.f32 %fs3, %fs3, 0f2B8CBCCC; rcp.approx.ftz.f32 %fs3, %fs3;\n" ++
+  "  mul.f32 %fhr0,  %fhr0,  %fs0; mul.f32 %fhr1,  %fhr1,  %fs0; mul.f32 %fhr2,  %fhr2,  %fs0; mul.f32 %fhr3,  %fhr3,  %fs0;\n" ++
+  "  mul.f32 %fhr4,  %fhr4,  %fs1; mul.f32 %fhr5,  %fhr5,  %fs1; mul.f32 %fhr6,  %fhr6,  %fs1; mul.f32 %fhr7,  %fhr7,  %fs1;\n" ++
+  "  mul.f32 %fhr8,  %fhr8,  %fs2; mul.f32 %fhr9,  %fhr9,  %fs2; mul.f32 %fhr10, %fhr10, %fs2; mul.f32 %fhr11, %fhr11, %fs2;\n" ++
+  "  mul.f32 %fhr12, %fhr12, %fs3; mul.f32 %fhr13, %fhr13, %fs3; mul.f32 %fhr14, %fhr14, %fs3; mul.f32 %fhr15, %fhr15, %fs3;\n" ++
+  "  add.f32 %fs0, %fhr0, %fhr4; add.f32 %fs1, %fhr8,  %fhr12; add.f32 %fs0, %fs0, %fs1; max.f32 %fs0, %fs0, 0f2B8CBCCC; rcp.approx.ftz.f32 %fs0, %fs0;\n" ++
+  "  add.f32 %fs1, %fhr1, %fhr5; add.f32 %fs2, %fhr9,  %fhr13; add.f32 %fs1, %fs1, %fs2; max.f32 %fs1, %fs1, 0f2B8CBCCC; rcp.approx.ftz.f32 %fs1, %fs1;\n" ++
+  "  add.f32 %fs2, %fhr2, %fhr6; add.f32 %fs3, %fhr10, %fhr14; add.f32 %fs2, %fs2, %fs3; max.f32 %fs2, %fs2, 0f2B8CBCCC; rcp.approx.ftz.f32 %fs2, %fs2;\n" ++
+  "  add.f32 %fs3, %fhr3, %fhr7; add.f32 %f_mx, %fhr11, %fhr15; add.f32 %fs3, %fs3, %f_mx; max.f32 %fs3, %fs3, 0f2B8CBCCC; rcp.approx.ftz.f32 %fs3, %fs3;\n" ++
+  "  mul.f32 %fhr0,  %fhr0,  %fs0; mul.f32 %fhr4,  %fhr4,  %fs0; mul.f32 %fhr8,  %fhr8,  %fs0; mul.f32 %fhr12, %fhr12, %fs0;\n" ++
+  "  mul.f32 %fhr1,  %fhr1,  %fs1; mul.f32 %fhr5,  %fhr5,  %fs1; mul.f32 %fhr9,  %fhr9,  %fs1; mul.f32 %fhr13, %fhr13, %fs1;\n" ++
+  "  mul.f32 %fhr2,  %fhr2,  %fs2; mul.f32 %fhr6,  %fhr6,  %fs2; mul.f32 %fhr10, %fhr10, %fs2; mul.f32 %fhr14, %fhr14, %fs2;\n" ++
+  "  mul.f32 %fhr3,  %fhr3,  %fs3; mul.f32 %fhr7,  %fhr7,  %fs3; mul.f32 %fhr11, %fhr11, %fs3; mul.f32 %fhr15, %fhr15, %fs3;\n"
+
+fn k3_mhc_emit_reg_sinkhorn(online: Bool, with_tw: Bool) -> String = {
+  let sk =
+    if online {
+      "  ld.global.nc.v4.f32 {%fhr0,%fhr1,%fhr2,%fhr3}, [%rd_hr + 0];\n" ++
+        "  ld.global.nc.v4.f32 {%fhr4,%fhr5,%fhr6,%fhr7}, [%rd_hr + 16];\n" ++
+        "  ld.global.nc.v4.f32 {%fhr8,%fhr9,%fhr10,%fhr11}, [%rd_hr + 32];\n" ++
+        "  ld.global.nc.v4.f32 {%fhr12,%fhr13,%fhr14,%fhr15}, [%rd_hr + 48];\n" ++
+        "  max.f32 %fs0, %fhr0, %fhr1; max.f32 %fs1, %fhr2, %fhr3; max.f32 %fs0, %fs0, %fs1;\n" ++
+        "  max.f32 %fs2, %fhr4, %fhr5; max.f32 %fs3, %fhr6, %fhr7; max.f32 %fs2, %fs2, %fs3;\n" ++
+        "  max.f32 %fs0, %fs0, %fs2;\n" ++
+        "  max.f32 %fs1, %fhr8, %fhr9; max.f32 %fs2, %fhr10, %fhr11; max.f32 %fs1, %fs1, %fs2;\n" ++
+        "  max.f32 %fs2, %fhr12, %fhr13; max.f32 %fs3, %fhr14, %fhr15; max.f32 %fs2, %fs2, %fs3;\n" ++
+        "  max.f32 %fs1, %fs1, %fs2; max.f32 %f_mx, %fs0, %fs1;\n" ++
+        "  sub.f32 %fhr0,  %fhr0,  %f_mx; mul.f32 %fhr0,  %fhr0,  0f3FB8AA3B; ex2.approx.ftz.f32 %fhr0,  %fhr0;\n" ++
+        "  sub.f32 %fhr1,  %fhr1,  %f_mx; mul.f32 %fhr1,  %fhr1,  0f3FB8AA3B; ex2.approx.ftz.f32 %fhr1,  %fhr1;\n" ++
+        "  sub.f32 %fhr2,  %fhr2,  %f_mx; mul.f32 %fhr2,  %fhr2,  0f3FB8AA3B; ex2.approx.ftz.f32 %fhr2,  %fhr2;\n" ++
+        "  sub.f32 %fhr3,  %fhr3,  %f_mx; mul.f32 %fhr3,  %fhr3,  0f3FB8AA3B; ex2.approx.ftz.f32 %fhr3,  %fhr3;\n" ++
+        "  sub.f32 %fhr4,  %fhr4,  %f_mx; mul.f32 %fhr4,  %fhr4,  0f3FB8AA3B; ex2.approx.ftz.f32 %fhr4,  %fhr4;\n" ++
+        "  sub.f32 %fhr5,  %fhr5,  %f_mx; mul.f32 %fhr5,  %fhr5,  0f3FB8AA3B; ex2.approx.ftz.f32 %fhr5,  %fhr5;\n" ++
+        "  sub.f32 %fhr6,  %fhr6,  %f_mx; mul.f32 %fhr6,  %fhr6,  0f3FB8AA3B; ex2.approx.ftz.f32 %fhr6,  %fhr6;\n" ++
+        "  sub.f32 %fhr7,  %fhr7,  %f_mx; mul.f32 %fhr7,  %fhr7,  0f3FB8AA3B; ex2.approx.ftz.f32 %fhr7,  %fhr7;\n" ++
+        "  sub.f32 %fhr8,  %fhr8,  %f_mx; mul.f32 %fhr8,  %fhr8,  0f3FB8AA3B; ex2.approx.ftz.f32 %fhr8,  %fhr8;\n" ++
+        "  sub.f32 %fhr9,  %fhr9,  %f_mx; mul.f32 %fhr9,  %fhr9,  0f3FB8AA3B; ex2.approx.ftz.f32 %fhr9,  %fhr9;\n" ++
+        "  sub.f32 %fhr10, %fhr10, %f_mx; mul.f32 %fhr10, %fhr10, 0f3FB8AA3B; ex2.approx.ftz.f32 %fhr10, %fhr10;\n" ++
+        "  sub.f32 %fhr11, %fhr11, %f_mx; mul.f32 %fhr11, %fhr11, 0f3FB8AA3B; ex2.approx.ftz.f32 %fhr11, %fhr11;\n" ++
+        "  sub.f32 %fhr12, %fhr12, %f_mx; mul.f32 %fhr12, %fhr12, 0f3FB8AA3B; ex2.approx.ftz.f32 %fhr12, %fhr12;\n" ++
+        "  sub.f32 %fhr13, %fhr13, %f_mx; mul.f32 %fhr13, %fhr13, 0f3FB8AA3B; ex2.approx.ftz.f32 %fhr13, %fhr13;\n" ++
+        "  sub.f32 %fhr14, %fhr14, %f_mx; mul.f32 %fhr14, %fhr14, 0f3FB8AA3B; ex2.approx.ftz.f32 %fhr14, %fhr14;\n" ++
+        "  sub.f32 %fhr15, %fhr15, %f_mx; mul.f32 %fhr15, %fhr15, 0f3FB8AA3B; ex2.approx.ftz.f32 %fhr15, %fhr15;\n" ++
+        "  mov.u32 %r_it, 0;\n" ++
+        "L_sk_loop:\n" ++
+        "  setp.ge.u32 %p0, %r_it, 5; @%p0 bra L_sk_done;\n" ++
+        k3_mhc_emit_sk_step() ++
+        k3_mhc_emit_sk_step() ++
+        k3_mhc_emit_sk_step() ++
+        k3_mhc_emit_sk_step() ++
+        "  add.u32 %r_it, %r_it, 1; bra L_sk_loop;\n" ++
+        "L_sk_done:\n" ++
+        "  ld.global.nc.v4.f32 {%fpo0,%fpo1,%fpo2,%fpo3}, [%rd_hp];\n" ++
+        "  neg.f32 %fpo0, %fpo0; mul.f32 %fpo0, %fpo0, 0f3FB8AA3B; ex2.approx.ftz.f32 %fpo0, %fpo0; add.f32 %fpo0, %fpo0, 0f3F800000; rcp.approx.ftz.f32 %fpo0, %fpo0; add.f32 %fpo0, %fpo0, %fpo0;\n" ++
+        "  neg.f32 %fpo1, %fpo1; mul.f32 %fpo1, %fpo1, 0f3FB8AA3B; ex2.approx.ftz.f32 %fpo1, %fpo1; add.f32 %fpo1, %fpo1, 0f3F800000; rcp.approx.ftz.f32 %fpo1, %fpo1; add.f32 %fpo1, %fpo1, %fpo1;\n" ++
+        "  neg.f32 %fpo2, %fpo2; mul.f32 %fpo2, %fpo2, 0f3FB8AA3B; ex2.approx.ftz.f32 %fpo2, %fpo2; add.f32 %fpo2, %fpo2, 0f3F800000; rcp.approx.ftz.f32 %fpo2, %fpo2; add.f32 %fpo2, %fpo2, %fpo2;\n" ++
+        "  neg.f32 %fpo3, %fpo3; mul.f32 %fpo3, %fpo3, 0f3FB8AA3B; ex2.approx.ftz.f32 %fpo3, %fpo3; add.f32 %fpo3, %fpo3, 0f3F800000; rcp.approx.ftz.f32 %fpo3, %fpo3; add.f32 %fpo3, %fpo3, %fpo3;\n" ++
+        "  ld.global.nc.v4.f32 {%fpr0,%fpr1,%fpr2,%fpr3}, [%rd_hn];\n" ++
+        "  neg.f32 %fpr0, %fpr0; mul.f32 %fpr0, %fpr0, 0f3FB8AA3B; ex2.approx.ftz.f32 %fpr0, %fpr0; add.f32 %fpr0, %fpr0, 0f3F800000; rcp.approx.ftz.f32 %fpr0, %fpr0;\n" ++
+        "  neg.f32 %fpr1, %fpr1; mul.f32 %fpr1, %fpr1, 0f3FB8AA3B; ex2.approx.ftz.f32 %fpr1, %fpr1; add.f32 %fpr1, %fpr1, 0f3F800000; rcp.approx.ftz.f32 %fpr1, %fpr1;\n" ++
+        "  neg.f32 %fpr2, %fpr2; mul.f32 %fpr2, %fpr2, 0f3FB8AA3B; ex2.approx.ftz.f32 %fpr2, %fpr2; add.f32 %fpr2, %fpr2, 0f3F800000; rcp.approx.ftz.f32 %fpr2, %fpr2;\n" ++
+        "  neg.f32 %fpr3, %fpr3; mul.f32 %fpr3, %fpr3, 0f3FB8AA3B; ex2.approx.ftz.f32 %fpr3, %fpr3; add.f32 %fpr3, %fpr3, 0f3F800000; rcp.approx.ftz.f32 %fpr3, %fpr3;\n"
+    } else {
+      "  ld.global.nc.v4.f32 {%fhr0,%fhr1,%fhr2,%fhr3}, [%rd_hr + 0];\n" ++
+        "  ld.global.nc.v4.f32 {%fhr4,%fhr5,%fhr6,%fhr7}, [%rd_hr + 16];\n" ++
+        "  ld.global.nc.v4.f32 {%fhr8,%fhr9,%fhr10,%fhr11}, [%rd_hr + 32];\n" ++
+        "  ld.global.nc.v4.f32 {%fhr12,%fhr13,%fhr14,%fhr15}, [%rd_hr + 48];\n" ++
+        "  ld.global.nc.v4.f32 {%fpo0,%fpo1,%fpo2,%fpo3}, [%rd_hp];\n" ++
+        "  ld.global.nc.v4.f32 {%fpr0,%fpr1,%fpr2,%fpr3}, [%rd_hn];\n"
+    }
+  let tw =
+    if with_tw {
+      "  ld.global.nc.v4.f32 {%ftw0,%ftw1,%ftw2,%ftw3}, [%rd_tw + 0];\n" ++
+        "  ld.global.nc.v2.f32 {%ftw4,%ftw5}, [%rd_tw + 16];\n"
+    } else {
+      ""
+    }
+  sk ++ tw
+}
+
+fn k3_mhc_emit_mix_half(x0: String, x1: String, x2: String, x3: String, y0: String, y1: String, o_pfx: String) -> String = {
+  var out =
+    k3_mhc_emit_bf16x2_unpack(x0, "%fx0l", "%fx0h") ++
+    k3_mhc_emit_bf16x2_unpack(x1, "%fx1l", "%fx1h") ++
+    k3_mhc_emit_bf16x2_unpack(x2, "%fx2l", "%fx2h") ++
+    k3_mhc_emit_bf16x2_unpack(x3, "%fx3l", "%fx3h")
+  var ri = 0
+  while ri < 4 {
+    let r = to_string(ri)
+    let c0 = to_string(ri * 4 + 0)
+    let c1 = to_string(ri * 4 + 1)
+    let c2 = to_string(ri * 4 + 2)
+    let c3 = to_string(ri * 4 + 3)
+    out = out ++
+      "  mul.f32 %fo" ++ r ++ "l, %fx0l, %fhr" ++ c0 ++ ";\n" ++
+      "  fma.rn.f32 %fo" ++ r ++ "l, %fx1l, %fhr" ++ c1 ++ ", %fo" ++ r ++ "l;\n" ++
+      "  fma.rn.f32 %fo" ++ r ++ "l, %fx2l, %fhr" ++ c2 ++ ", %fo" ++ r ++ "l;\n" ++
+      "  fma.rn.f32 %fo" ++ r ++ "l, %fx3l, %fhr" ++ c3 ++ ", %fo" ++ r ++ "l;\n" ++
+      "  fma.rn.f32 %fo" ++ r ++ "l, " ++ y0 ++ ", %fpo" ++ r ++ ", %fo" ++ r ++ "l;\n" ++
+      "  mul.f32 %fo" ++ r ++ "h, %fx0h, %fhr" ++ c0 ++ ";\n" ++
+      "  fma.rn.f32 %fo" ++ r ++ "h, %fx1h, %fhr" ++ c1 ++ ", %fo" ++ r ++ "h;\n" ++
+      "  fma.rn.f32 %fo" ++ r ++ "h, %fx2h, %fhr" ++ c2 ++ ", %fo" ++ r ++ "h;\n" ++
+      "  fma.rn.f32 %fo" ++ r ++ "h, %fx3h, %fhr" ++ c3 ++ ", %fo" ++ r ++ "h;\n" ++
+      "  fma.rn.f32 %fo" ++ r ++ "h, " ++ y1 ++ ", %fpo" ++ r ++ ", %fo" ++ r ++ "h;\n" ++
+      "  cvt.rn.bf16x2.f32 " ++ o_pfx ++ r ++ ", %fo" ++ r ++ "h, %fo" ++ r ++ "l;\n"
+    ri = ri + 1
+  }
+  out ++
+    "  mul.f32 %finl, %fo0l, %fpr0; fma.rn.f32 %finl, %fo1l, %fpr1, %finl;\n" ++
+    "  fma.rn.f32 %finl, %fo2l, %fpr2, %finl; fma.rn.f32 %finl, %fo3l, %fpr3, %finl;\n" ++
+    "  mul.f32 %finh, %fo0h, %fpr0; fma.rn.f32 %finh, %fo1h, %fpr1, %finh;\n" ++
+    "  fma.rn.f32 %finh, %fo2h, %fpr2, %finh; fma.rn.f32 %finh, %fo3h, %fpr3, %finh;\n" ++
+    "  cvt.rn.bf16x2.f32 " ++ o_pfx ++ "in, %finh, %finl;\n"
+}
+
+fn k3_mhc_emit_4elem_store() -> String =
+  "  add.u64 %rd_d0, %rd_xn, %rd_cb; add.u64 %rd_d1, %rd_d0, %rd_hb;\n" ++
+  "  add.u64 %rd_d2, %rd_d1, %rd_hb; add.u64 %rd_d3, %rd_d2, %rd_hb;\n" ++
+  "  st.global.v2.b32 [%rd_d0], {%roa0, %rob0}; st.global.v2.b32 [%rd_d1], {%roa1, %rob1};\n" ++
+  "  st.global.v2.b32 [%rd_d2], {%roa2, %rob2}; st.global.v2.b32 [%rd_d3], {%roa3, %rob3};\n" ++
+  "  add.u64 %rd_di, %rd_xin, %rd_cb; st.global.v2.b32 [%rd_di], {%roain, %robin};\n"
+
+## Generate 40-CTA 1-warp/CTA vectorized fused `mHC` pre-mix PTX (`ptx_dsv41_mhc_pre`).
+pub fn ptx_dsv41_mhc_pre_src(arch: String) -> String =
+  k3_ptx_hdr(arch) ++
+  ".visible .entry ptx_dsv41_mhc_pre(\n" ++
+  "  .param .u64 p_x_streams,\n" ++
+  "  .param .u64 p_h_pre_raw,\n" ++
+  "  .param .u64 p_x_in,\n" ++
+  "  .param .s32 p_h\n" ++
+  ") .reqntid 32, 1, 1 {\n" ++
+  "  .reg .pred %p0;\n" ++
+  "  .reg .u32 %r_lane, %r_blk, %r_col, %r0, %ru_tmp;\n" ++
+  "  .reg .s32 %r_h;\n" ++
+  "  .reg .b32 %rxa<4>, %rxb<4>, %rina, %rinb;\n" ++
+  "  .reg .f32 %fpr<4>, %fx0l, %fx0h, %fx1l, %fx1h, %fx2l, %fx2h, %fx3l, %fx3h, %finl, %finh;\n" ++
+  "  .reg .u64 %rd_xs, %rd_hp, %rd_xin, %rd_hb, %rd_cb, %rd_s0, %rd_s1, %rd_s2, %rd_s3, %rd_di;\n" ++
+  "  mov.u32 %r_lane, %tid.x; mov.u32 %r_blk, %ctaid.x;\n" ++
+  "  ld.param.u64 %rd_xs, [p_x_streams]; ld.param.u64 %rd_hp, [p_h_pre_raw];\n" ++
+  "  ld.param.u64 %rd_xin, [p_x_in]; ld.param.s32 %r_h, [p_h];\n" ++
+  "  griddepcontrol.launch_dependents;\n" ++
+  "  ld.global.nc.v4.f32 {%fpr0,%fpr1,%fpr2,%fpr3}, [%rd_hp];\n" ++
+  "  neg.f32 %fpr0, %fpr0; mul.f32 %fpr0, %fpr0, 0f3FB8AA3B; ex2.approx.ftz.f32 %fpr0, %fpr0; add.f32 %fpr0, %fpr0, 0f3F800000; rcp.rn.f32 %fpr0, %fpr0;\n" ++
+  "  neg.f32 %fpr1, %fpr1; mul.f32 %fpr1, %fpr1, 0f3FB8AA3B; ex2.approx.ftz.f32 %fpr1, %fpr1; add.f32 %fpr1, %fpr1, 0f3F800000; rcp.rn.f32 %fpr1, %fpr1;\n" ++
+  "  neg.f32 %fpr2, %fpr2; mul.f32 %fpr2, %fpr2, 0f3FB8AA3B; ex2.approx.ftz.f32 %fpr2, %fpr2; add.f32 %fpr2, %fpr2, 0f3F800000; rcp.rn.f32 %fpr2, %fpr2;\n" ++
+  "  neg.f32 %fpr3, %fpr3; mul.f32 %fpr3, %fpr3, 0f3FB8AA3B; ex2.approx.ftz.f32 %fpr3, %fpr3; add.f32 %fpr3, %fpr3, 0f3F800000; rcp.rn.f32 %fpr3, %fpr3;\n" ++
+  "  shl.b32 %r_col, %r_blk, 7; shl.b32 %r0, %r_lane, 2; add.u32 %r_col, %r_col, %r0;\n" ++
+  "  setp.ge.s32 %p0, %r_col, %r_h; @%p0 bra L_pre_exit;\n" ++
+  "  mul.wide.s32 %rd_hb, %r_h, 2; mul.wide.u32 %rd_cb, %r_col, 2;\n" ++
+  "  add.u64 %rd_s0, %rd_xs, %rd_cb; add.u64 %rd_s1, %rd_s0, %rd_hb;\n" ++
+  "  add.u64 %rd_s2, %rd_s1, %rd_hb; add.u64 %rd_s3, %rd_s2, %rd_hb;\n" ++
+  "  ld.global.v2.b32 {%rxa0, %rxb0}, [%rd_s0]; ld.global.v2.b32 {%rxa1, %rxb1}, [%rd_s1];\n" ++
+  "  ld.global.v2.b32 {%rxa2, %rxb2}, [%rd_s2]; ld.global.v2.b32 {%rxa3, %rxb3}, [%rd_s3];\n" ++
+  k3_mhc_emit_bf16x2_unpack("%rxa0", "%fx0l", "%fx0h") ++
+  k3_mhc_emit_bf16x2_unpack("%rxa1", "%fx1l", "%fx1h") ++
+  k3_mhc_emit_bf16x2_unpack("%rxa2", "%fx2l", "%fx2h") ++
+  k3_mhc_emit_bf16x2_unpack("%rxa3", "%fx3l", "%fx3h") ++
+  "  mul.f32 %finl, %fx0l, %fpr0; fma.rn.f32 %finl, %fx1l, %fpr1, %finl; fma.rn.f32 %finl, %fx2l, %fpr2, %finl; fma.rn.f32 %finl, %fx3l, %fpr3, %finl;\n" ++
+  "  mul.f32 %finh, %fx0h, %fpr0; fma.rn.f32 %finh, %fx1h, %fpr1, %finh; fma.rn.f32 %finh, %fx2h, %fpr2, %finh; fma.rn.f32 %finh, %fx3h, %fpr3, %finh;\n" ++
+  "  cvt.rn.bf16x2.f32 %rina, %finh, %finl;\n" ++
+  k3_mhc_emit_bf16x2_unpack("%rxb0", "%fx0l", "%fx0h") ++
+  k3_mhc_emit_bf16x2_unpack("%rxb1", "%fx1l", "%fx1h") ++
+  k3_mhc_emit_bf16x2_unpack("%rxb2", "%fx2l", "%fx2h") ++
+  k3_mhc_emit_bf16x2_unpack("%rxb3", "%fx3l", "%fx3h") ++
+  "  mul.f32 %finl, %fx0l, %fpr0; fma.rn.f32 %finl, %fx1l, %fpr1, %finl; fma.rn.f32 %finl, %fx2l, %fpr2, %finl; fma.rn.f32 %finl, %fx3l, %fpr3, %finl;\n" ++
+  "  mul.f32 %finh, %fx0h, %fpr0; fma.rn.f32 %finh, %fx1h, %fpr1, %finh; fma.rn.f32 %finh, %fx2h, %fpr2, %finh; fma.rn.f32 %finh, %fx3h, %fpr3, %finh;\n" ++
+  "  cvt.rn.bf16x2.f32 %rinb, %finh, %finl;\n" ++
+  "  add.u64 %rd_di, %rd_xin, %rd_cb; st.global.v2.b32 [%rd_di], {%rina, %rinb};\n" ++
+  "L_pre_exit:\n" ++
+  "  ret;\n}\n"
+
+## Generate 40-CTA 1-warp/CTA vectorized fused `mHC` post+pre PTX (`ptx_dsv41_mhc_post_pre_*`).
+pub fn ptx_dsv41_mhc_post_pre_src(arch: String, online_sinkhorn: Bool) -> String = {
+  let kname = if online_sinkhorn { "ptx_dsv41_mhc_post_pre_online" } else { "ptx_dsv41_mhc_post_pre_l1" }
+  let pdl_pre = if online_sinkhorn { "  griddepcontrol.launch_dependents;\n" } else { "" }
+  let pdl_post = if online_sinkhorn { "" } else { "  griddepcontrol.launch_dependents;\n" }
+  k3_ptx_hdr(arch) ++
+    ".visible .entry " ++ kname ++ "(\n" ++
+    "  .param .u64 p_x_streams,\n" ++
+    "  .param .u64 p_y_layer,\n" ++
+    "  .param .u64 p_h_res,\n" ++
+    "  .param .u64 p_h_post,\n" ++
+    "  .param .u64 p_h_pre_next,\n" ++
+    "  .param .u64 p_x_next,\n" ++
+    "  .param .u64 p_x_in_next,\n" ++
+    "  .param .s32 p_h\n" ++
+    ") .reqntid 32, 1, 1 {\n" ++
+    "  .reg .pred %p0, %p1;\n" ++
+    "  .reg .u32 %r_lane, %r_blk, %r_col, %r0, %r_it, %ru_tmp;\n" ++
+    "  .reg .s32 %r_h;\n" ++
+    "  .reg .b32 %rya, %ryb, %rxa<4>, %rxb<4>, %roa<4>, %rob<4>, %roain, %robin;\n" ++
+    "  .reg .f32 %f_mx, %fs<4>, %fhr<16>, %fpo<4>, %fpr<4>;\n" ++
+    "  .reg .f32 %fy0, %fy1, %fy2, %fy3, %fx0l, %fx0h, %fx1l, %fx1h, %fx2l, %fx2h, %fx3l, %fx3h;\n" ++
+    "  .reg .f32 %fo0l, %fo0h, %fo1l, %fo1h, %fo2l, %fo2h, %fo3l, %fo3h, %finl, %finh;\n" ++
+    "  .reg .u64 %rd0, %rd_xs, %rd_y, %rd_hr, %rd_hp, %rd_hn, %rd_xn, %rd_xin;\n" ++
+    "  .reg .u64 %rd_hb, %rd_cb, %rd_s0, %rd_s1, %rd_s2, %rd_s3, %rd_d0, %rd_d1, %rd_d2, %rd_d3, %rd_di;\n" ++
+    "  mov.u32 %r_lane, %tid.x; mov.u32 %r_blk, %ctaid.x;\n" ++
+    "  ld.param.u64 %rd_xs, [p_x_streams]; ld.param.u64 %rd_y, [p_y_layer];\n" ++
+    "  ld.param.u64 %rd_hr, [p_h_res]; ld.param.u64 %rd_hp, [p_h_post]; ld.param.u64 %rd_hn, [p_h_pre_next];\n" ++
+    "  ld.param.u64 %rd_xn, [p_x_next]; ld.param.u64 %rd_xin, [p_x_in_next]; ld.param.s32 %r_h, [p_h];\n" ++
+    "  shl.b32 %r_col, %r_blk, 7; shl.b32 %r0, %r_lane, 2; add.u32 %r_col, %r_col, %r0;\n" ++
+    "  setp.lt.s32 %p1, %r_col, %r_h;\n" ++
+    "  mul.wide.s32 %rd_hb, %r_h, 2; mul.wide.u32 %rd_cb, %r_col, 2;\n" ++
+    "  add.u64 %rd_s0, %rd_xs, %rd_cb; add.u64 %rd_s1, %rd_s0, %rd_hb;\n" ++
+    "  add.u64 %rd_s2, %rd_s1, %rd_hb; add.u64 %rd_s3, %rd_s2, %rd_hb;\n" ++
+    "  @%p1 ld.global.v2.b32 {%rxa0, %rxb0}, [%rd_s0]; @%p1 ld.global.v2.b32 {%rxa1, %rxb1}, [%rd_s1];\n" ++
+    "  @%p1 ld.global.v2.b32 {%rxa2, %rxb2}, [%rd_s2]; @%p1 ld.global.v2.b32 {%rxa3, %rxb3}, [%rd_s3];\n" ++
+    pdl_pre ++
+    k3_mhc_emit_reg_sinkhorn(online_sinkhorn, false) ++
+    "  griddepcontrol.wait;\n" ++
+    pdl_post ++
+    "  @!%p1 bra L_mp_exit;\n" ++
+    "  add.u64 %rd0, %rd_y, %rd_cb; ld.global.v2.b32 {%rya, %ryb}, [%rd0];\n" ++
+    k3_mhc_emit_bf16x2_unpack("%rya", "%fy0", "%fy1") ++
+    k3_mhc_emit_bf16x2_unpack("%ryb", "%fy2", "%fy3") ++
+    k3_mhc_emit_mix_half("%rxa0", "%rxa1", "%rxa2", "%rxa3", "%fy0", "%fy1", "%roa") ++
+    k3_mhc_emit_mix_half("%rxb0", "%rxb1", "%rxb2", "%rxb3", "%fy2", "%fy3", "%rob") ++
+    k3_mhc_emit_4elem_store() ++
+    "L_mp_exit:\n" ++
+    "  ret;\n}\n"
+}
+
+## Generate 40-CTA 1-warp/CTA vectorized 3-way fused MoE `down_combine` + `mHC`
+## post+pre PTX (`ptx_dsv41_moe_down_combine_mhc_post_pre_*`, 6 routed + 1 shared).
+pub fn ptx_dsv41_moe_down_combine_mhc_post_pre_src(arch: String, online_sinkhorn: Bool) -> String = {
+  let kname =
+    if online_sinkhorn {
+      "ptx_dsv41_moe_down_combine_mhc_post_pre_online"
+    } else {
+      "ptx_dsv41_moe_down_combine_mhc_post_pre_l1"
+    }
+  let pdl_pre = if online_sinkhorn { "  griddepcontrol.launch_dependents;\n" } else { "" }
+  let pdl_post = if online_sinkhorn { "" } else { "  griddepcontrol.launch_dependents;\n" }
+  k3_ptx_hdr(arch) ++
+    ".visible .entry " ++ kname ++ "(\n" ++
+    "  .param .u64 p_partials,\n" ++
+    "  .param .u64 p_topk_weights,\n" ++
+    "  .param .u64 p_x_streams,\n" ++
+    "  .param .u64 p_h_res,\n" ++
+    "  .param .u64 p_h_post,\n" ++
+    "  .param .u64 p_h_pre_next,\n" ++
+    "  .param .u64 p_x_next,\n" ++
+    "  .param .u64 p_x_in_next,\n" ++
+    "  .param .s32 p_h\n" ++
+    ") .reqntid 32, 1, 1 {\n" ++
+    "  .reg .pred %p0, %p1;\n" ++
+    "  .reg .u32 %r_lane, %r_blk, %r_col, %r0, %r_it, %ru_tmp;\n" ++
+    "  .reg .s32 %r_h;\n" ++
+    "  .reg .b32 %rxa<4>, %rxb<4>, %roa<4>, %rob<4>, %roain, %robin;\n" ++
+    "  .reg .f32 %f_mx, %fs<4>, %fhr<16>, %fpo<4>, %fpr<4>, %ftw<6>;\n" ++
+    "  .reg .f32 %fy0, %fy1, %fy2, %fy3, %fp0, %fp1, %fp2, %fp3;\n" ++
+    "  .reg .f32 %fx0l, %fx0h, %fx1l, %fx1h, %fx2l, %fx2h, %fx3l, %fx3h;\n" ++
+    "  .reg .f32 %fo0l, %fo0h, %fo1l, %fo1h, %fo2l, %fo2h, %fo3l, %fo3h, %finl, %finh;\n" ++
+    "  .reg .u64 %rd0, %rd_p, %rd_tw, %rd_xs, %rd_hr, %rd_hp, %rd_hn, %rd_xn, %rd_xin;\n" ++
+    "  .reg .u64 %rd_hb, %rd_cb, %rd_h4, %rd_pc, %rd_s0, %rd_s1, %rd_s2, %rd_s3, %rd_d0, %rd_d1, %rd_d2, %rd_d3, %rd_di;\n" ++
+    "  mov.u32 %r_lane, %tid.x; mov.u32 %r_blk, %ctaid.x;\n" ++
+    "  ld.param.u64 %rd_p, [p_partials]; ld.param.u64 %rd_tw, [p_topk_weights];\n" ++
+    "  ld.param.u64 %rd_xs, [p_x_streams]; ld.param.u64 %rd_hr, [p_h_res];\n" ++
+    "  ld.param.u64 %rd_hp, [p_h_post]; ld.param.u64 %rd_hn, [p_h_pre_next];\n" ++
+    "  ld.param.u64 %rd_xn, [p_x_next]; ld.param.u64 %rd_xin, [p_x_in_next]; ld.param.s32 %r_h, [p_h];\n" ++
+    "  shl.b32 %r_col, %r_blk, 7; shl.b32 %r0, %r_lane, 2; add.u32 %r_col, %r_col, %r0;\n" ++
+    "  setp.lt.s32 %p1, %r_col, %r_h;\n" ++
+    "  mul.wide.s32 %rd_hb, %r_h, 2; mul.wide.s32 %rd_h4, %r_h, 4; mul.wide.u32 %rd_cb, %r_col, 2;\n" ++
+    "  mul.wide.u32 %rd0, %r_col, 4; add.u64 %rd_pc, %rd_p, %rd0;\n" ++
+    "  add.u64 %rd_s0, %rd_xs, %rd_cb; add.u64 %rd_s1, %rd_s0, %rd_hb;\n" ++
+    "  add.u64 %rd_s2, %rd_s1, %rd_hb; add.u64 %rd_s3, %rd_s2, %rd_hb;\n" ++
+    "  @%p1 ld.global.v2.b32 {%rxa0, %rxb0}, [%rd_s0]; @%p1 ld.global.v2.b32 {%rxa1, %rxb1}, [%rd_s1];\n" ++
+    "  @%p1 ld.global.v2.b32 {%rxa2, %rxb2}, [%rd_s2]; @%p1 ld.global.v2.b32 {%rxa3, %rxb3}, [%rd_s3];\n" ++
+    pdl_pre ++
+    k3_mhc_emit_reg_sinkhorn(online_sinkhorn, true) ++
+    "  griddepcontrol.wait;\n" ++
+    pdl_post ++
+    "  @!%p1 bra L_mc_exit;\n" ++
+    "  ld.global.v4.f32 {%fp0,%fp1,%fp2,%fp3}, [%rd_pc]; mul.f32 %fy0, %fp0, %ftw0; mul.f32 %fy1, %fp1, %ftw0; mul.f32 %fy2, %fp2, %ftw0; mul.f32 %fy3, %fp3, %ftw0;\n" ++
+    "  add.u64 %rd_pc, %rd_pc, %rd_h4; ld.global.v4.f32 {%fp0,%fp1,%fp2,%fp3}, [%rd_pc]; fma.rn.f32 %fy0, %fp0, %ftw1, %fy0; fma.rn.f32 %fy1, %fp1, %ftw1, %fy1; fma.rn.f32 %fy2, %fp2, %ftw1, %fy2; fma.rn.f32 %fy3, %fp3, %ftw1, %fy3;\n" ++
+    "  add.u64 %rd_pc, %rd_pc, %rd_h4; ld.global.v4.f32 {%fp0,%fp1,%fp2,%fp3}, [%rd_pc]; fma.rn.f32 %fy0, %fp0, %ftw2, %fy0; fma.rn.f32 %fy1, %fp1, %ftw2, %fy1; fma.rn.f32 %fy2, %fp2, %ftw2, %fy2; fma.rn.f32 %fy3, %fp3, %ftw2, %fy3;\n" ++
+    "  add.u64 %rd_pc, %rd_pc, %rd_h4; ld.global.v4.f32 {%fp0,%fp1,%fp2,%fp3}, [%rd_pc]; fma.rn.f32 %fy0, %fp0, %ftw3, %fy0; fma.rn.f32 %fy1, %fp1, %ftw3, %fy1; fma.rn.f32 %fy2, %fp2, %ftw3, %fy2; fma.rn.f32 %fy3, %fp3, %ftw3, %fy3;\n" ++
+    "  add.u64 %rd_pc, %rd_pc, %rd_h4; ld.global.v4.f32 {%fp0,%fp1,%fp2,%fp3}, [%rd_pc]; fma.rn.f32 %fy0, %fp0, %ftw4, %fy0; fma.rn.f32 %fy1, %fp1, %ftw4, %fy1; fma.rn.f32 %fy2, %fp2, %ftw4, %fy2; fma.rn.f32 %fy3, %fp3, %ftw4, %fy3;\n" ++
+    "  add.u64 %rd_pc, %rd_pc, %rd_h4; ld.global.v4.f32 {%fp0,%fp1,%fp2,%fp3}, [%rd_pc]; fma.rn.f32 %fy0, %fp0, %ftw5, %fy0; fma.rn.f32 %fy1, %fp1, %ftw5, %fy1; fma.rn.f32 %fy2, %fp2, %ftw5, %fy2; fma.rn.f32 %fy3, %fp3, %ftw5, %fy3;\n" ++
+    "  add.u64 %rd_pc, %rd_pc, %rd_h4; ld.global.v4.f32 {%fp0,%fp1,%fp2,%fp3}, [%rd_pc]; add.f32 %fy0, %fy0, %fp0; add.f32 %fy1, %fy1, %fp1; add.f32 %fy2, %fy2, %fp2; add.f32 %fy3, %fy3, %fp3;\n" ++
+    k3_mhc_emit_mix_half("%rxa0", "%rxa1", "%rxa2", "%rxa3", "%fy0", "%fy1", "%roa") ++
+    k3_mhc_emit_mix_half("%rxb0", "%rxb1", "%rxb2", "%rxb3", "%fy2", "%fy3", "%rob") ++
+    k3_mhc_emit_4elem_store() ++
+    "L_mc_exit:\n" ++
+    "  ret;\n}\n"
+}
+
+# ---- Host Compilation, Loading, and Launchers ----
+
+fn compile_load_k3_one(
+  ptx_src: String,
+  arch: String,
+  cache_dir: String,
+  entry: String,
+) -> Result[(CudaModule, CudaKernel, KernelAttrs, String, String), ForeignError] !io = {
+  let art = compile_ptx(ptx_src, entry, arch, cache_root = Some(cache_dir))?
+  let m = load_cuda_cubin(art.cubin)?
+  let k = match get_cuda_kernel(m, entry) {
+    Ok(ck) -> ck
+    Err(e) -> {
+      let _ = unload_cuda_module(m)
+      return Err(e)
+    }
+  }
+  let attrs = match cuda_kernel_attrs(k) {
+    Ok(a) -> a
+    Err(e) -> {
+      let _ = unload_cuda_module(m)
+      return Err(e)
+    }
+  }
+  if attrs.local_size_bytes != 0 {
+    let _ = unload_cuda_module(m)
+    return Err(ForeignError {
+      kind = "dsv41.k3_local_spill",
+      message = "K3 kernel ${entry} spilled LOCAL=${attrs.local_size_bytes} bytes",
+      cause = None,
+    })
+  }
+  Ok((m, k, attrs, art.target_arch, art.ptxas_version))
+}
+
+## Compile, cache, and load all 10 DeepSeek-V4.1 K3 PTX micro-kernels for `arch`
+## (`sm_90` -> `sm_90a`, `sm_100` -> `sm_100a`), enforcing `LOCAL == 0`.
+pub fn compile_dsv41_k3_ptx(
+  arch: String,
+  cache_dir: String,
+  top_tokens: Int = 384,
+) -> Result[Dsv41K3PtxBundle, ForeignError] !io = {
+  let is_sm100 = str.starts_with(arch, "sm_100") || str.starts_with(arch, "sm_120")
+  let (m_idx, k_idx, a_idx, target, pver) = compile_load_k3_one(
+    ptx_dsv41_csa2_indexer_fused_src(arch, top_tokens = top_tokens),
+    arch, cache_dir, "ptx_dsv41_csa2_indexer_fused",
+  )?
+  let (m_mc, k_mc, a_mc, _, _) = compile_load_k3_one(
+    ptx_dsv41_csa2_mla_combine_src(arch),
+    arch, cache_dir, "ptx_dsv41_csa2_mla_combine",
+  )?
+  let (m_mcb, k_mcb, a_mcb, _, _) = compile_load_k3_one(
+    ptx_dsv41_csa2_mla_combine_bf16_src(arch),
+    arch, cache_dir, "ptx_dsv41_csa2_mla_combine_bf16",
+  )?
+  let (m_pre, k_pre, a_pre, _, _) = compile_load_k3_one(
+    ptx_dsv41_mhc_pre_src(arch),
+    arch, cache_dir, "ptx_dsv41_mhc_pre",
+  )?
+  let (m_pon, k_pon, a_pon, _, _) = compile_load_k3_one(
+    ptx_dsv41_mhc_post_pre_src(arch, true),
+    arch, cache_dir, "ptx_dsv41_mhc_post_pre_online",
+  )?
+  let (m_pl1, k_pl1, a_pl1, _, _) = compile_load_k3_one(
+    ptx_dsv41_mhc_post_pre_src(arch, false),
+    arch, cache_dir, "ptx_dsv41_mhc_post_pre_l1",
+  )?
+  let (m_con, k_con, a_con, _, _) = compile_load_k3_one(
+    ptx_dsv41_moe_down_combine_mhc_post_pre_src(arch, true),
+    arch, cache_dir, "ptx_dsv41_moe_down_combine_mhc_post_pre_online",
+  )?
+  let (m_cl1, k_cl1, a_cl1, _, _) = compile_load_k3_one(
+    ptx_dsv41_moe_down_combine_mhc_post_pre_src(arch, false),
+    arch, cache_dir, "ptx_dsv41_moe_down_combine_mhc_post_pre_l1",
+  )?
+  let (m_gu, k_gu, a_gu, _, _) = compile_load_k3_one(
+    ptx_dsv41_moe_gu_swiglu_src(is_sm100, early_pdl = true),
+    arch, cache_dir, "ptx_dsv41_moe_mxfp4_gu_swiglu",
+  )?
+  let (m_dn, k_dn, a_dn, _, _) = compile_load_k3_one(
+    ptx_dsv41_moe_down_src(is_sm100, early_pdl = true),
+    arch, cache_dir, "ptx_dsv41_moe_mxfp4_down",
+  )?
+  Ok(Dsv41K3PtxBundle {
+    target_arch = target,
+    ptxas_version = pver,
+    idx_mod = m_idx, idx_kern = k_idx,
+    mla_comb_mod = m_mc, mla_comb_kern = k_mc,
+    mla_comb_bf16_mod = m_mcb, mla_comb_bf16_kern = k_mcb,
+    mhc_pre_mod = m_pre, mhc_pre_kern = k_pre,
+    mhc_post_on_mod = m_pon, mhc_post_on_kern = k_pon,
+    mhc_post_l1_mod = m_pl1, mhc_post_l1_kern = k_pl1,
+    moe_comb_on_mod = m_con, moe_comb_on_kern = k_con,
+    moe_comb_l1_mod = m_cl1, moe_comb_l1_kern = k_cl1,
+    gu_epdl_mod = m_gu, gu_epdl_kern = k_gu,
+    dn_epdl_mod = m_dn, dn_epdl_kern = k_dn,
+    attrs = Dsv41K3Attrs {
+      indexer = a_idx,
+      mla_comb = a_mc,
+      mla_comb_bf16 = a_mcb,
+      mhc_pre = a_pre,
+      mhc_post_online = a_pon,
+      mhc_post_l1 = a_pl1,
+      moe_comb_online = a_con,
+      moe_comb_l1 = a_cl1,
+      gu_epdl = a_gu,
+      dn_epdl = a_dn,
+    },
+  })
+}
+
+## Unload all 10 CUDA modules inside a `Dsv41K3PtxBundle`.
+pub fn unload_dsv41_k3_ptx(b: Dsv41K3PtxBundle) -> Unit !io = {
+  let _ = unload_cuda_module(b.idx_mod)
+  let _ = unload_cuda_module(b.mla_comb_mod)
+  let _ = unload_cuda_module(b.mla_comb_bf16_mod)
+  let _ = unload_cuda_module(b.mhc_pre_mod)
+  let _ = unload_cuda_module(b.mhc_post_on_mod)
+  let _ = unload_cuda_module(b.mhc_post_l1_mod)
+  let _ = unload_cuda_module(b.moe_comb_on_mod)
+  let _ = unload_cuda_module(b.moe_comb_l1_mod)
+  let _ = unload_cuda_module(b.gu_epdl_mod)
+  let _ = unload_cuda_module(b.dn_epdl_mod)
+  ()
+}
+
+## Launch 8-CTA Hardware Cluster + DSMEM fused CSA2 2-level sparse indexer (`K3A`).
+pub fn launch_dsv41_k3_indexer(
+  b: Dsv41K3PtxBundle,
+  stream: GpuStream,
+  d_q_idx: DeviceBuffer[BF16],
+  d_w_idx: DeviceBuffer[F32],
+  d_k_coarse: DeviceBuffer[BF16],
+  d_k_idx_f8: DeviceBuffer[F8E4M3FN],
+  d_k_idx_sc: DeviceBuffer[F32],
+  d_active_blocks: DeviceBuffer[I32],
+  d_tok_keep_mask: DeviceBuffer[F32],
+  seq_len: Int,
+  nb: Int,
+  total_slots: Int,
+  pdl: Bool = true,
+) -> Result[Unit, ForeignError] !io =
+  launch_cuda(
+    b.idx_kern,
+    stream,
+    cuda_launch(8, 256, cluster = Some((8, 1, 1)), pdl = pdl),
+    [
+      arg_buf(d_q_idx)?,
+      arg_buf(d_w_idx)?,
+      arg_buf(d_k_coarse)?,
+      arg_buf(d_k_idx_f8)?,
+      arg_buf(d_k_idx_sc)?,
+      arg_buf(d_active_blocks)?,
+      arg_buf(d_tok_keep_mask)?,
+      arg_i32(seq_len),
+      arg_i32(nb),
+      arg_i32(total_slots),
+    ],
+  )
+
+## Launch 128-CTA 1-wave unrolled compact-BF16 Split-K MLA LSE combiner (`K3B`).
+pub fn launch_dsv41_k3_mla_combine_bf16(
+  b: Dsv41K3PtxBundle,
+  stream: GpuStream,
+  d_o_part_bf16: DeviceBuffer[BF16],
+  d_lse_part: DeviceBuffer[F32],
+  d_o_lat: DeviceBuffer[BF16],
+  pdl: Bool = true,
+) -> Result[Unit, ForeignError] !io =
+  launch_cuda(
+    b.mla_comb_bf16_kern,
+    stream,
+    cuda_launch(64, 32, gy = 2, pdl = pdl),
+    [arg_buf(d_o_part_bf16)?, arg_buf(d_lse_part)?, arg_buf(d_o_lat)?],
+  )
+
+## Launch 128-CTA 1-wave unrolled F32 Split-K MLA LSE combiner (`K3B`).
+pub fn launch_dsv41_k3_mla_combine(
+  b: Dsv41K3PtxBundle,
+  stream: GpuStream,
+  d_o_part: DeviceBuffer[F32],
+  d_lse_part: DeviceBuffer[F32],
+  d_o_lat: DeviceBuffer[BF16],
+  pdl: Bool = true,
+) -> Result[Unit, ForeignError] !io =
+  launch_cuda(
+    b.mla_comb_kern,
+    stream,
+    cuda_launch(64, 32, gy = 2, pdl = pdl),
+    [arg_buf(d_o_part)?, arg_buf(d_lse_part)?, arg_buf(d_o_lat)?],
+  )
+
+## Launch 40-CTA 1-warp/CTA vectorized fused `mHC` pre-mix (`K3C`).
+pub fn launch_dsv41_k3_mhc_pre(
+  b: Dsv41K3PtxBundle,
+  stream: GpuStream,
+  d_x_streams: DeviceBuffer[BF16],
+  d_h_pre_raw: DeviceBuffer[F32],
+  d_x_in: DeviceBuffer[BF16],
+  h_dim: Int,
+  pdl: Bool = false,
+) -> Result[Unit, ForeignError] !io =
+  launch_cuda(
+    b.mhc_pre_kern,
+    stream,
+    cuda_launch(ceil_div(h_dim, 128), 32, pdl = pdl),
+    [arg_buf(d_x_streams)?, arg_buf(d_h_pre_raw)?, arg_buf(d_x_in)?, arg_i32(h_dim)],
+  )
+
+## Launch 40-CTA 1-warp/CTA vectorized fused `mHC` post+pre (`K3C`, online Sinkhorn or L1).
+pub fn launch_dsv41_k3_mhc_post_pre(
+  b: Dsv41K3PtxBundle,
+  stream: GpuStream,
+  d_x_streams: DeviceBuffer[BF16],
+  d_y_layer: DeviceBuffer[BF16],
+  d_h_res: DeviceBuffer[F32],
+  d_h_post: DeviceBuffer[F32],
+  d_h_pre_next: DeviceBuffer[F32],
+  d_x_next: DeviceBuffer[BF16],
+  d_x_in_next: DeviceBuffer[BF16],
+  h_dim: Int,
+  use_l1: Bool,
+  pdl: Bool = true,
+) -> Result[Unit, ForeignError] !io =
+  launch_cuda(
+    if use_l1 { b.mhc_post_l1_kern } else { b.mhc_post_on_kern },
+    stream,
+    cuda_launch(ceil_div(h_dim, 128), 32, pdl = pdl),
+    [
+      arg_buf(d_x_streams)?,
+      arg_buf(d_y_layer)?,
+      arg_buf(d_h_res)?,
+      arg_buf(d_h_post)?,
+      arg_buf(d_h_pre_next)?,
+      arg_buf(d_x_next)?,
+      arg_buf(d_x_in_next)?,
+      arg_i32(h_dim),
+    ],
+  )
+
+## Launch 40-CTA 1-warp/CTA vectorized 3-way fused MoE `down_combine` + `mHC` post+pre (`K3C`).
+pub fn launch_dsv41_k3_moe_down_combine_mhc_post_pre(
+  b: Dsv41K3PtxBundle,
+  stream: GpuStream,
+  d_partials: DeviceBuffer[F32],
+  d_topk_weights: DeviceBuffer[F32],
+  d_x_streams: DeviceBuffer[BF16],
+  d_h_res: DeviceBuffer[F32],
+  d_h_post: DeviceBuffer[F32],
+  d_h_pre_next: DeviceBuffer[F32],
+  d_x_next: DeviceBuffer[BF16],
+  d_x_in_next: DeviceBuffer[BF16],
+  h_dim: Int,
+  use_l1: Bool,
+  pdl: Bool = true,
+) -> Result[Unit, ForeignError] !io =
+  launch_cuda(
+    if use_l1 { b.moe_comb_l1_kern } else { b.moe_comb_on_kern },
+    stream,
+    cuda_launch(ceil_div(h_dim, 128), 32, pdl = pdl),
+    [
+      arg_buf(d_partials)?,
+      arg_buf(d_topk_weights)?,
+      arg_buf(d_x_streams)?,
+      arg_buf(d_h_res)?,
+      arg_buf(d_h_post)?,
+      arg_buf(d_h_pre_next)?,
+      arg_buf(d_x_next)?,
+      arg_buf(d_x_in_next)?,
+      arg_i32(h_dim),
+    ],
+  )
+
+## Launch early-PDL K1A MXFP4 MoE Gate+Up+SwiGLU Decode (`griddepcontrol.launch_dependents`
+## fired before `REDUCE:` to overlap K1A Down weight prefetching).
+pub fn launch_dsv41_k3_moe_gu_epdl(
+  b: Dsv41K3PtxBundle,
+  stream: GpuStream,
+  d_x_bf16: DeviceBuffer[BF16],
+  d_qw_gu: DeviceBuffer[I32],
+  d_sw_gu: DeviceBuffer[I32],
+  d_tids: DeviceBuffer[I32],
+  d_inter_bf16: DeviceBuffer[BF16],
+  inter: Int,
+  k_dim: Int,
+  shared_eid: Int,
+  num_slots: Int,
+  pdl: Bool = true,
+) -> Result[Unit, ForeignError] !io =
+  launch_cuda(
+    b.gu_epdl_kern,
+    stream,
+    cuda_launch((inter + 15) / 16, 128, gy = num_slots, pdl = pdl),
+    [
+      arg_buf(d_x_bf16)?, arg_buf(d_qw_gu)?, arg_buf(d_sw_gu)?, arg_buf(d_tids)?,
+      arg_buf(d_inter_bf16)?, arg_i32(inter), arg_i32(k_dim), arg_i32(shared_eid),
+    ],
+  )
+
+## Launch early-PDL K1A MXFP4 MoE Down Decode (`griddepcontrol.launch_dependents`
+## fired before `REDUCE:` to overlap K3C Sinkhorn + `x_streams` loads).
+pub fn launch_dsv41_k3_moe_down_epdl(
+  b: Dsv41K3PtxBundle,
+  stream: GpuStream,
+  d_inter_bf16: DeviceBuffer[BF16],
+  d_qw_dn: DeviceBuffer[I32],
+  d_sw_dn: DeviceBuffer[I32],
+  d_tids: DeviceBuffer[I32],
+  d_partials_f32: DeviceBuffer[F32],
+  n_dim: Int,
+  k_dim: Int,
+  shared_eid: Int,
+  num_slots: Int,
+  pdl: Bool = true,
+) -> Result[Unit, ForeignError] !io =
+  launch_cuda(
+    b.dn_epdl_kern,
+    stream,
+    cuda_launch((n_dim + 31) / 32, 128, gy = num_slots, pdl = pdl),
+    [
+      arg_buf(d_inter_bf16)?, arg_buf(d_qw_dn)?, arg_buf(d_sw_dn)?, arg_buf(d_tids)?,
+      arg_buf(d_partials_f32)?, arg_i32(n_dim), arg_i32(k_dim), arg_i32(shared_eid),
+    ],
+  )
+
+# ---- Offline CPU Unit Tests ----
+
+test "K3 micro-kernel PTX generators emit valid sm_90a and sm_100a cluster DSMEM, warp primitives, and PDL" {
+  let idx90 = ptx_dsv41_csa2_indexer_fused_src("sm_90a")
+  let idx100 = ptx_dsv41_csa2_indexer_fused_src("sm_100a")
+  let mcb90 = ptx_dsv41_csa2_mla_combine_bf16_src("sm_90a")
+  let mcb100 = ptx_dsv41_csa2_mla_combine_bf16_src("sm_100a")
+  let mc100 = ptx_dsv41_csa2_mla_combine_src("sm_100a")
+  let mhc_pre = ptx_dsv41_mhc_pre_src("sm_100a")
+  let mhc_on = ptx_dsv41_mhc_post_pre_src("sm_90a", true)
+  let mhc_l1 = ptx_dsv41_mhc_post_pre_src("sm_100a", false)
+  let comb_on = ptx_dsv41_moe_down_combine_mhc_post_pre_src("sm_100a", true)
+  let comb_l1 = ptx_dsv41_moe_down_combine_mhc_post_pre_src("sm_90a", false)
+
+  assert str.contains(idx90, ".target sm_90a")
+  assert str.contains(idx100, ".target sm_100a")
+  assert str.contains(idx100, "mapa.shared::cluster.u32")
+  assert str.contains(idx100, "barrier.cluster.arrive.aligned;")
+  assert str.contains(idx100, "barrier.cluster.wait.aligned;")
+  assert str.contains(idx100, "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32")
+  assert str.contains(idx100, "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32")
+  assert str.contains(idx100, "shfl.sync.bfly.b32")
+  assert str.contains(idx100, "cvt.rn.f16x2.e4m3x2")
+  assert str.contains(idx100, "griddepcontrol.wait;")
+  assert str.contains(idx100, "griddepcontrol.launch_dependents;")
+
+  assert str.contains(mcb90, ".target sm_90a")
+  assert str.contains(mcb100, "ld.global.nc.v4.b32")
+  assert str.contains(mcb100, "st.global.v4.b32")
+  assert str.contains(mc100, "st.global.v4.b32")
+  assert str.contains(mhc_pre, "ptx_dsv41_mhc_pre")
+  assert str.contains(mhc_on, "L_sk_loop:")
+  assert not str.contains(mhc_l1, "L_sk_loop:")
+  assert str.contains(comb_on, "ld.global.v4.f32")
+  assert str.contains(comb_on, "L_sk_loop:")
+  assert not str.contains(comb_l1, "L_sk_loop:")
+}
