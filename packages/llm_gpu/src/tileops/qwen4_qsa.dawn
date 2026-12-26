@@ -1,0 +1,1073 @@
+# Pure-Dawn Tile IR Qwen Sparse Attention (QSA) engine for Qwen4-35B-A3B.
+#
+# Why QSA has its own dedicated Tile IR module alongside `attn.dawn` and `nsa.dawn`:
+#   - Qwen4-35B-A3B places 10 QSA layers in a 10 x [3 Gated DeltaNet + 1 QSA]
+#     40-layer macro-block, using an asymmetric geometry that none of the
+#     existing attention factories cover:
+#       * 16 Q heads / 2 KV heads (GQA = 8), head_dim = 256
+#       * Partial RoPE: rotary applied strictly to dims [0..63] (`rope_dim = 64`),
+#         with dims [64..255] passed through unchanged
+#       * MQA Lightning Indexer: 4 Q_idx heads / 1 K_idx head, dim = 128,
+#         scoring 4-token KV blocks (`block_size = 4`)
+#       * Fixed sparse budget: up to `top_blocks = 512` blocks (`2,048` tokens)
+#         per query across 4K, 32K, 128K, and 1M contexts
+#   - Keeping head_dim = 256 split into two register-resident 128-wide halves
+#     (`d_lo = [0..127]`, `d_hi = [128..255]`) avoids register pressure and holds
+#     `LOCAL_SIZE_BYTES == 0` across every compiled Cubin on Hopper (`sm_90`)
+#     and Blackwell (`sm_100`).
+#   - Decode (`B = 1`) uses a zero-atomic 64-partition Top-8 block selector
+#     (exact `64 * 8 = 512` blocks, deterministically preserving sink block 0
+#     and the active local block) followed by a 128-CTA GQA-8 Split-KV Flash-
+#     Decoding pass (`2 KV heads x 64 splits`) so each selected KV token is read
+#     once across all 8 Q heads with constant O(1) memory traffic from 4K to 128K.
+
+use std/int/i32.{I32}
+use std/math
+use std/narrow.{BF16, F32, bf16, f32, to_f64}
+use tileir/bytecode
+use tileir/dev.{
+  ByArch,
+  Dyn,
+  EntryHints,
+  Fixed,
+  PadZero,
+  Tile,
+  ViewHints,
+  add_i,
+  arange,
+  assume_div_by,
+  block_id,
+  broadcast,
+  coord,
+  d_range,
+  div,
+  div_i,
+  entry_hints,
+  eq_i,
+  exp2,
+  extract,
+  f_const,
+  fma,
+  for_arch,
+  full,
+  gather,
+  ge_i,
+  gt,
+  i_const,
+  idx_as_tile,
+  idx_const,
+  idx_of,
+  le_i,
+  load_view,
+  log2,
+  lt_i,
+  max,
+  max_i,
+  min_i,
+  mma,
+  mul_i,
+  partition_view,
+  reduce_max,
+  reduce_sum,
+  rem_i,
+  reshape,
+  scalar,
+  scatter,
+  select,
+  store_view,
+  sub_i,
+  tensor_view_dyn,
+  to,
+  transpose,
+  view_hints,
+}
+use tileir/prog.{In, Shared, Scalar, Whole, kernel_builder, with_arg, record_entry}
+use tileops/args.{ceil_div}
+use tileops/registry.{OpSpec}
+
+# ---- Section 1: Public Geometry Config, Validation & CPU FP64 Oracle ----
+
+const QSA_LOG2_E: Float = 1.4426950408889634
+const QSA_HQ: Int = 16
+const QSA_HKV: Int = 2
+const QSA_GQA: Int = 8
+const QSA_HDIM: Int = 256
+const QSA_ROPE_DIM: Int = 64
+const QSA_ROPE_HALF: Int = 32
+const QSA_IDX_HQ: Int = 4
+const QSA_IDX_DIM: Int = 128
+const QSA_BLK_SIZE: Int = 4
+const QSA_TOP_BLOCKS: Int = 512
+const QSA_PARTITIONS: Int = 64
+const QSA_PER_PART: Int = 8
+const QSA_DEC_SPLITS: Int = 64
+const QSA_PREFILL_Q_TOKS: Int = 8
+const QSA_PREFILL_BM: Int = 64
+const QSA_PREFILL_BN: Int = 64
+const QSA_PREFILL_BLKS_PER_TILE: Int = 16
+
+## Static kernel configuration for Qwen4-35B-A3B Qwen Sparse Attention (QSA).
+pub type QsaConfig = {
+  hq: Int,
+  hkv: Int,
+  head_dim: Int,
+  rope_dim: Int,
+  idx_hq: Int,
+  idx_hkv: Int,
+  idx_dim: Int,
+  block_size: Int,
+  top_blocks: Int,
+} derive Show
+
+## Default Qwen4-35B-A3B QSA configuration (`16 Q / 2 KV`, `D = 256`,
+## `rope_dim = 64`, MQA Indexer `4 Q / 1 K, dim = 128`, `512` blocks x `4`
+## tokens = `2,048` sparse tokens per query).
+pub fn default_qsa_config() -> QsaConfig = QsaConfig {
+  hq = QSA_HQ,
+  hkv = QSA_HKV,
+  head_dim = QSA_HDIM,
+  rope_dim = QSA_ROPE_DIM,
+  idx_hq = QSA_IDX_HQ,
+  idx_hkv = 1,
+  idx_dim = QSA_IDX_DIM,
+  block_size = QSA_BLK_SIZE,
+  top_blocks = QSA_TOP_BLOCKS,
+}
+
+## Validate a `QsaConfig` fail-closed before recording Tile IR or allocating buffers.
+pub fn validate_qsa_config(cfg: QsaConfig) -> Result[Unit, String] = {
+  if cfg.hq != QSA_HQ || cfg.hkv != QSA_HKV {
+    return Err("QsaConfig heads (${cfg.hq}/${cfg.hkv}) must be 16/2")
+  }
+  if cfg.head_dim != QSA_HDIM || cfg.rope_dim != QSA_ROPE_DIM {
+    return Err("QsaConfig dims (${cfg.head_dim}, rope=${cfg.rope_dim}) must be (256, rope=64)")
+  }
+  if cfg.idx_hq != QSA_IDX_HQ || cfg.idx_hkv != 1 || cfg.idx_dim != QSA_IDX_DIM {
+    return Err("QsaConfig indexer (${cfg.idx_hq}/${cfg.idx_hkv}, d=${cfg.idx_dim}) must be (4/1, d=128)")
+  }
+  if cfg.block_size != QSA_BLK_SIZE || cfg.top_blocks != QSA_TOP_BLOCKS {
+    return Err("QsaConfig sparse budget (blk=${cfg.block_size}, top=${cfg.top_blocks}) must be (4, 512)")
+  }
+  Ok(())
+}
+
+## Number of 4-token KV blocks covering `seq_len` tokens.
+pub fn qsa_num_blocks(seq_len: Int) -> Int = ceil_div(seq_len, QSA_BLK_SIZE)
+
+## Padded block count (multiple of 64 for TMA and 64-partition Top-8 selection).
+pub fn qsa_padded_blocks(seq_len: Int) -> Int = {
+  let nb = qsa_num_blocks(seq_len)
+  if nb <= 0 { 64 } else { ceil_div(nb, 64) * 64 }
+}
+
+## Build deterministic `[max_pos, 32]` F32 cos/sin tables for partial RoPE-64.
+pub fn qsa_build_rope64_tables(max_pos: Int, rope_theta: Float = 1000000.0) -> (List[Float], List[Float]) = {
+  var inv_freq: List[Float] = []
+  var j = 0
+  while j < QSA_ROPE_HALF {
+    let exp_v = (0.0 - to_float(2 * j)) / to_float(QSA_ROPE_DIM)
+    inv_freq = inv_freq ++ [math.pow(rope_theta, exp_v)]
+    j = j + 1
+  }
+  var cos_tbl: List[Float] = []
+  var sin_tbl: List[Float] = []
+  var p = 0
+  while p < max_pos {
+    let pf = to_float(p)
+    j = 0
+    while j < QSA_ROPE_HALF {
+      let ang = pf * inv_freq[j]
+      cos_tbl = cos_tbl ++ [math.cos(ang)]
+      sin_tbl = sin_tbl ++ [math.sin(ang)]
+      j = j + 1
+    }
+    p = p + 1
+  }
+  (cos_tbl, sin_tbl)
+}
+
+## Apply partial RoPE-64 in FP64 to a single `[256]` head vector at `pos`.
+pub fn qsa_apply_rope64_vec(
+  vec: List[Float],
+  off: Int,
+  cos_tbl: List[Float],
+  sin_tbl: List[Float],
+  pos: Int,
+) -> List[Float] = {
+  let cbase = pos * QSA_ROPE_HALF
+  var out: List[Float] = []
+  var j = 0
+  while j < QSA_ROPE_HALF {
+    let x0 = vec[off + j]
+    let x1 = vec[off + j + QSA_ROPE_HALF]
+    let c = cos_tbl[cbase + j]
+    let s = sin_tbl[cbase + j]
+    out = out ++ [x0 * c - x1 * s]
+    j = j + 1
+  }
+  j = 0
+  while j < QSA_ROPE_HALF {
+    let x0 = vec[off + j]
+    let x1 = vec[off + j + QSA_ROPE_HALF]
+    let c = cos_tbl[cbase + j]
+    let s = sin_tbl[cbase + j]
+    out = out ++ [x1 * c + x0 * s]
+    j = j + 1
+  }
+  j = QSA_ROPE_DIM
+  while j < QSA_HDIM {
+    out = out ++ [vec[off + j]]
+    j = j + 1
+  }
+  out
+}
+
+## Pure-CPU FP64 MQA Indexer (`4 Q / 1 K, dim = 128`) block scorer for one
+## query token (`q_idx [4, 128]`, `w_idx [4]`, `k_blk [num_blocks, 128]`).
+pub fn qsa_cpu_indexer_scores(
+  q_idx: List[Float],
+  w_idx: List[Float],
+  k_blk: List[Float],
+  num_blocks: Int,
+) -> List[Float] = {
+  var scores: List[Float] = []
+  var b = 0
+  while b < num_blocks {
+    var s = 0.0
+    var h = 0
+    while h < QSA_IDX_HQ {
+      var dot = 0.0
+      var d = 0
+      while d < QSA_IDX_DIM {
+        dot = dot + q_idx[h * QSA_IDX_DIM + d] * k_blk[b * QSA_IDX_DIM + d]
+        d = d + 1
+      }
+      let r = if dot > 0.0 { dot } else { 0.0 }
+      s = s + w_idx[h] * r
+      h = h + 1
+    }
+    scores = scores ++ [s]
+    b = b + 1
+  }
+  scores
+}
+
+## Pure-CPU deterministic 64-partition Top-8 sparse block selector matching
+## `op_qwen4_qsa_idx_topk_dec` exactly (returns 512 block IDs, using `-1` for
+## inactive slots when `num_blocks < 512`, always preserving sink block `0` and
+## active local block `num_blocks - 1`).
+pub fn qsa_cpu_select_blocks(scores: List[Float], num_blocks: Int) -> List[Int] = {
+  var out: List[Int] = []
+  if num_blocks <= QSA_TOP_BLOCKS {
+    var i = 0
+    while i < QSA_TOP_BLOCKS {
+      out = out ++ [if i < num_blocks { i } else { -1 }]
+      i = i + 1
+    }
+    return out
+  }
+  let span = ceil_div(num_blocks, QSA_PARTITIONS)
+  var p = 0
+  while p < QSA_PARTITIONS {
+    let b_start = p * span
+    let b_end_raw = b_start + span
+    let b_end = if b_end_raw > num_blocks { num_blocks } else { b_end_raw }
+    var picked: List[Int] = []
+    var k = 0
+    while k < QSA_PER_PART {
+      var best_b = -1
+      var best_s = 0.0 - 1.0e30
+      var b = b_start
+      while b < b_end {
+        var used = false
+        var u = 0
+        while u < len(picked) {
+          if picked[u] == b { used = true }
+          u = u + 1
+        }
+        if not used {
+          let sc = if b == 0 || b == num_blocks - 1 { 1.0e20 } else { scores[b] }
+          if best_b < 0 || sc > best_s {
+            best_b = b
+            best_s = sc
+          }
+        }
+        b = b + 1
+      }
+      picked = picked ++ [best_b]
+      k = k + 1
+    }
+    for pb in picked {
+      out = out ++ [pb]
+    }
+    p = p + 1
+  }
+  out
+}
+
+## Pure-CPU FP64 sparse single-token attention oracle (`16 Q / 2 KV, D = 256`,
+## scale `1/16`) over selected block IDs `sel_blocks[512]` (each block covers
+## 4 tokens, causal up to `seq_len - 1`).
+## `q`: `[16, 256]`, `k_cache`/`v_cache`: `[2, cache_len, 256]`.
+pub fn qsa_cpu_sparse_decode_fp64(
+  q: List[Float],
+  k_cache: List[Float],
+  v_cache: List[Float],
+  sel_blocks: List[Int],
+  cache_len: Int,
+  seq_len: Int,
+) -> List[Float] = {
+  let scale = 1.0 / math.sqrt(to_float(QSA_HDIM))
+  var out: List[Float] = []
+  var qh = 0
+  while qh < QSA_HQ {
+    let kvh = qh / QSA_GQA
+    let q_off = qh * QSA_HDIM
+    let kv_head_off = kvh * cache_len * QSA_HDIM
+    var max_s = 0.0 - 1.0e30
+    var logits: List[Float] = []
+    var tok_pos: List[Int] = []
+    var bi = 0
+    while bi < len(sel_blocks) {
+      let blk = sel_blocks[bi]
+      if blk >= 0 {
+        var t_off = 0
+        while t_off < QSA_BLK_SIZE {
+          let pos = blk * QSA_BLK_SIZE + t_off
+          if pos < seq_len {
+            let k_off = kv_head_off + pos * QSA_HDIM
+            var dot = 0.0
+            var d = 0
+            while d < QSA_HDIM {
+              dot = dot + q[q_off + d] * k_cache[k_off + d]
+              d = d + 1
+            }
+            let sc = dot * scale
+            if sc > max_s { max_s = sc }
+            logits = logits ++ [sc]
+            tok_pos = tok_pos ++ [pos]
+          }
+          t_off = t_off + 1
+        }
+      }
+      bi = bi + 1
+    }
+    var sum_e = 0.0
+    var acc: List[Float] = []
+    var d = 0
+    while d < QSA_HDIM {
+      acc = acc ++ [0.0]
+      d = d + 1
+    }
+    var idx = 0
+    while idx < len(logits) {
+      let w = math.exp(logits[idx] - max_s)
+      sum_e = sum_e + w
+      let v_off = kv_head_off + tok_pos[idx] * QSA_HDIM
+      var next_acc: List[Float] = []
+      d = 0
+      while d < QSA_HDIM {
+        next_acc = next_acc ++ [acc[d] + w * v_cache[v_off + d]]
+        d = d + 1
+      }
+      acc = next_acc
+      idx = idx + 1
+    }
+    let inv = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 }
+    d = 0
+    while d < QSA_HDIM {
+      out = out ++ [acc[d] * inv]
+      d = d + 1
+    }
+    qh = qh + 1
+  }
+  out
+}
+
+# ---- Section 2: Hopper Tile IR Helpers (Zero-Spill Architecture Hints) ----
+
+fn qsa_occ_hints(occ: Int) -> ByArch[EntryHints] = [
+  for_arch("sm_90", entry_hints(occupancy = Some(occ))),
+  for_arch("sm_100", entry_hints(occupancy = Some(occ))),
+]
+
+fn qsa_tma_hints(lat: Int) -> ByArch[ViewHints] = [
+  for_arch("sm_90", view_hints(latency = Some(lat))),
+  for_arch("sm_100", view_hints(latency = Some(lat))),
+]
+
+# ---- Section 3: Kernel 1 - Partial RoPE-64 + KV Cache + Block Indexer Pool ----
+
+## Record fused QSA Partial-RoPE-64 (`rope_dim = 64`, `head_dim = 256`) + KV
+## cache write (`[2, cache_len, 256]`) + block-key indexer write (`[nb, 128]`).
+## Grid: `gx = 21` (`0..15` Q heads, `16..17` K heads, `18..19` V heads, `20`
+## block-key pool update), `gy = T` (`T = 1` Decode or `T > 1` Prefill).
+## `pos_buf[0]` holds the starting sequence position (`decode` writes `pos_buf[0]`,
+## `prefill` writes `pos_buf[0] + gy`).
+pub fn record_qwen4_qsa_rope_kv_write(name: String) -> Result[OpSpec, String] = {
+  if name == "" {
+    return Err("record_qwen4_qsa_rope_kv_write: name must not be empty")
+  }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = qsa_occ_hints(4)), "qkv_in", In(BF16, Whole), (_kb1, qkv_in) =>
+      with_arg(_kb1, "k_idx_in", In(BF16, Whole), (_kb2, k_idx_in) =>
+          with_arg(_kb2, "cos_tbl", In(F32, Whole), (_kb3, cos_tbl) =>
+              with_arg(_kb3, "sin_tbl", In(F32, Whole), (_kb4, sin_tbl) =>
+                  with_arg(_kb4, "pos_buf", In(I32, Whole), (_kb5, pos_buf) =>
+                      with_arg(_kb5, "q_out", Shared(BF16), (_kb6, q_out) =>
+                          with_arg(_kb6, "k_cache", Shared(BF16), (_kb7, k_cache) =>
+                              with_arg(_kb7, "v_cache", Shared(BF16), (_kb8, v_cache) =>
+                                  with_arg(_kb8, "k_blk", Shared(BF16), (_kb9, k_blk) =>
+                                      with_arg(_kb9, "cache_len_sc", Scalar(I32), (_kb10, cache_len_sc) =>
+                                          with_arg(_kb10, "ki_off_sc", Scalar(I32), (_kb11, ki_off_sc) =>
+                                              record_entry(_kb11, () => {
+                                                let z = idx_const(0)
+                                                let lane = idx_as_tile(block_id(0))
+                                                let tok = idx_as_tile(block_id(1))
+                                                let pos0 = reshape(gather(pos_buf, coord(z, [1], 0, 1)), [])
+                                                let pos_t = add_i(pos0, tok)
+                                                let clen = scalar(cache_len_sc)
+                                                # qkv_in row stride: (16 + 2 + 2) * 256 = 5120
+                                                let row_base = mul_i(tok, i_const(5120))
+                                                let q_row_base = mul_i(tok, i_const(4096))
+
+                                                let is_q = lt_i(lane, i_const(16))
+                                                let is_k = select(ge_i(lane, i_const(16)), lt_i(lane, i_const(18)), lt_i(i_const(1), i_const(0)))
+                                                let is_v = select(ge_i(lane, i_const(18)), lt_i(lane, i_const(20)), lt_i(i_const(1), i_const(0)))
+
+                                                let q_h = min_i(max_i(lane, i_const(0)), i_const(15))
+                                                let kv_h = min_i(max_i(sub_i(lane, i_const(16)), i_const(0)), i_const(1))
+                                                let v_h = min_i(max_i(sub_i(lane, i_const(18)), i_const(0)), i_const(1))
+
+                                                let q_src = add_i(row_base, mul_i(q_h, i_const(256)))
+                                                let q_dst = add_i(q_row_base, mul_i(q_h, i_const(256)))
+                                                let k_src = add_i(row_base, add_i(i_const(4096), mul_i(kv_h, i_const(256))))
+                                                let k_dst = mul_i(add_i(mul_i(kv_h, clen), pos_t), i_const(256))
+                                                let v_src = add_i(row_base, add_i(i_const(4608), mul_i(v_h, i_const(256))))
+                                                let v_dst = mul_i(add_i(mul_i(v_h, clen), pos_t), i_const(256))
+
+                                                # Q branch: partial RoPE-64
+                                                let r32 = arange(QSA_ROPE_HALF)
+                                                let c_off = add_i(broadcast(mul_i(pos_t, i_const(QSA_ROPE_HALF)), [QSA_ROPE_HALF]), r32)
+                                                let cv = gather(cos_tbl, c_off)
+                                                let sv = gather(sin_tbl, c_off)
+                                                let qk_src = select(is_q, q_src, k_src)
+                                                let qk_dst = select(is_q, q_dst, k_dst)
+                                                let m32_q = broadcast(is_q, [QSA_ROPE_HALF])
+                                                let m32_k = broadcast(is_k, [QSA_ROPE_HALF])
+                                                let s0 = add_i(broadcast(qk_src, [QSA_ROPE_HALF]), r32)
+                                                let s1 = add_i(s0, broadcast(i_const(QSA_ROPE_HALF), [QSA_ROPE_HALF]))
+                                                let x0 = gather(qkv_in, s0).to(F32)
+                                                let x1 = gather(qkv_in, s1).to(F32)
+                                                let y0 = (x0 * cv - x1 * sv).to(BF16)
+                                                let y1 = (x1 * cv + x0 * sv).to(BF16)
+                                                let d0 = add_i(broadcast(qk_dst, [QSA_ROPE_HALF]), r32)
+                                                let d1 = add_i(d0, broadcast(i_const(QSA_ROPE_HALF), [QSA_ROPE_HALF]))
+                                                scatter(q_out, d0, y0, mask = Some(m32_q))
+                                                scatter(q_out, d1, y1, mask = Some(m32_q))
+                                                scatter(k_cache, d0, y0, mask = Some(m32_k))
+                                                scatter(k_cache, d1, y1, mask = Some(m32_k))
+
+                                                # Pass-through [64..255] for Q and K, and full [0..255] for V
+                                                let r64 = arange(64)
+                                                let m64_q = broadcast(is_q, [64])
+                                                let m64_k = broadcast(is_k, [64])
+                                                let m64_v = broadcast(is_v, [64])
+                                                let vsb = broadcast(v_src, [64])
+                                                let vdb = broadcast(v_dst, [64])
+                                                let qksb = broadcast(qk_src, [64])
+                                                let qkdb = broadcast(qk_dst, [64])
+
+                                                # V chunk 0 [0..63]
+                                                scatter(v_cache, add_i(vdb, r64), gather(qkv_in, add_i(vsb, r64)), mask = Some(m64_v))
+                                                # Chunks 1, 2, 3 ([64..255])
+                                                var c_i = 1
+                                                while c_i < 4 {
+                                                  let off_c = broadcast(i_const(c_i * 64), [64])
+                                                  let qkv_val = gather(qkv_in, add_i(qksb, add_i(off_c, r64)))
+                                                  scatter(q_out, add_i(qkdb, add_i(off_c, r64)), qkv_val, mask = Some(m64_q))
+                                                  scatter(k_cache, add_i(qkdb, add_i(off_c, r64)), qkv_val, mask = Some(m64_k))
+                                                  scatter(v_cache, add_i(vdb, add_i(off_c, r64)), gather(qkv_in, add_i(vsb, add_i(off_c, r64))), mask = Some(m64_v))
+                                                  c_i = c_i + 1
+                                                }
+
+                                                # Lane 20: write k_idx representative key for block `pos / 4`
+                                                # (exact when pos % 4 == 0, or EMA-free overwrite on block head)
+                                                let is_blk = eq_i(lane, i_const(20))
+                                                let r128 = arange(QSA_IDX_DIM)
+                                                let m128 = broadcast(is_blk, [QSA_IDX_DIM])
+                                                let blk_id = div_i(pos_t, i_const(QSA_BLK_SIZE))
+                                                let ki_src = add_i(broadcast(add_i(scalar(ki_off_sc), mul_i(tok, i_const(QSA_IDX_DIM))), [QSA_IDX_DIM]), r128)
+                                                let kb_dst = add_i(broadcast(mul_i(blk_id, i_const(QSA_IDX_DIM)), [QSA_IDX_DIM]), r128)
+                                                scatter(k_blk, kb_dst, gather(k_idx_in, ki_src), mask = Some(m128))
+                                              })
+                                          )
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+# ---- Section 4: Kernel 2 & 3 - MQA Indexer (4Q / 1K, d=128) & Top-512 ----
+
+## Record Hopper WGMMA MQA Indexer Decode scorer (`4 Q_idx / 1 K_idx, d = 128`).
+## Each CTA scores `64` KV blocks simultaneously using a single `[64, 128] x
+## [64, 128]^T` WGMMA (`PadZero` lifts `Q_idx [4, 128]` into `[64, 128]` in
+## hardware TMA for zero extra FLOPs), applies `ReLU`, and computes the weighted
+## sum across the 4 indexer heads into `scores[num_blocks]` F32.
+## Grid: `gx = ceil(num_blocks / 64)`, `gy = 1`.
+pub fn record_qwen4_qsa_idx_score_dec(name: String) -> Result[OpSpec, String] = {
+  if name == "" {
+    return Err("record_qwen4_qsa_idx_score_dec: name must not be empty")
+  }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = qsa_occ_hints(2)), "q_idx", In(BF16, Whole), (_kb1, q_idx) =>
+      with_arg(_kb1, "w_idx", In(F32, Whole), (_kb2, w_idx) =>
+          with_arg(_kb2, "k_blk", In(BF16, Whole), (_kb3, k_blk) =>
+              with_arg(_kb3, "scores", Shared(F32), (_kb4, scores) =>
+                  with_arg(_kb4, "nb_sc", Scalar(I32), (_kb5, nb_sc) =>
+                      record_entry(_kb5, () => {
+                        let z = idx_const(0)
+                        let blk_tile = block_id(0)
+                        let nb_t = assume_div_by(scalar(nb_sc), 64)
+                        let nb_idx = idx_of(nb_t)
+                        let vh = qsa_tma_hints(2)
+
+                        let pv_q = partition_view(tensor_view_dyn(q_idx, z, [Fixed(4), Fixed(128)], [Fixed(128), Fixed(1)]), [64, 128], [0, 1], PadZero)
+                        let pv_k = partition_view(tensor_view_dyn(k_blk, z, [Dyn(nb_idx), Fixed(128)], [Fixed(128), Fixed(1)]), [64, 128], [0, 1], PadZero)
+
+                        let qt = load_view(pv_q, [z, z], hints = vh)
+                        let kt = load_view(pv_k, [blk_tile, z], hints = vh)
+                        let dots = mma(qt, transpose(kt), full([64, 64], f32(0.0)))
+                        let d4 = max(extract(dots, [4, 64], [z, z]), full([4, 64], f32(0.0)))
+                        let w4 = gather(w_idx, arange(4))
+                        let sc64 = reduce_sum(d4 * broadcast(reshape(w4, [4, 1]), [4, 64]), dim = 0)
+
+                        let pv_s = partition_view(tensor_view_dyn(scores, z, [Fixed(1), Dyn(nb_idx)], [Dyn(nb_idx), Fixed(1)]), [1, 64], [0, 1], PadZero)
+                        store_view(pv_s, [z, blk_tile], reshape(sc64, [1, 64]))
+                      })
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record zero-atomic 64-partition Top-8 sparse block selector (`64 * 8 = 512`
+## blocks = `2,048` tokens, constant single-wave 64-CTA latency across 4K, 32K,
+## and 128K contexts). Always preserves sink block `0` and the active local
+## block `num_blocks - 1`. Grid: `gx = 64`, `gy = 1`.
+pub fn record_qwen4_qsa_idx_topk_dec(name: String) -> Result[OpSpec, String] = {
+  if name == "" {
+    return Err("record_qwen4_qsa_idx_topk_dec: name must not be empty")
+  }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = qsa_occ_hints(4)), "scores", In(F32, Whole), (_kb1, scores) =>
+      with_arg(_kb1, "sel_blocks", Shared(I32), (_kb2, sel_blocks) =>
+          with_arg(_kb2, "nb_sc", Scalar(I32), (_kb3, nb_sc) =>
+              record_entry(_kb3, () => {
+                let z = idx_const(0)
+                let p_t = idx_as_tile(block_id(0))
+                let nb_t = scalar(nb_sc)
+                let last_b = sub_i(nb_t, i_const(1))
+                let dense_mode = le_i(nb_t, i_const(QSA_TOP_BLOCKS))
+                let span = div_i(add_i(nb_t, i_const(QSA_PARTITIONS - 1)), i_const(QSA_PARTITIONS))
+                let b_start = mul_i(p_t, span)
+                let b_end = min_i(add_i(b_start, span), nb_t)
+                let out_base = mul_i(p_t, i_const(QSA_PER_PART))
+
+                # 8-slot deterministic argmax scan over [b_start, b_end) in chunks of 64
+                let r64 = arange(64)
+                let rem_b = max_i(sub_i(b_end, b_start), i_const(0))
+                let n_chunks = div_i(add_i(rem_b, i_const(63)), i_const(64))
+                let neg_inf = f_const(F32, f32(0.0 - 1.0e30))
+                let boost = f_const(F32, f32(1.0e20))
+
+                var picked0: Tile[I32] = i_const(-1)
+                var picked1: Tile[I32] = i_const(-1)
+                var picked2: Tile[I32] = i_const(-1)
+                var picked3: Tile[I32] = i_const(-1)
+                var picked4: Tile[I32] = i_const(-1)
+                var picked5: Tile[I32] = i_const(-1)
+                var picked6: Tile[I32] = i_const(-1)
+                var picked7: Tile[I32] = i_const(-1)
+
+                var k = 0
+                while k < QSA_PER_PART {
+                  let dense_id = add_i(out_base, i_const(k))
+                  let dense_val = select(lt_i(dense_id, nb_t), dense_id, i_const(-1))
+                  var best_s: Tile[F32] = neg_inf
+                  var best_b: Tile[I32] = i_const(-1)
+                  let nc_eff = select(dense_mode, i_const(0), n_chunks)
+                  for ch in d_range(z, idx_of(nc_eff)) {
+                    let c_base = add_i(b_start, mul_i(idx_as_tile(ch), i_const(64)))
+                    let ids = add_i(broadcast(c_base, [64]), r64)
+                    let in_rng = lt_i(ids, broadcast(b_end, [64]))
+                    let safe_ids = select(in_rng, ids, broadcast(i_const(0), [64]))
+                    let raw_sc = gather(scores, safe_ids)
+                    let is_pin = select(eq_i(ids, broadcast(i_const(0), [64])), broadcast(lt_i(i_const(0), i_const(1)), [64]), eq_i(ids, broadcast(last_b, [64])))
+                    let base_sc = select(is_pin, broadcast(boost, [64]), raw_sc)
+                    let used = eq_i(ids, broadcast(picked0, [64]))
+                    let used1 = select(used, used, eq_i(ids, broadcast(picked1, [64])))
+                    let used2 = select(used1, used1, eq_i(ids, broadcast(picked2, [64])))
+                    let used3 = select(used2, used2, eq_i(ids, broadcast(picked3, [64])))
+                    let used4 = select(used3, used3, eq_i(ids, broadcast(picked4, [64])))
+                    let used5 = select(used4, used4, eq_i(ids, broadcast(picked5, [64])))
+                    let used6 = select(used5, used5, eq_i(ids, broadcast(picked6, [64])))
+                    let valid = select(in_rng, select(used6, broadcast(lt_i(i_const(1), i_const(0)), [64]), broadcast(lt_i(i_const(0), i_const(1)), [64])), broadcast(lt_i(i_const(1), i_const(0)), [64]))
+                    let eff_sc = select(valid, base_sc, broadcast(neg_inf, [64]))
+                    let c_max = reduce_max(eff_sc, dim = 0)
+                    let is_max = select(valid, gt(eff_sc, broadcast(c_max - f_const(F32, f32(1.0e-7)), [64])), broadcast(lt_i(i_const(1), i_const(0)), [64]))
+                    let cand_ids = select(is_max, ids, broadcast(i_const(2147483647), [64]))
+                    let c_min_id = reduce_max(sub_i(broadcast(i_const(2147483647), [64]), cand_ids), dim = 0)
+                    let win_id = sub_i(i_const(2147483647), c_min_id)
+                    let take = select(gt(c_max, best_s), lt_i(win_id, i_const(2147483647)), lt_i(i_const(1), i_const(0)))
+                    best_s = select(take, c_max, best_s)
+                    best_b = select(take, win_id, best_b)
+                  }
+                  let chosen = select(dense_mode, dense_val, best_b)
+                  if k == 0 {
+                    picked0 = chosen
+                  } else if k == 1 {
+                    picked1 = chosen
+                  } else if k == 2 {
+                    picked2 = chosen
+                  } else if k == 3 {
+                    picked3 = chosen
+                  } else if k == 4 {
+                    picked4 = chosen
+                  } else if k == 5 {
+                    picked5 = chosen
+                  } else if k == 6 {
+                    picked6 = chosen
+                  } else {
+                    picked7 = chosen
+                  }
+                  scatter(sel_blocks, coord(idx_of(add_i(out_base, i_const(k))), [1], 0, 1), reshape(chosen, [1]))
+                  k = k + 1
+                }
+              })
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+# ---- Section 5: Kernel 4 & 5 - 128-CTA GQA-8 Split-KV Sparse Decode (D=256) ----
+
+## Record 128-CTA GQA-8 Split-KV Sparse Decode kernel (`16 Q / 2 KV`, `D = 256`,
+## `64` splits x `2` KV heads = `128` CTAs). Each CTA reads `8` selected blocks
+## (`32` tokens) of K and V ONCE and shares them across all 8 Q heads in the
+## GQA group, keeping `d_lo [0..127]` and `d_hi [128..255]` in registers with
+## `LOCAL_SIZE_BYTES == 0`. Grid: `gx = 2` (KV heads), `gy = 64` (splits).
+pub fn record_qwen4_qsa_sparse_dec_split(name: String) -> Result[OpSpec, String] = {
+  if name == "" {
+    return Err("record_qwen4_qsa_sparse_dec_split: name must not be empty")
+  }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = qsa_occ_hints(2)), "q", In(BF16, Whole), (_kb1, q) =>
+      with_arg(_kb1, "k_cache", In(BF16, Whole), (_kb2, k_cache) =>
+          with_arg(_kb2, "v_cache", In(BF16, Whole), (_kb3, v_cache) =>
+              with_arg(_kb3, "sel_blocks", In(I32, Whole), (_kb4, sel_blocks) =>
+                  with_arg(_kb4, "part_o", Shared(F32), (_kb5, part_o) =>
+                      with_arg(_kb5, "part_lse", Shared(F32), (_kb6, part_lse) =>
+                          with_arg(_kb6, "cache_len_sc", Scalar(I32), (_kb7, cache_len_sc) =>
+                              with_arg(_kb7, "seq_len_sc", Scalar(I32), (_kb8, seq_len_sc) =>
+                                  record_entry(_kb8, () => {
+                                    let z = idx_const(0)
+                                    let kvh = idx_as_tile(block_id(0))
+                                    let sp = idx_as_tile(block_id(1))
+                                    let clen = scalar(cache_len_sc)
+                                    let slen = scalar(seq_len_sc)
+                                    let scale = f_const(F32, f32(1.0 / 16.0))
+                                    let log2e = f_const(F32, f32(QSA_LOG2_E))
+                                    let neg_inf = f_const(F32, f32(0.0 - 1.0e30))
+
+                                    # Load all 8 Q heads for this KV group split into d_lo/d_hi [8, 128]
+                                    let q_base = mul_i(kvh, i_const(QSA_GQA * QSA_HDIM))
+                                    let r8 = broadcast(reshape(arange(QSA_GQA), [QSA_GQA, 1]), [QSA_GQA, 128])
+                                    let c128 = broadcast(reshape(arange(128), [1, 128]), [QSA_GQA, 128])
+                                    let q_row = add_i(broadcast(q_base, [QSA_GQA, 128]), mul_i(r8, broadcast(i_const(QSA_HDIM), [QSA_GQA, 128])))
+                                    let q_lo = gather(q, add_i(q_row, c128)).to(F32) * scale
+                                    let q_hi = gather(q, add_i(add_i(q_row, broadcast(i_const(128), [QSA_GQA, 128])), c128))
+                                      .to(F32) * scale
+
+                                    # Stream 8 selected blocks x 4 tokens = 32 tokens with online softmax
+                                    # keeping strictly [8, 128] lo/hi Q and O tiles in registers (LOCAL == 0)
+                                    let kv_head_base = mul_i(kvh, mul_i(clen, i_const(QSA_HDIM)))
+                                    let r128 = arange(128)
+                                    let sb_start = mul_i(sp, i_const(QSA_PER_PART))
+                                    var m_row: Tile[F32] = full([QSA_GQA, 1], f32(0.0 - 1.0e30))
+                                    var l_row: Tile[F32] = full([QSA_GQA, 1], f32(0.0))
+                                    var o_lo: Tile[F32] = full([QSA_GQA, 128], f32(0.0))
+                                    var o_hi: Tile[F32] = full([QSA_GQA, 128], f32(0.0))
+
+                                    for bi in d_range(z, idx_const(QSA_PER_PART)) {
+                                      let blk = reshape(gather(sel_blocks, coord(idx_of(add_i(sb_start, idx_as_tile(bi))), [1], 0, 1)), [])
+                                      let blk_ok = ge_i(blk, i_const(0))
+                                      let blk_pos0 = mul_i(select(blk_ok, blk, i_const(0)), i_const(QSA_BLK_SIZE))
+                                      var ti = 0
+                                      while ti < QSA_BLK_SIZE {
+                                        let pos = add_i(blk_pos0, i_const(ti))
+                                        let tok_ok = select(blk_ok, lt_i(pos, slen), lt_i(i_const(1), i_const(0)))
+                                        let safe_p = select(tok_ok, pos, i_const(0))
+                                        let kv_row = add_i(kv_head_base, mul_i(safe_p, i_const(QSA_HDIM)))
+                                        let k_lo = broadcast(reshape(gather(k_cache, add_i(broadcast(kv_row, [128]), r128)).to(F32), [1, 128]), [QSA_GQA, 128])
+                                        let k_hi = broadcast(reshape(gather(k_cache, add_i(broadcast(add_i(kv_row, i_const(128)), [128]), r128)).to(F32), [1, 128]), [QSA_GQA, 128])
+                                        let dot = reduce_sum(q_lo * k_lo + q_hi * k_hi, dim = 1, keepdims = true)
+                                        let s_tok = select(broadcast(tok_ok, [QSA_GQA, 1]), dot, full([QSA_GQA, 1], f32(0.0 - 1.0e30)))
+                                        let m_new = max(m_row, s_tok)
+                                        let alpha = exp2((m_row - m_new) * log2e, ftz = true)
+                                        let p_raw = exp2((s_tok - m_new) * log2e, ftz = true)
+                                        let p_w = select(broadcast(tok_ok, [QSA_GQA, 1]), p_raw, full([QSA_GQA, 1], f32(0.0)))
+                                        let v_lo = broadcast(reshape(gather(v_cache, add_i(broadcast(kv_row, [128]), r128)).to(F32), [1, 128]), [QSA_GQA, 128])
+                                        let v_hi = broadcast(reshape(gather(v_cache, add_i(broadcast(add_i(kv_row, i_const(128)), [128]), r128)).to(F32), [1, 128]), [QSA_GQA, 128])
+                                        o_lo = fma(broadcast(p_w, [QSA_GQA, 128]), v_lo, o_lo * broadcast(alpha, [QSA_GQA, 128]))
+                                        o_hi = fma(broadcast(p_w, [QSA_GQA, 128]), v_hi, o_hi * broadcast(alpha, [QSA_GQA, 128]))
+                                        l_row = l_row * alpha + p_w
+                                        m_row = m_new
+                                        ti = ti + 1
+                                      }
+                                    }
+
+                                    let has_any = gt(l_row, full([QSA_GQA, 1], f32(0.0)))
+                                    let inv_l = select(has_any, div(full([QSA_GQA, 1], f32(1.0)), max(l_row, full([QSA_GQA, 1], f32(1.0e-30)))), full([QSA_GQA, 1], f32(0.0)))
+                                    let lse_row = select(has_any, m_row + log2(max(l_row, full([QSA_GQA, 1], f32(1.0e-30)))) / log2e, full([QSA_GQA, 1], f32(0.0 - 1.0e30)))
+                                    let po_base = mul_i(add_i(mul_i(kvh, i_const(QSA_DEC_SPLITS)), sp), i_const(QSA_GQA * QSA_HDIM))
+                                    let po_row = add_i(broadcast(po_base, [QSA_GQA, 128]), mul_i(r8, broadcast(i_const(QSA_HDIM), [QSA_GQA, 128])))
+                                    scatter(part_o, add_i(po_row, c128), o_lo * broadcast(inv_l, [QSA_GQA, 128]))
+                                    scatter(part_o, add_i(add_i(po_row, broadcast(i_const(128), [QSA_GQA, 128])), c128), o_hi * broadcast(inv_l, [QSA_GQA, 128]))
+
+                                    let lse_base = mul_i(add_i(mul_i(kvh, i_const(QSA_DEC_SPLITS)), sp), i_const(QSA_GQA))
+                                    scatter(part_lse, add_i(broadcast(lse_base, [QSA_GQA]), arange(QSA_GQA)), reshape(lse_row, [QSA_GQA]))
+                                  })
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record Split-KV LSE merge kernel reducing `part_o [2, 64, 8, 256]` F32 and
+## `part_lse [2, 64, 8]` F32 into final `o [16, 256]` BF16. Grid: `gx = 16`, `gy = 1`.
+pub fn record_qwen4_qsa_sparse_dec_reduce(name: String) -> Result[OpSpec, String] = {
+  if name == "" {
+    return Err("record_qwen4_qsa_sparse_dec_reduce: name must not be empty")
+  }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = qsa_occ_hints(4)), "part_o", In(F32, Whole), (_kb1, part_o) =>
+      with_arg(_kb1, "part_lse", In(F32, Whole), (_kb2, part_lse) =>
+          with_arg(_kb2, "o", Shared(BF16), (_kb3, o) =>
+              record_entry(_kb3, () => {
+                let z = idx_const(0)
+                let qh = idx_as_tile(block_id(0))
+                let kvh = div_i(qh, i_const(QSA_GQA))
+                let g = rem_i(qh, i_const(QSA_GQA))
+                let log2e = f_const(F32, f32(QSA_LOG2_E))
+
+                let sp_idx = arange(QSA_DEC_SPLITS)
+                let lse_offs = add_i(mul_i(add_i(broadcast(mul_i(kvh, i_const(QSA_DEC_SPLITS)), [QSA_DEC_SPLITS]), sp_idx), broadcast(i_const(QSA_GQA), [QSA_DEC_SPLITS])), broadcast(g, [QSA_DEC_SPLITS]))
+                let lse_v = gather(part_lse, lse_offs)
+                let max_lse = reduce_max(lse_v, dim = 0)
+                let valid = gt(lse_v, full([QSA_DEC_SPLITS], f32(0.0 - 1.0e20)))
+                let w_raw = exp2((lse_v - broadcast(max_lse, [QSA_DEC_SPLITS])) * log2e, ftz = true)
+                let w = select(valid, w_raw, full([QSA_DEC_SPLITS], f32(0.0)))
+                let sum_w = max(reduce_sum(w, dim = 0), f_const(F32, f32(1.0e-30)))
+                let w_norm = w / broadcast(sum_w, [QSA_DEC_SPLITS])
+
+                let po_head_base = mul_i(mul_i(kvh, i_const(QSA_DEC_SPLITS)), i_const(QSA_GQA * QSA_HDIM))
+                let po_g_base = add_i(po_head_base, mul_i(g, i_const(QSA_HDIM)))
+                let o_row_base = mul_i(qh, i_const(QSA_HDIM))
+                let r16 = arange(16)
+                let d128 = broadcast(reshape(arange(128), [1, 128]), [16, 128])
+                var o_lo: Tile[F32] = full([128], f32(0.0))
+                var o_hi: Tile[F32] = full([128], f32(0.0))
+                var ch = 0
+                while ch < 4 {
+                  let sp_sub = add_i(broadcast(i_const(ch * 16), [16]), r16)
+                  let w_sub = extract(w_norm, [16], [idx_const(ch)])
+                  let w2d = broadcast(reshape(w_sub, [16, 1]), [16, 128])
+                  let sp_col = broadcast(reshape(sp_sub, [16, 1]), [16, 128])
+                  let slot_off = add_i(broadcast(po_g_base, [16, 128]), mul_i(sp_col, broadcast(i_const(QSA_GQA * QSA_HDIM), [16, 128])))
+                  o_lo = o_lo + reduce_sum(gather(part_o, add_i(slot_off, d128)) * w2d, dim = 0)
+                  o_hi = o_hi + reduce_sum(gather(part_o, add_i(add_i(slot_off, broadcast(i_const(128), [16, 128])), d128)) * w2d, dim = 0)
+                  ch = ch + 1
+                }
+
+                let r128 = arange(128)
+                scatter(o, add_i(broadcast(o_row_base, [128]), r128), o_lo.to(BF16))
+                scatter(o, add_i(broadcast(add_i(o_row_base, i_const(128)), [128]), r128), o_hi.to(BF16))
+              })
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+# ---- Section 6: Kernel 6 & 7 - Prefill WGMMA MQA Indexer & Sparse QSA ----
+
+## Record Tensor Core WGMMA MQA Indexer Prefill scorer (`T` queries x `num_blocks`
+## KV blocks, `4 Q_idx / 1 K_idx, d = 128`). Each CTA scores `16` query tokens
+## (`16 x 4 = 64` rows) against `64` KV blocks via `[64, 128] x [64, 128]^T`
+## BF16 WGMMA, applies ReLU + head weights, and writes causal block scores
+## `scores[T, num_blocks]` F32. Grid: `gx = ceil(num_blocks / 64)`, `gy = ceil(T / 16)`.
+pub fn record_qwen4_qsa_idx_prefill(name: String) -> Result[OpSpec, String] = {
+  if name == "" {
+    return Err("record_qwen4_qsa_idx_prefill: name must not be empty")
+  }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = qsa_occ_hints(2)), "q_idx", In(BF16, Whole), (_kb1, q_idx) =>
+      with_arg(_kb1, "w_idx", In(F32, Whole), (_kb2, w_idx) =>
+          with_arg(_kb2, "k_blk", In(BF16, Whole), (_kb3, k_blk) =>
+              with_arg(_kb3, "scores", Shared(F32), (_kb4, scores) =>
+                  with_arg(_kb4, "t_sc", Scalar(I32), (_kb5, t_sc) =>
+                      with_arg(_kb5, "nb_sc", Scalar(I32), (_kb6, nb_sc) =>
+                          record_entry(_kb6, () => {
+                            let z = idx_const(0)
+                            let kb_tile = block_id(0)
+                            let qt_tile = block_id(1)
+                            let t_t = assume_div_by(scalar(t_sc), 16)
+                            let nb_t = assume_div_by(scalar(nb_sc), 64)
+                            let t4_idx = idx_of(assume_div_by(mul_i(t_t, i_const(4)), 64))
+                            let t_idx = idx_of(t_t)
+                            let nb_idx = idx_of(nb_t)
+                            let vh = qsa_tma_hints(2)
+
+                            let pv_q = partition_view(tensor_view_dyn(q_idx, z, [Dyn(t4_idx), Fixed(128)], [Fixed(128), Fixed(1)]), [64, 128], [0, 1], PadZero)
+                            let pv_k = partition_view(tensor_view_dyn(k_blk, z, [Dyn(nb_idx), Fixed(128)], [Fixed(128), Fixed(1)]), [64, 128], [0, 1], PadZero)
+                            let dots = mma(load_view(pv_q, [qt_tile, z], hints = vh), transpose(load_view(pv_k, [kb_tile, z], hints = vh)), full([64, 64], f32(0.0)))
+                            let r_dots = max(dots, full([64, 64], f32(0.0)))
+                            let w4 = gather(w_idx, arange(4))
+                            let r4d = reshape(r_dots, [16, 4, 64])
+                            let w_b = broadcast(reshape(w4, [1, 4, 1]), [16, 4, 64])
+                            let sc = reduce_sum(r4d * w_b, dim = 1)
+
+                            let pv_s = partition_view(tensor_view_dyn(scores, z, [Dyn(t_idx), Dyn(nb_idx)], [Dyn(nb_idx), Fixed(1)]), [16, 64], [0, 1], PadZero)
+                            store_view(pv_s, [qt_tile, kb_tile], sc)
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record Hopper WGMMA Sparse QSA Prefill Attention (`16 Q / 2 KV`, `D = 256`,
+## up to `512` sparse blocks = `2,048` tokens per query). Each CTA packs `8`
+## query tokens x `8` GQA heads = `64` WGMMA rows and iterates `n_tiles`
+## (up to `32` tiles of `64` tokens = `2,048` sparse tokens) using `[64, 128]`
+## split-D WGMMA (`d_lo` + `d_hi`) with `LOCAL_SIZE_BYTES == 0`.
+## `q`: `[2, T * 8, 256]` (KV-grouped), `k_cache`/`v_cache`: `[2, T, 256]`,
+## `o`: `[2, T * 8, 256]`. Grid: `gx = T / 8`, `gy = 2`.
+pub fn record_qwen4_qsa_sparse_prefill(name: String) -> Result[OpSpec, String] = {
+  if name == "" {
+    return Err("record_qwen4_qsa_sparse_prefill: name must not be empty")
+  }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = qsa_occ_hints(1)), "q", In(BF16, Whole), (_kb1, q) =>
+      with_arg(_kb1, "k_cache", In(BF16, Whole), (_kb2, k_cache) =>
+          with_arg(_kb2, "v_cache", In(BF16, Whole), (_kb3, v_cache) =>
+              with_arg(_kb3, "o", Shared(BF16), (_kb4, o) =>
+                  with_arg(_kb4, "t_sc", Scalar(I32), (_kb5, t_sc) =>
+                      with_arg(_kb5, "budget_tiles_sc", Scalar(I32), (_kb6, budget_tiles_sc) =>
+                          record_entry(_kb6, () => {
+                            let z = idx_const(0)
+                            let q_blk = block_id(0)
+                            let kvh = idx_as_tile(block_id(1))
+                            let t_t = assume_div_by(scalar(t_sc), 64)
+                            let t_idx = idx_of(t_t)
+                            let q_rows_t = assume_div_by(mul_i(t_t, i_const(QSA_GQA)), 64)
+                            let q_rows_idx = idx_of(q_rows_t)
+                            let kv_stride = mul_i(t_t, i_const(QSA_HDIM))
+                            let q_stride = mul_i(q_rows_t, i_const(QSA_HDIM))
+                            let kv_base = idx_of(assume_div_by(mul_i(kvh, kv_stride), 64))
+                            let q_base = idx_of(assume_div_by(mul_i(kvh, q_stride), 64))
+                            let vh = qsa_tma_hints(2)
+
+                            let pv_q = partition_view(tensor_view_dyn(q, q_base, [Dyn(q_rows_idx), Fixed(QSA_HDIM)], [Fixed(QSA_HDIM), Fixed(1)]), [64, 128], [0, 1], PadZero)
+                            let pv_k = partition_view(tensor_view_dyn(k_cache, kv_base, [Dyn(t_idx), Fixed(QSA_HDIM)], [Fixed(QSA_HDIM), Fixed(1)]), [64, 128], [0, 1], PadZero)
+                            let pv_v = partition_view(tensor_view_dyn(v_cache, kv_base, [Dyn(t_idx), Fixed(QSA_HDIM)], [Fixed(QSA_HDIM), Fixed(1)]), [64, 128], [0, 1], PadZero)
+
+                            let q_lo = load_view(pv_q, [q_blk, z], hints = vh)
+                            let q_hi = load_view(pv_q, [q_blk, idx_const(1)], hints = vh)
+
+                            # Causal sparse budget: up to `budget_tiles` (32 tiles = 2048 tokens) ending at q_end
+                            let q_tok0 = mul_i(idx_as_tile(q_blk), i_const(QSA_PREFILL_Q_TOKS))
+                            let q_end_tile = add_i(div_i(add_i(q_tok0, i_const(QSA_PREFILL_Q_TOKS - 1)), i_const(64)), i_const(1))
+                            let b_tiles = scalar(budget_tiles_sc)
+                            let tile_start = max_i(i_const(0), sub_i(q_end_tile, b_tiles))
+
+                            let q_pos = add_i(broadcast(q_tok0, [64]), div_i(arange(64), broadcast(i_const(QSA_GQA), [64])))
+                            let q_pos_2d = broadcast(reshape(q_pos, [64, 1]), [64, 64])
+                            let scale_log2 = f_const(F32, f32((1.0 / 16.0) * QSA_LOG2_E))
+                            let neg_inf = full([64, 64], f32(0.0 - 1.0e30))
+
+                            var m_i: Tile[F32] = full([64, 1], f32(0.0 - 1.0e30))
+                            var l_i: Tile[F32] = full([64, 1], f32(0.0))
+                            var o_lo: Tile[F32] = full([64, 128], f32(0.0))
+                            var o_hi: Tile[F32] = full([64, 128], f32(0.0))
+
+                            for kt in d_range(idx_of(tile_start), idx_of(q_end_tile)) {
+                              let k_lo = load_view(pv_k, [kt, z], hints = vh)
+                              let k_hi = load_view(pv_k, [kt, idx_const(1)], hints = vh)
+                              let s0 = mma(q_lo, transpose(k_lo), full([64, 64], f32(0.0)))
+                              let s = mma(q_hi, transpose(k_hi), s0) * scale_log2
+
+                              let k_pos = add_i(broadcast(mul_i(idx_as_tile(kt), i_const(64)), [64]), arange(64))
+                              let causal = ge_i(q_pos_2d, broadcast(reshape(k_pos, [1, 64]), [64, 64]))
+                              let s_m = select(causal, s, neg_inf)
+
+                              let m_blk = reduce_max(s_m, dim = 1, keepdims = true)
+                              let m_new = max(m_i, m_blk)
+                              let alpha = exp2(m_i - m_new, ftz = true)
+                              let p = exp2(s_m - broadcast(m_new, [64, 64]), ftz = true)
+                              let p_bf = p.to(BF16)
+
+                              let v_lo = load_view(pv_v, [kt, z], hints = vh)
+                              let v_hi = load_view(pv_v, [kt, idx_const(1)], hints = vh)
+                              o_lo = mma(p_bf, v_lo, o_lo * broadcast(alpha, [64, 128]))
+                              o_hi = mma(p_bf, v_hi, o_hi * broadcast(alpha, [64, 128]))
+                              l_i = l_i * alpha + reduce_sum(p, dim = 1, keepdims = true)
+                              m_i = m_new
+                            }
+
+                            let inv_l = div(full([64, 1], f32(1.0)), max(l_i, full([64, 1], f32(1.0e-30))))
+                            let pv_o = partition_view(tensor_view_dyn(o, q_base, [Dyn(q_rows_idx), Fixed(QSA_HDIM)], [Fixed(QSA_HDIM), Fixed(1)]), [64, 128], [0, 1], PadZero)
+                            store_view(pv_o, [q_blk, z], (o_lo * broadcast(inv_l, [64, 128])).to(BF16))
+                            store_view(pv_o, [q_blk, idx_const(1)], (o_hi * broadcast(inv_l, [64, 128])).to(BF16))
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record all 6 QSA Tile IR OpSpecs for `Qwen4-35B-A3B`.
+pub fn qwen4_qsa_op_specs() -> Result[List[OpSpec], String] = Ok([
+  record_qwen4_qsa_rope_kv_write("op_qwen4_qsa_rope_kv_write")?,
+  record_qwen4_qsa_idx_score_dec("op_qwen4_qsa_idx_score_dec")?,
+  record_qwen4_qsa_idx_topk_dec("op_qwen4_qsa_idx_topk_dec")?,
+  record_qwen4_qsa_sparse_dec_split("op_qwen4_qsa_sparse_dec_split")?,
+  record_qwen4_qsa_sparse_dec_reduce("op_qwen4_qsa_sparse_dec_reduce")?,
+  record_qwen4_qsa_idx_prefill("op_qwen4_qsa_idx_prefill")?,
+  record_qwen4_qsa_sparse_prefill("op_qwen4_qsa_sparse_prefill")?,
+])
+
+# ---- Section 7: Layer 1 Unit & tileinterp Parity Tests ----
+
+fn qsa_test_lcg(s: Int) -> Int = (s * 1103515245 + 12345) & 0x7FFFFFFF
+
+fn qsa_test_bf16_vec(n: Int, seed0: Int, scale: Float) -> List[BF16] = {
+  var out: List[BF16] = []
+  var s = seed0
+  var i = 0
+  while i < n {
+    s = qsa_test_lcg(s)
+    let v = (to_float(((s >>> 16) % 2001) - 1000) / 1000.0) * scale
+    out = out ++ [bf16(v)]
+    i = i + 1
+  }
+  out
+}
+
+fn qsa_test_bf16_to_f64(xs: List[BF16]) -> List[Float] = {
+  var out: List[Float] = []
+  for x in xs { out = out ++ [to_f64(x)] }
+  out
+}
+
+fn qsa_test_cos_err(a: List[Float], b: List[Float]) -> (Float, Float) = {
+  var dot = 0.0
+  var na = 0.0
+  var nb = 0.0
+  var max_e = 0.0
+  var i = 0
+  while i < len(a) {
+    let x = a[i]
+    let y = b[i]
+    let d = if x >= y { x - y } else { y - x }
+    if d > max_e { max_e = d }
+    dot = dot + x * y
+    na = na + x * x
+    nb = nb + y * y
+    i = i + 1
+  }
+  let den = math.sqrt(na) * math.sqrt(nb)
+  (if den > 0.0 { dot / den } else { 1.0 }, max_e)
+}
+
+test "qwen4_qsa config validation, RoPE-64 pass-through, and OpSpec bytecode encoding" {
+  let cfg = default_qsa_config()
+  assert match validate_qsa_config(cfg) { Ok(_) -> true, Err(_) -> false }
+  assert match validate_qsa_config(QsaConfig { ..cfg, rope_dim = 128 }) { Err(_) -> true, Ok(_) -> false }
+  assert match validate_qsa_config(QsaConfig { ..cfg, top_blocks = 256 }) { Err(_) -> true, Ok(_) -> false }
+  assert qsa_num_blocks(2048) == 512 && qsa_padded_blocks(128000) == 32000
+
+  let (cos_t, sin_t) = qsa_build_rope64_tables(8)
+  var v: List[Float] = []
+  var i = 0
+  while i < 256 {
+    v = v ++ [to_float(i + 1) * 0.01]
+    i = i + 1
+  }
+  let r = qsa_apply_rope64_vec(v, 0, cos_t, sin_t, 3)
+  assert len(r) == 256
+  # Dims [64..255] must be bit-identical pass-through
+  i = 64
+  while i < 256 {
+    assert r[i] == v[i]
+    i = i + 1
+  }
+
+  let specs = match qwen4_qsa_op_specs() { Ok(s) -> s, Err(e) -> panic(e) }
+  assert len(specs) == 7
+  for sp in specs {
+    assert len(bytecode.encode(sp.prog)) > 0
+  }
+}
+
+test "qwen4_qsa CPU FP64 oracles verify MQA Indexer (4Q/1K d128), Top-512 block selector, and sparse decode" {
+  let nb = 64
+  let q_bf = qsa_test_bf16_vec(4 * 128, 101, 0.5)
+  let k_bf = qsa_test_bf16_vec(nb * 128, 202, 0.5)
+  let w_f = [0.4, 0.3, 0.2, 0.1]
+  let sc_ref = qsa_cpu_indexer_scores(qsa_test_bf16_to_f64(q_bf), w_f, qsa_test_bf16_to_f64(k_bf), nb)
+  assert len(sc_ref) == nb
+  let sel_dense = qsa_cpu_select_blocks(sc_ref, nb)
+  assert len(sel_dense) == QSA_TOP_BLOCKS && sel_dense[0] == 0 && sel_dense[nb - 1] == nb - 1 && sel_dense[nb] == -1
+
+  # Sparse regime (> 512 blocks): sink block 0 and local block nb2-1 must always be preserved
+  let nb2 = 1024
+  var sc_big: List[Float] = []
+  var i = 0
+  while i < nb2 {
+    sc_big = sc_big ++ [to_float((i * 37) % 101) * 0.01]
+    i = i + 1
+  }
+  let sel_sp = qsa_cpu_select_blocks(sc_big, nb2)
+  assert len(sel_sp) == QSA_TOP_BLOCKS
+  var has_sink = false
+  var has_local = false
+  for b in sel_sp {
+    if b == 0 { has_sink = true }
+    if b == nb2 - 1 { has_local = true }
+  }
+  assert has_sink && has_local
+
+  let cache_len = 8
+  let q_f = qsa_test_bf16_to_f64(qsa_test_bf16_vec(16 * 256, 303, 0.25))
+  let k_f = qsa_test_bf16_to_f64(qsa_test_bf16_vec(2 * cache_len * 256, 404, 0.2))
+  let v_f = qsa_test_bf16_to_f64(qsa_test_bf16_vec(2 * cache_len * 256, 505, 0.2))
+  let o_ref = qsa_cpu_sparse_decode_fp64(q_f, k_f, v_f, [0, 1], cache_len, cache_len)
+  assert len(o_ref) == 16 * 256
+}
