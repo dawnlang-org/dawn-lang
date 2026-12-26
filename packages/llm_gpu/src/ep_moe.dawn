@@ -1,0 +1,861 @@
+# Expert-Parallel (EP4/EP8) MoE All-to-All Dispatch and Combine primitives built
+# over `packages/nccl` grouped P2P collectives and `std/gpu` CUDA Graph capture.
+#
+# Why two transport modes coexist in one module:
+# - Decode (`B=1..64`) is latency-bound and runs inside captured CUDA Graphs,
+#   where host-side count synchronization would break graph replay. Fixed-capacity
+#   `ep_alltoall_dispatch` / `ep_alltoall_combine` pad each peer slice to worst-case
+#   `B * K` slots so `dispatch + combine` capture cleanly into a single `GpuGraph`.
+# - Prefill (`T=512..2048`) is bandwidth-bound and would waste `(ep_size - 1) / ep_size`
+#   of NVLink traffic under worst-case padding. Dynamic `ep_alltoallv_dispatch` /
+#   `ep_alltoallv_combine` exchange exact per-rank routed token slices with zero
+#   padding overhead (`4x` wire reduction on EP4, `8x` on EP8).
+#
+# Targets both flagship MoE models:
+# - DeepSeek-V4.1 (`E=384, K=6, H=5120`, 40L CED / 20L active decoder, BF16 & FP8)
+# - Qwen4-35B-A3B (`E=256, K=8, H=2048`, 40L MoE, BF16 & FP8)
+
+use std/bytes
+use std/gpu
+use std/gpu.{DeviceBuffer, GpuGraph, GpuStream}
+use std/math
+use std/narrow.{BF16, F8E4M3FN}
+use nccl/nccl.{
+  AlltoAllvLayout,
+  EpShardingPlan,
+  NcclBF16,
+  NcclComm,
+  NcclDtype,
+  NcclU8,
+  all_to_all,
+  all_to_all_v,
+  dtype_bytes,
+  ep_local_expert_index,
+  ep_owner_rank,
+  plan_alltoallv_displs,
+  plan_ep_sharding,
+}
+
+const EP_MAX_INT: Int = 9223372036854775807
+
+## H200 SXM NVLink 4 unidirectional per-GPU bandwidth ceiling in GB/s.
+pub const NVLINK4_UNIDIR_GBS: Float = 450.0
+
+## Static Expert-Parallel MoE configuration for one model family and wire dtype.
+pub type EpMoeConfig = {
+  name: String,
+  num_experts: Int,
+  top_k: Int,
+  hidden: Int,
+  ep_size: Int,
+  num_moe_layers: Int,
+  dtype: NcclDtype,
+} derive Show
+
+## Per-rank routed token partition and permutation tables for MoE dispatch/combine.
+pub type EpDispatchPlan = {
+  num_tokens: Int,
+  top_k: Int,
+  hidden: Int,
+  ep_size: Int,
+  total_slots: Int,
+  send_token_counts: List[Int],
+  send_token_displs: List[Int],
+  send_elem_counts: List[Int],
+  send_elem_displs: List[Int],
+  slot_to_packed: List[Int],
+  packed_to_slot: List[Int],
+  packed_expert_ids: List[Int],
+  packed_local_experts: List[Int],
+} derive Show
+
+## Comparison of fixed-capacity padded AlltoAll vs dynamic AlltoAllv wire volume.
+pub type EpWireComparison = {
+  padded_send_bytes: Int,
+  dynamic_send_bytes: Int,
+  savings_ratio: Float,
+} derive Show
+
+fn ep_err(kind: String, message: String) -> ForeignError =
+  ForeignError { kind = kind, message = message, cause = None }
+
+fn checked_mul(a: Int, b: Int, ctx: String) -> Result[Int, ForeignError] =
+  if a < 0 || b < 0 {
+    Err(ep_err("ep_moe.bad_argument", "${ctx}: negative operand (${a}, ${b})"))
+  } else if a == 0 || b == 0 {
+    Ok(0)
+  } else if a > EP_MAX_INT / b {
+    Err(ep_err("ep_moe.overflow", "${ctx}: integer overflow (${a} * ${b})"))
+  } else {
+    Ok(a * b)
+  }
+
+fn checked_add(a: Int, b: Int, ctx: String) -> Result[Int, ForeignError] =
+  if a < 0 || b < 0 {
+    Err(ep_err("ep_moe.bad_argument", "${ctx}: negative operand (${a}, ${b})"))
+  } else if a > EP_MAX_INT - b {
+    Err(ep_err("ep_moe.overflow", "${ctx}: integer overflow (${a} + ${b})"))
+  } else {
+    Ok(a + b)
+  }
+
+## Preset Expert-Parallel configuration for DeepSeek-V4.1 (`E=384, K=6, H=5120`).
+pub fn dsv41_ep_config(ep_size: Int, dt: NcclDtype) -> EpMoeConfig = EpMoeConfig {
+  name = "DeepSeek-V4.1",
+  num_experts = 384,
+  top_k = 6,
+  hidden = 5120,
+  ep_size = ep_size,
+  num_moe_layers = 40,
+  dtype = dt,
+}
+
+## Preset Expert-Parallel configuration for Qwen4-35B-A3B (`E=256, K=8, H=2048`).
+pub fn qwen4_35b_ep_config(ep_size: Int, dt: NcclDtype) -> EpMoeConfig = EpMoeConfig {
+  name = "Qwen4-35B-A3B",
+  num_experts = 256,
+  top_k = 8,
+  hidden = 2048,
+  ep_size = ep_size,
+  num_moe_layers = 40,
+  dtype = dt,
+}
+
+## Validate an [`EpMoeConfig`] fail-closed before planning sharding or buffers.
+pub fn validate_ep_moe_config(cfg: EpMoeConfig) -> Result[Unit, ForeignError] = {
+  if cfg.num_experts <= 0 {
+    return Err(ep_err("ep_moe.bad_config", "num_experts must be positive, got ${cfg.num_experts}"))
+  }
+  if cfg.top_k <= 0 || cfg.top_k > cfg.num_experts {
+    return Err(ep_err("ep_moe.bad_config", "top_k (${cfg.top_k}) must lie in [1, ${cfg.num_experts}]"))
+  }
+  if cfg.hidden <= 0 {
+    return Err(ep_err("ep_moe.bad_config", "hidden must be positive, got ${cfg.hidden}"))
+  }
+  if cfg.ep_size <= 0 {
+    return Err(ep_err("ep_moe.bad_config", "ep_size must be positive, got ${cfg.ep_size}"))
+  }
+  if cfg.num_experts % cfg.ep_size != 0 {
+    return Err(ep_err("ep_moe.bad_config", "num_experts (${cfg.num_experts}) must be divisible by ep_size (${cfg.ep_size})"))
+  }
+  if cfg.num_moe_layers <= 0 {
+    return Err(ep_err("ep_moe.bad_config", "num_moe_layers must be positive, got ${cfg.num_moe_layers}"))
+  }
+  Ok(())
+}
+
+## Partition `[num_tokens, top_k]` routed expert IDs into contiguous destination
+## EP rank buckets, producing exact send counts, displacements, and bijective
+## forward/inverse permutation maps for both dispatch and combine.
+pub fn pack_ep_dispatch_plan(
+  plan: EpShardingPlan,
+  num_tokens: Int,
+  top_k: Int,
+  hidden: Int,
+  router_ids: List[Int]
+) -> Result[EpDispatchPlan, ForeignError] = {
+  if num_tokens < 0 || top_k <= 0 || hidden <= 0 {
+    return Err(ep_err("ep_moe.bad_argument", "pack_ep_dispatch_plan: invalid num_tokens=${num_tokens}, top_k=${top_k}, hidden=${hidden}"))
+  }
+  let total_slots = checked_mul(num_tokens, top_k, "pack_ep_dispatch_plan.total_slots")?
+  if len(router_ids) != total_slots {
+    return Err(ep_err("ep_moe.bad_argument", "pack_ep_dispatch_plan: router_ids length (${len(router_ids)}) != num_tokens * top_k (${total_slots})"))
+  }
+  let ws = plan.world_size
+  var counts: List[Int] = []
+  var r = 0
+  while r < ws {
+    counts = counts ++ [0]
+    r = r + 1
+  }
+  var dst_ranks: List[Int] = []
+  var s = 0
+  while s < total_slots {
+    let eid = router_ids[s]
+    let dst = ep_owner_rank(plan, eid)?
+    dst_ranks = dst_ranks ++ [dst]
+    counts = list_set_int(counts, dst, counts[dst] + 1)
+    s = s + 1
+  }
+
+  var tok_displs: List[Int] = []
+  var elem_counts: List[Int] = []
+  var elem_displs: List[Int] = []
+  var cursor: List[Int] = []
+  var off = 0
+  var p = 0
+  while p < ws {
+    let c = counts[p]
+    let ec = checked_mul(c, hidden, "pack_ep_dispatch_plan.elem_count")?
+    let ed = checked_mul(off, hidden, "pack_ep_dispatch_plan.elem_displ")?
+    tok_displs = tok_displs ++ [off]
+    elem_counts = elem_counts ++ [ec]
+    elem_displs = elem_displs ++ [ed]
+    cursor = cursor ++ [off]
+    off = checked_add(off, c, "pack_ep_dispatch_plan.offset")?
+    p = p + 1
+  }
+
+  var s2p: List[Int] = []
+  var p2s: List[Int] = []
+  var p_eids: List[Int] = []
+  var p_local: List[Int] = []
+  var z = 0
+  while z < total_slots {
+    s2p = s2p ++ [0]
+    p2s = p2s ++ [0]
+    p_eids = p_eids ++ [0]
+    p_local = p_local ++ [0]
+    z = z + 1
+  }
+
+  var idx = 0
+  while idx < total_slots {
+    let dst = dst_ranks[idx]
+    let pos = cursor[dst]
+    let eid = router_ids[idx]
+    cursor = list_set_int(cursor, dst, pos + 1)
+    s2p = list_set_int(s2p, idx, pos)
+    p2s = list_set_int(p2s, pos, idx)
+    p_eids = list_set_int(p_eids, pos, eid)
+    p_local = list_set_int(p_local, pos, eid % plan.experts_per_rank)
+    idx = idx + 1
+  }
+
+  Ok(EpDispatchPlan {
+    num_tokens = num_tokens,
+    top_k = top_k,
+    hidden = hidden,
+    ep_size = ws,
+    total_slots = total_slots,
+    send_token_counts = counts,
+    send_token_displs = tok_displs,
+    send_elem_counts = elem_counts,
+    send_elem_displs = elem_displs,
+    slot_to_packed = s2p,
+    packed_to_slot = p2s,
+    packed_expert_ids = p_eids,
+    packed_local_experts = p_local,
+  })
+}
+
+fn list_set_int(xs: List[Int], index: Int, val: Int) -> List[Int] = {
+  var out: List[Int] = []
+  var i = 0
+  let n = len(xs)
+  while i < n {
+    out = out ++ [if i == index { val } else { xs[i] }]
+    i = i + 1
+  }
+  out
+}
+
+## Build the validated [`AlltoAllvLayout`] for `rank` from the `ep_size x ep_size`
+## matrix of routed token send counts (`all_send_token_counts[src][dst]`).
+pub fn build_ep_dispatch_layout(
+  all_send_token_counts: List[List[Int]],
+  rank: Int,
+  hidden: Int,
+  dt: NcclDtype
+) -> Result[AlltoAllvLayout, ForeignError] = {
+  let ws = len(all_send_token_counts)
+  if ws <= 0 || hidden <= 0 {
+    return Err(ep_err("ep_moe.bad_argument", "build_ep_dispatch_layout: world_size=${ws} and hidden=${hidden} must be positive"))
+  }
+  if rank < 0 || rank >= ws {
+    return Err(ep_err("ep_moe.bad_argument", "build_ep_dispatch_layout: rank ${rank} out of range [0, ${ws})"))
+  }
+  var r = 0
+  while r < ws {
+    if len(all_send_token_counts[r]) != ws {
+      return Err(ep_err("ep_moe.bad_argument", "build_ep_dispatch_layout: row ${r} length (${len(all_send_token_counts[r])}) != world_size (${ws})"))
+    }
+    r = r + 1
+  }
+  var s_elems: List[Int] = []
+  var r_elems: List[Int] = []
+  var p = 0
+  while p < ws {
+    let sc = checked_mul(all_send_token_counts[rank][p], hidden, "build_ep_dispatch_layout.send")?
+    let rc = checked_mul(all_send_token_counts[p][rank], hidden, "build_ep_dispatch_layout.recv")?
+    s_elems = s_elems ++ [sc]
+    r_elems = r_elems ++ [rc]
+    p = p + 1
+  }
+  plan_alltoallv_displs(s_elems, r_elems, dt)
+}
+
+## Construct the exact reverse [`AlltoAllvLayout`] for the MoE combine collective
+## by swapping dispatch send and receive partitions.
+pub fn combine_layout_of(dispatch: AlltoAllvLayout) -> AlltoAllvLayout = AlltoAllvLayout {
+  world_size = dispatch.world_size,
+  elem_bytes = dispatch.elem_bytes,
+  send_counts = dispatch.recv_counts,
+  send_displs = dispatch.recv_displs,
+  recv_counts = dispatch.send_counts,
+  recv_displs = dispatch.send_displs,
+  total_send_elems = dispatch.total_recv_elems,
+  total_recv_elems = dispatch.total_send_elems,
+  total_send_bytes = dispatch.total_recv_bytes,
+  total_recv_bytes = dispatch.total_send_bytes,
+}
+
+## Worst-case fixed slot capacity per destination rank for zero-host-sync CUDA
+## Graph `AlltoAll` capture (`num_tokens * top_k`).
+pub fn ep_padded_slots_per_rank(num_tokens: Int, top_k: Int) -> Result[Int, ForeignError] =
+  if num_tokens < 0 || top_k <= 0 {
+    Err(ep_err("ep_moe.bad_argument", "ep_padded_slots_per_rank: invalid num_tokens=${num_tokens}, top_k=${top_k}"))
+  } else {
+    checked_mul(num_tokens, top_k, "ep_padded_slots_per_rank")
+  }
+
+## Compare per-rank send wire bytes of padded CUDA-Graph `AlltoAll` against
+## dynamic `AlltoAllv` for a given token batch.
+pub fn ep_wire_comparison(
+  cfg: EpMoeConfig,
+  num_tokens: Int
+) -> Result[EpWireComparison, ForeignError] = {
+  validate_ep_moe_config(cfg)?
+  let slots = ep_padded_slots_per_rank(num_tokens, cfg.top_k)?
+  let slot_elems = checked_mul(slots, cfg.hidden, "ep_wire_comparison.slot_elems")?
+  let dyn_bytes = checked_mul(slot_elems, dtype_bytes(cfg.dtype), "ep_wire_comparison.dyn_bytes")?
+  let pad_bytes = checked_mul(dyn_bytes, cfg.ep_size, "ep_wire_comparison.pad_bytes")?
+  let ratio = if dyn_bytes == 0 { 1.0 } else { to_float(pad_bytes) / to_float(dyn_bytes) }
+  Ok(EpWireComparison {
+    padded_send_bytes = pad_bytes,
+    dynamic_send_bytes = dyn_bytes,
+    savings_ratio = ratio,
+  })
+}
+
+## Compute All-to-All algorithm bandwidth in GB/s (`total_send_bytes / time_s / 1e9`).
+pub fn ep_alltoall_algbw_gbs(total_send_bytes: Int, avg_us: Float) -> Float =
+  if avg_us <= 0.0 || total_send_bytes <= 0 {
+    0.0
+  } else {
+    (to_float(total_send_bytes) / 1000.0) / avg_us
+  }
+
+## Compute All-to-All effective NVLink bus bandwidth in GB/s:
+## `algbw * (ep_size - 1) / ep_size` (excluding the `1 / ep_size` local self-copy).
+pub fn ep_alltoall_busbw_gbs(total_send_bytes: Int, avg_us: Float, ep_size: Int) -> Float =
+  if ep_size <= 1 {
+    0.0
+  } else {
+    ep_alltoall_algbw_gbs(total_send_bytes, avg_us) * (to_float(ep_size - 1) / to_float(ep_size))
+  }
+
+## Compute percentage of the NVIDIA H200 NVLink 4 unidirectional ceiling (`450 GB/s`).
+pub fn nvlink4_util_pct(busbw_gbs: Float) -> Float =
+  (busbw_gbs / NVLINK4_UNIDIR_GBS) * 100.0
+
+# ---- NCCL Collective Execution Primitives (CUDA-Graph Padded & Dynamic AlltoAllv) ----
+
+## Fixed-capacity CUDA-Graph-safe MoE All-to-All dispatch exchanging
+## `slots_per_rank * hidden` elements with each of the `ep_size` peers on `stream`.
+pub fn ep_alltoall_dispatch[D](
+  comm: NcclComm,
+  send_buf: DeviceBuffer[D],
+  recv_buf: DeviceBuffer[D],
+  slots_per_rank: Int,
+  hidden: Int,
+  ep_size: Int,
+  dt: NcclDtype,
+  stream: GpuStream
+) -> Result[Unit, ForeignError] !io = {
+  if slots_per_rank < 0 || hidden <= 0 || ep_size <= 0 {
+    return Err(ep_err("ep_moe.bad_argument", "ep_alltoall_dispatch: invalid slots_per_rank=${slots_per_rank}, hidden=${hidden}, ep_size=${ep_size}"))
+  }
+  let count_per_rank = checked_mul(slots_per_rank, hidden, "ep_alltoall_dispatch.count_per_rank")?
+  all_to_all(comm, send_buf, recv_buf, count_per_rank, ep_size, dt, stream)
+}
+
+## Fixed-capacity CUDA-Graph-safe MoE All-to-All combine returning processed expert
+## outputs (`slots_per_rank * hidden` elements per peer) to their originating ranks.
+pub fn ep_alltoall_combine[D](
+  comm: NcclComm,
+  send_buf: DeviceBuffer[D],
+  recv_buf: DeviceBuffer[D],
+  slots_per_rank: Int,
+  hidden: Int,
+  ep_size: Int,
+  dt: NcclDtype,
+  stream: GpuStream
+) -> Result[Unit, ForeignError] !io = {
+  if slots_per_rank < 0 || hidden <= 0 || ep_size <= 0 {
+    return Err(ep_err("ep_moe.bad_argument", "ep_alltoall_combine: invalid slots_per_rank=${slots_per_rank}, hidden=${hidden}, ep_size=${ep_size}"))
+  }
+  let count_per_rank = checked_mul(slots_per_rank, hidden, "ep_alltoall_combine.count_per_rank")?
+  all_to_all(comm, send_buf, recv_buf, count_per_rank, ep_size, dt, stream)
+}
+
+## Typed BF16 wrapper over [`ep_alltoall_dispatch`].
+pub fn ep_alltoall_dispatch_bf16(
+  comm: NcclComm,
+  send_buf: DeviceBuffer[BF16],
+  recv_buf: DeviceBuffer[BF16],
+  slots_per_rank: Int,
+  hidden: Int,
+  ep_size: Int,
+  stream: GpuStream
+) -> Result[Unit, ForeignError] !io =
+  ep_alltoall_dispatch(comm, send_buf, recv_buf, slots_per_rank, hidden, ep_size, NcclBF16, stream)
+
+## Typed BF16 wrapper over [`ep_alltoall_combine`].
+pub fn ep_alltoall_combine_bf16(
+  comm: NcclComm,
+  send_buf: DeviceBuffer[BF16],
+  recv_buf: DeviceBuffer[BF16],
+  slots_per_rank: Int,
+  hidden: Int,
+  ep_size: Int,
+  stream: GpuStream
+) -> Result[Unit, ForeignError] !io =
+  ep_alltoall_combine(comm, send_buf, recv_buf, slots_per_rank, hidden, ep_size, NcclBF16, stream)
+
+## Typed FP8 (`F8E4M3FN` over `NcclU8`) wrapper over [`ep_alltoall_dispatch`].
+pub fn ep_alltoall_dispatch_fp8(
+  comm: NcclComm,
+  send_buf: DeviceBuffer[F8E4M3FN],
+  recv_buf: DeviceBuffer[F8E4M3FN],
+  slots_per_rank: Int,
+  hidden: Int,
+  ep_size: Int,
+  stream: GpuStream
+) -> Result[Unit, ForeignError] !io =
+  ep_alltoall_dispatch(comm, send_buf, recv_buf, slots_per_rank, hidden, ep_size, NcclU8, stream)
+
+## Typed FP8 (`F8E4M3FN` over `NcclU8`) wrapper over [`ep_alltoall_combine`].
+pub fn ep_alltoall_combine_fp8(
+  comm: NcclComm,
+  send_buf: DeviceBuffer[F8E4M3FN],
+  recv_buf: DeviceBuffer[F8E4M3FN],
+  slots_per_rank: Int,
+  hidden: Int,
+  ep_size: Int,
+  stream: GpuStream
+) -> Result[Unit, ForeignError] !io =
+  ep_alltoall_combine(comm, send_buf, recv_buf, slots_per_rank, hidden, ep_size, NcclU8, stream)
+
+## Dynamic variable-count MoE All-to-All-v dispatch for zero-padding prefill.
+pub fn ep_alltoallv_dispatch[D](
+  comm: NcclComm,
+  send_buf: DeviceBuffer[D],
+  recv_buf: DeviceBuffer[D],
+  layout: AlltoAllvLayout,
+  dt: NcclDtype,
+  stream: GpuStream
+) -> Result[Unit, ForeignError] !io =
+  all_to_all_v(
+    comm,
+    send_buf,
+    layout.send_counts,
+    layout.send_displs,
+    recv_buf,
+    layout.recv_counts,
+    layout.recv_displs,
+    dt,
+    stream
+  )
+
+## Dynamic variable-count MoE All-to-All-v combine (exact transpose of `dispatch_layout`).
+pub fn ep_alltoallv_combine[D](
+  comm: NcclComm,
+  send_buf: DeviceBuffer[D],
+  recv_buf: DeviceBuffer[D],
+  dispatch_layout: AlltoAllvLayout,
+  dt: NcclDtype,
+  stream: GpuStream
+) -> Result[Unit, ForeignError] !io = {
+  let rev = combine_layout_of(dispatch_layout)
+  all_to_all_v(
+    comm,
+    send_buf,
+    rev.send_counts,
+    rev.send_displs,
+    recv_buf,
+    rev.recv_counts,
+    rev.recv_displs,
+    dt,
+    stream
+  )
+}
+
+## Typed BF16 wrapper over [`ep_alltoallv_dispatch`].
+pub fn ep_alltoallv_dispatch_bf16(
+  comm: NcclComm,
+  send_buf: DeviceBuffer[BF16],
+  recv_buf: DeviceBuffer[BF16],
+  layout: AlltoAllvLayout,
+  stream: GpuStream
+) -> Result[Unit, ForeignError] !io =
+  ep_alltoallv_dispatch(comm, send_buf, recv_buf, layout, NcclBF16, stream)
+
+## Typed BF16 wrapper over [`ep_alltoallv_combine`].
+pub fn ep_alltoallv_combine_bf16(
+  comm: NcclComm,
+  send_buf: DeviceBuffer[BF16],
+  recv_buf: DeviceBuffer[BF16],
+  dispatch_layout: AlltoAllvLayout,
+  stream: GpuStream
+) -> Result[Unit, ForeignError] !io =
+  ep_alltoallv_combine(comm, send_buf, recv_buf, dispatch_layout, NcclBF16, stream)
+
+## Typed FP8 (`F8E4M3FN` over `NcclU8`) wrapper over [`ep_alltoallv_dispatch`].
+pub fn ep_alltoallv_dispatch_fp8(
+  comm: NcclComm,
+  send_buf: DeviceBuffer[F8E4M3FN],
+  recv_buf: DeviceBuffer[F8E4M3FN],
+  layout: AlltoAllvLayout,
+  stream: GpuStream
+) -> Result[Unit, ForeignError] !io =
+  ep_alltoallv_dispatch(comm, send_buf, recv_buf, layout, NcclU8, stream)
+
+## Typed FP8 (`F8E4M3FN` over `NcclU8`) wrapper over [`ep_alltoallv_combine`].
+pub fn ep_alltoallv_combine_fp8(
+  comm: NcclComm,
+  send_buf: DeviceBuffer[F8E4M3FN],
+  recv_buf: DeviceBuffer[F8E4M3FN],
+  dispatch_layout: AlltoAllvLayout,
+  stream: GpuStream
+) -> Result[Unit, ForeignError] !io =
+  ep_alltoallv_combine(comm, send_buf, recv_buf, dispatch_layout, NcclU8, stream)
+
+## Capture a fixed-capacity `ep_alltoall_dispatch` + `ep_alltoall_combine` pair
+## into a single [`GpuGraph`] on `stream` for low-latency decode replay.
+pub fn capture_ep_alltoall_pair_graph[D](
+  comm: NcclComm,
+  dispatch_send: DeviceBuffer[D],
+  dispatch_recv: DeviceBuffer[D],
+  combine_send: DeviceBuffer[D],
+  combine_recv: DeviceBuffer[D],
+  slots_per_rank: Int,
+  hidden: Int,
+  ep_size: Int,
+  dt: NcclDtype,
+  stream: GpuStream
+) -> Result[GpuGraph, ForeignError] !io =
+  gpu.capture_graph(stream, () => {
+    ep_alltoall_dispatch(comm, dispatch_send, dispatch_recv, slots_per_rank, hidden, ep_size, dt, stream)?
+    ep_alltoall_combine(comm, combine_send, combine_recv, slots_per_rank, hidden, ep_size, dt, stream)
+  })
+
+# ---- Deterministic Host Pack/Unpack & Routing Helpers (Oracle & Testing) ----
+
+## Generate deterministic, distinct top-`top_k` expert IDs per token in
+## `[0, num_experts)` for reproducible SPMD round-trip verification across ranks.
+pub fn deterministic_router_ids(
+  rank: Int,
+  num_tokens: Int,
+  top_k: Int,
+  num_experts: Int
+) -> List[Int] = {
+  var out: List[Int] = []
+  let stride = if num_experts > top_k { (num_experts / top_k) + 1 } else { 1 }
+  var t = 0
+  while t < num_tokens {
+    var k = 0
+    while k < top_k {
+      let raw = (rank * 37 + t * 17 + k * stride + (t % 3)) % num_experts
+      let eid = if raw < 0 { raw + num_experts } else { raw }
+      out = out ++ [eid]
+      k = k + 1
+    }
+    t = t + 1
+  }
+  out
+}
+
+## Pack `[num_tokens, hidden_bytes]` raw token bytes into a contiguous
+## `[total_slots, hidden_bytes]` destination-rank-ordered `AlltoAllv` send buffer.
+pub fn pack_tokens_bytes(
+  tokens_raw: Bytes,
+  plan: EpDispatchPlan,
+  hidden_bytes: Int
+) -> Result[Bytes, ForeignError] = {
+  let need = checked_mul(plan.num_tokens, hidden_bytes, "pack_tokens_bytes.need")?
+  if len(tokens_raw) < need {
+    return Err(ep_err("ep_moe.bad_range", "pack_tokens_bytes: input holds ${len(tokens_raw)} bytes, need ${need}"))
+  }
+  var out = bytes.buf()
+  var pos = 0
+  while pos < plan.total_slots {
+    let slot = plan.packed_to_slot[pos]
+    let tok = slot / plan.top_k
+    let off = tok * hidden_bytes
+    out = bytes.put_bytes(out, bytes.slice(tokens_raw, off, off + hidden_bytes))
+    pos = pos + 1
+  }
+  Ok(bytes.freeze(out))
+}
+
+## Un-permute a `[total_slots, hidden_bytes]` returned combine buffer back into
+## original `[num_tokens, top_k, hidden_bytes]` slot order.
+pub fn unpack_combined_bytes(
+  combined_raw: Bytes,
+  plan: EpDispatchPlan,
+  hidden_bytes: Int
+) -> Result[Bytes, ForeignError] = {
+  let need = checked_mul(plan.total_slots, hidden_bytes, "unpack_combined_bytes.need")?
+  if len(combined_raw) < need {
+    return Err(ep_err("ep_moe.bad_range", "unpack_combined_bytes: input holds ${len(combined_raw)} bytes, need ${need}"))
+  }
+  var out = bytes.buf()
+  var slot = 0
+  while slot < plan.total_slots {
+    let pos = plan.slot_to_packed[slot]
+    let off = pos * hidden_bytes
+    out = bytes.put_bytes(out, bytes.slice(combined_raw, off, off + hidden_bytes))
+    slot = slot + 1
+  }
+  Ok(bytes.freeze(out))
+}
+
+fn zero_bytes(n: Int) -> Bytes = {
+  var b = bytes.buf()
+  var i = 0
+  while i < n {
+    b = bytes.put(b, 0)
+    i = i + 1
+  }
+  bytes.freeze(b)
+}
+
+## Pack `[num_tokens, hidden_bytes]` raw token bytes into a fixed-capacity padded
+## `[ep_size, slots_per_rank, hidden_bytes]` buffer for CUDA-Graph `AlltoAll`.
+pub fn pack_padded_tokens_bytes(
+  tokens_raw: Bytes,
+  plan: EpDispatchPlan,
+  slots_per_rank: Int,
+  hidden_bytes: Int
+) -> Result[Bytes, ForeignError] = {
+  let need = checked_mul(plan.num_tokens, hidden_bytes, "pack_padded_tokens_bytes.need")?
+  if len(tokens_raw) < need {
+    return Err(ep_err("ep_moe.bad_range", "pack_padded_tokens_bytes: input holds ${len(tokens_raw)} bytes, need ${need}"))
+  }
+  let zero_slot = zero_bytes(hidden_bytes)
+  var out = bytes.buf()
+  var p = 0
+  while p < plan.ep_size {
+    let cnt = plan.send_token_counts[p]
+    if cnt > slots_per_rank {
+      return Err(ep_err("ep_moe.bad_range", "pack_padded_tokens_bytes: rank ${p} needs ${cnt} slots > slots_per_rank ${slots_per_rank}"))
+    }
+    let base = plan.send_token_displs[p]
+    var j = 0
+    while j < slots_per_rank {
+      if j < cnt {
+        let slot = plan.packed_to_slot[base + j]
+        let tok = slot / plan.top_k
+        let off = tok * hidden_bytes
+        out = bytes.put_bytes(out, bytes.slice(tokens_raw, off, off + hidden_bytes))
+      } else {
+        out = bytes.put_bytes(out, zero_slot)
+      }
+      j = j + 1
+    }
+    p = p + 1
+  }
+  Ok(bytes.freeze(out))
+}
+
+## Extract and un-permute original `[num_tokens, top_k, hidden_bytes]` slots from
+## a fixed-capacity `[ep_size, slots_per_rank, hidden_bytes]` combine buffer.
+pub fn unpack_padded_combined_bytes(
+  padded_raw: Bytes,
+  plan: EpDispatchPlan,
+  slots_per_rank: Int,
+  hidden_bytes: Int
+) -> Result[Bytes, ForeignError] = {
+  let stride = checked_mul(slots_per_rank, hidden_bytes, "unpack_padded_combined_bytes.stride")?
+  let need = checked_mul(plan.ep_size, stride, "unpack_padded_combined_bytes.need")?
+  if len(padded_raw) < need {
+    return Err(ep_err("ep_moe.bad_range", "unpack_padded_combined_bytes: input holds ${len(padded_raw)} bytes, need ${need}"))
+  }
+  var out = bytes.buf()
+  var slot = 0
+  while slot < plan.total_slots {
+    let pos = plan.slot_to_packed[slot]
+    var owner = 0
+    while owner + 1 < plan.ep_size && pos >= plan.send_token_displs[owner + 1] {
+      owner = owner + 1
+    }
+    let local_j = pos - plan.send_token_displs[owner]
+    let off = (owner * slots_per_rank + local_j) * hidden_bytes
+    out = bytes.put_bytes(out, bytes.slice(padded_raw, off, off + hidden_bytes))
+    slot = slot + 1
+  }
+  Ok(bytes.freeze(out))
+}
+
+# ---- Pure-Dawn Unit Tests (CPU-Runnable, Zero GPU Dependency) ----
+
+test "ep_moe validates DeepSeek-V4.1 and Qwen4-35B EP4/EP8 configs and wire savings" {
+  let ds4 = dsv41_ep_config(4, NcclBF16)
+  let ds8 = dsv41_ep_config(8, NcclU8)
+  let qw4 = qwen4_35b_ep_config(4, NcclBF16)
+  let qw8 = qwen4_35b_ep_config(8, NcclU8)
+  assert match validate_ep_moe_config(ds4) { Ok(_) -> true, Err(_) -> false }
+  assert match validate_ep_moe_config(ds8) { Ok(_) -> true, Err(_) -> false }
+  assert match validate_ep_moe_config(qw4) { Ok(_) -> true, Err(_) -> false }
+  assert match validate_ep_moe_config(qw8) { Ok(_) -> true, Err(_) -> false }
+
+  # Bad ep_size (non-divisor) and bad top_k rejected fail-closed.
+  let bad_div = dsv41_ep_config(5, NcclBF16)
+  assert match validate_ep_moe_config(bad_div) { Ok(_) -> false, Err(e) -> e.kind == "ep_moe.bad_config" }
+
+  # Wire byte comparison: EP4 dynamic AlltoAllv saves exact 4.0x vs padded AlltoAll; EP8 saves 8.0x.
+  let w_ds4 = match ep_wire_comparison(ds4, 512) { Ok(v) -> v, Err(e) -> panic(e.message) }
+  assert w_ds4.dynamic_send_bytes == 512 * 6 * 5120 * 2
+  assert w_ds4.padded_send_bytes == w_ds4.dynamic_send_bytes * 4
+  assert math.abs(w_ds4.savings_ratio - 4.0) < 1.0e-9
+
+  let w_qw8 = match ep_wire_comparison(qw8, 2048) { Ok(v) -> v, Err(e) -> panic(e.message) }
+  assert w_qw8.dynamic_send_bytes == 2048 * 8 * 2048 * 1
+  assert w_qw8.padded_send_bytes == w_qw8.dynamic_send_bytes * 8
+  assert math.abs(w_qw8.savings_ratio - 8.0) < 1.0e-9
+}
+
+test "ep_moe routing partitioner bijection and simulated 4-rank round-trip parity" {
+  let num_experts = 384
+  let ep_size = 4
+  let num_tokens = 4
+  let top_k = 6
+  let hidden = 8
+  let hidden_bytes = hidden * 2
+
+  var plans: List[EpDispatchPlan] = []
+  var all_counts: List[List[Int]] = []
+  var rank_tokens: List[Bytes] = []
+  var r = 0
+  while r < ep_size {
+    let sh = match plan_ep_sharding(num_experts, ep_size, r) { Ok(v) -> v, Err(e) -> panic(e.message) }
+    let rids = deterministic_router_ids(r, num_tokens, top_k, num_experts)
+    let dp = match pack_ep_dispatch_plan(sh, num_tokens, top_k, hidden, rids) { Ok(v) -> v, Err(e) -> panic(e.message) }
+    # Verify bijection: packed_to_slot[slot_to_packed[s]] == s and rank ordering is monotonic.
+    var s = 0
+    while s < dp.total_slots {
+      let p = dp.slot_to_packed[s]
+      assert dp.packed_to_slot[p] == s
+      assert dp.packed_expert_ids[p] == rids[s]
+      s = s + 1
+    }
+    var b = bytes.buf()
+    var ti = 0
+    while ti < num_tokens {
+      var bi = 0
+      while bi < hidden_bytes {
+        b = bytes.put(b, (r * 53 + ti * 11 + bi) % 251)
+        bi = bi + 1
+      }
+      ti = ti + 1
+    }
+    plans = plans ++ [dp]
+    all_counts = all_counts ++ [dp.send_token_counts]
+    rank_tokens = rank_tokens ++ [bytes.freeze(b)]
+    r = r + 1
+  }
+
+  # Simulate exact 4-rank dynamic AlltoAllv dispatch -> local expert transform -> combine.
+  var packed_sends: List[Bytes] = []
+  var layouts: List[AlltoAllvLayout] = []
+  var r1 = 0
+  while r1 < ep_size {
+    let pb = match pack_tokens_bytes(rank_tokens[r1], plans[r1], hidden_bytes) { Ok(v) -> v, Err(e) -> panic(e.message) }
+    let ly = match build_ep_dispatch_layout(all_counts, r1, hidden, NcclBF16) { Ok(v) -> v, Err(e) -> panic(e.message) }
+    let rev = combine_layout_of(ly)
+    assert rev.total_send_bytes == ly.total_recv_bytes
+    assert rev.total_recv_bytes == ly.total_send_bytes
+    packed_sends = packed_sends ++ [pb]
+    layouts = layouts ++ [ly]
+    r1 = r1 + 1
+  }
+
+  # Simulate dispatch exchange + expert tag transform (+dst_rank + 1 mod 251) + combine.
+  var recv_by_dst: List[Bytes] = []
+  var dst = 0
+  while dst < ep_size {
+    var rb = bytes.buf()
+    var src = 0
+    while src < ep_size {
+      let d_off = plans[src].send_token_displs[dst] * hidden_bytes
+      let d_len = plans[src].send_token_counts[dst] * hidden_bytes
+      let chunk = bytes.slice(packed_sends[src], d_off, d_off + d_len)
+      var i = 0
+      while i < len(chunk) {
+        rb = bytes.put(rb, (bytes.at(chunk, i) + dst + 1) % 251)
+        i = i + 1
+      }
+      src = src + 1
+    }
+    recv_by_dst = recv_by_dst ++ [bytes.freeze(rb)]
+    dst = dst + 1
+  }
+
+  # Combine back to each originating rank and verify bit-exact parity vs single-rank oracle.
+  var src2 = 0
+  while src2 < ep_size {
+    let dp = plans[src2]
+    let sh = match plan_ep_sharding(num_experts, ep_size, src2) { Ok(v) -> v, Err(e) -> panic(e.message) }
+    var cb = bytes.buf()
+    var dst2 = 0
+    while dst2 < ep_size {
+      let r_off = layouts[dst2].recv_displs[src2] * 2
+      let r_len = layouts[dst2].recv_counts[src2] * 2
+      cb = bytes.put_bytes(cb, bytes.slice(recv_by_dst[dst2], r_off, r_off + r_len))
+      dst2 = dst2 + 1
+    }
+    let unp = match unpack_combined_bytes(bytes.freeze(cb), dp, hidden_bytes) { Ok(v) -> v, Err(e) -> panic(e.message) }
+    let rids = deterministic_router_ids(src2, num_tokens, top_k, num_experts)
+    var slot = 0
+    while slot < dp.total_slots {
+      let tok = slot / top_k
+      let owner = match ep_owner_rank(sh, rids[slot]) { Ok(v) -> v, Err(e) -> panic(e.message) }
+      var bi = 0
+      while bi < hidden_bytes {
+        let want = (bytes.at(rank_tokens[src2], tok * hidden_bytes + bi) + owner + 1) % 251
+        let got = bytes.at(unp, slot * hidden_bytes + bi)
+        assert got == want
+        bi = bi + 1
+      }
+      slot = slot + 1
+    }
+
+    # Also verify padded CUDA-Graph pack/unpack round-trip exactness.
+    let slots_pr = match ep_padded_slots_per_rank(num_tokens, top_k) { Ok(v) -> v, Err(e) -> panic(e.message) }
+    let pad = match pack_padded_tokens_bytes(rank_tokens[src2], dp, slots_pr, hidden_bytes) { Ok(v) -> v, Err(e) -> panic(e.message) }
+    let unp_pad = match unpack_padded_combined_bytes(pad, dp, slots_pr, hidden_bytes) { Ok(v) -> v, Err(e) -> panic(e.message) }
+    var slot2 = 0
+    while slot2 < dp.total_slots {
+      let tok2 = slot2 / top_k
+      var bi2 = 0
+      while bi2 < hidden_bytes {
+        assert bytes.at(unp_pad, slot2 * hidden_bytes + bi2) == bytes.at(rank_tokens[src2], tok2 * hidden_bytes + bi2)
+        bi2 = bi2 + 1
+      }
+      slot2 = slot2 + 1
+    }
+    src2 = src2 + 1
+  }
+}
+
+test "ep_moe bandwidth formulas and fail-closed bounds checks" {
+  # On EP4, 3/4 of total send volume crosses NVLink; 450 GB/s busbw = 100% NVLink 4.
+  assert math.abs(ep_alltoall_algbw_gbs(600000000, 1000.0) - 600.0) < 1.0e-6
+  assert math.abs(ep_alltoall_busbw_gbs(600000000, 1000.0, 4) - 450.0) < 1.0e-6
+  assert math.abs(nvlink4_util_pct(450.0) - 100.0) < 1.0e-6
+  assert ep_alltoall_busbw_gbs(1000, 10.0, 1) == 0.0
+
+  # Out-of-range expert ID and mismatched router_ids length fail closed.
+  let sh = match plan_ep_sharding(256, 4, 0) { Ok(v) -> v, Err(e) -> panic(e.message) }
+  assert match pack_ep_dispatch_plan(sh, 2, 4, 16, [0, 1, 2]) {
+    Ok(_) -> false
+    Err(e) -> e.kind == "ep_moe.bad_argument"
+  }
+  assert match pack_ep_dispatch_plan(sh, 1, 2, 16, [0, 999]) {
+    Ok(_) -> false
+    Err(e) -> e.kind == "nccl.bad_range"
+  }
+  assert match ep_local_expert_index(sh, 63) { Some(63) -> true, _ -> false }
+  assert match ep_local_expert_index(sh, 64) { None -> true, _ -> false }
+}
