@@ -43,8 +43,9 @@ A request body the JDK's stream cannot read (a chunk size that is not hex, a chu
 
 ## 2.0.0
 
-This major pairs with `web10` 10.0.0 from the same release tag. The package
-identity is `web_jvm2`; retain the `web_jvm` dependency alias and imports.
+This major pairs with `web` 10.x from the same release tag. The package
+identity is `web_jvm` (previously `web_jvm2` under the retired major-in-name
+rule); imports stay `use web_jvm/...`.
 `BodySource.read` now takes `(pos, n)`, and the JVM pump supplies the actual
 number of bytes already sent. `input_source(stream)` ignores `pos` because
 an InputStream maintains its own sequential cursor: the server consumes it
