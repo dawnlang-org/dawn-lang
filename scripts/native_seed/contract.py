@@ -175,7 +175,7 @@ def validate_lock(value):
         require(type(value['schema']) is int and value['schema'] == 2 and
                 value['kind'] == 'native-seed-lock' and type(value['sequence']) is int and
                 value['sequence'] == 0, 'schema', 'expected an unqualified proposed seed')
-        validate_seed(value['seed'])
+        validate_seed(value['seed'], expected_target=TARGET)
         for key in ('std', 'runtime'):
             validate_identity(value[key], key)
             require(value[key]['commit'] == value['seed']['commit'], key + '-pairing', 'seed commit mismatch')

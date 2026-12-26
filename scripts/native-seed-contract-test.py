@@ -129,6 +129,17 @@ def main():
         for target in ('aarch64-unknown-linux-gnu', 'x86_64-unknown-linux-musl'):
             red('Q3 declared ' + target, 'seed-target', lambda target=target: c.validate_lock(
                 edited(lock, ['seed', 'target'], target)))
+        proposed = copy.deepcopy(lock)
+        proposed['state'] = 'proposed'
+        proposed['registration'] = {
+            'kind': 'proposed-seed',
+            'metadata': 'absent',
+            'evidence_sha256': lock['registration']['evidence_sha256'],
+        }
+        c.validate_lock(proposed)
+        for target in ('aarch64-unknown-linux-gnu', 'x86_64-unknown-linux-musl'):
+            red('Q3 proposed ' + target, 'seed-target', lambda target=target: c.validate_lock(
+                edited(proposed, ['seed', 'target'], target)))
         valid_elf = elf()
         c.verify_elf(valid_elf)
         for label, offset, value in [('machine', 18, 183), ('class', 4, 1), ('endianness', 5, 2)]:
