@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of site/pages/packages.md @ aaf21432c91f74c3 -->
+<!-- doc-check: translation-of site/pages/packages.md @ f229ea8ac0251b2d -->
 # 包页文案，中文，译本
 
 `packages.html` 与 `packages/` 下各包页面的全部文字。生成器按名字读这些小节
@@ -68,7 +68,7 @@ manifest 名
 
 ## name-note
 
-主版本 2 及以上的包，manifest 名以主版本号结尾（`json2`、`web6`）。第一列的别名是 `use` 行里写的名字，所以升主版本不用改它们。
+跨主版本兼容性（`1.x` 与 `2.x`、`0.x` minor、`0.0.x` patch 以及 `0 -> 1`）由版本兼容类（`semv_compat_class` 与 `class_conflicts`）统一强制，因此包名无需附加数字主版本后缀。第一列的别名是 `use` 行里书写的本地名字。
 
 ## api-title
 

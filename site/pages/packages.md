@@ -70,7 +70,7 @@ archive
 
 ## name-note
 
-A package at major version 2 or later carries the major at the end of its manifest name (`json2`, `web6`). The alias in the first column is the name `use` lines spell, so a major bump does not move them.
+Compatibility across major versions (`1.x` vs `2.x`, `0.x` minors, `0.0.x` patches, and `0 -> 1`) is enforced by version compatibility classes (`semv_compat_class` + `class_conflicts`), so package names do not need numeric major suffixes. The alias in the first column is the local name `use` lines spell.
 
 ## api-title
 
