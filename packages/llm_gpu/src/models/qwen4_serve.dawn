@@ -21,9 +21,11 @@ use std/domain
 use std/domain.{Channel}
 use std/float
 use std/gpu
-use std/gpu.{GpuStream, GpuGraph, DeviceBuffer}
+use std/gpu.{Gpu, GpuStream, GpuGraph, DeviceBuffer}
 use std/io
 use std/map
+use std/math
+use std/narrow
 use std/narrow.{BF16, F32}
 use std/net.{Fiber, Timer, Net, fiber_yield, sleep_ms, with_reactor}
 use std/str
@@ -52,6 +54,16 @@ use cudax/cudax.{tile_buf, tile_i32}
 use cudax/ptx.{compile_ptx}
 use tileops/registry.{compile_catalog}
 use tileops/qwen4_real_ptx.{qwen4_real_ptx_catalog}
+use tileops/qwen4_real_prefill_ops.{qwen4_real_prefill_ops_catalog}
+use tileops/qwen4_real_prefill_ptx.{qwen4_real_prefill_ptx_catalog}
+use models/qwen4_35b_prefill.{
+  Q4PF_MAX_CHUNK,
+  Qwen4RealPrefillState,
+  alloc_qwen4_real_prefill_state,
+  emit_real_prefill_chunk,
+  free_qwen4_real_prefill_state,
+  qwen4_prefill_exact_flops,
+}
 use runtime/weights.{WeightSource, open_weight_source, weight_tensor_info, weight_read_chunk}
 use safetensors/format.{tensor_byte_len}
 use runtime/chat_pipeline.{
@@ -188,6 +200,8 @@ pub type Qwen4ServeConfig = {
   use_fp8: Bool,
   use_mtp: Bool,
   ple_in_ram: Bool,
+  use_chunked_prefill: Bool,
+  verify_prefill: Bool,
   default_max_tokens: Int,
   max_context: Int,
   model_id: String,
@@ -236,6 +250,8 @@ pub fn parse_qwen4_serve_args(argv: List[String]) -> Result[Qwen4ServeConfig, St
   var use_fp8 = false
   var use_mtp = false
   var ple_in_ram = true
+  var use_chunked_prefill = true
+  var verify_prefill = false
   var default_max_tokens = 512
   var max_context = 2048
   var model_id = "qwen4-35b-a3b"
@@ -257,6 +273,15 @@ pub fn parse_qwen4_serve_args(argv: List[String]) -> Result[Qwen4ServeConfig, St
       i = i + 1
     } else if a == "--ple-ram" {
       ple_in_ram = true
+      i = i + 1
+    } else if a == "--seq-prefill" {
+      use_chunked_prefill = false
+      i = i + 1
+    } else if a == "--chunked-prefill" {
+      use_chunked_prefill = true
+      i = i + 1
+    } else if a == "--verify-prefill" {
+      verify_prefill = true
       i = i + 1
     } else {
       let (flag, val, adv) = match split_flag_eq(a) {
@@ -316,6 +341,8 @@ pub fn parse_qwen4_serve_args(argv: List[String]) -> Result[Qwen4ServeConfig, St
     use_fp8 = use_fp8,
     use_mtp = use_mtp,
     ple_in_ram = ple_in_ram,
+    use_chunked_prefill = use_chunked_prefill,
+    verify_prefill = verify_prefill,
     default_max_tokens = default_max_tokens,
     max_context = max_context,
     model_id = model_id,
@@ -735,8 +762,10 @@ type Qwen4LiveEngine = {
   src: WeightSource,
   ple_ram: List[Bytes],
   tok: Tokenizer,
+  rt: Qwen4CudaxRt,
   w: Qwen4RealWeights,
   st: Qwen4RealState,
+  pf: Qwen4RealPrefillState,
   stream: GpuStream,
   g_reset: GpuGraph,
   g40: GpuGraph,
@@ -913,6 +942,131 @@ fn draft_next_mtp_token(
     }
     None -> (tok_id, false)
   }
+
+fn put_u32_le(b0: bytes.Buf, v: Int) -> bytes.Buf = {
+  let b1 = bytes.put(b0, v & 255)
+  let b2 = bytes.put(b1, (v >> 8) & 255)
+  let b3 = bytes.put(b2, (v >> 16) & 255)
+  bytes.put(b3, (v >> 24) & 255)
+}
+
+fn append_ple_token_from_ram(
+  acc0: bytes.Buf,
+  ple_ram: List[Bytes],
+  shard_rows: Int,
+  t2: Int,
+  t1: Int,
+  t0: Int,
+  mult: List[Int],
+  offs: List[Int],
+  vszs: List[Int],
+) -> Result[bytes.Buf, ForeignError] = {
+  var acc = acc0
+  let n_shards = len(ple_ram)
+  let m2 = (t0 * mult[0]) ^ (t1 * mult[1])
+  let m3 = m2 ^ (t2 * mult[2])
+  var h = 0
+  while h < 16 {
+    let mv = if h < 8 { m2 } else { m3 }
+    let rem = mv % vszs[h]
+    let pos_rem = if rem < 0 { rem + vszs[h] } else { rem }
+    let rid = offs[h] + pos_rem
+    let si = rid / shard_rows
+    let lr = rid % shard_rows
+    if si < 0 || si >= n_shards {
+      return Err(ForeignError { kind = "ple.oob", message = "PLE shard index ${si} out of range 0..${n_shards}", cause = None })
+    }
+    let byte_off = lr * Q4S_PLE_ROW_BYTES
+    let shard = ple_ram[si]
+    if byte_off < 0 || byte_off + Q4S_PLE_ROW_BYTES > len(shard) {
+      return Err(ForeignError { kind = "ple.oob", message = "PLE row ${lr} byte_off ${byte_off} out of range for shard ${si} (${len(shard)} B)", cause = None })
+    }
+    acc = bytes.put_bytes(acc, bytes.slice(shard, byte_off, byte_off + Q4S_PLE_ROW_BYTES))
+    h = h + 1
+  }
+  Ok(acc)
+}
+
+fn stage_prefill_chunk_inputs(
+  eng: Qwen4LiveEngine,
+  prompt_ids: List[Int],
+  pos0: Int,
+  t_chunk: Int,
+  prev2_0: Int,
+  prev1_0: Int,
+  mtp_sync_count: Int,
+) -> Result[(Int, Int), ForeignError] !io = {
+  var id_buf = bytes.buf()
+  var nxt_buf = bytes.buf()
+  var ple_acc = bytes.buf()
+  let use_ram = len(eng.ple_ram) > 0
+  let s_rows = eng.w.ple.shard_rows
+  var prev2 = prev2_0
+  var prev1 = prev1_0
+  var k = 0
+  while k < t_chunk {
+    let tid = prompt_ids[pos0 + k]
+    id_buf = put_u32_le(id_buf, tid)
+    if k < mtp_sync_count {
+      nxt_buf = put_u32_le(nxt_buf, prompt_ids[pos0 + k + 1])
+    }
+    let (t2, t1, t0, np2, np1) = advance_ple_window(prev2, prev1, tid)
+    prev2 = np2
+    prev1 = np1
+    if use_ram {
+      ple_acc = append_ple_token_from_ram(ple_acc, eng.ple_ram, s_rows, t2, t1, t0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)?
+    } else {
+      let rids = compute_ple_row_ids(t2, t1, t0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)
+      let ple_b = lookup_ple_embedding_bytes(eng.src, s_rows, rids)?
+      ple_acc = bytes.put_bytes(ple_acc, ple_b)
+    }
+    k = k + 1
+  }
+  gpu.copy_bytes_from_host(eng.pf.tok_ids, 0, bytes.freeze(id_buf))?
+  if mtp_sync_count > 0 {
+    gpu.copy_bytes_from_host(eng.pf.mtp_next_ids, 0, bytes.freeze(nxt_buf))?
+  }
+  gpu.copy_bytes_from_host(eng.pf.ple_emb, 0, bytes.freeze(ple_acc))?
+  Ok((prev2, prev1))
+}
+
+fn prefill_live_prompt_chunked(
+  eng: Qwen4LiveEngine,
+  prompt_ids: List[Int],
+  use_mtp_greedy: Bool,
+) -> Result[(Int, Int, Int), OpenAiError] !io = {
+  let p_len = len(prompt_ids)
+  var prev2 = Q4R_EOS_ID
+  var prev1 = Q4R_EOS_ID
+  var pos = 0
+  while pos < p_len {
+    let rem = p_len - pos
+    let t_chunk = if rem > Q4PF_MAX_CHUNK { Q4PF_MAX_CHUNK } else { rem }
+    let is_last = pos + t_chunk == p_len
+    let mtp_cnt = if use_mtp_greedy {
+      if is_last { t_chunk - 1 } else { t_chunk }
+    } else {
+      0
+    }
+    match stage_prefill_chunk_inputs(eng, prompt_ids, pos, t_chunk, prev2, prev1, mtp_cnt) {
+      Ok((np2, np1)) -> {
+        prev2 = np2
+        prev1 = np1
+      }
+      Err(e) -> return Err(openai_internal_error("chunked prefill stage failed: " ++ e.message))
+    }
+    match emit_real_prefill_chunk(eng.rt, eng.stream, eng.w, eng.st, eng.pf, pos, t_chunk, mtp_cnt, is_last) {
+      Ok(_) -> ()
+      Err(e) -> return Err(openai_internal_error("chunked prefill launch failed: " ++ e.message))
+    }
+    match gpu.stream_sync(eng.stream) {
+      Ok(_) -> ()
+      Err(e) -> return Err(openai_internal_error("chunked prefill sync failed: " ++ e.message))
+    }
+    pos = pos + t_chunk
+  }
+  Ok((pos, prev2, prev1))
+}
 
 fn prefill_live_prompt(
   eng: Qwen4LiveEngine,
@@ -1186,7 +1340,12 @@ fn run_live_qwen4_session(
     None -> ()
   }
 
-  let (pos0, prev2_0, prev1_0) = match prefill_live_prompt(eng, prompt_ids, use_mtp_greedy) {
+  let prefill_r = if eng.cfg.use_chunked_prefill {
+    prefill_live_prompt_chunked(eng, prompt_ids, use_mtp_greedy)
+  } else {
+    prefill_live_prompt(eng, prompt_ids, use_mtp_greedy)
+  }
+  let (pos0, prev2_0, prev1_0) = match prefill_r {
     Ok(t) -> t
     Err(e) -> {
       release_gpu_lock(eng.gpu_lock)
@@ -1333,6 +1492,147 @@ fn emit_reset_state_graph(
   launch_q4_tile(rt, so, "op_qwen4_real_copy_bf16", (9 * Q4R_HC_H) / 256, [tile_buf(z_ple)?, tile_buf(st.ple_conv_hist)?, tile_i32(9 * Q4R_HC_H)])
 }
 
+fn f32_cos_and_norm(a: List[Float], b: List[Float]) -> (Float, Float, Float) = {
+  var dot = 0.0
+  var na = 0.0
+  var nb = 0.0
+  var i = 0
+  let n = len(a)
+  while i < n {
+    let x = a[i]
+    let y = b[i]
+    dot = dot + x * y
+    na = na + x * x
+    nb = nb + y * y
+    i = i + 1
+  }
+  let ra = math.sqrt(na)
+  let rb = math.sqrt(nb)
+  let den = ra * rb
+  (if den > 0.0 { dot / den } else { 0.0 }, ra, rb)
+}
+
+fn bf16_bytes_to_floats(raw: Bytes) -> List[Float] = {
+  let ws = bytes.unpack_ints(raw, 2, false)
+  var out: List[Float] = []
+  for w in ws {
+    out = out ++ [narrow.bf16_of_bits(w)]
+  }
+  out
+}
+
+fn build_exact_prompt_ids(tok: Tokenizer, base_text: String, target_len: Int) -> Result[List[Int], String] = {
+  let base_ids = match bpe_encode(tok, base_text, allow_special = true) {
+    Ok(ids) -> ids
+    Err(e) -> return Err("bpe_encode failed: " ++ show(e))
+  }
+  if target_len <= 0 || len(base_ids) == 0 {
+    return Ok(base_ids)
+  }
+  var out: List[Int] = []
+  while len(out) < target_len {
+    var i = 0
+    while i < len(base_ids) && len(out) < target_len {
+      out = out ++ [base_ids[i]]
+      i = i + 1
+    }
+  }
+  Ok(out)
+}
+
+fn verify_one_prefill_case(
+  eng: Qwen4LiveEngine,
+  label: String,
+  prompt_ids: List[Int],
+) -> Result[Unit, ForeignError] !Gpu !io = {
+  let p_len = len(prompt_ids)
+  let use_mtp = eng.cfg.use_mtp
+
+  # 1. Sequential B=1 reference
+  gpu.graph_launch(eng.g_reset, eng.stream)?
+  gpu.stream_sync(eng.stream)?
+  let t_seq0 = io.with_clock_real(() => io.now())
+  match prefill_live_prompt(eng, prompt_ids, use_mtp) {
+    Ok(_) -> ()
+    Err(e) -> return Err(ForeignError { kind = "verify.seq", message = e.message, cause = None })
+  }
+  let seq_ms = to_float(io.elapsed_ns(t_seq0, io.with_clock_real(() => io.now()))) / 1.0e6
+  let res4_seq = bf16_bytes_to_floats(gpu.copy_bytes_to_host(eng.st.res4, 0, Q4R_HC_H * 2)?)
+  let logits_seq = bytes.unpack_floats(gpu.copy_bytes_to_host(eng.st.logits, 0, Q4R_VOCAB * 4)?, 4)
+  let top1_seq = bytes.unpack_ints(gpu.copy_bytes_to_host(eng.st.out_tok, 0, 4)?, 4, true)[0]
+
+  # 2. Chunked Tensor-Core Prefill (1 warmup + 3 timed runs -> min)
+  gpu.graph_launch(eng.g_reset, eng.stream)?
+  gpu.stream_sync(eng.stream)?
+  match prefill_live_prompt_chunked(eng, prompt_ids, use_mtp) {
+    Ok(_) -> ()
+    Err(e) -> return Err(ForeignError { kind = "verify.chunk", message = e.message, cause = None })
+  }
+  let res4_ch = bf16_bytes_to_floats(gpu.copy_bytes_to_host(eng.st.res4, 0, Q4R_HC_H * 2)?)
+  let logits_ch = bytes.unpack_floats(gpu.copy_bytes_to_host(eng.st.logits, 0, Q4R_VOCAB * 4)?, 4)
+  let top1_ch = bytes.unpack_ints(gpu.copy_bytes_to_host(eng.st.out_tok, 0, 4)?, 4, true)[0]
+
+  var best_ms = 1.0e9
+  var rep = 0
+  while rep < 3 {
+    gpu.graph_launch(eng.g_reset, eng.stream)?
+    gpu.stream_sync(eng.stream)?
+    let t_c0 = io.with_clock_real(() => io.now())
+    match prefill_live_prompt_chunked(eng, prompt_ids, use_mtp) {
+      Ok(_) -> ()
+      Err(e) -> return Err(ForeignError { kind = "verify.chunk", message = e.message, cause = None })
+    }
+    let dt = to_float(io.elapsed_ns(t_c0, io.with_clock_real(() => io.now()))) / 1.0e6
+    if dt < best_ms { best_ms = dt }
+    rep = rep + 1
+  }
+
+  let (r4_cos, hn_seq, hn_ch) = f32_cos_and_norm(res4_seq, res4_ch)
+  let (lg_cos, _ln0, _ln1) = f32_cos_and_norm(logits_seq, logits_ch)
+  let speedup = seq_ms / best_ms
+  let flops = qwen4_prefill_exact_flops(p_len, use_mtp)
+  let tflops = flops / (best_ms * 1.0e9)
+  let hw_peak = if eng.cfg.use_fp8 { 1979.0 } else { 989.0 }
+  let mfu = (tflops / hw_peak) * 100.0
+  let tok_s = to_float(p_len) * 1000.0 / best_ms
+  io.eprintln(
+    "[verify-prefill] case=${label} prompt_tok=${p_len} seq_ms=${seq_ms} chunk_ms=${best_ms} " ++
+      "speedup=${speedup}x prefill_tok_s=${tok_s} tflops=${tflops} mfu_pct=${mfu} " ++
+      "h_norm_seq=${hn_seq} h_norm_chunk=${hn_ch} res4_cos=${r4_cos} logits_cos=${lg_cos} " ++
+      "top1_seq=${top1_seq} top1_chunk=${top1_ch} match=${top1_seq == top1_ch}"
+  )
+  if r4_cos < 0.95 {
+    return Err(ForeignError { kind = "verify.parity", message = "case ${label}: res4_cos ${r4_cos} < 0.95", cause = None })
+  }
+  if lg_cos < 0.95 {
+    return Err(ForeignError { kind = "verify.parity", message = "case ${label}: logits_cos ${lg_cos} < 0.95", cause = None })
+  }
+  if top1_seq != top1_ch {
+    return Err(ForeignError { kind = "verify.parity", message = "case ${label}: top1 mismatch ${top1_seq} != ${top1_ch}", cause = None })
+  }
+  Ok(())
+}
+
+fn run_verify_prefill_parity(eng: Qwen4LiveEngine) -> Result[Unit, ForeignError] !Gpu !io = {
+  let short_prompt = "<|im_start|>system\nYou are a helpful, concise assistant.<|im_end|>\n<|im_start|>user\nName the capitals of France, Germany, Italy, and Spain in one clear sentence.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  let long_seed = "In a production high-throughput inference engine for hybrid sparse mixture-of-experts transformers, chunked prefill groups prompt tokens into tensor-core matrix multiplications while maintaining exact recurrent state equivalence across Gated DeltaNet layers and causal multi-query sparse attention caches. Write a concise summary of the key architectural invariants for Qwen4-35B-A3B. "
+  let ids_short = match build_exact_prompt_ids(eng.tok, short_prompt, 0) {
+    Ok(v) -> v
+    Err(e) -> return Err(ForeignError { kind = "verify.tok", message = e, cause = None })
+  }
+  let ids_512 = match build_exact_prompt_ids(eng.tok, long_seed, 512) {
+    Ok(v) -> v
+    Err(e) -> return Err(ForeignError { kind = "verify.tok", message = e, cause = None })
+  }
+  let ids_1024 = match build_exact_prompt_ids(eng.tok, long_seed, 1024) {
+    Ok(v) -> v
+    Err(e) -> return Err(ForeignError { kind = "verify.tok", message = e, cause = None })
+  }
+  verify_one_prefill_case(eng, "short_50", ids_short)?
+  verify_one_prefill_case(eng, "medium_512", ids_512)?
+  verify_one_prefill_case(eng, "long_1024", ids_1024)
+}
+
 # ---- Section 4: Public Live Server Entry Point (`serve-qwen4`) ----
 
 ## Launch the live production OpenAI-compatible HTTP/1.1 + SSE server for real
@@ -1352,10 +1652,10 @@ pub fn run_serve_qwen4(cfg: Qwen4ServeConfig) -> Result[String, String] !io = {
     Ok(s) -> s
     Err(e) -> return Err("open_weight_source: " ++ e)
   }
-  let specs = qwen4_35b_real_op_specs()?
+  let specs = qwen4_35b_real_op_specs()? ++ qwen4_real_prefill_ops_catalog()?
   io.eprintln("[serve-qwen4] compiling ${len(specs)} Tile IR kernels for ${arch}...")
   let cat = compile_catalog(specs, cfg.cache_dir, arch, cfg.tileiras)?
-  let ptx_specs = qwen4_real_ptx_catalog(arch)?
+  let ptx_specs = qwen4_real_ptx_catalog(arch)? ++ qwen4_real_prefill_ptx_catalog(arch)?
   io.eprintln("[serve-qwen4] compiling ${len(ptx_specs)} Hopper/Blackwell PTX kernels for ${arch}...")
   var ptx_cubins: Map[String, Bytes] = map.empty()
   var nonzero_local = 0
@@ -1381,6 +1681,7 @@ pub fn run_serve_qwen4(cfg: Qwen4ServeConfig) -> Result[String, String] !io = {
     let w = load_qwen4_real_weights(src, cfg.use_fp8, cfg.use_mtp)?
     let ple_ram = if cfg.ple_in_ram { load_ple_ram_shards(src)? } else { [] }
     let st = alloc_qwen4_real_state(cfg.max_context, cfg.use_mtp)?
+    let pf = alloc_qwen4_real_prefill_state(cfg.use_mtp)?
     let z_gdn = gpu.alloc(F32, 30 * 32 * 128 * 128)?
     let z_conv = gpu.alloc(BF16, 30 * 32 * 3 * 3 * 128)?
     let z_ple = gpu.alloc(BF16, 9 * Q4R_HC_H)?
@@ -1408,8 +1709,10 @@ pub fn run_serve_qwen4(cfg: Qwen4ServeConfig) -> Result[String, String] !io = {
       src = src,
       ple_ram = ple_ram,
       tok = tok,
+      rt = rt,
       w = w,
       st = st,
+      pf = pf,
       stream = stream,
       g_reset = g_reset,
       g40 = g40,
@@ -1424,7 +1727,7 @@ pub fn run_serve_qwen4(cfg: Qwen4ServeConfig) -> Result[String, String] !io = {
       gpu_lock = gpu_lock,
     }
 
-    # Warm GPU clocks and graphs before opening TCP listener.
+    # Warm GPU clocks, decode graphs, and chunked prefill kernels before opening TCP listener.
     gpu.graph_launch(g_reset, stream)?
     let _ = stage_serve_inputs_b1(eng, Q4R_EOS_ID, 0, Q4R_EOS_ID, Q4R_EOS_ID)?
     gpu.graph_launch(g40, stream)?
@@ -1435,40 +1738,49 @@ pub fn run_serve_qwen4(cfg: Qwen4ServeConfig) -> Result[String, String] !io = {
       }
       None -> ()
     }
+    if cfg.use_chunked_prefill || cfg.verify_prefill {
+      let warm_ids = [Q4R_EOS_ID, Q4R_EOS_ID, Q4R_EOS_ID, Q4R_EOS_ID, Q4R_EOS_ID, Q4R_EOS_ID, Q4R_EOS_ID, Q4R_EOS_ID]
+      let _ = stage_prefill_chunk_inputs(eng, warm_ids, 0, 8, Q4R_EOS_ID, Q4R_EOS_ID, if cfg.use_mtp { 7 } else { 0 })?
+      emit_real_prefill_chunk(rt, stream, w, st, pf, 0, 8, if cfg.use_mtp { 7 } else { 0 }, true)?
+    }
     gpu.graph_launch(g_reset, stream)?
     gpu.stream_sync(stream)?
 
-    let chat_slot: ChatSlot = (_req, _card, body, is_stream) => {
-      let job = parse_qwen4_chat_job(body, cfg.default_max_tokens)?
-      let stamp_ns = io.with_clock_real(() => io.now_wall_ns())
-      let created = stamp_ns / 1000000000
-      let cid = "chatcmpl-qwen4-${stamp_ns & 0xFFFFFFFF}"
-      if is_stream {
-        Ok(ChatSse([], sw => {
-          let _ = run_live_qwen4_session(eng, cid, created, job, Some(sw))
-          ()
-        }))
-      } else {
-        let (sst_fin, summary) = run_live_qwen4_session(eng, cid, created, job, None)?
-        let out_json = build_completion_json(sst_fin, summary.prompt_tokens)
-        Ok(ChatJson(200, out_json, []))
+    let srv_res: Result[Unit, ForeignError] = if cfg.verify_prefill {
+      run_verify_prefill_parity(eng)
+    } else {
+      let chat_slot: ChatSlot = (_req, _card, body, is_stream) => {
+        let job = parse_qwen4_chat_job(body, cfg.default_max_tokens)?
+        let stamp_ns = io.with_clock_real(() => io.now_wall_ns())
+        let created = stamp_ns / 1000000000
+        let cid = "chatcmpl-qwen4-${stamp_ns & 0xFFFFFFFF}"
+        if is_stream {
+          Ok(ChatSse([], sw => {
+            let _ = run_live_qwen4_session(eng, cid, created, job, Some(sw))
+            ()
+          }))
+        } else {
+          let (sst_fin, summary) = run_live_qwen4_session(eng, cid, created, job, None)?
+          let out_json = build_completion_json(sst_fin, summary.prompt_tokens)
+          Ok(ChatJson(200, out_json, []))
+        }
       }
-    }
 
-    let reg = build_qwen4_registry(cfg.model_id, cfg.max_context, cfg.api_key, chat_slot)
-    let mw: List[Middleware] = match cfg.cors_origin {
-      Some(origin) -> [next => with_cors(origin, next)]
-      None -> []
+      let reg = build_qwen4_registry(cfg.model_id, cfg.max_context, cfg.api_key, chat_slot)
+      let mw: List[Middleware] = match cfg.cors_origin {
+        Some(origin) -> [next => with_cors(origin, next)]
+        None -> []
+      }
+      let scfg = ServerConfig {
+        ..default_server_config(),
+        max_body = 4 * 1024 * 1024,
+      }
+      io.eprintln(
+        "[serve-qwen4] READY model=${cfg.model_id} precision=${if cfg.use_fp8 { "fp8" } else { "bf16" }} " ++
+          "mtp=${cfg.use_mtp} chunked_prefill=${cfg.use_chunked_prefill} max_context=${cfg.max_context} listen=http://${cfg.host}:${cfg.port}"
+      )
+      run_dawn_serve(cfg.host, cfg.port, scfg, reg, middleware = mw, drain_timeout_ms = 5000)
     }
-    let scfg = ServerConfig {
-      ..default_server_config(),
-      max_body = 4 * 1024 * 1024,
-    }
-    io.eprintln(
-      "[serve-qwen4] READY model=${cfg.model_id} precision=${if cfg.use_fp8 { "fp8" } else { "bf16" }} " ++
-        "mtp=${cfg.use_mtp} max_context=${cfg.max_context} listen=http://${cfg.host}:${cfg.port}"
-    )
-    let srv_res = run_dawn_serve(cfg.host, cfg.port, scfg, reg, middleware = mw, drain_timeout_ms = 5000)
 
     let _ = domain.with_domain_real(() => domain.chan_close(gpu_lock))
     let _ = domain.with_domain_real(() => domain.chan_drop(gpu_lock))
@@ -1482,6 +1794,7 @@ pub fn run_serve_qwen4(cfg: Qwen4ServeConfig) -> Result[String, String] !io = {
     let _ = gpu.free(z_gdn)
     let _ = gpu.free(z_conv)
     let _ = gpu.free(z_ple)
+    free_qwen4_real_prefill_state(pf)
     free_qwen4_real_state(st)
     free_qwen4_real_weights(w)
     unload_q4_cudax_rt(rt)
@@ -1572,12 +1885,12 @@ test "qwen4_serve CLI argument parser validates all flags and rejects malformed 
   assert ok1.weights_dir == "/models/qwen4"
   assert ok1.host == "127.0.0.1"
   assert ok1.port == 9123
-  assert ok1.use_fp8 && ok1.use_mtp && ok1.ple_in_ram
-  let ok2 = match parse_qwen4_serve_args(["serve-qwen4", "--weights", "/models/qwen4", "--ple-disk"]) {
+  assert ok1.use_fp8 && ok1.use_mtp && ok1.ple_in_ram && ok1.use_chunked_prefill && not ok1.verify_prefill
+  let ok2 = match parse_qwen4_serve_args(["serve-qwen4", "--weights", "/models/qwen4", "--ple-disk", "--seq-prefill", "--verify-prefill"]) {
     Ok(c) -> c
     Err(e) -> panic(e)
   }
-  assert not ok2.ple_in_ram
+  assert not ok2.ple_in_ram && not ok2.use_chunked_prefill && ok2.verify_prefill
 
   # Verify host-RAM PLE row slicing extracts exact 256-byte rows at non-zero offsets across shards.
   var sb0 = bytes.buf()
@@ -1599,6 +1912,21 @@ test "qwen4_serve CLI argument parser validates all flags and rejects malformed 
   assert bytes.at(ple_rows, 3 * Q4S_PLE_ROW_BYTES) == 22
   assert bytes.at(ple_rows, 4 * Q4S_PLE_ROW_BYTES - 1) == 22
   assert match extract_ple_rows_from_ram([bytes.freeze(sb0)], 3, [3]) { Err(_) -> true, Ok(_) -> false }
+  let u32_raw = bytes.freeze(put_u32_le(put_u32_le(bytes.buf(), 0x01020304), 248069))
+  assert bytes.unpack_ints(u32_raw, 4, true) == [0x01020304, 248069]
+  let mult_t = [3, 5, 7]
+  let offs_t = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  let vszs_t = [6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6]
+  let ram_shards = [bytes.freeze(sb0), bytes.freeze(sb1)]
+  let ple_via_append = match append_ple_token_from_ram(bytes.buf(), ram_shards, 3, 11, 13, 17, mult_t, offs_t, vszs_t) {
+    Ok(b) -> bytes.freeze(b)
+    Err(e) -> panic(e.message)
+  }
+  let ple_via_rids = match extract_ple_rows_from_ram(ram_shards, 3, compute_ple_row_ids(11, 13, 17, mult_t, offs_t, vszs_t)) {
+    Ok(b) -> b
+    Err(e) -> panic(e.message)
+  }
+  assert ple_via_append == ple_via_rids
   assert ok1.default_max_tokens == 128
   assert ok1.model_id == "qwen4-prod"
   assert ok1.cors_origin == Some("https://app.example")

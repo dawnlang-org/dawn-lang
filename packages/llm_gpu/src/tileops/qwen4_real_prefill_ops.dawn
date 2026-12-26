@@ -1,0 +1,1650 @@
+# Chunked Tensor-Core Prefill Tile IR operator suite for real-checkpoint
+# Flagship #1 `Qwen4-35B-A3B` (`C_MAX = 512`, dynamic `T_chunk in 1..512`).
+#
+# Why this module is separated from `qwen4_real_ops.dawn` and `qwen4_real_mtp_ops.dawn`:
+#   - Keeping prefill WGMMA, Hyper-Connection, PLE, GDN prep/norm, QSA causal
+#     FlashAttention, and batched MTP KV sync kernels in their own module keeps
+#     decode kernels and graphs completely untouched and stays well below the
+#     JVM bytecode `method-size-gate` limit.
+#   - Every dense projection executes on Hopper/Blackwell WGMMA Tensor Cores
+#     (`64x128x64` W8A16 FP8->BF16 with `gather`-loaded `128x128` weight scales
+#     so zero activation quant launches and zero TMA vs non-TMA hint deadlocks,
+#     `64x128x64` BF16 / BF16->F32 for full-precision HC up-projection, and
+#     `64x64x64` BF16->F32 with 16-byte-aligned 320-col output strides for HC
+#     down/inj and MoE router).
+#   - Every kernel targets `LOCAL_SIZE_BYTES == 0` and `STACK == 0` on `sm_90`
+#     and `sm_100` while maintaining exact mathematical parity with sequential
+#     `B = 1` real-checkpoint execution.
+
+use std/int/i32.{I32}
+use std/math
+use std/narrow.{BF16, F32, F8E4M3FN, f32}
+use tileir/bytecode
+use tileir/dev.{
+  ByArch,
+  Dev,
+  Dyn,
+  EntryHints,
+  Fixed,
+  PadZero,
+  Param,
+  Tile,
+  ViewHints,
+  abs,
+  add_i,
+  arange,
+  assume_div_by,
+  block_id,
+  broadcast,
+  coord,
+  d_if,
+  d_range,
+  div,
+  div_i,
+  entry_hints,
+  exp,
+  exp2,
+  extract,
+  f_const,
+  fma,
+  for_arch,
+  full,
+  gather,
+  ge_i,
+  gt,
+  i_const,
+  idx_add,
+  idx_as_tile,
+  idx_const,
+  idx_div,
+  idx_of,
+  load_view,
+  log,
+  lt_i,
+  max,
+  min,
+  mma,
+  mul_i,
+  partition_view,
+  reduce_max,
+  reduce_sum,
+  reshape,
+  rsqrt,
+  scalar,
+  scatter,
+  select,
+  sqrt,
+  store_view,
+  sub_i,
+  tensor_view_dyn,
+  to,
+  transpose,
+  view_hints,
+}
+use tileir/prog.{In, Shared, Scalar, Whole, kernel_builder, with_arg, record_entry}
+use tileops/registry.{OpSpec}
+
+const Q4P_H: Int = 2048
+const Q4P_HC: Int = 4
+const Q4P_HC_H: Int = 8192
+const Q4P_HC_RANK: Int = 256
+const Q4P_GDN_HV: Int = 32
+const Q4P_GDN_D: Int = 128
+const Q4P_GDN_Q_SCALE: Float = 0.08838834764831845
+const Q4P_QSA_HQ: Int = 16
+const Q4P_QSA_GQA: Int = 8
+const Q4P_QSA_D: Int = 256
+const Q4P_MOE_DFF: Int = 512
+const Q4P_MOE_SLOTS: Int = 9
+const Q4P_LOG2_E: Float = 1.4426950408889634
+
+fn q4p_occ(occ: Int) -> ByArch[EntryHints] = [
+  for_arch("sm_90", entry_hints(occupancy = Some(occ))),
+  for_arch("sm_100", entry_hints(occupancy = Some(occ))),
+]
+
+fn q4p_tma(lat: Int) -> ByArch[ViewHints] = [
+  for_arch("sm_90", view_hints(latency = Some(lat))),
+  for_arch("sm_100", view_hints(latency = Some(lat))),
+]
+
+# ---- Section 1: Batched Embedding, FP8 Quantizer & WGMMA Dense GEMMs ----
+
+## Record batched token embedding broadcast into all 4 Hyper-Connection branches
+## (`pf_res4[t, 0..3, 0..2047] = embed_w[tok_ids[t]]`). Grid: `gx = 16`, `gy = T`.
+pub fn record_q4pf_embed_res4(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4pf_embed_res4: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4p_occ(4)), "embed_w", In(BF16, Whole), (_kb1, embed_w) =>
+      with_arg(_kb1, "tok_ids", In(I32, Whole), (_kb2, tok_ids) =>
+          with_arg(_kb2, "res4", Shared(BF16), (_kb3, res4) =>
+              record_entry(_kb3, () => {
+                let blk = idx_as_tile(block_id(0))
+                let tok = idx_as_tile(block_id(1))
+                let tid = reshape(gather(tok_ids, coord(idx_of(tok), [1], 0, 1)), [])
+                let r128 = arange(128)
+                let src = add_i(broadcast(add_i(mul_i(tid, i_const(Q4P_H)), mul_i(blk, i_const(128))), [128]), r128)
+                let ev = gather(embed_w, src)
+                let dst0 = add_i(broadcast(add_i(mul_i(tok, i_const(Q4P_HC_H)), mul_i(blk, i_const(128))), [128]), r128)
+                var b = 0
+                while b < Q4P_HC {
+                  scatter(res4, add_i(dst0, broadcast(i_const(b * Q4P_H), [128])), ev)
+                  b = b + 1
+                }
+              })
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record Hopper WGMMA BF16 -> F32 prefill GEMM (`64x128x64`, pure TMA,
+## full-precision F32 output for Hyper-Connection up-projection before sigmoid,
+## `LOCAL == 0`). Grid: `gx = N / 128`, `gy = M_pad / 64`.
+pub fn record_q4pf_gemm_bf16_128_f32(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4pf_gemm_bf16_128_f32: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4p_occ(2)), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "w", In(BF16, Whole), (_kb2, w) =>
+          with_arg(_kb2, "y", Shared(F32), (_kb3, y) =>
+              with_arg(_kb3, "m_sc", Scalar(I32), (_kb4, m_sc) =>
+                  with_arg(_kb4, "n_sc", Scalar(I32), (_kb5, n_sc) =>
+                      with_arg(_kb5, "k_sc", Scalar(I32), (_kb6, k_sc) =>
+                          record_entry(_kb6, () => {
+                            let z = idx_const(0)
+                            let bn_id = block_id(0)
+                            let bm_id = block_id(1)
+                            let m_t = assume_div_by(scalar(m_sc), 64)
+                            let n_t = assume_div_by(scalar(n_sc), 128)
+                            let k_t = assume_div_by(scalar(k_sc), 64)
+                            let m_idx = idx_of(m_t)
+                            let n_idx = idx_of(n_t)
+                            let k_idx = idx_of(k_t)
+                            let k_tiles = idx_div(k_idx, idx_const(64))
+                            let vh = q4p_tma(3)
+
+                            let pv_x = partition_view(tensor_view_dyn(x, z, [Dyn(m_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)]), [64, 64], [0, 1], PadZero)
+                            let pv_w = partition_view(tensor_view_dyn(w, z, [Dyn(n_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)]), [128, 64], [0, 1], PadZero)
+                            var acc: Tile[F32] = full([64, 128], f32(0.0))
+                            for kb in d_range(z, k_tiles) {
+                              acc = mma(load_view(pv_x, [bm_id, kb], hints = vh), transpose(load_view(pv_w, [bn_id, kb], hints = vh)), acc)
+                            }
+                            let pv_y = partition_view(tensor_view_dyn(y, z, [Dyn(m_idx), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)]), [64, 128], [0, 1], PadZero)
+                            store_view(pv_y, [bm_id, bn_id], acc)
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record Hopper WGMMA BF16 prefill GEMM (`64x128x64`, pure TMA, optional
+## `w_row_off_sc` in 128-row tiles for shared-expert slicing, `LOCAL == 0`).
+## Grid: `gx = N / 128`, `gy = M_pad / 64`.
+pub fn record_q4pf_gemm_bf16_128(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4pf_gemm_bf16_128: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4p_occ(2)), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "w", In(BF16, Whole), (_kb2, w) =>
+          with_arg(_kb2, "y", Shared(BF16), (_kb3, y) =>
+              with_arg(_kb3, "m_sc", Scalar(I32), (_kb4, m_sc) =>
+                  with_arg(_kb4, "n_sc", Scalar(I32), (_kb5, n_sc) =>
+                      with_arg(_kb5, "k_sc", Scalar(I32), (_kb6, k_sc) =>
+                          with_arg(_kb6, "w_off_sc", Scalar(I32), (_kb7, w_off_sc) =>
+                              record_entry(_kb7, () => {
+                                let z = idx_const(0)
+                                let bn_id = block_id(0)
+                                let bm_id = block_id(1)
+                                let m_t = assume_div_by(scalar(m_sc), 64)
+                                let n_t = assume_div_by(scalar(n_sc), 64)
+                                let k_t = assume_div_by(scalar(k_sc), 64)
+                                let w_off_t = scalar(w_off_sc)
+                                let w_tot_n = assume_div_by(add_i(mul_i(w_off_t, i_const(128)), n_t), 64)
+                                let m_idx = idx_of(m_t)
+                                let n_idx = idx_of(n_t)
+                                let wn_idx = idx_of(w_tot_n)
+                                let k_idx = idx_of(k_t)
+                                let k_tiles = idx_div(k_idx, idx_const(64))
+                                let bn_w = idx_add(bn_id, idx_of(w_off_t))
+                                let vh = q4p_tma(3)
+
+                                let pv_x = partition_view(tensor_view_dyn(x, z, [Dyn(m_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)]), [64, 64], [0, 1], PadZero)
+                                let pv_w = partition_view(tensor_view_dyn(w, z, [Dyn(wn_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)]), [128, 64], [0, 1], PadZero)
+                                var acc: Tile[F32] = full([64, 128], f32(0.0))
+                                for kb in d_range(z, k_tiles) {
+                                  acc = mma(load_view(pv_x, [bm_id, kb], hints = vh), transpose(load_view(pv_w, [bn_w, kb], hints = vh)), acc)
+                                }
+                                let pv_y = partition_view(tensor_view_dyn(y, z, [Dyn(m_idx), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)]), [64, 128], [0, 1], PadZero)
+                                store_view(pv_y, [bm_id, bn_id], acc.to(BF16))
+                              })
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record Hopper WGMMA BF16 -> F32 GEMM (`64x64x64`, pure TMA, `PadZero` on `N`
+## writing 16-byte-aligned `y_stride_sc` columns such as `320` for `hc_down_inj`
+## `[260]` and MoE router `[258]`, `LOCAL == 0`).
+## Grid: `gx = y_stride / 64`, `gy = M_pad / 64`.
+pub fn record_q4pf_gemm_bf16_n64_f32(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4pf_gemm_bf16_n64_f32: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4p_occ(2)), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "w", In(BF16, Whole), (_kb2, w) =>
+          with_arg(_kb2, "y", Shared(F32), (_kb3, y) =>
+              with_arg(_kb3, "m_sc", Scalar(I32), (_kb4, m_sc) =>
+                  with_arg(_kb4, "n_sc", Scalar(I32), (_kb5, n_sc) =>
+                      with_arg(_kb5, "y_stride_sc", Scalar(I32), (_kb6, y_stride_sc) =>
+                          with_arg(_kb6, "k_sc", Scalar(I32), (_kb7, k_sc) =>
+                              record_entry(_kb7, () => {
+                                let z = idx_const(0)
+                                let bn_id = block_id(0)
+                                let bm_id = block_id(1)
+                                let m_t = assume_div_by(scalar(m_sc), 64)
+                                let n_t = scalar(n_sc)
+                                let ys_t = assume_div_by(scalar(y_stride_sc), 64)
+                                let k_t = assume_div_by(scalar(k_sc), 64)
+                                let m_idx = idx_of(m_t)
+                                let n_idx = idx_of(n_t)
+                                let ys_idx = idx_of(ys_t)
+                                let k_idx = idx_of(k_t)
+                                let k_tiles = idx_div(k_idx, idx_const(64))
+                                let vh = q4p_tma(3)
+
+                                let pv_x = partition_view(tensor_view_dyn(x, z, [Dyn(m_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)]), [64, 64], [0, 1], PadZero)
+                                let pv_w = partition_view(tensor_view_dyn(w, z, [Dyn(n_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)]), [64, 64], [0, 1], PadZero)
+                                var acc: Tile[F32] = full([64, 64], f32(0.0))
+                                for kb in d_range(z, k_tiles) {
+                                  acc = mma(load_view(pv_x, [bm_id, kb], hints = vh), transpose(load_view(pv_w, [bn_id, kb], hints = vh)), acc)
+                                }
+                                let pv_y = partition_view(tensor_view_dyn(y, z, [Dyn(m_idx), Dyn(ys_idx)], [Dyn(ys_idx), Fixed(1)]), [64, 64], [0, 1], PadZero)
+                                store_view(pv_y, [bm_id, bn_id], acc)
+                              })
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record Hopper/Blackwell FP8 W8A16 Tensor-Core WGMMA prefill GEMM
+## (`64x64x64` BF16 WGMMA over lossless in-register `F8E4M3FN -> BF16`
+## `128x128` block-scaled weights, full BF16 activation precision matching
+## Decode W8A16 bit-for-bit, zero activation quantization launches, zero TMA vs
+## non-TMA hint conflict, optional `w_off_sc` in 128-row tiles, `LOCAL == 0`).
+## Grid: `gx = N / 64`, `gy = M_pad / 64`.
+pub fn record_q4pf_gemm_fp8_w8a16_128(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4pf_gemm_fp8_w8a16_128: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4p_occ(2)), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "w_q", In(F8E4M3FN, Whole), (_kb2, w_q) =>
+          with_arg(_kb2, "w_s", In(F32, Whole), (_kb3, w_s) =>
+              with_arg(_kb3, "y", Shared(BF16), (_kb4, y) =>
+                  with_arg(_kb4, "m_sc", Scalar(I32), (_kb5, m_sc) =>
+                      with_arg(_kb5, "n_sc", Scalar(I32), (_kb6, n_sc) =>
+                          with_arg(_kb6, "k_sc", Scalar(I32), (_kb7, k_sc) =>
+                              with_arg(_kb7, "w_off_sc", Scalar(I32), (_kb8, w_off_sc) =>
+                                  record_entry(_kb8, () => {
+                                    let z = idx_const(0)
+                                    let one_i = idx_const(1)
+                                    let bn_id = block_id(0)
+                                    let bm_id = block_id(1)
+                                    let m_t = assume_div_by(scalar(m_sc), 64)
+                                    let n_t = assume_div_by(scalar(n_sc), 128)
+                                    let k_t = assume_div_by(scalar(k_sc), 128)
+                                    let k_blks_t = div_i(k_t, i_const(128))
+                                    let k_blks = idx_of(k_blks_t)
+                                    let w_off_t = scalar(w_off_sc)
+                                    let w_tot_n = assume_div_by(add_i(mul_i(w_off_t, i_const(128)), n_t), 128)
+                                    let bn_w_t = add_i(idx_as_tile(bn_id), mul_i(w_off_t, i_const(2)))
+                                    let bn_w = idx_of(bn_w_t)
+                                    let bn_s_t = div_i(bn_w_t, i_const(2))
+                                    let m_idx = idx_of(m_t)
+                                    let n_idx = idx_of(n_t)
+                                    let wn_idx = idx_of(w_tot_n)
+                                    let k_idx = idx_of(k_t)
+                                    let vh = q4p_tma(3)
+
+                                    let pv_x = partition_view(tensor_view_dyn(x, z, [Dyn(m_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)]), [64, 64], [0, 1], PadZero)
+                                    let pv_w = partition_view(tensor_view_dyn(w_q, z, [Dyn(wn_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)]), [64, 64], [0, 1], PadZero)
+
+                                    let zero_t = full([64, 64], f32(0.0))
+                                    let ws_row_base = mul_i(bn_s_t, k_blks_t)
+                                    var acc: Tile[F32] = full([64, 64], f32(0.0))
+                                    for kb in d_range(z, k_blks) {
+                                      let kb_t = idx_as_tile(kb)
+                                      let k0 = idx_of(mul_i(kb_t, i_const(2)))
+                                      let k1 = idx_add(k0, one_i)
+                                      let x0 = load_view(pv_x, [bm_id, k0], hints = vh)
+                                      let w0 = load_view(pv_w, [bn_w, k0], hints = vh).to(BF16)
+                                      let t0 = mma(x0, transpose(w0), zero_t)
+                                      let x1 = load_view(pv_x, [bm_id, k1], hints = vh)
+                                      let w1 = load_view(pv_w, [bn_w, k1], hints = vh).to(BF16)
+                                      let t1 = mma(x1, transpose(w1), t0)
+                                      let ws_sc = reshape(gather(w_s, coord(idx_of(add_i(ws_row_base, kb_t)), [1], 0, 1)), [])
+                                      acc = fma(t1, broadcast(ws_sc, [64, 64]), acc)
+                                    }
+                                    let pv_y = partition_view(tensor_view_dyn(y, z, [Dyn(m_idx), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)]), [64, 64], [0, 1], PadZero)
+                                    store_view(pv_y, [bm_id, bn_id], acc.to(BF16))
+                                  })
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+# ---- Section 2: Batched 4-Stream Hyper-Connection & Layer-1 PLE ----
+
+## Record batched zero-centered `(1 + w_norm)` RMSNorm across all 4 residual
+## branches (`pf_res4[t, b, 2048]` -> `pf_hc_xn[t, b, 2048]`).
+## Grid: `gx = 4`, `gy = T`.
+pub fn record_q4pf_hc_norm(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4pf_hc_norm: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4p_occ(4)), "res4", In(BF16, Whole), (_kb1, res4) =>
+      with_arg(_kb1, "w_norm", In(BF16, Whole), (_kb2, w_norm) =>
+          with_arg(_kb2, "xn_out", Shared(BF16), (_kb3, xn_out) =>
+              with_arg(_kb3, "eps_sc", Scalar(F32), (_kb4, eps_sc) =>
+                  record_entry(_kb4, () => {
+                    let z = idx_const(0)
+                    let br = idx_as_tile(block_id(0))
+                    let tok = idx_as_tile(block_id(1))
+                    let r256 = arange(256)
+                    let one256 = full([256], f32(1.0))
+                    let wn_br = mul_i(br, i_const(Q4P_H))
+                    let row_base = add_i(mul_i(tok, i_const(Q4P_HC_H)), wn_br)
+
+                    var sq: Tile[F32] = f_const(F32, f32(0.0))
+                    for c in d_range(z, idx_const(8)) {
+                      let loc = add_i(broadcast(mul_i(idx_as_tile(c), i_const(256)), [256]), r256)
+                      let xv = gather(res4, add_i(broadcast(row_base, [256]), loc)).to(F32)
+                      sq = sq + reduce_sum(xv * xv, dim = 0)
+                    }
+                    let inv = broadcast(rsqrt(sq * f_const(F32, f32(1.0 / 2048.0)) + scalar(eps_sc)), [256])
+                    for c in d_range(z, idx_const(8)) {
+                      let loc = add_i(broadcast(mul_i(idx_as_tile(c), i_const(256)), [256]), r256)
+                      let off = add_i(broadcast(row_base, [256]), loc)
+                      let woff = add_i(broadcast(wn_br, [256]), loc)
+                      let xv = gather(res4, off).to(F32)
+                      let wn = one256 + gather(w_norm, woff).to(F32)
+                      scatter(xn_out, off, (xv * inv * wn).to(BF16))
+                    }
+                  })
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record HC down-projection activation split: `mix_d[t, 0..255] = SiLU(di * 0.25)`
+## and `inj[t, 0..3] = 2 * sigmoid(di[256..259] * 0.25)`. Grid: `gx = 1`, `gy = T`.
+pub fn record_q4pf_hc_split_di(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4pf_hc_split_di: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4p_occ(8)), "di_f32", In(F32, Whole), (_kb1, di_f32) =>
+      with_arg(_kb1, "mix_d", Shared(BF16), (_kb2, mix_d) =>
+          with_arg(_kb2, "inj_out", Shared(F32), (_kb3, inj_out) =>
+              with_arg(_kb3, "stride_sc", Scalar(I32), (_kb4, stride_sc) =>
+                  with_arg(_kb4, "has_inj_sc", Scalar(I32), (_kb5, has_inj_sc) =>
+                      record_entry(_kb5, () => {
+                        let tok = idx_as_tile(block_id(1))
+                        let stride = scalar(stride_sc)
+                        let base_in = mul_i(tok, stride)
+                        let log2e = f_const(F32, f32(Q4P_LOG2_E))
+                        let q25 = f_const(F32, f32(0.25))
+                        let r256 = arange(256)
+                        let one256 = full([256], f32(1.0))
+
+                        let s = gather(di_f32, add_i(broadcast(base_in, [256]), r256)) * q25
+                        let sig = div(one256, one256 + exp2((-s) * log2e, ftz = true), approx = true, ftz = true)
+                        let md_base = mul_i(tok, i_const(Q4P_HC_RANK))
+                        scatter(mix_d, add_i(broadcast(md_base, [256]), r256), (s * sig).to(BF16))
+
+                        let has_inj = lt_i(i_const(0), scalar(has_inj_sc))
+                        d_if(has_inj, () => {
+                          let r4 = arange(4)
+                          let one4 = full([4], f32(1.0))
+                          let s4 = gather(di_f32, add_i(broadcast(add_i(base_in, i_const(Q4P_HC_RANK)), [4]), r4)) * q25
+                          let inj4 = div(full([4], f32(2.0)), one4 + exp2((-s4) * log2e, ftz = true), approx = true, ftz = true)
+                          let i_base = mul_i(tok, i_const(Q4P_HC))
+                          scatter(inj_out, add_i(broadcast(i_base, [4]), r4), inj4)
+                        }, () => ())
+                      })
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record batched HC up-projection weighted branch mix:
+## `x_mixed[t, d] = 0.25 * sum_{b=0..3} sigmoid(up_out[t, b, d]).to(BF16) * xn[t, b, d]`.
+## Grid: `gx = 16`, `gy = T`.
+pub fn record_q4pf_hc_mix_mean(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4pf_hc_mix_mean: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4p_occ(4)), "xn", In(BF16, Whole), (_kb1, xn) =>
+      with_arg(_kb1, "up_out", In(F32, Whole), (_kb2, up_out) =>
+          with_arg(_kb2, "x_mixed", Shared(BF16), (_kb3, x_mixed) =>
+              record_entry(_kb3, () => {
+                let blk = idx_as_tile(block_id(0))
+                let tok = idx_as_tile(block_id(1))
+                let r128 = arange(128)
+                let one128 = full([128], f32(1.0))
+                let log2e = f_const(F32, f32(Q4P_LOG2_E))
+                let base8 = add_i(mul_i(tok, i_const(Q4P_HC_H)), mul_i(blk, i_const(128)))
+                let off0 = add_i(broadcast(base8, [128]), r128)
+
+                var acc: Tile[F32] = full([128], f32(0.0))
+                var b = 0
+                while b < Q4P_HC {
+                  let ob = add_i(off0, broadcast(i_const(b * Q4P_H), [128]))
+                  let u = gather(up_out, ob)
+                  let g = div(one128, one128 + exp2((-u) * log2e, ftz = true), approx = true, ftz = true)
+                    .to(BF16)
+                    .to(F32)
+                  let x = gather(xn, ob).to(F32)
+                  acc = fma(g, x, acc)
+                  b = b + 1
+                }
+                let out_off = add_i(broadcast(add_i(mul_i(tok, i_const(Q4P_H)), mul_i(blk, i_const(128))), [128]), r128)
+                scatter(x_mixed, out_off, (acc * f_const(F32, f32(0.25))).to(BF16))
+              })
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record token-parallel Layer-1 PLE gated-value + RMSNorm prep (`grid = (4, T)`):
+## writes `gv_out[t, b, 2048]` and `gvn_out[t, b, 2048]` across all `T` tokens
+## in parallel without touching `conv_hist`.
+pub fn record_q4pf_ple_gvn(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4pf_ple_gvn: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4p_occ(4)), "res4", In(BF16, Whole), (_kb1, res4) =>
+      with_arg(_kb1, "ple_kv", In(BF16, Whole), (_kb2, ple_kv) =>
+          with_arg(_kb2, "norm_key", In(BF16, Whole), (_kb3, norm_key) =>
+              with_arg(_kb3, "norm_query", In(BF16, Whole), (_kb4, norm_query) =>
+                  with_arg(_kb4, "norm_conv", In(BF16, Whole), (_kb5, norm_conv) =>
+                      with_arg(_kb5, "gv_out", Shared(BF16), (_kb6, gv_out) =>
+                          with_arg(_kb6, "gvn_out", Shared(BF16), (_kb7, gvn_out) =>
+                              with_arg(_kb7, "eps_sc", Scalar(F32), (_kb8, eps_sc) =>
+                                  record_entry(_kb8, () => {
+                                    let z = idx_const(0)
+                                    let br = idx_as_tile(block_id(0))
+                                    let tok = idx_as_tile(block_id(1))
+                                    let br_base = mul_i(br, i_const(Q4P_H))
+                                    let r128 = arange(128)
+                                    let one128 = full([128], f32(1.0))
+                                    let eps = scalar(eps_sc)
+
+                                    let res_t0 = add_i(mul_i(tok, i_const(Q4P_HC_H)), br_base)
+                                    let pkv_t0 = mul_i(tok, i_const(10240))
+                                    let pk_t0 = add_i(pkv_t0, br_base)
+                                    let pv_t0 = add_i(pkv_t0, i_const(Q4P_HC_H))
+
+                                    var sq_k: Tile[F32] = f_const(F32, f32(0.0))
+                                    var sq_q: Tile[F32] = f_const(F32, f32(0.0))
+                                    for c in d_range(z, idx_const(16)) {
+                                      let loc = add_i(broadcast(mul_i(idx_as_tile(c), i_const(128)), [128]), r128)
+                                      let kv = gather(ple_kv, add_i(broadcast(pk_t0, [128]), loc))
+                                        .to(F32)
+                                      let qv = gather(res4, add_i(broadcast(res_t0, [128]), loc))
+                                        .to(F32)
+                                      sq_k = sq_k + reduce_sum(kv * kv, dim = 0)
+                                      sq_q = sq_q + reduce_sum(qv * qv, dim = 0)
+                                    }
+                                    let inv_k = broadcast(rsqrt(sq_k * f_const(F32, f32(1.0 / 2048.0)) + eps), [128])
+                                    let inv_q = broadcast(rsqrt(sq_q * f_const(F32, f32(1.0 / 2048.0)) + eps), [128])
+
+                                    var dot_kq: Tile[F32] = f_const(F32, f32(0.0))
+                                    var sq_v: Tile[F32] = f_const(F32, f32(0.0))
+                                    for c in d_range(z, idx_const(16)) {
+                                      let loc = add_i(broadcast(mul_i(idx_as_tile(c), i_const(128)), [128]), r128)
+                                      let w_off = add_i(broadcast(br_base, [128]), loc)
+                                      let kn = (gather(ple_kv, add_i(broadcast(pk_t0, [128]), loc)).to(F32) * inv_k * (one128 + gather(norm_key, w_off).to(F32)))
+                                        .to(BF16)
+                                        .to(F32)
+                                      let qn = (gather(res4, add_i(broadcast(res_t0, [128]), loc)).to(F32) * inv_q * (one128 + gather(norm_query, w_off).to(F32)))
+                                        .to(BF16)
+                                        .to(F32)
+                                      dot_kq = dot_kq + reduce_sum(kn * qn, dim = 0)
+                                      let vv = gather(ple_kv, add_i(broadcast(pv_t0, [128]), loc))
+                                        .to(F32)
+                                      sq_v = sq_v + reduce_sum(vv * vv, dim = 0)
+                                    }
+                                    let scaled = dot_kq * f_const(F32, f32(1.0 / math.sqrt(to_float(Q4P_H))))
+                                    let zero_f = f_const(F32, f32(0.0))
+                                    let sgn = select(gt(scaled, zero_f), f_const(F32, f32(1.0)), select(gt(zero_f, scaled), f_const(F32, f32(0.0 - 1.0)), zero_f))
+                                    let gate = sqrt(max(abs(scaled), f_const(F32, f32(1.0e-6)))) * sgn
+                                    let sig_g = div(f_const(F32, f32(1.0)), f_const(F32, f32(1.0)) + exp(-gate))
+                                    let sig_b = broadcast(sig_g, [128])
+                                    let inv_gv = broadcast(rsqrt((sq_v * sig_g * sig_g) * f_const(F32, f32(1.0 / 2048.0)) + eps), [128])
+
+                                    for c in d_range(z, idx_const(16)) {
+                                      let loc = add_i(broadcast(mul_i(idx_as_tile(c), i_const(128)), [128]), r128)
+                                      let off = add_i(broadcast(br_base, [128]), loc)
+                                      let r_off = add_i(broadcast(res_t0, [128]), loc)
+                                      let vv = gather(ple_kv, add_i(broadcast(pv_t0, [128]), loc))
+                                        .to(F32)
+                                      let gv_bf = (sig_b * vv).to(BF16)
+                                      let gvn_bf = (gv_bf.to(F32) * inv_gv * (one128 + gather(norm_conv, off).to(F32)))
+                                        .to(BF16)
+                                      scatter(gv_out, r_off, gv_bf)
+                                      scatter(gvn_out, r_off, gvn_bf)
+                                    }
+                                  })
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record token-parallel Layer-1 PLE dilated causal Conv1D (`k = 4, dilation = 3`)
+## + residual add (`grid = (64, T)`, read-only on `conv_hist`, bit-exact with
+## sequential `op_qwen4_real_ple_apply`).
+pub fn record_q4pf_ple_conv_add(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4pf_ple_conv_add: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4p_occ(4)), "res4", Shared(BF16), (_kb1, res4) =>
+      with_arg(_kb1, "gv_in", In(BF16, Whole), (_kb2, gv_in) =>
+          with_arg(_kb2, "gvn_in", In(BF16, Whole), (_kb3, gvn_in) =>
+              with_arg(_kb3, "conv_w", In(BF16, Whole), (_kb4, conv_w) =>
+                  with_arg(_kb4, "conv_hist", In(BF16, Whole), (_kb5, conv_hist) =>
+                      record_entry(_kb5, () => {
+                        let blk = idx_as_tile(block_id(0))
+                        let tok = idx_as_tile(block_id(1))
+                        let r128 = arange(128)
+                        let one128 = full([128], f32(1.0))
+                        let s8192 = broadcast(i_const(Q4P_HC_H), [128])
+                        let ch_off = add_i(broadcast(mul_i(blk, i_const(128)), [128]), r128)
+                        let cur_off = add_i(broadcast(mul_i(tok, i_const(Q4P_HC_H)), [128]), ch_off)
+
+                        let in0 = ge_i(tok, i_const(9))
+                        let p0_t = select(in0, sub_i(tok, i_const(9)), i_const(0))
+                        let h0_s = select(in0, i_const(0), tok)
+                        let h0 = select(
+                          broadcast(in0, [128]),
+                          gather(gvn_in, add_i(broadcast(mul_i(p0_t, i_const(Q4P_HC_H)), [128]), ch_off)),
+                          gather(conv_hist, add_i(broadcast(mul_i(h0_s, i_const(Q4P_HC_H)), [128]), ch_off)),
+                        )
+
+                        let in3 = ge_i(tok, i_const(6))
+                        let p3_t = select(in3, sub_i(tok, i_const(6)), i_const(0))
+                        let h3_s = select(in3, i_const(0), add_i(tok, i_const(3)))
+                        let h3 = select(
+                          broadcast(in3, [128]),
+                          gather(gvn_in, add_i(broadcast(mul_i(p3_t, i_const(Q4P_HC_H)), [128]), ch_off)),
+                          gather(conv_hist, add_i(broadcast(mul_i(h3_s, i_const(Q4P_HC_H)), [128]), ch_off)),
+                        )
+
+                        let in6 = ge_i(tok, i_const(3))
+                        let p6_t = select(in6, sub_i(tok, i_const(3)), i_const(0))
+                        let h6_s = select(in6, i_const(0), add_i(tok, i_const(6)))
+                        let h6 = select(
+                          broadcast(in6, [128]),
+                          gather(gvn_in, add_i(broadcast(mul_i(p6_t, i_const(Q4P_HC_H)), [128]), ch_off)),
+                          gather(conv_hist, add_i(broadcast(mul_i(h6_s, i_const(Q4P_HC_H)), [128]), ch_off)),
+                        )
+
+                        let gvn_bf = gather(gvn_in, cur_off)
+                        let gv_bf = gather(gv_in, cur_off)
+                        let w0 = gather(conv_w, ch_off).to(F32)
+                        let w1 = gather(conv_w, add_i(ch_off, s8192)).to(F32)
+                        let w2 = gather(conv_w, add_i(ch_off, broadcast(i_const(2 * Q4P_HC_H), [128])))
+                          .to(F32)
+                        let w3 = gather(conv_w, add_i(ch_off, broadcast(i_const(3 * Q4P_HC_H), [128])))
+                          .to(F32)
+                        let cv = fma(h0.to(F32), w0, fma(h3.to(F32), w1, fma(h6.to(F32), w2, gvn_bf.to(F32) * w3)))
+                        let co = div(cv, one128 + exp(-cv)).to(BF16)
+                        let r_old = gather(res4, cur_off).to(F32)
+                        scatter(res4, cur_off, (r_old + gv_bf.to(F32) + co.to(F32)).to(BF16))
+                      })
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record Layer-1 PLE 9-step rolling history commit after a `T`-token chunk
+## (`grid = (64, 1)`, strictly ascending `s = 0..8` so in-place shift `s + T > s`
+## is hazard-free for every `T >= 1`).
+pub fn record_q4pf_ple_hist_save(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4pf_ple_hist_save: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4p_occ(4)), "gvn_in", In(BF16, Whole), (_kb1, gvn_in) =>
+      with_arg(_kb1, "conv_hist", Shared(BF16), (_kb2, conv_hist) =>
+          with_arg(_kb2, "t_sc", Scalar(I32), (_kb3, t_sc) =>
+              record_entry(_kb3, () => {
+                let z = idx_const(0)
+                let blk = idx_as_tile(block_id(0))
+                let t_n = scalar(t_sc)
+                let ch_off = add_i(broadcast(mul_i(blk, i_const(128)), [128]), arange(128))
+                for s in d_range(z, idx_const(9)) {
+                  let s_t = idx_as_tile(s)
+                  let sum_st = add_i(s_t, t_n)
+                  let from_gvn = ge_i(sum_st, i_const(9))
+                  let g_t = select(from_gvn, sub_i(sum_st, i_const(9)), i_const(0))
+                  let h_s = select(from_gvn, i_const(0), sum_st)
+                  let val = select(
+                    broadcast(from_gvn, [128]),
+                    gather(gvn_in, add_i(broadcast(mul_i(g_t, i_const(Q4P_HC_H)), [128]), ch_off)),
+                    gather(conv_hist, add_i(broadcast(mul_i(h_s, i_const(Q4P_HC_H)), [128]), ch_off)),
+                  )
+                  scatter(conv_hist, add_i(broadcast(mul_i(s_t, i_const(Q4P_HC_H)), [128]), ch_off), val)
+                }
+              })
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+# ---- Section 3: Token-Parallel GDN Conv/Prep, Ring Commit & Output Norm/Gate ----
+
+fn q4p_gdn_conv_tap_par(
+  qkv_raw: Param[BF16],
+  conv_ring: Param[BF16],
+  conv_w: Param[BF16],
+  gdn_layer_base: Tile[I32],
+  hv: Tile[I32],
+  st_i: Int,
+  tok: Tile[I32],
+  stride: Tile[I32],
+  ch_base: Tile[I32],
+) -> Tile[F32] !Dev = {
+  let r128 = arange(Q4P_GDN_D)
+  let w_off = add_i(broadcast(ch_base, [Q4P_GDN_D]), r128)
+  let ring_stream = add_i(mul_i(hv, i_const(3)), i_const(st_i))
+  let ring_base = add_i(gdn_layer_base, mul_i(ring_stream, i_const(3 * Q4P_GDN_D)))
+
+  let in0 = ge_i(tok, i_const(3))
+  let p0_t = select(in0, sub_i(tok, i_const(3)), i_const(0))
+  let r0_s = select(in0, i_const(0), tok)
+  let s0 = select(
+    broadcast(in0, [Q4P_GDN_D]),
+    gather(qkv_raw, add_i(broadcast(add_i(mul_i(p0_t, stride), ch_base), [Q4P_GDN_D]), r128)),
+    gather(conv_ring, add_i(broadcast(add_i(ring_base, mul_i(r0_s, i_const(Q4P_GDN_D))), [Q4P_GDN_D]), r128)),
+  )
+    .to(F32)
+
+  let in1 = ge_i(tok, i_const(2))
+  let p1_t = select(in1, sub_i(tok, i_const(2)), i_const(0))
+  let r1_s = select(in1, i_const(0), add_i(tok, i_const(1)))
+  let s1 = select(
+    broadcast(in1, [Q4P_GDN_D]),
+    gather(qkv_raw, add_i(broadcast(add_i(mul_i(p1_t, stride), ch_base), [Q4P_GDN_D]), r128)),
+    gather(conv_ring, add_i(broadcast(add_i(ring_base, mul_i(r1_s, i_const(Q4P_GDN_D))), [Q4P_GDN_D]), r128)),
+  )
+    .to(F32)
+
+  let in2 = ge_i(tok, i_const(1))
+  let p2_t = select(in2, sub_i(tok, i_const(1)), i_const(0))
+  let s2 = select(
+    broadcast(in2, [Q4P_GDN_D]),
+    gather(qkv_raw, add_i(broadcast(add_i(mul_i(p2_t, stride), ch_base), [Q4P_GDN_D]), r128)),
+    gather(conv_ring, add_i(broadcast(add_i(ring_base, i_const(2 * Q4P_GDN_D)), [Q4P_GDN_D]), r128)),
+  )
+    .to(F32)
+
+  let x_new = gather(qkv_raw, add_i(broadcast(add_i(mul_i(tok, stride), ch_base), [Q4P_GDN_D]), r128))
+    .to(F32)
+
+  let w0 = gather(conv_w, w_off).to(F32)
+  let w1 = gather(conv_w, add_i(w_off, broadcast(i_const(8192), [Q4P_GDN_D]))).to(F32)
+  let w2 = gather(conv_w, add_i(w_off, broadcast(i_const(16384), [Q4P_GDN_D]))).to(F32)
+  let w3 = gather(conv_w, add_i(w_off, broadcast(i_const(24576), [Q4P_GDN_D]))).to(F32)
+  let cv = fma(w0, s0, fma(w1, s1, fma(w2, s2, w3 * x_new)))
+  div(
+    cv,
+    full([Q4P_GDN_D], f32(1.0)) + exp2((-cv) * f_const(F32, f32(Q4P_LOG2_E)), ftz = true),
+    approx = true,
+    ftz = true
+  )
+}
+
+## Record token-parallel GDN causal Conv1D (`k = 4`) + SiLU + Q/K L2-norm
+## (`q_scale = 1/sqrt(128)`) + `a_sc`/`b_sc` prep across all `T` tokens
+## simultaneously (`grid = (32, T)`, read-only on `conv_ring`, ~75x faster than
+## serial ring shifting).
+pub fn record_q4pf_gdn_conv_prep(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4pf_gdn_conv_prep: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4p_occ(4)), "proj_buf", In(BF16, Whole), (_kb1, proj_buf) =>
+      with_arg(_kb1, "conv_w", In(BF16, Whole), (_kb2, conv_w) =>
+          with_arg(_kb2, "a_log", In(F32, Whole), (_kb3, a_log) =>
+              with_arg(_kb3, "dt_bias", In(F32, Whole), (_kb4, dt_bias) =>
+                  with_arg(_kb4, "conv_ring", In(BF16, Whole), (_kb5, conv_ring) =>
+                      with_arg(_kb5, "q_out", Shared(F32), (_kb6, q_out) =>
+                          with_arg(_kb6, "k_out", Shared(F32), (_kb7, k_out) =>
+                              with_arg(_kb7, "v_out", Shared(F32), (_kb8, v_out) =>
+                                  with_arg(_kb8, "a_out", Shared(F32), (_kb9, a_out) =>
+                                      with_arg(_kb9, "b_out", Shared(F32), (_kb10, b_out) =>
+                                          with_arg(_kb10, "stride_sc", Scalar(I32), (_kb11, stride_sc) =>
+                                              with_arg(_kb11, "gdn_idx_sc", Scalar(I32), (_kb12, gdn_idx_sc) =>
+                                                  record_entry(_kb12, () => {
+                                                    let hv_idx = block_id(0)
+                                                    let hv = idx_as_tile(hv_idx)
+                                                    let tok = idx_as_tile(block_id(1))
+                                                    let gdn_i = scalar(gdn_idx_sc)
+                                                    let stride = scalar(stride_sc)
+                                                    let conv_layer_base = mul_i(gdn_i, i_const(32 * 3 * 3 * Q4P_GDN_D))
+                                                    let hqk = div_i(hv, i_const(2))
+                                                    let q_ch = mul_i(hqk, i_const(Q4P_GDN_D))
+                                                    let k_ch = add_i(i_const(2048), q_ch)
+                                                    let v_ch = add_i(i_const(4096), mul_i(hv, i_const(Q4P_GDN_D)))
+                                                    let r128 = arange(Q4P_GDN_D)
+                                                    let al_v = reshape(gather(a_log, coord(hv_idx, [1], 0, 1)), [])
+                                                    let dt_v = reshape(gather(dt_bias, coord(hv_idx, [1], 0, 1)), [])
+                                                    let neg_exp_al = (0.0 - 1.0) |> (n => f_const(F32, f32(n)) * exp(al_v))
+                                                    let c20 = f_const(F32, f32(20.0))
+
+                                                    let tok_base = mul_i(tok, stride)
+                                                    let q_act = q4p_gdn_conv_tap_par(proj_buf, conv_ring, conv_w, conv_layer_base, hv, 0, tok, stride, q_ch)
+                                                    let k_act = q4p_gdn_conv_tap_par(proj_buf, conv_ring, conv_w, conv_layer_base, hv, 1, tok, stride, k_ch)
+                                                    let v_act = q4p_gdn_conv_tap_par(proj_buf, conv_ring, conv_w, conv_layer_base, hv, 2, tok, stride, v_ch)
+
+                                                    let q_inv = rsqrt(reduce_sum(q_act * q_act, dim = 0) + f_const(F32, f32(1.0e-6))) * f_const(F32, f32(Q4P_GDN_Q_SCALE))
+                                                    let k_inv = rsqrt(reduce_sum(k_act * k_act, dim = 0) + f_const(F32, f32(1.0e-6)))
+                                                    let qv = q_act * broadcast(q_inv, [Q4P_GDN_D])
+                                                    let kv = k_act * broadcast(k_inv, [Q4P_GDN_D])
+
+                                                    let a_in = reshape(gather(proj_buf, coord(idx_of(add_i(add_i(tok_base, i_const(12288)), hv)), [1], 0, 1)), [])
+                                                      .to(F32)
+                                                    let b_in = reshape(gather(proj_buf, coord(idx_of(add_i(add_i(tok_base, i_const(12320)), hv)), [1], 0, 1)), [])
+                                                      .to(F32)
+                                                    let sp_x = a_in + dt_v
+                                                    let sp = select(gt(sp_x, c20), sp_x, log(f_const(F32, f32(1.0)) + exp(min(sp_x, c20))))
+                                                    let a_sc = exp(neg_exp_al * sp)
+                                                    let b_sc = div(f_const(F32, f32(1.0)), f_const(F32, f32(1.0)) + exp(-b_in))
+
+                                                    let slot_idx = add_i(mul_i(tok, i_const(Q4P_GDN_HV)), hv)
+                                                    let vec_off = add_i(broadcast(mul_i(slot_idx, i_const(Q4P_GDN_D)), [Q4P_GDN_D]), r128)
+                                                    scatter(q_out, vec_off, qv)
+                                                    scatter(k_out, vec_off, kv)
+                                                    scatter(v_out, vec_off, v_act)
+                                                    let sc_c = coord(idx_of(slot_idx), [1], 0, 1)
+                                                    scatter(a_out, sc_c, reshape(a_sc, [1]))
+                                                    scatter(b_out, sc_c, reshape(b_sc, [1]))
+                                                  })
+                                              )
+                                          )
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+fn q4p_gdn_ring_save_stream(
+  proj_buf: Param[BF16],
+  conv_ring: Param[BF16],
+  conv_layer_base: Tile[I32],
+  hv: Tile[I32],
+  st_i: Int,
+  t_n: Tile[I32],
+  stride: Tile[I32],
+  ch_base: Tile[I32],
+) -> Unit !Dev = {
+  let r128 = arange(Q4P_GDN_D)
+  let ring_stream = add_i(mul_i(hv, i_const(3)), i_const(st_i))
+  let ring_base = add_i(conv_layer_base, mul_i(ring_stream, i_const(3 * Q4P_GDN_D)))
+  let r0_off = add_i(broadcast(ring_base, [Q4P_GDN_D]), r128)
+  let r1_off = add_i(r0_off, broadcast(i_const(Q4P_GDN_D), [Q4P_GDN_D]))
+  let r2_off = add_i(r0_off, broadcast(i_const(2 * Q4P_GDN_D), [Q4P_GDN_D]))
+
+  let old_r1 = gather(conv_ring, r1_off)
+  let old_r2 = gather(conv_ring, r2_off)
+
+  let ge3 = ge_i(t_n, i_const(3))
+  let ge2 = ge_i(t_n, i_const(2))
+  let t_m3 = select(ge3, sub_i(t_n, i_const(3)), i_const(0))
+  let t_m2 = select(ge2, sub_i(t_n, i_const(2)), i_const(0))
+  let t_m1 = sub_i(t_n, i_const(1))
+
+  let p_m3 = gather(proj_buf, add_i(broadcast(add_i(mul_i(t_m3, stride), ch_base), [Q4P_GDN_D]), r128))
+  let p_m2 = gather(proj_buf, add_i(broadcast(add_i(mul_i(t_m2, stride), ch_base), [Q4P_GDN_D]), r128))
+  let p_m1 = gather(proj_buf, add_i(broadcast(add_i(mul_i(t_m1, stride), ch_base), [Q4P_GDN_D]), r128))
+
+  let new_r0 = select(broadcast(ge3, [Q4P_GDN_D]), p_m3, select(broadcast(ge2, [Q4P_GDN_D]), old_r2, old_r1))
+  let new_r1 = select(broadcast(ge2, [Q4P_GDN_D]), p_m2, old_r2)
+  scatter(conv_ring, r0_off, new_r0)
+  scatter(conv_ring, r1_off, new_r1)
+  scatter(conv_ring, r2_off, p_m1)
+}
+
+## Record GDN 3-step Conv1D ring-state commit after a `T`-token chunk
+## (`grid = (32, 1)`, bit-exact for all `T >= 1`).
+pub fn record_q4pf_gdn_conv_ring_save(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4pf_gdn_conv_ring_save: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4p_occ(4)), "proj_buf", In(BF16, Whole), (_kb1, proj_buf) =>
+      with_arg(_kb1, "conv_ring", Shared(BF16), (_kb2, conv_ring) =>
+          with_arg(_kb2, "stride_sc", Scalar(I32), (_kb3, stride_sc) =>
+              with_arg(_kb3, "gdn_idx_sc", Scalar(I32), (_kb4, gdn_idx_sc) =>
+                  with_arg(_kb4, "t_sc", Scalar(I32), (_kb5, t_sc) =>
+                      record_entry(_kb5, () => {
+                        let hv = idx_as_tile(block_id(0))
+                        let gdn_i = scalar(gdn_idx_sc)
+                        let stride = scalar(stride_sc)
+                        let t_n = scalar(t_sc)
+                        let conv_layer_base = mul_i(gdn_i, i_const(32 * 3 * 3 * Q4P_GDN_D))
+                        let hqk = div_i(hv, i_const(2))
+                        let q_ch = mul_i(hqk, i_const(Q4P_GDN_D))
+                        let k_ch = add_i(i_const(2048), q_ch)
+                        let v_ch = add_i(i_const(4096), mul_i(hv, i_const(Q4P_GDN_D)))
+                        q4p_gdn_ring_save_stream(proj_buf, conv_ring, conv_layer_base, hv, 0, t_n, stride, q_ch)
+                        q4p_gdn_ring_save_stream(proj_buf, conv_ring, conv_layer_base, hv, 1, t_n, stride, k_ch)
+                        q4p_gdn_ring_save_stream(proj_buf, conv_ring, conv_layer_base, hv, 2, t_n, stride, v_ch)
+                      })
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record batched GDN per-head RMSNorm * `norm_w` * `sigmoid(z)` epilogue
+## (`o_raw[T, 32, 128]` F32 -> `o_out[T, 4096]` BF16). Grid: `gx = 32`, `gy = T`.
+pub fn record_q4pf_gdn_out_norm_gate(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4pf_gdn_out_norm_gate: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4p_occ(4)), "o_raw", In(F32, Whole), (_kb1, o_raw) =>
+      with_arg(_kb1, "proj_buf", In(BF16, Whole), (_kb2, proj_buf) =>
+          with_arg(_kb2, "norm_w", In(BF16, Whole), (_kb3, norm_w) =>
+              with_arg(_kb3, "o_out", Shared(BF16), (_kb4, o_out) =>
+                  with_arg(_kb4, "stride_sc", Scalar(I32), (_kb5, stride_sc) =>
+                      with_arg(_kb5, "eps_sc", Scalar(F32), (_kb6, eps_sc) =>
+                          record_entry(_kb6, () => {
+                            let hv = idx_as_tile(block_id(0))
+                            let tok = idx_as_tile(block_id(1))
+                            let r128 = arange(Q4P_GDN_D)
+                            let log2e = f_const(F32, f32(Q4P_LOG2_E))
+                            let h_off = mul_i(hv, i_const(Q4P_GDN_D))
+                            let o_base = add_i(mul_i(tok, i_const(4096)), h_off)
+                            let o_off = add_i(broadcast(o_base, [Q4P_GDN_D]), r128)
+                            let z_base = add_i(add_i(mul_i(tok, scalar(stride_sc)), i_const(8192)), h_off)
+                            let z_off = add_i(broadcast(z_base, [Q4P_GDN_D]), r128)
+
+                            let ov = gather(o_raw, o_off)
+                            let zv = gather(proj_buf, z_off).to(F32)
+                            let nw = gather(norm_w, r128).to(F32)
+                            let sq = reduce_sum(ov * ov, dim = 0)
+                            let inv_rms = broadcast(rsqrt(sq * f_const(F32, f32(1.0 / 128.0)) + scalar(eps_sc)), [Q4P_GDN_D])
+                            let o_norm = (ov * inv_rms).to(BF16).to(F32) * nw
+                            let one128 = full([Q4P_GDN_D], f32(1.0))
+                            let sig_z = div(one128, one128 + exp2((-zv) * log2e, ftz = true), approx = true, ftz = true)
+                            scatter(o_out, o_off, (o_norm * sig_z).to(BF16))
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+# ---- Section 4: Batched QSA QK-Norm + Partial RoPE-64 + WGMMA FlashAttention ----
+
+fn q4p_norm_rope_256(
+  src: Param[BF16],
+  src_base: Tile[I32],
+  norm_w: Param[BF16],
+  cv: Tile[F32],
+  sv: Tile[F32],
+  eps: Tile[F32],
+) -> (Tile[BF16], Tile[BF16], Tile[BF16], Tile[BF16]) !Dev = {
+  let z = idx_const(0)
+  let one_i = idx_const(1)
+  let r128 = arange(128)
+  let off0 = add_i(broadcast(src_base, [128]), r128)
+  let off1 = add_i(off0, broadcast(i_const(128), [128]))
+  let x0 = gather(src, off0).to(F32)
+  let x1 = gather(src, off1).to(F32)
+  let sq = reduce_sum(x0 * x0 + x1 * x1, dim = 0)
+  let inv = broadcast(rsqrt(sq * f_const(F32, f32(1.0 / 256.0)) + eps), [128])
+  let one128 = full([128], f32(1.0))
+  let n0 = (x0 * inv * (one128 + gather(norm_w, r128).to(F32))).to(BF16).to(F32)
+  let n1_bf = (x1 * inv * (one128 + gather(norm_w, add_i(r128, broadcast(i_const(128), [128]))).to(F32)))
+    .to(BF16)
+  let a0 = extract(n0, [32], [z])
+  let a1 = extract(n0, [32], [one_i])
+  let p2_bf = extract(n0, [64], [one_i]).to(BF16)
+  ((a0 * cv - a1 * sv).to(BF16), (a1 * cv + a0 * sv).to(BF16), p2_bf, n1_bf)
+}
+
+## Record batched QSA QK-Norm `(1 + w)` + Partial RoPE-64 + KV cache append
+## writing `q_grouped[2, T_pad * 8, 256]` (KV-grouped for GQA-8 WGMMA FlashAttn)
+## and `gate_out[T, 16, 256]`. Grid: `gx = 20`, `gy = T`.
+pub fn record_q4pf_qsa_norm_rope_kv(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4pf_qsa_norm_rope_kv: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4p_occ(4)), "proj_buf", In(BF16, Whole), (_kb1, proj_buf) =>
+      with_arg(_kb1, "q_norm", In(BF16, Whole), (_kb2, q_norm) =>
+          with_arg(_kb2, "k_norm", In(BF16, Whole), (_kb3, k_norm) =>
+              with_arg(_kb3, "cos_tbl", In(F32, Whole), (_kb4, cos_tbl) =>
+                  with_arg(_kb4, "sin_tbl", In(F32, Whole), (_kb5, sin_tbl) =>
+                      with_arg(_kb5, "q_grouped", Shared(BF16), (_kb6, q_grouped) =>
+                          with_arg(_kb6, "gate_out", Shared(BF16), (_kb7, gate_out) =>
+                              with_arg(_kb7, "k_cache", Shared(BF16), (_kb8, k_cache) =>
+                                  with_arg(_kb8, "v_cache", Shared(BF16), (_kb9, v_cache) =>
+                                      with_arg(_kb9, "pos0_sc", Scalar(I32), (_kb10, pos0_sc) =>
+                                          with_arg(_kb10, "t_pad_sc", Scalar(I32), (_kb11, t_pad_sc) =>
+                                              with_arg(_kb11, "cache_len_sc", Scalar(I32), (_kb12, cache_len_sc) =>
+                                                  with_arg(_kb12, "eps_sc", Scalar(F32), (_kb13, eps_sc) =>
+                                                      record_entry(_kb13, () => {
+                                                        let lane = idx_as_tile(block_id(0))
+                                                        let tok = idx_as_tile(block_id(1))
+                                                        let pos_t = add_i(scalar(pos0_sc), tok)
+                                                        let clen = scalar(cache_len_sc)
+                                                        let t_pad = scalar(t_pad_sc)
+                                                        let eps = scalar(eps_sc)
+                                                        let p_base = mul_i(tok, i_const(9216))
+                                                        let is_q = lt_i(lane, i_const(16))
+                                                        let is_k = select(ge_i(lane, i_const(16)), lt_i(lane, i_const(18)), lt_i(i_const(1), i_const(0)))
+                                                        let r32 = arange(32)
+                                                        let c_off = add_i(broadcast(mul_i(pos_t, i_const(32)), [32]), r32)
+                                                        let cv = gather(cos_tbl, c_off)
+                                                        let sv = gather(sin_tbl, c_off)
+
+                                                        d_if(is_q, () => {
+                                                          let q_src = add_i(p_base, mul_i(lane, i_const(512)))
+                                                          let g_src = add_i(q_src, i_const(256))
+                                                          let (r0, r1, p2, n1) = q4p_norm_rope_256(proj_buf, q_src, q_norm, cv, sv, eps)
+                                                          let kvh = div_i(lane, i_const(Q4P_QSA_GQA))
+                                                          let g_in = sub_i(lane, mul_i(kvh, i_const(Q4P_QSA_GQA)))
+                                                          let q_row = add_i(mul_i(kvh, mul_i(t_pad, i_const(Q4P_QSA_GQA))), add_i(mul_i(tok, i_const(Q4P_QSA_GQA)), g_in))
+                                                          let q_dst = mul_i(q_row, i_const(Q4P_QSA_D))
+                                                          let d0 = add_i(broadcast(q_dst, [32]), r32)
+                                                          scatter(q_grouped, d0, r0)
+                                                          scatter(q_grouped, add_i(d0, broadcast(i_const(32), [32])), r1)
+                                                          scatter(q_grouped, add_i(broadcast(add_i(q_dst, i_const(64)), [64]), arange(64)), p2)
+                                                          scatter(q_grouped, add_i(broadcast(add_i(q_dst, i_const(128)), [128]), arange(128)), n1)
+
+                                                          let g_dst = add_i(mul_i(tok, i_const(4096)), mul_i(lane, i_const(Q4P_QSA_D)))
+                                                          let r128 = arange(128)
+                                                          let gs0 = add_i(broadcast(g_src, [128]), r128)
+                                                          let gd0 = add_i(broadcast(g_dst, [128]), r128)
+                                                          scatter(gate_out, gd0, gather(proj_buf, gs0))
+                                                          scatter(gate_out, add_i(gd0, broadcast(i_const(128), [128])), gather(proj_buf, add_i(gs0, broadcast(i_const(128), [128]))))
+                                                        }, () => {
+                                                          d_if(is_k, () => {
+                                                            let kvh = sub_i(lane, i_const(16))
+                                                            let k_src = add_i(p_base, add_i(i_const(8192), mul_i(kvh, i_const(Q4P_QSA_D))))
+                                                            let (kr0, kr1, kp2, kn1) = q4p_norm_rope_256(proj_buf, k_src, k_norm, cv, sv, eps)
+                                                            let k_dst = mul_i(add_i(mul_i(kvh, clen), pos_t), i_const(Q4P_QSA_D))
+                                                            let d0 = add_i(broadcast(k_dst, [32]), r32)
+                                                            scatter(k_cache, d0, kr0)
+                                                            scatter(k_cache, add_i(d0, broadcast(i_const(32), [32])), kr1)
+                                                            scatter(k_cache, add_i(broadcast(add_i(k_dst, i_const(64)), [64]), arange(64)), kp2)
+                                                            scatter(k_cache, add_i(broadcast(add_i(k_dst, i_const(128)), [128]), arange(128)), kn1)
+                                                          }, () => {
+                                                            let kvh = sub_i(lane, i_const(18))
+                                                            let v_src = add_i(p_base, add_i(i_const(8704), mul_i(kvh, i_const(Q4P_QSA_D))))
+                                                            let v_dst = mul_i(add_i(mul_i(kvh, clen), pos_t), i_const(Q4P_QSA_D))
+                                                            let r128 = arange(128)
+                                                            let vs0 = add_i(broadcast(v_src, [128]), r128)
+                                                            let vd0 = add_i(broadcast(v_dst, [128]), r128)
+                                                            scatter(v_cache, vd0, gather(proj_buf, vs0))
+                                                            scatter(v_cache, add_i(vd0, broadcast(i_const(128), [128])), gather(proj_buf, add_i(vs0, broadcast(i_const(128), [128]))))
+                                                          })
+                                                        })
+                                                      })
+                                                  )
+                                              )
+                                          )
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record Hopper WGMMA Causal GQA-8 QSA Prefill FlashAttention (`16 Q / 2 KV`,
+## `D = 256`, scale `1/16`, split-D `[64, 128]` WGMMA, `occ = 1`, `LOCAL == 0`).
+## Each CTA packs `8` query tokens x `8` GQA heads = `64` WGMMA rows and attends
+## causally over `k_cache`/`v_cache[kvh, 0 .. pos0 + q_tok0 + 7]`.
+## Grid: `gx = ceil(T_chunk / 8)`, `gy = 2`.
+pub fn record_q4pf_qsa_flash_attn(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4pf_qsa_flash_attn: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4p_occ(1)), "q_grouped", In(BF16, Whole), (_kb1, q_grouped) =>
+      with_arg(_kb1, "k_cache", In(BF16, Whole), (_kb2, k_cache) =>
+          with_arg(_kb2, "v_cache", In(BF16, Whole), (_kb3, v_cache) =>
+              with_arg(_kb3, "o_grouped", Shared(BF16), (_kb4, o_grouped) =>
+                  with_arg(_kb4, "pos0_sc", Scalar(I32), (_kb5, pos0_sc) =>
+                      with_arg(_kb5, "t_pad_sc", Scalar(I32), (_kb6, t_pad_sc) =>
+                          with_arg(_kb6, "cache_len_sc", Scalar(I32), (_kb7, cache_len_sc) =>
+                              record_entry(_kb7, () => {
+                                let z = idx_const(0)
+                                let q_blk = block_id(0)
+                                let kvh = idx_as_tile(block_id(1))
+                                let pos0 = scalar(pos0_sc)
+                                let t_pad = assume_div_by(scalar(t_pad_sc), 8)
+                                let clen = assume_div_by(scalar(cache_len_sc), 64)
+                                let q_rows_t = assume_div_by(mul_i(t_pad, i_const(Q4P_QSA_GQA)), 64)
+                                let q_rows_idx = idx_of(q_rows_t)
+                                let clen_idx = idx_of(clen)
+                                let kv_base = idx_of(assume_div_by(mul_i(kvh, mul_i(clen, i_const(Q4P_QSA_D))), 64))
+                                let q_base = idx_of(assume_div_by(mul_i(kvh, mul_i(q_rows_t, i_const(Q4P_QSA_D))), 64))
+                                let vh = q4p_tma(2)
+
+                                let pv_q = partition_view(tensor_view_dyn(q_grouped, q_base, [Dyn(q_rows_idx), Fixed(Q4P_QSA_D)], [Fixed(Q4P_QSA_D), Fixed(1)]), [64, 128], [0, 1], PadZero)
+                                let pv_k = partition_view(tensor_view_dyn(k_cache, kv_base, [Dyn(clen_idx), Fixed(Q4P_QSA_D)], [Fixed(Q4P_QSA_D), Fixed(1)]), [64, 128], [0, 1], PadZero)
+                                let pv_v = partition_view(tensor_view_dyn(v_cache, kv_base, [Dyn(clen_idx), Fixed(Q4P_QSA_D)], [Fixed(Q4P_QSA_D), Fixed(1)]), [64, 128], [0, 1], PadZero)
+
+                                let q_lo = load_view(pv_q, [q_blk, z], hints = vh)
+                                let q_hi = load_view(pv_q, [q_blk, idx_const(1)], hints = vh)
+
+                                let q_tok0 = add_i(pos0, mul_i(idx_as_tile(q_blk), i_const(8)))
+                                let q_end_tile = add_i(div_i(add_i(q_tok0, i_const(7)), i_const(64)), i_const(1))
+                                let q_pos = add_i(broadcast(q_tok0, [64]), div_i(arange(64), broadcast(i_const(Q4P_QSA_GQA), [64])))
+                                let q_pos_2d = broadcast(reshape(q_pos, [64, 1]), [64, 64])
+                                let scale_log2 = f_const(F32, f32(0.0625 * Q4P_LOG2_E))
+                                let neg_inf = full([64, 64], f32(0.0 - 1.0e30))
+
+                                var m_i: Tile[F32] = full([64, 1], f32(0.0 - 1.0e30))
+                                var l_i: Tile[F32] = full([64, 1], f32(0.0))
+                                var o_lo: Tile[F32] = full([64, 128], f32(0.0))
+                                var o_hi: Tile[F32] = full([64, 128], f32(0.0))
+
+                                for kt in d_range(z, idx_of(q_end_tile)) {
+                                  let k_lo = load_view(pv_k, [kt, z], hints = vh)
+                                  let k_hi = load_view(pv_k, [kt, idx_const(1)], hints = vh)
+                                  let s0 = mma(q_lo, transpose(k_lo), full([64, 64], f32(0.0)))
+                                  let s = mma(q_hi, transpose(k_hi), s0) * scale_log2
+
+                                  let k_pos = add_i(broadcast(mul_i(idx_as_tile(kt), i_const(64)), [64]), arange(64))
+                                  let causal = ge_i(q_pos_2d, broadcast(reshape(k_pos, [1, 64]), [64, 64]))
+                                  let s_m = select(causal, s, neg_inf)
+
+                                  let m_blk = reduce_max(s_m, dim = 1, keepdims = true)
+                                  let m_new = max(m_i, m_blk)
+                                  let alpha = exp2(m_i - m_new, ftz = true)
+                                  let p = exp2(s_m - broadcast(m_new, [64, 64]), ftz = true)
+                                  let p_bf = p.to(BF16)
+
+                                  let v_lo = load_view(pv_v, [kt, z], hints = vh)
+                                  let v_hi = load_view(pv_v, [kt, idx_const(1)], hints = vh)
+                                  o_lo = mma(p_bf, v_lo, o_lo * broadcast(alpha, [64, 128]))
+                                  o_hi = mma(p_bf, v_hi, o_hi * broadcast(alpha, [64, 128]))
+                                  l_i = l_i * alpha + reduce_sum(p, dim = 1, keepdims = true)
+                                  m_i = m_new
+                                }
+
+                                let inv_l = div(full([64, 1], f32(1.0)), max(l_i, full([64, 1], f32(1.0e-30))))
+                                let pv_o = partition_view(tensor_view_dyn(o_grouped, q_base, [Dyn(q_rows_idx), Fixed(Q4P_QSA_D)], [Fixed(Q4P_QSA_D), Fixed(1)]), [64, 128], [0, 1], PadZero)
+                                store_view(pv_o, [q_blk, z], (o_lo * broadcast(inv_l, [64, 128])).to(BF16))
+                                store_view(pv_o, [q_blk, idx_const(1)], (o_hi * broadcast(inv_l, [64, 128])).to(BF16))
+                              })
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record QSA grouped-output unpack + `sigmoid(gate)` epilogue
+## (`o_grouped[2, T_pad * 8, 256]` + `gate_out[T, 16, 256]` -> `attn_o[T, 4096]`).
+## Grid: `gx = 16`, `gy = T`.
+pub fn record_q4pf_qsa_gate_unpack(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4pf_qsa_gate_unpack: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4p_occ(4)), "o_grouped", In(BF16, Whole), (_kb1, o_grouped) =>
+      with_arg(_kb1, "gate_out", In(BF16, Whole), (_kb2, gate_out) =>
+          with_arg(_kb2, "attn_o", Shared(BF16), (_kb3, attn_o) =>
+              with_arg(_kb3, "t_pad_sc", Scalar(I32), (_kb4, t_pad_sc) =>
+                  record_entry(_kb4, () => {
+                    let qh = idx_as_tile(block_id(0))
+                    let tok = idx_as_tile(block_id(1))
+                    let t_pad = scalar(t_pad_sc)
+                    let kvh = div_i(qh, i_const(Q4P_QSA_GQA))
+                    let g_in = sub_i(qh, mul_i(kvh, i_const(Q4P_QSA_GQA)))
+                    let src_row = add_i(mul_i(kvh, mul_i(t_pad, i_const(Q4P_QSA_GQA))), add_i(mul_i(tok, i_const(Q4P_QSA_GQA)), g_in))
+                    let src_base = mul_i(src_row, i_const(Q4P_QSA_D))
+                    let dst_base = add_i(mul_i(tok, i_const(4096)), mul_i(qh, i_const(Q4P_QSA_D)))
+                    let r128 = arange(128)
+                    let one128 = full([128], f32(1.0))
+                    let log2e = f_const(F32, f32(Q4P_LOG2_E))
+
+                    let s0 = add_i(broadcast(src_base, [128]), r128)
+                    let d0 = add_i(broadcast(dst_base, [128]), r128)
+                    let o0 = gather(o_grouped, s0).to(F32)
+                    let g0 = gather(gate_out, d0).to(F32)
+                    let sig0 = div(one128, one128 + exp2((-g0) * log2e, ftz = true), approx = true, ftz = true)
+                    scatter(attn_o, d0, (o0 * sig0).to(BF16))
+
+                    let s1 = add_i(s0, broadcast(i_const(128), [128]))
+                    let d1 = add_i(d0, broadcast(i_const(128), [128]))
+                    let o1 = gather(o_grouped, s1).to(F32)
+                    let g1 = gather(gate_out, d1).to(F32)
+                    let sig1 = div(one128, one128 + exp2((-g1) * log2e, ftz = true), approx = true, ftz = true)
+                    scatter(attn_o, d1, (o1 * sig1).to(BF16))
+                  })
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+# ---- Section 5: Batched Shared-Expert SwiGLU, HC Residual Inject & MTP Sync ----
+
+## Record batched SwiGLU for the dense shared expert (`sh_gu[T, 1024]` ->
+## `sh_mid[T, 512]`). Grid: `gx = 4`, `gy = T`.
+pub fn record_q4pf_swiglu_sh(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4pf_swiglu_sh: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4p_occ(8)), "sh_gu", In(BF16, Whole), (_kb1, sh_gu) =>
+      with_arg(_kb1, "sh_mid", Shared(BF16), (_kb2, sh_mid) =>
+          record_entry(_kb2, () => {
+            let blk = idx_as_tile(block_id(0))
+            let tok = idx_as_tile(block_id(1))
+            let r128 = arange(128)
+            let one128 = full([128], f32(1.0))
+            let log2e = f_const(F32, f32(Q4P_LOG2_E))
+            let g_base = add_i(mul_i(tok, i_const(1024)), mul_i(blk, i_const(128)))
+            let g_off = add_i(broadcast(g_base, [128]), r128)
+            let u_off = add_i(g_off, broadcast(i_const(Q4P_MOE_DFF), [128]))
+            let gv = gather(sh_gu, g_off).to(F32)
+            let uv = gather(sh_gu, u_off).to(F32)
+            let silu = div(gv, one128 + exp2((-gv) * log2e, ftz = true), approx = true, ftz = true)
+            let o_off = add_i(broadcast(add_i(mul_i(tok, i_const(Q4P_MOE_DFF)), mul_i(blk, i_const(128))), [128]), r128)
+            scatter(sh_mid, o_off, (silu * uv).to(BF16))
+          })
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record batched 4-branch additive Hyper-Connection residual injection
+## (`res4[t, b, d] += inj[t, b] * y_in[t, d]`). Grid: `gx = 16`, `gy = T`.
+pub fn record_q4pf_res4_add_inj(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4pf_res4_add_inj: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4p_occ(4)), "y_in", In(BF16, Whole), (_kb1, y_in) =>
+      with_arg(_kb1, "inj", In(F32, Whole), (_kb2, inj) =>
+          with_arg(_kb2, "res4", Shared(BF16), (_kb3, res4) =>
+              record_entry(_kb3, () => {
+                let blk = idx_as_tile(block_id(0))
+                let tok = idx_as_tile(block_id(1))
+                let r128 = arange(128)
+                let y_off = add_i(broadcast(add_i(mul_i(tok, i_const(Q4P_H)), mul_i(blk, i_const(128))), [128]), r128)
+                let yv = gather(y_in, y_off).to(F32)
+                let iv = gather(inj, add_i(broadcast(mul_i(tok, i_const(Q4P_HC)), [4]), arange(4)))
+                let r_base = add_i(mul_i(tok, i_const(Q4P_HC_H)), mul_i(blk, i_const(128)))
+                let r0 = add_i(broadcast(r_base, [128]), r128)
+                var b = 0
+                while b < Q4P_HC {
+                  let ib = broadcast(reshape(extract(iv, [1], [idx_const(b)]), []), [128])
+                  let ob = add_i(r0, broadcast(i_const(b * Q4P_H), [128]))
+                  let rv = gather(res4, ob).to(F32)
+                  scatter(res4, ob, fma(ib, yv, rv).to(BF16))
+                  b = b + 1
+                }
+              })
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record expert-grouped activation gather (`x_sorted[s, 0..2047] = x_mixed[sorted_tok[s], 0..2047]`).
+## Grid: `gx = 16`, `gy = T * 8`.
+pub fn record_q4pf_moe_gather_x(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4pf_moe_gather_x: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4p_occ(4)), "x_mixed", In(BF16, Whole), (_kb1, x_mixed) =>
+      with_arg(_kb1, "sorted_tok", In(I32, Whole), (_kb2, sorted_tok) =>
+          with_arg(_kb2, "x_sorted", Shared(BF16), (_kb3, x_sorted) =>
+              record_entry(_kb3, () => {
+                let blk = idx_as_tile(block_id(0))
+                let slot = idx_as_tile(block_id(1))
+                let tok = reshape(gather(sorted_tok, coord(idx_of(slot), [1], 0, 1)), [])
+                let r128 = arange(128)
+                let ch = add_i(broadcast(mul_i(blk, i_const(128)), [128]), r128)
+                let src = add_i(broadcast(mul_i(tok, i_const(Q4P_H)), [128]), ch)
+                let dst = add_i(broadcast(mul_i(slot, i_const(Q4P_H)), [128]), ch)
+                scatter(x_sorted, dst, gather(x_mixed, src))
+              })
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record Hopper/Blackwell WGMMA Grouped MoE FP8 W8A16 Gate+Up projection
+## (`64x64x64` BF16 WGMMA over lossless in-register `F8E4M3FN -> BF16` weights,
+## early-exit on empty experts, TMA `PadZero` dynamic expert row count,
+## `LOCAL == 0`). Grid: `gx = 16`, `gy = 256`.
+pub fn record_q4pf_moe_wgmma_gu_fp8(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4pf_moe_wgmma_gu_fp8: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4p_occ(2)), "x_sorted", In(BF16, Whole), (_kb1, x_sorted) =>
+      with_arg(_kb1, "w_q", In(F8E4M3FN, Whole), (_kb2, w_q) =>
+          with_arg(_kb2, "w_s", In(F32, Whole), (_kb3, w_s) =>
+              with_arg(_kb3, "exp_offs", In(I32, Whole), (_kb4, exp_offs) =>
+                  with_arg(_kb4, "y_out", Shared(BF16), (_kb5, y_out) =>
+                      record_entry(_kb5, () => {
+                        let z = idx_const(0)
+                        let one_i = idx_const(1)
+                        let bn_id = block_id(0)
+                        let eid_idx = block_id(1)
+                        let eid = idx_as_tile(eid_idx)
+                        let start = reshape(gather(exp_offs, coord(eid_idx, [1], 0, 1)), [])
+                        let end = reshape(gather(exp_offs, coord(idx_add(eid_idx, one_i), [1], 0, 1)), [])
+                        let cnt = sub_i(end, start)
+                        d_if(lt_i(i_const(0), cnt), () => {
+                          let cnt_idx = idx_of(cnt)
+                          let m_tiles = div_i(add_i(cnt, i_const(63)), i_const(64))
+                          let x_base = idx_of(mul_i(start, i_const(Q4P_H)))
+                          let y_base = idx_of(mul_i(start, i_const(1024)))
+                          let bn_w_t = add_i(mul_i(eid, i_const(16)), idx_as_tile(bn_id))
+                          let bn_w = idx_of(bn_w_t)
+                          let ws_row_base = mul_i(div_i(bn_w_t, i_const(2)), i_const(16))
+                          let vh = q4p_tma(3)
+
+                          let pv_x = partition_view(tensor_view_dyn(x_sorted, x_base, [Dyn(cnt_idx), Fixed(Q4P_H)], [Fixed(Q4P_H), Fixed(1)]), [64, 64], [0, 1], PadZero)
+                          let pv_w = partition_view(tensor_view_dyn(w_q, z, [Fixed(257 * 1024), Fixed(Q4P_H)], [Fixed(Q4P_H), Fixed(1)]), [64, 64], [0, 1], PadZero)
+                          let pv_y = partition_view(tensor_view_dyn(y_out, y_base, [Dyn(cnt_idx), Fixed(1024)], [Fixed(1024), Fixed(1)]), [64, 64], [0, 1], PadZero)
+                          let zero_t = full([64, 64], f32(0.0))
+
+                          for bm in d_range(z, idx_of(m_tiles)) {
+                            var acc: Tile[F32] = full([64, 64], f32(0.0))
+                            for kb in d_range(z, idx_const(16)) {
+                              let kb_t = idx_as_tile(kb)
+                              let k0 = idx_of(mul_i(kb_t, i_const(2)))
+                              let k1 = idx_add(k0, one_i)
+                              let t0 = mma(load_view(pv_x, [bm, k0], hints = vh), transpose(load_view(pv_w, [bn_w, k0], hints = vh).to(BF16)), zero_t)
+                              let t1 = mma(load_view(pv_x, [bm, k1], hints = vh), transpose(load_view(pv_w, [bn_w, k1], hints = vh).to(BF16)), t0)
+                              let ws_sc = reshape(gather(w_s, coord(idx_of(add_i(ws_row_base, kb_t)), [1], 0, 1)), [])
+                              acc = fma(t1, broadcast(ws_sc, [64, 64]), acc)
+                            }
+                            store_view(pv_y, [bm, bn_id], acc.to(BF16))
+                          }
+                        }, () => ())
+                      })
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record Hopper/Blackwell WGMMA Grouped MoE BF16 Gate+Up projection
+## (`64x64x64`, early-exit on empty experts, `LOCAL == 0`). Grid: `gx = 16`, `gy = 256`.
+pub fn record_q4pf_moe_wgmma_gu_bf16(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4pf_moe_wgmma_gu_bf16: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4p_occ(2)), "x_sorted", In(BF16, Whole), (_kb1, x_sorted) =>
+      with_arg(_kb1, "w", In(BF16, Whole), (_kb2, w) =>
+          with_arg(_kb2, "exp_offs", In(I32, Whole), (_kb3, exp_offs) =>
+              with_arg(_kb3, "y_out", Shared(BF16), (_kb4, y_out) =>
+                  record_entry(_kb4, () => {
+                    let z = idx_const(0)
+                    let one_i = idx_const(1)
+                    let bn_id = block_id(0)
+                    let eid_idx = block_id(1)
+                    let eid = idx_as_tile(eid_idx)
+                    let start = reshape(gather(exp_offs, coord(eid_idx, [1], 0, 1)), [])
+                    let end = reshape(gather(exp_offs, coord(idx_add(eid_idx, one_i), [1], 0, 1)), [])
+                    let cnt = sub_i(end, start)
+                    d_if(lt_i(i_const(0), cnt), () => {
+                      let cnt_idx = idx_of(cnt)
+                      let m_tiles = div_i(add_i(cnt, i_const(63)), i_const(64))
+                      let x_base = idx_of(mul_i(start, i_const(Q4P_H)))
+                      let y_base = idx_of(mul_i(start, i_const(1024)))
+                      let bn_w = idx_of(add_i(mul_i(eid, i_const(16)), idx_as_tile(bn_id)))
+                      let vh = q4p_tma(3)
+
+                      let pv_x = partition_view(tensor_view_dyn(x_sorted, x_base, [Dyn(cnt_idx), Fixed(Q4P_H)], [Fixed(Q4P_H), Fixed(1)]), [64, 64], [0, 1], PadZero)
+                      let pv_w = partition_view(tensor_view_dyn(w, z, [Fixed(257 * 1024), Fixed(Q4P_H)], [Fixed(Q4P_H), Fixed(1)]), [64, 64], [0, 1], PadZero)
+                      let pv_y = partition_view(tensor_view_dyn(y_out, y_base, [Dyn(cnt_idx), Fixed(1024)], [Fixed(1024), Fixed(1)]), [64, 64], [0, 1], PadZero)
+
+                      for bm in d_range(z, idx_of(m_tiles)) {
+                        var acc: Tile[F32] = full([64, 64], f32(0.0))
+                        for kb in d_range(z, idx_const(32)) {
+                          acc = mma(load_view(pv_x, [bm, kb], hints = vh), transpose(load_view(pv_w, [bn_w, kb], hints = vh)), acc)
+                        }
+                        store_view(pv_y, [bm, bn_id], acc.to(BF16))
+                      }
+                    }, () => ())
+                  })
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record Hopper/Blackwell WGMMA Grouped MoE FP8 W8A16 Down projection
+## (`64x64x64`, `K = 512` = 4 K-blocks, early-exit on empty experts, zero
+## global atomics, `LOCAL == 0`). Grid: `gx = 32`, `gy = 256`.
+pub fn record_q4pf_moe_wgmma_dn_fp8(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4pf_moe_wgmma_dn_fp8: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4p_occ(2)), "x_mid", In(BF16, Whole), (_kb1, x_mid) =>
+      with_arg(_kb1, "w_q", In(F8E4M3FN, Whole), (_kb2, w_q) =>
+          with_arg(_kb2, "w_s", In(F32, Whole), (_kb3, w_s) =>
+              with_arg(_kb3, "exp_offs", In(I32, Whole), (_kb4, exp_offs) =>
+                  with_arg(_kb4, "y_out", Shared(BF16), (_kb5, y_out) =>
+                      record_entry(_kb5, () => {
+                        let z = idx_const(0)
+                        let one_i = idx_const(1)
+                        let bn_id = block_id(0)
+                        let eid_idx = block_id(1)
+                        let eid = idx_as_tile(eid_idx)
+                        let start = reshape(gather(exp_offs, coord(eid_idx, [1], 0, 1)), [])
+                        let end = reshape(gather(exp_offs, coord(idx_add(eid_idx, one_i), [1], 0, 1)), [])
+                        let cnt = sub_i(end, start)
+                        d_if(lt_i(i_const(0), cnt), () => {
+                          let cnt_idx = idx_of(cnt)
+                          let m_tiles = div_i(add_i(cnt, i_const(63)), i_const(64))
+                          let x_base = idx_of(mul_i(start, i_const(Q4P_MOE_DFF)))
+                          let y_base = idx_of(mul_i(start, i_const(Q4P_H)))
+                          let bn_w_t = add_i(mul_i(eid, i_const(32)), idx_as_tile(bn_id))
+                          let bn_w = idx_of(bn_w_t)
+                          let ws_row_base = mul_i(div_i(bn_w_t, i_const(2)), i_const(4))
+                          let vh = q4p_tma(3)
+
+                          let pv_x = partition_view(tensor_view_dyn(x_mid, x_base, [Dyn(cnt_idx), Fixed(Q4P_MOE_DFF)], [Fixed(Q4P_MOE_DFF), Fixed(1)]), [64, 64], [0, 1], PadZero)
+                          let pv_w = partition_view(tensor_view_dyn(w_q, z, [Fixed(257 * Q4P_H), Fixed(Q4P_MOE_DFF)], [Fixed(Q4P_MOE_DFF), Fixed(1)]), [64, 64], [0, 1], PadZero)
+                          let pv_y = partition_view(tensor_view_dyn(y_out, y_base, [Dyn(cnt_idx), Fixed(Q4P_H)], [Fixed(Q4P_H), Fixed(1)]), [64, 64], [0, 1], PadZero)
+                          let zero_t = full([64, 64], f32(0.0))
+
+                          for bm in d_range(z, idx_of(m_tiles)) {
+                            var acc: Tile[F32] = full([64, 64], f32(0.0))
+                            for kb in d_range(z, idx_const(4)) {
+                              let kb_t = idx_as_tile(kb)
+                              let k0 = idx_of(mul_i(kb_t, i_const(2)))
+                              let k1 = idx_add(k0, one_i)
+                              let t0 = mma(load_view(pv_x, [bm, k0], hints = vh), transpose(load_view(pv_w, [bn_w, k0], hints = vh).to(BF16)), zero_t)
+                              let t1 = mma(load_view(pv_x, [bm, k1], hints = vh), transpose(load_view(pv_w, [bn_w, k1], hints = vh).to(BF16)), t0)
+                              let ws_sc = reshape(gather(w_s, coord(idx_of(add_i(ws_row_base, kb_t)), [1], 0, 1)), [])
+                              acc = fma(t1, broadcast(ws_sc, [64, 64]), acc)
+                            }
+                            store_view(pv_y, [bm, bn_id], acc.to(BF16))
+                          }
+                        }, () => ())
+                      })
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record Hopper/Blackwell WGMMA Grouped MoE BF16 Down projection
+## (`64x64x64`, `K = 512` = 8 K-tiles, early-exit on empty experts, zero
+## global atomics, `LOCAL == 0`). Grid: `gx = 32`, `gy = 256`.
+pub fn record_q4pf_moe_wgmma_dn_bf16(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4pf_moe_wgmma_dn_bf16: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4p_occ(2)), "x_mid", In(BF16, Whole), (_kb1, x_mid) =>
+      with_arg(_kb1, "w", In(BF16, Whole), (_kb2, w) =>
+          with_arg(_kb2, "exp_offs", In(I32, Whole), (_kb3, exp_offs) =>
+              with_arg(_kb3, "y_out", Shared(BF16), (_kb4, y_out) =>
+                  record_entry(_kb4, () => {
+                    let z = idx_const(0)
+                    let one_i = idx_const(1)
+                    let bn_id = block_id(0)
+                    let eid_idx = block_id(1)
+                    let eid = idx_as_tile(eid_idx)
+                    let start = reshape(gather(exp_offs, coord(eid_idx, [1], 0, 1)), [])
+                    let end = reshape(gather(exp_offs, coord(idx_add(eid_idx, one_i), [1], 0, 1)), [])
+                    let cnt = sub_i(end, start)
+                    d_if(lt_i(i_const(0), cnt), () => {
+                      let cnt_idx = idx_of(cnt)
+                      let m_tiles = div_i(add_i(cnt, i_const(63)), i_const(64))
+                      let x_base = idx_of(mul_i(start, i_const(Q4P_MOE_DFF)))
+                      let y_base = idx_of(mul_i(start, i_const(Q4P_H)))
+                      let bn_w = idx_of(add_i(mul_i(eid, i_const(32)), idx_as_tile(bn_id)))
+                      let vh = q4p_tma(3)
+
+                      let pv_x = partition_view(tensor_view_dyn(x_mid, x_base, [Dyn(cnt_idx), Fixed(Q4P_MOE_DFF)], [Fixed(Q4P_MOE_DFF), Fixed(1)]), [64, 64], [0, 1], PadZero)
+                      let pv_w = partition_view(tensor_view_dyn(w, z, [Fixed(257 * Q4P_H), Fixed(Q4P_MOE_DFF)], [Fixed(Q4P_MOE_DFF), Fixed(1)]), [64, 64], [0, 1], PadZero)
+                      let pv_y = partition_view(tensor_view_dyn(y_out, y_base, [Dyn(cnt_idx), Fixed(Q4P_H)], [Fixed(Q4P_H), Fixed(1)]), [64, 64], [0, 1], PadZero)
+
+                      for bm in d_range(z, idx_of(m_tiles)) {
+                        var acc: Tile[F32] = full([64, 64], f32(0.0))
+                        for kb in d_range(z, idx_const(8)) {
+                          acc = mma(load_view(pv_x, [bm, kb], hints = vh), transpose(load_view(pv_w, [bn_w, kb], hints = vh)), acc)
+                        }
+                        store_view(pv_y, [bm, bn_id], acc.to(BF16))
+                      }
+                    }, () => ())
+                  })
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record zero-atomic deterministic MoE combine (`sum_{k=0..7} topk_w[t,k] *
+## moe_dn_out[tok_slot_pos[t,k]] + topk_w[t,8] * sh_y`) + 4-branch HC injection.
+## Grid: `gx = 16`, `gy = T`.
+pub fn record_q4pf_moe_combine_inj(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4pf_moe_combine_inj: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4p_occ(4)), "moe_dn_out", In(BF16, Whole), (_kb1, moe_dn_out) =>
+      with_arg(_kb1, "tok_slot_pos", In(I32, Whole), (_kb2, tok_slot_pos) =>
+          with_arg(_kb2, "sh_y", In(BF16, Whole), (_kb3, sh_y) =>
+              with_arg(_kb3, "topk_w", In(F32, Whole), (_kb4, topk_w) =>
+                  with_arg(_kb4, "inj", In(F32, Whole), (_kb5, inj) =>
+                      with_arg(_kb5, "res4", Shared(BF16), (_kb6, res4) =>
+                          record_entry(_kb6, () => {
+                            let blk = idx_as_tile(block_id(0))
+                            let tok = idx_as_tile(block_id(1))
+                            let r128 = arange(128)
+                            let ch_off = add_i(broadcast(mul_i(blk, i_const(128)), [128]), r128)
+                            let y_off = add_i(broadcast(mul_i(tok, i_const(Q4P_H)), [128]), ch_off)
+                            let sl_base = mul_i(tok, i_const(8))
+                            let w_base = mul_i(tok, i_const(Q4P_MOE_SLOTS))
+
+                            var acc_v: Tile[F32] = full([128], f32(0.0))
+                            var k = 0
+                            while k < 8 {
+                              let rpos = reshape(gather(tok_slot_pos, coord(idx_of(add_i(sl_base, i_const(k))), [1], 0, 1)), [])
+                              let wk = reshape(gather(topk_w, coord(idx_of(add_i(w_base, i_const(k))), [1], 0, 1)), [])
+                              let yk = gather(moe_dn_out, add_i(broadcast(mul_i(rpos, i_const(Q4P_H)), [128]), ch_off))
+                                .to(F32)
+                              acc_v = fma(broadcast(wk, [128]), yk, acc_v)
+                              k = k + 1
+                            }
+                            let sh_v = gather(sh_y, y_off).to(F32)
+                            let sh_w = reshape(gather(topk_w, coord(idx_of(add_i(w_base, i_const(8))), [1], 0, 1)), [])
+                            let y_fin = fma(broadcast(sh_w, [128]), sh_v, acc_v).to(BF16).to(F32)
+
+                            let iv = gather(inj, add_i(broadcast(mul_i(tok, i_const(Q4P_HC)), [4]), arange(4)))
+                            let r_base = add_i(mul_i(tok, i_const(Q4P_HC_H)), mul_i(blk, i_const(128)))
+                            let r0 = add_i(broadcast(r_base, [128]), r128)
+                            var b = 0
+                            while b < Q4P_HC {
+                              let ib = broadcast(reshape(extract(iv, [1], [idx_const(b)]), []), [128])
+                              let ob = add_i(r0, broadcast(i_const(b * Q4P_H), [128]))
+                              let rv = gather(res4, ob).to(F32)
+                              scatter(res4, ob, fma(ib, y_fin, rv).to(BF16))
+                              b = b + 1
+                            }
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record batched `+1L MTP` pre-FC zero-centered RMSNorm for chunked KV sync
+## (`en_out[t, 2048]` and `hn_out[t, 8192]`, single 8192 variance). Grid: `gx = 1`, `gy = T_mtp`.
+pub fn record_q4pf_mtp_pre_norm(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4pf_mtp_pre_norm: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4p_occ(4)), "embed_w", In(BF16, Whole), (_kb1, embed_w) =>
+      with_arg(_kb1, "pf_res4", In(BF16, Whole), (_kb2, pf_res4) =>
+          with_arg(_kb2, "next_tok_ids", In(I32, Whole), (_kb3, next_tok_ids) =>
+              with_arg(_kb3, "w_norm_e", In(BF16, Whole), (_kb4, w_norm_e) =>
+                  with_arg(_kb4, "w_norm_h", In(BF16, Whole), (_kb5, w_norm_h) =>
+                      with_arg(_kb5, "en_out", Shared(BF16), (_kb6, en_out) =>
+                          with_arg(_kb6, "hn_out", Shared(BF16), (_kb7, hn_out) =>
+                              with_arg(_kb7, "eps_sc", Scalar(F32), (_kb8, eps_sc) =>
+                                  record_entry(_kb8, () => {
+                                    let z = idx_const(0)
+                                    let tok = idx_as_tile(block_id(1))
+                                    let tid = reshape(gather(next_tok_ids, coord(idx_of(tok), [1], 0, 1)), [])
+                                    let r1024 = arange(1024)
+                                    let one1024 = full([1024], f32(1.0))
+                                    let eps = scalar(eps_sc)
+
+                                    let e_base = mul_i(tid, i_const(Q4P_H))
+                                    let e0 = gather(embed_w, add_i(broadcast(e_base, [1024]), r1024))
+                                      .to(F32)
+                                    let e1 = gather(embed_w, add_i(broadcast(add_i(e_base, i_const(1024)), [1024]), r1024))
+                                      .to(F32)
+                                    let sq_e = reduce_sum(e0 * e0 + e1 * e1, dim = 0)
+                                    let inv_e = broadcast(rsqrt(sq_e * f_const(F32, f32(1.0 / 2048.0)) + eps), [1024])
+                                    let eo_base = mul_i(tok, i_const(Q4P_H))
+                                    let w_hi = add_i(r1024, broadcast(i_const(1024), [1024]))
+                                    scatter(en_out, add_i(broadcast(eo_base, [1024]), r1024), (e0 * inv_e * (one1024 + gather(w_norm_e, r1024).to(F32))).to(BF16))
+                                    scatter(en_out, add_i(broadcast(add_i(eo_base, i_const(1024)), [1024]), r1024), (e1 * inv_e * (one1024 + gather(w_norm_e, w_hi).to(F32))).to(BF16))
+
+                                    let h_base = mul_i(tok, i_const(Q4P_HC_H))
+                                    var sq_h: Tile[F32] = f_const(F32, f32(0.0))
+                                    for c in d_range(z, idx_const(8)) {
+                                      let loc = add_i(broadcast(mul_i(idx_as_tile(c), i_const(1024)), [1024]), r1024)
+                                      let hv = gather(pf_res4, add_i(broadcast(h_base, [1024]), loc))
+                                        .to(F32)
+                                      sq_h = sq_h + reduce_sum(hv * hv, dim = 0)
+                                    }
+                                    let inv_h = broadcast(rsqrt(sq_h * f_const(F32, f32(1.0 / 8192.0)) + eps), [1024])
+                                    for c in d_range(z, idx_const(8)) {
+                                      let loc = add_i(broadcast(mul_i(idx_as_tile(c), i_const(1024)), [1024]), r1024)
+                                      let off = add_i(broadcast(h_base, [1024]), loc)
+                                      let hv = gather(pf_res4, off).to(F32)
+                                      let wn = one1024 + gather(w_norm_h, loc).to(F32)
+                                      scatter(hn_out, off, (hv * inv_h * wn).to(BF16))
+                                    }
+                                  })
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record batched `+1L MTP` FC add (`mtp_res4[t, b, d] = ye[t, d] + yh[t * 4 + b, d]`).
+## Grid: `gx = 16`, `gy = T_mtp`.
+pub fn record_q4pf_mtp_fc_add(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4pf_mtp_fc_add: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4p_occ(4)), "ye", In(BF16, Whole), (_kb1, ye) =>
+      with_arg(_kb1, "yh", In(BF16, Whole), (_kb2, yh) =>
+          with_arg(_kb2, "mtp_res4", Shared(BF16), (_kb3, mtp_res4) =>
+              record_entry(_kb3, () => {
+                let blk = idx_as_tile(block_id(0))
+                let tok = idx_as_tile(block_id(1))
+                let r128 = arange(128)
+                let ye_off = add_i(broadcast(add_i(mul_i(tok, i_const(Q4P_H)), mul_i(blk, i_const(128))), [128]), r128)
+                let ev = gather(ye, ye_off).to(F32)
+                let r0 = add_i(broadcast(add_i(mul_i(tok, i_const(Q4P_HC_H)), mul_i(blk, i_const(128))), [128]), r128)
+                var b = 0
+                while b < Q4P_HC {
+                  let ob = add_i(r0, broadcast(i_const(b * Q4P_H), [128]))
+                  let hv = gather(yh, ob).to(F32)
+                  scatter(mtp_res4, ob, (ev + hv).to(BF16))
+                  b = b + 1
+                }
+              })
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Copy final prompt token's 4-branch residual `pf_res4[last_t, 0..8191]` into
+## `st.res4[0, 0..8191]` so Decode `final_hc + lm_head + argmax` handoff is exact.
+## Grid: `gx = 32`, `gy = 1`.
+pub fn record_q4pf_copy_last_res4(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4pf_copy_last_res4: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4p_occ(4)), "pf_res4", In(BF16, Whole), (_kb1, pf_res4) =>
+      with_arg(_kb1, "dst_res4", Shared(BF16), (_kb2, dst_res4) =>
+          with_arg(_kb2, "last_t_sc", Scalar(I32), (_kb3, last_t_sc) =>
+              record_entry(_kb3, () => {
+                let blk = idx_as_tile(block_id(0))
+                let r256 = arange(256)
+                let dst_off = add_i(broadcast(mul_i(blk, i_const(256)), [256]), r256)
+                let src_off = add_i(dst_off, broadcast(mul_i(scalar(last_t_sc), i_const(Q4P_HC_H)), [256]))
+                scatter(dst_res4, dst_off, gather(pf_res4, src_off))
+              })
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record all 28 chunked-prefill Tile IR OpSpecs for real-checkpoint `Qwen4-35B-A3B`.
+pub fn qwen4_real_prefill_ops_catalog() -> Result[List[OpSpec], String] = Ok([
+  record_q4pf_embed_res4("op_q4pf_embed_res4")?,
+  record_q4pf_gemm_bf16_128("op_q4pf_gemm_bf16_128")?,
+  record_q4pf_gemm_bf16_128_f32("op_q4pf_gemm_bf16_128_f32")?,
+  record_q4pf_gemm_bf16_n64_f32("op_q4pf_gemm_bf16_n64_f32")?,
+  record_q4pf_gemm_fp8_w8a16_128("op_q4pf_gemm_fp8_w8a16_128")?,
+  record_q4pf_hc_norm("op_q4pf_hc_norm")?,
+  record_q4pf_hc_split_di("op_q4pf_hc_split_di")?,
+  record_q4pf_hc_mix_mean("op_q4pf_hc_mix_mean")?,
+  record_q4pf_ple_gvn("op_q4pf_ple_gvn")?,
+  record_q4pf_ple_conv_add("op_q4pf_ple_conv_add")?,
+  record_q4pf_ple_hist_save("op_q4pf_ple_hist_save")?,
+  record_q4pf_gdn_conv_prep("op_q4pf_gdn_conv_prep")?,
+  record_q4pf_gdn_conv_ring_save("op_q4pf_gdn_conv_ring_save")?,
+  record_q4pf_gdn_out_norm_gate("op_q4pf_gdn_out_norm_gate")?,
+  record_q4pf_qsa_norm_rope_kv("op_q4pf_qsa_norm_rope_kv")?,
+  record_q4pf_qsa_flash_attn("op_q4pf_qsa_flash_attn")?,
+  record_q4pf_qsa_gate_unpack("op_q4pf_qsa_gate_unpack")?,
+  record_q4pf_swiglu_sh("op_q4pf_swiglu_sh")?,
+  record_q4pf_res4_add_inj("op_q4pf_res4_add_inj")?,
+  record_q4pf_moe_gather_x("op_q4pf_moe_gather_x")?,
+  record_q4pf_moe_wgmma_gu_fp8("op_q4pf_moe_wgmma_gu_fp8")?,
+  record_q4pf_moe_wgmma_gu_bf16("op_q4pf_moe_wgmma_gu_bf16")?,
+  record_q4pf_moe_wgmma_dn_fp8("op_q4pf_moe_wgmma_dn_fp8")?,
+  record_q4pf_moe_wgmma_dn_bf16("op_q4pf_moe_wgmma_dn_bf16")?,
+  record_q4pf_moe_combine_inj("op_q4pf_moe_combine_inj")?,
+  record_q4pf_mtp_pre_norm("op_q4pf_mtp_pre_norm")?,
+  record_q4pf_mtp_fc_add("op_q4pf_mtp_fc_add")?,
+  record_q4pf_copy_last_res4("op_q4pf_copy_last_res4")?,
+])
+
+test "qwen4_real_prefill_ops encodes all 28 chunked-prefill Tile IR OpSpecs cleanly" {
+  let specs = match qwen4_real_prefill_ops_catalog() { Ok(s) -> s, Err(e) -> panic(e) }
+  assert len(specs) == 28
+  for sp in specs {
+    assert len(bytecode.encode(sp.prog)) > 0
+  }
+  assert match record_q4pf_gemm_fp8_w8a16_128("") { Err(_) -> true, Ok(_) -> false }
+  assert match record_q4pf_moe_wgmma_gu_fp8("") { Err(_) -> true, Ok(_) -> false }
+  assert match record_q4pf_qsa_flash_attn("") { Err(_) -> true, Ok(_) -> false }
+}
