@@ -73,13 +73,15 @@ def discover_packages(root=ROOT):
     return inventory
 
 
-def detect_jobs():
+def detect_jobs(env=None, err_stream=None):
+    source = os.environ if env is None else env
+    err = sys.stderr if err_stream is None else err_stream
     for var in ('DAWN_DOC_METADATA_JOBS', 'DOC_METADATA_JOBS'):
-        raw = os.environ.get(var, '')
+        raw = source.get(var, '')
         if raw:
             if not raw.isdigit() or int(raw) < 1:
                 print(f'error: {var} must be a positive integer: {raw}',
-                      file=sys.stderr)
+                      file=err)
                 raise SystemExit(2)
             return int(raw)
     cpus = (len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity')
@@ -113,8 +115,9 @@ def package_weight(root, name):
     return total
 
 
-def resolve_warmed_jvm():
-    env = dict(os.environ, DAWN_LAUNCHER_PRINT_JAVA='1', DAWN_SEED_CHAIN='jar')
+def resolve_warmed_jvm(base_env=None):
+    source = os.environ if base_env is None else base_env
+    env = dict(source, DAWN_LAUNCHER_PRINT_JAVA='1', DAWN_SEED_CHAIN='jar')
     probe = subprocess.run([str(ROOT / 'bin/dawn')], cwd=ROOT, env=env,
                            capture_output=True, text=True, check=True)
     lines = [line.strip() for line in probe.stdout.splitlines() if line.strip()]
@@ -130,10 +133,11 @@ def cpu_command(command):
     return [sys.executable, str(ROOT / 'scripts/cpu-limit.py'), '30', '--', *command]
 
 
-def jvm_oracle(command):
+def jvm_oracle(command, base_env=None):
     # The allowance counts every thread. Host-sized JIT pools can spend it
     # compiling in parallel before this short oracle produces any bytes.
-    env = dict(os.environ, DAWN_JVM_OPTS=(
+    source = os.environ if base_env is None else base_env
+    env = dict(source, DAWN_JVM_OPTS=(
         '-Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 '
         '-XX:ActiveProcessorCount=2'))
     return subprocess.run(cpu_command(command), cwd=ROOT, env=env,
@@ -146,12 +150,16 @@ def check(binary, work):
     work = work.resolve()
     work.mkdir(parents=True, exist_ok=True)
     metadata = work / 'metadata'
+    # Snapshot the process environment on the main thread before spawning
+    # startup workers so no worker depends on mutable global os.environ.
+    base_env = dict(os.environ)
+    java_home = base_env['JAVA_HOME']
 
     def warm_jvm():
         # Keep launcher rebuild messages outside the oracle's diagnostic channel.
-        subprocess.run([str(ROOT / 'bin/dawn'), '--version'], cwd=ROOT, check=True,
-                       stdout=subprocess.DEVNULL)
-        return resolve_warmed_jvm()
+        subprocess.run([str(ROOT / 'bin/dawn'), '--version'], cwd=ROOT,
+                       env=base_env, check=True, stdout=subprocess.DEVNULL)
+        return resolve_warmed_jvm(base_env)
 
     # Overlap independent startup checks, JDK metadata preparation, and JVM
     # warmup while preserving exact fail-closed verification.
@@ -159,10 +167,10 @@ def check(binary, work):
         lambda: verify_oracle(jvm_oracle, ROOT),
         lambda: verify_discovery(discover_packages),
         warm_jvm,
-        lambda: prepare(os.environ['JAVA_HOME'], metadata),
+        lambda: prepare(java_home, metadata),
     ], jobs)
     head_java, head_jar = startup[2]
-    warm_jvm_env = dict(os.environ, DAWN_STD=str(ROOT / 'std'))
+    warm_jvm_env = dict(base_env, DAWN_STD=str(ROOT / 'std'))
 
     def run_jvm_doc(target):
         return subprocess.run(
