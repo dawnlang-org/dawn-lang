@@ -18,7 +18,7 @@
 
 use std/bytes
 use std/domain
-use std/domain.{Channel}
+use std/domain.{Channel, channel_from_id, channel_id}
 use std/float
 use std/gpu
 use std/gpu.{Gpu, GpuStream, GpuGraph, DeviceBuffer}
@@ -27,11 +27,11 @@ use std/map
 use std/math
 use std/narrow
 use std/narrow.{BF16, F32}
-use std/net.{Fiber, Timer, Net, fiber_yield, sleep_ms, with_reactor}
+use std/net.{Fiber, FiberId, Timer, Net, fiber_join, fiber_spawn, fiber_yield, net_wait_shutdown_signal, sleep_ms, with_reactor}
 use std/str
 use json/parser.{parse as json_parse, Reject}
 use json/render.{render as json_render}
-use json/value.{Json, JNull, JBool, JInt, JNum, JObj}
+use json/value.{Json, JNull, JBool, JInt, JNum, JStr, JObj}
 use bpe/bpe.{
   Tokenizer,
   encode as bpe_encode,
@@ -56,6 +56,38 @@ use tileops/registry.{compile_catalog}
 use tileops/qwen4_real_ptx.{qwen4_real_ptx_catalog}
 use tileops/qwen4_real_prefill_ops.{qwen4_real_prefill_ops_catalog}
 use tileops/qwen4_real_prefill_ptx.{qwen4_real_prefill_ptx_catalog}
+use tileops/qwen4_batch_ops.{qwen4_batch_ptx_catalog, qwen4_batch_tile_ops_catalog}
+use models/qwen4_batch.{
+  BATCH_CMD_STOP,
+  BATCH_CMD_SUBMIT,
+  BATCH_EV_ERROR,
+  BATCH_EV_JSON_OK,
+  BATCH_EV_SSE_DATA,
+  BatchMetricsStats,
+  BatchSlotTracker,
+  BatchSubmitReq,
+  Q4CB_MAX_BATCH,
+  Qwen4BatchPool,
+  Qwen4BatchScratch,
+  alloc_qwen4_batch_pool,
+  alloc_qwen4_batch_scratch,
+  batch_metrics_new,
+  batch_metrics_record_step,
+  batch_slot_alloc,
+  batch_slot_free,
+  batch_slot_tracker_new,
+  decode_batch_cmd,
+  decode_batch_event,
+  decode_batch_stats,
+  encode_batch_event,
+  encode_batch_stats,
+  encode_batch_stop,
+  encode_batch_submit,
+  free_qwen4_batch_pool,
+  free_qwen4_batch_scratch,
+  render_batch_metrics_prometheus,
+  select_batch_bucket,
+}
 use models/qwen4_35b_prefill.{
   Q4PF_MAX_CHUNK,
   Qwen4RealPrefillState,
@@ -151,6 +183,7 @@ use runtime/dawn_serve.{
   ModelCard,
   OpenAiError,
   dawn_serve_port,
+  drain_dawn_serve,
   new_registry,
   openai_bad_request,
   openai_internal_error,
@@ -220,6 +253,7 @@ pub type Qwen4ServeConfig = {
   use_chunked_prefill: Bool,
   verify_prefill: Bool,
   prefix_cache_slots: Int,
+  max_batch: Int,
   default_max_tokens: Int,
   max_context: Int,
   model_id: String,
@@ -271,6 +305,7 @@ pub fn parse_qwen4_serve_args(argv: List[String]) -> Result[Qwen4ServeConfig, St
   var use_chunked_prefill = true
   var verify_prefill = false
   var prefix_cache_slots = 8
+  var max_batch = Q4CB_MAX_BATCH
   var default_max_tokens = 512
   var max_context = 2048
   var model_id = "qwen4-35b-a3b"
@@ -338,6 +373,12 @@ pub fn parse_qwen4_serve_args(argv: List[String]) -> Result[Qwen4ServeConfig, St
         max_context = parse_pos_int_str(val, "--max-context")?
       } else if flag == "--prefix-cache-slots" {
         prefix_cache_slots = parse_nonneg_int_str(val, "--prefix-cache-slots")?
+      } else if flag == "--max-batch" {
+        let mb = parse_pos_int_str(val, "--max-batch")?
+        if mb > Q4CB_MAX_BATCH {
+          return Err("serve-qwen4: --max-batch must be in 1..${Q4CB_MAX_BATCH}, got ${mb}")
+        }
+        max_batch = mb
       } else if flag == "--model-id" {
         if str.trim(val) == "" {
           return Err("serve-qwen4: --model-id must be non-empty")
@@ -368,6 +409,7 @@ pub fn parse_qwen4_serve_args(argv: List[String]) -> Result[Qwen4ServeConfig, St
     use_chunked_prefill = use_chunked_prefill,
     verify_prefill = verify_prefill,
     prefix_cache_slots = prefix_cache_slots,
+    max_batch = max_batch,
     default_max_tokens = default_max_tokens,
     max_context = max_context,
     model_id = model_id,
@@ -806,6 +848,9 @@ type Qwen4LiveEngine = {
   prefix_pool: Qwen4PrefixPool,
   prefix_meta_ch: Channel,
   prefix_stats_ch: Channel,
+  batch_pool: Qwen4BatchPool,
+  batch_scratch: Qwen4BatchScratch,
+  batch_stats_ch: Channel,
 }
 
 const Q4S_PLE_ROW_BYTES: Int = 256
@@ -1683,6 +1728,1104 @@ fn run_live_qwen4_session(
   Ok((sst_fin, summary))
 }
 
+# ---- Section 3b: Iteration-Level Continuous Batching Coordinator (B = 1/2/4/8) ----
+
+fn close_drop_q4_chan(ch: Channel) -> Unit !io = {
+  let _ = domain.with_domain_real(() => {
+    let _ = domain.chan_close(ch)
+    let _ = domain.chan_drop(ch)
+    ()
+  })
+}
+
+fn batch_stats_publish(stats_ch: Channel, st: BatchMetricsStats) -> Unit !io = {
+  let _ = domain.with_domain_real(() => domain.chan_try_recv_bytes(stats_ch))
+  let _ = domain.with_domain_real(() => domain.chan_try_send_bytes(stats_ch, encode_batch_stats(st)))
+}
+
+fn read_batch_stats_snapshot(stats_ch: Channel, max_batch: Int) -> BatchMetricsStats !io = {
+  let empty = batch_metrics_new(max_batch)
+  match domain.with_domain_real(() => domain.chan_try_recv_bytes(stats_ch)) {
+    Ok(Some(raw)) -> {
+      let _ = domain.with_domain_real(() => domain.chan_try_send_bytes(stats_ch, raw))
+      match decode_batch_stats(raw) {
+        Some(st) -> st
+        None -> empty
+      }
+    }
+    _ -> empty
+  }
+}
+
+fn send_batch_sse_payload(reply_ch: Channel, payload: String) -> Bool !io =
+  match domain.with_domain_real(() => domain.chan_try_send_bytes(reply_ch, encode_batch_event(BATCH_EV_SSE_DATA, payload))) {
+    Ok(true) -> true
+    _ -> false
+  }
+
+fn render_fast_sse_delta(id: String, created: Int, model: String, ev: StreamDeltaEvent) -> String =
+  match ev {
+    DeltaContent(t) ->
+      "{\"id\":" ++ json_render(JStr(id)) ++
+      ",\"object\":\"chat.completion.chunk\",\"created\":${created},\"model\":" ++
+      json_render(JStr(model)) ++
+      ",\"choices\":[{\"index\":0,\"delta\":{\"content\":" ++
+      json_render(JStr(t)) ++ "},\"finish_reason\":null}]}"
+    DeltaReasoning(t) ->
+      "{\"id\":" ++ json_render(JStr(id)) ++
+      ",\"object\":\"chat.completion.chunk\",\"created\":${created},\"model\":" ++
+      json_render(JStr(model)) ++
+      ",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":" ++
+      json_render(JStr(t)) ++ "},\"finish_reason\":null}]}"
+    DeltaToolCall(_) -> render_sse_delta_payload(id, created, model, ev)
+  }
+
+fn emit_delta_events_to_chan(
+  st0: Qwen4StreamState,
+  evs: List[StreamDeltaEvent],
+  is_stream: Bool,
+  reply_ch: Channel,
+) -> Qwen4StreamState !io = {
+  var st = st0
+  for ev in evs {
+    match ev {
+      DeltaReasoning(t) -> { st = Qwen4StreamState { ..st, reasoning = st.reasoning ++ t } }
+      DeltaContent(t) -> { st = Qwen4StreamState { ..st, content = st.content ++ t } }
+      DeltaToolCall(tc) -> { st = Qwen4StreamState { ..st, tool_calls = st.tool_calls ++ [tc] } }
+    }
+    if is_stream && not st.sse_closed {
+      let payload = render_fast_sse_delta(st.id, st.created, st.model, ev)
+      if not send_batch_sse_payload(reply_ch, payload) {
+        st = Qwen4StreamState { ..st, sse_closed = true, stopped = true }
+      }
+    }
+  }
+  st
+}
+
+fn ingest_generated_token_chan(
+  st0: Qwen4StreamState,
+  tid: Int,
+  piece: String,
+  observe_think: Bool,
+  is_stream: Bool,
+  reply_ch: Channel,
+) -> Qwen4StreamState !io = {
+  if st0.stopped {
+    return st0
+  }
+  let (sm1, sres) = stop_matcher_feed(st0.stop_matcher, Some(tid), piece)
+  let (sp1, deltas) = feed_chunk(st0.splitter, sres.safe_text)
+  let tc1 = if observe_think {
+    let partial = sp1.pending != ""
+    thinking_observe_token(st0.think_ctrl, tid, piece, len(sp1.utf8_tail), partial)
+  } else {
+    st0.think_ctrl
+  }
+  let hit_stop = match sres.stopped {
+    Some(_) -> true
+    None -> false
+  }
+  let next_gen = if hit_stop && piece == "" { st0.gen_tokens } else { st0.gen_tokens + 1 }
+  let st1 = Qwen4StreamState {
+    ..st0,
+    stop_matcher = sm1,
+    think_ctrl = tc1,
+    splitter = sp1,
+    gen_tokens = next_gen,
+    stopped = hit_stop,
+  }
+  emit_delta_events_to_chan(st1, deltas.events, is_stream, reply_ch)
+}
+
+fn finalize_stream_state_chan(
+  st0: Qwen4StreamState,
+  trailing_text: String,
+  hit_max: Bool,
+  include_usage: Bool,
+  prompt_tokens: Int,
+  is_stream: Bool,
+  reply_ch: Channel,
+) -> Qwen4StreamState !io = {
+  var st = st0
+  if trailing_text != "" && not st.stopped {
+    let (sm1, sres) = stop_matcher_feed(st.stop_matcher, None, trailing_text)
+    st = Qwen4StreamState { ..st, stop_matcher = sm1 }
+    if sres.safe_text != "" {
+      let (sp1, deltas) = feed_chunk(st.splitter, sres.safe_text)
+      st = Qwen4StreamState { ..st, splitter = sp1 }
+      st = emit_delta_events_to_chan(st, deltas.events, is_stream, reply_ch)
+    }
+  }
+  let (sm2, rem_stop) = stop_matcher_finish(st.stop_matcher)
+  st = Qwen4StreamState { ..st, stop_matcher = sm2 }
+  if rem_stop != "" {
+    let (sp1, deltas) = feed_chunk(st.splitter, rem_stop)
+    st = Qwen4StreamState { ..st, splitter = sp1 }
+    st = emit_delta_events_to_chan(st, deltas.events, is_stream, reply_ch)
+  }
+  let (sp2, fin_d) = finish_stream(st.splitter)
+  st = Qwen4StreamState { ..st, splitter = sp2, hit_max_tokens = hit_max }
+  st = emit_delta_events_to_chan(st, fin_d.events, is_stream, reply_ch)
+
+  let fin_reason = resolve_finish_reason(hit_max && not st.stopped, len(st.tool_calls))
+  if is_stream {
+    if not st.sse_closed {
+      let _ = send_batch_sse_payload(reply_ch, render_sse_finish_payload(st.id, st.created, st.model, fin_reason))
+      if include_usage {
+        let u = ChatUsage {
+          prompt_tokens = prompt_tokens,
+          completion_tokens = st.gen_tokens,
+          total_tokens = prompt_tokens + st.gen_tokens,
+        }
+        let _ = send_batch_sse_payload(reply_ch, render_sse_usage_payload(st.id, st.created, st.model, u))
+      }
+      let _ = send_batch_sse_payload(reply_ch, render_sse_done_payload())
+    }
+  } else {
+    let out_json = build_completion_json(st, prompt_tokens)
+    let _ = domain.with_domain_real(() => domain.chan_try_send_bytes(reply_ch, encode_batch_event(BATCH_EV_JSON_OK, out_json)))
+  }
+  st
+}
+
+type ActiveBatchReq = {
+  req_id: String,
+  created: Int,
+  reply_ch: Channel,
+  is_stream: Bool,
+  job: Qwen4ChatJob,
+  prompt_tokens: Int,
+  cached_tokens: Int,
+  eff_max_new: Int,
+  slot_id: Int,
+  allow_mtp: Bool,
+  used_batch: Bool,
+  pos: Int,
+  prev2: Int,
+  prev1: Int,
+  cur_tok: Int,
+  draft_tok: Int,
+  have_draft: Bool,
+  dec: StreamDecoder,
+  history: List[Int],
+  rng: FlagshipRng,
+  mtp_ctrl: MtpDecodeCtrl,
+  sst: Qwen4StreamState,
+  t_dec0: io.Instant,
+  ttft_ms: Float,
+}
+
+fn retire_batch_request(req: ActiveBatchReq) -> Unit !io = {
+  let decode_ms = to_float(io.elapsed_ns(req.t_dec0, io.with_clock_real(() => io.now()))) / 1.0e6
+  let trailing = bpe_flush(req.dec)
+  let hit_max = (not req.sst.stopped) && (req.sst.gen_tokens >= req.eff_max_new)
+  let sst_fin = finalize_stream_state_chan(
+    req.sst,
+    trailing,
+    hit_max,
+    req.job.base.include_usage,
+    req.prompt_tokens,
+    req.is_stream,
+    req.reply_ch,
+  )
+  close_drop_q4_chan(req.reply_ch)
+  let fin_reason = resolve_finish_reason(hit_max && not sst_fin.stopped, len(sst_fin.tool_calls))
+  let ms = mtp_stats(req.mtp_ctrl)
+  let dec_toks = if sst_fin.gen_tokens > 1 { sst_fin.gen_tokens - 1 } else { 0 }
+  let dec_tps = if dec_toks > 0 && decode_ms > 0.0 { to_float(dec_toks) * 1000.0 / decode_ms } else { 0.0 }
+  let cache_tag = if req.cached_tokens > 0 { "hit(${req.cached_tokens})" } else { "miss" }
+  let mode_tag = if req.used_batch { "batch" } else { "solo" }
+  io.eprintln(
+    "[serve-qwen4] id=${req.req_id} mode=${mode_tag} stream=${req.is_stream} think=${req.job.enable_thinking} " ++
+      "prompt=${req.prompt_tokens} cached=${cache_tag} gen=${sst_fin.gen_tokens} finish=${fin_reason} " ++
+      "ttft_ms=${req.ttft_ms} decode_ms=${decode_ms} decode_tok_s=${dec_tps} " ++
+      "mtp=${ms.total_accepted}/${ms.total_proposed}"
+  )
+}
+
+fn send_batch_error_and_close(reply_ch: Channel, msg: String) -> Unit !io = {
+  let _ = domain.with_domain_real(() => domain.chan_try_send_bytes(reply_ch, encode_batch_event(BATCH_EV_ERROR, msg)))
+  close_drop_q4_chan(reply_ch)
+}
+
+fn admit_batch_request(
+  eng: Qwen4LiveEngine,
+  sub: BatchSubmitReq,
+  can_stay_solo: Bool,
+  slots0: BatchSlotTracker,
+) -> (BatchSlotTracker, Option[ActiveBatchReq], Bool) !io = {
+  let reply_ch = channel_from_id(sub.reply_chan_id)
+  let body_json = match json_parse(sub.raw_body_json, duplicates = Reject) {
+    Ok(v) -> v
+    Err(_) -> {
+      send_batch_error_and_close(reply_ch, "invalid request JSON")
+      return (slots0, None, false)
+    }
+  }
+  let job = match parse_qwen4_chat_job(body_json, eng.cfg.default_max_tokens) {
+    Ok(j) -> j
+    Err(e) -> {
+      send_batch_error_and_close(reply_ch, e.message)
+      return (slots0, None, false)
+    }
+  }
+  let prompt_ids = match bpe_encode(eng.tok, job.formatted.prompt, allow_special = true) {
+    Ok(ids) -> ids
+    Err(e) -> {
+      send_batch_error_and_close(reply_ch, "bpe encode failed: " ++ show(e))
+      return (slots0, None, false)
+    }
+  }
+  let p_len = len(prompt_ids)
+  let max_ctx = eng.st.cache_len
+  if p_len == 0 || p_len + 2 >= max_ctx {
+    send_batch_error_and_close(reply_ch, "prompt length ${p_len} exceeds server max_context ${max_ctx}")
+    return (slots0, None, false)
+  }
+  let eff_max_new = if p_len + job.max_tokens >= max_ctx { max_ctx - p_len - 2 } else { job.max_tokens }
+  if eff_max_new <= 0 {
+    send_batch_error_and_close(reply_ch, "no context budget remaining for completion tokens")
+    return (slots0, None, false)
+  }
+
+  let t_start = io.with_clock_real(() => io.now())
+  let sst0 = new_stream_state(
+    sub.req_id,
+    sub.created,
+    eng.cfg.model_id,
+    job,
+    eng.stop_ids,
+    eng.think_open_id,
+    eng.think_close_id,
+    eng.force_close_ids,
+    None,
+  )
+  if sub.is_stream {
+    if not send_batch_sse_payload(reply_ch, render_sse_role_payload(sub.req_id, sub.created, eng.cfg.model_id)) {
+      close_drop_q4_chan(reply_ch)
+      return (slots0, None, false)
+    }
+  }
+
+  let use_mtp_greedy = eng.cfg.use_mtp && is_greedy_no_penalty(job.sampler_cfg)
+  let (pos0, prev2_0, prev1_0, cached_toks) = match prefill_live_prompt_with_prefix_cache(eng, prompt_ids, eng.cfg.use_mtp) {
+    Ok(t) -> t
+    Err(e) -> {
+      send_batch_error_and_close(reply_ch, e.message)
+      return (slots0, None, false)
+    }
+  }
+  let (first_tok, rng1) = match pick_next_token_from_state(eng.st, job, [], rng_new(job.seed)) {
+    Ok(p) -> p
+    Err(e) -> {
+      send_batch_error_and_close(reply_ch, e.message)
+      return (slots0, None, false)
+    }
+  }
+  let t_first = io.with_clock_real(() => io.now())
+  let ttft_ms = to_float(io.elapsed_ns(t_start, t_first)) / 1.0e6
+  let (dec1, piece0) = decode_piece_step(stream_decoder(skip_special = false), eng.tok, first_tok)
+  let sst1 = ingest_generated_token_chan(sst0, first_tok, piece0, true, sub.is_stream, reply_ch)
+
+  if sst1.stopped || sst1.gen_tokens >= eff_max_new {
+    let req_done = ActiveBatchReq {
+      req_id = sub.req_id,
+      created = sub.created,
+      reply_ch = reply_ch,
+      is_stream = sub.is_stream,
+      job = job,
+      prompt_tokens = p_len,
+      cached_tokens = cached_toks,
+      eff_max_new = eff_max_new,
+      slot_id = -1,
+      allow_mtp = false,
+      used_batch = not can_stay_solo,
+      pos = pos0,
+      prev2 = prev2_0,
+      prev1 = prev1_0,
+      cur_tok = first_tok,
+      draft_tok = first_tok,
+      have_draft = false,
+      dec = dec1,
+      history = [first_tok],
+      rng = rng1,
+      mtp_ctrl = mtp_ctrl_new(qwen4_mtp_config(MtpGreedy), pos0, job.seed),
+      sst = sst1,
+      t_dec0 = t_first,
+      ttft_ms = ttft_ms,
+    }
+    retire_batch_request(req_done)
+    return (slots0, None, true)
+  }
+
+  if can_stay_solo {
+    let (d0, hd0) = if use_mtp_greedy {
+      draft_next_mtp_token(eng, first_tok, 0, pos0 - 1)
+    } else {
+      (first_tok, false)
+    }
+    let req = ActiveBatchReq {
+      req_id = sub.req_id,
+      created = sub.created,
+      reply_ch = reply_ch,
+      is_stream = sub.is_stream,
+      job = job,
+      prompt_tokens = p_len,
+      cached_tokens = cached_toks,
+      eff_max_new = eff_max_new,
+      slot_id = -1,
+      allow_mtp = use_mtp_greedy,
+      used_batch = false,
+      pos = pos0,
+      prev2 = prev2_0,
+      prev1 = prev1_0,
+      cur_tok = first_tok,
+      draft_tok = d0,
+      have_draft = hd0,
+      dec = dec1,
+      history = [first_tok],
+      rng = rng1,
+      mtp_ctrl = mtp_ctrl_new(qwen4_mtp_config(MtpGreedy), pos0, job.seed),
+      sst = sst1,
+      t_dec0 = t_first,
+      ttft_ms = ttft_ms,
+    }
+    return (slots0, Some(req), false)
+  }
+
+  let (slots1, slot_opt) = batch_slot_alloc(slots0)
+  match slot_opt {
+    None -> {
+      send_batch_error_and_close(reply_ch, "no free GPU batch slot available")
+      (slots1, None, false)
+    }
+    Some(sid) -> {
+      let _ = gpu.graph_launch(eng.batch_pool.g_import[sid], eng.stream)
+      let _ = gpu.stream_sync(eng.stream)
+      let req = ActiveBatchReq {
+        req_id = sub.req_id,
+        created = sub.created,
+        reply_ch = reply_ch,
+        is_stream = sub.is_stream,
+        job = job,
+        prompt_tokens = p_len,
+        cached_tokens = cached_toks,
+        eff_max_new = eff_max_new,
+        slot_id = sid,
+        allow_mtp = false,
+        used_batch = true,
+        pos = pos0,
+        prev2 = prev2_0,
+        prev1 = prev1_0,
+        cur_tok = first_tok,
+        draft_tok = first_tok,
+        have_draft = false,
+        dec = dec1,
+        history = [first_tok],
+        rng = rng1,
+        mtp_ctrl = mtp_ctrl_new(qwen4_mtp_config(MtpGreedy), pos0, job.seed),
+        sst = sst1,
+        t_dec0 = t_first,
+        ttft_ms = ttft_ms,
+      }
+      (slots1, Some(req), false)
+    }
+  }
+}
+
+fn step_solo_batch_req(
+  eng: Qwen4LiveEngine,
+  req0: ActiveBatchReq,
+) -> (ActiveBatchReq, Int) !io = {
+  let (tc_next, think_act) = thinking_next_action(req0.sst.think_ctrl)
+  var req = ActiveBatchReq { ..req0, sst = Qwen4StreamState { ..req0.sst, think_ctrl = tc_next } }
+  match think_act {
+    ThinkInjectToken(forced_tok) -> {
+      let (np2, np1) = match stage_serve_inputs_b1(eng, req.cur_tok, req.pos, req.prev2, req.prev1) {
+        Ok(p) -> p
+        Err(_) -> return (ActiveBatchReq { ..req, sst = Qwen4StreamState { ..req.sst, stopped = true } }, 0)
+      }
+      let _ = gpu.graph_launch(eng.g40, eng.stream)
+      let _ = gpu.stream_sync(eng.stream)
+      if req.allow_mtp {
+        match eng.g_mtp_kv {
+          Some(gkv) -> {
+            let _ = stage_mtp_inputs(eng.st, forced_tok, 0, req.pos)
+            let _ = gpu.graph_launch(gkv, eng.stream)
+            let _ = gpu.stream_sync(eng.stream)
+          }
+          None -> ()
+        }
+      }
+      let (dn, fpiece) = decode_piece_step(req.dec, eng.tok, forced_tok)
+      let sst1 = ingest_generated_token_chan(req.sst, forced_tok, fpiece, false, req.is_stream, req.reply_ch)
+      (
+        ActiveBatchReq {
+          ..req,
+          pos = req.pos + 1,
+          prev2 = np2,
+          prev1 = np1,
+          cur_tok = forced_tok,
+          have_draft = false,
+          dec = dn,
+          history = req.history ++ [forced_tok],
+          sst = sst1,
+        },
+        1,
+      )
+    }
+    _ -> {
+      if req.allow_mtp && req.have_draft && req.sst.gen_tokens + 1 < req.eff_max_new {
+        match (eng.g40_b2, eng.g_commit, eng.g_mtp_kv) {
+          (Some(gb2), Some(gc), Some(gkv)) -> {
+            let (p2_a, p1_a, p2_b, p1_b) = match stage_serve_inputs_b2(eng, req.cur_tok, req.draft_tok, req.pos, req.prev2, req.prev1) {
+              Ok(q) -> q
+              Err(_) -> return (ActiveBatchReq { ..req, sst = Qwen4StreamState { ..req.sst, stopped = true } }, 0)
+            }
+            let _ = gpu.graph_launch(gb2, eng.stream)
+            let _ = gpu.stream_sync(eng.stream)
+            let v_out = match gpu.copy_bytes_to_host(eng.st.out_tok, 0, 8) {
+              Ok(b) -> bytes.unpack_ints(b, 4, true)
+              Err(_) -> return (ActiveBatchReq { ..req, sst = Qwen4StreamState { ..req.sst, stopped = true } }, 0)
+            }
+            let v0 = v_out[0]
+            let v1 = v_out[1]
+            let (mc1, act) = match mtp_verify_greedy(req.mtp_ctrl, [req.draft_tok], [v0, v1]) {
+              Ok(p) -> p
+              Err(_) -> return (ActiveBatchReq { ..req, sst = Qwen4StreamState { ..req.sst, stopped = true } }, 0)
+            }
+            if act.all_drafts_accepted {
+              let (d1, p_d) = decode_piece_step(req.dec, eng.tok, req.draft_tok)
+              var dec_now = d1
+              var hist_now = req.history ++ [req.draft_tok]
+              var sst_now = ingest_generated_token_chan(req.sst, req.draft_tok, p_d, true, req.is_stream, req.reply_ch)
+              var produced = 1
+              if not sst_now.stopped && sst_now.gen_tokens < req.eff_max_new {
+                let (d2, p_v1) = decode_piece_step(dec_now, eng.tok, v1)
+                dec_now = d2
+                hist_now = hist_now ++ [v1]
+                sst_now = ingest_generated_token_chan(sst_now, v1, p_v1, true, req.is_stream, req.reply_ch)
+                produced = 2
+              }
+              var next_d = v1
+              var next_hd = false
+              if not sst_now.stopped && sst_now.gen_tokens < req.eff_max_new {
+                let _ = gpu.graph_launch(gc, eng.stream)
+                let _ = stage_mtp_inputs(eng.st, req.draft_tok, 0, req.pos)
+                let _ = gpu.graph_launch(gkv, eng.stream)
+                let _ = gpu.stream_sync(eng.stream)
+                let (dt, hd) = draft_next_mtp_token(eng, v1, 1, req.pos + 1)
+                next_d = dt
+                next_hd = hd
+              }
+              return (
+                ActiveBatchReq {
+                  ..req,
+                  pos = req.pos + 2,
+                  prev2 = p2_b,
+                  prev1 = p1_b,
+                  cur_tok = v1,
+                  draft_tok = next_d,
+                  have_draft = next_hd,
+                  dec = dec_now,
+                  history = hist_now,
+                  mtp_ctrl = mc1,
+                  sst = sst_now,
+                },
+                produced,
+              )
+            } else {
+              let (d1, p_v0) = decode_piece_step(req.dec, eng.tok, v0)
+              let sst_now = ingest_generated_token_chan(req.sst, v0, p_v0, true, req.is_stream, req.reply_ch)
+              var next_d = v0
+              var next_hd = false
+              if not sst_now.stopped && sst_now.gen_tokens < req.eff_max_new {
+                let (dt, hd) = draft_next_mtp_token(eng, v0, 0, req.pos)
+                next_d = dt
+                next_hd = hd
+              }
+              return (
+                ActiveBatchReq {
+                  ..req,
+                  pos = req.pos + 1,
+                  prev2 = p2_a,
+                  prev1 = p1_a,
+                  cur_tok = v0,
+                  draft_tok = next_d,
+                  have_draft = next_hd,
+                  dec = d1,
+                  history = req.history ++ [v0],
+                  mtp_ctrl = mc1,
+                  sst = sst_now,
+                },
+                1,
+              )
+            }
+          }
+          _ -> ()
+        }
+      }
+      let (np2, np1) = match stage_serve_inputs_b1(eng, req.cur_tok, req.pos, req.prev2, req.prev1) {
+        Ok(p) -> p
+        Err(_) -> return (ActiveBatchReq { ..req, sst = Qwen4StreamState { ..req.sst, stopped = true } }, 0)
+      }
+      let _ = gpu.graph_launch(eng.g40, eng.stream)
+      let _ = gpu.stream_sync(eng.stream)
+      let (nxt, nrng) = match pick_next_token_from_state(eng.st, req.job, req.history, req.rng) {
+        Ok(p) -> p
+        Err(_) -> return (ActiveBatchReq { ..req, sst = Qwen4StreamState { ..req.sst, stopped = true } }, 0)
+      }
+      let (dn, piece) = decode_piece_step(req.dec, eng.tok, nxt)
+      let sst1 = ingest_generated_token_chan(req.sst, nxt, piece, true, req.is_stream, req.reply_ch)
+      (
+        ActiveBatchReq {
+          ..req,
+          pos = req.pos + 1,
+          prev2 = np2,
+          prev1 = np1,
+          cur_tok = nxt,
+          dec = dn,
+          history = req.history ++ [nxt],
+          rng = nrng,
+          sst = sst1,
+        },
+        1,
+      )
+    }
+  }
+}
+
+fn step_multi_batch_reqs(
+  eng: Qwen4LiveEngine,
+  active0: List[ActiveBatchReq],
+  slots0: BatchSlotTracker,
+  bucket_b: Int,
+  pump_req_ch: Channel,
+  pump_ack_ch: Channel,
+) -> (List[ActiveBatchReq], BatchSlotTracker, Int, Int) !Fiber !Timer !Net !io = {
+  let active_n = len(active0)
+  let bsc = eng.batch_scratch
+  let g_opt = if bucket_b == 2 {
+    bsc.g_batch_2
+  } else if bucket_b == 4 {
+    bsc.g_batch_4
+  } else {
+    bsc.g_batch_8
+  }
+  let g_batch = match g_opt {
+    Some(g) -> g
+    None -> return (active0, slots0, 0, 0)
+  }
+
+  # 1. Check thinking_budget actions and stage batched GPU inputs (`tok_ids`, `pos_buf`, `slot_ids`, `ple_emb`).
+  var reqs_pre: List[ActiveBatchReq] = []
+  var forced_opts: List[Option[Int]] = []
+  var next_prevs: List[(Int, Int)] = []
+  var tok_list: List[Int] = []
+  var pos_list: List[Int] = []
+  var slot_list: List[Int] = []
+  var ple_parts: List[Bytes] = []
+  let use_ram = len(eng.ple_ram) > 0
+  let s_rows = eng.w.ple.shard_rows
+
+  var i = 0
+  while i < active_n {
+    let r = active0[i]
+    let (tc1, act) = thinking_next_action(r.sst.think_ctrl)
+    let r1 = ActiveBatchReq { ..r, sst = Qwen4StreamState { ..r.sst, think_ctrl = tc1 } }
+    let fopt = match act {
+      ThinkInjectToken(ft) -> Some(ft)
+      _ -> None
+    }
+    reqs_pre = reqs_pre ++ [r1]
+    forced_opts = forced_opts ++ [fopt]
+    tok_list = tok_list ++ [r1.cur_tok]
+    pos_list = pos_list ++ [r1.pos]
+    slot_list = slot_list ++ [r1.slot_id]
+    let (t2, t1, t0, np2, np1) = advance_ple_window(r1.prev2, r1.prev1, r1.cur_tok)
+    next_prevs = next_prevs ++ [(np2, np1)]
+    let ple_b = if use_ram {
+      match pack_ple_token_from_ram(eng.ple_ram, s_rows, t2, t1, t0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs) {
+        Ok(b) -> b
+        Err(_) -> bytes.utf8("")
+      }
+    } else {
+      let rids = compute_ple_row_ids(t2, t1, t0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)
+      match lookup_ple_embedding_bytes(eng.src, s_rows, rids) {
+        Ok(b) -> b
+        Err(_) -> bytes.utf8("")
+      }
+    }
+    ple_parts = ple_parts ++ [ple_b]
+    i = i + 1
+  }
+  while len(tok_list) < bucket_b {
+    tok_list = tok_list ++ [Q4R_EOS_ID]
+    pos_list = pos_list ++ [0]
+    slot_list = slot_list ++ [-1]
+  }
+  let ple_joined = join_bytes_balanced(ple_parts, 0, len(ple_parts))
+  let _ = gpu.copy_bytes_from_host(bsc.tok_ids, 0, bytes.pack_ints(tok_list, 4))
+  let _ = gpu.copy_bytes_from_host(bsc.pos_buf, 0, bytes.pack_ints(pos_list, 4))
+  let _ = gpu.copy_bytes_from_host(bsc.slot_ids, 0, bytes.pack_ints(slot_list, 4))
+  if len(ple_joined) == active_n * Q4R_H * 2 {
+    let _ = gpu.copy_bytes_from_host(bsc.ple_emb, 0, ple_joined)
+  }
+
+  # 2. Launch captured batched CUDA Graph, overlap reactor epoll/TCP I/O while GPU executes, then sync.
+  let _ = gpu.graph_launch(g_batch, eng.stream)
+  pump_reactor_io(pump_req_ch, pump_ack_ch)
+  let _ = gpu.stream_sync(eng.stream)
+  let out_toks = match gpu.copy_bytes_to_host(bsc.out_tok, 0, active_n * 4) {
+    Ok(raw) -> bytes.unpack_ints(raw, 4, true)
+    Err(_) -> tok_list
+  }
+
+  # 3. Sample / decode / stream each lane and immediately retire finished requests.
+  var next_active: List[ActiveBatchReq] = []
+  var slots = slots0
+  var completed = 0
+  i = 0
+  while i < active_n {
+    let r = reqs_pre[i]
+    let (np2, np1) = next_prevs[i]
+    let (nxt_tok, nrng, obs_think) = match forced_opts[i] {
+      Some(ft) -> (ft, r.rng, false)
+      None ->
+        if is_greedy_no_penalty(r.job.sampler_cfg) {
+          (out_toks[i], r.rng, true)
+        } else {
+          let row_off = i * Q4R_VOCAB * 4
+          match gpu.copy_bytes_to_host(bsc.logits, row_off, Q4R_VOCAB * 4) {
+            Ok(lraw) -> {
+              let lvec = bytes.unpack_floats(lraw, 4)
+              match sample_logits_f32(lvec, r.history, r.job.sampler_cfg, r.rng) {
+                Ok((so, rr)) -> (so.token_id, rr, true)
+                Err(_) -> (out_toks[i], r.rng, true)
+              }
+            }
+            Err(_) -> (out_toks[i], r.rng, true)
+          }
+        }
+    }
+    let (dn, piece) = decode_piece_step(r.dec, eng.tok, nxt_tok)
+    let sst1 = ingest_generated_token_chan(r.sst, nxt_tok, piece, obs_think, r.is_stream, r.reply_ch)
+    let r_next = ActiveBatchReq {
+      ..r,
+      pos = r.pos + 1,
+      prev2 = np2,
+      prev1 = np1,
+      cur_tok = nxt_tok,
+      dec = dn,
+      history = r.history ++ [nxt_tok],
+      rng = nrng,
+      sst = sst1,
+    }
+    if r_next.sst.stopped || r_next.sst.gen_tokens >= r_next.eff_max_new {
+      slots = batch_slot_free(slots, r_next.slot_id)
+      retire_batch_request(r_next)
+      completed = completed + 1
+    } else {
+      next_active = next_active ++ [r_next]
+    }
+    i = i + 1
+  }
+  (next_active, slots, active_n, completed)
+}
+
+fn drain_submit_inbox(
+  submit_ch: Channel,
+  waiting0: List[BatchSubmitReq],
+  stopping0: Bool,
+) -> (List[BatchSubmitReq], Bool) !io = {
+  var waiting = waiting0
+  var stopping = stopping0
+  while true {
+    match domain.with_domain_real(() => domain.chan_try_recv_bytes(submit_ch)) {
+      Ok(Some(raw)) ->
+        match decode_batch_cmd(raw) {
+          Some((tag, Some(req))) if tag == BATCH_CMD_SUBMIT -> { waiting = waiting ++ [req] }
+          Some((tag, _)) if tag == BATCH_CMD_STOP -> { stopping = true }
+          _ -> ()
+        }
+      _ -> break
+    }
+  }
+  (waiting, stopping)
+}
+
+fn drop_list_head_req(xs: List[BatchSubmitReq]) -> List[BatchSubmitReq] = {
+  var out: List[BatchSubmitReq] = []
+  var i = 1
+  while i < len(xs) {
+    out = out ++ [xs[i]]
+    i = i + 1
+  }
+  out
+}
+
+fn reactor_epoll_pump_loop(req_ch: Channel, ack_ch: Channel) -> Unit !Fiber !Timer !Net !io = {
+  while true {
+    match domain.with_domain_real(() => domain.chan_recv_int_async(req_ch)) {
+      Ok(Some(v)) if v > 0 -> {
+        let _ = domain.with_domain_real(() => domain.chan_try_send_int(ack_ch, 1))
+      }
+      _ -> break
+    }
+  }
+}
+
+fn pump_reactor_io(req_ch: Channel, ack_ch: Channel) -> Unit !Fiber !Timer !Net !io = {
+  let _ = domain.with_domain_real(() => domain.chan_try_send_int(req_ch, 1))
+  let _ = domain.with_domain_real(() => domain.chan_recv_int_async(ack_ch))
+  fiber_yield()
+}
+
+fn qwen4_batch_coordinator(
+  eng: Qwen4LiveEngine,
+  submit_ch: Channel,
+  pump_req_ch: Channel,
+  pump_ack_ch: Channel,
+) -> Unit !Fiber !Timer !Net !io = {
+  let max_b = eng.batch_pool.max_batch
+  var waiting: List[BatchSubmitReq] = []
+  var active: List[ActiveBatchReq] = []
+  var slots = batch_slot_tracker_new(max_b)
+  var solo_on_st = false
+  var bstats = batch_metrics_new(max_b)
+  var stopping = false
+
+  batch_stats_publish(eng.batch_stats_ch, bstats)
+
+  while true {
+    if len(active) == 0 && len(waiting) == 0 {
+      if stopping {
+        break
+      }
+      match domain.with_domain_real(() => domain.chan_recv_bytes_async(submit_ch)) {
+        Ok(Some(raw)) -> {
+          match decode_batch_cmd(raw) {
+            Some((tag, Some(req))) if tag == BATCH_CMD_SUBMIT -> { waiting = waiting ++ [req] }
+            Some((tag, _)) if tag == BATCH_CMD_STOP -> { stopping = true }
+            _ -> ()
+          }
+          # Pump epoll twice (~20 us) so simultaneous TCP bursts coalesce cleanly into one batch.
+          pump_reactor_io(pump_req_ch, pump_ack_ch)
+          pump_reactor_io(pump_req_ch, pump_ack_ch)
+          let (w1, st1) = drain_submit_inbox(submit_ch, waiting, stopping)
+          waiting = w1
+          stopping = st1
+        }
+        _ -> break
+      }
+    } else {
+      let (w1, st1) = drain_submit_inbox(submit_ch, waiting, stopping)
+      waiting = w1
+      stopping = st1
+    }
+
+    # Admit waiting requests up to `max_b`, promoting solo `st` request to `pool[0]` on arrival.
+    while len(waiting) > 0 && len(active) < max_b {
+      if solo_on_st && len(active) == 1 {
+        let (sl1, s0_opt) = batch_slot_alloc(slots)
+        slots = sl1
+        match s0_opt {
+          Some(s0) -> {
+            let _ = gpu.graph_launch(eng.batch_pool.g_import[s0], eng.stream)
+            let _ = gpu.stream_sync(eng.stream)
+            let a0 = active[0]
+            active = [ActiveBatchReq { ..a0, slot_id = s0, allow_mtp = false, have_draft = false, used_batch = true }]
+            solo_on_st = false
+          }
+          None -> break
+        }
+      }
+      let sub = waiting[0]
+      waiting = drop_list_head_req(waiting)
+      let can_solo = len(active) == 0 && len(waiting) == 0
+      let (sl2, req_opt, done_immed) = admit_batch_request(eng, sub, can_solo, slots)
+      slots = sl2
+      match req_opt {
+        Some(r) -> {
+          active = active ++ [r]
+          if can_solo { solo_on_st = true }
+          let cur_n = len(active)
+          let peak = if cur_n > bstats.peak_batch_size { cur_n } else { bstats.peak_batch_size }
+          bstats = BatchMetricsStats {
+            ..bstats,
+            active_batch_size = cur_n,
+            peak_batch_size = peak,
+            requests_admitted_total = bstats.requests_admitted_total + 1,
+          }
+        }
+        None -> {
+          if done_immed {
+            bstats = BatchMetricsStats {
+              ..bstats,
+              requests_admitted_total = bstats.requests_admitted_total + 1,
+              requests_completed_total = bstats.requests_completed_total + 1,
+            }
+          }
+        }
+      }
+      batch_stats_publish(eng.batch_stats_ch, bstats)
+      pump_reactor_io(pump_req_ch, pump_ack_ch)
+      let (w2, st2) = drain_submit_inbox(submit_ch, waiting, stopping)
+      waiting = w2
+      stopping = st2
+    }
+
+    if len(active) == 0 {
+      continue
+    }
+
+    # If batched decode drained down to 1 tail request, export it back to `st` for full-speed B=1 AR.
+    if len(active) == 1 && not solo_on_st {
+      let a0 = active[0]
+      if a0.slot_id >= 0 {
+        let _ = gpu.graph_launch(eng.batch_pool.g_export[a0.slot_id], eng.stream)
+        let _ = gpu.stream_sync(eng.stream)
+        slots = batch_slot_free(slots, a0.slot_id)
+      }
+      active = [ActiveBatchReq { ..a0, slot_id = -1, allow_mtp = false, have_draft = false }]
+      solo_on_st = true
+    }
+
+    if len(active) == 1 && solo_on_st {
+      let (r1, produced) = step_solo_batch_req(eng, active[0])
+      bstats = batch_metrics_record_step(bstats, 1, 1, produced)
+      if r1.sst.stopped || r1.sst.gen_tokens >= r1.eff_max_new {
+        retire_batch_request(r1)
+        active = []
+        solo_on_st = false
+        bstats = BatchMetricsStats {
+          ..bstats,
+          active_batch_size = 0,
+          requests_completed_total = bstats.requests_completed_total + 1,
+        }
+      } else {
+        active = [r1]
+      }
+      batch_stats_publish(eng.batch_stats_ch, bstats)
+      pump_reactor_io(pump_req_ch, pump_ack_ch)
+    } else {
+      let act_n = len(active)
+      let bucket_b = select_batch_bucket(act_n, max_b)
+      let (act1, sl1, produced, done_n) = step_multi_batch_reqs(eng, active, slots, bucket_b, pump_req_ch, pump_ack_ch)
+      active = act1
+      slots = sl1
+      bstats = batch_metrics_record_step(bstats, act_n, bucket_b, produced)
+      bstats = BatchMetricsStats {
+        ..bstats,
+        active_batch_size = len(active),
+        requests_completed_total = bstats.requests_completed_total + done_n,
+      }
+      batch_stats_publish(eng.batch_stats_ch, bstats)
+      if len(active) == 0 {
+        pump_reactor_io(pump_req_ch, pump_ack_ch)
+      }
+    }
+  }
+}
+
+fn make_batch_chat_slot(submit_ch: Channel, default_max_tokens: Int) -> ChatSlot =
+  (_req, _card, body, is_stream) => {
+    let _ = parse_qwen4_chat_job(body, default_max_tokens)?
+    let raw_body = json_render(body)
+    let stamp_ns = io.with_clock_real(() => io.now_wall_ns())
+    let created = stamp_ns / 1000000000
+    let cid = "chatcmpl-qwen4-${stamp_ns & 0xFFFFFFFF}"
+    if is_stream {
+      Ok(ChatSse([], sw => {
+        let rc0 = match domain.with_domain_real(() => domain.chan_new(0)) {
+          Ok(c) -> c
+          Err(_) -> return ()
+        }
+        with rc <- bracket(rc0, c => close_drop_q4_chan(c))
+        match domain.with_domain_real(() => domain.chan_clone(rc)) {
+          Err(_) -> ()
+          Ok(cloned) -> {
+            let sub = BatchSubmitReq {
+              req_id = cid,
+              created = created,
+              reply_chan_id = channel_id(cloned),
+              is_stream = true,
+              raw_body_json = raw_body,
+            }
+            match domain.with_domain_real(() => domain.chan_try_send_bytes(submit_ch, encode_batch_submit(sub))) {
+              Ok(true) -> {
+                var open = true
+                while open {
+                  match domain.with_domain_real(() => domain.chan_recv_bytes_async(rc)) {
+                    Ok(Some(raw_ev)) ->
+                      match decode_batch_event(raw_ev) {
+                        Some((tag, payload)) ->
+                          if tag == BATCH_EV_SSE_DATA {
+                            match send_data(sw, payload) {
+                              Ok(_) -> {
+                                if payload == "[DONE]" { open = false }
+                              }
+                              Err(_) -> { open = false }
+                            }
+                          } else {
+                            open = false
+                          }
+                        None -> { open = false }
+                      }
+                    _ -> { open = false }
+                  }
+                }
+              }
+              _ -> close_drop_q4_chan(cloned)
+            }
+          }
+        }
+      }))
+    } else {
+      let rc0 = match domain.with_domain_real(() => domain.chan_new(0)) {
+        Ok(c) -> c
+        Err(e) -> return Err(openai_internal_error("reply channel alloc failed: " ++ e.message))
+      }
+      with rc <- bracket(rc0, c => close_drop_q4_chan(c))
+      match domain.with_domain_real(() => domain.chan_clone(rc)) {
+        Err(e) -> Err(openai_internal_error("reply channel clone failed: " ++ e.message))
+        Ok(cloned) -> {
+          let sub = BatchSubmitReq {
+            req_id = cid,
+            created = created,
+            reply_chan_id = channel_id(cloned),
+            is_stream = false,
+            raw_body_json = raw_body,
+          }
+          match domain.with_domain_real(() => domain.chan_try_send_bytes(submit_ch, encode_batch_submit(sub))) {
+            Ok(true) ->
+              match domain.with_domain_real(() => domain.chan_recv_bytes_async(rc)) {
+                Ok(Some(raw_ev)) ->
+                  match decode_batch_event(raw_ev) {
+                    Some((tag, payload)) if tag == BATCH_EV_JSON_OK -> Ok(ChatJson(200, payload, []))
+                    Some((_, payload)) -> Err(openai_internal_error(payload))
+                    None -> Err(openai_internal_error("malformed batch reply frame"))
+                  }
+                _ -> Err(openai_internal_error("batch coordinator closed unexpectedly"))
+              }
+            _ -> {
+              close_drop_q4_chan(cloned)
+              Err(openai_internal_error("batch coordinator inbox closed"))
+            }
+          }
+        }
+      }
+    }
+  }
+
+fn run_live_batched_server(
+  eng: Qwen4LiveEngine,
+  scfg: ServerConfig,
+  mw: List[Middleware],
+  eff_cache_slots: Int,
+  eff_max_batch: Int,
+) -> Result[Unit, ForeignError] !io = {
+  let inner: Result[Result[Unit, ForeignError], ForeignError] = with_reactor(() => {
+    let submit_ch = domain.with_domain_real(() => domain.chan_new(0))?
+    let coord_ch = match domain.with_domain_real(() => domain.chan_clone(submit_ch)) {
+      Ok(c) -> c
+      Err(e) -> {
+        close_drop_q4_chan(submit_ch)
+        return Err(e)
+      }
+    }
+    let pump_req_ch = domain.with_domain_real(() => domain.chan_new(0))?
+    let pump_ack_ch = domain.with_domain_real(() => domain.chan_new(0))?
+    let p_req_c = domain.with_domain_real(() => domain.chan_clone(pump_req_ch))?
+    let p_ack_c = domain.with_domain_real(() => domain.chan_clone(pump_ack_ch))?
+    let pump_fiber = fiber_spawn(() => {
+      reactor_epoll_pump_loop(p_req_c, p_ack_c)
+      close_drop_q4_chan(p_req_c)
+      close_drop_q4_chan(p_ack_c)
+    })
+    let coord_fiber = fiber_spawn(() => {
+      qwen4_batch_coordinator(eng, coord_ch, pump_req_ch, pump_ack_ch)
+      close_drop_q4_chan(coord_ch)
+    })
+    let chat_slot = make_batch_chat_slot(submit_ch, eng.cfg.default_max_tokens)
+    let reg0 = build_qwen4_registry(eng.cfg.model_id, eng.cfg.max_context, eng.cfg.api_key, chat_slot)
+    let reg = with_extra_metrics(reg0, () =>
+        render_prefix_cache_prometheus(read_prefix_stats_snapshot(eng.prefix_stats_ch, eff_cache_slots)) ++
+        render_batch_metrics_prometheus(read_batch_stats_snapshot(eng.batch_stats_ch, eff_max_batch))
+    )
+    match start_dawn_serve(eng.cfg.host, eng.cfg.port, scfg, reg, middleware = mw) {
+      Err(e) -> {
+        let _ = domain.with_domain_real(() => domain.chan_try_send_bytes(submit_ch, encode_batch_stop()))
+        let _ = fiber_join(coord_fiber)
+        let _ = domain.with_domain_real(() => domain.chan_try_send_int(pump_req_ch, 0))
+        let _ = fiber_join(pump_fiber)
+        close_drop_q4_chan(pump_req_ch)
+        close_drop_q4_chan(pump_ack_ch)
+        close_drop_q4_chan(submit_ch)
+        Err(e)
+      }
+      Ok(h) -> {
+        io.eprintln(
+          "[serve-qwen4] READY model=${eng.cfg.model_id} precision=${if eng.cfg.use_fp8 { "fp8" } else { "bf16" }} " ++
+            "mtp=${eng.cfg.use_mtp} chunked_prefill=${eng.cfg.use_chunked_prefill} prefix_cache_slots=${eff_cache_slots} " ++
+            "max_batch=${eff_max_batch} max_context=${eng.cfg.max_context} listen=http://${eng.cfg.host}:${eng.cfg.port}"
+        )
+        let _ = net_wait_shutdown_signal()
+        let _ = drain_dawn_serve(h, 5000)
+        let _ = domain.with_domain_real(() => domain.chan_try_send_bytes(submit_ch, encode_batch_stop()))
+        let _ = fiber_join(coord_fiber)
+        let _ = domain.with_domain_real(() => domain.chan_try_send_int(pump_req_ch, 0))
+        let _ = fiber_join(pump_fiber)
+        stop_dawn_serve(h)
+        close_drop_q4_chan(pump_req_ch)
+        close_drop_q4_chan(pump_ack_ch)
+        close_drop_q4_chan(submit_ch)
+        Ok(())
+      }
+    }
+  })
+  match inner {
+    Ok(r) -> r
+    Err(e) -> Err(e)
+  }
+}
+
+fn warm_live_engine(eng: Qwen4LiveEngine) -> Result[Unit, ForeignError] !io = {
+  let stream = eng.stream
+  gpu.graph_launch(eng.g_reset, stream)?
+  let _ = stage_serve_inputs_b1(eng, Q4R_EOS_ID, 0, Q4R_EOS_ID, Q4R_EOS_ID)?
+  gpu.graph_launch(eng.g40, stream)?
+  match eng.g40_b2 {
+    Some(gb2) -> {
+      let _ = stage_serve_inputs_b2(eng, Q4R_EOS_ID, Q4R_EOS_ID, 0, Q4R_EOS_ID, Q4R_EOS_ID)?
+      gpu.graph_launch(gb2, stream)?
+    }
+    None -> ()
+  }
+  if eng.cfg.use_chunked_prefill || eng.cfg.verify_prefill {
+    var warm_ids: List[Int] = []
+    var wi = 0
+    while wi < 65 {
+      warm_ids = warm_ids ++ [Q4R_EOS_ID]
+      wi = wi + 1
+    }
+    let _ = stage_prefill_chunk_inputs(eng, warm_ids, 0, 65, Q4R_EOS_ID, Q4R_EOS_ID, if eng.cfg.use_mtp { 64 } else { 0 })?
+    emit_real_prefill_chunk(eng.rt, stream, eng.w, eng.st, eng.pf, 0, 65, if eng.cfg.use_mtp { 64 } else { 0 }, true)?
+  }
+  if eng.batch_pool.max_batch >= 2 {
+    let bsc = eng.batch_scratch
+    gpu.copy_bytes_from_host(bsc.tok_ids, 0, bytes.pack_ints([Q4R_EOS_ID, Q4R_EOS_ID, Q4R_EOS_ID, Q4R_EOS_ID, Q4R_EOS_ID, Q4R_EOS_ID, Q4R_EOS_ID, Q4R_EOS_ID], 4))?
+    gpu.copy_bytes_from_host(bsc.pos_buf, 0, bytes.pack_ints([0, 0, 0, 0, 0, 0, 0, 0], 4))?
+    gpu.copy_bytes_from_host(bsc.slot_ids, 0, bytes.pack_ints([-1, -1, -1, -1, -1, -1, -1, -1], 4))?
+    match bsc.g_batch_2 { Some(g) -> gpu.graph_launch(g, stream)?, None -> () }
+    match bsc.g_batch_4 { Some(g) -> gpu.graph_launch(g, stream)?, None -> () }
+    match bsc.g_batch_8 { Some(g) -> gpu.graph_launch(g, stream)?, None -> () }
+  }
+  gpu.graph_launch(eng.g_reset, stream)?
+  gpu.stream_sync(stream)
+}
+
 fn make_api_key_auth_hook(expected_key: String) -> fn(Request, String, Option[String]) -> AuthDecision !io =
   (req, _ep, _mid) =>
   match header(req, "authorization") {
@@ -1895,10 +3038,10 @@ pub fn run_serve_qwen4(cfg: Qwen4ServeConfig) -> Result[String, String] !io = {
     Ok(s) -> s
     Err(e) -> return Err("open_weight_source: " ++ e)
   }
-  let specs = qwen4_35b_real_op_specs()? ++ qwen4_real_prefill_ops_catalog()?
+  let specs = qwen4_35b_real_op_specs()? ++ qwen4_real_prefill_ops_catalog()? ++ qwen4_batch_tile_ops_catalog()?
   io.eprintln("[serve-qwen4] compiling ${len(specs)} Tile IR kernels for ${arch}...")
   let cat = compile_catalog(specs, cfg.cache_dir, arch, cfg.tileiras)?
-  let ptx_specs = qwen4_real_ptx_catalog(arch)? ++ qwen4_real_prefill_ptx_catalog(arch)?
+  let ptx_specs = qwen4_real_ptx_catalog(arch)? ++ qwen4_real_prefill_ptx_catalog(arch)? ++ qwen4_batch_ptx_catalog(arch)?
   io.eprintln("[serve-qwen4] compiling ${len(ptx_specs)} Hopper/Blackwell PTX kernels for ${arch}...")
   var ptx_cubins: Map[String, Bytes] = map.empty()
   var nonzero_local = 0
@@ -1952,10 +3095,18 @@ pub fn run_serve_qwen4(cfg: Qwen4ServeConfig) -> Result[String, String] !io = {
     if eff_cache_slots > 0 {
       io.eprintln("[serve-qwen4] hybrid prefix cache ready: ${eff_cache_slots} GPU slots (${to_float(prefix_pool.total_gpu_bytes) / 1.0e9} GB VRAM)")
     }
+    let eff_max_batch = if cfg.verify_prefill { 1 } else { cfg.max_batch }
+    let batch_pool = alloc_qwen4_batch_pool(rt, stream, st, eff_max_batch)?
+    let batch_scratch = alloc_qwen4_batch_scratch(rt, stream, w, st, batch_pool)?
+    if eff_max_batch >= 2 {
+      io.eprintln("[serve-qwen4] continuous batching ready: max_batch=${eff_max_batch} (${to_float(batch_pool.total_gpu_bytes) / 1.0e9} GB pool + ${to_float(batch_scratch.total_gpu_bytes) / 1.0e9} GB scratch)")
+    }
     let prefix_meta_ch = domain.with_domain_real(() => domain.chan_new(1))?
     let prefix_stats_ch = domain.with_domain_real(() => domain.chan_new(1))?
+    let batch_stats_ch = domain.with_domain_real(() => domain.chan_new(1))?
     let init_meta = prefix_cache_meta_new(eff_cache_slots)
     prefix_mailbox_put(prefix_meta_ch, prefix_stats_ch, init_meta)
+    batch_stats_publish(batch_stats_ch, batch_metrics_new(eff_max_batch))
     let eng = Qwen4LiveEngine {
       cfg = cfg,
       src = src,
@@ -1980,34 +3131,26 @@ pub fn run_serve_qwen4(cfg: Qwen4ServeConfig) -> Result[String, String] !io = {
       prefix_pool = prefix_pool,
       prefix_meta_ch = prefix_meta_ch,
       prefix_stats_ch = prefix_stats_ch,
+      batch_pool = batch_pool,
+      batch_scratch = batch_scratch,
+      batch_stats_ch = batch_stats_ch,
     }
 
-    # Warm GPU clocks, decode graphs, and chunked prefill kernels before opening TCP listener.
-    gpu.graph_launch(g_reset, stream)?
-    let _ = stage_serve_inputs_b1(eng, Q4R_EOS_ID, 0, Q4R_EOS_ID, Q4R_EOS_ID)?
-    gpu.graph_launch(g40, stream)?
-    match g40_b2_opt {
-      Some(gb2) -> {
-        let _ = stage_serve_inputs_b2(eng, Q4R_EOS_ID, Q4R_EOS_ID, 0, Q4R_EOS_ID, Q4R_EOS_ID)?
-        gpu.graph_launch(gb2, stream)?
-      }
-      None -> ()
-    }
-    if cfg.use_chunked_prefill || cfg.verify_prefill {
-      var warm_ids: List[Int] = []
-      var wi = 0
-      while wi < 65 {
-        warm_ids = warm_ids ++ [Q4R_EOS_ID]
-        wi = wi + 1
-      }
-      let _ = stage_prefill_chunk_inputs(eng, warm_ids, 0, 65, Q4R_EOS_ID, Q4R_EOS_ID, if cfg.use_mtp { 64 } else { 0 })?
-      emit_real_prefill_chunk(rt, stream, w, st, pf, 0, 65, if cfg.use_mtp { 64 } else { 0 }, true)?
-    }
-    gpu.graph_launch(g_reset, stream)?
-    gpu.stream_sync(stream)?
+    # Warm GPU clocks, decode graphs, batched graphs, and chunked prefill kernels before opening TCP listener.
+    warm_live_engine(eng)?
 
+    let mw: List[Middleware] = match cfg.cors_origin {
+      Some(origin) -> [next => with_cors(origin, next)]
+      None -> []
+    }
+    let scfg = ServerConfig {
+      ..default_server_config(),
+      max_body = 4 * 1024 * 1024,
+    }
     let srv_res: Result[Unit, ForeignError] = if cfg.verify_prefill {
       run_verify_prefill_parity(eng)
+    } else if eff_max_batch >= 2 {
+      run_live_batched_server(eng, scfg, mw, eff_cache_slots, eff_max_batch)
     } else {
       let chat_slot: ChatSlot = (_req, _card, body, is_stream) => {
         let job = parse_qwen4_chat_job(body, cfg.default_max_tokens)?
@@ -2027,29 +3170,25 @@ pub fn run_serve_qwen4(cfg: Qwen4ServeConfig) -> Result[String, String] !io = {
       }
 
       let reg0 = build_qwen4_registry(cfg.model_id, cfg.max_context, cfg.api_key, chat_slot)
-      let reg = with_extra_metrics(reg0, () => render_prefix_cache_prometheus(read_prefix_stats_snapshot(prefix_stats_ch, eff_cache_slots)))
-      let mw: List[Middleware] = match cfg.cors_origin {
-        Some(origin) -> [next => with_cors(origin, next)]
-        None -> []
-      }
-      let scfg = ServerConfig {
-        ..default_server_config(),
-        max_body = 4 * 1024 * 1024,
-      }
+      let reg = with_extra_metrics(reg0, () =>
+          render_prefix_cache_prometheus(read_prefix_stats_snapshot(prefix_stats_ch, eff_cache_slots)) ++
+          render_batch_metrics_prometheus(read_batch_stats_snapshot(batch_stats_ch, eff_max_batch))
+      )
       io.eprintln(
         "[serve-qwen4] READY model=${cfg.model_id} precision=${if cfg.use_fp8 { "fp8" } else { "bf16" }} " ++
-          "mtp=${cfg.use_mtp} chunked_prefill=${cfg.use_chunked_prefill} prefix_cache_slots=${eff_cache_slots} max_context=${cfg.max_context} listen=http://${cfg.host}:${cfg.port}"
+          "mtp=${cfg.use_mtp} chunked_prefill=${cfg.use_chunked_prefill} prefix_cache_slots=${eff_cache_slots} " ++
+          "max_batch=1 max_context=${cfg.max_context} listen=http://${cfg.host}:${cfg.port}"
       )
       run_dawn_serve(cfg.host, cfg.port, scfg, reg, middleware = mw, drain_timeout_ms = 5000)
     }
 
-    let _ = domain.with_domain_real(() => domain.chan_close(prefix_meta_ch))
-    let _ = domain.with_domain_real(() => domain.chan_drop(prefix_meta_ch))
-    let _ = domain.with_domain_real(() => domain.chan_close(prefix_stats_ch))
-    let _ = domain.with_domain_real(() => domain.chan_drop(prefix_stats_ch))
+    close_drop_q4_chan(batch_stats_ch)
+    free_qwen4_batch_scratch(batch_scratch)
+    free_qwen4_batch_pool(batch_pool)
+    close_drop_q4_chan(prefix_meta_ch)
+    close_drop_q4_chan(prefix_stats_ch)
     free_qwen4_prefix_pool(prefix_pool)
-    let _ = domain.with_domain_real(() => domain.chan_close(gpu_lock))
-    let _ = domain.with_domain_real(() => domain.chan_drop(gpu_lock))
+    close_drop_q4_chan(gpu_lock)
     match g40_b2_opt { Some(g) -> { let _ = gpu.graph_destroy(g) }, None -> () }
     match g_commit_opt { Some(g) -> { let _ = gpu.graph_destroy(g) }, None -> () }
     match g_mtp_kv_opt { Some(g) -> { let _ = gpu.graph_destroy(g) }, None -> () }
@@ -2151,17 +3290,19 @@ test "qwen4_serve CLI argument parser validates all flags and rejects malformed 
   assert ok1.weights_dir == "/models/qwen4"
   assert ok1.host == "127.0.0.1"
   assert ok1.port == 9123
-  assert ok1.use_fp8 && ok1.use_mtp && ok1.ple_in_ram && ok1.use_chunked_prefill && not ok1.verify_prefill && ok1.prefix_cache_slots == 8
-  let ok2 = match parse_qwen4_serve_args(["serve-qwen4", "--weights", "/models/qwen4", "--ple-disk", "--seq-prefill", "--verify-prefill", "--no-prefix-cache"]) {
+  assert ok1.use_fp8 && ok1.use_mtp && ok1.ple_in_ram && ok1.use_chunked_prefill && not ok1.verify_prefill && ok1.prefix_cache_slots == 8 && ok1.max_batch == 8
+  let ok2 = match parse_qwen4_serve_args(["serve-qwen4", "--weights", "/models/qwen4", "--ple-disk", "--seq-prefill", "--verify-prefill", "--no-prefix-cache", "--max-batch", "1"]) {
     Ok(c) -> c
     Err(e) -> panic(e)
   }
-  assert not ok2.ple_in_ram && not ok2.use_chunked_prefill && ok2.verify_prefill && ok2.prefix_cache_slots == 0
-  let ok3 = match parse_qwen4_serve_args(["serve-qwen4", "--weights", "/models/qwen4", "--prefix-cache-slots", "4"]) {
+  assert not ok2.ple_in_ram && not ok2.use_chunked_prefill && ok2.verify_prefill && ok2.prefix_cache_slots == 0 && ok2.max_batch == 1
+  let ok3 = match parse_qwen4_serve_args(["serve-qwen4", "--weights", "/models/qwen4", "--prefix-cache-slots", "4", "--max-batch=4"]) {
     Ok(c) -> c
     Err(e) -> panic(e)
   }
-  assert ok3.prefix_cache_slots == 4
+  assert ok3.prefix_cache_slots == 4 && ok3.max_batch == 4
+  assert match parse_qwen4_serve_args(["serve-qwen4", "--weights", "/m", "--max-batch", "0"]) { Err(_) -> true, Ok(_) -> false }
+  assert match parse_qwen4_serve_args(["serve-qwen4", "--weights", "/m", "--max-batch", "9"]) { Err(_) -> true, Ok(_) -> false }
 
   # Verify host-RAM PLE row slicing extracts exact 256-byte rows at non-zero offsets across shards.
   var sb0 = bytes.buf()
@@ -2233,6 +3374,10 @@ test "qwen4_serve request parser wires ChatML thinking toggle, thinking_budget, 
   assert not job2.formatted.starts_in_thinking
   assert job2.max_tokens == 256
   assert str.ends_with(job2.formatted.prompt, "<think>\n\n</think>\n\n")
+  assert render_fast_sse_delta("id-1", 1766700001, "qwen4-35b-a3b", DeltaContent("hi \"world\"\n")) ==
+    render_sse_delta_payload("id-1", 1766700001, "qwen4-35b-a3b", DeltaContent("hi \"world\"\n"))
+  assert render_fast_sse_delta("id-1", 1766700001, "qwen4-35b-a3b", DeltaReasoning("step 1\\2")) ==
+    render_sse_delta_payload("id-1", 1766700001, "qwen4-35b-a3b", DeltaReasoning("step 1\\2"))
 }
 
 test "qwen4_serve loopback HTTP/1.1 + SSE server handles health, models, non-stream, thinking SSE, and state reset" {
@@ -2332,6 +3477,214 @@ test "qwen4_serve loopback HTTP/1.1 + SSE server handles health, models, non-str
     stop_dawn_serve(h)
     let _ = domain.with_domain_real(() => domain.chan_close(reset_ch))
     let _ = domain.with_domain_real(() => domain.chan_drop(reset_ch))
+  })
+  assert match res { Ok(_) -> true, Err(e) -> e.kind == "io.unsupported_backend" }
+}
+
+type MockBatchLane = {
+  req_id: String,
+  created: Int,
+  reply_ch: Channel,
+  is_stream: Bool,
+  slot_id: Int,
+  sst: Qwen4StreamState,
+  pieces: List[(Int, String)],
+  cursor: Int,
+}
+
+fn mock_batch_coordinator_loop(
+  submit_ch: Channel,
+  stats_ch: Channel,
+) -> Unit !Fiber !Timer !Net !io = {
+  var slots = batch_slot_tracker_new(4)
+  var active: List[MockBatchLane] = []
+  var bstats = batch_metrics_new(4)
+  var stopping = false
+  batch_stats_publish(stats_ch, bstats)
+
+  while true {
+    if len(active) == 0 {
+      if stopping { break }
+      match domain.with_domain_real(() => domain.chan_recv_bytes_async(submit_ch)) {
+        Ok(Some(raw)) -> {
+          var got: List[BatchSubmitReq] = []
+          match decode_batch_cmd(raw) {
+            Some((tag, Some(r))) if tag == BATCH_CMD_SUBMIT -> { got = [r] }
+            Some((tag, _)) if tag == BATCH_CMD_STOP -> { stopping = true }
+            _ -> ()
+          }
+          fiber_yield()
+          let (got2, st2) = drain_submit_inbox(submit_ch, got, stopping)
+          stopping = st2
+          for sub in got2 {
+            let (sl1, sopt) = batch_slot_alloc(slots)
+            slots = sl1
+            let sid = match sopt { Some(s) -> s, None -> 0 }
+            let rch = channel_from_id(sub.reply_chan_id)
+            let bjson = match json_parse(sub.raw_body_json, duplicates = Reject) { Ok(v) -> v, Err(_) -> panic("bad mock json") }
+            let job = match parse_qwen4_chat_job(bjson, 32) { Ok(j) -> j, Err(e) -> panic(e.message) }
+            let tag_tok = if str.contains(sub.raw_body_json, "TOPIC_A") {
+              "ALPHA"
+            } else if str.contains(sub.raw_body_json, "TOPIC_B") {
+              "BETA"
+            } else if str.contains(sub.raw_body_json, "TOPIC_C") {
+              "GAMMA"
+            } else {
+              "DELTA"
+            }
+            let sst0 = new_stream_state(sub.req_id, sub.created, "qwen4-35b-a3b", job, [Q4R_IM_END_ID], None, None, [], None)
+            if sub.is_stream {
+              let _ = send_batch_sse_payload(rch, render_sse_role_payload(sub.req_id, sub.created, "qwen4-35b-a3b"))
+            }
+            active = active ++ [MockBatchLane {
+              req_id = sub.req_id,
+              created = sub.created,
+              reply_ch = rch,
+              is_stream = sub.is_stream,
+              slot_id = sid,
+              sst = sst0,
+              pieces = [(10, tag_tok ++ "-1 "), (11, tag_tok ++ "-2"), (Q4R_IM_END_ID, "<|im_end|>")],
+              cursor = 0,
+            }]
+            let n_act = len(active)
+            let pk = if n_act > bstats.peak_batch_size { n_act } else { bstats.peak_batch_size }
+            bstats = BatchMetricsStats { ..bstats, active_batch_size = n_act, peak_batch_size = pk, requests_admitted_total = bstats.requests_admitted_total + 1 }
+          }
+        }
+        _ -> break
+      }
+    } else {
+      let (w_new, st2) = drain_submit_inbox(submit_ch, [], stopping)
+      stopping = st2
+      for sub in w_new {
+        let (sl1, sopt) = batch_slot_alloc(slots)
+        slots = sl1
+        let sid = match sopt { Some(s) -> s, None -> 0 }
+        let rch = channel_from_id(sub.reply_chan_id)
+        let bjson = match json_parse(sub.raw_body_json, duplicates = Reject) { Ok(v) -> v, Err(_) -> panic("bad mock json") }
+        let job = match parse_qwen4_chat_job(bjson, 32) { Ok(j) -> j, Err(e) -> panic(e.message) }
+        let tag_tok = if str.contains(sub.raw_body_json, "TOPIC_A") {
+          "ALPHA"
+        } else if str.contains(sub.raw_body_json, "TOPIC_B") {
+          "BETA"
+        } else if str.contains(sub.raw_body_json, "TOPIC_C") {
+          "GAMMA"
+        } else {
+          "DELTA"
+        }
+        let sst0 = new_stream_state(sub.req_id, sub.created, "qwen4-35b-a3b", job, [Q4R_IM_END_ID], None, None, [], None)
+        if sub.is_stream {
+          let _ = send_batch_sse_payload(rch, render_sse_role_payload(sub.req_id, sub.created, "qwen4-35b-a3b"))
+        }
+        active = active ++ [MockBatchLane {
+          req_id = sub.req_id,
+          created = sub.created,
+          reply_ch = rch,
+          is_stream = sub.is_stream,
+          slot_id = sid,
+          sst = sst0,
+          pieces = [(10, tag_tok ++ "-1 "), (11, tag_tok ++ "-2"), (Q4R_IM_END_ID, "<|im_end|>")],
+          cursor = 0,
+        }]
+      }
+    }
+    if len(active) == 0 { continue }
+    let act_n = len(active)
+    let bkt = select_batch_bucket(act_n, 4)
+    var next_act: List[MockBatchLane] = []
+    var done_n = 0
+    for lane in active {
+      let (tid, piece) = lane.pieces[lane.cursor]
+      let sst1 = ingest_generated_token_chan(lane.sst, tid, piece, false, lane.is_stream, lane.reply_ch)
+      let cur1 = lane.cursor + 1
+      if sst1.stopped || cur1 >= len(lane.pieces) {
+        let _ = finalize_stream_state_chan(sst1, "", false, false, 8, lane.is_stream, lane.reply_ch)
+        close_drop_q4_chan(lane.reply_ch)
+        slots = batch_slot_free(slots, lane.slot_id)
+        done_n = done_n + 1
+      } else {
+        next_act = next_act ++ [MockBatchLane { ..lane, sst = sst1, cursor = cur1 }]
+      }
+    }
+    active = next_act
+    bstats = batch_metrics_record_step(bstats, act_n, bkt, act_n)
+    bstats = BatchMetricsStats { ..bstats, active_batch_size = len(active), requests_completed_total = bstats.requests_completed_total + done_n }
+    batch_stats_publish(stats_ch, bstats)
+    fiber_yield()
+  }
+}
+
+test "qwen4_serve loopback continuous batching interleaves 4 concurrent SSE clients with zero leakage" {
+  let res: Result[Unit, ForeignError] = with_reactor(() => {
+    let submit_ch = match domain.with_domain_real(() => domain.chan_new(0)) { Ok(c) -> c, Err(e) -> panic(e.message) }
+    let coord_ch = match domain.with_domain_real(() => domain.chan_clone(submit_ch)) { Ok(c) -> c, Err(e) -> panic(e.message) }
+    let stats_ch = match domain.with_domain_real(() => domain.chan_new(1)) { Ok(c) -> c, Err(e) -> panic(e.message) }
+    let cf = fiber_spawn(() => {
+      mock_batch_coordinator_loop(coord_ch, stats_ch)
+      close_drop_q4_chan(coord_ch)
+    })
+    let chat_slot = make_batch_chat_slot(submit_ch, 32)
+    let reg0 = build_qwen4_registry("qwen4-35b-a3b", 2048, None, chat_slot)
+    let reg = with_extra_metrics(reg0, () => render_batch_metrics_prometheus(read_batch_stats_snapshot(stats_ch, 4)))
+    let h = match start_dawn_serve("127.0.0.1", 0, default_server_config(), reg) { Ok(s) -> s, Err(e) -> panic(e.message) }
+    let ep = TcpEndpoint("127.0.0.1", dawn_serve_port(h))
+    let ccfg = default_client_config()
+
+    let topics = [("TOPIC_A", "ALPHA"), ("TOPIC_B", "BETA"), ("TOPIC_C", "GAMMA"), ("TOPIC_D", "DELTA")]
+    let res_ch = match domain.with_domain_real(() => domain.chan_new(0)) { Ok(c) -> c, Err(e) -> panic(e.message) }
+    var fibers: List[FiberId] = []
+    for pr in topics {
+      let (prompt_tag, want_tok) = pr
+      let f = fiber_spawn(() => {
+        let req_s = "{\"model\":\"qwen4-35b-a3b\",\"stream\":true,\"enable_thinking\":false,\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"" ++ prompt_tag ++ "\"}]}"
+        let init_e: List[SseEvent] = []
+        let (resp, evs) = match request_sse(ep, client_post_text("/v1/chat/completions", req_s, content_type = "application/json"), ccfg, init_e, (acc, ev) => (acc ++ [ev], true)) {
+          Ok(p) -> p
+          Err(e) -> panic(e.message)
+        }
+        assert resp.status == 200
+        var joined = ""
+        var got_done = false
+        for ev in evs {
+          if ev.data == "[DONE]" { got_done = true }
+          joined = joined ++ ev.data
+        }
+        assert got_done
+        assert str.contains(joined, want_tok ++ "-1 ") && str.contains(joined, want_tok ++ "-2")
+        for other in topics {
+          let (_pt, ow) = other
+          if ow != want_tok {
+            assert not str.contains(joined, ow)
+          }
+        }
+        let _ = domain.with_domain_real(() => domain.chan_try_send_bytes(res_ch, bytes.pack_ints([1], 4)))
+      })
+      fibers = fibers ++ [f]
+    }
+    for f in fibers {
+      let _ = fiber_join(f)
+    }
+    var ok_cnt = 0
+    while true {
+      match domain.with_domain_real(() => domain.chan_try_recv_bytes(res_ch)) {
+        Ok(Some(_)) -> { ok_cnt = ok_cnt + 1 }
+        _ -> break
+      }
+    }
+    assert ok_cnt == 4
+
+    let r_met = match http_request(ep, client_get("/metrics"), ccfg) { Ok(r) -> r, Err(e) -> panic(e.message) }
+    assert r_met.status == 200
+    let met_txt = client_body_text(r_met)
+    assert str.contains(met_txt, "dawn_serve_batch_capacity 4")
+    assert str.contains(met_txt, "dawn_serve_batch_requests_completed_total 4")
+
+    let _ = domain.with_domain_real(() => domain.chan_try_send_bytes(submit_ch, encode_batch_stop()))
+    let _ = fiber_join(cf)
+    stop_dawn_serve(h)
+    close_drop_q4_chan(res_ch)
+    close_drop_q4_chan(submit_ch)
+    close_drop_q4_chan(stats_ch)
   })
   assert match res { Ok(_) -> true, Err(e) -> e.kind == "io.unsupported_backend" }
 }

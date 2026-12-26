@@ -1,0 +1,870 @@
+# Continuous Multi-Request Batching (`--max-batch 8`, `B = 2 / 4 / 8`)
+# scheduler, channel codecs, multi-slot GPU state pool, and pre-captured
+# batched CUDA Graphs for Flagship #1 `Qwen4-35B-A3B` in `serve-qwen4`.
+#
+# Why this module is separated from `models/qwen4_serve.dawn`:
+#   - Isolating the pure-CPU bucket selector, slot tracker, Prometheus metrics
+#     formatter, binary channel frame codecs, and multi-slot GPU pool/graph
+#     builder keeps all scheduler/codec invariants 100% testable on Native and
+#     JVM without GPU hardware while preventing `qwen4_serve.dawn` from
+#     approaching JVM method-size limits.
+#   - Pre-captured graphs (`g_batch_2`, `g_batch_4`, `g_batch_8`) amortize all
+#     dense weight matrices (Hyper-Connections, GDN/QSA `w_in`/`w_o`, MoE
+#     router, and 248K `lm_head`) across up to 8 concurrent requests in one
+#     pass while keeping solo `B = 1` (+1L MTP) decode completely untouched.
+
+use std/bytes
+use std/gpu
+use std/gpu.{Gpu, GpuStream, GpuGraph, DeviceBuffer}
+use std/int/i32.{I32}
+use std/narrow.{BF16, F32, F8E4M3FN}
+use cudax/cudax.{tile_buf, tile_i32, tile_f32, arg_buf, arg_i32, arg_f32}
+use tileops/args.{ceil_div}
+use models/qwen4_35b_real.{
+  Q4R_EPS,
+  Q4R_H,
+  Q4R_HC_H,
+  Q4R_VOCAB,
+  Qwen4CudaxRt,
+  Qwen4RealLayerWeights,
+  Qwen4RealState,
+  Qwen4RealWeights,
+  launch_q4_cuda,
+  launch_q4_tile,
+  upload_zero_buf,
+}
+
+## Maximum supported concurrent active decode slots in `serve-qwen4`.
+pub const Q4CB_MAX_BATCH: Int = 8
+
+## Padded WGMMA row count (`M_pad = 64`) shared by batched dense GEMMs and LM Head.
+pub const Q4CB_PAD_M: Int = 64
+
+const Q4CB_LAYERS: Int = 40
+const Q4CB_HC_STRIDE: Int = 320
+const Q4CB_RT_STRIDE: Int = 320
+
+## Coordinator inbox command tag: admit a validated OpenAI chat request.
+pub const BATCH_CMD_SUBMIT: Int = 1
+
+## Coordinator inbox command tag: drain and stop the coordinator fiber cleanly.
+pub const BATCH_CMD_STOP: Int = 2
+
+## Per-request reply event tag: one SSE `data:` payload string (or `[DONE]`).
+pub const BATCH_EV_SSE_DATA: Int = 1
+
+## Per-request reply event tag: completed non-streaming `chat.completion` JSON body.
+pub const BATCH_EV_JSON_OK: Int = 2
+
+## Per-request reply event tag: internal or validation error message.
+pub const BATCH_EV_ERROR: Int = 3
+
+# ---- Section 1: Pure Continuous-Batching Scheduler, Buckets & Metrics ----
+
+## Choose the smallest pre-captured decode bucket (`0, 1, 2, 4, 8`) covering
+## `active_count` active requests under configured `max_batch`.
+pub fn select_batch_bucket(active_count: Int, max_batch: Int) -> Int = {
+  if active_count <= 0 || max_batch <= 0 {
+    0
+  } else if active_count == 1 || max_batch == 1 {
+    1
+  } else if active_count <= 2 {
+    2
+  } else if active_count <= 4 {
+    4
+  } else {
+    8
+  }
+}
+
+## Pure slot allocator tracking free/occupied GPU request slots in `0..capacity-1`.
+pub type BatchSlotTracker = {
+  capacity: Int,
+  in_use: List[Bool],
+} derive Show
+
+## Create an empty [BatchSlotTracker] with `capacity` slots (`clamped to 0..8`).
+pub fn batch_slot_tracker_new(capacity: Int) -> BatchSlotTracker = {
+  let cap = if capacity < 0 { 0 } else if capacity > Q4CB_MAX_BATCH { Q4CB_MAX_BATCH } else { capacity }
+  var flags: List[Bool] = []
+  var i = 0
+  while i < cap {
+    flags = flags ++ [false]
+    i = i + 1
+  }
+  BatchSlotTracker { capacity = cap, in_use = flags }
+}
+
+## Return the number of currently occupied GPU batch slots.
+pub fn batch_slot_used(tr: BatchSlotTracker) -> Int = {
+  var c = 0
+  for u in tr.in_use {
+    if u { c = c + 1 }
+  }
+  c
+}
+
+## Allocate the lowest-index free slot in `tr`, returning `None` when full.
+pub fn batch_slot_alloc(tr: BatchSlotTracker) -> (BatchSlotTracker, Option[Int]) = {
+  var pick = -1
+  var i = 0
+  while i < tr.capacity {
+    if not tr.in_use[i] {
+      pick = i
+      break
+    }
+    i = i + 1
+  }
+  if pick < 0 {
+    return (tr, None)
+  }
+  var next_flags: List[Bool] = []
+  var j = 0
+  while j < tr.capacity {
+    next_flags = next_flags ++ [if j == pick { true } else { tr.in_use[j] }]
+    j = j + 1
+  }
+  (BatchSlotTracker { capacity = tr.capacity, in_use = next_flags }, Some(pick))
+}
+
+## Release slot `slot_id` back to `tr` for immediate reuse by waiting requests.
+pub fn batch_slot_free(tr: BatchSlotTracker, slot_id: Int) -> BatchSlotTracker = {
+  if slot_id < 0 || slot_id >= tr.capacity {
+    return tr
+  }
+  var next_flags: List[Bool] = []
+  var j = 0
+  while j < tr.capacity {
+    next_flags = next_flags ++ [if j == slot_id { false } else { tr.in_use[j] }]
+    j = j + 1
+  }
+  BatchSlotTracker { capacity = tr.capacity, in_use = next_flags }
+}
+
+## Cumulative Prometheus-ready telemetry for continuous multi-request batching.
+pub type BatchMetricsStats = {
+  max_batch_capacity: Int,
+  active_batch_size: Int,
+  peak_batch_size: Int,
+  total_steps: Int,
+  batched_steps: Int,
+  solo_steps: Int,
+  tokens_decoded_total: Int,
+  requests_admitted_total: Int,
+  requests_completed_total: Int,
+  bucket_2_steps: Int,
+  bucket_4_steps: Int,
+  bucket_8_steps: Int,
+} derive Show
+
+## Create zeroed [BatchMetricsStats] for a server configured with `max_batch`.
+pub fn batch_metrics_new(max_batch: Int) -> BatchMetricsStats =
+  BatchMetricsStats {
+    max_batch_capacity = max_batch,
+    active_batch_size = 0,
+    peak_batch_size = 0,
+    total_steps = 0,
+    batched_steps = 0,
+    solo_steps = 0,
+    tokens_decoded_total = 0,
+    requests_admitted_total = 0,
+    requests_completed_total = 0,
+    bucket_2_steps = 0,
+    bucket_4_steps = 0,
+    bucket_8_steps = 0,
+  }
+
+## Update [BatchMetricsStats] after one decode step over `active_n` requests in `bucket_b`.
+pub fn batch_metrics_record_step(
+  st: BatchMetricsStats,
+  active_n: Int,
+  bucket_b: Int,
+  tokens_produced: Int,
+) -> BatchMetricsStats = {
+  let peak = if active_n > st.peak_batch_size { active_n } else { st.peak_batch_size }
+  BatchMetricsStats {
+    ..st,
+    active_batch_size = active_n,
+    peak_batch_size = peak,
+    total_steps = st.total_steps + 1,
+    batched_steps = st.batched_steps + (if active_n >= 2 { 1 } else { 0 }),
+    solo_steps = st.solo_steps + (if active_n == 1 { 1 } else { 0 }),
+    tokens_decoded_total = st.tokens_decoded_total + tokens_produced,
+    bucket_2_steps = st.bucket_2_steps + (if bucket_b == 2 { 1 } else { 0 }),
+    bucket_4_steps = st.bucket_4_steps + (if bucket_b == 4 { 1 } else { 0 }),
+    bucket_8_steps = st.bucket_8_steps + (if bucket_b == 8 { 1 } else { 0 }),
+  }
+}
+
+## Render [BatchMetricsStats] in Prometheus exposition format for `GET /metrics`.
+pub fn render_batch_metrics_prometheus(st: BatchMetricsStats) -> String =
+  "# HELP dawn_serve_batch_capacity Configured maximum continuous batch size.\n" ++
+  "# TYPE dawn_serve_batch_capacity gauge\n" ++
+  "dawn_serve_batch_capacity ${st.max_batch_capacity}\n" ++
+  "# HELP dawn_serve_batch_active_requests Currently active requests in the GPU decode batch.\n" ++
+  "# TYPE dawn_serve_batch_active_requests gauge\n" ++
+  "dawn_serve_batch_active_requests ${st.active_batch_size}\n" ++
+  "# HELP dawn_serve_batch_peak_size Peak concurrent GPU decode batch size observed.\n" ++
+  "# TYPE dawn_serve_batch_peak_size gauge\n" ++
+  "dawn_serve_batch_peak_size ${st.peak_batch_size}\n" ++
+  "# HELP dawn_serve_batch_steps_total Total decode iterations executed by the coordinator.\n" ++
+  "# TYPE dawn_serve_batch_steps_total counter\n" ++
+  "dawn_serve_batch_steps_total ${st.total_steps}\n" ++
+  "# HELP dawn_serve_batch_multi_steps_total Decode iterations executed with active batch size >= 2.\n" ++
+  "# TYPE dawn_serve_batch_multi_steps_total counter\n" ++
+  "dawn_serve_batch_multi_steps_total ${st.batched_steps}\n" ++
+  "# HELP dawn_serve_batch_solo_steps_total Decode iterations executed on the solo B=1 fast path.\n" ++
+  "# TYPE dawn_serve_batch_solo_steps_total counter\n" ++
+  "dawn_serve_batch_solo_steps_total ${st.solo_steps}\n" ++
+  "# HELP dawn_serve_batch_tokens_decoded_total Total decode tokens emitted across all batch sizes.\n" ++
+  "# TYPE dawn_serve_batch_tokens_decoded_total counter\n" ++
+  "dawn_serve_batch_tokens_decoded_total ${st.tokens_decoded_total}\n" ++
+  "# HELP dawn_serve_batch_requests_admitted_total Total requests admitted to the continuous batch coordinator.\n" ++
+  "# TYPE dawn_serve_batch_requests_admitted_total counter\n" ++
+  "dawn_serve_batch_requests_admitted_total ${st.requests_admitted_total}\n" ++
+  "# HELP dawn_serve_batch_requests_completed_total Total requests completed by the continuous batch coordinator.\n" ++
+  "# TYPE dawn_serve_batch_requests_completed_total counter\n" ++
+  "dawn_serve_batch_requests_completed_total ${st.requests_completed_total}\n" ++
+  "# HELP dawn_serve_batch_bucket_steps_total Batched decode steps broken down by captured CUDA Graph bucket.\n" ++
+  "# TYPE dawn_serve_batch_bucket_steps_total counter\n" ++
+  "dawn_serve_batch_bucket_steps_total{bucket=\"2\"} ${st.bucket_2_steps}\n" ++
+  "dawn_serve_batch_bucket_steps_total{bucket=\"4\"} ${st.bucket_4_steps}\n" ++
+  "dawn_serve_batch_bucket_steps_total{bucket=\"8\"} ${st.bucket_8_steps}\n"
+
+# ---- Section 2: Channel Wire Codecs (Coordinator <-> HTTP Fibers & Metrics) ----
+
+## Serialize [BatchMetricsStats] into 96 little-endian bytes for non-blocking `/metrics` reads.
+pub fn encode_batch_stats(st: BatchMetricsStats) -> Bytes =
+  bytes.pack_ints([
+    st.max_batch_capacity,
+    st.active_batch_size,
+    st.peak_batch_size,
+    st.total_steps,
+    st.batched_steps,
+    st.solo_steps,
+    st.tokens_decoded_total,
+    st.requests_admitted_total,
+    st.requests_completed_total,
+    st.bucket_2_steps,
+    st.bucket_4_steps,
+    st.bucket_8_steps,
+  ], 8)
+
+## Deserialize [BatchMetricsStats] from [encode_batch_stats] bytes.
+pub fn decode_batch_stats(raw: Bytes) -> Option[BatchMetricsStats] = {
+  if len(raw) < 96 {
+    return None
+  }
+  let xs = bytes.unpack_ints(bytes.slice(raw, 0, 96), 8, true)
+  Some(BatchMetricsStats {
+    max_batch_capacity = xs[0],
+    active_batch_size = xs[1],
+    peak_batch_size = xs[2],
+    total_steps = xs[3],
+    batched_steps = xs[4],
+    solo_steps = xs[5],
+    tokens_decoded_total = xs[6],
+    requests_admitted_total = xs[7],
+    requests_completed_total = xs[8],
+    bucket_2_steps = xs[9],
+    bucket_4_steps = xs[10],
+    bucket_8_steps = xs[11],
+  })
+}
+
+## Submitted chat request envelope passed from an HTTP fiber to the batch coordinator.
+pub type BatchSubmitReq = {
+  req_id: String,
+  created: Int,
+  reply_chan_id: Int,
+  is_stream: Bool,
+  raw_body_json: String,
+} derive Show
+
+## Encode a [BatchSubmitReq] into a `BATCH_CMD_SUBMIT` channel frame.
+pub fn encode_batch_submit(req: BatchSubmitReq) -> Bytes = {
+  let id_b = bytes.utf8(req.req_id)
+  let body_b = bytes.utf8(req.raw_body_json)
+  let hdr = bytes.pack_ints([
+    BATCH_CMD_SUBMIT,
+    req.created,
+    req.reply_chan_id,
+    if req.is_stream { 1 } else { 0 },
+    len(id_b),
+    len(body_b),
+  ], 8)
+  hdr ++ id_b ++ body_b
+}
+
+## Encode a `BATCH_CMD_STOP` shutdown command for the coordinator inbox.
+pub fn encode_batch_stop() -> Bytes =
+  bytes.pack_ints([BATCH_CMD_STOP], 8)
+
+## Decode a coordinator inbox command frame into `(cmd_tag, Option[BatchSubmitReq])`.
+pub fn decode_batch_cmd(raw: Bytes) -> Option[(Int, Option[BatchSubmitReq])] = {
+  if len(raw) < 8 {
+    return None
+  }
+  let tag = bytes.unpack_ints(bytes.slice(raw, 0, 8), 8, true)[0]
+  if tag == BATCH_CMD_STOP {
+    return Some((BATCH_CMD_STOP, None))
+  }
+  if tag != BATCH_CMD_SUBMIT || len(raw) < 48 {
+    return None
+  }
+  let hdr = bytes.unpack_ints(bytes.slice(raw, 0, 48), 8, true)
+  let id_len = hdr[4]
+  let body_len = hdr[5]
+  if id_len < 0 || body_len < 0 || 48 + id_len + body_len > len(raw) {
+    return None
+  }
+  let req_id = bytes.decode_utf8_lossy(bytes.slice(raw, 48, 48 + id_len))
+  let body = bytes.decode_utf8_lossy(bytes.slice(raw, 48 + id_len, 48 + id_len + body_len))
+  Some((
+    BATCH_CMD_SUBMIT,
+    Some(BatchSubmitReq {
+      req_id = req_id,
+      created = hdr[1],
+      reply_chan_id = hdr[2],
+      is_stream = hdr[3] != 0,
+      raw_body_json = body,
+    }),
+  ))
+}
+
+## Encode one coordinator -> HTTP fiber reply event (`BATCH_EV_*` + UTF-8 payload).
+pub fn encode_batch_event(tag: Int, payload: String) -> Bytes =
+  bytes.pack_ints([tag], 4) ++ bytes.utf8(payload)
+
+## Decode one coordinator -> HTTP fiber reply event frame.
+pub fn decode_batch_event(raw: Bytes) -> Option[(Int, String)] = {
+  if len(raw) < 4 {
+    return None
+  }
+  let tag = bytes.unpack_ints(bytes.slice(raw, 0, 4), 4, true)[0]
+  let payload = bytes.decode_utf8_lossy(bytes.slice(raw, 4, len(raw)))
+  Some((tag, payload))
+}
+
+# ---- Section 3: Multi-Slot GPU Pool, Batched Scratch & Pre-Captured Graphs ----
+
+## Contiguous multi-slot GPU hybrid state pool (`max_batch` independent active
+## request slots) plus pre-captured `g_import[s]` (`st -> pool[s]`) and
+## `g_export[s]` (`pool[s] -> st`) CUDA Graphs (~55 us DtoD copy on H200).
+pub type Qwen4BatchPool = {
+  max_batch: Int,
+  cache_len: Int,
+  total_gpu_bytes: Int,
+  gdn_states: DeviceBuffer[F32],
+  gdn_convs: DeviceBuffer[BF16],
+  ple_conv_hist: DeviceBuffer[BF16],
+  qsa_ks: List[DeviceBuffer[BF16]],
+  qsa_vs: List[DeviceBuffer[BF16]],
+  g_import: List[GpuGraph],
+  g_export: List[GpuGraph],
+}
+
+## Reusable 64-row WGMMA scratch buffers and pre-captured `B = 2 / 4 / 8`
+## continuous-batching CUDA Graphs.
+pub type Qwen4BatchScratch = {
+  max_batch: Int,
+  total_gpu_bytes: Int,
+  tok_ids: DeviceBuffer[I32],
+  pos_buf: DeviceBuffer[I32],
+  slot_ids: DeviceBuffer[I32],
+  ple_emb: DeviceBuffer[BF16],
+  ple_kv: DeviceBuffer[BF16],
+  res4: DeviceBuffer[BF16],
+  hc_xn: DeviceBuffer[BF16],
+  hc_di_f32: DeviceBuffer[F32],
+  hc_mix_d: DeviceBuffer[BF16],
+  hc_up_out: DeviceBuffer[F32],
+  hc_inj: DeviceBuffer[F32],
+  x_mixed: DeviceBuffer[BF16],
+  proj_buf: DeviceBuffer[BF16],
+  gdn_oraw: DeviceBuffer[F32],
+  attn_o: DeviceBuffer[BF16],
+  y_tmp: DeviceBuffer[BF16],
+  router_logits: DeviceBuffer[F32],
+  topk_ids: DeviceBuffer[I32],
+  topk_w: DeviceBuffer[F32],
+  moe_mid: DeviceBuffer[BF16],
+  logits: DeviceBuffer[F32],
+  arg_vals: DeviceBuffer[F32],
+  arg_idxs: DeviceBuffer[I32],
+  out_tok: DeviceBuffer[I32],
+  g_batch_2: Option[GpuGraph],
+  g_batch_4: Option[GpuGraph],
+  g_batch_8: Option[GpuGraph],
+}
+
+fn emit_copy_state_to_pool_slot(
+  rt_np: Qwen4CudaxRt,
+  so: Option[GpuStream],
+  st: Qwen4RealState,
+  gdn_states: DeviceBuffer[F32],
+  gdn_convs: DeviceBuffer[BF16],
+  ple_conv_hist: DeviceBuffer[BF16],
+  qsa_ks: List[DeviceBuffer[BF16]],
+  qsa_vs: List[DeviceBuffer[BF16]],
+  slot_idx: Int,
+  to_pool: Bool,
+) -> Result[Unit, ForeignError] !io = {
+  let gdn_n = 30 * 32 * 128 * 128
+  let conv_n = 30 * 32 * 3 * 3 * 128
+  let ple_n = 9 * Q4R_HC_H
+  let kv_n = 2 * st.cache_len * 256
+
+  let gdn_off = slot_idx * gdn_n
+  let conv_off = slot_idx * conv_n
+  let ple_off = slot_idx * ple_n
+  let kv_off = slot_idx * kv_n
+
+  if to_pool {
+    launch_q4_tile(rt_np, so, "op_q4cb_copy_slice_f32", gdn_n / 512, [tile_buf(st.gdn_states)?, tile_buf(gdn_states)?, tile_i32(0), tile_i32(gdn_off)])?
+    launch_q4_tile(rt_np, so, "op_q4cb_copy_slice_bf16", conv_n / 256, [tile_buf(st.gdn_convs)?, tile_buf(gdn_convs)?, tile_i32(0), tile_i32(conv_off)])?
+    launch_q4_tile(rt_np, so, "op_q4cb_copy_slice_bf16", ple_n / 256, [tile_buf(st.ple_conv_hist)?, tile_buf(ple_conv_hist)?, tile_i32(0), tile_i32(ple_off)])?
+    var qi = 0
+    while qi < 10 {
+      launch_q4_tile(rt_np, so, "op_q4cb_copy_slice_bf16", kv_n / 256, [tile_buf(st.qsa_ks[qi])?, tile_buf(qsa_ks[qi])?, tile_i32(0), tile_i32(kv_off)])?
+      launch_q4_tile(rt_np, so, "op_q4cb_copy_slice_bf16", kv_n / 256, [tile_buf(st.qsa_vs[qi])?, tile_buf(qsa_vs[qi])?, tile_i32(0), tile_i32(kv_off)])?
+      qi = qi + 1
+    }
+  } else {
+    launch_q4_tile(rt_np, so, "op_q4cb_copy_slice_f32", gdn_n / 512, [tile_buf(gdn_states)?, tile_buf(st.gdn_states)?, tile_i32(gdn_off), tile_i32(0)])?
+    launch_q4_tile(rt_np, so, "op_q4cb_copy_slice_bf16", conv_n / 256, [tile_buf(gdn_convs)?, tile_buf(st.gdn_convs)?, tile_i32(conv_off), tile_i32(0)])?
+    launch_q4_tile(rt_np, so, "op_q4cb_copy_slice_bf16", ple_n / 256, [tile_buf(ple_conv_hist)?, tile_buf(st.ple_conv_hist)?, tile_i32(ple_off), tile_i32(0)])?
+    var qi = 0
+    while qi < 10 {
+      launch_q4_tile(rt_np, so, "op_q4cb_copy_slice_bf16", kv_n / 256, [tile_buf(qsa_ks[qi])?, tile_buf(st.qsa_ks[qi])?, tile_i32(kv_off), tile_i32(0)])?
+      launch_q4_tile(rt_np, so, "op_q4cb_copy_slice_bf16", kv_n / 256, [tile_buf(qsa_vs[qi])?, tile_buf(st.qsa_vs[qi])?, tile_i32(kv_off), tile_i32(0)])?
+      qi = qi + 1
+    }
+  }
+  Ok(())
+}
+
+## Allocate the contiguous multi-slot GPU active-request pool (`max_batch` slots)
+## and capture `g_import[s]` / `g_export[s]` graphs for instant handoff between
+## chunked prefill on `st` and batched decode on `pool`.
+pub fn alloc_qwen4_batch_pool(
+  rt: Qwen4CudaxRt,
+  stream: GpuStream,
+  st: Qwen4RealState,
+  max_batch: Int,
+) -> Result[Qwen4BatchPool, ForeignError] !Gpu !io = {
+  let eff_b = if max_batch <= 1 { 0 } else if max_batch > Q4CB_MAX_BATCH { Q4CB_MAX_BATCH } else { max_batch }
+  if eff_b == 0 {
+    let zf = gpu.alloc(F32, 4)?
+    let zb = gpu.alloc(BF16, 4)?
+    let zp = gpu.alloc(BF16, 4)?
+    return Ok(Qwen4BatchPool {
+      max_batch = 0,
+      cache_len = st.cache_len,
+      total_gpu_bytes = 0,
+      gdn_states = zf,
+      gdn_convs = zb,
+      ple_conv_hist = zp,
+      qsa_ks = [],
+      qsa_vs = [],
+      g_import = [],
+      g_export = [],
+    })
+  }
+  let rt_np = Qwen4CudaxRt {
+    tile_mods = rt.tile_mods,
+    tile_kernels = rt.tile_kernels,
+    cuda_mods = rt.cuda_mods,
+    cuda_kernels = rt.cuda_kernels,
+    use_pdl = false,
+  }
+  let so = Some(stream)
+  let gdn_n = 30 * 32 * 128 * 128
+  let conv_n = 30 * 32 * 3 * 3 * 128
+  let ple_n = 9 * Q4R_HC_H
+  let kv_n = 2 * st.cache_len * 256
+
+  let gdn_states = gpu.alloc(F32, eff_b * gdn_n)?
+  let gdn_convs = gpu.alloc(BF16, eff_b * conv_n)?
+  let ple_conv_hist = gpu.alloc(BF16, eff_b * ple_n)?
+  var qsa_ks: List[DeviceBuffer[BF16]] = []
+  var qsa_vs: List[DeviceBuffer[BF16]] = []
+  var qi = 0
+  while qi < 10 {
+    qsa_ks = qsa_ks ++ [gpu.alloc(BF16, eff_b * kv_n)?]
+    qsa_vs = qsa_vs ++ [gpu.alloc(BF16, eff_b * kv_n)?]
+    qi = qi + 1
+  }
+  let ks_v = qsa_ks
+  let vs_v = qsa_vs
+
+  var g_import: List[GpuGraph] = []
+  var g_export: List[GpuGraph] = []
+  var si = 0
+  while si < eff_b {
+    let s_v = si
+    let gi = gpu.capture_graph(stream, () => emit_copy_state_to_pool_slot(rt_np, so, st, gdn_states, gdn_convs, ple_conv_hist, ks_v, vs_v, s_v, true))?
+    let ge = gpu.capture_graph(stream, () => emit_copy_state_to_pool_slot(rt_np, so, st, gdn_states, gdn_convs, ple_conv_hist, ks_v, vs_v, s_v, false))?
+    g_import = g_import ++ [gi]
+    g_export = g_export ++ [ge]
+    si = si + 1
+  }
+  let total_b = eff_b * (gdn_n * 4 + conv_n * 2 + ple_n * 2 + 20 * kv_n * 2)
+  Ok(Qwen4BatchPool {
+    max_batch = eff_b,
+    cache_len = st.cache_len,
+    total_gpu_bytes = total_b,
+    gdn_states = gdn_states,
+    gdn_convs = gdn_convs,
+    ple_conv_hist = ple_conv_hist,
+    qsa_ks = ks_v,
+    qsa_vs = vs_v,
+    g_import = g_import,
+    g_export = g_export,
+  })
+}
+
+## Release all GPU buffers and captured import/export graphs owned by `pool`.
+pub fn free_qwen4_batch_pool(pool: Qwen4BatchPool) -> Unit !Gpu !io = {
+  for g in pool.g_import { let _ = gpu.graph_destroy(g) }
+  for g in pool.g_export { let _ = gpu.graph_destroy(g) }
+  let _ = gpu.free(pool.gdn_states)
+  let _ = gpu.free(pool.gdn_convs)
+  let _ = gpu.free(pool.ple_conv_hist)
+  for k in pool.qsa_ks { let _ = gpu.free(k) }
+  for v in pool.qsa_vs { let _ = gpu.free(v) }
+}
+
+fn emit_cb_linear_bf16_or_fp8(
+  rt_np: Qwen4CudaxRt,
+  so: Option[GpuStream],
+  use_fp8: Bool,
+  x_in: DeviceBuffer[BF16],
+  w_bf16: DeviceBuffer[BF16],
+  w_q: DeviceBuffer[F8E4M3FN],
+  w_s: DeviceBuffer[F32],
+  y_out: DeviceBuffer[BF16],
+  n_bf16: Int,
+  n_fp8: Int,
+  k_dim: Int,
+  bucket_b: Int,
+) -> Result[Unit, ForeignError] !io = {
+  if use_fp8 {
+    launch_q4_tile(rt_np, so, "op_q4cb_gemm_fp8_m16", n_fp8 / 64, [tile_buf(x_in)?, tile_buf(w_q)?, tile_buf(w_s)?, tile_buf(y_out)?, tile_i32(n_fp8), tile_i32(k_dim)])
+  } else {
+    launch_q4_tile(rt_np, so, "op_q4pf_gemm_bf16_128", ceil_div(n_bf16, 128), [tile_buf(x_in)?, tile_buf(w_bf16)?, tile_buf(y_out)?, tile_i32(Q4CB_PAD_M), tile_i32(n_bf16), tile_i32(k_dim), tile_i32(0)], gy = 1)
+  }
+}
+
+fn emit_cb_hc_block(
+  rt_np: Qwen4CudaxRt,
+  so: Option[GpuStream],
+  bsc: Qwen4BatchScratch,
+  w_norm: DeviceBuffer[BF16],
+  w_di: DeviceBuffer[BF16],
+  w_up: DeviceBuffer[BF16],
+  bucket_b: Int,
+  has_inj: Bool,
+) -> Result[Unit, ForeignError] !io = {
+  let n_di = if has_inj { 260 } else { 256 }
+  launch_q4_cuda(rt_np, so, "ptx_q4cb_hc_norm", 4, 256, [arg_buf(bsc.res4)?, arg_buf(w_norm)?, arg_buf(bsc.hc_xn)?, arg_f32(Q4R_EPS)], gy = bucket_b)?
+  launch_q4_cuda(rt_np, so, "ptx_q4cb_hc_down", n_di, 256, [arg_buf(bsc.hc_xn)?, arg_buf(w_di)?, arg_buf(bsc.hc_mix_d)?, arg_buf(bsc.hc_inj)?, arg_i32(bucket_b)])?
+  launch_q4_cuda(rt_np, so, "ptx_q4cb_hc_up_mix", 512, 128, [arg_buf(bsc.hc_xn)?, arg_buf(bsc.hc_mix_d)?, arg_buf(w_up)?, arg_buf(bsc.x_mixed)?, arg_i32(bucket_b)])
+}
+
+fn emit_cb_layer(
+  rt_np: Qwen4CudaxRt,
+  so: Option[GpuStream],
+  w: Qwen4RealWeights,
+  lw: Qwen4RealLayerWeights,
+  st: Qwen4RealState,
+  pool: Qwen4BatchPool,
+  bsc: Qwen4BatchScratch,
+  l_idx: Int,
+  gdn_idx: Int,
+  qsa_idx: Int,
+  bucket_b: Int,
+) -> Result[Unit, ForeignError] !io = {
+  if l_idx == 1 {
+    emit_cb_linear_bf16_or_fp8(rt_np, so, w.use_fp8, bsc.ple_emb, w.ple.kv_proj, w.ple.kv_proj_q, w.ple.kv_proj_s, bsc.ple_kv, 10240, 10240, Q4R_H, bucket_b)?
+    launch_q4_tile(rt_np, so, "op_q4cb_ple_apply_batch", 4, [tile_buf(bsc.res4)?, tile_buf(bsc.ple_kv)?, tile_buf(w.ple.norm_key)?, tile_buf(w.ple.norm_query)?, tile_buf(w.ple.norm_conv)?, tile_buf(w.ple.conv_w)?, tile_buf(pool.ple_conv_hist)?, tile_buf(bsc.slot_ids)?, tile_f32(Q4R_EPS)], gy = bucket_b)?
+  }
+
+  # 1. Pre-attn/GDN 4-stream Hyper-Connection
+  emit_cb_hc_block(rt_np, so, bsc, lw.attn_hc_norm, lw.attn_hc_down_inj, lw.attn_hc_up, bucket_b, true)?
+
+  # 2. GDN or QSA core operating on each lane's independent slot in `pool`
+  if lw.is_qsa {
+    emit_cb_linear_bf16_or_fp8(rt_np, so, w.use_fp8, bsc.x_mixed, lw.w_in, lw.w_in_q, lw.w_in_s, bsc.proj_buf, 9216, 9216, Q4R_H, bucket_b)?
+    launch_q4_cuda(rt_np, so, "ptx_q4cb_qsa_fused_decode", 16, 256, [arg_buf(bsc.proj_buf)?, arg_buf(lw.q_norm)?, arg_buf(lw.k_norm)?, arg_buf(st.qsa_cos)?, arg_buf(st.qsa_sin)?, arg_buf(bsc.pos_buf)?, arg_buf(bsc.slot_ids)?, arg_buf(pool.qsa_ks[qsa_idx])?, arg_buf(pool.qsa_vs[qsa_idx])?, arg_buf(bsc.attn_o)?, arg_i32(pool.cache_len), arg_f32(Q4R_EPS)], gy = bucket_b)?
+  } else {
+    let gdn_stride = if w.use_fp8 { 12416 } else { 12352 }
+    let tot_rows = pool.max_batch * 30 * 32 * 128
+    emit_cb_linear_bf16_or_fp8(rt_np, so, w.use_fp8, bsc.x_mixed, lw.w_in, lw.w_in_q, lw.w_in_s, bsc.proj_buf, 12352, 12416, Q4R_H, bucket_b)?
+    launch_q4_tile(rt_np, so, "op_q4cb_gdn_decode_batch", 32, [tile_buf(bsc.proj_buf)?, tile_buf(lw.conv_w)?, tile_buf(lw.a_log)?, tile_buf(lw.dt_bias)?, tile_buf(lw.gdn_norm)?, tile_buf(pool.gdn_convs)?, tile_buf(pool.gdn_states)?, tile_buf(bsc.gdn_oraw)?, tile_buf(bsc.attn_o)?, tile_buf(bsc.slot_ids)?, tile_i32(gdn_idx), tile_i32(gdn_stride), tile_i32(tot_rows), tile_f32(Q4R_EPS)], gy = bucket_b)?
+  }
+
+  # 3. Fused O-proj + 4-branch HC residual injection
+  if w.use_fp8 {
+    launch_q4_tile(rt_np, so, "op_q4cb_wo_inj_fp8_m16", Q4R_H / 32, [tile_buf(bsc.attn_o)?, tile_buf(lw.w_o_q)?, tile_buf(lw.w_o_s)?, tile_buf(bsc.hc_inj)?, tile_buf(bsc.res4)?])?
+  } else {
+    emit_cb_linear_bf16_or_fp8(rt_np, so, false, bsc.attn_o, lw.w_o, lw.w_o_q, lw.w_o_s, bsc.y_tmp, Q4R_H, Q4R_H, 4096, bucket_b)?
+    launch_q4_tile(rt_np, so, "op_q4pf_res4_add_inj", 16, [tile_buf(bsc.y_tmp)?, tile_buf(bsc.hc_inj)?, tile_buf(bsc.res4)?], gy = bucket_b)?
+  }
+
+  # 4. Pre-MoE HC + 65-CTA Router GEMV + 8-warp Parallel Top-8 + 9-slot MoE
+  emit_cb_hc_block(rt_np, so, bsc, lw.mlp_hc_norm, lw.mlp_hc_down_inj, lw.mlp_hc_up, bucket_b, true)?
+  launch_q4_cuda(rt_np, so, "ptx_q4cb_router_gemv", 65, 128, [arg_buf(bsc.x_mixed)?, arg_buf(lw.w_router_sh)?, arg_buf(bsc.router_logits)?, arg_i32(bucket_b)])?
+  launch_q4_cuda(rt_np, so, "ptx_q4cb_topk8", 1, 256, [arg_buf(bsc.router_logits)?, arg_buf(bsc.topk_ids)?, arg_buf(bsc.topk_w)?, arg_i32(bucket_b)])?
+
+  if w.use_fp8 {
+    launch_q4_cuda(rt_np, so, "ptx_q4cb_moe_gu_fp8", 64, 256, [arg_buf(bsc.x_mixed)?, arg_buf(lw.w_gu_q)?, arg_buf(lw.w_gu_s)?, arg_buf(bsc.topk_ids)?, arg_buf(bsc.slot_ids)?, arg_buf(bsc.moe_mid)?], gy = 9 * bucket_b)?
+    launch_q4_cuda(rt_np, so, "ptx_qwen4_moe_dn_inj_fp8", 256, 256, [arg_buf(bsc.moe_mid)?, arg_buf(lw.w_dn_q)?, arg_buf(lw.w_dn_s)?, arg_buf(bsc.topk_ids)?, arg_buf(bsc.topk_w)?, arg_buf(bsc.hc_inj)?, arg_buf(bsc.res4)?], gy = bucket_b)
+  } else {
+    launch_q4_tile(rt_np, so, "op_q4cb_moe_gu_bf16", 64, [tile_buf(bsc.x_mixed)?, tile_buf(lw.w_gu)?, tile_buf(bsc.topk_ids)?, tile_buf(bsc.slot_ids)?, tile_buf(bsc.moe_mid)?], gy = 9 * bucket_b)?
+    launch_q4_cuda(rt_np, so, "ptx_qwen4_moe_dn_inj_bf16", 256, 256, [arg_buf(bsc.moe_mid)?, arg_buf(lw.w_dn)?, arg_buf(bsc.topk_ids)?, arg_buf(bsc.topk_w)?, arg_buf(bsc.hc_inj)?, arg_buf(bsc.res4)?], gy = bucket_b)
+  }
+}
+
+## Emit one full 40-layer batched decode step for `bucket_b in {2, 4, 8}` into
+## `stream` (captured once into `g_batch_2`, `g_batch_4`, `g_batch_8`).
+pub fn emit_real_40l_step_batch(
+  rt: Qwen4CudaxRt,
+  stream: GpuStream,
+  w: Qwen4RealWeights,
+  st: Qwen4RealState,
+  pool: Qwen4BatchPool,
+  bsc: Qwen4BatchScratch,
+  bucket_b: Int,
+) -> Result[Unit, ForeignError] !io = {
+  let so = Some(stream)
+  let rt_pdl = rt
+  launch_q4_tile(rt_pdl, so, "op_q4pf_embed_res4", 16, [tile_buf(w.embed_tokens)?, tile_buf(bsc.tok_ids)?, tile_buf(bsc.res4)?], gy = bucket_b)?
+
+  var li = 0
+  var gi = 0
+  var qi = 0
+  while li < Q4CB_LAYERS {
+    let lw = w.layers[li]
+    emit_cb_layer(rt_pdl, so, w, lw, st, pool, bsc, li, gi, qi, bucket_b)?
+    if lw.is_qsa { qi = qi + 1 } else { gi = gi + 1 }
+    li = li + 1
+  }
+
+  emit_cb_hc_block(rt_pdl, so, bsc, w.final_hc_norm, w.final_hc_down, w.final_hc_up, bucket_b, false)?
+  if w.use_fp8 {
+    launch_q4_tile(rt_pdl, so, "op_q4cb_lmhead_fp8_m16", Q4R_VOCAB / 64, [tile_buf(bsc.x_mixed)?, tile_buf(w.lm_head_q)?, tile_buf(w.lm_head_s)?, tile_buf(bsc.logits)?])?
+  } else {
+    launch_q4_tile(rt_pdl, so, "op_q4cb_lmhead_bf16_wgmma", Q4R_VOCAB / 128, [tile_buf(bsc.x_mixed)?, tile_buf(w.lm_head)?, tile_buf(bsc.logits)?])?
+  }
+  launch_q4_tile(rt_pdl, so, "op_q4cb_argmax_part", 256, [tile_buf(bsc.logits)?, tile_buf(bsc.arg_vals)?, tile_buf(bsc.arg_idxs)?], gy = bucket_b)?
+  launch_q4_tile(rt_pdl, so, "op_qwen4_real_argmax_final_b2", 1, [tile_buf(bsc.arg_vals)?, tile_buf(bsc.arg_idxs)?, tile_buf(bsc.out_tok)?, tile_i32(256)], gy = bucket_b)
+}
+
+## Allocate batched decode scratch buffers and pre-capture `g_batch_2`,
+## `g_batch_4`, and `g_batch_8` CUDA Graphs according to `pool.max_batch`.
+pub fn alloc_qwen4_batch_scratch(
+  rt: Qwen4CudaxRt,
+  stream: GpuStream,
+  w: Qwen4RealWeights,
+  st: Qwen4RealState,
+  pool: Qwen4BatchPool,
+) -> Result[Qwen4BatchScratch, ForeignError] !Gpu !io = {
+  let mb = pool.max_batch
+  let pad_m = if mb > 0 { Q4CB_PAD_M } else { 1 }
+  let b_dim = if mb > 0 { Q4CB_MAX_BATCH } else { 1 }
+  let v_dim = if mb > 0 { Q4R_VOCAB } else { 4 }
+
+  let ple_emb = gpu.alloc(BF16, pad_m * Q4R_H)?
+  let ple_kv = gpu.alloc(BF16, pad_m * 10240)?
+  let res4 = gpu.alloc(BF16, pad_m * Q4R_HC_H)?
+  let hc_xn = gpu.alloc(BF16, pad_m * Q4R_HC_H)?
+  let hc_di_f32 = gpu.alloc(F32, pad_m * Q4CB_HC_STRIDE)?
+  let hc_mix_d = gpu.alloc(BF16, pad_m * 256)?
+  let hc_up_out = gpu.alloc(F32, pad_m * Q4R_HC_H)?
+  let hc_inj = gpu.alloc(F32, pad_m * 4)?
+  let x_mixed = gpu.alloc(BF16, pad_m * Q4R_H)?
+  let proj_buf = gpu.alloc(BF16, pad_m * 12416)?
+  let gdn_oraw = gpu.alloc(F32, b_dim * 4096)?
+  let attn_o = gpu.alloc(BF16, pad_m * 4096)?
+  let y_tmp = gpu.alloc(BF16, pad_m * Q4R_H)?
+  let router_logits = gpu.alloc(F32, pad_m * Q4CB_RT_STRIDE)?
+  let moe_mid = gpu.alloc(BF16, b_dim * 9 * 512)?
+  let logits = gpu.alloc(F32, pad_m * v_dim)?
+
+  let topk_ids = gpu.alloc(I32, b_dim * 9)?
+  let topk_w = gpu.alloc(F32, b_dim * 9)?
+
+  if mb > 0 {
+    upload_zero_buf(ple_emb, pad_m * Q4R_H * 2)?
+    upload_zero_buf(res4, pad_m * Q4R_HC_H * 2)?
+    upload_zero_buf(hc_xn, pad_m * Q4R_HC_H * 2)?
+    upload_zero_buf(hc_mix_d, pad_m * 256 * 2)?
+    upload_zero_buf(hc_inj, pad_m * 16)?
+    upload_zero_buf(x_mixed, pad_m * Q4R_H * 2)?
+    upload_zero_buf(attn_o, pad_m * 4096 * 2)?
+    upload_zero_buf(moe_mid, b_dim * 9 * 512 * 2)?
+    upload_zero_buf(topk_ids, b_dim * 9 * 4)?
+    upload_zero_buf(topk_w, b_dim * 9 * 4)?
+  }
+
+  let base = Qwen4BatchScratch {
+    max_batch = mb,
+    total_gpu_bytes = if mb > 0 {
+      pad_m * (Q4R_H * 2 + 10240 * 2 + Q4R_HC_H * 4 + Q4CB_HC_STRIDE * 4 + 256 * 2 + Q4R_HC_H * 4 + 16 + Q4R_H * 2 + 12416 * 2 + 4096 * 2 + Q4R_H * 2 + Q4CB_RT_STRIDE * 4 + v_dim * 4) + b_dim * (4096 * 4 + 9 * 512 * 2 + 256 * 8)
+    } else {
+      0
+    },
+    tok_ids = gpu.alloc(I32, b_dim)?,
+    pos_buf = gpu.alloc(I32, b_dim)?,
+    slot_ids = gpu.alloc(I32, b_dim)?,
+    ple_emb = ple_emb,
+    ple_kv = ple_kv,
+    res4 = res4,
+    hc_xn = hc_xn,
+    hc_di_f32 = hc_di_f32,
+    hc_mix_d = hc_mix_d,
+    hc_up_out = hc_up_out,
+    hc_inj = hc_inj,
+    x_mixed = x_mixed,
+    proj_buf = proj_buf,
+    gdn_oraw = gdn_oraw,
+    attn_o = attn_o,
+    y_tmp = y_tmp,
+    router_logits = router_logits,
+    topk_ids = topk_ids,
+    topk_w = topk_w,
+    moe_mid = moe_mid,
+    logits = logits,
+    arg_vals = gpu.alloc(F32, b_dim * 256)?,
+    arg_idxs = gpu.alloc(I32, b_dim * 256)?,
+    out_tok = gpu.alloc(I32, b_dim)?,
+    g_batch_2 = None,
+    g_batch_4 = None,
+    g_batch_8 = None,
+  }
+  if mb < 2 {
+    return Ok(base)
+  }
+  let g2 = gpu.capture_graph(stream, () => emit_real_40l_step_batch(rt, stream, w, st, pool, base, 2))?
+  let g4 = if mb >= 3 {
+    Some(gpu.capture_graph(stream, () => emit_real_40l_step_batch(rt, stream, w, st, pool, base, 4))?)
+  } else {
+    None
+  }
+  let g8 = if mb >= 5 {
+    Some(gpu.capture_graph(stream, () => emit_real_40l_step_batch(rt, stream, w, st, pool, base, 8))?)
+  } else {
+    None
+  }
+  Ok(Qwen4BatchScratch {
+    ..base,
+    g_batch_2 = Some(g2),
+    g_batch_4 = g4,
+    g_batch_8 = g8,
+  })
+}
+
+## Release all GPU buffers and captured batched decode CUDA Graphs owned by `bsc`.
+pub fn free_qwen4_batch_scratch(bsc: Qwen4BatchScratch) -> Unit !Gpu !io = {
+  match bsc.g_batch_2 { Some(g) -> { let _ = gpu.graph_destroy(g) }, None -> () }
+  match bsc.g_batch_4 { Some(g) -> { let _ = gpu.graph_destroy(g) }, None -> () }
+  match bsc.g_batch_8 { Some(g) -> { let _ = gpu.graph_destroy(g) }, None -> () }
+  let _ = gpu.free(bsc.tok_ids)
+  let _ = gpu.free(bsc.pos_buf)
+  let _ = gpu.free(bsc.slot_ids)
+  let _ = gpu.free(bsc.ple_emb)
+  let _ = gpu.free(bsc.ple_kv)
+  let _ = gpu.free(bsc.res4)
+  let _ = gpu.free(bsc.hc_xn)
+  let _ = gpu.free(bsc.hc_di_f32)
+  let _ = gpu.free(bsc.hc_mix_d)
+  let _ = gpu.free(bsc.hc_up_out)
+  let _ = gpu.free(bsc.hc_inj)
+  let _ = gpu.free(bsc.x_mixed)
+  let _ = gpu.free(bsc.proj_buf)
+  let _ = gpu.free(bsc.gdn_oraw)
+  let _ = gpu.free(bsc.attn_o)
+  let _ = gpu.free(bsc.y_tmp)
+  let _ = gpu.free(bsc.router_logits)
+  let _ = gpu.free(bsc.topk_ids)
+  let _ = gpu.free(bsc.topk_w)
+  let _ = gpu.free(bsc.moe_mid)
+  let _ = gpu.free(bsc.logits)
+  let _ = gpu.free(bsc.arg_vals)
+  let _ = gpu.free(bsc.arg_idxs)
+  let _ = gpu.free(bsc.out_tok)
+}
+
+# ---- Section 4: Pure-CPU Offline Unit Tests (Native + JVM, Zero GPU) ----
+
+test "qwen4_batch bucket selector, slot tracker reuse, and metrics Prometheus formatting" {
+  assert select_batch_bucket(0, 8) == 0
+  assert select_batch_bucket(1, 8) == 1
+  assert select_batch_bucket(2, 8) == 2
+  assert select_batch_bucket(3, 8) == 4
+  assert select_batch_bucket(4, 8) == 4
+  assert select_batch_bucket(5, 8) == 8
+  assert select_batch_bucket(8, 8) == 8
+  assert select_batch_bucket(4, 1) == 1
+
+  var tr = batch_slot_tracker_new(3)
+  assert batch_slot_used(tr) == 0
+  let (t1, s0) = batch_slot_alloc(tr)
+  let (t2, s1) = batch_slot_alloc(t1)
+  let (t3, s2) = batch_slot_alloc(t2)
+  let (t4, s_full) = batch_slot_alloc(t3)
+  assert s0 == Some(0) && s1 == Some(1) && s2 == Some(2) && s_full == None
+  assert batch_slot_used(t4) == 3
+
+  # Free middle slot 1 and verify immediate deterministic reuse.
+  let t5 = batch_slot_free(t4, 1)
+  assert batch_slot_used(t5) == 2
+  let (t6, s_re) = batch_slot_alloc(t5)
+  assert s_re == Some(1) && batch_slot_used(t6) == 3
+
+  var ms = batch_metrics_new(8)
+  ms = batch_metrics_record_step(ms, 1, 1, 2)
+  ms = batch_metrics_record_step(ms, 3, 4, 3)
+  ms = batch_metrics_record_step(ms, 8, 8, 8)
+  assert ms.peak_batch_size == 8 && ms.total_steps == 3 && ms.batched_steps == 2 && ms.solo_steps == 1
+  assert ms.tokens_decoded_total == 13 && ms.bucket_4_steps == 1 && ms.bucket_8_steps == 1
+
+  let dec = match decode_batch_stats(encode_batch_stats(ms)) {
+    Some(v) -> v
+    None -> panic("decode_batch_stats failed")
+  }
+  assert dec.peak_batch_size == 8 && dec.tokens_decoded_total == 13 && dec.bucket_8_steps == 1
+  let prom = render_batch_metrics_prometheus(dec)
+  assert len(prom) > 200
+}
+
+test "qwen4_batch submit/stop/event channel wire codecs round-trip losslessly" {
+  let req = BatchSubmitReq {
+    req_id = "chatcmpl-qwen4-42",
+    created = 1766700123,
+    reply_chan_id = 987654321,
+    is_stream = true,
+    raw_body_json = "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+  }
+  let enc = encode_batch_submit(req)
+  match decode_batch_cmd(enc) {
+    Some((tag, Some(d))) -> {
+      assert tag == BATCH_CMD_SUBMIT
+      assert d.req_id == req.req_id && d.created == req.created
+      assert d.reply_chan_id == req.reply_chan_id && d.is_stream
+      assert d.raw_body_json == req.raw_body_json
+    }
+    _ -> panic("decode_batch_cmd submit failed")
+  }
+  match decode_batch_cmd(encode_batch_stop()) {
+    Some((tag, None)) -> { assert tag == BATCH_CMD_STOP }
+    _ -> panic("decode_batch_cmd stop failed")
+  }
+  match decode_batch_event(encode_batch_event(BATCH_EV_SSE_DATA, "{\"ok\":true}")) {
+    Some((t, p)) -> { assert t == BATCH_EV_SSE_DATA && p == "{\"ok\":true}" }
+    None -> panic("decode_batch_event failed")
+  }
+  assert match decode_batch_cmd(bytes.utf8("bad")) { None -> true, Some(_) -> false }
+  assert match decode_batch_event(bytes.utf8("x")) { None -> true, Some(_) -> false }
+}

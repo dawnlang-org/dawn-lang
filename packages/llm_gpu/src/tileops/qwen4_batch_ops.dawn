@@ -1,0 +1,1649 @@
+# Continuous Multi-Request Batching (`B = 2, 4, 8`) Tile IR and Hopper/Blackwell
+# PTX operator suite for real-checkpoint Flagship #1 `Qwen4-35B-A3B`.
+#
+# Why this module is separated from `qwen4_real_ops.dawn`, `qwen4_real_mtp_ops.dawn`,
+# and `qwen4_real_prefill_ops.dawn`:
+#   - Solo `B = 1` (+1L MTP) decode keeps its dedicated hardware-PDL graphs and
+#     kernels 100% untouched, while batched multi-request decode (`B = 2, 4, 8`)
+#     reuses `op_q4pf_gemm_bf16_128`, `op_q4pf_embed_res4`, and
+#     `ptx_qwen4_moe_dn_inj_{fp8,bf16}` (`gy = B`) and adds 10 Tile IR and 7
+#     Hopper/Blackwell PTX kernels for multi-slot hybrid recurrent+KV indexing,
+#     `slot_id < 0` padded-lane skipping, Hopper `M = 16` pure-TMA FP8 MMA
+#     dense projections + fused O-proj/HC injection + 248K LM Head, weight-reused
+#     HC/router/Top-8 PTX, and pre-captured GPU slot import/export graphs.
+#   - Every kernel targets `LOCAL == 0` and `STACK == 0` on `sm_90` and `sm_100`
+#     with strict separation of pure TMA views (`op_q4cb_gemm_fp8_m16`,
+#     `op_q4cb_lmhead_fp8_m16`, `op_q4cb_lmhead_bf16_wgmma`) and pure non-TMA
+#     views (`op_q4cb_gdn_decode_batch`, `op_q4cb_moe_gu_bf16`) so no loop ever
+#     mixes TMA and non-TMA hints.
+
+use std/int/i32.{I32}
+use std/math
+use std/narrow.{BF16, F32, F8E4M3FN, f32}
+use std/str
+use cudax/ptx.{accel_arch, ptx_cache_key}
+use tileir/bytecode
+use tileir/dev.{
+  ByArch,
+  Dev,
+  Dyn,
+  EntryHints,
+  Fixed,
+  NoPadding,
+  PadZero,
+  Param,
+  Tile,
+  ViewHints,
+  abs,
+  add_i,
+  arange,
+  assume_div_by,
+  block_id,
+  broadcast,
+  coord,
+  d_if,
+  d_range,
+  d_reduce2,
+  div,
+  div_i,
+  entry_hints,
+  eq,
+  exp,
+  exp2,
+  extract,
+  f_const,
+  fma,
+  for_arch,
+  full,
+  gather,
+  gdc_launch_dependents,
+  gdc_wait,
+  ge_i,
+  gt,
+  i_const,
+  idx_add,
+  idx_as_tile,
+  idx_const,
+  idx_of,
+  load_view,
+  log,
+  lt_i,
+  max,
+  min,
+  mma,
+  mul_i,
+  partition_view,
+  reduce_sum,
+  reshape,
+  rsqrt,
+  scalar,
+  scatter,
+  select,
+  sqrt,
+  store_view,
+  tensor_view,
+  tensor_view_dyn,
+  tile_at,
+  to,
+  transpose,
+  view_hints,
+}
+use tileir/prog.{In, Shared, Scalar, Whole, kernel_builder, with_arg, record_entry}
+use tileops/registry.{OpSpec}
+
+const Q4CB_H: Int = 2048
+const Q4CB_HC_H: Int = 8192
+const Q4CB_GDN_HV: Int = 32
+const Q4CB_GDN_D: Int = 128
+const Q4CB_GDN_BV: Int = 32
+const Q4CB_GDN_SLABS: Int = 4
+const Q4CB_GDN_Q_SCALE: Float = 0.08838834764831845
+const Q4CB_MOE_DFF: Int = 512
+const Q4CB_VOCAB: Int = 248320
+const Q4CB_LOG2_E: Float = 1.4426950408889634
+
+fn q4cb_occ(occ: Int) -> ByArch[EntryHints] = [
+  for_arch("sm_90", entry_hints(occupancy = Some(occ))),
+  for_arch("sm_100", entry_hints(occupancy = Some(occ))),
+]
+
+fn q4cb_occ_w4(occ: Int) -> ByArch[EntryHints] = [
+  for_arch("sm_90", entry_hints(num_worker_warps_per_cta = Some(4), occupancy = Some(occ))),
+  for_arch("sm_100", entry_hints(num_worker_warps_per_cta = Some(4), occupancy = Some(occ))),
+]
+
+fn q4cb_tma(lat: Int) -> ByArch[ViewHints] = [
+  for_arch("sm_90", view_hints(latency = Some(lat))),
+  for_arch("sm_100", view_hints(latency = Some(lat))),
+]
+
+fn q4cb_notma() -> ByArch[ViewHints] = [
+  for_arch("sm_90", view_hints(allow_tma = Some(false))),
+  for_arch("sm_100", view_hints(allow_tma = Some(false))),
+]
+
+fn q4cb_notma_lat3() -> ByArch[ViewHints] = [
+  for_arch("sm_90", view_hints(allow_tma = Some(false), latency = Some(3))),
+  for_arch("sm_100", view_hints(allow_tma = Some(false), latency = Some(3))),
+]
+
+# ---- Section 1: Multi-Slot Layer-1 PLE & Gated DeltaNet Decode ----
+
+## Record multi-slot batched Layer-1 PLE gated value injection + 9-step dilated
+## causal depthwise Conv1D (`k = 4`, `dilation = 3`). Each lane `tok = block_id(1)`
+## reads its slot index from `slot_ids[tok]` and skips padded lanes (`slot < 0`).
+## Grid: `gx = 4`, `gy = B`, `occ = 4`, `LOCAL == 0`.
+pub fn record_q4cb_ple_apply_batch(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4cb_ple_apply_batch: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4cb_occ(4)), "res4", Shared(BF16), (_kb1, res4) =>
+      with_arg(_kb1, "ple_kv", Shared(BF16), (_kb2, ple_kv) =>
+          with_arg(_kb2, "norm_key", In(BF16, Whole), (_kb3, norm_key) =>
+              with_arg(_kb3, "norm_query", In(BF16, Whole), (_kb4, norm_query) =>
+                  with_arg(_kb4, "norm_conv", In(BF16, Whole), (_kb5, norm_conv) =>
+                      with_arg(_kb5, "conv_w", In(BF16, Whole), (_kb6, conv_w) =>
+                          with_arg(_kb6, "pool_hist", Shared(BF16), (_kb7, pool_hist) =>
+                              with_arg(_kb7, "slot_ids", In(I32, Whole), (_kb8, slot_ids) =>
+                                  with_arg(_kb8, "eps_sc", Scalar(F32), (_kb9, eps_sc) =>
+                                      record_entry(_kb9, () => {
+                                        let z = idx_const(0)
+                                        let br = idx_as_tile(block_id(0))
+                                        let tok_idx = block_id(1)
+                                        let tok = idx_as_tile(tok_idx)
+                                        let slot = reshape(gather(slot_ids, coord(tok_idx, [1], 0, 1)), [])
+
+                                        d_if(ge_i(slot, i_const(0)), () => {
+                                          let br_base = mul_i(br, i_const(Q4CB_H))
+                                          let r4_base = add_i(mul_i(tok, i_const(Q4CB_HC_H)), br_base)
+                                          let kv_row_base = mul_i(tok, i_const(10240))
+                                          let kv_k_base = add_i(kv_row_base, br_base)
+                                          let kv_v_base = add_i(kv_row_base, i_const(Q4CB_HC_H))
+                                          let hist_base = add_i(mul_i(slot, i_const(9 * Q4CB_HC_H)), br_base)
+                                          let r128 = arange(128)
+                                          let one128 = full([128], f32(1.0))
+
+                                          var sq_k: Tile[F32] = f_const(F32, f32(0.0))
+                                          var sq_q: Tile[F32] = f_const(F32, f32(0.0))
+                                          for c in d_range(z, idx_const(16)) {
+                                            let loc = add_i(broadcast(mul_i(idx_as_tile(c), i_const(128)), [128]), r128)
+                                            let kv = gather(ple_kv, add_i(broadcast(kv_k_base, [128]), loc))
+                                              .to(F32)
+                                            let qv = gather(res4, add_i(broadcast(r4_base, [128]), loc))
+                                              .to(F32)
+                                            sq_k = sq_k + reduce_sum(kv * kv, dim = 0)
+                                            sq_q = sq_q + reduce_sum(qv * qv, dim = 0)
+                                          }
+                                          let inv_k = broadcast(rsqrt(sq_k * f_const(F32, f32(1.0 / 2048.0)) + scalar(eps_sc)), [128])
+                                          let inv_q = broadcast(rsqrt(sq_q * f_const(F32, f32(1.0 / 2048.0)) + scalar(eps_sc)), [128])
+
+                                          var dot_kq: Tile[F32] = f_const(F32, f32(0.0))
+                                          var sq_v: Tile[F32] = f_const(F32, f32(0.0))
+                                          for c in d_range(z, idx_const(16)) {
+                                            let loc = add_i(broadcast(mul_i(idx_as_tile(c), i_const(128)), [128]), r128)
+                                            let w_off = add_i(broadcast(br_base, [128]), loc)
+                                            let kn = (gather(ple_kv, add_i(broadcast(kv_k_base, [128]), loc)).to(F32) * inv_k * (one128 + gather(norm_key, w_off).to(F32)))
+                                              .to(BF16)
+                                              .to(F32)
+                                            let qn = (gather(res4, add_i(broadcast(r4_base, [128]), loc)).to(F32) * inv_q * (one128 + gather(norm_query, w_off).to(F32)))
+                                              .to(BF16)
+                                              .to(F32)
+                                            dot_kq = dot_kq + reduce_sum(kn * qn, dim = 0)
+                                            let vv = gather(ple_kv, add_i(broadcast(kv_v_base, [128]), loc))
+                                              .to(F32)
+                                            sq_v = sq_v + reduce_sum(vv * vv, dim = 0)
+                                          }
+                                          let scaled = dot_kq * f_const(F32, f32(1.0 / math.sqrt(to_float(Q4CB_H))))
+                                          let zero_f = f_const(F32, f32(0.0))
+                                          let sgn = select(gt(scaled, zero_f), f_const(F32, f32(1.0)), select(gt(zero_f, scaled), f_const(F32, f32(0.0 - 1.0)), zero_f))
+                                          let gate = sqrt(max(abs(scaled), f_const(F32, f32(1.0e-6)))) * sgn
+                                          let sig_g = div(f_const(F32, f32(1.0)), f_const(F32, f32(1.0)) + exp(-gate))
+                                          let sig_b = broadcast(sig_g, [128])
+                                          let inv_gv = broadcast(rsqrt((sq_v * sig_g * sig_g) * f_const(F32, f32(1.0 / 2048.0)) + scalar(eps_sc)), [128])
+
+                                          let s8192 = broadcast(i_const(Q4CB_HC_H), [128])
+                                          for c in d_range(z, idx_const(16)) {
+                                            let loc = add_i(broadcast(mul_i(idx_as_tile(c), i_const(128)), [128]), r128)
+                                            let w_off = add_i(broadcast(br_base, [128]), loc)
+                                            let r_off = add_i(broadcast(r4_base, [128]), loc)
+                                            let h_off = add_i(broadcast(hist_base, [128]), loc)
+                                            let vv = gather(ple_kv, add_i(broadcast(kv_v_base, [128]), loc))
+                                              .to(F32)
+                                            let gv_bf = (sig_b * vv).to(BF16)
+                                            let gvn_bf = (gv_bf.to(F32) * inv_gv * (one128 + gather(norm_conv, w_off).to(F32)))
+                                              .to(BF16)
+
+                                            let h0 = gather(pool_hist, h_off)
+                                            let h1 = gather(pool_hist, add_i(h_off, s8192))
+                                            let h2 = gather(pool_hist, add_i(h_off, broadcast(i_const(2 * Q4CB_HC_H), [128])))
+                                            let h3 = gather(pool_hist, add_i(h_off, broadcast(i_const(3 * Q4CB_HC_H), [128])))
+                                            let h4 = gather(pool_hist, add_i(h_off, broadcast(i_const(4 * Q4CB_HC_H), [128])))
+                                            let h5 = gather(pool_hist, add_i(h_off, broadcast(i_const(5 * Q4CB_HC_H), [128])))
+                                            let h6 = gather(pool_hist, add_i(h_off, broadcast(i_const(6 * Q4CB_HC_H), [128])))
+                                            let h7 = gather(pool_hist, add_i(h_off, broadcast(i_const(7 * Q4CB_HC_H), [128])))
+                                            let h8 = gather(pool_hist, add_i(h_off, broadcast(i_const(8 * Q4CB_HC_H), [128])))
+
+                                            scatter(pool_hist, h_off, h1)
+                                            scatter(pool_hist, add_i(h_off, s8192), h2)
+                                            scatter(pool_hist, add_i(h_off, broadcast(i_const(2 * Q4CB_HC_H), [128])), h3)
+                                            scatter(pool_hist, add_i(h_off, broadcast(i_const(3 * Q4CB_HC_H), [128])), h4)
+                                            scatter(pool_hist, add_i(h_off, broadcast(i_const(4 * Q4CB_HC_H), [128])), h5)
+                                            scatter(pool_hist, add_i(h_off, broadcast(i_const(5 * Q4CB_HC_H), [128])), h6)
+                                            scatter(pool_hist, add_i(h_off, broadcast(i_const(6 * Q4CB_HC_H), [128])), h7)
+                                            scatter(pool_hist, add_i(h_off, broadcast(i_const(7 * Q4CB_HC_H), [128])), h8)
+                                            scatter(pool_hist, add_i(h_off, broadcast(i_const(8 * Q4CB_HC_H), [128])), gvn_bf)
+
+                                            let w0 = gather(conv_w, w_off).to(F32)
+                                            let w1 = gather(conv_w, add_i(w_off, s8192)).to(F32)
+                                            let w2 = gather(conv_w, add_i(w_off, broadcast(i_const(2 * Q4CB_HC_H), [128])))
+                                              .to(F32)
+                                            let w3 = gather(conv_w, add_i(w_off, broadcast(i_const(3 * Q4CB_HC_H), [128])))
+                                              .to(F32)
+                                            let cv = fma(h0.to(F32), w0, fma(h3.to(F32), w1, fma(h6.to(F32), w2, gvn_bf.to(F32) * w3)))
+                                            let co = div(cv, one128 + exp(-cv)).to(BF16)
+                                            let r_old = gather(res4, r_off).to(F32)
+                                            scatter(res4, r_off, (r_old + gv_bf.to(F32) + co.to(F32)).to(BF16))
+                                          }
+                                        }, () => ())
+                                      })
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+fn q4cb_gdn_conv_tap(
+  qkv_raw: Param[BF16],
+  conv_ring: Param[BF16],
+  conv_w: Param[BF16],
+  qkv_tok_base: Tile[I32],
+  gdn_layer_base: Tile[I32],
+  hv: Tile[I32],
+  st_i: Int,
+  ch_base: Tile[I32],
+) -> Tile[F32] !Dev = {
+  let r128 = arange(Q4CB_GDN_D)
+  let w_off = add_i(broadcast(ch_base, [Q4CB_GDN_D]), r128)
+  let x_off = add_i(broadcast(add_i(qkv_tok_base, ch_base), [Q4CB_GDN_D]), r128)
+  let ring_stream = add_i(mul_i(hv, i_const(3)), i_const(st_i))
+  let ring_base = add_i(gdn_layer_base, mul_i(ring_stream, i_const(3 * Q4CB_GDN_D)))
+  let r0_off = add_i(broadcast(ring_base, [Q4CB_GDN_D]), r128)
+  let r1_off = add_i(r0_off, broadcast(i_const(Q4CB_GDN_D), [Q4CB_GDN_D]))
+  let r2_off = add_i(r0_off, broadcast(i_const(2 * Q4CB_GDN_D), [Q4CB_GDN_D]))
+
+  let s0 = gather(conv_ring, r0_off).to(F32)
+  let s1_bf = gather(conv_ring, r1_off)
+  let s2_bf = gather(conv_ring, r2_off)
+  let x_new = gather(qkv_raw, x_off)
+
+  scatter(conv_ring, r0_off, s1_bf)
+  scatter(conv_ring, r1_off, s2_bf)
+  scatter(conv_ring, r2_off, x_new)
+
+  let w0 = gather(conv_w, w_off).to(F32)
+  let w1 = gather(conv_w, add_i(w_off, broadcast(i_const(8192), [Q4CB_GDN_D]))).to(F32)
+  let w2 = gather(conv_w, add_i(w_off, broadcast(i_const(16384), [Q4CB_GDN_D]))).to(F32)
+  let w3 = gather(conv_w, add_i(w_off, broadcast(i_const(24576), [Q4CB_GDN_D]))).to(F32)
+  let cv = fma(w0, s0, fma(w1, s1_bf.to(F32), fma(w2, s2_bf.to(F32), w3 * x_new.to(F32))))
+  div(
+    cv,
+    full([Q4CB_GDN_D], f32(1.0)) + exp2((-cv) * f_const(F32, f32(Q4CB_LOG2_E)), ftz = true),
+    approx = true,
+    ftz = true
+  )
+}
+
+## Record multi-slot 1-launch Gated DeltaNet Decode (`32 V / 16 QK`, `D = 128`,
+## `conv_k = 4`) indexed by `slot = slot_ids[block_id(1)]` into contiguous
+## `[max_batch, 30, 32, 128, 128]` F32 states and `[max_batch, 30, 32, 3, 3, 128]`
+## BF16 conv rings. Padded lanes (`slot < 0`) exit immediately without touching
+## any request state. Grid: `gx = 32`, `gy = B`, `occ = 4`, `LOCAL == 0`.
+pub fn record_q4cb_gdn_decode_batch(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4cb_gdn_decode_batch: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4cb_occ_w4(4)), "qkvz_ab", Shared(BF16), (_kb1, qkvz_ab) =>
+      with_arg(_kb1, "conv_w", In(BF16, Whole), (_kb2, conv_w) =>
+          with_arg(_kb2, "a_log", In(F32, Whole), (_kb3, a_log) =>
+              with_arg(_kb3, "dt_bias", In(F32, Whole), (_kb4, dt_bias) =>
+                  with_arg(_kb4, "norm_w", In(BF16, Whole), (_kb5, norm_w) =>
+                      with_arg(_kb5, "pool_conv", Shared(BF16), (_kb6, pool_conv) =>
+                          with_arg(_kb6, "pool_state", Shared(F32), (_kb7, pool_state) =>
+                              with_arg(_kb7, "o_raw", Shared(F32), (_kb8, o_raw) =>
+                                  with_arg(_kb8, "o_out", Shared(BF16), (_kb9, o_out) =>
+                                      with_arg(_kb9, "slot_ids", In(I32, Whole), (_kb10, slot_ids) =>
+                                          with_arg(_kb10, "gdn_idx_sc", Scalar(I32), (_kb11, gdn_idx_sc) =>
+                                              with_arg(_kb11, "stride_sc", Scalar(I32), (_kb12, stride_sc) =>
+                                                  with_arg(_kb12, "tot_rows_sc", Scalar(I32), (_kb13, tot_rows_sc) =>
+                                                      with_arg(_kb13, "eps_sc", Scalar(F32), (_kb14, eps_sc) =>
+                                                          record_entry(_kb14, () => {
+                                                            let z = idx_const(0)
+                                                            let hv_idx = block_id(0)
+                                                            let tok_idx = block_id(1)
+                                                            let hv = idx_as_tile(hv_idx)
+                                                            let tok = idx_as_tile(tok_idx)
+                                                            let slot = reshape(gather(slot_ids, coord(tok_idx, [1], 0, 1)), [])
+
+                                                            d_if(ge_i(slot, i_const(0)), () => {
+                                                              let gdn_i = scalar(gdn_idx_sc)
+                                                              let qkv_base = mul_i(tok, scalar(stride_sc))
+                                                              let glayer = add_i(mul_i(slot, i_const(30)), gdn_i)
+                                                              let conv_layer_base = mul_i(glayer, i_const(32 * 3 * 3 * Q4CB_GDN_D))
+                                                              let state_hv_idx = idx_of(add_i(mul_i(glayer, i_const(Q4CB_GDN_HV)), hv))
+                                                              let tot_rows_idx = idx_of(assume_div_by(scalar(tot_rows_sc), 128))
+                                                              let hqk = div_i(hv, i_const(2))
+                                                              let log2e = f_const(F32, f32(Q4CB_LOG2_E))
+
+                                                              let q_ch = mul_i(hqk, i_const(Q4CB_GDN_D))
+                                                              let k_ch = add_i(i_const(2048), q_ch)
+                                                              let v_ch = add_i(i_const(4096), mul_i(hv, i_const(Q4CB_GDN_D)))
+                                                              let r128 = arange(Q4CB_GDN_D)
+                                                              let al_v = reshape(gather(a_log, coord(hv_idx, [1], 0, 1)), [])
+                                                              let dt_v = reshape(gather(dt_bias, coord(hv_idx, [1], 0, 1)), [])
+                                                              let nw = gather(norm_w, r128).to(F32)
+
+                                                              let q_act = q4cb_gdn_conv_tap(qkvz_ab, pool_conv, conv_w, qkv_base, conv_layer_base, hv, 0, q_ch)
+                                                              let k_act = q4cb_gdn_conv_tap(qkvz_ab, pool_conv, conv_w, qkv_base, conv_layer_base, hv, 1, k_ch)
+                                                              let v_act = q4cb_gdn_conv_tap(qkvz_ab, pool_conv, conv_w, qkv_base, conv_layer_base, hv, 2, v_ch)
+
+                                                              let q_inv = rsqrt(reduce_sum(q_act * q_act, dim = 0) + f_const(F32, f32(1.0e-6))) * f_const(F32, f32(Q4CB_GDN_Q_SCALE))
+                                                              let k_inv = rsqrt(reduce_sum(k_act * k_act, dim = 0) + f_const(F32, f32(1.0e-6)))
+                                                              let qv = q_act * broadcast(q_inv, [Q4CB_GDN_D])
+                                                              let kv = k_act * broadcast(k_inv, [Q4CB_GDN_D])
+
+                                                              let a_in = reshape(gather(qkvz_ab, coord(idx_of(add_i(qkv_base, add_i(i_const(12288), hv))), [1], 0, 1)), [])
+                                                                .to(F32)
+                                                              let b_in = reshape(gather(qkvz_ab, coord(idx_of(add_i(qkv_base, add_i(i_const(12320), hv))), [1], 0, 1)), [])
+                                                                .to(F32)
+                                                              let sp_x = a_in + dt_v
+                                                              let c20 = f_const(F32, f32(20.0))
+                                                              let sp = select(gt(sp_x, c20), sp_x, log(f_const(F32, f32(1.0)) + exp(min(sp_x, c20))))
+                                                              let g_val = (0.0 - 1.0) |> (n => f_const(F32, f32(n)) * exp(al_v) * sp)
+                                                              let a_sc = exp(g_val)
+                                                              let b_sc = div(f_const(F32, f32(1.0)), f_const(F32, f32(1.0)) + exp(-b_in))
+
+                                                              let vh_l = q4cb_notma_lat3()
+                                                              let vh_s = q4cb_notma()
+                                                              gdc_wait()
+                                                              let pv_s = partition_view(tensor_view_dyn(pool_state, z, [Dyn(tot_rows_idx), Fixed(Q4CB_GDN_D)], [Fixed(Q4CB_GDN_D), Fixed(1)]), [Q4CB_GDN_D, Q4CB_GDN_BV], [0, 1], NoPadding)
+                                                              let k_col = broadcast(reshape(kv, [Q4CB_GDN_D, 1]), [Q4CB_GDN_D, Q4CB_GDN_BV])
+                                                              let q_col = broadcast(reshape(qv, [Q4CB_GDN_D, 1]), [Q4CB_GDN_D, Q4CB_GDN_BV])
+                                                              let a_b = broadcast(a_sc, [Q4CB_GDN_D, Q4CB_GDN_BV])
+                                                              let b_b = broadcast(b_sc, [Q4CB_GDN_D, Q4CB_GDN_BV])
+                                                              let o_base = add_i(mul_i(tok, i_const(4096)), mul_i(hv, i_const(Q4CB_GDN_D)))
+                                                              let r32 = arange(Q4CB_GDN_BV)
+                                                              var sq_sum: Tile[F32] = f_const(F32, f32(0.0))
+
+                                                              for s in d_range(z, idx_const(Q4CB_GDN_SLABS)) {
+                                                                let s_t = idx_as_tile(s)
+                                                                let v_sl = extract(v_act, [Q4CB_GDN_BV], [s])
+                                                                let s_old = load_view(pv_s, [state_hv_idx, s], hints = vh_l, inbounds = [true, true])
+                                                                let s_dec = s_old * a_b
+                                                                let v_pred = reduce_sum(s_dec * k_col, dim = 0)
+                                                                let delta = v_sl - v_pred
+                                                                let s_new = fma(b_b * k_col, broadcast(reshape(delta, [1, Q4CB_GDN_BV]), [Q4CB_GDN_D, Q4CB_GDN_BV]), s_dec)
+                                                                store_view(pv_s, [state_hv_idx, s], s_new, hints = vh_s, inbounds = [true, true])
+                                                                let o_sl = reduce_sum(s_new * q_col, dim = 0)
+                                                                sq_sum = sq_sum + reduce_sum(o_sl * o_sl, dim = 0)
+                                                                let o_sl_off = add_i(broadcast(add_i(o_base, mul_i(s_t, i_const(Q4CB_GDN_BV))), [Q4CB_GDN_BV]), r32)
+                                                                scatter(o_raw, o_sl_off, o_sl)
+                                                              }
+
+                                                              let o_off = add_i(broadcast(o_base, [Q4CB_GDN_D]), r128)
+                                                              let ov = gather(o_raw, o_off)
+                                                              let z_off = add_i(broadcast(add_i(qkv_base, add_i(i_const(8192), mul_i(hv, i_const(Q4CB_GDN_D)))), [Q4CB_GDN_D]), r128)
+                                                              let zv = gather(qkvz_ab, z_off)
+                                                                .to(F32)
+                                                              let inv_rms = broadcast(rsqrt(sq_sum * f_const(F32, f32(1.0 / 128.0)) + scalar(eps_sc)), [Q4CB_GDN_D])
+                                                              let o_norm = (ov * inv_rms)
+                                                                .to(BF16)
+                                                                .to(F32) * nw
+                                                              let sig_z = div(full([Q4CB_GDN_D], f32(1.0)), full([Q4CB_GDN_D], f32(1.0)) + exp2((-zv) * log2e, ftz = true), approx = true, ftz = true)
+                                                              gdc_launch_dependents()
+                                                              scatter(o_out, o_off, (o_norm * sig_z).to(BF16))
+                                                            }, () => ())
+                                                          })
+                                                      )
+                                                  )
+                                              )
+                                          )
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+# ---- Section 2: Batched MMA LM Head (FP8/BF16), Argmax, BF16 MoE GU & Slice Copies ----
+
+## Record batched Hopper WGMMA BF16 248K LM Head reading `lm_head` ONCE across
+## all `B <= 64` tokens (`[64, 2048] x [248320, 2048]^T -> [64, 248320]` F32,
+## pure TMA `[64, 128]` tiles, `occ = 2`, `LOCAL == 0`).
+## Grid: `gx = 248320 / 128 = 1940`, `gy = 1`.
+pub fn record_q4cb_lmhead_bf16_wgmma(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4cb_lmhead_bf16_wgmma: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4cb_occ(2)), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "w", In(BF16, Whole), (_kb2, w) =>
+          with_arg(_kb2, "logits", Shared(F32), (_kb3, logits) =>
+              record_entry(_kb3, () => {
+                let z = idx_const(0)
+                let bn_id = block_id(0)
+                let vh = q4cb_tma(3)
+
+                let pv_x = partition_view(tensor_view(x, z, [64, Q4CB_H], [Q4CB_H, 1]), [64, 64], [0, 1], PadZero)
+                let pv_w = partition_view(tensor_view(w, z, [Q4CB_VOCAB, Q4CB_H], [Q4CB_H, 1]), [128, 64], [0, 1], PadZero)
+                var acc: Tile[F32] = full([64, 128], f32(0.0))
+                for kb in d_range(z, idx_const(32)) {
+                  acc = mma(load_view(pv_x, [z, kb], hints = vh), transpose(load_view(pv_w, [bn_id, kb], hints = vh)), acc)
+                }
+                let pv_y = partition_view(tensor_view(logits, z, [64, Q4CB_VOCAB], [Q4CB_VOCAB, 1]), [64, 128], [0, 1], PadZero)
+                store_view(pv_y, [z, bn_id], acc)
+              })
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record batched partial argmax over `logits[B, 248320]` (`256` partitions x
+## `970` vocab elements/CTA = `248,320` exact), producing `part_vals[B, 256]`
+## and `part_idxs[B, 256]` for `op_qwen4_real_argmax_final_b2`.
+## Grid: `gx = 256`, `gy = B`, `occ = 4`, `LOCAL == 0`.
+pub fn record_q4cb_argmax_part(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4cb_argmax_part: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4cb_occ(4)), "logits", In(F32, Whole), (_kb1, logits) =>
+      with_arg(_kb1, "part_vals", Shared(F32), (_kb2, pvals) =>
+          with_arg(_kb2, "part_idxs", Shared(I32), (_kb3, pidxs) =>
+              record_entry(_kb3, () => {
+                let z = idx_const(0)
+                let p_t = idx_as_tile(block_id(0))
+                let tok_t = idx_as_tile(block_id(1))
+                let col_start = mul_i(p_t, i_const(970))
+                let col_end = add_i(col_start, i_const(970))
+                let row_base = mul_i(tok_t, i_const(Q4CB_VOCAB))
+                let r64 = arange(64)
+                let neg_inf = full([64], f32(0.0 - 1.0e38))
+                let max_i32 = broadcast(i_const(2147483647), [64])
+
+                var best_v: Tile[F32] = f_const(F32, f32(0.0 - 1.0e38))
+                var best_i: Tile[I32] = i_const(2147483647)
+                gdc_wait()
+                for c in d_range(z, idx_const(16)) {
+                  let cols = add_i(broadcast(add_i(col_start, mul_i(idx_as_tile(c), i_const(64))), [64]), r64)
+                  let in_b = lt_i(cols, broadcast(col_end, [64]))
+                  let safe_c = select(in_b, cols, broadcast(col_start, [64]))
+                  let vals = select(in_b, gather(logits, add_i(broadcast(row_base, [64]), safe_c)), neg_inf)
+                  let idxs = select(in_b, cols, max_i32)
+                  let (cv, ci) = d_reduce2(vals, idxs, 0.0 - 1.0e38, 2147483647, (av, ai, ev, ei) => {
+                    let win = select(eq(av, ev), lt_i(ai, ei), gt(av, ev))
+                    (select(win, av, ev), select(win, ai, ei))
+                  })
+                  let win_g = select(eq(cv, best_v), lt_i(ci, best_i), gt(cv, best_v))
+                  best_v = select(win_g, cv, best_v)
+                  best_i = select(win_g, ci, best_i)
+                }
+                let out_i = idx_of(add_i(mul_i(tok_t, i_const(256)), p_t))
+                gdc_launch_dependents()
+                scatter(pvals, coord(out_i, [1], 0, 1), reshape(best_v, [1]))
+                scatter(pidxs, coord(out_i, [1], 0, 1), reshape(best_i, [1]))
+              })
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record batched BF16 9-slot MoE Gate+Up+SwiGLU consuming precomputed
+## `topk_ids[9 * B]` and skipping padded lanes (`slot_ids[by / 9] < 0`).
+## Grid: `gx = 64`, `gy = 9 * B`, `occ = 2`, `LOCAL == 0`.
+pub fn record_q4cb_moe_gu_bf16(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4cb_moe_gu_bf16: empty name") }
+  let rows_per_e = 2 * Q4CB_MOE_DFF
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4cb_occ_w4(2)), "x", Shared(BF16), (_kb1, x) =>
+      with_arg(_kb1, "w_gu", In(BF16, Whole), (_kb2, w_gu) =>
+          with_arg(_kb2, "topk_ids", Shared(I32), (_kb3, topk_ids) =>
+              with_arg(_kb3, "slot_ids", In(I32, Whole), (_kb4, slot_ids) =>
+                  with_arg(_kb4, "mid", Shared(BF16), (_kb5, mid) =>
+                      record_entry(_kb5, () => {
+                        let z = idx_const(0)
+                        let bid0 = block_id(0)
+                        let by_idx = block_id(1)
+                        let by_t = idx_as_tile(by_idx)
+                        let tok_t = div_i(by_t, i_const(9))
+                        let tok_idx = idx_of(tok_t)
+                        let slot = reshape(gather(slot_ids, coord(tok_idx, [1], 0, 1)), [])
+
+                        d_if(ge_i(slot, i_const(0)), () => {
+                          let vh = q4cb_notma()
+                          let pv_x = partition_view(tensor_view(x, z, [64, Q4CB_H], [Q4CB_H, 1]), [1, Q4CB_H], [0, 1], NoPadding)
+                          let pv_w = partition_view(tensor_view(w_gu, z, [257 * rows_per_e, Q4CB_H], [Q4CB_H, 1]), [8, 256], [0, 1], NoPadding)
+                          let eid = reshape(gather(topk_ids, coord(by_idx, [1], 0, 1)), [])
+                          let x_all = load_view(pv_x, [tok_idx, z], hints = vh, inbounds = [true, true])
+                          let g_trow = idx_add(idx_of(mul_i(eid, i_const(rows_per_e / 8))), bid0)
+                          let u_trow = idx_add(g_trow, idx_const(Q4CB_MOE_DFF / 8))
+
+                          var acc_g: Tile[F32] = full([8, 256], f32(0.0))
+                          var acc_u: Tile[F32] = full([8, 256], f32(0.0))
+                          for kb in d_range(z, idx_const(Q4CB_H / 256)) {
+                            let xv = broadcast(extract(x_all, [1, 256], [z, kb]).to(F32), [8, 256])
+                            let tw_g = load_view(pv_w, [g_trow, kb], hints = vh, inbounds = [true, true])
+                              .to(F32)
+                            let tw_u = load_view(pv_w, [u_trow, kb], hints = vh, inbounds = [true, true])
+                              .to(F32)
+                            acc_g = fma(tw_g, xv, acc_g)
+                            acc_u = fma(tw_u, xv, acc_u)
+                          }
+                          let gv = reduce_sum(acc_g, dim = 1)
+                          let uv = reduce_sum(acc_u, dim = 1)
+                          let silu = div(
+                            gv,
+                            full([8], f32(1.0)) + exp2((-gv) * f_const(F32, f32(Q4CB_LOG2_E)), ftz = true),
+                            approx = true,
+                            ftz = true
+                          )
+                          let y_v = (silu * uv).to(BF16)
+                          let out_base = add_i(mul_i(by_t, i_const(Q4CB_MOE_DFF)), idx_as_tile(tile_at(bid0, 8)))
+                          scatter(mid, add_i(broadcast(out_base, [8]), arange(8)), y_v)
+                        }, () => ())
+                      })
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record offset-parameterized GPU F32 slice copy (`dst[dst_off + i] = src[src_off + i]`,
+## `512` F32/CTA, `occ = 8`, `LOCAL == 0`) for pre-captured active slot import/export graphs.
+## Grid: `gx = n_elems / 512`.
+pub fn record_q4cb_copy_slice_f32(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4cb_copy_slice_f32: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4cb_occ(8)), "src", Shared(F32), (_kb1, src) =>
+      with_arg(_kb1, "dst", Shared(F32), (_kb2, dst) =>
+          with_arg(_kb2, "src_off_sc", Scalar(I32), (_kb3, src_off_sc) =>
+              with_arg(_kb3, "dst_off_sc", Scalar(I32), (_kb4, dst_off_sc) =>
+                  record_entry(_kb4, () => {
+                    let base = mul_i(idx_as_tile(block_id(0)), i_const(512))
+                    let r512 = arange(512)
+                    let s_idx = add_i(broadcast(add_i(scalar(src_off_sc), base), [512]), r512)
+                    let d_idx = add_i(broadcast(add_i(scalar(dst_off_sc), base), [512]), r512)
+                    scatter(dst, d_idx, gather(src, s_idx))
+                  })
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record offset-parameterized GPU BF16 slice copy (`dst[dst_off + i] = src[src_off + i]`,
+## `256` BF16/CTA, `occ = 8`, `LOCAL == 0`) for pre-captured active slot import/export graphs.
+## Grid: `gx = n_elems / 256`.
+pub fn record_q4cb_copy_slice_bf16(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4cb_copy_slice_bf16: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4cb_occ(8)), "src", Shared(BF16), (_kb1, src) =>
+      with_arg(_kb1, "dst", Shared(BF16), (_kb2, dst) =>
+          with_arg(_kb2, "src_off_sc", Scalar(I32), (_kb3, src_off_sc) =>
+              with_arg(_kb3, "dst_off_sc", Scalar(I32), (_kb4, dst_off_sc) =>
+                  record_entry(_kb4, () => {
+                    let base = mul_i(idx_as_tile(block_id(0)), i_const(256))
+                    let r256 = arange(256)
+                    let s_idx = add_i(broadcast(add_i(scalar(src_off_sc), base), [256]), r256)
+                    let d_idx = add_i(broadcast(add_i(scalar(dst_off_sc), base), [256]), r256)
+                    scatter(dst, d_idx, gather(src, s_idx))
+                  })
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record batched Hopper `M = 16` Tensor-Core MMA FP8 W8A16 dense linear
+## (`[16, K] x [N, K]^T -> [16, N]` BF16, pure TMA `[16, 64]`/`[64, 64]` tiles,
+## native hardware PDL, `occ = 4`, `LOCAL == 0`). Replaces scalar CUDA-core
+## GEMV at `B = 4/8` where arithmetic intensity (`8-16 FLOPs/B`) hits CUDA-core
+## compute ceilings. Grid: `gx = N / 64`, `gy = 1`.
+pub fn record_q4cb_gemm_fp8_m16(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4cb_gemm_fp8_m16: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4cb_occ(4)), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "w_q", In(F8E4M3FN, Whole), (_kb2, w_q) =>
+          with_arg(_kb2, "w_s", In(F32, Whole), (_kb3, w_s) =>
+              with_arg(_kb3, "y", Shared(BF16), (_kb4, y) =>
+                  with_arg(_kb4, "n_sc", Scalar(I32), (_kb5, n_sc) =>
+                      with_arg(_kb5, "k_sc", Scalar(I32), (_kb6, k_sc) =>
+                          record_entry(_kb6, () => {
+                            let z = idx_const(0)
+                            let one_i = idx_const(1)
+                            let bn_id = block_id(0)
+                            let n_t = assume_div_by(scalar(n_sc), 128)
+                            let k_t = assume_div_by(scalar(k_sc), 128)
+                            let k_blks_t = div_i(k_t, i_const(128))
+                            let k_blks = idx_of(k_blks_t)
+                            let n_idx = idx_of(n_t)
+                            let k_idx = idx_of(k_t)
+                            let bn_s_t = div_i(idx_as_tile(bn_id), i_const(2))
+                            let vh = q4cb_tma(3)
+
+                            let pv_x = partition_view(tensor_view_dyn(x, z, [Fixed(16), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)]), [16, 64], [0, 1], PadZero)
+                            let pv_w = partition_view(tensor_view_dyn(w_q, z, [Dyn(n_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)]), [64, 64], [0, 1], PadZero)
+                            let zero_t = full([16, 64], f32(0.0))
+                            let ws_row_base = mul_i(bn_s_t, k_blks_t)
+
+                            gdc_wait()
+                            var acc: Tile[F32] = full([16, 64], f32(0.0))
+                            for kb in d_range(z, k_blks) {
+                              let kb_t = idx_as_tile(kb)
+                              let k0 = idx_of(mul_i(kb_t, i_const(2)))
+                              let k1 = idx_add(k0, one_i)
+                              let x0 = load_view(pv_x, [z, k0], hints = vh)
+                              let w0 = load_view(pv_w, [bn_id, k0], hints = vh).to(BF16)
+                              let t0 = mma(x0, transpose(w0), zero_t)
+                              let x1 = load_view(pv_x, [z, k1], hints = vh)
+                              let w1 = load_view(pv_w, [bn_id, k1], hints = vh).to(BF16)
+                              let t1 = mma(x1, transpose(w1), t0)
+                              let ws_sc = reshape(gather(w_s, coord(idx_of(add_i(ws_row_base, kb_t)), [1], 0, 1)), [])
+                              acc = fma(t1, broadcast(ws_sc, [16, 64]), acc)
+                            }
+                            gdc_launch_dependents()
+                            let pv_y = partition_view(tensor_view_dyn(y, z, [Fixed(16), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)]), [16, 64], [0, 1], PadZero)
+                            store_view(pv_y, [z, bn_id], acc.to(BF16))
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record batched Hopper `M = 16` Tensor-Core MMA FP8 W8A16 248K LM Head
+## (`[16, 2048] x [248320, 2048]^T -> [16, 248320]` F32, pure TMA `[16, 64]`/`[64, 64]`,
+## `4x` less HBM write and Tensor-Core compute than `M = 64` WGMMA, native PDL,
+## `occ = 4`, `LOCAL == 0`). Grid: `gx = 248320 / 64 = 3880`, `gy = 1`.
+pub fn record_q4cb_lmhead_fp8_m16(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4cb_lmhead_fp8_m16: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4cb_occ(4)), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "w_q", In(F8E4M3FN, Whole), (_kb2, w_q) =>
+          with_arg(_kb2, "w_s", In(F32, Whole), (_kb3, w_s) =>
+              with_arg(_kb3, "logits", Shared(F32), (_kb4, logits) =>
+                  record_entry(_kb4, () => {
+                    let z = idx_const(0)
+                    let one_i = idx_const(1)
+                    let bn_id = block_id(0)
+                    let bn_s_t = div_i(idx_as_tile(bn_id), i_const(2))
+                    let vh = q4cb_tma(3)
+
+                    let pv_x = partition_view(tensor_view(x, z, [16, Q4CB_H], [Q4CB_H, 1]), [16, 64], [0, 1], PadZero)
+                    let pv_w = partition_view(tensor_view(w_q, z, [Q4CB_VOCAB, Q4CB_H], [Q4CB_H, 1]), [64, 64], [0, 1], PadZero)
+                    let zero_t = full([16, 64], f32(0.0))
+                    let ws_row_base = mul_i(bn_s_t, i_const(16))
+
+                    gdc_wait()
+                    var acc: Tile[F32] = full([16, 64], f32(0.0))
+                    for kb in d_range(z, idx_const(16)) {
+                      let kb_t = idx_as_tile(kb)
+                      let k0 = idx_of(mul_i(kb_t, i_const(2)))
+                      let k1 = idx_add(k0, one_i)
+                      let x0 = load_view(pv_x, [z, k0], hints = vh)
+                      let w0 = load_view(pv_w, [bn_id, k0], hints = vh).to(BF16)
+                      let t0 = mma(x0, transpose(w0), zero_t)
+                      let x1 = load_view(pv_x, [z, k1], hints = vh)
+                      let w1 = load_view(pv_w, [bn_id, k1], hints = vh).to(BF16)
+                      let t1 = mma(x1, transpose(w1), t0)
+                      let ws_sc = reshape(gather(w_s, coord(idx_of(add_i(ws_row_base, kb_t)), [1], 0, 1)), [])
+                      acc = fma(t1, broadcast(ws_sc, [16, 64]), acc)
+                    }
+                    gdc_launch_dependents()
+                    let pv_y = partition_view(tensor_view(logits, z, [16, Q4CB_VOCAB], [Q4CB_VOCAB, 1]), [16, 64], [0, 1], PadZero)
+                    store_view(pv_y, [z, bn_id], acc)
+                  })
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record batched Hopper `M = 16` Tensor-Core MMA FP8 W8A16 O-projection
+## (`[16, 4096] x [2048, 4096]^T`) fused with 4-branch additive Hyper-Connection
+## residual injection (`res4[t, b, col] += inj[t, b] * y[t, col]`). Pure TMA
+## `[16, 64]`/`[32, 64]` MMA loop followed by non-TMA `res4` epilogue (zero
+## in-loop hint mixing), native hardware PDL, `occ = 4`, `LOCAL == 0`.
+## Grid: `gx = 2048 / 32 = 64`, `gy = 1`.
+pub fn record_q4cb_wo_inj_fp8_m16(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_q4cb_wo_inj_fp8_m16: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4cb_occ(4)), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "w_q", In(F8E4M3FN, Whole), (_kb2, w_q) =>
+          with_arg(_kb2, "w_s", In(F32, Whole), (_kb3, w_s) =>
+              with_arg(_kb3, "inj", In(F32, Whole), (_kb4, inj) =>
+                  with_arg(_kb4, "res4", Shared(BF16), (_kb5, res4) =>
+                      record_entry(_kb5, () => {
+                        let z = idx_const(0)
+                        let one_i = idx_const(1)
+                        let bn_id = block_id(0)
+                        let bn_s_t = div_i(idx_as_tile(bn_id), i_const(4))
+                        let vh = q4cb_tma(3)
+
+                        let pv_x = partition_view(tensor_view(x, z, [16, 4096], [4096, 1]), [16, 64], [0, 1], PadZero)
+                        let pv_w = partition_view(tensor_view(w_q, z, [Q4CB_H, 4096], [4096, 1]), [32, 64], [0, 1], PadZero)
+                        let zero_t = full([16, 32], f32(0.0))
+                        let ws_row_base = mul_i(bn_s_t, i_const(32))
+
+                        gdc_wait()
+                        var acc: Tile[F32] = full([16, 32], f32(0.0))
+                        for kb in d_range(z, idx_const(32)) {
+                          let kb_t = idx_as_tile(kb)
+                          let k0 = idx_of(mul_i(kb_t, i_const(2)))
+                          let k1 = idx_add(k0, one_i)
+                          let x0 = load_view(pv_x, [z, k0], hints = vh)
+                          let w0 = load_view(pv_w, [bn_id, k0], hints = vh).to(BF16)
+                          let t0 = mma(x0, transpose(w0), zero_t)
+                          let x1 = load_view(pv_x, [z, k1], hints = vh)
+                          let w1 = load_view(pv_w, [bn_id, k1], hints = vh).to(BF16)
+                          let t1 = mma(x1, transpose(w1), t0)
+                          let ws_sc = reshape(gather(w_s, coord(idx_of(add_i(ws_row_base, kb_t)), [1], 0, 1)), [])
+                          acc = fma(t1, broadcast(ws_sc, [16, 32]), acc)
+                        }
+                        let y_bf = acc.to(BF16).to(F32)
+                        let r16_4 = mul_i(arange(16), i_const(4))
+                        let vh_nt = q4cb_notma()
+                        gdc_launch_dependents()
+                        var b = 0
+                        while b < 4 {
+                          let inj_b = broadcast(reshape(gather(inj, add_i(r16_4, broadcast(i_const(b), [16]))), [16, 1]), [16, 32])
+                          let pv_rb = partition_view(tensor_view(res4, idx_const(b * Q4CB_H), [16, Q4CB_H], [Q4CB_HC_H, 1]), [16, 32], [0, 1], NoPadding)
+                          let r_old = load_view(pv_rb, [z, bn_id], hints = vh_nt, inbounds = [true, true])
+                            .to(F32)
+                          store_view(pv_rb, [z, bn_id], fma(inj_b, y_bf, r_old).to(BF16), hints = vh_nt, inbounds = [true, true])
+                          b = b + 1
+                        }
+                      })
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Return the ordered catalog of all 10 continuous-batching Tile IR OpSpecs.
+pub fn qwen4_batch_tile_ops_catalog() -> Result[List[OpSpec], String] = Ok([
+  record_q4cb_ple_apply_batch("op_q4cb_ple_apply_batch")?,
+  record_q4cb_gdn_decode_batch("op_q4cb_gdn_decode_batch")?,
+  record_q4cb_gemm_fp8_m16("op_q4cb_gemm_fp8_m16")?,
+  record_q4cb_wo_inj_fp8_m16("op_q4cb_wo_inj_fp8_m16")?,
+  record_q4cb_lmhead_fp8_m16("op_q4cb_lmhead_fp8_m16")?,
+  record_q4cb_lmhead_bf16_wgmma("op_q4cb_lmhead_bf16_wgmma")?,
+  record_q4cb_argmax_part("op_q4cb_argmax_part")?,
+  record_q4cb_moe_gu_bf16("op_q4cb_moe_gu_bf16")?,
+  record_q4cb_copy_slice_f32("op_q4cb_copy_slice_f32")?,
+  record_q4cb_copy_slice_bf16("op_q4cb_copy_slice_bf16")?,
+])
+
+# ---- Section 3: Hopper/Blackwell Multi-Slot QSA & Batched FP8 MoE GU PTX ----
+
+fn cb_ptx_hdr(target: String) -> String =
+  ".version 8.5\n.target ${target}\n.address_size 64\n\n"
+
+fn cb_ptx_warp_reduce_sum(v: String) -> String =
+  "  shfl.sync.bfly.b32 %fsh, ${v}, 16, 0x1f, 0xffffffff; add.f32 ${v}, ${v}, %fsh;\n" ++
+  "  shfl.sync.bfly.b32 %fsh, ${v}, 8, 0x1f, 0xffffffff; add.f32 ${v}, ${v}, %fsh;\n" ++
+  "  shfl.sync.bfly.b32 %fsh, ${v}, 4, 0x1f, 0xffffffff; add.f32 ${v}, ${v}, %fsh;\n" ++
+  "  shfl.sync.bfly.b32 %fsh, ${v}, 2, 0x1f, 0xffffffff; add.f32 ${v}, ${v}, %fsh;\n" ++
+  "  shfl.sync.bfly.b32 %fsh, ${v}, 1, 0x1f, 0xffffffff; add.f32 ${v}, ${v}, %fsh;\n"
+
+fn cb_ptx_8lane_reduce_sum(v: String) -> String =
+  "  shfl.sync.bfly.b32 %fsh, ${v}, 4, 0x1f, 0xffffffff; add.f32 ${v}, ${v}, %fsh;\n" ++
+  "  shfl.sync.bfly.b32 %fsh, ${v}, 2, 0x1f, 0xffffffff; add.f32 ${v}, ${v}, %fsh;\n" ++
+  "  shfl.sync.bfly.b32 %fsh, ${v}, 1, 0x1f, 0xffffffff; add.f32 ${v}, ${v}, %fsh;\n"
+
+fn cb_ptx_dot8_bf16_f32(
+  w0: String,
+  w1: String,
+  w2: String,
+  w3: String,
+  m0: String,
+  m1: String,
+  m2: String,
+  m3: String,
+  m4: String,
+  m5: String,
+  m6: String,
+  m7: String,
+  acc: String,
+) -> String =
+  "  shl.b32 %rt0, ${w0}, 16; and.b32 %rt1, ${w0}, 0xffff0000; mov.b32 %fw0, %rt0; mov.b32 %fw1, %rt1;\n" ++
+  "  fma.rn.f32 ${acc}, %fw0, ${m0}, ${acc}; fma.rn.f32 ${acc}, %fw1, ${m1}, ${acc};\n" ++
+  "  shl.b32 %rt0, ${w1}, 16; and.b32 %rt1, ${w1}, 0xffff0000; mov.b32 %fw0, %rt0; mov.b32 %fw1, %rt1;\n" ++
+  "  fma.rn.f32 ${acc}, %fw0, ${m2}, ${acc}; fma.rn.f32 ${acc}, %fw1, ${m3}, ${acc};\n" ++
+  "  shl.b32 %rt0, ${w2}, 16; and.b32 %rt1, ${w2}, 0xffff0000; mov.b32 %fw0, %rt0; mov.b32 %fw1, %rt1;\n" ++
+  "  fma.rn.f32 ${acc}, %fw0, ${m4}, ${acc}; fma.rn.f32 ${acc}, %fw1, ${m5}, ${acc};\n" ++
+  "  shl.b32 %rt0, ${w3}, 16; and.b32 %rt1, ${w3}, 0xffff0000; mov.b32 %fw0, %rt0; mov.b32 %fw1, %rt1;\n" ++
+  "  fma.rn.f32 ${acc}, %fw0, ${m6}, ${acc}; fma.rn.f32 ${acc}, %fw1, ${m7}, ${acc};\n"
+
+fn cb_qsa_rmsnorm_256(src_reg: String, nw_ptr: String, out_reg: String, lbl: String) -> String =
+  "  mul.f32 %fsq, ${src_reg}, ${src_reg};\n" ++
+  cb_ptx_warp_reduce_sum("%fsq") ++
+  "  setp.eq.u32 %pl0, %lane, 0; @!%pl0 bra ${lbl}_w;\n" ++
+  "  mul.wide.u32 %rd_st, %warp, 4; add.u64 %rd_st, %s_m, %rd_st; st.shared.f32 [%rd_st], %fsq;\n" ++
+  "${lbl}_w:\n" ++
+  "  bar.sync 0;\n" ++
+  "  setp.lt.u32 %p_l8, %lane, 8; mov.f32 %fsq, 0f00000000; @!%p_l8 bra ${lbl}_r;\n" ++
+  "  mul.wide.u32 %rd_st, %lane, 4; add.u64 %rd_st, %s_m, %rd_st; ld.shared.f32 %fsq, [%rd_st];\n" ++
+  "${lbl}_r:\n" ++
+  cb_ptx_8lane_reduce_sum("%fsq") ++
+  "  shfl.sync.idx.b32 %fsq, %fsq, 0, 0x1f, 0xffffffff;\n" ++
+  "  bar.sync 0;\n" ++
+  "  fma.rn.f32 %fsq, %fsq, 0f3B800000, %feps; rsqrt.approx.ftz.f32 %finv, %fsq;\n" ++
+  "  mul.wide.u32 %rd_tmp, %r_tid, 2; add.u64 %rd_tmp, ${nw_ptr}, %rd_tmp; ld.global.nc.b16 %hb0, [%rd_tmp];\n" ++
+  "  cvt.f32.bf16 %fw0, %hb0; add.f32 %fw0, %fw0, 0f3F800000;\n" ++
+  "  mul.f32 ${out_reg}, ${src_reg}, %finv; mul.f32 ${out_reg}, ${out_reg}, %fw0;\n"
+
+fn cb_qsa_online_softmax_step() -> String =
+  "  mov.f32 %fsc, 0f00000000;\n" ++
+  cb_ptx_dot8_bf16_f32("%rk0", "%rk1", "%rk2", "%rk3", "%fq0", "%fq1", "%fq2", "%fq3", "%fq4", "%fq5", "%fq6", "%fq7", "%fsc") ++
+  cb_ptx_warp_reduce_sum("%fsc") ++
+  "  max.f32 %fm_n, %fm, %fsc;\n" ++
+  "  sub.f32 %ft, %fm, %fm_n; mul.f32 %ft, %ft, 0f3FB8AA3B; ex2.approx.ftz.f32 %fa, %ft;\n" ++
+  "  sub.f32 %ft, %fsc, %fm_n; mul.f32 %ft, %ft, 0f3FB8AA3B; ex2.approx.ftz.f32 %fp, %ft;\n" ++
+  "  fma.rn.f32 %fl, %fl, %fa, %fp; mov.f32 %fm, %fm_n;\n" ++
+  "  shl.b32 %rt0, %rv0, 16; and.b32 %rt1, %rv0, 0xffff0000; mov.b32 %fw0, %rt0; mov.b32 %fw1, %rt1;\n" ++
+  "  mul.f32 %fa0, %fa0, %fa; fma.rn.f32 %fa0, %fp, %fw0, %fa0;\n" ++
+  "  mul.f32 %fa1, %fa1, %fa; fma.rn.f32 %fa1, %fp, %fw1, %fa1;\n" ++
+  "  shl.b32 %rt0, %rv1, 16; and.b32 %rt1, %rv1, 0xffff0000; mov.b32 %fw0, %rt0; mov.b32 %fw1, %rt1;\n" ++
+  "  mul.f32 %fa2, %fa2, %fa; fma.rn.f32 %fa2, %fp, %fw0, %fa2;\n" ++
+  "  mul.f32 %fa3, %fa3, %fa; fma.rn.f32 %fa3, %fp, %fw1, %fa3;\n" ++
+  "  shl.b32 %rt0, %rv2, 16; and.b32 %rt1, %rv2, 0xffff0000; mov.b32 %fw0, %rt0; mov.b32 %fw1, %rt1;\n" ++
+  "  mul.f32 %fa4, %fa4, %fa; fma.rn.f32 %fa4, %fp, %fw0, %fa4;\n" ++
+  "  mul.f32 %fa5, %fa5, %fa; fma.rn.f32 %fa5, %fp, %fw1, %fa5;\n" ++
+  "  shl.b32 %rt0, %rv3, 16; and.b32 %rt1, %rv3, 0xffff0000; mov.b32 %fw0, %rt0; mov.b32 %fw1, %rt1;\n" ++
+  "  mul.f32 %fa6, %fa6, %fa; fma.rn.f32 %fa6, %fp, %fw0, %fa6;\n" ++
+  "  mul.f32 %fa7, %fa7, %fa; fma.rn.f32 %fa7, %fp, %fw1, %fa7;\n"
+
+## Generate Hopper/Blackwell PTX source for multi-slot 8-warp KV-parallel fused
+## QSA QK-Norm + Partial RoPE-64 + KV Cache Write + Causal GQA Decode + sigmoid
+## output gate (`grid = (16, B)`, `block = 256`, `10.1 KB` SMEM). Each lane reads
+## its independent `slot = p_sids[tok]` and `pos = p_pos[tok]`; padded lanes
+## (`slot < 0`) exit immediately. Bit-exact with `ptx_qwen4_qsa_fused_decode`.
+pub fn gen_ptx_q4cb_qsa_fused_decode(arch: String) -> Result[String, String] = {
+  let target = accel_arch(arch)?
+  var merge_m = "  ld.shared.f32 %fm0, [%s_m + 0]; mov.f32 %fm_n, %fm0;\n"
+  var k = 1
+  while k < 8 {
+    merge_m = merge_m ++ "  ld.shared.f32 %fm${k}, [%s_m + ${k * 4}]; max.f32 %fm_n, %fm_n, %fm${k};\n"
+    k = k + 1
+  }
+  var merge_a = "  mov.f32 %fl, 0f00000000; mov.f32 %fx0, 0f00000000;\n"
+  k = 0
+  while k < 8 {
+    merge_a = merge_a ++
+      "  sub.f32 %ft, %fm${k}, %fm_n; mul.f32 %ft, %ft, 0f3FB8AA3B; ex2.approx.ftz.f32 %fa, %ft;\n" ++
+      "  ld.shared.f32 %fp, [%s_l + ${k * 4}]; fma.rn.f32 %fl, %fp, %fa, %fl;\n" ++
+      "  ld.shared.f32 %fw0, [%rd_sa + ${k * 1024}]; fma.rn.f32 %fx0, %fw0, %fa, %fx0;\n"
+    k = k + 1
+  }
+  let src =
+    cb_ptx_hdr(target) ++
+    ".visible .entry ptx_q4cb_qsa_fused_decode(\n" ++
+    "  .param .u64 p_qkv, .param .u64 p_qn, .param .u64 p_kn,\n" ++
+    "  .param .u64 p_cos, .param .u64 p_sin, .param .u64 p_pos, .param .u64 p_sids,\n" ++
+    "  .param .u64 p_kc, .param .u64 p_vc, .param .u64 p_out,\n" ++
+    "  .param .u32 p_clen, .param .f32 p_eps\n" ++
+    ")\n.reqntid 256, 1, 1\n{\n" ++
+    "  .shared .align 16 .f32 smem_q[256];\n" ++
+    "  .shared .align 16 .b8 smem_k[512];\n" ++
+    "  .shared .align 16 .b8 smem_v[512];\n" ++
+    "  .shared .align 16 .f32 smem_m[8];\n" ++
+    "  .shared .align 16 .f32 smem_l[8];\n" ++
+    "  .shared .align 16 .f32 smem_acc[2048];\n" ++
+    "  .reg .u64 %rd_qkv, %rd_qn, %rd_kn, %rd_cos, %rd_sin, %rd_pos, %rd_sids, %rd_kc, %rd_vc, %rd_out;\n" ++
+    "  .reg .u64 %rd_tmp, %rd_st, %rd_kp, %rd_vp, %rd_sa, %s_q, %s_k, %s_v, %s_m, %s_l, %s_acc;\n" ++
+    "  .reg .s32 %rs_slot;\n" ++
+    "  .reg .u32 %r_tid, %qh, %tok, %warp, %lane, %kvh, %qrem, %r_slot, %r_pos, %r_clen, %r_kv0, %r_qkv_b, %r_t, %rt0, %rt1, %rt2, %rt3;\n" ++
+    "  .reg .u32 %rk0, %rk1, %rk2, %rk3, %rv0, %rv1, %rv2, %rv3;\n" ++
+    "  .reg .b16 %hb0, %hb1;\n" ++
+    "  .reg .f32 %feps, %fx0, %fx1, %fw0, %fw1, %fsq, %finv, %fsh, %fc, %fs, %fa0, %fa1, %fa2, %fa3, %fa4, %fa5, %fa6, %fa7;\n" ++
+    "  .reg .f32 %fq0, %fq1, %fq2, %fq3, %fq4, %fq5, %fq6, %fq7;\n" ++
+    "  .reg .f32 %fm, %fl, %fsc, %fm_n, %ft, %fa, %fp, %fm0, %fm1, %fm2, %fm3, %fm4, %fm5, %fm6, %fm7;\n" ++
+    "  .reg .pred %p_skip, %pl0, %p_l8, %p_r32, %p_wr, %p_lp, %p_w0;\n" ++
+    "  ld.param.u64 %rd_qkv, [p_qkv]; ld.param.u64 %rd_qn, [p_qn]; ld.param.u64 %rd_kn, [p_kn];\n" ++
+    "  ld.param.u64 %rd_cos, [p_cos]; ld.param.u64 %rd_sin, [p_sin]; ld.param.u64 %rd_pos, [p_pos]; ld.param.u64 %rd_sids, [p_sids];\n" ++
+    "  ld.param.u64 %rd_kc, [p_kc]; ld.param.u64 %rd_vc, [p_vc]; ld.param.u64 %rd_out, [p_out];\n" ++
+    "  ld.param.u32 %r_clen, [p_clen]; ld.param.f32 %feps, [p_eps];\n" ++
+    "  mov.u32 %r_tid, %tid.x; mov.u32 %qh, %ctaid.x; mov.u32 %tok, %ctaid.y;\n" ++
+    "  mul.wide.u32 %rd_tmp, %tok, 4; add.u64 %rd_tmp, %rd_sids, %rd_tmp;\n" ++
+    "  ld.global.s32 %rs_slot, [%rd_tmp]; setp.lt.s32 %p_skip, %rs_slot, 0;\n" ++
+    "  @%p_skip bra L_cbq_exit;\n" ++
+    "  mov.u32 %r_slot, %rs_slot;\n" ++
+    "  mul.wide.u32 %rd_tmp, %tok, 4; add.u64 %rd_tmp, %rd_pos, %rd_tmp; ld.global.u32 %r_pos, [%rd_tmp];\n" ++
+    "  shr.u32 %warp, %r_tid, 5; and.b32 %lane, %r_tid, 31;\n" ++
+    "  shr.u32 %kvh, %qh, 3; and.b32 %qrem, %qh, 7;\n" ++
+    "  mov.u64 %s_q, smem_q; mov.u64 %s_k, smem_k; mov.u64 %s_v, smem_v;\n" ++
+    "  mov.u64 %s_m, smem_m; mov.u64 %s_l, smem_l; mov.u64 %s_acc, smem_acc;\n" ++
+    "  shl.b32 %rt0, %r_slot, 1; add.u32 %rt0, %rt0, %kvh; mul.lo.u32 %r_kv0, %rt0, %r_clen;\n" ++
+    "  mul.lo.u32 %r_qkv_b, %tok, 18432;\n" ++
+    "  // 1. Q RMSNorm -> smem_q[256]\n" ++
+    "  shl.b32 %rt0, %qh, 10; add.u32 %rt0, %r_qkv_b, %rt0; shl.b32 %rt1, %r_tid, 1; add.u32 %rt0, %rt0, %rt1;\n" ++
+    "  mul.wide.u32 %rd_tmp, %rt0, 1; add.u64 %rd_tmp, %rd_qkv, %rd_tmp;\n" ++
+    "  ld.global.b16 %hb0, [%rd_tmp]; cvt.f32.bf16 %fx0, %hb0;\n" ++
+    cb_qsa_rmsnorm_256("%fx0", "%rd_qn", "%fx0", "L_cbq_qn") ++
+    "  cvt.rn.bf16.f32 %hb0, %fx0; cvt.f32.bf16 %fx0, %hb0;\n" ++
+    "  mul.wide.u32 %rd_st, %r_tid, 4; add.u64 %rd_st, %s_q, %rd_st; st.shared.f32 [%rd_st], %fx0;\n" ++
+    "  // 2. K RMSNorm -> smem_k[0..511], V -> smem_v[0..511]\n" ++
+    "  shl.b32 %rt0, %kvh, 9; add.u32 %rt0, %rt0, 16384; add.u32 %rt0, %r_qkv_b, %rt0;\n" ++
+    "  shl.b32 %rt1, %r_tid, 1; add.u32 %rt0, %rt0, %rt1;\n" ++
+    "  mul.wide.u32 %rd_tmp, %rt0, 1; add.u64 %rd_tmp, %rd_qkv, %rd_tmp;\n" ++
+    "  ld.global.b16 %hb0, [%rd_tmp]; cvt.f32.bf16 %fx0, %hb0;\n" ++
+    cb_qsa_rmsnorm_256("%fx0", "%rd_kn", "%fx0", "L_cbq_kn") ++
+    "  cvt.rn.bf16.f32 %hb0, %fx0;\n" ++
+    "  mul.wide.u32 %rd_st, %r_tid, 2; add.u64 %rd_st, %s_k, %rd_st; st.shared.b16 [%rd_st], %hb0;\n" ++
+    "  shl.b32 %rt0, %kvh, 9; add.u32 %rt0, %rt0, 17408; add.u32 %rt0, %r_qkv_b, %rt0;\n" ++
+    "  shl.b32 %rt1, %r_tid, 1; add.u32 %rt0, %rt0, %rt1;\n" ++
+    "  mul.wide.u32 %rd_tmp, %rt0, 1; add.u64 %rd_tmp, %rd_qkv, %rd_tmp;\n" ++
+    "  ld.global.b16 %hb0, [%rd_tmp];\n" ++
+    "  mul.wide.u32 %rd_st, %r_tid, 2; add.u64 %rd_st, %s_v, %rd_st; st.shared.b16 [%rd_st], %hb0;\n" ++
+    "  bar.sync 0;\n" ++
+    "  // 3. Partial RoPE-64 at r_pos\n" ++
+    "  setp.lt.u32 %p_r32, %r_tid, 32; @!%p_r32 bra L_cbq_kvw;\n" ++
+    "  shl.b32 %rt0, %r_pos, 5; add.u32 %rt0, %rt0, %r_tid; mul.wide.u32 %rd_tmp, %rt0, 4;\n" ++
+    "  add.u64 %rd_kp, %rd_cos, %rd_tmp; ld.global.nc.f32 %fc, [%rd_kp];\n" ++
+    "  add.u64 %rd_vp, %rd_sin, %rd_tmp; ld.global.nc.f32 %fs, [%rd_vp];\n" ++
+    "  mul.wide.u32 %rd_st, %r_tid, 4; add.u64 %rd_st, %s_q, %rd_st;\n" ++
+    "  ld.shared.f32 %fx0, [%rd_st + 0]; ld.shared.f32 %fx1, [%rd_st + 128];\n" ++
+    "  mul.f32 %fw0, %fx0, %fc; mul.f32 %fw1, %fx1, %fs; sub.f32 %fw0, %fw0, %fw1;\n" ++
+    "  cvt.rn.bf16.f32 %hb0, %fw0; cvt.f32.bf16 %fw0, %hb0; st.shared.f32 [%rd_st + 0], %fw0;\n" ++
+    "  mul.f32 %fw0, %fx1, %fc; fma.rn.f32 %fw0, %fx0, %fs, %fw0;\n" ++
+    "  cvt.rn.bf16.f32 %hb0, %fw0; cvt.f32.bf16 %fw0, %hb0; st.shared.f32 [%rd_st + 128], %fw0;\n" ++
+    "  mul.wide.u32 %rd_st, %r_tid, 2; add.u64 %rd_st, %s_k, %rd_st;\n" ++
+    "  ld.shared.b16 %hb0, [%rd_st + 0]; cvt.f32.bf16 %fx0, %hb0;\n" ++
+    "  ld.shared.b16 %hb1, [%rd_st + 64]; cvt.f32.bf16 %fx1, %hb1;\n" ++
+    "  mul.f32 %fw0, %fx0, %fc; mul.f32 %fw1, %fx1, %fs; sub.f32 %fw0, %fw0, %fw1;\n" ++
+    "  cvt.rn.bf16.f32 %hb0, %fw0; st.shared.b16 [%rd_st + 0], %hb0;\n" ++
+    "  mul.f32 %fw0, %fx1, %fc; fma.rn.f32 %fw0, %fx0, %fs, %fw0;\n" ++
+    "  cvt.rn.bf16.f32 %hb1, %fw0; st.shared.b16 [%rd_st + 64], %hb1;\n" ++
+    "L_cbq_kvw:\n" ++
+    "  bar.sync 0;\n" ++
+    "  setp.eq.u32 %p_wr, %qrem, 0; @!%p_wr bra L_cbq_attn;\n" ++
+    "  mul.wide.u32 %rd_tmp, %r_tid, 2;\n" ++
+    "  add.u64 %rd_st, %s_k, %rd_tmp; ld.shared.b16 %hb0, [%rd_st];\n" ++
+    "  add.u64 %rd_st, %s_v, %rd_tmp; ld.shared.b16 %hb1, [%rd_st];\n" ++
+    "  add.u32 %rt0, %r_kv0, %r_pos; mul.wide.u32 %rd_tmp, %rt0, 512;\n" ++
+    "  mul.wide.u32 %rd_st, %r_tid, 2; add.u64 %rd_tmp, %rd_tmp, %rd_st;\n" ++
+    "  add.u64 %rd_kp, %rd_kc, %rd_tmp; st.global.b16 [%rd_kp], %hb0;\n" ++
+    "  add.u64 %rd_vp, %rd_vc, %rd_tmp; st.global.b16 [%rd_vp], %hb1;\n" ++
+    "L_cbq_attn:\n" ++
+    "  mul.wide.u32 %rd_st, %lane, 32; add.u64 %rd_st, %s_q, %rd_st;\n" ++
+    "  ld.shared.v4.f32 {%fq0, %fq1, %fq2, %fq3}, [%rd_st + 0];\n" ++
+    "  ld.shared.v4.f32 {%fq4, %fq5, %fq6, %fq7}, [%rd_st + 16];\n" ++
+    "  mul.f32 %fq0, %fq0, 0f3D800000; mul.f32 %fq1, %fq1, 0f3D800000; mul.f32 %fq2, %fq2, 0f3D800000; mul.f32 %fq3, %fq3, 0f3D800000;\n" ++
+    "  mul.f32 %fq4, %fq4, 0f3D800000; mul.f32 %fq5, %fq5, 0f3D800000; mul.f32 %fq6, %fq6, 0f3D800000; mul.f32 %fq7, %fq7, 0f3D800000;\n" ++
+    "  mov.f32 %fm, 0fF149F2CA; mov.f32 %fl, 0f00000000;\n" ++
+    "  mov.f32 %fa0, 0f00000000; mov.f32 %fa1, 0f00000000; mov.f32 %fa2, 0f00000000; mov.f32 %fa3, 0f00000000;\n" ++
+    "  mov.f32 %fa4, 0f00000000; mov.f32 %fa5, 0f00000000; mov.f32 %fa6, 0f00000000; mov.f32 %fa7, 0f00000000;\n" ++
+    "  mov.u32 %r_t, %warp;\n" ++
+    "L_cbq_loop:\n" ++
+    "  setp.lt.u32 %p_lp, %r_t, %r_pos; @!%p_lp bra L_cbq_cur;\n" ++
+    "  add.u32 %rt0, %r_kv0, %r_t; mul.wide.u32 %rd_tmp, %rt0, 512;\n" ++
+    "  mul.wide.u32 %rd_st, %lane, 16; add.u64 %rd_tmp, %rd_tmp, %rd_st;\n" ++
+    "  add.u64 %rd_kp, %rd_kc, %rd_tmp; add.u64 %rd_vp, %rd_vc, %rd_tmp;\n" ++
+    "  ld.global.nc.v4.u32 {%rk0, %rk1, %rk2, %rk3}, [%rd_kp];\n" ++
+    "  ld.global.nc.v4.u32 {%rv0, %rv1, %rv2, %rv3}, [%rd_vp];\n" ++
+    cb_qsa_online_softmax_step() ++
+    "  add.u32 %r_t, %r_t, 8; bra L_cbq_loop;\n" ++
+    "L_cbq_cur:\n" ++
+    "  setp.eq.u32 %p_w0, %warp, 0; @!%p_w0 bra L_cbq_merge;\n" ++
+    "  mul.wide.u32 %rd_st, %lane, 16;\n" ++
+    "  add.u64 %rd_kp, %s_k, %rd_st; ld.shared.v4.u32 {%rk0, %rk1, %rk2, %rk3}, [%rd_kp];\n" ++
+    "  add.u64 %rd_vp, %s_v, %rd_st; ld.shared.v4.u32 {%rv0, %rv1, %rv2, %rv3}, [%rd_vp];\n" ++
+    cb_qsa_online_softmax_step() ++
+    "L_cbq_merge:\n" ++
+    "  setp.eq.u32 %pl0, %lane, 0; @!%pl0 bra L_cbq_sa;\n" ++
+    "  mul.wide.u32 %rd_st, %warp, 4;\n" ++
+    "  add.u64 %rd_kp, %s_m, %rd_st; st.shared.f32 [%rd_kp], %fm;\n" ++
+    "  add.u64 %rd_vp, %s_l, %rd_st; st.shared.f32 [%rd_vp], %fl;\n" ++
+    "L_cbq_sa:\n" ++
+    "  mul.wide.u32 %rd_tmp, %warp, 1024; mul.wide.u32 %rd_st, %lane, 32;\n" ++
+    "  add.u64 %rd_sa, %s_acc, %rd_tmp; add.u64 %rd_sa, %rd_sa, %rd_st;\n" ++
+    "  st.shared.v4.f32 [%rd_sa + 0], {%fa0, %fa1, %fa2, %fa3};\n" ++
+    "  st.shared.v4.f32 [%rd_sa + 16], {%fa4, %fa5, %fa6, %fa7};\n" ++
+    "  bar.sync 0;\n" ++
+    "  mul.wide.u32 %rd_st, %r_tid, 4; add.u64 %rd_sa, %s_acc, %rd_st;\n" ++
+    merge_m ++
+    merge_a ++
+    "  max.f32 %fl, %fl, 0f2B8CBCCC; rcp.approx.ftz.f32 %finv, %fl;\n" ++
+    "  mul.f32 %fx0, %fx0, %finv; cvt.rn.bf16.f32 %hb0, %fx0; cvt.f32.bf16 %fx0, %hb0;\n" ++
+    "  shl.b32 %rt0, %qh, 10; add.u32 %rt0, %r_qkv_b, %rt0; add.u32 %rt0, %rt0, 512;\n" ++
+    "  shl.b32 %rt1, %r_tid, 1; add.u32 %rt0, %rt0, %rt1;\n" ++
+    "  mul.wide.u32 %rd_tmp, %rt0, 1; add.u64 %rd_tmp, %rd_qkv, %rd_tmp;\n" ++
+    "  ld.global.b16 %hb1, [%rd_tmp]; cvt.f32.bf16 %fw0, %hb1;\n" ++
+    "  neg.f32 %ft, %fw0; mul.f32 %ft, %ft, 0f3FB8AA3B; ex2.approx.ftz.f32 %fa, %ft;\n" ++
+    "  add.f32 %fa, %fa, 0f3F800000; rcp.approx.ftz.f32 %fp, %fa;\n" ++
+    "  mul.f32 %fx0, %fx0, %fp; cvt.rn.bf16.f32 %hb0, %fx0;\n" ++
+    "  shl.b32 %rt0, %tok, 4; add.u32 %rt0, %rt0, %qh; mul.wide.u32 %rd_tmp, %rt0, 512;\n" ++
+    "  mul.wide.u32 %rd_st, %r_tid, 2; add.u64 %rd_tmp, %rd_tmp, %rd_st; add.u64 %rd_tmp, %rd_out, %rd_tmp;\n" ++
+    "  griddepcontrol.launch_dependents;\n" ++
+    "  st.global.b16 [%rd_tmp], %hb0;\n" ++
+    "L_cbq_exit:\n" ++
+    "  ret;\n}\n"
+  Ok(src)
+}
+
+fn cb_ptx_bf16x2_to_f16x2_inv32(src: String, dst: String) -> String =
+  "  shl.b32 %rt0, ${src}, 16; and.b32 %rt1, ${src}, 0xffff0000; mov.b32 %fx0, %rt0; mov.b32 %fx1, %rt1;\n" ++
+  "  mul.f32 %fx0, %fx0, 0f3D000000; mul.f32 %fx1, %fx1, 0f3D000000;\n" ++
+  "  cvt.rn.f16x2.f32 ${dst}, %fx1, %fx0;\n"
+
+fn cb_ptx_fp8x16_dot_f16x16(
+  w0: String,
+  w1: String,
+  w2: String,
+  w3: String,
+  x0: String,
+  x1: String,
+  x2: String,
+  x3: String,
+  x4: String,
+  x5: String,
+  x6: String,
+  x7: String,
+  out_f32: String,
+) -> String =
+  "  mov.b32 %hacc, 0;\n" ++
+  "  mov.b32 {%hb0, %hb1}, ${w0}; cvt.rn.f16x2.e4m3x2 %hw0, %hb0; fma.rn.f16x2 %hacc, %hw0, ${x0}, %hacc; cvt.rn.f16x2.e4m3x2 %hw1, %hb1; fma.rn.f16x2 %hacc, %hw1, ${x1}, %hacc;\n" ++
+  "  mov.b32 {%hb0, %hb1}, ${w1}; cvt.rn.f16x2.e4m3x2 %hw0, %hb0; fma.rn.f16x2 %hacc, %hw0, ${x2}, %hacc; cvt.rn.f16x2.e4m3x2 %hw1, %hb1; fma.rn.f16x2 %hacc, %hw1, ${x3}, %hacc;\n" ++
+  "  mov.b32 {%hb0, %hb1}, ${w2}; cvt.rn.f16x2.e4m3x2 %hw0, %hb0; fma.rn.f16x2 %hacc, %hw0, ${x4}, %hacc; cvt.rn.f16x2.e4m3x2 %hw1, %hb1; fma.rn.f16x2 %hacc, %hw1, ${x5}, %hacc;\n" ++
+  "  mov.b32 {%hb0, %hb1}, ${w3}; cvt.rn.f16x2.e4m3x2 %hw0, %hb0; fma.rn.f16x2 %hacc, %hw0, ${x6}, %hacc; cvt.rn.f16x2.e4m3x2 %hw1, %hb1; fma.rn.f16x2 %hacc, %hw1, ${x7}, %hacc;\n" ++
+  "  mov.b32 {%hb0, %hb1}, %hacc; cvt.f32.f16 %fx0, %hb0; cvt.f32.f16 %fx1, %hb1; add.f32 ${out_f32}, %fx0, %fx1;\n"
+
+fn cb_moe_gu_fp8_pair(c0: Int) -> String = {
+  let c1 = c0 + 1
+  let woff0 = c0 * 512
+  let woff1 = c1 * 512
+  let xoff0 = c0 * 1024
+  let xoff1 = c1 * 1024
+  let soff0 = c0 * 16
+  let soff1 = c1 * 16
+  "  ld.global.nc.v4.b32 {%wa0, %wa1, %wa2, %wa3}, [%rd_wg + ${woff0}];\n" ++
+    "  ld.global.nc.v4.b32 {%wb0, %wb1, %wb2, %wb3}, [%rd_wu + ${woff0}];\n" ++
+    "  ld.global.nc.v4.b32 {%wc0, %wc1, %wc2, %wc3}, [%rd_wg + ${woff1}];\n" ++
+    "  ld.global.nc.v4.b32 {%wd0, %wd1, %wd2, %wd3}, [%rd_wu + ${woff1}];\n" ++
+    "  ld.global.nc.f32 %fsg0, [%rd_sg + ${soff0}];\n" ++
+    "  ld.global.nc.f32 %fsu0, [%rd_su + ${soff0}];\n" ++
+    "  ld.global.nc.f32 %fsg1, [%rd_sg + ${soff1}];\n" ++
+    "  ld.global.nc.f32 %fsu1, [%rd_su + ${soff1}];\n" ++
+    "  ld.shared.v4.b32 {%hx0, %hx1, %hx2, %hx3}, [%rd_sx + ${xoff0 + 0}];\n" ++
+    "  ld.shared.v4.b32 {%hx4, %hx5, %hx6, %hx7}, [%rd_sx + ${xoff0 + 16}];\n" ++
+    cb_ptx_fp8x16_dot_f16x16("%wa0", "%wa1", "%wa2", "%wa3", "%hx0", "%hx1", "%hx2", "%hx3", "%hx4", "%hx5", "%hx6", "%hx7", "%fdot") ++
+    "  mul.f32 %fsg0, %fsg0, 0f42000000; fma.rn.f32 %fg, %fdot, %fsg0, %fg;\n" ++
+    cb_ptx_fp8x16_dot_f16x16("%wb0", "%wb1", "%wb2", "%wb3", "%hx0", "%hx1", "%hx2", "%hx3", "%hx4", "%hx5", "%hx6", "%hx7", "%fdot") ++
+    "  mul.f32 %fsu0, %fsu0, 0f42000000; fma.rn.f32 %fu, %fdot, %fsu0, %fu;\n" ++
+    "  ld.shared.v4.b32 {%hx0, %hx1, %hx2, %hx3}, [%rd_sx + ${xoff1 + 0}];\n" ++
+    "  ld.shared.v4.b32 {%hx4, %hx5, %hx6, %hx7}, [%rd_sx + ${xoff1 + 16}];\n" ++
+    cb_ptx_fp8x16_dot_f16x16("%wc0", "%wc1", "%wc2", "%wc3", "%hx0", "%hx1", "%hx2", "%hx3", "%hx4", "%hx5", "%hx6", "%hx7", "%fdot") ++
+    "  mul.f32 %fsg1, %fsg1, 0f42000000; fma.rn.f32 %fg, %fdot, %fsg1, %fg;\n" ++
+    cb_ptx_fp8x16_dot_f16x16("%wd0", "%wd1", "%wd2", "%wd3", "%hx0", "%hx1", "%hx2", "%hx3", "%hx4", "%hx5", "%hx6", "%hx7", "%fdot") ++
+    "  mul.f32 %fsu1, %fsu1, 0f42000000; fma.rn.f32 %fu, %fdot, %fsu1, %fu;\n"
+}
+
+## Generate Hopper/Blackwell `F2FP+HFMA2` PTX source for batched 9-slot FP8
+## W8A16 MoE Gate+Up+SwiGLU consuming precomputed `topk_ids[9 * B]` (`grid = (64, 9 * B)`,
+## `block = 256`). Padded lanes (`slot_ids[by / 9] < 0`) exit immediately to save
+## HBM bandwidth. Bit-exact with `ptx_qwen4_moe_topk_gu_fp8`.
+pub fn gen_ptx_q4cb_moe_gu_fp8(arch: String) -> Result[String, String] = {
+  let target = accel_arch(arch)?
+  let src =
+    cb_ptx_hdr(target) ++
+    ".visible .entry ptx_q4cb_moe_gu_fp8(\n" ++
+    "  .param .u64 p_x, .param .u64 p_wgu, .param .u64 p_ws,\n" ++
+    "  .param .u64 p_ids, .param .u64 p_sids, .param .u64 p_mid\n" ++
+    ")\n.reqntid 256, 1, 1\n{\n" ++
+    "  .shared .align 16 .b8 smem_x[4096];\n" ++
+    "  .shared .align 16 .b8 smem_out[16];\n" ++
+    "  .reg .u64 %rd_x, %rd_wgu, %rd_ws, %rd_ids, %rd_sids, %rd_mid;\n" ++
+    "  .reg .u64 %rd_wg, %rd_wu, %rd_sg, %rd_su, %rd_sx, %rd_tmp, %rd_st;\n" ++
+    "  .reg .u64 %s_x, %s_out;\n" ++
+    "  .reg .s32 %rs_slot;\n" ++
+    "  .reg .u32 %r_tid, %cta, %by, %tok, %warp, %lane, %r_i, %r_eid, %rt0, %rt1;\n" ++
+    "  .reg .b32 %wa0, %wa1, %wa2, %wa3, %wb0, %wb1, %wb2, %wb3, %wc0, %wc1, %wc2, %wc3, %wd0, %wd1, %wd2, %wd3;\n" ++
+    "  .reg .b32 %hx0, %hx1, %hx2, %hx3, %hx4, %hx5, %hx6, %hx7, %hw0, %hw1, %hacc;\n" ++
+    "  .reg .u32 %ra0, %ra1, %ra2, %ra3;\n" ++
+    "  .reg .b16 %hb0, %hb1;\n" ++
+    "  .reg .f32 %fg, %fu, %fdot, %fsg0, %fsu0, %fsg1, %fsu1, %fsh, %fx0, %fx1, %fneg, %farg, %fex, %fden, %fsig;\n" ++
+    "  .reg .pred %p_skip, %pl0, %p_t0;\n" ++
+    "  ld.param.u64 %rd_x, [p_x]; ld.param.u64 %rd_wgu, [p_wgu]; ld.param.u64 %rd_ws, [p_ws];\n" ++
+    "  ld.param.u64 %rd_ids, [p_ids]; ld.param.u64 %rd_sids, [p_sids]; ld.param.u64 %rd_mid, [p_mid];\n" ++
+    "  mov.u32 %r_tid, %tid.x; mov.u32 %cta, %ctaid.x; mov.u32 %by, %ctaid.y;\n" ++
+    "  div.u32 %tok, %by, 9;\n" ++
+    "  griddepcontrol.wait;\n" ++
+    "  mul.wide.u32 %rd_tmp, %tok, 4; add.u64 %rd_tmp, %rd_sids, %rd_tmp;\n" ++
+    "  ld.global.s32 %rs_slot, [%rd_tmp]; setp.lt.s32 %p_skip, %rs_slot, 0;\n" ++
+    "  @%p_skip bra L_cbgu_end;\n" ++
+    "  shr.u32 %warp, %r_tid, 5; and.b32 %lane, %r_tid, 31;\n" ++
+    "  mov.u64 %s_x, smem_x; mov.u64 %s_out, smem_out;\n" ++
+    "  mul.wide.u32 %rd_tmp, %by, 4; add.u64 %rd_tmp, %rd_ids, %rd_tmp;\n" ++
+    "  ld.global.nc.u32 %r_eid, [%rd_tmp];\n" ++
+    "  mul.wide.u32 %rd_tmp, %tok, 4096; add.u64 %rd_tmp, %rd_x, %rd_tmp;\n" ++
+    "  mul.wide.u32 %rd_st, %r_tid, 16; add.u64 %rd_tmp, %rd_tmp, %rd_st; add.u64 %rd_st, %s_x, %rd_st;\n" ++
+    "  ld.global.v4.u32 {%ra0, %ra1, %ra2, %ra3}, [%rd_tmp];\n" ++
+    cb_ptx_bf16x2_to_f16x2_inv32("%ra0", "%hx0") ++ cb_ptx_bf16x2_to_f16x2_inv32("%ra1", "%hx1") ++
+    cb_ptx_bf16x2_to_f16x2_inv32("%ra2", "%hx2") ++ cb_ptx_bf16x2_to_f16x2_inv32("%ra3", "%hx3") ++
+    "  st.shared.v4.b32 [%rd_st], {%hx0, %hx1, %hx2, %hx3};\n" ++
+    "  bar.sync 0;\n" ++
+    "  shl.b32 %r_i, %cta, 3; add.u32 %r_i, %r_i, %warp;\n" ++
+    "  mul.wide.u32 %rd_wg, %r_eid, 2097152; add.u64 %rd_wg, %rd_wgu, %rd_wg;\n" ++
+    "  mul.wide.u32 %rd_tmp, %r_i, 2048; add.u64 %rd_wg, %rd_wg, %rd_tmp;\n" ++
+    "  mul.wide.u32 %rd_tmp, %lane, 16; add.u64 %rd_wg, %rd_wg, %rd_tmp;\n" ++
+    "  add.u64 %rd_wu, %rd_wg, 1048576;\n" ++
+    "  mul.wide.u32 %rd_sg, %r_eid, 512; add.u64 %rd_sg, %rd_ws, %rd_sg;\n" ++
+    "  shr.u32 %rt0, %r_i, 7; mul.wide.u32 %rd_tmp, %rt0, 64; add.u64 %rd_sg, %rd_sg, %rd_tmp;\n" ++
+    "  shr.u32 %rt1, %lane, 3; mul.wide.u32 %rd_tmp, %rt1, 4; add.u64 %rd_sg, %rd_sg, %rd_tmp;\n" ++
+    "  add.u64 %rd_su, %rd_sg, 256;\n" ++
+    "  mul.wide.u32 %rd_sx, %lane, 32; add.u64 %rd_sx, %s_x, %rd_sx;\n" ++
+    "  mov.f32 %fg, 0f00000000; mov.f32 %fu, 0f00000000;\n" ++
+    cb_moe_gu_fp8_pair(0) ++ cb_moe_gu_fp8_pair(2) ++
+    cb_ptx_warp_reduce_sum("%fg") ++ cb_ptx_warp_reduce_sum("%fu") ++
+    "  setp.eq.u32 %pl0, %lane, 0; @!%pl0 bra L_cbgu_st;\n" ++
+    "  neg.f32 %fneg, %fg; mul.f32 %farg, %fneg, 0f3FB8AA3B; ex2.approx.ftz.f32 %fex, %farg;\n" ++
+    "  add.f32 %fden, %fex, 0f3F800000; rcp.approx.ftz.f32 %fsig, %fden;\n" ++
+    "  mul.f32 %fg, %fg, %fsig; mul.f32 %fg, %fg, %fu; cvt.rn.bf16.f32 %hb0, %fg;\n" ++
+    "  mul.wide.u32 %rd_st, %warp, 2; add.u64 %rd_st, %s_out, %rd_st; st.shared.b16 [%rd_st], %hb0;\n" ++
+    "L_cbgu_st:\n" ++
+    "  bar.sync 0;\n" ++
+    "  griddepcontrol.launch_dependents;\n" ++
+    "  setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_cbgu_end;\n" ++
+    "  ld.shared.v4.u32 {%ra0, %ra1, %ra2, %ra3}, [%s_out];\n" ++
+    "  mul.wide.u32 %rd_tmp, %by, 1024; add.u64 %rd_tmp, %rd_mid, %rd_tmp;\n" ++
+    "  mul.wide.u32 %rd_st, %cta, 16; add.u64 %rd_tmp, %rd_tmp, %rd_st;\n" ++
+    "  st.global.v4.u32 [%rd_tmp], {%ra0, %ra1, %ra2, %ra3};\n" ++
+    "L_cbgu_end:\n" ++
+    "  ret;\n}\n"
+  Ok(src)
+}
+
+fn cb_ptx_dot8_bf16_u32(
+  w0: String,
+  w1: String,
+  w2: String,
+  w3: String,
+  x0: String,
+  x1: String,
+  x2: String,
+  x3: String,
+  acc: String,
+) -> String =
+  "  shl.b32 %rt0, ${w0}, 16; and.b32 %rt1, ${w0}, 0xffff0000; mov.b32 %fw0, %rt0; mov.b32 %fw1, %rt1;\n" ++
+  "  shl.b32 %rt2, ${x0}, 16; and.b32 %rt3, ${x0}, 0xffff0000; mov.b32 %fx0, %rt2; mov.b32 %fx1, %rt3;\n" ++
+  "  fma.rn.f32 ${acc}, %fw0, %fx0, ${acc}; fma.rn.f32 ${acc}, %fw1, %fx1, ${acc};\n" ++
+  "  shl.b32 %rt0, ${w1}, 16; and.b32 %rt1, ${w1}, 0xffff0000; mov.b32 %fw0, %rt0; mov.b32 %fw1, %rt1;\n" ++
+  "  shl.b32 %rt2, ${x1}, 16; and.b32 %rt3, ${x1}, 0xffff0000; mov.b32 %fx0, %rt2; mov.b32 %fx1, %rt3;\n" ++
+  "  fma.rn.f32 ${acc}, %fw0, %fx0, ${acc}; fma.rn.f32 ${acc}, %fw1, %fx1, ${acc};\n" ++
+  "  shl.b32 %rt0, ${w2}, 16; and.b32 %rt1, ${w2}, 0xffff0000; mov.b32 %fw0, %rt0; mov.b32 %fw1, %rt1;\n" ++
+  "  shl.b32 %rt2, ${x2}, 16; and.b32 %rt3, ${x2}, 0xffff0000; mov.b32 %fx0, %rt2; mov.b32 %fx1, %rt3;\n" ++
+  "  fma.rn.f32 ${acc}, %fw0, %fx0, ${acc}; fma.rn.f32 ${acc}, %fw1, %fx1, ${acc};\n" ++
+  "  shl.b32 %rt0, ${w3}, 16; and.b32 %rt1, ${w3}, 0xffff0000; mov.b32 %fw0, %rt0; mov.b32 %fw1, %rt1;\n" ++
+  "  shl.b32 %rt2, ${x3}, 16; and.b32 %rt3, ${x3}, 0xffff0000; mov.b32 %fx0, %rt2; mov.b32 %fx1, %rt3;\n" ++
+  "  fma.rn.f32 ${acc}, %fw0, %fx0, ${acc}; fma.rn.f32 ${acc}, %fw1, %fx1, ${acc};\n"
+
+## Generate Hopper/Blackwell PTX for batched 4-stream HC RMSNorm (`grid = (4, B)`,
+## `block = 256`, 1 vectorized `v4.u32` load/store per thread, `32 B` SMEM,
+## bit-exact with `ptx_qwen4_hc_norm_down_b1`, `LOCAL == 0`).
+pub fn gen_ptx_q4cb_hc_norm(arch: String) -> Result[String, String] = {
+  let target = accel_arch(arch)?
+  let src =
+    cb_ptx_hdr(target) ++
+    ".visible .entry ptx_q4cb_hc_norm(\n" ++
+    "  .param .u64 p_res4, .param .u64 p_wn, .param .u64 p_xn, .param .f32 p_eps\n" ++
+    ")\n.reqntid 256, 1, 1\n{\n" ++
+    "  .shared .align 16 .f32 smem_red[8];\n" ++
+    "  .reg .u64 %rd_res4, %rd_wn, %rd_xn, %rd_r, %rd_w, %rd_x, %rd_st, %s_red;\n" ++
+    "  .reg .u32 %r_tid, %br, %tok, %warp, %lane, %rt0, %rt1, %rt2, %rt3;\n" ++
+    "  .reg .u32 %ra0, %ra1, %ra2, %ra3, %nw0, %nw1, %nw2, %nw3;\n" ++
+    "  .reg .b16 %hb0, %hb1;\n" ++
+    "  .reg .f32 %feps, %fsq, %finv, %fsh, %fx0, %fx1, %fw0, %fw1;\n" ++
+    "  .reg .pred %pl0, %p_w0, %p_l8;\n" ++
+    "  ld.param.u64 %rd_res4, [p_res4]; ld.param.u64 %rd_wn, [p_wn]; ld.param.u64 %rd_xn, [p_xn]; ld.param.f32 %feps, [p_eps];\n" ++
+    "  mov.u32 %r_tid, %tid.x; mov.u32 %br, %ctaid.x; mov.u32 %tok, %ctaid.y;\n" ++
+    "  shr.u32 %warp, %r_tid, 5; and.b32 %lane, %r_tid, 31; mov.u64 %s_red, smem_red;\n" ++
+    "  mul.wide.u32 %rd_w, %br, 4096; mul.wide.u32 %rd_st, %r_tid, 16; add.u64 %rd_w, %rd_w, %rd_st;\n" ++
+    "  mul.wide.u32 %rd_r, %tok, 16384; add.u64 %rd_r, %rd_r, %rd_w;\n" ++
+    "  add.u64 %rd_x, %rd_xn, %rd_r; add.u64 %rd_r, %rd_res4, %rd_r; add.u64 %rd_w, %rd_wn, %rd_w;\n" ++
+    "  griddepcontrol.wait;\n" ++
+    "  ld.global.v4.u32 {%ra0, %ra1, %ra2, %ra3}, [%rd_r];\n" ++
+    "  ld.global.nc.v4.u32 {%nw0, %nw1, %nw2, %nw3}, [%rd_w];\n" ++
+    "  mov.f32 %fsq, 0f00000000;\n" ++
+    "  shl.b32 %rt0, %ra0, 16; and.b32 %rt1, %ra0, 0xffff0000; mov.b32 %fx0, %rt0; mov.b32 %fx1, %rt1; fma.rn.f32 %fsq, %fx0, %fx0, %fsq; fma.rn.f32 %fsq, %fx1, %fx1, %fsq;\n" ++
+    "  shl.b32 %rt0, %ra1, 16; and.b32 %rt1, %ra1, 0xffff0000; mov.b32 %fx0, %rt0; mov.b32 %fx1, %rt1; fma.rn.f32 %fsq, %fx0, %fx0, %fsq; fma.rn.f32 %fsq, %fx1, %fx1, %fsq;\n" ++
+    "  shl.b32 %rt0, %ra2, 16; and.b32 %rt1, %ra2, 0xffff0000; mov.b32 %fx0, %rt0; mov.b32 %fx1, %rt1; fma.rn.f32 %fsq, %fx0, %fx0, %fsq; fma.rn.f32 %fsq, %fx1, %fx1, %fsq;\n" ++
+    "  shl.b32 %rt0, %ra3, 16; and.b32 %rt1, %ra3, 0xffff0000; mov.b32 %fx0, %rt0; mov.b32 %fx1, %rt1; fma.rn.f32 %fsq, %fx0, %fx0, %fsq; fma.rn.f32 %fsq, %fx1, %fx1, %fsq;\n" ++
+    cb_ptx_warp_reduce_sum("%fsq") ++
+    "  setp.eq.u32 %pl0, %lane, 0; @!%pl0 bra L_cbhn_s0;\n" ++
+    "  mul.wide.u32 %rd_st, %warp, 4; add.u64 %rd_st, %s_red, %rd_st; st.shared.f32 [%rd_st], %fsq;\n" ++
+    "L_cbhn_s0:\n" ++
+    "  bar.sync 0;\n" ++
+    "  setp.eq.u32 %p_w0, %warp, 0; @!%p_w0 bra L_cbhn_s1;\n" ++
+    "  setp.lt.u32 %p_l8, %lane, 8; mov.f32 %fsq, 0f00000000; @!%p_l8 bra L_cbhn_r8;\n" ++
+    "  mul.wide.u32 %rd_st, %lane, 4; add.u64 %rd_st, %s_red, %rd_st; ld.shared.f32 %fsq, [%rd_st];\n" ++
+    "L_cbhn_r8:\n" ++
+    cb_ptx_8lane_reduce_sum("%fsq") ++
+    "  setp.eq.u32 %pl0, %lane, 0; @!%pl0 bra L_cbhn_s1;\n" ++
+    "  fma.rn.f32 %fsq, %fsq, 0f3A000000, %feps; sqrt.rn.f32 %fsq, %fsq; rcp.rn.f32 %finv, %fsq;\n" ++
+    "  st.shared.f32 [%s_red], %finv;\n" ++
+    "L_cbhn_s1:\n" ++
+    "  bar.sync 0;\n" ++
+    "  ld.shared.f32 %finv, [%s_red];\n" ++
+    "  shl.b32 %rt0, %ra0, 16; and.b32 %rt1, %ra0, 0xffff0000; mov.b32 %fx0, %rt0; mov.b32 %fx1, %rt1; shl.b32 %rt2, %nw0, 16; and.b32 %rt3, %nw0, 0xffff0000; mov.b32 %fw0, %rt2; mov.b32 %fw1, %rt3; add.f32 %fw0, %fw0, 0f3F800000; add.f32 %fw1, %fw1, 0f3F800000; mul.f32 %fx0, %fx0, %finv; mul.f32 %fx0, %fx0, %fw0; cvt.rn.bf16.f32 %hb0, %fx0; mul.f32 %fx1, %fx1, %finv; mul.f32 %fx1, %fx1, %fw1; cvt.rn.bf16.f32 %hb1, %fx1; mov.b32 %ra0, {%hb0, %hb1};\n" ++
+    "  shl.b32 %rt0, %ra1, 16; and.b32 %rt1, %ra1, 0xffff0000; mov.b32 %fx0, %rt0; mov.b32 %fx1, %rt1; shl.b32 %rt2, %nw1, 16; and.b32 %rt3, %nw1, 0xffff0000; mov.b32 %fw0, %rt2; mov.b32 %fw1, %rt3; add.f32 %fw0, %fw0, 0f3F800000; add.f32 %fw1, %fw1, 0f3F800000; mul.f32 %fx0, %fx0, %finv; mul.f32 %fx0, %fx0, %fw0; cvt.rn.bf16.f32 %hb0, %fx0; mul.f32 %fx1, %fx1, %finv; mul.f32 %fx1, %fx1, %fw1; cvt.rn.bf16.f32 %hb1, %fx1; mov.b32 %ra1, {%hb0, %hb1};\n" ++
+    "  shl.b32 %rt0, %ra2, 16; and.b32 %rt1, %ra2, 0xffff0000; mov.b32 %fx0, %rt0; mov.b32 %fx1, %rt1; shl.b32 %rt2, %nw2, 16; and.b32 %rt3, %nw2, 0xffff0000; mov.b32 %fw0, %rt2; mov.b32 %fw1, %rt3; add.f32 %fw0, %fw0, 0f3F800000; add.f32 %fw1, %fw1, 0f3F800000; mul.f32 %fx0, %fx0, %finv; mul.f32 %fx0, %fx0, %fw0; cvt.rn.bf16.f32 %hb0, %fx0; mul.f32 %fx1, %fx1, %finv; mul.f32 %fx1, %fx1, %fw1; cvt.rn.bf16.f32 %hb1, %fx1; mov.b32 %ra2, {%hb0, %hb1};\n" ++
+    "  shl.b32 %rt0, %ra3, 16; and.b32 %rt1, %ra3, 0xffff0000; mov.b32 %fx0, %rt0; mov.b32 %fx1, %rt1; shl.b32 %rt2, %nw3, 16; and.b32 %rt3, %nw3, 0xffff0000; mov.b32 %fw0, %rt2; mov.b32 %fw1, %rt3; add.f32 %fw0, %fw0, 0f3F800000; add.f32 %fw1, %fw1, 0f3F800000; mul.f32 %fx0, %fx0, %finv; mul.f32 %fx0, %fx0, %fw0; cvt.rn.bf16.f32 %hb0, %fx0; mul.f32 %fx1, %fx1, %finv; mul.f32 %fx1, %fx1, %fw1; cvt.rn.bf16.f32 %hb1, %fx1; mov.b32 %ra3, {%hb0, %hb1};\n" ++
+    "  griddepcontrol.launch_dependents;\n" ++
+    "  st.global.v4.u32 [%rd_x], {%ra0, %ra1, %ra2, %ra3};\n" ++
+    "  ret;\n}\n"
+  Ok(src)
+}
+
+## Generate Hopper/Blackwell PTX for batched Hyper-Connection down+inj projection
+## reading `w_di` (`[260/256, 8192]` BF16) ONCE across all `B <= 8` tokens with
+## ZERO in-loop barriers (`1` total `bar.sync 0`, 8-warp parallel token reduction,
+## `grid = 260/256`, `block = 256`, `256 B` SMEM, `LOCAL == 0`).
+pub fn gen_ptx_q4cb_hc_down(arch: String) -> Result[String, String] = {
+  let target = accel_arch(arch)?
+  var tok_body = ""
+  var t = 0
+  while t < 8 {
+    let xbase = t * 16384
+    tok_body = tok_body ++
+      "  setp.lt.u32 %pt, ${t}, %rb; @!%pt bra L_hcd_t${t};\n" ++
+      "  mov.f32 %facc, 0f00000000;\n" ++
+      "  ld.global.nc.v4.u32 {%rx0, %rx1, %rx2, %rx3}, [%rd_x + ${xbase + 0}];\n" ++
+      cb_ptx_dot8_bf16_u32("%wa0", "%wa1", "%wa2", "%wa3", "%rx0", "%rx1", "%rx2", "%rx3", "%facc") ++
+      "  ld.global.nc.v4.u32 {%rx0, %rx1, %rx2, %rx3}, [%rd_x + ${xbase + 4096}];\n" ++
+      cb_ptx_dot8_bf16_u32("%wb0", "%wb1", "%wb2", "%wb3", "%rx0", "%rx1", "%rx2", "%rx3", "%facc") ++
+      "  ld.global.nc.v4.u32 {%rx0, %rx1, %rx2, %rx3}, [%rd_x + ${xbase + 8192}];\n" ++
+      cb_ptx_dot8_bf16_u32("%wc0", "%wc1", "%wc2", "%wc3", "%rx0", "%rx1", "%rx2", "%rx3", "%facc") ++
+      "  ld.global.nc.v4.u32 {%rx0, %rx1, %rx2, %rx3}, [%rd_x + ${xbase + 12288}];\n" ++
+      cb_ptx_dot8_bf16_u32("%wd0", "%wd1", "%wd2", "%wd3", "%rx0", "%rx1", "%rx2", "%rx3", "%facc") ++
+      cb_ptx_warp_reduce_sum("%facc") ++
+      "  setp.eq.u32 %pl0, %lane, 0; @!%pl0 bra L_hcd_t${t};\n" ++
+      "  mul.wide.u32 %rd_st, %warp, 4; add.u64 %rd_st, %s_red, %rd_st; st.shared.f32 [%rd_st + ${t * 32}], %facc;\n" ++
+      "L_hcd_t${t}:\n"
+    t = t + 1
+  }
+  let src =
+    cb_ptx_hdr(target) ++
+    ".visible .entry ptx_q4cb_hc_down(\n" ++
+    "  .param .u64 p_xn, .param .u64 p_wdi, .param .u64 p_md, .param .u64 p_inj, .param .u32 p_b\n" ++
+    ")\n.reqntid 256, 1, 1\n{\n" ++
+    "  .shared .align 16 .f32 smem_red[64];\n" ++
+    "  .reg .u64 %rd_xn, %rd_wdi, %rd_md, %rd_inj, %rd_w, %rd_x, %rd_tmp, %rd_st, %s_red;\n" ++
+    "  .reg .u32 %r_tid, %cta, %warp, %lane, %rb, %rt0, %rt1, %rt2, %rt3;\n" ++
+    "  .reg .u32 %wa0, %wa1, %wa2, %wa3, %wb0, %wb1, %wb2, %wb3, %wc0, %wc1, %wc2, %wc3, %wd0, %wd1, %wd2, %wd3;\n" ++
+    "  .reg .u32 %rx0, %rx1, %rx2, %rx3;\n" ++
+    "  .reg .b16 %hb0;\n" ++
+    "  .reg .f32 %facc, %fsh, %fw0, %fw1, %fx0, %fx1, %fneg, %farg, %fex, %fden, %fsig;\n" ++
+    "  .reg .pred %pt, %pl0, %p_wb, %p_l8, %p_t0, %p_inj;\n" ++
+    "  ld.param.u64 %rd_xn, [p_xn]; ld.param.u64 %rd_wdi, [p_wdi];\n" ++
+    "  ld.param.u64 %rd_md, [p_md]; ld.param.u64 %rd_inj, [p_inj]; ld.param.u32 %rb, [p_b];\n" ++
+    "  mov.u32 %r_tid, %tid.x; mov.u32 %cta, %ctaid.x; shr.u32 %warp, %r_tid, 5; and.b32 %lane, %r_tid, 31;\n" ++
+    "  mov.u64 %s_red, smem_red;\n" ++
+    "  mul.wide.u32 %rd_w, %cta, 16384; add.u64 %rd_w, %rd_wdi, %rd_w;\n" ++
+    "  mul.wide.u32 %rd_tmp, %r_tid, 16; add.u64 %rd_w, %rd_w, %rd_tmp;\n" ++
+    "  ld.global.nc.v4.u32 {%wa0, %wa1, %wa2, %wa3}, [%rd_w + 0];\n" ++
+    "  ld.global.nc.v4.u32 {%wb0, %wb1, %wb2, %wb3}, [%rd_w + 4096];\n" ++
+    "  ld.global.nc.v4.u32 {%wc0, %wc1, %wc2, %wc3}, [%rd_w + 8192];\n" ++
+    "  ld.global.nc.v4.u32 {%wd0, %wd1, %wd2, %wd3}, [%rd_w + 12288];\n" ++
+    "  add.u64 %rd_x, %rd_xn, %rd_tmp;\n" ++
+    "  setp.ge.u32 %p_inj, %cta, 256;\n" ++
+    "  griddepcontrol.wait;\n" ++
+    tok_body ++
+    "  bar.sync 0;\n" ++
+    "  griddepcontrol.launch_dependents;\n" ++
+    "  setp.lt.u32 %p_wb, %warp, %rb; @!%p_wb bra L_hcd_exit;\n" ++
+    "  setp.lt.u32 %p_l8, %lane, 8; mov.f32 %facc, 0f00000000; @!%p_l8 bra L_hcd_r8;\n" ++
+    "  shl.b32 %rt0, %warp, 3; add.u32 %rt0, %rt0, %lane;\n" ++
+    "  mul.wide.u32 %rd_st, %rt0, 4; add.u64 %rd_st, %s_red, %rd_st; ld.shared.f32 %facc, [%rd_st];\n" ++
+    "L_hcd_r8:\n" ++
+    cb_ptx_8lane_reduce_sum("%facc") ++
+    "  setp.eq.u32 %p_t0, %lane, 0; @!%p_t0 bra L_hcd_exit;\n" ++
+    "  mul.f32 %facc, %facc, 0f3E800000;\n" ++
+    "  neg.f32 %fneg, %facc; mul.f32 %farg, %fneg, 0f3FB8AA3B; ex2.approx.ftz.f32 %fex, %farg;\n" ++
+    "  add.f32 %fden, %fex, 0f3F800000; rcp.approx.ftz.f32 %fsig, %fden;\n" ++
+    "  @%p_inj bra L_hcd_winj;\n" ++
+    "  mul.f32 %facc, %facc, %fsig; cvt.rn.bf16.f32 %hb0, %facc;\n" ++
+    "  shl.b32 %rt0, %warp, 8; add.u32 %rt0, %rt0, %cta; mul.wide.u32 %rd_tmp, %rt0, 2; add.u64 %rd_tmp, %rd_md, %rd_tmp;\n" ++
+    "  st.global.b16 [%rd_tmp], %hb0; bra L_hcd_exit;\n" ++
+    "L_hcd_winj:\n" ++
+    "  mul.f32 %fsig, %fsig, 0f40000000;\n" ++
+    "  sub.u32 %rt1, %cta, 256; shl.b32 %rt0, %warp, 2; add.u32 %rt0, %rt0, %rt1;\n" ++
+    "  mul.wide.u32 %rd_tmp, %rt0, 4; add.u64 %rd_tmp, %rd_inj, %rd_tmp; st.global.f32 [%rd_tmp], %fsig;\n" ++
+    "L_hcd_exit:\n" ++
+    "  ret;\n}\n"
+  Ok(src)
+}
+
+## Generate Hopper/Blackwell PTX for batched Hyper-Connection up-projection +
+## 4-branch weighted mix reading `w_up` (`[4, 2048, 256]` BF16) ONCE across all
+## `B <= 8` tokens with hoisted BF16->F32 weight unpack, 4 warps/CTA (`grid = 512`,
+## `block = 128` for peak SM occupancy), coalesced `v2.u32` stores, and native
+## hardware PDL (`8.1 KB` SMEM, `LOCAL == 0`).
+pub fn gen_ptx_q4cb_hc_up_mix(arch: String) -> Result[String, String] = {
+  let target = accel_arch(arch)?
+  let src =
+    cb_ptx_hdr(target) ++
+    ".visible .entry ptx_q4cb_hc_up_mix(\n" ++
+    "  .param .u64 p_xn, .param .u64 p_md, .param .u64 p_wup, .param .u64 p_xout, .param .u32 p_b\n" ++
+    ")\n.reqntid 128, 1, 1\n{\n" ++
+    "  .shared .align 16 .f32 smem_md[2048];\n" ++
+    "  .shared .align 16 .b8 smem_out[64];\n" ++
+    "  .reg .u64 %rd_xn, %rd_md, %rd_wup, %rd_xout, %rd_row, %rd_tmp, %rd_st, %rd_sbase, %rd_xrow, %s_md, %s_out;\n" ++
+    "  .reg .u32 %r_tid, %cta, %warp, %lane, %r_d, %rb, %rtok, %rt0, %rt1, %rt2;\n" ++
+    "  .reg .u32 %wa0, %wa1, %wa2, %wa3, %wb0, %wb1, %wb2, %wb3, %wc0, %wc1, %wc2, %wc3, %wd0, %wd1, %wd2, %wd3;\n" ++
+    "  .reg .f32 %fa0, %fa1, %fa2, %fa3, %fa4, %fa5, %fa6, %fa7;\n" ++
+    "  .reg .f32 %fb0, %fb1, %fb2, %fb3, %fb4, %fb5, %fb6, %fb7;\n" ++
+    "  .reg .f32 %fc0, %fc1, %fc2, %fc3, %fc4, %fc5, %fc6, %fc7;\n" ++
+    "  .reg .f32 %fd0, %fd1, %fd2, %fd3, %fd4, %fd5, %fd6, %fd7;\n" ++
+    "  .reg .b16 %hb0;\n" ++
+    "  .reg .u16 %hu0;\n" ++
+    "  .reg .f32 %facc0, %facc1, %facc2, %facc3, %fsum, %fsh, %fw0, %fx0, %fneg, %farg, %fex, %fden, %fsig;\n" ++
+    "  .reg .f32 %fm0, %fm1, %fm2, %fm3, %fm4, %fm5, %fm6, %fm7;\n" ++
+    "  .reg .pred %p_lp, %pl0, %p_tb;\n" ++
+    "  ld.param.u64 %rd_xn, [p_xn]; ld.param.u64 %rd_md, [p_md];\n" ++
+    "  ld.param.u64 %rd_wup, [p_wup]; ld.param.u64 %rd_xout, [p_xout]; ld.param.u32 %rb, [p_b];\n" ++
+    "  mov.u32 %r_tid, %tid.x; mov.u32 %cta, %ctaid.x; shr.u32 %warp, %r_tid, 5; and.b32 %lane, %r_tid, 31;\n" ++
+    "  mov.u64 %s_md, smem_md; mov.u64 %s_out, smem_out;\n" ++
+    "  shl.b32 %r_d, %cta, 2; add.u32 %r_d, %r_d, %warp;\n" ++
+    "  mul.wide.u32 %rd_row, %r_d, 512; add.u64 %rd_row, %rd_wup, %rd_row;\n" ++
+    "  mul.wide.u32 %rd_tmp, %lane, 16; add.u64 %rd_row, %rd_row, %rd_tmp;\n" ++
+    "  ld.global.nc.v4.u32 {%wa0, %wa1, %wa2, %wa3}, [%rd_row + 0];\n" ++
+    "  ld.global.nc.v4.u32 {%wb0, %wb1, %wb2, %wb3}, [%rd_row + 1048576];\n" ++
+    "  ld.global.nc.v4.u32 {%wc0, %wc1, %wc2, %wc3}, [%rd_row + 2097152];\n" ++
+    "  ld.global.nc.v4.u32 {%wd0, %wd1, %wd2, %wd3}, [%rd_row + 3145728];\n" ++
+    "  mov.u32 %rtok, 0;\n" ++
+    "  mul.wide.u32 %rd_tmp, %r_tid, 2; add.u64 %rd_tmp, %rd_md, %rd_tmp;\n" ++
+    "  mul.wide.u32 %rd_st, %r_tid, 4; add.u64 %rd_st, %s_md, %rd_st;\n" ++
+    "  griddepcontrol.wait;\n" ++
+    "L_hcu_ld:\n" ++
+    "  setp.lt.u32 %p_lp, %rtok, %rb; @!%p_lp bra L_hcu_sync;\n" ++
+    "  ld.global.u16 %hu0, [%rd_tmp + 0]; cvt.u32.u16 %rt0, %hu0; shl.b32 %rt0, %rt0, 16; mov.b32 %fx0, %rt0; st.shared.f32 [%rd_st + 0], %fx0;\n" ++
+    "  ld.global.u16 %hu0, [%rd_tmp + 256]; cvt.u32.u16 %rt0, %hu0; shl.b32 %rt0, %rt0, 16; mov.b32 %fx0, %rt0; st.shared.f32 [%rd_st + 512], %fx0;\n" ++
+    "  add.u64 %rd_tmp, %rd_tmp, 512; add.u64 %rd_st, %rd_st, 1024; add.u32 %rtok, %rtok, 1; bra L_hcu_ld;\n" ++
+    "L_hcu_sync:\n" ++
+    "  shl.b32 %rt0, %wa0, 16; and.b32 %rt1, %wa0, 0xffff0000; mov.b32 %fa0, %rt0; mov.b32 %fa1, %rt1;\n" ++
+    "  shl.b32 %rt0, %wa1, 16; and.b32 %rt1, %wa1, 0xffff0000; mov.b32 %fa2, %rt0; mov.b32 %fa3, %rt1;\n" ++
+    "  shl.b32 %rt0, %wa2, 16; and.b32 %rt1, %wa2, 0xffff0000; mov.b32 %fa4, %rt0; mov.b32 %fa5, %rt1;\n" ++
+    "  shl.b32 %rt0, %wa3, 16; and.b32 %rt1, %wa3, 0xffff0000; mov.b32 %fa6, %rt0; mov.b32 %fa7, %rt1;\n" ++
+    "  shl.b32 %rt0, %wb0, 16; and.b32 %rt1, %wb0, 0xffff0000; mov.b32 %fb0, %rt0; mov.b32 %fb1, %rt1;\n" ++
+    "  shl.b32 %rt0, %wb1, 16; and.b32 %rt1, %wb1, 0xffff0000; mov.b32 %fb2, %rt0; mov.b32 %fb3, %rt1;\n" ++
+    "  shl.b32 %rt0, %wb2, 16; and.b32 %rt1, %wb2, 0xffff0000; mov.b32 %fb4, %rt0; mov.b32 %fb5, %rt1;\n" ++
+    "  shl.b32 %rt0, %wb3, 16; and.b32 %rt1, %wb3, 0xffff0000; mov.b32 %fb6, %rt0; mov.b32 %fb7, %rt1;\n" ++
+    "  shl.b32 %rt0, %wc0, 16; and.b32 %rt1, %wc0, 0xffff0000; mov.b32 %fc0, %rt0; mov.b32 %fc1, %rt1;\n" ++
+    "  shl.b32 %rt0, %wc1, 16; and.b32 %rt1, %wc1, 0xffff0000; mov.b32 %fc2, %rt0; mov.b32 %fc3, %rt1;\n" ++
+    "  shl.b32 %rt0, %wc2, 16; and.b32 %rt1, %wc2, 0xffff0000; mov.b32 %fc4, %rt0; mov.b32 %fc5, %rt1;\n" ++
+    "  shl.b32 %rt0, %wc3, 16; and.b32 %rt1, %wc3, 0xffff0000; mov.b32 %fc6, %rt0; mov.b32 %fc7, %rt1;\n" ++
+    "  shl.b32 %rt0, %wd0, 16; and.b32 %rt1, %wd0, 0xffff0000; mov.b32 %fd0, %rt0; mov.b32 %fd1, %rt1;\n" ++
+    "  shl.b32 %rt0, %wd1, 16; and.b32 %rt1, %wd1, 0xffff0000; mov.b32 %fd2, %rt0; mov.b32 %fd3, %rt1;\n" ++
+    "  shl.b32 %rt0, %wd2, 16; and.b32 %rt1, %wd2, 0xffff0000; mov.b32 %fd4, %rt0; mov.b32 %fd5, %rt1;\n" ++
+    "  shl.b32 %rt0, %wd3, 16; and.b32 %rt1, %wd3, 0xffff0000; mov.b32 %fd6, %rt0; mov.b32 %fd7, %rt1;\n" ++
+    "  bar.sync 0;\n" ++
+    "  mul.wide.u32 %rd_sbase, %lane, 32; add.u64 %rd_sbase, %s_md, %rd_sbase;\n" ++
+    "  mul.wide.u32 %rd_xrow, %r_d, 2; add.u64 %rd_xrow, %rd_xn, %rd_xrow;\n" ++
+    "  mov.u32 %rtok, 0;\n" ++
+    "L_hcu_loop:\n" ++
+    "  setp.lt.u32 %p_lp, %rtok, %rb; @!%p_lp bra L_hcu_flush;\n" ++
+    "  ld.shared.v4.f32 {%fm0, %fm1, %fm2, %fm3}, [%rd_sbase + 0];\n" ++
+    "  ld.shared.v4.f32 {%fm4, %fm5, %fm6, %fm7}, [%rd_sbase + 16];\n" ++
+    "  mul.f32 %facc0, %fa0, %fm0; fma.rn.f32 %facc0, %fa1, %fm1, %facc0; fma.rn.f32 %facc0, %fa2, %fm2, %facc0; fma.rn.f32 %facc0, %fa3, %fm3, %facc0;\n" ++
+    "  fma.rn.f32 %facc0, %fa4, %fm4, %facc0; fma.rn.f32 %facc0, %fa5, %fm5, %facc0; fma.rn.f32 %facc0, %fa6, %fm6, %facc0; fma.rn.f32 %facc0, %fa7, %fm7, %facc0;\n" ++
+    "  mul.f32 %facc1, %fb0, %fm0; fma.rn.f32 %facc1, %fb1, %fm1, %facc1; fma.rn.f32 %facc1, %fb2, %fm2, %facc1; fma.rn.f32 %facc1, %fb3, %fm3, %facc1;\n" ++
+    "  fma.rn.f32 %facc1, %fb4, %fm4, %facc1; fma.rn.f32 %facc1, %fb5, %fm5, %facc1; fma.rn.f32 %facc1, %fb6, %fm6, %facc1; fma.rn.f32 %facc1, %fb7, %fm7, %facc1;\n" ++
+    "  mul.f32 %facc2, %fc0, %fm0; fma.rn.f32 %facc2, %fc1, %fm1, %facc2; fma.rn.f32 %facc2, %fc2, %fm2, %facc2; fma.rn.f32 %facc2, %fc3, %fm3, %facc2;\n" ++
+    "  fma.rn.f32 %facc2, %fc4, %fm4, %facc2; fma.rn.f32 %facc2, %fc5, %fm5, %facc2; fma.rn.f32 %facc2, %fc6, %fm6, %facc2; fma.rn.f32 %facc2, %fc7, %fm7, %facc2;\n" ++
+    "  mul.f32 %facc3, %fd0, %fm0; fma.rn.f32 %facc3, %fd1, %fm1, %facc3; fma.rn.f32 %facc3, %fd2, %fm2, %facc3; fma.rn.f32 %facc3, %fd3, %fm3, %facc3;\n" ++
+    "  fma.rn.f32 %facc3, %fd4, %fm4, %facc3; fma.rn.f32 %facc3, %fd5, %fm5, %facc3; fma.rn.f32 %facc3, %fd6, %fm6, %facc3; fma.rn.f32 %facc3, %fd7, %fm7, %facc3;\n" ++
+    cb_ptx_warp_reduce_sum("%facc0") ++ cb_ptx_warp_reduce_sum("%facc1") ++
+    cb_ptx_warp_reduce_sum("%facc2") ++ cb_ptx_warp_reduce_sum("%facc3") ++
+    "  setp.eq.u32 %pl0, %lane, 0; @!%pl0 bra L_hcu_next;\n" ++
+    "  mov.f32 %fsum, 0f00000000;\n" ++
+    "  neg.f32 %fneg, %facc0; mul.f32 %farg, %fneg, 0f3FB8AA3B; ex2.approx.ftz.f32 %fex, %farg; add.f32 %fden, %fex, 0f3F800000; rcp.approx.ftz.f32 %fsig, %fden; cvt.rn.bf16.f32 %hb0, %fsig; cvt.f32.bf16 %fsig, %hb0;\n" ++
+    "  ld.global.nc.u16 %hu0, [%rd_xrow + 0]; cvt.u32.u16 %rt1, %hu0; shl.b32 %rt1, %rt1, 16; mov.b32 %fx0, %rt1; fma.rn.f32 %fsum, %fsig, %fx0, %fsum;\n" ++
+    "  neg.f32 %fneg, %facc1; mul.f32 %farg, %fneg, 0f3FB8AA3B; ex2.approx.ftz.f32 %fex, %farg; add.f32 %fden, %fex, 0f3F800000; rcp.approx.ftz.f32 %fsig, %fden; cvt.rn.bf16.f32 %hb0, %fsig; cvt.f32.bf16 %fsig, %hb0;\n" ++
+    "  ld.global.nc.u16 %hu0, [%rd_xrow + 4096]; cvt.u32.u16 %rt1, %hu0; shl.b32 %rt1, %rt1, 16; mov.b32 %fx0, %rt1; fma.rn.f32 %fsum, %fsig, %fx0, %fsum;\n" ++
+    "  neg.f32 %fneg, %facc2; mul.f32 %farg, %fneg, 0f3FB8AA3B; ex2.approx.ftz.f32 %fex, %farg; add.f32 %fden, %fex, 0f3F800000; rcp.approx.ftz.f32 %fsig, %fden; cvt.rn.bf16.f32 %hb0, %fsig; cvt.f32.bf16 %fsig, %hb0;\n" ++
+    "  ld.global.nc.u16 %hu0, [%rd_xrow + 8192]; cvt.u32.u16 %rt1, %hu0; shl.b32 %rt1, %rt1, 16; mov.b32 %fx0, %rt1; fma.rn.f32 %fsum, %fsig, %fx0, %fsum;\n" ++
+    "  neg.f32 %fneg, %facc3; mul.f32 %farg, %fneg, 0f3FB8AA3B; ex2.approx.ftz.f32 %fex, %farg; add.f32 %fden, %fex, 0f3F800000; rcp.approx.ftz.f32 %fsig, %fden; cvt.rn.bf16.f32 %hb0, %fsig; cvt.f32.bf16 %fsig, %hb0;\n" ++
+    "  ld.global.nc.u16 %hu0, [%rd_xrow + 12288]; cvt.u32.u16 %rt1, %hu0; shl.b32 %rt1, %rt1, 16; mov.b32 %fx0, %rt1; fma.rn.f32 %fsum, %fsig, %fx0, %fsum;\n" ++
+    "  mul.f32 %fsum, %fsum, 0f3E800000; cvt.rn.bf16.f32 %hb0, %fsum;\n" ++
+    "  shl.b32 %rt0, %rtok, 3; shl.b32 %rt1, %warp, 1; add.u32 %rt0, %rt0, %rt1;\n" ++
+    "  mul.wide.u32 %rd_st, %rt0, 1; add.u64 %rd_st, %s_out, %rd_st; st.shared.b16 [%rd_st], %hb0;\n" ++
+    "L_hcu_next:\n" ++
+    "  add.u64 %rd_sbase, %rd_sbase, 1024; add.u64 %rd_xrow, %rd_xrow, 16384;\n" ++
+    "  add.u32 %rtok, %rtok, 1; bra L_hcu_loop;\n" ++
+    "L_hcu_flush:\n" ++
+    "  bar.sync 0;\n" ++
+    "  griddepcontrol.launch_dependents;\n" ++
+    "  setp.lt.u32 %p_tb, %r_tid, %rb; @!%p_tb bra L_hcu_end;\n" ++
+    "  mul.wide.u32 %rd_st, %r_tid, 8; add.u64 %rd_st, %s_out, %rd_st;\n" ++
+    "  ld.shared.v2.u32 {%wa0, %wa1}, [%rd_st];\n" ++
+    "  mul.wide.u32 %rd_tmp, %r_tid, 4096; add.u64 %rd_tmp, %rd_xout, %rd_tmp;\n" ++
+    "  mul.wide.u32 %rd_st, %cta, 8; add.u64 %rd_tmp, %rd_tmp, %rd_st;\n" ++
+    "  st.global.v2.u32 [%rd_tmp], {%wa0, %wa1};\n" ++
+    "L_hcu_end:\n" ++
+    "  ret;\n}\n"
+  Ok(src)
+}
+
+## Generate Hopper/Blackwell PTX for batched 257x2048 MoE Router GEMV reading
+## `w_router_sh` ONCE across all `B <= 8` tokens (`grid = 65`, `block = 128`,
+## `32 KB` SMEM, writes `stride = 320` for `ptx_q4pf_moe_topk8`, `LOCAL == 0`).
+pub fn gen_ptx_q4cb_router_gemv(arch: String) -> Result[String, String] = {
+  let target = accel_arch(arch)?
+  let chunks: List[(Int, String, String, String, String)] = [
+    (0, "%w00", "%w01", "%w02", "%w03"),
+    (512, "%w10", "%w11", "%w12", "%w13"),
+    (1024, "%w20", "%w21", "%w22", "%w23"),
+    (1536, "%w30", "%w31", "%w32", "%w33"),
+    (2048, "%w40", "%w41", "%w42", "%w43"),
+    (2560, "%w50", "%w51", "%w52", "%w53"),
+    (3072, "%w60", "%w61", "%w62", "%w63"),
+    (3584, "%w70", "%w71", "%w72", "%w73"),
+  ]
+  var dot_body = ""
+  for ch in chunks {
+    let (off, a, b, c, d) = ch
+    dot_body = dot_body ++
+      "  ld.shared.v4.u32 {%rx0, %rx1, %rx2, %rx3}, [%rd_sbase + ${off}];\n" ++
+      cb_ptx_dot8_bf16_u32(a, b, c, d, "%rx0", "%rx1", "%rx2", "%rx3", "%facc")
+  }
+  let src =
+    cb_ptx_hdr(target) ++
+    ".visible .entry ptx_q4cb_router_gemv(\n" ++
+    "  .param .u64 p_x, .param .u64 p_w, .param .u64 p_lg, .param .u32 p_b\n" ++
+    ")\n.reqntid 128, 1, 1\n{\n" ++
+    "  .shared .align 16 .b8 smem_x[32768];\n" ++
+    "  .reg .u64 %rd_x, %rd_w, %rd_lg, %rd_row, %rd_tmp, %rd_st, %rd_sbase, %s_x;\n" ++
+    "  .reg .u32 %r_tid, %cta, %warp, %lane, %r_row, %rb, %rtok, %rt0, %rt1, %rt2, %rt3;\n" ++
+    "  .reg .u32 %w00, %w01, %w02, %w03, %w10, %w11, %w12, %w13, %w20, %w21, %w22, %w23, %w30, %w31, %w32, %w33;\n" ++
+    "  .reg .u32 %w40, %w41, %w42, %w43, %w50, %w51, %w52, %w53, %w60, %w61, %w62, %w63, %w70, %w71, %w72, %w73;\n" ++
+    "  .reg .u32 %rx0, %rx1, %rx2, %rx3;\n" ++
+    "  .reg .f32 %facc, %fsh, %fw0, %fw1, %fx0, %fx1;\n" ++
+    "  .reg .pred %p_lp, %pl0, %p_in;\n" ++
+    "  ld.param.u64 %rd_x, [p_x]; ld.param.u64 %rd_w, [p_w]; ld.param.u64 %rd_lg, [p_lg]; ld.param.u32 %rb, [p_b];\n" ++
+    "  mov.u32 %r_tid, %tid.x; mov.u32 %cta, %ctaid.x; shr.u32 %warp, %r_tid, 5; and.b32 %lane, %r_tid, 31;\n" ++
+    "  mov.u64 %s_x, smem_x;\n" ++
+    "  mul.wide.u32 %rd_tmp, %r_tid, 32; add.u64 %rd_tmp, %rd_x, %rd_tmp;\n" ++
+    "  mul.wide.u32 %rd_st, %r_tid, 32; add.u64 %rd_st, %s_x, %rd_st;\n" ++
+    "  mov.u32 %rtok, 0;\n" ++
+    "  griddepcontrol.wait;\n" ++
+    "L_cbr_ld:\n" ++
+    "  setp.lt.u32 %p_lp, %rtok, %rb; @!%p_lp bra L_cbr_sync;\n" ++
+    "  ld.global.v4.u32 {%rx0, %rx1, %rx2, %rx3}, [%rd_tmp + 0]; st.shared.v4.u32 [%rd_st + 0], {%rx0, %rx1, %rx2, %rx3};\n" ++
+    "  ld.global.v4.u32 {%rx0, %rx1, %rx2, %rx3}, [%rd_tmp + 16]; st.shared.v4.u32 [%rd_st + 16], {%rx0, %rx1, %rx2, %rx3};\n" ++
+    "  add.u64 %rd_tmp, %rd_tmp, 4096; add.u64 %rd_st, %rd_st, 4096; add.u32 %rtok, %rtok, 1; bra L_cbr_ld;\n" ++
+    "L_cbr_sync:\n" ++
+    "  bar.sync 0;\n" ++
+    "  shl.b32 %r_row, %cta, 2; add.u32 %r_row, %r_row, %warp; setp.lt.u32 %p_in, %r_row, 257; @!%p_in bra L_cbr_end;\n" ++
+    "  mul.wide.u32 %rd_row, %r_row, 4096; add.u64 %rd_row, %rd_w, %rd_row;\n" ++
+    "  mul.wide.u32 %rd_tmp, %lane, 16; add.u64 %rd_row, %rd_row, %rd_tmp;\n" ++
+    "  ld.global.nc.v4.u32 {%w00, %w01, %w02, %w03}, [%rd_row + 0];\n" ++
+    "  ld.global.nc.v4.u32 {%w10, %w11, %w12, %w13}, [%rd_row + 512];\n" ++
+    "  ld.global.nc.v4.u32 {%w20, %w21, %w22, %w23}, [%rd_row + 1024];\n" ++
+    "  ld.global.nc.v4.u32 {%w30, %w31, %w32, %w33}, [%rd_row + 1536];\n" ++
+    "  ld.global.nc.v4.u32 {%w40, %w41, %w42, %w43}, [%rd_row + 2048];\n" ++
+    "  ld.global.nc.v4.u32 {%w50, %w51, %w52, %w53}, [%rd_row + 2560];\n" ++
+    "  ld.global.nc.v4.u32 {%w60, %w61, %w62, %w63}, [%rd_row + 3072];\n" ++
+    "  ld.global.nc.v4.u32 {%w70, %w71, %w72, %w73}, [%rd_row + 3584];\n" ++
+    "  mul.wide.u32 %rd_sbase, %lane, 16; add.u64 %rd_sbase, %s_x, %rd_sbase;\n" ++
+    "  mul.wide.u32 %rd_tmp, %r_row, 4; add.u64 %rd_lg, %rd_lg, %rd_tmp;\n" ++
+    "  mov.u32 %rtok, 0;\n" ++
+    "L_cbr_loop:\n" ++
+    "  setp.lt.u32 %p_lp, %rtok, %rb; @!%p_lp bra L_cbr_end;\n" ++
+    "  mov.f32 %facc, 0f00000000;\n" ++
+    dot_body ++
+    cb_ptx_warp_reduce_sum("%facc") ++
+    "  setp.eq.u32 %pl0, %lane, 0; @!%pl0 bra L_cbr_next;\n" ++
+    "  st.global.f32 [%rd_lg], %facc;\n" ++
+    "L_cbr_next:\n" ++
+    "  add.u64 %rd_sbase, %rd_sbase, 4096; add.u64 %rd_lg, %rd_lg, 1280; add.u32 %rtok, %rtok, 1; bra L_cbr_loop;\n" ++
+    "L_cbr_end:\n" ++
+    "  griddepcontrol.launch_dependents;\n" ++
+    "  ret;\n}\n"
+  Ok(src)
+}
+
+fn cb_topk_cmp(cur_v: String, cur_i: String, oth_v: String, oth_i: String) -> String =
+  "  setp.gt.f32 %p_gt, ${oth_v}, ${cur_v};\n" ++
+  "  setp.eq.f32 %p_eq, ${oth_v}, ${cur_v};\n" ++
+  "  setp.lt.u32 %p_lt, ${oth_i}, ${cur_i};\n" ++
+  "  and.pred %p_tie, %p_eq, %p_lt; or.pred %p_tk, %p_gt, %p_tie;\n" ++
+  "  selp.f32 ${cur_v}, ${oth_v}, ${cur_v}, %p_tk; selp.u32 ${cur_i}, ${oth_i}, ${cur_i}, %p_tk;\n"
+
+fn cb_topk_cand(cur_v: String, cur_i: String, cand_v: String, idx_off: Int) -> String =
+  "  add.u32 %rt0, %r_li, ${idx_off};\n" ++ cb_topk_cmp(cur_v, cur_i, cand_v, "%rt0")
+
+fn cb_topk_mask(cand_v: String, idx_off: Int) -> String =
+  "  add.u32 %rt0, %r_li, ${idx_off}; setp.eq.u32 %p_win, %rt0, %rbi; selp.f32 ${cand_v}, 0fF149F2CA, ${cand_v}, %p_win;\n"
+
+## Generate Hopper/Blackwell 8-warp parallel zero-`bar.sync` Top-8 + shared-expert
+## gate PTX kernel for `B <= 8` tokens (`grid = 1`, `block = 256`, 1 warp/token
+## simultaneously, reads stride `320` from `router_logits`, native hardware PDL,
+## `LOCAL == 0`).
+pub fn gen_ptx_q4cb_topk8(arch: String) -> Result[String, String] = {
+  let target = accel_arch(arch)?
+  let src =
+    cb_ptx_hdr(target) ++
+    ".visible .entry ptx_q4cb_topk8(\n" ++
+    "  .param .u64 p_lg, .param .u64 p_ids, .param .u64 p_wts, .param .u32 p_b\n" ++
+    ")\n.reqntid 256, 1, 1\n{\n" ++
+    "  .shared .align 16 .f32 smem_ex[64];\n" ++
+    "  .reg .u64 %rd_lg, %rd_ids, %rd_wts, %rd_tmp, %rd_st, %rd_row, %s_ex;\n" ++
+    "  .reg .u32 %r_tid, %warp, %lane, %rb, %r_lbase, %r_obase, %r_li, %rk, %rbi, %rsh, %rt0, %rt1;\n" ++
+    "  .reg .b16 %hb0;\n" ++
+    "  .reg .f32 %fv0, %fv1, %fv2, %fv3, %fv4, %fv5, %fv6, %fv7;\n" ++
+    "  .reg .f32 %fbv, %fsh, %fmx, %fwsum, %finv, %fneg, %farg, %fex, %fden, %fsig;\n" ++
+    "  .reg .pred %p_wb, %pl0, %p_gt, %p_eq, %p_lt, %p_tie, %p_tk, %p_win, %p_k0, %p_kl;\n" ++
+    "  ld.param.u64 %rd_lg, [p_lg]; ld.param.u64 %rd_ids, [p_ids]; ld.param.u64 %rd_wts, [p_wts]; ld.param.u32 %rb, [p_b];\n" ++
+    "  mov.u32 %r_tid, %tid.x; shr.u32 %warp, %r_tid, 5; and.b32 %lane, %r_tid, 31; mov.u64 %s_ex, smem_ex;\n" ++
+    "  griddepcontrol.wait;\n" ++
+    "  setp.lt.u32 %p_wb, %warp, %rb; @!%p_wb bra L_cbtk_done;\n" ++
+    "  mul.lo.u32 %r_lbase, %warp, 320; mul.lo.u32 %r_obase, %warp, 9; shl.b32 %r_li, %lane, 3;\n" ++
+    "  add.u32 %rt0, %r_lbase, %r_li; mul.wide.u32 %rd_tmp, %rt0, 4; add.u64 %rd_tmp, %rd_lg, %rd_tmp;\n" ++
+    "  ld.global.v2.f32 {%fv0, %fv1}, [%rd_tmp + 0]; ld.global.v2.f32 {%fv2, %fv3}, [%rd_tmp + 8];\n" ++
+    "  ld.global.v2.f32 {%fv4, %fv5}, [%rd_tmp + 16]; ld.global.v2.f32 {%fv6, %fv7}, [%rd_tmp + 24];\n" ++
+    "  mov.f32 %fmx, 0f00000000; mov.f32 %fwsum, 0f00000000; mov.u32 %rk, 0;\n" ++
+    "L_cbtk_loop:\n" ++
+    "  mov.f32 %fbv, %fv0; mov.u32 %rbi, %r_li;\n" ++
+    cb_topk_cand("%fbv", "%rbi", "%fv1", 1) ++ cb_topk_cand("%fbv", "%rbi", "%fv2", 2) ++
+    cb_topk_cand("%fbv", "%rbi", "%fv3", 3) ++ cb_topk_cand("%fbv", "%rbi", "%fv4", 4) ++
+    cb_topk_cand("%fbv", "%rbi", "%fv5", 5) ++ cb_topk_cand("%fbv", "%rbi", "%fv6", 6) ++
+    cb_topk_cand("%fbv", "%rbi", "%fv7", 7) ++
+    "  shfl.sync.bfly.b32 %fsh, %fbv, 16, 0x1f, 0xffffffff; shfl.sync.bfly.b32 %rsh, %rbi, 16, 0x1f, 0xffffffff;\n" ++
+    cb_topk_cmp("%fbv", "%rbi", "%fsh", "%rsh") ++
+    "  shfl.sync.bfly.b32 %fsh, %fbv, 8, 0x1f, 0xffffffff; shfl.sync.bfly.b32 %rsh, %rbi, 8, 0x1f, 0xffffffff;\n" ++
+    cb_topk_cmp("%fbv", "%rbi", "%fsh", "%rsh") ++
+    "  shfl.sync.bfly.b32 %fsh, %fbv, 4, 0x1f, 0xffffffff; shfl.sync.bfly.b32 %rsh, %rbi, 4, 0x1f, 0xffffffff;\n" ++
+    cb_topk_cmp("%fbv", "%rbi", "%fsh", "%rsh") ++
+    "  shfl.sync.bfly.b32 %fsh, %fbv, 2, 0x1f, 0xffffffff; shfl.sync.bfly.b32 %rsh, %rbi, 2, 0x1f, 0xffffffff;\n" ++
+    cb_topk_cmp("%fbv", "%rbi", "%fsh", "%rsh") ++
+    "  shfl.sync.bfly.b32 %fsh, %fbv, 1, 0x1f, 0xffffffff; shfl.sync.bfly.b32 %rsh, %rbi, 1, 0x1f, 0xffffffff;\n" ++
+    cb_topk_cmp("%fbv", "%rbi", "%fsh", "%rsh") ++
+    cb_topk_mask("%fv0", 0) ++ cb_topk_mask("%fv1", 1) ++ cb_topk_mask("%fv2", 2) ++ cb_topk_mask("%fv3", 3) ++
+    cb_topk_mask("%fv4", 4) ++ cb_topk_mask("%fv5", 5) ++ cb_topk_mask("%fv6", 6) ++ cb_topk_mask("%fv7", 7) ++
+    "  setp.eq.u32 %pl0, %lane, 0; @!%pl0 bra L_cbtk_next;\n" ++
+    "  add.u32 %rt0, %r_obase, %rk; mul.wide.u32 %rd_tmp, %rt0, 4; add.u64 %rd_tmp, %rd_ids, %rd_tmp; st.global.u32 [%rd_tmp], %rbi;\n" ++
+    "  setp.eq.u32 %p_k0, %rk, 0; selp.f32 %fmx, %fbv, %fmx, %p_k0;\n" ++
+    "  sub.f32 %farg, %fbv, %fmx; mul.f32 %farg, %farg, 0f3FB8AA3B; ex2.approx.ftz.f32 %fex, %farg; add.f32 %fwsum, %fwsum, %fex;\n" ++
+    "  shl.b32 %rt0, %warp, 5; shl.b32 %rt1, %rk, 2; add.u32 %rt0, %rt0, %rt1; cvt.u64.u32 %rd_st, %rt0; add.u64 %rd_st, %s_ex, %rd_st; st.shared.f32 [%rd_st], %fex;\n" ++
+    "L_cbtk_next:\n" ++
+    "  add.u32 %rk, %rk, 1; setp.lt.u32 %p_kl, %rk, 8; @%p_kl bra L_cbtk_loop;\n" ++
+    "  griddepcontrol.launch_dependents;\n" ++
+    "  setp.eq.u32 %pl0, %lane, 0; @!%pl0 bra L_cbtk_done;\n" ++
+    "  max.f32 %fwsum, %fwsum, 0f2B8CBCCC; rcp.approx.ftz.f32 %finv, %fwsum; mov.u32 %rk, 0;\n" ++
+    "L_cbtk_w:\n" ++
+    "  shl.b32 %rt0, %warp, 5; shl.b32 %rt1, %rk, 2; add.u32 %rt0, %rt0, %rt1; cvt.u64.u32 %rd_st, %rt0; add.u64 %rd_st, %s_ex, %rd_st;\n" ++
+    "  ld.shared.f32 %fex, [%rd_st]; mul.f32 %fex, %fex, %finv; cvt.rn.bf16.f32 %hb0, %fex; cvt.f32.bf16 %fex, %hb0;\n" ++
+    "  add.u32 %rt1, %r_obase, %rk; mul.wide.u32 %rd_tmp, %rt1, 4; add.u64 %rd_tmp, %rd_wts, %rd_tmp; st.global.f32 [%rd_tmp], %fex;\n" ++
+    "  add.u32 %rk, %rk, 1; setp.lt.u32 %p_kl, %rk, 8; @%p_kl bra L_cbtk_w;\n" ++
+    "  add.u32 %rt0, %r_lbase, 256; mul.wide.u32 %rd_tmp, %rt0, 4; add.u64 %rd_tmp, %rd_lg, %rd_tmp; ld.global.f32 %fex, [%rd_tmp];\n" ++
+    "  neg.f32 %fneg, %fex; mul.f32 %farg, %fneg, 0f3FB8AA3B; ex2.approx.ftz.f32 %fex, %farg;\n" ++
+    "  add.f32 %fden, %fex, 0f3F800000; rcp.approx.ftz.f32 %fsig, %fden;\n" ++
+    "  add.u32 %rt1, %r_obase, 8; mul.wide.u32 %rd_tmp, %rt1, 4;\n" ++
+    "  add.u64 %rd_row, %rd_ids, %rd_tmp; st.global.u32 [%rd_row], 256;\n" ++
+    "  add.u64 %rd_row, %rd_wts, %rd_tmp; st.global.f32 [%rd_row], %fsig;\n" ++
+    "L_cbtk_done:\n" ++
+    "  ret;\n}\n"
+  Ok(src)
+}
+
+## Return the ordered `(entry_name, ptx_src)` catalog of all 7 continuous-batching
+## Hopper/Blackwell PTX kernels for `arch`.
+pub fn qwen4_batch_ptx_catalog(arch: String) -> Result[List[(String, String)], String] = Ok([
+  ("ptx_q4cb_qsa_fused_decode", gen_ptx_q4cb_qsa_fused_decode(arch)?),
+  ("ptx_q4cb_moe_gu_fp8", gen_ptx_q4cb_moe_gu_fp8(arch)?),
+  ("ptx_q4cb_hc_norm", gen_ptx_q4cb_hc_norm(arch)?),
+  ("ptx_q4cb_hc_down", gen_ptx_q4cb_hc_down(arch)?),
+  ("ptx_q4cb_hc_up_mix", gen_ptx_q4cb_hc_up_mix(arch)?),
+  ("ptx_q4cb_router_gemv", gen_ptx_q4cb_router_gemv(arch)?),
+  ("ptx_q4cb_topk8", gen_ptx_q4cb_topk8(arch)?),
+])
+
+test "qwen4_batch_ops encodes all 10 Tile IR specs and 7 Hopper/Blackwell PTX kernels cleanly" {
+  let specs = match qwen4_batch_tile_ops_catalog() { Ok(s) -> s, Err(e) -> panic(e) }
+  assert len(specs) == 10
+  for sp in specs {
+    assert len(bytecode.encode(sp.prog)) > 0
+  }
+  assert match record_q4cb_ple_apply_batch("") { Err(_) -> true, Ok(_) -> false }
+  assert match record_q4cb_gdn_decode_batch("") { Err(_) -> true, Ok(_) -> false }
+  assert match record_q4cb_gemm_fp8_m16("") { Err(_) -> true, Ok(_) -> false }
+  assert match record_q4cb_wo_inj_fp8_m16("") { Err(_) -> true, Ok(_) -> false }
+  assert match record_q4cb_lmhead_fp8_m16("") { Err(_) -> true, Ok(_) -> false }
+  assert match record_q4cb_lmhead_bf16_wgmma("") { Err(_) -> true, Ok(_) -> false }
+
+  let ptx90 = match qwen4_batch_ptx_catalog("sm_90") { Ok(c) -> c, Err(e) -> panic(e) }
+  let ptx100 = match qwen4_batch_ptx_catalog("sm_100") { Ok(c) -> c, Err(e) -> panic(e) }
+  assert len(ptx90) == 7 && len(ptx100) == 7
+  for pr in ptx90 {
+    let (name, src) = pr
+    assert str.contains(src, ".version 8.5")
+    assert str.contains(src, ".target sm_90a")
+    assert str.contains(src, ".visible .entry " ++ name ++ "(")
+    let k1 = ptx_cache_key(src, "13.3.33", "sm_90a")
+    let k2 = ptx_cache_key(src, "13.3.33", "sm_90a")
+    assert len(k1) == 64 && k1 == k2
+  }
+  for pr in ptx100 {
+    let (_name, src) = pr
+    assert str.contains(src, ".target sm_100a")
+  }
+  assert match gen_ptx_q4cb_qsa_fused_decode("bad_arch") { Err(_) -> true, Ok(_) -> false }
+}
