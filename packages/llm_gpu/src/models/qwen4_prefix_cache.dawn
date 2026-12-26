@@ -1,0 +1,787 @@
+# Real GPU Hybrid Prefix Cache (30L GDN recurrent + 30L Conv1D ring +
+# Layer-1 PLE history + 10L QSA KV + optional +1L MTP KV + boundary residual)
+# for Flagship #1 `Qwen4-35B-A3B` in `serve-qwen4`.
+#
+# Why this module is separated from `models/qwen4_serve.dawn`:
+#   - Unlike pure-attention KV prefix caches, a 3:1 hybrid Gated DeltaNet + QSA
+#     model mutates recurrent states (`st.gdn_states`, `st.gdn_convs`,
+#     `st.ple_conv_hist`) in place, so a cached snapshot can only be restored at
+#     exact captured token boundaries. Separating the pure longest-prefix / LRU /
+#     boundary planner and binary mailbox codec from the GPU snapshot CUDA Graphs
+#     keeps every pure policy invariant 100% testable on Native and JVM with zero
+#     GPU hardware while keeping `qwen4_serve.dawn` well below JVM method limits.
+#   - Each GPU prefix slot holds the complete hybrid mutable state (~110 MB at
+#     `max_context = 2048`, <0.8% of H200's 141 GB VRAM for 8 slots) plus
+#     pre-captured `g_save` and `g_load` CUDA Graphs (`~55-80 us` per DtoD copy
+#     on H200 HBM3e). Saving `last_res4` (`st.res4[0]`) and deferring the
+#     boundary MTP KV sync at `pos = b - 1` until suffix execution makes prefix
+#     restoration mathematically exact for EVERY suffix, even when the first
+#     suffix token differs across requests.
+
+use std/bytes
+use std/gpu
+use std/gpu.{Gpu, GpuStream, GpuGraph, DeviceBuffer}
+use std/narrow.{BF16, F32}
+use cudax/cudax.{tile_buf, tile_i32}
+use models/qwen4_35b_real.{
+  Q4R_HC_H,
+  Qwen4CudaxRt,
+  Qwen4RealState,
+  launch_q4_tile,
+}
+
+# ---- Section 1: Pure Hybrid Prefix Cache Policy, LRU Eviction & Metrics ----
+
+## Metadata describing one occupied or empty GPU hybrid prefix cache slot.
+pub type Qwen4PrefixSlotMeta = {
+  slot_idx: Int,
+  valid: Bool,
+  tokens: List[Int],
+  prefix_len: Int,
+  prev2: Int,
+  prev1: Int,
+  has_mtp: Bool,
+  last_used_seq: Int,
+} derive Show
+
+## Cumulative Prometheus-ready telemetry counters for the hybrid prefix cache.
+pub type PrefixCacheStats = {
+  hits: Int,
+  misses: Int,
+  evictions: Int,
+  inserts: Int,
+  cached_tokens_saved: Int,
+  slots_used: Int,
+  slots_capacity: Int,
+} derive Show
+
+## Immutable host metadata state for the LRU hybrid prefix cache.
+pub type Qwen4PrefixCacheMeta = {
+  max_slots: Int,
+  next_seq: Int,
+  entries: List[Qwen4PrefixSlotMeta],
+  stats: PrefixCacheStats,
+} derive Show
+
+## Successful exact longest-prefix match returned by [prefix_cache_lookup].
+pub type PrefixCacheHit = {
+  slot_idx: Int,
+  matched_len: Int,
+  prev2: Int,
+  prev1: Int,
+  has_mtp: Bool,
+} derive Show
+
+## Construct an empty [Qwen4PrefixCacheMeta] with `max_slots` GPU slots (`0` disables caching).
+pub fn prefix_cache_meta_new(max_slots: Int) -> Qwen4PrefixCacheMeta = {
+  let cap = if max_slots < 0 { 0 } else { max_slots }
+  var entries: List[Qwen4PrefixSlotMeta] = []
+  var i = 0
+  while i < cap {
+    entries = entries ++ [Qwen4PrefixSlotMeta {
+      slot_idx = i,
+      valid = false,
+      tokens = [],
+      prefix_len = 0,
+      prev2 = 0,
+      prev1 = 0,
+      has_mtp = false,
+      last_used_seq = 0,
+    }]
+    i = i + 1
+  }
+  Qwen4PrefixCacheMeta {
+    max_slots = cap,
+    next_seq = 1,
+    entries = entries,
+    stats = PrefixCacheStats {
+      hits = 0,
+      misses = 0,
+      evictions = 0,
+      inserts = 0,
+      cached_tokens_saved = 0,
+      slots_used = 0,
+      slots_capacity = cap,
+    },
+  }
+}
+
+fn exact_prefix_matches(cached: List[Int], prompt_ids: List[Int], n: Int) -> Bool = {
+  if n <= 0 || n > len(cached) || n >= len(prompt_ids) {
+    return false
+  }
+  var i = 0
+  while i < n {
+    if cached[i] != prompt_ids[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn exact_list_eq(a: List[Int], b: List[Int]) -> Bool = {
+  if len(a) != len(b) {
+    return false
+  }
+  var i = 0
+  while i < len(a) {
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn count_valid_slots(entries: List[Qwen4PrefixSlotMeta]) -> Int = {
+  var c = 0
+  for e in entries {
+    if e.valid { c = c + 1 }
+  }
+  c
+}
+
+## Look up the longest strictly-shorter exact token prefix cached in `meta`.
+## When `want_mtp` is true, only snapshots containing synced MTP KV (`has_mtp`)
+## are eligible so speculative verification stays exact. Updates LRU recency
+## and hit/miss/saved-token counters.
+pub fn prefix_cache_lookup(
+  meta: Qwen4PrefixCacheMeta,
+  prompt_ids: List[Int],
+  want_mtp: Bool,
+) -> (Qwen4PrefixCacheMeta, Option[PrefixCacheHit]) = {
+  if meta.max_slots <= 0 {
+    return (meta, None)
+  }
+  var best_idx = -1
+  var best_len = 0
+  var i = 0
+  while i < len(meta.entries) {
+    let e = meta.entries[i]
+    let mtp_ok = (not want_mtp) || e.has_mtp
+    if e.valid && mtp_ok && e.prefix_len > best_len && exact_prefix_matches(e.tokens, prompt_ids, e.prefix_len) {
+      best_idx = i
+      best_len = e.prefix_len
+    }
+    i = i + 1
+  }
+  if best_idx < 0 {
+    let st = meta.stats
+    return (
+      Qwen4PrefixCacheMeta {
+        ..meta,
+        stats = PrefixCacheStats { ..st, misses = st.misses + 1 },
+      },
+      None,
+    )
+  }
+  let seq = meta.next_seq
+  let hit_entry = meta.entries[best_idx]
+  var new_entries: List[Qwen4PrefixSlotMeta] = []
+  var j = 0
+  while j < len(meta.entries) {
+    if j == best_idx {
+      new_entries = new_entries ++ [Qwen4PrefixSlotMeta { ..hit_entry, last_used_seq = seq }]
+    } else {
+      new_entries = new_entries ++ [meta.entries[j]]
+    }
+    j = j + 1
+  }
+  let st = meta.stats
+  let updated = Qwen4PrefixCacheMeta {
+    ..meta,
+    next_seq = seq + 1,
+    entries = new_entries,
+    stats = PrefixCacheStats {
+      ..st,
+      hits = st.hits + 1,
+      cached_tokens_saved = st.cached_tokens_saved + hit_entry.prefix_len,
+    },
+  }
+  (
+    updated,
+    Some(PrefixCacheHit {
+      slot_idx = hit_entry.slot_idx,
+      matched_len = hit_entry.prefix_len,
+      prev2 = hit_entry.prev2,
+      prev1 = hit_entry.prev1,
+      has_mtp = hit_entry.has_mtp,
+    }),
+  )
+}
+
+## Select or evict (LRU) a GPU slot to store a new prefix snapshot `tokens`.
+## Returns `(updated_meta, slot_idx)` where `slot_idx == -1` indicates caching
+## is disabled or an equal (and MTP-compatible) snapshot is already present.
+pub fn prefix_cache_select_insert_slot(
+  meta: Qwen4PrefixCacheMeta,
+  tokens: List[Int],
+  prev2: Int,
+  prev1: Int,
+  has_mtp: Bool,
+) -> (Qwen4PrefixCacheMeta, Int) = {
+  if meta.max_slots <= 0 || len(tokens) == 0 {
+    return (meta, -1)
+  }
+  let seq = meta.next_seq
+  # 1. Check for existing exact match (upgrade in-place if newly adding MTP KV).
+  var i = 0
+  while i < len(meta.entries) {
+    let e = meta.entries[i]
+    if e.valid && exact_list_eq(e.tokens, tokens) {
+      if e.has_mtp || not has_mtp {
+        return (meta, -1)
+      }
+      var upgraded: List[Qwen4PrefixSlotMeta] = []
+      var j = 0
+      while j < len(meta.entries) {
+        if j == i {
+          upgraded = upgraded ++ [Qwen4PrefixSlotMeta {
+            ..e,
+            prev2 = prev2,
+            prev1 = prev1,
+            has_mtp = true,
+            last_used_seq = seq,
+          }]
+        } else {
+          upgraded = upgraded ++ [meta.entries[j]]
+        }
+        j = j + 1
+      }
+      let st = meta.stats
+      return (
+        Qwen4PrefixCacheMeta {
+          ..meta,
+          next_seq = seq + 1,
+          entries = upgraded,
+          stats = PrefixCacheStats { ..st, inserts = st.inserts + 1 },
+        },
+        e.slot_idx,
+      )
+    }
+    i = i + 1
+  }
+
+  # 2. Pick first empty slot, or evict least-recently-used slot.
+  var target = -1
+  var evicted = false
+  i = 0
+  while i < len(meta.entries) {
+    if not meta.entries[i].valid {
+      target = i
+      break
+    }
+    i = i + 1
+  }
+  if target < 0 {
+    evicted = true
+    target = 0
+    var oldest = meta.entries[0].last_used_seq
+    i = 1
+    while i < len(meta.entries) {
+      if meta.entries[i].last_used_seq < oldest {
+        oldest = meta.entries[i].last_used_seq
+        target = i
+      }
+      i = i + 1
+    }
+  }
+
+  var next_entries: List[Qwen4PrefixSlotMeta] = []
+  var j = 0
+  while j < len(meta.entries) {
+    if j == target {
+      next_entries = next_entries ++ [Qwen4PrefixSlotMeta {
+        slot_idx = target,
+        valid = true,
+        tokens = tokens,
+        prefix_len = len(tokens),
+        prev2 = prev2,
+        prev1 = prev1,
+        has_mtp = has_mtp,
+        last_used_seq = seq,
+      }]
+    } else {
+      next_entries = next_entries ++ [meta.entries[j]]
+    }
+    j = j + 1
+  }
+  let st = meta.stats
+  let used = count_valid_slots(next_entries)
+  let updated = Qwen4PrefixCacheMeta {
+    ..meta,
+    next_seq = seq + 1,
+    entries = next_entries,
+    stats = PrefixCacheStats {
+      ..st,
+      evictions = st.evictions + (if evicted { 1 } else { 0 }),
+      inserts = st.inserts + 1,
+      slots_used = used,
+    },
+  }
+  (updated, target)
+}
+
+## Plan sorted unique prefix snapshot boundaries `b` (`matched_len < b < len(prompt_ids)`)
+## combining ChatML structural turn boundaries (right after `<|im_end|>` before
+## the final user turn, capturing shared system prompts and multi-turn history
+## exactly) with a periodic stride checkpoint (`stride = 256`) for long user prompts.
+pub fn plan_prefix_cache_boundaries(
+  prompt_ids: List[Int],
+  matched_len: Int,
+  im_end_id: Int,
+  stride: Int = 256,
+) -> List[Int] = {
+  let p_len = len(prompt_ids)
+  if p_len <= matched_len + 16 {
+    return []
+  }
+  # Locate all `<|im_end|>` positions in `prompt_ids`.
+  var end_positions: List[Int] = []
+  var i = 0
+  while i < p_len {
+    if prompt_ids[i] == im_end_id {
+      end_positions = end_positions ++ [i]
+    }
+    i = i + 1
+  }
+  var bounds: List[Int] = []
+  # Structural boundary: right after the second-to-last `<|im_end|>` (i.e. end of
+  # system prompt on single-turn chat, or end of prior assistant reply on multi-turn).
+  var struct_b = 0
+  if len(end_positions) >= 2 {
+    let b = end_positions[len(end_positions) - 2] + 1
+    if b > matched_len && b < p_len && b >= 16 {
+      struct_b = b
+      bounds = bounds ++ [b]
+    }
+  }
+  # Periodic stride boundary for long single-turn user documents without a long system prompt.
+  let base_pos = if struct_b > matched_len { struct_b } else { matched_len }
+  if stride >= 64 && p_len - base_pos >= stride + 64 {
+    let sb = ((p_len - 16) / stride) * stride
+    if sb > base_pos && sb < p_len {
+      bounds = bounds ++ [sb]
+    }
+  }
+  bounds
+}
+
+## Render [PrefixCacheStats] in Prometheus exposition format for `GET /metrics`.
+pub fn render_prefix_cache_prometheus(st: PrefixCacheStats) -> String =
+  "# HELP dawn_serve_prefix_cache_hits_total Total hybrid prefix cache hits.\n" ++
+  "# TYPE dawn_serve_prefix_cache_hits_total counter\n" ++
+  "dawn_serve_prefix_cache_hits_total ${st.hits}\n" ++
+  "# HELP dawn_serve_prefix_cache_misses_total Total hybrid prefix cache misses.\n" ++
+  "# TYPE dawn_serve_prefix_cache_misses_total counter\n" ++
+  "dawn_serve_prefix_cache_misses_total ${st.misses}\n" ++
+  "# HELP dawn_serve_prefix_cache_evictions_total Total hybrid prefix cache LRU evictions.\n" ++
+  "# TYPE dawn_serve_prefix_cache_evictions_total counter\n" ++
+  "dawn_serve_prefix_cache_evictions_total ${st.evictions}\n" ++
+  "# HELP dawn_serve_prefix_cache_tokens_saved_total Total prompt tokens skipped via hybrid prefix cache hits.\n" ++
+  "# TYPE dawn_serve_prefix_cache_tokens_saved_total counter\n" ++
+  "dawn_serve_prefix_cache_tokens_saved_total ${st.cached_tokens_saved}\n" ++
+  "# HELP dawn_serve_prefix_cache_slots_used Active occupied hybrid prefix cache GPU slots.\n" ++
+  "# TYPE dawn_serve_prefix_cache_slots_used gauge\n" ++
+  "dawn_serve_prefix_cache_slots_used ${st.slots_used}\n" ++
+  "# HELP dawn_serve_prefix_cache_slots_capacity Configured hybrid prefix cache GPU slot capacity.\n" ++
+  "# TYPE dawn_serve_prefix_cache_slots_capacity gauge\n" ++
+  "dawn_serve_prefix_cache_slots_capacity ${st.slots_capacity}\n"
+
+# ---- Section 2: Compact Deterministic Channel Codec (Zero-Fiber Lock Mailbox) ----
+
+## Serialize [PrefixCacheStats] into 56 little-endian bytes for non-blocking `/metrics` reads.
+pub fn encode_prefix_stats(st: PrefixCacheStats) -> Bytes =
+  bytes.pack_ints([
+    st.hits,
+    st.misses,
+    st.evictions,
+    st.inserts,
+    st.cached_tokens_saved,
+    st.slots_used,
+    st.slots_capacity,
+  ], 8)
+
+## Deserialize [PrefixCacheStats] from [encode_prefix_stats] bytes.
+pub fn decode_prefix_stats(raw: Bytes) -> Option[PrefixCacheStats] = {
+  if len(raw) < 56 {
+    return None
+  }
+  let xs = bytes.unpack_ints(bytes.slice(raw, 0, 56), 8, true)
+  Some(PrefixCacheStats {
+    hits = xs[0],
+    misses = xs[1],
+    evictions = xs[2],
+    inserts = xs[3],
+    cached_tokens_saved = xs[4],
+    slots_used = xs[5],
+    slots_capacity = xs[6],
+  })
+}
+
+## Serialize full [Qwen4PrefixCacheMeta] into packed 8-byte little-endian integers
+## for storing inside a single-slot `std/domain.Channel` mailbox.
+pub fn encode_prefix_cache_meta(meta: Qwen4PrefixCacheMeta) -> Bytes = {
+  let st = meta.stats
+  var xs: List[Int] = [
+    meta.max_slots,
+    meta.next_seq,
+    st.hits,
+    st.misses,
+    st.evictions,
+    st.inserts,
+    st.cached_tokens_saved,
+    st.slots_used,
+    st.slots_capacity,
+    len(meta.entries),
+  ]
+  for e in meta.entries {
+    xs = xs ++ [
+      e.slot_idx,
+      if e.valid { 1 } else { 0 },
+      e.prefix_len,
+      e.prev2,
+      e.prev1,
+      if e.has_mtp { 1 } else { 0 },
+      e.last_used_seq,
+      len(e.tokens),
+    ]
+    xs = xs ++ e.tokens
+  }
+  bytes.pack_ints(xs, 8)
+}
+
+## Deserialize [Qwen4PrefixCacheMeta] from [encode_prefix_cache_meta] bytes.
+pub fn decode_prefix_cache_meta(raw: Bytes) -> Option[Qwen4PrefixCacheMeta] = {
+  if len(raw) < 80 || len(raw) % 8 != 0 {
+    return None
+  }
+  let xs = bytes.unpack_ints(raw, 8, true)
+  let n_xs = len(xs)
+  if n_xs < 10 {
+    return None
+  }
+  let max_slots = xs[0]
+  let next_seq = xs[1]
+  let st = PrefixCacheStats {
+    hits = xs[2],
+    misses = xs[3],
+    evictions = xs[4],
+    inserts = xs[5],
+    cached_tokens_saved = xs[6],
+    slots_used = xs[7],
+    slots_capacity = xs[8],
+  }
+  let n_entries = xs[9]
+  var idx = 10
+  var entries: List[Qwen4PrefixSlotMeta] = []
+  var ei = 0
+  while ei < n_entries {
+    if idx + 8 > n_xs {
+      return None
+    }
+    let sidx = xs[idx]
+    let valid = xs[idx + 1] != 0
+    let plen = xs[idx + 2]
+    let p2 = xs[idx + 3]
+    let p1 = xs[idx + 4]
+    let hmtp = xs[idx + 5] != 0
+    let lseq = xs[idx + 6]
+    let tlen = xs[idx + 7]
+    idx = idx + 8
+    if tlen < 0 || idx + tlen > n_xs {
+      return None
+    }
+    var toks: List[Int] = []
+    var ti = 0
+    while ti < tlen {
+      toks = toks ++ [xs[idx + ti]]
+      ti = ti + 1
+    }
+    idx = idx + tlen
+    entries = entries ++ [Qwen4PrefixSlotMeta {
+      slot_idx = sidx,
+      valid = valid,
+      tokens = toks,
+      prefix_len = plen,
+      prev2 = p2,
+      prev1 = p1,
+      has_mtp = hmtp,
+      last_used_seq = lseq,
+    }]
+    ei = ei + 1
+  }
+  Some(Qwen4PrefixCacheMeta {
+    max_slots = max_slots,
+    next_seq = next_seq,
+    entries = entries,
+    stats = st,
+  })
+}
+
+# ---- Section 3: GPU Hybrid Snapshot Slot Pool & Pre-Captured Copy Graphs ----
+
+## One GPU hybrid state snapshot slot (~110 MB at `cache_len = 2048`) with
+## pre-captured `g_save` (live -> slot) and `g_load` (slot -> live) CUDA Graphs.
+pub type Qwen4GpuPrefixSlot = {
+  gdn_states: DeviceBuffer[F32],
+  gdn_convs: DeviceBuffer[BF16],
+  ple_conv_hist: DeviceBuffer[BF16],
+  qsa_ks: List[DeviceBuffer[BF16]],
+  qsa_vs: List[DeviceBuffer[BF16]],
+  mtp_qsa_k: DeviceBuffer[BF16],
+  mtp_qsa_v: DeviceBuffer[BF16],
+  last_res4: DeviceBuffer[BF16],
+  g_save: GpuGraph,
+  g_load: GpuGraph,
+}
+
+## Pool of pre-allocated GPU hybrid prefix cache slots.
+pub type Qwen4PrefixPool = {
+  slots: List[Qwen4GpuPrefixSlot],
+  total_gpu_bytes: Int,
+}
+
+fn emit_copy_hybrid_state(
+  rt_np: Qwen4CudaxRt,
+  so: Option[GpuStream],
+  src_gdn: DeviceBuffer[F32],
+  dst_gdn: DeviceBuffer[F32],
+  src_conv: DeviceBuffer[BF16],
+  dst_conv: DeviceBuffer[BF16],
+  src_ple: DeviceBuffer[BF16],
+  dst_ple: DeviceBuffer[BF16],
+  src_ks: List[DeviceBuffer[BF16]],
+  dst_ks: List[DeviceBuffer[BF16]],
+  src_vs: List[DeviceBuffer[BF16]],
+  dst_vs: List[DeviceBuffer[BF16]],
+  src_mtp_k: DeviceBuffer[BF16],
+  dst_mtp_k: DeviceBuffer[BF16],
+  src_mtp_v: DeviceBuffer[BF16],
+  dst_mtp_v: DeviceBuffer[BF16],
+  src_res4: DeviceBuffer[BF16],
+  dst_res4: DeviceBuffer[BF16],
+  cache_len: Int,
+  has_mtp: Bool,
+) -> Result[Unit, ForeignError] !io = {
+  let gdn_n = 30 * 32 * 128 * 128
+  let conv_n = 30 * 32 * 3 * 3 * 128
+  let ple_n = 9 * Q4R_HC_H
+  let kv_n = 2 * cache_len * 256
+  launch_q4_tile(rt_np, so, "op_qwen4_real_copy_f32", gdn_n / 512, [tile_buf(src_gdn)?, tile_buf(dst_gdn)?, tile_i32(gdn_n)])?
+  launch_q4_tile(rt_np, so, "op_qwen4_real_copy_bf16", conv_n / 256, [tile_buf(src_conv)?, tile_buf(dst_conv)?, tile_i32(conv_n)])?
+  launch_q4_tile(rt_np, so, "op_qwen4_real_copy_bf16", ple_n / 256, [tile_buf(src_ple)?, tile_buf(dst_ple)?, tile_i32(ple_n)])?
+  var qi = 0
+  while qi < 10 {
+    launch_q4_tile(rt_np, so, "op_qwen4_real_copy_bf16", kv_n / 256, [tile_buf(src_ks[qi])?, tile_buf(dst_ks[qi])?, tile_i32(kv_n)])?
+    launch_q4_tile(rt_np, so, "op_qwen4_real_copy_bf16", kv_n / 256, [tile_buf(src_vs[qi])?, tile_buf(dst_vs[qi])?, tile_i32(kv_n)])?
+    qi = qi + 1
+  }
+  if has_mtp {
+    launch_q4_tile(rt_np, so, "op_qwen4_real_copy_bf16", kv_n / 256, [tile_buf(src_mtp_k)?, tile_buf(dst_mtp_k)?, tile_i32(kv_n)])?
+    launch_q4_tile(rt_np, so, "op_qwen4_real_copy_bf16", kv_n / 256, [tile_buf(src_mtp_v)?, tile_buf(dst_mtp_v)?, tile_i32(kv_n)])?
+  }
+  launch_q4_tile(rt_np, so, "op_qwen4_real_copy_bf16", Q4R_HC_H / 256, [tile_buf(src_res4)?, tile_buf(dst_res4)?, tile_i32(Q4R_HC_H)])
+}
+
+## Allocate `max_slots` GPU hybrid prefix snapshot slots and pre-capture one
+## `g_save` and one `g_load` CUDA Graph per slot (~55-80 us DtoD copy on H200).
+pub fn alloc_qwen4_prefix_pool(
+  rt: Qwen4CudaxRt,
+  stream: GpuStream,
+  st: Qwen4RealState,
+  max_slots: Int,
+) -> Result[Qwen4PrefixPool, ForeignError] !Gpu !io = {
+  if max_slots <= 0 {
+    return Ok(Qwen4PrefixPool { slots = [], total_gpu_bytes = 0 })
+  }
+  let rt_np = Qwen4CudaxRt {
+    tile_mods = rt.tile_mods,
+    tile_kernels = rt.tile_kernels,
+    cuda_mods = rt.cuda_mods,
+    cuda_kernels = rt.cuda_kernels,
+    use_pdl = false,
+  }
+  let so = Some(stream)
+  let kv_n = 2 * st.cache_len * 256
+  let kv_mtp_n = if st.has_mtp { kv_n } else { 4 }
+  let per_slot_b =
+    30 * 32 * 128 * 128 * 4 +
+    30 * 32 * 3 * 3 * 128 * 2 +
+    9 * Q4R_HC_H * 2 +
+    20 * kv_n * 2 +
+    (if st.has_mtp { 2 * kv_n * 2 } else { 0 }) +
+    Q4R_HC_H * 2
+
+  var slots: List[Qwen4GpuPrefixSlot] = []
+  var si = 0
+  while si < max_slots {
+    let gdn_s = gpu.alloc(F32, 30 * 32 * 128 * 128)?
+    let gdn_c = gpu.alloc(BF16, 30 * 32 * 3 * 3 * 128)?
+    let ple_h = gpu.alloc(BF16, 9 * Q4R_HC_H)?
+    var ks: List[DeviceBuffer[BF16]] = []
+    var vs: List[DeviceBuffer[BF16]] = []
+    var qi = 0
+    while qi < 10 {
+      ks = ks ++ [gpu.alloc(BF16, kv_n)?]
+      vs = vs ++ [gpu.alloc(BF16, kv_n)?]
+      qi = qi + 1
+    }
+    let ks_v = ks
+    let vs_v = vs
+    let mtp_k = gpu.alloc(BF16, kv_mtp_n)?
+    let mtp_v = gpu.alloc(BF16, kv_mtp_n)?
+    let lres4 = gpu.alloc(BF16, Q4R_HC_H)?
+    let g_save = gpu.capture_graph(stream, () => emit_copy_hybrid_state(
+      rt_np, so,
+      st.gdn_states, gdn_s,
+      st.gdn_convs, gdn_c,
+      st.ple_conv_hist, ple_h,
+      st.qsa_ks, ks_v,
+      st.qsa_vs, vs_v,
+      st.mtp_qsa_k, mtp_k,
+      st.mtp_qsa_v, mtp_v,
+      st.res4, lres4,
+      st.cache_len, st.has_mtp,
+    ))?
+    let g_load = gpu.capture_graph(stream, () => emit_copy_hybrid_state(
+      rt_np, so,
+      gdn_s, st.gdn_states,
+      gdn_c, st.gdn_convs,
+      ple_h, st.ple_conv_hist,
+      ks_v, st.qsa_ks,
+      vs_v, st.qsa_vs,
+      mtp_k, st.mtp_qsa_k,
+      mtp_v, st.mtp_qsa_v,
+      lres4, st.res4,
+      st.cache_len, st.has_mtp,
+    ))?
+    slots = slots ++ [Qwen4GpuPrefixSlot {
+      gdn_states = gdn_s,
+      gdn_convs = gdn_c,
+      ple_conv_hist = ple_h,
+      qsa_ks = ks_v,
+      qsa_vs = vs_v,
+      mtp_qsa_k = mtp_k,
+      mtp_qsa_v = mtp_v,
+      last_res4 = lres4,
+      g_save = g_save,
+      g_load = g_load,
+    }]
+    si = si + 1
+  }
+  Ok(Qwen4PrefixPool { slots = slots, total_gpu_bytes = per_slot_b * max_slots })
+}
+
+## Release all GPU buffers and captured save/load CUDA Graphs owned by `pool`.
+pub fn free_qwen4_prefix_pool(pool: Qwen4PrefixPool) -> Unit !Gpu !io = {
+  for s in pool.slots {
+    let _ = gpu.graph_destroy(s.g_save)
+    let _ = gpu.graph_destroy(s.g_load)
+    let _ = gpu.free(s.gdn_states)
+    let _ = gpu.free(s.gdn_convs)
+    let _ = gpu.free(s.ple_conv_hist)
+    for k in s.qsa_ks { let _ = gpu.free(k) }
+    for v in s.qsa_vs { let _ = gpu.free(v) }
+    let _ = gpu.free(s.mtp_qsa_k)
+    let _ = gpu.free(s.mtp_qsa_v)
+    let _ = gpu.free(s.last_res4)
+  }
+}
+
+# ---- Section 4: Pure-CPU Offline Unit Tests (Native + JVM, Zero GPU) ----
+
+test "qwen4_prefix_cache exact longest-prefix lookup, MTP gating, and LRU eviction" {
+  let m0 = prefix_cache_meta_new(2)
+  assert m0.max_slots == 2 && m0.stats.slots_capacity == 2 && m0.stats.slots_used == 0
+
+  let (m1, miss1) = prefix_cache_lookup(m0, [1, 2, 3, 4, 5], true)
+  assert match miss1 { None -> true, Some(_) -> false }
+  assert m1.stats.misses == 1 && m1.stats.hits == 0
+
+  # Insert short prefix [1, 2] without MTP, then longer prefix [1, 2, 3] with MTP.
+  let (m2, s0) = prefix_cache_select_insert_slot(m1, [1, 2], 1, 2, false)
+  assert s0 == 0 && m2.stats.slots_used == 1 && m2.stats.evictions == 0
+  let (m3, s1) = prefix_cache_select_insert_slot(m2, [1, 2, 3], 2, 3, true)
+  assert s1 == 1 && m3.stats.slots_used == 2 && m3.stats.evictions == 0
+
+  # Lookup with want_mtp=true matches slot 1 (len 3), skipping [1, 2] (has_mtp=false).
+  let (m4, hit1) = prefix_cache_lookup(m3, [1, 2, 3, 99], true)
+  match hit1 {
+    Some(h) -> {
+      assert h.slot_idx == 1 && h.matched_len == 3 && h.prev2 == 2 && h.prev1 == 3 && h.has_mtp
+    }
+    None -> panic("expected hit on slot 1")
+  }
+  assert m4.stats.hits == 1 && m4.stats.cached_tokens_saved == 3
+
+  # Strictly-shorter rule: prompt [1, 2, 3] cannot match [1, 2, 3]; matches [1, 2] if want_mtp=false.
+  let (m5, hit2) = prefix_cache_lookup(m4, [1, 2, 3], false)
+  match hit2 {
+    Some(h) -> {
+      assert h.slot_idx == 0 && h.matched_len == 2
+    }
+    None -> panic("expected shorter hit on slot 0")
+  }
+  # Slot 0 was just touched (newer than slot 1), so inserting a 3rd prefix evicts slot 1!
+  let (m6, s_ev) = prefix_cache_select_insert_slot(m5, [7, 8, 9], 8, 9, true)
+  assert s_ev == 1 && m6.stats.evictions == 1 && m6.stats.slots_used == 2
+
+  # Round-trip binary codec preserves every slot and counter identically.
+  let dec = match decode_prefix_cache_meta(encode_prefix_cache_meta(m6)) {
+    Some(v) -> v
+    None -> panic("decode_prefix_cache_meta failed")
+  }
+  assert dec.stats.hits == m6.stats.hits && dec.stats.misses == m6.stats.misses
+  assert dec.stats.evictions == 1 && dec.stats.cached_tokens_saved == 5
+  assert dec.entries[1].tokens == [7, 8, 9]
+
+  let dec_st = match decode_prefix_stats(encode_prefix_stats(m6.stats)) {
+    Some(v) -> v
+    None -> panic("decode_prefix_stats failed")
+  }
+  assert dec_st.cached_tokens_saved == 5 && dec_st.slots_capacity == 2
+  let prom = render_prefix_cache_prometheus(dec_st)
+  assert len(prom) > 100
+}
+
+test "qwen4_prefix_cache boundary planner extracts ChatML turn and periodic stride boundaries" {
+  let im_end = 248046
+  # Single-turn ChatML: 24-tok system + <|im_end|> + 20-tok user + <|im_end|> + 6-tok assistant
+  var p1: List[Int] = []
+  var i = 0
+  while i < 24 {
+    p1 = p1 ++ [100 + i]
+    i = i + 1
+  }
+  p1 = p1 ++ [im_end]
+  i = 0
+  while i < 20 {
+    p1 = p1 ++ [200 + i]
+    i = i + 1
+  }
+  p1 = p1 ++ [im_end, 1, 2, 3, 4, 5, 6]
+  let b1 = plan_prefix_cache_boundaries(p1, 0, im_end, stride = 256)
+  assert b1 == [25]
+
+  # Already matched at 25: no redundant boundary planned.
+  assert plan_prefix_cache_boundaries(p1, 25, im_end, stride = 256) == []
+
+  # Long user prompt (600 tokens) after short 25-tok system prompt plans both 25 and 512.
+  var p2: List[Int] = []
+  i = 0
+  while i < 24 {
+    p2 = p2 ++ [100 + i]
+    i = i + 1
+  }
+  p2 = p2 ++ [im_end]
+  i = 0
+  while i < 570 {
+    p2 = p2 ++ [300 + (i % 50)]
+    i = i + 1
+  }
+  p2 = p2 ++ [im_end, 1, 2, 3, 4]
+  let b2 = plan_prefix_cache_boundaries(p2, 0, im_end, stride = 256)
+  assert b2 == [25, 512]
+}
