@@ -1,0 +1,854 @@
+# Bounded 16 MiB streaming Safetensors checkpoint planners and uploaders for
+# Dawn's two flagship architectures: `Qwen4-35B-A3B` and `DeepSeek-V4.1-Flash`.
+#
+# Why this module lives beside `runtime/weights.dawn` without modifying it:
+#   - `Qwen4-35B-A3B` (35.5B total, 40L = 30 GDN + 10 QSA + 1L MTP, E=256+1)
+#     and `DeepSeek-V4.1-Flash` (549.6B total, 40L CED = 20L Enc + 20L Dec,
+#     CSA2+MLA, E=384+1 OCP MXFP4) require architecture-specific tensor-name
+#     mappers, contiguous slot-packed MoE uploaders, and strict EP-rank expert
+#     filtering so a 4x/8x H200 rank never reads or allocates remote experts.
+#   - All disk reads and host-to-device transfers stream strictly in bounded
+#     `<= 16 MiB` (`DEFAULT_STREAM_CHUNK_BYTES`) chunks over `WeightSource`
+#     (`safetensors/sharded`), keeping host RAM constant for 36 GB to 295 GB
+#     multi-shard checkpoints while failing closed on missing tensors, dtype
+#     mismatches, or broken MXFP4 `1x32 ue8m0` scale-to-nibble alignment.
+
+use std/bytes
+use std/gpu
+use std/gpu.{Gpu, DeviceBuffer}
+use std/int/i32.{I32}
+use std/io
+use std/map
+use std/narrow.{BF16}
+use nccl/nccl.{EpShardingPlan, plan_ep_sharding}
+use safetensors/dtype as st_dtype
+use safetensors/format.{TensorInfo, TensorData, tensor_byte_len, error_text as st_error_text}
+use safetensors/safetensors.{write_file}
+use runtime/weights.{
+  DEFAULT_STREAM_CHUNK_BYTES,
+  WeightSource,
+  open_weight_source,
+  weight_tensor_info,
+  weight_read_chunk,
+}
+
+# ---- Official Flagship Architectural Constants ----
+
+## `Qwen4-35B-A3B` primary transformer layers (`10 x [3 x GDN + 1 x QSA]`).
+pub const QWEN4_NUM_LAYERS: Int = 40
+## `Qwen4-35B-A3B` Multi-Token Prediction speculative layer count.
+pub const QWEN4_MTP_LAYERS: Int = 1
+## `Qwen4-35B-A3B` hidden dimension.
+pub const QWEN4_HIDDEN: Int = 2048
+## `Qwen4-35B-A3B` vocabulary size.
+pub const QWEN4_VOCAB: Int = 248320
+## `Qwen4-35B-A3B` routed expert count (`shared_expert` packs at slot 256).
+pub const QWEN4_MOE_ROUTED: Int = 256
+## `Qwen4-35B-A3B` shared expert count.
+pub const QWEN4_MOE_SHARED: Int = 1
+## `Qwen4-35B-A3B` per-expert intermediate dimension (`gate_up = 2 * 512 = 1024`).
+pub const QWEN4_MOE_INTER: Int = 512
+## `Qwen4-35B-A3B` 4-branch Gated Residual bottleneck rank.
+pub const QWEN4_GRES_RANK: Int = 256
+## `Qwen4-35B-A3B` Layer-2 Engram table entries per head (`4 heads x 512 dim`).
+pub const QWEN4_ENGRAM_TABLE: Int = 16384
+
+## `DeepSeek-V4.1-Flash` total CED layers (`20L Encoder + 20L Decoder`).
+pub const DSV41_NUM_LAYERS: Int = 40
+## `DeepSeek-V4.1-Flash` hidden dimension.
+pub const DSV41_HIDDEN: Int = 5120
+## `DeepSeek-V4.1-Flash` vocabulary size.
+pub const DSV41_VOCAB: Int = 129280
+## `DeepSeek-V4.1-Flash` routed expert count (`E=384`, EP4=96/GPU, EP8=48/GPU).
+pub const DSV41_MOE_ROUTED: Int = 384
+## `DeepSeek-V4.1-Flash` shared expert count.
+pub const DSV41_MOE_SHARED: Int = 1
+## `DeepSeek-V4.1-Flash` per-expert intermediate dimension.
+pub const DSV41_MOE_INTER: Int = 2304
+## OCP MXFP4 micro-block group size (`32` E2M1 weights share one `ue8m0` byte).
+pub const DSV41_MXFP4_GROUP: Int = 32
+## `DeepSeek-V4.1-Flash` Engram table entries per head (`4 heads x 1280 dim`).
+pub const DSV41_ENGRAM_TABLE: Int = 4096
+
+# ---- Core Manifest & Validation Types ----
+
+## Quantization format supported by flagship weight planners and loaders.
+pub type FlagshipQuant =
+  | QBf16
+  | QFp8W8A8
+  | QW4A16G128
+  | QMxfp4E2M1
+derive Show
+
+## Expected metadata of one Safetensors tensor inside a flagship checkpoint.
+pub type WeightTensorSpec = {
+  name: String,
+  dtype: st_dtype.Dtype,
+  shape: List[Int],
+  expected_bytes: Int,
+} derive Show
+
+## Exact byte-budget and sharding plan computed before touching GPU VRAM.
+pub type FlagshipManifestPlan = {
+  model_id: String,
+  quant: FlagshipQuant,
+  num_layers: Int,
+  world_size: Int,
+  rank: Int,
+  local_routed_experts_per_layer: Int,
+  shared_experts_per_layer: Int,
+  skipped_remote_experts_total: Int,
+  total_tensors: Int,
+  total_bytes: Int,
+  linear_bytes: Int,
+  moe_bytes: Int,
+  other_bytes: Int,
+  chunk_bytes: Int,
+} derive Show
+
+## Uploaded contiguous `Qwen4-35B-A3B` MoE buffers for one layer (`slot 256`
+## holds `shared_expert` directly behind routed experts `0..255`).
+pub type Qwen4PackedMoeLayer = {
+  gate_up_buf: DeviceBuffer[BF16],
+  down_buf: DeviceBuffer[BF16],
+  gate_up_bytes: Int,
+  down_bytes: Int,
+  experts_loaded: Int,
+}
+
+## Uploaded EP-local `DeepSeek-V4.1-Flash` OCP MXFP4 buffers for one layer
+## (`ep_plan.experts_per_rank` routed experts + 1 shared expert).
+pub type Dsv41Mxfp4EpLayer = {
+  ep_plan: EpShardingPlan,
+  gu_nibbles: DeviceBuffer[I32],
+  gu_scales: DeviceBuffer[I32],
+  dn_nibbles: DeviceBuffer[I32],
+  dn_scales: DeviceBuffer[I32],
+  total_bytes: Int,
+  experts_loaded: Int,
+  remote_experts_skipped: Int,
+}
+
+fn fw_fe(kind: String, msg: String) -> ForeignError =
+  ForeignError { kind = kind, message = msg, cause = None }
+
+fn ceil_div(a: Int, b: Int) -> Int = (a + b - 1) / b
+
+fn dtype_eq(a: st_dtype.Dtype, b: st_dtype.Dtype) -> Bool =
+  st_dtype.dtype_to_wire(a) == st_dtype.dtype_to_wire(b)
+
+fn shape_elems(shape: List[Int]) -> Int = {
+  var acc = 1
+  for d in shape {
+    acc = acc * d
+  }
+  acc
+}
+
+fn make_spec(name: String, dt: st_dtype.Dtype, shape: List[Int]) -> WeightTensorSpec =
+  WeightTensorSpec {
+    name = name,
+    dtype = dt,
+    shape = shape,
+    expected_bytes = shape_elems(shape) * st_dtype.dtype_byte_size(dt),
+  }
+
+fn fp8_block_scale_bytes(rows: Int, cols: Int) -> Int =
+  ceil_div(rows, 128) * ceil_div(cols, 128) * 4
+
+fn w4a16_matrix_bytes(rows: Int, cols: Int) -> Int = {
+  # Packed INT4 weights [rows, cols/8] I32 + BF16 scales [rows, cols/128] + INT4 zeros [rows, cols/128/8] I32
+  let qw = rows * (cols / 8) * 4
+  let sc = rows * ceil_div(cols, 128) * 2
+  let qz = rows * ceil_div(ceil_div(cols, 128), 8) * 4
+  qw + sc + qz
+}
+
+## Compute exact OCP MXFP4 (`E2M1` packed nibbles + `1x32 ue8m0` scales) byte
+## counts `(nibble_bytes, scale_bytes)` for a `[rows, cols]` matrix.
+pub fn mxfp4_matrix_split_bytes(rows: Int, cols: Int) -> Result[(Int, Int), String] = {
+  if rows <= 0 || cols <= 0 || cols % DSV41_MXFP4_GROUP != 0 {
+    return Err("mxfp4_matrix_split_bytes: rows (${rows}) > 0 and cols (${cols}) % 32 == 0 required")
+  }
+  Ok((rows * (cols / 2), rows * (cols / DSV41_MXFP4_GROUP)))
+}
+
+## Verify fail-closed that a pair of OCP MXFP4 Safetensors headers (`nibbles`
+## and `scales`) match `[rows, cols]` with exact `16:1` nibble-to-`ue8m0` scale
+## byte alignment (`32` 4-bit weights = `16 B` per `1 B` `ue8m0` exponent).
+pub fn validate_mxfp4_tensor_pair(
+  nibbles: TensorInfo,
+  scales: TensorInfo,
+  rows: Int,
+  cols: Int
+) -> Result[(Int, Int), String] = {
+  let (want_nib, want_sc) = mxfp4_matrix_split_bytes(rows, cols)?
+  if not dtype_eq(nibbles.dtype, st_dtype.U8) && not dtype_eq(nibbles.dtype, st_dtype.I32) {
+    return Err("MXFP4 nibble tensor '${nibbles.name}' must have dtype U8 or I32, got ${st_dtype.dtype_to_wire(nibbles.dtype)}")
+  }
+  if not dtype_eq(scales.dtype, st_dtype.U8) && not dtype_eq(scales.dtype, st_dtype.I32) {
+    return Err("MXFP4 scale tensor '${scales.name}' must have dtype U8 or I32, got ${st_dtype.dtype_to_wire(scales.dtype)}")
+  }
+  let got_nib = tensor_byte_len(nibbles)
+  let got_sc = tensor_byte_len(scales)
+  if got_nib != want_nib {
+    return Err("MXFP4 nibble tensor '${nibbles.name}' byte length ${got_nib} != expected ${want_nib} for [${rows}, ${cols}]")
+  }
+  if got_sc != want_sc {
+    return Err("MXFP4 scale tensor '${scales.name}' byte length ${got_sc} != expected ${want_sc} for [${rows}, ${cols}]")
+  }
+  if got_nib != got_sc * 16 {
+    return Err("MXFP4 alignment mismatch: nibble bytes ${got_nib} != 16 * scale bytes ${got_sc}")
+  }
+  Ok((got_nib, got_sc))
+}
+
+## Validate a single Safetensors header in `src` against expected `spec`
+## (name existence, exact dtype, exact shape, and exact payload byte length).
+pub fn validate_tensor_spec(src: WeightSource, spec: WeightTensorSpec) -> Result[TensorInfo, String] = {
+  let info = match weight_tensor_info(src, spec.name) {
+    Some(ti) -> ti
+    None -> return Err("missing required weight tensor '${spec.name}'")
+  }
+  if not dtype_eq(info.dtype, spec.dtype) {
+    return Err("tensor '${spec.name}' dtype mismatch: expected ${st_dtype.dtype_to_wire(spec.dtype)}, got ${st_dtype.dtype_to_wire(info.dtype)}")
+  }
+  if info.shape != spec.shape {
+    return Err("tensor '${spec.name}' shape mismatch")
+  }
+  let got_b = tensor_byte_len(info)
+  if got_b != spec.expected_bytes {
+    return Err("tensor '${spec.name}' byte length ${got_b} != expected ${spec.expected_bytes}")
+  }
+  Ok(info)
+}
+
+## Stream a validated tensor from `src` in strictly bounded `<= chunk_bytes`
+## (`DEFAULT_STREAM_CHUNK_BYTES = 16 MiB`) slices, invoking `on_chunk(offset, bytes)`
+## per slice and returning `(total_bytes, chunk_count)`.
+pub fn stream_tensor_bounded(
+  src: WeightSource,
+  spec: WeightTensorSpec,
+  on_chunk: fn(Int, Bytes) -> Result[Unit, String] !io,
+  chunk_bytes: Int = DEFAULT_STREAM_CHUNK_BYTES
+) -> Result[(Int, Int), String] !io = {
+  if chunk_bytes <= 0 || chunk_bytes > DEFAULT_STREAM_CHUNK_BYTES {
+    return Err("chunk_bytes (${chunk_bytes}) must be in [1, ${DEFAULT_STREAM_CHUNK_BYTES}]")
+  }
+  let _ = validate_tensor_spec(src, spec)?
+  var off = 0
+  var chunks = 0
+  while off < spec.expected_bytes {
+    let rem = spec.expected_bytes - off
+    let take = if rem > chunk_bytes { chunk_bytes } else { rem }
+    let cur_off = off
+    let raw = match io.with_fs_real(() => weight_read_chunk(src, spec.name, cur_off, take)) {
+      Ok(b) -> b
+      Err(e) -> return Err("stream read '${spec.name}' at ${cur_off}: " ++ e)
+    }
+    if len(raw) != take {
+      return Err("short chunk read on '${spec.name}': wanted ${take}, got ${len(raw)}")
+    }
+    on_chunk(cur_off, raw)?
+    off = off + take
+    chunks = chunks + 1
+  }
+  Ok((off, chunks))
+}
+
+# ---- Flagship #1: Qwen4-35B-A3B Tensor Mapper, Budget Plan & Streaming Loader ----
+
+## Canonical HuggingFace tensor name for one `Qwen4-35B-A3B` MoE expert weight.
+## `expert_idx == QWEN4_MOE_ROUTED` (`256`) maps to `mlp.shared_expert`.
+pub fn qwen4_moe_tensor_name(
+  layer_idx: Int,
+  expert_idx: Int,
+  proj: String,
+  suffix: String = "weight"
+) -> String =
+  if expert_idx == QWEN4_MOE_ROUTED {
+    "model.layers.${layer_idx}.mlp.shared_expert.${proj}.${suffix}"
+  } else {
+    "model.layers.${layer_idx}.mlp.experts.${expert_idx}.${proj}.${suffix}"
+  }
+
+fn qwen4_linear_specs(prefix: String, rows: Int, cols: Int, quant: FlagshipQuant) -> List[WeightTensorSpec] =
+  match quant {
+    QBf16 -> [make_spec(prefix ++ ".weight", st_dtype.BF16, [rows, cols])]
+    QFp8W8A8 -> [
+      make_spec(prefix ++ ".weight", st_dtype.F8_E4M3, [rows, cols]),
+      make_spec(prefix ++ ".weight_scale_inv", st_dtype.F32, [ceil_div(rows, 128), ceil_div(cols, 128)]),
+    ]
+    QW4A16G128 -> [
+      make_spec(prefix ++ ".qweight", st_dtype.I32, [rows, cols / 8]),
+      make_spec(prefix ++ ".scales", st_dtype.BF16, [rows, ceil_div(cols, 128)]),
+      make_spec(prefix ++ ".qzeros", st_dtype.I32, [rows, ceil_div(ceil_div(cols, 128), 8)]),
+    ]
+    QMxfp4E2M1 -> [
+      make_spec(prefix ++ ".weight", st_dtype.U8, [rows, cols / 2]),
+      make_spec(prefix ++ ".weight_scale", st_dtype.U8, [rows, cols / DSV41_MXFP4_GROUP]),
+    ]
+  }
+
+## Enumerate all non-expert tensor specs for one `Qwen4-35B-A3B` layer (`0..39`).
+pub fn qwen4_layer_core_specs(layer_idx: Int, quant: FlagshipQuant) -> List[WeightTensorSpec] = {
+  let p = "model.layers.${layer_idx}"
+  let is_qsa = layer_idx % 4 == 3
+  var out: List[WeightTensorSpec] = [
+    make_spec(p ++ ".gres_down_a.weight", st_dtype.BF16, [QWEN4_GRES_RANK, QWEN4_HIDDEN]),
+    make_spec(p ++ ".gres_gate_a.weight", st_dtype.BF16, [12, QWEN4_GRES_RANK]),
+    make_spec(p ++ ".input_layernorm.weight", st_dtype.BF16, [QWEN4_HIDDEN]),
+    make_spec(p ++ ".gres_down_m.weight", st_dtype.BF16, [QWEN4_GRES_RANK, QWEN4_HIDDEN]),
+    make_spec(p ++ ".gres_gate_m.weight", st_dtype.BF16, [12, QWEN4_GRES_RANK]),
+    make_spec(p ++ ".post_attention_layernorm.weight", st_dtype.BF16, [QWEN4_HIDDEN]),
+    make_spec(p ++ ".mlp.gate.weight", st_dtype.BF16, [QWEN4_MOE_ROUTED, QWEN4_HIDDEN]),
+  ]
+  if is_qsa {
+    out = out ++ qwen4_linear_specs(p ++ ".self_attn.qkv_proj", 5120, QWEN4_HIDDEN, quant)
+    out = out ++ qwen4_linear_specs(p ++ ".self_attn.idx_proj", 640, QWEN4_HIDDEN, quant)
+    out = out ++ qwen4_linear_specs(p ++ ".self_attn.o_proj", QWEN4_HIDDEN, 4096, quant)
+  } else {
+    out = out ++ qwen4_linear_specs(p ++ ".linear_attn.qkvz_ab_proj", 12352, QWEN4_HIDDEN, quant)
+    out = out ++ [make_spec(p ++ ".linear_attn.conv1d.weight", st_dtype.BF16, [4, 8192])]
+    out = out ++ qwen4_linear_specs(p ++ ".linear_attn.o_proj", QWEN4_HIDDEN, 4096, quant)
+  }
+  if layer_idx == 2 {
+    out = out ++ [make_spec(p ++ ".engram.table.weight", st_dtype.BF16, [4, QWEN4_ENGRAM_TABLE, 512])]
+  }
+  out
+}
+
+## Compute exact `Qwen4-35B-A3B` (40L + 1L MTP) manifest plan and byte budget.
+pub fn qwen4_weight_manifest_plan(
+  quant: FlagshipQuant,
+  tp_size: Int = 1,
+  rank: Int = 0
+) -> Result[FlagshipManifestPlan, String] = {
+  if tp_size != 1 && tp_size != 2 && tp_size != 4 && tp_size != 8 {
+    return Err("qwen4_weight_manifest_plan: tp_size (${tp_size}) must be 1, 2, 4, or 8")
+  }
+  if rank < 0 || rank >= tp_size {
+    return Err("qwen4_weight_manifest_plan: rank (${rank}) out of range [0, ${tp_size})")
+  }
+  match quant {
+    QMxfp4E2M1 -> return Err("qwen4_weight_manifest_plan: Qwen4-35B-A3B uses BF16, FP8 W8A8, or W4A16")
+    _ -> ()
+  }
+  let h = QWEN4_HIDDEN
+  let e_tot = QWEN4_MOE_ROUTED + QWEN4_MOE_SHARED
+  let gres_b = 2 * (QWEN4_GRES_RANK * h + 12 * QWEN4_GRES_RANK + h) * 2
+  let router_b = QWEN4_MOE_ROUTED * h * 2
+  let conv_b = 4 * 8192 * 2
+
+  let mat_b = (r: Int, c: Int) => match quant {
+    QBf16 -> r * c * 2
+    QFp8W8A8 -> r * c + fp8_block_scale_bytes(r, c)
+    QW4A16G128 -> w4a16_matrix_bytes(r, c)
+    QMxfp4E2M1 -> 0
+  }
+  let gdn_lin_b = mat_b(12352, h) + mat_b(h, 4096)
+  let qsa_lin_b = mat_b(5120, h) + mat_b(640, h) + mat_b(h, 4096)
+  let one_exp_b = mat_b(2 * QWEN4_MOE_INTER, h) + mat_b(h, QWEN4_MOE_INTER)
+  let moe_layer_b = e_tot * one_exp_b
+
+  let embed_b = QWEN4_VOCAB * h * 2
+  let lm_head_b = match quant {
+    QBf16 -> QWEN4_VOCAB * h * 2
+    QFp8W8A8 -> QWEN4_VOCAB * h + fp8_block_scale_bytes(QWEN4_VOCAB, h)
+    QW4A16G128 -> QWEN4_VOCAB * h + fp8_block_scale_bytes(QWEN4_VOCAB, h)
+    QMxfp4E2M1 -> 0
+  }
+  let engram_b = 4 * QWEN4_ENGRAM_TABLE * 512 * 2
+  let mtp_proj_b = mat_b(h, 2 * h)
+
+  # 30 GDN + 10 QSA + 1 MTP GDN layer
+  let lin_tot = ((30 + QWEN4_MTP_LAYERS) * gdn_lin_b + 10 * qsa_lin_b + mtp_proj_b + lm_head_b) / tp_size
+  let moe_tot = ((QWEN4_NUM_LAYERS + QWEN4_MTP_LAYERS) * moe_layer_b) / tp_size
+  let other_tot = (QWEN4_NUM_LAYERS + QWEN4_MTP_LAYERS) * (gres_b + router_b) +
+    (30 + QWEN4_MTP_LAYERS) * conv_b + embed_b / tp_size + engram_b + h * 2
+
+  let mats_per_lin = match quant {
+    QBf16 -> 1
+    QFp8W8A8 -> 2
+    QW4A16G128 -> 3
+    QMxfp4E2M1 -> 2
+  }
+  let gdn_tensors = 8 + 2 * mats_per_lin + e_tot * 2 * mats_per_lin
+  let qsa_tensors = 7 + 3 * mats_per_lin + e_tot * 2 * mats_per_lin
+  let tot_tensors = (30 + QWEN4_MTP_LAYERS) * gdn_tensors + 10 * qsa_tensors + 4 + mats_per_lin
+
+  Ok(FlagshipManifestPlan {
+    model_id = "Qwen4-35B-A3B",
+    quant = quant,
+    num_layers = QWEN4_NUM_LAYERS + QWEN4_MTP_LAYERS,
+    world_size = tp_size,
+    rank = rank,
+    local_routed_experts_per_layer = QWEN4_MOE_ROUTED,
+    shared_experts_per_layer = QWEN4_MOE_SHARED,
+    skipped_remote_experts_total = 0,
+    total_tensors = tot_tensors,
+    total_bytes = lin_tot + moe_tot + other_tot,
+    linear_bytes = lin_tot,
+    moe_bytes = moe_tot,
+    other_bytes = other_tot,
+    chunk_bytes = DEFAULT_STREAM_CHUNK_BYTES,
+  })
+}
+
+## Stream-upload one layer's BF16 `Qwen4-35B-A3B` MoE experts (`0..num_routed-1`
+## plus `shared_expert` packed directly at slot `num_routed`) into contiguous
+## GPU buffers in bounded `<= 16 MiB` chunks.
+pub fn upload_qwen4_moe_packed(
+  src: WeightSource,
+  layer_idx: Int,
+  num_routed: Int = QWEN4_MOE_ROUTED,
+  hidden: Int = QWEN4_HIDDEN,
+  inter: Int = QWEN4_MOE_INTER,
+  chunk_bytes: Int = DEFAULT_STREAM_CHUNK_BYTES
+) -> Result[Qwen4PackedMoeLayer, ForeignError] !Gpu !io = {
+  if num_routed <= 0 || hidden <= 0 || inter <= 0 || chunk_bytes <= 0 || chunk_bytes > DEFAULT_STREAM_CHUNK_BYTES {
+    return Err(fw_fe("weights.qwen4_args", "invalid Qwen4 MoE geometry or chunk_bytes"))
+  }
+  let e_tot = num_routed + 1
+  let gu_exp_b = (2 * inter) * hidden * 2
+  let dn_exp_b = hidden * inter * 2
+  let gu_tot_b = e_tot * gu_exp_b
+  let dn_tot_b = e_tot * dn_exp_b
+
+  # Validate every expert header upfront (fail-closed before allocating VRAM)
+  var e = 0
+  while e < e_tot {
+    let gu_name = qwen4_moe_tensor_name(layer_idx, if e == num_routed { QWEN4_MOE_ROUTED } else { e }, "gate_up_proj")
+    let dn_name = qwen4_moe_tensor_name(layer_idx, if e == num_routed { QWEN4_MOE_ROUTED } else { e }, "down_proj")
+    match validate_tensor_spec(src, make_spec(gu_name, st_dtype.BF16, [2 * inter, hidden])) {
+      Ok(_) -> ()
+      Err(msg) -> return Err(fw_fe("weights.qwen4_spec", msg))
+    }
+    match validate_tensor_spec(src, make_spec(dn_name, st_dtype.BF16, [hidden, inter])) {
+      Ok(_) -> ()
+      Err(msg) -> return Err(fw_fe("weights.qwen4_spec", msg))
+    }
+    e = e + 1
+  }
+
+  let gu_buf = gpu.alloc(BF16, gu_tot_b / 2)?
+  let dn_buf = gpu.alloc(BF16, dn_tot_b / 2)?
+  var ei = 0
+  while ei < e_tot {
+    let tag_e = if ei == num_routed { QWEN4_MOE_ROUTED } else { ei }
+    let gu_name = qwen4_moe_tensor_name(layer_idx, tag_e, "gate_up_proj")
+    let dn_name = qwen4_moe_tensor_name(layer_idx, tag_e, "down_proj")
+    var off = 0
+    while off < gu_exp_b {
+      let rem = gu_exp_b - off
+      let take = if rem > chunk_bytes { chunk_bytes } else { rem }
+      let cur_off = off
+      let raw = match io.with_fs_real(() => weight_read_chunk(src, gu_name, cur_off, take)) {
+        Ok(b) -> b
+        Err(msg) -> return Err(fw_fe("weights.qwen4_read", msg))
+      }
+      gpu.copy_bytes_from_host(gu_buf, ei * gu_exp_b + cur_off, raw)?
+      off = off + take
+    }
+    off = 0
+    while off < dn_exp_b {
+      let rem = dn_exp_b - off
+      let take = if rem > chunk_bytes { chunk_bytes } else { rem }
+      let cur_off = off
+      let raw = match io.with_fs_real(() => weight_read_chunk(src, dn_name, cur_off, take)) {
+        Ok(b) -> b
+        Err(msg) -> return Err(fw_fe("weights.qwen4_read", msg))
+      }
+      gpu.copy_bytes_from_host(dn_buf, ei * dn_exp_b + cur_off, raw)?
+      off = off + take
+    }
+    ei = ei + 1
+  }
+  Ok(Qwen4PackedMoeLayer {
+    gate_up_buf = gu_buf,
+    down_buf = dn_buf,
+    gate_up_bytes = gu_tot_b,
+    down_bytes = dn_tot_b,
+    experts_loaded = e_tot,
+  })
+}
+
+# ---- Flagship #2: DeepSeek-V4.1-Flash EP4/EP8 OCP MXFP4 Planner & Loader ----
+
+## Canonical tensor name for one `DeepSeek-V4.1-Flash` OCP MXFP4 expert tensor
+## (`suffix` is `"weight"` for E2M1 nibbles or `"weight_scale"` for `ue8m0`).
+pub fn dsv41_mxfp4_expert_name(
+  layer_idx: Int,
+  expert_idx: Int,
+  proj: String,
+  suffix: String
+) -> String =
+  if expert_idx == DSV41_MOE_ROUTED {
+    "model.layers.${layer_idx}.mlp.shared_expert.${proj}.${suffix}"
+  } else {
+    "model.layers.${layer_idx}.mlp.experts.${expert_idx}.${proj}.${suffix}"
+  }
+
+## Enumerate all EP-local OCP MXFP4 tensor specs (routed slice `[start..end)`
+## plus 1 shared expert) for one `DeepSeek-V4.1-Flash` layer, strictly skipping
+## remote EP experts.
+pub fn dsv41_layer_ep_mxfp4_specs(
+  layer_idx: Int,
+  ep_plan: EpShardingPlan,
+  hidden: Int = DSV41_HIDDEN,
+  inter: Int = DSV41_MOE_INTER
+) -> Result[List[WeightTensorSpec], String] = {
+  let _ = mxfp4_matrix_split_bytes(2 * inter, hidden)?
+  let _ = mxfp4_matrix_split_bytes(hidden, inter)?
+  var out: List[WeightTensorSpec] = []
+  var e = ep_plan.expert_start
+  while e < ep_plan.expert_end {
+    out = out ++ [
+      make_spec(dsv41_mxfp4_expert_name(layer_idx, e, "gate_up_proj", "weight"), st_dtype.U8, [2 * inter, hidden / 2]),
+      make_spec(dsv41_mxfp4_expert_name(layer_idx, e, "gate_up_proj", "weight_scale"), st_dtype.U8, [2 * inter, hidden / DSV41_MXFP4_GROUP]),
+      make_spec(dsv41_mxfp4_expert_name(layer_idx, e, "down_proj", "weight"), st_dtype.U8, [hidden, inter / 2]),
+      make_spec(dsv41_mxfp4_expert_name(layer_idx, e, "down_proj", "weight_scale"), st_dtype.U8, [hidden, inter / DSV41_MXFP4_GROUP]),
+    ]
+    e = e + 1
+  }
+  # Always include shared expert on every EP rank
+  out = out ++ [
+    make_spec(dsv41_mxfp4_expert_name(layer_idx, DSV41_MOE_ROUTED, "gate_up_proj", "weight"), st_dtype.U8, [2 * inter, hidden / 2]),
+    make_spec(dsv41_mxfp4_expert_name(layer_idx, DSV41_MOE_ROUTED, "gate_up_proj", "weight_scale"), st_dtype.U8, [2 * inter, hidden / DSV41_MXFP4_GROUP]),
+    make_spec(dsv41_mxfp4_expert_name(layer_idx, DSV41_MOE_ROUTED, "down_proj", "weight"), st_dtype.U8, [hidden, inter / 2]),
+    make_spec(dsv41_mxfp4_expert_name(layer_idx, DSV41_MOE_ROUTED, "down_proj", "weight_scale"), st_dtype.U8, [hidden, inter / DSV41_MXFP4_GROUP]),
+  ]
+  Ok(out)
+}
+
+## Compute exact per-rank `DeepSeek-V4.1-Flash` (40L CED = 20L Enc + 20L Dec,
+## CSA2+MLA, E=384+1 OCP MXFP4, mHC, Layers [1, 14] Engram) manifest plan and
+## byte budget for `ep_size in {1, 2, 4, 8}`.
+pub fn dsv41_weight_manifest_plan(
+  ep_size: Int,
+  ep_rank: Int
+) -> Result[FlagshipManifestPlan, String] = {
+  let ep_plan = match plan_ep_sharding(DSV41_MOE_ROUTED, ep_size, ep_rank) {
+    Ok(p) -> p
+    Err(e) -> return Err(e.message)
+  }
+  let h = DSV41_HIDDEN
+  let inter = DSV41_MOE_INTER
+  let (gu_nib, gu_sc) = mxfp4_matrix_split_bytes(2 * inter, h)?
+  let (dn_nib, dn_sc) = mxfp4_matrix_split_bytes(h, inter)?
+  let one_exp_b = gu_nib + gu_sc + dn_nib + dn_sc
+  let local_exps = ep_plan.experts_per_rank + DSV41_MOE_SHARED
+  let skipped_exps = DSV41_NUM_LAYERS * (DSV41_MOE_ROUTED - ep_plan.experts_per_rank)
+  let moe_tot = DSV41_NUM_LAYERS * local_exps * one_exp_b
+
+  # MLA dense FP8 projections sharded across TP=ep_size:
+  # Wq_a (1536x5120) + Wq_b (12288x1536) + Wkv_a (576x5120) + Wkv_b (16384x512) + Wo (5120x8192)
+  let fp8_b = (r: Int, c: Int) => r * c + fp8_block_scale_bytes(r, c)
+  let mla_layer_b =
+    fp8_b(1536, h) + fp8_b(12288, 1536) + fp8_b(576, h) + fp8_b(16384, 512) + fp8_b(h, 8192)
+  let lm_head_b = fp8_b(DSV41_VOCAB, h)
+  let lin_tot = (DSV41_NUM_LAYERS * mla_layer_b + lm_head_b) / ep_size
+
+  # Non-linear weights: router [384, 5120] BF16 + mHC 4-stream + norms + embed (vocab-sharded) + 2 Engram layers [1, 14]
+  let router_b = DSV41_MOE_ROUTED * h * 2
+  let mhc_norm_b = (4 * h * 2 + 2 * h) * 2
+  let embed_b = (DSV41_VOCAB * h * 2) / ep_size
+  let engram_b = 2 * (4 * DSV41_ENGRAM_TABLE * (h / 4) * 2 * 2)
+  let other_tot = DSV41_NUM_LAYERS * (router_b + mhc_norm_b) + embed_b + engram_b
+
+  let tensors_per_layer = local_exps * 4 + 14
+  let tot_tensors = DSV41_NUM_LAYERS * tensors_per_layer + 4 + 4
+
+  Ok(FlagshipManifestPlan {
+    model_id = "DeepSeek-V4.1-Flash",
+    quant = QMxfp4E2M1,
+    num_layers = DSV41_NUM_LAYERS,
+    world_size = ep_size,
+    rank = ep_rank,
+    local_routed_experts_per_layer = ep_plan.experts_per_rank,
+    shared_experts_per_layer = DSV41_MOE_SHARED,
+    skipped_remote_experts_total = skipped_exps,
+    total_tensors = tot_tensors,
+    total_bytes = lin_tot + moe_tot + other_tot,
+    linear_bytes = lin_tot,
+    moe_bytes = moe_tot,
+    other_bytes = other_tot,
+    chunk_bytes = DEFAULT_STREAM_CHUNK_BYTES,
+  })
+}
+
+fn stream_copy_to_gpu_i32(
+  src: WeightSource,
+  name: String,
+  total_bytes: Int,
+  dst: DeviceBuffer[I32],
+  dst_byte_off: Int,
+  chunk_bytes: Int
+) -> Result[Unit, ForeignError] !Gpu !io = {
+  var off = 0
+  while off < total_bytes {
+    let rem = total_bytes - off
+    let take = if rem > chunk_bytes { chunk_bytes } else { rem }
+    let cur_off = off
+    let raw = match io.with_fs_real(() => weight_read_chunk(src, name, cur_off, take)) {
+      Ok(b) -> b
+      Err(msg) -> return Err(fw_fe("weights.dsv41_read", msg))
+    }
+    gpu.copy_bytes_from_host(dst, dst_byte_off + cur_off, raw)?
+    off = off + take
+  }
+  Ok(())
+}
+
+## Stream-upload strictly the EP-local OCP MXFP4 experts (`[expert_start..expert_end)`
+## plus 1 shared expert) for one `DeepSeek-V4.1-Flash` layer in bounded `<= 16 MiB`
+## chunks, verifying `1x32 ue8m0` scale-to-nibble alignment upfront and skipping
+## all remote EP experts with zero host or GPU allocation.
+pub fn upload_dsv41_mxfp4_ep(
+  src: WeightSource,
+  layer_idx: Int,
+  ep_size: Int,
+  ep_rank: Int,
+  num_routed: Int = DSV41_MOE_ROUTED,
+  hidden: Int = DSV41_HIDDEN,
+  inter: Int = DSV41_MOE_INTER,
+  chunk_bytes: Int = DEFAULT_STREAM_CHUNK_BYTES
+) -> Result[Dsv41Mxfp4EpLayer, ForeignError] !Gpu !io = {
+  if chunk_bytes <= 0 || chunk_bytes > DEFAULT_STREAM_CHUNK_BYTES {
+    return Err(fw_fe("weights.dsv41_chunk", "chunk_bytes must be in [1, 16 MiB]"))
+  }
+  let ep_plan = plan_ep_sharding(num_routed, ep_size, ep_rank)?
+  let (gu_nib_b, gu_sc_b) = match mxfp4_matrix_split_bytes(2 * inter, hidden) {
+    Ok(p) -> p
+    Err(msg) -> return Err(fw_fe("weights.dsv41_shape", msg))
+  }
+  let (dn_nib_b, dn_sc_b) = match mxfp4_matrix_split_bytes(hidden, inter) {
+    Ok(p) -> p
+    Err(msg) -> return Err(fw_fe("weights.dsv41_shape", msg))
+  }
+  if gu_nib_b % 4 != 0 || gu_sc_b % 4 != 0 || dn_nib_b % 4 != 0 || dn_sc_b % 4 != 0 {
+    return Err(fw_fe("weights.dsv41_align", "MXFP4 expert buffers must be 4-byte aligned"))
+  }
+
+  let local_n = ep_plan.experts_per_rank + 1
+  # Validate all local expert nibble/scale pairs fail-closed before allocating VRAM
+  var idx = 0
+  while idx < local_n {
+    let eid = if idx == ep_plan.experts_per_rank { num_routed } else { ep_plan.expert_start + idx }
+    let tag_e = if eid == num_routed { DSV41_MOE_ROUTED } else { eid }
+    let gu_w = dsv41_mxfp4_expert_name(layer_idx, tag_e, "gate_up_proj", "weight")
+    let gu_s = dsv41_mxfp4_expert_name(layer_idx, tag_e, "gate_up_proj", "weight_scale")
+    let dn_w = dsv41_mxfp4_expert_name(layer_idx, tag_e, "down_proj", "weight")
+    let dn_s = dsv41_mxfp4_expert_name(layer_idx, tag_e, "down_proj", "weight_scale")
+    match (weight_tensor_info(src, gu_w), weight_tensor_info(src, gu_s)) {
+      (Some(iw), Some(is_)) ->
+        match validate_mxfp4_tensor_pair(iw, is_, 2 * inter, hidden) {
+          Ok(_) -> ()
+          Err(msg) -> return Err(fw_fe("weights.dsv41_mxfp4", msg))
+        }
+      _ -> return Err(fw_fe("weights.dsv41_missing", "missing MXFP4 gate_up pair for layer ${layer_idx} expert ${eid}"))
+    }
+    match (weight_tensor_info(src, dn_w), weight_tensor_info(src, dn_s)) {
+      (Some(iw), Some(is_)) ->
+        match validate_mxfp4_tensor_pair(iw, is_, hidden, inter) {
+          Ok(_) -> ()
+          Err(msg) -> return Err(fw_fe("weights.dsv41_mxfp4", msg))
+        }
+      _ -> return Err(fw_fe("weights.dsv41_missing", "missing MXFP4 down pair for layer ${layer_idx} expert ${eid}"))
+    }
+    idx = idx + 1
+  }
+
+  let gu_nib_buf = gpu.alloc(I32, (local_n * gu_nib_b) / 4)?
+  let gu_sc_buf = gpu.alloc(I32, (local_n * gu_sc_b) / 4)?
+  let dn_nib_buf = gpu.alloc(I32, (local_n * dn_nib_b) / 4)?
+  let dn_sc_buf = gpu.alloc(I32, (local_n * dn_sc_b) / 4)?
+
+  var li = 0
+  while li < local_n {
+    let eid = if li == ep_plan.experts_per_rank { num_routed } else { ep_plan.expert_start + li }
+    let tag_e = if eid == num_routed { DSV41_MOE_ROUTED } else { eid }
+    stream_copy_to_gpu_i32(src, dsv41_mxfp4_expert_name(layer_idx, tag_e, "gate_up_proj", "weight"), gu_nib_b, gu_nib_buf, li * gu_nib_b, chunk_bytes)?
+    stream_copy_to_gpu_i32(src, dsv41_mxfp4_expert_name(layer_idx, tag_e, "gate_up_proj", "weight_scale"), gu_sc_b, gu_sc_buf, li * gu_sc_b, chunk_bytes)?
+    stream_copy_to_gpu_i32(src, dsv41_mxfp4_expert_name(layer_idx, tag_e, "down_proj", "weight"), dn_nib_b, dn_nib_buf, li * dn_nib_b, chunk_bytes)?
+    stream_copy_to_gpu_i32(src, dsv41_mxfp4_expert_name(layer_idx, tag_e, "down_proj", "weight_scale"), dn_sc_b, dn_sc_buf, li * dn_sc_b, chunk_bytes)?
+    li = li + 1
+  }
+  Ok(Dsv41Mxfp4EpLayer {
+    ep_plan = ep_plan,
+    gu_nibbles = gu_nib_buf,
+    gu_scales = gu_sc_buf,
+    dn_nibbles = dn_nib_buf,
+    dn_scales = dn_sc_buf,
+    total_bytes = local_n * (gu_nib_b + gu_sc_b + dn_nib_b + dn_sc_b),
+    experts_loaded = local_n,
+    remote_experts_skipped = num_routed - ep_plan.experts_per_rank,
+  })
+}
+
+# ---- Pure-Dawn Unit Tests (Zero GPU Required) ----
+
+fn make_zero_bytes(n: Int) -> Bytes = {
+  var b = bytes.buf()
+  var i = 0
+  while i < n {
+    b = bytes.put(b, (i * 31 + 7) & 0xFF)
+    i = i + 1
+  }
+  bytes.freeze(b)
+}
+
+test "runtime/flagship_weights validates Qwen4-35B-A3B 40L+MTP tensor maps and BF16/FP8/W4A16 byte budgets" {
+  let bf16_p = match qwen4_weight_manifest_plan(QBf16, tp_size = 1) {
+    Ok(p) -> p
+    Err(e) -> panic(e)
+  }
+  let fp8_p = match qwen4_weight_manifest_plan(QFp8W8A8, tp_size = 1) {
+    Ok(p) -> p
+    Err(e) -> panic(e)
+  }
+  let w4_p = match qwen4_weight_manifest_plan(QW4A16G128, tp_size = 1) {
+    Ok(p) -> p
+    Err(e) -> panic(e)
+  }
+
+  # 40 primary + 1 MTP = 41 layers; BF16 ~71.0 GB, FP8 ~36.3 GB, W4A16 ~20.5 GB
+  assert bf16_p.num_layers == 41 && bf16_p.chunk_bytes == DEFAULT_STREAM_CHUNK_BYTES
+  assert bf16_p.total_bytes > 70000000000 && bf16_p.total_bytes < 72000000000
+  assert fp8_p.total_bytes > 35800000000 && fp8_p.total_bytes < 37000000000
+  assert w4_p.total_bytes > 19500000000 && w4_p.total_bytes < 21500000000
+  assert w4_p.total_bytes < fp8_p.total_bytes && fp8_p.total_bytes < bf16_p.total_bytes
+
+  # Layer tensor map completeness: GDN layer 0 vs Layer 2 (Engram) vs QSA layer 3
+  let l0_bf16 = qwen4_layer_core_specs(0, QBf16)
+  let l2_bf16 = qwen4_layer_core_specs(2, QBf16)
+  let l3_fp8 = qwen4_layer_core_specs(3, QFp8W8A8)
+  assert len(l0_bf16) == 10
+  assert len(l2_bf16) == 11
+  assert len(l3_fp8) == 13
+  assert qwen4_moe_tensor_name(5, 0, "gate_up_proj") == "model.layers.5.mlp.experts.0.gate_up_proj.weight"
+  assert qwen4_moe_tensor_name(5, 256, "down_proj") == "model.layers.5.mlp.shared_expert.down_proj.weight"
+
+  # Reject invalid quant or TP config
+  match qwen4_weight_manifest_plan(QMxfp4E2M1) { Err(_) -> (), Ok(_) -> { assert false } }
+  match qwen4_weight_manifest_plan(QFp8W8A8, tp_size = 3) { Err(_) -> (), Ok(_) -> { assert false } }
+  match qwen4_weight_manifest_plan(QFp8W8A8, tp_size = 4, rank = 4) { Err(_) -> (), Ok(_) -> { assert false } }
+}
+
+test "runtime/flagship_weights validates DeepSeek-V4.1 40L CED EP1/EP4/EP8 sharding and MXFP4 alignment" {
+  let ep1 = match dsv41_weight_manifest_plan(1, 0) { Ok(p) -> p, Err(e) -> panic(e) }
+  let ep4 = match dsv41_weight_manifest_plan(4, 2) { Ok(p) -> p, Err(e) -> panic(e) }
+  let ep8 = match dsv41_weight_manifest_plan(8, 7) { Ok(p) -> p, Err(e) -> panic(e) }
+
+  # EP1 ~295 GB; EP4 loads 96 routed + 1 shared/layer (~74-75 GB/GPU) and skips 288*40=11520 remote experts!
+  assert ep1.local_routed_experts_per_layer == 384 && ep1.skipped_remote_experts_total == 0
+  assert ep1.total_bytes > 290000000000 && ep1.total_bytes < 302000000000
+  assert ep4.local_routed_experts_per_layer == 96 && ep4.shared_experts_per_layer == 1
+  assert ep4.skipped_remote_experts_total == 11520
+  assert ep4.total_bytes > 73000000000 && ep4.total_bytes < 76500000000
+  assert ep8.local_routed_experts_per_layer == 48 && ep8.skipped_remote_experts_total == 13440
+  assert ep8.total_bytes > 37000000000 && ep8.total_bytes < 40500000000
+
+  # Verify layer EP4 spec list only enumerates rank 2's 96 routed experts + 1 shared (97 * 4 = 388 tensors)
+  let ep4_plan = match plan_ep_sharding(384, 4, 2) { Ok(p) -> p, Err(e) -> panic(e.message) }
+  let l0_specs = match dsv41_layer_ep_mxfp4_specs(0, ep4_plan) { Ok(xs) -> xs, Err(e) -> panic(e) }
+  assert len(l0_specs) == 97 * 4
+  assert l0_specs[0].name == "model.layers.0.mlp.experts.192.gate_up_proj.weight"
+  assert l0_specs[len(l0_specs) - 1].name == "model.layers.0.mlp.shared_expert.down_proj.weight_scale"
+
+  # Fail-closed on non-divisible EP size or bad MXFP4 cols % 32 != 0
+  match dsv41_weight_manifest_plan(5, 0) { Err(_) -> (), Ok(_) -> { assert false } }
+  match mxfp4_matrix_split_bytes(64, 48) { Err(_) -> (), Ok(_) -> { assert false } }
+}
+
+test "runtime/flagship_weights streams synthetic multi-shard checkpoint in bounded chunks and rejects bad dtypes/MXFP4 alignment" {
+  let tmp_dir = match io.with_fs_real(() => io.temp_dir("/tmp", "dawn_fw_")) {
+    Ok(d) -> d
+    Err(e) -> panic(e.message)
+  }
+  let s1_path = tmp_dir ++ "/model-00001-of-00002.safetensors"
+  let s2_path = tmp_dir ++ "/model-00002-of-00002.safetensors"
+  let idx_path = tmp_dir ++ "/model.safetensors.index.json"
+
+  # Shard 1: Qwen4 synthetic expert 0 BF16 [4, 32] (256 B) + wrong-dtype negative control
+  let q4_w_name = qwen4_moe_tensor_name(0, 0, "gate_up_proj")
+  let q4_payload = make_zero_bytes(256)
+  let shard1_tensors = [
+    TensorData { name = q4_w_name, dtype = st_dtype.BF16, shape = [4, 32], data = q4_payload },
+    TensorData { name = "bad.dtype.weight", dtype = st_dtype.F32, shape = [4, 32], data = make_zero_bytes(512) },
+  ]
+  # Shard 2: DeepSeek-V4.1 MXFP4 pair for [8, 64] -> nibbles 256 B (U8), scales 16 B (U8), plus broken scale (12 B)
+  let ds_nib_name = dsv41_mxfp4_expert_name(0, 2, "gate_up_proj", "weight")
+  let ds_sc_name = dsv41_mxfp4_expert_name(0, 2, "gate_up_proj", "weight_scale")
+  let ds_bad_sc = "bad.mxfp4.scale"
+  let shard2_tensors = [
+    TensorData { name = ds_nib_name, dtype = st_dtype.U8, shape = [8, 32], data = make_zero_bytes(256) },
+    TensorData { name = ds_sc_name, dtype = st_dtype.U8, shape = [8, 2], data = make_zero_bytes(16) },
+    TensorData { name = ds_bad_sc, dtype = st_dtype.U8, shape = [6, 2], data = make_zero_bytes(12) },
+  ]
+
+  match io.with_fs_real(() => write_file(s1_path, shard1_tensors, map.empty())) {
+    Ok(_) -> ()
+    Err(e) -> panic(st_error_text(e))
+  }
+  match io.with_fs_real(() => write_file(s2_path, shard2_tensors, map.empty())) {
+    Ok(_) -> ()
+    Err(e) -> panic(st_error_text(e))
+  }
+  let idx_json =
+    "{\"metadata\":{\"total_size\":1052},\"weight_map\":{" ++
+    "\"" ++ q4_w_name ++ "\":\"model-00001-of-00002.safetensors\"," ++
+    "\"bad.dtype.weight\":\"model-00001-of-00002.safetensors\"," ++
+    "\"" ++ ds_nib_name ++ "\":\"model-00002-of-00002.safetensors\"," ++
+    "\"" ++ ds_sc_name ++ "\":\"model-00002-of-00002.safetensors\"," ++
+    "\"" ++ ds_bad_sc ++ "\":\"model-00002-of-00002.safetensors\"}}"
+  match io.with_fs_real(() => io.write_bytes(idx_path, bytes.utf8(idx_json))) {
+    Ok(_) -> ()
+    Err(e) -> panic(e.message)
+  }
+
+  let src = match io.with_fs_real(() => open_weight_source(tmp_dir)) {
+    Ok(s) -> s
+    Err(e) -> panic(e)
+  }
+
+  # Bounded streaming round-trip in 64-byte chunks (256 B -> 4 exact chunks)
+  let spec_q4 = make_spec(q4_w_name, st_dtype.BF16, [4, 32])
+  let (got_b, got_chunks) = match stream_tensor_bounded(src, spec_q4, (off, chunk) => {
+    if bytes.slice(q4_payload, off, off + len(chunk)) != chunk {
+      return Err("chunk payload mismatch at ${off}")
+    }
+    Ok(())
+  }, chunk_bytes = 64) {
+    Ok(pair) -> pair
+    Err(e) -> panic(e)
+  }
+  assert got_b == 256 && got_chunks == 4
+
+  # Fail-closed on missing tensor and mismatched dtype
+  match validate_tensor_spec(src, make_spec("nonexistent.weight", st_dtype.BF16, [4, 32])) {
+    Err(_) -> ()
+    Ok(_) -> { assert false }
+  }
+  match validate_tensor_spec(src, make_spec("bad.dtype.weight", st_dtype.BF16, [4, 32])) {
+    Err(_) -> ()
+    Ok(_) -> { assert false }
+  }
+
+  # Validate MXFP4 1x32 ue8m0 scale-to-nibble alignment (pass + fail-closed)
+  match (weight_tensor_info(src, ds_nib_name), weight_tensor_info(src, ds_sc_name), weight_tensor_info(src, ds_bad_sc)) {
+    (Some(in_), Some(is_), Some(ib_)) -> {
+      assert validate_mxfp4_tensor_pair(in_, is_, 8, 64) == Ok((256, 16))
+      match validate_mxfp4_tensor_pair(in_, ib_, 8, 64) {
+        Err(_) -> ()
+        Ok(_) -> { assert false }
+      }
+    }
+    _ -> { assert false }
+  }
+
+  let _ = io.with_fs_real(() => io.delete(idx_path))
+  let _ = io.with_fs_real(() => io.delete(s1_path))
+  let _ = io.with_fs_real(() => io.delete(s2_path))
+  let _ = io.with_fs_real(() => io.delete(tmp_dir))
+}
