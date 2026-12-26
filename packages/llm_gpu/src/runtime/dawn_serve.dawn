@@ -92,6 +92,25 @@ use web/reactor_client.{
   request_sse,
   with_client_header,
 }
+use runtime/kv.{
+  KvLayerLayout,
+  KvPoolSummary,
+  kv_pool_plan_summary,
+  qwen4_35b_hybrid_layout,
+  dsv41_ced_csa2_layout,
+}
+use runtime/state.{BatchStepArgs}
+use runtime/serve_lm.{
+  RecurrentSlotPool,
+  HybridBatchStepArgs,
+  new_recurrent_slot_pool,
+  recurrent_pool_used,
+  recurrent_pool_free,
+  recurrent_slot_for_req,
+  recurrent_slot_acquire,
+  recurrent_slot_bind_step,
+  recurrent_slot_release,
+}
 
 # ---- Section 1: Capabilities, ModelCard, OpenAI Errors, and Hooks ----
 
@@ -1244,6 +1263,680 @@ pub fn run_dawn_serve(
   }
 }
 
+# ---- Section 6: Hybrid Recurrent + KV Continuous-Batching Scheduler Wiring ----
+
+## Per-request tracking record inside [HybridServeSchedState].
+pub type HybridServeReq = {
+  req_id: Int,
+  model_id: String,
+  prompt_len: Int,
+  max_tokens: Int,
+  generated: Int,
+  deadline_ms: Int,
+} derive Show
+
+## Pure-Dawn continuous-batching scheduler state combining a validated hybrid
+## `KvPoolSummary` (`Qwen4-35B-A3B` 30 GDN + 10 QSA or `DeepSeek-V4.1` 10 CSA2
+## anchors) with a leak-free [RecurrentSlotPool].
+pub type HybridServeSchedState = {
+  kv_summary: KvPoolSummary,
+  slot_pool: RecurrentSlotPool,
+  active: Map[Int, HybridServeReq],
+  active_order: List[Int],
+  next_req_id: Int,
+  eos_total: Int,
+  cancel_total: Int,
+  timeout_total: Int,
+  steps_total: Int,
+} derive Show
+
+## Construct a validated [HybridServeSchedState] for hybrid recurrent/CSA2 models.
+pub fn new_hybrid_serve_sched(
+  layouts: List[KvLayerLayout],
+  slot_capacity: Int
+) -> Result[HybridServeSchedState, String] = {
+  let sum = kv_pool_plan_summary(layouts)?
+  let pool = new_recurrent_slot_pool(slot_capacity)?
+  Ok(HybridServeSchedState {
+    kv_summary = sum,
+    slot_pool = pool,
+    active = map.empty(),
+    active_order = [],
+    next_req_id = 1,
+    eos_total = 0,
+    cancel_total = 0,
+    timeout_total = 0,
+    steps_total = 0,
+  })
+}
+
+fn remove_int_from_list(xs: List[Int], target: Int) -> List[Int] = {
+  var out: List[Int] = []
+  for x in xs {
+    if x != target {
+      out = out ++ [x]
+    }
+  }
+  out
+}
+
+## Admit a new request into `st`, allocating a recurrent slot from `slot_pool`
+## and arming its first prefill step zero-reset signal.
+pub fn hybrid_sched_admit(
+  st: HybridServeSchedState,
+  model_id: String,
+  prompt_len: Int,
+  max_tokens: Int,
+  deadline_ms: Int = 0
+) -> Result[(HybridServeSchedState, Int, Int), String] = {
+  if prompt_len <= 0 || max_tokens <= 0 {
+    return Err("hybrid_sched_admit requires positive prompt_len and max_tokens")
+  }
+  let rid = st.next_req_id
+  let (next_pool, slot) = if st.slot_pool.capacity > 0 {
+    recurrent_slot_acquire(st.slot_pool, rid)?
+  } else {
+    (st.slot_pool, -1)
+  }
+  let req = HybridServeReq {
+    req_id = rid,
+    model_id = model_id,
+    prompt_len = prompt_len,
+    max_tokens = max_tokens,
+    generated = 0,
+    deadline_ms = deadline_ms,
+  }
+  let next_st = HybridServeSchedState {
+    ..st,
+    slot_pool = next_pool,
+    active = map.insert(st.active, rid, req),
+    active_order = st.active_order ++ [rid],
+    next_req_id = rid + 1,
+  }
+  Ok((next_st, rid, slot))
+}
+
+## Cancel an in-flight request in `st` and immediately release its recurrent slot.
+pub fn hybrid_sched_cancel(st: HybridServeSchedState, req_id: Int) -> HybridServeSchedState =
+  if not map.has(st.active, req_id) {
+    st
+  } else {
+    HybridServeSchedState {
+      ..st,
+      slot_pool = recurrent_slot_release(st.slot_pool, req_id),
+      active = map.remove(st.active, req_id),
+      active_order = remove_int_from_list(st.active_order, req_id),
+      cancel_total = st.cancel_total + 1,
+    }
+  }
+
+fn evict_expired_hybrid_reqs(
+  st: HybridServeSchedState,
+  now_ms: Int
+) -> (HybridServeSchedState, List[Int]) = {
+  if now_ms <= 0 {
+    return (st, [])
+  }
+  var pool = st.slot_pool
+  var act = st.active
+  var keep: List[Int] = []
+  var expired: List[Int] = []
+  for rid in st.active_order {
+    match map.get(act, rid) {
+      Some(r) ->
+        if r.deadline_ms > 0 && now_ms >= r.deadline_ms {
+          pool = recurrent_slot_release(pool, rid)
+          act = map.remove(act, rid)
+          expired = expired ++ [rid]
+        } else {
+          keep = keep ++ [rid]
+        }
+      None -> ()
+    }
+  }
+  (
+    HybridServeSchedState {
+      ..st,
+      slot_pool = pool,
+      active = act,
+      active_order = keep,
+      timeout_total = st.timeout_total + len(expired),
+    },
+    expired
+  )
+}
+
+## Execute one continuous-batching step on `st`:
+## 1. Reap timed-out requests (`deadline_ms > 0 && now_ms >= deadline_ms`) and
+##    release their recurrent slots;
+## 2. Bind remaining active requests to [HybridBatchStepArgs] (signaling
+##    `reset_slots` on first prefill step and `[]` on subsequent decode steps);
+## 3. Advance generated token counts and auto-release EOS-completed slots.
+## Returns `(next_state, step_args_opt, eos_req_ids, timed_out_req_ids)`.
+pub fn hybrid_sched_step(
+  st0: HybridServeSchedState,
+  now_ms: Int = 0,
+  bucket_seqs: Int = 0
+) -> Result[(HybridServeSchedState, Option[HybridBatchStepArgs], List[Int], List[Int]), String] = {
+  let (st1, expired) = evict_expired_hybrid_reqs(st0, now_ms)
+  let n_act = len(st1.active_order)
+  if n_act == 0 {
+    return Ok((st1, None, [], expired))
+  }
+  var total_toks = 0
+  var max_q = 1
+  var is_dec_only = true
+  for rid in st1.active_order {
+    match map.get(st1.active, rid) {
+      Some(r) ->
+        if r.generated == 0 {
+          is_dec_only = false
+          total_toks = total_toks + r.prompt_len
+          if r.prompt_len > max_q { max_q = r.prompt_len }
+        } else {
+          total_toks = total_toks + 1
+        }
+      None -> ()
+    }
+  }
+  let target_seqs = if bucket_seqs > n_act { bucket_seqs } else { n_act }
+  let base = BatchStepArgs {
+    num_tokens = total_toks,
+    num_seqs = target_seqs,
+    num_logits = n_act,
+    is_decode_only = is_dec_only,
+    max_q_len = max_q,
+  }
+  let (pool_bound, hargs) = recurrent_slot_bind_step(
+    st1.slot_pool,
+    base,
+    st1.active_order,
+    pad_to_seqs = target_seqs
+  )?
+  var pool_after = pool_bound
+  var next_act = st1.active
+  var next_order: List[Int] = []
+  var eos_rids: List[Int] = []
+  for rid in st1.active_order {
+    match map.get(next_act, rid) {
+      Some(r) -> {
+        let g1 = r.generated + 1
+        if g1 >= r.max_tokens {
+          pool_after = recurrent_slot_release(pool_after, rid)
+          next_act = map.remove(next_act, rid)
+          eos_rids = eos_rids ++ [rid]
+        } else {
+          next_act = map.insert(next_act, rid, HybridServeReq { ..r, generated = g1 })
+          next_order = next_order ++ [rid]
+        }
+      }
+      None -> ()
+    }
+  }
+  let next_st = HybridServeSchedState {
+    ..st1,
+    slot_pool = pool_after,
+    active = next_act,
+    active_order = next_order,
+    eos_total = st1.eos_total + len(eos_rids),
+    steps_total = st1.steps_total + 1,
+  }
+  Ok((next_st, Some(hargs), eos_rids, expired))
+}
+
+# ---- Cooperative dawn-serve ChatSlot controller backed by HybridServeSchedState ----
+
+const HYB_TAG_SUBMIT: Int = 1
+const HYB_TAG_CANCEL: Int = 2
+const HYB_TAG_STATS: Int = 3
+const HYB_TAG_STOP: Int = 4
+
+const HYB_REPLY_TOKEN: Int = 1
+const HYB_REPLY_DONE: Int = 2
+const HYB_REPLY_ERR: Int = 3
+
+## Configuration for a cooperative hybrid recurrent+KV continuous-batching
+## `ChatSlot` controller wired into [DawnServeRegistry].
+pub type HybridChatSlotConfig = {
+  kv_layouts: List[KvLayerLayout],
+  slot_capacity: Int,
+  bucket_seqs: Int,
+  request_timeout_ms: Int,
+}
+
+## Observable slot-pool and lifecycle statistics for a [HybridChatController].
+pub type HybridSlotStats = {
+  used: Int,
+  free: Int,
+  total_allocs: Int,
+  total_resets: Int,
+  total_releases: Int,
+  eos_total: Int,
+  cancel_total: Int,
+  timeout_total: Int,
+  steps_total: Int,
+} derive Show
+
+## Running cooperative hybrid scheduler controller mounted into `dawn-serve`.
+pub type HybridChatController = {
+  inbox: Channel,
+  fiber: FiberId,
+}
+
+fn send_hyb_reply(ch: Channel, tag: Int, slot_id: Int, did_reset: Int, text: String) -> Bool !io = {
+  let frame = bytes.pack_ints([tag, slot_id, did_reset], 4) ++ bytes.utf8(text)
+  match domain.with_domain_real(() => domain.chan_try_send_bytes(ch, frame)) {
+    Ok(ok) -> ok
+    Err(_) -> false
+  }
+}
+
+fn slot_in_list(xs: List[Int], target: Int) -> Bool = {
+  for x in xs {
+    if x == target {
+      return true
+    }
+  }
+  false
+}
+
+fn hyb_actor_handle_frame(
+  st0: HybridServeSchedState,
+  reply_chs0: Map[Int, Channel],
+  ch_to_rid0: Map[Int, Int],
+  frame: Bytes,
+  timeout_ms: Int,
+  t0: io.Instant
+) -> (HybridServeSchedState, Map[Int, Channel], Map[Int, Int], Bool) !io = {
+  if len(frame) < 4 {
+    return (st0, reply_chs0, ch_to_rid0, true)
+  }
+  let tag = bytes.unpack_ints(bytes.slice(frame, 0, 4), 4, true)[0]
+  if tag == HYB_TAG_STOP {
+    return (st0, reply_chs0, ch_to_rid0, false)
+  }
+  if tag == HYB_TAG_SUBMIT && len(frame) >= 24 {
+    let cid = bytes.unpack_ints(bytes.slice(frame, 4, 12), 8, true)[0]
+    let plen = bytes.unpack_ints(bytes.slice(frame, 12, 16), 4, true)[0]
+    let max_t = bytes.unpack_ints(bytes.slice(frame, 16, 20), 4, true)[0]
+    let req_to = bytes.unpack_ints(bytes.slice(frame, 20, 24), 4, true)[0]
+    let model_id = bytes.decode_utf8_lossy(bytes.slice(frame, 24, len(frame)))
+    let rc = channel_from_id(cid)
+    let eff_to = if req_to > 0 { req_to } else { timeout_ms }
+    let dl = if eff_to > 0 { elapsed_ms_since(t0) + eff_to } else { 0 }
+    match hybrid_sched_admit(st0, model_id, plen, max_t, deadline_ms = dl) {
+      Ok((st1, rid, _slot)) ->
+        (st1, map.insert(reply_chs0, rid, rc), map.insert(ch_to_rid0, cid, rid), true)
+      Err(msg) -> {
+        let _ = send_hyb_reply(rc, HYB_REPLY_ERR, -1, 0, msg)
+        close_drop_chan(rc)
+        (st0, reply_chs0, ch_to_rid0, true)
+      }
+    }
+  } else if tag == HYB_TAG_CANCEL && len(frame) >= 12 {
+    let cid = bytes.unpack_ints(bytes.slice(frame, 4, 12), 8, true)[0]
+    match map.get(ch_to_rid0, cid) {
+      None -> (st0, reply_chs0, ch_to_rid0, true)
+      Some(rid) -> {
+        match map.get(reply_chs0, rid) {
+          Some(rc) -> close_drop_chan(rc)
+          None -> ()
+        }
+        (
+          hybrid_sched_cancel(st0, rid),
+          map.remove(reply_chs0, rid),
+          map.remove(ch_to_rid0, cid),
+          true
+        )
+      }
+    }
+  } else if tag == HYB_TAG_STATS && len(frame) >= 12 {
+    let cid = bytes.unpack_ints(bytes.slice(frame, 4, 12), 8, true)[0]
+    let rc = channel_from_id(cid)
+    let payload = bytes.pack_ints([
+      recurrent_pool_used(st0.slot_pool),
+      recurrent_pool_free(st0.slot_pool),
+      st0.slot_pool.total_allocs,
+      st0.slot_pool.total_resets,
+      st0.slot_pool.total_releases,
+      st0.eos_total,
+      st0.cancel_total,
+      st0.timeout_total,
+      st0.steps_total,
+    ], 4)
+    let _ = domain.with_domain_real(() => domain.chan_try_send_bytes(rc, payload))
+    close_drop_chan(rc)
+    (st0, reply_chs0, ch_to_rid0, true)
+  } else {
+    (st0, reply_chs0, ch_to_rid0, true)
+  }
+}
+
+fn hyb_actor_step(
+  st0: HybridServeSchedState,
+  reply_chs0: Map[Int, Channel],
+  ch_to_rid0: Map[Int, Int],
+  bucket_seqs: Int,
+  now_ms: Int
+) -> (HybridServeSchedState, Map[Int, Channel], Map[Int, Int]) !io = {
+  let pre_order = st0.active_order
+  var st = st0
+  var rchs = reply_chs0
+  var c2r = ch_to_rid0
+  match hybrid_sched_step(st, now_ms = now_ms, bucket_seqs = bucket_seqs) {
+    Err(_) -> (st, rchs, c2r)
+    Ok((st1, hargs_opt, eos_rids, exp_rids)) -> {
+      st = st1
+      for rid in exp_rids {
+        match map.get(rchs, rid) {
+          Some(rc) -> {
+            let cid = channel_id(rc)
+            let _ = send_hyb_reply(rc, HYB_REPLY_ERR, -1, 0, "request timed out")
+            close_drop_chan(rc)
+            rchs = map.remove(rchs, rid)
+            c2r = map.remove(c2r, cid)
+          }
+          None -> ()
+        }
+      }
+      match hargs_opt {
+        None -> ()
+        Some(hargs) -> {
+          var live_rids: List[Int] = []
+          for rid in pre_order {
+            if not slot_in_list(exp_rids, rid) {
+              live_rids = live_rids ++ [rid]
+            }
+          }
+          var idx = 0
+          while idx < len(live_rids) {
+            let rid = live_rids[idx]
+            let sid = if idx < len(hargs.seq_slot_ids) { hargs.seq_slot_ids[idx] } else { -1 }
+            let did_r = if sid >= 0 && slot_in_list(hargs.reset_slots, sid) { 1 } else { 0 }
+            let is_eos = slot_in_list(eos_rids, rid)
+            match map.get(rchs, rid) {
+              Some(rc) -> {
+                let cid = channel_id(rc)
+                let piece = if did_r == 1 { "s${sid}:reset" } else { " s${sid}:dec" }
+                let sent = send_hyb_reply(rc, HYB_REPLY_TOKEN, sid, did_r, piece)
+                if not sent {
+                  close_drop_chan(rc)
+                  rchs = map.remove(rchs, rid)
+                  c2r = map.remove(c2r, cid)
+                  st = hybrid_sched_cancel(st, rid)
+                } else if is_eos {
+                  let _ = send_hyb_reply(rc, HYB_REPLY_DONE, sid, 0, "stop")
+                  close_drop_chan(rc)
+                  rchs = map.remove(rchs, rid)
+                  c2r = map.remove(c2r, cid)
+                }
+              }
+              None -> ()
+            }
+            idx = idx + 1
+          }
+        }
+      }
+      (st, rchs, c2r)
+    }
+  }
+}
+
+fn hybrid_chat_actor_loop(
+  inbox: Channel,
+  st_init: HybridServeSchedState,
+  bucket_seqs: Int,
+  timeout_ms: Int
+) -> Unit !Fiber !Timer !Net !io = {
+  let t0 = io.with_clock_real(() => io.now())
+  var st = st_init
+  var rchs: Map[Int, Channel] = map.empty()
+  var c2r: Map[Int, Int] = map.empty()
+  var running = true
+
+  while running {
+    if len(st.active_order) == 0 {
+      match domain.with_domain_real(() => domain.chan_recv_bytes_async(inbox)) {
+        Ok(Some(frame)) -> {
+          let (s1, r1, c1, keep) = hyb_actor_handle_frame(st, rchs, c2r, frame, timeout_ms, t0)
+          st = s1
+          rchs = r1
+          c2r = c1
+          running = keep
+        }
+        _ -> { running = false }
+      }
+    } else {
+      sleep_ms(1)
+    }
+
+    var draining = running
+    while draining {
+      match domain.with_domain_real(() => domain.chan_try_recv_bytes(inbox)) {
+        Ok(Some(frame)) -> {
+          let (s1, r1, c1, keep) = hyb_actor_handle_frame(st, rchs, c2r, frame, timeout_ms, t0)
+          st = s1
+          rchs = r1
+          c2r = c1
+          if not keep {
+            running = false
+            draining = false
+          }
+        }
+        Ok(None) -> {
+          draining = false
+          running = false
+        }
+        Err(_) -> { draining = false }
+      }
+    }
+
+    if running && len(st.active_order) > 0 {
+      let (s2, r2, c2) = hyb_actor_step(st, rchs, c2r, bucket_seqs, elapsed_ms_since(t0))
+      st = s2
+      rchs = r2
+      c2r = c2
+    }
+  }
+
+  for rid in map.keys(rchs) {
+    match map.get(rchs, rid) {
+      Some(rc) -> close_drop_chan(rc)
+      None -> ()
+    }
+    st = hybrid_sched_cancel(st, rid)
+  }
+}
+
+## Start a cooperative hybrid recurrent+KV continuous-batching controller inside
+## an active `std/net.with_reactor` scope. Stop cleanly with [stop_hybrid_chat_controller].
+pub fn start_hybrid_chat_controller(
+  cfg: HybridChatSlotConfig
+) -> Result[HybridChatController, ForeignError] !Fiber !Timer !Net !io = {
+  let st0 = match new_hybrid_serve_sched(cfg.kv_layouts, cfg.slot_capacity) {
+    Ok(s) -> s
+    Err(msg) -> return Err(ForeignError { kind = "dawn_serve.hybrid_config", message = msg, cause = None })
+  }
+  let inbox = match domain.with_domain_real(() => domain.chan_new(0)) {
+    Ok(c) -> c
+    Err(e) -> return Err(e)
+  }
+  let actor_inbox = match domain.with_domain_real(() => domain.chan_clone(inbox)) {
+    Ok(c) -> c
+    Err(e) -> {
+      close_drop_chan(inbox)
+      return Err(e)
+    }
+  }
+  let f = fiber_spawn(() => {
+    hybrid_chat_actor_loop(actor_inbox, st0, cfg.bucket_seqs, cfg.request_timeout_ms)
+    close_drop_chan(actor_inbox)
+  })
+  Ok(HybridChatController { inbox = inbox, fiber = f })
+}
+
+## Stop a running [HybridChatController], joining its scheduler fiber cleanly.
+pub fn stop_hybrid_chat_controller(ctrl: HybridChatController) -> Unit !Fiber !Net !io = {
+  let _ = domain.with_domain_real(() => domain.chan_try_send_bytes(ctrl.inbox, bytes.pack_ints([HYB_TAG_STOP], 4)))
+  let _ = fiber_join(ctrl.fiber)
+  close_drop_chan(ctrl.inbox)
+}
+
+## Query live recurrent-slot utilization and lifecycle counters from `ctrl`.
+pub fn query_hybrid_slot_stats(
+  ctrl: HybridChatController
+) -> Result[HybridSlotStats, String] !Fiber !Timer !Net !io = {
+  let reply_ch = match domain.with_domain_real(() => domain.chan_new(0)) {
+    Ok(c) -> c
+    Err(e) -> return Err("alloc stats channel: " ++ e.message)
+  }
+  with rc <- bracket(reply_ch, c => close_drop_chan(c))
+  match domain.with_domain_real(() => domain.chan_clone(rc)) {
+    Err(e) -> Err("clone stats channel: " ++ e.message)
+    Ok(cloned) -> {
+      let frame = bytes.pack_ints([HYB_TAG_STATS], 4) ++ bytes.pack_ints([channel_id(cloned)], 8)
+      match domain.with_domain_real(() => domain.chan_try_send_bytes(ctrl.inbox, frame)) {
+        Ok(true) ->
+          match domain.with_domain_real(() => domain.chan_recv_bytes_async(rc)) {
+            Ok(Some(raw)) if len(raw) >= 36 -> {
+              let vs = bytes.unpack_ints(bytes.slice(raw, 0, 36), 4, true)
+              Ok(HybridSlotStats {
+                used = vs[0],
+                free = vs[1],
+                total_allocs = vs[2],
+                total_resets = vs[3],
+                total_releases = vs[4],
+                eos_total = vs[5],
+                cancel_total = vs[6],
+                timeout_total = vs[7],
+                steps_total = vs[8],
+              })
+            }
+            _ -> Err("hybrid stats reply channel closed or truncated")
+          }
+        _ -> {
+          close_drop_chan(cloned)
+          Err("hybrid controller inbox closed")
+        }
+      }
+    }
+  }
+}
+
+fn parse_hyb_int_field(body: Json, key: String, fallback: Int) -> Int =
+  match body {
+    JObj(m) -> match map.get(m, key) {
+      Some(JInt(v)) if v > 0 -> v
+      _ -> fallback
+    }
+    _ -> fallback
+  }
+
+fn run_hybrid_chat_on_chan(
+  rc: Channel,
+  inbox: Channel,
+  model_id: String,
+  prompt_len: Int,
+  max_tokens: Int,
+  req_timeout_ms: Int,
+  on_token: fn(String) -> Bool !Fiber !Timer !Net !io
+) -> Result[String, OpenAiError] !Fiber !Timer !Net !io = {
+  let sched_rc = match domain.with_domain_real(() => domain.chan_clone(rc)) {
+    Ok(c) -> c
+    Err(e) -> return Err(openai_internal_error("clone hybrid reply channel: " ++ e.message))
+  }
+  let cid = channel_id(sched_rc)
+  let frame =
+    bytes.pack_ints([HYB_TAG_SUBMIT], 4) ++
+    bytes.pack_ints([cid], 8) ++
+    bytes.pack_ints([prompt_len, max_tokens, req_timeout_ms], 4) ++
+    bytes.utf8(model_id)
+  match domain.with_domain_real(() => domain.chan_try_send_bytes(inbox, frame)) {
+    Ok(true) -> ()
+    _ -> {
+      close_drop_chan(sched_rc)
+      return Err(openai_internal_error("hybrid chat scheduler unavailable"))
+    }
+  }
+  var acc = ""
+  var done = false
+  while not done {
+    match domain.with_domain_real(() => domain.chan_recv_bytes_async(rc)) {
+      Ok(Some(msg)) if len(msg) >= 12 -> {
+        let hdr = bytes.unpack_ints(bytes.slice(msg, 0, 12), 4, true)
+        let txt = bytes.decode_utf8_lossy(bytes.slice(msg, 12, len(msg)))
+        if hdr[0] == HYB_REPLY_TOKEN {
+          acc = acc ++ txt
+          if not on_token(txt) {
+            let cf = bytes.pack_ints([HYB_TAG_CANCEL], 4) ++ bytes.pack_ints([cid], 8)
+            let _ = domain.with_domain_real(() => domain.chan_try_send_bytes(inbox, cf))
+            done = true
+          }
+        } else if hdr[0] == HYB_REPLY_DONE {
+          done = true
+        } else {
+          return Err(openai_rate_limited(1, txt))
+        }
+      }
+      _ -> {
+        let cf = bytes.pack_ints([HYB_TAG_CANCEL], 4) ++ bytes.pack_ints([cid], 8)
+        let _ = domain.with_domain_real(() => domain.chan_try_send_bytes(inbox, cf))
+        return Err(openai_internal_error("hybrid scheduler stream closed"))
+      }
+    }
+  }
+  Ok(acc)
+}
+
+fn run_hybrid_chat_request(
+  inbox: Channel,
+  model_id: String,
+  prompt_len: Int,
+  max_tokens: Int,
+  req_timeout_ms: Int,
+  on_token: fn(String) -> Bool !Fiber !Timer !Net !io
+) -> Result[String, OpenAiError] !Fiber !Timer !Net !io = {
+  let reply_ch = match domain.with_domain_real(() => domain.chan_new(0)) {
+    Ok(c) -> c
+    Err(e) -> return Err(openai_internal_error("alloc hybrid reply channel: " ++ e.message))
+  }
+  with rc <- bracket(reply_ch, c => close_drop_chan(c))
+  run_hybrid_chat_on_chan(rc, inbox, model_id, prompt_len, max_tokens, req_timeout_ms, on_token)
+}
+
+## Mount a [HybridChatController] onto `reg`'s `POST /v1/chat/completions` slot
+## so incoming chat requests automatically acquire recurrent state slots on
+## admission, signal `reset_slots` on first prefill step, and release slots on
+## EOS, client cancel, or timeout.
+pub fn with_hybrid_chat_controller(
+  reg: DawnServeRegistry,
+  ctrl: HybridChatController
+) -> DawnServeRegistry = {
+  let inbox = ctrl.inbox
+  with_chat_slot(reg, (_req, card, body, is_stream) => {
+    let max_t = parse_hyb_int_field(body, "max_tokens", 3)
+    let plen = parse_hyb_int_field(body, "prompt_tokens", 4)
+    let req_to = parse_hyb_int_field(body, "timeout_ms", 0)
+    if is_stream {
+      Ok(ChatSse([], sw => {
+        let _ = run_hybrid_chat_request(inbox, card.id, plen, max_t, req_to, piece => {
+          let payload = "{\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" ++ piece ++ "\"}}]}"
+          match send_data(sw, payload) {
+            Ok(_) -> true
+            Err(_) -> false
+          }
+        })
+        let _ = send_data(sw, "[DONE]")
+        ()
+      }))
+    } else {
+      let full = run_hybrid_chat_request(inbox, card.id, plen, max_t, req_to, _p => true)?
+      let resp_body = "{\"id\":\"chatcmpl-hybrid\",\"object\":\"chat.completion\",\"model\":\"" ++ card.id ++ "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" ++ full ++ "\"},\"finish_reason\":\"stop\"}]}"
+      Ok(ChatJson(200, resp_body, []))
+    }
+  })
+}
+
 # ---- Pure-CPU unit tests & live loopback HTTP/1.1 end-to-end verification ----
 
 fn mock_card(id: String, cap: ModelCapability, vision: Bool, tools: Bool, audio: Bool) -> ModelCard =
@@ -1684,6 +2377,142 @@ test "start_dawn_serve mounts optional CORS middleware and drain_dawn_serve drai
     with _guard <- bracket(h, x => stop_dawn_serve(x))
     let ep = TcpEndpoint("127.0.0.1", dawn_serve_port(h))
     verify_cors_and_drain(h, ep, default_client_config())
+  }) {
+    Ok(_) -> ()
+    Err(e) -> { assert e.kind == "io.unsupported_backend" }
+  }
+}
+
+fn verify_hybrid_dsv41_state_machine() -> Unit = {
+  let dsv_lays = match dsv41_ced_csa2_layout(page_size = 64, num_pages = 64) {
+    Ok(ls) -> ls
+    Err(e) -> panic(e)
+  }
+  let hs0 = match new_hybrid_serve_sched(dsv_lays, 2) {
+    Ok(s) -> s
+    Err(e) -> panic(e)
+  }
+  check_serve(hs0.kv_summary.physical_kv_layers == 10 && hs0.kv_summary.shared_anchor_layers == 30, "DSv4.1 10 physical anchors")
+
+  let (hs1, r1, s1) = match hybrid_sched_admit(hs0, "deepseek-v4.1-flash", 16, 2, deadline_ms = 100) {
+    Ok(t) -> t
+    Err(e) -> panic(e)
+  }
+  let (hs2, r2, s2) = match hybrid_sched_admit(hs1, "deepseek-v4.1-flash", 8, 3, deadline_ms = 50) {
+    Ok(t) -> t
+    Err(e) -> panic(e)
+  }
+  check_serve(s1 == 0 && s2 == 1, "admitted slots 0 and 1")
+  match hybrid_sched_admit(hs2, "deepseek-v4.1-flash", 4, 1) {
+    Err(_) -> ()
+    Ok(_) -> panic("expected slot exhaustion error")
+  }
+
+  let (hs3, h1_opt, eos1, exp1) = match hybrid_sched_step(hs2, now_ms = 10, bucket_seqs = 4) {
+    Ok(t) -> t
+    Err(e) -> panic(e)
+  }
+  check_serve(len(eos1) == 0 && len(exp1) == 0, "no eos or timeout on step 1")
+  match h1_opt {
+    Some(h1) -> {
+      check_serve(not h1.base.is_decode_only, "step 1 is prefill")
+      check_serve(h1.seq_slot_ids == [0, 1, -1, -1], "step 1 bucket-padded slot ids")
+      check_serve(h1.reset_slots == [0, 1], "step 1 resets both newly admitted slots")
+    }
+    None -> panic("expected step 1 args")
+  }
+
+  let (hs4, h2_opt, eos2, exp2) = match hybrid_sched_step(hs3, now_ms = 60, bucket_seqs = 2) {
+    Ok(t) -> t
+    Err(e) -> panic(e)
+  }
+  check_serve(exp2 == [r2] && eos2 == [r1], "r2 timed out and r1 finished EOS")
+  match h2_opt {
+    Some(h2) -> {
+      check_serve(h2.base.is_decode_only, "step 2 is decode-only")
+      check_serve(h2.seq_slot_ids == [0, -1], "step 2 runs r1 in slot 0")
+      check_serve(h2.reset_slots == [], "decode step emits zero resets")
+    }
+    None -> panic("expected step 2 args")
+  }
+  check_serve(recurrent_pool_used(hs4.slot_pool) == 0 && recurrent_pool_free(hs4.slot_pool) == 2, "zero slot leak after timeout + EOS")
+
+  let (hs5, r3, s3) = match hybrid_sched_admit(hs4, "deepseek-v4.1-flash", 4, 2) {
+    Ok(t) -> t
+    Err(e) -> panic(e)
+  }
+  check_serve(s3 == 0 && recurrent_slot_for_req(hs5.slot_pool, r3) == Some(0), "slot 0 deterministically reused")
+  let hs6 = hybrid_sched_cancel(hs5, r3)
+  check_serve(recurrent_pool_used(hs6.slot_pool) == 0 && hs6.cancel_total == 1, "cancel releases slot cleanly")
+}
+
+fn verify_hybrid_qwen4_loopback(ep: ClientEndpoint, ccfg: ClientConfig, ctrl: HybridChatController) -> Unit !Fiber !Timer !Net !io = {
+  let req_json = client_post_text(
+    "/v1/chat/completions",
+    "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":3,\"stream\":false}",
+    content_type = "application/json"
+  )
+  let r_json = match http_request(ep, req_json, ccfg) {
+    Ok(r) -> r
+    Err(e) -> panic("hybrid JSON request failed: " ++ e.message)
+  }
+  check_serve(r_json.status == 200, "hybrid JSON 200")
+  let jtxt = client_body_text(r_json)
+  check_serve(str.contains(jtxt, "s0:reset s0:dec s0:dec"), "first prefill reset + 2 decode steps: " ++ jtxt)
+
+  let req_sse = client_post_text(
+    "/v1/chat/completions",
+    "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":2,\"stream\":true}",
+    content_type = "application/json"
+  )
+  let (sse_joined, sse_chunks) = match request_sse(ep, req_sse, ccfg, ("", 0), (acc, ev) => {
+    let (joined, cnt) = acc
+    ((joined ++ ev.data ++ "\n", cnt + 1), true)
+  }) {
+    Ok((_resp, out)) -> out
+    Err(e) -> panic("hybrid SSE request failed: " ++ e.message)
+  }
+  check_serve(sse_chunks == 3, "hybrid SSE chunk count")
+  check_serve(str.contains(sse_joined, "s0:reset") && str.contains(sse_joined, "s0:dec") && str.contains(sse_joined, "[DONE]"), "hybrid SSE stream reset+dec+DONE")
+
+  let stats = match query_hybrid_slot_stats(ctrl) {
+    Ok(s) -> s
+    Err(e) -> panic("query_hybrid_slot_stats failed: " ++ e)
+  }
+  check_serve(stats.used == 0 && stats.free == 2, "zero leaked recurrent slots after EOS")
+  check_serve(stats.total_allocs == 2 && stats.total_resets == 2 && stats.total_releases == 2, "exact alloc/reset/release accounting")
+  check_serve(stats.eos_total == 2 && stats.cancel_total == 0 && stats.timeout_total == 0, "exact EOS completion accounting")
+}
+
+test "dawn_serve hybrid continuous-batching scheduler manages Qwen4 and DSv4.1 slots across prefill, decode, EOS, cancel, and timeout" {
+  verify_hybrid_dsv41_state_machine()
+  let q4_lays = match qwen4_35b_hybrid_layout(tp_size = 1, page_size = 32, num_pages = 32) {
+    Ok(ls) -> ls
+    Err(e) -> panic(e)
+  }
+  match with_reactor(() => {
+    let ctrl = match start_hybrid_chat_controller(HybridChatSlotConfig {
+      kv_layouts = q4_lays,
+      slot_capacity = 2,
+      bucket_seqs = 4,
+      request_timeout_ms = 5000,
+    }) {
+      Ok(c) -> c
+      Err(e) -> panic("start_hybrid_chat_controller failed: " ++ e.message)
+    }
+    with _cguard <- bracket(ctrl, c => stop_hybrid_chat_controller(c))
+    let reg = with_hybrid_chat_controller(
+      register_model(new_registry(), mock_card("qwen4-35b-a3b", CapChat, false, false, false)),
+      ctrl
+    )
+    let cfg = ServerConfig { ..default_server_config(), reuse_port = false }
+    let h = match start_dawn_serve("127.0.0.1", 0, cfg, reg) {
+      Ok(sv) -> sv
+      Err(e) -> panic("start_dawn_serve hybrid failed: " ++ e.message)
+    }
+    with _sguard <- bracket(h, x => stop_dawn_serve(x))
+    let ep = TcpEndpoint("127.0.0.1", dawn_serve_port(h))
+    verify_hybrid_qwen4_loopback(ep, default_client_config(), ctrl)
   }) {
     Ok(_) -> ()
     Err(e) -> { assert e.kind == "io.unsupported_backend" }
