@@ -488,6 +488,7 @@ GitHub URL——那套实现不在 main。
 - [GPU N20：持久化块调度（Persistent Tile Scheduling）、Group-M L2 Swizzle 与 EntryHints 性能跃迁](gpu-n20-persistent-tuning-design.md)
 - [`std/gpu` 非阻塞 CUDA Stream、CUDA Graph 捕获与多卡 Primary Context 原语设计](gpu-stream-graph-design.md)
 - [`packages/nccl` 零硬依赖 NCCL 2.x 集合通信与点对点通信包设计](pkg-nccl-design.md)
+- [`packages/cudax` 零硬依赖扩展 CUDA 驱动、PDL 与 PTX Cubin 逃生舱包设计](pkg-cudax-design.md)
 - [`packages/llm_gpu` 纯 Dawn 零 Python GPU 大模型推理、SSE 服务与多卡 TP/FSDP2 训练包设计](pkg-llm-gpu-design.md)
 - [Phase M4-d：纯 Dawn `std/net` TCP Rendezvous、2D HSDP 与 4 阶段 `1F1B` 流水线并行设计](m4d-pp-hsdp-design.md)
 - [Phase M4-e：全栈 3D 混合并行（`TP x PP x DP`）与 7.5B HSDP / FSDP2 扩展设计](m4e-3d-parallel-design.md)
