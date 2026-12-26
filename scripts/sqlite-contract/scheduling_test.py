@@ -84,4 +84,15 @@ class OrderedPrivateCases(unittest.TestCase):
                 with self.assertRaises(SystemExit):contract.main()
                 child.assert_not_called()
 
+class LeakFinalizeHarness(unittest.TestCase):
+    def test_leak_mode_returns_cleanly_without_panicking_on_close(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            _, pkg = contract.native_package(work, 'mutant-leak-finalize', work / 'simple.so', work / 'probe.so', 'leak')
+            src = (pkg / 'src/sqlite.dawn').read_text()
+            self.assertIn('fn exercise_leak_finalize()', src)
+            main_part = src[src.index('pub fn main()'):]
+            self.assertIn('exercise_leak_finalize()', main_part)
+            self.assertNotIn('exercise_handles()', main_part)
+
 if __name__=='__main__':unittest.main()

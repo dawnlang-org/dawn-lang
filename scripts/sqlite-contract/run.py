@@ -156,7 +156,13 @@ def native_package(work, name, simple, probe, mode="all"):
     shutil.copytree(PACKAGE, tree / "packages/sqlite")
     pkg = tree / "packages/sqlite"
     native = (HERE / "native.dawn").read_text()
-    if mode in ("fts", "commit"):
+    if mode == "leak":
+        native = native[:native.index("pub fn main()")]
+        native += '''pub fn main() -> Unit !io = {
+  exercise_leak_finalize()
+}
+'''
+    elif mode in ("fts", "commit"):
         native = native[:native.index("pub fn main()")]
         native += '''pub fn main() -> Unit !io = {
   let result: Result[Unit, ForeignError] = with_db(":memory:", db => {
@@ -294,7 +300,12 @@ pub fn main() -> Unit !io = match sq_open(":memory:", false) {
     }
     def mutant_case(item):
         name, expected = item
-        mode = "fts" if name == "no-simple" else "commit" if name == "commit-rollback" else "all"
+        mode = (
+            "fts" if name == "no-simple"
+            else "commit" if name == "commit-rollback"
+            else "leak" if name == "leak-finalize"
+            else "all"
+        )
         tree, pkg = native_package(work, "mutant-" + name, simple, probe, mode)
         run([sys.executable, HERE / "mutate.py", name, tree])
         # A mutant compiler or C syntax failure is never evidence of detection.
