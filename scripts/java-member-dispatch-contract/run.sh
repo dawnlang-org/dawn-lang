@@ -242,7 +242,7 @@ build_mutant_cli() {
   cp -R "$root/selfhost" "$dir/selfhost"
   cp -R "$root/compiler-plan" "$dir/compiler-plan"
   ln -s "$root/packages" "$dir/packages"
-  mutate "$name" "$dir/selfhost"
+  mutate "$name" "$dir/selfhost" || fail "$name mutation failed"
 
   if ! "$builder_cli" build "$dir/selfhost" -o "$dir/compiler.jar" \
       > "$dir/build.out" 2>&1; then
@@ -368,18 +368,18 @@ elif name == "bare-member-calls":
 elif name == "parser-uppercase-method":
     replace_once(
         "parser",
-        "        let st3 = adv1(p, st2)\n"
-        "        e = EFieldAcc(e, nt.text, nt.lo, nt.hi, e_lo(e), nt.hi)\n"
-        "        st1 = st3",
-        "        let st3 = adv1(p, st2)\n"
-        "        if at_kind(p, st3, LPAREN) {\n"
-        "          let (st6, args, close) = call_args(p, st3)?\n"
-        "          e = EMethod(e, nt.text, args, nt.lo, nt.hi, e_lo(e), close.hi)\n"
-        "          st1 = st6\n"
-        "        } else {\n"
+        "          let st3 = adv1(p, st2)\n"
         "          e = EFieldAcc(e, nt.text, nt.lo, nt.hi, e_lo(e), nt.hi)\n"
-        "          st1 = st3\n"
-        "        }",
+        "          st1 = st3",
+        "          let st3 = adv1(p, st2)\n"
+        "          if at_kind(p, st3, LPAREN) {\n"
+        "            let (st6, args, close) = call_args(p, st3)?\n"
+        "            e = EMethod(e, nt.text, args, nt.lo, nt.hi, e_lo(e), close.hi)\n"
+        "            st1 = st6\n"
+        "          } else {\n"
+        "            e = EFieldAcc(e, nt.text, nt.lo, nt.hi, e_lo(e), nt.hi)\n"
+        "            st1 = st3\n"
+        "          }",
     )
 elif name == "drop-lsp-children":
     replace_once(
@@ -390,14 +390,7 @@ elif name == "drop-lsp-children":
         # is a mutant neither of them owns. Without this arm an XJava call
         # falls through to walk_apply_value, whose shapes do not match, and
         # every type inside the call is dropped.
-        """            Some(XJava(call, _, _, _, _)) -> {
-              match call.target {
-                Some(tt) -> { q = walk_e(qc, q, recv, Some(tt)) }
-                None -> { q = walk_e(qc, q, recv, None) }
-              }
-              q = walk_list(qc, q, args, opt_list(call.args))
-            }
-""",
+        "            Some(XJava(call, _, _, _, _)) -> { q = walk_apply_java(qc, q, recv, args, call.target, call.args) }\n",
         "",
     )
 else:

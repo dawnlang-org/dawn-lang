@@ -106,7 +106,7 @@ MUTATIONS = {
   let f = CFun {
     definition = synthetic_definition("builtin-value:" ++ name),
     name = lam,
-    owner = st5.owner,
+    owner = st5.shared.owner,
     captures = [],
     params = ps,
     dicts = [],
@@ -119,7 +119,7 @@ MUTATIONS = {
   let f = CFun {
     definition = synthetic_definition("builtin-value:" ++ name),
     name = lam,
-    owner = st5.owner,
+    owner = st5.shared.owner,
     captures = [],
     params = ps,
     dicts = [],
@@ -164,9 +164,9 @@ MUTATIONS = {
     # `ev_get_scoped` in its body asks for a record no caller puts in the pack.
     "lint-scoped-row-erased": ((
         LOWER,
-        """  }, CClosure(name, st2.owner, cap_args, ty))
+        """  }, CClosure(name, st2.shared.owner, cap_args, ty))
 }""",
-        """  }, CClosure(name, st2.owner, cap_args,
+        """  }, CClosure(name, st2.shared.owner, cap_args,
       match ty { TyFn(vs, r, _, c, k) -> TyFn(vs, r, EPure, c, k), _ -> ty }))
 }""",
     ),),
@@ -175,9 +175,9 @@ MUTATIONS = {
     "lint-scoped-read-plain": ((
         LOWER,
         """        let raw = CIntrinsic("ev_get_scoped", [pack, CInt(key), instance], erased_ev_ty(), CNoSite)
-        adapt_out(raw, erased_ev_ty(), ty_adt(eid, [], capture.empty_arguments()))""",
+        CUnbox(raw, ty_adt(eid, [], capture.empty_arguments()))""",
         """        let raw = CIntrinsic("ev_get", [pack, CInt(key)], erased_ev_ty(), CNoSite)
-        adapt_out(raw, erased_ev_ty(), ty_adt(eid, [], capture.empty_arguments()))""",
+        CUnbox(raw, ty_adt(eid, [], capture.empty_arguments()))""",
     ),),
     # arith D8: the primitive Int/Float slot of an operator trait without the
     # evidence parameter its method's projection asks for. The JVM fails to

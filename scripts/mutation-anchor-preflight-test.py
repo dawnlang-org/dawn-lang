@@ -157,8 +157,8 @@ class PreflightTests(unittest.TestCase):
         self.assert_registry_drift_is_red("incremental-semantics-contract",
                                           "identity/symbol-table-carries-what-the-module-never-names",
                                           "selfhost/src/ir/lower.dawn",
-                                          "moved_syms = map.insert(moved_syms, next, s) }\n      None -> ()",
-                                          "moved_syms = map.insert(moved_syms, next, s) }\n      None -> {}")
+                                          "moved_syms = map.insert(moved_syms, mem.at(seen_new, si), s) }\n          None -> ()",
+                                          "moved_syms = map.insert(moved_syms, mem.at(seen_new, si), s) }\n          None -> {}")
         self.assert_registry_drift_is_red("incremental-semantics-contract", "identity/enter-keeps-the-previous-declaration",
                                           "selfhost/src/check/cx.dawn", "Cx { ..interned_cx, owner_decl = id }",
                                           "Cx { ..interned_cx, owner_decl = id  }")
