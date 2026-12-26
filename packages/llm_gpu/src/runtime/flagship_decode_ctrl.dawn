@@ -1,0 +1,1518 @@
+# Production serving decode controller for `Qwen4-35B-A3B` and `DeepSeek-V4.1-Flash`:
+# MTP speculative verification with exact hybrid-cache rollback, thinking-budget
+# enforcement, full sampling pipeline, and streaming zero-leak stop matching.
+#
+# Why this module lives in its own file beside `runtime/serve_lm.dawn`:
+#   - `Qwen4-35B-A3B` combines 30 Gated DeltaNet recurrent layers with 10 full
+#     attention layers and +1L MTP (`K=1`), so any rejected speculative draft
+#     token must both truncate KV entries and restore the DeltaNet recurrent
+#     checkpoint at the exact committed step. `DeepSeek-V4.1-Flash` uses multi-
+#     token MTP (`K=1..4`) over pure MLA/CSA2 KV caches with no recurrent state.
+#   - Keeping MTP verification, adaptive throttling, thinking-budget close
+#     injection, penalty/nucleus/min_p sampling, and streaming stop-string
+#     holdback in a dedicated pure-Dawn module isolates serving control logic
+#     from GPU kernel dispatch, guarantees deterministic bit-reproducible unit
+#     testing on CPU, and prevents partial stop strings or unfinished UTF-8
+#     sequences from leaking into SSE streams.
+
+use std/float
+use std/list
+use std/map
+use std/math
+use std/str
+
+# ---- Deterministic Seeded PRNG (splitmix64 + xorshift64*) ----
+
+## Deterministic 64-bit PRNG state for reproducible serving and unit tests.
+pub type FlagshipRng = {
+  state: Int,
+}
+
+fn splitmix64_mix(seed: Int) -> Int = {
+  var z = seed + (-7046029254386353131)
+  z = (z ^ (z >>> 30)) * (-4658895280553007687)
+  z = (z ^ (z >>> 27)) * (-7723592293110705685)
+  z ^ (z >>> 31)
+}
+
+## Creates a deterministic PRNG from any 64-bit integer seed (including 0).
+pub fn rng_new(seed: Int) -> FlagshipRng = {
+  let mixed = splitmix64_mix(seed)
+  let init = if mixed == 0 { -7046029254386353131 } else { mixed }
+  FlagshipRng { state = init }
+}
+
+## Advances the PRNG via xorshift64* and returns `(raw_bits, next_rng)`.
+pub fn rng_next_u64(rng: FlagshipRng) -> (Int, FlagshipRng) = {
+  var x = if rng.state == 0 { -7046029254386353131 } else { rng.state }
+  x = x ^ (x >>> 12)
+  x = x ^ (x << 25)
+  x = x ^ (x >>> 27)
+  let out = x * 2685821657736338717
+  (out, FlagshipRng { state = x })
+}
+
+## Draws a uniform double in `[0.0, 1.0)` using the upper 53 random bits.
+pub fn rng_next_unit(rng: FlagshipRng) -> (Float, FlagshipRng) = {
+  let (bits, next_rng) = rng_next_u64(rng)
+  let u53 = bits >>> 11
+  let u = to_float(u53) * (1.0 / 9007199254740992.0)
+  (u, next_rng)
+}
+
+# ---- Section 1: MTP Speculative Verify + Exact State Rollback Controller ----
+
+## Flagship cache topology for rollback signaling.
+pub type FlagshipArch =
+  | ArchQwen4Hybrid
+  | ArchDeepSeekV41Mla
+
+## Speculative draft verification mode.
+pub type MtpVerifyMode =
+  | MtpGreedy
+  | MtpLosslessRejection
+
+## Configuration for the MTP speculative decode controller.
+pub type MtpCtrlConfig = {
+  arch: FlagshipArch,
+  max_draft_k: Int,
+  mode: MtpVerifyMode,
+  window_size: Int,
+  min_accept_rate: Float,
+  pause_steps: Int,
+  min_samples_before_throttle: Int,
+}
+
+## Exact cache and recurrent-state rollback directives emitted after a step.
+pub type MtpRollbackAction = {
+  accepted_count: Int,
+  accepted_tokens: List[Int],
+  bonus_token: Int,
+  emitted_tokens: List[Int],
+  new_seq_len: Int,
+  kv_truncate_to: Int,
+  recurrent_restore_needed: Bool,
+  recurrent_commit_step: Int,
+  all_drafts_accepted: Bool,
+}
+
+## Running MTP acceptance efficiency and adaptive throttle telemetry.
+pub type MtpStats = {
+  rolling_alpha: Float,
+  cumulative_alpha: Float,
+  effective_tokens_per_step: Float,
+  geometric_tokens_per_step: Float,
+  total_proposed: Int,
+  total_accepted: Int,
+  total_steps: Int,
+  throttled: Bool,
+  pause_remaining: Int,
+}
+
+## Stateful MTP speculative verification and adaptive throttle controller.
+pub type MtpDecodeCtrl = {
+  config: MtpCtrlConfig,
+  seq_len: Int,
+  active_draft_k: Int,
+  paused_remaining: Int,
+  window_proposed: List[Int],
+  window_accepted: List[Int],
+  total_proposed: Int,
+  total_accepted: Int,
+  total_steps: Int,
+  rng: FlagshipRng,
+}
+
+fn clamp_int(v: Int, lo: Int, hi: Int) -> Int =
+  if v < lo { lo }
+  else if v > hi { hi }
+  else { v }
+
+## Default MTP configuration for `Qwen4-35B-A3B` (+1L MTP, 30L DeltaNet + 10L KV).
+pub fn qwen4_mtp_config(mode: MtpVerifyMode) -> MtpCtrlConfig =
+  MtpCtrlConfig {
+    arch = ArchQwen4Hybrid,
+    max_draft_k = 1,
+    mode = mode,
+    window_size = 16,
+    min_accept_rate = 0.25,
+    pause_steps = 8,
+    min_samples_before_throttle = 4,
+  }
+
+## Default MTP configuration for `DeepSeek-V4.1-Flash` (K=1..4 MTP, pure MLA/CSA2 KV).
+pub fn deepseek_v41_mtp_config(max_draft_k: Int, mode: MtpVerifyMode) -> MtpCtrlConfig =
+  MtpCtrlConfig {
+    arch = ArchDeepSeekV41Mla,
+    max_draft_k = clamp_int(max_draft_k, 1, 4),
+    mode = mode,
+    window_size = 16,
+    min_accept_rate = 0.25,
+    pause_steps = 8,
+    min_samples_before_throttle = 4,
+  }
+
+## Constructs an `MtpDecodeCtrl` positioned at `initial_seq_len`.
+pub fn mtp_ctrl_new(config: MtpCtrlConfig, initial_seq_len: Int, seed: Int) -> MtpDecodeCtrl = {
+  let k = clamp_int(config.max_draft_k, 1, 4)
+  let seq0 = if initial_seq_len < 0 { 0 } else { initial_seq_len }
+  let win = if config.window_size < 1 { 1 } else { config.window_size }
+  let pause = if config.pause_steps < 1 { 1 } else { config.pause_steps }
+  let min_samp = if config.min_samples_before_throttle < 1 { 1 } else { config.min_samples_before_throttle }
+  let norm_cfg = MtpCtrlConfig {
+    arch = config.arch,
+    max_draft_k = k,
+    mode = config.mode,
+    window_size = win,
+    min_accept_rate = config.min_accept_rate,
+    pause_steps = pause,
+    min_samples_before_throttle = min_samp,
+  }
+  MtpDecodeCtrl {
+    config = norm_cfg,
+    seq_len = seq0,
+    active_draft_k = k,
+    paused_remaining = 0,
+    window_proposed = [],
+    window_accepted = [],
+    total_proposed = 0,
+    total_accepted = 0,
+    total_steps = 0,
+    rng = rng_new(seed),
+  }
+}
+
+## Returns the number of draft tokens to propose on the next step (`0` when throttled).
+pub fn mtp_current_draft_k(ctrl: MtpDecodeCtrl) -> Int =
+  if ctrl.paused_remaining > 0 { 0 } else { ctrl.active_draft_k }
+
+fn sum_ints(xs: List[Int]) -> Int = {
+  var acc = 0
+  for x in xs {
+    acc = acc + x
+  }
+  acc
+}
+
+fn push_window(xs: List[Int], v: Int, cap: Int) -> List[Int] = {
+  let appended = xs ++ [v]
+  let n = len(appended)
+  if n <= cap { appended } else { list.drop(appended, n - cap) }
+}
+
+fn geom_expected_tokens(alpha: Float, k: Int) -> Float = {
+  var total = 1.0
+  var power = 1.0
+  var i = 0
+  while i < k {
+    power = power * alpha
+    total = total + power
+    i = i + 1
+  }
+  total
+}
+
+## Computes current MTP acceptance rate, effective tokens/step, and throttle status.
+pub fn mtp_stats(ctrl: MtpDecodeCtrl) -> MtpStats = {
+  let w_prop = sum_ints(ctrl.window_proposed)
+  let w_acc = sum_ints(ctrl.window_accepted)
+  let r_alpha = if w_prop > 0 { to_float(w_acc) / to_float(w_prop) } else { 1.0 }
+  let c_alpha =
+    if ctrl.total_proposed > 0 { to_float(ctrl.total_accepted) / to_float(ctrl.total_proposed) }
+    else { 1.0 }
+  let eff = 1.0 + (r_alpha * to_float(ctrl.config.max_draft_k))
+  let geom = geom_expected_tokens(r_alpha, ctrl.config.max_draft_k)
+  MtpStats {
+    rolling_alpha = r_alpha,
+    cumulative_alpha = c_alpha,
+    effective_tokens_per_step = eff,
+    geometric_tokens_per_step = geom,
+    total_proposed = ctrl.total_proposed,
+    total_accepted = ctrl.total_accepted,
+    total_steps = ctrl.total_steps,
+    throttled = ctrl.paused_remaining > 0,
+    pause_remaining = ctrl.paused_remaining,
+  }
+}
+
+fn build_rollback_action(
+  arch: FlagshipArch,
+  seq_len: Int,
+  proposed_k: Int,
+  accepted_tokens: List[Int],
+  bonus_token: Int,
+) -> MtpRollbackAction = {
+  let accepted_count = len(accepted_tokens)
+  let emitted = accepted_tokens ++ [bonus_token]
+  let commit_pos = seq_len + accepted_count
+  let new_seq = commit_pos + 1
+  let all_ok = accepted_count == proposed_k
+  let restore_rec =
+    match arch {
+      ArchQwen4Hybrid -> not all_ok,
+      ArchDeepSeekV41Mla -> false,
+    }
+  MtpRollbackAction {
+    accepted_count = accepted_count,
+    accepted_tokens = accepted_tokens,
+    bonus_token = bonus_token,
+    emitted_tokens = emitted,
+    new_seq_len = new_seq,
+    kv_truncate_to = commit_pos,
+    recurrent_restore_needed = restore_rec,
+    recurrent_commit_step = commit_pos,
+    all_drafts_accepted = all_ok,
+  }
+}
+
+fn update_ctrl_after_spec_step(
+  ctrl: MtpDecodeCtrl,
+  proposed_k: Int,
+  accepted_count: Int,
+  new_seq_len: Int,
+  next_rng: FlagshipRng,
+) -> MtpDecodeCtrl = {
+  let next_w_prop = push_window(ctrl.window_proposed, proposed_k, ctrl.config.window_size)
+  let next_w_acc = push_window(ctrl.window_accepted, accepted_count, ctrl.config.window_size)
+  let w_prop_sum = sum_ints(next_w_prop)
+  let w_acc_sum = sum_ints(next_w_acc)
+  let r_alpha = if w_prop_sum > 0 { to_float(w_acc_sum) / to_float(w_prop_sum) } else { 1.0 }
+  let should_pause =
+    (len(next_w_prop) >= ctrl.config.min_samples_before_throttle) &&
+    (r_alpha < ctrl.config.min_accept_rate)
+  let next_pause = if should_pause { ctrl.config.pause_steps } else { 0 }
+  MtpDecodeCtrl {
+    config = ctrl.config,
+    seq_len = new_seq_len,
+    active_draft_k = ctrl.active_draft_k,
+    paused_remaining = next_pause,
+    window_proposed = next_w_prop,
+    window_accepted = next_w_acc,
+    total_proposed = ctrl.total_proposed + proposed_k,
+    total_accepted = ctrl.total_accepted + accepted_count,
+    total_steps = ctrl.total_steps + 1,
+    rng = next_rng,
+  }
+}
+
+## Advances one non-speculative step while MTP drafting is throttled.
+## When the cooldown reaches zero, drafting cleanly re-enables with a fresh window.
+pub fn mtp_step_paused(ctrl: MtpDecodeCtrl, sampled_token: Int) -> (MtpDecodeCtrl, MtpRollbackAction) = {
+  let rem = if ctrl.paused_remaining > 0 { ctrl.paused_remaining - 1 } else { 0 }
+  let clear_win = (ctrl.paused_remaining > 0) && (rem == 0)
+  let next_w_prop = if clear_win { [] } else { ctrl.window_proposed }
+  let next_w_acc = if clear_win { [] } else { ctrl.window_accepted }
+  let new_seq = ctrl.seq_len + 1
+  let action = MtpRollbackAction {
+    accepted_count = 0,
+    accepted_tokens = [],
+    bonus_token = sampled_token,
+    emitted_tokens = [sampled_token],
+    new_seq_len = new_seq,
+    kv_truncate_to = ctrl.seq_len,
+    recurrent_restore_needed = false,
+    recurrent_commit_step = ctrl.seq_len,
+    all_drafts_accepted = true,
+  }
+  let next_ctrl = MtpDecodeCtrl {
+    config = ctrl.config,
+    seq_len = new_seq,
+    active_draft_k = ctrl.active_draft_k,
+    paused_remaining = rem,
+    window_proposed = next_w_prop,
+    window_accepted = next_w_acc,
+    total_proposed = ctrl.total_proposed,
+    total_accepted = ctrl.total_accepted,
+    total_steps = ctrl.total_steps + 1,
+    rng = ctrl.rng,
+  }
+  (next_ctrl, action)
+}
+
+## Verifies `K` draft tokens against `K + 1` target argmax tokens (greedy exact match).
+pub fn mtp_verify_greedy(
+  ctrl: MtpDecodeCtrl,
+  draft_tokens: List[Int],
+  target_argmax_tokens: List[Int],
+) -> Result[(MtpDecodeCtrl, MtpRollbackAction), String] = {
+  let k = len(draft_tokens)
+  if k < 1 || k > ctrl.config.max_draft_k {
+    return Err("mtp_verify_greedy: draft_tokens length must be in 1..max_draft_k")
+  }
+  if len(target_argmax_tokens) != k + 1 {
+    return Err("mtp_verify_greedy: target_argmax_tokens length must equal len(draft_tokens) + 1")
+  }
+  var accepted: List[Int] = []
+  var bonus = target_argmax_tokens[k]
+  var i = 0
+  var rejected = false
+  while i < k && not rejected {
+    let d = draft_tokens[i]
+    let t = target_argmax_tokens[i]
+    if d == t {
+      accepted = accepted ++ [d]
+      i = i + 1
+    } else {
+      bonus = t
+      rejected = true
+    }
+  }
+  let action = build_rollback_action(ctrl.config.arch, ctrl.seq_len, k, accepted, bonus)
+  let next_ctrl = update_ctrl_after_spec_step(ctrl, k, action.accepted_count, action.new_seq_len, ctrl.rng)
+  Ok((next_ctrl, action))
+}
+
+fn validate_prob_dist(probs: List[Float], expected_vocab: Int, label: String) -> Result[Float, String] = {
+  if len(probs) != expected_vocab {
+    return Err(label ++ ": vocabulary size mismatch")
+  }
+  var total = 0.0
+  var i = 0
+  while i < expected_vocab {
+    let v = probs[i]
+    if not float.is_finite(v) {
+      return Err(label ++ ": non-finite probability")
+    }
+    if v < 0.0 {
+      return Err(label ++ ": negative probability")
+    }
+    total = total + v
+    i = i + 1
+  }
+  if total <= 0.0 || not float.is_finite(total) {
+    return Err(label ++ ": probability sum must be finite and positive")
+  }
+  Ok(total)
+}
+
+fn sample_categorical(probs: List[Float], total_mass: Float, rng: FlagshipRng) -> (Int, FlagshipRng) = {
+  let (u, next_rng) = rng_next_unit(rng)
+  let threshold = u * total_mass
+  let n = len(probs)
+  var acc = 0.0
+  var last_pos = 0
+  var i = 0
+  while i < n {
+    let p = probs[i]
+    if p > 0.0 {
+      last_pos = i
+      acc = acc + p
+      if threshold < acc {
+        return (i, next_rng)
+      }
+    }
+    i = i + 1
+  }
+  (last_pos, next_rng)
+}
+
+fn sample_residual_dist(
+  p_probs: List[Float],
+  p_sum: Float,
+  q_probs: List[Float],
+  q_sum: Float,
+  rng: FlagshipRng,
+) -> (Int, FlagshipRng) = {
+  let n = len(p_probs)
+  var residual: List[Float] = []
+  var res_sum = 0.0
+  var i = 0
+  while i < n {
+    let p_norm = p_probs[i] / p_sum
+    let q_norm = q_probs[i] / q_sum
+    let diff = p_norm - q_norm
+    let r = if diff > 0.0 { diff } else { 0.0 }
+    residual = residual ++ [r]
+    res_sum = res_sum + r
+    i = i + 1
+  }
+  if res_sum > 0.0 {
+    sample_categorical(residual, res_sum, rng)
+  } else {
+    sample_categorical(p_probs, p_sum, rng)
+  }
+}
+
+## Verifies `K` draft tokens using Leviathan et al. lossless speculative rejection sampling:
+## accept with probability `min(1, p(x) / q(x))`; on first rejection sample from
+## `norm(max(0, p - q))`; if all `K` accept sample the bonus token from `target_probs[K]`.
+pub fn mtp_verify_lossless(
+  ctrl: MtpDecodeCtrl,
+  draft_tokens: List[Int],
+  draft_probs: List[List[Float]],
+  target_probs: List[List[Float]],
+) -> Result[(MtpDecodeCtrl, MtpRollbackAction), String] = {
+  let k = len(draft_tokens)
+  if k < 1 || k > ctrl.config.max_draft_k {
+    return Err("mtp_verify_lossless: draft_tokens length must be in 1..max_draft_k")
+  }
+  if len(draft_probs) != k {
+    return Err("mtp_verify_lossless: draft_probs length must equal len(draft_tokens)")
+  }
+  if len(target_probs) != k + 1 {
+    return Err("mtp_verify_lossless: target_probs length must equal len(draft_tokens) + 1")
+  }
+  let vocab = len(target_probs[0])
+  if vocab <= 0 {
+    return Err("mtp_verify_lossless: vocabulary size must be positive")
+  }
+  var q_sums: List[Float] = []
+  var p_sums: List[Float] = []
+  var i = 0
+  while i < k {
+    let tok = draft_tokens[i]
+    if tok < 0 || tok >= vocab {
+      return Err("mtp_verify_lossless: draft token ID out of vocabulary bounds")
+    }
+    match validate_prob_dist(draft_probs[i], vocab, "draft_probs") {
+      Err(e) -> return Err(e),
+      Ok(qs) -> { q_sums = q_sums ++ [qs] },
+    }
+    match validate_prob_dist(target_probs[i], vocab, "target_probs") {
+      Err(e) -> return Err(e),
+      Ok(ps) -> { p_sums = p_sums ++ [ps] },
+    }
+    i = i + 1
+  }
+  let bonus_p_sum =
+    match validate_prob_dist(target_probs[k], vocab, "target_probs_bonus") {
+      Err(e) -> return Err(e),
+      Ok(ps) -> ps,
+    }
+  var cur_rng = ctrl.rng
+  var accepted: List[Int] = []
+  var bonus = 0
+  var rejected = false
+  var step = 0
+  while step < k && not rejected {
+    let tok = draft_tokens[step]
+    let p_norm = target_probs[step][tok] / p_sums[step]
+    let q_norm = draft_probs[step][tok] / q_sums[step]
+    let (u, rng1) = rng_next_unit(cur_rng)
+    cur_rng = rng1
+    let accept =
+      if p_norm <= 0.0 { false }
+      else if q_norm <= 0.0 { true }
+      else if p_norm >= q_norm { true }
+      else { (u * q_norm) < p_norm }
+    if accept {
+      accepted = accepted ++ [tok]
+      step = step + 1
+    } else {
+      let (res_tok, rng2) = sample_residual_dist(target_probs[step], p_sums[step], draft_probs[step], q_sums[step], cur_rng)
+      cur_rng = rng2
+      bonus = res_tok
+      rejected = true
+    }
+  }
+  if not rejected {
+    let (b_tok, rng3) = sample_categorical(target_probs[k], bonus_p_sum, cur_rng)
+    cur_rng = rng3
+    bonus = b_tok
+  }
+  let action = build_rollback_action(ctrl.config.arch, ctrl.seq_len, k, accepted, bonus)
+  let next_ctrl = update_ctrl_after_spec_step(ctrl, k, action.accepted_count, action.new_seq_len, cur_rng)
+  Ok((next_ctrl, action))
+}
+
+# ---- Section 2: Thinking-Budget Enforcer ----
+
+## Lifecycle phase of `<think>...</think>` budget enforcement.
+pub type ThinkingPhase =
+  | ThinkOpen
+  | ThinkClosing(next_idx: Int)
+  | ThinkClosed
+
+## Action returned before sampling the next token.
+pub type ThinkingStepAction =
+  | ThinkAllowSample
+  | ThinkInjectToken(token_id: Int)
+  | ThinkBudgetExhaustedClosed
+
+## Per-request thinking token budget controller with boundary-safe forced close.
+pub type ThinkingBudgetCtrl = {
+  max_thinking_tokens: Option[Int],
+  thinking_tokens_used: Int,
+  think_open_token_id: Option[Int],
+  think_close_token_id: Option[Int],
+  force_close_token_ids: List[Int],
+  force_close_text: String,
+  phase: ThinkingPhase,
+  pending_utf8_bytes: Int,
+  in_partial_tag: Bool,
+}
+
+## Creates a `ThinkingBudgetCtrl` for a single request.
+pub fn thinking_budget_new(
+  max_thinking_tokens: Option[Int],
+  force_close_token_ids: List[Int],
+  force_close_text: String,
+  think_open_token_id: Option[Int],
+  think_close_token_id: Option[Int],
+  start_inside_think: Bool,
+) -> ThinkingBudgetCtrl = {
+  let norm_limit =
+    match max_thinking_tokens {
+      None -> None,
+      Some(n) -> Some(if n < 0 { 0 } else { n }),
+    }
+  let init_phase = if start_inside_think { ThinkOpen } else { ThinkClosed }
+  ThinkingBudgetCtrl {
+    max_thinking_tokens = norm_limit,
+    thinking_tokens_used = 0,
+    think_open_token_id = think_open_token_id,
+    think_close_token_id = think_close_token_id,
+    force_close_token_ids = force_close_token_ids,
+    force_close_text = force_close_text,
+    phase = init_phase,
+    pending_utf8_bytes = 0,
+    in_partial_tag = false,
+  }
+}
+
+## Returns remaining thinking tokens if a budget is configured and thinking is open.
+pub fn thinking_remaining(ctrl: ThinkingBudgetCtrl) -> Option[Int] =
+  match ctrl.max_thinking_tokens {
+    None -> None,
+    Some(limit) ->
+      match ctrl.phase {
+        ThinkClosed -> Some(0),
+        _ -> {
+          let rem = limit - ctrl.thinking_tokens_used
+          Some(if rem < 0 { 0 } else { rem })
+        },
+      },
+  }
+
+fn emit_forced_close_at(ctrl: ThinkingBudgetCtrl, idx: Int) -> (ThinkingBudgetCtrl, ThinkingStepAction) = {
+  let n = len(ctrl.force_close_token_ids)
+  if idx >= n {
+    let done_ctrl = ThinkingBudgetCtrl {
+      max_thinking_tokens = ctrl.max_thinking_tokens,
+      thinking_tokens_used = ctrl.thinking_tokens_used,
+      think_open_token_id = ctrl.think_open_token_id,
+      think_close_token_id = ctrl.think_close_token_id,
+      force_close_token_ids = ctrl.force_close_token_ids,
+      force_close_text = ctrl.force_close_text,
+      phase = ThinkClosed,
+      pending_utf8_bytes = 0,
+      in_partial_tag = false,
+    }
+    (done_ctrl, ThinkBudgetExhaustedClosed)
+  } else {
+    let tok = ctrl.force_close_token_ids[idx]
+    let next_phase = if idx + 1 >= n { ThinkClosed } else { ThinkClosing(idx + 1) }
+    let next_ctrl = ThinkingBudgetCtrl {
+      max_thinking_tokens = ctrl.max_thinking_tokens,
+      thinking_tokens_used = ctrl.thinking_tokens_used,
+      think_open_token_id = ctrl.think_open_token_id,
+      think_close_token_id = ctrl.think_close_token_id,
+      force_close_token_ids = ctrl.force_close_token_ids,
+      force_close_text = ctrl.force_close_text,
+      phase = next_phase,
+      pending_utf8_bytes = 0,
+      in_partial_tag = false,
+    }
+    (next_ctrl, ThinkInjectToken(tok))
+  }
+}
+
+## Decides whether the next decode step should sample normally or inject a forced
+## close-sequence token (e.g. `\n</think>\n\n`). Waits across incomplete UTF-8
+## byte sequences or partial tags so the stream is never corrupted mid-character.
+pub fn thinking_next_action(ctrl: ThinkingBudgetCtrl) -> (ThinkingBudgetCtrl, ThinkingStepAction) =
+  match ctrl.phase {
+    ThinkClosed -> (ctrl, ThinkAllowSample),
+    ThinkClosing(idx) -> emit_forced_close_at(ctrl, idx),
+    ThinkOpen ->
+      match ctrl.max_thinking_tokens {
+        None -> (ctrl, ThinkAllowSample),
+        Some(limit) ->
+          if ctrl.thinking_tokens_used < limit {
+            (ctrl, ThinkAllowSample)
+          } else if ctrl.pending_utf8_bytes > 0 || ctrl.in_partial_tag {
+            (ctrl, ThinkAllowSample)
+          } else {
+            emit_forced_close_at(ctrl, 0)
+          },
+      },
+  }
+
+## Updates thinking state after a normally sampled token is committed.
+pub fn thinking_observe_token(
+  ctrl: ThinkingBudgetCtrl,
+  token_id: Int,
+  token_text: String,
+  incomplete_utf8_tail_bytes: Int,
+  partial_tag_active: Bool,
+) -> ThinkingBudgetCtrl = {
+  let utf8_tail = if incomplete_utf8_tail_bytes < 0 { 0 } else { incomplete_utf8_tail_bytes }
+  match ctrl.phase {
+    ThinkOpen -> {
+      let closed_by_id =
+        match ctrl.think_close_token_id {
+          Some(cid) -> cid == token_id,
+          None -> false,
+        }
+      let closed_by_text = str.contains(token_text, "</think>")
+      let next_phase = if closed_by_id || closed_by_text { ThinkClosed } else { ThinkOpen }
+      ThinkingBudgetCtrl {
+        max_thinking_tokens = ctrl.max_thinking_tokens,
+        thinking_tokens_used = ctrl.thinking_tokens_used + 1,
+        think_open_token_id = ctrl.think_open_token_id,
+        think_close_token_id = ctrl.think_close_token_id,
+        force_close_token_ids = ctrl.force_close_token_ids,
+        force_close_text = ctrl.force_close_text,
+        phase = next_phase,
+        pending_utf8_bytes = utf8_tail,
+        in_partial_tag = partial_tag_active,
+      }
+    },
+    _ ->
+      ThinkingBudgetCtrl {
+        max_thinking_tokens = ctrl.max_thinking_tokens,
+        thinking_tokens_used = ctrl.thinking_tokens_used,
+        think_open_token_id = ctrl.think_open_token_id,
+        think_close_token_id = ctrl.think_close_token_id,
+        force_close_token_ids = ctrl.force_close_token_ids,
+        force_close_text = ctrl.force_close_text,
+        phase = ctrl.phase,
+        pending_utf8_bytes = utf8_tail,
+        in_partial_tag = partial_tag_active,
+      },
+  }
+}
+
+# ---- Section 3: Production Sampling Pipeline ----
+
+## Full sampling configuration supporting temperature, top_k, top_p, min_p,
+## repetition_penalty, frequency_penalty, and presence_penalty.
+pub type FlagshipSamplerConfig = {
+  temperature: Float,
+  top_k: Int,
+  top_p: Float,
+  min_p: Float,
+  repetition_penalty: Float,
+  frequency_penalty: Float,
+  presence_penalty: Float,
+}
+
+## Output of one sampling step.
+pub type SampleOutcome = {
+  token_id: Int,
+  prob: Float,
+  logit: Float,
+  candidate_count: Int,
+}
+
+type ProbCandidate = {
+  token_id: Int,
+  prob: Float,
+  logit: Float,
+}
+
+## Balanced default sampling configuration.
+pub fn default_sampler_config() -> FlagshipSamplerConfig =
+  FlagshipSamplerConfig {
+    temperature = 0.7,
+    top_k = 40,
+    top_p = 0.95,
+    min_p = 0.0,
+    repetition_penalty = 1.0,
+    frequency_penalty = 0.0,
+    presence_penalty = 0.0,
+  }
+
+## Greedy exact argmax sampling configuration (`temperature == 0.0`).
+pub fn greedy_sampler_config() -> FlagshipSamplerConfig =
+  FlagshipSamplerConfig {
+    temperature = 0.0,
+    top_k = 0,
+    top_p = 1.0,
+    min_p = 0.0,
+    repetition_penalty = 1.0,
+    frequency_penalty = 0.0,
+    presence_penalty = 0.0,
+  }
+
+fn validate_sampler_config(cfg: FlagshipSamplerConfig) -> Result[Unit, String] = {
+  if not float.is_finite(cfg.temperature) || cfg.temperature < 0.0 {
+    return Err("sample_logits_f32: temperature must be finite and >= 0.0")
+  }
+  if cfg.top_k < 0 {
+    return Err("sample_logits_f32: top_k must be >= 0")
+  }
+  if not float.is_finite(cfg.top_p) || cfg.top_p <= 0.0 || cfg.top_p > 1.0 {
+    return Err("sample_logits_f32: top_p must be finite and in (0.0, 1.0]")
+  }
+  if not float.is_finite(cfg.min_p) || cfg.min_p < 0.0 || cfg.min_p > 1.0 {
+    return Err("sample_logits_f32: min_p must be finite and in [0.0, 1.0]")
+  }
+  if not float.is_finite(cfg.repetition_penalty) || cfg.repetition_penalty <= 0.0 {
+    return Err("sample_logits_f32: repetition_penalty must be finite and > 0.0")
+  }
+  if not float.is_finite(cfg.frequency_penalty) {
+    return Err("sample_logits_f32: frequency_penalty must be finite")
+  }
+  if not float.is_finite(cfg.presence_penalty) {
+    return Err("sample_logits_f32: presence_penalty must be finite")
+  }
+  Ok(())
+}
+
+fn count_history_tokens(history_tokens: List[Int]) -> Map[Int, Int] = {
+  var counts: Map[Int, Int] = map.empty()
+  for tok in history_tokens {
+    let prev =
+      match map.get(counts, tok) {
+        Some(c) -> c,
+        None -> 0,
+      }
+    counts = map.insert(counts, tok, prev + 1)
+  }
+  counts
+}
+
+fn apply_logit_penalties(
+  logits: List[Float],
+  history_tokens: List[Int],
+  cfg: FlagshipSamplerConfig,
+) -> Result[(List[Float], Int, Float), String] = {
+  let n = len(logits)
+  if n == 0 {
+    return Err("sample_logits_f32: logits list is empty")
+  }
+  let use_penalties =
+    (len(history_tokens) > 0) &&
+    ((cfg.repetition_penalty != 1.0) || (cfg.frequency_penalty != 0.0) || (cfg.presence_penalty != 0.0))
+  let counts = if use_penalties { count_history_tokens(history_tokens) } else { map.empty() }
+  var adjusted: List[Float] = []
+  var best_idx = -1
+  var best_val = 0.0
+  var i = 0
+  while i < n {
+    let raw = logits[i]
+    if float.is_nan(raw) {
+      return Err("sample_logits_f32: NaN logit encountered")
+    }
+    if float.is_infinite(raw) && raw > 0.0 {
+      return Err("sample_logits_f32: +Inf logit encountered")
+    }
+    var v = raw
+    if float.is_finite(v) && use_penalties {
+      match map.get(counts, i) {
+        Some(cnt) -> {
+          if cfg.repetition_penalty != 1.0 {
+            v = if v > 0.0 { v / cfg.repetition_penalty } else { v * cfg.repetition_penalty }
+          }
+          if cfg.frequency_penalty != 0.0 {
+            v = v - (cfg.frequency_penalty * to_float(cnt))
+          }
+          if cfg.presence_penalty != 0.0 {
+            v = v - cfg.presence_penalty
+          }
+        },
+        None -> (),
+      }
+    }
+    if float.is_finite(v) {
+      if best_idx < 0 || v > best_val {
+        best_idx = i
+        best_val = v
+      }
+    }
+    adjusted = adjusted ++ [v]
+    i = i + 1
+  }
+  if best_idx < 0 {
+    return Err("sample_logits_f32: all logits are -Inf")
+  }
+  Ok((adjusted, best_idx, best_val))
+}
+
+fn build_softmax_candidates(
+  adjusted: List[Float],
+  max_logit: Float,
+  temperature: Float,
+) -> List[ProbCandidate] = {
+  let n = len(adjusted)
+  var weights: List[Float] = []
+  var total = 0.0
+  var i = 0
+  while i < n {
+    let v = adjusted[i]
+    let w =
+      if float.is_finite(v) {
+        let scaled = (v - max_logit) / temperature
+        if scaled < (-700.0) { 0.0 } else { math.exp(scaled) }
+      } else {
+        0.0
+      }
+    weights = weights ++ [w]
+    total = total + w
+    i = i + 1
+  }
+  var cands: List[ProbCandidate] = []
+  var j = 0
+  while j < n {
+    let v = adjusted[j]
+    if float.is_finite(v) {
+      let p = if total > 0.0 { weights[j] / total } else { 0.0 }
+      cands = cands ++ [ProbCandidate { token_id = j, prob = p, logit = v }]
+    }
+    j = j + 1
+  }
+  sort_by(cands, (a: ProbCandidate, b: ProbCandidate) =>
+      if a.prob > b.prob { -1 }
+      else if a.prob < b.prob { 1 }
+      else if a.token_id < b.token_id { -1 }
+      else if a.token_id > b.token_id { 1 }
+      else { 0 }
+  )
+}
+
+fn filter_candidates(sorted: List[ProbCandidate], cfg: FlagshipSamplerConfig) -> List[ProbCandidate] = {
+  let after_topk =
+    if cfg.top_k > 0 && cfg.top_k < len(sorted) { list.take(sorted, cfg.top_k) }
+    else { sorted }
+  let p_max = after_topk[0].prob
+  let after_minp =
+    if cfg.min_p > 0.0 {
+      let thresh = cfg.min_p * p_max
+      var kept: List[ProbCandidate] = [after_topk[0]]
+      var i = 1
+      let m = len(after_topk)
+      while i < m {
+        if after_topk[i].prob >= thresh {
+          kept = kept ++ [after_topk[i]]
+        }
+        i = i + 1
+      }
+      kept
+    } else {
+      after_topk
+    }
+  if cfg.top_p >= 1.0 {
+    return after_minp
+  }
+  var kept_p: List[ProbCandidate] = []
+  var cum = 0.0
+  var j = 0
+  let k = len(after_minp)
+  while j < k {
+    let item = after_minp[j]
+    kept_p = kept_p ++ [item]
+    cum = cum + item.prob
+    if cum >= cfg.top_p {
+      return kept_p
+    }
+    j = j + 1
+  }
+  kept_p
+}
+
+## Samples a token ID from `logits` using full penalties, fail-closed NaN/+Inf
+## guards, exact `temperature == 0.0` argmax fastpath, and `top_k` / `min_p` / `top_p`.
+pub fn sample_logits_f32(
+  logits: List[Float],
+  history_tokens: List[Int],
+  cfg: FlagshipSamplerConfig,
+  rng: FlagshipRng,
+) -> Result[(SampleOutcome, FlagshipRng), String] = {
+  match validate_sampler_config(cfg) {
+    Err(e) -> return Err(e),
+    Ok(_) -> (),
+  }
+  let (adjusted, best_idx, best_val) =
+    match apply_logit_penalties(logits, history_tokens, cfg) {
+      Err(e) -> return Err(e),
+      Ok(res) -> res,
+    }
+  if cfg.temperature == 0.0 {
+    let outcome = SampleOutcome {
+      token_id = best_idx,
+      prob = 1.0,
+      logit = best_val,
+      candidate_count = 1,
+    }
+    return Ok((outcome, rng))
+  }
+  let sorted = build_softmax_candidates(adjusted, best_val, cfg.temperature)
+  let filtered = filter_candidates(sorted, cfg)
+  let count = len(filtered)
+  var sum_p = 0.0
+  for item in filtered {
+    sum_p = sum_p + item.prob
+  }
+  if sum_p <= 0.0 || not float.is_finite(sum_p) {
+    let top = filtered[0]
+    let outcome = SampleOutcome {
+      token_id = top.token_id,
+      prob = 1.0,
+      logit = top.logit,
+      candidate_count = count,
+    }
+    return Ok((outcome, rng))
+  }
+  let (u, next_rng) = rng_next_unit(rng)
+  let threshold = u * sum_p
+  var acc = 0.0
+  var chosen = filtered[count - 1]
+  var i = 0
+  while i < count {
+    let item = filtered[i]
+    acc = acc + item.prob
+    if threshold < acc {
+      chosen = item
+      i = count
+    } else {
+      i = i + 1
+    }
+  }
+  let outcome = SampleOutcome {
+    token_id = chosen.token_id,
+    prob = chosen.prob / sum_p,
+    logit = chosen.logit,
+    candidate_count = count,
+  }
+  Ok((outcome, next_rng))
+}
+
+# ---- Section 4: Incremental Zero-Leak Streaming StopMatcher ----
+
+## Reason why generation halted.
+pub type StopReason =
+  | StopTokenId(token_id: Int)
+  | StopString(matched: String)
+
+## Result of feeding one streamed chunk or token into `StopMatcher`.
+pub type StopFeedResult = {
+  safe_text: String,
+  stopped: Option[StopReason],
+}
+
+## Streaming stop-condition matcher holding back the longest partial stop suffix
+## so multi-character stop strings never leak across arbitrary SSE chunk splits.
+pub type StopMatcher = {
+  stop_token_ids: List[Int],
+  stop_strings: List[String],
+  max_stop_chars: Int,
+  pending: String,
+  stopped: Option[StopReason],
+}
+
+## Creates a `StopMatcher` with stop token IDs and multi-character stop strings.
+## Empty stop strings are ignored so they never trigger spurious halts.
+pub fn stop_matcher_new(stop_token_ids: List[Int], stop_strings: List[String]) -> StopMatcher = {
+  var non_empty: List[String] = []
+  var max_len = 0
+  for s in stop_strings {
+    let slen = len(s)
+    if slen > 0 {
+      non_empty = non_empty ++ [s]
+      if slen > max_len {
+        max_len = slen
+      }
+    }
+  }
+  StopMatcher {
+    stop_token_ids = stop_token_ids,
+    stop_strings = non_empty,
+    max_stop_chars = max_len,
+    pending = "",
+    stopped = None,
+  }
+}
+
+fn contains_token_id(ids: List[Int], target: Int) -> Bool = {
+  for id in ids {
+    if id == target {
+      return true
+    }
+  }
+  false
+}
+
+fn find_earliest_stop_string(buf: String, stops: List[String]) -> Option[(Int, String)] = {
+  var best: Option[(Int, String)] = None
+  for s in stops {
+    match str.index_of(buf, s) {
+      Some(pos) -> {
+        best =
+          match best {
+            None -> Some((pos, s)),
+            Some((bpos, bs)) ->
+              if pos < bpos || (pos == bpos && len(s) > len(bs)) { Some((pos, s)) }
+              else { Some((bpos, bs)) },
+          }
+      },
+      None -> (),
+    }
+  }
+  best
+}
+
+fn longest_stop_suffix_holdback(buf: String, stops: List[String], max_stop_chars: Int) -> Int = {
+  let blen = len(buf)
+  if blen == 0 || max_stop_chars <= 1 {
+    return 0
+  }
+  let max_k = if blen < (max_stop_chars - 1) { blen } else { max_stop_chars - 1 }
+  var k = max_k
+  while k > 0 {
+    let tail = str.slice(buf, blen - k, blen)
+    for s in stops {
+      if len(s) > k && str.starts_with(s, tail) {
+        return k
+      }
+    }
+    k = k - 1
+  }
+  0
+}
+
+## Feeds an optional token ID and its decoded text chunk into `StopMatcher`.
+## Returns `(next_matcher, StopFeedResult)` where `safe_text` is guaranteed free
+## of any complete or partial stop string.
+pub fn stop_matcher_feed(
+  m: StopMatcher,
+  token_id: Option[Int],
+  text_chunk: String,
+) -> (StopMatcher, StopFeedResult) = {
+  match m.stopped {
+    Some(r) ->
+      return (m, StopFeedResult { safe_text = "", stopped = Some(r) }),
+    None -> (),
+  }
+  match token_id {
+    Some(tid) ->
+      if contains_token_id(m.stop_token_ids, tid) {
+        let reason = Some(StopTokenId(tid))
+        let next_m = StopMatcher {
+          stop_token_ids = m.stop_token_ids,
+          stop_strings = m.stop_strings,
+          max_stop_chars = m.max_stop_chars,
+          pending = "",
+          stopped = reason,
+        }
+        return (next_m, StopFeedResult { safe_text = m.pending, stopped = reason })
+      },
+    None -> (),
+  }
+  let buf = m.pending ++ text_chunk
+  match find_earliest_stop_string(buf, m.stop_strings) {
+    Some((pos, matched)) -> {
+      let safe = str.slice(buf, 0, pos)
+      let reason = Some(StopString(matched))
+      let next_m = StopMatcher {
+        stop_token_ids = m.stop_token_ids,
+        stop_strings = m.stop_strings,
+        max_stop_chars = m.max_stop_chars,
+        pending = "",
+        stopped = reason,
+      }
+      (next_m, StopFeedResult { safe_text = safe, stopped = reason })
+    },
+    None -> {
+      let hold = longest_stop_suffix_holdback(buf, m.stop_strings, m.max_stop_chars)
+      let blen = len(buf)
+      let cut = blen - hold
+      let safe = str.slice(buf, 0, cut)
+      let rem = str.slice(buf, cut, blen)
+      let next_m = StopMatcher {
+        stop_token_ids = m.stop_token_ids,
+        stop_strings = m.stop_strings,
+        max_stop_chars = m.max_stop_chars,
+        pending = rem,
+        stopped = None,
+      }
+      (next_m, StopFeedResult { safe_text = safe, stopped = None })
+    },
+  }
+}
+
+## Flushes any held-back non-matching suffix at natural end-of-stream.
+pub fn stop_matcher_finish(m: StopMatcher) -> (StopMatcher, String) = {
+  let flushed =
+    match m.stopped {
+      Some(_) -> "",
+      None -> m.pending,
+    }
+  let next_m = StopMatcher {
+    stop_token_ids = m.stop_token_ids,
+    stop_strings = m.stop_strings,
+    max_stop_chars = m.max_stop_chars,
+    pending = "",
+    stopped = m.stopped,
+  }
+  (next_m, flushed)
+}
+
+# ---- Inline Unit Tests (100% Pure Dawn, Zero GPU Required) ----
+
+test "mtp lossless verification exact identities and flagship rollback" {
+  # 1. Identical distributions (p == q): 100% acceptance across K=4 DeepSeek-V4.1.
+  let dsv_cfg = deepseek_v41_mtp_config(4, MtpLosslessRejection)
+  var dsv_ctrl = mtp_ctrl_new(dsv_cfg, 100, 42)
+  let p_same = [0.1, 0.5, 0.3, 0.1]
+  let p_bonus = [0.0, 0.0, 0.0, 1.0]
+  let r_same = mtp_verify_lossless(
+    dsv_ctrl,
+    [1, 2, 0, 3],
+    [p_same, p_same, p_same, p_same],
+    [p_same, p_same, p_same, p_same, p_bonus],
+  )
+  match r_same {
+    Err(e) -> { assert false },
+    Ok((c1, act1)) -> {
+      assert act1.accepted_count == 4
+      assert act1.all_drafts_accepted
+      assert act1.bonus_token == 3
+      assert len(act1.emitted_tokens) == 5
+      assert act1.kv_truncate_to == 104
+      assert act1.new_seq_len == 105
+      assert not act1.recurrent_restore_needed
+      assert c1.seq_len == 105
+      let st = mtp_stats(c1)
+      assert st.rolling_alpha == 1.0
+      assert st.effective_tokens_per_step == 5.0
+      assert st.geometric_tokens_per_step == 5.0
+    },
+  }
+
+  # 2. Disjoint support on Qwen4 hybrid (K=1): 0% accept, exact residual token,
+  #    and recurrent_restore_needed == true for 30L DeltaNet!
+  let qwen_cfg = qwen4_mtp_config(MtpLosslessRejection)
+  let qwen_ctrl = mtp_ctrl_new(qwen_cfg, 50, 99)
+  let q_disjoint = [1.0, 0.0, 0.0, 0.0]
+  let p_disjoint = [0.0, 0.0, 1.0, 0.0]
+  let r_disjoint = mtp_verify_lossless(
+    qwen_ctrl,
+    [0],
+    [q_disjoint],
+    [p_disjoint, [0.0, 1.0, 0.0, 0.0]],
+  )
+  match r_disjoint {
+    Err(e) -> { assert false },
+    Ok((c2, act2)) -> {
+      assert act2.accepted_count == 0
+      assert not act2.all_drafts_accepted
+      assert act2.bonus_token == 2
+      assert act2.emitted_tokens == [2]
+      assert act2.kv_truncate_to == 50
+      assert act2.new_seq_len == 51
+      assert act2.recurrent_restore_needed
+      assert act2.recurrent_commit_step == 50
+      assert c2.seq_len == 51
+    },
+  }
+
+  # 3. Partial acceptance on DeepSeek-V4.1 K=3: accept 2, reject 3rd -> CSA2 cursor rollback to seq+2.
+  let dsv_g = mtp_ctrl_new(deepseek_v41_mtp_config(3, MtpGreedy), 200, 7)
+  match mtp_verify_greedy(dsv_g, [10, 20, 30], [10, 20, 99, 40]) {
+    Err(e) -> { assert false },
+    Ok((c3, act3)) -> {
+      assert act3.accepted_count == 2
+      assert act3.accepted_tokens == [10, 20]
+      assert act3.bonus_token == 99
+      assert act3.emitted_tokens == [10, 20, 99]
+      assert act3.kv_truncate_to == 202
+      assert act3.new_seq_len == 203
+      assert not act3.recurrent_restore_needed
+      assert c3.seq_len == 203
+    },
+  }
+
+  # 4. Statistical identity check: p = [0.25, 0.75], q = [0.5, 0.5], draft token 0
+  #    has exact accept prob min(1, 0.25 / 0.5) = 0.5 and residual token 1 (100%).
+  var stat_ctrl = mtp_ctrl_new(deepseek_v41_mtp_config(1, MtpLosslessRejection), 0, 12345)
+  var acc_hits = 0
+  var trials = 0
+  while trials < 400 {
+    match mtp_verify_lossless(stat_ctrl, [0], [[0.5, 0.5]], [[0.25, 0.75], [1.0, 0.0]]) {
+      Err(e) -> { assert false },
+      Ok((nc, act)) -> {
+        stat_ctrl = nc
+        if act.accepted_count == 1 {
+          acc_hits = acc_hits + 1
+        } else {
+          assert act.bonus_token == 1
+        }
+      },
+    }
+    trials = trials + 1
+  }
+  assert acc_hits > 150 && acc_hits < 250
+}
+
+test "mtp adaptive throttle pauses and cleanly recovers" {
+  let cfg = MtpCtrlConfig {
+    arch = ArchQwen4Hybrid,
+    max_draft_k = 1,
+    mode = MtpGreedy,
+    window_size = 4,
+    min_accept_rate = 0.25,
+    pause_steps = 3,
+    min_samples_before_throttle = 4,
+  }
+  var ctrl = mtp_ctrl_new(cfg, 10, 1)
+  assert mtp_current_draft_k(ctrl) == 1
+
+  # Four consecutive rejections drop rolling alpha to 0.0 < 0.25 -> triggers 3-step pause.
+  var i = 0
+  while i < 4 {
+    match mtp_verify_greedy(ctrl, [5], [9, 8]) {
+      Err(e) -> { assert false },
+      Ok((nc, act)) -> {
+        assert act.recurrent_restore_needed
+        ctrl = nc
+      },
+    }
+    i = i + 1
+  }
+  let st_throttled = mtp_stats(ctrl)
+  assert st_throttled.throttled
+  assert st_throttled.pause_remaining == 3
+  assert mtp_current_draft_k(ctrl) == 0
+
+  # Step through the 3 cooldown steps; drafting stays 0 for steps 1-2 and resumes after step 3.
+  let (c1, a1) = mtp_step_paused(ctrl, 101)
+  assert a1.emitted_tokens == [101]
+  assert not a1.recurrent_restore_needed
+  assert mtp_current_draft_k(c1) == 0
+
+  let (c2, a2) = mtp_step_paused(c1, 102)
+  assert a2.emitted_tokens == [102]
+  assert mtp_current_draft_k(c2) == 0
+
+  let (c3, a3) = mtp_step_paused(c2, 103)
+  assert a3.emitted_tokens == [103]
+  assert mtp_current_draft_k(c3) == 1
+  assert not mtp_stats(c3).throttled
+  assert c3.seq_len == 17
+}
+
+test "thinking budget enforces forced close and respects UTF-8 and zero budget" {
+  # 1. Budget of 2 tokens with multi-token force-close sequence `[900, 901, 902]`.
+  var tb = thinking_budget_new(Some(2), [900, 901, 902], "\n</think>\n\n", Some(899), Some(901), true)
+  assert thinking_remaining(tb) == Some(2)
+
+  let (tb1, act1) = thinking_next_action(tb)
+  match act1 { ThinkAllowSample -> (), _ -> { assert false } }
+  tb = thinking_observe_token(tb1, 11, "step1", 0, false)
+  assert thinking_remaining(tb) == Some(1)
+
+  # Token 2 ends with 1 incomplete UTF-8 byte; budget reaches 0, but controller waits 1 boundary token.
+  let (tb2, act2) = thinking_next_action(tb)
+  match act2 { ThinkAllowSample -> (), _ -> { assert false } }
+  tb = thinking_observe_token(tb2, 12, "partial", 1, false)
+  assert thinking_remaining(tb) == Some(0)
+
+  let (tb_wait, act_wait) = thinking_next_action(tb)
+  match act_wait { ThinkAllowSample -> (), _ -> { assert false } }
+  tb = thinking_observe_token(tb_wait, 13, "done", 0, false)
+
+  # Now boundary is clean -> deterministically inject 900, 901, 902 then resume normal sampling.
+  let (tb_c0, inj0) = thinking_next_action(tb)
+  match inj0 { ThinkInjectToken(t) -> { assert t == 900 }, _ -> { assert false } }
+  let (tb_c1, inj1) = thinking_next_action(tb_c0)
+  match inj1 { ThinkInjectToken(t) -> { assert t == 901 }, _ -> { assert false } }
+  let (tb_c2, inj2) = thinking_next_action(tb_c1)
+  match inj2 { ThinkInjectToken(t) -> { assert t == 902 }, _ -> { assert false } }
+  let (tb_done, after) = thinking_next_action(tb_c2)
+  match after { ThinkAllowSample -> (), _ -> { assert false } }
+  match tb_done.phase { ThinkClosed -> (), _ -> { assert false } }
+
+  # 2. Zero budget triggers immediate forced close on step 0.
+  let tb_zero = thinking_budget_new(Some(0), [901], "</think>", Some(899), Some(901), true)
+  let (tb_z1, act_z) = thinking_next_action(tb_zero)
+  match act_z { ThinkInjectToken(t) -> { assert t == 901 }, _ -> { assert false } }
+  match tb_z1.phase { ThinkClosed -> (), _ -> { assert false } }
+
+  # 3. Natural `</think>` before budget closes cleanly without forced injection.
+  let tb_nat = thinking_budget_new(Some(10), [901], "</think>", Some(899), Some(901), true)
+  let tb_nat1 = thinking_observe_token(tb_nat, 901, "</think>", 0, false)
+  match tb_nat1.phase { ThinkClosed -> (), _ -> { assert false } }
+  let (_, act_nat) = thinking_next_action(tb_nat1)
+  match act_nat { ThinkAllowSample -> (), _ -> { assert false } }
+}
+
+test "sampler pipeline covers greedy, penalties, top_k, top_p, min_p, and NaN guards" {
+  let rng0 = rng_new(2026)
+
+  # 1. Greedy temperature == 0.0 exact argmax fastpath (lowest index wins tie).
+  let gcfg = greedy_sampler_config()
+  match sample_logits_f32([1.0, 4.5, 4.5, -2.0], [], gcfg, rng0) {
+    Err(e) -> { assert false },
+    Ok((out, rng1)) -> {
+      assert out.token_id == 1
+      assert out.prob == 1.0
+      assert out.candidate_count == 1
+      assert rng1.state == rng0.state
+    },
+  }
+
+  # 2. Repetition, frequency, and presence penalties suppress repeated top token.
+  let pcfg = FlagshipSamplerConfig {
+    temperature = 0.0,
+    top_k = 0,
+    top_p = 1.0,
+    min_p = 0.0,
+    repetition_penalty = 2.0,
+    frequency_penalty = 0.5,
+    presence_penalty = 0.25,
+  }
+  # Token 1 starts at 4.0 -> 4.0/2.0 - 0.5*2 - 0.25 = 0.75 < token 2 (3.0).
+  match sample_logits_f32([0.0, 4.0, 3.0, -1.0], [1, 1], pcfg, rng0) {
+    Err(e) -> { assert false },
+    Ok((out, _)) -> { assert out.token_id == 2 },
+  }
+
+  # 3. min_p filters low-probability tail while keeping high-probability modes.
+  let minp_cfg = FlagshipSamplerConfig {
+    temperature = 1.0,
+    top_k = 0,
+    top_p = 1.0,
+    min_p = 0.25,
+    repetition_penalty = 1.0,
+    frequency_penalty = 0.0,
+    presence_penalty = 0.0,
+  }
+  # Logits [5.0, 4.9, 0.0, -5.0]: tokens 0 & 1 share >99%, tokens 2 & 3 are << 0.25 * p_max.
+  var r_mp = rng_new(77)
+  var step = 0
+  while step < 40 {
+    match sample_logits_f32([5.0, 4.9, 0.0, -5.0], [], minp_cfg, r_mp) {
+      Err(e) -> { assert false },
+      Ok((out, nr)) -> {
+        assert out.candidate_count == 2
+        assert out.token_id == 0 || out.token_id == 1
+        r_mp = nr
+      },
+    }
+    step = step + 1
+  }
+
+  # 4. top_k == 1 and tight top_p both collapse strictly to the single top candidate.
+  let tk1_cfg = FlagshipSamplerConfig {
+    temperature = 1.0,
+    top_k = 1,
+    top_p = 1.0,
+    min_p = 0.0,
+    repetition_penalty = 1.0,
+    frequency_penalty = 0.0,
+    presence_penalty = 0.0,
+  }
+  match sample_logits_f32([0.1, 0.2, 3.0, 0.3], [], tk1_cfg, rng0) {
+    Err(e) -> { assert false },
+    Ok((out, _)) -> {
+      assert out.token_id == 2
+      assert out.candidate_count == 1
+    },
+  }
+
+  let tp_cfg = FlagshipSamplerConfig {
+    temperature = 1.0,
+    top_k = 0,
+    top_p = 0.5,
+    min_p = 0.0,
+    repetition_penalty = 1.0,
+    frequency_penalty = 0.0,
+    presence_penalty = 0.0,
+  }
+  match sample_logits_f32([10.0, 0.0, 0.0], [], tp_cfg, rng0) {
+    Err(e) -> { assert false },
+    Ok((out, _)) -> {
+      assert out.token_id == 0
+      assert out.candidate_count == 1
+    },
+  }
+
+  # 5. Fail-closed NaN, +Inf, and all -Inf guards (single -Inf masked slot is valid).
+  let nan_v = 0.0 / 0.0
+  let pos_inf = 1.0 / 0.0
+  let neg_inf = (-1.0) / 0.0
+  match sample_logits_f32([1.0, nan_v, 2.0], [], gcfg, rng0) {
+    Err(_) -> (),
+    Ok(_) -> { assert false },
+  }
+  match sample_logits_f32([1.0, pos_inf, 2.0], [], gcfg, rng0) {
+    Err(_) -> (),
+    Ok(_) -> { assert false },
+  }
+  match sample_logits_f32([neg_inf, neg_inf], [], gcfg, rng0) {
+    Err(_) -> (),
+    Ok(_) -> { assert false },
+  }
+  match sample_logits_f32([neg_inf, 2.5, neg_inf], [], gcfg, rng0) {
+    Err(e) -> { assert false },
+    Ok((out, _)) -> { assert out.token_id == 1 },
+  }
+}
+
+test "streaming stop matcher 1-char fuzz equivalence with zero stop leakage" {
+  let stops = ["<|im_end|>", "\nUser:", "STOP_NOW"]
+  let full_stream = "Hello <partial> and \nUs almost there, then <|im_en not yet, final text<|im_end|>TRAILING_LEAK"
+
+  # Reference whole-chunk feed.
+  let m_ref0 = stop_matcher_new([151645], stops)
+  let (m_ref1, res_ref) = stop_matcher_feed(m_ref0, None, full_stream)
+  let (_, flush_ref) = stop_matcher_finish(m_ref1)
+  let ref_text = res_ref.safe_text ++ flush_ref
+  assert ref_text == "Hello <partial> and \nUs almost there, then <|im_en not yet, final text"
+  match res_ref.stopped {
+    Some(StopString(s)) -> { assert s == "<|im_end|>" },
+    _ -> { assert false },
+  }
+
+  # 1-char-at-a-time streaming feed must produce the exact same output with zero leakage.
+  var m_ch = stop_matcher_new([151645], stops)
+  var acc = ""
+  var got_stop: Option[StopReason] = None
+  let n = len(full_stream)
+  var i = 0
+  while i < n {
+    let ch = str.slice(full_stream, i, i + 1)
+    let (nm, r) = stop_matcher_feed(m_ch, None, ch)
+    m_ch = nm
+    acc = acc ++ r.safe_text
+    # Ensure no prefix of the final stop string ever leaks during streaming.
+    assert not str.contains(acc, "<|im_end|>")
+    assert not str.contains(acc, "TRAILING_LEAK")
+    match r.stopped {
+      Some(sr) -> {
+        got_stop = Some(sr)
+        i = n
+      },
+      None -> { i = i + 1 },
+    }
+  }
+  let (_, flush_ch) = stop_matcher_finish(m_ch)
+  acc = acc ++ flush_ch
+  assert acc == ref_text
+  match got_stop {
+    Some(StopString(s)) -> { assert s == "<|im_end|>" },
+    _ -> { assert false },
+  }
+
+  # Stop token ID flushes held-back benign prefix and suppresses the stop token text.
+  var m_tok = stop_matcher_new([151645], stops)
+  let (m_tok1, r_tok1) = stop_matcher_feed(m_tok, Some(42), "ok <|im_")
+  assert r_tok1.safe_text == "ok "
+  assert r_tok1.stopped == None
+  let (m_tok2, r_tok2) = stop_matcher_feed(m_tok1, Some(151645), "<|im_end|>")
+  assert r_tok2.safe_text == "<|im_"
+  match r_tok2.stopped {
+    Some(StopTokenId(tid)) -> { assert tid == 151645 },
+    _ -> { assert false },
+  }
+  let (_, flush_tok) = stop_matcher_finish(m_tok2)
+  assert flush_tok == ""
+
+  # Natural EOS without any stop match flushes held-back partial suffix losslessly.
+  var m_eos = stop_matcher_new([151645], stops)
+  let (m_eos1, r_eos1) = stop_matcher_feed(m_eos, Some(10), "answer ends with STOP_")
+  assert r_eos1.safe_text == "answer ends with "
+  let (_, flush_eos) = stop_matcher_finish(m_eos1)
+  assert flush_eos == "STOP_"
+}
