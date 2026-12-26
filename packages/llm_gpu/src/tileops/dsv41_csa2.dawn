@@ -1,0 +1,1395 @@
+# Pure-Dawn Tile IR DeepSeek-V4.1 CSA2 (Compressed Sparse Attention 2) +
+# Matrix-Absorbed Hybrid FP8/BF16 MLA operator family for `packages/llm_gpu`.
+#
+# Why CSA2 + MLA lives in one dedicated module:
+# 1. DeepSeek-V4.1 pairs Multi-Head Latent Attention (`H = 64`, `d_c = 512`,
+#    `d_r = 64`) with Compressed Sparse Attention 2 (CSA2): a 128-token local
+#    causal sliding window, a 2-level hierarchical sparse indexer (coarse
+#    64-token blocks -> fine tokens), and static cross-layer KV sharing
+#    (`Csa2Full` / `Csa2Reindex(anchor)` / `Csa2Reuse(anchor)`).
+# 2. On `Csa2Full` layers (10 of 40 layers in the default CED schedule), the
+#    runtime appends hybrid FP8 `c_KV` (512 B) + BF16 `k_rope` (128 B) +
+#    `c_kv_scale` (4 B) + fine/coarse indexer keys (70 B) = 714 B/tok.
+#    `Csa2Reindex` layers skip KV writes and only run the 2-level sparse
+#    indexer against their anchor's pool; `Csa2Reuse` layers (50% of all
+#    layers) skip both KV writes and indexer execution entirely.
+# 3. To preserve exact token-level Top-K + 128-token local window semantics
+#    without sacrificing Hopper 2D TMA throughput, Level 2 emits a compact
+#    per-block `tok_keep_mask` over the selected coarse blocks plus the 2
+#    local window blocks. The MLA decode kernel streams physical 64-token
+#    pages through hardware 2D TMA `load_view` and applies `tok_keep_mask`
+#    before softmax, keeping `LOCAL_SIZE_BYTES == 0` under `tileiras 13.5.37`.
+
+use std/float.{INFINITY}
+use std/int/i32.{I32}
+use std/math
+use std/narrow.{BF16, F32, F8E4M3FN, f32}
+use tileir/bytecode
+use tileir/dev.{
+  ByArch,
+  Dev,
+  Dyn,
+  EntryHints,
+  Fixed,
+  GridView,
+  Idx,
+  PadZero,
+  Param,
+  Tile,
+  ViewHints,
+  add_i,
+  arange,
+  block_id,
+  broadcast,
+  coord,
+  d_if,
+  d_range,
+  div,
+  div_i,
+  entry_hints,
+  eq,
+  eq_i,
+  exp2,
+  f_const,
+  float_to_float,
+  for_arch,
+  full,
+  gather,
+  ge,
+  ge_i,
+  gt,
+  gt_i,
+  i_const,
+  idx_add,
+  idx_as_tile,
+  idx_const,
+  idx_lt,
+  idx_of,
+  le_i,
+  load_view,
+  log2,
+  lt_i,
+  mask_to_int,
+  max,
+  max_i,
+  min,
+  min_i,
+  mma,
+  mul_i,
+  partition_view,
+  reduce_max,
+  reduce_sum,
+  rem_i,
+  reshape,
+  scalar,
+  scatter,
+  select,
+  store_view,
+  sub_i,
+  tensor_view,
+  tensor_view_dyn,
+  tile_at,
+  to,
+  transpose,
+  view_hints,
+}
+use tileir/prog.{In, Scalar, Shared, Whole, kernel_builder, record_entry, with_arg}
+use tileops/args.{ceil_div}
+use tileops/registry.{OpSpec}
+
+## MLA latent compression dimension (`c_KV`).
+pub const DSV41_DC: Int = 512
+## Decoupled RoPE key/query dimension (`k_rope`).
+pub const DSV41_DR: Int = 64
+## Attention query head count (`num_attention_heads = 64`, 1 latent KV head).
+pub const DSV41_HQ: Int = 64
+## Per-slice value tile width (`512 / 4 = 128`) keeping `LOCAL_SIZE_BYTES == 0`.
+pub const DSV41_DV_SLICE: Int = 128
+## Always-attended causal local sliding window length in tokens.
+pub const DSV41_CSA2_LOCAL_WIN: Int = 128
+## Coarse block size (tokens per paged KV block and L1 indexer summary).
+pub const DSV41_CSA2_BLOCK_SIZE: Int = 64
+## Sparse indexer head count (16 heads x 64 dim).
+pub const DSV41_IDX_HEADS: Int = 16
+## Sparse indexer head dimension.
+pub const DSV41_IDX_DIM: Int = 64
+## Default Level-1 coarse blocks selected before Level-2 fine token refinement.
+pub const DSV41_CSA2_TOP_BLOCKS: Int = 8
+## Default Level-2 fine sparse tokens selected outside the 128-tok local window.
+pub const DSV41_CSA2_TOP_TOKENS: Int = 384
+## Maximum coarse blocks supported in one single-CTA L1 top-block pass (2048 * 64 = 131,072 tok).
+pub const DSV41_CSA2_MAX_COARSE_BLOCKS: Int = 2048
+
+const CSA2_LOG2_E: Float = 1.4426950408889634
+const CSA2_FP8_MAX: Float = 448.0
+
+## Static per-layer CSA2 KV cache and sparse indexer sharing mode.
+pub type Csa2LayerMode =
+  | Csa2Full
+  | Csa2Reindex(anchor: Int)
+  | Csa2Reuse(anchor: Int)
+derive Show
+
+## Exact per-token KV storage summary for a CSA2 layer schedule.
+pub type Csa2KvBudget = {
+  num_layers: Int,
+  full_layers: Int,
+  reindex_layers: Int,
+  reuse_layers: Int,
+  bytes_per_full_layer: Int,
+  total_model_bytes_per_tok: Int,
+  avg_bytes_per_tok_per_layer: Float,
+} derive Show
+
+## Build the default 40-layer DeepSeek-V4.1 CED CSA2 schedule:
+## 20-layer Causal Encoder + 20-layer Causal Decoder, partitioned into 4-layer
+## sharing groups `[Full, Reindex(anchor), Reuse(anchor), Reuse(anchor)]`.
+pub fn csa2_default_40l_schedule() -> List[Csa2LayerMode] = {
+  var modes: List[Csa2LayerMode] = []
+  var i = 0
+  while i < 40 {
+    let anchor = (i / 4) * 4
+    let r = i % 4
+    if r == 0 {
+      modes = modes ++ [Csa2Full]
+    } else if r == 1 {
+      modes = modes ++ [Csa2Reindex(anchor = anchor)]
+    } else {
+      modes = modes ++ [Csa2Reuse(anchor = anchor)]
+    }
+    i = i + 1
+  }
+  modes
+}
+
+## Return the anchor KV pool layer index for layer `layer_idx`.
+pub fn csa2_kv_anchor(modes: List[Csa2LayerMode], layer_idx: Int) -> Int =
+  match modes[layer_idx] {
+    Csa2Full -> layer_idx
+    Csa2Reindex(a) -> a
+    Csa2Reuse(a) -> a
+  }
+
+## Return whether layer `layer_idx` executes the 2-level sparse indexer.
+pub fn csa2_runs_indexer(mode: Csa2LayerMode) -> Bool =
+  match mode {
+    Csa2Full -> true
+    Csa2Reindex(_) -> true
+    Csa2Reuse(_) -> false
+  }
+
+## Return whether layer `layer_idx` writes new latent KV entries to HBM.
+pub fn csa2_writes_kv(mode: Csa2LayerMode) -> Bool =
+  match mode {
+    Csa2Full -> true
+    Csa2Reindex(_) -> false
+    Csa2Reuse(_) -> false
+  }
+
+## Compute exact hybrid FP8+BF16 CSA2 KV + indexer storage footprint per token.
+## Each `Csa2Full` layer stores:
+##   - 512 B F8E4M3FN `c_KV` + 128 B BF16 `k_rope` + 4 B F32 `c_kv_scale` = 644 B
+##   - 64 B F8E4M3FN fine indexer key + 4 B F32 `k_idx_scale` + 2 B amortized
+##     coarse block key (128 B / 64 tok) = 70 B
+## Total per Full layer = 714 B/tok.
+pub fn csa2_kv_budget(modes: List[Csa2LayerMode]) -> Csa2KvBudget = {
+  var n_full = 0
+  var n_reindex = 0
+  var n_reuse = 0
+  for m in modes {
+    match m {
+      Csa2Full -> { n_full = n_full + 1 }
+      Csa2Reindex(_) -> { n_reindex = n_reindex + 1 }
+      Csa2Reuse(_) -> { n_reuse = n_reuse + 1 }
+    }
+  }
+  let per_full = DSV41_DC + DSV41_DR * 2 + 4 + DSV41_IDX_DIM + 4 + (DSV41_IDX_DIM * 2) / DSV41_CSA2_BLOCK_SIZE
+  let total = n_full * per_full
+  let n_layers = len(modes)
+  let avg = if n_layers > 0 { to_float(total) / to_float(n_layers) } else { 0.0 }
+  Csa2KvBudget {
+    num_layers = n_layers,
+    full_layers = n_full,
+    reindex_layers = n_reindex,
+    reuse_layers = n_reuse,
+    bytes_per_full_layer = per_full,
+    total_model_bytes_per_tok = total,
+    avg_bytes_per_tok_per_layer = avg,
+  }
+}
+
+# ---- Internal Tile IR Helpers (compact to satisfy JVM method-size-gate) ----
+
+fn csa2_tma_hints() -> ByArch[ViewHints] = [
+  for_arch("sm_90", view_hints(latency = Some(2))),
+  for_arch("sm_100", view_hints(latency = Some(2))),
+]
+
+fn csa2_entry_hints() -> ByArch[EntryHints] = [
+  for_arch("sm_90", entry_hints(occupancy = Some(2))),
+  for_arch("sm_100", entry_hints(occupancy = Some(2))),
+]
+
+fn csa2_quant_row_512_fp8(
+  src: Param[BF16],
+  dst_f8: Param[F8E4M3FN],
+  dst_sc: Param[F32],
+  src_base: Idx,
+  dst_base: Idx,
+  sc_idx: Idx,
+) -> Unit !Dev = {
+  let z128 = full([128], f32(0.0))
+  var amax: Tile[F32] = f_const(F32, f32(0.0))
+  for ck in d_range(idx_const(0), idx_const(4)) {
+    let off = tile_at(ck, 128)
+    let v = gather(src, coord(idx_add(src_base, off), [128], 0, 1)).to(F32)
+    amax = max(amax, reduce_max(max(v, z128 - v), dim = 0))
+  }
+  let sc = max(div(amax, f_const(F32, f32(CSA2_FP8_MAX))), f_const(F32, f32(1.0e-7)))
+  let inv_sc = broadcast(div(f_const(F32, f32(1.0)), sc), [128])
+  let fmax = f_const(F32, f32(CSA2_FP8_MAX))
+  let fmin = f_const(F32, f32(0.0 - CSA2_FP8_MAX))
+  scatter(dst_sc, coord(sc_idx, [1], 0, 1), reshape(sc, [1]))
+  for ck in d_range(idx_const(0), idx_const(4)) {
+    let off = tile_at(ck, 128)
+    let v = gather(src, coord(idx_add(src_base, off), [128], 0, 1)).to(F32)
+    let qv = min(max(v * inv_sc, fmin), fmax)
+    scatter(dst_f8, coord(idx_add(dst_base, off), [128], 0, 1), float_to_float(qv, F8E4M3FN))
+  }
+}
+
+fn csa2_quant_row_64_fp8(
+  src: Param[BF16],
+  dst_f8: Param[F8E4M3FN],
+  dst_sc: Param[F32],
+  src_base: Idx,
+  dst_base: Idx,
+  sc_idx: Idx,
+) -> Tile[F32] !Dev = {
+  let z64 = full([64], f32(0.0))
+  let v = gather(src, coord(src_base, [64], 0, 1)).to(F32)
+  let amax = reduce_max(max(v, z64 - v), dim = 0)
+  let sc = max(div(amax, f_const(F32, f32(CSA2_FP8_MAX))), f_const(F32, f32(1.0e-7)))
+  let inv_sc = broadcast(div(f_const(F32, f32(1.0)), sc), [64])
+  let fmax = f_const(F32, f32(CSA2_FP8_MAX))
+  let fmin = f_const(F32, f32(0.0 - CSA2_FP8_MAX))
+  scatter(dst_sc, coord(sc_idx, [1], 0, 1), reshape(sc, [1]))
+  scatter(dst_f8, coord(dst_base, [64], 0, 1), float_to_float(min(max(v * inv_sc, fmin), fmax), F8E4M3FN))
+  v
+}
+
+## Record CSA2 Full-layer KV append kernel (`op_dsv41_csa2_kv_append_fp8`).
+## Grid: `[num_tokens]`.
+## Writes hybrid FP8 `c_KV`, BF16 RoPE-rotated `k_rope`, fine FP8 indexer key,
+## and updates the coarse block summary key when the token is the first slot
+## in a 64-token block (or writes a block's mean via `record_dsv41_csa2_coarse_build`).
+pub fn record_dsv41_csa2_kv_append_fp8(name: String) -> OpSpec = {
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "c_kv_in", In(BF16, Whole), (kb1, c_kv_in) =>
+        with_arg(kb1, "k_rope_in", In(BF16, Whole), (kb2, k_rope_in) =>
+            with_arg(kb2, "k_idx_in", In(BF16, Whole), (kb3, k_idx_in) =>
+                with_arg(kb3, "cos_tbl", In(F32, Whole), (kb4, cos_tbl) =>
+                    with_arg(kb4, "sin_tbl", In(F32, Whole), (kb5, sin_tbl) =>
+                        with_arg(kb5, "pos_ids", In(I32, Whole), (kb6, pos_ids) =>
+                            with_arg(kb6, "slot_map", In(I32, Whole), (kb7, slot_map) =>
+                                with_arg(kb7, "c_kv_f8_cache", Shared(F8E4M3FN), (kb8, c_kv_f8_cache) =>
+                                    with_arg(kb8, "c_kv_scales", Shared(F32), (kb9, c_kv_scales) =>
+                                        with_arg(kb9, "k_rope_cache", Shared(BF16), (kb10, k_rope_cache) =>
+                                            with_arg(kb10, "k_idx_f8_cache", Shared(F8E4M3FN), (kb11, k_idx_f8_cache) =>
+                                                with_arg(kb11, "k_idx_scales", Shared(F32), (kb12, k_idx_scales) =>
+                                                    record_entry(kb12, () => {
+                                                      let tok = block_id(0)
+                                                      let slot_t = reshape(gather(slot_map, coord(tok, [1], 0, 1)), [])
+                                                      let slot = idx_of(slot_t)
+                                                      csa2_quant_row_512_fp8(
+                                                        c_kv_in, c_kv_f8_cache, c_kv_scales,
+                                                        tile_at(tok, DSV41_DC), tile_at(slot, DSV41_DC), slot
+                                                      )
+                                                      let _ = csa2_quant_row_64_fp8(
+                                                        k_idx_in, k_idx_f8_cache, k_idx_scales,
+                                                        tile_at(tok, DSV41_IDX_DIM), tile_at(slot, DSV41_IDX_DIM), slot
+                                                      )
+                                                      let pos = idx_of(reshape(gather(pos_ids, coord(tok, [1], 0, 1)), []))
+                                                      let half_r = DSV41_DR / 2
+                                                      let t_idx = coord(tile_at(pos, half_r), [half_r], 0, 1)
+                                                      let c = gather(cos_tbl, t_idx)
+                                                      let s = gather(sin_tbl, t_idx)
+                                                      let kr_in = tile_at(tok, DSV41_DR)
+                                                      let kr_dst = tile_at(slot, DSV41_DR)
+                                                      let x0 = gather(k_rope_in, coord(kr_in, [half_r], 0, 1))
+                                                        .to(F32)
+                                                      let x1 = gather(k_rope_in, coord(idx_add(kr_in, idx_const(half_r)), [half_r], 0, 1))
+                                                        .to(F32)
+                                                      scatter(k_rope_cache, coord(kr_dst, [half_r], 0, 1), (x0 * c - x1 * s).to(BF16))
+                                                      scatter(k_rope_cache, coord(idx_add(kr_dst, idx_const(half_r)), [half_r], 0, 1), (x1 * c + x0 * s).to(BF16))
+                                                    })
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+## Record coarse block summary builder (`op_dsv41_csa2_coarse_build`).
+## Grid: `[num_blocks]`. Computes exact mean of the 64 fine FP8 indexer keys
+## (rescaled by `k_idx_scales`) in each coarse block into `k_coarse_bf16[block, 64]`.
+pub fn record_dsv41_csa2_coarse_build(name: String) -> OpSpec = {
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "k_idx_f8_cache", In(F8E4M3FN, Whole), (kb1, k_idx_f8) =>
+        with_arg(kb1, "k_idx_scales", In(F32, Whole), (kb2, k_idx_sc) =>
+            with_arg(kb2, "k_coarse_bf16", Shared(BF16), (kb3, k_coarse) =>
+                with_arg(kb3, "num_blocks_sc", Scalar(I32), (kb4, nb_sc) =>
+                    record_entry(kb4, () => {
+                      let z = idx_const(0)
+                      let blk = block_id(0)
+                      let nb_t = scalar(nb_sc)
+                      let total_slots = idx_of(mul_i(nb_t, i_const(DSV41_CSA2_BLOCK_SIZE)))
+                      let tv_k = tensor_view_dyn(k_idx_f8, z, [Dyn(total_slots), Fixed(DSV41_IDX_DIM)], [Fixed(DSV41_IDX_DIM), Fixed(1)])
+                      let pv_k = partition_view(tv_k, [DSV41_CSA2_BLOCK_SIZE, DSV41_IDX_DIM], [0, 1], PadZero)
+                      let kf = load_view(pv_k, [blk, z]).to(F32)
+                      let sc = gather(k_idx_sc, coord(tile_at(blk, DSV41_CSA2_BLOCK_SIZE), [DSV41_CSA2_BLOCK_SIZE], 0, 1))
+                      let scaled = kf * broadcast(reshape(sc, [DSV41_CSA2_BLOCK_SIZE, 1]), [DSV41_CSA2_BLOCK_SIZE, DSV41_IDX_DIM])
+                      let mean_k = reduce_sum(scaled, dim = 0) * f_const(F32, f32(1.0 / to_float(DSV41_CSA2_BLOCK_SIZE)))
+                      scatter(k_coarse, coord(tile_at(blk, DSV41_IDX_DIM), [DSV41_IDX_DIM], 0, 1), mean_k.to(BF16))
+                    })
+                )
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+## Record Level-1 coarse block sparse indexer scorer (`op_dsv41_csa2_indexer_l1`).
+## Grid: `[ceil_div(num_coarse_blocks, 64)]`.
+## Scores `q_idx [16, 64]` against 64 coarse blocks per CTA via Tensor Core
+## `mma(q_idx, transpose(k_coarse))`, applies ReLU and per-head weights `w_idx[16]`,
+## and masks out any block overlapping the 128-token local sliding window (`-inf`).
+pub fn record_dsv41_csa2_indexer_l1(name: String) -> OpSpec = {
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "q_idx", In(BF16, Whole), (kb1, q_idx) =>
+        with_arg(kb1, "w_idx", In(F32, Whole), (kb2, w_idx) =>
+            with_arg(kb2, "k_coarse", In(BF16, Whole), (kb3, k_coarse) =>
+                with_arg(kb3, "coarse_scores", Shared(F32), (kb4, coarse_scores) =>
+                    with_arg(kb4, "seq_len_sc", Scalar(I32), (kb5, seq_len_sc) =>
+                        with_arg(kb5, "num_blocks_sc", Scalar(I32), (kb6, nb_sc) =>
+                            record_entry(kb6, () => {
+                              let z = idx_const(0)
+                              let blk_tile = block_id(0)
+                              let nb_t = scalar(nb_sc)
+                              let seq_t = scalar(seq_len_sc)
+                              let local_start = max_i(sub_i(seq_t, i_const(DSV41_CSA2_LOCAL_WIN)), i_const(0))
+                              let local_blk_start = div_i(local_start, i_const(DSV41_CSA2_BLOCK_SIZE))
+
+                              let tv_q = tensor_view(q_idx, z, [DSV41_IDX_HEADS, DSV41_IDX_DIM], [DSV41_IDX_DIM, 1])
+                              let pv_q = partition_view(tv_q, [DSV41_IDX_HEADS, DSV41_IDX_DIM], [0, 1], PadZero)
+                              let q = load_view(pv_q, [z, z])
+
+                              let tv_k = tensor_view_dyn(k_coarse, z, [Dyn(idx_of(nb_t)), Fixed(DSV41_IDX_DIM)], [Fixed(DSV41_IDX_DIM), Fixed(1)])
+                              let pv_k = partition_view(tv_k, [64, DSV41_IDX_DIM], [0, 1], PadZero)
+                              let k = load_view(pv_k, [blk_tile, z])
+
+                              let raw = mma(q, transpose(k), full([DSV41_IDX_HEADS, 64], f32(0.0)))
+                              let relu_v = max(raw, full([DSV41_IDX_HEADS, 64], f32(0.0)))
+                              let wv = gather(w_idx, coord(z, [DSV41_IDX_HEADS], 0, 1))
+                              let weighted = relu_v * broadcast(reshape(wv, [DSV41_IDX_HEADS, 1]), [DSV41_IDX_HEADS, 64])
+                              let sum_b = reduce_sum(weighted, dim = 0)
+
+                              let b_ids = coord(tile_at(blk_tile, 64), [64], 0, 1)
+                              let valid = lt_i(b_ids, broadcast(local_blk_start, [64]))
+                              let in_range = lt_i(b_ids, broadcast(nb_t, [64]))
+                              let masked = select(valid, sum_b, full([64], f32(0.0 - INFINITY)))
+                              let safe_ids = select(in_range, b_ids, broadcast(i_const(0), [64]))
+                              scatter(coarse_scores, safe_ids, masked, mask = Some(in_range))
+                            })
+                        )
+                    )
+                )
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+fn csa2_l1_pick_one_max(
+  coarse_scores: Param[F32],
+  sel_blocks: Param[I32],
+  nb_tiles: Idx,
+  k_step: Idx,
+  nb_t: Tile[I32],
+  prev_best_score: Tile[F32],
+  prev_best_idx: Tile[I32],
+) -> (Tile[F32], Tile[I32]) !Dev = {
+  let neg_inf = full([128], f32(0.0 - INFINITY))
+  let big_id = broadcast(i_const(1000000000), [128])
+  let false_128 = broadcast(gt_i(i_const(0), i_const(1)), [128])
+  var best_sc: Tile[F32] = f_const(F32, f32(0.0 - INFINITY))
+  var best_id: Tile[I32] = i_const(1000000000)
+
+  for t in d_range(idx_const(0), nb_tiles) {
+    let ids = coord(tile_at(t, 128), [128], 0, 1)
+    let in_b = lt_i(ids, broadcast(nb_t, [128]))
+    let safe = select(in_b, ids, broadcast(i_const(0), [128]))
+    let sc = select(in_b, gather(coarse_scores, safe), neg_inf)
+
+    # Exclude already-selected candidates via strict lexicographic `(score, -id)` order
+    let strictly_smaller = gt(broadcast(prev_best_score, [128]), sc)
+    let tie_higher_id = select(eq(sc, broadcast(prev_best_score, [128])), gt_i(ids, broadcast(prev_best_idx, [128])), false_128)
+    let eligible = select(strictly_smaller, in_b, select(tie_higher_id, in_b, false_128))
+    let cand_sc = select(eligible, sc, neg_inf)
+    let tmax = reduce_max(cand_sc, dim = 0)
+    let is_tmax = eq(cand_sc, broadcast(tmax, [128]))
+    let tid_min = reduce_min_i32_via_neg(select(is_tmax, ids, big_id))
+
+    let better = gt(tmax, best_sc)
+    let tie_win = select(eq(tmax, best_sc), lt_i(tid_min, best_id), gt_i(i_const(0), i_const(1)))
+    let take = select(better, gt_i(i_const(1), i_const(0)), tie_win)
+    best_sc = select(take, tmax, best_sc)
+    best_id = select(take, tid_min, best_id)
+  }
+  let out_id = select(gt(best_sc, f_const(F32, f32(0.0 - 1.0e30))), best_id, i_const(-1))
+  scatter(sel_blocks, coord(k_step, [1], 0, 1), reshape(out_id, [1]))
+  (best_sc, best_id)
+}
+
+fn reduce_min_i32_via_neg(v: Tile[I32]) -> Tile[I32] !Dev = {
+  let neg_v = sub_i(broadcast(i_const(0), [128]), v)
+  sub_i(i_const(0), reduce_max(neg_v, dim = 0))
+}
+
+## Record zero-atomic Level-1 coarse Top-M block selector (`op_dsv41_csa2_indexer_l1_topk`).
+## Grid: `[1]`. Selects exact deterministic smallest-ID Top-`top_blocks` coarse
+## blocks from `coarse_scores[num_blocks]` with zero atomics and zero host sync.
+pub fn record_dsv41_csa2_indexer_l1_topk(name: String, top_blocks: Int) -> OpSpec = {
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "coarse_scores", In(F32, Whole), (kb1, coarse_scores) =>
+        with_arg(kb1, "sel_blocks", Shared(I32), (kb2, sel_blocks) =>
+            with_arg(kb2, "num_blocks_sc", Scalar(I32), (kb3, nb_sc) =>
+                record_entry(kb3, () => {
+                  let nb_t = scalar(nb_sc)
+                  let nb_tiles = idx_of(div_i(add_i(nb_t, i_const(127)), i_const(128)))
+                  var prev_sc: Tile[F32] = f_const(F32, f32(INFINITY))
+                  var prev_id: Tile[I32] = i_const(-1)
+                  for k in d_range(idx_const(0), idx_const(top_blocks)) {
+                    let (bs, bi) = csa2_l1_pick_one_max(coarse_scores, sel_blocks, nb_tiles, k, nb_t, prev_sc, prev_id)
+                    prev_sc = bs
+                    prev_id = bi
+                  }
+                })
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+## Record Level-2 fine token scorer (`op_dsv41_csa2_indexer_l2`).
+## Grid: `[top_blocks]`. Each CTA scores the 64 fine FP8 indexer keys inside one
+## L1-selected coarse block against `q_idx [16, 64]`, masking out any token inside
+## the 128-token local sliding window (`-inf`).
+pub fn record_dsv41_csa2_indexer_l2(name: String) -> OpSpec = {
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "q_idx", In(BF16, Whole), (kb1, q_idx) =>
+        with_arg(kb1, "w_idx", In(F32, Whole), (kb2, w_idx) =>
+            with_arg(kb2, "k_idx_f8", In(F8E4M3FN, Whole), (kb3, k_idx_f8) =>
+                with_arg(kb3, "k_idx_scales", In(F32, Whole), (kb4, k_idx_sc) =>
+                    with_arg(kb4, "sel_blocks", In(I32, Whole), (kb5, sel_blocks) =>
+                        with_arg(kb5, "fine_scores", Shared(F32), (kb6, fine_scores) =>
+                            with_arg(kb6, "seq_len_sc", Scalar(I32), (kb7, seq_len_sc) =>
+                                with_arg(kb7, "total_slots_sc", Scalar(I32), (kb8, total_slots_sc) =>
+                                    record_entry(kb8, () => {
+                                      let z = idx_const(0)
+                                      let sb_idx = block_id(0)
+                                      let phys_t = reshape(gather(sel_blocks, coord(sb_idx, [1], 0, 1)), [])
+                                      let is_valid_blk = ge_i(phys_t, i_const(0))
+                                      let safe_phys = select(is_valid_blk, phys_t, i_const(0))
+
+                                      let tv_q = tensor_view(q_idx, z, [DSV41_IDX_HEADS, DSV41_IDX_DIM], [DSV41_IDX_DIM, 1])
+                                      let pv_q = partition_view(tv_q, [DSV41_IDX_HEADS, DSV41_IDX_DIM], [0, 1], PadZero)
+                                      let q = load_view(pv_q, [z, z])
+
+                                      let ts_idx = idx_of(scalar(total_slots_sc))
+                                      let tv_k = tensor_view_dyn(k_idx_f8, z, [Dyn(ts_idx), Fixed(DSV41_IDX_DIM)], [Fixed(DSV41_IDX_DIM), Fixed(1)])
+                                      let pv_k = partition_view(tv_k, [DSV41_CSA2_BLOCK_SIZE, DSV41_IDX_DIM], [0, 1], PadZero)
+                                      let kf = load_view(pv_k, [idx_of(safe_phys), z]).to(BF16)
+
+                                      let raw = mma(q, transpose(kf), full([DSV41_IDX_HEADS, DSV41_CSA2_BLOCK_SIZE], f32(0.0)))
+                                      let relu_v = max(raw, full([DSV41_IDX_HEADS, DSV41_CSA2_BLOCK_SIZE], f32(0.0)))
+                                      let wv = gather(w_idx, coord(z, [DSV41_IDX_HEADS], 0, 1))
+                                      let weighted = relu_v * broadcast(reshape(wv, [DSV41_IDX_HEADS, 1]), [DSV41_IDX_HEADS, DSV41_CSA2_BLOCK_SIZE])
+                                      let sc = gather(k_idx_sc, coord(tile_at(idx_of(safe_phys), DSV41_CSA2_BLOCK_SIZE), [DSV41_CSA2_BLOCK_SIZE], 0, 1))
+                                      let score = reduce_sum(weighted, dim = 0) * sc
+
+                                      let local_start = max_i(sub_i(scalar(seq_len_sc), i_const(DSV41_CSA2_LOCAL_WIN)), i_const(0))
+                                      let tok_pos = add_i(broadcast(mul_i(safe_phys, i_const(DSV41_CSA2_BLOCK_SIZE)), [DSV41_CSA2_BLOCK_SIZE]), arange(DSV41_CSA2_BLOCK_SIZE))
+                                      let false_64 = broadcast(gt_i(i_const(0), i_const(1)), [DSV41_CSA2_BLOCK_SIZE])
+                                      let keep_cand = select(broadcast(is_valid_blk, [DSV41_CSA2_BLOCK_SIZE]), lt_i(tok_pos, broadcast(local_start, [DSV41_CSA2_BLOCK_SIZE])), false_64)
+                                      let out = select(keep_cand, score, full([DSV41_CSA2_BLOCK_SIZE], f32(0.0 - INFINITY)))
+                                      scatter(fine_scores, coord(tile_at(sb_idx, DSV41_CSA2_BLOCK_SIZE), [DSV41_CSA2_BLOCK_SIZE], 0, 1), out)
+                                    })
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+fn csa2_l2_find_threshold(
+  fine_scores: Param[F32],
+  cand_tokens: Int,
+  top_k: Int,
+) -> (Tile[F32], Tile[I32]) !Dev = {
+  let chunks = cand_tokens / 128
+  var lo: Tile[F32] = f_const(F32, f32(0.0))
+  var hi: Tile[F32] = f_const(F32, f32(0.0))
+  var valid_cnt: Tile[I32] = i_const(0)
+  for c in d_range(idx_const(0), idx_const(chunks)) {
+    let sc = gather(fine_scores, coord(tile_at(c, 128), [128], 0, 1))
+    let ok = gt(sc, full([128], f32(0.0 - 1.0e30)))
+    valid_cnt = add_i(valid_cnt, reduce_sum(mask_to_int(ok), dim = 0))
+    let safe_hi = select(ok, sc, full([128], f32(0.0)))
+    hi = max(hi, reduce_max(safe_hi, dim = 0))
+  }
+  let target_k = min_i(i_const(top_k), valid_cnt)
+  # 24-iteration bisection finds the exact Top-K score threshold in registers.
+  for _it in d_range(idx_const(0), idx_const(24)) {
+    let mid = (lo + hi) * f_const(F32, f32(0.5))
+    var cnt: Tile[I32] = i_const(0)
+    for c in d_range(idx_const(0), idx_const(chunks)) {
+      let sc = gather(fine_scores, coord(tile_at(c, 128), [128], 0, 1))
+      cnt = add_i(cnt, reduce_sum(mask_to_int(gt(sc, broadcast(mid, [128]))), dim = 0))
+    }
+    let too_many = gt_i(cnt, target_k)
+    lo = select(too_many, mid, lo)
+    hi = select(too_many, hi, mid)
+  }
+  (hi, target_k)
+}
+
+fn csa2_write_local_block(
+  active_blocks: Param[I32],
+  tok_keep_mask: Param[F32],
+  slot_idx: Int,
+  blk_t: Tile[I32],
+  total_blks: Tile[I32],
+  local_start: Tile[I32],
+  seq_t: Tile[I32],
+) -> Unit !Dev = {
+  let false_64 = broadcast(gt_i(i_const(0), i_const(1)), [DSV41_CSA2_BLOCK_SIZE])
+  let ok = lt_i(blk_t, total_blks)
+  let val = select(ok, blk_t, i_const(-1))
+  scatter(active_blocks, coord(idx_const(slot_idx), [1], 0, 1), reshape(val, [1]))
+  let pos = add_i(broadcast(mul_i(blk_t, i_const(DSV41_CSA2_BLOCK_SIZE)), [DSV41_CSA2_BLOCK_SIZE]), arange(DSV41_CSA2_BLOCK_SIZE))
+  let in_win = select(ge_i(pos, broadcast(local_start, [DSV41_CSA2_BLOCK_SIZE])), lt_i(pos, broadcast(seq_t, [DSV41_CSA2_BLOCK_SIZE])), false_64)
+  let m = select(broadcast(ok, [DSV41_CSA2_BLOCK_SIZE]), in_win, false_64)
+  let m_f = select(m, full([DSV41_CSA2_BLOCK_SIZE], f32(1.0)), full([DSV41_CSA2_BLOCK_SIZE], f32(0.0)))
+  scatter(tok_keep_mask, coord(idx_const(slot_idx * DSV41_CSA2_BLOCK_SIZE), [DSV41_CSA2_BLOCK_SIZE], 0, 1), m_f)
+}
+
+## Record Level-2 zero-atomic Top-K mask + unified active block table builder
+## (`op_dsv41_csa2_indexer_l2_select`).
+## Grid: `[1]`.
+## Writes:
+##   - `active_blocks[top_blocks + 2]`: the `top_blocks` sparse physical blocks
+##     followed by the 2 local window physical blocks covering `[seq_len-128, seq_len)`.
+##   - `tok_keep_mask[(top_blocks + 2) * 64]`: exact `1.0` / `0.0` per-token mask
+##     keeping the exact Level-2 Top-`top_tokens` sparse tokens + 128-tok local window.
+pub fn record_dsv41_csa2_indexer_l2_select(
+  name: String,
+  top_blocks: Int,
+  top_tokens: Int,
+) -> OpSpec = {
+  let cand_tokens = top_blocks * DSV41_CSA2_BLOCK_SIZE
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "sel_blocks", In(I32, Whole), (kb1, sel_blocks) =>
+        with_arg(kb1, "fine_scores", In(F32, Whole), (kb2, fine_scores) =>
+            with_arg(kb2, "active_blocks", Shared(I32), (kb3, active_blocks) =>
+                with_arg(kb3, "tok_keep_mask", Shared(F32), (kb4, tok_keep_mask) =>
+                    with_arg(kb4, "seq_len_sc", Scalar(I32), (kb5, seq_len_sc) =>
+                        record_entry(kb5, () => {
+                          let (tau, _tk) = csa2_l2_find_threshold(fine_scores, cand_tokens, top_tokens)
+                          let seq_t = scalar(seq_len_sc)
+                          let local_start = max_i(sub_i(seq_t, i_const(DSV41_CSA2_LOCAL_WIN)), i_const(0))
+                          let local_blk0 = div_i(local_start, i_const(DSV41_CSA2_BLOCK_SIZE))
+                          let local_blk1 = add_i(local_blk0, i_const(1))
+                          let total_blks = div_i(add_i(seq_t, i_const(DSV41_CSA2_BLOCK_SIZE - 1)), i_const(DSV41_CSA2_BLOCK_SIZE))
+
+                          let false_64 = broadcast(gt_i(i_const(0), i_const(1)), [DSV41_CSA2_BLOCK_SIZE])
+                          for sb in d_range(idx_const(0), idx_const(top_blocks)) {
+                            let phys = gather(sel_blocks, coord(sb, [1], 0, 1))
+                            scatter(active_blocks, coord(sb, [1], 0, 1), phys)
+                            let off = tile_at(sb, DSV41_CSA2_BLOCK_SIZE)
+                            let sc = gather(fine_scores, coord(off, [DSV41_CSA2_BLOCK_SIZE], 0, 1))
+                            let valid = gt(sc, full([DSV41_CSA2_BLOCK_SIZE], f32(0.0 - 1.0e30)))
+                            let keep = select(valid, ge(sc, broadcast(tau, [DSV41_CSA2_BLOCK_SIZE])), false_64)
+                            let m_f = select(keep, full([DSV41_CSA2_BLOCK_SIZE], f32(1.0)), full([DSV41_CSA2_BLOCK_SIZE], f32(0.0)))
+                            scatter(tok_keep_mask, coord(off, [DSV41_CSA2_BLOCK_SIZE], 0, 1), m_f)
+                          }
+                          csa2_write_local_block(active_blocks, tok_keep_mask, top_blocks, local_blk0, total_blks, local_start, seq_t)
+                          csa2_write_local_block(active_blocks, tok_keep_mask, top_blocks + 1, local_blk1, total_blks, local_start, seq_t)
+                        })
+                    )
+                )
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+## Record per-row 512-dim absorbed query FP8 quantizer (`op_dsv41_csa2_quant_q_fp8`).
+## Grid: `[num_rows]` (e.g., `64` for decode, `S_q * 64` for prefill).
+pub fn record_dsv41_csa2_quant_q_fp8(name: String) -> OpSpec = {
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "q_in", In(BF16, Whole), (kb1, q_in) =>
+        with_arg(kb1, "q_f8_out", Shared(F8E4M3FN), (kb2, q_f8_out) =>
+            with_arg(kb2, "q_scales_out", Shared(F32), (kb3, q_scales_out) =>
+                record_entry(kb3, () => {
+                  let row = block_id(0)
+                  csa2_quant_row_512_fp8(q_in, q_f8_out, q_scales_out, tile_at(row, DSV41_DC), tile_at(row, DSV41_DC), row)
+                })
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+fn csa2_mla_decode_block_step(
+  tok_keep_mask: Param[F32],
+  c_kv_scales: Param[F32],
+  pv_qf8_128: GridView[F8E4M3FN],
+  pv_cf8_128: GridView[F8E4M3FN],
+  pv_vf8_128: GridView[F8E4M3FN],
+  pv_kr: GridView[BF16],
+  tq_rope: Tile[BF16],
+  ab: Idx,
+  valid_b: Tile[Bool],
+  safe_phys: Idx,
+  d_blk: Idx,
+  q_sc_col: Tile[F32],
+  log2_sc: Tile[F32],
+  acc: Tile[F32],
+  m: Tile[F32],
+  l: Tile[F32],
+) -> (Tile[F32], Tile[F32], Tile[F32]) !Dev = {
+  let z = idx_const(0)
+  let bm = DSV41_HQ
+  let bk = DSV41_CSA2_BLOCK_SIZE
+  var raw_c: Tile[F32] = full([bm, bk], f32(0.0))
+  for c_sub in d_range(z, idx_const(4)) {
+    let qf8 = load_view(pv_qf8_128, [z, c_sub], hints = csa2_tma_hints())
+    let cf8 = load_view(pv_cf8_128, [safe_phys, c_sub], hints = csa2_tma_hints())
+    raw_c = mma(qf8, transpose(cf8), raw_c)
+  }
+  let c_sc = gather(c_kv_scales, coord(tile_at(safe_phys, bk), [bk], 0, 1))
+  let c_sc_row = broadcast(reshape(c_sc, [1, bk]), [bm, bk])
+  let scores = mma(tq_rope, transpose(load_view(pv_kr, [safe_phys, z], hints = csa2_tma_hints())), raw_c * q_sc_col * c_sc_row) * log2_sc
+  let km = gather(tok_keep_mask, coord(tile_at(ab, bk), [bk], 0, 1))
+  let false_bm_bk = broadcast(gt_i(i_const(0), i_const(1)), [bm, bk])
+  let keep = select(broadcast(valid_b, [bm, bk]), gt(broadcast(reshape(km, [1, bk]), [bm, bk]), full([bm, bk], f32(0.5))), false_bm_bk)
+  let masked = select(keep, scores, full([bm, bk], f32(0.0 - INFINITY)))
+  let m_new = max(m, reduce_max(masked, keepdims = true))
+  let has_m = gt(m_new, full([bm, 1], f32(0.0 - 1.0e30)))
+  let safe_m = select(has_m, m_new, full([bm, 1], f32(0.0)))
+  let p = select(keep, exp2(masked - safe_m, ftz = true), full([bm, bk], f32(0.0)))
+  let alpha = select(has_m, exp2(m - safe_m, ftz = true), full([bm, 1], f32(0.0)))
+  let l_new = l * alpha + reduce_sum(p, keepdims = true)
+  let pv_bf16 = (p * c_sc_row).to(BF16)
+  let v_bf16 = load_view(pv_vf8_128, [safe_phys, d_blk]).to(BF16)
+  (mma(pv_bf16, v_bf16, acc * alpha), m_new, l_new)
+}
+
+fn csa2_mla_decode_loop(
+  active_blocks: Param[I32],
+  tok_keep_mask: Param[F32],
+  c_kv_scales: Param[F32],
+  pv_qf8_128: GridView[F8E4M3FN],
+  pv_cf8_128: GridView[F8E4M3FN],
+  pv_vf8_128: GridView[F8E4M3FN],
+  pv_qr: GridView[BF16],
+  pv_kr: GridView[BF16],
+  d_blk: Idx,
+  b_start: Idx,
+  b_end: Idx,
+  q_sc_col: Tile[F32],
+  log2_sc: Tile[F32],
+) -> (Tile[F32], Tile[F32], Tile[F32]) !Dev = {
+  let z = idx_const(0)
+  let bm = DSV41_HQ
+  let dv = DSV41_DV_SLICE
+  let tq_rope = load_view(pv_qr, [z, z])
+  var m: Tile[F32] = full([bm, 1], f32(0.0 - INFINITY))
+  var l: Tile[F32] = full([bm, 1], f32(0.0))
+  var acc: Tile[F32] = full([bm, dv], f32(0.0))
+
+  for ab in d_range(b_start, b_end) {
+    let phys_t = reshape(gather(active_blocks, coord(ab, [1], 0, 1)), [])
+    let valid_b = ge_i(phys_t, i_const(0))
+    let safe_phys = idx_of(select(valid_b, phys_t, i_const(0)))
+    let (acc2, m2, l2) = csa2_mla_decode_block_step(
+      tok_keep_mask, c_kv_scales, pv_qf8_128, pv_cf8_128, pv_vf8_128, pv_kr,
+      tq_rope, ab, valid_b, safe_phys, d_blk, q_sc_col, log2_sc, acc, m, l
+    )
+    acc = acc2
+    m = m2
+    l = l2
+  }
+  (acc, m, l)
+}
+
+fn csa2_mla_decode_epilogue(
+  o_part: Param[F32],
+  lse_part: Param[F32],
+  sp_id: Idx,
+  d_blk: Idx,
+  acc: Tile[F32],
+  m: Tile[F32],
+  l: Tile[F32],
+) -> Unit !Dev = {
+  let z = idx_const(0)
+  let bm = DSV41_HQ
+  let dv = DSV41_DV_SLICE
+  let has_v = gt(l, full([bm, 1], f32(0.0)))
+  let safe_l = select(has_v, l, full([bm, 1], f32(1.0)))
+  let out_tile = select(broadcast(has_v, [bm, dv]), div(acc, safe_l), full([bm, dv], f32(0.0)))
+  let op_base = tile_at(sp_id, bm * DSV41_DC)
+  let tv_op = tensor_view(o_part, op_base, [bm, DSV41_DC], [DSV41_DC, 1])
+  let pv_op = partition_view(tv_op, [bm, dv], [0, 1], PadZero)
+  store_view(pv_op, [z, d_blk], out_tile)
+
+  let lse = select(has_v, m + log2(safe_l), full([bm, 1], f32(0.0 - INFINITY)))
+  d_if(
+    idx_lt(d_blk, idx_const(1)),
+    () => {
+      let lp_base = tile_at(sp_id, bm)
+      let tv_lp = tensor_view(lse_part, lp_base, [bm, 1], [1, 1])
+      let pv_lp = partition_view(tv_lp, [bm, 1], [0, 1], PadZero)
+      store_view(pv_lp, [z, z], lse)
+    },
+    () => ()
+  )
+}
+
+fn csa2_mla_decode_entry(
+  q_nope_f8: Param[F8E4M3FN],
+  q_scales: Param[F32],
+  q_rope: Param[BF16],
+  c_kv_f8: Param[F8E4M3FN],
+  c_kv_scales: Param[F32],
+  k_rope: Param[BF16],
+  active_blocks: Param[I32],
+  tok_keep_mask: Param[F32],
+  o_part: Param[F32],
+  lse_part: Param[F32],
+  num_active_sc: Param[I32],
+  total_slots_sc: Param[I32],
+  sm_scale: Param[F32],
+  num_splits: Int,
+) -> Unit !Dev = {
+  let z = idx_const(0)
+  let bm = DSV41_HQ
+  let bk = DSV41_CSA2_BLOCK_SIZE
+  let d_blk = block_id(0)
+  let sp_id = block_id(1)
+  let sp_t = idx_as_tile(sp_id)
+  let n_act = scalar(num_active_sc)
+  let bps = div_i(add_i(n_act, i_const(num_splits - 1)), i_const(num_splits))
+  let b_start = idx_of(min_i(mul_i(sp_t, bps), n_act))
+  let b_end = idx_of(min_i(add_i(mul_i(sp_t, bps), bps), n_act))
+
+  let ts_idx = idx_of(scalar(total_slots_sc))
+  let tv_q = tensor_view(q_nope_f8, z, [bm, DSV41_DC], [DSV41_DC, 1])
+  let pv_q128 = partition_view(tv_q, [bm, 128], [0, 1], PadZero)
+  let tv_qr = tensor_view(q_rope, z, [bm, DSV41_DR], [DSV41_DR, 1])
+  let pv_qr = partition_view(tv_qr, [bm, DSV41_DR], [0, 1], PadZero)
+  let tv_c = tensor_view_dyn(c_kv_f8, z, [Dyn(ts_idx), Fixed(DSV41_DC)], [Fixed(DSV41_DC), Fixed(1)])
+  let pv_c128 = partition_view(tv_c, [bk, 128], [0, 1], PadZero)
+  let tv_kr = tensor_view_dyn(k_rope, z, [Dyn(ts_idx), Fixed(DSV41_DR)], [Fixed(DSV41_DR), Fixed(1)])
+  let pv_kr = partition_view(tv_kr, [bk, DSV41_DR], [0, 1], PadZero)
+
+  let q_sc = gather(q_scales, coord(z, [bm], 0, 1))
+  let q_sc_col = broadcast(reshape(q_sc, [bm, 1]), [bm, bk])
+  let log2_sc = scalar(sm_scale) * f_const(F32, f32(CSA2_LOG2_E))
+
+  let (acc, m, l) = csa2_mla_decode_loop(
+    active_blocks, tok_keep_mask, c_kv_scales,
+    pv_q128, pv_c128, pv_c128, pv_qr, pv_kr,
+    d_blk, b_start, b_end, q_sc_col, log2_sc
+  )
+  csa2_mla_decode_epilogue(o_part, lse_part, sp_id, d_blk, acc, m, l)
+}
+
+## Record CSA2 + Matrix-Absorbed Hybrid FP8/BF16 MLA Split-K Decode kernel
+## (`op_dsv41_csa2_mla_decode_splitk`).
+## Grid: `[4, num_splits]` (`4` slices of `DV = 128` across `d_c = 512`).
+## Streams physical 64-token pages from `active_blocks` through 2D TMA
+## `load_view`, applies per-token `c_kv_scales` and exact `tok_keep_mask`, and
+## keeps strict `LOCAL_SIZE_BYTES == 0`.
+pub fn record_dsv41_csa2_mla_decode_splitk(
+  name: String,
+  num_splits: Int,
+) -> OpSpec = {
+  let kb = kernel_builder(name, hints = csa2_entry_hints())
+  let (prog, _e) =
+    with_arg(kb, "q_nope_f8", In(F8E4M3FN, Whole), (kb1, q_nope_f8) =>
+        with_arg(kb1, "q_scales", In(F32, Whole), (kb2, q_scales) =>
+            with_arg(kb2, "q_rope", In(BF16, Whole), (kb3, q_rope) =>
+                with_arg(kb3, "c_kv_f8_cache", In(F8E4M3FN, Whole), (kb4, c_kv_f8) =>
+                    with_arg(kb4, "c_kv_scales", In(F32, Whole), (kb5, c_kv_scales) =>
+                        with_arg(kb5, "k_rope_cache", In(BF16, Whole), (kb6, k_rope) =>
+                            with_arg(kb6, "active_blocks", In(I32, Whole), (kb7, active_blocks) =>
+                                with_arg(kb7, "tok_keep_mask", In(F32, Whole), (kb8, tok_keep_mask) =>
+                                    with_arg(kb8, "o_part", Shared(F32), (kb9, o_part) =>
+                                        with_arg(kb9, "lse_part", Shared(F32), (kb10, lse_part) =>
+                                            with_arg(kb10, "num_active_sc", Scalar(I32), (kb11, num_active_sc) =>
+                                                with_arg(kb11, "total_slots_sc", Scalar(I32), (kb12, total_slots_sc) =>
+                                                    with_arg(kb12, "sm_scale", Scalar(F32), (kb13, sm_scale) =>
+                                                        record_entry(kb13, () => csa2_mla_decode_entry(
+                                                          q_nope_f8, q_scales, q_rope, c_kv_f8, c_kv_scales, k_rope,
+                                                          active_blocks, tok_keep_mask, o_part, lse_part,
+                                                          num_active_sc, total_slots_sc, sm_scale, num_splits
+                                                        ))
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+## Record Split-K LSE reducer for CSA2+MLA decode (`op_dsv41_csa2_mla_combine`).
+## Grid: `[4]` (`4` slices of `DV = 128` covering `[64, 512]` latent output).
+pub fn record_dsv41_csa2_mla_combine(name: String, num_splits: Int) -> OpSpec = {
+  let bm = DSV41_HQ
+  let dv = DSV41_DV_SLICE
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "o_part", In(F32, Whole), (kb1, o_part) =>
+        with_arg(kb1, "lse_part", In(F32, Whole), (kb2, lse_part) =>
+            with_arg(kb2, "o_lat", Shared(BF16), (kb3, o_lat) =>
+                record_entry(kb3, () => {
+                  let z = idx_const(0)
+                  let d_blk = block_id(0)
+                  var m: Tile[F32] = full([bm, 1], f32(0.0 - INFINITY))
+                  for sp in d_range(z, idx_const(num_splits)) {
+                    let tv_lp = tensor_view(lse_part, tile_at(sp, bm), [bm, 1], [1, 1])
+                    let pv_lp = partition_view(tv_lp, [bm, 1], [0, 1], PadZero)
+                    m = max(m, load_view(pv_lp, [z, z]))
+                  }
+                  var denom: Tile[F32] = full([bm, 1], f32(0.0))
+                  var acc: Tile[F32] = full([bm, dv], f32(0.0))
+                  for sp in d_range(z, idx_const(num_splits)) {
+                    let tv_lp = tensor_view(lse_part, tile_at(sp, bm), [bm, 1], [1, 1])
+                    let pv_lp = partition_view(tv_lp, [bm, 1], [0, 1], PadZero)
+                    let lse = load_view(pv_lp, [z, z])
+                    let valid = gt(lse, full([bm, 1], f32(0.0 - 1.0e30)))
+                    let w = select(valid, exp2(lse - m, ftz = true), full([bm, 1], f32(0.0)))
+                    denom = denom + w
+                    let tv_op = tensor_view(o_part, tile_at(sp, bm * DSV41_DC), [bm, DSV41_DC], [DSV41_DC, 1])
+                    let pv_op = partition_view(tv_op, [bm, dv], [0, 1], PadZero)
+                    acc = acc + load_view(pv_op, [z, d_blk]) * broadcast(w, [bm, dv])
+                  }
+                  let safe_d = select(gt(denom, full([bm, 1], f32(0.0))), denom, full([bm, 1], f32(1.0)))
+                  let tv_o = tensor_view(o_lat, z, [bm, DSV41_DC], [DSV41_DC, 1])
+                  let pv_o = partition_view(tv_o, [bm, dv], [0, 1], PadZero)
+                  store_view(pv_o, [z, d_blk], div(acc, safe_d).to(BF16))
+                })
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+fn csa2_mla_prefill_block_step(
+  c_kv_scales: Param[F32],
+  pv_qf8_128: GridView[F8E4M3FN],
+  pv_cf8_128: GridView[F8E4M3FN],
+  pv_kr: GridView[BF16],
+  tq_rope: Tile[BF16],
+  q_tile: Idx,
+  kb: Idx,
+  d_blk: Idx,
+  q_pos_col: Tile[I32],
+  q_sc_col: Tile[F32],
+  log2_sc: Tile[F32],
+  win_len: Tile[I32],
+  sparse_stride: Tile[I32],
+  acc: Tile[F32],
+  m: Tile[F32],
+  l: Tile[F32],
+) -> (Tile[F32], Tile[F32], Tile[F32]) !Dev = {
+  let z = idx_const(0)
+  let bm = 64
+  let bk = DSV41_CSA2_BLOCK_SIZE
+  let kb_t = idx_as_tile(kb)
+  let k_pos = coord(tile_at(kb, bk), [bm, bk], 1, 1)
+  let causal = le_i(k_pos, q_pos_col)
+  let in_win = lt_i(sub_i(q_pos_col, k_pos), broadcast(win_len, [bm, bk]))
+  let is_stride = eq_i(rem_i(kb_t, sparse_stride), i_const(0))
+  let false_bm_bk = broadcast(gt_i(i_const(0), i_const(1)), [bm, bk])
+  let attend = select(causal, select(in_win, causal, broadcast(is_stride, [bm, bk])), false_bm_bk)
+  var raw_c: Tile[F32] = full([bm, bk], f32(0.0))
+  for c_sub in d_range(z, idx_const(4)) {
+    raw_c = mma(load_view(pv_qf8_128, [q_tile, c_sub]), transpose(load_view(pv_cf8_128, [kb, c_sub])), raw_c)
+  }
+  let c_sc = gather(c_kv_scales, coord(tile_at(kb, bk), [bk], 0, 1))
+  let c_sc_row = broadcast(reshape(c_sc, [1, bk]), [bm, bk])
+  let scores = mma(tq_rope, transpose(load_view(pv_kr, [kb, z])), raw_c * q_sc_col * c_sc_row) * log2_sc
+  let masked = select(attend, scores, full([bm, bk], f32(0.0 - INFINITY)))
+  let m_new = max(m, reduce_max(masked, keepdims = true))
+  let has_m = gt(m_new, full([bm, 1], f32(0.0 - 1.0e30)))
+  let safe_m = select(has_m, m_new, full([bm, 1], f32(0.0)))
+  let p = select(attend, exp2(masked - safe_m, ftz = true), full([bm, bk], f32(0.0)))
+  let alpha = select(has_m, exp2(m - safe_m, ftz = true), full([bm, 1], f32(0.0)))
+  let l_new = l * alpha + reduce_sum(p, keepdims = true)
+  let acc_new = mma((p * c_sc_row).to(BF16), load_view(pv_cf8_128, [kb, d_blk]).to(BF16), acc * alpha)
+  (acc_new, m_new, l_new)
+}
+
+fn csa2_mla_prefill_inner(
+  c_kv_scales: Param[F32],
+  pv_qf8_128: GridView[F8E4M3FN],
+  pv_cf8_128: GridView[F8E4M3FN],
+  pv_qr: GridView[BF16],
+  pv_kr: GridView[BF16],
+  q_tile: Idx,
+  d_blk: Idx,
+  kb_end: Idx,
+  q_pos_col: Tile[I32],
+  q_sc_col: Tile[F32],
+  log2_sc: Tile[F32],
+  win_len: Tile[I32],
+  sparse_stride: Tile[I32],
+) -> Tile[F32] !Dev = {
+  let z = idx_const(0)
+  let bm = 64
+  let dv = DSV41_DV_SLICE
+  let tq_rope = load_view(pv_qr, [q_tile, z])
+  var m: Tile[F32] = full([bm, 1], f32(0.0 - INFINITY))
+  var l: Tile[F32] = full([bm, 1], f32(0.0))
+  var acc: Tile[F32] = full([bm, dv], f32(0.0))
+
+  for kb in d_range(z, kb_end) {
+    let (acc2, m2, l2) = csa2_mla_prefill_block_step(
+      c_kv_scales, pv_qf8_128, pv_cf8_128, pv_kr, tq_rope, q_tile, kb, d_blk,
+      q_pos_col, q_sc_col, log2_sc, win_len, sparse_stride, acc, m, l
+    )
+    acc = acc2
+    m = m2
+    l = l2
+  }
+  let safe_l = select(gt(l, full([bm, 1], f32(0.0))), l, full([bm, 1], f32(1.0)))
+  div(acc, safe_l)
+}
+
+fn csa2_mla_prefill_entry(
+  q_nope_f8: Param[F8E4M3FN],
+  q_scales: Param[F32],
+  q_rope: Param[BF16],
+  c_kv_f8: Param[F8E4M3FN],
+  c_kv_scales: Param[F32],
+  k_rope: Param[BF16],
+  o_lat: Param[BF16],
+  seq_len_sc: Param[I32],
+  sparse_stride_sc: Param[I32],
+  sm_scale: Param[F32],
+) -> Unit !Dev = {
+  let z = idx_const(0)
+  let bm = 64
+  let bk = DSV41_CSA2_BLOCK_SIZE
+  let dv = DSV41_DV_SLICE
+  let d_blk = block_id(0)
+  let q_tile = block_id(1)
+  let head_id = block_id(2)
+  let seq_t = scalar(seq_len_sc)
+  let seq_idx = idx_of(seq_t)
+
+  let q_head_base = idx_of(mul_i(idx_as_tile(head_id), mul_i(seq_t, i_const(DSV41_DC))))
+  let qr_head_base = idx_of(mul_i(idx_as_tile(head_id), mul_i(seq_t, i_const(DSV41_DR))))
+  let qsc_head_base = idx_of(mul_i(idx_as_tile(head_id), seq_t))
+
+  let tv_q = tensor_view_dyn(q_nope_f8, q_head_base, [Dyn(seq_idx), Fixed(DSV41_DC)], [Fixed(DSV41_DC), Fixed(1)])
+  let pv_q128 = partition_view(tv_q, [bm, 128], [0, 1], PadZero)
+  let tv_qr = tensor_view_dyn(q_rope, qr_head_base, [Dyn(seq_idx), Fixed(DSV41_DR)], [Fixed(DSV41_DR), Fixed(1)])
+  let pv_qr = partition_view(tv_qr, [bm, DSV41_DR], [0, 1], PadZero)
+  let tv_c = tensor_view_dyn(c_kv_f8, z, [Dyn(seq_idx), Fixed(DSV41_DC)], [Fixed(DSV41_DC), Fixed(1)])
+  let pv_c128 = partition_view(tv_c, [bk, 128], [0, 1], PadZero)
+  let tv_kr = tensor_view_dyn(k_rope, z, [Dyn(seq_idx), Fixed(DSV41_DR)], [Fixed(DSV41_DR), Fixed(1)])
+  let pv_kr = partition_view(tv_kr, [bk, DSV41_DR], [0, 1], PadZero)
+
+  let q_pos = coord(tile_at(q_tile, bm), [bm, 1], 0, 1)
+  let q_sc = gather(q_scales, coord(idx_add(qsc_head_base, tile_at(q_tile, bm)), [bm], 0, 1))
+  let q_sc_col = broadcast(reshape(q_sc, [bm, 1]), [bm, bk])
+  let kb_end = idx_add(q_tile, idx_const(1))
+  let log2_sc = scalar(sm_scale) * f_const(F32, f32(CSA2_LOG2_E))
+
+  let out_f32 = csa2_mla_prefill_inner(
+    c_kv_scales, pv_q128, pv_c128, pv_qr, pv_kr,
+    q_tile, d_blk, kb_end, q_pos, q_sc_col, log2_sc,
+    i_const(DSV41_CSA2_LOCAL_WIN), scalar(sparse_stride_sc)
+  )
+  let tv_o = tensor_view_dyn(o_lat, q_head_base, [Dyn(seq_idx), Fixed(DSV41_DC)], [Fixed(DSV41_DC), Fixed(1)])
+  let pv_o = partition_view(tv_o, [bm, dv], [0, 1], PadZero)
+  store_view(pv_o, [q_tile, d_blk], out_f32.to(BF16))
+}
+
+## Record CSA2 + Matrix-Absorbed Hybrid FP8/BF16 MLA Prefill kernel
+## (`op_dsv41_csa2_mla_prefill`).
+## Grid: `[4, ceil_div(s_q, 64), hq]` (`q_nope_f8` shaped `[hq, s_q, 512]`).
+## Evaluates exact causal local 128-token sliding window plus strided coarse
+## blocks (`sparse_stride = 1` gives full dense causal MLA; `> 1` gives block-sparse
+## CSA2 prefill) with 2D TMA `load_view` and `LOCAL_SIZE_BYTES == 0`.
+pub fn record_dsv41_csa2_mla_prefill(name: String) -> OpSpec = {
+  let kb = kernel_builder(name, hints = csa2_entry_hints())
+  let (prog, _e) =
+    with_arg(kb, "q_nope_f8", In(F8E4M3FN, Whole), (kb1, q_nope_f8) =>
+        with_arg(kb1, "q_scales", In(F32, Whole), (kb2, q_scales) =>
+            with_arg(kb2, "q_rope", In(BF16, Whole), (kb3, q_rope) =>
+                with_arg(kb3, "c_kv_f8", In(F8E4M3FN, Whole), (kb4, c_kv_f8) =>
+                    with_arg(kb4, "c_kv_scales", In(F32, Whole), (kb5, c_kv_scales) =>
+                        with_arg(kb5, "k_rope", In(BF16, Whole), (kb6, k_rope) =>
+                            with_arg(kb6, "o_lat", Shared(BF16), (kb7, o_lat) =>
+                                with_arg(kb7, "seq_len_sc", Scalar(I32), (kb8, seq_len_sc) =>
+                                    with_arg(kb8, "sparse_stride_sc", Scalar(I32), (kb9, sparse_stride_sc) =>
+                                        with_arg(kb9, "sm_scale", Scalar(F32), (kb10, sm_scale) =>
+                                            record_entry(kb10, () => csa2_mla_prefill_entry(
+                                              q_nope_f8, q_scales, q_rope, c_kv_f8, c_kv_scales, k_rope,
+                                              o_lat, seq_len_sc, sparse_stride_sc, sm_scale
+                                            ))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+# ---- Exact Pure-Dawn FP64 CPU Reference Oracles ----
+
+## Pure-Dawn FP64 reference 2-level CSA2 sparse indexer + 128-token local window.
+## Returns `(selected_coarse_blocks, keep_mask_per_token)` over `[0..seq_len)`.
+pub fn csa2_cpu_indexer_ref(
+  q_idx: List[Float],
+  w_idx: List[Float],
+  k_idx_tokens: List[Float],
+  seq_len: Int,
+  top_blocks: Int,
+  top_tokens: Int,
+) -> (List[Int], List[Bool]) = {
+  let num_blocks = ceil_div(seq_len, DSV41_CSA2_BLOCK_SIZE)
+  let local_start = if seq_len > DSV41_CSA2_LOCAL_WIN { seq_len - DSV41_CSA2_LOCAL_WIN } else { 0 }
+  let local_blk_start = local_start / DSV41_CSA2_BLOCK_SIZE
+
+  # Level 1: coarse block means and ReLU-weighted scores
+  var coarse_scores: List[Float] = []
+  var b = 0
+  while b < num_blocks {
+    if b >= local_blk_start {
+      coarse_scores = coarse_scores ++ [0.0 - INFINITY]
+    } else {
+      var mean_k: List[Float] = []
+      var d = 0
+      while d < DSV41_IDX_DIM {
+        var acc = 0.0
+        var t = 0
+        while t < DSV41_CSA2_BLOCK_SIZE {
+          let pos = b * DSV41_CSA2_BLOCK_SIZE + t
+          if pos < seq_len {
+            acc = acc + k_idx_tokens[pos * DSV41_IDX_DIM + d]
+          }
+          t = t + 1
+        }
+        mean_k = mean_k ++ [acc / to_float(DSV41_CSA2_BLOCK_SIZE)]
+        d = d + 1
+      }
+      var score = 0.0
+      var h = 0
+      while h < DSV41_IDX_HEADS {
+        var dot = 0.0
+        var d2 = 0
+        while d2 < DSV41_IDX_DIM {
+          dot = dot + q_idx[h * DSV41_IDX_DIM + d2] * mean_k[d2]
+          d2 = d2 + 1
+        }
+        if dot > 0.0 {
+          score = score + w_idx[h] * dot
+        }
+        h = h + 1
+      }
+      coarse_scores = coarse_scores ++ [score]
+    }
+    b = b + 1
+  }
+
+  # Deterministic Top-M coarse block selection (smallest-ID tie break)
+  var chosen_b: List[Int] = []
+  var used_b: List[Bool] = []
+  var ub = 0
+  while ub < num_blocks { used_b = used_b ++ [false]
+    ub = ub + 1 }
+  var step = 0
+  while step < top_blocks {
+    var best_sc = 0.0 - INFINITY
+    var best_id = -1
+    var i = 0
+    while i < num_blocks {
+      if not used_b[i] && coarse_scores[i] > 0.0 - 1.0e30 {
+        if coarse_scores[i] > best_sc {
+          best_sc = coarse_scores[i]
+          best_id = i
+        }
+      }
+      i = i + 1
+    }
+    chosen_b = chosen_b ++ [best_id]
+    if best_id >= 0 {
+      var next_u: List[Bool] = []
+      var j = 0
+      while j < num_blocks { next_u = next_u ++ [if j == best_id { true } else { used_b[j] }]
+        j = j + 1 }
+      used_b = next_u
+    }
+    step = step + 1
+  }
+
+  # Level 2: fine token scores inside chosen coarse blocks
+  var fine_pos: List[Int] = []
+  var fine_sc: List[Float] = []
+  for blk in chosen_b {
+    if blk >= 0 {
+      var t = 0
+      while t < DSV41_CSA2_BLOCK_SIZE {
+        let pos = blk * DSV41_CSA2_BLOCK_SIZE + t
+        if pos < local_start {
+          var score = 0.0
+          var h = 0
+          while h < DSV41_IDX_HEADS {
+            var dot = 0.0
+            var d = 0
+            while d < DSV41_IDX_DIM {
+              dot = dot + q_idx[h * DSV41_IDX_DIM + d] * k_idx_tokens[pos * DSV41_IDX_DIM + d]
+              d = d + 1
+            }
+            if dot > 0.0 {
+              score = score + w_idx[h] * dot
+            }
+            h = h + 1
+          }
+          fine_pos = fine_pos ++ [pos]
+          fine_sc = fine_sc ++ [score]
+        }
+        t = t + 1
+      }
+    }
+  }
+
+  # Mark Top-K fine tokens plus 128-token local window
+  var keep: List[Bool] = []
+  var p = 0
+  while p < seq_len {
+    keep = keep ++ [p >= local_start]
+    p = p + 1
+  }
+  let n_fine = len(fine_sc)
+  var lo = 0.0
+  var hi = 0.0
+  for s in fine_sc { if s > hi { hi = s } }
+  let tk = if top_tokens < n_fine { top_tokens } else { n_fine }
+  var it = 0
+  while it < 24 {
+    let mid = 0.5 * (lo + hi)
+    var cnt = 0
+    for s in fine_sc { if s > mid { cnt = cnt + 1 } }
+    if cnt > tk { lo = mid } else { hi = mid }
+    it = it + 1
+  }
+  var fi = 0
+  while fi < n_fine {
+    if fine_sc[fi] >= hi {
+      let target = fine_pos[fi]
+      var nk: List[Bool] = []
+      var q = 0
+      while q < seq_len {
+        nk = nk ++ [if q == target { true } else { keep[q] }]
+        q = q + 1
+      }
+      keep = nk
+    }
+    fi = fi + 1
+  }
+  (chosen_b, keep)
+}
+
+## Pure-Dawn FP64 reference matrix-absorbed MLA decode over an arbitrary token
+## mask `keep[0..seq_len)` for one query head `h`.
+pub fn csa2_cpu_mla_decode_head_ref(
+  q_nope_h: List[Float],
+  q_rope_h: List[Float],
+  c_kv_all: List[Float],
+  k_rope_all: List[Float],
+  keep: List[Bool],
+  seq_len: Int,
+  sm_scale: Float,
+) -> List[Float] = {
+  var scores: List[Float] = []
+  var max_s = 0.0 - INFINITY
+  var t = 0
+  while t < seq_len {
+    if keep[t] {
+      var dot = 0.0
+      var d = 0
+      while d < DSV41_DC {
+        dot = dot + q_nope_h[d] * c_kv_all[t * DSV41_DC + d]
+        d = d + 1
+      }
+      var r = 0
+      while r < DSV41_DR {
+        dot = dot + q_rope_h[r] * k_rope_all[t * DSV41_DR + r]
+        r = r + 1
+      }
+      let s = dot * sm_scale
+      scores = scores ++ [s]
+      if s > max_s { max_s = s }
+    } else {
+      scores = scores ++ [0.0 - INFINITY]
+    }
+    t = t + 1
+  }
+  var probs: List[Float] = []
+  var sum_p = 0.0
+  var t2 = 0
+  while t2 < seq_len {
+    if keep[t2] {
+      let p = math.exp(scores[t2] - max_s)
+      probs = probs ++ [p]
+      sum_p = sum_p + p
+    } else {
+      probs = probs ++ [0.0]
+    }
+    t2 = t2 + 1
+  }
+  var out: List[Float] = []
+  var d2 = 0
+  while d2 < DSV41_DC {
+    var acc = 0.0
+    var t3 = 0
+    while t3 < seq_len {
+      if keep[t3] {
+        acc = acc + probs[t3] * c_kv_all[t3 * DSV41_DC + d2]
+      }
+      t3 = t3 + 1
+    }
+    out = out ++ [if sum_p > 0.0 { acc / sum_p } else { 0.0 }]
+    d2 = d2 + 1
+  }
+  out
+}
+
+## Return the full CSA2 + MLA kernel catalog for compilation via `compile_catalog`.
+pub fn dsv41_csa2_catalog(
+  top_blocks: Int = DSV41_CSA2_TOP_BLOCKS,
+  top_tokens: Int = DSV41_CSA2_TOP_TOKENS,
+  num_splits: Int = 8,
+) -> List[OpSpec] = [
+  record_dsv41_csa2_kv_append_fp8("op_dsv41_csa2_kv_append_fp8"),
+  record_dsv41_csa2_coarse_build("op_dsv41_csa2_coarse_build"),
+  record_dsv41_csa2_indexer_l1("op_dsv41_csa2_indexer_l1"),
+  record_dsv41_csa2_indexer_l1_topk("op_dsv41_csa2_indexer_l1_topk", top_blocks),
+  record_dsv41_csa2_indexer_l2("op_dsv41_csa2_indexer_l2"),
+  record_dsv41_csa2_indexer_l2_select("op_dsv41_csa2_indexer_l2_select", top_blocks, top_tokens),
+  record_dsv41_csa2_quant_q_fp8("op_dsv41_csa2_quant_q_fp8"),
+  record_dsv41_csa2_mla_decode_splitk("op_dsv41_csa2_mla_decode_splitk", num_splits),
+  record_dsv41_csa2_mla_combine("op_dsv41_csa2_mla_combine", num_splits),
+  record_dsv41_csa2_mla_prefill("op_dsv41_csa2_mla_prefill"),
+]
+
+# ---- Pure-Dawn CPU Unit Tests (Zero GPU Required) ----
+
+test "dsv41 csa2 40-layer CED schedule enforces Full/Reindex/Reuse sharing and KV budget" {
+  let modes = csa2_default_40l_schedule()
+  let b = csa2_kv_budget(modes)
+  assert b.num_layers == 40
+  assert b.full_layers == 10
+  assert b.reindex_layers == 10
+  assert b.reuse_layers == 20
+  assert b.bytes_per_full_layer == 714
+  assert b.total_model_bytes_per_tok == 7140
+  assert csa2_writes_kv(modes[0]) == true
+  assert csa2_writes_kv(modes[1]) == false
+  assert csa2_runs_indexer(modes[1]) == true
+  assert csa2_runs_indexer(modes[2]) == false
+  assert csa2_kv_anchor(modes, 3) == 0
+  assert csa2_kv_anchor(modes, 23) == 20
+}
+
+test "dsv41 csa2 cpu indexer keeps 128-token local window and top sparse blocks" {
+  let seq_len = 384
+  var q: List[Float] = []
+  var i = 0
+  while i < DSV41_IDX_HEADS * DSV41_IDX_DIM {
+    q = q ++ [0.25]
+    i = i + 1
+  }
+  var w: List[Float] = []
+  var h = 0
+  while h < DSV41_IDX_HEADS {
+    w = w ++ [1.0]
+    h = h + 1
+  }
+  var k_all: List[Float] = []
+  var pos = 0
+  while pos < seq_len {
+    let blk = pos / DSV41_CSA2_BLOCK_SIZE
+    let val = if blk == 1 { 2.0 } else if blk == 3 { 1.5 } else { 0.1 }
+    var d = 0
+    while d < DSV41_IDX_DIM {
+      k_all = k_all ++ [val]
+      d = d + 1
+    }
+    pos = pos + 1
+  }
+  let (sel, keep) = csa2_cpu_indexer_ref(q, w, k_all, seq_len, 2, 64)
+  assert len(sel) == 2
+  assert sel[0] == 1
+  assert sel[1] == 3
+  # All 128 local window tokens [256..384) must be kept
+  assert keep[256] == true
+  assert keep[383] == true
+  # Block 0 was not selected
+  assert keep[0] == false
+}
+
+test "dsv41 csa2 catalog emits deterministic non-empty Tile IR bytecode for all 10 kernels" {
+  let cat1 = dsv41_csa2_catalog()
+  let cat2 = dsv41_csa2_catalog()
+  assert len(cat1) == 10
+  var idx = 0
+  while idx < len(cat1) {
+    let b1 = bytecode.encode(cat1[idx].prog)
+    let b2 = bytecode.encode(cat2[idx].prog)
+    assert len(b1) > 64
+    assert b1 == b2
+    idx = idx + 1
+  }
+}

@@ -1,0 +1,1855 @@
+# Pure-Dawn Tile IR DeepSeek-V4.1 MXFP4 (`E2M1` + `1x32 ue8m0`) MoE,
+# FP8 `128x128` Blockwise Dense/MoE Prefill, Fused `mHC` (`hc_mult = 4`
+# Sinkhorn-Knopp), and Fused Engram N-gram Conditional Memory operator family.
+#
+# Why this module unifies MXFP4 MoE, mHC, and Engram:
+# 1. DeepSeek-V4.1-Flash packs 384 routed experts + 1 shared expert
+#    (`moe_intermediate_size = 2304`, `hidden_size = 5120`, `K = 6 + 1`) in
+#    OCP MXFP4: 4-bit FP4 E2M1 weights with 1x32 exponent-only `ue8m0` block
+#    scales (`17 B / 32 elems = 4.25 bits/param = 3.7647x` vs BF16).
+# 2. Packing 4 consecutive `ue8m0` scale bytes per `I32` (`[E, K/128, N]`) and
+#    8 E2M1 nibbles per `I32` (`[E, K/8, N]`) in N-major layout enables 100%
+#    coalesced HBM3e cache-line reads and 1-instruction `ue8m0` decoding via
+#    `bits_to_float(e << 23)` (exact for all `e in [0..254]` including `0.0`),
+#    paired with branchless pure-register IEEE E2M1 decoding (`0 B` SMEM,
+#    `0 B` local spill, zero LUT loads).
+# 3. Fusing Sinkhorn-Knopp doubly-stochastic `4x4` projection inside
+#    `op_dsv41_mhc_post_fused` eliminates the intermediate `[T, 4, H]` HBM
+#    round-trip of unfused `mHC`, and `op_dsv41_engram_lookup_fuse` fuses
+#    multi-head N-gram hash lookup, RMSNorm sigmoid gating, and residual add
+#    for `engram_layer_ids = [1, 14]` into a single CUDA-Graph-capturable op.
+
+use std/float.{INFINITY}
+use std/int/i32.{I32}
+use std/math
+use std/narrow.{BF16, F32, F8E4M3FN, f32}
+use tileir/bytecode
+use tileir/dev.{
+  ByArch,
+  Dev,
+  Dyn,
+  EntryHints,
+  Fixed,
+  Idx,
+  PadZero,
+  Param,
+  Tile,
+  ViewHints,
+  abs,
+  add_i,
+  arange,
+  assume_div_by,
+  bits_to_float,
+  block_id,
+  broadcast,
+  coord,
+  d_range,
+  div,
+  div_i,
+  entry_hints,
+  eq,
+  eq_i,
+  exp2,
+  extract,
+  f_const,
+  float_to_int,
+  fma,
+  for_arch,
+  full,
+  gather,
+  ge,
+  gt,
+  gt_i,
+  i_const,
+  idx_as_tile,
+  idx_const,
+  idx_div,
+  idx_of,
+  load_view,
+  log2,
+  lt,
+  lt_i,
+  mask_to_int,
+  max,
+  min,
+  min_i,
+  mma,
+  mul_i,
+  partition_view,
+  reduce_max,
+  reduce_sum,
+  reshape,
+  rsqrt,
+  scalar,
+  scatter,
+  select,
+  store_view,
+  sub_i,
+  tensor_view_dyn,
+  tile_at,
+  to,
+  transpose,
+  view_hints,
+}
+use tileir/prog.{In, Scalar, Shared, Whole, kernel_builder, record_entry, with_arg}
+use tileops/args.{ceil_div}
+use tileops/registry.{OpSpec}
+
+## DeepSeek-V4.1 hidden dimension (`H = 5120`).
+pub const DSV41_HIDDEN: Int = 5120
+## DeepSeek-V4.1 MoE intermediate dimension (`I = 2304`).
+pub const DSV41_MOE_INTER: Int = 2304
+## Total routed experts (`E = 384`).
+pub const DSV41_ROUTED_EXPERTS: Int = 384
+## Active routed experts per token (`K = 6`).
+pub const DSV41_TOP_K: Int = 6
+## Shared experts always active per token (`1`).
+pub const DSV41_SHARED_EXPERTS: Int = 1
+## OCP MXFP4 micro-block size (32 contiguous weights share one `ue8m0` scale).
+pub const DSV41_MXFP4_GROUP: Int = 32
+## Maximum finite representable magnitude of FP4 E2M1 (`6.0`).
+pub const DSV41_E2M1_MAX: Float = 6.0
+## Manifold-Constrained Hyper-Connections parallel residual stream count (`hc_mult = 4`).
+pub const DSV41_HC_MULT: Int = 4
+## Default Sinkhorn-Knopp iterations for doubly-stochastic `4x4` projection.
+pub const DSV41_SINKHORN_ITERS: Int = 20
+## Multi-head N-gram Engram head count (2 bigram + 2 trigram heads).
+pub const DSV41_ENGRAM_HEADS: Int = 4
+
+const LOG2_E: Float = 1.4426950408889634
+
+# ---- OCP MXFP4 (E2M1 + 1x32 ue8m0) Exact Pure-Dawn CPU Codec ----
+
+## Compute exact OCP MXFP4 packed byte size for `[n, k]` (`k % 32 == 0`):
+## `n * (k / 2)` E2M1 nibble bytes plus `n * (k / 32)` `ue8m0` scale bytes
+## (`17 B / 32 elems = 4.25 bits/param = 3.7647x` compression vs BF16).
+pub fn mxfp4_packed_matrix_bytes(n: Int, k: Int) -> Int =
+  n * (k / 2) + n * (k / DSV41_MXFP4_GROUP)
+
+## Encode a non-negative block `amax` into an 8-bit unsigned `ue8m0` exponent
+## byte `e in [0..254]` such that `2^(e - 127) >= amax / 6.0` (and `0` for `0.0`).
+pub fn mxfp4_encode_ue8m0(amax: Float) -> Int = {
+  if amax <= 0.0 {
+    return 0
+  }
+  let target = amax / DSV41_E2M1_MAX
+  let raw_exp = math.ceil(math.log(target) / math.log(2.0))
+  let biased = to_int(raw_exp) + 127
+  if biased < 1 {
+    1
+  } else if biased > 254 {
+    254
+  } else {
+    biased
+  }
+}
+
+## Decode an 8-bit `ue8m0` exponent byte to its exact IEEE-754 power-of-two float.
+pub fn mxfp4_decode_ue8m0(e: Int) -> Float = {
+  if e <= 0 {
+    0.0
+  } else {
+    math.pow(2.0, to_float(e - 127))
+  }
+}
+
+## Encode a scalar float to 4-bit FP4 E2M1 (`0..15`) with exact RTNE ties.
+pub fn mxfp4_encode_e2m1_rtne(x: Float) -> Int = {
+  let neg = x < 0.0
+  let a = if neg { -x } else { x }
+  var mag = 0
+  if a > 0.25 { mag = mag + 1 }
+  if a >= 0.75 { mag = mag + 1 }
+  if a > 1.25 { mag = mag + 1 }
+  if a >= 1.75 { mag = mag + 1 }
+  if a > 2.5 { mag = mag + 1 }
+  if a >= 3.5 { mag = mag + 1 }
+  if a > 5.0 { mag = mag + 1 }
+  if neg { mag | 8 } else { mag }
+}
+
+## Decode a 4-bit FP4 E2M1 code (`0..15`) to its exact float value.
+pub fn mxfp4_decode_e2m1(code: Int) -> Float = {
+  let lut = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+  let v = lut[code & 7]
+  if (code & 8) != 0 { -v } else { v }
+}
+
+## Quantize row-major `[rows, cols]` (`cols % 128 == 0`) weights to 8-plane
+## K-interleaved MXFP4 `(qwords_i32[rows, cols/8], scale_words_i32[cols/128, rows])`.
+## For each 128-element K-group `g4` and word `j in [0..16)`, nibble lane `l in [0..8)`
+## holds `w[row, g4*128 + l*16 + j]` so consecutive lane pairs `(0,1), (2,3), (4,5), (6,7)`
+## align 1-to-1 with the 4 `ue8m0` scale bytes packed in `scale_words[g4, row]`.
+pub fn quantize_mxfp4_cpu(
+  w: List[Float],
+  rows: Int,
+  cols: Int,
+) -> (List[Int], List[Int]) = {
+  let sw_rows = cols / 128
+  let num_g32 = cols / 32
+
+  # First compute per-(row, group32) ue8m0 scale bytes
+  var g_scales: List[Int] = []
+  var r = 0
+  while r < rows {
+    var g = 0
+    while g < num_g32 {
+      var amax = 0.0
+      var j = 0
+      while j < 32 {
+        let v = w[r * cols + g * 32 + j]
+        let av = if v < 0.0 { -v } else { v }
+        if av > amax { amax = av }
+        j = j + 1
+      }
+      g_scales = g_scales ++ [mxfp4_encode_ue8m0(amax)]
+      g = g + 1
+    }
+    r = r + 1
+  }
+
+  # Pack N-major `swords[g4, row]` (4 ue8m0 bytes per I32)
+  var sw_out: List[Int] = []
+  var sw_r = 0
+  while sw_r < sw_rows {
+    var rr = 0
+    while rr < rows {
+      let base_g = rr * num_g32 + sw_r * 4
+      let e0 = g_scales[base_g]
+      let e1 = g_scales[base_g + 1]
+      let e2 = g_scales[base_g + 2]
+      let e3 = g_scales[base_g + 3]
+      sw_out = sw_out ++ [e0 | (e1 << 8) | (e2 << 16) | (e3 << 24)]
+      rr = rr + 1
+    }
+    sw_r = sw_r + 1
+  }
+
+  # Pack 8-plane row-major `qwords[row, g4*16 + j]`
+  var qw_out: List[Int] = []
+  var rr = 0
+  while rr < rows {
+    var g4 = 0
+    while g4 < sw_rows {
+      let s0 = mxfp4_decode_ue8m0(g_scales[rr * num_g32 + g4 * 4])
+      let s1 = mxfp4_decode_ue8m0(g_scales[rr * num_g32 + g4 * 4 + 1])
+      let s2 = mxfp4_decode_ue8m0(g_scales[rr * num_g32 + g4 * 4 + 2])
+      let s3 = mxfp4_decode_ue8m0(g_scales[rr * num_g32 + g4 * 4 + 3])
+      let scs = [s0, s0, s1, s1, s2, s2, s3, s3]
+      var j = 0
+      while j < 16 {
+        var word = 0
+        var l = 0
+        while l < 8 {
+          let sc = scs[l]
+          let v = w[rr * cols + g4 * 128 + l * 16 + j]
+          let vn = if sc > 0.0 { v / sc } else { 0.0 }
+          word = word | (mxfp4_encode_e2m1_rtne(vn) << (l * 4))
+          l = l + 1
+        }
+        qw_out = qw_out ++ [word]
+        j = j + 1
+      }
+      g4 = g4 + 1
+    }
+    rr = rr + 1
+  }
+  (qw_out, sw_out)
+}
+
+## Dequantize 8-plane MXFP4 `(qwords[rows, cols/8], swords[cols/128, rows])`
+## back to row-major `[rows, cols]` FP64 weights.
+pub fn dequantize_mxfp4_cpu(
+  qwords: List[Int],
+  swords: List[Int],
+  rows: Int,
+  cols: Int,
+) -> List[Float] = {
+  let sw_rows = cols / 128
+  let qw_stride = cols / 8
+  var out: List[Float] = []
+  var r = 0
+  while r < rows {
+    var g4 = 0
+    while g4 < sw_rows {
+      let sw = swords[g4 * rows + r]
+      let scs = [
+        mxfp4_decode_ue8m0(sw & 255),
+        mxfp4_decode_ue8m0(sw & 255),
+        mxfp4_decode_ue8m0((sw >>> 8) & 255),
+        mxfp4_decode_ue8m0((sw >>> 8) & 255),
+        mxfp4_decode_ue8m0((sw >>> 16) & 255),
+        mxfp4_decode_ue8m0((sw >>> 16) & 255),
+        mxfp4_decode_ue8m0((sw >>> 24) & 255),
+        mxfp4_decode_ue8m0((sw >>> 24) & 255),
+      ]
+      var l = 0
+      while l < 8 {
+        let sc = scs[l]
+        var j = 0
+        while j < 16 {
+          let qw = qwords[r * qw_stride + g4 * 16 + j]
+          let code = (qw >>> (l * 4)) & 15
+          out = out ++ [mxfp4_decode_e2m1(code) * sc]
+          j = j + 1
+        }
+        l = l + 1
+      }
+      g4 = g4 + 1
+    }
+    r = r + 1
+  }
+  out
+}
+
+# ---- Internal Pure-Register Tile IR Decoders (Zero LUT, Zero Spill) ----
+
+fn mxfp4_tma_hints() -> ByArch[ViewHints] = [
+  for_arch("sm_90", view_hints(latency = Some(2))),
+  for_arch("sm_100", view_hints(latency = Some(2))),
+]
+
+fn mxfp4_occ2_hints() -> ByArch[EntryHints] = [
+  for_arch("sm_90", entry_hints(occupancy = Some(2))),
+  for_arch("sm_100", entry_hints(occupancy = Some(2))),
+]
+
+# Branchless pure-register IEEE-754 F32 decode of 4-bit FP4 E2M1 nibbles (0..15).
+fn dsv41_decode_e2m1_reg(nibbles: Tile[I32], shape: List[Int]) -> Tile[F32] !Dev = {
+  let c2 = broadcast(i_const(2), shape)
+  let c7 = broadcast(i_const(7), shape)
+  let c8 = broadcast(i_const(8), shape)
+  let c22 = broadcast(i_const(22), shape)
+  let c_half = broadcast(i_const(0x3F000000), shape)
+  let f2 = full(shape, f32(2.0))
+  let f1 = full(shape, f32(1.0))
+  let f0 = full(shape, f32(0.0))
+  let mag = nibbles & c7
+  let v_norm = bits_to_float(add_i(c_half, mag << c22))
+  let mag_f = select(lt_i(mag, c2), v_norm * f2 - f1, v_norm)
+  select(lt_i(nibbles, c8), mag_f, f0 - mag_f)
+}
+
+# Exact 1-instruction pure-register `ue8m0` exponent decode:
+# `bits_to_float(e << 23)` produces exact `2^(e - 127)` for `e in [1..254]`
+# and exact `+0.0` for `e == 0`, with zero LUT loads and zero branches.
+fn dsv41_decode_ue8m0_reg(exp_byte: Tile[I32], shape: List[Int]) -> Tile[F32] !Dev =
+  bits_to_float(exp_byte << broadcast(i_const(23), shape))
+
+fn mxfp4_lat_hints(lat: Int) -> ByArch[ViewHints] = [
+  for_arch("sm_90", view_hints(latency = Some(lat))),
+  for_arch("sm_100", view_hints(latency = Some(lat))),
+]
+
+fn mxfp4_occ_hints(occ: Int) -> ByArch[EntryHints] = [
+  for_arch("sm_90", entry_hints(occupancy = Some(occ))),
+  for_arch("sm_100", entry_hints(occupancy = Some(occ))),
+]
+
+# Ultra-fast 3-instruction pure-register IEEE-754 FP4 E2M1 decode directly from
+# packed 8-plane `I32` word `q` (ZERO `select`, ZERO `lt_i`, ZERO LUT loads!).
+#
+# Bit-exact IEEE-754 identity:
+#   sign_bit = (q << (28 - 4*l)) & 0x80000000
+#   mag_bits = (q << (22 - 4*l)) & 0x01C00000
+#   bits_to_float(sign_bit | mag_bits) == exact E2M1(nibble_l) * 2^-126
+#   (000 -> 0.0, 001 -> subnormal 0.5*2^-126, 010..111 -> normal {1,1.5,2,3,4,6}*2^-126).
+# On Hopper (`sm_90`), `(a & m1) | (b & m2)` folds into a single `LOP3.LUT` op.
+# The `2^-126` factor cancels with `(x * 2^63)` and `(ue8m0_scale * 2^63)`.
+const DSV41_POW2_63: Float = 9223372036854775808.0
+
+fn dsv41_decode_e2m1_lane_fast(q: Tile[I32], lane: Int, shape: List[Int]) -> Tile[F32] !Dev = {
+  let m_sgn = broadcast(i_const(-2147483648), shape)
+  let m_mag = broadcast(i_const(0x01C00000), shape)
+  let sgn = if lane == 7 {
+    q & m_sgn
+  } else {
+    (q << broadcast(i_const(28 - lane * 4), shape)) & m_sgn
+  }
+  let mag = if lane <= 5 {
+    let sh = 22 - lane * 4
+    (q << broadcast(i_const(sh), shape)) & m_mag
+  } else {
+    let sh = lane * 4 - 22
+    (q >>> broadcast(i_const(sh), shape)) & m_mag
+  }
+  bits_to_float(sgn | mag)
+}
+
+fn dsv41_rtne_pack_e2m1_8plane(wn: Tile[F32]) -> Tile[I32] !Dev = {
+  let aw = abs(wn)
+  var mag: Tile[I32] = mask_to_int(gt(aw, full([128], f32(0.25))))
+  mag = add_i(mag, mask_to_int(ge(aw, full([128], f32(0.75)))))
+  mag = add_i(mag, mask_to_int(gt(aw, full([128], f32(1.25)))))
+  mag = add_i(mag, mask_to_int(ge(aw, full([128], f32(1.75)))))
+  mag = add_i(mag, mask_to_int(gt(aw, full([128], f32(2.5)))))
+  mag = add_i(mag, mask_to_int(ge(aw, full([128], f32(3.5)))))
+  mag = add_i(mag, mask_to_int(gt(aw, full([128], f32(5.0)))))
+  let sign_bit = mask_to_int(lt(wn, full([128], f32(0.0)))) << broadcast(i_const(3), [128])
+  let code = mag | sign_bit
+  let c_8x16 = reshape(code, [8, 16])
+  let shifts = broadcast(reshape(mul_i(arange(8), i_const(4)), [8, 1]), [8, 16])
+  reduce_sum(c_8x16 << shifts, dim = 0)
+}
+
+fn mxfp4_quantize_g32_entry(
+  w_bf16: Param[BF16],
+  qweight: Param[I32],
+  scales: Param[I32],
+  n_sc: Param[I32],
+  k_sc: Param[I32],
+) -> Unit !Dev = {
+  let row = idx_as_tile(block_id(0))
+  let g4 = idx_as_tile(block_id(1))
+  let n_t = scalar(n_sc)
+  let k_t = scalar(k_sc)
+
+  let w_base = add_i(mul_i(row, k_t), mul_i(g4, i_const(128)))
+  let w_f32 = gather(w_bf16, add_i(broadcast(w_base, [128]), arange(128))).to(F32)
+  let w_blk = reshape(w_f32, [4, 32])
+  let amax = reduce_max(abs(w_blk), dim = 1, keepdims = true)
+
+  let nz = gt(amax, full([4, 1], f32(0.0)))
+  let ratio = max(div(amax, full([4, 1], f32(DSV41_E2M1_MAX))), full([4, 1], f32(1.0e-38)))
+  let biased_f = log2(ratio) + full([4, 1], f32(127.99999))
+  let biased_clamped = min(max(biased_f, full([4, 1], f32(1.0))), full([4, 1], f32(254.0)))
+  let e_byte = select(nz, float_to_int(biased_clamped, I32), broadcast(i_const(0), [4, 1]))
+
+  let sw_pack = reduce_sum(reshape(e_byte, [4]) << mul_i(arange(4), i_const(8)), dim = 0)
+  scatter(scales, reshape(add_i(mul_i(g4, n_t), row), [1]), reshape(sw_pack, [1]))
+
+  let sc_f32 = max(dsv41_decode_ue8m0_reg(e_byte, [4, 1]), full([4, 1], f32(1.0e-38)))
+  let packed = dsv41_rtne_pack_e2m1_8plane(reshape(div(w_blk, broadcast(sc_f32, [4, 32])), [128]))
+  let qw_base = add_i(mul_i(row, div_i(k_t, i_const(8))), mul_i(g4, i_const(16)))
+  scatter(qweight, add_i(broadcast(qw_base, [16]), arange(16)), packed)
+}
+
+## Record online GPU MXFP4 quantizer (`op_dsv41_mxfp4_quantize_g32`).
+## Converts row-major BF16 `[N, K]` (`K % 128 == 0`) to 8-plane `qweight[N, K/8]`
+## (`I32`) and N-major packed `scales[K/128, N]` (`I32`, 4 `ue8m0` bytes/word).
+## Grid: `[N, K / 128]`.
+pub fn record_dsv41_mxfp4_quantize_g32(name: String) -> OpSpec = {
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "w_bf16", In(BF16, Whole), (kb1, w_bf16) =>
+        with_arg(kb1, "qweight", Shared(I32), (kb2, qweight) =>
+            with_arg(kb2, "scales", Shared(I32), (kb3, scales) =>
+                with_arg(kb3, "n_sc", Scalar(I32), (kb4, n_sc) =>
+                    with_arg(kb4, "k_sc", Scalar(I32), (kb5, k_sc) =>
+                        record_entry(kb5, () => mxfp4_quantize_g32_entry(w_bf16, qweight, scales, n_sc, k_sc))
+                    )
+                )
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+# ---- DeepSeek E=384, K=6 Sigmoid + Correction Bias Router ----
+
+fn dsv41_sigmoid_128(x: Tile[F32]) -> Tile[F32] !Dev =
+  div(full([128], f32(1.0)), full([128], f32(1.0)) + exp2((full([128], f32(0.0)) - x) * f_const(F32, f32(LOG2_E)), ftz = true))
+
+fn dsv41_route_chunk_step(
+  logits: Param[F32],
+  bias: Param[F32],
+  row_base: Tile[I32],
+  ck: Idx,
+  experts: Int,
+  prev_sc: Tile[F32],
+  prev_id: Tile[I32],
+  best_sel: Tile[F32],
+  best_sig: Tile[F32],
+  best_id: Tile[I32],
+) -> (Tile[F32], Tile[F32], Tile[I32]) !Dev = {
+  let neg_inf = full([128], f32(0.0 - INFINITY))
+  let big_id = broadcast(i_const(1000000000), [128])
+  let false_128 = broadcast(gt_i(i_const(0), i_const(1)), [128])
+  let e_ids = coord(tile_at(ck, 128), [128], 0, 1)
+  let in_e = lt_i(e_ids, broadcast(i_const(experts), [128]))
+  let safe_e = select(in_e, e_ids, broadcast(i_const(0), [128]))
+  let lg = gather(logits, add_i(broadcast(row_base, [128]), safe_e))
+  let sig = dsv41_sigmoid_128(lg)
+  let sc = select(in_e, sig + gather(bias, safe_e), neg_inf)
+
+  let strictly_smaller = gt(broadcast(prev_sc, [128]), sc)
+  let tie_higher = select(eq(sc, broadcast(prev_sc, [128])), gt_i(e_ids, broadcast(prev_id, [128])), false_128)
+  let elig = select(strictly_smaller, in_e, select(tie_higher, in_e, false_128))
+  let cand = select(elig, sc, neg_inf)
+  let tmax = reduce_max(cand, dim = 0)
+  let is_max = eq(cand, broadcast(tmax, [128]))
+  let neg_ids = sub_i(broadcast(i_const(0), [128]), select(is_max, e_ids, big_id))
+  let tid = sub_i(i_const(0), reduce_max(neg_ids, dim = 0))
+  let sig_at_tid = reduce_max(select(eq_i(e_ids, broadcast(tid, [128])), sig, full([128], f32(0.0))), dim = 0)
+
+  let better = gt(tmax, best_sel)
+  let tie_win = select(eq(tmax, best_sel), lt_i(tid, best_id), gt_i(i_const(0), i_const(1)))
+  let take = select(better, gt_i(i_const(1), i_const(0)), tie_win)
+  (select(take, tmax, best_sel), select(take, sig_at_tid, best_sig), select(take, tid, best_id))
+}
+
+fn dsv41_route_pick_one(
+  logits: Param[F32],
+  bias: Param[F32],
+  row_base: Tile[I32],
+  n_chunks: Int,
+  experts: Int,
+  prev_sc: Tile[F32],
+  prev_id: Tile[I32],
+) -> (Tile[F32], Tile[F32], Tile[I32]) !Dev = {
+  var best_sel: Tile[F32] = f_const(F32, f32(0.0 - INFINITY))
+  var best_sig: Tile[F32] = f_const(F32, f32(0.0))
+  var best_id: Tile[I32] = i_const(1000000000)
+  for ck in d_range(idx_const(0), idx_const(n_chunks)) {
+    let (s1, g1, i1) = dsv41_route_chunk_step(logits, bias, row_base, ck, experts, prev_sc, prev_id, best_sel, best_sig, best_id)
+    best_sel = s1
+    best_sig = g1
+    best_id = i1
+  }
+  (best_sel, best_sig, best_id)
+}
+
+## Record DeepSeek-V4.1 `E = 384, K = 6` sigmoid + correction-bias MoE router
+## (`op_dsv41_moe_route_sigmoid_bias`).
+## Grid: `[T]`. Zero atomics, zero host sync, deterministic smallest-ID tie break.
+pub fn record_dsv41_moe_route_sigmoid_bias(
+  name: String,
+  experts: Int,
+  top_k: Int,
+) -> OpSpec = {
+  let n_chunks = ceil_div(experts, 128)
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "logits", In(F32, Whole), (kb1, logits) =>
+        with_arg(kb1, "e_bias", In(F32, Whole), (kb2, e_bias) =>
+            with_arg(kb2, "topk_ids", Shared(I32), (kb3, topk_ids) =>
+                with_arg(kb3, "topk_weights", Shared(F32), (kb4, topk_weights) =>
+                    with_arg(kb4, "route_scale", Scalar(F32), (kb5, route_scale) =>
+                        record_entry(kb5, () => {
+                          let tok = idx_as_tile(block_id(0))
+                          let row_base = mul_i(tok, i_const(experts))
+                          let out_base = mul_i(tok, i_const(top_k))
+                          var prev_sc: Tile[F32] = f_const(F32, f32(INFINITY))
+                          var prev_id: Tile[I32] = i_const(-1)
+                          var sum_w: Tile[F32] = f_const(F32, f32(0.0))
+
+                          for k in d_range(idx_const(0), idx_const(top_k)) {
+                            let (bs, bsig, bid) = dsv41_route_pick_one(logits, e_bias, row_base, n_chunks, experts, prev_sc, prev_id)
+                            let dst = add_i(out_base, idx_as_tile(k))
+                            scatter(topk_ids, reshape(dst, [1]), reshape(bid, [1]))
+                            scatter(topk_weights, reshape(dst, [1]), reshape(bsig, [1]))
+                            sum_w = sum_w + bsig
+                            prev_sc = bs
+                            prev_id = bid
+                          }
+                          let inv = div(scalar(route_scale), max(sum_w, f_const(F32, f32(1.0e-20))))
+                          for k in d_range(idx_const(0), idx_const(top_k)) {
+                            let dst = add_i(out_base, idx_as_tile(k))
+                            let raw_w = gather(topk_weights, reshape(dst, [1]))
+                            scatter(topk_weights, reshape(dst, [1]), raw_w * broadcast(inv, [1]))
+                          }
+                        })
+                    )
+                )
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+# ---- MXFP4 E=384, K=6+1 Direct-topk_ids Split-K Decode MoE (Zero SMEM / Zero Spill) ----
+
+fn mxfp4_word8_dot(
+  q_word: Tile[I32],
+  x: Param[BF16],
+  x_base: Tile[I32],
+  x_off: Int,
+  m15: Tile[I32],
+  rn: Int,
+) -> Tile[F32] !Dev = {
+  let x0_idx = if x_off == 0 { x_base } else { add_i(x_base, i_const(x_off)) }
+  let x0 = broadcast(reshape(gather(x, reshape(x0_idx, [1])).to(F32), []), [rn])
+  var dot: Tile[F32] = dsv41_decode_e2m1_reg(q_word & m15, [rn]) * x0
+  var k = 1
+  while k < 8 {
+    let sh = broadcast(i_const(k * 4), [rn])
+    let xk = broadcast(reshape(gather(x, reshape(add_i(x_base, i_const(x_off + k)), [1])).to(F32), []), [rn])
+    dot = dot + dsv41_decode_e2m1_reg((q_word >>> sh) & m15, [rn]) * xk
+    k = k + 1
+  }
+  dot
+}
+
+fn mxfp4_group32_dot(
+  qweight: Param[I32],
+  qw_exp_base: Tile[I32],
+  kw_base: Tile[I32],
+  n_t: Tile[I32],
+  safe_r: Tile[I32],
+  x: Param[BF16],
+  x_base: Tile[I32],
+  m15: Tile[I32],
+  rn: Int,
+) -> Tile[F32] !Dev = {
+  var acc: Tile[F32] = full([rn], f32(0.0))
+  for wi in d_range(idx_const(0), idx_const(4)) {
+    let wi_t = idx_as_tile(wi)
+    let qw = gather(qweight, add_i(broadcast(add_i(qw_exp_base, mul_i(add_i(kw_base, wi_t), n_t)), [rn]), safe_r))
+    let xb = add_i(x_base, mul_i(wi_t, i_const(8)))
+    acc = acc + mxfp4_word8_dot(qw, x, xb, 0, m15, rn)
+  }
+  acc
+}
+
+fn mxfp4_k128_step(
+  qweight: Param[I32],
+  scales: Param[I32],
+  qw_exp_base: Tile[I32],
+  sw_exp_base: Tile[I32],
+  g4_t: Tile[I32],
+  n_t: Tile[I32],
+  safe_r: Tile[I32],
+  x: Param[BF16],
+  x_slot_base: Tile[I32],
+  m15: Tile[I32],
+  rn: Int,
+) -> Tile[F32] !Dev = {
+  let m255 = broadcast(i_const(255), [rn])
+  let sw_idx = add_i(broadcast(add_i(sw_exp_base, mul_i(g4_t, n_t)), [rn]), safe_r)
+  let sw = gather(scales, sw_idx)
+  let kw0 = mul_i(g4_t, i_const(16))
+  let xb0 = add_i(x_slot_base, mul_i(g4_t, i_const(128)))
+  var acc: Tile[F32] = full([rn], f32(0.0))
+  for gi in d_range(idx_const(0), idx_const(4)) {
+    let gi_t = idx_as_tile(gi)
+    let sh = broadcast(mul_i(gi_t, i_const(8)), [rn])
+    let sc = dsv41_decode_ue8m0_reg((sw >>> sh) & m255, [rn])
+    let kw_g = add_i(kw0, mul_i(gi_t, i_const(4)))
+    let xb_g = add_i(xb0, mul_i(gi_t, i_const(32)))
+    acc = acc + mxfp4_group32_dot(qweight, qw_exp_base, kw_g, n_t, safe_r, x, xb_g, m15, rn) * sc
+  }
+  acc
+}
+
+## Record direct-`topk_ids` coalesced N-major Split-K MXFP4 MoE Decode kernel
+## (`op_dsv41_moe_mxfp4_decode_splitk`).
+## Works for BOTH Gate+Up (`N = 2*I, K = H`, `x_per_slot = false`) and Down
+## (`N = H, K = I`, `x_per_slot = true`) across all `K_routed + 1_shared` slots
+## in one single GPU wave!
+## Grid: `[ceil_div(N, rn), split_k, num_slots]`.
+## Zero SMEM, zero LUT loads, 1-instruction `ue8m0` decode, `LOCAL_SIZE_BYTES == 0`.
+pub fn record_dsv41_moe_mxfp4_decode_splitk(
+  name: String,
+  rn: Int,
+  num_routed: Int,
+  x_per_slot: Bool,
+) -> OpSpec = {
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "x", In(BF16, Whole), (kb1, x) =>
+        with_arg(kb1, "qweight", In(I32, Whole), (kb2, qweight) =>
+            with_arg(kb2, "scales", In(I32, Whole), (kb3, scales) =>
+                with_arg(kb3, "topk_ids", In(I32, Whole), (kb4, topk_ids) =>
+                    with_arg(kb4, "partials", Shared(F32), (kb5, partials) =>
+                        with_arg(kb5, "n_sc", Scalar(I32), (kb6, n_sc) =>
+                            with_arg(kb6, "k_sc", Scalar(I32), (kb7, k_sc) =>
+                                with_arg(kb7, "split_k_sc", Scalar(I32), (kb8, split_k_sc) =>
+                                    with_arg(kb8, "shared_eid_sc", Scalar(I32), (kb9, shared_eid_sc) =>
+                                        record_entry(kb9, () => {
+                                          let n_t = scalar(n_sc)
+                                          let k_t = scalar(k_sc)
+                                          let sk_t = scalar(split_k_sc)
+                                          let row_blk = block_id(0)
+                                          let sk_id = idx_as_tile(block_id(1))
+                                          let slot_id = idx_as_tile(block_id(2))
+
+                                          let is_routed = lt_i(slot_id, i_const(num_routed))
+                                          let safe_slot = select(is_routed, slot_id, i_const(0))
+                                          let r_eid = reshape(gather(topk_ids, reshape(safe_slot, [1])), [])
+                                          let eid = select(is_routed, r_eid, scalar(shared_eid_sc))
+
+                                          let rows = coord(tile_at(row_blk, rn), [rn], 0, 1)
+                                          let valid_r = lt_i(rows, broadcast(n_t, [rn]))
+                                          let safe_r = select(valid_r, rows, broadcast(i_const(0), [rn]))
+
+                                          let g4_total = div_i(k_t, i_const(128))
+                                          let g4_per_sk = div_i(add_i(g4_total, add_i(sk_t, i_const(-1))), sk_t)
+                                          let g4_lo = min_i(mul_i(sk_id, g4_per_sk), g4_total)
+                                          let g4_hi = min_i(add_i(g4_lo, g4_per_sk), g4_total)
+
+                                          let qw_stride_e = mul_i(div_i(k_t, i_const(8)), n_t)
+                                          let sw_stride_e = mul_i(g4_total, n_t)
+                                          let qw_exp_base = mul_i(eid, qw_stride_e)
+                                          let sw_exp_base = mul_i(eid, sw_stride_e)
+                                          let x_slot_base = if x_per_slot { mul_i(slot_id, k_t) } else { i_const(0) }
+                                          let m15 = broadcast(i_const(15), [rn])
+
+                                          var acc: Tile[F32] = full([rn], f32(0.0))
+                                          for g4 in d_range(idx_of(g4_lo), idx_of(g4_hi)) {
+                                            acc = acc + mxfp4_k128_step(
+                                              qweight, scales, qw_exp_base, sw_exp_base,
+                                              idx_as_tile(g4), n_t, safe_r, x, x_slot_base, m15, rn
+                                            )
+                                          }
+                                          let part_row = add_i(mul_i(slot_id, sk_t), sk_id)
+                                          let dst = add_i(broadcast(mul_i(part_row, n_t), [rn]), safe_r)
+                                          scatter(partials, dst, acc, mask = Some(valid_r))
+                                        })
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+fn mxfp4_8plane_decode_group(
+  rows: Int,
+  q: Tile[I32],
+  xv_s: Tile[F32],
+  x_off: Int,
+  sw_row: Tile[I32],
+  acc0: Tile[F32],
+) -> Tile[F32] !Dev = {
+  let z = idx_const(0)
+  let m255 = broadcast(i_const(255), [rows, 1])
+  let p63 = full([rows, 1], f32(DSV41_POW2_63))
+  let sw_col = reshape(sw_row, [rows, 1])
+
+  let s0 = broadcast(dsv41_decode_ue8m0_reg(sw_col & m255, [rows, 1]) * p63, [rows, 16])
+  let x0 = broadcast(extract(xv_s, [1, 16], [z, idx_const(x_off)]), [rows, 16])
+  let x1 = broadcast(extract(xv_s, [1, 16], [z, idx_const(x_off + 1)]), [rows, 16])
+  let a1 = fma(s0, fma(dsv41_decode_e2m1_lane_fast(q, 1, [rows, 16]), x1, dsv41_decode_e2m1_lane_fast(q, 0, [rows, 16]) * x0), acc0)
+
+  let s1 = broadcast(dsv41_decode_ue8m0_reg((sw_col >>> broadcast(i_const(8), [rows, 1])) & m255, [rows, 1]) * p63, [rows, 16])
+  let x2 = broadcast(extract(xv_s, [1, 16], [z, idx_const(x_off + 2)]), [rows, 16])
+  let x3 = broadcast(extract(xv_s, [1, 16], [z, idx_const(x_off + 3)]), [rows, 16])
+  let a2 = fma(s1, fma(dsv41_decode_e2m1_lane_fast(q, 3, [rows, 16]), x3, dsv41_decode_e2m1_lane_fast(q, 2, [rows, 16]) * x2), a1)
+
+  let s2 = broadcast(dsv41_decode_ue8m0_reg((sw_col >>> broadcast(i_const(16), [rows, 1])) & m255, [rows, 1]) * p63, [rows, 16])
+  let x4 = broadcast(extract(xv_s, [1, 16], [z, idx_const(x_off + 4)]), [rows, 16])
+  let x5 = broadcast(extract(xv_s, [1, 16], [z, idx_const(x_off + 5)]), [rows, 16])
+  let a3 = fma(s2, fma(dsv41_decode_e2m1_lane_fast(q, 5, [rows, 16]), x5, dsv41_decode_e2m1_lane_fast(q, 4, [rows, 16]) * x4), a2)
+
+  let s3 = broadcast(dsv41_decode_ue8m0_reg((sw_col >>> broadcast(i_const(24), [rows, 1])) & m255, [rows, 1]) * p63, [rows, 16])
+  let x6 = broadcast(extract(xv_s, [1, 16], [z, idx_const(x_off + 6)]), [rows, 16])
+  let x7 = broadcast(extract(xv_s, [1, 16], [z, idx_const(x_off + 7)]), [rows, 16])
+  fma(s3, fma(dsv41_decode_e2m1_lane_fast(q, 7, [rows, 16]), x7, dsv41_decode_e2m1_lane_fast(q, 6, [rows, 16]) * x6), a3)
+}
+
+fn mxfp4_decode_tma_entry(
+  x: Param[BF16],
+  qweight: Param[I32],
+  scales: Param[I32],
+  topk_ids: Param[I32],
+  partials: Param[F32],
+  n_sc: Param[I32],
+  k_sc: Param[I32],
+  split_k_sc: Param[I32],
+  shared_eid_sc: Param[I32],
+  rn: Int,
+  num_routed: Int,
+  x_per_slot: Bool,
+  ng: Int,
+) -> Unit !Dev = {
+  let z = idx_const(0)
+  let n_t = assume_div_by(scalar(n_sc), rn)
+  let k_t = assume_div_by(scalar(k_sc), ng * 128)
+  let sk_t = scalar(split_k_sc)
+  let row_blk = block_id(0)
+  let sk_id = idx_as_tile(block_id(1))
+  let slot_id = idx_as_tile(block_id(2))
+
+  let is_routed = lt_i(slot_id, i_const(num_routed))
+  let safe_slot = select(is_routed, slot_id, i_const(0))
+  let r_eid = reshape(gather(topk_ids, reshape(safe_slot, [1])), [])
+  let eid = select(is_routed, r_eid, scalar(shared_eid_sc))
+
+  let g4_total = div_i(k_t, i_const(128))
+  let steps_total = div_i(g4_total, i_const(ng))
+  let steps_per_sk = div_i(add_i(steps_total, add_i(sk_t, i_const(-1))), sk_t)
+  let st_lo = min_i(mul_i(sk_id, steps_per_sk), steps_total)
+  let st_hi = min_i(add_i(st_lo, steps_per_sk), steps_total)
+
+  let k_packed = div_i(k_t, i_const(8))
+  let qw_base = idx_of(mul_i(eid, mul_i(n_t, k_packed)))
+  let sw_base = idx_of(mul_i(eid, mul_i(g4_total, n_t)))
+  let x_base = if x_per_slot { idx_of(mul_i(slot_id, k_t)) } else { z }
+
+  let tv_x = tensor_view_dyn(x, x_base, [Fixed(1), Dyn(idx_of(k_t))], [Dyn(idx_of(k_t)), Fixed(1)])
+  let pv_x = partition_view(tv_x, [1, ng * 128], [0, 1], PadZero)
+  let tv_qw = tensor_view_dyn(qweight, qw_base, [Dyn(idx_of(n_t)), Dyn(idx_of(k_packed))], [Dyn(idx_of(k_packed)), Fixed(1)])
+  let pv_qw = partition_view(tv_qw, [rn, ng * 16], [0, 1], PadZero)
+  let tv_sw = tensor_view_dyn(scales, sw_base, [Dyn(idx_of(g4_total)), Dyn(idx_of(n_t))], [Dyn(idx_of(n_t)), Fixed(1)])
+  let pv_sw = partition_view(tv_sw, [ng, rn], [0, 1], PadZero)
+
+  let vh = mxfp4_lat_hints(if rn == 128 { 3 } else { 2 })
+  let p63_x = full([1, ng * 128], f32(DSV41_POW2_63))
+  var acc: Tile[F32] = full([rn, 16], f32(0.0))
+  for st in d_range(idx_of(st_lo), idx_of(st_hi)) {
+    let xv = load_view(pv_x, [z, st], hints = vh).to(F32) * p63_x
+    let qg = load_view(pv_qw, [row_blk, st], hints = vh)
+    let swg = load_view(pv_sw, [st, row_blk])
+    var gi = 0
+    while gi < ng {
+      let qi = extract(qg, [rn, 16], [z, idx_const(gi)])
+      let si = extract(swg, [1, rn], [idx_const(gi), z])
+      acc = mxfp4_8plane_decode_group(rn, qi, xv, gi * 8, si, acc)
+      gi = gi + 1
+    }
+  }
+  let out_vec = reshape(reduce_sum(acc, dim = 1), [rn])
+  let rows = coord(tile_at(row_blk, rn), [rn], 0, 1)
+  let valid_r = lt_i(rows, broadcast(n_t, [rn]))
+  let safe_r = select(valid_r, rows, broadcast(i_const(0), [rn]))
+  let part_row = add_i(mul_i(slot_id, sk_t), sk_id)
+  let dst = add_i(broadcast(mul_i(part_row, n_t), [rn]), safe_r)
+  scatter(partials, dst, out_vec, mask = Some(valid_r))
+}
+
+## Record 8-plane 2D-TMA direct-`topk_ids` Split-K MXFP4 MoE Decode kernel
+## (`op_dsv41_moe_mxfp4_decode_tma_splitk`).
+## Streams `[rows, ng*16]` (`ng = 2` -> `256` K-elements = `8 KB` per TMA load
+## with `latency = 2` or `3`) and accumulates `[rows, 16]` purely in registers
+## with ZERO in-loop `reduce_sum` and ONLY ONE epilogue `reduce_sum(dim = 1)`!
+## Grid: `[ceil_div(N, rows), split_k, num_slots]`.
+pub fn record_dsv41_moe_mxfp4_decode_tma_splitk(
+  name: String,
+  rn: Int,
+  num_routed: Int,
+  x_per_slot: Bool,
+  ng: Int = 2,
+  occ: Int = 4,
+) -> OpSpec = {
+  let kb = kernel_builder(name, hints = mxfp4_occ_hints(occ))
+  let (prog, _e) =
+    with_arg(kb, "x", In(BF16, Whole), (kb1, x) =>
+        with_arg(kb1, "qweight", In(I32, Whole), (kb2, qweight) =>
+            with_arg(kb2, "scales", In(I32, Whole), (kb3, scales) =>
+                with_arg(kb3, "topk_ids", In(I32, Whole), (kb4, topk_ids) =>
+                    with_arg(kb4, "partials", Shared(F32), (kb5, partials) =>
+                        with_arg(kb5, "n_sc", Scalar(I32), (kb6, n_sc) =>
+                            with_arg(kb6, "k_sc", Scalar(I32), (kb7, k_sc) =>
+                                with_arg(kb7, "split_k_sc", Scalar(I32), (kb8, split_k_sc) =>
+                                    with_arg(kb8, "shared_eid_sc", Scalar(I32), (kb9, shared_eid_sc) =>
+                                        record_entry(kb9, () => mxfp4_decode_tma_entry(
+                                          x, qweight, scales, topk_ids, partials,
+                                          n_sc, k_sc, split_k_sc, shared_eid_sc,
+                                          rn, num_routed, x_per_slot, ng
+                                        ))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+## Record fused Split-K Gate+Up reducer + SwiGLU activation (`op_dsv41_moe_decode_gu_swiglu`).
+## Grid: `[ceil_div(I, 128), num_slots]`.
+pub fn record_dsv41_moe_decode_gu_swiglu(name: String) -> OpSpec = {
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "partials", In(F32, Whole), (kb1, partials) =>
+        with_arg(kb1, "inter_out", Shared(BF16), (kb2, inter_out) =>
+            with_arg(kb2, "inter_sc", Scalar(I32), (kb3, inter_sc) =>
+                with_arg(kb3, "split_k_sc", Scalar(I32), (kb4, split_k_sc) =>
+                    record_entry(kb4, () => {
+                      let z = idx_const(0)
+                      let blk = block_id(0)
+                      let slot_id = idx_as_tile(block_id(1))
+                      let i_t = scalar(inter_sc)
+                      let n_t = mul_i(i_t, i_const(2))
+                      let sk_t = scalar(split_k_sc)
+
+                      let cols = coord(tile_at(blk, 128), [128], 0, 1)
+                      let valid = lt_i(cols, broadcast(i_t, [128]))
+                      let safe_c = select(valid, cols, broadcast(i_const(0), [128]))
+                      let up_c = add_i(safe_c, broadcast(i_t, [128]))
+
+                      var g_acc: Tile[F32] = full([128], f32(0.0))
+                      var u_acc: Tile[F32] = full([128], f32(0.0))
+                      for sk in d_range(z, idx_of(sk_t)) {
+                        let prow = add_i(mul_i(slot_id, sk_t), idx_as_tile(sk))
+                        let base = broadcast(mul_i(prow, n_t), [128])
+                        g_acc = g_acc + gather(partials, add_i(base, safe_c))
+                        u_acc = u_acc + gather(partials, add_i(base, up_c))
+                      }
+                      let silu_g = g_acc * dsv41_sigmoid_128(g_acc)
+                      let dst = add_i(broadcast(mul_i(slot_id, i_t), [128]), safe_c)
+                      scatter(inter_out, dst, (silu_g * u_acc).to(BF16), mask = Some(valid))
+                    })
+                )
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+## Record fused Split-K Down weighted combiner across `K_routed + 1_shared`
+## (`op_dsv41_moe_decode_down_combine`).
+## Grid: `[ceil_div(H, 128)]`.
+pub fn record_dsv41_moe_decode_down_combine(
+  name: String,
+  num_routed: Int,
+  include_shared: Bool,
+) -> OpSpec = {
+  let num_slots = if include_shared { num_routed + 1 } else { num_routed }
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "partials", In(F32, Whole), (kb1, partials) =>
+        with_arg(kb1, "topk_weights", In(F32, Whole), (kb2, topk_weights) =>
+            with_arg(kb2, "y_out", Shared(BF16), (kb3, y_out) =>
+                with_arg(kb3, "h_sc", Scalar(I32), (kb4, h_sc) =>
+                    with_arg(kb4, "split_k_sc", Scalar(I32), (kb5, split_k_sc) =>
+                        record_entry(kb5, () => {
+                          let z = idx_const(0)
+                          let blk = block_id(0)
+                          let h_t = scalar(h_sc)
+                          let sk_t = scalar(split_k_sc)
+                          let cols = coord(tile_at(blk, 128), [128], 0, 1)
+                          let valid = lt_i(cols, broadcast(h_t, [128]))
+                          let safe_c = select(valid, cols, broadcast(i_const(0), [128]))
+
+                          var total: Tile[F32] = full([128], f32(0.0))
+                          for slot in d_range(z, idx_const(num_slots)) {
+                            let s_t = idx_as_tile(slot)
+                            let is_r = lt_i(s_t, i_const(num_routed))
+                            let safe_s = select(is_r, s_t, i_const(0))
+                            let rw = reshape(gather(topk_weights, reshape(safe_s, [1])), [])
+                            let w_eff = select(is_r, rw, f_const(F32, f32(1.0)))
+
+                            var s_acc: Tile[F32] = full([128], f32(0.0))
+                            for sk in d_range(z, idx_of(sk_t)) {
+                              let prow = add_i(mul_i(s_t, sk_t), idx_as_tile(sk))
+                              let base = broadcast(mul_i(prow, h_t), [128])
+                              s_acc = s_acc + gather(partials, add_i(base, safe_c))
+                            }
+                            total = total + s_acc * broadcast(w_eff, [128])
+                          }
+                          scatter(y_out, safe_c, total.to(BF16), mask = Some(valid))
+                        })
+                    )
+                )
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+# ---- On-Chip 2D TMA MXFP4 Prefill GEMM & FP8 128x128 Blockwise Prefill GEMM ----
+
+fn mxfp4_8plane_mma_group(
+  bm: Int,
+  bn: Int,
+  ta: Tile[BF16],
+  q: Tile[I32],
+  sw_row: Tile[I32],
+  acc0: Tile[F32],
+) -> Tile[F32] !Dev = {
+  let z = idx_const(0)
+  let m255 = broadcast(i_const(255), [bn, 1])
+  let p63 = full([bn, 16], f32(DSV41_POW2_63))
+  let p63_s = full([bn, 1], f32(DSV41_POW2_63))
+  let sw_col = reshape(sw_row, [bn, 1])
+  var acc = acc0
+  let s0 = broadcast(dsv41_decode_ue8m0_reg(sw_col & m255, [bn, 1]) * p63_s, [bn, 16])
+  acc = mma(extract(ta, [bm, 16], [z, idx_const(0)]), transpose(((dsv41_decode_e2m1_lane_fast(q, 0, [bn, 16]) * p63) * s0).to(BF16)), acc)
+  acc = mma(extract(ta, [bm, 16], [z, idx_const(1)]), transpose(((dsv41_decode_e2m1_lane_fast(q, 1, [bn, 16]) * p63) * s0).to(BF16)), acc)
+  let s1 = broadcast(dsv41_decode_ue8m0_reg((sw_col >>> broadcast(i_const(8), [bn, 1])) & m255, [bn, 1]) * p63_s, [bn, 16])
+  acc = mma(extract(ta, [bm, 16], [z, idx_const(2)]), transpose(((dsv41_decode_e2m1_lane_fast(q, 2, [bn, 16]) * p63) * s1).to(BF16)), acc)
+  acc = mma(extract(ta, [bm, 16], [z, idx_const(3)]), transpose(((dsv41_decode_e2m1_lane_fast(q, 3, [bn, 16]) * p63) * s1).to(BF16)), acc)
+  let s2 = broadcast(dsv41_decode_ue8m0_reg((sw_col >>> broadcast(i_const(16), [bn, 1])) & m255, [bn, 1]) * p63_s, [bn, 16])
+  acc = mma(extract(ta, [bm, 16], [z, idx_const(4)]), transpose(((dsv41_decode_e2m1_lane_fast(q, 4, [bn, 16]) * p63) * s2).to(BF16)), acc)
+  acc = mma(extract(ta, [bm, 16], [z, idx_const(5)]), transpose(((dsv41_decode_e2m1_lane_fast(q, 5, [bn, 16]) * p63) * s2).to(BF16)), acc)
+  let s3 = broadcast(dsv41_decode_ue8m0_reg((sw_col >>> broadcast(i_const(24), [bn, 1])) & m255, [bn, 1]) * p63_s, [bn, 16])
+  acc = mma(extract(ta, [bm, 16], [z, idx_const(6)]), transpose(((dsv41_decode_e2m1_lane_fast(q, 6, [bn, 16]) * p63) * s3).to(BF16)), acc)
+  mma(extract(ta, [bm, 16], [z, idx_const(7)]), transpose(((dsv41_decode_e2m1_lane_fast(q, 7, [bn, 16]) * p63) * s3).to(BF16)), acc)
+}
+
+## Record 8-plane on-chip 2D TMA MXFP4 (`E2M1` + `ue8m0`) Prefill GEMM
+## (`op_dsv41_mxfp4_prefill_gemm`, `Y[M, N] = X[M, K] @ W_mxfp4^T`).
+## Grid: `[ceil_div(N, bn), ceil_div(M, bm)]` (N-first for L2 weight reuse).
+## Streams `qweight[N, K/8]` and `scales[K/128, N]` via 2D TMA and runs 8
+## `[bm, 16] x [16, bn]` BF16 WGMMA steps per 128-K group (`LOCAL_SIZE_BYTES == 0`).
+pub fn record_dsv41_mxfp4_prefill_gemm(name: String, bm: Int, bn: Int) -> OpSpec = {
+  let bk = 128
+  let kb = kernel_builder(name, hints = mxfp4_occ2_hints())
+  let (prog, _e) =
+    with_arg(kb, "x", In(BF16, Whole), (kb1, x) =>
+        with_arg(kb1, "qweight", In(I32, Whole), (kb2, qweight) =>
+            with_arg(kb2, "scales", In(I32, Whole), (kb3, scales) =>
+                with_arg(kb3, "y", Shared(BF16), (kb4, y) =>
+                    with_arg(kb4, "m_sc", Scalar(I32), (kb5, m_sc) =>
+                        with_arg(kb5, "n_sc", Scalar(I32), (kb6, n_sc) =>
+                            with_arg(kb6, "k_sc", Scalar(I32), (kb7, k_sc) =>
+                                record_entry(kb7, () => {
+                                  let z = idx_const(0)
+                                  let m_idx = idx_of(scalar(m_sc))
+                                  let n_t = assume_div_by(scalar(n_sc), bn)
+                                  let k_t = assume_div_by(scalar(k_sc), bk)
+                                  let n_idx = idx_of(n_t)
+                                  let k_idx = idx_of(k_t)
+                                  let k_packed = idx_of(assume_div_by(div_i(k_t, i_const(8)), 16))
+                                  let sw_rows = idx_of(div_i(k_t, i_const(128)))
+                                  let k_tiles = idx_div(k_idx, idx_const(bk))
+
+                                  let tv_x = tensor_view_dyn(x, z, [Dyn(m_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                                  let pv_x = partition_view(tv_x, [bm, bk], [0, 1], PadZero)
+                                  let tv_qw = tensor_view_dyn(qweight, z, [Dyn(n_idx), Dyn(k_packed)], [Dyn(k_packed), Fixed(1)])
+                                  let pv_qw = partition_view(tv_qw, [bn, 16], [0, 1], PadZero)
+                                  let tv_sw = tensor_view_dyn(scales, z, [Dyn(sw_rows), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)])
+                                  let pv_sw = partition_view(tv_sw, [1, bn], [0, 1], PadZero)
+
+                                  let bn_id = block_id(0)
+                                  let bm_id = block_id(1)
+                                  var acc: Tile[F32] = full([bm, bn], f32(0.0))
+                                  for kt in d_range(z, k_tiles) {
+                                    let xt = load_view(pv_x, [bm_id, kt], hints = mxfp4_tma_hints())
+                                    let q_raw = load_view(pv_qw, [bn_id, kt], hints = mxfp4_tma_hints())
+                                    let sw_raw = load_view(pv_sw, [kt, bn_id])
+                                    acc = mxfp4_8plane_mma_group(bm, bn, xt, q_raw, sw_raw, acc)
+                                  }
+                                  let tv_y = tensor_view_dyn(y, z, [Dyn(m_idx), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)])
+                                  let pv_y = partition_view(tv_y, [bm, bn], [0, 1], PadZero)
+                                  store_view(pv_y, [bm_id, bn_id], acc.to(BF16))
+                                })
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+## Record 8-plane active-tile MXFP4 Grouped MoE Prefill GEMM
+## (`op_dsv41_moe_mxfp4_grouped_gemm`).
+## Grid: `[ceil_div(N, bn), num_active_tiles]`.
+pub fn record_dsv41_moe_mxfp4_grouped_gemm(name: String, bm: Int, bn: Int) -> OpSpec = {
+  let bk = 128
+  let kb = if bn >= 128 { kernel_builder(name) } else { kernel_builder(name, hints = mxfp4_occ2_hints()) }
+  let (prog, _e) =
+    with_arg(kb, "x_gathered", In(BF16, Whole), (kb1, x_g) =>
+        with_arg(kb1, "qweight", In(I32, Whole), (kb2, qweight) =>
+            with_arg(kb2, "scales", In(I32, Whole), (kb3, scales) =>
+                with_arg(kb3, "tile_eids", In(I32, Whole), (kb4, tile_eids) =>
+                    with_arg(kb4, "y_gathered", Shared(BF16), (kb5, y_g) =>
+                        with_arg(kb5, "num_tiles_sc", Scalar(I32), (kb6, num_tiles_sc) =>
+                            with_arg(kb6, "n_sc", Scalar(I32), (kb7, n_sc) =>
+                                with_arg(kb7, "k_sc", Scalar(I32), (kb8, k_sc) =>
+                                    record_entry(kb8, () => {
+                                      let z = idx_const(0)
+                                      let bn_id = block_id(0)
+                                      let t_id = block_id(1)
+                                      let eid = reshape(gather(tile_eids, coord(t_id, [1], 0, 1)), [])
+                                      let n_t = assume_div_by(scalar(n_sc), bn)
+                                      let k_t = assume_div_by(scalar(k_sc), bk)
+                                      let m_total = idx_of(mul_i(scalar(num_tiles_sc), i_const(bm)))
+                                      let n_idx = idx_of(n_t)
+                                      let k_idx = idx_of(k_t)
+                                      let k_packed = assume_div_by(div_i(k_t, i_const(8)), 16)
+                                      let sw_rows = div_i(k_t, i_const(128))
+                                      let k_tiles = idx_div(k_idx, idx_const(bk))
+
+                                      let qw_base = idx_of(mul_i(eid, mul_i(n_t, k_packed)))
+                                      let sw_base = idx_of(mul_i(eid, mul_i(sw_rows, n_t)))
+
+                                      let tv_x = tensor_view_dyn(x_g, z, [Dyn(m_total), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                                      let pv_x = partition_view(tv_x, [bm, bk], [0, 1], PadZero)
+                                      let tv_qw = tensor_view_dyn(qweight, qw_base, [Dyn(n_idx), Dyn(idx_of(k_packed))], [Dyn(idx_of(k_packed)), Fixed(1)])
+                                      let pv_qw = partition_view(tv_qw, [bn, 16], [0, 1], PadZero)
+                                      let tv_sw = tensor_view_dyn(scales, sw_base, [Dyn(idx_of(sw_rows)), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)])
+                                      let pv_sw = partition_view(tv_sw, [1, bn], [0, 1], PadZero)
+
+                                      var acc: Tile[F32] = full([bm, bn], f32(0.0))
+                                      for kt in d_range(z, k_tiles) {
+                                        let xt = load_view(pv_x, [t_id, kt], hints = mxfp4_tma_hints())
+                                        let q_raw = load_view(pv_qw, [bn_id, kt], hints = mxfp4_tma_hints())
+                                        let sw_raw = load_view(pv_sw, [kt, bn_id])
+                                        acc = mxfp4_8plane_mma_group(bm, bn, xt, q_raw, sw_raw, acc)
+                                      }
+                                      let tv_y = tensor_view_dyn(y_g, z, [Dyn(m_total), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)])
+                                      let pv_y = partition_view(tv_y, [bm, bn], [0, 1], PadZero)
+                                      store_view(pv_y, [t_id, bn_id], acc.to(BF16))
+                                    })
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+## Record DeepSeek-V4.1 dynamic FP8 (`F8E4M3FN`, `128x128` block-scaled) dense /
+## MoE Prefill GEMM (`op_dsv41_fp8_block128_gemm`).
+## Grid: `[ceil_div(N, 128), ceil_div(M, 128)]` (`BM = 128, BN = 128, BK = 128`).
+## Uses native Hopper FP8 WGMMA (`1,979 TFLOPS` peak) with per-128-K block scale
+## accumulation and `LOCAL_SIZE_BYTES == 0`.
+pub fn record_dsv41_fp8_block128_gemm(name: String) -> OpSpec = {
+  let bm = 64
+  let bn = 128
+  let bk = 128
+  let kb = kernel_builder(name, hints = mxfp4_occ2_hints())
+  let (prog, _e) =
+    with_arg(kb, "a_f8", In(F8E4M3FN, Whole), (kb1, a_f8) =>
+        with_arg(kb1, "a_scales", In(F32, Whole), (kb2, a_sc) =>
+            with_arg(kb2, "b_f8", In(F8E4M3FN, Whole), (kb3, b_f8) =>
+                with_arg(kb3, "b_scales", In(F32, Whole), (kb4, b_sc) =>
+                    with_arg(kb4, "y_out", Shared(BF16), (kb5, y_out) =>
+                        with_arg(kb5, "m_sc", Scalar(I32), (kb6, m_sc) =>
+                            with_arg(kb6, "n_sc", Scalar(I32), (kb7, n_sc) =>
+                                with_arg(kb7, "k_sc", Scalar(I32), (kb8, k_sc) =>
+                                    record_entry(kb8, () => {
+                                      let z = idx_const(0)
+                                      let bn_id = block_id(0)
+                                      let bm_id = block_id(1)
+                                      let m_t = assume_div_by(scalar(m_sc), bm)
+                                      let n_t = assume_div_by(scalar(n_sc), bn)
+                                      let k_t = assume_div_by(scalar(k_sc), bk)
+                                      let m_idx = idx_of(m_t)
+                                      let n_idx = idx_of(n_t)
+                                      let k_idx = idx_of(k_t)
+                                      let k_tiles_t = div_i(k_t, i_const(bk))
+                                      let k_tiles = idx_of(k_tiles_t)
+                                      let n_tiles_t = div_i(n_t, i_const(bn))
+
+                                      let tv_a = tensor_view_dyn(a_f8, z, [Dyn(m_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                                      let pv_a = partition_view(tv_a, [bm, bk], [0, 1], PadZero)
+                                      let tv_b = tensor_view_dyn(b_f8, z, [Dyn(n_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)])
+                                      let pv_b = partition_view(tv_b, [bn, bk], [0, 1], PadZero)
+                                      let tv_asc = tensor_view_dyn(a_sc, z, [Dyn(k_tiles), Dyn(m_idx)], [Dyn(m_idx), Fixed(1)])
+                                      let pv_asc = partition_view(tv_asc, [1, bm], [0, 1], PadZero)
+
+                                      let vh = mxfp4_lat_hints(3)
+                                      var acc: Tile[F32] = full([bm, bn], f32(0.0))
+                                      let bn_t = idx_as_tile(bn_id)
+                                      for kt in d_range(z, k_tiles) {
+                                        let kt_t = idx_as_tile(kt)
+                                        let at = load_view(pv_a, [bm_id, kt], hints = vh)
+                                        let bt = load_view(pv_b, [bn_id, kt], hints = vh)
+                                        let partial = mma(at, transpose(bt), full([bm, bn], f32(0.0)))
+                                        let asv = reshape(load_view(pv_asc, [kt, bm_id]), [bm, 1])
+                                        let bsv = reshape(gather(b_sc, reshape(add_i(mul_i(kt_t, n_tiles_t), bn_t), [1])), [])
+                                        let eff = broadcast(asv * broadcast(bsv, [bm, 1]), [bm, bn])
+                                        acc = fma(partial, eff, acc)
+                                      }
+                                      let tv_y = tensor_view_dyn(y_out, z, [Dyn(m_idx), Dyn(n_idx)], [Dyn(n_idx), Fixed(1)])
+                                      let pv_y = partition_view(tv_y, [bm, bn], [0, 1], PadZero)
+                                      store_view(pv_y, [bm_id, bn_id], acc.to(BF16))
+                                    })
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+# ---- Fused mHC (Manifold-Constrained Hyper-Connections, hc_mult = 4 Sinkhorn) ----
+
+fn mhc_sinkhorn_4x4_reg(h_res_raw: Param[F32], iters: Int) -> Tile[F32] !Dev = {
+  let raw_flat = gather(h_res_raw, coord(idx_const(0), [16], 0, 1))
+  let mx = reduce_max(raw_flat, dim = 0)
+  let shifted = raw_flat - broadcast(mx, [16])
+  let pos = exp2(shifted * f_const(F32, f32(LOG2_E)), ftz = true)
+  var m: Tile[F32] = reshape(pos, [4, 4])
+  let eps = full([4, 4], f32(1.0e-12))
+  for _it in d_range(idx_const(0), idx_const(iters)) {
+    let rsum = max(broadcast(reduce_sum(m, dim = 1, keepdims = true), [4, 4]), eps)
+    m = div(m, rsum)
+    let csum = max(broadcast(reduce_sum(m, dim = 0, keepdims = true), [4, 4]), eps)
+    m = div(m, csum)
+  }
+  m
+}
+
+fn mhc_sigmoid_4(x: Tile[F32]) -> Tile[F32] !Dev =
+  div(full([4], f32(1.0)), full([4], f32(1.0)) + exp2((full([4], f32(0.0)) - x) * f_const(F32, f32(LOG2_E)), ftz = true))
+
+## Record fused `mHC` pre-mix kernel (`op_dsv41_mhc_pre_fused`).
+## Computes `x_in[t, d] = sum_{i=0..3} sigmoid(h_pre_raw[i]) * X_streams[t, i, d]`
+## in a single HBM pass (`Grid: [ceil_div(H, 128), T]`).
+pub fn record_dsv41_mhc_pre_fused(name: String) -> OpSpec = {
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "x_streams", In(BF16, Whole), (kb1, x_streams) =>
+        with_arg(kb1, "h_pre_raw", In(F32, Whole), (kb2, h_pre_raw) =>
+            with_arg(kb2, "x_in", Shared(BF16), (kb3, x_in) =>
+                with_arg(kb3, "h_sc", Scalar(I32), (kb4, h_sc) =>
+                    record_entry(kb4, () => {
+                      let blk = block_id(0)
+                      let tok = idx_as_tile(block_id(1))
+                      let h_t = scalar(h_sc)
+                      let cols = coord(tile_at(blk, 128), [128], 0, 1)
+                      let valid = lt_i(cols, broadcast(h_t, [128]))
+                      let safe_c = select(valid, cols, broadcast(i_const(0), [128]))
+
+                      let hp = mhc_sigmoid_4(gather(h_pre_raw, coord(idx_const(0), [4], 0, 1)))
+                      let tok_base = mul_i(tok, mul_i(i_const(4), h_t))
+                      var acc: Tile[F32] = full([128], f32(0.0))
+                      for s in d_range(idx_const(0), idx_const(4)) {
+                        let s_t = idx_as_tile(s)
+                        let w_s = reduce_max(select(eq_i(arange(4), broadcast(s_t, [4])), hp, full([4], f32(0.0))), dim = 0)
+                        let base = add_i(tok_base, mul_i(s_t, h_t))
+                        let xv = gather(x_streams, add_i(broadcast(base, [128]), safe_c)).to(F32)
+                        acc = acc + xv * broadcast(w_s, [128])
+                      }
+                      let dst = add_i(broadcast(mul_i(tok, h_t), [128]), safe_c)
+                      scatter(x_in, dst, acc.to(BF16), mask = Some(valid))
+                    })
+                )
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+## Record fused `mHC` post-mix + in-register Sinkhorn-Knopp residual update
+## (`op_dsv41_mhc_post_fused`).
+## Computes `H_res = Sinkhorn_20(h_res_raw)` and `H_post = 2 * sigmoid(h_post_raw)`
+## in registers, loads `X_streams[t, 0..3, tile]` + `y[t, tile]` ONCE, and writes
+## `X_next[t, i, tile] = sum_j H_res[i, j] * X_streams[t, j, tile] + H_post[i] * y[t, tile]`
+## ONCE (`Grid: [ceil_div(H, 128), T]`, zero intermediate HBM buffer).
+pub fn record_dsv41_mhc_post_fused(name: String, sinkhorn_iters: Int) -> OpSpec = {
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "x_streams", In(BF16, Whole), (kb1, x_streams) =>
+        with_arg(kb1, "y_layer", In(BF16, Whole), (kb2, y_layer) =>
+            with_arg(kb2, "h_res_raw", In(F32, Whole), (kb3, h_res_raw) =>
+                with_arg(kb3, "h_post_raw", In(F32, Whole), (kb4, h_post_raw) =>
+                    with_arg(kb4, "x_next", Shared(BF16), (kb5, x_next) =>
+                        with_arg(kb5, "h_sc", Scalar(I32), (kb6, h_sc) =>
+                            record_entry(kb6, () => {
+                              let blk = block_id(0)
+                              let tok = idx_as_tile(block_id(1))
+                              let h_t = scalar(h_sc)
+                              let cols = coord(tile_at(blk, 128), [128], 0, 1)
+                              let valid = lt_i(cols, broadcast(h_t, [128]))
+                              let safe_c = select(valid, cols, broadcast(i_const(0), [128]))
+
+                              let h_res = reshape(mhc_sinkhorn_4x4_reg(h_res_raw, sinkhorn_iters), [16])
+                              let h_post = mhc_sigmoid_4(gather(h_post_raw, coord(idx_const(0), [4], 0, 1))) * full([4], f32(2.0))
+
+                              let tok_base = mul_i(tok, mul_i(i_const(4), h_t))
+                              let x0 = gather(x_streams, add_i(broadcast(tok_base, [128]), safe_c))
+                                .to(F32)
+                              let x1 = gather(x_streams, add_i(broadcast(add_i(tok_base, h_t), [128]), safe_c))
+                                .to(F32)
+                              let x2 = gather(x_streams, add_i(broadcast(add_i(tok_base, mul_i(i_const(2), h_t)), [128]), safe_c))
+                                .to(F32)
+                              let x3 = gather(x_streams, add_i(broadcast(add_i(tok_base, mul_i(i_const(3), h_t)), [128]), safe_c))
+                                .to(F32)
+                              let yv = gather(y_layer, add_i(broadcast(mul_i(tok, h_t), [128]), safe_c))
+                                .to(F32)
+
+                              let idx16 = arange(16)
+                              let idx4 = arange(4)
+                              for i in d_range(idx_const(0), idx_const(4)) {
+                                let i_t = idx_as_tile(i)
+                                let row_off = mul_i(i_t, i_const(4))
+                                let r0 = reduce_max(select(eq_i(idx16, broadcast(row_off, [16])), h_res, full([16], f32(0.0))), dim = 0)
+                                let r1 = reduce_max(select(eq_i(idx16, broadcast(add_i(row_off, i_const(1)), [16])), h_res, full([16], f32(0.0))), dim = 0)
+                                let r2 = reduce_max(select(eq_i(idx16, broadcast(add_i(row_off, i_const(2)), [16])), h_res, full([16], f32(0.0))), dim = 0)
+                                let r3 = reduce_max(select(eq_i(idx16, broadcast(add_i(row_off, i_const(3)), [16])), h_res, full([16], f32(0.0))), dim = 0)
+                                let pi = reduce_max(select(eq_i(idx4, broadcast(i_t, [4])), h_post, full([4], f32(0.0))), dim = 0)
+                                let out_i = x0 * broadcast(r0, [128]) + x1 * broadcast(r1, [128]) + x2 * broadcast(r2, [128]) + x3 * broadcast(r3, [128]) + yv * broadcast(pi, [128])
+                                let dst = add_i(broadcast(add_i(tok_base, mul_i(i_t, h_t)), [128]), safe_c)
+                                scatter(x_next, dst, out_i.to(BF16), mask = Some(valid))
+                              }
+                            })
+                        )
+                    )
+                )
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+## Record L1-cached fused `mHC` post-mix (`op_dsv41_mhc_post_fused_l1`).
+## Reads pre-projected `H_res[16]` and `H_post[4]` via scalar gathers (zero
+## per-CTA Sinkhorn recomputation and zero intermediate `x_tmp` HBM traffic!)
+## with 256-wide coalesced vector tiles (`Grid: [ceil_div(H, 256), T]`).
+pub fn record_dsv41_mhc_post_fused_l1(name: String) -> OpSpec = {
+  let tile_w = 256
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "x_streams", In(BF16, Whole), (kb1, x_streams) =>
+        with_arg(kb1, "y_layer", In(BF16, Whole), (kb2, y_layer) =>
+            with_arg(kb2, "h_res", In(F32, Whole), (kb3, h_res_in) =>
+                with_arg(kb3, "h_post", In(F32, Whole), (kb4, h_post_in) =>
+                    with_arg(kb4, "x_next", Shared(BF16), (kb5, x_next) =>
+                        with_arg(kb5, "h_sc", Scalar(I32), (kb6, h_sc) =>
+                            record_entry(kb6, () => {
+                              let blk = block_id(0)
+                              let tok = idx_as_tile(block_id(1))
+                              let h_t = scalar(h_sc)
+                              let cols = coord(tile_at(blk, tile_w), [tile_w], 0, 1)
+                              let valid = lt_i(cols, broadcast(h_t, [tile_w]))
+                              let safe_c = select(valid, cols, broadcast(i_const(0), [tile_w]))
+
+                              let tok_base = mul_i(tok, mul_i(i_const(4), h_t))
+                              let x0 = gather(x_streams, add_i(broadcast(tok_base, [tile_w]), safe_c))
+                                .to(F32)
+                              let x1 = gather(x_streams, add_i(broadcast(add_i(tok_base, h_t), [tile_w]), safe_c))
+                                .to(F32)
+                              let x2 = gather(x_streams, add_i(broadcast(add_i(tok_base, mul_i(i_const(2), h_t)), [tile_w]), safe_c))
+                                .to(F32)
+                              let x3 = gather(x_streams, add_i(broadcast(add_i(tok_base, mul_i(i_const(3), h_t)), [tile_w]), safe_c))
+                                .to(F32)
+                              let yv = gather(y_layer, add_i(broadcast(mul_i(tok, h_t), [tile_w]), safe_c))
+                                .to(F32)
+
+                              for i in d_range(idx_const(0), idx_const(4)) {
+                                let i_t = idx_as_tile(i)
+                                let row_off = mul_i(i_t, i_const(4))
+                                let r0 = broadcast(reshape(gather(h_res_in, reshape(row_off, [1])), []), [tile_w])
+                                let r1 = broadcast(reshape(gather(h_res_in, reshape(add_i(row_off, i_const(1)), [1])), []), [tile_w])
+                                let r2 = broadcast(reshape(gather(h_res_in, reshape(add_i(row_off, i_const(2)), [1])), []), [tile_w])
+                                let r3 = broadcast(reshape(gather(h_res_in, reshape(add_i(row_off, i_const(3)), [1])), []), [tile_w])
+                                let pi = broadcast(reshape(gather(h_post_in, reshape(i_t, [1])), []), [tile_w])
+                                let out_i = x0 * r0 + x1 * r1 + x2 * r2 + x3 * r3 + yv * pi
+                                let dst = add_i(broadcast(add_i(tok_base, mul_i(i_t, h_t)), [tile_w]), safe_c)
+                                scatter(x_next, dst, out_i.to(BF16), mask = Some(valid))
+                              }
+                            })
+                        )
+                    )
+                )
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+## Record unfused `mHC` Sinkhorn-Knopp baseline (`op_dsv41_mhc_sinkhorn_only`, Grid `[1]`).
+pub fn record_dsv41_mhc_sinkhorn_only(name: String, sinkhorn_iters: Int) -> OpSpec = {
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "h_res_raw", In(F32, Whole), (kb1, h_res_raw) =>
+        with_arg(kb1, "h_post_raw", In(F32, Whole), (kb2, h_post_raw) =>
+            with_arg(kb2, "h_res_out", Shared(F32), (kb3, h_res_out) =>
+                with_arg(kb3, "h_post_out", Shared(F32), (kb4, h_post_out) =>
+                    record_entry(kb4, () => {
+                      let h_res = reshape(mhc_sinkhorn_4x4_reg(h_res_raw, sinkhorn_iters), [16])
+                      let h_post = mhc_sigmoid_4(gather(h_post_raw, coord(idx_const(0), [4], 0, 1))) * full([4], f32(2.0))
+                      scatter(h_res_out, coord(idx_const(0), [16], 0, 1), h_res)
+                      scatter(h_post_out, coord(idx_const(0), [4], 0, 1), h_post)
+                    })
+                )
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+## Record unfused `mHC` residual stream mixer (`op_dsv41_mhc_res_mix_unfused`).
+## Writes intermediate `x_tmp[T, 4, H]` before `op_dsv41_mhc_post_add_unfused`.
+pub fn record_dsv41_mhc_res_mix_unfused(name: String) -> OpSpec = {
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "x_streams", In(BF16, Whole), (kb1, x_streams) =>
+        with_arg(kb1, "h_res", In(F32, Whole), (kb2, h_res_in) =>
+            with_arg(kb2, "x_tmp", Shared(BF16), (kb3, x_tmp) =>
+                with_arg(kb3, "h_sc", Scalar(I32), (kb4, h_sc) =>
+                    record_entry(kb4, () => {
+                      let blk = block_id(0)
+                      let tok = idx_as_tile(block_id(1))
+                      let h_t = scalar(h_sc)
+                      let cols = coord(tile_at(blk, 128), [128], 0, 1)
+                      let valid = lt_i(cols, broadcast(h_t, [128]))
+                      let safe_c = select(valid, cols, broadcast(i_const(0), [128]))
+                      let h_res = gather(h_res_in, coord(idx_const(0), [16], 0, 1))
+                      let tok_base = mul_i(tok, mul_i(i_const(4), h_t))
+                      let x0 = gather(x_streams, add_i(broadcast(tok_base, [128]), safe_c)).to(F32)
+                      let x1 = gather(x_streams, add_i(broadcast(add_i(tok_base, h_t), [128]), safe_c))
+                        .to(F32)
+                      let x2 = gather(x_streams, add_i(broadcast(add_i(tok_base, mul_i(i_const(2), h_t)), [128]), safe_c))
+                        .to(F32)
+                      let x3 = gather(x_streams, add_i(broadcast(add_i(tok_base, mul_i(i_const(3), h_t)), [128]), safe_c))
+                        .to(F32)
+                      let idx16 = arange(16)
+                      for i in d_range(idx_const(0), idx_const(4)) {
+                        let i_t = idx_as_tile(i)
+                        let row_off = mul_i(i_t, i_const(4))
+                        let r0 = reduce_max(select(eq_i(idx16, broadcast(row_off, [16])), h_res, full([16], f32(0.0))), dim = 0)
+                        let r1 = reduce_max(select(eq_i(idx16, broadcast(add_i(row_off, i_const(1)), [16])), h_res, full([16], f32(0.0))), dim = 0)
+                        let r2 = reduce_max(select(eq_i(idx16, broadcast(add_i(row_off, i_const(2)), [16])), h_res, full([16], f32(0.0))), dim = 0)
+                        let r3 = reduce_max(select(eq_i(idx16, broadcast(add_i(row_off, i_const(3)), [16])), h_res, full([16], f32(0.0))), dim = 0)
+                        let out_i = x0 * broadcast(r0, [128]) + x1 * broadcast(r1, [128]) + x2 * broadcast(r2, [128]) + x3 * broadcast(r3, [128])
+                        scatter(x_tmp, add_i(broadcast(add_i(tok_base, mul_i(i_t, h_t)), [128]), safe_c), out_i.to(BF16), mask = Some(valid))
+                      }
+                    })
+                )
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+## Record unfused `mHC` post-mix add (`op_dsv41_mhc_post_add_unfused`).
+pub fn record_dsv41_mhc_post_add_unfused(name: String) -> OpSpec = {
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "x_tmp", In(BF16, Whole), (kb1, x_tmp) =>
+        with_arg(kb1, "y_layer", In(BF16, Whole), (kb2, y_layer) =>
+            with_arg(kb2, "h_post", In(F32, Whole), (kb3, h_post_in) =>
+                with_arg(kb3, "x_next", Shared(BF16), (kb4, x_next) =>
+                    with_arg(kb4, "h_sc", Scalar(I32), (kb5, h_sc) =>
+                        record_entry(kb5, () => {
+                          let blk = block_id(0)
+                          let tok = idx_as_tile(block_id(1))
+                          let h_t = scalar(h_sc)
+                          let cols = coord(tile_at(blk, 128), [128], 0, 1)
+                          let valid = lt_i(cols, broadcast(h_t, [128]))
+                          let safe_c = select(valid, cols, broadcast(i_const(0), [128]))
+                          let hp = gather(h_post_in, coord(idx_const(0), [4], 0, 1))
+                          let tok_base = mul_i(tok, mul_i(i_const(4), h_t))
+                          let yv = gather(y_layer, add_i(broadcast(mul_i(tok, h_t), [128]), safe_c))
+                            .to(F32)
+                          let idx4 = arange(4)
+                          for i in d_range(idx_const(0), idx_const(4)) {
+                            let i_t = idx_as_tile(i)
+                            let pi = reduce_max(select(eq_i(idx4, broadcast(i_t, [4])), hp, full([4], f32(0.0))), dim = 0)
+                            let dst = add_i(broadcast(add_i(tok_base, mul_i(i_t, h_t)), [128]), safe_c)
+                            let xt = gather(x_tmp, dst).to(F32)
+                            scatter(x_next, dst, (xt + yv * broadcast(pi, [128])).to(BF16), mask = Some(valid))
+                          }
+                        })
+                    )
+                )
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+# ---- Fused Engram N-gram Conditional Memory (engram_layer_ids = [1, 14]) ----
+
+fn engram_head_hash_dev(
+  t0: Tile[I32],
+  t1: Tile[I32],
+  t2: Tile[I32],
+  head_idx: Int,
+  table_mask: Tile[I32],
+) -> Tile[I32] !Dev = {
+  let (p0, p1, p2) = if head_idx == 0 {
+    (2654435761 & 0x7FFFFFFF, 2246822519 & 0x7FFFFFFF, 0)
+  } else if head_idx == 1 {
+    (3266489917 & 0x7FFFFFFF, 668265263, 0)
+  } else if head_idx == 2 {
+    (374761393, 1597334677, 1103515245)
+  } else {
+    (73856093, 19349663, 83492791)
+  }
+  let mix = mul_i(t0, i_const(p0)) ^ mul_i(t1, i_const(p1)) ^ mul_i(t2, i_const(p2))
+  let fold = mix ^ (mix >>> i_const(13))
+  fold & table_mask
+}
+
+## Pure-Dawn CPU Engram multi-head N-gram hash matching `engram_head_hash_dev`.
+pub fn engram_head_hash_cpu(t0: Int, t1: Int, t2: Int, head_idx: Int, table_mask: Int) -> Int = {
+  let (p0, p1, p2) = if head_idx == 0 {
+    (2654435761 & 0x7FFFFFFF, 2246822519 & 0x7FFFFFFF, 0)
+  } else if head_idx == 1 {
+    (3266489917 & 0x7FFFFFFF, 668265263, 0)
+  } else if head_idx == 2 {
+    (374761393, 1597334677, 1103515245)
+  } else {
+    (73856093, 19349663, 83492791)
+  }
+  let m0 = (t0 * p0) & 0xFFFFFFFF
+  let m1 = (t1 * p1) & 0xFFFFFFFF
+  let m2 = (t2 * p2) & 0xFFFFFFFF
+  let mix = (m0 ^ m1 ^ m2) & 0xFFFFFFFF
+  let fold = (mix ^ (mix >>> 13)) & 0xFFFFFFFF
+  fold & table_mask
+}
+
+fn engram_select_slot(hi_t: Tile[I32], h0: Tile[I32], h1: Tile[I32], h2: Tile[I32], h3: Tile[I32]) -> Tile[I32] !Dev =
+  select(eq_i(hi_t, i_const(0)), h0, select(eq_i(hi_t, i_const(1)), h1, select(eq_i(hi_t, i_const(2)), h2, h3)))
+
+fn engram_compute_gate(
+  h_in: Param[BF16],
+  eng_k: Param[BF16],
+  h_base: Tile[I32],
+  k_stride_h: Tile[I32],
+  h0: Tile[I32],
+  h1: Tile[I32],
+  h2: Tile[I32],
+  h3: Tile[I32],
+  head_dim: Int,
+  chunks_per_head: Int,
+  hidden: Int,
+) -> Tile[F32] !Dev = {
+  let inv_sqrt_h = 1.0 / math.sqrt(to_float(hidden))
+  let inv_h = 1.0 / to_float(hidden)
+  var hh_sum: Tile[F32] = f_const(F32, f32(0.0))
+  var kk_sum: Tile[F32] = f_const(F32, f32(0.0))
+  var hk_sum: Tile[F32] = f_const(F32, f32(0.0))
+  for hi in d_range(idx_const(0), idx_const(4)) {
+    let hi_t = idx_as_tile(hi)
+    let slot = engram_select_slot(hi_t, h0, h1, h2, h3)
+    let tbl_off = add_i(mul_i(hi_t, k_stride_h), mul_i(slot, i_const(head_dim)))
+    let h_off = add_i(h_base, mul_i(hi_t, i_const(head_dim)))
+    for c in d_range(idx_const(0), idx_const(chunks_per_head)) {
+      let c_off = mul_i(idx_as_tile(c), i_const(128))
+      let hv = gather(h_in, add_i(broadcast(add_i(h_off, c_off), [128]), arange(128))).to(F32)
+      let kv = gather(eng_k, add_i(broadcast(add_i(tbl_off, c_off), [128]), arange(128))).to(F32)
+      hh_sum = hh_sum + reduce_sum(hv * hv, dim = 0)
+      kk_sum = kk_sum + reduce_sum(kv * kv, dim = 0)
+      hk_sum = hk_sum + reduce_sum(hv * kv, dim = 0)
+    }
+  }
+  let eps = f_const(F32, f32(1.0e-6))
+  let inv_rms_h = rsqrt(hh_sum * f_const(F32, f32(inv_h)) + eps)
+  let inv_rms_k = rsqrt(kk_sum * f_const(F32, f32(inv_h)) + eps)
+  let logit = hk_sum * inv_rms_h * inv_rms_k * f_const(F32, f32(inv_sqrt_h))
+  div(f_const(F32, f32(1.0)), f_const(F32, f32(1.0)) + exp2((f_const(F32, f32(0.0)) - logit) * f_const(F32, f32(LOG2_E)), ftz = true))
+}
+
+fn engram_write_gated(
+  h_in: Param[BF16],
+  eng_v: Param[BF16],
+  h_out: Param[BF16],
+  h_base: Tile[I32],
+  k_stride_h: Tile[I32],
+  h0: Tile[I32],
+  h1: Tile[I32],
+  h2: Tile[I32],
+  h3: Tile[I32],
+  gate: Tile[F32],
+  head_dim: Int,
+  chunks_per_head: Int,
+) -> Unit !Dev = {
+  let gate_v = broadcast(gate, [128])
+  for hi in d_range(idx_const(0), idx_const(4)) {
+    let hi_t = idx_as_tile(hi)
+    let slot = engram_select_slot(hi_t, h0, h1, h2, h3)
+    let tbl_off = add_i(mul_i(hi_t, k_stride_h), mul_i(slot, i_const(head_dim)))
+    let h_off = add_i(h_base, mul_i(hi_t, i_const(head_dim)))
+    for c in d_range(idx_const(0), idx_const(chunks_per_head)) {
+      let c_off = mul_i(idx_as_tile(c), i_const(128))
+      let dst = add_i(broadcast(add_i(h_off, c_off), [128]), arange(128))
+      let hv = gather(h_in, dst).to(F32)
+      let vv = gather(eng_v, add_i(broadcast(add_i(tbl_off, c_off), [128]), arange(128))).to(F32)
+      scatter(h_out, dst, (hv + gate_v * vv).to(BF16))
+    }
+  }
+}
+
+## Record fused Engram N-gram memory lookup + context-aware RMSNorm sigmoid gate
+## + residual add (`op_dsv41_engram_lookup_fuse`).
+## Grid: `[T]`. Each CTA handles one token across `H = 5120` (`4` heads x `1280`
+## dim = `10` chunks of `128` per head): computes 2 bigram + 2 trigram hashes,
+## computes `g = sigmoid(dot(RMSNorm(h), RMSNorm(k_eng)) / sqrt(H))`, and writes
+## `h_out = h + g * v_eng` in ONE launch.
+pub fn record_dsv41_engram_lookup_fuse(name: String, hidden: Int) -> OpSpec = {
+  let head_dim = hidden / DSV41_ENGRAM_HEADS
+  let chunks_per_head = head_dim / 128
+  let (prog, _e) =
+    with_arg(kernel_builder(name), "tok_window", In(I32, Whole), (kb1, tok_window) =>
+        with_arg(kb1, "h_in", In(BF16, Whole), (kb2, h_in) =>
+            with_arg(kb2, "engram_keys", In(BF16, Whole), (kb3, eng_k) =>
+                with_arg(kb3, "engram_vals", In(BF16, Whole), (kb4, eng_v) =>
+                    with_arg(kb4, "h_out", Shared(BF16), (kb5, h_out) =>
+                        with_arg(kb5, "table_mask_sc", Scalar(I32), (kb6, table_mask_sc) =>
+                            with_arg(kb6, "table_size_sc", Scalar(I32), (kb7, table_size_sc) =>
+                                record_entry(kb7, () => {
+                                  let tok = idx_as_tile(block_id(0))
+                                  let tw_base = mul_i(tok, i_const(3))
+                                  let t0 = reshape(gather(tok_window, reshape(tw_base, [1])), [])
+                                  let t1 = reshape(gather(tok_window, reshape(add_i(tw_base, i_const(1)), [1])), [])
+                                  let t2 = reshape(gather(tok_window, reshape(add_i(tw_base, i_const(2)), [1])), [])
+                                  let mask_t = scalar(table_mask_sc)
+                                  let tsz = scalar(table_size_sc)
+                                  let h0 = engram_head_hash_dev(t0, t1, t2, 0, mask_t)
+                                  let h1 = engram_head_hash_dev(t0, t1, t2, 1, mask_t)
+                                  let h2 = engram_head_hash_dev(t0, t1, t2, 2, mask_t)
+                                  let h3 = engram_head_hash_dev(t0, t1, t2, 3, mask_t)
+                                  let h_base = mul_i(tok, i_const(hidden))
+                                  let k_stride_h = mul_i(tsz, i_const(head_dim))
+                                  let gate = engram_compute_gate(h_in, eng_k, h_base, k_stride_h, h0, h1, h2, h3, head_dim, chunks_per_head, hidden)
+                                  engram_write_gated(h_in, eng_v, h_out, h_base, k_stride_h, h0, h1, h2, h3, gate, head_dim, chunks_per_head)
+                                })
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+# ---- Exact FP64 CPU Reference Oracles for mHC & Engram ----
+
+## Exact FP64 Sinkhorn-Knopp doubly-stochastic projection of a `4x4` matrix.
+pub fn mhc_sinkhorn_cpu_ref(h_res_raw: List[Float], iters: Int) -> List[Float] = {
+  var mx = h_res_raw[0]
+  for v in h_res_raw { if v > mx { mx = v } }
+  var m: List[Float] = []
+  for v in h_res_raw { m = m ++ [math.exp(v - mx)] }
+  var it = 0
+  while it < iters {
+    # Row normalize
+    var rm: List[Float] = []
+    var r = 0
+    while r < 4 {
+      var s = 0.0
+      var c = 0
+      while c < 4 { s = s + m[r * 4 + c]
+        c = c + 1 }
+      let denom = if s > 1.0e-12 { s } else { 1.0e-12 }
+      var c2 = 0
+      while c2 < 4 { rm = rm ++ [m[r * 4 + c2] / denom]
+        c2 = c2 + 1 }
+      r = r + 1
+    }
+    # Col normalize
+    var csums: List[Float] = []
+    var c3 = 0
+    while c3 < 4 {
+      var s = 0.0
+      var r2 = 0
+      while r2 < 4 { s = s + rm[r2 * 4 + c3]
+        r2 = r2 + 1 }
+      csums = csums ++ [if s > 1.0e-12 { s } else { 1.0e-12 }]
+      c3 = c3 + 1
+    }
+    var cm: List[Float] = []
+    var r3 = 0
+    while r3 < 4 {
+      var c4 = 0
+      while c4 < 4 { cm = cm ++ [rm[r3 * 4 + c4] / csums[c4]]
+        c4 = c4 + 1 }
+      r3 = r3 + 1
+    }
+    m = cm
+    it = it + 1
+  }
+  m
+}
+
+## Exact FP64 `mHC` post-mix residual update reference for `T` tokens and hidden `H`.
+pub fn mhc_post_cpu_ref(
+  x_streams: List[Float],
+  y_layer: List[Float],
+  h_res_raw: List[Float],
+  h_post_raw: List[Float],
+  t_count: Int,
+  hidden: Int,
+  iters: Int,
+) -> List[Float] = {
+  let h_res = mhc_sinkhorn_cpu_ref(h_res_raw, iters)
+  var h_post: List[Float] = []
+  for v in h_post_raw { h_post = h_post ++ [2.0 / (1.0 + math.exp(-v))] }
+  var out: List[Float] = []
+  var t = 0
+  while t < t_count {
+    var i = 0
+    while i < 4 {
+      var d = 0
+      while d < hidden {
+        var acc = h_post[i] * y_layer[t * hidden + d]
+        var j = 0
+        while j < 4 {
+          acc = acc + h_res[i * 4 + j] * x_streams[(t * 4 + j) * hidden + d]
+          j = j + 1
+        }
+        out = out ++ [acc]
+        d = d + 1
+      }
+      i = i + 1
+    }
+    t = t + 1
+  }
+  out
+}
+
+## Exact FP64 Engram N-gram lookup + RMSNorm sigmoid gate + residual add reference.
+pub fn engram_lookup_cpu_ref(
+  tok_window: List[Int],
+  h_in: List[Float],
+  eng_k: List[Float],
+  eng_v: List[Float],
+  t_count: Int,
+  hidden: Int,
+  table_size: Int,
+) -> List[Float] = {
+  let head_dim = hidden / DSV41_ENGRAM_HEADS
+  let mask = table_size - 1
+  let inv_sqrt_h = 1.0 / math.sqrt(to_float(hidden))
+  var out: List[Float] = []
+  var t = 0
+  while t < t_count {
+    let t0 = tok_window[t * 3]
+    let t1 = tok_window[t * 3 + 1]
+    let t2 = tok_window[t * 3 + 2]
+    var slots: List[Int] = []
+    var hi = 0
+    while hi < 4 {
+      slots = slots ++ [engram_head_hash_cpu(t0, t1, t2, hi, mask)]
+      hi = hi + 1
+    }
+    var hh = 0.0
+    var kk = 0.0
+    var hk = 0.0
+    var h2 = 0
+    while h2 < 4 {
+      let tbl_off = h2 * table_size * head_dim + slots[h2] * head_dim
+      let h_off = t * hidden + h2 * head_dim
+      var d = 0
+      while d < head_dim {
+        let hv = h_in[h_off + d]
+        let kv = eng_k[tbl_off + d]
+        hh = hh + hv * hv
+        kk = kk + kv * kv
+        hk = hk + hv * kv
+        d = d + 1
+      }
+      h2 = h2 + 1
+    }
+    let inv_rms_h = 1.0 / math.sqrt(hh / to_float(hidden) + 1.0e-6)
+    let inv_rms_k = 1.0 / math.sqrt(kk / to_float(hidden) + 1.0e-6)
+    let logit = hk * inv_rms_h * inv_rms_k * inv_sqrt_h
+    let gate = 1.0 / (1.0 + math.exp(-logit))
+    var h3 = 0
+    while h3 < 4 {
+      let tbl_off = h3 * table_size * head_dim + slots[h3] * head_dim
+      let h_off = t * hidden + h3 * head_dim
+      var d = 0
+      while d < head_dim {
+        out = out ++ [h_in[h_off + d] + gate * eng_v[tbl_off + d]]
+        d = d + 1
+      }
+      h3 = h3 + 1
+    }
+    t = t + 1
+  }
+  out
+}
+
+## Return the full MXFP4 MoE + FP8 Prefill + mHC + Engram kernel catalog.
+pub fn dsv41_moe_mxfp4_catalog(
+  decode_rn: Int = 256,
+  prefill_bm: Int = 64,
+  prefill_bn: Int = 64,
+  hidden: Int = DSV41_HIDDEN,
+  experts: Int = DSV41_ROUTED_EXPERTS,
+  top_k: Int = DSV41_TOP_K,
+) -> List[OpSpec] = [
+  record_dsv41_mxfp4_quantize_g32("op_dsv41_mxfp4_quantize_g32"),
+  record_dsv41_moe_route_sigmoid_bias("op_dsv41_moe_route_sigmoid_bias", experts, top_k),
+  record_dsv41_moe_mxfp4_decode_splitk("op_dsv41_moe_mxfp4_decode_gu_splitk", decode_rn, top_k, false),
+  record_dsv41_moe_decode_gu_swiglu("op_dsv41_moe_decode_gu_swiglu"),
+  record_dsv41_moe_mxfp4_decode_splitk("op_dsv41_moe_mxfp4_decode_down_splitk", decode_rn, top_k, true),
+  record_dsv41_moe_decode_down_combine("op_dsv41_moe_decode_down_combine", top_k, true),
+  record_dsv41_mxfp4_prefill_gemm("op_dsv41_mxfp4_prefill_gemm", prefill_bm, prefill_bn),
+  record_dsv41_moe_mxfp4_grouped_gemm("op_dsv41_moe_mxfp4_grouped_gemm", prefill_bm, prefill_bn),
+  record_dsv41_fp8_block128_gemm("op_dsv41_fp8_block128_gemm"),
+  record_dsv41_mhc_pre_fused("op_dsv41_mhc_pre_fused"),
+  record_dsv41_mhc_post_fused("op_dsv41_mhc_post_fused", DSV41_SINKHORN_ITERS),
+  record_dsv41_mhc_post_fused_l1("op_dsv41_mhc_post_fused_l1"),
+  record_dsv41_mhc_sinkhorn_only("op_dsv41_mhc_sinkhorn_only", DSV41_SINKHORN_ITERS),
+  record_dsv41_mhc_res_mix_unfused("op_dsv41_mhc_res_mix_unfused"),
+  record_dsv41_mhc_post_add_unfused("op_dsv41_mhc_post_add_unfused"),
+  record_dsv41_engram_lookup_fuse("op_dsv41_engram_lookup_fuse", hidden),
+]
+
+# ---- Pure-Dawn CPU Unit Tests (Zero GPU Required) ----
+
+test "dsv41 mxfp4 ue8m0 + e2m1 codec achieves exact 4.25 bits/param and accurate roundtrip" {
+  assert mxfp4_packed_matrix_bytes(4608, 5120) == 12533760
+  assert mxfp4_packed_matrix_bytes(5120, 2304) == 6266880
+  assert mxfp4_decode_ue8m0(0) == 0.0
+  assert mxfp4_decode_ue8m0(127) == 1.0
+  assert mxfp4_decode_ue8m0(128) == 2.0
+  assert mxfp4_decode_ue8m0(126) == 0.5
+  let rows = 4
+  let cols = 128
+  var w: List[Float] = []
+  var i = 0
+  while i < rows * cols {
+    let sign = if (i % 2) == 0 { 1.0 } else { -1.0 }
+    w = w ++ [sign * (to_float((i % 7) + 1) * 0.25)]
+    i = i + 1
+  }
+  let (qw, sw) = quantize_mxfp4_cpu(w, rows, cols)
+  assert len(qw) == (cols / 8) * rows
+  assert len(sw) == (cols / 128) * rows
+  let dec = dequantize_mxfp4_cpu(qw, sw, rows, cols)
+  assert len(dec) == rows * cols
+  var num = 0.0
+  var da = 0.0
+  var db = 0.0
+  var j = 0
+  while j < len(w) {
+    num = num + w[j] * dec[j]
+    da = da + w[j] * w[j]
+    db = db + dec[j] * dec[j]
+    j = j + 1
+  }
+  let cos = num / (math.sqrt(da) * math.sqrt(db))
+  assert cos > 0.99
+}
+
+test "dsv41 mhc sinkhorn-knopp converges to doubly-stochastic 4x4 matrix" {
+  let raw = [
+    1.2, -0.5, 0.3, 0.8,
+    -0.4, 1.5, -0.2, 0.1,
+    0.7, 0.2, 1.1, -0.9,
+    -0.3, 0.4, -0.6, 1.3,
+  ]
+  let m = mhc_sinkhorn_cpu_ref(raw, DSV41_SINKHORN_ITERS)
+  assert len(m) == 16
+  var r = 0
+  while r < 4 {
+    var rs = 0.0
+    var cs = 0.0
+    var c = 0
+    while c < 4 {
+      assert m[r * 4 + c] > 0.0
+      rs = rs + m[r * 4 + c]
+      cs = cs + m[c * 4 + r]
+      c = c + 1
+    }
+    assert math.abs(rs - 1.0) < 0.00001
+    assert math.abs(cs - 1.0) < 0.00001
+    r = r + 1
+  }
+}
+
+test "dsv41 engram hash is deterministic and bounded by table mask" {
+  let mask = 4095
+  let h0 = engram_head_hash_cpu(101, 202, 303, 0, mask)
+  let h1 = engram_head_hash_cpu(101, 202, 303, 1, mask)
+  let h2 = engram_head_hash_cpu(101, 202, 303, 2, mask)
+  let h3 = engram_head_hash_cpu(101, 202, 303, 3, mask)
+  assert h0 >= 0 && h0 <= mask
+  assert h1 >= 0 && h1 <= mask
+  assert h2 >= 0 && h2 <= mask
+  assert h3 >= 0 && h3 <= mask
+  assert h0 == engram_head_hash_cpu(101, 202, 303, 0, mask)
+  # Bigram head 0 depends only on (t0, t1), independent of t2
+  assert h0 == engram_head_hash_cpu(101, 202, 9999, 0, mask)
+}
+
+test "dsv41 moe mxfp4 catalog emits deterministic non-empty Tile IR bytecode for all 16 kernels" {
+  let c1 = dsv41_moe_mxfp4_catalog()
+  let c2 = dsv41_moe_mxfp4_catalog()
+  assert len(c1) == 16
+  var i = 0
+  while i < len(c1) {
+    let b1 = bytecode.encode(c1[i].prog)
+    let b2 = bytecode.encode(c2[i].prog)
+    assert len(b1) > 64
+    assert b1 == b2
+    i = i + 1
+  }
+}
