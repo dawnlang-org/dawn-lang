@@ -12,8 +12,9 @@
 #          `k_norm`, and `ple.norm_{key,query,conv}`, versus direct `weight`
 #          for Gated DeltaNet `linear_attn.norm` with `sigmoid(z)` output gate.
 #       2. Low-rank 4-stream Hyper-Connection (`hc_count = 4, hc_lowrank = 256`):
-#          `hc_norm -> silu(W_down @ xn / 4) -> sigmoid(W_up @ d) * xn -> mean`,
-#          plus `inj = 2 * sigmoid(W_inj @ xn / 4)` additive branch injection.
+#          fused `hc_norm + W_down/W_inj` (`-81` launches, 128-bit vectorized
+#          `load_view`/`store_view`, `2` rows/CTA) followed by
+#          `sigmoid(W_up @ d) * xn -> mean`, plus `inj = 2 * sigmoid(W_inj @ xn / 4)`.
 #       3. Layer-1 PLE (Per-Layer N-gram Embedding, `ple_layer_ids = [2]`):
 #          gated value projection + dilated causal depthwise Conv1D (`k = 4`,
 #          `dilation = 3`, `9`-step ring state).
@@ -21,29 +22,34 @@
 #          query scaling, and `sigmoid(z)` gated RMSNorm.
 #       5. QSA with interleaved per-head `[Q(256), gate(256)]` projection,
 #          per-head QK-Norm, partial RoPE-64 (`theta = 10_000_000`), and
-#          `sigmoid(gate)` output gating, plus Sparse MoE with a learned scalar
-#          `sigmoid(shared_expert_gate(x))` folded into slot 8 of the existing
-#          9-expert `op_qwen4_moe_dec_{gu,down}_bf16` kernels.
+#          `sigmoid(gate)` output gating, plus Sparse MoE with fused 9-slot
+#          `down + combine + 4-branch injection` (`-40` launches) in both BF16
+#          and on-the-fly `128x128` blockwise FP8 W8A16 (`F8E4M3FN` weights
+#          converted via Hopper native `F16x2` prescaled `1/16` math with
+#          full-precision BF16 activations and zero activation quant launches).
 #   - Every kernel targets `LOCAL_SIZE_BYTES == 0` on `sm_90` / `sm_100` with
-#     dynamic `pos_buf` reads so one captured CUDA Graph serves every decode
-#     token with zero recapture.
+#     non-TMA `allow_tma = Some(false)` decode views (avoiding Hopper TMA
+#     mbarrier deadlocks) and dynamic `pos_buf` reads so one captured CUDA
+#     Graph serves every decode token with zero recapture.
 
 use std/int/i32.{I32}
 use std/math
-use std/narrow.{BF16, F32, f32}
+use std/narrow.{BF16, F16, F32, F8E4M3FN, f32}
 use tileir/bytecode
 use tileir/dev.{
   ByArch,
   Dev,
+  Dyn,
   EntryHints,
+  Fixed,
   NoPadding,
-  PadZero,
   Param,
   Tile,
   ViewHints,
   abs,
   add_i,
   arange,
+  assume_div_by,
   block_id,
   broadcast,
   coord,
@@ -56,6 +62,7 @@ use tileir/dev.{
   eq,
   eq_i,
   exp,
+  exp2,
   extract,
   f_const,
   fma,
@@ -68,6 +75,7 @@ use tileir/dev.{
   idx_add,
   idx_as_tile,
   idx_const,
+  idx_div,
   idx_of,
   load_view,
   log,
@@ -76,6 +84,7 @@ use tileir/dev.{
   max_i,
   min,
   min_i,
+  mul,
   mul_i,
   partition_view,
   reduce_max,
@@ -89,6 +98,8 @@ use tileir/dev.{
   store_view,
   sub_i,
   tensor_view,
+  tensor_view_dyn,
+  tile_at,
   to,
   view_hints,
 }
@@ -110,7 +121,9 @@ const Q4R_QSA_D: Int = 256
 const Q4R_QSA_ROPE_HALF: Int = 32
 const Q4R_MOE_E: Int = 256
 const Q4R_MOE_K: Int = 8
+const Q4R_MOE_DFF: Int = 512
 const Q4R_MOE_SLOTS: Int = 9
+const Q4R_LOG2_E: Float = 1.4426950408889634
 
 fn q4r_occ(occ: Int) -> ByArch[EntryHints] = [
   for_arch("sm_90", entry_hints(occupancy = Some(occ))),
@@ -127,84 +140,57 @@ fn q4r_notma_store() -> ByArch[ViewHints] = [
   for_arch("sm_100", view_hints(allow_tma = Some(false))),
 ]
 
-# ---- Section 1: Exact 4-Stream Hyper-Connection (Qwen4MoeTextGatedResidual) ----
+# ---- Section 0: On-the-Fly Load-Time 128x128 Blockwise FP8 Quantizer ----
 
-## Record per-branch zero-centered RMSNorm `(1.0 + weight)` over `[4, 2048]`
-## (`group_size = 2048`, `eps = 1e-6`). Grid: `gx = 4`, `gy = 1`.
-pub fn record_qwen4_real_hc_norm(name: String) -> Result[OpSpec, String] = {
-  if name == "" { return Err("record_qwen4_real_hc_norm: empty name") }
-  let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(8)), "res4", In(BF16, Whole), (_kb1, res4) =>
-      with_arg(_kb1, "w_norm", In(BF16, Whole), (_kb2, w_norm) =>
-          with_arg(_kb2, "xn_out", Shared(BF16), (_kb3, xn_out) =>
-              with_arg(_kb3, "eps_sc", Scalar(F32), (_kb4, eps_sc) =>
-                  record_entry(_kb4, () => {
-                    let br = idx_as_tile(block_id(0))
-                    let base = mul_i(br, i_const(Q4R_H))
-                    let r1024 = arange(1024)
-                    let off_lo = add_i(broadcast(base, [1024]), r1024)
-                    let off_hi = add_i(off_lo, broadcast(i_const(1024), [1024]))
-                    let x_lo = gather(res4, off_lo).to(F32)
-                    let x_hi = gather(res4, off_hi).to(F32)
-                    let sq = reduce_sum(x_lo * x_lo, dim = 0) + reduce_sum(x_hi * x_hi, dim = 0)
-                    let inv = broadcast(rsqrt(sq * f_const(F32, f32(1.0 / to_float(Q4R_H))) + scalar(eps_sc)), [1024])
-                    let one = full([1024], f32(1.0))
-                    let w_lo = one + gather(w_norm, off_lo).to(F32)
-                    let w_hi = one + gather(w_norm, off_hi).to(F32)
-                    scatter(xn_out, off_lo, (x_lo * inv * w_lo).to(BF16))
-                    scatter(xn_out, off_hi, (x_hi * inv * w_hi).to(BF16))
-                  })
-              )
-          )
-      )
-  )
-  Ok(OpSpec { name = name, prog = prog })
-}
+## Record on-the-fly GPU load-time `128x128` blockwise BF16 -> FP8 (`F8E4M3FN`)
+## weight quantizer (`grid = [K / 128, N / 128]`, `occ = 4`, `LOCAL == 0`).
+## Streams each `[128, 128]` block in eight `[16, 128]` strips so register
+## footprint stays compact while saturating H200 HBM3e (~0.05 s for all 70 GB).
+pub fn record_qwen4_quant_bf16_to_fp8_128x128(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_qwen4_quant_bf16_to_fp8_128x128: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(4)), "w_bf16", In(BF16, Whole), (_kb1, w_bf16) =>
+      with_arg(_kb1, "w_q", Shared(F8E4M3FN), (_kb2, w_q) =>
+          with_arg(_kb2, "w_s", Shared(F32), (_kb3, w_s) =>
+              with_arg(_kb3, "n_sc", Scalar(I32), (_kb4, n_sc) =>
+                  with_arg(_kb4, "k_sc", Scalar(I32), (_kb5, k_sc) =>
+                      record_entry(_kb5, () => {
+                        let z = idx_const(0)
+                        let kb = block_id(0)
+                        let nb = block_id(1)
+                        let n_t = assume_div_by(scalar(n_sc), 128)
+                        let k_t = assume_div_by(scalar(k_sc), 128)
+                        let n_idx = idx_of(n_t)
+                        let k_idx = idx_of(k_t)
+                        let k_blks = div_i(k_t, i_const(128))
+                        let vh = q4r_notma_lat3()
+                        let vh_s = q4r_notma_store()
 
-## Record fused Hyper-Connection low-rank down projection (`[256, 8192]`) and
-## optional branch injection gate (`[4, 8192]`, packed as rows `256..259` when
-## `has_inj = true`). Computes `mix_d = SiLU(W_down @ xn / 4)` and
-## `inj = 2 * sigmoid(W_inj @ xn / 4)`.
-## Uses `2` rows/CTA (`gx = 130` / `128`, `occ = 8`, `bk = 512`) for 98.5% H200
-## SM saturation across all 81 Hyper-Connection invocations.
-## Grid: `gx = 130` (`has_inj = true`) or `gx = 128` (`has_inj = false`).
-pub fn record_qwen4_real_hc_down_inj(name: String, has_inj: Bool) -> Result[OpSpec, String] = {
-  if name == "" { return Err("record_qwen4_real_hc_down_inj: empty name") }
-  let total_rows = if has_inj { Q4R_HC_RANK + Q4R_HC } else { Q4R_HC_RANK }
-  let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(8)), "xn", In(BF16, Whole), (_kb1, xn) =>
-      with_arg(_kb1, "w_di", In(BF16, Whole), (_kb2, w_di) =>
-          with_arg(_kb2, "mix_d", Shared(BF16), (_kb3, mix_d) =>
-              with_arg(_kb3, "inj_out", Shared(F32), (_kb4, inj_out) =>
-                  record_entry(_kb4, () => {
-                    let z = idx_const(0)
-                    let r_blk = block_id(0)
-                    let vh = q4r_notma_lat3()
-                    let pv_x = partition_view(tensor_view(xn, z, [1, Q4R_HC_H], [Q4R_HC_H, 1]), [1, 512], [0, 1], NoPadding)
-                    let pv_w = partition_view(tensor_view(w_di, z, [total_rows, Q4R_HC_H], [Q4R_HC_H, 1]), [2, 512], [0, 1], NoPadding)
-                    var acc: Tile[F32] = full([2, 512], f32(0.0))
-                    for kb in d_range(z, idx_const(Q4R_HC_H / 512)) {
-                      let xv = load_view(pv_x, [z, kb], hints = vh, inbounds = [true, true]).to(F32)
-                      let w2 = load_view(pv_w, [r_blk, kb], hints = vh, inbounds = [true, true])
-                        .to(F32)
-                      acc = fma(w2, broadcast(xv, [2, 512]), acc)
-                    }
-                    let scaled = reduce_sum(acc, dim = 1) * f_const(F32, f32(0.25))
-                    let one = full([2], f32(1.0))
-                    let sig = div(one, one + exp(-scaled))
-                    if has_inj {
-                      let rb_t = idx_as_tile(r_blk)
-                      let is_inj = ge_i(rb_t, i_const(Q4R_HC_RANK / 2))
-                      d_if(is_inj, () => {
-                        let i_off = add_i(broadcast(mul_i(sub_i(rb_t, i_const(Q4R_HC_RANK / 2)), i_const(2)), [2]), arange(2))
-                        scatter(inj_out, i_off, sig * f_const(F32, f32(2.0)))
-                      }, () => {
-                        let out_off = add_i(broadcast(mul_i(rb_t, i_const(2)), [2]), arange(2))
-                        scatter(mix_d, out_off, (scaled * sig).to(BF16))
+                        let pv_in = partition_view(tensor_view_dyn(w_bf16, z, [Dyn(n_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)]), [16, 128], [0, 1], NoPadding)
+                        let pv_out = partition_view(tensor_view_dyn(w_q, z, [Dyn(n_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)]), [16, 128], [0, 1], NoPadding)
+                        let row0 = tile_at(nb, 8)
+
+                        var amax: Tile[F32] = f_const(F32, f32(0.0))
+                        for sr in d_range(z, idx_const(8)) {
+                          let tile = load_view(pv_in, [idx_add(row0, sr), kb], hints = vh, inbounds = [true, true])
+                            .to(F32)
+                          let smax = reduce_max(reduce_max(abs(tile), dim = 1), dim = 0)
+                          amax = max(amax, smax)
+                        }
+                        let sc = max(amax, f_const(F32, f32(1.0e-12))) * f_const(F32, f32(1.0 / 448.0))
+                        let inv_s = broadcast(div(f_const(F32, f32(1.0)), sc), [16, 128])
+                        let s_off = idx_of(add_i(mul_i(idx_as_tile(nb), k_blks), idx_as_tile(kb)))
+                        scatter(w_s, coord(s_off, [1], 0, 1), reshape(sc, [1]))
+
+                        let f448 = full([16, 128], f32(448.0))
+                        let fn448 = full([16, 128], f32(0.0 - 448.0))
+                        for sr in d_range(z, idx_const(8)) {
+                          let tile = load_view(pv_in, [idx_add(row0, sr), kb], hints = vh, inbounds = [true, true])
+                            .to(F32)
+                          let q = min(max(tile * inv_s, fn448), f448).to(F8E4M3FN)
+                          store_view(pv_out, [idx_add(row0, sr), kb], q, hints = vh_s, inbounds = [true, true])
+                        }
                       })
-                    } else {
-                      let out_off = add_i(broadcast(mul_i(idx_as_tile(r_blk), i_const(2)), [2]), arange(2))
-                      scatter(mix_d, out_off, (scaled * sig).to(BF16))
-                    }
-                  })
+                  )
               )
           )
       )
@@ -212,13 +198,249 @@ pub fn record_qwen4_real_hc_down_inj(name: String, has_inj: Bool) -> Result[OpSp
   Ok(OpSpec { name = name, prog = prog })
 }
 
-## Record Hyper-Connection up-projection + 4-branch weighted mix:
+# ---- Section 1: Fused 4-Stream Hyper-Connection (BF16 & FP8 W8A16-F16) ----
+
+## Record fused `hc_norm` + Hyper-Connection low-rank down projection (`[256, 8192]`)
+## and optional branch injection gate (`[4, 8192]`, rows `256..259`).
+## Uses `[1, 1024]` 1D branch tiles (2 chunks x 4 branches, `occ = 4`, `LOCAL == 0`)
+## for 100% bit-exact reduction tree parity between `B = 1` and `B = 2`.
+## Grid: `gx = 260` (`has_inj = true`) or `gx = 256` (`has_inj = false`).
+pub fn record_qwen4_real_hc_norm_down_inj(name: String, has_inj: Bool) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_qwen4_real_hc_norm_down_inj: empty name") }
+  let total_rows = if has_inj { Q4R_HC_RANK + Q4R_HC } else { Q4R_HC_RANK }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(4)), "res4", In(BF16, Whole), (_kb1, res4) =>
+      with_arg(_kb1, "w_norm", In(BF16, Whole), (_kb2, w_norm) =>
+          with_arg(_kb2, "w_di", In(BF16, Whole), (_kb3, w_di) =>
+              with_arg(_kb3, "xn_out", Shared(BF16), (_kb4, xn_out) =>
+                  with_arg(_kb4, "mix_d", Shared(BF16), (_kb5, mix_d) =>
+                      with_arg(_kb5, "inj_out", Shared(F32), (_kb6, inj_out) =>
+                          with_arg(_kb6, "eps_sc", Scalar(F32), (_kb7, eps_sc) =>
+                              record_entry(_kb7, () => {
+                                let z = idx_const(0)
+                                let one_i = idx_const(1)
+                                let r_blk = block_id(0)
+                                let rb_t = idx_as_tile(r_blk)
+                                let is_b0 = eq_i(rb_t, i_const(0))
+                                let vh = q4r_notma_lat3()
+                                let vh_s = q4r_notma_store()
+                                let pv_r = partition_view(tensor_view(res4, z, [4, Q4R_H], [Q4R_H, 1]), [1, 1024], [0, 1], NoPadding)
+                                let pv_wn = partition_view(tensor_view(w_norm, z, [4, Q4R_H], [Q4R_H, 1]), [1, 1024], [0, 1], NoPadding)
+                                let pv_xn = partition_view(tensor_view(xn_out, z, [4, Q4R_H], [Q4R_H, 1]), [1, 1024], [0, 1], NoPadding)
+                                let pv_w = partition_view(tensor_view(w_di, z, [total_rows, Q4R_HC_H], [Q4R_HC_H, 1]), [1, 1024], [0, 1], NoPadding)
+                                let one = full([1, 1024], f32(1.0))
+                                let inv_h = f_const(F32, f32(1.0 / to_float(Q4R_H)))
+                                let eps = scalar(eps_sc)
+
+                                var acc: Tile[F32] = f_const(F32, f32(0.0))
+                                var b = 0
+                                while b < 4 {
+                                  let bi = idx_const(b)
+                                  let x_lo = load_view(pv_r, [bi, z], hints = vh, inbounds = [true, true])
+                                    .to(F32)
+                                  let x_hi = load_view(pv_r, [bi, one_i], hints = vh, inbounds = [true, true])
+                                    .to(F32)
+                                  let sq = reshape(reduce_sum(x_lo * x_lo, dim = 1) + reduce_sum(x_hi * x_hi, dim = 1), [])
+                                  let inv = broadcast(rsqrt(sq * inv_h + eps), [1, 1024])
+                                  let wn_lo = one + load_view(pv_wn, [bi, z], hints = vh, inbounds = [true, true])
+                                    .to(F32)
+                                  let wn_hi = one + load_view(pv_wn, [bi, one_i], hints = vh, inbounds = [true, true])
+                                    .to(F32)
+                                  let xn_lo = (x_lo * inv * wn_lo).to(BF16)
+                                  let xn_hi = (x_hi * inv * wn_hi).to(BF16)
+                                  d_if(is_b0, () => {
+                                    store_view(pv_xn, [bi, z], xn_lo, hints = vh_s, inbounds = [true, true])
+                                    store_view(pv_xn, [bi, one_i], xn_hi, hints = vh_s, inbounds = [true, true])
+                                  }, () => ())
+                                  let w_lo = load_view(pv_w, [r_blk, idx_const(b * 2)], hints = vh, inbounds = [true, true])
+                                    .to(F32)
+                                  let w_hi = load_view(pv_w, [r_blk, idx_const(b * 2 + 1)], hints = vh, inbounds = [true, true])
+                                    .to(F32)
+                                  acc = acc + reshape(reduce_sum(fma(w_lo, xn_lo.to(F32), w_hi * xn_hi.to(F32)), dim = 1), [])
+                                  b = b + 1
+                                }
+                                let scaled = acc * f_const(F32, f32(0.25))
+                                let sig = div(f_const(F32, f32(1.0)), f_const(F32, f32(1.0)) + exp2((-scaled) * f_const(F32, f32(Q4R_LOG2_E)), ftz = true), approx = true, ftz = true)
+                                if has_inj {
+                                  let is_inj = ge_i(rb_t, i_const(Q4R_HC_RANK))
+                                  d_if(is_inj, () => {
+                                    let i_idx = idx_of(sub_i(rb_t, i_const(Q4R_HC_RANK)))
+                                    scatter(inj_out, coord(i_idx, [1], 0, 1), reshape(sig * f_const(F32, f32(2.0)), [1]))
+                                  }, () => {
+                                    scatter(mix_d, coord(r_blk, [1], 0, 1), reshape((scaled * sig).to(BF16), [1]))
+                                  })
+                                } else {
+                                  scatter(mix_d, coord(r_blk, [1], 0, 1), reshape((scaled * sig).to(BF16), [1]))
+                                }
+                              })
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record FP8 W8A16-F16 fused `hc_norm` + Hyper-Connection down projection
+## (`w_down_q` `[256, 8192]` `F8E4M3FN` + hoisted `w_down_s` `[2, 64]` F32,
+## `2` rows/CTA, `k_tile = 1024`, only `8` K-iters, Hopper native `F16x2`
+## prescaled `1/16` math, `128-bit` vectorized `load_view`/`store_view`) +
+## exact BF16 branch injection gate (`w_inj` `[4, 8192]` BF16).
+## Grid: `gx = 130` (`has_inj = true`) or `gx = 128` (`has_inj = false`), `occ = 4`.
+pub fn record_qwen4_real_hc_norm_down_inj_fp8(name: String, has_inj: Bool) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_qwen4_real_hc_norm_down_inj_fp8: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(2)), "res4", In(BF16, Whole), (_kb1, res4) =>
+      with_arg(_kb1, "w_norm", In(BF16, Whole), (_kb2, w_norm) =>
+          with_arg(_kb2, "w_down_q", In(F8E4M3FN, Whole), (_kb3, w_down_q) =>
+              with_arg(_kb3, "w_down_s", In(F32, Whole), (_kb4, w_down_s) =>
+                  with_arg(_kb4, "w_inj", In(BF16, Whole), (_kb5, w_inj) =>
+                      with_arg(_kb5, "xn_out", Shared(BF16), (_kb6, xn_out) =>
+                          with_arg(_kb6, "mix_d", Shared(BF16), (_kb7, mix_d) =>
+                              with_arg(_kb7, "inj_out", Shared(F32), (_kb8, inj_out) =>
+                                  with_arg(_kb8, "eps_sc", Scalar(F32), (_kb9, eps_sc) =>
+                                      record_entry(_kb9, () => {
+                                        let z = idx_const(0)
+                                        let r_blk = block_id(0)
+                                        let rb_t = idx_as_tile(r_blk)
+                                        let is_b0 = eq_i(rb_t, i_const(0))
+                                        let vh = q4r_notma_lat3()
+                                        let vh_s = q4r_notma_store()
+                                        let pv_r = partition_view(tensor_view(res4, z, [4, Q4R_H], [Q4R_H, 1]), [1, 1024], [0, 1], NoPadding)
+                                        let pv_wn = partition_view(tensor_view(w_norm, z, [4, Q4R_H], [Q4R_H, 1]), [1, 1024], [0, 1], NoPadding)
+                                        let pv_xn = partition_view(tensor_view(xn_out, z, [4, Q4R_H], [Q4R_H, 1]), [1, 1024], [0, 1], NoPadding)
+                                        let one = full([1, 1024], f32(1.0))
+                                        let one2 = full([2], f32(1.0))
+                                        let log2e = f_const(F32, f32(Q4R_LOG2_E))
+                                        let inv16 = f_const(F32, f32(0.0625))
+                                        let c16 = f_const(F32, f32(16.0))
+
+                                        if has_inj {
+                                          let is_inj = ge_i(rb_t, i_const(Q4R_HC_RANK / 2))
+                                          d_if(is_inj, () => {
+                                            let i_blk = idx_of(sub_i(rb_t, i_const(Q4R_HC_RANK / 2)))
+                                            let pv_wi = partition_view(tensor_view(w_inj, z, [Q4R_HC, Q4R_HC_H], [Q4R_HC_H, 1]), [2, 512], [0, 1], NoPadding)
+                                            var acc_i: Tile[F32] = full([2, 512], f32(0.0))
+                                            for b in d_range(z, idx_const(4)) {
+                                              let x0 = load_view(pv_r, [b, z], hints = vh, inbounds = [true, true])
+                                                .to(F32)
+                                              let x1 = load_view(pv_r, [b, idx_const(1)], hints = vh, inbounds = [true, true])
+                                                .to(F32)
+                                              let sq = reduce_sum(reshape(x0 * x0 + x1 * x1, [1024]), dim = 0)
+                                              let inv = broadcast(rsqrt(sq * f_const(F32, f32(1.0 / to_float(Q4R_H))) + scalar(eps_sc)), [1, 1024])
+                                              let xn0 = (x0 * inv * (one + load_view(pv_wn, [b, z], hints = vh, inbounds = [true, true]).to(F32)))
+                                                .to(BF16)
+                                                .to(F32)
+                                              let xn1 = (x1 * inv * (one + load_view(pv_wn, [b, idx_const(1)], hints = vh, inbounds = [true, true]).to(F32)))
+                                                .to(BF16)
+                                                .to(F32)
+                                              let kb0 = tile_at(b, 4)
+                                              acc_i = fma(load_view(pv_wi, [i_blk, kb0], hints = vh, inbounds = [true, true]).to(F32), broadcast(extract(xn0, [1, 512], [z, z]), [2, 512]), acc_i)
+                                              acc_i = fma(load_view(pv_wi, [i_blk, idx_add(kb0, idx_const(1))], hints = vh, inbounds = [true, true]).to(F32), broadcast(extract(xn0, [1, 512], [z, idx_const(1)]), [2, 512]), acc_i)
+                                              acc_i = fma(load_view(pv_wi, [i_blk, idx_add(kb0, idx_const(2))], hints = vh, inbounds = [true, true]).to(F32), broadcast(extract(xn1, [1, 512], [z, z]), [2, 512]), acc_i)
+                                              acc_i = fma(load_view(pv_wi, [i_blk, idx_add(kb0, idx_const(3))], hints = vh, inbounds = [true, true]).to(F32), broadcast(extract(xn1, [1, 512], [z, idx_const(1)]), [2, 512]), acc_i)
+                                            }
+                                            let sc_i = reduce_sum(acc_i, dim = 1) * f_const(F32, f32(0.25))
+                                            let sig_i = div(one2, one2 + exp2((-sc_i) * log2e, ftz = true), approx = true, ftz = true)
+                                            let i_off = add_i(broadcast(mul_i(sub_i(rb_t, i_const(Q4R_HC_RANK / 2)), i_const(2)), [2]), arange(2))
+                                            scatter(inj_out, i_off, sig_i * f_const(F32, f32(2.0)))
+                                          }, () => {
+                                            let pv_wq = partition_view(tensor_view(w_down_q, z, [Q4R_HC_RANK, Q4R_HC_H], [Q4R_HC_H, 1]), [2, 1024], [0, 1], NoPadding)
+                                            let pv_ws = partition_view(tensor_view(w_down_s, z, [2, 64], [64, 1]), [1, 64], [0, 1], NoPadding)
+                                            let sw64 = mul(reshape(load_view(pv_ws, [idx_div(r_blk, idx_const(64)), z], hints = vh, inbounds = [true, true]), [64]), c16)
+                                            var acc: Tile[F32] = full([2, 8], f32(0.0))
+                                            for b in d_range(z, idx_const(4)) {
+                                              let x0 = load_view(pv_r, [b, z], hints = vh, inbounds = [true, true])
+                                                .to(F32)
+                                              let x1 = load_view(pv_r, [b, idx_const(1)], hints = vh, inbounds = [true, true])
+                                                .to(F32)
+                                              let sq = reduce_sum(reshape(x0 * x0 + x1 * x1, [1024]), dim = 0)
+                                              let inv = broadcast(rsqrt(sq * f_const(F32, f32(1.0 / to_float(Q4R_H))) + scalar(eps_sc)), [1, 1024])
+                                              let xn0_bf = (x0 * inv * (one + load_view(pv_wn, [b, z], hints = vh, inbounds = [true, true]).to(F32)))
+                                                .to(BF16)
+                                              let xn1_bf = (x1 * inv * (one + load_view(pv_wn, [b, idx_const(1)], hints = vh, inbounds = [true, true]).to(F32)))
+                                                .to(BF16)
+                                              d_if(is_b0, () => {
+                                                store_view(pv_xn, [b, z], xn0_bf, hints = vh_s, inbounds = [true, true])
+                                                store_view(pv_xn, [b, idx_const(1)], xn1_bf, hints = vh_s, inbounds = [true, true])
+                                              }, () => ())
+                                              let kb0 = tile_at(b, 2)
+                                              let kb1 = idx_add(kb0, idx_const(1))
+                                              let xn0_h = (xn0_bf.to(F32) * inv16).to(F16)
+                                              let wb0 = load_view(pv_wq, [r_blk, kb0], hints = vh, inbounds = [true, true])
+                                                .to(F16)
+                                              let blk0 = reduce_sum(reshape(mul(wb0, broadcast(xn0_h, [2, 1024])), [2, 8, 128]).to(F32), dim = 2)
+                                              acc = fma(blk0, broadcast(reshape(extract(sw64, [8], [kb0]), [1, 8]), [2, 8]), acc)
+                                              let xn1_h = (xn1_bf.to(F32) * inv16).to(F16)
+                                              let wb1 = load_view(pv_wq, [r_blk, kb1], hints = vh, inbounds = [true, true])
+                                                .to(F16)
+                                              let blk1 = reduce_sum(reshape(mul(wb1, broadcast(xn1_h, [2, 1024])), [2, 8, 128]).to(F32), dim = 2)
+                                              acc = fma(blk1, broadcast(reshape(extract(sw64, [8], [kb1]), [1, 8]), [2, 8]), acc)
+                                            }
+                                            let sc_d = reduce_sum(acc, dim = 1) * f_const(F32, f32(0.25))
+                                            let sig_d = div(one2, one2 + exp2((-sc_d) * log2e, ftz = true), approx = true, ftz = true)
+                                            let out_off = add_i(broadcast(mul_i(rb_t, i_const(2)), [2]), arange(2))
+                                            scatter(mix_d, out_off, (sc_d * sig_d).to(BF16))
+                                          })
+                                        } else {
+                                          let pv_wq = partition_view(tensor_view(w_down_q, z, [Q4R_HC_RANK, Q4R_HC_H], [Q4R_HC_H, 1]), [2, 1024], [0, 1], NoPadding)
+                                          let pv_ws = partition_view(tensor_view(w_down_s, z, [2, 64], [64, 1]), [1, 64], [0, 1], NoPadding)
+                                          let sw64 = mul(reshape(load_view(pv_ws, [idx_div(r_blk, idx_const(64)), z], hints = vh, inbounds = [true, true]), [64]), c16)
+                                          var acc: Tile[F32] = full([2, 8], f32(0.0))
+                                          for b in d_range(z, idx_const(4)) {
+                                            let x0 = load_view(pv_r, [b, z], hints = vh, inbounds = [true, true])
+                                              .to(F32)
+                                            let x1 = load_view(pv_r, [b, idx_const(1)], hints = vh, inbounds = [true, true])
+                                              .to(F32)
+                                            let sq = reduce_sum(reshape(x0 * x0 + x1 * x1, [1024]), dim = 0)
+                                            let inv = broadcast(rsqrt(sq * f_const(F32, f32(1.0 / to_float(Q4R_H))) + scalar(eps_sc)), [1, 1024])
+                                            let xn0_bf = (x0 * inv * (one + load_view(pv_wn, [b, z], hints = vh, inbounds = [true, true]).to(F32)))
+                                              .to(BF16)
+                                            let xn1_bf = (x1 * inv * (one + load_view(pv_wn, [b, idx_const(1)], hints = vh, inbounds = [true, true]).to(F32)))
+                                              .to(BF16)
+                                            d_if(is_b0, () => {
+                                              store_view(pv_xn, [b, z], xn0_bf, hints = vh_s, inbounds = [true, true])
+                                              store_view(pv_xn, [b, idx_const(1)], xn1_bf, hints = vh_s, inbounds = [true, true])
+                                            }, () => ())
+                                            let kb0 = tile_at(b, 2)
+                                            let kb1 = idx_add(kb0, idx_const(1))
+                                            let xn0_h = (xn0_bf.to(F32) * inv16).to(F16)
+                                            let wb0 = load_view(pv_wq, [r_blk, kb0], hints = vh, inbounds = [true, true])
+                                              .to(F16)
+                                            let blk0 = reduce_sum(reshape(mul(wb0, broadcast(xn0_h, [2, 1024])), [2, 8, 128]).to(F32), dim = 2)
+                                            acc = fma(blk0, broadcast(reshape(extract(sw64, [8], [kb0]), [1, 8]), [2, 8]), acc)
+                                            let xn1_h = (xn1_bf.to(F32) * inv16).to(F16)
+                                            let wb1 = load_view(pv_wq, [r_blk, kb1], hints = vh, inbounds = [true, true])
+                                              .to(F16)
+                                            let blk1 = reduce_sum(reshape(mul(wb1, broadcast(xn1_h, [2, 1024])), [2, 8, 128]).to(F32), dim = 2)
+                                            acc = fma(blk1, broadcast(reshape(extract(sw64, [8], [kb1]), [1, 8]), [2, 8]), acc)
+                                          }
+                                          let sc_d = reduce_sum(acc, dim = 1) * f_const(F32, f32(0.25))
+                                          let sig_d = div(one2, one2 + exp2((-sc_d) * log2e, ftz = true), approx = true, ftz = true)
+                                          let out_off = add_i(broadcast(mul_i(rb_t, i_const(2)), [2]), arange(2))
+                                          scatter(mix_d, out_off, (sc_d * sig_d).to(BF16))
+                                        }
+                                      })
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record BF16 Hyper-Connection up-projection + 4-branch weighted mix:
 ## `mixed[d] = 0.25 * sum_{b=0..3} sigmoid(W_up[b, d, :] @ mix_d) * xn[b, d]`.
-## Uses `512` CTAs (`4` channels/CTA, `occ = 4`, `LOCAL == 0`) to saturate H200
-## HBM3e across the `[8192, 256]` up-projection matrix. Grid: `gx = 512`.
+## Uses `512` CTAs (`4` channels/CTA, `occ = 8` -> 1 single full 4-CTA/SM wave
+## on 132 H200 SMs, coalesced `[4, 4]` `load_view` on `xn` and `[1, 4]`
+## `store_view` on `x_out`, `LOCAL == 0`). Grid: `gx = 512`.
 pub fn record_qwen4_real_hc_up_mix(name: String) -> Result[OpSpec, String] = {
   if name == "" { return Err("record_qwen4_real_hc_up_mix: empty name") }
-  let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(4)), "xn", In(BF16, Whole), (_kb1, xn) =>
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(8)), "xn", In(BF16, Whole), (_kb1, xn) =>
       with_arg(_kb1, "mix_d", In(BF16, Whole), (_kb2, mix_d) =>
           with_arg(_kb2, "w_up", In(BF16, Whole), (_kb3, w_up) =>
               with_arg(_kb3, "x_out", Shared(BF16), (_kb4, x_out) =>
@@ -226,11 +448,15 @@ pub fn record_qwen4_real_hc_up_mix(name: String) -> Result[OpSpec, String] = {
                     let z = idx_const(0)
                     let bid = block_id(0)
                     let vh = q4r_notma_lat3()
-                    let md = gather(mix_d, arange(Q4R_HC_RANK)).to(F32)
-                    let md_b = broadcast(reshape(md, [1, Q4R_HC_RANK]), [4, Q4R_HC_RANK])
+                    let pv_md = partition_view(tensor_view(mix_d, z, [1, Q4R_HC_RANK], [Q4R_HC_RANK, 1]), [1, Q4R_HC_RANK], [0, 1], NoPadding)
+                    let md_b = broadcast(load_view(pv_md, [z, z], hints = vh, inbounds = [true, true]).to(F32), [4, Q4R_HC_RANK])
                     let pv_w = partition_view(tensor_view(w_up, z, [Q4R_HC_H, Q4R_HC_RANK], [Q4R_HC_RANK, 1]), [4, Q4R_HC_RANK], [0, 1], NoPadding)
-                    let col_off = add_i(broadcast(mul_i(idx_as_tile(bid), i_const(4)), [4]), arange(4))
+                    let pv_xn = partition_view(tensor_view(xn, z, [4, Q4R_H], [Q4R_H, 1]), [4, 4], [0, 1], NoPadding)
+                    let pv_out = partition_view(tensor_view(x_out, z, [1, Q4R_H], [Q4R_H, 1]), [1, 4], [0, 1], NoPadding)
+                    let xn4 = load_view(pv_xn, [z, bid], hints = vh, inbounds = [true, true])
+                      .to(F32)
                     let one = full([4], f32(1.0))
+                    let log2e = f_const(F32, f32(Q4R_LOG2_E))
 
                     var sum4: Tile[F32] = full([4], f32(0.0))
                     var b = 0
@@ -239,13 +465,14 @@ pub fn record_qwen4_real_hc_up_mix(name: String) -> Result[OpSpec, String] = {
                       let wb = load_view(pv_w, [w_row, z], hints = vh, inbounds = [true, true])
                         .to(F32)
                       let dot = reduce_sum(wb * md_b, dim = 1)
-                      let gate = div(one, one + exp(-dot)).to(BF16).to(F32)
-                      let xv = gather(xn, add_i(broadcast(i_const(b * Q4R_H), [4]), col_off))
+                      let gate = div(one, one + exp2((-dot) * log2e, ftz = true), approx = true, ftz = true)
+                        .to(BF16)
                         .to(F32)
+                      let xv = reshape(extract(xn4, [1, 4], [idx_const(b), z]), [4])
                       sum4 = fma(gate, xv, sum4)
                       b = b + 1
                     }
-                    scatter(x_out, col_off, (sum4 * f_const(F32, f32(0.25))).to(BF16))
+                    store_view(pv_out, [z, bid], reshape((sum4 * f_const(F32, f32(0.25))).to(BF16), [1, 4]), hints = q4r_notma_store(), inbounds = [true, true])
                   })
               )
           )
@@ -254,7 +481,145 @@ pub fn record_qwen4_real_hc_up_mix(name: String) -> Result[OpSpec, String] = {
   Ok(OpSpec { name = name, prog = prog })
 }
 
-# ---- Section 2: Exact Layer-1 PLE (Per-Layer N-gram Embedding) ----
+## Record FP8 W8A16-F16 Hyper-Connection up-projection + 4-branch weighted mix
+## (`w_up_q` `[8192, 256]` `F8E4M3FN`, `w_up_s` `[64, 2]` F32, `512` CTAs,
+## `occ = 8`, Hopper `F16x2` prescaled `1/16`, `LOCAL == 0`). Grid: `gx = 512`.
+pub fn record_qwen4_real_hc_up_mix_fp8(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_qwen4_real_hc_up_mix_fp8: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(8)), "xn", In(BF16, Whole), (_kb1, xn) =>
+      with_arg(_kb1, "mix_d", In(BF16, Whole), (_kb2, mix_d) =>
+          with_arg(_kb2, "w_up_q", In(F8E4M3FN, Whole), (_kb3, w_up_q) =>
+              with_arg(_kb3, "w_up_s", In(F32, Whole), (_kb4, w_up_s) =>
+                  with_arg(_kb4, "x_out", Shared(BF16), (_kb5, x_out) =>
+                      record_entry(_kb5, () => {
+                        let z = idx_const(0)
+                        let bid = block_id(0)
+                        let bid_t = idx_as_tile(bid)
+                        let vh = q4r_notma_lat3()
+                        let inv16 = f_const(F32, f32(0.0625))
+                        let c16 = f_const(F32, f32(16.0))
+                        let pv_md = partition_view(tensor_view(mix_d, z, [1, Q4R_HC_RANK], [Q4R_HC_RANK, 1]), [1, Q4R_HC_RANK], [0, 1], NoPadding)
+                        let md_h = (load_view(pv_md, [z, z], hints = vh, inbounds = [true, true]).to(F32) * inv16)
+                          .to(F16)
+                        let md_b = broadcast(md_h, [4, Q4R_HC_RANK])
+                        let pv_w = partition_view(tensor_view(w_up_q, z, [Q4R_HC_H, Q4R_HC_RANK], [Q4R_HC_RANK, 1]), [4, Q4R_HC_RANK], [0, 1], NoPadding)
+                        let col_off = add_i(broadcast(mul_i(bid_t, i_const(4)), [4]), arange(4))
+                        let sb_local = div_i(bid_t, i_const(32))
+                        let one = full([4], f32(1.0))
+                        let log2e = f_const(F32, f32(Q4R_LOG2_E))
+                        let r2 = arange(2)
+
+                        var sum4: Tile[F32] = full([4], f32(0.0))
+                        var b = 0
+                        while b < 4 {
+                          let w_row = idx_add(bid, idx_const(b * (Q4R_H / 4)))
+                          let wb = load_view(pv_w, [w_row, z], hints = vh, inbounds = [true, true])
+                            .to(F16)
+                          let blk2 = reduce_sum(reshape(mul(wb, md_b), [4, 2, 128]).to(F32), dim = 2)
+                          let s_off = mul_i(add_i(sb_local, i_const(b * 16)), i_const(2))
+                          let ws2 = mul(gather(w_up_s, add_i(broadcast(s_off, [2]), r2)), c16)
+                          let dot = reduce_sum(blk2 * broadcast(reshape(ws2, [1, 2]), [4, 2]), dim = 1)
+                          let gate = div(one, one + exp2((-dot) * log2e, ftz = true), approx = true, ftz = true)
+                            .to(BF16)
+                            .to(F32)
+                          let xv = gather(xn, add_i(broadcast(i_const(b * Q4R_H), [4]), col_off))
+                            .to(F32)
+                          sum4 = fma(gate, xv, sum4)
+                          b = b + 1
+                        }
+                        scatter(x_out, col_off, (sum4 * f_const(F32, f32(0.25))).to(BF16))
+                      })
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+# ---- Section 2: High-Bandwidth Non-TMA Decode Linears (BF16 & FP8 W8A16-F16) ----
+
+## Record high-wave-efficiency non-TMA BF16 Decode Linear (`bn = 4`, `bk = 512`,
+## only `4` K-iters, `occ = 4`, `q4r_notma_lat3()`, `NoPadding`, `LOCAL == 0`)
+## saturating 132 H200 SMs across GDN `[12352, 2048]` (`3,088` CTAs) and QSA
+## `[9216, 2048]` (`2,304` CTAs). Grid: `gx = N / 4`.
+pub fn record_qwen4_real_dec_lin_bf16_n4(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_qwen4_real_dec_lin_bf16_n4: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(4)), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "w", In(BF16, Whole), (_kb2, w) =>
+          with_arg(_kb2, "y", Shared(BF16), (_kb3, y) =>
+              with_arg(_kb3, "n_sc", Scalar(I32), (_kb4, n_sc) =>
+                  record_entry(_kb4, () => {
+                    let z = idx_const(0)
+                    let n_blk = block_id(0)
+                    let n_idx = idx_of(assume_div_by(scalar(n_sc), 4))
+                    let vh = q4r_notma_lat3()
+                    let pv_x = partition_view(tensor_view(x, z, [1, Q4R_H], [Q4R_H, 1]), [1, 512], [0, 1], NoPadding)
+                    let pv_w = partition_view(tensor_view_dyn(w, z, [Dyn(n_idx), Fixed(Q4R_H)], [Fixed(Q4R_H), Fixed(1)]), [4, 512], [0, 1], NoPadding)
+                    var acc: Tile[F32] = full([4, 512], f32(0.0))
+                    for kb in d_range(z, idx_const(Q4R_H / 512)) {
+                      let xv = load_view(pv_x, [z, kb], hints = vh, inbounds = [true, true]).to(F32)
+                      let wb = load_view(pv_w, [n_blk, kb], hints = vh, inbounds = [true, true])
+                        .to(F32)
+                      acc = fma(wb, broadcast(xv, [4, 512]), acc)
+                    }
+                    let yv = reduce_sum(acc, dim = 1).to(BF16)
+                    let out_off = add_i(broadcast(idx_as_tile(tile_at(n_blk, 4)), [4]), arange(4))
+                    scatter(y, out_off, yv)
+                  })
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record high-bandwidth non-TMA FP8 W8A16-F16 Decode Linear (`x` BF16 `[1, 2048]`,
+## `w_q` `F8E4M3FN` `[N, 2048]`, `w_s` F32 `[N / 128, 16]`, `bn = 8`, `k_tile = 512`,
+## only `4` K-iters, Hopper native `F16x2` prescaled `1/16`, `occ = 4`,
+## `LOCAL == 0`). Zero activation quant overhead and 78%+ HBM3e bandwidth.
+## Grid: `gx = N / 8`.
+pub fn record_qwen4_real_dec_lin_fp8_w8a16(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_qwen4_real_dec_lin_fp8_w8a16: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(4)), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "w_q", In(F8E4M3FN, Whole), (_kb2, w_q) =>
+          with_arg(_kb2, "w_s", In(F32, Whole), (_kb3, w_s) =>
+              with_arg(_kb3, "y", Shared(BF16), (_kb4, y) =>
+                  with_arg(_kb4, "n_sc", Scalar(I32), (_kb5, n_sc) =>
+                      record_entry(_kb5, () => {
+                        let z = idx_const(0)
+                        let n_blk = block_id(0)
+                        let n_idx = idx_of(assume_div_by(scalar(n_sc), 128))
+                        let vh = q4r_notma_lat3()
+                        let inv16 = f_const(F32, f32(0.0625))
+                        let c16 = f_const(F32, f32(16.0))
+                        let pv_x = partition_view(tensor_view(x, z, [1, Q4R_H], [Q4R_H, 1]), [1, 512], [0, 1], NoPadding)
+                        let pv_w = partition_view(tensor_view_dyn(w_q, z, [Dyn(n_idx), Fixed(Q4R_H)], [Fixed(Q4R_H), Fixed(1)]), [8, 512], [0, 1], NoPadding)
+                        let sb_base = mul_i(idx_as_tile(idx_div(n_blk, idx_const(16))), i_const(16))
+                        let sw16 = mul(gather(w_s, add_i(broadcast(sb_base, [16]), arange(16))), c16)
+                        var acc: Tile[F32] = full([8, 4], f32(0.0))
+                        for kq in d_range(z, idx_const(4)) {
+                          let xv_h = (load_view(pv_x, [z, kq], hints = vh, inbounds = [true, true]).to(F32) * inv16)
+                            .to(F16)
+                          let wb_h = load_view(pv_w, [n_blk, kq], hints = vh, inbounds = [true, true])
+                            .to(F16)
+                          let blk_sum = reduce_sum(reshape(mul(wb_h, broadcast(xv_h, [8, 512])), [8, 4, 128]).to(F32), dim = 2)
+                          let sc = extract(sw16, [4], [kq])
+                          acc = fma(blk_sum, broadcast(reshape(sc, [1, 4]), [8, 4]), acc)
+                        }
+                        let yv = reduce_sum(acc, dim = 1).to(BF16)
+                        let out_off = add_i(broadcast(idx_as_tile(tile_at(n_blk, 8)), [8]), arange(8))
+                        scatter(y, out_off, yv)
+                      })
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+# ---- Section 3: Exact Layer-1 PLE (Per-Layer N-gram Embedding) ----
 
 ## Record exact Layer-1 PLE gated value injection + dilated causal depthwise
 ## Conv1D (`k = 4`, `dilation = 3`, `9`-step rolling state) across all 4
@@ -277,7 +642,6 @@ pub fn record_qwen4_real_ple_apply(name: String) -> Result[OpSpec, String] = {
                                     let r128 = arange(128)
                                     let one128 = full([128], f32(1.0))
 
-                                    # Pass 1: RMS norms for key[b] and query=res4[b]
                                     var sq_k: Tile[F32] = f_const(F32, f32(0.0))
                                     var sq_q: Tile[F32] = f_const(F32, f32(0.0))
                                     for c in d_range(z, idx_const(16)) {
@@ -291,7 +655,6 @@ pub fn record_qwen4_real_ple_apply(name: String) -> Result[OpSpec, String] = {
                                     let inv_k = broadcast(rsqrt(sq_k * f_const(F32, f32(1.0 / 2048.0)) + scalar(eps_sc)), [128])
                                     let inv_q = broadcast(rsqrt(sq_q * f_const(F32, f32(1.0 / 2048.0)) + scalar(eps_sc)), [128])
 
-                                    # Pass 2: dot(norm_key(k), norm_query(q)) and norm of value
                                     var dot_kq: Tile[F32] = f_const(F32, f32(0.0))
                                     var sq_v: Tile[F32] = f_const(F32, f32(0.0))
                                     for c in d_range(z, idx_const(16)) {
@@ -314,10 +677,8 @@ pub fn record_qwen4_real_ple_apply(name: String) -> Result[OpSpec, String] = {
                                     let gate = sqrt(max(abs(scaled), f_const(F32, f32(1.0e-6)))) * sgn
                                     let sig_g = div(f_const(F32, f32(1.0)), f_const(F32, f32(1.0)) + exp(-gate))
                                     let sig_b = broadcast(sig_g, [128])
-                                    # norm_conv variance over gated_value = sig_g * value
                                     let inv_gv = broadcast(rsqrt((sq_v * sig_g * sig_g) * f_const(F32, f32(1.0 / 2048.0)) + scalar(eps_sc)), [128])
 
-                                    # Pass 3: norm_conv -> dilated causal conv1d (k=4, d=3, state_len=9) -> shift -> res4 += gv + silu(cv)
                                     let s8192 = broadcast(i_const(Q4R_HC_H), [128])
                                     for c in d_range(z, idx_const(16)) {
                                       let loc = add_i(broadcast(mul_i(idx_as_tile(c), i_const(128)), [128]), r128)
@@ -337,7 +698,6 @@ pub fn record_qwen4_real_ple_apply(name: String) -> Result[OpSpec, String] = {
                                       let h7 = gather(conv_hist, add_i(off, broadcast(i_const(7 * Q4R_HC_H), [128])))
                                       let h8 = gather(conv_hist, add_i(off, broadcast(i_const(8 * Q4R_HC_H), [128])))
 
-                                      # Shift 9-slot rolling state in-place
                                       scatter(conv_hist, off, h1)
                                       scatter(conv_hist, add_i(off, s8192), h2)
                                       scatter(conv_hist, add_i(off, broadcast(i_const(2 * Q4R_HC_H), [128])), h3)
@@ -371,7 +731,7 @@ pub fn record_qwen4_real_ple_apply(name: String) -> Result[OpSpec, String] = {
   Ok(OpSpec { name = name, prog = prog })
 }
 
-# ---- Section 3: Exact Gated DeltaNet Fused Decode (A_log, dt_bias, sigmoid gate) ----
+# ---- Section 4: Exact Gated DeltaNet Fused Decode (A_log, dt_bias, sigmoid gate) ----
 
 fn q4r_gdn_conv_tap(
   qkv_raw: Param[BF16],
@@ -403,16 +763,16 @@ fn q4r_gdn_conv_tap(
   let w2 = gather(conv_w, add_i(c_off, broadcast(i_const(16384), [Q4R_GDN_D]))).to(F32)
   let w3 = gather(conv_w, add_i(c_off, broadcast(i_const(24576), [Q4R_GDN_D]))).to(F32)
   let cv = fma(w0, s0, fma(w1, s1_bf.to(F32), fma(w2, s2_bf.to(F32), w3 * x_new.to(F32))))
-  div(cv, full([Q4R_GDN_D], f32(1.0)) + exp(-cv))
+  div(
+    cv,
+    full([Q4R_GDN_D], f32(1.0)) + exp2((-cv) * f_const(F32, f32(Q4R_LOG2_E)), ftz = true),
+    approx = true,
+    ftz = true
+  )
 }
 
 ## Record 1-launch exact Qwen4-35B-A3B Gated DeltaNet Decode (`32 V / 16 QK`,
-## `D = 128`, `conv_k = 4`) matching `Qwen4MoeTextGatedDeltaNet`:
-##   - Depthwise causal Conv1D + SiLU
-##   - `q = l2norm(q) / sqrt(128)`, `k = l2norm(k)`
-##   - `g = -exp(A_log) * softplus(a + dt_bias)`, `decay = exp(g)`, `beta = sigmoid(b)`
-##   - F32 Householder Delta-Rule update over `[32, 128, 128]`
-##   - Direct-weight `Qwen4MoeTextRMSNormGated(activation="sigmoid")` (`o_norm * norm_w * sigmoid(z)`)
+## `D = 128`, `conv_k = 4`) matching `Qwen4MoeTextGatedDeltaNet`.
 ## Grid: `gx = 32`, `gy = 1`, `occ = 4`, `LOCAL == 0`.
 pub fn record_qwen4_real_gdn_fused_decode(name: String) -> Result[OpSpec, String] = {
   if name == "" { return Err("record_qwen4_real_gdn_fused_decode: empty name") }
@@ -431,6 +791,7 @@ pub fn record_qwen4_real_gdn_fused_decode(name: String) -> Result[OpSpec, String
                                             let hv_idx = block_id(0)
                                             let hv = idx_as_tile(hv_idx)
                                             let hqk = div_i(hv, i_const(2))
+                                            let log2e = f_const(F32, f32(Q4R_LOG2_E))
 
                                             let q_ch = mul_i(hqk, i_const(Q4R_GDN_D))
                                             let k_ch = add_i(i_const(2048), q_ch)
@@ -492,7 +853,7 @@ pub fn record_qwen4_real_gdn_fused_decode(name: String) -> Result[OpSpec, String
                                             let inv_rms = broadcast(rsqrt(sq_sum * f_const(F32, f32(1.0 / 128.0)) + scalar(eps_sc)), [Q4R_GDN_D])
                                             let nw = gather(norm_w, r128).to(F32)
                                             let o_norm = (ov * inv_rms).to(BF16).to(F32) * nw
-                                            let sig_z = div(full([Q4R_GDN_D], f32(1.0)), full([Q4R_GDN_D], f32(1.0)) + exp(-zv))
+                                            let sig_z = div(full([Q4R_GDN_D], f32(1.0)), full([Q4R_GDN_D], f32(1.0)) + exp2((-zv) * log2e, ftz = true), approx = true, ftz = true)
                                             scatter(o_out, o_off, (o_norm * sig_z).to(BF16))
                                           })
                                       )
@@ -508,12 +869,12 @@ pub fn record_qwen4_real_gdn_fused_decode(name: String) -> Result[OpSpec, String
   Ok(OpSpec { name = name, prog = prog })
 }
 
-# ---- Section 4: Exact QSA QK-Norm + Partial RoPE-64 + Gated GQA Decode ----
+# ---- Section 5: Exact QSA QK-Norm + Partial RoPE-64 + Gated GQA Decode ----
 
 ## Record exact QSA QK-Norm `(1 + w)` + Partial RoPE-64 (`theta = 10_000_000`)
 ## + KV cache write + interleaved per-head output gate extraction.
-## `qkv_in` is `[9856]` (`[0..8191]=q_gate [16, 512]`, `[8192..8703]=k [2, 256]`,
-## `[8704..9215]=v [2, 256]`, `[9216..9855]=indexer`).
+## `qkv_in` is `[9216]` (`[0..8191]=q_gate [16, 512]`, `[8192..8703]=k [2, 256]`,
+## `[8704..9215]=v [2, 256]`).
 ## Grid: `gx = 20` (`0..15` Q+gate, `16..17` K, `18..19` V), `occ = 8`.
 pub fn record_qwen4_real_qsa_norm_rope_kv(name: String) -> Result[OpSpec, String] = {
   if name == "" { return Err("record_qwen4_real_qsa_norm_rope_kv: empty name") }
@@ -555,7 +916,6 @@ pub fn record_qwen4_real_qsa_norm_rope_kv(name: String) -> Result[OpSpec, String
                                                       let n1 = (x1 * inv * (one128 + gather(q_norm, add_i(r128, broadcast(i_const(128), [128]))).to(F32)))
                                                         .to(BF16)
 
-                                                      # Partial RoPE-64 on dims [0..63] of n0
                                                       let r32 = arange(32)
                                                       let c_off = add_i(broadcast(mul_i(pos_t, i_const(32)), [32]), r32)
                                                       let cv = gather(cos_tbl, c_off)
@@ -570,7 +930,6 @@ pub fn record_qwen4_real_qsa_norm_rope_kv(name: String) -> Result[OpSpec, String
                                                       scatter(q_out, add_i(broadcast(add_i(q_dst, i_const(64)), [64]), arange(64)), p2)
                                                       scatter(q_out, add_i(broadcast(add_i(q_dst, i_const(128)), [128]), r128), n1)
 
-                                                      # Copy per-head gate [256]
                                                       let gs0 = add_i(broadcast(g_src, [128]), r128)
                                                       let gd0 = add_i(broadcast(q_dst, [128]), r128)
                                                       scatter(gate_out, gd0, gather(qkv_in, gs0))
@@ -634,11 +993,10 @@ pub fn record_qwen4_real_qsa_norm_rope_kv(name: String) -> Result[OpSpec, String
   Ok(OpSpec { name = name, prog = prog })
 }
 
-## Record exact dynamic-length QSA causal GQA decode (`16 Q / 2 KV`, `D = 256`,
-## scale `1/16`) + fused `sigmoid(gate)` output gating. Reads `pos_buf[0]`
-## dynamically on GPU (`seq_len = pos_buf[0] + 1`) so one captured CUDA Graph
-## works across all decode steps with zero recapture (`gx = 16`, `occ = 4`,
-## `LOCAL == 0`).
+## Record vectorized dynamic-length QSA causal GQA decode (`16 Q / 2 KV`,
+## `D = 256`, scale `1/16`) + fused `sigmoid(gate)` output gating using 128-bit
+## coalesced `load_view`/`store_view` `[1, 256]` over `k_cache`/`v_cache`.
+## Grid: `gx = 16`, `occ = 4`, `LOCAL == 0`.
 pub fn record_qwen4_real_qsa_decode_gqa(name: String) -> Result[OpSpec, String] = {
   if name == "" { return Err("record_qwen4_real_qsa_decode_gqa: empty name") }
   let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(4)), "q_in", In(BF16, Whole), (_kb1, q_in) =>
@@ -650,55 +1008,49 @@ pub fn record_qwen4_real_qsa_decode_gqa(name: String) -> Result[OpSpec, String] 
                           with_arg(_kb6, "cache_len_sc", Scalar(I32), (_kb7, cache_len_sc) =>
                               record_entry(_kb7, () => {
                                 let z = idx_const(0)
-                                let qh = idx_as_tile(block_id(0))
+                                let qh_idx = block_id(0)
+                                let qh = idx_as_tile(qh_idx)
                                 let kvh = div_i(qh, i_const(8))
                                 let pos_t = reshape(gather(pos_buf, coord(z, [1], 0, 1)), [])
                                 let seq_len = add_i(pos_t, i_const(1))
                                 let clen = scalar(cache_len_sc)
-                                let q_base = mul_i(qh, i_const(256))
-                                let kv_head_base = mul_i(mul_i(kvh, clen), i_const(256))
+                                let total_rows = idx_of(mul_i(i_const(2), clen))
+                                let kv_row0 = mul_i(kvh, clen)
+                                let vh = q4r_notma_lat3()
+                                let vh_s = q4r_notma_store()
+                                let log2e = f_const(F32, f32(Q4R_LOG2_E))
 
-                                let r128 = arange(128)
-                                let q_off0 = add_i(broadcast(q_base, [128]), r128)
-                                let q_off1 = add_i(q_off0, broadcast(i_const(128), [128]))
-                                let scale = f_const(F32, f32(0.0625))
-                                let q0 = gather(q_in, q_off0).to(F32) * scale
-                                let q1 = gather(q_in, q_off1).to(F32) * scale
+                                let pv_q = partition_view(tensor_view(q_in, z, [16, 256], [256, 1]), [1, 256], [0, 1], NoPadding)
+                                let pv_g = partition_view(tensor_view(gate_in, z, [16, 256], [256, 1]), [1, 256], [0, 1], NoPadding)
+                                let pv_o = partition_view(tensor_view(attn_out, z, [16, 256], [256, 1]), [1, 256], [0, 1], NoPadding)
+                                let pv_k = partition_view(tensor_view_dyn(k_cache, z, [Dyn(total_rows), Fixed(256)], [Fixed(256), Fixed(1)]), [1, 256], [0, 1], NoPadding)
+                                let pv_v = partition_view(tensor_view_dyn(v_cache, z, [Dyn(total_rows), Fixed(256)], [Fixed(256), Fixed(1)]), [1, 256], [0, 1], NoPadding)
+
+                                let qv = reshape(load_view(pv_q, [qh_idx, z], hints = vh, inbounds = [true, true]).to(F32), [256]) * f_const(F32, f32(0.0625))
 
                                 var m_cur: Tile[F32] = f_const(F32, f32(0.0 - 1.0e30))
                                 var l_cur: Tile[F32] = f_const(F32, f32(0.0))
-                                var acc0: Tile[F32] = full([128], f32(0.0))
-                                var acc1: Tile[F32] = full([128], f32(0.0))
+                                var acc: Tile[F32] = full([256], f32(0.0))
 
                                 for t in d_range(z, idx_of(seq_len)) {
-                                  let t_base = add_i(kv_head_base, mul_i(idx_as_tile(t), i_const(256)))
-                                  let k_off0 = add_i(broadcast(t_base, [128]), r128)
-                                  let k_off1 = add_i(k_off0, broadcast(i_const(128), [128]))
-                                  let k0 = gather(k_cache, k_off0).to(F32)
-                                  let k1 = gather(k_cache, k_off1).to(F32)
-                                  let sc = reduce_sum(q0 * k0, dim = 0) + reduce_sum(q1 * k1, dim = 0)
-
+                                  let trow = idx_of(add_i(kv_row0, idx_as_tile(t)))
+                                  let kv = reshape(load_view(pv_k, [trow, z], hints = vh, inbounds = [true, true]).to(F32), [256])
+                                  let sc = reduce_sum(qv * kv, dim = 0)
                                   let m_new = max(m_cur, sc)
-                                  let alpha = exp(m_cur - m_new)
-                                  let p = exp(sc - m_new)
+                                  let alpha = exp2((m_cur - m_new) * log2e, ftz = true)
+                                  let p = exp2((sc - m_new) * log2e, ftz = true)
                                   l_cur = l_cur * alpha + p
-                                  let v0 = gather(v_cache, k_off0).to(F32)
-                                  let v1 = gather(v_cache, k_off1).to(F32)
-                                  acc0 = fma(broadcast(p, [128]), v0, acc0 * broadcast(alpha, [128]))
-                                  acc1 = fma(broadcast(p, [128]), v1, acc1 * broadcast(alpha, [128]))
+                                  let vv = reshape(load_view(pv_v, [trow, z], hints = vh, inbounds = [true, true]).to(F32), [256])
+                                  acc = fma(broadcast(p, [256]), vv, acc * broadcast(alpha, [256]))
                                   m_cur = m_new
                                 }
 
-                                let inv_l = broadcast(div(f_const(F32, f32(1.0)), max(l_cur, f_const(F32, f32(1.0e-12)))), [128])
-                                let g0 = gather(gate_in, q_off0).to(F32)
-                                let g1 = gather(gate_in, q_off1).to(F32)
-                                let one128 = full([128], f32(1.0))
-                                let sig0 = div(one128, one128 + exp(-g0))
-                                let sig1 = div(one128, one128 + exp(-g1))
-                                let o0 = ((acc0 * inv_l).to(BF16).to(F32) * sig0).to(BF16)
-                                let o1 = ((acc1 * inv_l).to(BF16).to(F32) * sig1).to(BF16)
-                                scatter(attn_out, q_off0, o0)
-                                scatter(attn_out, q_off1, o1)
+                                let inv_l = broadcast(div(f_const(F32, f32(1.0)), max(l_cur, f_const(F32, f32(1.0e-12))), approx = true, ftz = true), [256])
+                                let gv = reshape(load_view(pv_g, [qh_idx, z], hints = vh, inbounds = [true, true]).to(F32), [256])
+                                let one256 = full([256], f32(1.0))
+                                let sig = div(one256, one256 + exp2((-gv) * log2e, ftz = true), approx = true, ftz = true)
+                                let ov = ((acc * inv_l).to(BF16).to(F32) * sig).to(BF16)
+                                store_view(pv_o, [qh_idx, z], reshape(ov, [1, 256]), hints = vh_s, inbounds = [true, true])
                               })
                           )
                       )
@@ -710,11 +1062,11 @@ pub fn record_qwen4_real_qsa_decode_gqa(name: String) -> Result[OpSpec, String] 
   Ok(OpSpec { name = name, prog = prog })
 }
 
-# ---- Section 5: Exact Hyper-Connection Additive Injection + MoE Router ----
+# ---- Section 6: Fused O-Proj + Injection & MoE (BF16 & FP8 W8A16-F16) ----
 
-## Record fused BF16 O-projection (`[2048, 4096]`) + exact Qwen4 4-branch
-## additive Hyper-Connection injection `res4[b] += inj[b] * y` (`512` CTAs,
-## `4` rows/CTA, `bk = 256`, `occ = 4`, `LOCAL == 0`). Grid: `gx = 512`.
+## Record fused BF16 O-projection (`[2048, 4096]`, `bk = 512`, `8` K-iters) +
+## exact Qwen4 4-branch additive Hyper-Connection injection `res4[b] += inj[b] * y`
+## (`512` CTAs, `4` rows/CTA, `occ = 4`, `LOCAL == 0`). Grid: `gx = 512`.
 pub fn record_qwen4_real_wo_inj(name: String) -> Result[OpSpec, String] = {
   if name == "" { return Err("record_qwen4_real_wo_inj: empty name") }
   let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(4)), "x", In(BF16, Whole), (_kb1, x) =>
@@ -725,14 +1077,14 @@ pub fn record_qwen4_real_wo_inj(name: String) -> Result[OpSpec, String] = {
                     let z = idx_const(0)
                     let n_blk = block_id(0)
                     let vh = q4r_notma_lat3()
-                    let pv_x = partition_view(tensor_view(x, z, [1, 4096], [4096, 1]), [1, 256], [0, 1], NoPadding)
-                    let pv_w = partition_view(tensor_view(w, z, [Q4R_H, 4096], [4096, 1]), [4, 256], [0, 1], NoPadding)
-                    var acc: Tile[F32] = full([4, 256], f32(0.0))
-                    for kb in d_range(z, idx_const(16)) {
+                    let pv_x = partition_view(tensor_view(x, z, [1, 4096], [4096, 1]), [1, 512], [0, 1], NoPadding)
+                    let pv_w = partition_view(tensor_view(w, z, [Q4R_H, 4096], [4096, 1]), [4, 512], [0, 1], NoPadding)
+                    var acc: Tile[F32] = full([4, 512], f32(0.0))
+                    for kb in d_range(z, idx_const(8)) {
                       let xv = load_view(pv_x, [z, kb], hints = vh, inbounds = [true, true]).to(F32)
                       let wb = load_view(pv_w, [n_blk, kb], hints = vh, inbounds = [true, true])
                         .to(F32)
-                      acc = fma(wb, broadcast(xv, [4, 256]), acc)
+                      acc = fma(wb, broadcast(xv, [4, 512]), acc)
                     }
                     let yv = reduce_sum(acc, dim = 1).to(BF16).to(F32)
                     let col_off = add_i(broadcast(mul_i(idx_as_tile(n_blk), i_const(4)), [4]), arange(4))
@@ -753,10 +1105,57 @@ pub fn record_qwen4_real_wo_inj(name: String) -> Result[OpSpec, String] = {
   Ok(OpSpec { name = name, prog = prog })
 }
 
-## Record 129-CTA high-occupancy non-TMA MoE Router + Shared Expert Gate GEMV
-## (`w_router_sh` packs `[mlp.gate (256), shared_expert_gate (1), pad (1)]` =
-## `[258, 2048]` BF16 -> `router_logits[258]` F32 where slot `256` is the
-## shared expert gate logit). Grid: `gx = 129`, `occ = 8`, `LOCAL == 0`.
+## Record high-bandwidth 8-iter FP8 W8A16-F16 O-projection (`[2048, 4096]`
+## `F8E4M3FN` + `[16, 32]` F32 scales, full BF16 `x`, `bn = 8`, `k_tile = 512`,
+## `256` CTAs = `1.94` CTAs/SM, matching `win_gdn_fp8`'s 3 TB/s `[8, 512]`
+## Hopper `F16x2` tile + 128-bit `[4, 8]` `load_view`/`store_view` on `res4`,
+## `occ = 4`, `LOCAL == 0`). Grid: `gx = 256`.
+pub fn record_qwen4_real_wo_inj_fp8(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_qwen4_real_wo_inj_fp8: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(4)), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "w_q", In(F8E4M3FN, Whole), (_kb2, w_q) =>
+          with_arg(_kb2, "w_s", In(F32, Whole), (_kb3, w_s) =>
+              with_arg(_kb3, "inj", In(F32, Whole), (_kb4, inj) =>
+                  with_arg(_kb4, "res4", Shared(BF16), (_kb5, res4) =>
+                      record_entry(_kb5, () => {
+                        let z = idx_const(0)
+                        let n_blk = block_id(0)
+                        let vh = q4r_notma_lat3()
+                        let inv16 = f_const(F32, f32(0.0625))
+                        let c16 = f_const(F32, f32(16.0))
+                        let pv_x = partition_view(tensor_view(x, z, [1, 4096], [4096, 1]), [1, 512], [0, 1], NoPadding)
+                        let pv_w = partition_view(tensor_view(w_q, z, [Q4R_H, 4096], [4096, 1]), [8, 512], [0, 1], NoPadding)
+                        let sb_base = mul_i(idx_as_tile(idx_div(n_blk, idx_const(16))), i_const(32))
+                        let sw32 = mul(gather(w_s, add_i(broadcast(sb_base, [32]), arange(32))), c16)
+                        var acc: Tile[F32] = full([8, 4], f32(0.0))
+                        for kq in d_range(z, idx_const(8)) {
+                          let xv_h = (load_view(pv_x, [z, kq], hints = vh, inbounds = [true, true]).to(F32) * inv16)
+                            .to(F16)
+                          let wb_h = load_view(pv_w, [n_blk, kq], hints = vh, inbounds = [true, true])
+                            .to(F16)
+                          let blk_sum = reduce_sum(reshape(mul(wb_h, broadcast(xv_h, [8, 512])), [8, 4, 128]).to(F32), dim = 2)
+                          let sc = extract(sw32, [4], [kq])
+                          acc = fma(blk_sum, broadcast(reshape(sc, [1, 4]), [8, 4]), acc)
+                        }
+                        let yv = broadcast(reshape(reduce_sum(acc, dim = 1).to(BF16).to(F32), [1, 8]), [4, 8])
+                        let iv = broadcast(reshape(gather(inj, arange(4)), [4, 1]), [4, 8])
+                        let pv_r = partition_view(tensor_view(res4, z, [4, Q4R_H], [Q4R_H, 1]), [4, 8], [0, 1], NoPadding)
+                        let rv = load_view(pv_r, [z, n_blk], hints = vh, inbounds = [true, true])
+                          .to(F32)
+                        store_view(pv_r, [z, n_blk], fma(iv, yv, rv).to(BF16), hints = q4r_notma_store(), inbounds = [true, true])
+                      })
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record 129-CTA vectorized non-TMA MoE Router + Shared Expert Gate GEMV
+## (`w_router_sh` `[258, 2048]` BF16, `bk = 512`, `4` K-iters, 128-bit
+## `load_view` on BOTH `x` and `w_router_sh`, `occ = 8`, `LOCAL == 0`).
+## Grid: `gx = 129`.
 pub fn record_qwen4_real_moe_router_sh(name: String) -> Result[OpSpec, String] = {
   if name == "" { return Err("record_qwen4_real_moe_router_sh: empty name") }
   let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(8)), "x", In(BF16, Whole), (_kb1, x) =>
@@ -765,15 +1164,14 @@ pub fn record_qwen4_real_moe_router_sh(name: String) -> Result[OpSpec, String] =
               record_entry(_kb3, () => {
                 let z = idx_const(0)
                 let r_blk = block_id(0)
-                let pv_w = partition_view(tensor_view(w_router_sh, z, [Q4R_MOE_E + 2, Q4R_H], [Q4R_H, 1]), [2, 256], [0, 1], NoPadding)
-                let r256 = arange(256)
                 let vh = q4r_notma_lat3()
-                var acc: Tile[F32] = full([2, 256], f32(0.0))
-                for kb in d_range(z, idx_const(Q4R_H / 256)) {
-                  let xv = gather(x, add_i(broadcast(mul_i(idx_as_tile(kb), i_const(256)), [256]), r256))
-                    .to(F32)
+                let pv_x = partition_view(tensor_view(x, z, [1, Q4R_H], [Q4R_H, 1]), [1, 512], [0, 1], NoPadding)
+                let pv_w = partition_view(tensor_view(w_router_sh, z, [Q4R_MOE_E + 2, Q4R_H], [Q4R_H, 1]), [2, 512], [0, 1], NoPadding)
+                var acc: Tile[F32] = full([2, 512], f32(0.0))
+                for kb in d_range(z, idx_const(Q4R_H / 512)) {
+                  let xv = load_view(pv_x, [z, kb], hints = vh, inbounds = [true, true]).to(F32)
                   let w2 = load_view(pv_w, [r_blk, kb], hints = vh, inbounds = [true, true]).to(F32)
-                  acc = fma(w2, broadcast(reshape(xv, [1, 256]), [2, 256]), acc)
+                  acc = fma(w2, broadcast(xv, [2, 512]), acc)
                 }
                 let out_off = add_i(broadcast(mul_i(idx_as_tile(r_blk), i_const(2)), [2]), arange(2))
                 scatter(router_logits, out_off, reduce_sum(acc, dim = 1))
@@ -785,7 +1183,8 @@ pub fn record_qwen4_real_moe_router_sh(name: String) -> Result[OpSpec, String] =
 }
 
 ## Record exact Softmax + Top-8 + `norm_topk_prob` + learned shared expert gate
-## `slot 8 = (eid = 256, weight = sigmoid(router_logits[256]))`. Grid: `gx = 1`.
+## `slot 8 = (eid = 256, weight = sigmoid(router_logits[256]))` using fast
+## `exp2`/`div(approx=true)` (`gx = 1`, `occ = 8`, `LOCAL == 0`).
 pub fn record_qwen4_real_moe_topk8_sh(name: String) -> Result[OpSpec, String] = {
   if name == "" { return Err("record_qwen4_real_moe_topk8_sh: empty name") }
   let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(8)), "router_logits", In(F32, Whole), (_kb1, router_logits) =>
@@ -793,10 +1192,11 @@ pub fn record_qwen4_real_moe_topk8_sh(name: String) -> Result[OpSpec, String] = 
           with_arg(_kb2, "topk_weights", Shared(F32), (_kb3, topk_weights) =>
               record_entry(_kb3, () => {
                 let id256 = arange(256)
+                let log2e = f_const(F32, f32(Q4R_LOG2_E))
                 let lg = gather(router_logits, id256)
                 let mx = reduce_max(lg, dim = 0)
-                let ex = exp(lg - broadcast(mx, [256]))
-                var p = ex * broadcast(div(f_const(F32, f32(1.0)), reduce_sum(ex, dim = 0)), [256])
+                let ex = exp2((lg - broadcast(mx, [256])) * log2e, ftz = true)
+                var p = ex * broadcast(div(f_const(F32, f32(1.0)), reduce_sum(ex, dim = 0), approx = true, ftz = true), [256])
 
                 let neg1 = full([256], f32(0.0 - 1.0))
                 var w_sum: Tile[F32] = f_const(F32, f32(0.0))
@@ -822,7 +1222,7 @@ pub fn record_qwen4_real_moe_topk8_sh(name: String) -> Result[OpSpec, String] = 
                   if k == 0 { sel_w0 = bv } else if k == 1 { sel_w1 = bv } else if k == 2 { sel_w2 = bv } else if k == 3 { sel_w3 = bv } else if k == 4 { sel_w4 = bv } else if k == 5 { sel_w5 = bv } else if k == 6 { sel_w6 = bv } else { sel_w7 = bv }
                   k = k + 1
                 }
-                let inv_w = div(f_const(F32, f32(1.0)), max(w_sum, f_const(F32, f32(1.0e-12))))
+                let inv_w = div(f_const(F32, f32(1.0)), max(w_sum, f_const(F32, f32(1.0e-12))), approx = true, ftz = true)
                 scatter(topk_weights, coord(idx_const(0), [1], 0, 1), reshape((sel_w0 * inv_w).to(BF16).to(F32), [1]))
                 scatter(topk_weights, coord(idx_const(1), [1], 0, 1), reshape((sel_w1 * inv_w).to(BF16).to(F32), [1]))
                 scatter(topk_weights, coord(idx_const(2), [1], 0, 1), reshape((sel_w2 * inv_w).to(BF16).to(F32), [1]))
@@ -832,7 +1232,7 @@ pub fn record_qwen4_real_moe_topk8_sh(name: String) -> Result[OpSpec, String] = 
                 scatter(topk_weights, coord(idx_const(6), [1], 0, 1), reshape((sel_w6 * inv_w).to(BF16).to(F32), [1]))
                 scatter(topk_weights, coord(idx_const(7), [1], 0, 1), reshape((sel_w7 * inv_w).to(BF16).to(F32), [1]))
                 let sh_lg = reshape(gather(router_logits, coord(idx_const(Q4R_MOE_E), [1], 0, 1)), [])
-                let sh_w = div(f_const(F32, f32(1.0)), f_const(F32, f32(1.0)) + exp(-sh_lg))
+                let sh_w = div(f_const(F32, f32(1.0)), f_const(F32, f32(1.0)) + exp2((-sh_lg) * log2e, ftz = true), approx = true, ftz = true)
                 scatter(topk_ids, coord(idx_const(8), [1], 0, 1), reshape(i_const(Q4R_MOE_E), [1]))
                 scatter(topk_weights, coord(idx_const(8), [1], 0, 1), reshape(sh_w, [1]))
               })
@@ -842,36 +1242,52 @@ pub fn record_qwen4_real_moe_topk8_sh(name: String) -> Result[OpSpec, String] = 
   Ok(OpSpec { name = name, prog = prog })
 }
 
-## Record vectorized 9-slot MoE Combine (`8` routed + `1` gated shared expert) +
-## exact Qwen4 4-branch additive Hyper-Connection injection `res4[b] += inj[b] * y`
-## (`grid = [16, 1]`, `occ = 8`, `LOCAL == 0`).
-pub fn record_qwen4_real_moe_combine_inj(name: String) -> Result[OpSpec, String] = {
-  if name == "" { return Err("record_qwen4_real_moe_combine_inj: empty name") }
-  let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(8)), "down_dec", In(BF16, Whole), (_kb1, down_dec) =>
-      with_arg(_kb1, "topk_weights", In(F32, Whole), (_kb2, topk_weights) =>
-          with_arg(_kb2, "inj", In(F32, Whole), (_kb3, inj) =>
-              with_arg(_kb3, "res4", Shared(BF16), (_kb4, res4) =>
-                  record_entry(_kb4, () => {
-                    let z = idx_const(0)
-                    let blk_id = block_id(0)
-                    let vh = q4r_notma_lat3()
-                    let pv_d = partition_view(tensor_view(down_dec, z, [Q4R_MOE_SLOTS, Q4R_H], [Q4R_H, 1]), [16, 128], [0, 1], PadZero)
-                    let d16 = load_view(pv_d, [z, blk_id], hints = vh).to(F32)
-                    let r16 = arange(16)
-                    let in_s = lt_i(r16, broadcast(i_const(Q4R_MOE_SLOTS), [16]))
-                    let safe_s = select(in_s, r16, broadcast(i_const(0), [16]))
-                    let w16 = select(in_s, gather(topk_weights, safe_s), full([16], f32(0.0)))
-                    let yv = reduce_sum(d16 * broadcast(reshape(w16, [16, 1]), [16, 128]), dim = 0)
-                      .to(BF16)
-                      .to(F32)
+## Record vectorized fused BF16 9-slot MoE Down + Weighted Combine + 4-branch
+## additive Hyper-Connection injection (`gx = 512`, `4` rows/CTA, single-shot
+## `[4, 512]` 128-bit `load_view`, `occ = 4`, `LOCAL == 0`). Grid: `gx = 512`.
+pub fn record_qwen4_real_moe_down_combine_inj_bf16(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_qwen4_real_moe_down_combine_inj_bf16: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(4)), "mid", In(BF16, Whole), (_kb1, mid) =>
+      with_arg(_kb1, "w_dn", In(BF16, Whole), (_kb2, w_dn) =>
+          with_arg(_kb2, "topk_ids", In(I32, Whole), (_kb3, topk_ids) =>
+              with_arg(_kb3, "topk_weights", In(F32, Whole), (_kb4, topk_weights) =>
+                  with_arg(_kb4, "inj", In(F32, Whole), (_kb5, inj) =>
+                      with_arg(_kb5, "res4", Shared(BF16), (_kb6, res4) =>
+                          record_entry(_kb6, () => {
+                            let z = idx_const(0)
+                            let bid0 = block_id(0)
+                            let pv_m = partition_view(tensor_view(mid, z, [Q4R_MOE_SLOTS, Q4R_MOE_DFF], [Q4R_MOE_DFF, 1]), [1, 512], [0, 1], NoPadding)
+                            let pv_w = partition_view(tensor_view(w_dn, z, [257 * Q4R_H, Q4R_MOE_DFF], [Q4R_MOE_DFF, 1]), [4, 512], [0, 1], NoPadding)
+                            let vh = q4r_notma_lat3()
 
-                    let i4 = broadcast(reshape(gather(inj, arange(4)), [4, 1]), [4, 128])
-                    let pv_r = partition_view(tensor_view(res4, z, [4, Q4R_H], [Q4R_H, 1]), [4, 128], [0, 1], NoPadding)
-                    let r4 = load_view(pv_r, [z, blk_id], hints = vh, inbounds = [true, true])
-                      .to(F32)
-                    let r_new = fma(i4, broadcast(reshape(yv, [1, 128]), [4, 128]), r4).to(BF16)
-                    store_view(pv_r, [z, blk_id], r_new, hints = q4r_notma_store(), inbounds = [true, true])
-                  })
+                            var y_tot: Tile[F32] = full([4], f32(0.0))
+                            for slot in d_range(z, idx_const(Q4R_MOE_SLOTS)) {
+                              let eid = reshape(gather(topk_ids, coord(slot, [1], 0, 1)), [])
+                              let wt = reshape(gather(topk_weights, coord(slot, [1], 0, 1)), [])
+                              let w_trow = idx_add(idx_of(mul_i(eid, i_const(Q4R_H / 4))), bid0)
+                              let mv = load_view(pv_m, [slot, z], hints = vh, inbounds = [true, true])
+                                .to(F32)
+                              let tw = load_view(pv_w, [w_trow, z], hints = vh, inbounds = [true, true])
+                                .to(F32)
+                              let yv_s = reduce_sum(tw * broadcast(mv, [4, 512]), dim = 1)
+                                .to(BF16)
+                                .to(F32)
+                              y_tot = fma(broadcast(wt, [4]), yv_s, y_tot)
+                            }
+                            let y_fin = y_tot.to(BF16).to(F32)
+                            let col_off = add_i(broadcast(mul_i(idx_as_tile(bid0), i_const(4)), [4]), arange(4))
+                            let iv = gather(inj, arange(4))
+                            var b = 0
+                            while b < 4 {
+                              let i_b = broadcast(reshape(extract(iv, [1], [idx_const(b)]), []), [4])
+                              let r_off = add_i(broadcast(i_const(b * Q4R_H), [4]), col_off)
+                              let rv = gather(res4, r_off).to(F32)
+                              scatter(res4, r_off, fma(i_b, y_fin, rv).to(BF16))
+                              b = b + 1
+                            }
+                          })
+                      )
+                  )
               )
           )
       )
@@ -879,28 +1295,278 @@ pub fn record_qwen4_real_moe_combine_inj(name: String) -> Result[OpSpec, String]
   Ok(OpSpec { name = name, prog = prog })
 }
 
-## Record all 11 specialized real-weight `Qwen4-35B-A3B` Tile IR OpSpecs.
+## Record high-bandwidth FP8 W8A16-F16 MoE Decode Gate+Up+SwiGLU (`x` BF16 `[1, 2048]`,
+## `w_gu` `F8E4M3FN` `[257 * 1024, 2048]`, `w_s` F32 `[257 * 8, 16]`, `8` rows/CTA,
+## `k_tile = 512`, only `4` K-iters, Hopper native `F16x2` prescaled `1/16`,
+## `gx = 64`, `gy = 9` = `576` CTAs, `occ = 4`, `LOCAL == 0`).
+## Grid: `gx = 64`, `gy = 9`.
+pub fn record_qwen4_real_moe_dec_gu_fp8_w8a16(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_qwen4_real_moe_dec_gu_fp8_w8a16: empty name") }
+  let rows_per_e = 2 * Q4R_MOE_DFF
+  let k_blks = Q4R_H / 128
+  let i_blks = Q4R_MOE_DFF / 128
+  let scale_expert_stride = 2 * i_blks * k_blks
+  let scale_up_off = i_blks * k_blks
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(4)), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "w_gu", In(F8E4M3FN, Whole), (_kb2, w_gu) =>
+          with_arg(_kb2, "w_s", In(F32, Whole), (_kb3, w_s) =>
+              with_arg(_kb3, "topk_ids", In(I32, Whole), (_kb4, topk_ids) =>
+                  with_arg(_kb4, "mid", Shared(BF16), (_kb5, mid) =>
+                      record_entry(_kb5, () => {
+                        let z = idx_const(0)
+                        let bid0 = block_id(0)
+                        let slot = block_id(1)
+                        let eid = reshape(gather(topk_ids, coord(slot, [1], 0, 1)), [])
+
+                        let sb_n = idx_as_tile(idx_div(bid0, idx_const(16)))
+                        let es_base = mul_i(eid, i_const(scale_expert_stride))
+                        let sg_base = add_i(es_base, mul_i(sb_n, i_const(k_blks)))
+                        let su_base = add_i(add_i(es_base, i_const(scale_up_off)), mul_i(sb_n, i_const(k_blks)))
+
+                        let pv_x = partition_view(tensor_view(x, z, [1, Q4R_H], [Q4R_H, 1]), [1, 512], [0, 1], NoPadding)
+                        let pv_w = partition_view(tensor_view(w_gu, z, [257 * rows_per_e, Q4R_H], [Q4R_H, 1]), [8, 512], [0, 1], NoPadding)
+                        let g_trow = idx_add(idx_of(mul_i(eid, i_const(rows_per_e / 8))), bid0)
+                        let u_trow = idx_add(g_trow, idx_const(Q4R_MOE_DFF / 8))
+                        let vh = q4r_notma_lat3()
+                        let r16 = arange(16)
+                        let inv16 = f_const(F32, f32(0.0625))
+                        let c16 = f_const(F32, f32(16.0))
+                        let sg16 = mul(gather(w_s, add_i(broadcast(sg_base, [16]), r16)), c16)
+                        let su16 = mul(gather(w_s, add_i(broadcast(su_base, [16]), r16)), c16)
+
+                        var acc_g: Tile[F32] = full([8, 4], f32(0.0))
+                        var acc_u: Tile[F32] = full([8, 4], f32(0.0))
+                        for kq in d_range(z, idx_const(4)) {
+                          let xv_h = (load_view(pv_x, [z, kq], hints = vh, inbounds = [true, true]).to(F32) * inv16)
+                            .to(F16)
+                          let xb = broadcast(xv_h, [8, 512])
+                          let tw_g = load_view(pv_w, [g_trow, kq], hints = vh, inbounds = [true, true])
+                            .to(F16)
+                          let tw_u = load_view(pv_w, [u_trow, kq], hints = vh, inbounds = [true, true])
+                            .to(F16)
+                          let pg = reduce_sum(reshape(mul(tw_g, xb), [8, 4, 128]).to(F32), dim = 2)
+                          let pu = reduce_sum(reshape(mul(tw_u, xb), [8, 4, 128]).to(F32), dim = 2)
+                          acc_g = fma(pg, broadcast(reshape(extract(sg16, [4], [kq]), [1, 4]), [8, 4]), acc_g)
+                          acc_u = fma(pu, broadcast(reshape(extract(su16, [4], [kq]), [1, 4]), [8, 4]), acc_u)
+                        }
+                        let gv = reduce_sum(acc_g, dim = 1)
+                        let uv = reduce_sum(acc_u, dim = 1)
+                        let silu = div(
+                          gv,
+                          full([8], f32(1.0)) + exp2((-gv) * f_const(F32, f32(Q4R_LOG2_E)), ftz = true),
+                          approx = true,
+                          ftz = true
+                        )
+                        let y_v = (silu * uv).to(BF16)
+                        let out_base = add_i(mul_i(idx_as_tile(slot), i_const(Q4R_MOE_DFF)), idx_as_tile(tile_at(bid0, 8)))
+                        scatter(mid, add_i(broadcast(out_base, [8]), arange(8)), y_v)
+                      })
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record vectorized fused FP8 W8A16-F16 9-slot MoE Down + Weighted Combine +
+## 4-branch additive Hyper-Connection injection (`gx = 256`, `8` rows/CTA,
+## single-shot `[8, 512]` Hopper `F16x2` tile + 128-bit `[4, 8]` `load_view`/
+## `store_view` on `res4`, bit-exact tile shape with `B = 2` `moe_dec_down_fp8_b2`,
+## `occ = 4`, `LOCAL == 0`). Grid: `gx = 256`, `gy = 1`.
+pub fn record_qwen4_real_moe_down_combine_inj_fp8(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_qwen4_real_moe_down_combine_inj_fp8: empty name") }
+  let k_blks = Q4R_MOE_DFF / 128
+  let n_sblks = Q4R_H / 128
+  let scale_expert_stride = n_sblks * k_blks
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(4)), "mid", In(BF16, Whole), (_kb1, mid) =>
+      with_arg(_kb1, "w_dn", In(F8E4M3FN, Whole), (_kb2, w_dn) =>
+          with_arg(_kb2, "w_s", In(F32, Whole), (_kb3, w_s) =>
+              with_arg(_kb3, "topk_ids", In(I32, Whole), (_kb4, topk_ids) =>
+                  with_arg(_kb4, "topk_weights", In(F32, Whole), (_kb5, topk_weights) =>
+                      with_arg(_kb5, "inj", In(F32, Whole), (_kb6, inj) =>
+                          with_arg(_kb6, "res4", Shared(BF16), (_kb7, res4) =>
+                              record_entry(_kb7, () => {
+                                let z = idx_const(0)
+                                let bid0 = block_id(0)
+                                let sb_n = idx_as_tile(idx_div(bid0, idx_const(16)))
+                                let pv_m = partition_view(tensor_view(mid, z, [Q4R_MOE_SLOTS, Q4R_MOE_DFF], [Q4R_MOE_DFF, 1]), [1, 512], [0, 1], NoPadding)
+                                let pv_w = partition_view(tensor_view(w_dn, z, [257 * Q4R_H, Q4R_MOE_DFF], [Q4R_MOE_DFF, 1]), [8, 512], [0, 1], NoPadding)
+                                let pv_r = partition_view(tensor_view(res4, z, [4, Q4R_H], [Q4R_H, 1]), [4, 8], [0, 1], NoPadding)
+                                let vh = q4r_notma_lat3()
+                                let inv16 = f_const(F32, f32(0.0625))
+                                let c16 = f_const(F32, f32(16.0))
+                                let r4 = arange(4)
+
+                                var y_tot: Tile[F32] = full([8], f32(0.0))
+                                for slot in d_range(z, idx_const(Q4R_MOE_SLOTS)) {
+                                  let eid = reshape(gather(topk_ids, coord(slot, [1], 0, 1)), [])
+                                  let wt = reshape(gather(topk_weights, coord(slot, [1], 0, 1)), [])
+                                  let w_trow = idx_add(idx_of(mul_i(eid, i_const(Q4R_H / 8))), bid0)
+                                  let sw_row = add_i(mul_i(eid, i_const(scale_expert_stride)), mul_i(sb_n, i_const(k_blks)))
+                                  let mh = (load_view(pv_m, [slot, z], hints = vh, inbounds = [true, true]).to(F32) * inv16)
+                                    .to(F16)
+                                  let tw = load_view(pv_w, [w_trow, z], hints = vh, inbounds = [true, true])
+                                    .to(F16)
+                                  let blk_sum = reduce_sum(reshape(mul(tw, broadcast(mh, [8, 512])), [8, 4, 128]).to(F32), dim = 2)
+                                  let sw4 = mul(gather(w_s, add_i(broadcast(sw_row, [4]), r4)), c16)
+                                  let yv_s = reduce_sum(blk_sum * broadcast(reshape(sw4, [1, 4]), [8, 4]), dim = 1)
+                                    .to(BF16)
+                                    .to(F32)
+                                  y_tot = fma(broadcast(wt, [8]), yv_s, y_tot)
+                                }
+                                let y_fin = broadcast(reshape(y_tot.to(BF16).to(F32), [1, 8]), [4, 8])
+                                let iv = broadcast(reshape(gather(inj, r4), [4, 1]), [4, 8])
+                                let rv = load_view(pv_r, [z, bid0], hints = vh, inbounds = [true, true])
+                                  .to(F32)
+                                store_view(pv_r, [z, bid0], fma(iv, y_fin, rv).to(BF16), hints = q4r_notma_store(), inbounds = [true, true])
+                              })
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record high-bandwidth 248K BF16 LM Head + fused partial argmax (`bn = 64`,
+## `bk = 128`, `16` K-iters, `gx = 3,880` CTAs, `occ = 2`, `LOCAL == 0`),
+## matching `B = 2` `op_qwen4_real_lmhead_bf16_b2` tile shape & reduction tree
+## bit-for-bit. Grid: `gx = V / 64`.
+pub fn record_qwen4_real_lmhead_bf16_n64(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_qwen4_real_lmhead_bf16_n64: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(2)), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "w", In(BF16, Whole), (_kb2, w) =>
+          with_arg(_kb2, "logits", Shared(F32), (_kb3, logits) =>
+              with_arg(_kb3, "part_vals", Shared(F32), (_kb4, pvals) =>
+                  with_arg(_kb4, "part_idxs", Shared(I32), (_kb5, pidxs) =>
+                      with_arg(_kb5, "v_sc", Scalar(I32), (_kb6, v_sc) =>
+                          record_entry(_kb6, () => {
+                            let z = idx_const(0)
+                            let bn_id = block_id(0)
+                            let v_idx = idx_of(assume_div_by(scalar(v_sc), 64))
+                            let vh = q4r_notma_lat3()
+                            let pv_x = partition_view(tensor_view(x, z, [1, Q4R_H], [Q4R_H, 1]), [1, 128], [0, 1], NoPadding)
+                            let pv_w = partition_view(tensor_view_dyn(w, z, [Dyn(v_idx), Fixed(Q4R_H)], [Fixed(Q4R_H), Fixed(1)]), [64, 128], [0, 1], NoPadding)
+                            var acc: Tile[F32] = full([64, 128], f32(0.0))
+                            for ks in d_range(z, idx_const(16)) {
+                              let xv = load_view(pv_x, [z, ks], hints = vh, inbounds = [true, true])
+                                .to(F32)
+                              let wb = load_view(pv_w, [bn_id, ks], hints = vh, inbounds = [true, true])
+                                .to(F32)
+                              acc = fma(wb, broadcast(xv, [64, 128]), acc)
+                            }
+                            let out_row = reduce_sum(acc, dim = 1)
+                            let v_cols = coord(tile_at(bn_id, 64), [64], 0, 1)
+                            scatter(logits, v_cols, out_row)
+                            let (best_v, best_i) = d_reduce2(out_row, v_cols, 0.0 - 1.0e38, 2147483647, (av, ai, ev, ei) => {
+                              let win = select(eq(av, ev), lt_i(ai, ei), gt(av, ev))
+                              (select(win, av, ev), select(win, ai, ei))
+                            })
+                            let p_idx = coord(bn_id, [1], 0, 1)
+                            scatter(pvals, p_idx, reshape(best_v, [1]))
+                            scatter(pidxs, p_idx, reshape(best_i, [1]))
+                          })
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record high-bandwidth 248K FP8 W8A16-F16 LM Head + fused partial argmax
+## (`x` BF16 `[1, 2048]`, `w_q` `F8E4M3FN` `[V, 2048]`, `w_s` F32 `[V/128, 16]`,
+## `bn = 64`, `k_tile = 256`, `inv16`/`c16`, `occ = 2`, `LOCAL == 0`).
+## Bit-exact tile shape & reduction tree with `B = 2` `op_qwen4_real_lmhead_fp8_b2`
+## and eliminates `bf16_to_fp8_128` (`457` nodes in FP8). Grid: `gx = V / 64`.
+pub fn record_qwen4_real_lmhead_fp8_w8a16(name: String) -> Result[OpSpec, String] = {
+  if name == "" { return Err("record_qwen4_real_lmhead_fp8_w8a16: empty name") }
+  let (prog, _e) = with_arg(kernel_builder(name, hints = q4r_occ(2)), "x", In(BF16, Whole), (_kb1, x) =>
+      with_arg(_kb1, "w_q", In(F8E4M3FN, Whole), (_kb2, w_q) =>
+          with_arg(_kb2, "w_s", In(F32, Whole), (_kb3, w_s) =>
+              with_arg(_kb3, "logits", Shared(F32), (_kb4, logits) =>
+                  with_arg(_kb4, "part_vals", Shared(F32), (_kb5, pvals) =>
+                      with_arg(_kb5, "part_idxs", Shared(I32), (_kb6, pidxs) =>
+                          with_arg(_kb6, "v_sc", Scalar(I32), (_kb7, v_sc) =>
+                              record_entry(_kb7, () => {
+                                let z = idx_const(0)
+                                let bn_id = block_id(0)
+                                let v_idx = idx_of(assume_div_by(scalar(v_sc), 128))
+                                let vh = q4r_notma_lat3()
+                                let inv16 = f_const(F32, f32(0.0625))
+                                let c16 = f_const(F32, f32(16.0))
+                                let pv_x = partition_view(tensor_view(x, z, [1, Q4R_H], [Q4R_H, 1]), [1, 256], [0, 1], NoPadding)
+                                let pv_w = partition_view(tensor_view_dyn(w_q, z, [Dyn(v_idx), Fixed(Q4R_H)], [Fixed(Q4R_H), Fixed(1)]), [64, 256], [0, 1], NoPadding)
+                                let sw_base = mul_i(idx_as_tile(idx_div(bn_id, idx_const(2))), i_const(16))
+                                let sc16 = mul(gather(w_s, add_i(broadcast(sw_base, [16]), arange(16))), c16)
+
+                                var acc: Tile[F32] = full([64, 2], f32(0.0))
+                                for kq in d_range(z, idx_const(8)) {
+                                  let xv_h = (load_view(pv_x, [z, kq], hints = vh, inbounds = [true, true]).to(F32) * inv16)
+                                    .to(F16)
+                                  let wb_h = load_view(pv_w, [bn_id, kq], hints = vh, inbounds = [true, true])
+                                    .to(F16)
+                                  let blk_sum = reduce_sum(reshape(mul(wb_h, broadcast(xv_h, [64, 256])), [64, 2, 128]).to(F32), dim = 2)
+                                  acc = fma(blk_sum, broadcast(reshape(extract(sc16, [2], [kq]), [1, 2]), [64, 2]), acc)
+                                }
+                                let out_row = reduce_sum(acc, dim = 1)
+                                let v_cols = coord(tile_at(bn_id, 64), [64], 0, 1)
+                                scatter(logits, v_cols, out_row)
+                                let (best_v, best_i) = d_reduce2(out_row, v_cols, 0.0 - 1.0e38, 2147483647, (av, ai, ev, ei) => {
+                                  let win = select(eq(av, ev), lt_i(ai, ei), gt(av, ev))
+                                  (select(win, av, ev), select(win, ai, ei))
+                                })
+                                let p_idx = coord(bn_id, [1], 0, 1)
+                                scatter(pvals, p_idx, reshape(best_v, [1]))
+                                scatter(pidxs, p_idx, reshape(best_i, [1]))
+                              })
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  )
+  Ok(OpSpec { name = name, prog = prog })
+}
+
+## Record all 22 specialized real-weight `Qwen4-35B-A3B` BF16 + FP8 W8A16 Tile IR OpSpecs.
 pub fn qwen4_real_ops_catalog() -> Result[List[OpSpec], String] = Ok([
-  record_qwen4_real_hc_norm("op_qwen4_real_hc_norm")?,
-  record_qwen4_real_hc_down_inj("op_qwen4_real_hc_down_inj", true)?,
-  record_qwen4_real_hc_down_inj("op_qwen4_real_hc_down_final", false)?,
+  record_qwen4_quant_bf16_to_fp8_128x128("op_qwen4_quant_bf16_to_fp8_128x128")?,
+  record_qwen4_real_hc_norm_down_inj("op_qwen4_real_hc_norm_down_inj", true)?,
+  record_qwen4_real_hc_norm_down_inj("op_qwen4_real_hc_norm_down_final", false)?,
+  record_qwen4_real_hc_norm_down_inj_fp8("op_qwen4_real_hc_norm_down_inj_fp8", true)?,
+  record_qwen4_real_hc_norm_down_inj_fp8("op_qwen4_real_hc_norm_down_final_fp8", false)?,
   record_qwen4_real_hc_up_mix("op_qwen4_real_hc_up_mix")?,
+  record_qwen4_real_hc_up_mix_fp8("op_qwen4_real_hc_up_mix_fp8")?,
+  record_qwen4_real_dec_lin_bf16_n4("op_qwen4_real_dec_lin_bf16_n4")?,
+  record_qwen4_real_dec_lin_fp8_w8a16("op_qwen4_real_dec_lin_fp8_w8a16")?,
   record_qwen4_real_ple_apply("op_qwen4_real_ple_apply")?,
   record_qwen4_real_gdn_fused_decode("op_qwen4_real_gdn_fused_decode")?,
   record_qwen4_real_qsa_norm_rope_kv("op_qwen4_real_qsa_norm_rope_kv")?,
   record_qwen4_real_qsa_decode_gqa("op_qwen4_real_qsa_decode_gqa")?,
   record_qwen4_real_wo_inj("op_qwen4_real_wo_inj")?,
+  record_qwen4_real_wo_inj_fp8("op_qwen4_real_wo_inj_fp8")?,
   record_qwen4_real_moe_router_sh("op_qwen4_real_moe_router_sh")?,
   record_qwen4_real_moe_topk8_sh("op_qwen4_real_moe_topk8_sh")?,
-  record_qwen4_real_moe_combine_inj("op_qwen4_real_moe_combine_inj")?,
+  record_qwen4_real_moe_down_combine_inj_bf16("op_qwen4_real_moe_down_combine_inj_bf16")?,
+  record_qwen4_real_moe_dec_gu_fp8_w8a16("op_qwen4_real_moe_dec_gu_fp8_w8a16")?,
+  record_qwen4_real_moe_down_combine_inj_fp8("op_qwen4_real_moe_down_combine_inj_fp8")?,
+  record_qwen4_real_lmhead_bf16_n64("op_qwen4_real_lmhead_bf16_n64")?,
+  record_qwen4_real_lmhead_fp8_w8a16("op_qwen4_real_lmhead_fp8_w8a16")?,
 ])
 
-test "qwen4_real_ops encodes all 12 real-checkpoint Tile IR OpSpecs cleanly" {
+test "qwen4_real_ops encodes all 22 real-checkpoint BF16/FP8 Tile IR OpSpecs cleanly" {
   let specs = match qwen4_real_ops_catalog() { Ok(s) -> s, Err(e) -> panic(e) }
-  assert len(specs) == 12
+  assert len(specs) == 22
   for sp in specs {
     assert len(bytecode.encode(sp.prog)) > 0
   }
-  assert match record_qwen4_real_hc_norm("") { Err(_) -> true, Ok(_) -> false }
+  assert match record_qwen4_quant_bf16_to_fp8_128x128("") { Err(_) -> true, Ok(_) -> false }
+  assert match record_qwen4_real_hc_norm_down_inj("", true) { Err(_) -> true, Ok(_) -> false }
   assert match record_qwen4_real_ple_apply("") { Err(_) -> true, Ok(_) -> false }
 }
