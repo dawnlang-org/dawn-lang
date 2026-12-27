@@ -1206,4 +1206,13 @@ else
   bad "the release protocol contract failed"
 fi
 
+# Dual C-compiler flag selection (cc-units.sh) and pinned-cc.sh --family gcc
+# contracts (R5-Prep Gate 4).
+if python3 -B "$root/scripts/dual-cc-fixpoint-selftest.py" > "$work/dual-cc-selftest.out" 2>&1; then
+  ok "the dual C-compiler flag contract holds: $(tail -n 1 "$work/dual-cc-selftest.out")"
+else
+  cat "$work/dual-cc-selftest.out" >&2
+  bad "the dual C-compiler flag contract failed"
+fi
+
 exit "$fail"

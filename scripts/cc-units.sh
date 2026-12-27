@@ -33,17 +33,20 @@
 # that is only run to be tested (docs/native-inline-design.md section 10);
 # release-native.sh, whose binary users run, passes it.
 #
-#   scripts/cc-units.sh [--qualification] [--static] [--inline-rc] [--runtime DIR] -o OUT UNITS_DIR [EXTRA.c ...]
+#   scripts/cc-units.sh [--qualification] [--static] [--inline-rc] [--cc-family clang|gcc] [--runtime DIR] -o OUT UNITS_DIR [EXTRA.c ...]
 #
 # UNITS_DIR holds dawn_prog.h and tu*.c, or a single main.c for a text with
 # no unit markers. CC picks the compiler (default cc), CC_JOBS the number of
-# compiles at once (default: every core).
+# compiles at once (default: every core). Clang-only warning and sysroot flags
+# (`-Wno-parentheses-equality`, `--gcc-install-dir=...`) are applied only for
+# clang; shared safety and determinism flags stay identical across clang and gcc.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 
 static=()
 inline=()
 qualification=()
+cc_family=""
 # The qualification snapshot contains GCC 13. Clang otherwise chooses a newer
 # installed GCC on hosted runners. Keep selection and the probe's flag query
 # here so compilation, linking and identity checks cannot drift apart.
@@ -57,6 +60,14 @@ while [ $# -gt 0 ]; do
     --qualification) qualification=("${qualification_flags[@]}"); shift ;;
     --static) static=(-static); shift ;;
     --inline-rc) inline=(-DDAWN_RT_INLINE_RC); shift ;;
+    --cc-family)
+      cc_family=${2:?--cc-family needs clang or gcc}
+      shift 2
+      ;;
+    --cc-family=*)
+      cc_family=${1#--cc-family=}
+      shift
+      ;;
     --runtime) runtime=${2:?--runtime needs a directory}; shift 2 ;;
     --depfiles) depfiles=${2:?--depfiles needs a directory}; mkdir -p "$depfiles"; shift 2 ;;
     -o) out=$2; shift 2 ;;
@@ -64,7 +75,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 if [ -z "$out" ] || [ $# -lt 1 ]; then
-  echo "usage: $0 [--qualification] [--static] [--inline-rc] [--runtime DIR] -o OUT UNITS_DIR [EXTRA.c ...]" >&2
+  echo "usage: $0 [--qualification] [--static] [--inline-rc] [--cc-family clang|gcc] [--runtime DIR] -o OUT UNITS_DIR [EXTRA.c ...]" >&2
   exit 2
 fi
 units=$1
@@ -76,8 +87,54 @@ if [ ! -d "$runtime" ] || [ ! -f "$runtime/dawn_rt.c" ] || [ ! -f "$runtime/dawn
 fi
 
 cc_bin="${CC:-cc}"
+detect_cc_family() {
+  local bin="$1"
+  local resolved real_path base magic ver_line
+  resolved=$(command -v "$bin" 2>/dev/null || printf '%s' "$bin")
+  real_path=$(readlink -f "$resolved" 2>/dev/null || printf '%s' "$resolved")
+  base=$(basename "$bin" | tr '[:upper:]' '[:lower:]')
+  # Mock compiler wrappers in contract tests (e.g. fixture-cc, fp-contract cc)
+  # log every invocation and do not implement `--version`. Keep `#!` wrappers
+  # probe-free: match explicit `gcc`/`clang` names and keep historical clang
+  # defaults for generic wrappers.
+  if [ -r "$real_path" ] && [ "$(LC_ALL=C head -c 2 "$real_path" 2>/dev/null || true)" = '#!' ]; then
+    case "$base" in
+      *gcc*) printf 'gcc\n'; return 0 ;;
+      *clang*) printf 'clang\n'; return 0 ;;
+      *) printf 'clang\n'; return 0 ;;
+    esac
+  fi
+  ver_line=$("$bin" --version 2>&1 | head -n 1 | tr '[:upper:]' '[:lower:]' || true)
+  case "$ver_line" in
+    *clang*) printf 'clang\n'; return 0 ;;
+    *gcc*) printf 'gcc\n'; return 0 ;;
+  esac
+  case "$(basename "$real_path" | tr '[:upper:]' '[:lower:]')" in
+    *clang*) printf 'clang\n'; return 0 ;;
+    *gcc*) printf 'gcc\n'; return 0 ;;
+  esac
+  echo "FAIL: cc-family: unsupported C compiler family for $bin" >&2
+  return 2
+}
+
+if [ -n "$cc_family" ]; then
+  case "$cc_family" in
+    clang|gcc) ;;
+    *) echo "FAIL: cc-family: expected clang or gcc, got '$cc_family'" >&2; exit 2 ;;
+  esac
+else
+  cc_family=$(detect_cc_family "$cc_bin")
+fi
+
+family_flags=()
+qual_flags=()
+if [ "$cc_family" = clang ]; then
+  family_flags=(-Wno-parentheses-equality)
+  qual_flags=("${qualification[@]+"${qualification[@]}"}")
+fi
+
 jobs="${CC_JOBS:-$(nproc 2>/dev/null || echo 4)}"
-ccflags=(-std=c11 -Wno-parentheses-equality -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread "${qualification[@]+"${qualification[@]}"}" "${inline[@]+"${inline[@]}"}" -I "$runtime")
+ccflags=(-std=c11 "${family_flags[@]+"${family_flags[@]}"}" -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread "${qual_flags[@]+"${qual_flags[@]}"}" "${inline[@]+"${inline[@]}"}" -I "$runtime")
 
 srcs=()
 while IFS= read -r f; do srcs+=("$f"); done < <(find "$units" -maxdepth 1 -name 'tu*.c' | LC_ALL=C sort)
