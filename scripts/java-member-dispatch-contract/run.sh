@@ -269,14 +269,15 @@ fi
 
 mutate() {
   local name=$1 dir=$2
-  python3 - "$name" "$dir/src/check/checker.dawn" "$dir/src/front/parser.dawn" \
-      "$dir/src/lsp/lspq.dawn" <<'PY'
+  python3 - "$name" "$dir/src/check/checker.dawn" "$dir/src/check/checker_calls.dawn" \
+      "$dir/src/front/parser.dawn" "$dir/src/lsp/lspq.dawn" <<'PY'
 from pathlib import Path
 import sys
 
-name, checker_name, parser_name, lspq_name = sys.argv[1:]
+name, checker_name, checker_calls_name, parser_name, lspq_name = sys.argv[1:]
 paths = {
     "checker": Path(checker_name),
+    "checker_calls": Path(checker_calls_name),
     "parser": Path(parser_name),
     "lspq": Path(lspq_name),
 }
@@ -297,6 +298,7 @@ DISPATCH_ARM = """        None -> {
 
 if name == "drop-dispatch":
     replace_once("checker", DISPATCH_ARM, "        None -> ()")
+    replace_once("checker", "module_alias_receiver, ", "")
 elif name == "static-only":
     replace_once(
         "checker",
@@ -309,6 +311,7 @@ elif name == "java-first":
         DISPATCH_ARM,
         "        None -> ()",
     )
+    replace_once("checker", "module_alias_receiver, ", "")
     replace_once(
         "checker",
         "    EFieldAcc(recv, fname, flo, fhi, _, _) -> {\n"
@@ -323,6 +326,7 @@ elif name == "drop-module-guard":
         "          if not module_alias_receiver(cx, recv) {",
         "          if true {",
     )
+    replace_once("checker", "module_alias_receiver, ", "")
 elif name == "field-wins":
     replace_once(
         "checker",
@@ -344,7 +348,7 @@ elif name == "field-wins":
     )
 elif name == "case-fold":
     replace_once(
-        "checker",
+        "checker_calls",
         "    if m0.name == name && m0.is_static == is_static { matching = matching ++ [m0] }",
         "    if str.to_lower(m0.name) == str.to_lower(name) && m0.is_static == is_static {\n"
         "      matching = matching ++ [m0]\n"
@@ -352,7 +356,7 @@ elif name == "case-fold":
     )
 elif name == "drop-staticness":
     replace_once(
-        "checker",
+        "checker_calls",
         "    if m0.name == name && m0.is_static == is_static { matching = matching ++ [m0] }",
         "    if m0.name == name { matching = matching ++ [m0] }",
     )
@@ -365,6 +369,7 @@ elif name == "bare-member-calls":
         "              check_method_call(cx, target, fname, no_args, expected, false, flo, fhi, lo, hi)\n"
         "            }",
     )
+    replace_once("checker", "check_java_static_field, ", "")
 elif name == "parser-uppercase-method":
     replace_once(
         "parser",

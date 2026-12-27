@@ -11,17 +11,17 @@ from pathlib import Path
 from never_probe import ADD_EXPORTS, JAVA, ROOT, compiler_command, run
 
 MUTANT_VARIANTS = [
-    ("bytes", "check/checker.dawn", [
-        ('  } else if p == "[B" {\n    Some(TyBytes)\n', ''),
-        ('  } else if r == "[B" {\n    Some(TyBytes)\n', ''),
-        ('      TyBytes -> js.is_assignable(j, "[B")\n', ''),
+    ("bytes", [
+        ("check/checker_ops.dawn", '  } else if p == "[B" {\n    Some(TyBytes)\n', ''),
+        ("check/checker_ops.dawn", '  } else if r == "[B" {\n    Some(TyBytes)\n', ''),
+        ("check/checker.dawn", '      TyBytes -> js.is_assignable(j, "[B")\n', ''),
     ], "SAM_BYTES_BUILD"),
-    ("narrow", "jvm/emit.dawn", [
-        ('    if rc == "byte" { m.visitInsn(OP_I2B) }\n', ''),
-        ('    if rc == "short" { m.visitInsn(OP_I2S) }\n', ''),
+    ("narrow", [
+        ("jvm/emit.dawn", '    if rc == "byte" { m.visitInsn(OP_I2B) }\n', ''),
+        ("jvm/emit.dawn", '    if rc == "short" { m.visitInsn(OP_I2S) }\n', ''),
         # their imports go with their only uses: an unused import is an
         # error, and a mutant that does not compile proves nothing
-        ('OP_I2B, OP_I2L, OP_I2S, ', 'OP_I2L, '),
+        ("jvm/emit.dawn", 'OP_I2B, OP_I2L, OP_I2S, ', 'OP_I2L, '),
     ], "SAM_NARROW_VALUE"),
 ]
 
@@ -58,7 +58,7 @@ def run_clean(jar, verifier):
 
 
 def run_one_mutant(jar, verifier, variant):
-    name, relative, edits, marker = variant
+    name, edits, marker = variant
     with tempfile.TemporaryDirectory(prefix=f"sam-mutant-{name}-") as tmp:
         work = Path(tmp)
         for directory in ("selfhost", "compiler-plan"):
@@ -67,13 +67,12 @@ def run_one_mutant(jar, verifier, variant):
             [sys.executable, "-B", str(ROOT / "scripts/native-source-tree.py"), "--link-compiler-packages", str(work)],
             "link compiler packages",
         )
-        source = work / "selfhost/src" / relative
-        text = source.read_text()
-        for old, new in edits:
+        for relative, old, new in edits:
+            source = work / "selfhost/src" / relative
+            text = source.read_text()
             if text.count(old) != 1:
                 raise RuntimeError(f"mutation anchor drifted: {relative}: {old!r}")
-            text = text.replace(old, new)
-        source.write_text(text)
+            source.write_text(text.replace(old, new))
         mutant = work / "compiler.jar"
         build_env = {**os.environ, "DAWN_SELFHOST_CP": ""}
         if os.environ.get("DAWN_CLASSFILE_VERIFY_EMBEDDED_STD") == "1":
