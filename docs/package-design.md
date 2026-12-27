@@ -319,7 +319,7 @@ Go 社区普遍讨厌 `/v2`（GORM 甚至把 2.0 打成靠后的 1.x tag 来绕�
 全版本统一规则（`compiler-plan/src/manifestv.dawn` 的 `semv_compat_class` + `compiler-plan/src/source.dawn` 的 `class_conflicts`）：
 - **兼容类定义**：沿用最左非零位规则，`0.0.z` 自成一类，`0.y.x` 属 `0.y.x`，`M.x`（`M >= 1`）属 `M.x`（例如 `1.x`、`2.x`、`10.x`）。
 - **选择与冲突拒收**：MVS 仍按真名取最大需求版本（一次遍历、无上界、无回溯）；选完后 `class_conflicts` 检查所有需求是否落在同一兼容类，跨类（`0.0.x` patch、`0.x` minor、`0 -> 1`、以及 `1.x -> 2.x` / `9.x -> 10.x` 等任意跨主版本）一律报错，诊断落在落后 manifest 上并给出升级提示。
-- **两阶段自举迁移边界**：非自举闭包包 `packages/web`（`web` `10.2.0`）与 `packages/web-jvm`（`web_jvm` `2.0.1`）立即恢复规范包名；处于 `selfhost` 自举闭包内的 `packages/json`（`json3` `3.1.0`）与 `packages/inflate`（`inflate3` `3.1.1`）须待下一次发布推进双链种子（native 与 JAR 种子均不再含 `check_v2_name`）后，在二阶段 2 行提交中恢复为 `json` 与 `inflate`，遵守 [bootstrap.md](bootstrap.md) 种子约束。
+- **两阶段自举迁移边界**：一阶段非自举闭包包 `packages/web`（`web`）与 `packages/web-jvm`（`web_jvm`）恢复规范包名；待 `v0.110.0` 双链种子晋级（native `seq5` 与 JAR 种子均不再含 `check_v2_name`）后，二阶段将处于 `selfhost` 自举闭包内的 `packages/json`（`json`）与 `packages/inflate`（`inflate`）同步恢复为规范包名，遵守 [bootstrap.md](bootstrap.md) 种子约束。
 
 **历史裁决（2026-08-20，已被 2026-12-26 裁决取代）**：当时保留了换名规则并记录 Cargo 式 `(name, major)` 作为多 major 共存触发前的备选；本次改为统一由 `class_conflicts` 守护全主版本，多 major 共存仍沿用原触发条件留裁。
 
