@@ -1,0 +1,1403 @@
+# Pure-CPU CSA2 Paged Block KV Pool, 4-Rank Deterministic Radix Prefix Cache,
+# and DSpark `k=5` Speculative Rollback / Disconnect-Abort Manager for
+# `DeepSeek-V4.1-Flash` (`serve-dsv41`).
+#
+# Why this module lives in its own standalone file beside `dsv41_cache.dawn`
+# and `dsv41_batch.dawn`:
+#   1. Replacing three separate flat GPU KV copies (single-slot contiguous KV,
+#      batch-slot mirror copies, and full-slot prefix snapshots) with one
+#      unified 64-token physical block pool cuts 1M-context VRAM to ~1.95 GiB
+#      per GPU (~16M logical tokens on 4x B200 with GPU-resident Engram) and
+#      eliminates cross-slot `SYNC_SC_TO_SLOT` copies.
+#   2. Keeping block allocation, Radix Prefix Tree deduplication, LRU leaf
+#      eviction, speculative reservation/rollback, and disconnect-abort logic
+#      100% pure-functional and deterministic ensures all 4 TP4/EP4 ranks
+#      derive bit-for-bit identical physical block IDs and `block_table`
+#      layouts from identical control-plane events with zero block-ID sync
+#      traffic, while allowing exhaustive Native and JVM unit testing without
+#      GPU hardware.
+
+use std/list
+use std/map
+
+# ---- Section 1: CSA2 4-Source-Layer Paged Block Geometry & VRAM Budgeter ----
+
+## The 4 KV source layer indices in `DeepSeek-V4.1-Flash` across all 40 layers.
+pub const DSV41_KV_SOURCE_LAYERS: List[Int] = [2, 8, 14, 20]
+
+## Compression ratio per KV source layer (`[2, 2, 2, 1]` -> 2.5 entries/token).
+pub const DSV41_KV_COMPRESS_RATIOS: List[Int] = [2, 2, 2, 1]
+
+## Logical tokens stored in one physical paged KV block.
+pub const DSV41_PAGED_BLOCK_TOKENS: Int = 64
+
+## Bytes per compressed KV entry (`512 * 1B FP8 E4M3FN + 16 * 2B F16 scales`).
+pub const DSV41_COMP_KV_FP8_BYTES_PER_ENTRY: Int = 544
+
+## Bytes per BF16 sparse-indexer key entry (`128 * 2B BF16`, lossless Top-512).
+pub const DSV41_IDX_K_BF16_BYTES_PER_ENTRY: Int = 256
+
+## Combined bytes per compressed entry (`comp_kv` FP8 + `idx_k` BF16).
+pub const DSV41_BYTES_PER_COMPRESSED_ENTRY: Int = 800
+
+## Total paged KV pool bytes per logical token across all 4 source layers
+## (`(0.5 + 0.5 + 0.5 + 1.0) * 800 = 2,000 B/token`).
+pub const DSV41_BYTES_PER_LOGICAL_TOKEN: Int = 2000
+
+## Total bytes per 64-token physical block across all 4 source layers
+## (`(32 + 32 + 32 + 64) * 800 = 128,000 B = 125 KiB/block`).
+pub const DSV41_BYTES_PER_PHYSICAL_BLOCK: Int = 128000
+
+## Default DSpark speculative draft horizon (`k = 5` -> 6-row verify graph).
+pub const DSV41_DSPARK_DRAFT_K: Int = 5
+
+const ONE_MEBI_TOKENS: Int = 1048576
+
+## Typed error returned by [Dsv41PagedKvManager] and geometry helpers.
+pub type PagedKvError =
+  | PagedKvOom(needed_blocks: Int, available_blocks: Int)
+  | PagedKvSlotExists(slot_id: Int)
+  | PagedKvSlotNotFound(slot_id: Int)
+  | PagedKvSpeculativeActive(slot_id: Int)
+  | PagedKvSpeculativeNotActive(slot_id: Int)
+  | PagedKvInvalidArg(message: String)
+derive Show
+
+## Compressed block index and intra-block offset for a logical token position.
+pub type CompressedBlockPos = {
+  block_idx: Int,
+  entry_in_block: Int,
+  entries_per_block: Int,
+} derive Show
+
+## Exact per-GPU VRAM budget and paged KV capacity summary.
+pub type PagedKvBudget = {
+  vram_bytes: Int,
+  weight_bytes: Int,
+  engram_bytes: Int,
+  overhead_bytes: Int,
+  kv_pool_bytes: Int,
+  bytes_per_block: Int,
+  num_blocks: Int,
+  max_logical_tokens: Int,
+  bytes_for_1m_tokens: Int,
+} derive Show
+
+## Return the number of compressed entries stored per 64-token physical block
+## for a source layer with compression `layer_ratio` (`2 -> 32`, `1 -> 64`).
+pub fn compressed_entries_per_block(layer_ratio: Int) -> Result[Int, PagedKvError] =
+  if layer_ratio <= 0 || DSV41_PAGED_BLOCK_TOKENS % layer_ratio != 0 {
+    Err(PagedKvInvalidArg("layer_ratio must be a positive divisor of ${DSV41_PAGED_BLOCK_TOKENS}"))
+  } else {
+    Ok(DSV41_PAGED_BLOCK_TOKENS / layer_ratio)
+  }
+
+## Map a 0-based `logical_pos` to its `(block_idx, entry_in_block)` inside a
+## source layer with compression `layer_ratio` (`2` for layers 2/8/14, `1` for
+## layer 20).
+pub fn logical_to_compressed_block_pos(
+  layer_ratio: Int,
+  logical_pos: Int,
+) -> Result[CompressedBlockPos, PagedKvError] = {
+  if logical_pos < 0 {
+    return Err(PagedKvInvalidArg("logical_pos must be non-negative"))
+  }
+  let epb = compressed_entries_per_block(layer_ratio)?
+  let comp_idx = logical_pos / layer_ratio
+  Ok(CompressedBlockPos {
+    block_idx = comp_idx / epb,
+    entry_in_block = comp_idx % epb,
+    entries_per_block = epb,
+  })
+}
+
+## Compute exact per-GPU paged FP8 KV block capacity and maximum concurrent
+## logical tokens from raw device VRAM and fixed memory reservations.
+pub fn dsv41_paged_kv_budget(
+  vram_bytes: Int,
+  weight_bytes: Int,
+  engram_bytes: Int,
+  overhead_bytes: Int,
+) -> Result[PagedKvBudget, PagedKvError] = {
+  if vram_bytes <= 0 || weight_bytes < 0 || engram_bytes < 0 || overhead_bytes < 0 {
+    return Err(PagedKvInvalidArg("VRAM budget inputs must be non-negative with vram_bytes > 0"))
+  }
+  let used = weight_bytes + engram_bytes + overhead_bytes
+  let avail = if vram_bytes > used { vram_bytes - used } else { 0 }
+  let num_blocks = avail / DSV41_BYTES_PER_PHYSICAL_BLOCK
+  Ok(PagedKvBudget {
+    vram_bytes = vram_bytes,
+    weight_bytes = weight_bytes,
+    engram_bytes = engram_bytes,
+    overhead_bytes = overhead_bytes,
+    kv_pool_bytes = avail,
+    bytes_per_block = DSV41_BYTES_PER_PHYSICAL_BLOCK,
+    num_blocks = num_blocks,
+    max_logical_tokens = num_blocks * DSV41_PAGED_BLOCK_TOKENS,
+    bytes_for_1m_tokens = ONE_MEBI_TOKENS * DSV41_BYTES_PER_LOGICAL_TOKEN,
+  })
+}
+
+# ---- Section 2: Deterministic Block Pool & 4-Rank Radix Prefix Tree ----
+
+## Metadata for one allocated or cached physical block in the pool.
+pub type PhysicalBlock = {
+  block_id: Int,
+  refcount: Int,
+  cached: Bool,
+  parent_block_id: Int,
+  block_hash: Int,
+  tokens: List[Int],
+  child_count: Int,
+  last_used: Int,
+} derive Show
+
+## Active per-request slot state tracked by [Dsv41PagedKvManager].
+pub type PagedSlotState = {
+  slot_id: Int,
+  block_ids: List[Int],
+  tail_tokens: List[Int],
+  total_tokens: Int,
+  cached_prefix_tokens: Int,
+  spec_active: Bool,
+  spec_max_tokens: Int,
+  spec_reserved_blocks: List[Int],
+} derive Show
+
+## Cumulative telemetry counters for paged KV allocation and Radix caching.
+pub type PagedKvStats = {
+  prefix_hits: Int,
+  prefix_misses: Int,
+  cached_tokens_saved: Int,
+  dedup_blocks: Int,
+  evictions: Int,
+  allocations: Int,
+  frees: Int,
+  slots_admitted: Int,
+  slots_finished: Int,
+  slots_aborted: Int,
+  spec_reserves: Int,
+  spec_commits: Int,
+  spec_tokens_accepted: Int,
+  spec_blocks_reclaimed: Int,
+} derive Show
+
+## Result returned by [admit_slot] summarizing prefix cache hits and new blocks.
+pub type AdmitResult = {
+  slot_id: Int,
+  block_ids: List[Int],
+  total_tokens: Int,
+  cached_tokens: Int,
+  new_tokens: Int,
+  allocated_blocks: Int,
+} derive Show
+
+## Result returned by [speculative_reserve] for a DSpark `k=5` verify step.
+pub type SpecReserveResult = {
+  slot_id: Int,
+  reserved_blocks: List[Int],
+  total_verify_blocks: List[Int],
+  max_accept_tokens: Int,
+} derive Show
+
+## Result returned by [speculative_resolve] after block rejection sampling.
+pub type SpecResolveResult = {
+  slot_id: Int,
+  accepted_tokens: Int,
+  total_tokens: Int,
+  block_ids: List[Int],
+  reclaimed_blocks: Int,
+} derive Show
+
+## Pure-functional, 4-rank deterministic Paged Block KV Pool and Radix Prefix
+## Tree manager.
+pub type Dsv41PagedKvManager = {
+  total_blocks: Int,
+  block_tokens: Int,
+  clock: Int,
+  next_fresh_block: Int,
+  recycled_free: List[Int],
+  blocks: Map[Int, PhysicalBlock],
+  radix_buckets: Map[String, List[Int]],
+  evictable_leaves: Map[Int, Int],
+  slots: Map[Int, PagedSlotState],
+  stats: PagedKvStats,
+} derive Show
+
+fn empty_stats() -> PagedKvStats = PagedKvStats {
+  prefix_hits = 0,
+  prefix_misses = 0,
+  cached_tokens_saved = 0,
+  dedup_blocks = 0,
+  evictions = 0,
+  allocations = 0,
+  frees = 0,
+  slots_admitted = 0,
+  slots_finished = 0,
+  slots_aborted = 0,
+  spec_reserves = 0,
+  spec_commits = 0,
+  spec_tokens_accepted = 0,
+  spec_blocks_reclaimed = 0,
+}
+
+## Construct a fresh [Dsv41PagedKvManager] managing `total_blocks` physical
+## blocks of `block_tokens` logical tokens each (default `64`).
+pub fn new_paged_kv_manager(
+  total_blocks: Int,
+  block_tokens: Int = DSV41_PAGED_BLOCK_TOKENS,
+) -> Result[Dsv41PagedKvManager, PagedKvError] = {
+  if total_blocks <= 0 {
+    return Err(PagedKvInvalidArg("total_blocks must be positive"))
+  }
+  if block_tokens <= 0 {
+    return Err(PagedKvInvalidArg("block_tokens must be positive"))
+  }
+  Ok(Dsv41PagedKvManager {
+    total_blocks = total_blocks,
+    block_tokens = block_tokens,
+    clock = 0,
+    next_fresh_block = 0,
+    recycled_free = [],
+    blocks = map.empty(),
+    radix_buckets = map.empty(),
+    evictable_leaves = map.empty(),
+    slots = map.empty(),
+    stats = empty_stats(),
+  })
+}
+
+## Return the count of immediately free (unallocated, uncached) physical blocks.
+pub fn free_block_count(mgr: Dsv41PagedKvManager) -> Int =
+  (mgr.total_blocks - mgr.next_fresh_block) + len(mgr.recycled_free)
+
+## Return the count of cached blocks currently holding `refcount == 0` that can
+## be reclaimed on demand under memory pressure.
+pub fn evictable_block_count(mgr: Dsv41PagedKvManager) -> Int = {
+  map.fold(mgr.blocks, 0, (acc, _bid, blk) =>
+      if blk.cached && blk.refcount == 0 { acc + 1 } else { acc }
+  )
+}
+
+## Return the count of pinned physical blocks currently owned by active slots
+## (`refcount > 0`).
+pub fn pinned_block_count(mgr: Dsv41PagedKvManager) -> Int = {
+  map.fold(mgr.blocks, 0, (acc, _bid, blk) =>
+      if blk.refcount > 0 { acc + 1 } else { acc }
+  )
+}
+
+## Return the count of cached physical blocks currently resident in the Radix
+## Prefix Tree (both pinned and unpinned).
+pub fn cached_block_count(mgr: Dsv41PagedKvManager) -> Int = {
+  map.fold(mgr.blocks, 0, (acc, _bid, blk) =>
+      if blk.cached { acc + 1 } else { acc }
+  )
+}
+
+## Deterministic 64-bit chained block hash mixing `parent_hash` and all token
+## IDs in `tokens`. Identical on Native and JVM 64-bit two's-complement `Int`.
+pub fn compute_block_hash(parent_hash: Int, tokens: List[Int]) -> Int = {
+  var h = parent_hash ^ 0x517cc1b727220a95
+  for tok in tokens {
+    let mixed = (tok + 0x1e3779b97f4a7c15) * 0x3f58476d1ce4e5b9
+    h = (h ^ mixed) * 0x100000001b3 + len(tokens)
+  }
+  h ^ (h >> 31)
+}
+
+fn radix_key(parent_block_id: Int, block_hash: Int) -> String =
+  "${parent_block_id}:${block_hash}"
+
+fn list_remove_int(xs: List[Int], target: Int) -> List[Int] = {
+  var out: List[Int] = []
+  for x in xs {
+    if x != target {
+      out = out ++ [x]
+    }
+  }
+  out
+}
+
+fn list_replace_last(xs: List[Int], replacement: Int) -> List[Int] = {
+  let n = len(xs)
+  if n == 0 {
+    [replacement]
+  } else {
+    list.slice(xs, 0, n - 1) ++ [replacement]
+  }
+}
+
+fn tick_clock(mgr: Dsv41PagedKvManager) -> (Dsv41PagedKvManager, Int) = {
+  let next_t = mgr.clock + 1
+  (Dsv41PagedKvManager { ..mgr, clock = next_t }, next_t)
+}
+
+fn radix_lookup(
+  mgr: Dsv41PagedKvManager,
+  parent_block_id: Int,
+  block_hash: Int,
+  tokens: List[Int],
+) -> Option[Int] = {
+  let key = radix_key(parent_block_id, block_hash)
+  match map.get(mgr.radix_buckets, key) {
+    None -> None
+    Some(cands) -> {
+      for bid in cands {
+        match map.get(mgr.blocks, bid) {
+          Some(blk) if blk.cached && blk.parent_block_id == parent_block_id && blk.tokens == tokens -> {
+            return Some(bid)
+          }
+          _ -> ()
+        }
+      }
+      None
+    }
+  }
+}
+
+fn radix_insert_entry(
+  buckets: Map[String, List[Int]],
+  parent_block_id: Int,
+  block_hash: Int,
+  bid: Int,
+) -> Map[String, List[Int]] = {
+  let key = radix_key(parent_block_id, block_hash)
+  let prev = match map.get(buckets, key) {
+    Some(xs) -> xs
+    None -> []
+  }
+  map.insert(buckets, key, prev ++ [bid])
+}
+
+fn radix_remove_entry(
+  buckets: Map[String, List[Int]],
+  parent_block_id: Int,
+  block_hash: Int,
+  bid: Int,
+) -> Map[String, List[Int]] = {
+  let key = radix_key(parent_block_id, block_hash)
+  match map.get(buckets, key) {
+    None -> buckets
+    Some(xs) -> {
+      let rem = list_remove_int(xs, bid)
+      if len(rem) == 0 {
+        map.remove(buckets, key)
+      } else {
+        map.insert(buckets, key, rem)
+      }
+    }
+  }
+}
+
+fn select_lru_leaf(leaves: Map[Int, Int]) -> Option[Int] = {
+  let (best_bid, _best_ts) = map.fold(leaves, (-1, 0), (best, bid, ts) => {
+    let (cur_bid, cur_ts) = best
+    if cur_bid < 0 || ts < cur_ts || (ts == cur_ts && bid < cur_bid) {
+      (bid, ts)
+    } else {
+      best
+    }
+  })
+  if best_bid < 0 { None } else { Some(best_bid) }
+}
+
+fn evict_one_leaf(mgr: Dsv41PagedKvManager) -> Option[(Dsv41PagedKvManager, Int)] = {
+  let victim_id = match select_lru_leaf(mgr.evictable_leaves) {
+    Some(bid) -> bid
+    None -> return None
+  }
+  let victim = match map.get(mgr.blocks, victim_id) {
+    Some(b) -> b
+    None -> return None
+  }
+  var blocks1 = map.remove(mgr.blocks, victim_id)
+  let buckets1 = radix_remove_entry(mgr.radix_buckets, victim.parent_block_id, victim.block_hash, victim_id)
+  var leaves1 = map.remove(mgr.evictable_leaves, victim_id)
+
+  if victim.parent_block_id >= 0 {
+    match map.get(blocks1, victim.parent_block_id) {
+      Some(parent) -> {
+        let next_cc = if parent.child_count > 0 { parent.child_count - 1 } else { 0 }
+        let parent1 = PhysicalBlock { ..parent, child_count = next_cc }
+        blocks1 = map.insert(blocks1, parent.block_id, parent1)
+        if parent1.cached && parent1.refcount == 0 && parent1.child_count == 0 {
+          leaves1 = map.insert(leaves1, parent1.block_id, parent1.last_used)
+        }
+      }
+      None -> ()
+    }
+  }
+  let st1 = PagedKvStats { ..mgr.stats, evictions = mgr.stats.evictions + 1 }
+  let mgr1 = Dsv41PagedKvManager {
+    ..mgr,
+    blocks = blocks1,
+    radix_buckets = buckets1,
+    evictable_leaves = leaves1,
+    stats = st1,
+  }
+  Some((mgr1, victim_id))
+}
+
+fn alloc_physical_block(mgr0: Dsv41PagedKvManager) -> Result[(Dsv41PagedKvManager, Int), PagedKvError] = {
+  let (mgr, now) = tick_clock(mgr0)
+  let (mgr1, bid) = if len(mgr.recycled_free) > 0 {
+    let n = len(mgr.recycled_free)
+    let popped = mgr.recycled_free[n - 1]
+    let rest = list.slice(mgr.recycled_free, 0, n - 1)
+    (Dsv41PagedKvManager { ..mgr, recycled_free = rest }, popped)
+  } else if mgr.next_fresh_block < mgr.total_blocks {
+    let fresh = mgr.next_fresh_block
+    (Dsv41PagedKvManager { ..mgr, next_fresh_block = fresh + 1 }, fresh)
+  } else {
+    match evict_one_leaf(mgr) {
+      Some((m_ev, reused_id)) -> (m_ev, reused_id)
+      None -> return Err(PagedKvOom(1, 0))
+    }
+  }
+  let blk = PhysicalBlock {
+    block_id = bid,
+    refcount = 1,
+    cached = false,
+    parent_block_id = -1,
+    block_hash = 0,
+    tokens = [],
+    child_count = 0,
+    last_used = now,
+  }
+  let st1 = PagedKvStats { ..mgr1.stats, allocations = mgr1.stats.allocations + 1 }
+  let mgr2 = Dsv41PagedKvManager {
+    ..mgr1,
+    blocks = map.insert(mgr1.blocks, bid, blk),
+    stats = st1,
+  }
+  Ok((mgr2, bid))
+}
+
+fn pin_existing_block(mgr0: Dsv41PagedKvManager, bid: Int) -> Dsv41PagedKvManager = {
+  let (mgr, now) = tick_clock(mgr0)
+  match map.get(mgr.blocks, bid) {
+    None -> mgr
+    Some(blk) -> {
+      let blk1 = PhysicalBlock { ..blk, refcount = blk.refcount + 1, last_used = now }
+      Dsv41PagedKvManager {
+        ..mgr,
+        blocks = map.insert(mgr.blocks, bid, blk1),
+        evictable_leaves = map.remove(mgr.evictable_leaves, bid),
+      }
+    }
+  }
+}
+
+fn unpin_block(mgr0: Dsv41PagedKvManager, bid: Int) -> Dsv41PagedKvManager = {
+  let (mgr, now) = tick_clock(mgr0)
+  match map.get(mgr.blocks, bid) {
+    None -> mgr
+    Some(blk) -> {
+      let next_rc = if blk.refcount > 0 { blk.refcount - 1 } else { 0 }
+      if blk.cached {
+        let blk1 = PhysicalBlock { ..blk, refcount = next_rc, last_used = now }
+        let leaves1 = if next_rc == 0 && blk1.child_count == 0 {
+          map.insert(mgr.evictable_leaves, bid, now)
+        } else {
+          mgr.evictable_leaves
+        }
+        Dsv41PagedKvManager {
+          ..mgr,
+          blocks = map.insert(mgr.blocks, bid, blk1),
+          evictable_leaves = leaves1,
+        }
+      } else if next_rc == 0 {
+        let st1 = PagedKvStats { ..mgr.stats, frees = mgr.stats.frees + 1 }
+        Dsv41PagedKvManager {
+          ..mgr,
+          blocks = map.remove(mgr.blocks, bid),
+          recycled_free = mgr.recycled_free ++ [bid],
+          stats = st1,
+        }
+      } else {
+        let blk1 = PhysicalBlock { ..blk, refcount = next_rc, last_used = now }
+        Dsv41PagedKvManager {
+          ..mgr,
+          blocks = map.insert(mgr.blocks, bid, blk1),
+        }
+      }
+    }
+  }
+}
+
+fn parent_hash_of(mgr: Dsv41PagedKvManager, parent_block_id: Int) -> Int =
+  if parent_block_id < 0 {
+    0
+  } else {
+    match map.get(mgr.blocks, parent_block_id) {
+      Some(p) -> p.block_hash
+      None -> 0
+    }
+  }
+
+fn promote_private_block_to_radix(
+  mgr0: Dsv41PagedKvManager,
+  parent_block_id: Int,
+  private_bid: Int,
+  full_tokens: List[Int],
+) -> (Dsv41PagedKvManager, Int) = {
+  let p_hash = parent_hash_of(mgr0, parent_block_id)
+  let h = compute_block_hash(p_hash, full_tokens)
+  match radix_lookup(mgr0, parent_block_id, h, full_tokens) {
+    Some(existing_bid) -> {
+      let mgr1 = pin_existing_block(mgr0, existing_bid)
+      let mgr2 = unpin_block(mgr1, private_bid)
+      let st = PagedKvStats { ..mgr2.stats, dedup_blocks = mgr2.stats.dedup_blocks + 1 }
+      (Dsv41PagedKvManager { ..mgr2, stats = st }, existing_bid)
+    }
+    None -> {
+      let (mgr1, now) = tick_clock(mgr0)
+      var blocks1 = mgr1.blocks
+      var leaves1 = mgr1.evictable_leaves
+      if parent_block_id >= 0 {
+        match map.get(blocks1, parent_block_id) {
+          Some(parent) -> {
+            let parent1 = PhysicalBlock { ..parent, child_count = parent.child_count + 1 }
+            blocks1 = map.insert(blocks1, parent_block_id, parent1)
+            leaves1 = map.remove(leaves1, parent_block_id)
+          }
+          None -> ()
+        }
+      }
+      let cur = match map.get(blocks1, private_bid) {
+        Some(b) -> b
+        None -> PhysicalBlock {
+          block_id = private_bid,
+          refcount = 1,
+          cached = false,
+          parent_block_id = -1,
+          block_hash = 0,
+          tokens = [],
+          child_count = 0,
+          last_used = now,
+        }
+      }
+      let promoted = PhysicalBlock {
+        ..cur,
+        cached = true,
+        parent_block_id = parent_block_id,
+        block_hash = h,
+        tokens = full_tokens,
+        last_used = now,
+      }
+      blocks1 = map.insert(blocks1, private_bid, promoted)
+      let buckets1 = radix_insert_entry(mgr1.radix_buckets, parent_block_id, h, private_bid)
+      let mgr2 = Dsv41PagedKvManager {
+        ..mgr1,
+        blocks = blocks1,
+        radix_buckets = buckets1,
+        evictable_leaves = leaves1,
+      }
+      (mgr2, private_bid)
+    }
+  }
+}
+
+fn last_cached_parent_for_slot(mgr: Dsv41PagedKvManager, slot: PagedSlotState) -> Int = {
+  let n = len(slot.block_ids)
+  let full_cnt = if len(slot.tail_tokens) > 0 { n - 1 } else { n }
+  if full_cnt <= 0 {
+    -1
+  } else {
+    let bid = slot.block_ids[full_cnt - 1]
+    match map.get(mgr.blocks, bid) {
+      Some(b) if b.cached -> bid
+      _ -> -1
+    }
+  }
+}
+
+# ---- Section 3: Unified Multi-Mode Slot Lifecycle & `block_table` Packing ----
+
+## Admit a new request slot `slot_id` with `prompt_tokens`. Matches the longest
+## cached 64-token block prefix in the Radix Prefix Tree (pinning matched
+## blocks so they cannot be self-evicted), allocates remaining prompt blocks,
+## and returns `Err(PagedKvOom)` with atomic rollback if capacity is exceeded.
+pub fn admit_slot(
+  mgr0: Dsv41PagedKvManager,
+  slot_id: Int,
+  prompt_tokens: List[Int],
+) -> Result[(Dsv41PagedKvManager, AdmitResult), PagedKvError] = {
+  if slot_id < 0 {
+    return Err(PagedKvInvalidArg("slot_id must be non-negative"))
+  }
+  if map.has(mgr0.slots, slot_id) {
+    return Err(PagedKvSlotExists(slot_id))
+  }
+  let bs = mgr0.block_tokens
+  let total_len = len(prompt_tokens)
+  let num_full = total_len / bs
+  let rem = total_len % bs
+
+  # Step 1: match longest cached full-block prefix without mutating mgr0.
+  var matched_ids: List[Int] = []
+  var parent_id = -1
+  var parent_h = 0
+  var bi = 0
+  var matching = true
+  while bi < num_full && matching {
+    let chunk = list.slice(prompt_tokens, bi * bs, (bi + 1) * bs)
+    let h = compute_block_hash(parent_h, chunk)
+    match radix_lookup(mgr0, parent_id, h, chunk) {
+      Some(bid) -> {
+        matched_ids = matched_ids ++ [bid]
+        parent_id = bid
+        parent_h = h
+        bi = bi + 1
+      }
+      None -> { matching = false }
+    }
+  }
+  let matched_cnt = len(matched_ids)
+  let total_needed_blocks = if total_len == 0 { 0 } else { (total_len + bs - 1) / bs }
+  let alloc_needed = total_needed_blocks - matched_cnt
+
+  # Step 2: pin matched prefix blocks first to prevent self-eviction.
+  var mgr = mgr0
+  for bid in matched_ids {
+    mgr = pin_existing_block(mgr, bid)
+  }
+
+  # Step 3: fail-fast OOM check with exact availability count after pinning.
+  let avail = free_block_count(mgr) + evictable_block_count(mgr)
+  if alloc_needed > avail {
+    return Err(PagedKvOom(alloc_needed, avail))
+  }
+
+  # Step 4: allocate and cache remaining full prompt blocks in order.
+  var slot_blocks = matched_ids
+  var fi = matched_cnt
+  while fi < num_full {
+    let chunk = list.slice(prompt_tokens, fi * bs, (fi + 1) * bs)
+    let (m1, new_bid) = alloc_physical_block(mgr)?
+    let (m2, cached_bid) = promote_private_block_to_radix(m1, parent_id, new_bid, chunk)
+    mgr = m2
+    slot_blocks = slot_blocks ++ [cached_bid]
+    parent_id = cached_bid
+    fi = fi + 1
+  }
+
+  # Step 5: allocate private partial tail block when prompt is not block-aligned.
+  var tail_toks: List[Int] = []
+  if rem > 0 {
+    let (m1, tail_bid) = alloc_physical_block(mgr)?
+    mgr = m1
+    slot_blocks = slot_blocks ++ [tail_bid]
+    tail_toks = list.slice(prompt_tokens, num_full * bs, total_len)
+  }
+
+  let cached_toks = matched_cnt * bs
+  let st0 = mgr.stats
+  let st1 = PagedKvStats {
+    ..st0,
+    prefix_hits = st0.prefix_hits + (if matched_cnt > 0 { 1 } else { 0 }),
+    prefix_misses = st0.prefix_misses + (if matched_cnt == 0 { 1 } else { 0 }),
+    cached_tokens_saved = st0.cached_tokens_saved + cached_toks,
+    slots_admitted = st0.slots_admitted + 1,
+  }
+  let slot = PagedSlotState {
+    slot_id = slot_id,
+    block_ids = slot_blocks,
+    tail_tokens = tail_toks,
+    total_tokens = total_len,
+    cached_prefix_tokens = cached_toks,
+    spec_active = false,
+    spec_max_tokens = 0,
+    spec_reserved_blocks = [],
+  }
+  let mgr_done = Dsv41PagedKvManager {
+    ..mgr,
+    slots = map.insert(mgr.slots, slot_id, slot),
+    stats = st1,
+  }
+  Ok((
+    mgr_done,
+    AdmitResult {
+      slot_id = slot_id,
+      block_ids = slot_blocks,
+      total_tokens = total_len,
+      cached_tokens = cached_toks,
+      new_tokens = total_len - cached_toks,
+      allocated_blocks = alloc_needed,
+    },
+  ))
+}
+
+fn append_tokens_using_pool(
+  mgr0: Dsv41PagedKvManager,
+  slot0: PagedSlotState,
+  new_tokens: List[Int],
+  reserved_in: List[Int],
+) -> Result[(Dsv41PagedKvManager, PagedSlotState, List[Int]), PagedKvError] = {
+  if len(new_tokens) == 0 {
+    return Ok((mgr0, slot0, reserved_in))
+  }
+  let bs = mgr0.block_tokens
+  var mgr = mgr0
+  var block_ids = slot0.block_ids
+  var parent_id = last_cached_parent_for_slot(mgr, slot0)
+  var reserved = reserved_in
+  var res_idx = 0
+  let combined = slot0.tail_tokens ++ new_tokens
+  var pos = 0
+
+  # Complete existing private tail block first if one exists.
+  if len(slot0.tail_tokens) > 0 {
+    if len(combined) < bs {
+      let slot1 = PagedSlotState {
+        ..slot0,
+        tail_tokens = combined,
+        total_tokens = slot0.total_tokens + len(new_tokens),
+      }
+      return Ok((mgr, slot1, reserved))
+    }
+    let first_full = list.slice(combined, 0, bs)
+    let tail_bid = block_ids[len(block_ids) - 1]
+    let (m1, resolved_bid) = promote_private_block_to_radix(mgr, parent_id, tail_bid, first_full)
+    mgr = m1
+    block_ids = list_replace_last(block_ids, resolved_bid)
+    parent_id = resolved_bid
+    pos = bs
+  }
+
+  # Process any remaining full 64-token blocks.
+  while pos + bs <= len(combined) {
+    let chunk = list.slice(combined, pos, pos + bs)
+    let p_hash = parent_hash_of(mgr, parent_id)
+    let h = compute_block_hash(p_hash, chunk)
+    match radix_lookup(mgr, parent_id, h, chunk) {
+      Some(existing_bid) -> {
+        mgr = pin_existing_block(mgr, existing_bid)
+        let st = PagedKvStats { ..mgr.stats, dedup_blocks = mgr.stats.dedup_blocks + 1 }
+        mgr = Dsv41PagedKvManager { ..mgr, stats = st }
+        block_ids = block_ids ++ [existing_bid]
+        parent_id = existing_bid
+      }
+      None -> {
+        let (m1, bid) = if res_idx < len(reserved) {
+          let r = reserved[res_idx]
+          res_idx = res_idx + 1
+          (mgr, r)
+        } else {
+          alloc_physical_block(mgr)?
+        }
+        let (m2, cached_bid) = promote_private_block_to_radix(m1, parent_id, bid, chunk)
+        mgr = m2
+        block_ids = block_ids ++ [cached_bid]
+        parent_id = cached_bid
+      }
+    }
+    pos = pos + bs
+  }
+
+  # Trailing partial tokens (< 64) reside in a private uncached tail block.
+  var next_tail: List[Int] = []
+  if pos < len(combined) {
+    next_tail = list.slice(combined, pos, len(combined))
+    let (m1, tail_bid) = if res_idx < len(reserved) {
+      let r = reserved[res_idx]
+      res_idx = res_idx + 1
+      (mgr, r)
+    } else {
+      alloc_physical_block(mgr)?
+    }
+    mgr = m1
+    block_ids = block_ids ++ [tail_bid]
+  }
+
+  let unused_reserved = if res_idx < len(reserved) {
+    list.slice(reserved, res_idx, len(reserved))
+  } else {
+    []
+  }
+  let slot1 = PagedSlotState {
+    ..slot0,
+    block_ids = block_ids,
+    tail_tokens = next_tail,
+    total_tokens = slot0.total_tokens + len(new_tokens),
+  }
+  Ok((mgr, slot1, unused_reserved))
+}
+
+## Append 1 or more newly produced or chunked-prefill tokens to active slot
+## `slot_id`. Newly completed 64-token blocks are inserted into the Radix
+## Prefix Tree (deduplicating automatically if already cached).
+pub fn append_decode_tokens(
+  mgr0: Dsv41PagedKvManager,
+  slot_id: Int,
+  new_tokens: List[Int],
+) -> Result[(Dsv41PagedKvManager, PagedSlotState), PagedKvError] = {
+  let slot0 = match map.get(mgr0.slots, slot_id) {
+    Some(s) -> s
+    None -> return Err(PagedKvSlotNotFound(slot_id))
+  }
+  if slot0.spec_active {
+    return Err(PagedKvSpeculativeActive(slot_id))
+  }
+  let (mgr1, slot1, _unused) = append_tokens_using_pool(mgr0, slot0, new_tokens, [])?
+  let mgr2 = Dsv41PagedKvManager {
+    ..mgr1,
+    slots = map.insert(mgr1.slots, slot_id, slot1),
+  }
+  Ok((mgr2, slot1))
+}
+
+## Reserve tentative physical tail blocks for a speculative verify step of
+## `k_draft` draft tokens (`1 + k_draft` max accepted tokens, e.g. `k = 5` ->
+## 6-row DSpark verify). Reserved blocks remain private until resolved.
+pub fn speculative_reserve(
+  mgr0: Dsv41PagedKvManager,
+  slot_id: Int,
+  k_draft: Int = DSV41_DSPARK_DRAFT_K,
+) -> Result[(Dsv41PagedKvManager, SpecReserveResult), PagedKvError] = {
+  if k_draft <= 0 {
+    return Err(PagedKvInvalidArg("k_draft must be positive"))
+  }
+  let slot0 = match map.get(mgr0.slots, slot_id) {
+    Some(s) -> s
+    None -> return Err(PagedKvSlotNotFound(slot_id))
+  }
+  if slot0.spec_active {
+    return Err(PagedKvSpeculativeActive(slot_id))
+  }
+  let bs = mgr0.block_tokens
+  let max_accept = k_draft + 1
+  let projected_tokens = slot0.total_tokens + max_accept
+  let need_blocks = (projected_tokens + bs - 1) / bs
+  let extra = if need_blocks > len(slot0.block_ids) {
+    need_blocks - len(slot0.block_ids)
+  } else {
+    0
+  }
+  let avail = free_block_count(mgr0) + evictable_block_count(mgr0)
+  if extra > avail {
+    return Err(PagedKvOom(extra, avail))
+  }
+  var mgr = mgr0
+  var reserved: List[Int] = []
+  var i = 0
+  while i < extra {
+    let (m1, bid) = alloc_physical_block(mgr)?
+    mgr = m1
+    reserved = reserved ++ [bid]
+    i = i + 1
+  }
+  let slot1 = PagedSlotState {
+    ..slot0,
+    spec_active = true,
+    spec_max_tokens = max_accept,
+    spec_reserved_blocks = reserved,
+  }
+  let st1 = PagedKvStats { ..mgr.stats, spec_reserves = mgr.stats.spec_reserves + 1 }
+  let mgr2 = Dsv41PagedKvManager {
+    ..mgr,
+    slots = map.insert(mgr.slots, slot_id, slot1),
+    stats = st1,
+  }
+  Ok((
+    mgr2,
+    SpecReserveResult {
+      slot_id = slot_id,
+      reserved_blocks = reserved,
+      total_verify_blocks = slot1.block_ids ++ reserved,
+      max_accept_tokens = max_accept,
+    },
+  ))
+}
+
+## Commit `accepted_tokens` (`0 .. k_draft + 1`) after speculative verification,
+## promoting any newly completed 64-token blocks into the Radix Prefix Tree and
+## immediately freeing all rejected or unused tentative tail blocks.
+pub fn speculative_resolve(
+  mgr0: Dsv41PagedKvManager,
+  slot_id: Int,
+  accepted_tokens: List[Int],
+) -> Result[(Dsv41PagedKvManager, SpecResolveResult), PagedKvError] = {
+  let slot0 = match map.get(mgr0.slots, slot_id) {
+    Some(s) -> s
+    None -> return Err(PagedKvSlotNotFound(slot_id))
+  }
+  if not slot0.spec_active {
+    return Err(PagedKvSpeculativeNotActive(slot_id))
+  }
+  if len(accepted_tokens) > slot0.spec_max_tokens {
+    return Err(PagedKvInvalidArg("accepted_tokens length exceeds reserved speculative horizon"))
+  }
+  let cleared_slot = PagedSlotState {
+    ..slot0,
+    spec_active = false,
+    spec_max_tokens = 0,
+    spec_reserved_blocks = [],
+  }
+  let (mgr1, slot1, unused) = append_tokens_using_pool(
+    mgr0,
+    cleared_slot,
+    accepted_tokens,
+    slot0.spec_reserved_blocks,
+  )?
+  var mgr = mgr1
+  for bid in unused {
+    mgr = unpin_block(mgr, bid)
+  }
+  let st0 = mgr.stats
+  let st1 = PagedKvStats {
+    ..st0,
+    spec_commits = st0.spec_commits + 1,
+    spec_tokens_accepted = st0.spec_tokens_accepted + len(accepted_tokens),
+    spec_blocks_reclaimed = st0.spec_blocks_reclaimed + len(unused),
+  }
+  let mgr_done = Dsv41PagedKvManager {
+    ..mgr,
+    slots = map.insert(mgr.slots, slot_id, slot1),
+    stats = st1,
+  }
+  Ok((
+    mgr_done,
+    SpecResolveResult {
+      slot_id = slot_id,
+      accepted_tokens = len(accepted_tokens),
+      total_tokens = slot1.total_tokens,
+      block_ids = slot1.block_ids,
+      reclaimed_blocks = len(unused),
+    },
+  ))
+}
+
+fn release_slot_blocks(
+  mgr0: Dsv41PagedKvManager,
+  slot_id: Int,
+  is_abort: Bool,
+) -> Result[Dsv41PagedKvManager, PagedKvError] = {
+  let slot = match map.get(mgr0.slots, slot_id) {
+    Some(s) -> s
+    None -> return Err(PagedKvSlotNotFound(slot_id))
+  }
+  var mgr = mgr0
+  for bid in slot.spec_reserved_blocks {
+    mgr = unpin_block(mgr, bid)
+  }
+  for bid in slot.block_ids {
+    mgr = unpin_block(mgr, bid)
+  }
+  let st0 = mgr.stats
+  let st1 = if is_abort {
+    PagedKvStats { ..st0, slots_aborted = st0.slots_aborted + 1 }
+  } else {
+    PagedKvStats { ..st0, slots_finished = st0.slots_finished + 1 }
+  }
+  Ok(Dsv41PagedKvManager {
+    ..mgr,
+    slots = map.remove(mgr.slots, slot_id),
+    stats = st1,
+  })
+}
+
+## Complete slot `slot_id`: unpin every block so completed 64-token blocks stay
+## resident in the Radix LRU cache (`refcount == 0`) while partial private tail
+## blocks and any tentative blocks are immediately freed.
+pub fn finish_slot(
+  mgr: Dsv41PagedKvManager,
+  slot_id: Int,
+) -> Result[Dsv41PagedKvManager, PagedKvError] =
+  release_slot_blocks(mgr, slot_id, false)
+
+## Immediately abort slot `slot_id` (wired to `CTRL_OP_ABORT_SLOT` on client
+## disconnect): unpin shared prefix blocks and immediately reclaim all private
+## partial and speculative blocks with zero leaks.
+pub fn abort_slot(
+  mgr: Dsv41PagedKvManager,
+  slot_id: Int,
+) -> Result[Dsv41PagedKvManager, PagedKvError] =
+  release_slot_blocks(mgr, slot_id, true)
+
+## Evict all unpinned (`refcount == 0`) cached blocks from the Radix Prefix
+## Tree in deterministic LRU leaf order, returning `(next_mgr, evicted_count)`.
+pub fn flush_prefix_cache(mgr0: Dsv41PagedKvManager) -> (Dsv41PagedKvManager, Int) = {
+  var mgr = mgr0
+  var evicted = 0
+  var keep_going = true
+  while keep_going {
+    match evict_one_leaf(mgr) {
+      Some((m1, bid)) -> {
+        let st1 = PagedKvStats { ..m1.stats, frees = m1.stats.frees + 1 }
+        mgr = Dsv41PagedKvManager {
+          ..m1,
+          recycled_free = m1.recycled_free ++ [bid],
+          stats = st1,
+        }
+        evicted = evicted + 1
+      }
+      None -> { keep_going = false }
+    }
+  }
+  (mgr, evicted)
+}
+
+## Pack one active slot's physical block table (`block_ids ++ spec_reserved`)
+## into a fixed-width `List[Int]` of length `max_blocks`, padded with
+## `pad_value` (default `-1`).
+pub fn pack_slot_block_table(
+  mgr: Dsv41PagedKvManager,
+  slot_id: Int,
+  max_blocks: Int,
+  pad_value: Int = -1,
+) -> Result[List[Int], PagedKvError] = {
+  if max_blocks <= 0 {
+    return Err(PagedKvInvalidArg("max_blocks must be positive"))
+  }
+  let slot = match map.get(mgr.slots, slot_id) {
+    Some(s) -> s
+    None -> return Err(PagedKvSlotNotFound(slot_id))
+  }
+  let live = slot.block_ids ++ slot.spec_reserved_blocks
+  if len(live) > max_blocks {
+    return Err(PagedKvInvalidArg("slot ${slot_id} requires ${len(live)} blocks, exceeding max_blocks=${max_blocks}"))
+  }
+  var row = live
+  while len(row) < max_blocks {
+    row = row ++ [pad_value]
+  }
+  Ok(row)
+}
+
+## Pack a batch of `slot_ids` into a flat row-major `[B, max_blocks]`
+## `List[Int]` ready for GPU upload. Negative `slot_id` entries emit padding
+## rows filled with `pad_value` (`-1`) for CUDA Graph bucket padding.
+pub fn pack_batch_block_tables(
+  mgr: Dsv41PagedKvManager,
+  slot_ids: List[Int],
+  max_blocks: Int,
+  pad_value: Int = -1,
+) -> Result[List[Int], PagedKvError] = {
+  if max_blocks <= 0 {
+    return Err(PagedKvInvalidArg("max_blocks must be positive"))
+  }
+  var flat: List[Int] = []
+  for sid in slot_ids {
+    if sid < 0 {
+      var i = 0
+      while i < max_blocks {
+        flat = flat ++ [pad_value]
+        i = i + 1
+      }
+    } else {
+      let row = pack_slot_block_table(mgr, sid, max_blocks, pad_value)?
+      flat = flat ++ row
+    }
+  }
+  Ok(flat)
+}
+
+## Verify all structural invariants of [Dsv41PagedKvManager]: exact block
+## conservation, exact refcount accounting across active slots, valid Radix
+## parent links, and strict leaf/unpinned membership of `evictable_leaves`.
+pub fn manager_invariants_ok(mgr: Dsv41PagedKvManager) -> Bool = {
+  if len(mgr.blocks) + free_block_count(mgr) != mgr.total_blocks {
+    return false
+  }
+  var expected_rc: Map[Int, Int] = map.empty()
+  for slot in map.values(mgr.slots) {
+    for bid in slot.block_ids {
+      let cur = match map.get(expected_rc, bid) { Some(n) -> n, None -> 0 }
+      expected_rc = map.insert(expected_rc, bid, cur + 1)
+    }
+    for bid in slot.spec_reserved_blocks {
+      let cur = match map.get(expected_rc, bid) { Some(n) -> n, None -> 0 }
+      expected_rc = map.insert(expected_rc, bid, cur + 1)
+    }
+  }
+  for blk in map.values(mgr.blocks) {
+    let want_rc = match map.get(expected_rc, blk.block_id) { Some(n) -> n, None -> 0 }
+    if blk.refcount != want_rc {
+      return false
+    }
+    if not blk.cached && blk.refcount == 0 {
+      return false
+    }
+    let is_evict_leaf = blk.cached && blk.refcount == 0 && blk.child_count == 0
+    if map.has(mgr.evictable_leaves, blk.block_id) != is_evict_leaf {
+      return false
+    }
+    if blk.cached && blk.parent_block_id >= 0 && not map.has(mgr.blocks, blk.parent_block_id) {
+      return false
+    }
+  }
+  for bid in map.keys(mgr.evictable_leaves) {
+    if not map.has(mgr.blocks, bid) {
+      return false
+    }
+  }
+  true
+}
+
+# ---- Section 4: Pure-CPU Unit Tests (Native + JVM) ----
+
+fn must_pkv[T](r: Result[T, PagedKvError]) -> T =
+  match r {
+    Ok(v) -> v
+    Err(e) -> panic("unexpected PagedKvError: ${e}")
+  }
+
+fn make_seq_tokens(start: Int, count: Int) -> List[Int] = {
+  var out: List[Int] = []
+  var i = 0
+  while i < count {
+    out = out ++ [start + i]
+    i = i + 1
+  }
+  out
+}
+
+test "dsv41_paged_kv verifies 4x B200 VRAM budget, 1M context math, and CSA2 block geometry" {
+  assert len(DSV41_KV_SOURCE_LAYERS) == 4
+  assert DSV41_KV_SOURCE_LAYERS == [2, 8, 14, 20]
+  assert DSV41_KV_COMPRESS_RATIOS == [2, 2, 2, 1]
+  assert DSV41_BYTES_PER_COMPRESSED_ENTRY == 800
+  assert DSV41_BYTES_PER_LOGICAL_TOKEN == 2000
+  assert DSV41_BYTES_PER_PHYSICAL_BLOCK == 128000
+
+  let gib = 1073741824
+  let b200_vram = 183 * 1000 * 1000 * 1000
+  let weights = 82 * gib
+  let engram = 47 * gib + 536870912
+  let overhead = 11 * gib
+  let budget = must_pkv(dsv41_paged_kv_budget(b200_vram, weights, engram, overhead))
+  assert budget.num_blocks > 240000
+  assert budget.max_logical_tokens > 15500000
+  assert budget.max_logical_tokens < 17000000
+  # 1M (1,048,576) tokens * 2,000 B = 2,097,152,000 B (~1.953 GiB/GPU).
+  assert budget.bytes_for_1m_tokens == 2097152000
+  assert budget.bytes_for_1m_tokens * 100 / gib == 195
+
+  # Verify compressed block mapping on ratio=2 (layers 2/8/14) and ratio=1 (layer 20).
+  let p_r2 = must_pkv(logical_to_compressed_block_pos(2, 130))
+  assert p_r2.entries_per_block == 32
+  assert p_r2.block_idx == 2
+  assert p_r2.entry_in_block == 1
+  let p_r1 = must_pkv(logical_to_compressed_block_pos(1, 130))
+  assert p_r1.entries_per_block == 64
+  assert p_r1.block_idx == 2
+  assert p_r1.entry_in_block == 2
+
+  match logical_to_compressed_block_pos(3, 10) {
+    Err(PagedKvInvalidArg(_)) -> ()
+    _ -> panic("expected invalid ratio error")
+  }
+}
+
+test "dsv41_paged_kv prefix cache hit/miss/dedup and pinned-block LRU eviction protection" {
+  var mgr = must_pkv(new_paged_kv_manager(6, block_tokens = 64))
+  let shared_prefix = make_seq_tokens(1000, 128)
+  let prompt_a = shared_prefix ++ make_seq_tokens(5000, 20)
+  let prompt_b = shared_prefix ++ make_seq_tokens(6000, 10)
+
+  # Slot 0 misses cache: allocates 2 full cached blocks + 1 private tail block (3 total).
+  let (m1, r0) = must_pkv(admit_slot(mgr, 0, prompt_a))
+  mgr = m1
+  assert r0.cached_tokens == 0 && r0.new_tokens == 148 && r0.allocated_blocks == 3
+  assert manager_invariants_ok(mgr)
+
+  # Slot 1 hits the 128-token prefix: pins 2 shared blocks, allocates only 1 private tail block!
+  let (m2, r1) = must_pkv(admit_slot(mgr, 1, prompt_b))
+  mgr = m2
+  assert r1.cached_tokens == 128 && r1.new_tokens == 10 && r1.allocated_blocks == 1
+  assert r1.block_ids[0] == r0.block_ids[0] && r1.block_ids[1] == r0.block_ids[1]
+  assert mgr.stats.prefix_hits == 1 && mgr.stats.cached_tokens_saved == 128
+  assert manager_invariants_ok(mgr)
+
+  # Finish slot 0: its 2 shared blocks remain pinned by slot 1 (refcount=1), private tail freed.
+  mgr = must_pkv(finish_slot(mgr, 0))
+  assert pinned_block_count(mgr) == 3 && free_block_count(mgr) == 3
+  assert manager_invariants_ok(mgr)
+
+  # Finish slot 1: 2 shared blocks become cached unpinned (only child is leaf), tail freed.
+  mgr = must_pkv(finish_slot(mgr, 1))
+  assert pinned_block_count(mgr) == 0 && cached_block_count(mgr) == 2 && free_block_count(mgr) == 4
+  assert manager_invariants_ok(mgr)
+
+  # Slot 2 pins block 0 only (via 64-token prefix) while allocating 2 new private/cached blocks;
+  # Slot 3 forces LRU eviction of unpinned leaf block 1, but NEVER evicts pinned block 0!
+  let p2 = make_seq_tokens(1000, 64) ++ make_seq_tokens(7000, 130)
+  let (m3, r2) = must_pkv(admit_slot(mgr, 2, p2))
+  mgr = m3
+  assert r2.cached_tokens == 64 && r2.block_ids[0] == r0.block_ids[0]
+  assert manager_invariants_ok(mgr)
+
+  # Only 1 free block + 1 evictable leaf (block 1) left; admit slot 3 needing 2 blocks.
+  let p3 = make_seq_tokens(9000, 128)
+  let (m4, r3) = must_pkv(admit_slot(mgr, 3, p3))
+  mgr = m4
+  assert r3.allocated_blocks == 2
+  assert mgr.stats.evictions == 1
+  assert map.has(mgr.blocks, r0.block_ids[0])
+  assert manager_invariants_ok(mgr)
+
+  # Deduplication during decode: slot 4 and slot 5 finish the exact same 64-token block.
+  mgr = must_pkv(finish_slot(mgr, 2))
+  mgr = must_pkv(finish_slot(mgr, 3))
+  let (m5, _f) = flush_prefix_cache(mgr)
+  mgr = m5
+  assert free_block_count(mgr) == 6 && cached_block_count(mgr) == 0
+
+  let (m6, _) = must_pkv(admit_slot(mgr, 4, make_seq_tokens(200, 60)))
+  let (m7, _) = must_pkv(admit_slot(m6, 5, make_seq_tokens(200, 60)))
+  let (m8, s4) = must_pkv(append_decode_tokens(m7, 4, make_seq_tokens(260, 4)))
+  let (m9, s5) = must_pkv(append_decode_tokens(m8, 5, make_seq_tokens(260, 4)))
+  mgr = m9
+  assert s4.block_ids == s5.block_ids
+  assert mgr.stats.dedup_blocks == 1
+  assert manager_invariants_ok(mgr)
+}
+
+test "dsv41_paged_kv DSpark k=5 speculative reserve/resolve accepts 0, 1, 3, and 6 tokens with zero leaks" {
+  let accept_counts = [0, 1, 3, 6]
+  for accept_n in accept_counts {
+    var mgr = must_pkv(new_paged_kv_manager(8, block_tokens = 64))
+    # Start at 62 tokens (2 tokens shy of block boundary) so k=5 (max +6 -> 68) reserves 1 tentative block.
+    let (m1, _) = must_pkv(admit_slot(mgr, 0, make_seq_tokens(10, 62)))
+    let (m2, res) = must_pkv(speculative_reserve(m1, 0, k_draft = DSV41_DSPARK_DRAFT_K))
+    assert len(res.reserved_blocks) == 1
+    assert len(res.total_verify_blocks) == 2
+    assert res.max_accept_tokens == 6
+    assert manager_invariants_ok(m2)
+
+    # Verify packed block_table exposes tentative verify block for 6-row CUDA Graph.
+    let packed = must_pkv(pack_slot_block_table(m2, 0, 4))
+    assert packed[0] == res.total_verify_blocks[0]
+    assert packed[1] == res.total_verify_blocks[1]
+    assert packed[2] == -1 && packed[3] == -1
+
+    let accepted = make_seq_tokens(72, accept_n)
+    let (m3, out) = must_pkv(speculative_resolve(m2, 0, accepted))
+    assert out.accepted_tokens == accept_n
+    assert out.total_tokens == 62 + accept_n
+    let want_blocks = if accept_n <= 2 { 1 } else { 2 }
+    assert len(out.block_ids) == want_blocks
+    assert out.reclaimed_blocks == (if accept_n <= 2 { 1 } else { 0 })
+    assert manager_invariants_ok(m3)
+
+    let m4 = must_pkv(finish_slot(m3, 0))
+    let (m5, _) = flush_prefix_cache(m4)
+    assert free_block_count(m5) == 8 && pinned_block_count(m5) == 0
+    assert manager_invariants_ok(m5)
+  }
+}
+
+test "dsv41_paged_kv disconnect-abort, batch block_table packing, and OOM backpressure leave zero leaks" {
+  var mgr = must_pkv(new_paged_kv_manager(5, block_tokens = 64))
+  let shared = make_seq_tokens(1, 64)
+  let (m1, _) = must_pkv(admit_slot(mgr, 0, shared ++ make_seq_tokens(500, 15)))
+  let (m2, _) = must_pkv(admit_slot(m1, 1, shared ++ make_seq_tokens(600, 62)))
+  let (m3, _) = must_pkv(speculative_reserve(m2, 1, k_draft = 5))
+  mgr = m3
+  # Blocks used: 1 shared + 1 tail(s0) + 1 tail(s1) + 1 spec(s1) = 4 pinned, 1 free.
+  assert pinned_block_count(mgr) == 4 && free_block_count(mgr) == 1
+
+  # Batch pack `[0, 1, -1]` with max_blocks = 3.
+  let flat = must_pkv(pack_batch_block_tables(mgr, [0, 1, -1], 3))
+  assert len(flat) == 9
+  assert flat[0] == flat[3]
+  assert flat[2] == -1
+  assert flat[6] == -1 && flat[7] == -1 && flat[8] == -1
+
+  # OOM admission backpressure: requesting 2 blocks when only 1 is free fails atomically!
+  match admit_slot(mgr, 2, make_seq_tokens(9000, 128)) {
+    Err(PagedKvOom(need, avail)) -> { assert need == 2 && avail == 1 }
+    _ -> panic("expected PagedKvOom")
+  }
+  assert manager_invariants_ok(mgr)
+
+  # Disconnect-abort slot 1 mid-speculation: frees its tail + spec blocks, leaves shared block intact!
+  mgr = must_pkv(abort_slot(mgr, 1))
+  assert mgr.stats.slots_aborted == 1
+  assert pinned_block_count(mgr) == 2 && free_block_count(mgr) == 3
+  assert manager_invariants_ok(mgr)
+
+  # Abort slot 0 and flush cache -> 100% block recovery!
+  mgr = must_pkv(abort_slot(mgr, 0))
+  let (mgr_clean, evicted) = flush_prefix_cache(mgr)
+  assert evicted == 1
+  assert free_block_count(mgr_clean) == 5 && pinned_block_count(mgr_clean) == 0
+  assert manager_invariants_ok(mgr_clean)
+}
+
+fn run_200_op_workload() -> (Dsv41PagedKvManager, List[Int]) = {
+  var mgr = must_pkv(new_paged_kv_manager(16, block_tokens = 64))
+  let sys_prefix = make_seq_tokens(100, 64)
+  var step = 0
+  var active_slots: List[Int] = []
+  var next_sid = 0
+  while step < 200 {
+    let op = step % 5
+    if op == 0 && len(active_slots) < 4 {
+      let sid = next_sid
+      next_sid = next_sid + 1
+      let body = make_seq_tokens(1000 + (step % 7) * 100, 30 + (step % 50))
+      match admit_slot(mgr, sid, sys_prefix ++ body) {
+        Ok((m1, _)) -> {
+          mgr = m1
+          active_slots = active_slots ++ [sid]
+        }
+        Err(PagedKvOom(_, _)) -> ()
+        Err(e) -> panic("unexpected admit error: ${e}")
+      }
+    } else if op == 1 && len(active_slots) > 0 {
+      let sid = active_slots[step % len(active_slots)]
+      match append_decode_tokens(mgr, sid, make_seq_tokens(5000 + step, 1 + (step % 7))) {
+        Ok((m1, _)) -> { mgr = m1 }
+        Err(PagedKvOom(_, _)) -> ()
+        Err(e) -> panic("unexpected decode error: ${e}")
+      }
+    } else if op == 2 && len(active_slots) > 0 {
+      let sid = active_slots[step % len(active_slots)]
+      match speculative_reserve(mgr, sid, k_draft = 5) {
+        Ok((m1, _)) -> {
+          let accept_n = step % 7
+          let (m2, _) = must_pkv(speculative_resolve(m1, sid, make_seq_tokens(8000 + step, accept_n)))
+          mgr = m2
+        }
+        Err(PagedKvOom(_, _)) -> ()
+        Err(e) -> panic("unexpected spec error: ${e}")
+      }
+    } else if op == 3 && len(active_slots) > 0 {
+      let sid = active_slots[0]
+      active_slots = list.slice(active_slots, 1, len(active_slots))
+      mgr = must_pkv(finish_slot(mgr, sid))
+    } else if op == 4 && len(active_slots) > 1 {
+      let sid = active_slots[len(active_slots) - 1]
+      active_slots = list.slice(active_slots, 0, len(active_slots) - 1)
+      mgr = must_pkv(abort_slot(mgr, sid))
+    }
+    if not manager_invariants_ok(mgr) {
+      panic("invariant violated at step ${step}")
+    }
+    step = step + 1
+  }
+  let packed = must_pkv(pack_batch_block_tables(mgr, active_slots, 16))
+  (mgr, packed)
+}
+
+test "dsv41_paged_kv guarantees 4-rank bit-for-bit determinism across 200 mixed operations" {
+  let (rank0, tbl0) = run_200_op_workload()
+  let (rank1, tbl1) = run_200_op_workload()
+  assert tbl0 == tbl1
+  assert rank0.blocks == rank1.blocks
+  assert rank0.slots == rank1.slots
+  assert rank0.recycled_free == rank1.recycled_free
+  assert rank0.stats == rank1.stats
+
+  # Drain all remaining active slots and flush cache to verify 100% zero-leak recovery.
+  var mgr = rank0
+  for sid in map.keys(mgr.slots) {
+    mgr = must_pkv(finish_slot(mgr, sid))
+  }
+  let (clean, _) = flush_prefix_cache(mgr)
+  assert free_block_count(clean) == 16 && pinned_block_count(clean) == 0 && cached_block_count(clean) == 0
+  assert manager_invariants_ok(clean)
+}
