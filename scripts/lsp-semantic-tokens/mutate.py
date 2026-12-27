@@ -48,7 +48,7 @@ MUTATIONS = {
         '  match map.get(lib.uris, "") {\n'),
     'std-planned-entry': (SERVER,
         '        entry_by_uri = checked_entries(ws0.path_by_uri, prog),\n',
-        '        entry_by_uri = entry_by_uri,\n'),
+        '        entry_by_uri = if false { checked_entries(ws0.path_by_uri, prog) } else { entry_by_uri },\n'),
     'std-forged-source': (SERVER,
         '  match document_at(st0.library, uri) {\n',
         '  match map.get(st0.library.modules, "std/cursor") {\n'),
@@ -89,14 +89,8 @@ MUTATIONS = {
     'columns-in-bytes': (SERVER,
         '                let (line, col) = lsp_position(d.view, d.ls, t.lo)\n'
         '                let (eline, ecol) = lsp_position(d.view, d.ls, t.hi)\n',
-        '                let line = line_of(d.ls, t.lo)\n'
-        '                var col = 0\n'
-        '                var i = d.ls[line]\n'
-        '                while i < t.lo {\n'
-        '                  let cp = char.code(d.view.cps[i])\n'
-        '                  col = col + if cp < 128 { 1 } else if cp < 2048 { 2 } else if cp < 65536 { 3 } else { 4 }\n'
-        '                  i = i + 1\n'
-        '                }\n'
+        '                let (line, _) = lsp_position(d.view, d.ls, t.lo)\n'
+        '                let col = len(bytes.utf8(slice_cps(d.view.cps, d.ls[line], t.lo)))\n'
         '                let eline = line\n'
         '                let ecol = col + t.hi - t.lo\n'),
 }

@@ -52,7 +52,17 @@ def main():
             target = slot_root / 'selfhost/src/check/checker.dawn'
             jar_path = slot_root / 'subject.jar'
             try:
-                target.write_text(source + '\n' + reference)
+                stitched = edit(
+                    source,
+                    'use check/checker_support.{',
+                    'use check/checker_support.{local_value_shadow, ',
+                )
+                stitched = edit(
+                    stitched,
+                    'use check/checker_flow.{',
+                    'use check/checker_flow.{rs_bind, ',
+                )
+                target.write_text(stitched + '\n' + reference)
                 status, output = run('build', '--cp', oracle, fixture, '-o', jar_path)
                 if status:
                     raise RuntimeError(name + ' did not compile\n' + output)
