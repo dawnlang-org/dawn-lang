@@ -69,7 +69,7 @@ What the harness pins **today**:
 |---------------------|-------------|-------------|-------------------|
 | std/cursor:done:2:0 | assertion ✓ | assertion ✓ | green ✓           |
 | std/cursor:next:2:0 | assertion ✓ | assertion ✓ | green ✓           |
-| std/str:count:3:0   | assertion ✓ | assertion ✓ | known-red: refusal|
+| std/cursor:count_chars:1:0 | assertion ✓ | assertion ✓ | green ✓     |
 | std/pvec:index:2:0  | assertion ✓ | assertion ✓ | green ✓           |
 | std/list:reverse:1:0| assertion ✓ | assertion ✓ | known-red: refusal|
 | std/list:take:2:0   | assertion ✓ | assertion ✓ | known-red: refusal|
@@ -86,7 +86,7 @@ exit. A mutant that sails through everything fails the run by name.
 
 The coherent flip (both) must be green end to end — same bytes, clean
 sanitizers — except where a machine refuses it for a reason worth pinning,
-and those reasons are the ratchet entries in known-red.txt: the five refusals are
+and those reasons are the ratchet entries in known-red.txt: the four refusals are
 `rc.rw`'s borrowed-consume panic holding the zero-new-dup contract against
 a forced borrow of a parameter whose body consumes it (the inference had
 said owned; the toggle demands the opposite; the refusal is the answer).
