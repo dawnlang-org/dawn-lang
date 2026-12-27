@@ -3736,6 +3736,8 @@ use java "java.lang.Math"      # Java 互操作（§9），形式不变
   [`std-domain-design.md`](std-domain-design.md)
 - `std/simd`：定宽可移植 CPU SIMD 向量（128 位与 256 位零堆分配非指针值类型 `U8x16`、`I32x4`、`U32x4`、`F32x4`、`F64x2`、`U8x32`、`U32x8`、`F32x8`、`F64x4`，以及按块越界校验的内存读写、掩码、查表、FMA 与固定二叉树归约原语），设计见
   [`simd-tier2-design.md`](simd-tier2-design.md)
+- `std/view`：零拷贝不可变字节切片视图 `BytesView`（严格 `[lo, hi)` 有界扫描、按窗口内容定义 `Eq`/`Ord`/`Hash`/`Show`、显式 `copy` 与 `to_bytes`），设计见
+  [`bytes-view-design.md`](bytes-view-design.md)
 
 `std/hamt` 与 `std/pvec` 是**内部模块**——`Map`/`Set`/`List` 的表示（§11）。它们随
 std 一起捆绑、在 std 内部互相引用，但 **std 之外 `use std/hamt` / `use std/pvec` 是编译
