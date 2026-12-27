@@ -2,7 +2,7 @@
 
 A JSON (RFC 8259) parser and renderer in pure Dawn that keeps integers exact and reports errors a caller can branch on.
 
-The package identity is `json3` 3.1.0; keep the `json` dependency alias so imports stay `use json/...`.
+The package identity is `json` 3.2.0; imports use `use json/...`.
 
 ```dawn
 use json/parser.{parse, Reject}
