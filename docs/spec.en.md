@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ 54935f7fe6f17530 -->
+<!-- doc-check: translation-of docs/spec.md @ 764acd7509411dc2 -->
 
 # Dawn Language Specification
 
@@ -973,9 +973,16 @@ test eval {
 
 - `test` blocks are compiled and run only by `dawn test`; `dawn build` strips them.
 - `!io` is allowed inside the block.
-- `assert expr`: `expr` is a `Bool`; on failure it reports the source text and the values of the
-  sub-expressions on either side (the compiler takes `==` and the comparison operators apart to
-  give a good failure message), and ends with the assertion's location (§8.2).
+- `assert expr`: `expr` is a `Bool`; on failure it reports the source text and location (§8.2).
+  When the top-level expression is a binary comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`; `&&` and
+  `||` are never split so short-circuit semantics are preserved), both operands are evaluated
+  strictly once left-to-right into temporaries before running the original comparison; only on the
+  failure branch does a compiler-built-in, terminating, bounded renderer format both sides
+  (covering `Int`, `std/int/*` fixed-width integers, `Float`, `Bool`, `Char`, `Unit`, escaped
+  `String` capped at 200 code points, `Bytes` with length and up to 16 hex bytes, and bounded
+  `Option`/`Result`/`Tuple`/`List` up to depth 4 and 16 elements; all other types including user
+  records/ADTs, `opaque type`, functions, and unconstrained type variables render as `<TypeName>`,
+  never invoking user `impl Show` and never inspecting `opaque type` representations).
 
 **Tests named by a declaration.** Instead of a string, `test` may be followed by the name of a top-level
 declaration of this module, and the test **is that declaration's example**:
