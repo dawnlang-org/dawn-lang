@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ 764acd7509411dc2 -->
+<!-- doc-check: translation-of docs/spec.md @ 1bd09121e45efe71 -->
 
 # Dawn Language Specification
 
@@ -2209,10 +2209,13 @@ bracket(FileOutputStream.new(path), s => s.close(), f => {
   sugared region becomes the return value of the enclosing function — and `bracket`'s
   release still runs (cross-check in `scripts/spike-native/with_sugar.dawn`).
 - **`return`/`break`/`continue` are rejected inside the sugared region**, and the diagnostic
-  names `with`: what they would have to cross is a closure boundary the author never wrote,
-  and "getting out" only means what the reader thinks it means when that block happens to be
-  in tail position. A loop **of its own** inside the sugared region is unaffected (a `for`
-  after the `with`, with `break` belonging to it).
+  names `with` with a secondary note pointing at that `with` statement: what they would have
+  to cross is a closure boundary the author never wrote, and "getting out" only means what the
+  reader thinks it means when that block happens to be in tail position. The mental model is a
+  single rule: **"after `with`, only values flow, not jumps; guards above, scopes below"** --
+  place early-exit guards (including `let ... else { return ... }`) above the `with` statement,
+  or produce a value inside the `with` region and propagate with `?`. A loop **of its own**
+  inside the sugared region is unaffected (a `for` after the `with`, with `break` belonging to it).
 - **The sugared region cannot touch a `var` declared before the `with`**, and the diagnostic
   names the closure `with` introduced: the sugared region is that closure's body, and a closure
   captures by value and refuses to capture `var` (§4.5). So every `var` declared **before** the
@@ -2476,6 +2479,13 @@ a missing arm is an error and the missing constructors are listed. A match on
 `let m.Only(x) = value` for an imported single-constructor type. Or-patterns use the same usefulness
 check, so `let true | false = flag` is valid while `let true = flag` remains refutable and is
 rejected.
+
+For **refutable** early-exit destructuring, use the immutable statement `let pat = init else { ... }`:
+
+- `let ... else` applies only to immutable `let` (not `var` and not type-annotated bindings), and `pat` must be **refutable** against `init`'s type; an irrefutable pattern is a compile-time error (use a plain `let` instead).
+- Disambiguation rule: when the last token of `init` is `}` (such as `if ... { ... }`, `match ... { ... }`, a block `{ ... }`, a trailing-block call `f(x) { ... }`, or a record literal `Point { ... }`), `init` must be wrapped in parentheses before `else { ... }`.
+- The `else` clause must be a `{ ... }` block, checked **before** `pat`'s bindings enter scope in the same enclosing control-flow context (the same return target, enclosing loop, and `with` closure boundary), and the checker strictly proves its type is `Never` (every path must diverge via `return`, `break`, `continue`, `panic`, etc.; no fallthrough path is allowed, and an ordinary effect call or `?` alone does not prove divergence).
+- `init` is evaluated exactly once; on mismatch, `else` runs and exits through the enclosing control flow (preserving loop step execution on `continue` and skipping it on `break`); on match, `pat`'s bindings enter scope for the rest of the enclosing block with no extra closure boundary (though placing it after `with` still obeys §4.10's closure boundary).
 
 The compiler normalizes type-known complete alternatives, including `true | false`, before the
 usefulness search. The remaining search has a deterministic work budget. If that budget is exhausted,
