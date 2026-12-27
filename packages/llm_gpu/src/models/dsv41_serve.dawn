@@ -74,25 +74,35 @@ use llm/chat_template.{
 use nccl/nccl.{NcclComm, NcclF32, all_gather, with_comm, with_event}
 use tileops/dsv41_ep4_ops.{dsv41_ep4_all_ops}
 use tileops/dsv41_ep4_fast_ops.{dsv41_ep4_fast_all_ops}
+use tileops/dsv41_prefill_ops.{dsv41_prefill_all_ops}
 use tileops/registry.{compile_catalog}
+use models/dsv41_prefill.{
+  DSV41_PF_MAX_CHUNK,
+  Dsv41PrefillCtx,
+  Dsv41PrefillScratch,
+  alloc_dsv41_prefill_scratch,
+  dsv41_prefill_chunk,
+  load_dsv41_prefill_ctx,
+  unload_dsv41_prefill_ctx,
+}
 use models/dsv41_ep4.{
+  Dsv41EngramOffsets,
   Dsv41Ep4Model,
   Dsv41Ep4Scratch,
   Dsv41LaunchCtx,
   Dsv41RuntimeConfig,
   alloc_dsv41_ep4_scratch,
-  build_fp8_e4m3_lut,
-  build_ue8m0_lut,
   compute_engram_hash_ids,
   emit_final_head,
   emit_full_graph_body,
   emit_reset_dsv41_caches,
-  engram_pread_and_upload,
+  engram_pread_raw_pair,
   load_cfg_for_weights,
   load_dsv41_launch_ctx,
   load_engram_token_map,
   load_model_or_synth,
   rendezvous_uid,
+  resolve_engram_offsets,
   unload_dsv41_launch_ctx,
 }
 use runtime/chat_pipeline.{
@@ -199,6 +209,8 @@ pub type Dsv41ServeConfig = {
   world_size: Int,
   rank: Int,
   pdl: Bool,
+  prefill_chunk: Int,
+  dump_first_logits_dir: Option[String],
   default_max_tokens: Int,
   max_context: Int,
   model_id: String,
@@ -250,6 +262,8 @@ pub fn parse_dsv41_serve_args(argv: List[String]) -> Result[Dsv41ServeConfig, St
   var world_size = 4
   var rank = 0
   var pdl = true
+  var prefill_chunk = DSV41_PF_MAX_CHUNK
+  var dump_first_logits_dir: Option[String] = None
   var default_max_tokens = 256
   var max_context = 2048
   var model_id = "deepseek-v4.1-flash"
@@ -265,6 +279,9 @@ pub fn parse_dsv41_serve_args(argv: List[String]) -> Result[Dsv41ServeConfig, St
       i = i + 1
     } else if a == "--pdl" {
       pdl = true
+      i = i + 1
+    } else if a == "--no-chunked-prefill" {
+      prefill_chunk = 0
       i = i + 1
     } else {
       let (flag, val, adv) = match d4s_split_flag_eq(a) {
@@ -303,6 +320,14 @@ pub fn parse_dsv41_serve_args(argv: List[String]) -> Result[Dsv41ServeConfig, St
         world_size = d4s_parse_pos_int(val, flag)?
       } else if flag == "--rank" {
         rank = d4s_parse_nonneg_int(val, "--rank")?
+      } else if flag == "--prefill-chunk" {
+        let c = d4s_parse_nonneg_int(val, "--prefill-chunk")?
+        if c > DSV41_PF_MAX_CHUNK {
+          return Err("serve-dsv41: --prefill-chunk must be in 0..${DSV41_PF_MAX_CHUNK}, got ${c}")
+        }
+        prefill_chunk = c
+      } else if flag == "--dump-first-logits-dir" {
+        if str.trim(val) != "" { dump_first_logits_dir = Some(str.trim(val)) }
       } else if flag == "--max-tokens" {
         default_max_tokens = d4s_parse_pos_int(val, "--max-tokens")?
       } else if flag == "--max-context" {
@@ -348,6 +373,8 @@ pub fn parse_dsv41_serve_args(argv: List[String]) -> Result[Dsv41ServeConfig, St
     world_size = world_size,
     rank = rank,
     pdl = pdl,
+    prefill_chunk = prefill_chunk,
+    dump_first_logits_dir = dump_first_logits_dir,
     default_max_tokens = default_max_tokens,
     max_context = max_context,
     model_id = model_id,
@@ -983,8 +1010,10 @@ type Dsv41LiveEngine = {
   s_cfg: Dsv41ServeConfig,
   m_cfg: Dsv41RuntimeConfig,
   ctx: Dsv41LaunchCtx,
+  pf_ctx: Dsv41PrefillCtx,
   model: Dsv41Ep4Model,
   sc: Dsv41Ep4Scratch,
+  pf: Dsv41PrefillScratch,
   comm: Option[NcclComm],
   compute_s: GpuStream,
   comm_s: GpuStream,
@@ -992,8 +1021,7 @@ type Dsv41LiveEngine = {
   g_even: GpuGraph,
   g_odd: GpuGraph,
   g_logits: GpuGraph,
-  fp8_lut: List[Float],
-  ue8m0_lut: List[Float],
+  eng_offs: Option[Dsv41EngramOffsets],
   tok_map: List[Int],
   pad_comp: Int,
   tok_opt: Option[Tokenizer],
@@ -1010,17 +1038,53 @@ fn d4s_stage_engram_pair(
   eng: Dsv41LiveEngine,
   comp_hist: List[Int],
   pos: Int,
-) -> Result[Unit, ForeignError] !io =
-  match eng.model.src {
-    Some(src) -> {
-      let c = eng.sc.core
+) -> Result[Unit, ForeignError] !io = {
+  # Only Rank 0 reads raw FP8+ue8m0 Engram slices (12,672 B) and uploads once;
+  # Ranks 1..3 skip all Engram disk I/O and receive `sc.eng_raw_buf` via
+  # overlapped `nccl.broadcast` during Layer 0 inside `g_even`/`g_odd`.
+  if eng.s_cfg.rank != 0 {
+    return Ok(())
+  }
+  match eng.eng_offs {
+    Some(eo) -> {
       let h1 = compute_engram_hash_ids(1, comp_hist, pos, eng.pad_comp)
-      engram_pread_and_upload(src, 1, h1, eng.fp8_lut, eng.ue8m0_lut, c.engram_emb)?
       let h14 = compute_engram_hash_ids(14, comp_hist, pos, eng.pad_comp)
-      engram_pread_and_upload(src, 14, h14, eng.fp8_lut, eng.ue8m0_lut, eng.sc.engram_emb_l14)
+      let raw = engram_pread_raw_pair(eo, h1, h14)?
+      gpu.copy_bytes_from_host(eng.sc.eng_raw_buf, 0, raw)
     }
     None -> Ok(())
   }
+}
+
+fn d4s_step_gpu_token_timed(
+  eng: Dsv41LiveEngine,
+  token_id: Int,
+  pos: Int,
+  comp_hist: List[Int],
+  need_logits: Bool,
+) -> Result[(Int, Int, Int, Int), ForeignError] !io = {
+  let c = eng.sc.core
+  let t0 = io.with_clock_real(() => io.now())
+  gpu.copy_bytes_from_host(c.tok_id_buf, 0, bytes.pack_ints([token_id, 0, 0, 0], 4))?
+  gpu.copy_bytes_from_host(c.pos_buf, 0, bytes.pack_ints([pos, 0, 0, 0], 4))?
+  let t1 = io.with_clock_real(() => io.now())
+  d4s_stage_engram_pair(eng, comp_hist, pos)?
+  let t2 = io.with_clock_real(() => io.now())
+  let g = if (pos % 2) == 0 { eng.g_even } else { eng.g_odd }
+  gpu.graph_launch(g, eng.compute_s)?
+  if need_logits {
+    gpu.graph_launch(eng.g_logits, eng.compute_s)?
+  }
+  gpu.stream_sync(eng.compute_s)?
+  let pred = if need_logits {
+    0
+  } else {
+    let raw = gpu.copy_bytes_to_host(c.argmax_idx, 0, 4)?
+    bytes.unpack_ints(raw, 4, true)[0]
+  }
+  let t3 = io.with_clock_real(() => io.now())
+  Ok((pred, io.elapsed_ns(t0, t1), io.elapsed_ns(t1, t2), io.elapsed_ns(t2, t3)))
+}
 
 fn d4s_step_gpu_token(
   eng: Dsv41LiveEngine,
@@ -1029,22 +1093,8 @@ fn d4s_step_gpu_token(
   comp_hist: List[Int],
   need_logits: Bool,
 ) -> Result[Int, ForeignError] !io = {
-  let c = eng.sc.core
-  gpu.copy_bytes_from_host(c.tok_id_buf, 0, bytes.pack_ints([token_id, 0, 0, 0], 4))?
-  gpu.copy_bytes_from_host(c.pos_buf, 0, bytes.pack_ints([pos, 0, 0, 0], 4))?
-  d4s_stage_engram_pair(eng, comp_hist, pos)?
-  let g = if (pos % 2) == 0 { eng.g_even } else { eng.g_odd }
-  gpu.graph_launch(g, eng.compute_s)?
-  if need_logits {
-    gpu.graph_launch(eng.g_logits, eng.compute_s)?
-  }
-  gpu.stream_sync(eng.compute_s)?
-  if need_logits {
-    Ok(0)
-  } else {
-    let raw = gpu.copy_bytes_to_host(c.argmax_idx, 0, 4)?
-    Ok(bytes.unpack_ints(raw, 4, true)[0])
-  }
+  let (pred, _, _, _) = d4s_step_gpu_token_timed(eng, token_id, pos, comp_hist, need_logits)?
+  Ok(pred)
 }
 
 fn d4s_pick_token(
@@ -1109,6 +1159,11 @@ fn run_dsv41_rank0_session(
   let p_len = len(prompt_ids)
 
   let is_greedy = d4s_is_greedy_no_penalty(job.sampler_cfg)
+  let dump_first = match eng.s_cfg.dump_first_logits_dir {
+    Some(_) -> true
+    None -> false
+  }
+  let need_first_logits = (not is_greedy) || dump_first
   let t_start = io.with_clock_real(() => io.now())
   d4s_acquire_lock(gpu_lock)
 
@@ -1136,7 +1191,7 @@ fn run_dsv41_rank0_session(
   }
 
   # Broadcast request to Ranks 1..3 so all 4 ranks reset caches and run prefill in lockstep.
-  match broadcast_ctrl(peers, CtrlRunReq(is_greedy, eff_max_new, prompt_ids)) {
+  match broadcast_ctrl(peers, CtrlRunReq(not need_first_logits, eff_max_new, prompt_ids)) {
     Ok(_) -> ()
     Err(e) -> {
       d4s_release_lock(gpu_lock)
@@ -1153,21 +1208,91 @@ fn run_dsv41_rank0_session(
   }
 
   var comp_hist: List[Int] = []
+  var ci_i = 0
+  while ci_i < p_len {
+    comp_hist = comp_hist ++ [d4s_comp_id_of(eng, prompt_ids[ci_i])]
+    ci_i = ci_i + 1
+  }
   var pos = 0
   var last_greedy = 0
-  while pos < p_len {
-    let tid = prompt_ids[pos]
-    comp_hist = comp_hist ++ [d4s_comp_id_of(eng, tid)]
-    let need_lg = (not is_greedy) && (pos + 1 == p_len)
-    match d4s_step_gpu_token(eng, tid, pos, comp_hist, need_lg) {
-      Ok(pred) -> { last_greedy = pred }
-      Err(e) -> {
-        let _ = broadcast_ctrl(peers, CtrlStep(CTRL_STEP_STOP, 0))
-        d4s_release_lock(gpu_lock)
-        return Err(openai_internal_error("prefill step failed: " ++ e.message))
+  var pf_eng_ns = 0
+  var pf_gpu_ns = 0
+  if eng.s_cfg.prefill_chunk > 0 && p_len >= 2 {
+    let csz = eng.s_cfg.prefill_chunk
+    while pos < p_len {
+      let rem = p_len - pos
+      let t = if rem > csz { csz } else { rem }
+      var chunk: List[Int] = []
+      var j = 0
+      while j < t {
+        chunk = chunk ++ [prompt_ids[pos + j]]
+        j = j + 1
+      }
+      let is_last = pos + t == p_len
+      match dsv41_prefill_chunk(
+        eng.ctx, eng.pf_ctx, eng.model, eng.sc, eng.pf, eng.comm,
+        eng.compute_s, eng.comm_s, eng.eng_offs, chunk, comp_hist, pos, eng.pad_comp,
+        is_last, not (is_last && need_first_logits),
+      ) {
+        Ok((pred, ens, gns)) -> {
+          if is_last { last_greedy = pred }
+          pf_eng_ns = pf_eng_ns + ens
+          pf_gpu_ns = pf_gpu_ns + gns
+        }
+        Err(e) -> {
+          let _ = broadcast_ctrl(peers, CtrlStep(CTRL_STEP_STOP, 0))
+          d4s_release_lock(gpu_lock)
+          return Err(openai_internal_error("chunked prefill failed: " ++ e.message))
+        }
+      }
+      pos = pos + t
+    }
+  } else {
+    while pos < p_len {
+      let tid = prompt_ids[pos]
+      let need_lg = need_first_logits && (pos + 1 == p_len)
+      match d4s_step_gpu_token_timed(eng, tid, pos, comp_hist, need_lg) {
+        Ok((pred, _hns, ens, gns)) -> {
+          last_greedy = pred
+          pf_eng_ns = pf_eng_ns + ens
+          pf_gpu_ns = pf_gpu_ns + gns
+        }
+        Err(e) -> {
+          let _ = broadcast_ctrl(peers, CtrlStep(CTRL_STEP_STOP, 0))
+          d4s_release_lock(gpu_lock)
+          return Err(openai_internal_error("prefill step failed: " ++ e.message))
+        }
+      }
+      pos = pos + 1
+    }
+  }
+
+  match eng.s_cfg.dump_first_logits_dir {
+    Some(ddir) -> {
+      let src_buf = if eng.model.ep_size > 1 { eng.sc.full_logits_f32 } else { eng.sc.core.logits_f32 }
+      match gpu.copy_bytes_to_host(src_buf, 0, eng.m_cfg.vocab_size * 4) {
+        Ok(raw_lg) -> {
+          let dp = "${ddir}/logits_p${p_len}_c${eng.s_cfg.prefill_chunk}.f32"
+          let _ = io.with_fs_real(() => io.write_bytes(dp, raw_lg))
+          if is_greedy {
+            let lgs = bytes.unpack_floats(raw_lg, 4)
+            var bi = 0
+            var bv = lgs[0]
+            var k = 1
+            while k < len(lgs) {
+              if lgs[k] > bv {
+                bv = lgs[k]
+                bi = k
+              }
+              k = k + 1
+            }
+            last_greedy = bi
+          }
+        }
+        Err(_) -> ()
       }
     }
-    pos = pos + 1
+    None -> ()
   }
 
   let (first_tok, rng1) = match d4s_pick_token(eng, last_greedy, job, [], rng_new(job.seed)) {
@@ -1189,7 +1314,14 @@ fn run_dsv41_rank0_session(
   var rng = rng1
 
   let t_dec0 = io.with_clock_real(() => io.now())
+  var sum_ctrl_ns = 0
+  var sum_htod_ns = 0
+  var sum_eng_ns = 0
+  var sum_gpu_ns = 0
+  var sum_host_ns = 0
+  var dec_steps = 0
   while not sst.stopped && sst.gen_tokens < eff_max_new {
+    let ts0 = io.with_clock_real(() => io.now())
     let (tc1, think_act) = thinking_next_action(sst.think_ctrl)
     sst = Dsv41StreamState { ..sst, think_ctrl = tc1 }
     let need_lg = match think_act {
@@ -1205,8 +1337,10 @@ fn run_dsv41_rank0_session(
         return Err(openai_internal_error("worker step broadcast failed: " ++ e.message))
       }
     }
+    let ts1 = io.with_clock_real(() => io.now())
+    sum_ctrl_ns = sum_ctrl_ns + io.elapsed_ns(ts0, ts1)
     comp_hist = comp_hist ++ [d4s_comp_id_of(eng, cur_tok)]
-    let step_pred = match d4s_step_gpu_token(eng, cur_tok, pos, comp_hist, need_lg) {
+    let (step_pred, htod_ns, eng_ns, gpu_ns) = match d4s_step_gpu_token_timed(eng, cur_tok, pos, comp_hist, need_lg) {
       Ok(p) -> p
       Err(e) -> {
         let _ = broadcast_ctrl(peers, CtrlStep(CTRL_STEP_STOP, 0))
@@ -1214,8 +1348,12 @@ fn run_dsv41_rank0_session(
         return Err(openai_internal_error("decode step failed: " ++ e.message))
       }
     }
+    sum_htod_ns = sum_htod_ns + htod_ns
+    sum_eng_ns = sum_eng_ns + eng_ns
+    sum_gpu_ns = sum_gpu_ns + gpu_ns
     pos = pos + 1
 
+    let th0 = io.with_clock_real(() => io.now())
     match think_act {
       ThinkInjectToken(forced_tok) -> {
         let (dn, fpiece) = d4s_decode_piece(dec, tok, forced_tok)
@@ -1242,6 +1380,8 @@ fn run_dsv41_rank0_session(
       }
     }
     fiber_yield()
+    sum_host_ns = sum_host_ns + io.elapsed_ns(th0, io.with_clock_real(() => io.now()))
+    dec_steps = dec_steps + 1
   }
 
   let decode_ms = to_float(io.elapsed_ns(t_dec0, io.with_clock_real(() => io.now()))) / 1.0e6
@@ -1254,10 +1394,15 @@ fn run_dsv41_rank0_session(
   let fin_reason = resolve_finish_reason(hit_max && not sst_fin.stopped, len(sst_fin.tool_calls))
   let dec_toks = if sst_fin.gen_tokens > 1 { sst_fin.gen_tokens - 1 } else { 0 }
   let dec_tps = if dec_toks > 0 && decode_ms > 0.0 { to_float(dec_toks) * 1000.0 / decode_ms } else { 0.0 }
+  let d_n = if dec_steps > 0 { to_float(dec_steps) } else { 1.0 }
   io.eprintln(
     "[serve-dsv41] id=${req_id} stream=${job.base.stream} think=${job.enable_thinking} " ++
-      "prompt=${p_len} first_tok=${first_tok} gen=${sst_fin.gen_tokens} finish=${fin_reason} " ++
-      "ttft_ms=${ttft_ms} decode_ms=${decode_ms} decode_tok_s=${dec_tps}"
+      "prompt=${p_len} pf_chunk=${eng.s_cfg.prefill_chunk} pf_eng_ms=${to_float(pf_eng_ns) / 1.0e6} " ++
+      "pf_gpu_ms=${to_float(pf_gpu_ns) / 1.0e6} first_tok=${first_tok} gen=${sst_fin.gen_tokens} finish=${fin_reason} " ++
+      "ttft_ms=${ttft_ms} decode_ms=${decode_ms} decode_tok_s=${dec_tps} " ++
+      "ctrl_us=${to_float(sum_ctrl_ns) / (1000.0 * d_n)} htod_us=${to_float(sum_htod_ns) / (1000.0 * d_n)} " ++
+      "eng_us=${to_float(sum_eng_ns) / (1000.0 * d_n)} gpu_us=${to_float(sum_gpu_ns) / (1000.0 * d_n)} " ++
+      "host_us=${to_float(sum_host_ns) / (1000.0 * d_n)}"
   )
   Ok((
     sst_fin,
@@ -1281,15 +1426,40 @@ fn run_dsv41_worker_loop(eng: Dsv41LiveEngine, peer: TcpStream) -> Result[Unit, 
       Ok(CtrlShutdown) -> return Ok(())
       Ok(CtrlRunReq(is_greedy, _max_new, prompt_ids)) -> {
         d4s_reset_gpu_state(eng)?
-        var comp_hist: List[Int] = []
-        var pos = 0
         let p_len = len(prompt_ids)
-        while pos < p_len {
-          let tid = prompt_ids[pos]
-          comp_hist = comp_hist ++ [d4s_comp_id_of(eng, tid)]
-          let need_lg = (not is_greedy) && (pos + 1 == p_len)
-          let _ = d4s_step_gpu_token(eng, tid, pos, comp_hist, need_lg)?
-          pos = pos + 1
+        var comp_hist: List[Int] = []
+        var ci_i = 0
+        while ci_i < p_len {
+          comp_hist = comp_hist ++ [d4s_comp_id_of(eng, prompt_ids[ci_i])]
+          ci_i = ci_i + 1
+        }
+        var pos = 0
+        if eng.s_cfg.prefill_chunk > 0 && p_len >= 2 {
+          let csz = eng.s_cfg.prefill_chunk
+          while pos < p_len {
+            let rem = p_len - pos
+            let t = if rem > csz { csz } else { rem }
+            var chunk: List[Int] = []
+            var j = 0
+            while j < t {
+              chunk = chunk ++ [prompt_ids[pos + j]]
+              j = j + 1
+            }
+            let is_last = pos + t == p_len
+            let _ = dsv41_prefill_chunk(
+              eng.ctx, eng.pf_ctx, eng.model, eng.sc, eng.pf, eng.comm,
+              eng.compute_s, eng.comm_s, eng.eng_offs, chunk, comp_hist, pos, eng.pad_comp,
+              is_last, is_greedy,
+            )?
+            pos = pos + t
+          }
+        } else {
+          while pos < p_len {
+            let tid = prompt_ids[pos]
+            let need_lg = (not is_greedy) && (pos + 1 == p_len)
+            let _ = d4s_step_gpu_token(eng, tid, pos, comp_hist, need_lg)?
+            pos = pos + 1
+          }
         }
         var active = true
         while active {
@@ -1372,12 +1542,13 @@ fn run_serve_dsv41_inner(
   let compute_s = gpu.stream_create()?
   let comm_s = gpu.stream_create()?
   let ctx = load_dsv41_launch_ctx(cubins, arch, s_cfg.cache_dir, compute_s, s_cfg.pdl)?
+  let pf_ctx = load_dsv41_prefill_ctx(cubins, arch, s_cfg.cache_dir)?
   let model = load_model_or_synth(m_cfg, s_cfg.world_size, s_cfg.rank, s_cfg.weights_dir, 2, ctx.ptx, compute_s)?
   let max_seq = if s_cfg.max_context + 64 > 256 { s_cfg.max_context + 64 } else { 256 }
   let sc = alloc_dsv41_ep4_scratch(m_cfg, max_seq, compute_s)?
+  let pf = alloc_dsv41_prefill_scratch(m_cfg, s_cfg.world_size, DSV41_PF_MAX_CHUNK)?
 
-  let fp8_lut = build_fp8_e4m3_lut()
-  let ue8m0_lut = build_ue8m0_lut()
+  let eng_offs = if s_cfg.rank == 0 { resolve_engram_offsets(model.src) } else { None }
   let tok_map = load_engram_token_map(s_cfg.engram_map_path, m_cfg.vocab_size)
   let pad_comp = tok_map[m_cfg.engram_pad_id]
   let (stop_ids, think_open_id, think_close_id, force_close_ids) = match tok_opt {
@@ -1403,8 +1574,10 @@ fn run_serve_dsv41_inner(
     s_cfg = s_cfg,
     m_cfg = m_cfg,
     ctx = ctx,
+    pf_ctx = pf_ctx,
     model = model,
     sc = sc,
+    pf = pf,
     comm = comm,
     compute_s = compute_s,
     comm_s = comm_s,
@@ -1412,8 +1585,7 @@ fn run_serve_dsv41_inner(
     g_even = g_even,
     g_odd = g_odd,
     g_logits = g_logits,
-    fp8_lut = fp8_lut,
-    ue8m0_lut = ue8m0_lut,
+    eng_offs = eng_offs,
     tok_map = tok_map,
     pad_comp = pad_comp,
     tok_opt = tok_opt,
@@ -1423,10 +1595,18 @@ fn run_serve_dsv41_inner(
     force_close_ids = force_close_ids,
   }
 
-  # Warm CUDA graphs and NCCL collectives on all ranks before opening HTTP port.
+  # Warm CUDA graphs, chunked prefill kernels, and NCCL collectives on all ranks before opening HTTP port.
   d4s_reset_gpu_state(eng)?
   let _ = d4s_step_gpu_token(eng, m_cfg.bos_token_id, 0, [pad_comp], false)?
   let _ = d4s_step_gpu_token(eng, m_cfg.bos_token_id, 1, [pad_comp, pad_comp], false)?
+  if s_cfg.prefill_chunk > 0 {
+    d4s_reset_gpu_state(eng)?
+    let _ = dsv41_prefill_chunk(
+      eng.ctx, eng.pf_ctx, eng.model, eng.sc, eng.pf, eng.comm,
+      eng.compute_s, eng.comm_s, eng.eng_offs, [m_cfg.bos_token_id, m_cfg.bos_token_id],
+      [pad_comp, pad_comp], 0, pad_comp, true, true,
+    )?
+  }
   d4s_reset_gpu_state(eng)?
 
   let srv_r: Result[Unit, ForeignError] = if s_cfg.rank == 0 {
@@ -1464,7 +1644,7 @@ fn run_serve_dsv41_inner(
       let actual_port = dawn_serve_port(h)
       io.eprintln(
         "[serve-dsv41] READY model=${s_cfg.model_id} world_size=${s_cfg.world_size} pdl=${s_cfg.pdl} " ++
-          "max_context=${s_cfg.max_context} listen=http://${s_cfg.host}:${actual_port}"
+          "prefill_chunk=${s_cfg.prefill_chunk} max_context=${s_cfg.max_context} listen=http://${s_cfg.host}:${actual_port}"
       )
       let _ = net_wait_shutdown_signal()
       let _ = drain_dawn_serve(h, 5000)
@@ -1499,6 +1679,7 @@ fn run_serve_dsv41_inner(
   let _ = gpu.graph_destroy(g_odd)
   let _ = gpu.graph_destroy(g_even)
   let _ = gpu.graph_destroy(g_reset)
+  unload_dsv41_prefill_ctx(pf_ctx)
   unload_dsv41_launch_ctx(ctx)
   let _ = gpu.stream_destroy(compute_s)
   let _ = gpu.stream_destroy(comm_s)
@@ -1527,7 +1708,7 @@ pub fn run_serve_dsv41(argv: List[String]) -> Result[String, String] !io = {
       Err(e) -> return Err("serve-dsv41: gpu.device_info_at(${s_cfg.rank}): " ++ e.message)
     }
     let arch = gpu.arch_name(dev)
-    let ops = dsv41_ep4_all_ops() ++ dsv41_ep4_fast_all_ops()
+    let ops = dsv41_ep4_all_ops() ++ dsv41_ep4_fast_all_ops() ++ dsv41_prefill_all_ops()
     let compiled = compile_catalog(ops, s_cfg.cache_dir, arch, s_cfg.tileiras)?
     if compiled.max_local_size_bytes != 0 {
       return Err("serve-dsv41: Tile IR cubin exceeded LOCAL == 0 (${compiled.max_local_size_bytes} B)")
@@ -1660,11 +1841,19 @@ test "dsv41_serve CLI argument parser validates all flags and rejects malformed 
   assert ok1.model_id == "deepseek-v4.1-flash"
   assert ok1.cors_origin == Some("*") && ok1.api_key == Some("tok-7")
 
-  let ok2 = match parse_dsv41_serve_args(["serve-dsv41", "--weights=/m", "--no-pdl", "--ctrl-port=19999"]) {
+  let ok2 = match parse_dsv41_serve_args(["serve-dsv41", "--weights=/m", "--no-pdl", "--no-chunked-prefill", "--ctrl-port=19999"]) {
     Ok(c) -> c
     Err(e) -> panic(e)
   }
-  assert not ok2.pdl && ok2.ctrl_port == 19999
+  assert not ok2.pdl && ok2.prefill_chunk == 0 && ok2.ctrl_port == 19999
+
+  let ok3 = match parse_dsv41_serve_args(["serve-dsv41", "--weights=/m", "--prefill-chunk=64", "--dump-first-logits-dir=/tmp/lg"]) {
+    Ok(c) -> c
+    Err(e) -> panic(e)
+  }
+  assert ok3.prefill_chunk == 64 && ok3.dump_first_logits_dir == Some("/tmp/lg")
+
+  assert match parse_dsv41_serve_args(["serve-dsv41", "--weights", "/m", "--prefill-chunk", "512"]) { Err(_) -> true, Ok(_) -> false }
 
   assert match parse_dsv41_serve_args(["serve-dsv41", "--port", "8080"]) { Err(_) -> true, Ok(_) -> false }
   assert match parse_dsv41_serve_args(["serve-dsv41", "--weights", "/m", "--world-size", "4", "--rank", "4"]) { Err(_) -> true, Ok(_) -> false }

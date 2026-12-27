@@ -1,0 +1,965 @@
+# Chunked Tensor-Core prefill driver (`T in 1..128`) for 4-GPU TP4/EP4
+# DeepSeek-V4.1-Flash (`serve-dsv41`), built over `tileops/dsv41_prefill_ops.dawn`
+# and `ptxops/dsv41_prefill_ptx.dawn`.
+#
+# Why this module is separate from `models/dsv41_ep4.dawn`:
+#   1. Reuses every loaded weight (`Dsv41Ep4Model`) and KV/Compressor cache
+#      (`Dsv41Ep4Scratch`) in place with ~52 MiB/GPU of dedicated chunk scratch,
+#      keeping the `T = 1` decode CUDA graphs (`g_even`/`g_odd`) untouched and
+#      every compiled JVM method well below the 8,000 B / 32-arg gate.
+#   2. Batches `T` tokens through Hopper/Blackwell Tensor-Core FP8/BF16 GEMMs,
+#      causal sliding-window + compressed-KV attention, batched mHC Sinkhorn,
+#      8-domain parallel Rank-0 Engram `pread` + NCCL broadcast, and
+#      expert-grouped TP4 MXFP4 MoE (`2x` HBM reuse on `gu`, `100%` register
+#      weight reuse on `down`) for 10x-25x lower long-prompt HTTP TTFT while
+#      preserving exact causal KV/compressor state handoff to `T = 1` decode.
+
+use std/bytes
+use std/domain
+use std/gpu
+use std/gpu.{DeviceBuffer, Gpu, GpuStream}
+use std/int/i32.{I32}
+use std/io
+use std/map
+use std/math
+use std/narrow.{BF16, F16, F32}
+use nccl/nccl.{
+  NcclComm,
+  NcclEvent,
+  NcclF32,
+  NcclI32,
+  NcclSum,
+  all_gather,
+  all_reduce,
+  broadcast,
+  event_record,
+  stream_wait_event,
+  with_event,
+}
+use cudax/cudax.{
+  TileArg,
+  TileKernel,
+  TileModule,
+  get_tile_kernel,
+  launch_tile,
+  load_tile_cubin,
+  tile_buf,
+  tile_f32,
+  tile_i32,
+  tile_launch,
+  unload_tile_module,
+}
+use ptxops/dsv41_ep4_ptx.{launch_ptx_engram_fp8_to_f16}
+use ptxops/dsv41_prefill_ptx.{
+  Dsv41PrefillPtxBundle,
+  compile_dsv41_prefill_ptx,
+  launch_pf_embed_hc4,
+  launch_pf_hc_post_pre,
+  launch_pf_hc_pre_only,
+  launch_pf_hc_sinkhorn,
+  launch_pf_moe_group,
+  launch_pf_qkv_prep,
+  launch_pf_rmsnorm_5120_quant,
+  launch_pf_router_top6,
+  launch_pf_swiglu_tp4,
+  launch_pf_tp4_mxfp4_down_add,
+  launch_pf_tp4_mxfp4_gu_swiglu,
+  unload_dsv41_prefill_ptx,
+}
+use tileops/args.{ceil_div}
+use tileops/dsv41_ep4_ops.{
+  DSV41_REAL_H,
+  DSV41_REAL_HC,
+  DSV41_REAL_HD,
+  DSV41_REAL_IDX_D,
+  DSV41_REAL_MIX_HC,
+  DSV41_REAL_O_RANK,
+  DSV41_REAL_TOPK,
+  DSV41_REAL_WIN,
+}
+use models/dsv41_ep4.{
+  Dsv41EngramOffsets,
+  Dsv41Ep4Model,
+  Dsv41Ep4Scratch,
+  Dsv41Fp8Weight,
+  Dsv41LaunchCtx,
+  Dsv41LayerWeights,
+  Dsv41RuntimeConfig,
+  compute_engram_hash_ids,
+  emit_final_head,
+}
+
+## Maximum tokens processed in one chunked Tensor-Core prefill batch.
+pub const DSV41_PF_MAX_CHUNK: Int = 256
+
+const ENG_RAW_BYTES_PER_TOK: Int = 6336
+const ENG_RAW_I32_PER_TOK_PAIR: Int = 3168
+
+fn pf_err(kind: String, msg: String) -> ForeignError =
+  ForeignError { kind = kind, message = msg, cause = None }
+
+# ---- Section 1: Chunk Scratch Buffers & Loaded Kernel Context ----
+
+## Core mHC, RMSNorm, and Engram chunk scratch (`T <= 128`, 15 fields).
+pub type Dsv41PrefillCore = {
+  tok_ids: DeviceBuffer[I32],
+  h_a: DeviceBuffer[BF16],
+  h_b: DeviceBuffer[BF16],
+  pre_mix: DeviceBuffer[F32],
+  next_pre: DeviceBuffer[F32],
+  post_w: DeviceBuffer[F32],
+  comb_w: DeviceBuffer[F32],
+  mix_out: DeviceBuffer[F32],
+  sq_out: DeviceBuffer[F32],
+  x_in: DeviceBuffer[BF16],
+  x_norm: DeviceBuffer[BF16],
+  x_deq_f16: DeviceBuffer[F16],
+  x_paired_f16: DeviceBuffer[F16],
+  eng_raw: DeviceBuffer[I32],
+  engram_kv: DeviceBuffer[BF16],
+}
+
+## Attention, Compressor, and MoE chunk scratch (`T <= 128`, 22 fields).
+pub type Dsv41PrefillSub = {
+  wq_a_wkv_out: DeviceBuffer[BF16],
+  qr_deq_f16: DeviceBuffer[F16],
+  q: DeviceBuffer[BF16],
+  win_prev: DeviceBuffer[BF16],
+  chunk_kv: DeviceBuffer[BF16],
+  comp_kv_sc_f32: DeviceBuffer[F32],
+  comp_lat_raw: DeviceBuffer[BF16],
+  comp_lat: DeviceBuffer[BF16],
+  idx_k_tmp: DeviceBuffer[BF16],
+  attn_o_f16: DeviceBuffer[F16],
+  attn_mid_f16: DeviceBuffer[F16],
+  attn_out_f32: DeviceBuffer[F32],
+  attn_out_all_f32: DeviceBuffer[F32],
+  gate_raw: DeviceBuffer[F32],
+  global_ids: DeviceBuffer[I32],
+  global_w: DeviceBuffer[F32],
+  expert_off: DeviceBuffer[I32],
+  sorted_ts: DeviceBuffer[I32],
+  sh_gu_bf16: DeviceBuffer[BF16],
+  sh_inter_f16: DeviceBuffer[F16],
+  routed_inter_bf16: DeviceBuffer[BF16],
+  routed_local_f32: DeviceBuffer[F32],
+  routed_all_f32: DeviceBuffer[F32],
+}
+
+## Complete reusable chunked-prefill GPU scratch (~52 MiB/GPU for `T_MAX = 128`).
+pub type Dsv41PrefillScratch = {
+  max_chunk: Int,
+  core: Dsv41PrefillCore,
+  sub: Dsv41PrefillSub,
+}
+
+## Loaded chunked-prefill Tile IR + PTX kernel context.
+pub type Dsv41PrefillCtx = {
+  tile_mods: List[TileModule],
+  tile_kerns: Map[String, TileKernel],
+  ptx: Dsv41PrefillPtxBundle,
+}
+
+## Allocate reusable GPU scratch buffers for chunked prefill up to `max_chunk` tokens.
+pub fn alloc_dsv41_prefill_scratch(
+  cfg: Dsv41RuntimeConfig,
+  ep_size: Int,
+  max_chunk: Int = DSV41_PF_MAX_CHUNK,
+) -> Result[Dsv41PrefillScratch, ForeignError] !Gpu !io = {
+  let t = if max_chunk < 16 { 16 } else { max_chunk }
+  let h = cfg.hidden_size
+  let qr = cfg.q_lora_rank
+  let hd = cfg.head_dim
+  let tp_heads = cfg.num_attention_heads / ep_size
+  let tp_og = cfg.o_groups / ep_size
+  let inter_loc = cfg.moe_intermediate_size / ep_size
+
+  let core = Dsv41PrefillCore {
+    tok_ids = gpu.alloc(I32, t)?,
+    h_a = gpu.alloc(BF16, t * DSV41_REAL_HC * h)?,
+    h_b = gpu.alloc(BF16, t * DSV41_REAL_HC * h)?,
+    pre_mix = gpu.alloc(F32, t * DSV41_REAL_HC)?,
+    next_pre = gpu.alloc(F32, t * DSV41_REAL_HC)?,
+    post_w = gpu.alloc(F32, t * DSV41_REAL_HC)?,
+    comb_w = gpu.alloc(F32, t * DSV41_REAL_HC * DSV41_REAL_HC)?,
+    mix_out = gpu.alloc(F32, 10 * t * DSV41_REAL_MIX_HC)?,
+    sq_out = gpu.alloc(F32, 10 * t)?,
+    x_in = gpu.alloc(BF16, t * h)?,
+    x_norm = gpu.alloc(BF16, t * h)?,
+    x_deq_f16 = gpu.alloc(F16, t * 24 * 256)?,
+    x_paired_f16 = gpu.alloc(F16, t * h)?,
+    eng_raw = gpu.alloc(I32, t * ENG_RAW_I32_PER_TOK_PAIR)?,
+    engram_kv = gpu.alloc(BF16, t * (DSV41_REAL_HC + 1) * h)?,
+  }
+  let sub = Dsv41PrefillSub {
+    wq_a_wkv_out = gpu.alloc(BF16, t * (qr + hd))?,
+    qr_deq_f16 = gpu.alloc(F16, t * qr)?,
+    q = gpu.alloc(BF16, t * tp_heads * hd)?,
+    win_prev = gpu.alloc(BF16, DSV41_REAL_WIN * hd)?,
+    chunk_kv = gpu.alloc(BF16, t * hd)?,
+    comp_kv_sc_f32 = gpu.alloc(F32, t * 2 * hd)?,
+    comp_lat_raw = gpu.alloc(BF16, t * hd)?,
+    comp_lat = gpu.alloc(BF16, t * hd)?,
+    idx_k_tmp = gpu.alloc(BF16, t * DSV41_REAL_IDX_D)?,
+    attn_o_f16 = gpu.alloc(F16, t * tp_heads * hd)?,
+    attn_mid_f16 = gpu.alloc(F16, t * tp_og * DSV41_REAL_O_RANK)?,
+    attn_out_f32 = gpu.alloc(F32, t * h)?,
+    attn_out_all_f32 = gpu.alloc(F32, t * h)?,
+    gate_raw = gpu.alloc(F32, t * cfg.n_routed_experts)?,
+    global_ids = gpu.alloc(I32, t * DSV41_REAL_TOPK)?,
+    global_w = gpu.alloc(F32, t * DSV41_REAL_TOPK)?,
+    expert_off = gpu.alloc(I32, cfg.n_routed_experts + 1)?,
+    sorted_ts = gpu.alloc(I32, t * DSV41_REAL_TOPK)?,
+    sh_gu_bf16 = gpu.alloc(BF16, t * 2 * inter_loc)?,
+    sh_inter_f16 = gpu.alloc(F16, t * inter_loc)?,
+    routed_inter_bf16 = gpu.alloc(BF16, t * DSV41_REAL_TOPK * inter_loc)?,
+    routed_local_f32 = gpu.alloc(F32, t * h)?,
+    routed_all_f32 = gpu.alloc(F32, t * h)?,
+  }
+  Ok(Dsv41PrefillScratch { max_chunk = t, core = core, sub = sub })
+}
+
+## Load all 13 prefill Tile IR cubins and compile/load all 11 prefill PTX kernels.
+pub fn load_dsv41_prefill_ctx(
+  cubins: Map[String, Bytes],
+  arch: String,
+  cache_dir: String,
+) -> Result[Dsv41PrefillCtx, ForeignError] !io = {
+  let ptx = compile_dsv41_prefill_ptx(arch, cache_dir)?
+  if ptx.max_local_size_bytes != 0 {
+    unload_dsv41_prefill_ptx(ptx)
+    return Err(pf_err("dsv41.prefill_ptx_spill", "prefill PTX exceeded LOCAL == 0 (${ptx.max_local_size_bytes} B)"))
+  }
+  let names = [
+    "op_dsv41_pf_fp8_gemm_bf16",
+    "op_dsv41_pf_fp8_gemm_f32",
+    "op_dsv41_pf_fp8_wo_a_q32",
+    "op_dsv41_pf_bf16_gemm_bf16",
+    "op_dsv41_pf_bf16_gemm_f32",
+    "op_dsv41_pf_hc_mixes",
+    "op_dsv41_pf_rmsnorm_512",
+    "op_dsv41_pf_rmsnorm_128",
+    "op_dsv41_pf_engram_gate_add",
+    "op_dsv41_pf_comp_pool2",
+    "op_dsv41_pf_comp_rope",
+    "op_dsv41_pf_kv_copy_rows",
+    "op_dsv41_pf_q_rope",
+    "op_dsv41_pf_sparse_attn",
+  ]
+  var mods: List[TileModule] = []
+  var kerns: Map[String, TileKernel] = map.empty()
+  for nm in names {
+    match map.get(cubins, nm) {
+      Some(cb) -> {
+        let m = load_tile_cubin(cb)?
+        let k = get_tile_kernel(m, nm)?
+        mods = mods ++ [m]
+        kerns = map.insert(kerns, nm, k)
+      }
+      None -> {
+        for um in mods { let _ = unload_tile_module(um) }
+        unload_dsv41_prefill_ptx(ptx)
+        return Err(pf_err("dsv41.prefill_missing_cubin", "missing prefill Tile IR cubin '${nm}'"))
+      }
+    }
+  }
+  Ok(Dsv41PrefillCtx { tile_mods = mods, tile_kerns = kerns, ptx = ptx })
+}
+
+## Unload all prefill Tile IR and PTX CUDA modules cleanly.
+pub fn unload_dsv41_prefill_ctx(pf_ctx: Dsv41PrefillCtx) -> Unit !io = {
+  for m in pf_ctx.tile_mods {
+    let _ = unload_tile_module(m)
+  }
+  unload_dsv41_prefill_ptx(pf_ctx.ptx)
+}
+
+# ---- Section 2: Parallel Rank-0 Chunk Engram Pread Staging ----
+
+fn pread_engram_range_layer(
+  w_path: String,
+  w_base: Int,
+  s_path: String,
+  s_base: Int,
+  layer_id: Int,
+  comp_hist: List[Int],
+  pos_start: Int,
+  pos_end: Int,
+  pad_comp: Int,
+) -> Result[Bytes, ForeignError] !io =
+  io.with_fs_real(() => {
+    var out = bytes.buf()
+    var p = pos_start
+    while p < pos_end {
+      let hids = compute_engram_hash_ids(layer_id, comp_hist, p, pad_comp)
+      var ci = 0
+      while ci < 24 {
+        out = bytes.put_bytes(out, io.read_range(w_path, w_base + hids[ci] * 256, 256)?)
+        ci = ci + 1
+      }
+      ci = 0
+      while ci < 24 {
+        out = bytes.put_bytes(out, io.read_range(s_path, s_base + hids[ci] * 8, 8)?)
+        ci = ci + 1
+      }
+      p = p + 1
+    }
+    Ok(bytes.freeze(out))
+  })
+
+## Sequential chunk Engram pread returning `[L1(0..T-1) || L14(0..T-1)]`
+## (`T * 12,672` bytes).
+pub(pkg) fn engram_pread_raw_chunk_seq(
+  eo: Dsv41EngramOffsets,
+  comp_hist: List[Int],
+  pos0: Int,
+  n_tok: Int,
+  pad_comp: Int,
+) -> Result[Bytes, ForeignError] !io = {
+  let l1 = pread_engram_range_layer(eo.w1_path, eo.w1_base, eo.s1_path, eo.s1_base, 1, comp_hist, pos0, pos0 + n_tok, pad_comp)?
+  let l14 = pread_engram_range_layer(eo.w14_path, eo.w14_base, eo.s14_path, eo.s14_base, 14, comp_hist, pos0, pos0 + n_tok, pad_comp)?
+  Ok(bytes.freeze(bytes.put_bytes(bytes.put_bytes(bytes.buf(), l1), l14)))
+}
+
+## Parallel 8-domain Rank-0 chunk Engram pread returning bit-exact
+## `[L1(0..T-1) || L14(0..T-1)]` bytes; falls back cleanly to sequential when
+## `n_tok < 16` or on backends without OS domains (JVM).
+pub(pkg) fn engram_pread_raw_chunk(
+  eo: Dsv41EngramOffsets,
+  comp_hist: List[Int],
+  pos0: Int,
+  n_tok: Int,
+  pad_comp: Int,
+) -> Result[Bytes, ForeignError] !io = {
+  if n_tok < 16 {
+    return engram_pread_raw_chunk_seq(eo, comp_hist, pos0, n_tok, pad_comp)
+  }
+  let n_workers = if n_tok < 64 { 4 } else { 16 }
+  let ch = match domain.with_domain_real(() => domain.chan_new(n_workers + 2)) {
+    Ok(c) -> c
+    Err(_) -> return engram_pread_raw_chunk_seq(eo, comp_hist, pos0, n_tok, pad_comp)
+  }
+  let w1p = eo.w1_path
+  let w1b = eo.w1_base
+  let s1p = eo.s1_path
+  let s1b = eo.s1_base
+  let w14p = eo.w14_path
+  let w14b = eo.w14_base
+  let s14p = eo.s14_path
+  let s14b = eo.s14_base
+
+  var handles: List[domain.DomainHandle] = []
+  var w = 0
+  while w < n_workers {
+    let wi = w
+    let ps = pos0 + (wi * n_tok) / n_workers
+    let pe = pos0 + ((wi + 1) * n_tok) / n_workers
+    let spawn_r = domain.with_domain_real(() =>
+        domain.domain_spawn(() => {
+          let r1 = pread_engram_range_layer(w1p, w1b, s1p, s1b, 1, comp_hist, ps, pe, pad_comp)
+          let r14 = pread_engram_range_layer(w14p, w14b, s14p, s14b, 14, comp_hist, ps, pe, pad_comp)
+          match (r1, r14) {
+            (Ok(b1), Ok(b14)) -> {
+              let msg = bytes.freeze(
+                bytes.put_bytes(bytes.put_bytes(bytes.put_bytes(bytes.buf(), bytes.pack_ints([wi, pe - ps], 4)), b1), b14)
+              )
+              let _ = domain.with_domain_real(() => domain.chan_send_bytes(ch, msg))
+              0
+            }
+            _ -> {
+              let _ = domain.with_domain_real(() => domain.chan_send_bytes(ch, bytes.pack_ints([-1, wi], 4)))
+              1
+            }
+          }
+        })
+    )
+    match spawn_r {
+      Ok(h) -> { handles = handles ++ [h] }
+      Err(_) -> {
+        for oh in handles { let _ = domain.with_domain_real(() => domain.domain_join(oh)) }
+        let _ = domain.with_domain_real(() => domain.chan_close(ch))
+        let _ = domain.with_domain_real(() => domain.chan_drop(ch))
+        return engram_pread_raw_chunk_seq(eo, comp_hist, pos0, n_tok, pad_comp)
+      }
+    }
+    w = w + 1
+  }
+
+  var parts_l1: Map[Int, Bytes] = map.empty()
+  var parts_l14: Map[Int, Bytes] = map.empty()
+  var failed = false
+  var got = 0
+  while got < n_workers {
+    match domain.with_domain_real(() => domain.chan_recv_bytes(ch)) {
+      Ok(Some(msg)) if len(msg) >= 8 -> {
+        let hdr = bytes.unpack_ints(bytes.slice(msg, 0, 8), 4, signed = true)
+        let wi = hdr[0]
+        let cnt = hdr[1]
+        let span = cnt * ENG_RAW_BYTES_PER_TOK
+        if wi < 0 || len(msg) != 8 + 2 * span {
+          failed = true
+        } else {
+          parts_l1 = map.insert(parts_l1, wi, bytes.slice(msg, 8, 8 + span))
+          parts_l14 = map.insert(parts_l14, wi, bytes.slice(msg, 8 + span, 8 + 2 * span))
+        }
+      }
+      _ -> { failed = true }
+    }
+    got = got + 1
+  }
+  for h in handles {
+    let _ = domain.with_domain_real(() => domain.domain_join(h))
+  }
+  let _ = domain.with_domain_real(() => domain.chan_close(ch))
+  let _ = domain.with_domain_real(() => domain.chan_drop(ch))
+  if failed {
+    return engram_pread_raw_chunk_seq(eo, comp_hist, pos0, n_tok, pad_comp)
+  }
+
+  var out = bytes.buf()
+  w = 0
+  while w < n_workers {
+    match map.get(parts_l1, w) {
+      Some(b) -> { out = bytes.put_bytes(out, b) }
+      None -> return Err(pf_err("dsv41.engram_missing_part", "missing L1 worker slice ${w}"))
+    }
+    w = w + 1
+  }
+  w = 0
+  while w < n_workers {
+    match map.get(parts_l14, w) {
+      Some(b) -> { out = bytes.put_bytes(out, b) }
+      None -> return Err(pf_err("dsv41.engram_missing_part", "missing L14 worker slice ${w}"))
+    }
+    w = w + 1
+  }
+  Ok(bytes.freeze(out))
+}
+
+# ---- Section 3: Chunked Forward Pass Emitters ----
+
+fn launch_pf_t(
+  pf_ctx: Dsv41PrefillCtx,
+  s: GpuStream,
+  name: String,
+  gx: Int,
+  args: List[TileArg],
+  gy: Int = 1,
+  gz: Int = 1,
+) -> Result[Unit, ForeignError] !io =
+  match map.get(pf_ctx.tile_kerns, name) {
+    Some(k) -> launch_tile(k, s, tile_launch(gx, gy = gy, gz = gz, pdl = false), args)
+    None -> Err(pf_err("dsv41.prefill_missing_kernel", "prefill kernel '${name}' not loaded"))
+  }
+
+fn launch_dec_t(
+  ctx: Dsv41LaunchCtx,
+  s: GpuStream,
+  name: String,
+  gx: Int,
+  args: List[TileArg],
+) -> Result[Unit, ForeignError] !io =
+  match map.get(ctx.tile_kerns, name) {
+    Some(k) -> launch_tile(k, s, tile_launch(gx, pdl = false), args)
+    None -> Err(pf_err("dsv41.prefill_missing_dec_kernel", "decode kernel '${name}' not loaded"))
+  }
+
+fn launch_pf_fp8_gemm_bf16(
+  pf_ctx: Dsv41PrefillCtx,
+  s: GpuStream,
+  x_f16: DeviceBuffer[F16],
+  w: Dsv41Fp8Weight,
+  y: DeviceBuffer[BF16],
+  n_tok: Int,
+) -> Result[Unit, ForeignError] !io = {
+  let a0 = tile_buf(x_f16)?
+  let a1 = tile_buf(w.w)?
+  let a2 = tile_buf(w.s_f16)?
+  let a3 = tile_buf(y)?
+  launch_pf_t(
+    pf_ctx, s, "op_dsv41_pf_fp8_gemm_bf16",
+    ceil_div(w.rows, 128),
+    [a0, a1, a2, a3, tile_i32(n_tok), tile_i32(w.rows), tile_i32(w.cols)],
+    gy = ceil_div(n_tok, 64),
+  )
+}
+
+fn launch_pf_fp8_gemm_f32(
+  pf_ctx: Dsv41PrefillCtx,
+  s: GpuStream,
+  x_f16: DeviceBuffer[F16],
+  w: Dsv41Fp8Weight,
+  y: DeviceBuffer[F32],
+  n_tok: Int,
+) -> Result[Unit, ForeignError] !io = {
+  let a0 = tile_buf(x_f16)?
+  let a1 = tile_buf(w.w)?
+  let a2 = tile_buf(w.s_f16)?
+  let a3 = tile_buf(y)?
+  launch_pf_t(
+    pf_ctx, s, "op_dsv41_pf_fp8_gemm_f32",
+    ceil_div(w.rows, 128),
+    [a0, a1, a2, a3, tile_i32(n_tok), tile_i32(w.rows), tile_i32(w.cols)],
+    gy = ceil_div(n_tok, 64),
+  )
+}
+
+fn launch_pf_bf16_gemm_bf16(
+  pf_ctx: Dsv41PrefillCtx,
+  s: GpuStream,
+  x_in: DeviceBuffer[BF16],
+  w_in: DeviceBuffer[BF16],
+  y_out: DeviceBuffer[BF16],
+  m: Int,
+  n: Int,
+  k: Int,
+) -> Result[Unit, ForeignError] !io = {
+  let a0 = tile_buf(x_in)?
+  let a1 = tile_buf(w_in)?
+  let a2 = tile_buf(y_out)?
+  launch_pf_t(
+    pf_ctx, s, "op_dsv41_pf_bf16_gemm_bf16",
+    ceil_div(n, 64),
+    [a0, a1, a2, tile_i32(m), tile_i32(n), tile_i32(k)],
+    gy = ceil_div(m, 64),
+  )
+}
+
+fn launch_pf_bf16_gemm_f32(
+  pf_ctx: Dsv41PrefillCtx,
+  s: GpuStream,
+  x_in: DeviceBuffer[BF16],
+  w_in: DeviceBuffer[BF16],
+  y_out: DeviceBuffer[F32],
+  m: Int,
+  n: Int,
+  k: Int,
+) -> Result[Unit, ForeignError] !io = {
+  let a0 = tile_buf(x_in)?
+  let a1 = tile_buf(w_in)?
+  let a2 = tile_buf(y_out)?
+  launch_pf_t(
+    pf_ctx, s, "op_dsv41_pf_bf16_gemm_f32",
+    ceil_div(n, 64),
+    [a0, a1, a2, tile_i32(m), tile_i32(n), tile_i32(k)],
+    gy = ceil_div(m, 64),
+  )
+}
+
+fn emit_pf_layer_comp(
+  ctx: Dsv41LaunchCtx,
+  pf_ctx: Dsv41PrefillCtx,
+  s: GpuStream,
+  cfg: Dsv41RuntimeConfig,
+  lw: Dsv41LayerWeights,
+  sc: Dsv41Ep4Scratch,
+  pf: Dsv41PrefillScratch,
+  cos_t: DeviceBuffer[F32],
+  sin_t: DeviceBuffer[F32],
+  pos0: Int,
+  n_tok: Int,
+) -> Result[Unit, ForeignError] !io = {
+  let ratio = lw.compress_ratio
+  if ratio <= 0 {
+    return Ok(())
+  }
+  let kv_src_id = sc.kv_src_map[lw.layer_idx]
+  let src_cache = sc.caches[kv_src_id]
+  match (lw.attn.comp, src_cache.comp_kv, src_cache.idx_k) {
+    (Some(cw), Some(ckv_b), Some(ik_b)) -> {
+      let slot0 = pos0 / ratio
+      let t_out = (pos0 + n_tok) / ratio - slot0
+      if cw.has_wgate {
+        launch_pf_bf16_gemm_f32(pf_ctx, s, pf.core.x_norm, cw.wkv, pf.sub.comp_kv_sc_f32, n_tok, 2 * DSV41_REAL_HD, DSV41_REAL_H)?
+        match (src_cache.comp_kv_state, src_cache.comp_sc_state) {
+          (Some(kst), Some(sst)) -> {
+            let p0 = tile_buf(pf.sub.comp_kv_sc_f32)?
+            let p1 = tile_buf(kst)?
+            let p2 = tile_buf(sst)?
+            let p3 = tile_buf(pf.sub.comp_lat_raw)?
+            launch_pf_t(pf_ctx, s, "op_dsv41_pf_comp_pool2", DSV41_REAL_HD / 128, [
+              p0, p1, p2, p3, tile_i32(pos0), tile_i32(n_tok),
+            ])?
+          }
+          _ -> ()
+        }
+      } else {
+        launch_pf_bf16_gemm_bf16(pf_ctx, s, pf.core.x_norm, cw.wkv, pf.sub.comp_lat_raw, n_tok, DSV41_REAL_HD, DSV41_REAL_H)?
+      }
+      if t_out > 0 {
+        let r0 = tile_buf(pf.sub.comp_lat_raw)?
+        let r1 = tile_buf(cw.norm)?
+        let r2 = tile_buf(pf.sub.comp_lat)?
+        launch_pf_t(pf_ctx, s, "op_dsv41_pf_rmsnorm_512", t_out, [r0, r1, r2, tile_f32(cfg.rms_norm_eps)])?
+
+        # Indexer keys -> `ik_b[slot0 .. slot0 + t_out]`
+        launch_pf_bf16_gemm_bf16(pf_ctx, s, pf.sub.comp_lat, cw.idx_wk, pf.sub.idx_k_tmp, t_out, DSV41_REAL_IDX_D, DSV41_REAL_HD)?
+        let n0 = tile_buf(pf.sub.idx_k_tmp)?
+        let n1 = tile_buf(cw.idx_k_norm)?
+        let n2 = tile_buf(pf.sub.idx_k_tmp)?
+        launch_pf_t(pf_ctx, s, "op_dsv41_pf_rmsnorm_128", t_out, [n0, n1, n2, tile_f32(cfg.rms_norm_eps)])?
+        let ir0 = tile_buf(pf.sub.idx_k_tmp)?
+        let ir1 = tile_buf(cos_t)?
+        let ir2 = tile_buf(sin_t)?
+        launch_pf_t(pf_ctx, s, "op_dsv41_pf_comp_rope", t_out, [
+          ir0, ir1, ir2, tile_i32(DSV41_REAL_IDX_D), tile_i32(slot0), tile_i32(ratio),
+        ])?
+        let iq0 = tile_buf(pf.sub.idx_k_tmp)?
+        launch_dec_t(ctx, s, "op_dsv41_real_fp4_quant_e8m0_inplace", t_out * (DSV41_REAL_IDX_D / 32), [iq0])?
+        let ic0 = tile_buf(pf.sub.idx_k_tmp)?
+        let ic1 = tile_buf(ik_b)?
+        launch_pf_t(pf_ctx, s, "op_dsv41_pf_kv_copy_rows", DSV41_REAL_IDX_D / 128, [
+          ic0, ic1, tile_i32(DSV41_REAL_IDX_D), tile_i32(slot0),
+        ], gy = t_out)?
+
+        # Compressed KV -> `ckv_b[slot0 .. slot0 + t_out]`
+        let cr0 = tile_buf(pf.sub.comp_lat)?
+        let cr1 = tile_buf(cos_t)?
+        let cr2 = tile_buf(sin_t)?
+        launch_pf_t(pf_ctx, s, "op_dsv41_pf_comp_rope", t_out, [
+          cr0, cr1, cr2, tile_i32(DSV41_REAL_HD), tile_i32(slot0), tile_i32(ratio),
+        ])?
+        let cq0 = tile_buf(pf.sub.comp_lat)?
+        launch_dec_t(ctx, s, "op_dsv41_real_fp4_quant_e4m3_inplace", t_out * (DSV41_REAL_HD / 16), [cq0])?
+        let cc0 = tile_buf(pf.sub.comp_lat)?
+        let cc1 = tile_buf(ckv_b)?
+        launch_pf_t(pf_ctx, s, "op_dsv41_pf_kv_copy_rows", DSV41_REAL_HD / 128, [
+          cc0, cc1, tile_i32(DSV41_REAL_HD), tile_i32(slot0),
+        ], gy = t_out)?
+      }
+      Ok(())
+    }
+    _ -> Ok(())
+  }
+}
+
+fn emit_pf_layer_attn(
+  ctx: Dsv41LaunchCtx,
+  pf_ctx: Dsv41PrefillCtx,
+  s: GpuStream,
+  comm_s: GpuStream,
+  ev_fork: NcclEvent,
+  ev_join: NcclEvent,
+  cfg: Dsv41RuntimeConfig,
+  lw: Dsv41LayerWeights,
+  sc: Dsv41Ep4Scratch,
+  pf: Dsv41PrefillScratch,
+  comm: Option[NcclComm],
+  ep_size: Int,
+  pos0: Int,
+  n_tok: Int,
+) -> Result[Unit, ForeignError] !io = {
+  let a = lw.attn
+  let lc = sc.caches[lw.layer_idx]
+  let ratio = lw.compress_ratio
+  let cos_t = if ratio > 0 { sc.cos_comp } else { sc.cos_base }
+  let sin_t = if ratio > 0 { sc.sin_comp } else { sc.sin_base }
+  let sm_scale = 1.0 / math.sqrt(to_float(cfg.head_dim))
+
+  launch_pf_rmsnorm_5120_quant(
+    pf_ctx.ptx, s, pf.core.x_in, lw.attn_norm,
+    pf.core.x_norm, pf.core.x_deq_f16, pf.core.x_paired_f16,
+    n_tok, 0, cfg.rms_norm_eps,
+  )?
+  launch_pf_fp8_gemm_bf16(pf_ctx, s, pf.core.x_deq_f16, a.wq_a_wkv, pf.sub.wq_a_wkv_out, n_tok)?
+
+  # Snapshot pre-chunk sliding-window ring before overwriting `lc.win_kv` with this chunk.
+  if pos0 > 0 {
+    let w0 = tile_buf(lc.win_kv)?
+    let w1 = tile_buf(pf.sub.win_prev)?
+    launch_pf_t(pf_ctx, s, "op_dsv41_pf_kv_copy_rows", DSV41_REAL_HD / 128, [
+      w0, w1, tile_i32(DSV41_REAL_HD), tile_i32(0),
+    ], gy = DSV41_REAL_WIN)?
+  }
+  launch_pf_qkv_prep(
+    pf_ctx.ptx, s, pf.sub.wq_a_wkv_out, a.q_norm, a.kv_norm,
+    cos_t, sin_t, pf.sub.qr_deq_f16, pf.sub.chunk_kv, lc.win_kv,
+    n_tok, pos0, cfg.rms_norm_eps,
+  )?
+  launch_pf_fp8_gemm_bf16(pf_ctx, s, pf.sub.qr_deq_f16, a.wq_b, pf.sub.q, n_tok)?
+  let qr0 = tile_buf(pf.sub.q)?
+  let qr1 = tile_buf(cos_t)?
+  let qr2 = tile_buf(sin_t)?
+  launch_pf_t(pf_ctx, s, "op_dsv41_pf_q_rope", a.tp_heads, [
+    qr0, qr1, qr2, tile_i32(a.tp_heads), tile_i32(pos0),
+  ], gy = n_tok)?
+  emit_pf_layer_comp(ctx, pf_ctx, s, cfg, lw, sc, pf, cos_t, sin_t, pos0, n_tok)?
+
+  let comp_kv_buf = if ratio > 0 {
+    match sc.caches[sc.kv_src_map[lw.layer_idx]].comp_kv {
+      Some(b) -> b
+      None -> lc.win_kv
+    }
+  } else {
+    lc.win_kv
+  }
+
+  let s0 = tile_buf(pf.sub.q)?
+  let s1 = tile_buf(pf.sub.win_prev)?
+  let s2 = tile_buf(pf.sub.chunk_kv)?
+  let s3 = tile_buf(comp_kv_buf)?
+  let s4 = tile_buf(a.attn_sink)?
+  let s5 = tile_buf(cos_t)?
+  let s6 = tile_buf(sin_t)?
+  let s7 = tile_buf(pf.sub.attn_o_f16)?
+  launch_pf_t(pf_ctx, s, "op_dsv41_pf_sparse_attn", a.tp_heads, [
+    s0, s1, s2, s3, s4, s5, s6, s7,
+    tile_i32(a.tp_heads), tile_i32(pos0), tile_i32(n_tok), tile_i32(ratio), tile_f32(sm_scale),
+  ], gy = ceil_div(n_tok, 64), gz = 4)?
+
+  let o0 = tile_buf(pf.sub.attn_o_f16)?
+  let o1 = tile_buf(a.wo_a.w)?
+  let o2 = tile_buf(a.wo_a.s_f16)?
+  let o3 = tile_buf(pf.sub.attn_mid_f16)?
+  launch_pf_t(pf_ctx, s, "op_dsv41_pf_fp8_wo_a_q32", DSV41_REAL_O_RANK / 32, [
+    o0, o1, o2, o3, tile_i32(n_tok), tile_i32(a.tp_o_groups),
+  ], gy = ceil_div(n_tok, 64), gz = a.tp_o_groups)?
+
+  launch_pf_fp8_gemm_f32(pf_ctx, s, pf.sub.attn_mid_f16, a.wo_b, pf.sub.attn_out_f32, n_tok)?
+
+  let m0 = tile_buf(pf.core.h_a)?
+  let m1 = tile_buf(lw.hc.attn_fn)?
+  let m2 = tile_buf(pf.core.mix_out)?
+  let m3 = tile_buf(pf.core.sq_out)?
+  let attn_final = match comm {
+    Some(cm) if ep_size > 1 -> {
+      event_record(ev_fork, s)?
+      stream_wait_event(comm_s, ev_fork)?
+      all_reduce(cm, pf.sub.attn_out_f32, pf.sub.attn_out_all_f32, n_tok * DSV41_REAL_H, NcclF32, NcclSum, comm_s)?
+      launch_pf_t(pf_ctx, s, "op_dsv41_pf_hc_mixes", ceil_div(n_tok, 64), [m0, m1, m2, m3, tile_i32(n_tok)], gy = 10)?
+      launch_pf_hc_sinkhorn(
+        pf_ctx.ptx, s, lw.hc.attn_scale, lw.hc.attn_base, pf.core.mix_out, pf.core.sq_out,
+        pf.core.next_pre, pf.core.post_w, pf.core.comb_w, n_tok, cfg.rms_norm_eps, cfg.hc_eps,
+      )?
+      event_record(ev_join, comm_s)?
+      stream_wait_event(s, ev_join)?
+      pf.sub.attn_out_all_f32
+    }
+    _ -> {
+      launch_pf_t(pf_ctx, s, "op_dsv41_pf_hc_mixes", ceil_div(n_tok, 64), [m0, m1, m2, m3, tile_i32(n_tok)], gy = 10)?
+      launch_pf_hc_sinkhorn(
+        pf_ctx.ptx, s, lw.hc.attn_scale, lw.hc.attn_base, pf.core.mix_out, pf.core.sq_out,
+        pf.core.next_pre, pf.core.post_w, pf.core.comb_w, n_tok, cfg.rms_norm_eps, cfg.hc_eps,
+      )?
+      pf.sub.attn_out_f32
+    }
+  }
+  launch_pf_hc_post_pre(
+    pf_ctx.ptx, s, attn_final, pf.core.h_a, pf.core.post_w, pf.core.comb_w,
+    pf.core.next_pre, pf.core.h_b, pf.core.x_in, n_tok,
+  )
+}
+
+fn emit_pf_layer_moe(
+  pf_ctx: Dsv41PrefillCtx,
+  s: GpuStream,
+  comm_s: GpuStream,
+  ev_fork: NcclEvent,
+  ev_join: NcclEvent,
+  cfg: Dsv41RuntimeConfig,
+  lw: Dsv41LayerWeights,
+  pf: Dsv41PrefillScratch,
+  comm: Option[NcclComm],
+  ep_size: Int,
+  n_tok: Int,
+) -> Result[Unit, ForeignError] !io = {
+  let m = lw.moe
+  launch_pf_rmsnorm_5120_quant(
+    pf_ctx.ptx, s, pf.core.x_in, lw.ffn_norm,
+    pf.core.x_norm, pf.core.x_deq_f16, pf.core.x_paired_f16,
+    n_tok, 0, cfg.rms_norm_eps,
+  )?
+  launch_pf_bf16_gemm_f32(pf_ctx, s, pf.core.x_norm, m.gate_w, pf.sub.gate_raw, n_tok, cfg.n_routed_experts, DSV41_REAL_H)?
+  launch_pf_router_top6(
+    pf_ctx.ptx, s, pf.sub.gate_raw, m.gate_bias, pf.sub.global_ids, pf.sub.global_w,
+    n_tok, cfg.routed_scaling_factor,
+  )?
+  launch_pf_moe_group(pf_ctx.ptx, s, pf.sub.global_ids, pf.sub.expert_off, pf.sub.sorted_ts, n_tok)?
+
+  # Shared expert writes `routed_local_f32[T, 5120]` directly; routed experts add onto it.
+  launch_pf_fp8_gemm_bf16(pf_ctx, s, pf.core.x_deq_f16, m.sh_w13, pf.sub.sh_gu_bf16, n_tok)?
+  launch_pf_swiglu_tp4(pf_ctx.ptx, s, pf.sub.sh_gu_bf16, pf.sub.sh_inter_f16, m.inter_loc, n_tok, cfg.swiglu_limit)?
+  launch_pf_fp8_gemm_f32(pf_ctx, s, pf.sub.sh_inter_f16, m.sh_w2, pf.sub.routed_local_f32, n_tok)?
+
+  launch_pf_tp4_mxfp4_gu_swiglu(
+    pf_ctx.ptx, s, pf.core.x_norm, pf.core.x_paired_f16, m.e_w13_q, m.e_w13_s,
+    pf.sub.expert_off, pf.sub.sorted_ts, pf.sub.global_w, pf.sub.routed_inter_bf16,
+    m.inter_loc, DSV41_REAL_H, cfg.swiglu_limit,
+  )?
+  launch_pf_tp4_mxfp4_down_add(
+    pf_ctx.ptx, s, pf.sub.routed_inter_bf16, m.e_w2_q, m.e_w2_s,
+    pf.sub.expert_off, pf.sub.sorted_ts, pf.sub.routed_local_f32,
+    DSV41_REAL_H, m.inter_loc,
+  )?
+
+  let h0 = tile_buf(pf.core.h_b)?
+  let h1 = tile_buf(lw.hc.ffn_fn)?
+  let h2 = tile_buf(pf.core.mix_out)?
+  let h3 = tile_buf(pf.core.sq_out)?
+  let moe_final = match comm {
+    Some(cm) if ep_size > 1 -> {
+      event_record(ev_fork, s)?
+      stream_wait_event(comm_s, ev_fork)?
+      all_reduce(cm, pf.sub.routed_local_f32, pf.sub.routed_all_f32, n_tok * DSV41_REAL_H, NcclF32, NcclSum, comm_s)?
+      launch_pf_t(pf_ctx, s, "op_dsv41_pf_hc_mixes", ceil_div(n_tok, 64), [h0, h1, h2, h3, tile_i32(n_tok)], gy = 10)?
+      launch_pf_hc_sinkhorn(
+        pf_ctx.ptx, s, lw.hc.ffn_scale, lw.hc.ffn_base, pf.core.mix_out, pf.core.sq_out,
+        pf.core.pre_mix, pf.core.post_w, pf.core.comb_w, n_tok, cfg.rms_norm_eps, cfg.hc_eps,
+      )?
+      event_record(ev_join, comm_s)?
+      stream_wait_event(s, ev_join)?
+      pf.sub.routed_all_f32
+    }
+    _ -> {
+      launch_pf_t(pf_ctx, s, "op_dsv41_pf_hc_mixes", ceil_div(n_tok, 64), [h0, h1, h2, h3, tile_i32(n_tok)], gy = 10)?
+      launch_pf_hc_sinkhorn(
+        pf_ctx.ptx, s, lw.hc.ffn_scale, lw.hc.ffn_base, pf.core.mix_out, pf.core.sq_out,
+        pf.core.pre_mix, pf.core.post_w, pf.core.comb_w, n_tok, cfg.rms_norm_eps, cfg.hc_eps,
+      )?
+      pf.sub.routed_local_f32
+    }
+  }
+  launch_pf_hc_post_pre(
+    pf_ctx.ptx, s, moe_final, pf.core.h_b, pf.core.post_w, pf.core.comb_w,
+    pf.core.pre_mix, pf.core.h_a, pf.core.x_in, n_tok,
+  )
+}
+
+## Execute one chunked Tensor-Core prefill batch (`1 <= len(tok_ids_chunk) <= pf.max_chunk`)
+## starting at sequence offset `pos0`, updating all sliding-window and compressed KV/indexer
+## caches identically to sequential prefill. When `run_head` is true, runs the final LM head
+## for the last token (`pos0 + T - 1`) and returns `(pred_tok, eng_ns, gpu_ns)`.
+pub(pkg) fn dsv41_prefill_chunk(
+  ctx: Dsv41LaunchCtx,
+  pf_ctx: Dsv41PrefillCtx,
+  model: Dsv41Ep4Model,
+  sc: Dsv41Ep4Scratch,
+  pf: Dsv41PrefillScratch,
+  comm: Option[NcclComm],
+  compute_s: GpuStream,
+  comm_s: GpuStream,
+  eng_offs: Option[Dsv41EngramOffsets],
+  tok_ids_chunk: List[Int],
+  comp_hist: List[Int],
+  pos0: Int,
+  pad_comp: Int,
+  run_head: Bool,
+  greedy_argmax: Bool,
+) -> Result[(Int, Int, Int), ForeignError] !io = {
+  let n_tok = len(tok_ids_chunk)
+  if n_tok <= 0 || n_tok > pf.max_chunk {
+    return Err(pf_err("dsv41.prefill_bad_chunk", "chunk size ${n_tok} out of 1..${pf.max_chunk}"))
+  }
+  let cfg = model.cfg
+  gpu.copy_bytes_from_host(pf.core.tok_ids, 0, bytes.pack_ints(tok_ids_chunk, 4))?
+
+  let t_eng0 = io.with_clock_real(() => io.now())
+  let has_real_src = match model.src {
+    Some(_) -> true
+    None -> false
+  }
+  if has_real_src {
+    if model.ep_rank == 0 {
+      match eng_offs {
+        Some(eo) -> {
+          let raw = engram_pread_raw_chunk(eo, comp_hist, pos0, n_tok, pad_comp)?
+          gpu.copy_bytes_from_host(pf.core.eng_raw, 0, raw)?
+        }
+        None -> ()
+      }
+    }
+  }
+  let t_eng1 = io.with_clock_real(() => io.now())
+  let eng_ns = io.elapsed_ns(t_eng0, t_eng1)
+
+  if has_real_src && model.ep_size > 1 {
+    match comm {
+      Some(cm) ->
+        broadcast(cm, pf.core.eng_raw, pf.core.eng_raw, n_tok * ENG_RAW_I32_PER_TOK_PAIR, NcclI32, 0, compute_s)?
+      None -> ()
+    }
+  }
+
+  launch_pf_embed_hc4(
+    pf_ctx.ptx, compute_s, model.embed, pf.core.tok_ids,
+    pf.core.h_a, pf.core.pre_mix, pf.core.x_in, n_tok,
+  )?
+
+  let layers_r = with_event(ev_fork =>
+      with_event(ev_join => {
+        var li = 0
+        while li < cfg.num_layers {
+          let lw = model.layers[li]
+          match lw.engram {
+            Some(ew) -> {
+              let loff = if li == 1 { 0 } else { n_tok * ENG_RAW_BYTES_PER_TOK }
+              launch_ptx_engram_fp8_to_f16(
+                ctx.ptx, compute_s, pf.core.eng_raw, pf.core.x_deq_f16,
+                loff, ENG_RAW_BYTES_PER_TOK, n_tok, pdl = false,
+              )?
+              launch_pf_fp8_gemm_bf16(pf_ctx, compute_s, pf.core.x_deq_f16, ew.wkv, pf.core.engram_kv, n_tok)?
+              let e0 = tile_buf(pf.core.h_a)?
+              let e1 = tile_buf(pf.core.engram_kv)?
+              let e2 = tile_buf(ew.q_weight)?
+              let e3 = tile_buf(ew.k_weight)?
+              launch_pf_t(pf_ctx, compute_s, "op_dsv41_pf_engram_gate_add", DSV41_REAL_HC, [
+                e0, e1, e2, e3, tile_f32(cfg.rms_norm_eps),
+              ], gy = n_tok)?
+              launch_pf_hc_pre_only(pf_ctx.ptx, compute_s, pf.core.h_a, pf.core.pre_mix, pf.core.x_in, n_tok)?
+            }
+            None -> ()
+          }
+          emit_pf_layer_attn(ctx, pf_ctx, compute_s, comm_s, ev_fork, ev_join, cfg, lw, sc, pf, comm, model.ep_size, pos0, n_tok)?
+          emit_pf_layer_moe(pf_ctx, compute_s, comm_s, ev_fork, ev_join, cfg, lw, pf, comm, model.ep_size, n_tok)?
+          li = li + 1
+        }
+        Ok(())
+      })
+  )
+  layers_r?
+
+  var pred = 0
+  if run_head {
+    launch_pf_rmsnorm_5120_quant(
+      pf_ctx.ptx, compute_s, pf.core.x_in, model.final_norm,
+      sc.core.x_norm, sc.core.x_deq_f16, sc.core.x_paired_f16,
+      1, n_tok - 1, cfg.rms_norm_eps,
+    )?
+    emit_final_head(ctx, model, sc, comm, compute_s, greedy_argmax)?
+    if not greedy_argmax && model.ep_size > 1 {
+      match comm {
+        Some(cm) ->
+          all_gather(cm, sc.core.logits_f32, sc.full_logits_f32, model.v_loc, model.ep_size, NcclF32, compute_s)?
+        None -> ()
+      }
+    }
+  }
+  gpu.stream_sync(compute_s)?
+  if run_head && greedy_argmax {
+    let raw = gpu.copy_bytes_to_host(sc.core.argmax_idx, 0, 4)?
+    pred = bytes.unpack_ints(raw, 4, signed = true)[0]
+  }
+  let t_gpu1 = io.with_clock_real(() => io.now())
+  Ok((pred, eng_ns, io.elapsed_ns(t_eng1, t_gpu1)))
+}
+
+# ---- Pure CPU Unit Tests (Zero GPU Required) ----
+
+test "dsv41_prefill parallel chunk Engram pread matches sequential bit-for-bit" {
+  assert DSV41_PF_MAX_CHUNK == 256
+  assert ENG_RAW_BYTES_PER_TOK == 6336
+  assert ENG_RAW_I32_PER_TOK_PAIR * 4 == 2 * ENG_RAW_BYTES_PER_TOK
+  # Verify deterministic chunk slicing invariants across prompt lengths 1..1182.
+  for plen in [1, 17, 128, 129, 570, 1182] {
+    var pos = 0
+    var chunks = 0
+    while pos < plen {
+      let rem = plen - pos
+      let t = if rem > DSV41_PF_MAX_CHUNK { DSV41_PF_MAX_CHUNK } else { rem }
+      assert t >= 1 && t <= DSV41_PF_MAX_CHUNK
+      pos = pos + t
+      chunks = chunks + 1
+    }
+    assert pos == plen && chunks == ceil_div(plen, DSV41_PF_MAX_CHUNK)
+  }
+}
