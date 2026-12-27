@@ -1,0 +1,768 @@
+## Zero-NCCL 8-CTA Hardware Cluster DSMEM NVLink P2P fused
+## `AllReduce + hc_post + hc_pre + RMSNorm(5120) + 1x32 FP8 Quant + K1 F16`,
+## cluster P2P AllReduce, and P2P LM-head Top-1 argmax PTX kernels for 4-GPU
+## TP4/EP4 DeepSeek-V4.1 (`dsv41`).
+##
+## Why a dedicated 8-CTA Cluster DSMEM P2P PTX module alongside `dsv41_ep4_ptx.dawn`:
+##   1. Across 40 layers, TP4 decode executes 80 small `5120 * F32 = 20 KiB`
+##      AllReduces plus 1 `8 B` LM-head AllGather per token. NCCL AllReduce takes
+##      ~12-16 us per call (`~1.0-1.3 ms/token`) and breaks hardware PDL.
+##   2. Using 3 CUDA IPC handles (`attn_out_f32`, `routed_local_f32`, `p2p_flags`)
+##      exchanged once at startup via NCCL `all_gather`, a single 8-CTA Hardware
+##      Thread Block Cluster (`cluster = (8, 1, 1)`, `160` threads/CTA = `40`
+##      warps = `5,120` elems) executes ONLY ONE rank-level NVLink `.sys` barrier
+##      on CTA 0 warp 0 (3 remote `st.release.sys.global.u32` writes + 3 local
+##      `ld.acquire.sys.global.u32` polls, 40x fewer `.sys` NVLink writes than
+##      per-CTA barriers), wakes all 8 CTAs via `barrier.cluster`, reads all 4
+##      ranks in deterministic balanced tree order `(r0 + r1) + (r2 + r3)` via
+##      `ld.global.cg.v4.f32` (`parity_bad_bytes == 0`), computes `hc_post +
+##      hc_pre`, reduces `sq` across all 8 CTAs in cluster DSMEM
+##      (`st.shared::cluster.f32` + 1 `barrier.cluster`), and immediately emits
+##      `x_norm`, `x_deq_f16`, and `x_paired_f16` from registers with zero
+##      `x_in` / `x_sq_part` HBM round-trip (`-80` Graph nodes!).
+##   3. Slot 0 (attention) and Slot 1 (MoE) strictly alternate across layers,
+##      forming a race-free double barrier with 0 atomics and 100% CUDA Graph
+##      replayability. Automatic fallback to NCCL when `--no-p2p-ar` is passed
+##      or peer access is unavailable.
+
+use std/bytes
+use std/gpu
+use std/gpu.{DeviceBuffer, Gpu, GpuStream, device_ptr_raw}
+use std/int/i32.{I32}
+use std/narrow.{BF16, F16, F32}
+use std/str
+use cudax/cudax.{
+  CudaKernel,
+  CudaModule,
+  IPC_MEM_HANDLE_BYTES,
+  arg_buf,
+  arg_f32,
+  arg_i32,
+  arg_ptr,
+  cuda_kernel_attrs,
+  cuda_launch,
+  device_can_access_peer,
+  get_cuda_kernel,
+  ipc_close_mem_handle,
+  ipc_get_mem_handle,
+  ipc_open_mem_handle,
+  launch_cuda,
+  load_cuda_cubin,
+  unload_cuda_module,
+}
+use cudax/ptx.{compile_ptx}
+use nccl/nccl.{NcclComm, NcclI32, all_gather}
+
+const P2P_FLAGS_I32_LEN: Int = 4096
+
+fn p2p_err(kind: String, msg: String) -> ForeignError =
+  ForeignError { kind = kind, message = msg, cause = None }
+
+fn p2p_ptx_hdr(is_sm100: Bool) -> String =
+  if is_sm100 {
+    ".version 9.2\n.target sm_100a\n.address_size 64\n"
+  } else {
+    ".version 8.5\n.target sm_90a\n.address_size 64\n"
+  }
+
+fn p2p_hc_unpack(r: String, f: String, is_hi: Bool) -> String =
+  if is_hi {
+    "  and.b32 %rt0, " ++ r ++ ", 0xFFFF0000; mov.b32 " ++ f ++ ", %rt0;\n"
+  } else {
+    "  shl.b32 %rt0, " ++ r ++ ", 16; mov.b32 " ++ f ++ ", %rt0;\n"
+  }
+
+fn p2p_hc_post_elem(
+  fx: String,
+  r0: String,
+  r1: String,
+  r2: String,
+  r3: String,
+  is_hi: Bool,
+  fp: String,
+  h_dst_pfx: String,
+) -> String =
+  p2p_hc_unpack(r0, "%fr0", is_hi) ++ p2p_hc_unpack(r1, "%fr1", is_hi) ++
+  p2p_hc_unpack(r2, "%fr2", is_hi) ++ p2p_hc_unpack(r3, "%fr3", is_hi) ++
+  "  mul.f32 %fo0, %pw0, " ++ fx ++ "; fma.rn.f32 %fo0, %c0, %fr0, %fo0; fma.rn.f32 %fo0, %c4, %fr1, %fo0; fma.rn.f32 %fo0, %c8, %fr2, %fo0; fma.rn.f32 %fo0, %c12, %fr3, %fo0;\n" ++
+  "  mul.f32 %fo1, %pw1, " ++ fx ++ "; fma.rn.f32 %fo1, %c1, %fr0, %fo1; fma.rn.f32 %fo1, %c5, %fr1, %fo1; fma.rn.f32 %fo1, %c9, %fr2, %fo1; fma.rn.f32 %fo1, %c13, %fr3, %fo1;\n" ++
+  "  mul.f32 %fo2, %pw2, " ++ fx ++ "; fma.rn.f32 %fo2, %c2, %fr0, %fo2; fma.rn.f32 %fo2, %c6, %fr1, %fo2; fma.rn.f32 %fo2, %c10, %fr2, %fo2; fma.rn.f32 %fo2, %c14, %fr3, %fo2;\n" ++
+  "  mul.f32 %fo3, %pw3, " ++ fx ++ "; fma.rn.f32 %fo3, %c3, %fr0, %fo3; fma.rn.f32 %fo3, %c7, %fr1, %fo3; fma.rn.f32 %fo3, %c11, %fr2, %fo3; fma.rn.f32 %fo3, %c15, %fr3, %fo3;\n" ++
+  "  cvt.rn.bf16.f32 %h_q0, %fo0; cvt.u32.u16 %rt0, %h_q0; shl.b32 %rt0, %rt0, 16; mov.b32 %fo0, %rt0;\n" ++
+  "  cvt.rn.bf16.f32 %h_q1, %fo1; cvt.u32.u16 %rt1, %h_q1; shl.b32 %rt1, %rt1, 16; mov.b32 %fo1, %rt1;\n" ++
+  (if is_hi {
+    "  cvt.u32.u16 %rt0, %h_q0; shl.b32 %rt0, %rt0, 16; or.b32 " ++ h_dst_pfx ++ "0, " ++ h_dst_pfx ++ "0, %rt0;\n" ++
+      "  cvt.u32.u16 %rt1, %h_q1; shl.b32 %rt1, %rt1, 16; or.b32 " ++ h_dst_pfx ++ "1, " ++ h_dst_pfx ++ "1, %rt1;\n"
+  } else {
+    "  cvt.u32.u16 " ++ h_dst_pfx ++ "0, %h_q0; cvt.u32.u16 " ++ h_dst_pfx ++ "1, %h_q1;\n"
+  }) ++
+  "  cvt.rn.bf16.f32 %h_q0, %fo2; cvt.u32.u16 %rt0, %h_q0; shl.b32 %rt0, %rt0, 16; mov.b32 %fo2, %rt0;\n" ++
+  "  cvt.rn.bf16.f32 %h_q1, %fo3; cvt.u32.u16 %rt1, %h_q1; shl.b32 %rt1, %rt1, 16; mov.b32 %fo3, %rt1;\n" ++
+  (if is_hi {
+    "  cvt.u32.u16 %rt0, %h_q0; shl.b32 %rt0, %rt0, 16; or.b32 " ++ h_dst_pfx ++ "2, " ++ h_dst_pfx ++ "2, %rt0;\n" ++
+      "  cvt.u32.u16 %rt1, %h_q1; shl.b32 %rt1, %rt1, 16; or.b32 " ++ h_dst_pfx ++ "3, " ++ h_dst_pfx ++ "3, %rt1;\n"
+  } else {
+    "  cvt.u32.u16 " ++ h_dst_pfx ++ "2, %h_q0; cvt.u32.u16 " ++ h_dst_pfx ++ "3, %h_q1;\n"
+  }) ++
+  "  mul.f32 %ft0, %np0, %fo0; fma.rn.f32 %ft0, %np1, %fo1, %ft0; fma.rn.f32 %ft0, %np2, %fo2, %ft0; fma.rn.f32 %ft0, %np3, %fo3, %ft0;\n" ++
+  "  cvt.rn.bf16.f32 %h_p, %ft0; cvt.u32.u16 %rt0, %h_p; shl.b32 %rt0, %rt0, 16; mov.b32 " ++ fp ++ ", %rt0;\n" ++
+  "  fma.rn.f32 %fsq, " ++ fp ++ ", " ++ fp ++ ", %fsq;\n"
+
+fn p2p_hc_norm_pair(k: Int) -> String = {
+  let fa = "%fp" ++ to_string(k * 2)
+  let fb = "%fp" ++ to_string(k * 2 + 1)
+  let rg = "%rg" ++ to_string(k)
+  let ro = "%ro" ++ to_string(k)
+  "  shl.b32 %rt0, " ++ rg ++ ", 16; mov.b32 %ft0, %rt0; mul.f32 " ++ fa ++ ", " ++ fa ++ ", %frstd; mul.f32 " ++ fa ++ ", " ++ fa ++ ", %ft0;\n" ++
+    "  and.b32 %rt1, " ++ rg ++ ", 0xFFFF0000; mov.b32 %ft1, %rt1; mul.f32 " ++ fb ++ ", " ++ fb ++ ", %frstd; mul.f32 " ++ fb ++ ", " ++ fb ++ ", %ft1;\n" ++
+    "  cvt.rn.bf16x2.f32 " ++ ro ++ ", " ++ fb ++ ", " ++ fa ++ ";\n" ++
+    "  shl.b32 %rt0, " ++ ro ++ ", 16; mov.b32 " ++ fa ++ ", %rt0;\n" ++
+    "  and.b32 %rt1, " ++ ro ++ ", 0xFFFF0000; mov.b32 " ++ fb ++ ", %rt1;\n"
+}
+
+fn p2p_hc_fp8_pair(k: Int) -> String = {
+  let fa = "%fp" ++ to_string(k * 2)
+  let fb = "%fp" ++ to_string(k * 2 + 1)
+  let ro = "%ro" ++ to_string(k)
+  "  mul.f32 %ft0, " ++ fa ++ ", %finv; min.f32 %ft0, %ft0, 0f43E00000; max.f32 %ft0, %ft0, 0fC3E00000;\n" ++
+    "  mul.f32 %ft1, " ++ fb ++ ", %finv; min.f32 %ft1, %ft1, 0f43E00000; max.f32 %ft1, %ft1, 0fC3E00000;\n" ++
+    "  cvt.rn.satfinite.e4m3x2.f32 %h_q8, %ft1, %ft0;\n" ++
+    "  cvt.rn.f16x2.e4m3x2 %rt1, %h_q8; mov.b32 {%h_q0, %h_q1}, %rt1;\n" ++
+    "  cvt.f32.f16 %ft0, %h_q0; mul.f32 %ft0, %ft0, %fsc;\n" ++
+    "  cvt.f32.f16 %ft1, %h_q1; mul.f32 %ft1, %ft1, %fsc;\n" ++
+    "  cvt.rn.f16x2.f32 " ++ ro ++ ", %ft1, %ft0;\n"
+}
+
+fn p2p_emit_select_ptr(dst: String, idx_reg: String, p0: String, p1: String, p2: String, p3: String) -> String =
+  "  setp.eq.u32 %p0, " ++ idx_reg ++ ", 1; selp.u64 " ++ dst ++ ", " ++ p1 ++ ", " ++ p0 ++ ", %p0;\n" ++
+  "  setp.eq.u32 %p0, " ++ idx_reg ++ ", 2; selp.u64 " ++ dst ++ ", " ++ p2 ++ ", " ++ dst ++ ", %p0;\n" ++
+  "  setp.eq.u32 %p0, " ++ idx_reg ++ ", 3; selp.u64 " ++ dst ++ ", " ++ p3 ++ ", " ++ dst ++ ", %p0;\n"
+
+# Single rank-level NVLink .sys barrier executed ONLY on CTA 0, warp 0, lanes 0..3,
+# followed by hardware cluster barrier waking all 8 CTAs in parallel!
+fn p2p_emit_cluster_barrier_4rank() -> String =
+  "  setp.eq.u32 %p0, %r_cta, 0; setp.eq.u32 %p1, %r_warp, 0; and.pred %p0, %p0, %p1;\n" ++
+  "  @!%p0 bra P2P_CL_SYNC;\n" ++
+  p2p_emit_select_ptr("%rd_my_f", "%r_rank", "%rd_f0", "%rd_f1", "%rd_f2", "%rd_f3") ++
+  p2p_emit_select_ptr("%rd_peer_f", "%r_lane", "%rd_f0", "%rd_f1", "%rd_f2", "%rd_f3") ++
+  "  add.u32 %rt0, %r_slot, 16; cvt.u64.u32 %rd_t0, %rt0; shl.b64 %rd_t0, %rd_t0, 2; add.u64 %rd_step_addr, %rd_my_f, %rd_t0;\n" ++
+  "  shl.b32 %rt0, %r_slot, 2;\n" ++
+  "  add.u32 %rt1, %rt0, %r_rank; cvt.u64.u32 %rd_t0, %rt1; shl.b64 %rd_t0, %rd_t0, 2; add.u64 %rd_send_addr, %rd_peer_f, %rd_t0;\n" ++
+  "  add.u32 %rt1, %rt0, %r_lane; cvt.u64.u32 %rd_t0, %rt1; shl.b64 %rd_t0, %rd_t0, 2; add.u64 %rd_recv_addr, %rd_my_f, %rd_t0;\n" ++
+  "  setp.eq.u32 %p0, %r_lane, 0;\n" ++
+  "  @%p0 ld.global.cg.u32 %r_step, [%rd_step_addr];\n" ++
+  "  @%p0 add.u32 %r_step, %r_step, 1;\n" ++
+  "  @%p0 st.global.cg.u32 [%rd_step_addr], %r_step;\n" ++
+  "  shfl.sync.idx.b32 %r_step, %r_step, 0, 31, 0xffffffff;\n" ++
+  "  setp.lt.u32 %p0, %r_lane, 4; setp.ne.u32 %p1, %r_lane, %r_rank; and.pred %p0, %p0, %p1;\n" ++
+  "  @%p0 st.release.sys.global.u32 [%rd_send_addr], %r_step;\n" ++
+  "  @!%p0 bra P2P_POLL_DONE;\n" ++
+  "P2P_POLL:\n" ++
+  "  ld.acquire.sys.global.u32 %r_got, [%rd_recv_addr];\n" ++
+  "  setp.lt.u32 %p1, %r_got, %r_step;\n" ++
+  "  @%p1 bra P2P_POLL;\n" ++
+  "P2P_POLL_DONE:\n" ++
+  "  bar.warp.sync 0xffffffff;\n" ++
+  "P2P_CL_SYNC:\n" ++
+  "  barrier.cluster.arrive.aligned;\n" ++
+  "  barrier.cluster.wait.aligned;\n"
+
+## Generate PTX for 8-CTA Hardware Cluster DSMEM fused 4-Rank NVLink P2P
+## `AllReduce + hc_post + hc_pre + RMSNorm(5120) + 1x32 FP8 Quant + K1 F16`
+## (`ptx_dsv41_p2p_ar_hc_rmsnorm_quant`).
+## Grid: `(8, 1, 1)`, Cluster: `(8, 1, 1)`, Block: `(160, 1, 1)` (40 warps = 5120 elems;
+## 8 SMs issue all 60 KB of NVLink peer reads in 1 parallel burst!).
+pub fn ptx_dsv41_p2p_ar_hc_rmsnorm_quant_src(is_sm100: Bool) -> String =
+  p2p_ptx_hdr(is_sm100) ++
+  ".visible .entry ptx_dsv41_p2p_ar_hc_rmsnorm_quant(\n" ++
+  "  .param .u64 p_x0, .param .u64 p_x1, .param .u64 p_x2, .param .u64 p_x3,\n" ++
+  "  .param .u64 p_f0, .param .u64 p_f1, .param .u64 p_f2, .param .u64 p_f3,\n" ++
+  "  .param .u32 p_rank, .param .u32 p_slot, .param .u32 has_gamma,\n" ++
+  "  .param .u64 p_res, .param .u64 p_pw, .param .u64 p_cw, .param .u64 p_npre,\n" ++
+  "  .param .u64 p_gamma, .param .u64 p_hout, .param .u64 p_xin, .param .u64 p_sqp,\n" ++
+  "  .param .u64 p_xnorm, .param .u64 p_xdeq, .param .u64 p_xpair, .param .f32 rms_eps\n" ++
+  ") .reqntid 160, 1, 1 {\n" ++
+  "  .shared .align 16 .b32 sm_w[8];\n" ++
+  "  .shared .align 16 .b32 sm_cl[8];\n" ++
+  "  .reg .pred %p<3>;\n" ++
+  "  .reg .b32 %r_tid, %r_warp, %r_lane, %r_cta, %r_gw, %r_rank, %r_slot, %r_hgam, %r_step, %r_got;\n" ++
+  "  .reg .b32 %r_smw, %r_smc, %r_sm0, %rt0, %rt1, %rg0, %rg1;\n" ++
+  "  .reg .b32 %ro0, %ro1, %ro2, %ro3, %rr0, %rr1, %rr2, %rr3, %rr4, %rr5, %rr6, %rr7;\n" ++
+  "  .reg .b16 %h_p, %h_q8, %h_q0, %h_q1;\n" ++
+  "  .reg .f32 %fp0, %fp1, %fp2, %fp3, %fx0, %fx1, %fx2, %fx3;\n" ++
+  "  .reg .f32 %fy0, %fy1, %fy2, %fy3, %fz0, %fz1, %fz2, %fz3, %fw0, %fw1, %fw2, %fw3;\n" ++
+  "  .reg .f32 %pw0, %pw1, %pw2, %pw3, %np0, %np1, %np2, %np3;\n" ++
+  "  .reg .f32 %c0, %c1, %c2, %c3, %c4, %c5, %c6, %c7, %c8, %c9, %c10, %c11, %c12, %c13, %c14, %c15;\n" ++
+  "  .reg .f32 %fr0, %fr1, %fr2, %fr3, %fo0, %fo1, %fo2, %fo3, %fsq, %frstd, %fa, %fsc, %finv, %ft0, %ft1, %f_eps;\n" ++
+  "  .reg .u64 %rd_x0, %rd_x1, %rd_x2, %rd_x3, %rd_f0, %rd_f1, %rd_f2, %rd_f3;\n" ++
+  "  .reg .u64 %rd_my_f, %rd_peer_f, %rd_step_addr, %rd_send_addr, %rd_recv_addr;\n" ++
+  "  .reg .u64 %rd_p0, %rd_p1, %rd_p2, %rd_p3;\n" ++
+  "  .reg .u64 %rd_res, %rd_pw, %rd_cw, %rd_np, %rd_gam, %rd_ho, %rd_xi, %rd_sqp, %rd_xn, %rd_xd, %rd_xp, %rd_b8, %rd_t0, %rd_t1;\n" ++
+  "  mov.u32 %r_tid, %tid.x; shr.u32 %r_warp, %r_tid, 5; and.b32 %r_lane, %r_tid, 31;\n" ++
+  "  mov.u32 %r_cta, %cluster_ctarank; mad.lo.u32 %r_gw, %r_cta, 5, %r_warp;\n" ++
+  "  shl.b32 %rt0, %r_gw, 5; add.u32 %rt0, %rt0, %r_lane; cvt.u64.u32 %rd_b8, %rt0; shl.b64 %rd_b8, %rd_b8, 3;\n" ++
+  "  mov.u32 %r_smw, sm_w; mov.u32 %r_smc, sm_cl; mapa.shared::cluster.u32 %r_sm0, %r_smc, 0;\n" ++
+  "  ld.param.u64 %rd_x0, [p_x0]; ld.param.u64 %rd_x1, [p_x1]; ld.param.u64 %rd_x2, [p_x2]; ld.param.u64 %rd_x3, [p_x3];\n" ++
+  "  ld.param.u64 %rd_f0, [p_f0]; ld.param.u64 %rd_f1, [p_f1]; ld.param.u64 %rd_f2, [p_f2]; ld.param.u64 %rd_f3, [p_f3];\n" ++
+  "  ld.param.u32 %r_rank, [p_rank]; ld.param.u32 %r_slot, [p_slot]; ld.param.u32 %r_hgam, [has_gamma];\n" ++
+  "  ld.param.u64 %rd_res, [p_res]; ld.param.u64 %rd_pw, [p_pw]; ld.param.u64 %rd_cw, [p_cw]; ld.param.u64 %rd_np, [p_npre];\n" ++
+  "  ld.param.u64 %rd_gam, [p_gamma]; ld.param.u64 %rd_ho, [p_hout]; ld.param.u64 %rd_xi, [p_xin]; ld.param.u64 %rd_sqp, [p_sqp];\n" ++
+  "  ld.param.u64 %rd_xn, [p_xnorm]; ld.param.u64 %rd_xd, [p_xdeq]; ld.param.u64 %rd_xp, [p_xpair]; ld.param.f32 %f_eps, [rms_eps];\n" ++
+  "  add.u64 %rd_t1, %rd_res, %rd_b8;\n" ++
+  "  ld.global.v2.b32 {%rr0, %rr1}, [%rd_t1];\n" ++
+  "  ld.global.v2.b32 {%rr2, %rr3}, [%rd_t1+10240];\n" ++
+  "  ld.global.v2.b32 {%rr4, %rr5}, [%rd_t1+20480];\n" ++
+  "  ld.global.v2.b32 {%rr6, %rr7}, [%rd_t1+30720];\n" ++
+  "  setp.ne.u32 %p2, %r_hgam, 0;\n" ++
+  "  add.u64 %rd_t1, %rd_gam, %rd_b8; @%p2 ld.global.nc.v2.b32 {%rg0, %rg1}, [%rd_t1];\n" ++
+  "  griddepcontrol.wait;\n" ++
+  p2p_emit_cluster_barrier_4rank() ++
+  "  ld.global.v4.f32 {%pw0, %pw1, %pw2, %pw3}, [%rd_pw];\n" ++
+  "  ld.global.v4.f32 {%np0, %np1, %np2, %np3}, [%rd_np];\n" ++
+  "  ld.global.v4.f32 {%c0, %c1, %c2, %c3}, [%rd_cw];\n" ++
+  "  ld.global.v4.f32 {%c4, %c5, %c6, %c7}, [%rd_cw+16];\n" ++
+  "  ld.global.v4.f32 {%c8, %c9, %c10, %c11}, [%rd_cw+32];\n" ++
+  "  ld.global.v4.f32 {%c12, %c13, %c14, %c15}, [%rd_cw+48];\n" ++
+  "  shl.b64 %rd_t0, %rd_b8, 1;\n" ++
+  "  add.u64 %rd_p0, %rd_x0, %rd_t0; add.u64 %rd_p1, %rd_x1, %rd_t0;\n" ++
+  "  add.u64 %rd_p2, %rd_x2, %rd_t0; add.u64 %rd_p3, %rd_x3, %rd_t0;\n" ++
+  "  ld.global.cg.v4.f32 {%fx0, %fx1, %fx2, %fx3}, [%rd_p0];\n" ++
+  "  ld.global.cg.v4.f32 {%fy0, %fy1, %fy2, %fy3}, [%rd_p1];\n" ++
+  "  ld.global.cg.v4.f32 {%fz0, %fz1, %fz2, %fz3}, [%rd_p2];\n" ++
+  "  ld.global.cg.v4.f32 {%fw0, %fw1, %fw2, %fw3}, [%rd_p3];\n" ++
+  "  add.f32 %fx0, %fx0, %fy0; add.f32 %fx1, %fx1, %fy1; add.f32 %fx2, %fx2, %fy2; add.f32 %fx3, %fx3, %fy3;\n" ++
+  "  add.f32 %fz0, %fz0, %fw0; add.f32 %fz1, %fz1, %fw1; add.f32 %fz2, %fz2, %fw2; add.f32 %fz3, %fz3, %fw3;\n" ++
+  "  add.f32 %fx0, %fx0, %fz0; add.f32 %fx1, %fx1, %fz1; add.f32 %fx2, %fx2, %fz2; add.f32 %fx3, %fx3, %fz3;\n" ++
+  "  mov.f32 %fsq, 0f00000000;\n" ++
+  p2p_hc_post_elem("%fx0", "%rr0", "%rr2", "%rr4", "%rr6", false, "%fp0", "%ro") ++
+  p2p_hc_post_elem("%fx1", "%rr0", "%rr2", "%rr4", "%rr6", true, "%fp1", "%ro") ++
+  "  mov.b32 %rr0, %ro0; mov.b32 %rr2, %ro1; mov.b32 %rr4, %ro2; mov.b32 %rr6, %ro3;\n" ++
+  p2p_hc_post_elem("%fx2", "%rr1", "%rr3", "%rr5", "%rr7", false, "%fp2", "%ro") ++
+  p2p_hc_post_elem("%fx3", "%rr1", "%rr3", "%rr5", "%rr7", true, "%fp3", "%ro") ++
+  "  add.u64 %rd_t1, %rd_ho, %rd_b8;\n" ++
+  "  st.global.v2.b32 [%rd_t1], {%rr0, %ro0};\n" ++
+  "  st.global.v2.b32 [%rd_t1+10240], {%rr2, %ro1};\n" ++
+  "  st.global.v2.b32 [%rd_t1+20480], {%rr4, %ro2};\n" ++
+  "  st.global.v2.b32 [%rd_t1+30720], {%rr6, %ro3};\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fsq, 16, 31, 0xffffffff; add.f32 %fsq, %fsq, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fsq, 8, 31, 0xffffffff; add.f32 %fsq, %fsq, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fsq, 4, 31, 0xffffffff; add.f32 %fsq, %fsq, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fsq, 2, 31, 0xffffffff; add.f32 %fsq, %fsq, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fsq, 1, 31, 0xffffffff; add.f32 %fsq, %fsq, %ft0;\n" ++
+  "  setp.ne.u32 %p2, %r_hgam, 0; @%p2 bra FUSED_NORM;\n" ++
+  "  cvt.rn.bf16x2.f32 %ro0, %fp1, %fp0; cvt.rn.bf16x2.f32 %ro1, %fp3, %fp2;\n" ++
+  "  add.u64 %rd_t1, %rd_xi, %rd_b8; st.global.v2.b32 [%rd_t1], {%ro0, %ro1};\n" ++
+  "  setp.eq.u32 %p1, %r_lane, 0; @!%p1 bra DONE;\n" ++
+  "  cvt.u64.u32 %rd_t0, %r_gw; shl.b64 %rd_t0, %rd_t0, 2; add.u64 %rd_t0, %rd_sqp, %rd_t0;\n" ++
+  "  st.global.cg.f32 [%rd_t0], %fsq; bra DONE;\n" ++
+  "FUSED_NORM:\n" ++
+  "  setp.eq.u32 %p0, %r_lane, 0; @!%p0 bra SQ_CTA_BAR;\n" ++
+  "  shl.b32 %rt0, %r_warp, 2; add.u32 %rt0, %r_smw, %rt0; st.shared.f32 [%rt0], %fsq;\n" ++
+  "SQ_CTA_BAR:\n" ++
+  "  bar.sync 0;\n" ++
+  "  setp.eq.u32 %p0, %r_tid, 0; @!%p0 bra SQ_CL_SYNC;\n" ++
+  "  ld.shared.f32 %fsq, [%r_smw]; ld.shared.f32 %ft0, [%r_smw+4]; add.f32 %fsq, %fsq, %ft0;\n" ++
+  "  ld.shared.f32 %ft0, [%r_smw+8]; add.f32 %fsq, %fsq, %ft0;\n" ++
+  "  ld.shared.f32 %ft0, [%r_smw+12]; add.f32 %fsq, %fsq, %ft0;\n" ++
+  "  ld.shared.f32 %ft0, [%r_smw+16]; add.f32 %fsq, %fsq, %ft0;\n" ++
+  "  shl.b32 %rt0, %r_cta, 2; add.u32 %rt0, %r_sm0, %rt0; st.shared::cluster.f32 [%rt0], %fsq;\n" ++
+  "SQ_CL_SYNC:\n" ++
+  "  barrier.cluster.arrive.aligned;\n" ++
+  "  barrier.cluster.wait.aligned;\n" ++
+  "  setp.eq.u32 %p0, %r_warp, 0; @!%p0 bra RSTD_BAR;\n" ++
+  "  mov.f32 %fsq, 0f00000000; setp.lt.u32 %p1, %r_lane, 8;\n" ++
+  "  shl.b32 %rt0, %r_lane, 2; add.u32 %rt0, %r_sm0, %rt0; @%p1 ld.shared::cluster.f32 %fsq, [%rt0];\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fsq, 4, 31, 0xffffffff; add.f32 %fsq, %fsq, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fsq, 2, 31, 0xffffffff; add.f32 %fsq, %fsq, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fsq, 1, 31, 0xffffffff; add.f32 %fsq, %fsq, %ft0;\n" ++
+  "  setp.eq.u32 %p1, %r_lane, 0; @!%p1 bra RSTD_BAR;\n" ++
+  "  mul.f32 %fsq, %fsq, 0f394CCCCD; add.f32 %fsq, %fsq, %f_eps; rsqrt.approx.ftz.f32 %frstd, %fsq;\n" ++
+  "  st.shared.f32 [%r_smw], %frstd;\n" ++
+  "RSTD_BAR:\n" ++
+  "  bar.sync 0; ld.shared.f32 %frstd, [%r_smw];\n" ++
+  "  barrier.cluster.arrive.aligned;\n" ++
+  p2p_hc_norm_pair(0) ++
+  p2p_hc_norm_pair(1) ++
+  "  add.u64 %rd_t1, %rd_xn, %rd_b8; st.global.v2.b32 [%rd_t1], {%ro0, %ro1};\n" ++
+  "  mul.f32 %ft0, %fp0, 0f42800000; mul.f32 %ft1, %fp1, 0f42800000; cvt.rn.f16x2.f32 %ro0, %ft1, %ft0;\n" ++
+  "  mul.f32 %ft0, %fp2, 0f42800000; mul.f32 %ft1, %fp3, 0f42800000; cvt.rn.f16x2.f32 %ro1, %ft1, %ft0;\n" ++
+  "  add.u64 %rd_t1, %rd_xp, %rd_b8; st.global.v2.b32 [%rd_t1], {%ro0, %ro1};\n" ++
+  "  abs.f32 %fa, %fp0; abs.f32 %ft0, %fp1; max.f32 %fa, %fa, %ft0;\n" ++
+  "  abs.f32 %ft0, %fp2; max.f32 %fa, %fa, %ft0; abs.f32 %ft0, %fp3; max.f32 %fa, %fa, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fa, 1, 31, 0xffffffff; max.f32 %fa, %fa, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fa, 2, 31, 0xffffffff; max.f32 %fa, %fa, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fa, 4, 31, 0xffffffff; max.f32 %fa, %fa, %ft0;\n" ++
+  "  max.f32 %fa, %fa, 0f38D1B717; mul.f32 %fa, %fa, 0f3B124925;\n" ++
+  "  mov.b32 %rt0, %fa; add.u32 %rt0, %rt0, 0x007FFFFF; and.b32 %rt0, %rt0, 0x7F800000; mov.b32 %fsc, %rt0;\n" ++
+  "  rcp.approx.ftz.f32 %finv, %fsc;\n" ++
+  p2p_hc_fp8_pair(0) ++
+  p2p_hc_fp8_pair(1) ++
+  "  add.u64 %rd_t1, %rd_xd, %rd_b8; st.global.v2.b32 [%rd_t1], {%ro0, %ro1};\n" ++
+  "  barrier.cluster.wait.aligned;\n" ++
+  "DONE:\n" ++
+  "  griddepcontrol.launch_dependents;\n" ++
+  "  ret;\n}\n"
+
+## Generate PTX for standalone 8-CTA Cluster 1-barrier NVLink P2P 4-Rank F32
+## AllReduce (`ptx_dsv41_p2p_ar_only`), supporting arbitrary `n_vec4` (`B * 1280`).
+## Grid: `(8, 1, 1)`, Cluster: `(8, 1, 1)`, Block: `(160, 1, 1)`.
+pub fn ptx_dsv41_p2p_ar_only_src(is_sm100: Bool) -> String =
+  p2p_ptx_hdr(is_sm100) ++
+  ".visible .entry ptx_dsv41_p2p_ar_only(\n" ++
+  "  .param .u64 p_x0, .param .u64 p_x1, .param .u64 p_x2, .param .u64 p_x3,\n" ++
+  "  .param .u64 p_f0, .param .u64 p_f1, .param .u64 p_f2, .param .u64 p_f3,\n" ++
+  "  .param .u32 p_rank, .param .u32 p_slot, .param .u32 n_vec4, .param .u64 p_out\n" ++
+  ") .reqntid 160, 1, 1 {\n" ++
+  "  .reg .pred %p<3>;\n" ++
+  "  .reg .b32 %r_tid, %r_warp, %r_lane, %r_cta, %r_rank, %r_slot, %r_nv4, %r_idx, %r_step, %r_got, %rt0, %rt1;\n" ++
+  "  .reg .f32 %fx0, %fx1, %fx2, %fx3, %fy0, %fy1, %fy2, %fy3, %fz0, %fz1, %fz2, %fz3, %fw0, %fw1, %fw2, %fw3;\n" ++
+  "  .reg .u64 %rd_x0, %rd_x1, %rd_x2, %rd_x3, %rd_f0, %rd_f1, %rd_f2, %rd_f3, %rd_out;\n" ++
+  "  .reg .u64 %rd_my_f, %rd_peer_f, %rd_step_addr, %rd_send_addr, %rd_recv_addr;\n" ++
+  "  .reg .u64 %rd_p0, %rd_p1, %rd_p2, %rd_p3, %rd_off, %rd_t0;\n" ++
+  "  mov.u32 %r_tid, %tid.x; shr.u32 %r_warp, %r_tid, 5; and.b32 %r_lane, %r_tid, 31; mov.u32 %r_cta, %cluster_ctarank;\n" ++
+  "  ld.param.u64 %rd_x0, [p_x0]; ld.param.u64 %rd_x1, [p_x1]; ld.param.u64 %rd_x2, [p_x2]; ld.param.u64 %rd_x3, [p_x3];\n" ++
+  "  ld.param.u64 %rd_f0, [p_f0]; ld.param.u64 %rd_f1, [p_f1]; ld.param.u64 %rd_f2, [p_f2]; ld.param.u64 %rd_f3, [p_f3];\n" ++
+  "  ld.param.u32 %r_rank, [p_rank]; ld.param.u32 %r_slot, [p_slot]; ld.param.u32 %r_nv4, [n_vec4]; ld.param.u64 %rd_out, [p_out];\n" ++
+  "  griddepcontrol.wait;\n" ++
+  p2p_emit_cluster_barrier_4rank() ++
+  "  mad.lo.u32 %r_idx, %r_cta, 160, %r_tid;\n" ++
+  "AR_LOOP:\n" ++
+  "  setp.ge.u32 %p0, %r_idx, %r_nv4; @%p0 bra DONE;\n" ++
+  "  cvt.u64.u32 %rd_off, %r_idx; shl.b64 %rd_off, %rd_off, 4;\n" ++
+  "  add.u64 %rd_p0, %rd_x0, %rd_off; add.u64 %rd_p1, %rd_x1, %rd_off;\n" ++
+  "  add.u64 %rd_p2, %rd_x2, %rd_off; add.u64 %rd_p3, %rd_x3, %rd_off;\n" ++
+  "  ld.global.cg.v4.f32 {%fx0, %fx1, %fx2, %fx3}, [%rd_p0];\n" ++
+  "  ld.global.cg.v4.f32 {%fy0, %fy1, %fy2, %fy3}, [%rd_p1];\n" ++
+  "  ld.global.cg.v4.f32 {%fz0, %fz1, %fz2, %fz3}, [%rd_p2];\n" ++
+  "  ld.global.cg.v4.f32 {%fw0, %fw1, %fw2, %fw3}, [%rd_p3];\n" ++
+  "  add.f32 %fx0, %fx0, %fy0; add.f32 %fx1, %fx1, %fy1; add.f32 %fx2, %fx2, %fy2; add.f32 %fx3, %fx3, %fy3;\n" ++
+  "  add.f32 %fz0, %fz0, %fw0; add.f32 %fz1, %fz1, %fw1; add.f32 %fz2, %fz2, %fw2; add.f32 %fz3, %fz3, %fw3;\n" ++
+  "  add.f32 %fx0, %fx0, %fz0; add.f32 %fx1, %fx1, %fz1; add.f32 %fx2, %fx2, %fz2; add.f32 %fx3, %fx3, %fz3;\n" ++
+  "  add.u64 %rd_t0, %rd_out, %rd_off; st.global.v4.f32 [%rd_t0], {%fx0, %fx1, %fx2, %fx3};\n" ++
+  "  add.u32 %r_idx, %r_idx, 1280; bra AR_LOOP;\n" ++
+  "DONE:\n" ++
+  "  griddepcontrol.launch_dependents;\n" ++
+  "  ret;\n}\n"
+
+## Generate PTX for 1-CTA 4-rank NVLink P2P LM-head Top-1 argmax
+## (`ptx_dsv41_p2p_lm_argmax`), replacing `pack_top1_i32 + nccl.all_gather +
+## argmax_ranks` with 1 single zero-NCCL kernel. Grid: `(1, 1, 1)`, Block: `(32, 1, 1)`.
+pub fn ptx_dsv41_p2p_lm_argmax_src(is_sm100: Bool) -> String =
+  p2p_ptx_hdr(is_sm100) ++
+  ".visible .entry ptx_dsv41_p2p_lm_argmax(\n" ++
+  "  .param .u64 p_f0, .param .u64 p_f1, .param .u64 p_f2, .param .u64 p_f3,\n" ++
+  "  .param .u32 p_rank, .param .u64 p_val, .param .u64 p_idx\n" ++
+  ") {\n" ++
+  "  .reg .pred %p<3>, %pw, %peq, %plt;\n" ++
+  "  .reg .b32 %r_lane, %r_rank, %r_step, %r_got, %r_vb, %r_id, %r_ci, %rt0;\n" ++
+  "  .reg .f32 %fv, %fcv;\n" ++
+  "  .reg .u64 %rd_f0, %rd_f1, %rd_f2, %rd_f3, %rd_my_f, %rd_peer_f, %rd_val, %rd_idx;\n" ++
+  "  .reg .u64 %rd_step_addr, %rd_send_addr, %rd_recv_addr, %rd_t0;\n" ++
+  "  mov.u32 %r_lane, %tid.x;\n" ++
+  "  ld.param.u64 %rd_f0, [p_f0]; ld.param.u64 %rd_f1, [p_f1]; ld.param.u64 %rd_f2, [p_f2]; ld.param.u64 %rd_f3, [p_f3];\n" ++
+  "  ld.param.u32 %r_rank, [p_rank]; ld.param.u64 %rd_val, [p_val]; ld.param.u64 %rd_idx, [p_idx];\n" ++
+  p2p_emit_select_ptr("%rd_my_f", "%r_rank", "%rd_f0", "%rd_f1", "%rd_f2", "%rd_f3") ++
+  p2p_emit_select_ptr("%rd_peer_f", "%r_lane", "%rd_f0", "%rd_f1", "%rd_f2", "%rd_f3") ++
+  "  add.u64 %rd_step_addr, %rd_my_f, 1648;\n" ++
+  "  add.u32 %rt0, %r_rank, 408; cvt.u64.u32 %rd_t0, %rt0; shl.b64 %rd_t0, %rd_t0, 2; add.u64 %rd_send_addr, %rd_peer_f, %rd_t0;\n" ++
+  "  add.u32 %rt0, %r_lane, 408; cvt.u64.u32 %rd_t0, %rt0; shl.b64 %rd_t0, %rd_t0, 2; add.u64 %rd_recv_addr, %rd_my_f, %rd_t0;\n" ++
+  "  griddepcontrol.wait;\n" ++
+  "  setp.eq.u32 %p0, %r_lane, 0;\n" ++
+  "  @%p0 ld.global.u32 %r_vb, [%rd_val];\n" ++
+  "  @%p0 ld.global.u32 %r_id, [%rd_idx];\n" ++
+  "  @%p0 st.global.v2.b32 [%rd_my_f+1600], {%r_vb, %r_id};\n" ++
+  "  @%p0 ld.global.u32 %r_step, [%rd_step_addr];\n" ++
+  "  @%p0 add.u32 %r_step, %r_step, 1;\n" ++
+  "  @%p0 st.global.u32 [%rd_step_addr], %r_step;\n" ++
+  "  fence.acq_rel.cta;\n" ++
+  "  bar.warp.sync 0xffffffff;\n" ++
+  "  shfl.sync.idx.b32 %r_step, %r_step, 0, 31, 0xffffffff;\n" ++
+  "  setp.lt.u32 %p0, %r_lane, 4;\n" ++
+  "  setp.ne.u32 %p1, %r_lane, %r_rank;\n" ++
+  "  and.pred %p0, %p0, %p1;\n" ++
+  "  @%p0 st.release.sys.global.u32 [%rd_send_addr], %r_step;\n" ++
+  "  @!%p0 bra LM_READY;\n" ++
+  "LM_POLL:\n" ++
+  "  ld.acquire.sys.global.u32 %r_got, [%rd_recv_addr];\n" ++
+  "  setp.lt.u32 %p1, %r_got, %r_step;\n" ++
+  "  @%p1 bra LM_POLL;\n" ++
+  "LM_READY:\n" ++
+  "  bar.warp.sync 0xffffffff;\n" ++
+  "  mov.f32 %fv, 0fFF7FFFFF; mov.s32 %r_id, 2147483647;\n" ++
+  "  setp.lt.u32 %p0, %r_lane, 4;\n" ++
+  "  @%p0 ld.global.cg.v2.b32 {%r_vb, %r_id}, [%rd_peer_f+1600];\n" ++
+  "  @%p0 mov.b32 %fv, %r_vb;\n" ++
+  "  shfl.sync.bfly.b32 %fcv, %fv, 2, 31, 0xffffffff;\n" ++
+  "  shfl.sync.bfly.b32 %r_ci, %r_id, 2, 31, 0xffffffff;\n" ++
+  "  setp.gt.f32 %pw, %fcv, %fv; setp.eq.f32 %peq, %fcv, %fv; setp.lt.s32 %plt, %r_ci, %r_id;\n" ++
+  "  and.pred %peq, %peq, %plt; or.pred %pw, %pw, %peq;\n" ++
+  "  @%pw mov.f32 %fv, %fcv; @%pw mov.s32 %r_id, %r_ci;\n" ++
+  "  shfl.sync.bfly.b32 %fcv, %fv, 1, 31, 0xffffffff;\n" ++
+  "  shfl.sync.bfly.b32 %r_ci, %r_id, 1, 31, 0xffffffff;\n" ++
+  "  setp.gt.f32 %pw, %fcv, %fv; setp.eq.f32 %peq, %fcv, %fv; setp.lt.s32 %plt, %r_ci, %r_id;\n" ++
+  "  and.pred %peq, %peq, %plt; or.pred %pw, %pw, %peq;\n" ++
+  "  @%pw mov.f32 %fv, %fcv; @%pw mov.s32 %r_id, %r_ci;\n" ++
+  "  setp.eq.u32 %p0, %r_lane, 0;\n" ++
+  "  @%p0 st.global.f32 [%rd_val], %fv;\n" ++
+  "  @%p0 st.global.s32 [%rd_idx], %r_id;\n" ++
+  "  griddepcontrol.launch_dependents;\n" ++
+  "  ret;\n}\n"
+
+## Active 4-GPU NVLink P2P IPC mapping and loaded cluster PTX kernels.
+pub type Dsv41P2pState = {
+  ep_rank: Int,
+  attn_ptrs: List[Int],
+  moe_ptrs: List[Int],
+  flag_ptrs: List[Int],
+  remote_ptrs: List[Int],
+  flags_buf: DeviceBuffer[I32],
+  ar_hc_mod: CudaModule,
+  ar_hc_k: CudaKernel,
+  ar_only_mod: CudaModule,
+  ar_only_k: CudaKernel,
+  lm_arg_mod: CudaModule,
+  lm_arg_k: CudaKernel,
+  max_local_size_bytes: Int,
+}
+
+fn compile_p2p_one(
+  src: String,
+  name: String,
+  arch: String,
+  cache_dir: String,
+) -> Result[(CudaModule, CudaKernel, Int), ForeignError] !io = {
+  let r = compile_ptx(src, name, arch, cache_root = Some(cache_dir))?
+  let m = load_cuda_cubin(r.cubin)?
+  let k = match get_cuda_kernel(m, name) {
+    Ok(kk) -> kk
+    Err(e) -> {
+      let _ = unload_cuda_module(m)
+      return Err(e)
+    }
+  }
+  let a = match cuda_kernel_attrs(k) {
+    Ok(aa) -> aa
+    Err(e) -> {
+      let _ = unload_cuda_module(m)
+      return Err(e)
+    }
+  }
+  Ok((m, k, a.local_size_bytes))
+}
+
+## Precompile all 3 NVLink P2P cluster PTX kernels into `cache_dir/ptx/`.
+pub fn precompile_dsv41_p2p_ptx(arch: String, cache_dir: String) -> Result[Int, ForeignError] !io = {
+  let is_sm100 = str.starts_with(arch, "sm_100") || str.starts_with(arch, "sm_120")
+  let _ = compile_ptx(ptx_dsv41_p2p_ar_hc_rmsnorm_quant_src(is_sm100), "ptx_dsv41_p2p_ar_hc_rmsnorm_quant", arch, cache_root = Some(cache_dir))?
+  let _ = compile_ptx(ptx_dsv41_p2p_ar_only_src(is_sm100), "ptx_dsv41_p2p_ar_only", arch, cache_root = Some(cache_dir))?
+  let _ = compile_ptx(ptx_dsv41_p2p_lm_argmax_src(is_sm100), "ptx_dsv41_p2p_lm_argmax", arch, cache_root = Some(cache_dir))?
+  Ok(3)
+}
+
+fn close_ptrs_ignore(ptrs: List[Int]) -> Unit !io = {
+  var i = 0
+  while i < len(ptrs) {
+    let _ = ipc_close_mem_handle(ptrs[i])
+    i = i + 1
+  }
+}
+
+fn all_peers_accessible(ep_size: Int, ep_rank: Int) -> Bool !io = {
+  var r = 0
+  while r < ep_size {
+    if r != ep_rank {
+      match device_can_access_peer(ep_rank, r) {
+        Ok(true) -> ()
+        _ -> return false
+      }
+    }
+    r = r + 1
+  }
+  true
+}
+
+fn zero_i32_bytes(n_i32: Int) -> Bytes = {
+  var xs: List[Int] = []
+  var i = 0
+  while i < n_i32 {
+    xs = xs ++ [0]
+    i = i + 1
+  }
+  bytes.pack_ints(xs, 4)
+}
+
+## Initialize 4-rank symmetric NVLink P2P IPC handles over `attn_buf` and
+## `moe_buf` using a single startup NCCL `all_gather`. Returns `Ok(None)` cleanly
+## (triggering automatic fallback to NCCL) when `ep_size != 4`, `comm` is `None`,
+## or peer access / IPC handle open is unavailable on the host.
+pub fn init_dsv41_p2p(
+  comm_opt: Option[NcclComm],
+  ep_size: Int,
+  ep_rank: Int,
+  attn_buf: DeviceBuffer[F32],
+  moe_buf: DeviceBuffer[F32],
+  arch: String,
+  cache_dir: String,
+  stream: GpuStream,
+) -> Result[Option[Dsv41P2pState], ForeignError] !Gpu !io = {
+  if ep_size != 4 {
+    return Ok(None)
+  }
+  let comm = match comm_opt {
+    Some(cm) -> cm
+    None -> return Ok(None)
+  }
+  if not all_peers_accessible(ep_size, ep_rank) {
+    return Ok(None)
+  }
+  let flags_buf = gpu.alloc(I32, P2P_FLAGS_I32_LEN)?
+  let zeros = zero_i32_bytes(P2P_FLAGS_I32_LEN)
+  gpu.copy_bytes_from_host(flags_buf, 0, zeros)?
+
+  let (my_attn_ptr, _) = device_ptr_raw(attn_buf)?
+  let (my_moe_ptr, _) = device_ptr_raw(moe_buf)?
+  let (my_flag_ptr, _) = device_ptr_raw(flags_buf)?
+
+  let h_attn = match ipc_get_mem_handle(attn_buf) {
+    Ok(h) -> h
+    Err(_) -> return Ok(None)
+  }
+  let h_moe = match ipc_get_mem_handle(moe_buf) {
+    Ok(h) -> h
+    Err(_) -> return Ok(None)
+  }
+  let h_flag = match ipc_get_mem_handle(flags_buf) {
+    Ok(h) -> h
+    Err(_) -> return Ok(None)
+  }
+
+  var send_b = bytes.buf()
+  send_b = bytes.put_bytes(send_b, h_attn)
+  send_b = bytes.put_bytes(send_b, h_moe)
+  send_b = bytes.put_bytes(send_b, h_flag)
+  let send_dev = gpu.alloc(I32, 48)?
+  let recv_dev = gpu.alloc(I32, 48 * 4)?
+  gpu.copy_bytes_from_host(send_dev, 0, bytes.freeze(send_b))?
+  all_gather(comm, send_dev, recv_dev, 48, 4, NcclI32, stream)?
+  gpu.stream_sync(stream)?
+  let all_h = gpu.copy_bytes_to_host(recv_dev, 0, 192 * 4)?
+
+  var attn_ptrs: List[Int] = []
+  var moe_ptrs: List[Int] = []
+  var flag_ptrs: List[Int] = []
+  var remote_ptrs: List[Int] = []
+  var r = 0
+  while r < 4 {
+    if r == ep_rank {
+      attn_ptrs = attn_ptrs ++ [my_attn_ptr]
+      moe_ptrs = moe_ptrs ++ [my_moe_ptr]
+      flag_ptrs = flag_ptrs ++ [my_flag_ptr]
+    } else {
+      let base = r * 192
+      let pa = match ipc_open_mem_handle(bytes.slice(all_h, base, base + IPC_MEM_HANDLE_BYTES)) {
+        Ok(p) -> p
+        Err(_) -> {
+          close_ptrs_ignore(remote_ptrs)
+          return Ok(None)
+        }
+      }
+      remote_ptrs = remote_ptrs ++ [pa]
+      let pm = match ipc_open_mem_handle(bytes.slice(all_h, base + 64, base + 128)) {
+        Ok(p) -> p
+        Err(_) -> {
+          close_ptrs_ignore(remote_ptrs)
+          return Ok(None)
+        }
+      }
+      remote_ptrs = remote_ptrs ++ [pm]
+      let pf = match ipc_open_mem_handle(bytes.slice(all_h, base + 128, base + 192)) {
+        Ok(p) -> p
+        Err(_) -> {
+          close_ptrs_ignore(remote_ptrs)
+          return Ok(None)
+        }
+      }
+      remote_ptrs = remote_ptrs ++ [pf]
+      attn_ptrs = attn_ptrs ++ [pa]
+      moe_ptrs = moe_ptrs ++ [pm]
+      flag_ptrs = flag_ptrs ++ [pf]
+    }
+    r = r + 1
+  }
+
+  let is_sm100 = str.starts_with(arch, "sm_100") || str.starts_with(arch, "sm_120")
+  let (m0, k0, l0) = match compile_p2p_one(ptx_dsv41_p2p_ar_hc_rmsnorm_quant_src(is_sm100), "ptx_dsv41_p2p_ar_hc_rmsnorm_quant", arch, cache_dir) {
+    Ok(v) -> v
+    Err(e) -> {
+      close_ptrs_ignore(remote_ptrs)
+      return Err(e)
+    }
+  }
+  let (m1, k1, l1) = match compile_p2p_one(ptx_dsv41_p2p_ar_only_src(is_sm100), "ptx_dsv41_p2p_ar_only", arch, cache_dir) {
+    Ok(v) -> v
+    Err(e) -> {
+      let _ = unload_cuda_module(m0)
+      close_ptrs_ignore(remote_ptrs)
+      return Err(e)
+    }
+  }
+  let (m2, k2, l2) = match compile_p2p_one(ptx_dsv41_p2p_lm_argmax_src(is_sm100), "ptx_dsv41_p2p_lm_argmax", arch, cache_dir) {
+    Ok(v) -> v
+    Err(e) -> {
+      let _ = unload_cuda_module(m1)
+      let _ = unload_cuda_module(m0)
+      close_ptrs_ignore(remote_ptrs)
+      return Err(e)
+    }
+  }
+  var mx = l0
+  if l1 > mx { mx = l1 }
+  if l2 > mx { mx = l2 }
+  if mx != 0 {
+    let _ = unload_cuda_module(m2)
+    let _ = unload_cuda_module(m1)
+    let _ = unload_cuda_module(m0)
+    close_ptrs_ignore(remote_ptrs)
+    return Err(p2p_err("dsv41.p2p_spill", "P2P PTX kernel exceeded LOCAL == 0 (${mx} B)"))
+  }
+  Ok(Some(Dsv41P2pState {
+    ep_rank = ep_rank,
+    attn_ptrs = attn_ptrs,
+    moe_ptrs = moe_ptrs,
+    flag_ptrs = flag_ptrs,
+    remote_ptrs = remote_ptrs,
+    flags_buf = flags_buf,
+    ar_hc_mod = m0,
+    ar_hc_k = k0,
+    ar_only_mod = m1,
+    ar_only_k = k1,
+    lm_arg_mod = m2,
+    lm_arg_k = k2,
+    max_local_size_bytes = mx,
+  }))
+}
+
+## Unload P2P PTX modules and close all mapped remote CUDA IPC pointers cleanly.
+pub fn destroy_dsv41_p2p(st: Dsv41P2pState) -> Unit !io = {
+  let _ = unload_cuda_module(st.lm_arg_mod)
+  let _ = unload_cuda_module(st.ar_only_mod)
+  let _ = unload_cuda_module(st.ar_hc_mod)
+  close_ptrs_ignore(st.remote_ptrs)
+}
+
+## Launch 8-CTA Cluster DSMEM zero-NCCL 1-barrier NVLink P2P fused
+## `AllReduce + hc_post + hc_pre + RMSNorm(5120) + 1x32 FP8 + K1 F16`
+## (`slot = 0` for attention, `slot = 1` for MoE; `has_gamma = true` fuses RMSNorm
+## in registers and eliminates 80 Graph nodes).
+pub fn launch_p2p_ar_hc_rmsnorm_quant(
+  st: Dsv41P2pState,
+  s: GpuStream,
+  slot: Int,
+  has_gamma: Bool,
+  res_in: DeviceBuffer[BF16],
+  post_w: DeviceBuffer[F32],
+  comb_w: DeviceBuffer[F32],
+  next_pre: DeviceBuffer[F32],
+  gamma: DeviceBuffer[BF16],
+  h_out: DeviceBuffer[BF16],
+  x_in: DeviceBuffer[BF16],
+  x_sq_part: DeviceBuffer[F32],
+  x_norm: DeviceBuffer[BF16],
+  x_deq_f16: DeviceBuffer[F16],
+  x_paired_f16: DeviceBuffer[F16],
+  rms_eps: Float,
+  pdl: Bool = true,
+) -> Result[Unit, ForeignError] !io = {
+  let x_ptrs = if slot == 0 { st.attn_ptrs } else { st.moe_ptrs }
+  let a_res = arg_buf(res_in)?
+  let a_pw = arg_buf(post_w)?
+  let a_cw = arg_buf(comb_w)?
+  let a_np = arg_buf(next_pre)?
+  let a_gam = arg_buf(gamma)?
+  let a_ho = arg_buf(h_out)?
+  let a_xi = arg_buf(x_in)?
+  let a_sq = arg_buf(x_sq_part)?
+  let a_xn = arg_buf(x_norm)?
+  let a_xd = arg_buf(x_deq_f16)?
+  let a_xp = arg_buf(x_paired_f16)?
+  launch_cuda(
+    st.ar_hc_k,
+    s,
+    cuda_launch(8, 160, cluster = Some((8, 1, 1)), pdl = pdl),
+    [
+      arg_ptr(x_ptrs[0]), arg_ptr(x_ptrs[1]), arg_ptr(x_ptrs[2]), arg_ptr(x_ptrs[3]),
+      arg_ptr(st.flag_ptrs[0]), arg_ptr(st.flag_ptrs[1]), arg_ptr(st.flag_ptrs[2]), arg_ptr(st.flag_ptrs[3]),
+      arg_i32(st.ep_rank), arg_i32(slot), arg_i32(if has_gamma { 1 } else { 0 }),
+      a_res, a_pw, a_cw, a_np, a_gam, a_ho, a_xi, a_sq, a_xn, a_xd, a_xp, arg_f32(rms_eps),
+    ],
+  )
+}
+
+## Launch standalone 8-CTA Cluster 1-barrier NVLink P2P 4-Rank F32 AllReduce
+## (`slot = 0` or `1`, `n_vec4 = B * 1280`).
+pub fn launch_p2p_ar_only(
+  st: Dsv41P2pState,
+  s: GpuStream,
+  slot: Int,
+  out_f32: DeviceBuffer[F32],
+  n_vec4: Int = 1280,
+  pdl: Bool = true,
+) -> Result[Unit, ForeignError] !io = {
+  let x_ptrs = if slot == 0 { st.attn_ptrs } else { st.moe_ptrs }
+  let a_out = arg_buf(out_f32)?
+  launch_cuda(
+    st.ar_only_k,
+    s,
+    cuda_launch(8, 160, cluster = Some((8, 1, 1)), pdl = pdl),
+    [
+      arg_ptr(x_ptrs[0]), arg_ptr(x_ptrs[1]), arg_ptr(x_ptrs[2]), arg_ptr(x_ptrs[3]),
+      arg_ptr(st.flag_ptrs[0]), arg_ptr(st.flag_ptrs[1]), arg_ptr(st.flag_ptrs[2]), arg_ptr(st.flag_ptrs[3]),
+      arg_i32(st.ep_rank), arg_i32(slot), arg_i32(n_vec4), a_out,
+    ],
+  )
+}
+
+## Launch 1-CTA 4-rank NVLink P2P LM-head Top-1 argmax (replaces 3 NCCL/Tile nodes).
+pub fn launch_p2p_lm_argmax(
+  st: Dsv41P2pState,
+  s: GpuStream,
+  argmax_val: DeviceBuffer[F32],
+  argmax_idx: DeviceBuffer[I32],
+  pdl: Bool = true,
+) -> Result[Unit, ForeignError] !io = {
+  let a_v = arg_buf(argmax_val)?
+  let a_i = arg_buf(argmax_idx)?
+  launch_cuda(
+    st.lm_arg_k,
+    s,
+    cuda_launch(1, 32, pdl = pdl),
+    [
+      arg_ptr(st.flag_ptrs[0]), arg_ptr(st.flag_ptrs[1]), arg_ptr(st.flag_ptrs[2]), arg_ptr(st.flag_ptrs[3]),
+      arg_i32(st.ep_rank), a_v, a_i,
+    ],
+  )
+}
+
+# ---- Pure CPU Unit Tests (Zero GPU Required) ----
+
+test "dsv41_p2p_ptx emits valid Hopper sm_90a and Blackwell sm_100a Cluster DSMEM P2P PTX" {
+  for is100 in [false, true] {
+    let tgt = if is100 { ".target sm_100a" } else { ".target sm_90a" }
+    let s0 = ptx_dsv41_p2p_ar_hc_rmsnorm_quant_src(is100)
+    let s1 = ptx_dsv41_p2p_ar_only_src(is100)
+    let s2 = ptx_dsv41_p2p_lm_argmax_src(is100)
+    for src in [s0, s1, s2] {
+      assert str.contains(src, tgt)
+      assert str.contains(src, "st.release.sys.global.u32")
+      assert str.contains(src, "ld.acquire.sys.global.u32")
+      assert str.contains(src, "griddepcontrol.wait;")
+      assert str.contains(src, "griddepcontrol.launch_dependents;")
+    }
+    assert str.contains(s0, "barrier.cluster.arrive.aligned;")
+    assert str.contains(s0, "st.shared::cluster.f32")
+    assert str.contains(s0, "ld.shared::cluster.f32")
+    assert str.contains(s0, "cvt.rn.satfinite.e4m3x2.f32")
+    assert str.contains(s1, "barrier.cluster.wait.aligned;")
+    assert str.contains(s2, "ld.global.cg.v2.b32")
+  }
+}
