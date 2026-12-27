@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ 2dfb6bfa24b3497e -->
+<!-- doc-check: translation-of docs/spec.md @ 54935f7fe6f17530 -->
 
 # Dawn Language Specification
 
@@ -209,6 +209,7 @@ spaced `a < -b` is unaffected, and `dawn fmt` puts a space on both sides of ever
 | `[1, 2, 3]` | `List[Int]` | trailing comma allowed; separators and element forms in §4.11 |
 | `(1, "a")` | `(Int, String)` | tuple, 2 to 8 elements |
 | `'a'`, `'\n'`, `'世'`, `'\u{1F600}'` | `Char` | character literal (see below) |
+| `b'a'`, `b'\n'`, `b'\x7F'` | `Int` when nothing is expected | ASCII code literal (`0x00..0x7F`, see below) |
 
 The non-negative magnitude of an integer token must normally be in
 `0..9223372036854775807`. The sole exception is exactly `2^63`, and only when it is the direct
@@ -286,6 +287,22 @@ version is for one-off calls.
 > The flip was done in one go in v0.57.0. For the phasing, the measurements and the several routes
 > that were rejected see [`audit/nominal-types-design.md`](audit/nominal-types-design.md) §7.
 
+**ASCII code literals `b'x'`** (with `b` directly adjacent to `'`, no whitespace between): denote
+a single ASCII code point (`0x00..0x7F`) for `cursor.char`, `std/bytes`, protocol parsers, and
+fixed-width integers without weakening the nominal `Char` boundary. Inside the quotes is either one
+printable ASCII character (`0x20..0x7E`, excluding `'`, `\`, and newline) or an escape `\n`, `\r`,
+`\t`, `\0`, `\\`, `\'`, `\"`, or `\xHH` (two hex digits in `0x00..0x7F`). Empty `b''`, multi-char
+`b'ab'`, unescaped control characters, `\u{...}`, `\x80..\xFF`, and any non-ASCII scalar (`b'é'`,
+`b'中'`) are lexical errors with diagnostics pointing to `0x..` or `'...'`. `dawn fmt` preserves
+the written `b'x'` spelling losslessly.
+
+Typing is **strictly symmetric across expressions and patterns**: unconstrained expressions default
+to `Int`; when the expected type (or `match` scrutinee) is `Int` or one of the seven `std/int/*`
+fixed-width integer types (`I8`, `I16`, `I32`, `U8`, `U16`, `U32`, `U64`), the literal checks
+cleanly to that integer constant; **`Float`, `Char`, and arbitrary user or generic `FromInt`
+targets are explicitly rejected**. Comparing a `Char` with an `Int` (or `std/int/*` integer)
+emits a bridge hint (`write b'...' for the ASCII code, or char.code('...')`).
+
 ### 1.6 Strings and interpolation
 
 Double-quoted strings, with the escapes `\n \t \r \\ \" \$` and Unicode `\u{1F600}`.
@@ -317,8 +334,8 @@ are unioned into the effects of the whole string expression.
 A `${...}` **must fit on one line** (spanning lines reports `interpolation cannot span lines`), and
 that holds inside a triple-quoted string too: what may span lines is the string, not one `${...}`
 within it. Otherwise an interpolation takes anything: the `}` that ends it is the one reached
-**after skipping whole literals**, so a `}` inside a string, a triple-quoted string, a raw string or
-a character literal (`"${'}'}"`, ``"${`}`}"``) does not count.
+**after skipping whole literals**, so a `}` inside a string, a triple-quoted string, a raw string,
+a character literal, or an ASCII code literal (`"${'}'}"`, `"${b'}'}"`, ``"${`}`}"``) does not count.
 
 Multi-line strings use triple quotes `"""`; the leading and trailing newline and the common
 indentation are stripped. The interpolation rules are the same.

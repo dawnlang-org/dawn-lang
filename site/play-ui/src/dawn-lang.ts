@@ -92,6 +92,26 @@ function isIdentChar(ch: string) {
   return /[A-Za-z0-9_]/.test(ch)
 }
 
+// Where an ASCII byte literal starting at the quote `at` (right after `b`)
+// ends: one ASCII char or one escape (`\xHH` taking two hex digits).
+function byteCharEnd(text: string, at: number): number {
+  let i = at + 1
+  if (i >= text.length || text[i] === '\n') return i
+  if (text[i] === '\\') {
+    if (text[i + 1] === 'x') {
+      i += 2
+      if (i < text.length && /[0-9A-Fa-f]/.test(text[i])) i++
+      if (i < text.length && /[0-9A-Fa-f]/.test(text[i])) i++
+    } else {
+      i += 1
+      if (i < text.length && text[i] !== '\n') i += text.codePointAt(i)! > 0xffff ? 2 : 1
+    }
+  } else {
+    i += text.codePointAt(i)! > 0xffff ? 2 : 1
+  }
+  return text[i] === "'" ? i + 1 : i
+}
+
 // Where a char literal starting at the quote `at` ends, read as `lex_char` in
 // selfhost/src/front/lexer.dawn does: one code point (a surrogate pair is one),
 // or one escape, `\u{...}` taking its hex digits through the `}`. A closing
@@ -219,6 +239,13 @@ export const dawnMode = StreamLanguage.define<State>({
       stream.next()
       if (!scanStringBody(stream, '`', true)) state.contexts.push({ kind: 'string', closer: '`' })
       return 'string'
+    }
+
+    // ASCII code literal: b'a', b'\n', b'\x7F'
+    if (ch === 'b' && stream.string[stream.pos + 1] === "'") {
+      state.usePhase = 'idle'
+      stream.pos = byteCharEnd(stream.string, stream.pos + 1)
+      return 'number'
     }
 
     // char literal: 'a', '\n', '\\', '\u{1F600}', a non-BMP character
