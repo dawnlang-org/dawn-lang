@@ -5,7 +5,7 @@
 // Code, against a temporary directory standing in for PATH.
 //
 // The last check joins the server to the extension: serverInfo is built in
-// selfhost/src/lsp/server.dawn, and if its name ever stops being "dawn" every
+// selfhost/src/lsp/lspwire.dawn, and if its name ever stops being "dawn" every
 // user gets the stale-server warning, which no other test would notice.
 // The inlay hint settings are joined the same way: each key must be one
 // `inlay_opts_of` reads, and its default in package.json must be the
@@ -99,9 +99,9 @@ assert.match(s.serverInfoProblem({ name: "dawn" }), /no version string/);
 assert.match(s.serverInfoProblem({ name: "dawn", version: "0.1.0" }), /older than/);
 
 // The server's half: the name it sends is the one checked for above.
-const serverSrc = fs.readFileSync(path.join(ROOT, "selfhost/src/lsp/server.dawn"), "utf8");
+const serverSrc = fs.readFileSync(path.join(ROOT, "selfhost/src/lsp/lspwire.dawn"), "utf8");
 const m = serverSrc.match(/fn server_info\(\) -> Json =\s*\n\s*jobj\(\[\("name", JStr\("([^"]*)"\)\)/);
-assert.ok(m, "server_info() not found in selfhost/src/lsp/server.dawn");
+assert.ok(m, "server_info() not found in selfhost/src/lsp/lspwire.dawn");
 assert.equal(s.serverInfoProblem({ name: m[1], version: s.MIN_SERVER_VERSION }), null);
 
 // initializationOptions: booleans pass through, anything else is left out
@@ -120,7 +120,7 @@ assert.deepEqual(s.initializationOptions((_, dflt) => dflt), {
 // The server's half of the inlay hint settings.
 const inlaySrc = fs.readFileSync(path.join(ROOT, "selfhost/src/lsp/lspinlay.dawn"), "utf8");
 const optsOf = serverSrc.match(/fn inlay_opts_of\(params: Json\) -> InlayOpts = \{([\s\S]*?)\n\}/);
-assert.ok(optsOf, "inlay_opts_of not found in selfhost/src/lsp/server.dawn");
+assert.ok(optsOf, "inlay_opts_of not found in selfhost/src/lsp/lspwire.dawn");
 const dflts = inlaySrc.match(/fn default_inlay_opts\(\) -> InlayOpts =\s*InlayOpts \{([\s\S]*?)\}/);
 assert.ok(dflts, "default_inlay_opts not found in selfhost/src/lsp/lspinlay.dawn");
 const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "../package.json"), "utf8"));
