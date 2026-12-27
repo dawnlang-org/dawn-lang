@@ -1,0 +1,1169 @@
+# Distributed 4-rank GPU KV/CSA2 prefix cache, Rank-0 bounded in-RAM hot Engram
+# N-gram row cache, and Prometheus metrics renderer for `serve-dsv41`.
+#
+# Why this module is separate from `dsv41_serve.dawn` and `dawn_serve.dawn`:
+#   1. Keeping the prefix-cache state machine (longest-prefix lookup, LRU slot
+#      eviction, chat-turn / periodic boundary planner), the 40-layer CUDA Graph
+#      snapshot/restore store (~12.1 MiB/slot per GPU on H200), and the bounded
+#      2-generation in-RAM Engram row cache (~69 MiB host RAM, 0 B GPU VRAM) in
+#      one self-contained module lets pure-CPU Native and JVM tests verify every
+#      invariant offline while keeping every compiled JVM method well under the
+#      8,000 B / 32-arg gate.
+#   2. Rendering the `dawn_serve_prefix_cache_*` and `dawn_serve_engram_cache_*`
+#      Prometheus exposition lines here keeps `runtime/dawn_serve.dawn` untouched
+#      and eliminates cross-branch merge conflicts.
+
+use std/bytes
+use std/domain
+use std/gpu
+use std/gpu.{Gpu, GpuGraph, GpuStream}
+use std/io
+use std/map
+use std/narrow.{BF16, F32}
+use std/str
+use ptxops/dsv41_prefill_ptx.{
+  Dsv41PrefillPtxBundle,
+  launch_pf_memcpy_bf16,
+  launch_pf_memcpy_f32,
+}
+use tileops/args.{ceil_div}
+use tileops/dsv41_ep4_ops.{DSV41_REAL_IDX_D}
+use models/dsv41_ep4.{
+  Dsv41EngramOffsets,
+  Dsv41Ep4Scratch,
+  Dsv41LayerCaches,
+  Dsv41RuntimeConfig,
+  compute_engram_hash_ids,
+  engram_pread_raw_pair,
+}
+use models/dsv41_prefill.{engram_pread_raw_chunk_seq}
+
+## Minimum token prefix length eligible for GPU prefix caching.
+pub const DSV41_PREFIX_MIN_LEN: Int = 16
+
+## Default number of 40-layer KV/CSA2 prefix cache slots per GPU (~96.9 MiB/GPU).
+pub const DSV41_PREFIX_DEFAULT_SLOTS: Int = 8
+
+## Default Rank-0 in-RAM Engram N-gram row cache capacity (262,144 rows ~ 69 MiB).
+pub const DSV41_ENGRAM_DEFAULT_ROWS: Int = 262144
+
+# ---- Section 1: Pure-CPU 4-Rank Prefix Cache Table & Boundary Planner ----
+
+## Metadata for one GPU-resident prefix snapshot slot owned by Rank 0.
+pub type Dsv41PrefixSlot = {
+  slot_id: Int,
+  tokens: List[Int],
+  last_used: Int,
+} derive Show
+
+## Cumulative Prometheus-ready prefix cache telemetry.
+pub type Dsv41PrefixStats = {
+  hits: Int,
+  misses: Int,
+  evictions: Int,
+  tokens_saved: Int,
+  slots_used: Int,
+  slots_capacity: Int,
+} derive Show
+
+## Pure-functional Rank-0 prefix cache directory with longest-prefix lookup and
+## deterministic LRU eviction.
+pub type Dsv41PrefixCache = {
+  capacity: Int,
+  clock: Int,
+  slots: List[Dsv41PrefixSlot],
+  stats: Dsv41PrefixStats,
+} derive Show
+
+## Construct an empty [Dsv41PrefixCache] with `capacity` GPU slots (`0` disables).
+pub fn prefix_cache_new(capacity: Int) -> Dsv41PrefixCache = {
+  let cap = if capacity < 0 { 0 } else { capacity }
+  Dsv41PrefixCache {
+    capacity = cap,
+    clock = 0,
+    slots = [],
+    stats = Dsv41PrefixStats {
+      hits = 0,
+      misses = 0,
+      evictions = 0,
+      tokens_saved = 0,
+      slots_used = 0,
+      slots_capacity = cap,
+    },
+  }
+}
+
+fn token_prefix_matches(prefix: List[Int], full: List[Int]) -> Bool = {
+  let n = len(prefix)
+  if n >= len(full) || n < DSV41_PREFIX_MIN_LEN {
+    return false
+  }
+  var i = 0
+  while i < n {
+    if prefix[i] != full[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn token_list_exact_eq(a: List[Int], b: List[Int]) -> Bool = {
+  if len(a) != len(b) {
+    return false
+  }
+  var i = 0
+  while i < len(a) {
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+## Look up the longest strictly-shorter cached token prefix matching `prompt_ids`
+## (leaving at least one suffix token so the GPU produces fresh final logits).
+pub fn prefix_cache_lookup(
+  cache: Dsv41PrefixCache,
+  prompt_ids: List[Int],
+) -> (Dsv41PrefixCache, Option[(Int, Int)]) = {
+  if cache.capacity <= 0 {
+    return (cache, None)
+  }
+  var best_idx = -1
+  var best_len = 0
+  var i = 0
+  while i < len(cache.slots) {
+    let sl = cache.slots[i]
+    let slen = len(sl.tokens)
+    if slen > best_len && token_prefix_matches(sl.tokens, prompt_ids) {
+      best_len = slen
+      best_idx = i
+    }
+    i = i + 1
+  }
+  let st = cache.stats
+  if best_idx < 0 {
+    let nc = Dsv41PrefixCache {
+      ..cache,
+      stats = Dsv41PrefixStats { ..st, misses = st.misses + 1 },
+    }
+    return (nc, None)
+  }
+  let next_clk = cache.clock + 1
+  let hit_slot = cache.slots[best_idx]
+  var new_slots: List[Dsv41PrefixSlot] = []
+  i = 0
+  while i < len(cache.slots) {
+    if i == best_idx {
+      new_slots = new_slots ++ [Dsv41PrefixSlot { ..hit_slot, last_used = next_clk }]
+    } else {
+      new_slots = new_slots ++ [cache.slots[i]]
+    }
+    i = i + 1
+  }
+  let nc = Dsv41PrefixCache {
+    ..cache,
+    clock = next_clk,
+    slots = new_slots,
+    stats = Dsv41PrefixStats {
+      ..st,
+      hits = st.hits + 1,
+      tokens_saved = st.tokens_saved + best_len,
+    },
+  }
+  (nc, Some((hit_slot.slot_id, best_len)))
+}
+
+## Reserve (or deduplicate) a GPU slot to snapshot `tokens`. Returns `Some(slot_id)`
+## when all four ranks should execute `CtrlSavePrefix(slot_id, len(tokens))`, or
+## `None` when disabled, too short, or already cached verbatim.
+pub fn prefix_cache_reserve(
+  cache: Dsv41PrefixCache,
+  tokens: List[Int],
+) -> (Dsv41PrefixCache, Option[Int]) = {
+  if cache.capacity <= 0 || len(tokens) < DSV41_PREFIX_MIN_LEN {
+    return (cache, None)
+  }
+  let next_clk = cache.clock + 1
+  # Exact dedup: refresh LRU timestamp and skip redundant GPU snapshot.
+  var i = 0
+  while i < len(cache.slots) {
+    if token_list_exact_eq(cache.slots[i].tokens, tokens) {
+      var updated: List[Dsv41PrefixSlot] = []
+      var j = 0
+      while j < len(cache.slots) {
+        if j == i {
+          updated = updated ++ [Dsv41PrefixSlot { ..cache.slots[j], last_used = next_clk }]
+        } else {
+          updated = updated ++ [cache.slots[j]]
+        }
+        j = j + 1
+      }
+      return (Dsv41PrefixCache { ..cache, clock = next_clk, slots = updated }, None)
+    }
+    i = i + 1
+  }
+  let st = cache.stats
+  if len(cache.slots) < cache.capacity {
+    let sid = len(cache.slots)
+    let entry = Dsv41PrefixSlot { slot_id = sid, tokens = tokens, last_used = next_clk }
+    let next_slots = cache.slots ++ [entry]
+    let nc = Dsv41PrefixCache {
+      ..cache,
+      clock = next_clk,
+      slots = next_slots,
+      stats = Dsv41PrefixStats { ..st, slots_used = len(next_slots) },
+    }
+    return (nc, Some(sid))
+  }
+  # Evict the least-recently-used slot.
+  var victim_i = 0
+  var victim_clk = cache.slots[0].last_used
+  i = 1
+  while i < len(cache.slots) {
+    if cache.slots[i].last_used < victim_clk {
+      victim_clk = cache.slots[i].last_used
+      victim_i = i
+    }
+    i = i + 1
+  }
+  let reuse_id = cache.slots[victim_i].slot_id
+  var next_slots: List[Dsv41PrefixSlot] = []
+  i = 0
+  while i < len(cache.slots) {
+    if i == victim_i {
+      next_slots = next_slots ++ [Dsv41PrefixSlot { slot_id = reuse_id, tokens = tokens, last_used = next_clk }]
+    } else {
+      next_slots = next_slots ++ [cache.slots[i]]
+    }
+    i = i + 1
+  }
+  let nc = Dsv41PrefixCache {
+    ..cache,
+    clock = next_clk,
+    slots = next_slots,
+    stats = Dsv41PrefixStats {
+      ..st,
+      evictions = st.evictions + 1,
+      slots_used = len(next_slots),
+    },
+  }
+  (nc, Some(reuse_id))
+}
+
+## Locate the exact token offset immediately after the final `<|User|>` special
+## token in `prompt_ids` (marking the end of the shared system prompt and any
+## prior chat turns), or `0` when absent.
+pub fn find_dsv41_turn_boundary(prompt_ids: List[Int], user_tok_id: Option[Int]) -> Int =
+  match user_tok_id {
+    None -> 0
+    Some(uid) -> {
+      var i = len(prompt_ids) - 1
+      while i >= 0 {
+        if prompt_ids[i] == uid {
+          return i + 1
+        }
+        i = i - 1
+      }
+      0
+    }
+  }
+
+## Plan up to two sorted prefix snapshot lengths (`> start_pos`) for a prompt of
+## length `prompt_len`:
+##   1. Exact chat turn / system boundary when `turn_boundary >= 16` and `< prompt_len`,
+##      otherwise the largest periodic `chunk_size`-aligned checkpoint `< prompt_len`
+##      (zero extra chunks on cold Turn 1).
+##   2. Full prompt end `prompt_len` for zero-recompute multi-turn continuations.
+pub fn plan_prefix_save_points(
+  prompt_len: Int,
+  start_pos: Int,
+  turn_boundary: Int,
+  chunk_size: Int,
+) -> List[Int] = {
+  var pts: List[Int] = []
+  if turn_boundary > start_pos && turn_boundary >= DSV41_PREFIX_MIN_LEN && turn_boundary < prompt_len {
+    pts = pts ++ [turn_boundary]
+  } else if chunk_size > 0 {
+    let periodic = ((prompt_len - 1) / chunk_size) * chunk_size
+    if periodic > start_pos && periodic >= chunk_size && periodic < prompt_len {
+      pts = pts ++ [periodic]
+    }
+  }
+  if prompt_len > start_pos && prompt_len >= DSV41_PREFIX_MIN_LEN {
+    pts = pts ++ [prompt_len]
+  }
+  pts
+}
+
+## Slice `tokens[0 .. end_len]` cleanly.
+pub fn prefix_slice_tokens(tokens: List[Int], end_len: Int) -> List[Int] = {
+  let n = if end_len < len(tokens) { end_len } else { len(tokens) }
+  var out: List[Int] = []
+  var i = 0
+  while i < n {
+    out = out ++ [tokens[i]]
+    i = i + 1
+  }
+  out
+}
+
+# ---- Section 2: 4-Rank GPU Prefix Cache Store (Pre-Captured CUDA Graphs) ----
+
+## GPU-resident 40-layer KV/CSA2 prefix cache store on one rank (~12.1 MiB/slot),
+## with pre-captured CUDA graphs (`g_save`, `g_load`) for `< 0.15 ms` full-model
+## snapshot and restore across all 4 ranks in lockstep.
+pub type Dsv41GpuPrefixStore = {
+  capacity: Int,
+  slot_bytes: Int,
+  slots: List[List[Dsv41LayerCaches]],
+  g_save: List[GpuGraph],
+  g_load: List[GpuGraph],
+}
+
+fn alloc_one_prefix_slot_caches(
+  cfg: Dsv41RuntimeConfig,
+  sc: Dsv41Ep4Scratch,
+) -> Result[(List[Dsv41LayerCaches], Int), ForeignError] !Gpu !io = {
+  let hd = cfg.head_dim
+  var out: List[Dsv41LayerCaches] = []
+  var total_b = 0
+  var li = 0
+  while li < cfg.num_layers {
+    let src_lc = sc.caches[li]
+    let win_n = cfg.sliding_window * hd
+    let win = gpu.alloc(BF16, win_n)?
+    total_b = total_b + win_n * 2
+    let ratio = cfg.compress_ratios[li]
+    let clen_max = ceil_div(sc.max_seq, if ratio > 0 { ratio } else { 1 }) + 16
+    let ckv_opt = match src_lc.comp_kv {
+      Some(_) -> {
+        let b = gpu.alloc(BF16, clen_max * hd)?
+        total_b = total_b + clen_max * hd * 2
+        Some(b)
+      }
+      None -> None
+    }
+    let ik_opt = match src_lc.idx_k {
+      Some(_) -> {
+        let b = gpu.alloc(BF16, clen_max * DSV41_REAL_IDX_D)?
+        total_b = total_b + clen_max * DSV41_REAL_IDX_D * 2
+        Some(b)
+      }
+      None -> None
+    }
+    let (kst_opt, sst_opt) = match (src_lc.comp_kv_state, src_lc.comp_sc_state) {
+      (Some(_), Some(_)) -> {
+        let ks = gpu.alloc(F32, ratio * hd)?
+        let ss = gpu.alloc(F32, ratio * hd)?
+        total_b = total_b + 2 * ratio * hd * 4
+        (Some(ks), Some(ss))
+      }
+      _ -> (None, None)
+    }
+    out = out ++ [
+      Dsv41LayerCaches {
+        win_kv = win,
+        comp_kv_state = kst_opt,
+        comp_sc_state = sst_opt,
+        comp_kv = ckv_opt,
+        idx_k = ik_opt,
+      },
+    ]
+    li = li + 1
+  }
+  Ok((out, total_b))
+}
+
+fn emit_copy_dsv41_caches(
+  cfg: Dsv41RuntimeConfig,
+  max_seq: Int,
+  pf_ptx: Dsv41PrefillPtxBundle,
+  s: GpuStream,
+  src_caches: List[Dsv41LayerCaches],
+  dst_caches: List[Dsv41LayerCaches],
+) -> Result[Unit, ForeignError] !io = {
+  let hd = cfg.head_dim
+  let win_n = cfg.sliding_window * hd
+  var li = 0
+  while li < cfg.num_layers {
+    let sc_l = src_caches[li]
+    let dc_l = dst_caches[li]
+    launch_pf_memcpy_bf16(pf_ptx, s, sc_l.win_kv, dc_l.win_kv, win_n)?
+    let ratio = cfg.compress_ratios[li]
+    let clen_max = ceil_div(max_seq, if ratio > 0 { ratio } else { 1 }) + 16
+    match (sc_l.comp_kv, dc_l.comp_kv) {
+      (Some(sb), Some(db)) -> launch_pf_memcpy_bf16(pf_ptx, s, sb, db, clen_max * hd)?
+      _ -> ()
+    }
+    match (sc_l.idx_k, dc_l.idx_k) {
+      (Some(sb), Some(db)) -> launch_pf_memcpy_bf16(pf_ptx, s, sb, db, clen_max * DSV41_REAL_IDX_D)?
+      _ -> ()
+    }
+    match (sc_l.comp_kv_state, dc_l.comp_kv_state, sc_l.comp_sc_state, dc_l.comp_sc_state) {
+      (Some(sk), Some(dk), Some(ss), Some(ds)) -> {
+        launch_pf_memcpy_f32(pf_ptx, s, sk, dk, ratio * hd)?
+        launch_pf_memcpy_f32(pf_ptx, s, ss, ds, ratio * hd)?
+      }
+      _ -> ()
+    }
+    li = li + 1
+  }
+  Ok(())
+}
+
+## Allocate `capacity` GPU prefix slots and pre-capture their save/load CUDA graphs.
+pub fn alloc_dsv41_gpu_prefix_store(
+  cfg: Dsv41RuntimeConfig,
+  sc: Dsv41Ep4Scratch,
+  pf_ptx: Dsv41PrefillPtxBundle,
+  stream: GpuStream,
+  capacity: Int,
+) -> Result[Dsv41GpuPrefixStore, ForeignError] !Gpu !io = {
+  let cap = if capacity < 0 { 0 } else { capacity }
+  var slots: List[List[Dsv41LayerCaches]] = []
+  var g_save: List[GpuGraph] = []
+  var g_load: List[GpuGraph] = []
+  var per_slot_b = 0
+  var si = 0
+  while si < cap {
+    let (sl_caches, nb) = alloc_one_prefix_slot_caches(cfg, sc)?
+    per_slot_b = nb
+    let gs = gpu.capture_graph(stream, () => emit_copy_dsv41_caches(cfg, sc.max_seq, pf_ptx, stream, sc.caches, sl_caches))?
+    let gl = gpu.capture_graph(stream, () => emit_copy_dsv41_caches(cfg, sc.max_seq, pf_ptx, stream, sl_caches, sc.caches))?
+    slots = slots ++ [sl_caches]
+    g_save = g_save ++ [gs]
+    g_load = g_load ++ [gl]
+    si = si + 1
+  }
+  Ok(Dsv41GpuPrefixStore {
+    capacity = cap,
+    slot_bytes = per_slot_b,
+    slots = slots,
+    g_save = g_save,
+    g_load = g_load,
+  })
+}
+
+## Snapshot active 40-layer KV/CSA2 GPU state into `slot_id` on `stream`.
+pub fn save_dsv41_gpu_prefix_slot(
+  store: Dsv41GpuPrefixStore,
+  slot_id: Int,
+  stream: GpuStream,
+) -> Result[Unit, ForeignError] !io = {
+  if slot_id < 0 || slot_id >= store.capacity {
+    return Err(ForeignError { kind = "dsv41.prefix_slot", message = "save slot ${slot_id} out of 0..${store.capacity}", cause = None })
+  }
+  gpu.graph_launch(store.g_save[slot_id], stream)
+}
+
+## Restore 40-layer KV/CSA2 GPU state from `slot_id` into active scratch on `stream`.
+pub fn load_dsv41_gpu_prefix_slot(
+  store: Dsv41GpuPrefixStore,
+  slot_id: Int,
+  stream: GpuStream,
+) -> Result[Unit, ForeignError] !io = {
+  if slot_id < 0 || slot_id >= store.capacity {
+    return Err(ForeignError { kind = "dsv41.prefix_slot", message = "load slot ${slot_id} out of 0..${store.capacity}", cause = None })
+  }
+  gpu.graph_launch(store.g_load[slot_id], stream)
+}
+
+## Destroy all pre-captured prefix save/load CUDA graphs cleanly on shutdown.
+pub fn destroy_dsv41_gpu_prefix_store(store: Dsv41GpuPrefixStore) -> Unit !io = {
+  var i = 0
+  while i < len(store.g_save) {
+    let _ = gpu.graph_destroy(store.g_save[i])
+    let _ = gpu.graph_destroy(store.g_load[i])
+    i = i + 1
+  }
+}
+
+# ---- Section 3: Rank-0 Bounded In-RAM Hot Engram N-Gram Row Cache ----
+
+## Cumulative Rank-0 in-RAM Engram row cache counters.
+pub type Dsv41EngramCacheStats = {
+  hits: Int,
+  misses: Int,
+  rows_used: Int,
+  rows_capacity: Int,
+} derive Show
+
+## Bounded 2-generation (`hot` + `warm`) in-RAM cache of raw `(256 B FP8, 8 B UE8M0)`
+## Engram rows keyed by `(layer_tag << 40) | row_idx`. Holds at most `capacity`
+## rows (~69.2 MiB RAM for `262,144` rows, zero GPU VRAM) with O(1) rotation.
+pub type Dsv41EngramRamCache = {
+  capacity: Int,
+  half_cap: Int,
+  hot: Map[Int, (Bytes, Bytes)],
+  hot_len: Int,
+  warm: Map[Int, (Bytes, Bytes)],
+  warm_len: Int,
+  stats: Dsv41EngramCacheStats,
+}
+
+## Construct an empty [Dsv41EngramRamCache] bounded to `capacity` rows (`0` disables).
+pub fn engram_ram_cache_new(capacity: Int) -> Dsv41EngramRamCache = {
+  let cap = if capacity <= 0 { 0 } else if capacity < 2 { 2 } else { capacity }
+  let half = cap / 2
+  Dsv41EngramRamCache {
+    capacity = cap,
+    half_cap = half,
+    hot = map.empty(),
+    hot_len = 0,
+    warm = map.empty(),
+    warm_len = 0,
+    stats = Dsv41EngramCacheStats {
+      hits = 0,
+      misses = 0,
+      rows_used = 0,
+      rows_capacity = cap,
+    },
+  }
+}
+
+## Encode a collision-free cache key for `(layer_tag, row_idx)` (`layer_tag` 0 = L1, 1 = L14).
+pub fn engram_row_key(layer_tag: Int, row_idx: Int) -> Int =
+  (layer_tag << 40) | row_idx
+
+## Insert a raw `(wb, sb)` Engram row into `c`, rotating `hot -> warm` when `hot`
+## reaches `half_cap` so total retained rows never exceed `capacity`.
+pub fn engram_ram_cache_put(
+  c: Dsv41EngramRamCache,
+  key: Int,
+  wb: Bytes,
+  sb: Bytes,
+) -> Dsv41EngramRamCache = {
+  if c.capacity <= 0 {
+    return c
+  }
+  if map.has(c.hot, key) {
+    return c
+  }
+  var hot = c.hot
+  var hot_len = c.hot_len
+  var warm = c.warm
+  var warm_len = c.warm_len
+  if hot_len >= c.half_cap {
+    warm = hot
+    warm_len = hot_len
+    hot = map.empty()
+    hot_len = 0
+  }
+  hot = map.insert(hot, key, (wb, sb))
+  hot_len = hot_len + 1
+  let used = hot_len + warm_len
+  Dsv41EngramRamCache {
+    ..c,
+    hot = hot,
+    hot_len = hot_len,
+    warm = warm,
+    warm_len = warm_len,
+    stats = Dsv41EngramCacheStats { ..c.stats, rows_used = used },
+  }
+}
+
+fn engram_ram_lookup_raw(c: Dsv41EngramRamCache, key: Int) -> Option[(Bytes, Bytes)] =
+  if c.capacity <= 0 {
+    None
+  } else {
+    match map.get(c.hot, key) {
+      Some(p) -> Some(p)
+      None -> map.get(c.warm, key)
+    }
+  }
+
+fn fetch_single_engram_layer_cached(
+  c0: Dsv41EngramRamCache,
+  layer_tag: Int,
+  w_path: String,
+  w_base: Int,
+  s_path: String,
+  s_base: Int,
+  hids: List[Int],
+) -> Result[(Dsv41EngramRamCache, List[Bytes], List[Bytes], Int, Int), ForeignError] !io = {
+  var c = c0
+  var ws: List[Bytes] = []
+  var ss: List[Bytes] = []
+  var miss_rows: List[Int] = []
+  var miss_keys: List[Int] = []
+  var hits = 0
+  var misses = 0
+  let empty_b = bytes.utf8("")
+  var ci = 0
+  while ci < 24 {
+    let row = hids[ci]
+    let k = engram_row_key(layer_tag, row)
+    match engram_ram_lookup_raw(c, k) {
+      Some((wb, sb)) -> {
+        ws = ws ++ [wb]
+        ss = ss ++ [sb]
+        hits = hits + 1
+      }
+      None -> {
+        ws = ws ++ [empty_b]
+        ss = ss ++ [empty_b]
+        miss_rows = miss_rows ++ [row]
+        miss_keys = miss_keys ++ [k]
+        misses = misses + 1
+      }
+    }
+    ci = ci + 1
+  }
+  if misses == 0 {
+    let st = c.stats
+    return Ok((Dsv41EngramRamCache { ..c, stats = Dsv41EngramCacheStats { ..st, hits = st.hits + hits } }, ws, ss, hits, 0))
+  }
+  # Read only cache-miss rows inside one `with_fs_real` scope.
+  let mr = miss_rows
+  let fetched_r: Result[(List[Bytes], List[Bytes]), ForeignError] = io.with_fs_real(() => {
+    var fws: List[Bytes] = []
+    var fss: List[Bytes] = []
+    var mi = 0
+    while mi < len(mr) {
+      let r = mr[mi]
+      let wb = io.read_range(w_path, w_base + r * 256, 256)?
+      let sb = io.read_range(s_path, s_base + r * 8, 8)?
+      fws = fws ++ [wb]
+      fss = fss ++ [sb]
+      mi = mi + 1
+    }
+    Ok((fws, fss))
+  })
+  let (fws, fss) = fetched_r?
+  var mi = 0
+  while mi < len(miss_keys) {
+    c = engram_ram_cache_put(c, miss_keys[mi], fws[mi], fss[mi])
+    mi = mi + 1
+  }
+  var out_w: List[Bytes] = []
+  var out_s: List[Bytes] = []
+  var m_cur = 0
+  ci = 0
+  while ci < 24 {
+    if len(ws[ci]) == 0 {
+      out_w = out_w ++ [fws[m_cur]]
+      out_s = out_s ++ [fss[m_cur]]
+      m_cur = m_cur + 1
+    } else {
+      out_w = out_w ++ [ws[ci]]
+      out_s = out_s ++ [ss[ci]]
+    }
+    ci = ci + 1
+  }
+  let st = c.stats
+  let nc = Dsv41EngramRamCache {
+    ..c,
+    stats = Dsv41EngramCacheStats { ..st, hits = st.hits + hits, misses = st.misses + misses },
+  }
+  Ok((nc, out_w, out_s, hits, misses))
+}
+
+## Fetch raw FP8 + `ue8m0` Engram bytes (`12,672 B`) for BOTH Layer 1 and Layer 14
+## on Rank 0 through [Dsv41EngramRamCache], falling back to `io.read_range` only
+## for cache misses and returning bit-exact bytes matching `engram_pread_raw_pair`.
+pub(pkg) fn engram_ram_fetch_pair(
+  c0: Dsv41EngramRamCache,
+  eo: Dsv41EngramOffsets,
+  h1: List[Int],
+  h14: List[Int],
+) -> Result[(Dsv41EngramRamCache, Bytes), ForeignError] !io = {
+  if c0.capacity <= 0 {
+    let raw = engram_pread_raw_pair(eo, h1, h14)?
+    return Ok((c0, raw))
+  }
+  let (c1, w1s, s1s, _, _) = fetch_single_engram_layer_cached(c0, 0, eo.w1_path, eo.w1_base, eo.s1_path, eo.s1_base, h1)?
+  let (c2, w14s, s14s, _, _) = fetch_single_engram_layer_cached(c1, 1, eo.w14_path, eo.w14_base, eo.s14_path, eo.s14_base, h14)?
+  var out = bytes.buf()
+  var i = 0
+  while i < 24 {
+    out = bytes.put_bytes(out, w1s[i])
+    i = i + 1
+  }
+  i = 0
+  while i < 24 {
+    out = bytes.put_bytes(out, s1s[i])
+    i = i + 1
+  }
+  i = 0
+  while i < 24 {
+    out = bytes.put_bytes(out, w14s[i])
+    i = i + 1
+  }
+  i = 0
+  while i < 24 {
+    out = bytes.put_bytes(out, s14s[i])
+    i = i + 1
+  }
+  Ok((c2, bytes.freeze(out)))
+}
+
+fn pread_unique_miss_rows_seq(
+  eo: Dsv41EngramOffsets,
+  miss_tags: List[Int],
+  miss_rows: List[Int],
+) -> Result[Bytes, ForeignError] !io =
+  io.with_fs_real(() => {
+    var out = bytes.buf()
+    var i = 0
+    while i < len(miss_rows) {
+      let row = miss_rows[i]
+      if miss_tags[i] == 0 {
+        out = bytes.put_bytes(out, io.read_range(eo.w1_path, eo.w1_base + row * 256, 256)?)
+        out = bytes.put_bytes(out, io.read_range(eo.s1_path, eo.s1_base + row * 8, 8)?)
+      } else {
+        out = bytes.put_bytes(out, io.read_range(eo.w14_path, eo.w14_base + row * 256, 256)?)
+        out = bytes.put_bytes(out, io.read_range(eo.s14_path, eo.s14_base + row * 8, 8)?)
+      }
+      i = i + 1
+    }
+    Ok(bytes.freeze(out))
+  })
+
+fn pread_unique_miss_rows_parallel(
+  eo: Dsv41EngramOffsets,
+  miss_tags: List[Int],
+  miss_rows: List[Int],
+) -> Result[Bytes, ForeignError] !io = {
+  let n_miss = len(miss_rows)
+  if n_miss < 32 {
+    return pread_unique_miss_rows_seq(eo, miss_tags, miss_rows)
+  }
+  let n_workers = if n_miss < 128 { 4 } else { 16 }
+  let ch = match domain.with_domain_real(() => domain.chan_new(n_workers + 2)) {
+    Ok(c) -> c
+    Err(_) -> return pread_unique_miss_rows_seq(eo, miss_tags, miss_rows)
+  }
+  var handles: List[domain.DomainHandle] = []
+  var w = 0
+  while w < n_workers {
+    let wi = w
+    let lo = (wi * n_miss) / n_workers
+    let hi = ((wi + 1) * n_miss) / n_workers
+    var sub_t: List[Int] = []
+    var sub_r: List[Int] = []
+    var k = lo
+    while k < hi {
+      sub_t = sub_t ++ [miss_tags[k]]
+      sub_r = sub_r ++ [miss_rows[k]]
+      k = k + 1
+    }
+    let st_l = sub_t
+    let sr_l = sub_r
+    let spawn_r = domain.with_domain_real(() =>
+        domain.domain_spawn(() =>
+            match pread_unique_miss_rows_seq(eo, st_l, sr_l) {
+              Ok(raw) -> {
+                let msg = bytes.freeze(bytes.put_bytes(bytes.put_bytes(bytes.buf(), bytes.pack_ints([wi, hi - lo], 4)), raw))
+                let _ = domain.with_domain_real(() => domain.chan_send_bytes(ch, msg))
+                0
+              }
+              Err(_) -> {
+                let _ = domain.with_domain_real(() => domain.chan_send_bytes(ch, bytes.pack_ints([-1, wi], 4)))
+                1
+              }
+            }
+        )
+    )
+    match spawn_r {
+      Ok(h) -> { handles = handles ++ [h] }
+      Err(_) -> {
+        for oh in handles { let _ = domain.with_domain_real(() => domain.domain_join(oh)) }
+        let _ = domain.with_domain_real(() => domain.chan_close(ch))
+        let _ = domain.with_domain_real(() => domain.chan_drop(ch))
+        return pread_unique_miss_rows_seq(eo, miss_tags, miss_rows)
+      }
+    }
+    w = w + 1
+  }
+
+  var parts: Map[Int, Bytes] = map.empty()
+  var failed = false
+  var got = 0
+  while got < n_workers {
+    match domain.with_domain_real(() => domain.chan_recv_bytes(ch)) {
+      Ok(Some(msg)) if len(msg) >= 8 -> {
+        let hdr = bytes.unpack_ints(bytes.slice(msg, 0, 8), 4, signed = true)
+        let wi = hdr[0]
+        let cnt = hdr[1]
+        if wi < 0 || len(msg) != 8 + cnt * 264 {
+          failed = true
+        } else {
+          parts = map.insert(parts, wi, bytes.slice(msg, 8, len(msg)))
+        }
+      }
+      _ -> { failed = true }
+    }
+    got = got + 1
+  }
+  for h in handles {
+    let _ = domain.with_domain_real(() => domain.domain_join(h))
+  }
+  let _ = domain.with_domain_real(() => domain.chan_close(ch))
+  let _ = domain.with_domain_real(() => domain.chan_drop(ch))
+  if failed {
+    return pread_unique_miss_rows_seq(eo, miss_tags, miss_rows)
+  }
+  var out = bytes.buf()
+  w = 0
+  while w < n_workers {
+    match map.get(parts, w) {
+      Some(b) -> { out = bytes.put_bytes(out, b) }
+      None -> return pread_unique_miss_rows_seq(eo, miss_tags, miss_rows)
+    }
+    w = w + 1
+  }
+  Ok(bytes.freeze(out))
+}
+
+## Fetch chunk Engram bytes `[L1(0..T-1) || L14(0..T-1)]` (`T * 12,672 B`) through
+## [Dsv41EngramRamCache], deduplicating unique cache-miss rows across the chunk
+## and reading only unique misses in parallel across OS domains.
+pub(pkg) fn engram_ram_fetch_chunk(
+  c0: Dsv41EngramRamCache,
+  eo: Dsv41EngramOffsets,
+  comp_hist: List[Int],
+  pos0: Int,
+  n_tok: Int,
+  pad_comp: Int,
+) -> Result[(Dsv41EngramRamCache, Bytes), ForeignError] !io = {
+  if c0.capacity <= 0 {
+    let raw = engram_pread_raw_chunk_seq(eo, comp_hist, pos0, n_tok, pad_comp)?
+    return Ok((c0, raw))
+  }
+  var h1_all: List[List[Int]] = []
+  var h14_all: List[List[Int]] = []
+  var miss_seen: Map[Int, Bool] = map.empty()
+  var miss_keys: List[Int] = []
+  var miss_tags: List[Int] = []
+  var miss_rows: List[Int] = []
+  var hits = 0
+  var misses = 0
+
+  var t = 0
+  while t < n_tok {
+    let h1 = compute_engram_hash_ids(1, comp_hist, pos0 + t, pad_comp)
+    let h14 = compute_engram_hash_ids(14, comp_hist, pos0 + t, pad_comp)
+    h1_all = h1_all ++ [h1]
+    h14_all = h14_all ++ [h14]
+    var ci = 0
+    while ci < 24 {
+      let r1 = h1[ci]
+      let k1 = engram_row_key(0, r1)
+      match engram_ram_lookup_raw(c0, k1) {
+        Some(_) -> { hits = hits + 1 }
+        None -> {
+          misses = misses + 1
+          if not map.has(miss_seen, k1) {
+            miss_seen = map.insert(miss_seen, k1, true)
+            miss_keys = miss_keys ++ [k1]
+            miss_tags = miss_tags ++ [0]
+            miss_rows = miss_rows ++ [r1]
+          }
+        }
+      }
+      let r14 = h14[ci]
+      let k14 = engram_row_key(1, r14)
+      match engram_ram_lookup_raw(c0, k14) {
+        Some(_) -> { hits = hits + 1 }
+        None -> {
+          misses = misses + 1
+          if not map.has(miss_seen, k14) {
+            miss_seen = map.insert(miss_seen, k14, true)
+            miss_keys = miss_keys ++ [k14]
+            miss_tags = miss_tags ++ [1]
+            miss_rows = miss_rows ++ [r14]
+          }
+        }
+      }
+      ci = ci + 1
+    }
+    t = t + 1
+  }
+
+  var c = c0
+  var local_miss: Map[Int, (Bytes, Bytes)] = map.empty()
+  if len(miss_rows) > 0 {
+    let raw_m = pread_unique_miss_rows_parallel(eo, miss_tags, miss_rows)?
+    var mi = 0
+    while mi < len(miss_keys) {
+      let off = mi * 264
+      let wb = bytes.slice(raw_m, off, off + 256)
+      let sb = bytes.slice(raw_m, off + 256, off + 264)
+      let mk = miss_keys[mi]
+      c = engram_ram_cache_put(c, mk, wb, sb)
+      local_miss = map.insert(local_miss, mk, (wb, sb))
+      mi = mi + 1
+    }
+  }
+  let st = c.stats
+  c = Dsv41EngramRamCache {
+    ..c,
+    stats = Dsv41EngramCacheStats { ..st, hits = st.hits + hits, misses = st.misses + misses },
+  }
+
+  # Assemble bit-exact `[L1(0..T-1) || L14(0..T-1)]`.
+  let empty_b = bytes.utf8("")
+  var out = bytes.buf()
+  t = 0
+  while t < n_tok {
+    let h1 = h1_all[t]
+    var ci = 0
+    while ci < 24 {
+      let k = engram_row_key(0, h1[ci])
+      let wb = match map.get(local_miss, k) {
+        Some((w, _)) -> w
+        None ->
+          match engram_ram_lookup_raw(c, k) {
+            Some((w, _)) -> w
+            None -> empty_b
+          }
+      }
+      out = bytes.put_bytes(out, wb)
+      ci = ci + 1
+    }
+    ci = 0
+    while ci < 24 {
+      let k = engram_row_key(0, h1[ci])
+      let sb = match map.get(local_miss, k) {
+        Some((_, s)) -> s
+        None ->
+          match engram_ram_lookup_raw(c, k) {
+            Some((_, s)) -> s
+            None -> empty_b
+          }
+      }
+      out = bytes.put_bytes(out, sb)
+      ci = ci + 1
+    }
+    t = t + 1
+  }
+  t = 0
+  while t < n_tok {
+    let h14 = h14_all[t]
+    var ci = 0
+    while ci < 24 {
+      let k = engram_row_key(1, h14[ci])
+      let wb = match map.get(local_miss, k) {
+        Some((w, _)) -> w
+        None ->
+          match engram_ram_lookup_raw(c, k) {
+            Some((w, _)) -> w
+            None -> empty_b
+          }
+      }
+      out = bytes.put_bytes(out, wb)
+      ci = ci + 1
+    }
+    ci = 0
+    while ci < 24 {
+      let k = engram_row_key(1, h14[ci])
+      let sb = match map.get(local_miss, k) {
+        Some((_, s)) -> s
+        None ->
+          match engram_ram_lookup_raw(c, k) {
+            Some((_, s)) -> s
+            None -> empty_b
+          }
+      }
+      out = bytes.put_bytes(out, sb)
+      ci = ci + 1
+    }
+    t = t + 1
+  }
+  Ok((c, bytes.freeze(out)))
+}
+
+# ---- Section 4: Prometheus Metrics Snapshot Encoding & Exposition ----
+
+## Pack prefix cache and Engram RAM cache counters into an 80-byte little-endian
+## snapshot (10 signed 64-bit ints) for zero-blocking `GET /metrics` reads.
+pub fn encode_dsv41_cache_metrics(p: Dsv41PrefixStats, e: Dsv41EngramCacheStats) -> Bytes =
+  bytes.pack_ints(
+    [
+      p.hits,
+      p.misses,
+      p.evictions,
+      p.tokens_saved,
+      p.slots_used,
+      p.slots_capacity,
+      e.hits,
+      e.misses,
+      e.rows_used,
+      e.rows_capacity,
+    ],
+    8,
+  )
+
+## Decode an 80-byte snapshot produced by [encode_dsv41_cache_metrics].
+pub fn decode_dsv41_cache_metrics(raw: Bytes) -> Option[(Dsv41PrefixStats, Dsv41EngramCacheStats)] = {
+  if len(raw) != 80 {
+    return None
+  }
+  let v = bytes.unpack_ints(raw, 8, true)
+  Some((
+    Dsv41PrefixStats {
+      hits = v[0],
+      misses = v[1],
+      evictions = v[2],
+      tokens_saved = v[3],
+      slots_used = v[4],
+      slots_capacity = v[5],
+    },
+    Dsv41EngramCacheStats {
+      hits = v[6],
+      misses = v[7],
+      rows_used = v[8],
+      rows_capacity = v[9],
+    },
+  ))
+}
+
+## Render Prometheus text exposition (`version=0.0.4`) for `serve-dsv41`
+## including all `dawn_serve_prefix_cache_*` and `dawn_serve_engram_cache_*`
+## counters without requiring edits to `runtime/dawn_serve.dawn`.
+pub fn render_dsv41_prometheus_metrics(
+  model_id: String,
+  p: Dsv41PrefixStats,
+  e: Dsv41EngramCacheStats,
+) -> String = {
+  var out = "# HELP dawn_serve_up Whether the serve-dsv41 server is healthy.\n"
+  out = out ++ "# TYPE dawn_serve_up gauge\n"
+  out = out ++ "dawn_serve_up{model=\"" ++ model_id ++ "\"} 1\n"
+  out = out ++ "# HELP dawn_serve_models_registered Registered model cards.\n"
+  out = out ++ "# TYPE dawn_serve_models_registered gauge\n"
+  out = out ++ "dawn_serve_models_registered 1\n"
+  out = out ++ "# HELP dawn_serve_prefix_cache_hits_total Total 4-rank GPU prefix cache hits.\n"
+  out = out ++ "# TYPE dawn_serve_prefix_cache_hits_total counter\n"
+  out = out ++ "dawn_serve_prefix_cache_hits_total ${p.hits}\n"
+  out = out ++ "# HELP dawn_serve_prefix_cache_misses_total Total 4-rank GPU prefix cache misses.\n"
+  out = out ++ "# TYPE dawn_serve_prefix_cache_misses_total counter\n"
+  out = out ++ "dawn_serve_prefix_cache_misses_total ${p.misses}\n"
+  out = out ++ "# HELP dawn_serve_prefix_cache_evictions_total Total LRU prefix slot evictions.\n"
+  out = out ++ "# TYPE dawn_serve_prefix_cache_evictions_total counter\n"
+  out = out ++ "dawn_serve_prefix_cache_evictions_total ${p.evictions}\n"
+  out = out ++ "# HELP dawn_serve_prefix_cache_tokens_saved_total Total prompt tokens skipped via prefix cache hits.\n"
+  out = out ++ "# TYPE dawn_serve_prefix_cache_tokens_saved_total counter\n"
+  out = out ++ "dawn_serve_prefix_cache_tokens_saved_total ${p.tokens_saved}\n"
+  out = out ++ "# HELP dawn_serve_prefix_cache_slots_used Occupied GPU prefix cache slots.\n"
+  out = out ++ "# TYPE dawn_serve_prefix_cache_slots_used gauge\n"
+  out = out ++ "dawn_serve_prefix_cache_slots_used ${p.slots_used}\n"
+  out = out ++ "# HELP dawn_serve_prefix_cache_slots_capacity Configured GPU prefix cache slot capacity.\n"
+  out = out ++ "# TYPE dawn_serve_prefix_cache_slots_capacity gauge\n"
+  out = out ++ "dawn_serve_prefix_cache_slots_capacity ${p.slots_capacity}\n"
+  out = out ++ "# HELP dawn_serve_engram_cache_hits_total Total Rank-0 in-RAM Engram row cache hits.\n"
+  out = out ++ "# TYPE dawn_serve_engram_cache_hits_total counter\n"
+  out = out ++ "dawn_serve_engram_cache_hits_total ${e.hits}\n"
+  out = out ++ "# HELP dawn_serve_engram_cache_misses_total Total Rank-0 in-RAM Engram row cache misses.\n"
+  out = out ++ "# TYPE dawn_serve_engram_cache_misses_total counter\n"
+  out = out ++ "dawn_serve_engram_cache_misses_total ${e.misses}\n"
+  out = out ++ "# HELP dawn_serve_engram_cache_rows_used Occupied Rank-0 in-RAM Engram cache rows.\n"
+  out = out ++ "# TYPE dawn_serve_engram_cache_rows_used gauge\n"
+  out = out ++ "dawn_serve_engram_cache_rows_used ${e.rows_used}\n"
+  out = out ++ "# HELP dawn_serve_engram_cache_rows_capacity Configured Rank-0 in-RAM Engram cache row capacity.\n"
+  out = out ++ "# TYPE dawn_serve_engram_cache_rows_capacity gauge\n"
+  out = out ++ "dawn_serve_engram_cache_rows_capacity ${e.rows_capacity}\n"
+  out
+}
+
+# ---- Section 5: Pure-CPU Offline Unit Tests (Native + JVM, Zero GPU) ----
+
+fn make_seq_tokens(start: Int, count: Int) -> List[Int] = {
+  var out: List[Int] = []
+  var i = 0
+  while i < count {
+    out = out ++ [start + i]
+    i = i + 1
+  }
+  out
+}
+
+test "dsv41_cache prefix directory supports longest-prefix lookup, dedup, strict suffix guard, and LRU eviction" {
+  var c = prefix_cache_new(2)
+  assert c.stats.slots_capacity == 2 && c.stats.slots_used == 0
+
+  let sys20 = make_seq_tokens(100, 20)
+  let p_a = sys20 ++ [901, 902, 903]
+  let p_b = sys20 ++ [991, 992]
+  let p_other = make_seq_tokens(500, 24)
+
+  # Cold miss
+  let (c1, h0) = prefix_cache_lookup(c, p_a)
+  assert h0 == None && c1.stats.misses == 1 && c1.stats.hits == 0
+
+  # Reserve slot 0 for sys20 and slot 1 for full p_a
+  let (c2, s0) = prefix_cache_reserve(c1, sys20)
+  assert s0 == Some(0) && c2.stats.slots_used == 1
+  let (c3, s_dup) = prefix_cache_reserve(c2, sys20)
+  assert s_dup == None && c3.stats.slots_used == 1
+  let (c4, s1) = prefix_cache_reserve(c3, p_a)
+  assert s1 == Some(1) && c4.stats.slots_used == 2
+
+  # Lookup p_b matches sys20 (slot 0, 20 tokens saved); lookup exact p_a also falls back to sys20 (< len(p_a))
+  let (c5, h1) = prefix_cache_lookup(c4, p_b)
+  assert h1 == Some((0, 20)) && c5.stats.hits == 1 && c5.stats.tokens_saved == 20
+  let (c6, h2) = prefix_cache_lookup(c5, p_a)
+  assert h2 == Some((0, 20)) && c6.stats.hits == 2 && c6.stats.tokens_saved == 40
+
+  # Lookup continuation p_a ++ [904] matches longer slot 1 (23 tokens saved)
+  let (c7, h3) = prefix_cache_lookup(c6, p_a ++ [904])
+  assert h3 == Some((1, 23)) && c7.stats.hits == 3 && c7.stats.tokens_saved == 63
+
+  # Refresh slot 0 via lookup, then reserve p_other -> evicts LRU slot 1 (Wait: slot 1 was just used in h3, so slot 0 is LRU!)
+  let (c8, s2) = prefix_cache_reserve(c7, p_other)
+  assert s2 == Some(0) && c8.stats.evictions == 1 && c8.stats.slots_used == 2
+  # Unrelated prompt misses cleanly
+  let (c9, h4) = prefix_cache_lookup(c8, make_seq_tokens(800, 30))
+  assert h4 == None && c9.stats.misses == 2
+}
+
+test "dsv41_cache turn-boundary finder and save-point planner cover multi-turn and single-message prompts" {
+  let user_id = 128803
+  let prompt = make_seq_tokens(1, 30) ++ [user_id] ++ [501, 502, 503, 504]
+  assert find_dsv41_turn_boundary(prompt, Some(user_id)) == 31
+  assert find_dsv41_turn_boundary(prompt, None) == 0
+
+  # Turn boundary preferred over periodic 256 when present
+  let pts1 = plan_prefix_save_points(715, 0, 690, 256)
+  assert pts1 == [690, 715]
+  # Already hit turn boundary 690 -> only save full prompt 715
+  let pts2 = plan_prefix_save_points(715, 690, 690, 256)
+  assert pts2 == [715]
+  # Single-message prompt with no system turn -> periodic 256 checkpoint + full end
+  let pts3 = plan_prefix_save_points(1484, 0, 2, 256)
+  assert pts3 == [1280, 1484]
+}
+
+test "dsv41_cache bounded 2-generation Engram RAM cache enforces capacity and round-trips Prometheus metrics" {
+  var ec = engram_ram_cache_new(4)
+  assert ec.half_cap == 2 && ec.stats.rows_capacity == 4
+  let wb = bytes.pack_ints([1, 2, 3, 4], 4)
+  let sb = bytes.pack_ints([9], 4)
+  var i = 0
+  while i < 10 {
+    ec = engram_ram_cache_put(ec, engram_row_key(0, i), wb, sb)
+    assert ec.stats.rows_used <= 4
+    i = i + 1
+  }
+  # Latest 4 rows (6..9) remain resident; oldest rows (0..5) rotated out cleanly.
+  assert match engram_ram_lookup_raw(ec, engram_row_key(0, 9)) { Some(_) -> true, None -> false }
+  assert match engram_ram_lookup_raw(ec, engram_row_key(0, 6)) { Some(_) -> true, None -> false }
+  assert match engram_ram_lookup_raw(ec, engram_row_key(0, 0)) { Some(_) -> false, None -> true }
+
+  let ps = Dsv41PrefixStats { hits = 3, misses = 2, evictions = 1, tokens_saved = 2904, slots_used = 4, slots_capacity = 8 }
+  let raw = encode_dsv41_cache_metrics(ps, ec.stats)
+  assert len(raw) == 80
+  let (ps2, es2) = match decode_dsv41_cache_metrics(raw) {
+    Some(p) -> p
+    None -> panic("decode_dsv41_cache_metrics failed")
+  }
+  assert ps2.hits == 3 && ps2.tokens_saved == 2904 && ps2.slots_capacity == 8
+  assert es2.rows_capacity == 4 && es2.rows_used == ec.stats.rows_used
+  let prom = render_dsv41_prometheus_metrics("deepseek-v4.1-flash", ps2, es2)
+  assert str.contains(prom, "dawn_serve_prefix_cache_hits_total 3")
+  assert str.contains(prom, "dawn_serve_prefix_cache_tokens_saved_total 2904")
+  assert str.contains(prom, "dawn_serve_prefix_cache_slots_capacity 8")
+  assert str.contains(prom, "dawn_serve_engram_cache_rows_capacity 4")
+}
