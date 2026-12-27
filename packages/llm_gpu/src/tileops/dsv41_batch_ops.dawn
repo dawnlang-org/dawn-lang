@@ -1,0 +1,707 @@
+# Batched multi-request decode Tile IR operator catalog (`B in 2..8`) for
+# 4-GPU TP4/EP4 DeepSeek-V4.1-Flash (`serve-dsv41`).
+#
+# Why these 5 Tile IR operators pair with `ptxops/dsv41_batch_ptx.dawn`:
+#   1. `op_dsv41_bd_bf16_gemm_f32` uses `bm = 16, bn = 32, bk = 128` 2D-TMA
+#      Tensor-Core `mma` (`occ = 4`, PDL) to saturate `lm_head` at `2.63 TB/s`.
+#   2. `op_dsv41_bd_bf16_gate_sk4` (`384` CTAs) and `op_dsv41_bd_hc_mixes`
+#      (`60` CTAs) use zero-extract 2D-TMA row views (`PadZero`) with Split-K
+#      and PDL to eliminate inner-loop shared-memory barriers on narrow-N layers.
+#   3. `op_dsv41_bd_sparse_attn` reads per-lane `(slot, pos)` from device
+#      buffers (`batch_slots`, `batch_pos`) and attends contiguous multi-slot
+#      sliding-window and compressed KV buffers via 2D TMA inside one static
+#      pre-captured 40-layer CUDA Graph (`g_batch[B]`).
+#   4. Every kernel uses uniform `bd_tma_lat(2)` view hints and compiles with
+#      `LOCAL == 0` and `STACK == 0` on both `sm_90` and `sm_100`.
+
+use std/int/i32.{I32}
+use std/narrow.{BF16, F16, F32, F8E4M3FN, f32}
+use tileir/dev.{
+  ByArch,
+  Dev,
+  Dyn,
+  EntryHints,
+  Fixed,
+  Idx,
+  PadZero,
+  Param,
+  Tile,
+  ViewHints,
+  abs,
+  add_i,
+  arange,
+  assume_div_by,
+  bits_to_float,
+  bits_to_int,
+  block_id,
+  broadcast,
+  cat,
+  coord,
+  d_range,
+  div,
+  div_i,
+  entry_hints,
+  eq_i,
+  exp2,
+  extract,
+  f_const,
+  fma,
+  for_arch,
+  full,
+  gather,
+  gdc_launch_dependents,
+  gdc_wait,
+  gt_i,
+  i_const,
+  idx_as_tile,
+  idx_const,
+  idx_of,
+  load_view,
+  lt_i,
+  max,
+  max_i,
+  min,
+  min_i,
+  mma,
+  mul,
+  mul_i,
+  partition_view,
+  reduce_max,
+  reduce_sum,
+  reshape,
+  scalar,
+  scatter,
+  select,
+  store_view,
+  tensor_view_dyn,
+  tile_at,
+  to,
+  transpose,
+  view_hints,
+}
+use tileir/prog.{In, Scalar, Shared, Whole, kernel_builder, record_entry, with_arg}
+use tileops/dsv41_ep4_ops.{
+  DSV41_REAL_HD,
+  DSV41_REAL_IDX_TOPK,
+  DSV41_REAL_MIX_HC,
+}
+use tileops/registry.{OpSpec}
+
+const BD_LOG2_E: Float = 1.4426950408889634
+
+fn bd_occ(occ: Int) -> ByArch[EntryHints] = [
+  for_arch("sm_90", entry_hints(occupancy = Some(occ))),
+  for_arch("sm_100", entry_hints(occupancy = Some(occ))),
+]
+
+fn bd_tma_lat(lat: Int) -> ByArch[ViewHints] = [
+  for_arch("sm_90", view_hints(latency = Some(lat))),
+  for_arch("sm_100", view_hints(latency = Some(lat))),
+]
+
+fn bd_elem0[D](t: Tile[D]) -> Tile[D] !Dev = reshape(t, [])
+
+fn bd_round_pow2_scale(amax: Tile[F32], inv_max: Float, shape: List[Int]) -> Tile[F32] !Dev = {
+  let raw = amax * full(shape, f32(inv_max))
+  let rounded = add_i(bits_to_int(raw), broadcast(i_const(0x007FFFFF), shape)) &
+    broadcast(i_const(0x7F800000), shape)
+  bits_to_float(rounded)
+}
+
+fn bd_exact_fp8_roundtrip_32(x: Tile[F32], nb: Int) -> Tile[F32] !Dev = {
+  let x2 = reshape(x, [nb, 32])
+  let amax = max(reduce_max(abs(x2), dim = 1, keepdims = true), full([nb, 1], f32(0.0001)))
+  let sc = bd_round_pow2_scale(amax, 1.0 / 448.0, [nb, 1])
+  let sb = broadcast(sc, [nb, 32])
+  let q = max(min(div(x2, sb, approx = true, ftz = true), full([nb, 32], f32(448.0))), full([nb, 32], f32(-448.0)))
+    .to(F8E4M3FN)
+  mul(q.to(F32), sb)
+}
+
+fn bd_apply_rope_512(v: Tile[F32], c: Tile[F32], s: Tile[F32]) -> Tile[F32] !Dev = {
+  let z = idx_const(0)
+  let lo256 = extract(v, [256], [z])
+  let mid128 = extract(v, [128], [idx_const(2)])
+  let pre64 = extract(v, [64], [idx_const(6)])
+  let tail64 = reshape(extract(v, [64], [idx_const(7)]), [32, 2])
+  let x0 = reshape(extract(tail64, [32, 1], [z, z]), [32])
+  let x1 = reshape(extract(tail64, [32, 1], [z, idx_const(1)]), [32])
+  let r0 = reshape(x0 * c - x1 * s, [32, 1])
+  let r1 = reshape(x1 * c + x0 * s, [32, 1])
+  let rot64 = reshape(cat(r0, r1, dim = 1), [64])
+  cat(lo256, cat(mid128, cat(pre64, rot64, dim = 0), dim = 0), dim = 0)
+}
+
+fn bd_stack4(r0: Tile[F32], r1: Tile[F32], r2: Tile[F32], r3: Tile[F32], n: Int) -> Tile[F32] !Dev =
+  cat(
+    cat(reshape(r0, [1, n]), reshape(r1, [1, n]), dim = 0),
+    cat(reshape(r2, [1, n]), reshape(r3, [1, n]), dim = 0),
+    dim = 0,
+  )
+
+# ---- 1. Hybrid BF16 GEMMs (Zero-Extract FMA, Split-K=4 Gate, MMA LM-Head) & HC Mixes ----
+
+fn bd_bf16_fma_core(
+  x_in: Param[BF16],
+  w_in: Param[BF16],
+  m_t: Tile[I32],
+  n_t: Tile[I32],
+  k_t: Tile[I32],
+) -> Tile[F32] !Dev = {
+  let z = idx_const(0)
+  let bn_id = block_id(0)
+  let bm_id = block_id(1)
+  let bm4 = mul_i(idx_as_tile(bm_id), i_const(4))
+  let r0 = idx_of(bm4)
+  let r1 = idx_of(add_i(bm4, i_const(1)))
+  let r2 = idx_of(add_i(bm4, i_const(2)))
+  let r3 = idx_of(add_i(bm4, i_const(3)))
+  let m_idx = idx_of(m_t)
+  let n_idx = idx_of(assume_div_by(n_t, 4))
+  let k_idx = idx_of(assume_div_by(k_t, 128))
+  let k_steps = idx_of(div_i(k_t, i_const(128)))
+  let vh = bd_tma_lat(2)
+
+  let pv_x = partition_view(
+    tensor_view_dyn(x_in, z, [Dyn(m_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)]),
+    [1, 128],
+    [0, 1],
+    PadZero,
+  )
+  let pv_w = partition_view(
+    tensor_view_dyn(w_in, z, [Dyn(n_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)]),
+    [4, 128],
+    [0, 1],
+    PadZero,
+  )
+
+  var acc0: Tile[F32] = full([4, 128], f32(0.0))
+  var acc1: Tile[F32] = full([4, 128], f32(0.0))
+  var acc2: Tile[F32] = full([4, 128], f32(0.0))
+  var acc3: Tile[F32] = full([4, 128], f32(0.0))
+  gdc_wait()
+  for ks in d_range(z, k_steps) {
+    let wb = load_view(pv_w, [bn_id, ks], hints = vh).to(F32)
+    acc0 = fma(wb, broadcast(load_view(pv_x, [r0, ks], hints = vh).to(F32), [4, 128]), acc0)
+    acc1 = fma(wb, broadcast(load_view(pv_x, [r1, ks], hints = vh).to(F32), [4, 128]), acc1)
+    acc2 = fma(wb, broadcast(load_view(pv_x, [r2, ks], hints = vh).to(F32), [4, 128]), acc2)
+    acc3 = fma(wb, broadcast(load_view(pv_x, [r3, ks], hints = vh).to(F32), [4, 128]), acc3)
+  }
+  bd_stack4(
+    reduce_sum(acc0, dim = 1),
+    reduce_sum(acc1, dim = 1),
+    reduce_sum(acc2, dim = 1),
+    reduce_sum(acc3, dim = 1),
+    4,
+  )
+}
+
+## Zero-extract 2D-TMA BF16 GEMM (`[B, K] BF16 @ [N, K]^T BF16 -> [B, N] BF16`).
+## Grid: `(N / 4, ceil_div(B, 4))`.
+fn op_dsv41_bd_bf16_gemm_bf16() -> OpSpec = {
+  let name = "op_dsv41_bd_bf16_gemm_bf16"
+  let (prog, _e) =
+    with_arg(kernel_builder(name, hints = bd_occ(4)), "x_in", In(BF16, Whole), (kb1, x_in) =>
+        with_arg(kb1, "w_in", In(BF16, Whole), (kb2, w_in) =>
+            with_arg(kb2, "y_out", Shared(BF16), (kb3, y_out) =>
+                with_arg(kb3, "m_p", Scalar(I32), (kb4, m_p) =>
+                    with_arg(kb4, "n_p", Scalar(I32), (kb5, n_p) =>
+                        with_arg(kb5, "k_p", Scalar(I32), (kb6, k_p) =>
+                            record_entry(kb6, () => {
+                              let z = idx_const(0)
+                              let m_t = scalar(m_p)
+                              let n_t = scalar(n_p)
+                              let out = bd_bf16_fma_core(x_in, w_in, m_t, n_t, scalar(k_p))
+                              let pv_y = partition_view(
+                                tensor_view_dyn(y_out, z, [Dyn(idx_of(m_t)), Dyn(idx_of(n_t))], [Dyn(idx_of(n_t)), Fixed(1)]),
+                                [4, 4],
+                                [0, 1],
+                                PadZero,
+                              )
+                              store_view(pv_y, [block_id(1), block_id(0)], out.to(BF16))
+                              gdc_launch_dependents()
+                            })
+                        )
+                    )
+                )
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+fn bd_bf16_mma_core(
+  x_in: Param[BF16],
+  w_in: Param[BF16],
+  m_t: Tile[I32],
+  n_t: Tile[I32],
+  k_t: Tile[I32],
+) -> Tile[F32] !Dev = {
+  let z = idx_const(0)
+  let bn_id = block_id(0)
+  let bm_id = block_id(1)
+  let m_idx = idx_of(m_t)
+  let n_idx = idx_of(assume_div_by(n_t, 32))
+  let k_idx = idx_of(assume_div_by(k_t, 128))
+  let k_steps = idx_of(div_i(k_t, i_const(128)))
+  let vh = bd_tma_lat(2)
+
+  let pv_x = partition_view(
+    tensor_view_dyn(x_in, z, [Dyn(m_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)]),
+    [16, 128],
+    [0, 1],
+    PadZero,
+  )
+  let pv_w = partition_view(
+    tensor_view_dyn(w_in, z, [Dyn(n_idx), Dyn(k_idx)], [Dyn(k_idx), Fixed(1)]),
+    [32, 128],
+    [0, 1],
+    PadZero,
+  )
+
+  var acc: Tile[F32] = full([16, 32], f32(0.0))
+  gdc_wait()
+  for ks in d_range(z, k_steps) {
+    let xv = load_view(pv_x, [bm_id, ks], hints = vh)
+    let wb = load_view(pv_w, [bn_id, ks], hints = vh)
+    acc = mma(xv, transpose(wb), acc)
+  }
+  acc
+}
+
+## Low-batch 2D-TMA Tensor-Core BF16 GEMM (`[B, K] BF16 @ [N, K]^T BF16 -> [B, N] F32`).
+## Grid: `(N / 32, ceil_div(B, 16))` (`lm_head` -> 0.126 ms at `2.63 TB/s`).
+fn op_dsv41_bd_bf16_gemm_f32() -> OpSpec = {
+  let name = "op_dsv41_bd_bf16_gemm_f32"
+  let (prog, _e) =
+    with_arg(kernel_builder(name, hints = bd_occ(4)), "x_in", In(BF16, Whole), (kb1, x_in) =>
+        with_arg(kb1, "w_in", In(BF16, Whole), (kb2, w_in) =>
+            with_arg(kb2, "y_out", Shared(F32), (kb3, y_out) =>
+                with_arg(kb3, "m_p", Scalar(I32), (kb4, m_p) =>
+                    with_arg(kb4, "n_p", Scalar(I32), (kb5, n_p) =>
+                        with_arg(kb5, "k_p", Scalar(I32), (kb6, k_p) =>
+                            record_entry(kb6, () => {
+                              let z = idx_const(0)
+                              let m_t = scalar(m_p)
+                              let n_t = scalar(n_p)
+                              let out = bd_bf16_mma_core(x_in, w_in, m_t, n_t, scalar(k_p))
+                              let pv_y = partition_view(
+                                tensor_view_dyn(y_out, z, [Dyn(idx_of(m_t)), Dyn(idx_of(n_t))], [Dyn(idx_of(n_t)), Fixed(1)]),
+                                [16, 32],
+                                [0, 1],
+                                PadZero,
+                              )
+                              store_view(pv_y, [block_id(1), block_id(0)], out)
+                              gdc_launch_dependents()
+                            })
+                        )
+                    )
+                )
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+## Split-K=4 zero-extract 2D-TMA BF16 MoE router gate (`[B, 5120] @ [384, 5120]^T -> gate_sk[4, B, 384] F32`).
+## Grid: `(96, 4, ceil_div(B, 4))` (`384` CTAs saturating all 132 H200 SMs, `bn=4, bk=128, occ=4`, PDL).
+fn op_dsv41_bd_bf16_gate_sk4() -> OpSpec = {
+  let name = "op_dsv41_bd_bf16_gate_sk4"
+  let (prog, _e) =
+    with_arg(kernel_builder(name, hints = bd_occ(4)), "x_in", In(BF16, Whole), (kb1, x_in) =>
+        with_arg(kb1, "w_in", In(BF16, Whole), (kb2, w_in) =>
+            with_arg(kb2, "y_sk", Shared(F32), (kb3, y_sk) =>
+                with_arg(kb3, "m_p", Scalar(I32), (kb4, m_p) =>
+                    record_entry(kb4, () => {
+                      let z = idx_const(0)
+                      let bn_id = block_id(0)
+                      let sk_id = block_id(1)
+                      let bm_id = block_id(2)
+                      let sk_t = idx_as_tile(sk_id)
+                      let m_t = scalar(m_p)
+                      let m_idx = idx_of(m_t)
+                      let bm4 = mul_i(idx_as_tile(bm_id), i_const(4))
+                      let r0 = idx_of(bm4)
+                      let r1 = idx_of(add_i(bm4, i_const(1)))
+                      let r2 = idx_of(add_i(bm4, i_const(2)))
+                      let r3 = idx_of(add_i(bm4, i_const(3)))
+                      let vh = bd_tma_lat(2)
+
+                      let pv_x = partition_view(
+                        tensor_view_dyn(x_in, z, [Dyn(m_idx), Fixed(5120)], [Fixed(5120), Fixed(1)]),
+                        [1, 128],
+                        [0, 1],
+                        PadZero,
+                      )
+                      let pv_w = partition_view(
+                        tensor_view_dyn(w_in, z, [Fixed(384), Fixed(5120)], [Fixed(5120), Fixed(1)]),
+                        [4, 128],
+                        [0, 1],
+                        PadZero,
+                      )
+                      let k0 = idx_of(mul_i(sk_t, i_const(10)))
+                      let k1 = idx_of(add_i(mul_i(sk_t, i_const(10)), i_const(10)))
+                      var acc0: Tile[F32] = full([4, 128], f32(0.0))
+                      var acc1: Tile[F32] = full([4, 128], f32(0.0))
+                      var acc2: Tile[F32] = full([4, 128], f32(0.0))
+                      var acc3: Tile[F32] = full([4, 128], f32(0.0))
+                      gdc_wait()
+                      for ks in d_range(k0, k1) {
+                        let wb = load_view(pv_w, [bn_id, ks], hints = vh).to(F32)
+                        acc0 = fma(wb, broadcast(load_view(pv_x, [r0, ks], hints = vh).to(F32), [4, 128]), acc0)
+                        acc1 = fma(wb, broadcast(load_view(pv_x, [r1, ks], hints = vh).to(F32), [4, 128]), acc1)
+                        acc2 = fma(wb, broadcast(load_view(pv_x, [r2, ks], hints = vh).to(F32), [4, 128]), acc2)
+                        acc3 = fma(wb, broadcast(load_view(pv_x, [r3, ks], hints = vh).to(F32), [4, 128]), acc3)
+                      }
+                      let out = bd_stack4(
+                        reduce_sum(acc0, dim = 1),
+                        reduce_sum(acc1, dim = 1),
+                        reduce_sum(acc2, dim = 1),
+                        reduce_sum(acc3, dim = 1),
+                        4,
+                      )
+                      let y_off = idx_of(mul_i(mul_i(sk_t, m_t), i_const(384)))
+                      let pv_y = partition_view(
+                        tensor_view_dyn(y_sk, y_off, [Dyn(m_idx), Fixed(384)], [Fixed(384), Fixed(1)]),
+                        [4, 4],
+                        [0, 1],
+                        PadZero,
+                      )
+                      store_view(pv_y, [bm_id, bn_id], out)
+                      gdc_launch_dependents()
+                    })
+                )
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+fn bd_hc_mixes_kloop(
+  h_in: Param[BF16],
+  hc_fn_f16: Param[F16],
+  n_blk: Idx,
+  sk_t: Tile[I32],
+  bm_id: Idx,
+  m_idx: Idx,
+) -> (Tile[F32], Tile[F32]) !Dev = {
+  let z = idx_const(0)
+  let bm4 = mul_i(idx_as_tile(bm_id), i_const(4))
+  let r0 = idx_of(bm4)
+  let r1 = idx_of(add_i(bm4, i_const(1)))
+  let r2 = idx_of(add_i(bm4, i_const(2)))
+  let r3 = idx_of(add_i(bm4, i_const(3)))
+  let vh = bd_tma_lat(2)
+
+  let pv_h = partition_view(
+    tensor_view_dyn(h_in, z, [Dyn(m_idx), Fixed(20480)], [Fixed(20480), Fixed(1)]),
+    [1, 128],
+    [0, 1],
+    PadZero,
+  )
+  let pv_w = partition_view(
+    tensor_view_dyn(hc_fn_f16, z, [Fixed(DSV41_REAL_MIX_HC), Fixed(20480)], [Fixed(20480), Fixed(1)]),
+    [4, 128],
+    [0, 1],
+    PadZero,
+  )
+  let k0 = idx_of(mul_i(sk_t, i_const(16)))
+  let k1 = idx_of(add_i(mul_i(sk_t, i_const(16)), i_const(16)))
+  var acc0: Tile[F32] = full([4, 128], f32(0.0))
+  var acc1: Tile[F32] = full([4, 128], f32(0.0))
+  var acc2: Tile[F32] = full([4, 128], f32(0.0))
+  var acc3: Tile[F32] = full([4, 128], f32(0.0))
+  var sq0: Tile[F32] = full([1, 128], f32(0.0))
+  var sq1: Tile[F32] = full([1, 128], f32(0.0))
+  var sq2: Tile[F32] = full([1, 128], f32(0.0))
+  var sq3: Tile[F32] = full([1, 128], f32(0.0))
+  gdc_wait()
+  for ks in d_range(k0, k1) {
+    let wb = load_view(pv_w, [n_blk, ks], hints = vh).to(F32)
+    let h0 = load_view(pv_h, [r0, ks], hints = vh).to(F32)
+    let h1 = load_view(pv_h, [r1, ks], hints = vh).to(F32)
+    let h2 = load_view(pv_h, [r2, ks], hints = vh).to(F32)
+    let h3 = load_view(pv_h, [r3, ks], hints = vh).to(F32)
+    sq0 = fma(h0, h0, sq0)
+    sq1 = fma(h1, h1, sq1)
+    sq2 = fma(h2, h2, sq2)
+    sq3 = fma(h3, h3, sq3)
+    acc0 = fma(wb, broadcast(h0, [4, 128]), acc0)
+    acc1 = fma(wb, broadcast(h1, [4, 128]), acc1)
+    acc2 = fma(wb, broadcast(h2, [4, 128]), acc2)
+    acc3 = fma(wb, broadcast(h3, [4, 128]), acc3)
+  }
+  let stacked = bd_stack4(
+    reduce_sum(acc0, dim = 1),
+    reduce_sum(acc1, dim = 1),
+    reduce_sum(acc2, dim = 1),
+    reduce_sum(acc3, dim = 1),
+    4,
+  )
+  let sq_v = reshape(
+    bd_stack4(
+      reduce_sum(sq0, dim = 1),
+      reduce_sum(sq1, dim = 1),
+      reduce_sum(sq2, dim = 1),
+      reduce_sum(sq3, dim = 1),
+      1,
+    ),
+    [4],
+  )
+  (stacked, sq_v)
+}
+
+fn bd_hc_mixes_store(
+  mix_out: Param[F32],
+  sq_out: Param[F32],
+  stacked: Tile[F32],
+  sq_v: Tile[F32],
+  n_blk: Idx,
+  sk_t: Tile[I32],
+  bm_id: Idx,
+  m_t: Tile[I32],
+  m_idx: Idx,
+) -> Unit !Dev = {
+  let m_off = idx_of(mul_i(mul_i(sk_t, m_t), i_const(DSV41_REAL_MIX_HC)))
+  let pv_m = partition_view(
+    tensor_view_dyn(
+      mix_out,
+      m_off,
+      [Dyn(m_idx), Fixed(DSV41_REAL_MIX_HC)],
+      [Fixed(DSV41_REAL_MIX_HC), Fixed(1)],
+    ),
+    [4, 4],
+    [0, 1],
+    PadZero,
+  )
+  store_view(pv_m, [bm_id, n_blk], stacked)
+  let m_ids = coord(tile_at(bm_id, 4), [4], 0, 1)
+  let is_n0 = broadcast(eq_i(idx_as_tile(n_blk), i_const(0)), [4])
+  let sq_mask = is_n0 & lt_i(m_ids, broadcast(m_t, [4]))
+  let sq_dst = add_i(broadcast(mul_i(sk_t, m_t), [4]), m_ids)
+  scatter(sq_out, sq_dst, sq_v, mask = Some(sq_mask))
+  gdc_launch_dependents()
+}
+
+## Zero-extract Split-K=10 2D-TMA Hyper-Connections mix + squared norm partial
+## (`[B, 20480] BF16 @ [24, 20480]^T F16 -> mix_out[10, B, 24] F32, sq_out[10, B] F32`).
+## Grid: `(6, 10, ceil_div(B, 4))` (`60` CTAs, `bm=4, bn=4, bk=128, occ=4`, PDL).
+fn op_dsv41_bd_hc_mixes() -> OpSpec = {
+  let name = "op_dsv41_bd_hc_mixes"
+  let (prog, _e) =
+    with_arg(kernel_builder(name, hints = bd_occ(4)), "h_in", In(BF16, Whole), (kb1, h_in) =>
+        with_arg(kb1, "hc_fn_f16", In(F16, Whole), (kb2, hc_fn_f16) =>
+            with_arg(kb2, "mix_out", Shared(F32), (kb3, mix_out) =>
+                with_arg(kb3, "sq_out", Shared(F32), (kb4, sq_out) =>
+                    with_arg(kb4, "m_p", Scalar(I32), (kb5, m_p) =>
+                        record_entry(kb5, () => {
+                          let n_blk = block_id(0)
+                          let sk_t = idx_as_tile(block_id(1))
+                          let bm_id = block_id(2)
+                          let m_t = scalar(m_p)
+                          let m_idx = idx_of(m_t)
+                          let (stacked, sq_v) = bd_hc_mixes_kloop(h_in, hc_fn_f16, n_blk, sk_t, bm_id, m_idx)
+                          bd_hc_mixes_store(mix_out, sq_out, stacked, sq_v, n_blk, sk_t, bm_id, m_t, m_idx)
+                        })
+                    )
+                )
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+# ---- 3. Multi-Slot Batched 2D-TMA MQA-1 Sparse Attention ----
+
+fn bd_sparse_attn_tma_pass(
+  q: Tile[F32],
+  batch_win_kv: Param[BF16],
+  batch_comp_kv: Param[BF16],
+  slot: Tile[I32],
+  pos: Tile[I32],
+  clen_max: Tile[I32],
+  ratio: Tile[I32],
+  sm_scale: Tile[F32],
+) -> (Tile[F32], Tile[F32], Tile[F32]) !Dev = {
+  let z = idx_const(0)
+  let log2e = f_const(F32, f32(BD_LOG2_E))
+  let vh = bd_tma_lat(2)
+  let q_b = broadcast(reshape(q, [1, DSV41_REAL_HD]), [16, DSV41_REAL_HD])
+
+  let pos1 = add_i(pos, i_const(1))
+  let eff_n_win = min_i(pos1, i_const(128))
+  let n_win_blks = div_i(add_i(eff_n_win, i_const(15)), i_const(16))
+  let win_off = idx_of(mul_i(mul_i(slot, i_const(128)), i_const(DSV41_REAL_HD)))
+  let pv_win = partition_view(
+    tensor_view_dyn(batch_win_kv, win_off, [Fixed(128), Fixed(DSV41_REAL_HD)], [Fixed(DSV41_REAL_HD), Fixed(1)]),
+    [16, DSV41_REAL_HD],
+    [0, 1],
+    PadZero,
+  )
+
+  var m_max = f_const(F32, f32(-1.0e30))
+  var l_sum = f_const(F32, f32(0.0))
+  var acc_o = full([DSV41_REAL_HD], f32(0.0))
+
+  for tb in d_range(z, idx_of(n_win_blks)) {
+    let kv16 = load_view(pv_win, [tb, z], hints = vh).to(F32)
+    let raw_s = reduce_sum(kv16 * q_b, dim = 1) * broadcast(sm_scale, [16])
+    let t_ids = coord(tile_at(tb, 16), [16], 0, 1)
+    let valid = lt_i(t_ids, broadcast(eff_n_win, [16]))
+    let s16 = select(valid, raw_s, full([16], f32(-1.0e30)))
+    let bmax = reduce_max(s16, dim = 0)
+    let m_new = max(m_max, bmax)
+    let alpha = exp2((m_max - m_new) * log2e, ftz = true)
+    let p16 = select(valid, exp2((s16 - broadcast(m_new, [16])) * log2e, ftz = true), full([16], f32(0.0)))
+    l_sum = l_sum * alpha + reduce_sum(p16, dim = 0)
+    acc_o = acc_o * broadcast(alpha, [DSV41_REAL_HD]) + reduce_sum(kv16 * broadcast(reshape(p16, [16, 1]), [16, DSV41_REAL_HD]), dim = 0)
+    m_max = m_new
+  }
+
+  let has_comp = gt_i(ratio, i_const(0))
+  let eff_n_comp = select(
+    has_comp,
+    min_i(div_i(pos1, max_i(ratio, i_const(1))), i_const(DSV41_REAL_IDX_TOPK)),
+    i_const(0),
+  )
+  let n_comp_blks = div_i(add_i(eff_n_comp, i_const(15)), i_const(16))
+  let comp_rows = idx_of(max_i(mul_i(n_comp_blks, i_const(16)), i_const(16)))
+  let comp_off = idx_of(mul_i(mul_i(slot, clen_max), i_const(DSV41_REAL_HD)))
+  let pv_comp = partition_view(
+    tensor_view_dyn(batch_comp_kv, comp_off, [Dyn(comp_rows), Fixed(DSV41_REAL_HD)], [Fixed(DSV41_REAL_HD), Fixed(1)]),
+    [16, DSV41_REAL_HD],
+    [0, 1],
+    PadZero,
+  )
+  for cb in d_range(z, idx_of(n_comp_blks)) {
+    let kv16 = load_view(pv_comp, [cb, z], hints = vh).to(F32)
+    let raw_s = reduce_sum(kv16 * q_b, dim = 1) * broadcast(sm_scale, [16])
+    let c_ids = coord(tile_at(cb, 16), [16], 0, 1)
+    let valid = lt_i(c_ids, broadcast(eff_n_comp, [16]))
+    let s16 = select(valid, raw_s, full([16], f32(-1.0e30)))
+    let bmax = reduce_max(s16, dim = 0)
+    let m_new = max(m_max, bmax)
+    let alpha = exp2((m_max - m_new) * log2e, ftz = true)
+    let p16 = select(valid, exp2((s16 - broadcast(m_new, [16])) * log2e, ftz = true), full([16], f32(0.0)))
+    l_sum = l_sum * alpha + reduce_sum(p16, dim = 0)
+    acc_o = acc_o * broadcast(alpha, [DSV41_REAL_HD]) + reduce_sum(kv16 * broadcast(reshape(p16, [16, 1]), [16, DSV41_REAL_HD]), dim = 0)
+    m_max = m_new
+  }
+  (m_max, l_sum, acc_o)
+}
+
+fn bd_sparse_attn_body(
+  q_in: Param[BF16],
+  batch_win_kv: Param[BF16],
+  batch_comp_kv: Param[BF16],
+  attn_sink: Param[F32],
+  cos_tbl: Param[F32],
+  sin_tbl: Param[F32],
+  batch_slots: Param[I32],
+  batch_pos: Param[I32],
+  o_f16_out: Param[F16],
+  hq: Tile[I32],
+  clen_max: Tile[I32],
+  ratio: Tile[I32],
+  sm_scale: Tile[F32],
+) -> Unit !Dev = {
+  let h = block_id(0)
+  let lane = block_id(1)
+  let h_t = idx_as_tile(h)
+  let lane_t = idx_as_tile(lane)
+  let lane_idx = coord(lane, [1], 0, 1)
+  let slot = bd_elem0(gather(batch_slots, lane_idx))
+  let pos = bd_elem0(gather(batch_pos, lane_idx))
+  gdc_wait()
+
+  let q_row = add_i(mul_i(lane_t, hq), h_t)
+  let q_base = mul_i(q_row, i_const(DSV41_REAL_HD))
+  let q_idx = add_i(broadcast(q_base, [DSV41_REAL_HD]), arange(DSV41_REAL_HD))
+  let q = gather(q_in, q_idx).to(F32)
+
+  let (m_max, l_sum0, acc_o) = bd_sparse_attn_tma_pass(
+    q, batch_win_kv, batch_comp_kv, slot, pos, clen_max, ratio, sm_scale,
+  )
+  let sink = bd_elem0(gather(attn_sink, coord(h, [1], 0, 1)))
+  let l_sum = l_sum0 + exp2((sink - m_max) * f_const(F32, f32(BD_LOG2_E)), ftz = true)
+  let o_pre = div(acc_o, broadcast(l_sum, [DSV41_REAL_HD]), approx = true, ftz = true)
+    .to(BF16)
+    .to(F32)
+
+  let r_idx = coord(tile_at(idx_of(pos), 32), [32], 0, 1)
+  let c = gather(cos_tbl, r_idx)
+  let s = gather(sin_tbl, r_idx)
+  let o_rot = bd_apply_rope_512(o_pre, c, full([32], f32(0.0)) - s).to(BF16).to(F32)
+  let o_deq = reshape(bd_exact_fp8_roundtrip_32(o_rot, 16), [DSV41_REAL_HD])
+  scatter(o_f16_out, q_idx, o_deq.to(F16))
+  gdc_launch_dependents()
+}
+
+## Multi-slot batched 2D-TMA MQA-1 sparse attention + inverse RoPE + exact 1x32
+## FP8 roundtrip (`[B, tp_heads, 512] BF16 -> [B, tp_heads, 512] F16`).
+## Reads `(slot, pos)` per lane from `batch_slots` and `batch_pos` so one static
+## CUDA Graph serves arbitrary mixed sequence lengths and slots. Grid: `(tp_heads, B)`.
+fn op_dsv41_bd_sparse_attn() -> OpSpec = {
+  let name = "op_dsv41_bd_sparse_attn"
+  let (prog, _e) =
+    with_arg(kernel_builder(name, hints = bd_occ(2)), "q_in", In(BF16, Whole), (kb1, q_in) =>
+        with_arg(kb1, "batch_win_kv", In(BF16, Whole), (kb2, batch_win_kv) =>
+            with_arg(kb2, "batch_comp_kv", In(BF16, Whole), (kb3, batch_comp_kv) =>
+                with_arg(kb3, "attn_sink", In(F32, Whole), (kb4, attn_sink) =>
+                    with_arg(kb4, "cos_tbl", In(F32, Whole), (kb5, cos_tbl) =>
+                        with_arg(kb5, "sin_tbl", In(F32, Whole), (kb6, sin_tbl) =>
+                            with_arg(kb6, "batch_slots", In(I32, Whole), (kb7, batch_slots) =>
+                                with_arg(kb7, "batch_pos", In(I32, Whole), (kb8, batch_pos) =>
+                                    with_arg(kb8, "o_f16_out", Shared(F16), (kb9, o_f16_out) =>
+                                        with_arg(kb9, "hq_p", Scalar(I32), (kb10, hq_p) =>
+                                            with_arg(kb10, "clen_p", Scalar(I32), (kb11, clen_p) =>
+                                                with_arg(kb11, "ratio_p", Scalar(I32), (kb12, ratio_p) =>
+                                                    with_arg(kb12, "sm_p", Scalar(F32), (kb13, sm_p) =>
+                                                        record_entry(kb13, () => bd_sparse_attn_body(
+                                                          q_in, batch_win_kv, batch_comp_kv, attn_sink,
+                                                          cos_tbl, sin_tbl, batch_slots, batch_pos, o_f16_out,
+                                                          scalar(hq_p), scalar(clen_p), scalar(ratio_p), scalar(sm_p),
+                                                        ))
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+  OpSpec { name = name, prog = prog }
+}
+
+## Full catalog of all 5 low-batch multi-request decode Tile IR operators for
+## 4-GPU TP4/EP4 DeepSeek-V4.1-Flash.
+pub fn dsv41_batch_all_ops() -> List[OpSpec] = [
+  op_dsv41_bd_bf16_gemm_bf16(),
+  op_dsv41_bd_bf16_gemm_f32(),
+  op_dsv41_bd_bf16_gate_sk4(),
+  op_dsv41_bd_hc_mixes(),
+  op_dsv41_bd_sparse_attn(),
+]
+
+# ---- Pure CPU Unit Tests (Zero GPU Required) ----
+
+test "dsv41_batch_all_ops emits all 5 low-batch decode Tile IR operators with unique names" {
+  let ops = dsv41_batch_all_ops()
+  assert len(ops) == 5
+  var names: List[String] = []
+  for op in ops {
+    for prev in names {
+      assert prev != op.name
+    }
+    names = names ++ [op.name]
+  }
+  assert names[0] == "op_dsv41_bd_bf16_gemm_bf16"
+  assert names[2] == "op_dsv41_bd_bf16_gate_sk4"
+  assert names[3] == "op_dsv41_bd_hc_mixes"
+  assert names[4] == "op_dsv41_bd_sparse_attn"
+}

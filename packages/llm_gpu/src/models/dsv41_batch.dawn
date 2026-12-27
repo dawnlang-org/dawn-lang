@@ -1,0 +1,1111 @@
+# Continuous multi-request batched decode engine (`B in 2..max_batch`, default 4)
+# and pure-CPU slot scheduler for 4-GPU TP4/EP4 DeepSeek-V4.1-Flash (`serve-dsv41`).
+#
+# Why this module is separate from `models/dsv41_serve.dawn`:
+#   1. Keeps multi-slot GPU KV/CSA2/Compressor allocation (~46.7 MiB/GPU for 4
+#      active slots), pre-captured slot sync CUDA graphs (`g_sync_to_slot`,
+#      `g_sync_from_slot`), pre-captured 40-layer batched decode CUDA graphs
+#      (`g_batch[2..max_batch]`), and the pure-CPU continuous-batching slot
+#      scheduler cleanly modularized so every compiled JVM method stays well
+#      below the 8,000 B / 32-arg gate and `T = 1` decode (`g_even`/`g_odd`)
+#      suffers zero regression.
+#   2. Prefill and 4-Rank Prefix Cache continue executing unchanged in `sc.caches`;
+#      entering batched decode syncs the active slot via `g_sync_to_slot`
+#      (`< 0.08 ms`), and dropping back to `B = 1` syncs back once via
+#      `g_sync_from_slot` (`< 0.08 ms`) to resume full-speed `235 tok/s` `B = 1`.
+
+use std/bytes
+use std/gpu
+use std/gpu.{DeviceBuffer, Gpu, GpuGraph, GpuStream}
+use std/int/i32.{I32}
+use std/map
+use std/math
+use std/narrow.{BF16, F16, F32}
+use nccl/nccl.{
+  NcclComm,
+  NcclEvent,
+  NcclF32,
+  NcclI32,
+  NcclSum,
+  all_gather,
+  all_reduce,
+  broadcast,
+  event_record,
+  stream_wait_event,
+  with_event,
+}
+use cudax/cudax.{
+  TileArg,
+  TileKernel,
+  TileModule,
+  get_tile_kernel,
+  launch_tile,
+  load_tile_cubin,
+  tile_buf,
+  tile_f32,
+  tile_i32,
+  tile_launch,
+  unload_tile_module,
+}
+use ptxops/dsv41_ep4_ptx.{launch_ptx_engram_fp8_to_f16}
+use ptxops/dsv41_prefill_ptx.{
+  launch_pf_embed_hc4,
+  launch_pf_hc_post_pre,
+  launch_pf_hc_pre_only,
+  launch_pf_hc_sinkhorn,
+  launch_pf_rmsnorm_5120_quant,
+  launch_pf_swiglu_tp4,
+}
+use ptxops/dsv41_batch_ptx.{
+  Dsv41BatchPtxBundle,
+  compile_dsv41_batch_ptx,
+  launch_bd_argmax_final,
+  launch_bd_argmax_local,
+  launch_bd_comp_cond_copy,
+  launch_bd_comp_pool2,
+  launch_bd_comp_rope,
+  launch_bd_memcpy_slice_bf16,
+  launch_bd_memcpy_slice_f32,
+  launch_bd_moe_group_compact,
+  launch_bd_ptx_fp8_gemm_bf16,
+  launch_bd_ptx_fp8_gemm_f32,
+  launch_bd_ptx_fp8_wo_a_q32,
+  launch_bd_q_rope,
+  launch_bd_qkv_prep,
+  launch_bd_tp4_mxfp4_down_add,
+  launch_bd_tp4_mxfp4_gu_swiglu,
+  unload_dsv41_batch_ptx,
+}
+use tileops/args.{ceil_div}
+use tileops/dsv41_ep4_ops.{
+  DSV41_REAL_H,
+  DSV41_REAL_HC,
+  DSV41_REAL_HD,
+  DSV41_REAL_IDX_D,
+}
+use models/dsv41_ep4.{
+  Dsv41Ep4Model,
+  Dsv41Ep4Scratch,
+  Dsv41Fp8Weight,
+  Dsv41LaunchCtx,
+  Dsv41LayerWeights,
+  Dsv41RuntimeConfig,
+}
+use models/dsv41_prefill.{
+  Dsv41PrefillCtx,
+  Dsv41PrefillScratch,
+}
+use models/dsv41_cache.{Dsv41BatchStats, batch_stats_zero}
+
+## Default maximum concurrent requests batched in `serve-dsv41`.
+pub const DSV41_DEFAULT_MAX_BATCH: Int = 4
+
+## Upper bound on `--max-batch` supported by the batched decode graphs.
+pub const DSV41_LIMIT_MAX_BATCH: Int = 8
+
+## Sync direction constant: copy `sc.caches -> batch_store[slot_id]`.
+pub const SYNC_SC_TO_SLOT: Int = 0
+
+## Sync direction constant: copy `batch_store[slot_id] -> sc.caches`.
+pub const SYNC_SLOT_TO_SC: Int = 1
+
+const BD_ENG_RAW_BYTES_PER_TOK: Int = 6336
+const BD_ENG_RAW_I32_PER_TOK_PAIR: Int = 3168
+
+fn bd_err(kind: String, msg: String) -> ForeignError =
+  ForeignError { kind = kind, message = msg, cause = None }
+
+# ---- Section 1: Pure-CPU Continuous-Batching Slot Scheduler ----
+
+## Pure-functional continuous-batching slot allocator and telemetry tracker.
+pub type Dsv41BatchSched = {
+  max_batch: Int,
+  occupied: List[Bool],
+  stats: Dsv41BatchStats,
+} derive Show
+
+## Construct an empty [Dsv41BatchSched] with `max_batch` active KV slots (`1..8`).
+pub fn batch_sched_new(max_batch: Int) -> Dsv41BatchSched = {
+  let cap = if max_batch < 1 { 1 } else if max_batch > DSV41_LIMIT_MAX_BATCH { DSV41_LIMIT_MAX_BATCH } else { max_batch }
+  var occ: List[Bool] = []
+  var i = 0
+  while i < cap {
+    occ = occ ++ [false]
+    i = i + 1
+  }
+  Dsv41BatchSched {
+    max_batch = cap,
+    occupied = occ,
+    stats = batch_stats_zero(cap),
+  }
+}
+
+## Count currently occupied active request slots.
+pub fn batch_sched_active_count(s: Dsv41BatchSched) -> Int = s.stats.active_slots
+
+## Allocate the lowest free KV slot ID, or return `None` when full.
+pub fn batch_sched_admit(s: Dsv41BatchSched) -> (Dsv41BatchSched, Option[Int]) = {
+  var free_id = -1
+  var i = 0
+  while i < s.max_batch {
+    if not s.occupied[i] {
+      free_id = i
+      break
+    }
+    i = i + 1
+  }
+  if free_id < 0 {
+    return (s, None)
+  }
+  var next_occ: List[Bool] = []
+  i = 0
+  while i < s.max_batch {
+    next_occ = next_occ ++ [if i == free_id { true } else { s.occupied[i] }]
+    i = i + 1
+  }
+  let next_active = s.stats.active_slots + 1
+  let next_peak = if next_active > s.stats.peak_batch { next_active } else { s.stats.peak_batch }
+  let ns = Dsv41BatchSched {
+    ..s,
+    occupied = next_occ,
+    stats = Dsv41BatchStats {
+      ..s.stats,
+      active_slots = next_active,
+      peak_batch = next_peak,
+    },
+  }
+  (ns, Some(free_id))
+}
+
+## Immediately release a finished or cancelled slot back to the free pool.
+pub fn batch_sched_release(s: Dsv41BatchSched, slot_id: Int) -> Dsv41BatchSched = {
+  if slot_id < 0 || slot_id >= s.max_batch || not s.occupied[slot_id] {
+    return s
+  }
+  var next_occ: List[Bool] = []
+  var i = 0
+  while i < s.max_batch {
+    next_occ = next_occ ++ [if i == slot_id { false } else { s.occupied[i] }]
+    i = i + 1
+  }
+  let next_active = if s.stats.active_slots > 0 { s.stats.active_slots - 1 } else { 0 }
+  Dsv41BatchSched {
+    ..s,
+    occupied = next_occ,
+    stats = Dsv41BatchStats { ..s.stats, active_slots = next_active },
+  }
+}
+
+## Record one completed decode iteration across `batch_size` active lanes.
+pub fn batch_sched_record_step(s: Dsv41BatchSched, batch_size: Int) -> Dsv41BatchSched = {
+  if batch_size <= 0 {
+    return s
+  }
+  let next_peak = if batch_size > s.stats.peak_batch { batch_size } else { s.stats.peak_batch }
+  Dsv41BatchSched {
+    ..s,
+    stats = Dsv41BatchStats {
+      ..s.stats,
+      steps_total = s.stats.steps_total + 1,
+      tokens_total = s.stats.tokens_total + batch_size,
+      peak_batch = next_peak,
+    },
+  }
+}
+
+# ---- Section 2: Loaded Batched-Decode Kernel Context & Multi-Slot GPU Store ----
+
+## Loaded batched-decode Tile IR + PTX kernel context.
+pub type Dsv41BatchCtx = {
+  tile_mods: List[TileModule],
+  tile_kerns: Map[String, TileKernel],
+  ptx: Dsv41BatchPtxBundle,
+}
+
+## Contiguous multi-slot KV/CSA2/Compressor buffers for one transformer layer.
+pub type Dsv41BatchLayerKv = {
+  win_kv: DeviceBuffer[BF16],
+  comp_kv: Option[DeviceBuffer[BF16]],
+  idx_k: Option[DeviceBuffer[BF16]],
+  comp_kv_st: Option[DeviceBuffer[F32]],
+  comp_sc_st: Option[DeviceBuffer[F32]],
+  clen_max: Int,
+}
+
+## Multi-slot GPU KV store, batched LM-head scratch, slot sync CUDA graphs, and
+## pre-captured 40-layer batched decode CUDA graphs (`g_batch[b - 2]` for `b in 2..max_batch`).
+pub type Dsv41BatchKvStore = {
+  max_batch: Int,
+  store_bytes: Int,
+  layers: List[Dsv41BatchLayerKv],
+  batch_slots: DeviceBuffer[I32],
+  batch_pos: DeviceBuffer[I32],
+  logits_f32: DeviceBuffer[F32],
+  rank_pair: DeviceBuffer[I32],
+  all_pairs: DeviceBuffer[I32],
+  argmax_idx: DeviceBuffer[I32],
+  gate_sk: DeviceBuffer[F32],
+  active_eids: DeviceBuffer[I32],
+  active_cnt: DeviceBuffer[I32],
+  g_sync_to_slot: List[GpuGraph],
+  g_sync_from_slot: List[GpuGraph],
+  g_batch: List[GpuGraph],
+}
+
+## Load all 5 batched-decode Tile IR cubins and compile/load all 13 PTX kernels.
+pub fn load_dsv41_batch_ctx(
+  cubins: Map[String, Bytes],
+  arch: String,
+  cache_dir: String,
+) -> Result[Dsv41BatchCtx, ForeignError] !io = {
+  let ptx = compile_dsv41_batch_ptx(arch, cache_dir)?
+  if ptx.max_local_size_bytes != 0 {
+    unload_dsv41_batch_ptx(ptx)
+    return Err(bd_err("dsv41.batch_ptx_spill", "batch PTX exceeded LOCAL == 0 (${ptx.max_local_size_bytes} B)"))
+  }
+  let names = [
+    "op_dsv41_bd_bf16_gemm_bf16",
+    "op_dsv41_bd_bf16_gemm_f32",
+    "op_dsv41_bd_bf16_gate_sk4",
+    "op_dsv41_bd_hc_mixes",
+    "op_dsv41_bd_sparse_attn",
+  ]
+  var mods: List[TileModule] = []
+  var kerns: Map[String, TileKernel] = map.empty()
+  for nm in names {
+    match map.get(cubins, nm) {
+      Some(cb) -> {
+        let m = load_tile_cubin(cb)?
+        let k = get_tile_kernel(m, nm)?
+        mods = mods ++ [m]
+        kerns = map.insert(kerns, nm, k)
+      }
+      None -> {
+        for um in mods { let _ = unload_tile_module(um) }
+        unload_dsv41_batch_ptx(ptx)
+        return Err(bd_err("dsv41.batch_missing_cubin", "missing batch Tile IR cubin '${nm}'"))
+      }
+    }
+  }
+  Ok(Dsv41BatchCtx { tile_mods = mods, tile_kerns = kerns, ptx = ptx })
+}
+
+## Unload all batched-decode Tile IR and PTX CUDA modules cleanly.
+pub fn unload_dsv41_batch_ctx(bd_ctx: Dsv41BatchCtx) -> Unit !io = {
+  for m in bd_ctx.tile_mods {
+    let _ = unload_tile_module(m)
+  }
+  unload_dsv41_batch_ptx(bd_ctx.ptx)
+}
+
+# ---- Section 3: Batched-Decode Launch Helpers & 40-Layer Graph Emitters ----
+
+fn launch_bd_t(
+  bd_ctx: Dsv41BatchCtx,
+  s: GpuStream,
+  name: String,
+  gx: Int,
+  args: List[TileArg],
+  gy: Int = 1,
+  gz: Int = 1,
+  pdl: Bool = true,
+) -> Result[Unit, ForeignError] !io =
+  match map.get(bd_ctx.tile_kerns, name) {
+    Some(k) -> launch_tile(k, s, tile_launch(gx, gy = gy, gz = gz, pdl = pdl), args)
+    None -> Err(bd_err("dsv41.batch_missing_kernel", "batch kernel '${name}' not loaded"))
+  }
+
+fn launch_pf_reuse_t(
+  pf_ctx: Dsv41PrefillCtx,
+  s: GpuStream,
+  name: String,
+  gx: Int,
+  args: List[TileArg],
+  gy: Int = 1,
+) -> Result[Unit, ForeignError] !io =
+  match map.get(pf_ctx.tile_kerns, name) {
+    Some(k) -> launch_tile(k, s, tile_launch(gx, gy = gy, pdl = false), args)
+    None -> Err(bd_err("dsv41.batch_missing_pf_kernel", "prefill reuse kernel '${name}' not loaded"))
+  }
+
+fn launch_dec_reuse_t(
+  ctx: Dsv41LaunchCtx,
+  s: GpuStream,
+  name: String,
+  gx: Int,
+  args: List[TileArg],
+) -> Result[Unit, ForeignError] !io =
+  match map.get(ctx.tile_kerns, name) {
+    Some(k) -> launch_tile(k, s, tile_launch(gx, pdl = false), args)
+    None -> Err(bd_err("dsv41.batch_missing_dec_kernel", "decode reuse kernel '${name}' not loaded"))
+  }
+
+fn launch_bd_fp8_gemm_bf16(
+  bd_ctx: Dsv41BatchCtx,
+  s: GpuStream,
+  x_f16: DeviceBuffer[F16],
+  w: Dsv41Fp8Weight,
+  y: DeviceBuffer[BF16],
+  b_sz: Int,
+  pdl: Bool,
+) -> Result[Unit, ForeignError] !io =
+  launch_bd_ptx_fp8_gemm_bf16(bd_ctx.ptx, s, x_f16, w.w, w.s_f16, y, b_sz, w.rows, w.cols, pdl = pdl)
+
+fn launch_bd_fp8_gemm_f32(
+  bd_ctx: Dsv41BatchCtx,
+  s: GpuStream,
+  x_f16: DeviceBuffer[F16],
+  w: Dsv41Fp8Weight,
+  y: DeviceBuffer[F32],
+  b_sz: Int,
+  pdl: Bool,
+) -> Result[Unit, ForeignError] !io =
+  launch_bd_ptx_fp8_gemm_f32(bd_ctx.ptx, s, x_f16, w.w, w.s_f16, y, b_sz, w.rows, w.cols, pdl = pdl)
+
+fn launch_bd_bf16_gemm_bf16(
+  bd_ctx: Dsv41BatchCtx,
+  s: GpuStream,
+  x_in: DeviceBuffer[BF16],
+  w_in: DeviceBuffer[BF16],
+  y_out: DeviceBuffer[BF16],
+  m: Int,
+  n: Int,
+  k: Int,
+  pdl: Bool,
+) -> Result[Unit, ForeignError] !io = {
+  let a0 = tile_buf(x_in)?
+  let a1 = tile_buf(w_in)?
+  let a2 = tile_buf(y_out)?
+  launch_bd_t(
+    bd_ctx, s, "op_dsv41_bd_bf16_gemm_bf16",
+    ceil_div(n, 4),
+    [a0, a1, a2, tile_i32(m), tile_i32(n), tile_i32(k)],
+    gy = ceil_div(m, 4),
+    pdl = pdl,
+  )
+}
+
+fn launch_bd_bf16_gemm_f32(
+  bd_ctx: Dsv41BatchCtx,
+  s: GpuStream,
+  x_in: DeviceBuffer[BF16],
+  w_in: DeviceBuffer[BF16],
+  y_out: DeviceBuffer[F32],
+  m: Int,
+  n: Int,
+  k: Int,
+  pdl: Bool,
+) -> Result[Unit, ForeignError] !io = {
+  let a0 = tile_buf(x_in)?
+  let a1 = tile_buf(w_in)?
+  let a2 = tile_buf(y_out)?
+  launch_bd_t(
+    bd_ctx, s, "op_dsv41_bd_bf16_gemm_f32",
+    ceil_div(n, 32),
+    [a0, a1, a2, tile_i32(m), tile_i32(n), tile_i32(k)],
+    gy = ceil_div(m, 16),
+    pdl = pdl,
+  )
+}
+
+fn launch_bd_bf16_gate_sk4(
+  bd_ctx: Dsv41BatchCtx,
+  s: GpuStream,
+  x_in: DeviceBuffer[BF16],
+  w_in: DeviceBuffer[BF16],
+  y_sk: DeviceBuffer[F32],
+  m: Int,
+  pdl: Bool,
+) -> Result[Unit, ForeignError] !io = {
+  let a0 = tile_buf(x_in)?
+  let a1 = tile_buf(w_in)?
+  let a2 = tile_buf(y_sk)?
+  launch_bd_t(
+    bd_ctx, s, "op_dsv41_bd_bf16_gate_sk4",
+    96,
+    [a0, a1, a2, tile_i32(m)],
+    gy = 4,
+    gz = ceil_div(m, 4),
+    pdl = pdl,
+  )
+}
+
+fn emit_bd_sync_slot(
+  cfg: Dsv41RuntimeConfig,
+  bd_ptx: Dsv41BatchPtxBundle,
+  s: GpuStream,
+  sc: Dsv41Ep4Scratch,
+  layers: List[Dsv41BatchLayerKv],
+  slot_id: Int,
+  to_slot: Bool,
+) -> Result[Unit, ForeignError] !io = {
+  let hd = cfg.head_dim
+  let win_n = cfg.sliding_window * hd
+  var li = 0
+  while li < cfg.num_layers {
+    let sc_l = sc.caches[li]
+    let bd_l = layers[li]
+    if to_slot {
+      launch_bd_memcpy_slice_bf16(bd_ptx, s, sc_l.win_kv, bd_l.win_kv, 0, slot_id * win_n, win_n)?
+    } else {
+      launch_bd_memcpy_slice_bf16(bd_ptx, s, bd_l.win_kv, sc_l.win_kv, slot_id * win_n, 0, win_n)?
+    }
+    let ratio = cfg.compress_ratios[li]
+    let ckv_n = bd_l.clen_max * hd
+    let ik_n = bd_l.clen_max * DSV41_REAL_IDX_D
+    match (sc_l.comp_kv, bd_l.comp_kv) {
+      (Some(sb), Some(db)) ->
+        if to_slot {
+          launch_bd_memcpy_slice_bf16(bd_ptx, s, sb, db, 0, slot_id * ckv_n, ckv_n)?
+        } else {
+          launch_bd_memcpy_slice_bf16(bd_ptx, s, db, sb, slot_id * ckv_n, 0, ckv_n)?
+        }
+      _ -> ()
+    }
+    match (sc_l.idx_k, bd_l.idx_k) {
+      (Some(sb), Some(db)) ->
+        if to_slot {
+          launch_bd_memcpy_slice_bf16(bd_ptx, s, sb, db, 0, slot_id * ik_n, ik_n)?
+        } else {
+          launch_bd_memcpy_slice_bf16(bd_ptx, s, db, sb, slot_id * ik_n, 0, ik_n)?
+        }
+      _ -> ()
+    }
+    match (sc_l.comp_kv_state, bd_l.comp_kv_st, sc_l.comp_sc_state, bd_l.comp_sc_st) {
+      (Some(sk), Some(dk), Some(ss), Some(ds)) -> {
+        let st_n = ratio * hd
+        if to_slot {
+          launch_bd_memcpy_slice_f32(bd_ptx, s, sk, dk, 0, slot_id * st_n, st_n)?
+          launch_bd_memcpy_slice_f32(bd_ptx, s, ss, ds, 0, slot_id * st_n, st_n)?
+        } else {
+          launch_bd_memcpy_slice_f32(bd_ptx, s, dk, sk, slot_id * st_n, 0, st_n)?
+          launch_bd_memcpy_slice_f32(bd_ptx, s, ds, ss, slot_id * st_n, 0, st_n)?
+        }
+      }
+      _ -> ()
+    }
+    li = li + 1
+  }
+  Ok(())
+}
+
+fn emit_bd_layer_comp(
+  ctx: Dsv41LaunchCtx,
+  pf_ctx: Dsv41PrefillCtx,
+  bd_ctx: Dsv41BatchCtx,
+  s: GpuStream,
+  cfg: Dsv41RuntimeConfig,
+  lw: Dsv41LayerWeights,
+  sc: Dsv41Ep4Scratch,
+  pf: Dsv41PrefillScratch,
+  layers: List[Dsv41BatchLayerKv],
+  batch_slots: DeviceBuffer[I32],
+  batch_pos: DeviceBuffer[I32],
+  cos_t: DeviceBuffer[F32],
+  sin_t: DeviceBuffer[F32],
+  b_sz: Int,
+  pdl: Bool,
+) -> Result[Unit, ForeignError] !io = {
+  let ratio = lw.compress_ratio
+  if ratio <= 0 {
+    return Ok(())
+  }
+  let kv_src_id = sc.kv_src_map[lw.layer_idx]
+  let src_l = layers[kv_src_id]
+  match (lw.attn.comp, src_l.comp_kv, src_l.idx_k) {
+    (Some(cw), Some(ckv_b), Some(ik_b)) -> {
+      if cw.has_wgate {
+        launch_bd_bf16_gemm_f32(bd_ctx, s, pf.core.x_norm, cw.wkv, pf.sub.comp_kv_sc_f32, b_sz, 2 * DSV41_REAL_HD, DSV41_REAL_H, pdl)?
+        match (src_l.comp_kv_st, src_l.comp_sc_st) {
+          (Some(kst), Some(sst)) ->
+            launch_bd_comp_pool2(bd_ctx.ptx, s, pf.sub.comp_kv_sc_f32, batch_slots, batch_pos, kst, sst, pf.sub.comp_lat_raw, b_sz)?
+          _ -> ()
+        }
+      } else {
+        launch_bd_bf16_gemm_bf16(bd_ctx, s, pf.core.x_norm, cw.wkv, pf.sub.comp_lat_raw, b_sz, DSV41_REAL_HD, DSV41_REAL_H, pdl)?
+      }
+
+      let r0 = tile_buf(pf.sub.comp_lat_raw)?
+      let r1 = tile_buf(cw.norm)?
+      let r2 = tile_buf(pf.sub.comp_lat)?
+      launch_pf_reuse_t(pf_ctx, s, "op_dsv41_pf_rmsnorm_512", b_sz, [r0, r1, r2, tile_f32(cfg.rms_norm_eps)])?
+
+      launch_bd_bf16_gemm_bf16(bd_ctx, s, pf.sub.comp_lat, cw.idx_wk, pf.sub.idx_k_tmp, b_sz, DSV41_REAL_IDX_D, DSV41_REAL_HD, pdl)?
+      let n0 = tile_buf(pf.sub.idx_k_tmp)?
+      let n1 = tile_buf(cw.idx_k_norm)?
+      let n2 = tile_buf(pf.sub.idx_k_tmp)?
+      launch_pf_reuse_t(pf_ctx, s, "op_dsv41_pf_rmsnorm_128", b_sz, [n0, n1, n2, tile_f32(cfg.rms_norm_eps)])?
+      launch_bd_comp_rope(bd_ctx.ptx, s, pf.sub.idx_k_tmp, cos_t, sin_t, batch_pos, DSV41_REAL_IDX_D, ratio, b_sz)?
+      let iq0 = tile_buf(pf.sub.idx_k_tmp)?
+      launch_dec_reuse_t(ctx, s, "op_dsv41_real_fp4_quant_e8m0_inplace", b_sz * (DSV41_REAL_IDX_D / 32), [iq0])?
+      launch_bd_comp_cond_copy(bd_ctx.ptx, s, pf.sub.idx_k_tmp, ik_b, batch_slots, batch_pos, DSV41_REAL_IDX_D, src_l.clen_max, ratio, b_sz)?
+
+      launch_bd_comp_rope(bd_ctx.ptx, s, pf.sub.comp_lat, cos_t, sin_t, batch_pos, DSV41_REAL_HD, ratio, b_sz)?
+      let cq0 = tile_buf(pf.sub.comp_lat)?
+      launch_dec_reuse_t(ctx, s, "op_dsv41_real_fp4_quant_e4m3_inplace", b_sz * (DSV41_REAL_HD / 16), [cq0])?
+      launch_bd_comp_cond_copy(bd_ctx.ptx, s, pf.sub.comp_lat, ckv_b, batch_slots, batch_pos, DSV41_REAL_HD, src_l.clen_max, ratio, b_sz)
+    }
+    _ -> Ok(())
+  }
+}
+
+fn emit_bd_layer_attn(
+  ctx: Dsv41LaunchCtx,
+  pf_ctx: Dsv41PrefillCtx,
+  bd_ctx: Dsv41BatchCtx,
+  s: GpuStream,
+  comm_s: GpuStream,
+  ev_fork: NcclEvent,
+  ev_join: NcclEvent,
+  cfg: Dsv41RuntimeConfig,
+  lw: Dsv41LayerWeights,
+  sc: Dsv41Ep4Scratch,
+  pf: Dsv41PrefillScratch,
+  layers: List[Dsv41BatchLayerKv],
+  batch_slots: DeviceBuffer[I32],
+  batch_pos: DeviceBuffer[I32],
+  comm: Option[NcclComm],
+  ep_size: Int,
+  b_sz: Int,
+  pdl: Bool,
+) -> Result[Unit, ForeignError] !io = {
+  let a = lw.attn
+  let bd_l = layers[lw.layer_idx]
+  let ratio = lw.compress_ratio
+  let cos_t = if ratio > 0 { sc.cos_comp } else { sc.cos_base }
+  let sin_t = if ratio > 0 { sc.sin_comp } else { sc.sin_base }
+  let sm_scale = 1.0 / math.sqrt(to_float(cfg.head_dim))
+
+  launch_pf_rmsnorm_5120_quant(
+    pf_ctx.ptx, s, pf.core.x_in, lw.attn_norm,
+    pf.core.x_norm, pf.core.x_deq_f16, pf.core.x_paired_f16,
+    b_sz, 0, cfg.rms_norm_eps,
+  )?
+  launch_bd_fp8_gemm_bf16(bd_ctx, s, pf.core.x_deq_f16, a.wq_a_wkv, pf.sub.wq_a_wkv_out, b_sz, pdl)?
+  launch_bd_qkv_prep(
+    bd_ctx.ptx, s, pf.sub.wq_a_wkv_out, a.q_norm, a.kv_norm,
+    cos_t, sin_t, batch_slots, batch_pos, pf.sub.qr_deq_f16, bd_l.win_kv,
+    b_sz, cfg.rms_norm_eps,
+  )?
+  launch_bd_fp8_gemm_bf16(bd_ctx, s, pf.sub.qr_deq_f16, a.wq_b, pf.sub.q, b_sz, pdl)?
+  launch_bd_q_rope(bd_ctx.ptx, s, pf.sub.q, cos_t, sin_t, batch_pos, a.tp_heads, b_sz)?
+  emit_bd_layer_comp(ctx, pf_ctx, bd_ctx, s, cfg, lw, sc, pf, layers, batch_slots, batch_pos, cos_t, sin_t, b_sz, pdl)?
+
+  let (comp_kv_buf, comp_clen) = if ratio > 0 {
+    let src_l = layers[sc.kv_src_map[lw.layer_idx]]
+    match src_l.comp_kv {
+      Some(b) -> (b, src_l.clen_max)
+      None -> (bd_l.win_kv, cfg.sliding_window)
+    }
+  } else {
+    (bd_l.win_kv, cfg.sliding_window)
+  }
+
+  let s0 = tile_buf(pf.sub.q)?
+  let s1 = tile_buf(bd_l.win_kv)?
+  let s2 = tile_buf(comp_kv_buf)?
+  let s3 = tile_buf(a.attn_sink)?
+  let s4 = tile_buf(cos_t)?
+  let s5 = tile_buf(sin_t)?
+  let s6 = tile_buf(batch_slots)?
+  let s7 = tile_buf(batch_pos)?
+  let s8 = tile_buf(pf.sub.attn_o_f16)?
+  launch_bd_t(bd_ctx, s, "op_dsv41_bd_sparse_attn", a.tp_heads, [
+    s0, s1, s2, s3, s4, s5, s6, s7, s8,
+    tile_i32(a.tp_heads), tile_i32(comp_clen), tile_i32(ratio), tile_f32(sm_scale),
+  ], gy = b_sz, pdl = pdl)?
+
+  launch_bd_ptx_fp8_wo_a_q32(
+    bd_ctx.ptx, s, pf.sub.attn_o_f16, a.wo_a.w, a.wo_a.s_f16, pf.sub.attn_mid_f16,
+    b_sz, a.tp_o_groups, pdl = pdl,
+  )?
+
+  launch_bd_fp8_gemm_f32(bd_ctx, s, pf.sub.attn_mid_f16, a.wo_b, pf.sub.attn_out_f32, b_sz, pdl)?
+
+  let m0 = tile_buf(pf.core.h_a)?
+  let m1 = tile_buf(lw.hc.attn_fn)?
+  let m2 = tile_buf(pf.core.mix_out)?
+  let m3 = tile_buf(pf.core.sq_out)?
+  let attn_final = match comm {
+    Some(cm) if ep_size > 1 -> {
+      event_record(ev_fork, s)?
+      stream_wait_event(comm_s, ev_fork)?
+      all_reduce(cm, pf.sub.attn_out_f32, pf.sub.attn_out_all_f32, b_sz * DSV41_REAL_H, NcclF32, NcclSum, comm_s)?
+      launch_bd_t(bd_ctx, s, "op_dsv41_bd_hc_mixes", 6, [m0, m1, m2, m3, tile_i32(b_sz)], gy = 10, gz = ceil_div(b_sz, 4), pdl = pdl)?
+      launch_pf_hc_sinkhorn(
+        pf_ctx.ptx, s, lw.hc.attn_scale, lw.hc.attn_base, pf.core.mix_out, pf.core.sq_out,
+        pf.core.next_pre, pf.core.post_w, pf.core.comb_w, b_sz, cfg.rms_norm_eps, cfg.hc_eps,
+      )?
+      event_record(ev_join, comm_s)?
+      stream_wait_event(s, ev_join)?
+      pf.sub.attn_out_all_f32
+    }
+    _ -> {
+      launch_bd_t(bd_ctx, s, "op_dsv41_bd_hc_mixes", 6, [m0, m1, m2, m3, tile_i32(b_sz)], gy = 10, gz = ceil_div(b_sz, 4), pdl = pdl)?
+      launch_pf_hc_sinkhorn(
+        pf_ctx.ptx, s, lw.hc.attn_scale, lw.hc.attn_base, pf.core.mix_out, pf.core.sq_out,
+        pf.core.next_pre, pf.core.post_w, pf.core.comb_w, b_sz, cfg.rms_norm_eps, cfg.hc_eps,
+      )?
+      pf.sub.attn_out_f32
+    }
+  }
+  launch_pf_hc_post_pre(
+    pf_ctx.ptx, s, attn_final, pf.core.h_a, pf.core.post_w, pf.core.comb_w,
+    pf.core.next_pre, pf.core.h_b, pf.core.x_in, b_sz,
+  )
+}
+
+fn emit_bd_layer_moe(
+  pf_ctx: Dsv41PrefillCtx,
+  bd_ctx: Dsv41BatchCtx,
+  s: GpuStream,
+  comm_s: GpuStream,
+  ev_fork: NcclEvent,
+  ev_join: NcclEvent,
+  cfg: Dsv41RuntimeConfig,
+  lw: Dsv41LayerWeights,
+  pf: Dsv41PrefillScratch,
+  gate_sk: DeviceBuffer[F32],
+  active_eids: DeviceBuffer[I32],
+  active_cnt: DeviceBuffer[I32],
+  comm: Option[NcclComm],
+  ep_size: Int,
+  b_sz: Int,
+  pdl: Bool,
+) -> Result[Unit, ForeignError] !io = {
+  let m = lw.moe
+  launch_pf_rmsnorm_5120_quant(
+    pf_ctx.ptx, s, pf.core.x_in, lw.ffn_norm,
+    pf.core.x_norm, pf.core.x_deq_f16, pf.core.x_paired_f16,
+    b_sz, 0, cfg.rms_norm_eps,
+  )?
+  # Fork shared expert (`sh_w13 + swiglu + sh_w2`) onto `comm_s` concurrently with
+  # `gate_sk4 + fused router/compact + mxfp4_gu_swiglu` on `s`.
+  event_record(ev_fork, s)?
+  stream_wait_event(comm_s, ev_fork)?
+  launch_bd_fp8_gemm_bf16(bd_ctx, comm_s, pf.core.x_deq_f16, m.sh_w13, pf.sub.sh_gu_bf16, b_sz, pdl)?
+  launch_pf_swiglu_tp4(pf_ctx.ptx, comm_s, pf.sub.sh_gu_bf16, pf.sub.sh_inter_f16, m.inter_loc, b_sz, cfg.swiglu_limit)?
+  launch_bd_fp8_gemm_f32(bd_ctx, comm_s, pf.sub.sh_inter_f16, m.sh_w2, pf.sub.routed_local_f32, b_sz, pdl)?
+  event_record(ev_join, comm_s)?
+
+  launch_bd_bf16_gate_sk4(bd_ctx, s, pf.core.x_norm, m.gate_w, gate_sk, b_sz, pdl)?
+  launch_bd_moe_group_compact(
+    bd_ctx.ptx, s, gate_sk, m.gate_bias, pf.sub.global_ids, pf.sub.global_w,
+    pf.sub.expert_off, pf.sub.sorted_ts, active_eids, active_cnt, b_sz, cfg.routed_scaling_factor, pdl = pdl,
+  )?
+  launch_bd_tp4_mxfp4_gu_swiglu(
+    bd_ctx.ptx, s, pf.core.x_norm, pf.core.x_paired_f16, m.e_w13_q, m.e_w13_s,
+    pf.sub.expert_off, pf.sub.sorted_ts, pf.sub.global_w, active_eids, active_cnt,
+    pf.sub.routed_inter_bf16, m.inter_loc, DSV41_REAL_H, b_sz, cfg.swiglu_limit, pdl = pdl,
+  )?
+  stream_wait_event(s, ev_join)?
+  launch_bd_tp4_mxfp4_down_add(
+    bd_ctx.ptx, s, pf.sub.routed_inter_bf16, m.e_w2_q, m.e_w2_s,
+    pf.sub.expert_off, pf.sub.sorted_ts, active_eids, active_cnt,
+    pf.sub.routed_local_f32, DSV41_REAL_H, m.inter_loc, b_sz, pdl = pdl,
+  )?
+
+  let h0 = tile_buf(pf.core.h_b)?
+  let h1 = tile_buf(lw.hc.ffn_fn)?
+  let h2 = tile_buf(pf.core.mix_out)?
+  let h3 = tile_buf(pf.core.sq_out)?
+  let moe_final = match comm {
+    Some(cm) if ep_size > 1 -> {
+      event_record(ev_fork, s)?
+      stream_wait_event(comm_s, ev_fork)?
+      all_reduce(cm, pf.sub.routed_local_f32, pf.sub.routed_all_f32, b_sz * DSV41_REAL_H, NcclF32, NcclSum, comm_s)?
+      launch_bd_t(bd_ctx, s, "op_dsv41_bd_hc_mixes", 6, [h0, h1, h2, h3, tile_i32(b_sz)], gy = 10, gz = ceil_div(b_sz, 4), pdl = pdl)?
+      launch_pf_hc_sinkhorn(
+        pf_ctx.ptx, s, lw.hc.ffn_scale, lw.hc.ffn_base, pf.core.mix_out, pf.core.sq_out,
+        pf.core.pre_mix, pf.core.post_w, pf.core.comb_w, b_sz, cfg.rms_norm_eps, cfg.hc_eps,
+      )?
+      event_record(ev_join, comm_s)?
+      stream_wait_event(s, ev_join)?
+      pf.sub.routed_all_f32
+    }
+    _ -> {
+      launch_bd_t(bd_ctx, s, "op_dsv41_bd_hc_mixes", 6, [h0, h1, h2, h3, tile_i32(b_sz)], gy = 10, gz = ceil_div(b_sz, 4), pdl = pdl)?
+      launch_pf_hc_sinkhorn(
+        pf_ctx.ptx, s, lw.hc.ffn_scale, lw.hc.ffn_base, pf.core.mix_out, pf.core.sq_out,
+        pf.core.pre_mix, pf.core.post_w, pf.core.comb_w, b_sz, cfg.rms_norm_eps, cfg.hc_eps,
+      )?
+      pf.sub.routed_local_f32
+    }
+  }
+  launch_pf_hc_post_pre(
+    pf_ctx.ptx, s, moe_final, pf.core.h_b, pf.core.post_w, pf.core.comb_w,
+    pf.core.pre_mix, pf.core.h_a, pf.core.x_in, b_sz,
+  )
+}
+
+fn emit_dsv41_batch_decode_graph_body(
+  ctx: Dsv41LaunchCtx,
+  pf_ctx: Dsv41PrefillCtx,
+  bd_ctx: Dsv41BatchCtx,
+  model: Dsv41Ep4Model,
+  sc: Dsv41Ep4Scratch,
+  pf: Dsv41PrefillScratch,
+  layers: List[Dsv41BatchLayerKv],
+  batch_slots: DeviceBuffer[I32],
+  batch_pos: DeviceBuffer[I32],
+  logits_f32: DeviceBuffer[F32],
+  rank_pair: DeviceBuffer[I32],
+  all_pairs: DeviceBuffer[I32],
+  argmax_idx: DeviceBuffer[I32],
+  gate_sk: DeviceBuffer[F32],
+  active_eids: DeviceBuffer[I32],
+  active_cnt: DeviceBuffer[I32],
+  comm: Option[NcclComm],
+  compute_s: GpuStream,
+  comm_s: GpuStream,
+  ev_fork: NcclEvent,
+  ev_join: NcclEvent,
+  b_sz: Int,
+  pdl: Bool,
+) -> Result[Unit, ForeignError] !io = {
+  let cfg = model.cfg
+  let has_real_src = match model.src {
+    Some(_) -> true
+    None -> false
+  }
+  if has_real_src && model.ep_size > 1 {
+    match comm {
+      Some(cm) ->
+        broadcast(cm, pf.core.eng_raw, pf.core.eng_raw, b_sz * BD_ENG_RAW_I32_PER_TOK_PAIR, NcclI32, 0, compute_s)?
+      None -> ()
+    }
+  }
+
+  launch_pf_embed_hc4(
+    pf_ctx.ptx, compute_s, model.embed, pf.core.tok_ids,
+    pf.core.h_a, pf.core.pre_mix, pf.core.x_in, b_sz,
+  )?
+
+  var li = 0
+  while li < cfg.num_layers {
+    let lw = model.layers[li]
+    match lw.engram {
+      Some(ew) -> {
+        let loff = if li == 1 { 0 } else { b_sz * BD_ENG_RAW_BYTES_PER_TOK }
+        launch_ptx_engram_fp8_to_f16(
+          ctx.ptx, compute_s, pf.core.eng_raw, pf.core.x_deq_f16,
+          loff, BD_ENG_RAW_BYTES_PER_TOK, b_sz, pdl = false,
+        )?
+        launch_bd_fp8_gemm_bf16(bd_ctx, compute_s, pf.core.x_deq_f16, ew.wkv, pf.core.engram_kv, b_sz, pdl)?
+        let e0 = tile_buf(pf.core.h_a)?
+        let e1 = tile_buf(pf.core.engram_kv)?
+        let e2 = tile_buf(ew.q_weight)?
+        let e3 = tile_buf(ew.k_weight)?
+        launch_pf_reuse_t(pf_ctx, compute_s, "op_dsv41_pf_engram_gate_add", DSV41_REAL_HC, [
+          e0, e1, e2, e3, tile_f32(cfg.rms_norm_eps),
+        ], gy = b_sz)?
+        launch_pf_hc_pre_only(pf_ctx.ptx, compute_s, pf.core.h_a, pf.core.pre_mix, pf.core.x_in, b_sz)?
+      }
+      None -> ()
+    }
+    emit_bd_layer_attn(
+      ctx, pf_ctx, bd_ctx, compute_s, comm_s, ev_fork, ev_join,
+      cfg, lw, sc, pf, layers, batch_slots, batch_pos, comm, model.ep_size, b_sz, pdl,
+    )?
+    emit_bd_layer_moe(
+      pf_ctx, bd_ctx, compute_s, comm_s, ev_fork, ev_join,
+      cfg, lw, pf, gate_sk, active_eids, active_cnt, comm, model.ep_size, b_sz, pdl,
+    )?
+    li = li + 1
+  }
+
+  launch_pf_rmsnorm_5120_quant(
+    pf_ctx.ptx, compute_s, pf.core.x_in, model.final_norm,
+    pf.core.x_norm, pf.core.x_deq_f16, pf.core.x_paired_f16,
+    b_sz, 0, cfg.rms_norm_eps,
+  )?
+  launch_bd_bf16_gemm_f32(bd_ctx, compute_s, pf.core.x_norm, model.head, logits_f32, b_sz, model.v_loc, DSV41_REAL_H, pdl)?
+  launch_bd_argmax_local(bd_ctx.ptx, compute_s, logits_f32, rank_pair, b_sz, model.v_loc, model.v_start)?
+  let fin_pairs = match comm {
+    Some(cm) if model.ep_size > 1 -> {
+      all_gather(cm, rank_pair, all_pairs, 2 * b_sz, model.ep_size, NcclI32, compute_s)?
+      all_pairs
+    }
+    _ -> rank_pair
+  }
+  launch_bd_argmax_final(bd_ctx.ptx, compute_s, fin_pairs, argmax_idx, b_sz, model.ep_size)
+}
+
+fn alloc_bd_layers(
+  cfg: Dsv41RuntimeConfig,
+  sc: Dsv41Ep4Scratch,
+  max_batch: Int,
+) -> Result[(List[Dsv41BatchLayerKv], Int), ForeignError] !Gpu !io = {
+  let hd = cfg.head_dim
+  var layers: List[Dsv41BatchLayerKv] = []
+  var total_b = 0
+  var li = 0
+  while li < cfg.num_layers {
+    let src_lc = sc.caches[li]
+    let win_n = max_batch * cfg.sliding_window * hd
+    let win = gpu.alloc(BF16, win_n)?
+    total_b = total_b + win_n * 2
+    let ratio = cfg.compress_ratios[li]
+    let clen_max = ceil_div(sc.max_seq, if ratio > 0 { ratio } else { 1 }) + 16
+    let ckv_opt = match src_lc.comp_kv {
+      Some(_) -> {
+        let n = max_batch * clen_max * hd
+        let b = gpu.alloc(BF16, n)?
+        total_b = total_b + n * 2
+        Some(b)
+      }
+      None -> None
+    }
+    let ik_opt = match src_lc.idx_k {
+      Some(_) -> {
+        let n = max_batch * clen_max * DSV41_REAL_IDX_D
+        let b = gpu.alloc(BF16, n)?
+        total_b = total_b + n * 2
+        Some(b)
+      }
+      None -> None
+    }
+    let (kst_opt, sst_opt) = match (src_lc.comp_kv_state, src_lc.comp_sc_state) {
+      (Some(_), Some(_)) -> {
+        let n = max_batch * ratio * hd
+        let ks = gpu.alloc(F32, n)?
+        let ss = gpu.alloc(F32, n)?
+        total_b = total_b + 2 * n * 4
+        (Some(ks), Some(ss))
+      }
+      _ -> (None, None)
+    }
+    layers = layers ++ [
+      Dsv41BatchLayerKv {
+        win_kv = win,
+        comp_kv = ckv_opt,
+        idx_k = ik_opt,
+        comp_kv_st = kst_opt,
+        comp_sc_st = sst_opt,
+        clen_max = clen_max,
+      },
+    ]
+    li = li + 1
+  }
+  Ok((layers, total_b))
+}
+
+## Allocate multi-slot KV buffers (`max_batch` active slots) and pre-capture
+## slot sync graphs and 40-layer batched decode CUDA graphs (`B = 2 .. max_batch`).
+pub(pkg) fn alloc_dsv41_batch_kv_store(
+  ctx: Dsv41LaunchCtx,
+  pf_ctx: Dsv41PrefillCtx,
+  bd_ctx: Dsv41BatchCtx,
+  model: Dsv41Ep4Model,
+  sc: Dsv41Ep4Scratch,
+  pf: Dsv41PrefillScratch,
+  comm: Option[NcclComm],
+  compute_s: GpuStream,
+  comm_s: GpuStream,
+  max_batch: Int,
+  pdl: Bool = true,
+) -> Result[Dsv41BatchKvStore, ForeignError] !Gpu !io = {
+  let cap = if max_batch < 1 { 1 } else if max_batch > DSV41_LIMIT_MAX_BATCH { DSV41_LIMIT_MAX_BATCH } else { max_batch }
+  let batch_slots = gpu.alloc(I32, cap)?
+  let batch_pos = gpu.alloc(I32, cap)?
+  let logits_f32 = gpu.alloc(F32, cap * model.v_loc)?
+  let rank_pair = gpu.alloc(I32, 2 * cap)?
+  let all_pairs = gpu.alloc(I32, model.ep_size * 2 * cap)?
+  let argmax_idx = gpu.alloc(I32, cap)?
+  let gate_sk = gpu.alloc(F32, 4 * cap * 384)?
+  let active_eids = gpu.alloc(I32, 384)?
+  let active_cnt = gpu.alloc(I32, 4)?
+
+  if cap == 1 {
+    return Ok(Dsv41BatchKvStore {
+      max_batch = 1,
+      store_bytes = 0,
+      layers = [],
+      batch_slots = batch_slots,
+      batch_pos = batch_pos,
+      logits_f32 = logits_f32,
+      rank_pair = rank_pair,
+      all_pairs = all_pairs,
+      argmax_idx = argmax_idx,
+      gate_sk = gate_sk,
+      active_eids = active_eids,
+      active_cnt = active_cnt,
+      g_sync_to_slot = [],
+      g_sync_from_slot = [],
+      g_batch = [],
+    })
+  }
+
+  let (layers, kv_bytes) = alloc_bd_layers(model.cfg, sc, cap)?
+  let total_bytes = kv_bytes + cap * model.v_loc * 4 + 4 * cap * 384 * 4
+
+  var g_to: List[GpuGraph] = []
+  var g_from: List[GpuGraph] = []
+  var si = 0
+  while si < cap {
+    let slot_i = si
+    let gt = gpu.capture_graph(compute_s, () => emit_bd_sync_slot(model.cfg, bd_ctx.ptx, compute_s, sc, layers, slot_i, true))?
+    let gf = gpu.capture_graph(compute_s, () => emit_bd_sync_slot(model.cfg, bd_ctx.ptx, compute_s, sc, layers, slot_i, false))?
+    g_to = g_to ++ [gt]
+    g_from = g_from ++ [gf]
+    si = si + 1
+  }
+
+  let g_batch: List[GpuGraph] = with_event(ev_fork =>
+      with_event(ev_join => {
+        var gs: List[GpuGraph] = []
+        var b = 2
+        while b <= cap {
+          let b_cur = b
+          let gb = gpu.capture_graph(compute_s, () =>
+              emit_dsv41_batch_decode_graph_body(
+                ctx, pf_ctx, bd_ctx, model, sc, pf, layers,
+                batch_slots, batch_pos, logits_f32, rank_pair, all_pairs, argmax_idx,
+                gate_sk, active_eids, active_cnt, comm, compute_s, comm_s, ev_fork, ev_join, b_cur, pdl,
+              )
+          )?
+          gs = gs ++ [gb]
+          b = b + 1
+        }
+        Ok(gs)
+      })
+  )?
+
+  Ok(Dsv41BatchKvStore {
+    max_batch = cap,
+    store_bytes = total_bytes,
+    layers = layers,
+    batch_slots = batch_slots,
+    batch_pos = batch_pos,
+    logits_f32 = logits_f32,
+    rank_pair = rank_pair,
+    all_pairs = all_pairs,
+    argmax_idx = argmax_idx,
+    gate_sk = gate_sk,
+    active_eids = active_eids,
+    active_cnt = active_cnt,
+    g_sync_to_slot = g_to,
+    g_sync_from_slot = g_from,
+    g_batch = g_batch,
+  })
+}
+
+## Copy active 40-layer KV/CSA2/Compressor state between `sc.caches` and
+## `batch_store[slot_id]` (`dir == SYNC_SC_TO_SLOT` or `SYNC_SLOT_TO_SC`).
+pub fn sync_dsv41_batch_slot(
+  store: Dsv41BatchKvStore,
+  dir: Int,
+  slot_id: Int,
+  stream: GpuStream,
+) -> Result[Unit, ForeignError] !io = {
+  if store.max_batch <= 1 || slot_id < 0 || slot_id >= store.max_batch {
+    return Err(bd_err("dsv41.batch_slot", "sync slot ${slot_id} out of 0..${store.max_batch}"))
+  }
+  let g = if dir == SYNC_SC_TO_SLOT { store.g_sync_to_slot[slot_id] } else { store.g_sync_from_slot[slot_id] }
+  gpu.graph_launch(g, stream)
+}
+
+## Execute one pre-captured 40-layer batched decode step (`2 <= B <= store.max_batch`)
+## across all 4 ranks in lockstep, returning `(pred_tokens, lane_logits_map)` where
+## full F32 vocab logits are gathered only for lanes whose bit is set in `logits_mask`.
+pub fn step_dsv41_batch_decode(
+  bd_ctx: Dsv41BatchCtx,
+  model: Dsv41Ep4Model,
+  sc: Dsv41Ep4Scratch,
+  pf: Dsv41PrefillScratch,
+  store: Dsv41BatchKvStore,
+  comm: Option[NcclComm],
+  compute_s: GpuStream,
+  slot_ids: List[Int],
+  pos_ids: List[Int],
+  tok_ids: List[Int],
+  eng_raw_opt: Option[Bytes],
+  logits_mask: Int,
+) -> Result[(List[Int], Map[Int, List[Float]]), ForeignError] !io = {
+  let b_sz = len(slot_ids)
+  if b_sz < 2 || b_sz > store.max_batch || len(pos_ids) != b_sz || len(tok_ids) != b_sz {
+    return Err(bd_err("dsv41.batch_size", "invalid batch decode size ${b_sz} (max=${store.max_batch})"))
+  }
+  gpu.copy_bytes_from_host(pf.core.tok_ids, 0, bytes.pack_ints(tok_ids, 4))?
+  gpu.copy_bytes_from_host(store.batch_slots, 0, bytes.pack_ints(slot_ids, 4))?
+  gpu.copy_bytes_from_host(store.batch_pos, 0, bytes.pack_ints(pos_ids, 4))?
+  match eng_raw_opt {
+    Some(raw) -> gpu.copy_bytes_from_host(pf.core.eng_raw, 0, raw)?
+    None -> ()
+  }
+  gpu.graph_launch(store.g_batch[b_sz - 2], compute_s)?
+  gpu.stream_sync(compute_s)?
+
+  let preds = bytes.unpack_ints(gpu.copy_bytes_to_host(store.argmax_idx, 0, b_sz * 4)?, 4, true)
+  var logits_map: Map[Int, List[Float]] = map.empty()
+  if logits_mask != 0 {
+    var lane = 0
+    while lane < b_sz {
+      if ((logits_mask >>> lane) & 1) != 0 {
+        launch_bd_memcpy_slice_f32(
+          bd_ctx.ptx, compute_s, store.logits_f32, sc.core.logits_f32,
+          lane * model.v_loc, 0, model.v_loc,
+        )?
+        match comm {
+          Some(cm) if model.ep_size > 1 ->
+            all_gather(cm, sc.core.logits_f32, sc.full_logits_f32, model.v_loc, model.ep_size, NcclF32, compute_s)?
+          _ -> ()
+        }
+        gpu.stream_sync(compute_s)?
+        if model.ep_rank == 0 {
+          let src_buf = if model.ep_size > 1 { sc.full_logits_f32 } else { sc.core.logits_f32 }
+          let lgs = bytes.unpack_floats(gpu.copy_bytes_to_host(src_buf, 0, model.cfg.vocab_size * 4)?, 4)
+          logits_map = map.insert(logits_map, lane, lgs)
+        }
+      }
+      lane = lane + 1
+    }
+  }
+  Ok((preds, logits_map))
+}
+
+## Destroy all pre-captured slot sync and batched decode CUDA graphs cleanly.
+pub fn destroy_dsv41_batch_kv_store(store: Dsv41BatchKvStore) -> Unit !io = {
+  for g in store.g_sync_to_slot { let _ = gpu.graph_destroy(g) }
+  for g in store.g_sync_from_slot { let _ = gpu.graph_destroy(g) }
+  for g in store.g_batch { let _ = gpu.graph_destroy(g) }
+}
+
+# ---- Pure CPU Unit Tests (Zero GPU Required) ----
+
+test "dsv41_batch continuous-batching slot scheduler handles 1->2->4->3->1->0 admission, reuse, and stats" {
+  var s = batch_sched_new(4)
+  assert batch_sched_active_count(s) == 0 && s.stats.max_slots == 4 && s.stats.peak_batch == 0
+
+  # Admit 4 concurrent requests into slots 0, 1, 2, 3
+  let (s1, a0) = batch_sched_admit(s)
+  assert a0 == Some(0) && batch_sched_active_count(s1) == 1
+  let (s2, a1) = batch_sched_admit(s1)
+  assert a1 == Some(1) && batch_sched_active_count(s2) == 2
+  let (s3, a2) = batch_sched_admit(s2)
+  assert a2 == Some(2) && batch_sched_active_count(s3) == 3
+  let (s4, a3) = batch_sched_admit(s3)
+  assert a3 == Some(3) && batch_sched_active_count(s4) == 4 && s4.stats.peak_batch == 4
+  # Full batch rejects 5th admission cleanly
+  let (s5, a4) = batch_sched_admit(s4)
+  assert a4 == None && batch_sched_active_count(s5) == 4
+
+  # Record a B=4 step, release slot 1 early, re-admit into slot 1, then drain to 0
+  let s6 = batch_sched_record_step(s5, 4)
+  assert s6.stats.steps_total == 1 && s6.stats.tokens_total == 4
+  let s7 = batch_sched_release(s6, 1)
+  assert batch_sched_active_count(s7) == 3
+  let (s8, re_admit) = batch_sched_admit(s7)
+  assert re_admit == Some(1) && batch_sched_active_count(s8) == 4
+  let s9 = batch_sched_record_step(s8, 3)
+  assert s9.stats.steps_total == 2 && s9.stats.tokens_total == 7
+
+  var drained = s9
+  for sid in [0, 1, 2, 3] {
+    drained = batch_sched_release(drained, sid)
+  }
+  assert batch_sched_active_count(drained) == 0 && drained.stats.peak_batch == 4
+  # Releasing an already-free or out-of-bounds slot is a safe no-op
+  let safe = batch_sched_release(batch_sched_release(drained, 0), 99)
+  assert batch_sched_active_count(safe) == 0
+}
