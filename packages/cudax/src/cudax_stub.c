@@ -49,6 +49,9 @@ static dawn_adt *cudax_unsupported(void) {
 #define DAWN_CU_TMA_L2_MAX 3
 #define DAWN_CU_TMA_OOB_MAX 1
 
+#define DAWN_CU_IPC_HANDLE_SIZE 64
+#define DAWN_CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS 0x1u
+
 #define DAWN_CUDAX_ARG_PTR 1
 #define DAWN_CUDAX_ARG_I32 2
 #define DAWN_CUDAX_ARG_I64 3
@@ -94,6 +97,12 @@ typedef struct {
   _Alignas(128) uint64_t opaque[16];
 } dawn_cu_tensor_map;
 
+typedef struct {
+  char reserved[DAWN_CU_IPC_HANDLE_SIZE];
+} dawn_cu_ipc_mem_handle;
+
+_Static_assert(sizeof(dawn_cu_ipc_mem_handle) == 64, "CUipcMemHandle must be 64 bytes");
+
 _Static_assert(sizeof(dawn_cu_launch_attr_val) == 64, "CUlaunchAttributeValue must be 64 bytes");
 _Static_assert(sizeof(dawn_cu_launch_attr) == 72, "CUlaunchAttribute must be 72 bytes");
 _Static_assert(offsetof(dawn_cu_launch_attr, value) == 8, "CUlaunchAttribute.value offset must be 8");
@@ -119,6 +128,11 @@ struct cudax_api {
   dawn_cu_res (*tma_encode_tiled)(dawn_cu_tensor_map *, int, uint32_t, void *, const uint64_t *,
                                   const uint64_t *, const uint32_t *, const uint32_t *, int, int,
                                   int, int);
+  dawn_cu_res (*device_get)(int *, int);
+  dawn_cu_res (*device_can_access_peer)(int *, int, int);
+  dawn_cu_res (*ipc_get_mem_handle)(dawn_cu_ipc_mem_handle *, uint64_t);
+  dawn_cu_res (*ipc_open_mem_handle)(uint64_t *, dawn_cu_ipc_mem_handle, unsigned int);
+  dawn_cu_res (*ipc_close_mem_handle)(uint64_t);
 };
 
 static struct cudax_api api;
@@ -162,6 +176,19 @@ static void load_api_once(void) {
   {
     void *p_ = dlsym(lib, "cuTensorMapEncodeTiled");
     if (p_) memcpy(&api.tma_encode_tiled, &p_, sizeof p_);
+  }
+  /* Optional CUDA IPC / P2P Driver API symbols (64-bit cuIpcOpenMemHandle_v2). */
+  {
+    void *p_ = dlsym(lib, "cuDeviceGet");
+    if (p_) memcpy(&api.device_get, &p_, sizeof p_);
+    p_ = dlsym(lib, "cuDeviceCanAccessPeer");
+    if (p_) memcpy(&api.device_can_access_peer, &p_, sizeof p_);
+    p_ = dlsym(lib, "cuIpcGetMemHandle");
+    if (p_) memcpy(&api.ipc_get_mem_handle, &p_, sizeof p_);
+    p_ = dlsym(lib, "cuIpcOpenMemHandle_v2");
+    if (p_) memcpy(&api.ipc_open_mem_handle, &p_, sizeof p_);
+    p_ = dlsym(lib, "cuIpcCloseMemHandle");
+    if (p_) memcpy(&api.ipc_close_mem_handle, &p_, sizeof p_);
   }
   dawn_cu_res r = api.init(0);
   if (r != 0) {
@@ -714,5 +741,95 @@ dawn_adt *DAWN_EXTERN(cudax_encode_tma_tiled_2d)(int64_t devptr, int64_t dtype_c
                                        (int)l2_promo, (int)oob_fill);
   if (r != 0) return cudax_cu_fail("cuTensorMapEncodeTiled", r);
   return dawn_ffi_ok(dawn_ffi_bytes_copy(&tmap, (int64_t)sizeof tmap));
+#endif
+}
+
+dawn_adt *DAWN_EXTERN(cudax_device_can_access_peer)(int64_t dev_ord, int64_t peer_ord) {
+#ifdef __wasi__
+  (void)dev_ord; (void)peer_ord;
+  return cudax_unsupported();
+#else
+  if (dev_ord < 0 || dev_ord > INT_MAX || peer_ord < 0 || peer_ord > INT_MAX) {
+    return dawn_ffi_err("cudax.bad_device", "cudax_device_can_access_peer: invalid device ordinal");
+  }
+  dawn_adt *err = load_api();
+  if (err) return err;
+  if (!api.device_get || !api.device_can_access_peer) {
+    return dawn_ffi_err("cudax.driver_too_old", "libcuda.so.1 missing cuDeviceCanAccessPeer");
+  }
+  int dev = 0;
+  int peer = 0;
+  dawn_cu_res r = api.device_get(&dev, (int)dev_ord);
+  if (r != 0) return cudax_cu_fail("cuDeviceGet", r);
+  r = api.device_get(&peer, (int)peer_ord);
+  if (r != 0) return cudax_cu_fail("cuDeviceGet", r);
+  int can = 0;
+  r = api.device_can_access_peer(&can, dev, peer);
+  if (r != 0) return cudax_cu_fail("cuDeviceCanAccessPeer", r);
+  return cudax_ok_int(can != 0 ? 1 : 0);
+#endif
+}
+
+dawn_adt *DAWN_EXTERN(cudax_ipc_get_mem_handle)(int64_t devptr) {
+#ifdef __wasi__
+  (void)devptr;
+  return cudax_unsupported();
+#else
+  if (devptr == 0) {
+    return dawn_ffi_err("cudax.bad_ipc", "cudax_ipc_get_mem_handle: null device pointer");
+  }
+  dawn_adt *err = load_api();
+  if (err) return err;
+  if (!api.ipc_get_mem_handle) {
+    return dawn_ffi_err("cudax.driver_too_old", "libcuda.so.1 missing cuIpcGetMemHandle");
+  }
+  dawn_cu_ipc_mem_handle h;
+  memset(&h, 0, sizeof h);
+  dawn_cu_res r = api.ipc_get_mem_handle(&h, (uint64_t)devptr);
+  if (r != 0) return cudax_cu_fail("cuIpcGetMemHandle", r);
+  return dawn_ffi_ok(dawn_ffi_bytes_copy(&h, (int64_t)sizeof h));
+#endif
+}
+
+dawn_adt *DAWN_EXTERN(cudax_ipc_open_mem_handle)(const dawn_bytes *handle_bytes) {
+#ifdef __wasi__
+  (void)handle_bytes;
+  return cudax_unsupported();
+#else
+  int64_t n = dawn_ffi_bytes_len(handle_bytes);
+  if (n != DAWN_CU_IPC_HANDLE_SIZE) {
+    return dawn_ffi_err("cudax.bad_ipc", "cudax_ipc_open_mem_handle: handle must be exactly 64 bytes");
+  }
+  dawn_adt *err = load_api();
+  if (err) return err;
+  if (!api.ipc_open_mem_handle) {
+    return dawn_ffi_err("cudax.driver_too_old", "libcuda.so.1 missing cuIpcOpenMemHandle_v2");
+  }
+  const unsigned char *p = dawn_ffi_bytes_data(handle_bytes);
+  dawn_cu_ipc_mem_handle h;
+  memcpy(&h, p, sizeof h);
+  uint64_t peer_ptr = 0;
+  dawn_cu_res r = api.ipc_open_mem_handle(&peer_ptr, h, DAWN_CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS);
+  if (r != 0) return cudax_cu_fail("cuIpcOpenMemHandle_v2", r);
+  return cudax_ok_int((int64_t)peer_ptr);
+#endif
+}
+
+dawn_adt *DAWN_EXTERN(cudax_ipc_close_mem_handle)(int64_t peer_devptr) {
+#ifdef __wasi__
+  (void)peer_devptr;
+  return cudax_unsupported();
+#else
+  if (peer_devptr == 0) {
+    return dawn_ffi_err("cudax.bad_ipc", "cudax_ipc_close_mem_handle: null peer device pointer");
+  }
+  dawn_adt *err = load_api();
+  if (err) return err;
+  if (!api.ipc_close_mem_handle) {
+    return dawn_ffi_err("cudax.driver_too_old", "libcuda.so.1 missing cuIpcCloseMemHandle");
+  }
+  dawn_cu_res r = api.ipc_close_mem_handle((uint64_t)peer_devptr);
+  if (r != 0) return cudax_cu_fail("cuIpcCloseMemHandle", r);
+  return cudax_ok_unit();
 #endif
 }
