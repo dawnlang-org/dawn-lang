@@ -3,6 +3,12 @@
 The standard library ships with the compiler release. Source package versions
 are recorded separately in their own changelogs.
 
+## 0.110.0 (release preparation)
+
+- Add `std/simd` (CPU SIMD Tier-2 portable fixed-width vectors `U8x16`, `I32x4`, `U32x4`, `F32x4`, `F64x2`, `U8x32`, `U32x8`, `F32x8`, and `F64x4`, lane/load/store/arithmetic/bitwise operations, and `has_avx2_fma`) backed by three-backend runtime support across native C, JVM, and the interpreter.
+- Add Tier-1a bulk `std/bytes` operations (`index_of_byte`, `is_ascii`, `xor_repeating`, `crc32_ieee`) backed by `RtBytes` primitives across native C, JVM, and interpreter backends.
+- Optimize core hot paths in `std/pvec`, `std/hamt`, `std/list`, `std/map`, `std/cursor`, and `std/str`, paired with `emitc` borrowed-iterator inlining, unboxed non-escaping `Option` lookups, and multi-way `dawn_str_concat_n` flattening.
+
 ## 0.109.0 (release preparation)
 
 - **Breaking:** replace fixed-arity `std/gpu` `Entry1`..`Entry6` and `trace1`..`trace6` host launch APIs with record-driven Route B `Entry[P]` and `KBuild`.
