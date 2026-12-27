@@ -206,12 +206,14 @@ def main():
 
     # 4. Schema 3 multi-target lock chain transition (schema 2 -> schema 3), lookup, revocation, rollback
     commit = 'a' * 40
+    newest = max(lockchain.version_key(lockchain.primary_seed(item[0])['tag']) for item in loaded.chain)
+    next_tag = f'v{newest[0]}.{newest[1] + 1}.0'
     qual_v3 = c.digest(b'phase-c-multi-arch-qualification\n')
-    reg = {'kind': 'release', 'metadata': 'present', 'evidence_sha256': c.digest(b'v0.109.0-meta\n')}
+    reg = {'kind': 'release', 'metadata': 'present', 'evidence_sha256': c.digest(f'{next_tag}-meta\n'.encode())}
     targets_v3 = {
-        platforms.LINUX_X86_64.target: make_seed(platforms.LINUX_X86_64, 'v0.109.0', commit, 'x'),
-        platforms.LINUX_AARCH64.target: make_seed(platforms.LINUX_AARCH64, 'v0.109.0', commit, 'a'),
-        platforms.DARWIN_ARM64.target: make_seed(platforms.DARWIN_ARM64, 'v0.109.0', commit, 'm'),
+        platforms.LINUX_X86_64.target: make_seed(platforms.LINUX_X86_64, next_tag, commit, 'x'),
+        platforms.LINUX_AARCH64.target: make_seed(platforms.LINUX_AARCH64, next_tag, commit, 'a'),
+        platforms.DARWIN_ARM64.target: make_seed(platforms.DARWIN_ARM64, next_tag, commit, 'm'),
     }
     parent_lock, parent_raw = loaded.chain[-1]
     child_v3 = {
@@ -221,8 +223,8 @@ def main():
         'sequence': parent_lock['sequence'] + 1,
         'chain': parent_lock['chain'],
         'targets': targets_v3,
-        'std': c.identity(commit, c.digest(b'std-v0.109.0\n')),
-        'runtime': c.identity(commit, c.digest(b'runtime-v0.109.0\n')),
+        'std': c.identity(commit, c.digest(f'std-{next_tag}\n'.encode())),
+        'runtime': c.identity(commit, c.digest(f'runtime-{next_tag}\n'.encode())),
         'lineage': {
             'parent_lock_sha256': c.digest(parent_raw),
             'parent_receipt_sha256': parent_lock['lineage']['qualification_sha256'],
@@ -258,7 +260,7 @@ def main():
 
     # Commit mismatch between Tier 1 and Tier 2 target fails closed
     bad_targets = dict(targets_v3)
-    bad_targets[platforms.DARWIN_ARM64.target] = make_seed(platforms.DARWIN_ARM64, 'v0.109.0', 'b' * 40, 'm')
+    bad_targets[platforms.DARWIN_ARM64.target] = make_seed(platforms.DARWIN_ARM64, next_tag, 'b' * 40, 'm')
     bad_commit_v3 = dict(child_v3, targets=bad_targets)
     expect_rejected('seed-pairing:', lambda: lockchain.validate_qualified(bad_commit_v3), 'target commit mismatch')
     checked += 1
