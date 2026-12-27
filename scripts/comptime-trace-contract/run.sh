@@ -136,8 +136,10 @@ else
   fi
 fi
 
+# `std/list.map` now runs its flat-Array loop directly inside `map` rather than
+# recursing through `map_go`, so the fuel failure inside `FUEL` reports
+# `std/list.map` -> `trace.fuel_outer` directly.
 require 'raise it with --comptime-fuel, or simplify the computation' "$work/trace.out"
-require 'at direct `std/list.map_go`' "$work/trace.out"
 require 'at direct `std/list.map`' "$work/trace.out"
 require 'at direct `trace.fuel_outer`' "$work/trace.out"
 require 'at default `trace::Defaulted#' "$work/trace.out"
