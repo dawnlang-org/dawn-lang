@@ -45,30 +45,99 @@
 # compiler to the same version and writes CC the same way, so an external
 # run's C jobs build with the compiler CI's do.
 #
-#   ./scripts/pinned-cc.sh        # in a workflow step; appends CC to $GITHUB_ENV
+#   ./scripts/pinned-cc.sh                  # default: clang-18 (18.1.3)
+#   ./scripts/pinned-cc.sh --family gcc     # secondary cross-check: gcc 13
 set -euo pipefail
 
-want_bin=clang-18
-want_version=18.1.3
+family=clang
+while [ $# -gt 0 ]; do
+  case $1 in
+    --family)
+      family=${2:?--family requires clang or gcc}
+      shift 2
+      ;;
+    --family=*)
+      family=${1#--family=}
+      shift
+      ;;
+    *)
+      echo "usage: $0 [--family clang|gcc]" >&2
+      exit 2
+      ;;
+  esac
+done
 
-if [ -n "${DAWN_PINNED_CC:-}" ]; then
-  path=$DAWN_PINNED_CC
-  if [ ! -x "$path" ]; then
-    echo "FAIL: DAWN_PINNED_CC=$path is not an executable" >&2
-    exit 1
-  fi
-elif [ "${GITHUB_ACTIONS:-}" != true ]; then
-  echo "pinned-cc: not a GitHub runner, CC left as ${CC:-unset (cc)}"
-  exit 0
-elif ! path=$(command -v "$want_bin"); then
-  echo "FAIL: $want_bin is not on this runner; the image no longer carries it" >&2
-  exit 1
-fi
-got=$("$path" -dumpversion)
-if [ "$got" != "$want_version" ]; then
-  echo "FAIL: $path is $got, pinned to $want_version" >&2
-  exit 1
-fi
+case "$family" in
+  clang)
+    want_bin=clang-18
+    want_version=18.1.3
+    if [ -n "${DAWN_PINNED_CC:-}" ]; then
+      path=$DAWN_PINNED_CC
+      if [ ! -x "$path" ]; then
+        echo "FAIL: DAWN_PINNED_CC=$path is not an executable" >&2
+        exit 1
+      fi
+    elif [ "${GITHUB_ACTIONS:-}" != true ]; then
+      echo "pinned-cc: not a GitHub runner, CC left as ${CC:-unset (cc)}"
+      exit 0
+    elif ! path=$(command -v "$want_bin"); then
+      echo "FAIL: $want_bin is not on this runner; the image no longer carries it" >&2
+      exit 1
+    fi
+    got=$("$path" -dumpversion)
+    if [ "$got" != "$want_version" ]; then
+      echo "FAIL: $path is $got, pinned to $want_version" >&2
+      exit 1
+    fi
+    ;;
+  gcc)
+    if [ -n "${DAWN_PINNED_GCC:-}" ]; then
+      path=$DAWN_PINNED_GCC
+      if [ ! -x "$path" ]; then
+        echo "FAIL: DAWN_PINNED_GCC=$path is not an executable" >&2
+        exit 1
+      fi
+    elif [ "${GITHUB_ACTIONS:-}" != true ]; then
+      echo "pinned-cc: not a GitHub runner, CC left as ${CC:-unset (cc)}"
+      exit 0
+    elif path=$(command -v gcc-13 2>/dev/null); then
+      :
+    elif path=$(command -v gcc 2>/dev/null); then
+      :
+    else
+      echo "FAIL: gcc-13/gcc is not on this runner; the image no longer carries it" >&2
+      exit 1
+    fi
+    ver_line=$("$path" --version 2>&1 | head -n 1 | tr '[:upper:]' '[:lower:]')
+    real_base=$(basename "$(readlink -f "$path" 2>/dev/null || printf '%s' "$path")" | tr '[:upper:]' '[:lower:]')
+    case "$ver_line" in
+      *clang*)
+        echo "FAIL: $path reports clang, not gcc" >&2
+        exit 1
+        ;;
+    esac
+    case "$ver_line:$real_base" in
+      *gcc*) ;;
+      *)
+        echo "FAIL: $path does not identify as gcc ($ver_line)" >&2
+        exit 1
+        ;;
+    esac
+    got=$("$path" -dumpversion)
+    case "$got" in
+      13|13.*) ;;
+      *)
+        echo "FAIL: $path is $got, pinned to gcc 13" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  *)
+    echo "FAIL: unsupported compiler family '$family' (expected clang or gcc)" >&2
+    exit 2
+    ;;
+esac
+
 if [ -z "${GITHUB_ENV:-}" ]; then
   echo "FAIL: a pinned compiler was found but GITHUB_ENV is not set" >&2
   exit 1
