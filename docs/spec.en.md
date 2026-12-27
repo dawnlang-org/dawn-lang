@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ 79bae7ea5d9710b5 -->
+<!-- doc-check: translation-of docs/spec.md @ 2dfb6bfa24b3497e -->
 
 # Dawn Language Specification
 
@@ -4751,6 +4751,9 @@ two together; one module too many or too few fails it):
   value types `U8x16`, `I32x4`, `U32x4`, `F32x4`, `F64x2`, `U8x32`, `U32x8`, `F32x8`, `F64x4`,
   plus block bounds-checked memory loads/stores, masks, swizzle, FMA, and fixed binary-tree
   reductions); its design is in [`simd-tier2-design.md`](simd-tier2-design.md)
+- `std/view`: zero-copy immutable byte slice views (`BytesView`, strictly bounded `[lo, hi)`
+  scanning, content-based `Eq`/`Ord`/`Hash`/`Show`, and explicit `copy` vs `to_bytes`); its
+  design is in [`bytes-view-design.md`](bytes-view-design.md)
 
 `std/hamt` and `std/pvec` are **internal modules** — the representations
 of `Map`/`Set`/`List` (§11). They are bundled along with std and reference each other
