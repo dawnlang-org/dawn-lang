@@ -57,14 +57,15 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-# JVM C emitter fallback when no native driver is supplied.
-if [ -z "$DAWNC" ]; then export DAWN_SEED_CHAIN=jar; fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$ROOT/scripts/native_driver_contract.sh"
 if [ -n "$DAWNC" ]; then
   DAWNC="$(dawn_resolve_native_driver "$ROOT" "$DAWNC")"
+else
+  DAWNC="$(dawn_ensure_native_driver "$ROOT")"
 fi
+unset DAWN_SEED_CHAIN DAWN_SEED
 cd "$ROOT"
 
 # Packages the native backend cannot build, with the reason. Each reason is

@@ -38,8 +38,6 @@ import importlib.util
 import json
 import os
 
-# JVM C emitter and independent native oracle; keep this consumer independent of the default chain.
-os.environ["DAWN_SEED_CHAIN"] = "jar"
 import re
 import shutil
 import subprocess
@@ -54,7 +52,7 @@ _SCRIPTS_DIR = str(HERE.parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from native_driver_contract import verify_native_dawnc
+from native_driver_contract import ensure_default_native_dawnc, verify_native_dawnc
 
 # Author helpers whose hand-written marks put the calls in their bodies among
 # the kernel's rows (see the module doc). Only `--baseline` folds them.
@@ -619,6 +617,16 @@ def main():
         except ValueError as err:
             print(f"call-records-contract: {err}", file=sys.stderr)
             return 2
+        os.environ.pop("DAWN_SEED_CHAIN", None)
+        os.environ.pop("DAWN_SEED", None)
+    elif not explicit_mode:
+        try:
+            dawnc, _ = ensure_default_native_dawnc(ROOT)
+        except ValueError as err:
+            print(f"call-records-contract: {err}", file=sys.stderr)
+            return 2
+        os.environ.pop("DAWN_SEED_CHAIN", None)
+        os.environ.pop("DAWN_SEED", None)
     work = Path(args.keep) if args.keep else Path(tempfile.mkdtemp(prefix="call-records."))
     work.mkdir(parents=True, exist_ok=True)
     if args.native_build:

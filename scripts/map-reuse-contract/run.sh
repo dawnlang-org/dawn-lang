@@ -40,8 +40,6 @@
 # that mutant, proving the failure is not manufactured by breaking hamt itself.
 set -euo pipefail
 
-# JVM C emitter and independent native oracle; keep this consumer independent of the default chain.
-export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=scripts/native_driver_contract.sh
@@ -71,8 +69,10 @@ done
 
 if [ -n "$dawnc" ]; then
   dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
-  unset DAWN_SEED_CHAIN DAWN_SEED
+else
+  dawnc="$(dawn_ensure_native_driver "$root")"
 fi
+unset DAWN_SEED_CHAIN DAWN_SEED
 
 # Each rate keeps its own measured band. child_steal_taken's direct-leg
 # baselines are clean 682,352/682,352 stolen, get-hamt-child-again 0/0, and

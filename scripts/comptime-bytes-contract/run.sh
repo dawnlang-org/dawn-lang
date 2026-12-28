@@ -4,11 +4,11 @@
 # The native-host leg reuses the compiler native-selfhost-tests already built.
 set -euo pipefail
 
-# JVM C emitter and independent native oracle; keep this consumer independent of the default chain.
-export DAWN_SEED_CHAIN=jar
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
 here="$root/scripts/comptime-bytes-contract"
-mode=${1:-all}
+mode=${1:---native-host}
 case "$mode" in all|--native-host) ;; *) exit 2 ;; esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/comptime-bytes.XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -103,7 +103,12 @@ task_replay() {
 
 java_bin="java"
 if [ "$mode" = --native-host ]; then
-  compiler=${DAWNC_BIN:?DAWNC_BIN must name the current-source native compiler}
+  if [ -n "${DAWNC_BIN:-}" ]; then
+    compiler="$(dawn_resolve_native_driver "$root" "$DAWNC_BIN")"
+  else
+    compiler="$(dawn_ensure_native_driver "$root")"
+  fi
+  unset DAWN_SEED_CHAIN DAWN_SEED
   run_compiler() {
     "$compiler" "$@"
   }

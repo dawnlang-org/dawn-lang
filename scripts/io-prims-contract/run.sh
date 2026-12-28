@@ -51,8 +51,6 @@
 # ASan leg; no native driver.
 set -euo pipefail
 
-# JVM C emitter and independent native oracle; keep this consumer independent of the default chain.
-export DAWN_SEED_CHAIN=jar
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # shellcheck source=scripts/native_driver_contract.sh
 source "$ROOT/scripts/native_driver_contract.sh"
@@ -79,8 +77,10 @@ done
 
 if [ -n "$dawnc" ]; then
   dawnc="$(dawn_resolve_native_driver "$ROOT" "$dawnc")"
-  unset DAWN_SEED_CHAIN DAWN_SEED
+else
+  dawnc="$(dawn_ensure_native_driver "$ROOT")"
 fi
+unset DAWN_SEED_CHAIN DAWN_SEED
 
 cd "$ROOT"
 HERE=scripts/io-prims-contract

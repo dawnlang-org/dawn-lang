@@ -44,8 +44,6 @@
 #   order.
 set -euo pipefail
 
-# JAR build or JVM artifact oracle; keep this consumer independent of the default chain.
-export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=scripts/native_driver_contract.sh
@@ -86,6 +84,9 @@ while [ $# -gt 0 ]; do
 done
 
 custom_dawn=0
+if [ -z "$dawnc" ] && [ -z "${DAWN_BIN:-}" ]; then
+  dawnc="$(dawn_ensure_native_driver "$root")"
+fi
 if [ -n "$dawnc" ]; then
   dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
   unset DAWN_SEED_CHAIN DAWN_SEED

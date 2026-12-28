@@ -44,8 +44,6 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-# JVM C emitter fallback when no native driver is supplied.
-if [ -z "$DAWNC" ]; then export DAWN_SEED_CHAIN=jar; fi
 
 if [ -n "${DAWN_IMM_CONTRACT_JOBS:-}" ]; then
   case "$DAWN_IMM_CONTRACT_JOBS" in
@@ -60,7 +58,10 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 . "$root/scripts/native_driver_contract.sh"
 if [ -n "$DAWNC" ]; then
   DAWNC="$(dawn_resolve_native_driver "$root" "$DAWNC")"
+else
+  DAWNC="$(dawn_ensure_native_driver "$root")"
 fi
+unset DAWN_SEED_CHAIN DAWN_SEED
 here="$root/scripts/imm-contract"
 cc_bin="${CC:-cc}"
 work="$(mktemp -d)"

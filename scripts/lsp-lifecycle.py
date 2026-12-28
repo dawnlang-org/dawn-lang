@@ -11,12 +11,10 @@ Usage: scripts/lsp-lifecycle.py [--dawnc PATH | server command...]  (default ./b
 import json
 import os
 
-# JVM LSP regression and Java resolution oracle; keep this consumer independent of the default chain.
-os.environ["DAWN_SEED_CHAIN"] = "jar"
 import subprocess
 import sys
 
-from native_driver_contract import verify_native_dawnc
+from native_driver_contract import ensure_default_native_dawnc, verify_native_dawnc
 
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -318,14 +316,18 @@ def parse_cli(argv):
         raise ValueError("cannot combine --dawnc with an explicit server command")
     if dawnc is None and not rest:
         dawnc = os.environ.get("DAWNC_BIN", "") or None
-    if dawnc is not None:
-        resolved, _banner = verify_native_dawnc(dawnc)
+    if dawnc is not None or not rest:
+        resolved, _banner = (
+            verify_native_dawnc(dawnc) if dawnc is not None
+            else ensure_default_native_dawnc(ROOT)
+        )
         os.environ.pop("DAWN_SEED_CHAIN", None)
+        os.environ.pop("DAWN_SEED", None)
         std_dir = os.path.join(ROOT, "std")
         if not os.environ.get("DAWN_STD") and os.path.isdir(std_dir):
             os.environ["DAWN_STD"] = std_dir
         return selected, [resolved, "lsp"]
-    return selected, rest or ["./bin/dawn", "lsp"]
+    return selected, rest
 
 
 def main():

@@ -39,13 +39,11 @@ Usage:  scripts/lsp-decl-pairing.py [--dawnc PATH | dawn-launcher]  (default ./b
 import json
 import os
 
-# JVM LSP regression and Java resolution oracle; keep this consumer independent of the default chain.
-os.environ["DAWN_SEED_CHAIN"] = "jar"
 import subprocess
 import sys
 
 from lsp_hover import hover_code
-from native_driver_contract import verify_native_dawnc
+from native_driver_contract import ensure_default_native_dawnc, verify_native_dawnc
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -289,14 +287,18 @@ def resolve_server(argv):
         raise ValueError("expected at most one dawn launcher path")
     if dawnc is None and not rest:
         dawnc = os.environ.get("DAWNC_BIN", "") or None
-    if dawnc is not None:
-        resolved, _banner = verify_native_dawnc(dawnc)
+    if dawnc is not None or not rest:
+        resolved, _banner = (
+            verify_native_dawnc(dawnc) if dawnc is not None
+            else ensure_default_native_dawnc(ROOT)
+        )
         os.environ.pop("DAWN_SEED_CHAIN", None)
+        os.environ.pop("DAWN_SEED", None)
         std_dir = os.path.join(ROOT, "std")
         if not os.environ.get("DAWN_STD") and os.path.isdir(std_dir):
             os.environ["DAWN_STD"] = std_dir
         return [resolved, "lsp"]
-    launcher = os.path.abspath(rest[0]) if rest else os.path.join(ROOT, "bin", "dawn")
+    launcher = os.path.abspath(rest[0])
     return [launcher, "lsp"]
 
 

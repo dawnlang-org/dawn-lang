@@ -26,8 +26,6 @@ Usage:  scripts/lsp-use-completion.py [--dawnc PATH | server command...]   (defa
 import json
 import os
 
-# JVM LSP regression and Java resolution oracle; keep this consumer independent of the default chain.
-os.environ["DAWN_SEED_CHAIN"] = "jar"
 import re
 import shutil
 import subprocess
@@ -37,7 +35,7 @@ import tempfile
 _SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
-from native_driver_contract import verify_native_dawnc
+from native_driver_contract import ensure_default_native_dawnc, verify_native_dawnc
 
 # The buffer: inside the selfhost tree (so the module root is selfhost/src),
 # not on disk (so nothing in the repo has to be created or cleaned up).
@@ -239,15 +237,18 @@ def resolve_server(argv, root):
         raise ValueError("cannot combine --dawnc with a positional server command")
     if dawnc is None and not rest:
         dawnc = os.environ.get("DAWNC_BIN", "") or None
-    if dawnc is not None:
-        resolved, _banner = verify_native_dawnc(dawnc)
+    if dawnc is not None or not rest:
+        resolved, _banner = (
+            verify_native_dawnc(dawnc) if dawnc is not None
+            else ensure_default_native_dawnc(root)
+        )
         os.environ.pop("DAWN_SEED_CHAIN", None)
         os.environ.pop("DAWN_SEED", None)
         std_dir = os.path.join(root, "std")
         if not os.environ.get("DAWN_STD") and os.path.isdir(std_dir):
             os.environ["DAWN_STD"] = std_dir
         return [resolved, "lsp"], True
-    return rest or ["./bin/dawn", "lsp"], False
+    return rest, False
 
 
 def main():

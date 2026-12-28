@@ -27,10 +27,10 @@
 #   DAWNC_BIN=/path/to/dawnc ./scripts/native-selfhost-tests.sh   # reuse one
 set -euo pipefail
 
-# JVM C emitter and independent native oracle; keep this consumer independent of the default chain.
-export DAWN_SEED_CHAIN=jar
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
+# shellcheck source=scripts/native_driver_contract.sh
+source "$ROOT/scripts/native_driver_contract.sh"
 
 OUT=${TMPDIR:-/tmp}/native-selfhost-tests.$$
 mkdir -p "$OUT"
@@ -58,16 +58,12 @@ resolve_jobs() {
 jobs=$(resolve_jobs)
 
 DAWNC=${DAWNC_BIN:-}
-if [ -z "$DAWNC" ]; then
-  # keep the toolchain's rebuild chatter out of the build below
-  ./bin/dawn --version > /dev/null
-  echo "building the native driver from selfhost/src/nmain.dawn..."
-  # the units compile in parallel (scripts/cc-units.sh, docs/c-tu-split-design.md)
-  ./bin/dawn __emitc selfhost/src/nmain.dawn --split "$OUT/nmain"
-  CC_JOBS="${CC_JOBS:-$jobs}" scripts/cc-units.sh -o "$OUT/dawnc" "$OUT/nmain"
-  DAWNC="$OUT/dawnc"
+if [ -n "$DAWNC" ]; then
+  DAWNC="$(dawn_resolve_native_driver "$ROOT" "$DAWNC")"
+else
+  DAWNC="$(dawn_ensure_native_driver "$ROOT")"
 fi
-case "$DAWNC" in /*) ;; *) DAWNC="$ROOT/$DAWNC" ;; esac
+unset DAWN_SEED_CHAIN DAWN_SEED
 
 real_cc="${CC:-cc}"
 test_cc="$real_cc"
