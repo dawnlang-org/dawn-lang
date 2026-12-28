@@ -14,8 +14,6 @@ drifted one before it copies or builds anything.
 import argparse
 import os
 
-# JVM CLI regression oracle; keep this consumer independent of the default chain.
-os.environ["DAWN_SEED_CHAIN"] = "jar"
 from pathlib import Path
 import re
 import runpy
@@ -30,7 +28,7 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parents[1])
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from native_driver_contract import verify_native_dawnc
+from native_driver_contract import ensure_default_native_dawnc, verify_native_dawnc
 
 DAWN = os.environ.get('DAWN_BIN', str(ROOT / 'bin/dawn'))
 SUBJECT = 'selfhost/src/ir/lower.dawn'
@@ -61,6 +59,14 @@ def main():
         except ValueError as err:
             print(f'dict-owner-contract/shapes: {err}', file=sys.stderr)
             raise SystemExit(2)
+    else:
+        try:
+            dawnc, _ = ensure_default_native_dawnc(ROOT)
+        except ValueError as err:
+            print(f'dict-owner-contract/shapes: {err}', file=sys.stderr)
+            raise SystemExit(2)
+    os.environ.pop('DAWN_SEED_CHAIN', None)
+    os.environ.pop('DAWN_SEED', None)
 
     started = time.monotonic()
     original = (ROOT / SUBJECT).read_text()

@@ -8,8 +8,6 @@ mutation must expose dependency test bytecode and reject a test-only type error.
 import argparse
 import os
 
-# JVM C emitter and independent native oracle; keep this consumer independent of the default chain.
-os.environ["DAWN_SEED_CHAIN"] = "jar"
 from pathlib import Path
 import shutil
 import subprocess
@@ -218,6 +216,18 @@ def main():
     elif args.dawnc is not None and args.native_host:
         print('error: --dawnc cannot be combined with --native-host', file=sys.stderr)
         raise SystemExit(2)
+    elif not args.native_host:
+        probe_res = subprocess.run(
+            [sys.executable, '-B', str(NATIVE_DRIVER_CONTRACT), '--default', str(ROOT)],
+            capture_output=True, text=True,
+        )
+        if probe_res.returncode != 0:
+            detail = (probe_res.stderr or probe_res.stdout).strip()
+            print(detail or 'error: failed to resolve default native dawnc', file=sys.stderr)
+            raise SystemExit(2)
+        dawnc = probe_res.stdout.strip()
+        os.environ.pop('DAWN_SEED_CHAIN', None)
+        os.environ.pop('DAWN_SEED', None)
     with tempfile.TemporaryDirectory(prefix='dependency-tests-', dir=os.environ.get('TMPDIR')) as d:
         work = Path(d)
         if args.native_host:

@@ -16,8 +16,6 @@ import array
 import fcntl
 import os
 
-# JVM LSP regression and Java resolution oracle; keep this consumer independent of the default chain.
-os.environ["DAWN_SEED_CHAIN"] = "jar"
 from pathlib import Path
 import select
 import signal
@@ -31,7 +29,7 @@ import time
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
-from native_driver_contract import verify_native_dawnc
+from native_driver_contract import ensure_default_native_dawnc, verify_native_dawnc
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -854,15 +852,18 @@ def parse_args(argv):
         raise ValueError("cannot combine --self-test with a positional server command")
     if dawnc is None and not rest:
         dawnc = os.environ.get("DAWNC_BIN", "") or None
-    if dawnc is not None:
-        resolved, _banner = verify_native_dawnc(dawnc)
+    if dawnc is not None or not rest:
+        resolved, _banner = (
+            verify_native_dawnc(dawnc) if dawnc is not None
+            else ensure_default_native_dawnc(ROOT)
+        )
         os.environ.pop("DAWN_SEED_CHAIN", None)
         os.environ.pop("DAWN_SEED", None)
         std_dir = ROOT / "std"
         if not os.environ.get("DAWN_STD") and std_dir.is_dir():
             os.environ["DAWN_STD"] = str(std_dir)
         return self_test_only, [resolved, "lsp"], True
-    return self_test_only, rest or ["./bin/dawn", "lsp"], False
+    return self_test_only, rest, False
 
 
 def main():

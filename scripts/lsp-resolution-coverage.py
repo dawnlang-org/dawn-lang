@@ -33,8 +33,6 @@ import concurrent.futures
 import json
 import os
 
-# JAR build or JVM artifact oracle; keep this consumer independent of the default chain.
-os.environ["DAWN_SEED_CHAIN"] = "jar"
 import shutil
 import signal
 import subprocess
@@ -46,7 +44,7 @@ _SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 from lsp_hover import hover_code
-from native_driver_contract import verify_native_dawnc
+from native_driver_contract import ensure_default_native_dawnc, verify_native_dawnc
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -627,13 +625,15 @@ def parse_args(argv):
         raise ValueError("cannot combine --dawnc with --server")
     if dawnc is None and server is None:
         dawnc = os.environ.get("DAWNC_BIN", "") or None
-    if dawnc is not None:
-        resolved, _banner = verify_native_dawnc(dawnc)
+    if dawnc is not None or server is None:
+        resolved, _banner = (
+            verify_native_dawnc(dawnc) if dawnc is not None
+            else ensure_default_native_dawnc(ROOT)
+        )
         os.environ.pop("DAWN_SEED_CHAIN", None)
         os.environ.pop("DAWN_SEED", None)
         return mutants, resolved, [resolved, "lsp"]
-    dawn = os.path.join(ROOT, "bin", "dawn")
-    return mutants, None, server or [dawn, "lsp"]
+    return mutants, None, server
 
 
 def main():

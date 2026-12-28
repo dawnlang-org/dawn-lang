@@ -59,14 +59,12 @@ there is no portable substitute. CI runs ubuntu-latest.
 import json
 import os
 
-# JVM LSP regression and Java resolution oracle; keep this consumer independent of the default chain.
-os.environ["DAWN_SEED_CHAIN"] = "jar"
 import subprocess
 import sys
 import tempfile
 import time
 
-from native_driver_contract import verify_native_dawnc
+from native_driver_contract import ensure_default_native_dawnc, verify_native_dawnc
 
 # ---- limits, and where the numbers come from -------------------------------
 #
@@ -708,14 +706,18 @@ def resolve_server(argv, root):
         raise ValueError("cannot combine --dawnc with an explicit server command")
     if dawnc is None and not rest:
         dawnc = os.environ.get("DAWNC_BIN", "") or None
-    if dawnc is not None:
-        resolved, _banner = verify_native_dawnc(dawnc)
+    if dawnc is not None or not rest:
+        resolved, _banner = (
+            verify_native_dawnc(dawnc) if dawnc is not None
+            else ensure_default_native_dawnc(root)
+        )
         os.environ.pop("DAWN_SEED_CHAIN", None)
+        os.environ.pop("DAWN_SEED", None)
         std_dir = os.path.join(root, "std")
         if not os.environ.get("DAWN_STD") and os.path.isdir(std_dir):
             os.environ["DAWN_STD"] = std_dir
         return [resolved, "lsp"]
-    return rest or ["./bin/dawn", "lsp"]
+    return rest
 
 
 def main():

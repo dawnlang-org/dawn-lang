@@ -33,8 +33,6 @@
 # a gate that has never seen a red is not evidence.
 set -euo pipefail
 
-# JVM C emitter and independent native oracle; keep this consumer independent of the default chain.
-export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=scripts/native_driver_contract.sh
@@ -65,8 +63,10 @@ done
 
 if [ -n "$dawnc" ]; then
   dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
-  unset DAWN_SEED_CHAIN DAWN_SEED
+else
+  dawnc="$(dawn_ensure_native_driver "$root")"
 fi
+unset DAWN_SEED_CHAIN DAWN_SEED
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT

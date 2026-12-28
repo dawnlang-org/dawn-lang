@@ -22,8 +22,6 @@
 # returns, which is data rather than checker state, and needs no subcommand.
 set -euo pipefail
 
-# JVM CLI regression oracle; keep this consumer independent of the default chain.
-export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 here="$root/scripts/builtin-decl-contract"
@@ -50,6 +48,9 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+if [ -z "$dawnc" ]; then
+  dawnc="$(dawn_ensure_native_driver "$root")"
+fi
 if [ -n "$dawnc" ]; then
   dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
   unset DAWN_SEED_CHAIN DAWN_SEED

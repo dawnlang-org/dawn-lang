@@ -61,8 +61,6 @@
 # they change files this script is not allowed to touch.
 set -euo pipefail
 
-# JVM CLI regression oracle; keep this consumer independent of the default chain.
-export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=scripts/native_driver_contract.sh
@@ -92,8 +90,10 @@ done
 
 if [ -n "$dawnc" ]; then
   dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
-  unset DAWN_SEED_CHAIN DAWN_SEED
+else
+  dawnc="$(dawn_ensure_native_driver "$root")"
 fi
+unset DAWN_SEED_CHAIN DAWN_SEED
 
 # The self-test points these at a synthetic tree; nothing else should.
 corpus="${EV_CORPUS_DIR:-$root/scripts/spike-native}"
