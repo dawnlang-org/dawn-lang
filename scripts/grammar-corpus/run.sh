@@ -29,8 +29,6 @@
 # fail is indistinguishable from one that cannot.
 set -euo pipefail
 
-# JVM CLI regression oracle; keep this consumer independent of the default chain.
-export DAWN_SEED_CHAIN=jar
 repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
 # shellcheck source=scripts/native_driver_contract.sh
 source "$repo_root/scripts/native_driver_contract.sh"
@@ -54,22 +52,13 @@ done
 
 if [ -n "$dawnc" ]; then
   dawnc="$(dawn_resolve_native_driver "$repo_root" "$dawnc")"
-  unset DAWN_SEED_CHAIN DAWN_SEED
-  run_compiler() {
-    "$dawnc" "$@"
-  }
 else
-  if [ -z "${DAWN_GRAMMAR_CORPUS_JAVA:-}" ]; then
-    ./bin/dawn --version > /dev/null
-    DAWN_GRAMMAR_CORPUS_JAVA="$(DAWN_LAUNCHER_PRINT_JAVA=1 ./bin/dawn)"
-    export DAWN_GRAMMAR_CORPUS_JAVA
-  fi
-  grammar_jvm_opts=(-XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g)
-  run_compiler() {
-    DAWN_SELFHOST_CP="" "$DAWN_GRAMMAR_CORPUS_JAVA" "${grammar_jvm_opts[@]}" \
-      -jar "$repo_root/build/dawn-selfhost.jar" "$@"
-  }
+  dawnc="$(dawn_ensure_native_driver "$repo_root")"
 fi
+unset DAWN_SEED_CHAIN DAWN_SEED
+run_compiler() {
+  "$dawnc" "$@"
+}
 
 shopt -s nullglob
 acc=("$here"/accept/*.dawn)

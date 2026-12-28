@@ -255,9 +255,6 @@ import fnmatch
 import hashlib
 import importlib.util
 import os
-
-# JVM C emitter and independent native oracle; keep this consumer independent of the default chain.
-os.environ["DAWN_SEED_CHAIN"] = "jar"
 import pathlib
 import queue
 import re
@@ -539,7 +536,7 @@ class _DawnWorkerPool:
             self._dir = None
 
 
-def configure_native_driver(candidate: str) -> None:
+def configure_native_driver(candidate: str | None = None) -> None:
     """Validate and bind a real native ELF `dawnc` driver for Java-free runs."""
     global _DAWNC_BIN, _DAWN_CMD_PREFIX
     os.environ.pop("DAWN_SEED_CHAIN", None)
@@ -550,7 +547,10 @@ def configure_native_driver(candidate: str) -> None:
         raise ValueError("cannot load scripts/native_driver_contract.py")
     contract = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(contract)
-    resolved, _banner = contract.verify_native_dawnc(candidate)
+    if candidate:
+        resolved, _banner = contract.verify_native_dawnc(candidate)
+    else:
+        resolved, _banner = contract.ensure_default_native_dawnc(ROOT)
     _DAWNC_BIN = resolved
     _DAWN_CMD_PREFIX = [resolved]
 
@@ -5687,12 +5687,11 @@ def main() -> None:
         else:
             print("usage: doc-check.py [--fix-translation-digests | --dawnc <path>]", file=sys.stderr)
             sys.exit(2)
-    if dawnc_arg:
-        try:
-            configure_native_driver(dawnc_arg)
-        except ValueError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            sys.exit(2)
+    try:
+        configure_native_driver(dawnc_arg or None)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(2)
     problems: list[str] = []
 
     # Before anything that spawns `bin/dawn` -- the examples, the tutorial
