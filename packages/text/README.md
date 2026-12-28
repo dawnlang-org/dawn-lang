@@ -16,7 +16,7 @@ zero C FFI, and identical behavior across Native, JVM, and WASI backends.
   - True `O(n + sum(|p_i|) + z)` `AhoCorasick` automaton (`ac_compile`, `ac_find_all`, `ac_contains_any`, `ac_replace_leftmost_longest`) built with BFS fail links and dictionary suffix links, failing closed on empty pattern sets or empty patterns.
 - **Identifier case conversion, slugify, and text layout**:
   - `split_words(s)` handling `camelCase`, `PascalCase`, acronym boundaries (`HTTPSServer -> ["HTTPS", "Server"]`, `xml2Json -> ["xml2", "Json"]`), `snake_case`, `kebab-case`, `SCREAMING_SNAKE`, slashes, and spaces.
-  - `to_snake_case`, `to_screaming_snake_case`, `to_camel_case`, `to_pascal_case`, `to_kebab_case`, `to_title_case`, and `slugify`.
+  - `to_snake_case`, `to_screaming_snake_case`, `to_camel_case`, `to_pascal_case`, `to_kebab_case`, `to_title_case`, `slugify` (Unicode-preserving), `slugify_ascii`, and `slugify_with`.
   - `word_wrap(text, max_width)` (fail-closed on `max_width <= 0`, preserving paragraph boundaries), `dedent(text)`, and `indent(text, prefix)`.
 
 ## Quick Example
