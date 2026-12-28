@@ -278,4 +278,35 @@ sort "$observed" > "$work/observed.sorted"
 diff -u "$work/recorded.txt" "$work/observed.sorted" ||
   fail "the recorded red sets are not the ones observed"
 
+# Domain runtime wire rollback & DomainHandle join ownership safety checks
+# under ASan+UBSan+LSan and (when supported by cc_bin) TSan.
+"$cc_bin" "${cflags[@]}" -g -O1 -fno-omit-frame-pointer \
+  -fsanitize=address,undefined -DDAWN_DOMAIN_TEST_HOOKS \
+  "${warn[@]}" -Wno-unused-function -I "$root/runtime/c" \
+  -o "$work/domain_safety_asan" \
+  "$here/domain_safety.c" "$root/runtime/c/dawn_rt.c" \
+  "$root/runtime/c/dawn_rt_domain.c" -lm ||
+  fail "domain_safety (ASan+UBSan) did not compile"
+timeout "$run_timeout" env ASAN_OPTIONS=detect_leaks=1 \
+  UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+  "$work/domain_safety_asan" ||
+  fail "domain_safety (ASan+UBSan+LSan) failed"
+echo "OK   domain_safety (ASan+UBSan+LSan)"
+
+if "$cc_bin" "${cflags[@]}" -g -O1 -fno-omit-frame-pointer \
+  -fsanitize=thread -DDAWN_DOMAIN_TEST_HOOKS \
+  "${warn[@]}" -Wno-unused-function -I "$root/runtime/c" \
+  -o "$work/domain_safety_tsan" \
+  "$here/domain_safety.c" "$root/runtime/c/dawn_rt.c" \
+  "$root/runtime/c/dawn_rt_domain.c" -lm 2>/dev/null; then
+  tsan_cmd=("$work/domain_safety_tsan")
+  if command -v setarch >/dev/null 2>&1; then
+    tsan_cmd=(setarch "$(uname -m)" -R "${tsan_cmd[@]}")
+  fi
+  timeout "$run_timeout" env TSAN_OPTIONS=halt_on_error=1 \
+    "${tsan_cmd[@]}" ||
+    fail "domain_safety (TSan) failed"
+  echo "OK   domain_safety (TSan)"
+fi
+
 echo "ctl-live contract ok"
