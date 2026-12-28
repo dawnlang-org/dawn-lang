@@ -182,15 +182,46 @@ def fn_at(fns, line):
     return None
 
 
+# Closed set of specialized inline C fast-path tokens emitted by c/emitc.dawn
+# for borrowed stdlib collection operations (both plain and --map emit these
+# byte-identically so `same` holds without disabling fast paths).
+FAST_PATH_DIRECT_TOKENS = {
+    "std/pvec.count": ("dawn_pvec_count_fast(",),
+    "std/pvec.index": ("dawn_pvec_index_fast(",),
+    "std/pvec.get": ("dawn_pvec_get_fast(", "dawn_pvec_get_slot_fast("),
+    "std/list.is_empty": ("dawn_pvec_count_fast(",),
+    "std/map.is_empty": ("->fields[",),
+    "std/set.is_empty": ("->fields[",),
+    "std/hamt.count": ("->fields[",),
+    "std/map.get": ("dawn_hamt_get_str(", "dawn_hamt_get_int(", "dawn_hamt_unbox_str(", "dawn_hamt_unbox_int("),
+    "std/hamt.get": ("dawn_hamt_get_str(", "dawn_hamt_get_int(", "dawn_hamt_unbox_str(", "dawn_hamt_unbox_int("),
+    "std/map.has": ("dawn_hamt_has_str(", "dawn_hamt_has_int("),
+    "std/set.has": ("dawn_hamt_has_str(", "dawn_hamt_has_int("),
+    "std/hamt.has": ("dawn_hamt_has_str(", "dawn_hamt_has_int("),
+}
+
+FAST_PATH_IMPL_TOKENS = {
+    "iter_start": ("INT64_C(0))",),
+    "iter_done": ("dawn_pvec_count_fast(",),
+    "iter_next": ("+ INT64_C(1))",),
+    "iter_get": ("dawn_pvec_iter_get_fast(",),
+}
+
+
 def named(c, text, lines, observed=False):
     """None when the C a row points at is its call, else why not."""
     what = c["what"]
     kind, _, rest = what.partition(" ")
+    alts = ()
     if kind == "direct":
         owner, _, name = rest.rpartition(".")
         want = mangle(owner, name) + ("_observed(" if observed else "(")
+        if not observed:
+            alts = FAST_PATH_DIRECT_TOKENS.get(rest, ())
     elif kind in ("impl", "default"):
         want = "_3" + esc(rest) + ("_observed(" if observed else "(")
+        if kind == "impl" and not observed:
+            alts = FAST_PATH_IMPL_TOKENS.get(rest, ())
     elif kind == "method":
         want = "dawn_prov_select(" if observed else "->slots["
     elif kind == "dynamic":
@@ -201,7 +232,7 @@ def named(c, text, lines, observed=False):
         body = "".join(lines[c["first"] - 1:c["line"]])
     else:
         body = text
-    if want and want not in body:
+    if want and want not in body and not any(tok in body for tok in alts):
         return f"holds no `{want}`"
     if not want and not body.strip():
         return "is empty"
