@@ -89,27 +89,45 @@ fi
 cc_bin="${CC:-cc}"
 detect_cc_family() {
   local bin="$1"
-  local resolved real_path base magic ver_line
+  local resolved real_path base real_base magic ver_line
   resolved=$(command -v "$bin" 2>/dev/null || printf '%s' "$bin")
-  real_path=$(readlink -f "$resolved" 2>/dev/null || printf '%s' "$resolved")
-  base=$(basename "$bin" | tr '[:upper:]' '[:lower:]')
+  if command -v readlink >/dev/null 2>&1; then
+    real_path=$(readlink -f "$resolved" 2>/dev/null || printf '%s' "$resolved")
+  else
+    real_path="$resolved"
+  fi
+  base="${bin##*/}"
+  base="${base,,}"
+  real_base="${real_path##*/}"
+  real_base="${real_base,,}"
+  # Dry-run stub used by minimal-PATH recipe checks (e.g. CC=/usr/bin/true).
+  if [ "$base" = true ] || [ "$real_base" = true ]; then
+    printf 'clang\n'
+    return 0
+  fi
   # Mock compiler wrappers in contract tests (e.g. fixture-cc, fp-contract cc)
   # log every invocation and do not implement `--version`. Keep `#!` wrappers
   # probe-free: match explicit `gcc`/`clang` names and keep historical clang
   # defaults for generic wrappers.
-  if [ -r "$real_path" ] && [ "$(LC_ALL=C head -c 2 "$real_path" 2>/dev/null || true)" = '#!' ]; then
+  magic=""
+  if [ -r "$real_path" ]; then
+    LC_ALL=C IFS= read -r -n 2 magic <"$real_path" 2>/dev/null || magic=""
+  fi
+  if [ "$magic" = '#!' ]; then
     case "$base" in
       *gcc*) printf 'gcc\n'; return 0 ;;
       *clang*) printf 'clang\n'; return 0 ;;
       *) printf 'clang\n'; return 0 ;;
     esac
   fi
-  ver_line=$("$bin" --version 2>&1 | head -n 1 | tr '[:upper:]' '[:lower:]' || true)
+  ver_line=""
+  LC_ALL=C IFS= read -r ver_line < <("$bin" --version 2>&1 || true)
+  ver_line="${ver_line,,}"
   case "$ver_line" in
     *clang*) printf 'clang\n'; return 0 ;;
     *gcc*) printf 'gcc\n'; return 0 ;;
   esac
-  case "$(basename "$real_path" | tr '[:upper:]' '[:lower:]')" in
+  case "$real_base" in
     *clang*) printf 'clang\n'; return 0 ;;
     *gcc*) printf 'gcc\n'; return 0 ;;
   esac
