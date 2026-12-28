@@ -52,7 +52,7 @@ ANALYZE = "selfhost/src/driver/analyze.dawn"
 
 def owner_line(verdict, owner):
     module, name = owner
-    return r"^" + verdict + r"\s+" + re.escape(module) + " :: " + re.escape(name)
+    return r"^" + verdict + r"\s+" + re.escape(module) + r"(?:\$test)? :: " + re.escape(name)
 
 
 def check_cli():

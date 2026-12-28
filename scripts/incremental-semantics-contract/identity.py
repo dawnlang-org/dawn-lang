@@ -68,15 +68,15 @@ def main():
         raise RuntimeError(f"{len(group) - total} of mutate.py's identity mutants edit no file this harness tests")
 
     tasks = []
-    # Section 1: check/identity.dawn
-    id_fail_re = r"^FAIL\s+check/identity :: identity [^\n]*\n\s+assertion failed:"
+    # Section 1: check/identity.dawn (or its companion check/identity.test.dawn)
+    id_fail_re = r"^FAIL\s+check/identity(?:\$test)? :: identity [^\n]*\n\s+assertion failed:"
     for name, source in [("positive", all_originals[id_path])] + [
             (n, apply(all_originals[id_path], e, id_path)) for n, e in variants]:
         tasks.append(("declaration identity", name, id_path, id_path, source, id_fail_re,
                       "Positive identity subject failed\n", name + " did not reach its owning assertion\n"))
 
     # Section 2: ir/lower.dawn (dense numbering)
-    lower_fail_re = r"^FAIL\s+ir/lower :: lowering numbers [^\n]*\n\s+assertion failed:"
+    lower_fail_re = r"^FAIL\s+ir/lower(?:\$test)? :: lowering numbers [^\n]*\n\s+assertion failed:"
     for name, source in [("positive", all_originals[lower_path])] + [
             (n, apply(all_originals[lower_path], e, lower_path)) for n, e in lower_variants]:
         tasks.append(("dense numbering", name, lower_path, lower_path, source, lower_fail_re,
@@ -84,7 +84,7 @@ def main():
 
     # Section 3: check/cx.dawn (derived identity minting)
     cx_fail_re = (
-        r"^FAIL\s+check/cx :: (a minted id|two declarations|identifiers are numbered|the free pool) "
+        r"^FAIL\s+check/cx(?:\$test)? :: (a minted id|two declarations|identifiers are numbered|the free pool) "
         r"[^\n]*\n\s+assertion failed:"
     )
     for name, source in [("positive", all_originals[cx_path])] + [
@@ -97,7 +97,7 @@ def main():
         (name, owner, path, apply(all_originals[path], edits, path))
         for name, owner, path, edits in carry_variants]
     for name, owner, path, source in carry_subjects:
-        carry_fail_re = r"^FAIL\s+driver/analyze :: " + re.escape(owner) + r"[^\n]*\n\s+assertion failed:"
+        carry_fail_re = r"^FAIL\s+driver/analyze(?:\$test)? :: " + re.escape(owner) + r"[^\n]*\n\s+assertion failed:"
         tasks.append(("identity carry", name, path, driver_path, source, carry_fail_re,
                       name + " did not satisfy its owning contract\n",
                       name + " did not satisfy its owning contract\n"))
