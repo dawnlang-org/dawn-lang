@@ -108,22 +108,61 @@ set -euo pipefail
 # JVM class emitter; keep this consumer independent of the default chain.
 export DAWN_SEED_CHAIN=jar
 cd "$(dirname "$0")/.."
+ROOT=$(pwd)
+# shellcheck source=scripts/native_driver_contract.sh
+source "$ROOT/scripts/native_driver_contract.sh"
 
 CORPUS=none
 CHECK_PIN=0
 PACK=
+NATIVE_SEED_MODE="${DAWN_DIFF_NATIVE:-0}"
+NATIVE_SEED_BIN="${DAWN_NATIVE_SEED_BIN:-}"
+HEAD_DAWNC="${DAWNC_BIN:-}"
 while [ $# -gt 0 ]; do
   case $1 in
     --corpus) CORPUS=$2; shift 2 ;;
     --check-pin) CHECK_PIN=1; shift ;;
     --pack-corpus) PACK=${2:?--pack-corpus needs a file}; shift 2 ;;
-    *) echo "usage: $0 [--corpus site|none] [--check-pin] [--pack-corpus FILE]" >&2; exit 2 ;;
+    --native-seed)
+      NATIVE_SEED_MODE=1
+      if [ "$#" -ge 2 ] && [ -n "$2" ] && [ "${2#-}" = "$2" ]; then
+        NATIVE_SEED_BIN="$2"
+        shift 2
+      else
+        shift
+      fi
+      ;;
+    --native-seed=*)
+      NATIVE_SEED_MODE=1
+      NATIVE_SEED_BIN="${1#--native-seed=}"
+      [ -n "$NATIVE_SEED_BIN" ] || { echo "usage: $0 [--corpus site|none] [--check-pin] [--pack-corpus FILE] [--native-seed [<seed-dawnc>]] [--dawnc <head-dawnc>]" >&2; exit 2; }
+      shift
+      ;;
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: $0 [--corpus site|none] [--check-pin] [--pack-corpus FILE] [--native-seed [<seed-dawnc>]] [--dawnc <head-dawnc>]" >&2; exit 2; }
+      HEAD_DAWNC="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      HEAD_DAWNC="${1#--dawnc=}"
+      [ -n "$HEAD_DAWNC" ] || { echo "usage: $0 [--corpus site|none] [--check-pin] [--pack-corpus FILE] [--native-seed [<seed-dawnc>]] [--dawnc <head-dawnc>]" >&2; exit 2; }
+      shift
+      ;;
+    *) echo "usage: $0 [--corpus site|none] [--check-pin] [--pack-corpus FILE] [--native-seed [<seed-dawnc>]] [--dawnc <head-dawnc>]" >&2; exit 2 ;;
   esac
 done
 case $CORPUS in
   site | none) ;;
   *) echo "error: --corpus takes 'site' or 'none', not '$CORPUS'" >&2; exit 2 ;;
 esac
+if [ "$NATIVE_SEED_MODE" = "1" ]; then
+  unset DAWN_SEED_CHAIN DAWN_SEED
+  if [ -n "$HEAD_DAWNC" ]; then
+    HEAD_DAWNC="$(dawn_resolve_native_driver "$ROOT" "$HEAD_DAWNC")"
+  else
+    HEAD_DAWNC="$(dawn_ensure_native_driver "$ROOT")"
+  fi
+fi
 
 detect_jobs() {
   local raw="${DAWN_DIFF_JOBS:-}"
@@ -147,7 +186,6 @@ detect_jobs() {
 }
 
 JOBS="$(detect_jobs)"
-ROOT=$(pwd)
 TAG=$(tr -d ' \n' < scripts/seed-release.txt)
 
 # Keep the ecosystem oracle immutable: a release tag must run against the same
@@ -262,34 +300,46 @@ if [ -n "$PACK" ]; then
   exit 0
 fi
 
-# EMITCHANGE_MODE=range turns "the seed" into the change's base toolchain
-# (scripts/emitrange.sh); the rest of the script is unchanged.
-. scripts/emitrange.sh
-range_enter
-TAG=${RANGE_TAG:-$TAG}
-# on bin/dawn's JDK, not PATH's java (seedjar.sh seed_java, issue #267)
-SEED_JAVA="$(seed_java)"
-SEED_JAR="$(seed_jar)"
-case "$SEED_JAR" in
-  /*) ;;
-  *) SEED_JAR="$(cd "$(dirname "$SEED_JAR")" && pwd -P)/$(basename "$SEED_JAR")" ;;
-esac
-PREV=("$SEED_JAVA" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -jar "$SEED_JAR")
-# the seed compiles against the std it released with, not today's std/ --
-# the repo std may use prelude machinery one generation ahead of the seed's
-# checker (seedjar.sh seed_std_dir). Std-source changes therefore show up in
-# the emit diffs below like any other emit change, and are declared the same
-# way.
-PREV_STD=(--std "$(seed_std_dir)")
-case "${PREV_STD[1]}" in
-  /*) ;;
-  *) PREV_STD[1]="$(cd "${PREV_STD[1]}" && pwd -P)" ;;
-esac
-
 OUT=${TMPDIR:-/tmp}/selfhost-prev-diff.$$
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd -P)"
 trap 'rm -rf "$OUT"' EXIT
+
+if [ "$NATIVE_SEED_MODE" = "1" ]; then
+  seed_args=(resolve --repo "$ROOT" --out-tree "$OUT/seed-tree")
+  if [ -n "$NATIVE_SEED_BIN" ]; then
+    seed_args+=(--seed "$NATIVE_SEED_BIN")
+  fi
+  SEED_INFO="$(python3 -B "$ROOT/scripts/native_seed_diff.py" "${seed_args[@]}")"
+  SEED_NATIVE="$(printf '%s\n' "$SEED_INFO" | sed -n 's/^seed_bin=//p')"
+  TAG="$(printf '%s\n' "$SEED_INFO" | sed -n 's/^seed_tag=//p')"
+  SEED_STD_NATIVE="$(printf '%s\n' "$SEED_INFO" | sed -n 's/^seed_std=//p')"
+  PREV=("$SEED_NATIVE")
+else
+  # EMITCHANGE_MODE=range turns "the seed" into the change's base toolchain
+  # (scripts/emitrange.sh); the rest of the script is unchanged.
+  . scripts/emitrange.sh
+  range_enter
+  TAG=${RANGE_TAG:-$TAG}
+  # on bin/dawn's JDK, not PATH's java (seedjar.sh seed_java, issue #267)
+  SEED_JAVA="$(seed_java)"
+  SEED_JAR="$(seed_jar)"
+  case "$SEED_JAR" in
+    /*) ;;
+    *) SEED_JAR="$(cd "$(dirname "$SEED_JAR")" && pwd -P)/$(basename "$SEED_JAR")" ;;
+  esac
+  PREV=("$SEED_JAVA" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -jar "$SEED_JAR")
+  # the seed compiles against the std it released with, not today's std/ --
+  # the repo std may use prelude machinery one generation ahead of the seed's
+  # checker (seedjar.sh seed_std_dir). Std-source changes therefore show up in
+  # the emit diffs below like any other emit change, and are declared the same
+  # way.
+  PREV_STD=(--std "$(seed_std_dir)")
+  case "${PREV_STD[1]}" in
+    /*) ;;
+    *) PREV_STD[1]="$(cd "${PREV_STD[1]}" && pwd -P)" ;;
+  esac
+fi
 
 if [ "${EMITCHANGE_MODE:-}" = range ]; then
   if ! git -C "$ROOT" rev-parse -q --verify "$TAG^{commit}" > /dev/null; then
@@ -334,6 +384,9 @@ fi
 # HEAD toolchain (bin/dawn builds it on demand; warmed concurrently with the
 # independent seed build and prev-leg emits below when JOBS >= 2).
 HEAD_BIN=(./bin/dawn)
+if [ "$NATIVE_SEED_MODE" = "1" ]; then
+  HEAD_NATIVE=("$HEAD_DAWNC")
+fi
 
 . scripts/emitchange.sh
 # read and validate every declaration in the window up front: a gate that
@@ -440,6 +493,46 @@ emit_head_job() { # <idx> <target>
   fi
 }
 
+emit_prev_native_job() { # <idx> <target>
+  local idx="$1" t="$2"
+  mkdir -p "$OUT/prev/$t"
+  if (
+    if [ "$t" = selfhost ]; then
+      DAWN_STD="$SEED_STD_NATIVE" "${PREV[@]}" emitc "$OUT/native-selfhost/src/nmain.dawn" -o "$OUT/prev/$t/out.c" > /dev/null
+    elif [ "$t" = "packages/web" ] || [ "$t" = "packages/json" ]; then
+      cd "$FROZEN_ROOT"
+      DAWN_STD="$SEED_STD_NATIVE" "${PREV[@]}" __lower --dump "$OUT/prev/$t" "$t" > /dev/null
+    else
+      cd "$FROZEN_ROOT"
+      DAWN_STD="$SEED_STD_NATIVE" "${PREV[@]}" emitc "$t" -o "$OUT/prev/$t/out.c" > /dev/null
+    fi
+  ) 2>"$OUT/prev-$idx.err"; then
+    printf '0\n' > "$OUT/prev-$idx.status"
+  else
+    printf '1\n' > "$OUT/prev-$idx.status"
+  fi
+}
+
+emit_head_native_job() { # <idx> <target>
+  local idx="$1" t="$2"
+  mkdir -p "$OUT/head/$t"
+  if (
+    if [ "$t" = selfhost ]; then
+      DAWN_STD="$ROOT/std" "${HEAD_NATIVE[@]}" emitc "$OUT/native-selfhost/src/nmain.dawn" -o "$OUT/head/$t/out.c" > /dev/null
+    elif [ "$t" = "packages/web" ] || [ "$t" = "packages/json" ]; then
+      cd "$FROZEN_ROOT"
+      DAWN_STD="$ROOT/std" "${HEAD_NATIVE[@]}" __lower --dump "$OUT/head/$t" "$t" > /dev/null
+    else
+      cd "$FROZEN_ROOT"
+      DAWN_STD="$ROOT/std" "${HEAD_NATIVE[@]}" emitc "$t" -o "$OUT/head/$t/out.c" > /dev/null
+    fi
+  ) 2>"$OUT/head-$idx.err"; then
+    printf '0\n' > "$OUT/head-$idx.status"
+  else
+    printf '1\n' > "$OUT/head-$idx.status"
+  fi
+}
+
 TARGETS=(
   site
   playground
@@ -464,41 +557,76 @@ for t in "${TARGETS[@]}"; do
   fi
 done
 
-# Overlap warming ./bin/dawn (which builds build/dawn-selfhost.jar on demand)
-# with the independent seed feature discipline build and prev-leg emits.
-if [ "$JOBS" -ge 2 ]; then
-  ./bin/dawn --version > /dev/null 2>"$OUT/warm-head.err" &
-  warm_head_pid=$!
-  pool_limit=$((JOBS - 1))
-else
-  ./bin/dawn --version > /dev/null
+if [ "$NATIVE_SEED_MODE" = "1" ]; then
+  # Stage a pure-Dawn view of HEAD selfhost (omitting [java-deps]) so native
+  # emitc can compile selfhost/src/nmain.dawn on both N-1 seed and HEAD.
+  mkdir -p "$OUT/native-selfhost"
+  ln -s "$ROOT/selfhost/src" "$OUT/native-selfhost/src"
+  ln -s "$ROOT/packages" "$OUT/packages"
+  ln -s "$ROOT/compiler-plan" "$OUT/compiler-plan"
+  python3 - "$ROOT/selfhost/dawn.toml" "$OUT/native-selfhost/dawn.toml" <<'PY'
+from pathlib import Path
+import sys
+out, skipping = [], False
+for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines(True):
+    s = line.strip()
+    if s.startswith("["):
+        skipping = (s == "[java-deps]")
+    if not skipping:
+        out.append(line)
+Path(sys.argv[2]).write_text("".join(out), encoding="utf-8")
+PY
   warm_done=1
-fi
+  for idx in 5 0 1 2 4 8 9; do
+    t="${TARGETS[$idx]}"
+    pool_launch emit_prev_native_job "$idx" "$t"
+    pool_launch emit_head_native_job "$idx" "$t"
+  done
+  pool_drain
 
-# Schedule the heaviest targets first (LPT): seed feature discipline build and
-# selfhost emit, followed by multi-module packages and small single-file examples.
-if [ "${EMITCHANGE_MODE:-}" != range ]; then
-  pool_launch seed_build_job
-fi
-for idx in 5 0 1 2 3 4 6 7 8 9 10; do
-  t="${TARGETS[$idx]}"
-  pool_launch emit_prev_job "$idx" "$t"
-done
-wait_warm_head
-for idx in 5 0 1 2 3 4 6 7 8 9 10; do
-  t="${TARGETS[$idx]}"
-  pool_launch emit_head_job "$idx" "$t"
-done
-pool_drain
-
-# feature discipline: the previous release must compile today's selfhost.
-# The window leg owns it; the base of a change is not a seed.
-if [ "${EMITCHANGE_MODE:-}" != range ]; then
-  if [ "$(cat "$OUT/seed-build.status")" != 0 ]; then
-    cat "$OUT/seed-build.err" >&2
+  if [ "$(cat "$OUT/prev-5.status")" != 0 ]; then
+    echo "FAIL native seed feature discipline ($TAG emitc HEAD selfhost) failed:" >&2
+    cat "$OUT/prev-5.err" >&2
     exit 1
   fi
-  echo "OK   $TAG compiles HEAD selfhost (seed feature discipline)"
+  echo "OK   $TAG native seed emits HEAD selfhost (seed feature discipline)"
+else
+  # Overlap warming ./bin/dawn (which builds build/dawn-selfhost.jar on demand)
+  # with the independent seed feature discipline build and prev-leg emits.
+  if [ "$JOBS" -ge 2 ]; then
+    ./bin/dawn --version > /dev/null 2>"$OUT/warm-head.err" &
+    warm_head_pid=$!
+    pool_limit=$((JOBS - 1))
+  else
+    ./bin/dawn --version > /dev/null
+    warm_done=1
+  fi
+
+  # Schedule the heaviest targets first (LPT): seed feature discipline build and
+  # selfhost emit, followed by multi-module packages and small single-file examples.
+  if [ "${EMITCHANGE_MODE:-}" != range ]; then
+    pool_launch seed_build_job
+  fi
+  for idx in 5 0 1 2 3 4 6 7 8 9 10; do
+    t="${TARGETS[$idx]}"
+    pool_launch emit_prev_job "$idx" "$t"
+  done
+  wait_warm_head
+  for idx in 5 0 1 2 3 4 6 7 8 9 10; do
+    t="${TARGETS[$idx]}"
+    pool_launch emit_head_job "$idx" "$t"
+  done
+  pool_drain
+
+  # feature discipline: the previous release must compile today's selfhost.
+  # The window leg owns it; the base of a change is not a seed.
+  if [ "${EMITCHANGE_MODE:-}" != range ]; then
+    if [ "$(cat "$OUT/seed-build.status")" != 0 ]; then
+      cat "$OUT/seed-build.err" >&2
+      exit 1
+    fi
+    echo "OK   $TAG compiles HEAD selfhost (seed feature discipline)"
+  fi
 fi
 
 fail=0
@@ -508,6 +636,10 @@ gate() { # label, differs (0 identical, 1 differs)
 
 for idx in "${!TARGETS[@]}"; do
   t="${TARGETS[$idx]}"
+  if [ "$NATIVE_SEED_MODE" = "1" ] && { [ "$t" = "packages/web-jvm" ] || [ "$t" = "examples/interop/interop.dawn" ] || [ "$t" = "examples/projects/calc.dawn" ] || [ "$t" = "examples/errors/barriers.dawn" ]; }; then
+    echo "SKIP emit $t (JVM-only Bucket A target in --native-seed mode)"
+    continue
+  fi
   if [ "$(cat "$OUT/prev-$idx.status")" != 0 ]; then
     echo "FAIL prev __emit $t failed:" >&2
     cat "$OUT/prev-$idx.err" >&2
@@ -547,16 +679,20 @@ if [ "$CORPUS" = site ]; then
       printf '1\n' > "$OUT/eco-$name.status"
     fi
   }
+  eco_head=("${HEAD_BIN[@]}")
+  if [ "$NATIVE_SEED_MODE" = "1" ]; then
+    eco_head=("${HEAD_NATIVE[@]}")
+  fi
   # shellcheck disable=SC2086
   pool_launch eco_cmd_job lex-prev "$OUT/eco-lex-prev.txt" "${PREV[@]}" __lex $files
   # shellcheck disable=SC2086
-  pool_launch eco_cmd_job lex-head "$OUT/eco-lex-head.txt" "${HEAD_BIN[@]}" __lex $files
+  pool_launch eco_cmd_job lex-head "$OUT/eco-lex-head.txt" "${eco_head[@]}" __lex $files
   # shellcheck disable=SC2086
   pool_launch eco_cmd_job parse-prev "$OUT/eco-parse-prev.txt" "${PREV[@]}" __parse $files
   # shellcheck disable=SC2086
-  pool_launch eco_cmd_job parse-head "$OUT/eco-parse-head.txt" "${HEAD_BIN[@]}" __parse $files
+  pool_launch eco_cmd_job parse-head "$OUT/eco-parse-head.txt" "${eco_head[@]}" __parse $files
   pool_launch eco_cmd_job fmt-prev /dev/null "${PREV[@]}" fmt "$OUT/fmt-prev"
-  pool_launch eco_cmd_job fmt-head /dev/null "${HEAD_BIN[@]}" fmt "$OUT/fmt-head"
+  pool_launch eco_cmd_job fmt-head /dev/null "${eco_head[@]}" fmt "$OUT/fmt-head"
   pool_drain
   for step in lex-prev lex-head parse-prev parse-head fmt-prev fmt-head; do
     if [ "$(cat "$OUT/eco-$step.status")" != 0 ]; then

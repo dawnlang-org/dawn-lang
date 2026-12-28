@@ -26,12 +26,64 @@ export DAWN_SEED_CHAIN=jar
 cd "$(dirname "$0")/.."
 
 ROOT=$(pwd)
-. scripts/seedjar.sh
-# EMITCHANGE_MODE=range turns "the seed" into the change's base toolchain
-# (scripts/emitrange.sh); the rest of the script is unchanged.
-. scripts/emitrange.sh
-range_enter
-SELF=${DAWN_SELF:-./bin/dawn}
+# shellcheck source=scripts/native_driver_contract.sh
+source "$ROOT/scripts/native_driver_contract.sh"
+
+NATIVE_SEED_MODE="${DAWN_DIFF_NATIVE:-0}"
+NATIVE_SEED_BIN="${DAWN_NATIVE_SEED_BIN:-}"
+HEAD_DAWNC="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --native-seed)
+      NATIVE_SEED_MODE=1
+      if [ "$#" -ge 2 ] && [ -n "$2" ] && [ "${2#-}" = "$2" ]; then
+        NATIVE_SEED_BIN="$2"
+        shift 2
+      else
+        shift
+      fi
+      ;;
+    --native-seed=*)
+      NATIVE_SEED_MODE=1
+      NATIVE_SEED_BIN="${1#--native-seed=}"
+      [ -n "$NATIVE_SEED_BIN" ] || { echo "usage: selfhost-lsp-diff.sh [--native-seed [<seed-dawnc>]] [--dawnc <head-dawnc>]" >&2; exit 2; }
+      shift
+      ;;
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: selfhost-lsp-diff.sh [--native-seed [<seed-dawnc>]] [--dawnc <head-dawnc>]" >&2; exit 2; }
+      HEAD_DAWNC="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      HEAD_DAWNC="${1#--dawnc=}"
+      [ -n "$HEAD_DAWNC" ] || { echo "usage: selfhost-lsp-diff.sh [--native-seed [<seed-dawnc>]] [--dawnc <head-dawnc>]" >&2; exit 2; }
+      shift
+      ;;
+    *)
+      echo "usage: selfhost-lsp-diff.sh [--native-seed [<seed-dawnc>]] [--dawnc <head-dawnc>]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ "$NATIVE_SEED_MODE" = "1" ]; then
+  unset DAWN_SEED_CHAIN DAWN_SEED
+  if [ -n "$HEAD_DAWNC" ]; then
+    HEAD_DAWNC="$(dawn_resolve_native_driver "$ROOT" "$HEAD_DAWNC")"
+  elif [ -n "${DAWN_SELF:-}" ]; then
+    HEAD_DAWNC="$(dawn_resolve_native_driver "$ROOT" "$DAWN_SELF")"
+  else
+    HEAD_DAWNC="$(dawn_ensure_native_driver "$ROOT")"
+  fi
+  SELF="$HEAD_DAWNC"
+else
+  . scripts/seedjar.sh
+  # EMITCHANGE_MODE=range turns "the seed" into the change's base toolchain
+  # (scripts/emitrange.sh); the rest of the script is unchanged.
+  . scripts/emitrange.sh
+  range_enter
+  SELF=${DAWN_SELF:-./bin/dawn}
+fi
 detect_jobs() {
   local raw="${DAWN_DIFF_JOBS:-}"
   if [ -n "$raw" ]; then
@@ -55,35 +107,51 @@ detect_jobs() {
 JOBS="$(detect_jobs)"
 OUT=${TMPDIR:-/tmp}/selfhost-lsp-diff.$$
 mkdir -p "$OUT/proj/src"
-# The wrapper runs from a seed_root: the repo with std/ swapped for the
-# seed's own released std (seedjar.sh). Session documents are absolute paths
-# under $OUT, unaffected by the cwd move.
-#
-# And it names that std in DAWN_STD, the spelling the cwd-relative `std`
-# resolved to. Older seeds found it off the cwd; a seed from #291 on never
-# reads the cwd, and with no DAWN_STD would answer from its embedded copy,
-# whose definitions name no file -- every definition into std would then
-# differ from the subject's for a reason that is not the subject's. Set in the
-# wrapper, not inherited, because the caller's DAWN_STD (native-cli-diff
-# exports the checkout's) is HEAD's std, which a seed cannot check.
-SEEDJAR="$(seed_jar)"
-SEEDJAVA="$(seed_java)"
-seed_root "$OUT/seed-root"
-printf '#!/bin/sh\ncd "%s" && DAWN_STD="%s" exec "%s" -XX:-UsePerfData -Xss512m -XX:+UseSerialGC -jar "%s" "$@"\n' \
-  "$OUT/seed-root" "$OUT/seed-root/std" "$SEEDJAVA" "$SEEDJAR" > "$OUT/seed-cli"
-chmod +x "$OUT/seed-cli"
-REF=${DAWN_BIN:-"$OUT/seed-cli"}
-SELF_RUN="$SELF"
-if [ -z "${DAWN_SELF:-}" ]; then
-  ./bin/dawn --version > /dev/null
-  HEAD_JAVA="$(DAWN_LAUNCHER_PRINT_JAVA=1 ./bin/dawn)"
-  HEAD_JAR="$ROOT/build/dawn-selfhost.jar"
-  printf '#!/bin/sh\nDAWN_STD="${DAWN_STD:-%s}" exec "%s" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -jar "%s" "$@"\n' \
-    "$ROOT/std" "$HEAD_JAVA" "$HEAD_JAR" > "$OUT/head-cli"
-  chmod +x "$OUT/head-cli"
-  SELF_RUN="$OUT/head-cli"
-fi
 if [ -z "${KEEP:-}" ]; then trap 'rm -rf "$OUT"' EXIT; fi
+
+if [ "$NATIVE_SEED_MODE" = "1" ]; then
+  seed_args=(resolve --repo "$ROOT" --out-tree "$OUT/seed-tree")
+  if [ -n "$NATIVE_SEED_BIN" ]; then
+    seed_args+=(--seed "$NATIVE_SEED_BIN")
+  fi
+  SEED_INFO="$(python3 -B "$ROOT/scripts/native_seed_diff.py" "${seed_args[@]}")"
+  SEED_NATIVE="$(printf '%s\n' "$SEED_INFO" | sed -n 's/^seed_bin=//p')"
+  SEED_STD_NATIVE="$(printf '%s\n' "$SEED_INFO" | sed -n 's/^seed_std=//p')"
+  printf '#!/bin/sh\nDAWN_STD="%s" exec "%s" "$@"\n' \
+    "$SEED_STD_NATIVE" "$SEED_NATIVE" > "$OUT/seed-cli"
+  chmod +x "$OUT/seed-cli"
+  REF="$OUT/seed-cli"
+  SELF_RUN="$HEAD_DAWNC"
+else
+  # The wrapper runs from a seed_root: the repo with std/ swapped for the
+  # seed's own released std (seedjar.sh). Session documents are absolute paths
+  # under $OUT, unaffected by the cwd move.
+  #
+  # And it names that std in DAWN_STD, the spelling the cwd-relative `std`
+  # resolved to. Older seeds found it off the cwd; a seed from #291 on never
+  # reads the cwd, and with no DAWN_STD would answer from its embedded copy,
+  # whose definitions name no file -- every definition into std would then
+  # differ from the subject's for a reason that is not the subject's. Set in the
+  # wrapper, not inherited, because the caller's DAWN_STD (native-cli-diff
+  # exports the checkout's) is HEAD's std, which a seed cannot check.
+  SEEDJAR="$(seed_jar)"
+  SEEDJAVA="$(seed_java)"
+  seed_root "$OUT/seed-root"
+  printf '#!/bin/sh\ncd "%s" && DAWN_STD="%s" exec "%s" -XX:-UsePerfData -Xss512m -XX:+UseSerialGC -jar "%s" "$@"\n' \
+    "$OUT/seed-root" "$OUT/seed-root/std" "$SEEDJAVA" "$SEEDJAR" > "$OUT/seed-cli"
+  chmod +x "$OUT/seed-cli"
+  REF=${DAWN_BIN:-"$OUT/seed-cli"}
+  SELF_RUN="$SELF"
+  if [ -z "${DAWN_SELF:-}" ]; then
+    ./bin/dawn --version > /dev/null
+    HEAD_JAVA="$(DAWN_LAUNCHER_PRINT_JAVA=1 ./bin/dawn)"
+    HEAD_JAR="$ROOT/build/dawn-selfhost.jar"
+    printf '#!/bin/sh\nDAWN_STD="${DAWN_STD:-%s}" exec "%s" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -jar "%s" "$@"\n' \
+      "$ROOT/std" "$HEAD_JAVA" "$HEAD_JAR" > "$OUT/head-cli"
+    chmod +x "$OUT/head-cli"
+    SELF_RUN="$OUT/head-cli"
+  fi
+fi
 
 cat > "$OUT/proj/src/util.dawn" <<'EOF'
 pub type Shape =
@@ -1009,7 +1077,11 @@ fi
 # Fs.real_path), so it names the seed std by the real directory behind the
 # seed_root's std symlink, not by the link. Both spellings must normalize, so
 # the resolved seed std directory collapses to the same prefix.
-SEED_STD_REAL=$(realpath "$(seed_std_dir)")
+if [ "$NATIVE_SEED_MODE" = "1" ]; then
+  SEED_STD_REAL=$(realpath "$SEED_STD_NATIVE")
+else
+  SEED_STD_REAL=$(realpath "$(seed_std_dir)")
+fi
 for f in "$OUT/kotlin.txt" "$OUT/self.txt"; do
   sed -i -e "s|file://$OUT/seed-root/std/|file://<root>/std/|g" \
          -e "s|file://$SEED_STD_REAL/|file://<root>/std/|g" \
