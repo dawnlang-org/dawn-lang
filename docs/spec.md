@@ -3070,6 +3070,8 @@ fn sums() -> Unit = assert_eq(1 + 1, 3)   # panic: 2 != 3 at src/t.dawn:4:21
 
 ## 9. Java 互操作
 
+> **已冻结（计划于 `jvm-final` 归档）**：本章定义的 Java 互操作特性、JVM 后端与 Java 类型解析 LSP 已停止新增特性，并计划在六道退出门槛全部达成后以不可变标签 `jvm-final` 永久归档（方式同 `kotlin-final`）。后缀 `!` 运算符同步进入 Dawn 1.0 移出复审，新代码请优先使用 `.expect(...)` 或显式模式匹配。详见 [docs/jvm-retirement-policy.md](jvm-retirement-policy.md)。
+
 ### 9.1 引入与调用
 
 ```dawn compile

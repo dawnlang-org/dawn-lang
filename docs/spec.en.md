@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ 1bd09121e45efe71 -->
+<!-- doc-check: translation-of docs/spec.md @ d08577157847c79b -->
 
 # Dawn Language Specification
 
@@ -3871,6 +3871,8 @@ fn sums() -> Unit = assert_eq(1 + 1, 3)   # panic: 2 != 3 at src/t.dawn:4:21
 ---
 
 ## 9. Java interop
+
+> **Frozen (scheduled for `jvm-final` archive)**: Java interop defined in this section, the JVM backend, and Java type-resolution LSP are frozen for new features and scheduled to be permanently archived at tag `jvm-final` (mirroring `kotlin-final`) once all six exit gates pass. Postfix `!` is likewise under removal review for Dawn 1.0; prefer `.expect(...)` or explicit pattern matching in new code. See [docs/jvm-retirement-policy.md](jvm-retirement-policy.md).
 
 ### 9.1 Importing and calling
 
