@@ -161,8 +161,42 @@ struct dawn_dom_wire {
   dawn_dom_wire *children;
 };
 
+enum {
+  DAWN_DOM_STATE_CREATING = 0,
+  DAWN_DOM_STATE_RUNNING = 1,
+  DAWN_DOM_STATE_JOINING = 2
+};
+
+#ifdef DAWN_DOMAIN_TEST_HOOKS
+int dawn_dom_test_fail_alloc_at = 0;
+int dawn_dom_test_alloc_count = 0;
+int dawn_dom_test_fail_pthread_create = 0;
+
+static void *dawn_dom_wire_malloc(size_t n) {
+  int k = ++dawn_dom_test_alloc_count;
+  if (dawn_dom_test_fail_alloc_at > 0 && k == dawn_dom_test_fail_alloc_at) {
+    return NULL;
+  }
+  return dawn_sys_malloc(n);
+}
+
+static void *dawn_dom_wire_calloc(size_t nmemb, size_t size) {
+  int k = ++dawn_dom_test_alloc_count;
+  if (dawn_dom_test_fail_alloc_at > 0 && k == dawn_dom_test_fail_alloc_at) {
+    return NULL;
+  }
+  return dawn_sys_calloc(nmemb, size);
+}
+#else
+#define dawn_dom_wire_malloc(n) dawn_sys_malloc(n)
+#define dawn_dom_wire_calloc(nmemb, size) dawn_sys_calloc((nmemb), (size))
+#endif
+
 typedef struct {
   pthread_t thr;
+  pthread_t owner_thr;
+  uint32_t owner_domain_id;
+  uint32_t state; /* DAWN_DOM_STATE_*, protected by dawn_dom_tbl_mu */
   void *entry_fn;
   int32_t ncap;
   bool wide_mask;
@@ -172,6 +206,7 @@ typedef struct {
   bool failed;
   char *fail_kind;
   char *fail_msg;
+  int32_t refc; /* accessed exclusively via __atomic_* */
 } dawn_dom_task;
 
 typedef struct {
@@ -988,21 +1023,28 @@ static void dawn_dom_wire_free(dawn_dom_wire *w) {
   if (w->kind == DAWN_WIRE_STR || w->kind == DAWN_WIRE_BYTES) {
     dawn_sys_free(w->data);
   } else if (w->kind == DAWN_WIRE_ADT) {
-    for (int32_t i = 0; i < w->nfields; i++) {
-      dawn_dom_wire_free(&w->children[i]);
+    if (w->children != NULL) {
+      for (int32_t i = 0; i < w->nfields; i++) {
+        dawn_dom_wire_free(&w->children[i]);
+      }
+      dawn_sys_free(w->children);
     }
-    dawn_sys_free(w->children);
   } else if (w->kind == DAWN_WIRE_ARRAY) {
-    for (int64_t i = 0; i < w->len; i++) {
-      dawn_dom_wire_free(&w->children[i]);
+    if (w->children != NULL) {
+      for (int64_t i = 0; i < w->len; i++) {
+        dawn_dom_wire_free(&w->children[i]);
+      }
+      dawn_sys_free(w->children);
     }
-    dawn_sys_free(w->children);
   }
+  memset(w, 0, sizeof *w);
 }
 
 /* Deep-copy one pointer slot into off-heap storage so zero parent Slab
- * addresses ever cross into a child domain. Returns 0 on success, 1 on
- * unsendable kind, 2 on depth limit, 3 on OOM. */
+ * addresses ever cross into a child domain. Builds into a staged node and
+ * publishes to `out` only on complete success, leaving `*out` zeroed on any
+ * error so outer rollback never double-frees or dereferences NULL children.
+ * Returns 0 on success, 1 on unsendable kind, 2 on depth limit, 3 on OOM. */
 static int dawn_dom_wire_pack_ptr(void *p, int depth, dawn_dom_wire *out) {
   memset(out, 0, sizeof *out);
   if (p == NULL || dawn_is_imm(p)) {
@@ -1021,81 +1063,90 @@ static int dawn_dom_wire_pack_ptr(void *p, int depth, dawn_dom_wire *out) {
     out->raw.p = p;
     return 0;
   }
+  dawn_dom_wire staged;
+  memset(&staged, 0, sizeof staged);
   switch (h->kind) {
     case DAWN_K_STR: {
       dawn_str *s = (dawn_str *)p;
-      unsigned char *buf = (unsigned char *)dawn_sys_malloc((size_t)s->len + 1u);
+      unsigned char *buf = (unsigned char *)dawn_dom_wire_malloc((size_t)s->len + 1u);
       if (buf == NULL) return 3;
       if (s->len > 0) memcpy(buf, s->p, (size_t)s->len);
       buf[s->len] = 0;
-      out->kind = DAWN_WIRE_STR;
-      out->len = s->len;
-      out->data = buf;
+      staged.kind = DAWN_WIRE_STR;
+      staged.len = s->len;
+      staged.data = buf;
+      *out = staged;
       return 0;
     }
     case DAWN_K_BYTES: {
       dawn_bytes *b = (dawn_bytes *)p;
-      unsigned char *buf = (unsigned char *)dawn_sys_malloc((size_t)b->len + 1u);
+      unsigned char *buf = (unsigned char *)dawn_dom_wire_malloc((size_t)b->len + 1u);
       if (buf == NULL) return 3;
       if (b->len > 0) memcpy(buf, b->p, (size_t)b->len);
       buf[b->len] = 0;
-      out->kind = DAWN_WIRE_BYTES;
-      out->len = b->len;
-      out->data = buf;
+      staged.kind = DAWN_WIRE_BYTES;
+      staged.len = b->len;
+      staged.data = buf;
+      *out = staged;
       return 0;
     }
     case DAWN_K_BOX: {
       dawn_box *bx = (dawn_box *)p;
-      out->kind = DAWN_WIRE_BOX;
-      out->raw = bx->val;
+      staged.kind = DAWN_WIRE_BOX;
+      staged.raw = bx->val;
+      *out = staged;
       return 0;
     }
     case DAWN_K_ADT: {
       dawn_adt *a = (dawn_adt *)p;
-      out->kind = DAWN_WIRE_ADT;
-      out->tag = a->tag;
-      out->nfields = a->nfields;
-      out->wide = (a->nfields > 64);
-      out->ptrmask = a->ptrmask;
+      dawn_dom_wire *kids = NULL;
       if (a->nfields > 0) {
-        out->children = (dawn_dom_wire *)dawn_sys_calloc(
+        kids = (dawn_dom_wire *)dawn_dom_wire_calloc(
             (size_t)a->nfields, sizeof(dawn_dom_wire));
-        if (out->children == NULL) return 3;
+        if (kids == NULL) return 3;
         for (int32_t i = 0; i < a->nfields; i++) {
           if (dawn_mask_bit(&a->ptrmask, a->nfields, i)) {
-            int rc = dawn_dom_wire_pack_ptr(a->fields[i].p, depth + 1, &out->children[i]);
+            int rc = dawn_dom_wire_pack_ptr(a->fields[i].p, depth + 1, &kids[i]);
             if (rc != 0) {
-              for (int32_t j = 0; j < i; j++) dawn_dom_wire_free(&out->children[j]);
-              dawn_sys_free(out->children);
-              out->children = NULL;
+              for (int32_t j = 0; j < i; j++) dawn_dom_wire_free(&kids[j]);
+              dawn_sys_free(kids);
               return rc;
             }
           } else {
-            out->children[i].kind = DAWN_WIRE_RAW_SLOT;
-            out->children[i].raw = a->fields[i];
+            kids[i].kind = DAWN_WIRE_RAW_SLOT;
+            kids[i].raw = a->fields[i];
           }
         }
       }
+      staged.kind = DAWN_WIRE_ADT;
+      staged.tag = a->tag;
+      staged.nfields = a->nfields;
+      staged.wide = (a->nfields > 64);
+      staged.ptrmask = a->ptrmask;
+      staged.children = kids;
+      *out = staged;
       return 0;
     }
     case DAWN_K_ARRAY: {
       dawn_array *a = (dawn_array *)p;
-      out->kind = DAWN_WIRE_ARRAY;
-      out->len = a->len;
+      dawn_dom_wire *kids = NULL;
       if (a->len > 0) {
-        out->children = (dawn_dom_wire *)dawn_sys_calloc(
+        kids = (dawn_dom_wire *)dawn_dom_wire_calloc(
             (size_t)a->len, sizeof(dawn_dom_wire));
-        if (out->children == NULL) return 3;
-        for (int32_t i = 0; i < a->len; i++) {
-          int rc = dawn_dom_wire_pack_ptr(a->buf->data[i], depth + 1, &out->children[i]);
+        if (kids == NULL) return 3;
+        for (int64_t i = 0; i < a->len; i++) {
+          int rc = dawn_dom_wire_pack_ptr(a->buf->data[i], depth + 1, &kids[i]);
           if (rc != 0) {
-            for (int32_t j = 0; j < i; j++) dawn_dom_wire_free(&out->children[j]);
-            dawn_sys_free(out->children);
-            out->children = NULL;
+            for (int64_t j = 0; j < i; j++) dawn_dom_wire_free(&kids[j]);
+            dawn_sys_free(kids);
             return rc;
           }
         }
       }
+      staged.kind = DAWN_WIRE_ARRAY;
+      staged.len = a->len;
+      staged.children = kids;
+      *out = staged;
       return 0;
     }
     default:
@@ -1143,13 +1194,28 @@ static void *dawn_dom_wire_materialize(const dawn_dom_wire *w) {
   }
 }
 
-static void dawn_dom_task_free_caps(dawn_dom_task *t) {
+static void dawn_dom_task_free_caps_n(dawn_dom_task *t, int32_t count) {
   if (t->caps != NULL) {
-    for (int32_t i = 0; i < t->ncap; i++) {
+    for (int32_t i = 0; i < count; i++) {
       dawn_dom_wire_free(&t->caps[i]);
     }
     dawn_sys_free(t->caps);
     t->caps = NULL;
+  }
+  t->ncap = 0;
+}
+
+static void dawn_dom_task_free_caps(dawn_dom_task *t) {
+  dawn_dom_task_free_caps_n(t, t->ncap);
+}
+
+static void dawn_dom_task_release(dawn_dom_task *t) {
+  if (t == NULL) return;
+  if (__atomic_fetch_sub(&t->refc, 1, __ATOMIC_ACQ_REL) == 1) {
+    dawn_dom_task_free_caps(t);
+    dawn_sys_free(t->fail_kind);
+    dawn_sys_free(t->fail_msg);
+    dawn_sys_free(t);
   }
 }
 
@@ -1258,6 +1324,7 @@ static void *dawn_dom_worker_main(void *arg) {
 
   dawn_drop(clo);
   dawn_domain_destroy(d);
+  dawn_dom_task_release(task);
   return NULL;
 }
 
@@ -1271,27 +1338,32 @@ dawn_adt *dawn_io_domain_spawn(dawn_clo *entry) {
     return dawn_io_foreign_err("domain.invalid_arg",
                                "domain.spawn: entry must be a closure");
   }
-  dawn_dom_task *task = (dawn_dom_task *)dawn_sys_calloc(1, sizeof(dawn_dom_task));
+  dawn_dom_task *task = (dawn_dom_task *)dawn_dom_wire_calloc(1, sizeof(dawn_dom_task));
   if (task == NULL) {
     return dawn_io_foreign_err("domain.oom", "domain.spawn: out of memory");
   }
+  task->owner_domain_id = dawn_dom->domain_id;
+  task->owner_thr = pthread_self();
+  task->state = DAWN_DOM_STATE_CREATING;
+  __atomic_store_n(&task->refc, 2, __ATOMIC_RELAXED);
   task->entry_fn = entry->fn;
   task->ncap = entry->ncap;
   task->wide_mask = (entry->ncap > 64);
   task->capmask = entry->capmask;
 
   if (entry->ncap > 0) {
-    task->caps = (dawn_dom_wire *)dawn_sys_calloc(
+    task->caps = (dawn_dom_wire *)dawn_dom_wire_calloc(
         (size_t)entry->ncap, sizeof(dawn_dom_wire));
     if (task->caps == NULL) {
       dawn_sys_free(task);
       return dawn_io_foreign_err("domain.oom", "domain.spawn: out of memory");
     }
+    int32_t packed = 0;
     for (int32_t i = 0; i < entry->ncap; i++) {
       if (dawn_mask_bit(&entry->capmask, entry->ncap, i)) {
         int rc = dawn_dom_wire_pack_ptr(entry->caps[i].p, 0, &task->caps[i]);
         if (rc != 0) {
-          dawn_dom_task_free_caps(task);
+          dawn_dom_task_free_caps_n(task, packed);
           dawn_sys_free(task);
           if (rc == 2) {
             return dawn_io_foreign_err(
@@ -1309,9 +1381,13 @@ dawn_adt *dawn_io_domain_spawn(dawn_clo *entry) {
         task->caps[i].kind = DAWN_WIRE_RAW_SLOT;
         task->caps[i].raw = entry->caps[i];
       }
+      packed = i + 1;
     }
   }
 
+  /* Reserve handle slot in CREATING state so table_full is caught before
+   * creating an OS thread, while concurrent joiners cannot observe or join
+   * the handle until pthread_create succeeds and transitions to RUNNING. */
   pthread_mutex_lock(&dawn_dom_tbl_mu);
   int64_t h = dawn_dom_install_locked(task);
   pthread_mutex_unlock(&dawn_dom_tbl_mu);
@@ -1340,15 +1416,23 @@ dawn_adt *dawn_io_domain_spawn(dawn_clo *entry) {
     sigaddset(&blk, SIGINT);
     sigaddset(&blk, SIGTERM);
     bool masked = (pthread_sigmask(SIG_BLOCK, &blk, &prev) == 0);
+#ifdef DAWN_DOMAIN_TEST_HOOKS
+    if (dawn_dom_test_fail_pthread_create != 0) {
+      err = dawn_dom_test_fail_pthread_create;
+    } else {
+      err = pthread_create(&task->thr, &attr, dawn_dom_worker_main, task);
+    }
+#else
     err = pthread_create(&task->thr, &attr, dawn_dom_worker_main, task);
+#endif
     if (masked) {
       (void)pthread_sigmask(SIG_SETMASK, &prev, NULL);
     }
     pthread_attr_destroy(&attr);
   }
+  uint32_t idx = (uint32_t)((uint64_t)h >> 32);
+  pthread_mutex_lock(&dawn_dom_tbl_mu);
   if (err != 0) {
-    pthread_mutex_lock(&dawn_dom_tbl_mu);
-    uint32_t idx = (uint32_t)((uint64_t)h >> 32);
     dawn_dom_table[idx].active = false;
     dawn_dom_table[idx].task = NULL;
     dawn_dom_free_stack[dawn_dom_free_top++] = (int32_t)idx;
@@ -1357,6 +1441,9 @@ dawn_adt *dawn_io_domain_spawn(dawn_clo *entry) {
     dawn_sys_free(task);
     return dawn_dom_errno_err("domain.spawn_failed", "domain.spawn", err);
   }
+  /* Publish RUNNING state under mutex so task->thr happens-before any joiner. */
+  task->state = DAWN_DOM_STATE_RUNNING;
+  pthread_mutex_unlock(&dawn_dom_tbl_mu);
   return dawn_ok(dawn_box_int(h));
 }
 
@@ -1369,32 +1456,64 @@ dawn_adt *dawn_io_domain_join(int64_t handle) {
     return dawn_dom_handle_err("domain.join", "Domain", rc);
   }
   dawn_dom_task *task = s->task;
+  if (task == NULL || task->state == DAWN_DOM_STATE_CREATING) {
+    pthread_mutex_unlock(&dawn_dom_tbl_mu);
+    return dawn_dom_handle_err("domain.join", "Domain", 1);
+  }
+  if (pthread_equal(task->thr, pthread_self())) {
+    pthread_mutex_unlock(&dawn_dom_tbl_mu);
+    return dawn_io_foreign_err("domain.self_join",
+                               "domain.join: a domain cannot join itself");
+  }
+  if (task->owner_domain_id != dawn_dom->domain_id ||
+      !pthread_equal(task->owner_thr, pthread_self())) {
+    pthread_mutex_unlock(&dawn_dom_tbl_mu);
+    return dawn_io_foreign_err("domain.not_owner",
+                               "domain.join: only the spawning domain may join a DomainHandle");
+  }
+  if (task->state == DAWN_DOM_STATE_JOINING) {
+    pthread_mutex_unlock(&dawn_dom_tbl_mu);
+    return dawn_io_foreign_err("domain.already_joining",
+                               "domain.join: domain is already being joined");
+  }
+  /* Keep the slot active in JOINING state until pthread_join succeeds so
+   * failed joins never revoke the slot or free a still-running worker's task. */
+  task->state = DAWN_DOM_STATE_JOINING;
+  pthread_t thr = task->thr;
   uint32_t idx = (uint32_t)((uint64_t)handle >> 32);
-  s->active = false;
-  s->task = NULL;
-  dawn_dom_free_stack[dawn_dom_free_top++] = (int32_t)idx;
   pthread_mutex_unlock(&dawn_dom_tbl_mu);
 
   dawn_slab_before_block();
-  int jerr = pthread_join(task->thr, NULL);
+  int jerr = pthread_join(thr, NULL);
   if (jerr != 0) {
-    dawn_sys_free(task->fail_kind);
-    dawn_sys_free(task->fail_msg);
-    dawn_sys_free(task);
+    pthread_mutex_lock(&dawn_dom_tbl_mu);
+    if (dawn_dom_table != NULL && idx < dawn_dom_high &&
+        dawn_dom_table[idx].active && dawn_dom_table[idx].task == task) {
+      task->state = DAWN_DOM_STATE_RUNNING;
+    }
+    pthread_mutex_unlock(&dawn_dom_tbl_mu);
     return dawn_dom_errno_err("domain.join_failed", "domain.join", jerr);
   }
+
+  pthread_mutex_lock(&dawn_dom_tbl_mu);
+  if (dawn_dom_table != NULL && idx < dawn_dom_high &&
+      dawn_dom_table[idx].active && dawn_dom_table[idx].task == task) {
+    dawn_dom_table[idx].active = false;
+    dawn_dom_table[idx].task = NULL;
+    dawn_dom_free_stack[dawn_dom_free_top++] = (int32_t)idx;
+  }
+  pthread_mutex_unlock(&dawn_dom_tbl_mu);
+
+  dawn_adt *result;
   if (task->failed) {
     const char *fk = task->fail_kind != NULL ? task->fail_kind : "domain.panic";
     const char *fm = task->fail_msg != NULL ? task->fail_msg : "domain failed";
-    dawn_adt *err = dawn_io_foreign_err(fk, fm);
-    dawn_sys_free(task->fail_kind);
-    dawn_sys_free(task->fail_msg);
-    dawn_sys_free(task);
-    return err;
+    result = dawn_io_foreign_err(fk, fm);
+  } else {
+    result = dawn_ok(dawn_box_int(task->ret_val));
   }
-  int64_t ret = task->ret_val;
-  dawn_sys_free(task);
-  return dawn_ok(dawn_box_int(ret));
+  dawn_dom_task_release(task);
+  return result;
 }
 
 #else /* __wasi__ */
