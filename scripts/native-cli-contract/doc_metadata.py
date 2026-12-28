@@ -129,8 +129,15 @@ def resolve_warmed_jvm(base_env=None):
     return lines[-1], str(jar)
 
 
-def cpu_command(command):
-    return [sys.executable, str(ROOT / 'scripts/cpu-limit.py'), '30', '--', *command]
+def cpu_command(command, limit=30):
+    return [sys.executable, str(ROOT / 'scripts/cpu-limit.py'), str(limit), '--', *command]
+
+
+# C1-only JVM oracle CPU cap for large pure-Dawn packages (packages/llm_gpu is
+# 136 files / ~229K lines: 10.7s CPU locally vs 18.2s with C2 tiered JIT and
+# 5.1s native, crossing 30 CPU seconds under concurrent hosted CI load).
+# Native invocations keep the strict 30s default above.
+JVM_DOC_CPU_LIMIT = 90
 
 
 def jvm_oracle(command, base_env=None):
@@ -179,7 +186,7 @@ def check(binary, work):
                 '-XX:+UseSerialGC', '-XX:TieredStopAtLevel=1',
                 '-XX:ActiveProcessorCount=2', '-jar', head_jar,
                 'doc', '--std', str(ROOT / 'std'), str(target),
-            ]),
+            ], limit=JVM_DOC_CPU_LIMIT),
             cwd=ROOT, env=warm_jvm_env, capture_output=True)
     manifest = metadata / 'manifest.json'
     tools = work / 'tools'
