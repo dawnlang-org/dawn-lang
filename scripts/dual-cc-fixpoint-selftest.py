@@ -113,14 +113,12 @@ def test_cc_units_flags(work: Path):
     )
     assert bad_fam.returncode == 2 and 'cc-family:' in bad_fam.stderr, bad_fam.stderr
 
-    true_bin = shutil.which('true')
-    if true_bin:
-        bad_bin = subprocess.run(
-            [str(CC_UNITS), '--runtime', str(rt), '-o', str(work / 'bad2'), str(units)],
-            env={'PATH': '/usr/bin:/bin', 'CC': true_bin, 'CC_JOBS': '1'},
-            capture_output=True, text=True,
-        )
-        assert bad_bin.returncode == 2 and 'cc-family:' in bad_bin.stderr, bad_bin.stderr
+    bad_bin = subprocess.run(
+        [str(CC_UNITS), '--runtime', str(rt), '-o', str(work / 'bad2'), str(units)],
+        env={'PATH': '/usr/bin:/bin', 'CC': sys.executable, 'CC_JOBS': '1'},
+        capture_output=True, text=True,
+    )
+    assert bad_bin.returncode == 2 and 'cc-family:' in bad_bin.stderr, bad_bin.stderr
 
     # 4. Real GCC compilation check (if gcc is installed on host).
     real_gcc = shutil.which('gcc-13') or shutil.which('gcc')
