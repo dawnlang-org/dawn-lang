@@ -10,11 +10,60 @@ set -euo pipefail
 export DAWN_SEED_CHAIN=jar
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
-. scripts/seedjar.sh
-# EMITCHANGE_MODE=range turns "the seed" into the change's base toolchain
-# (scripts/emitrange.sh); the rest of the script is unchanged.
-. scripts/emitrange.sh
-range_enter
+# shellcheck source=scripts/native_driver_contract.sh
+source "$ROOT/scripts/native_driver_contract.sh"
+
+NATIVE_SEED_MODE="${DAWN_DIFF_NATIVE:-0}"
+NATIVE_SEED_BIN="${DAWN_NATIVE_SEED_BIN:-}"
+HEAD_DAWNC="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --native-seed)
+      NATIVE_SEED_MODE=1
+      if [ "$#" -ge 2 ] && [ -n "$2" ] && [ "${2#-}" = "$2" ]; then
+        NATIVE_SEED_BIN="$2"
+        shift 2
+      else
+        shift
+      fi
+      ;;
+    --native-seed=*)
+      NATIVE_SEED_MODE=1
+      NATIVE_SEED_BIN="${1#--native-seed=}"
+      [ -n "$NATIVE_SEED_BIN" ] || { echo "usage: selfhost-run-diff.sh [--native-seed [<seed-dawnc>]] [--dawnc <head-dawnc>]" >&2; exit 2; }
+      shift
+      ;;
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: selfhost-run-diff.sh [--native-seed [<seed-dawnc>]] [--dawnc <head-dawnc>]" >&2; exit 2; }
+      HEAD_DAWNC="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      HEAD_DAWNC="${1#--dawnc=}"
+      [ -n "$HEAD_DAWNC" ] || { echo "usage: selfhost-run-diff.sh [--native-seed [<seed-dawnc>]] [--dawnc <head-dawnc>]" >&2; exit 2; }
+      shift
+      ;;
+    *)
+      echo "usage: selfhost-run-diff.sh [--native-seed [<seed-dawnc>]] [--dawnc <head-dawnc>]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ "$NATIVE_SEED_MODE" = "1" ]; then
+  unset DAWN_SEED_CHAIN DAWN_SEED
+  if [ -n "$HEAD_DAWNC" ]; then
+    HEAD_DAWNC="$(dawn_resolve_native_driver "$ROOT" "$HEAD_DAWNC")"
+  else
+    HEAD_DAWNC="$(dawn_ensure_native_driver "$ROOT")"
+  fi
+else
+  . scripts/seedjar.sh
+  # EMITCHANGE_MODE=range turns "the seed" into the change's base toolchain
+  # (scripts/emitrange.sh); the rest of the script is unchanged.
+  . scripts/emitrange.sh
+  range_enter
+fi
 
 detect_jobs() {
   local raw="${DAWN_DIFF_JOBS:-}"
@@ -56,8 +105,19 @@ trap 'rm -rf "$OUT"' EXIT
 # the baseline snapshot offline via `git archive` (removing std/ so each side
 # uses its own explicit DAWN_STD) and run both PREV and HEAD inside that same
 # directory; fail closed if the baseline ref or any target is missing.
-TAG=$(tr -d ' \n' < scripts/seed-release.txt)
-TAG=${RANGE_TAG:-$TAG}
+if [ "$NATIVE_SEED_MODE" = "1" ]; then
+  seed_args=(resolve --repo "$ROOT" --out-tree "$OUT/seed-tree")
+  if [ -n "$NATIVE_SEED_BIN" ]; then
+    seed_args+=(--seed "$NATIVE_SEED_BIN")
+  fi
+  SEED_INFO="$(python3 -B "$ROOT/scripts/native_seed_diff.py" "${seed_args[@]}")"
+  SEED_NATIVE="$(printf '%s\n' "$SEED_INFO" | sed -n 's/^seed_bin=//p')"
+  TAG="$(printf '%s\n' "$SEED_INFO" | sed -n 's/^seed_tag=//p')"
+  SEED_STD="$(printf '%s\n' "$SEED_INFO" | sed -n 's/^seed_std=//p')"
+else
+  TAG=$(tr -d ' \n' < scripts/seed-release.txt)
+  TAG=${RANGE_TAG:-$TAG}
+fi
 if [ "${EMITCHANGE_MODE:-}" = range ]; then
   if ! git -C "$ROOT" rev-parse -q --verify "$TAG^{commit}" > /dev/null; then
     echo "FAIL: range base commit $TAG is not available in this clone; cannot extract frozen corpus" >&2
@@ -97,60 +157,84 @@ for ft in "${FROZEN_TARGETS[@]}"; do
   fi
 done
 
-# the reference CLI = the previous release's jar, wrapped as one executable.
-# It runs from a seed_root: the repo with std/ swapped for the seed's own
-# released std (seedjar.sh), because today's std may be one generation ahead
-# of the seed's checker. Relative targets resolve through the symlinks
-# unchanged. Seeds before #291 find that std off the cwd; a seed from #291 on
-# never reads the cwd and takes DAWN_STD instead, so the wrapper names the
-# same directory there too, and does not inherit the caller's.
-# It runs on bin/dawn's JDK, not PATH's (seedjar.sh seed_java).
-SEEDJAR="$(seed_jar)"
-case "$SEEDJAR" in
-  /*) ;;
-  *) SEEDJAR="$(cd "$(dirname "$SEEDJAR")" && pwd -P)/$(basename "$SEEDJAR")" ;;
-esac
-SEEDJAVA="$(seed_java)"
-SEED_STD="$(seed_std_dir)"
-case "$SEED_STD" in
-  /*) ;;
-  *) SEED_STD="$(cd "$SEED_STD" && pwd -P)" ;;
-esac
-seed_root "$OUT/seed-root"
-printf '#!/bin/sh
+if [ "$NATIVE_SEED_MODE" = "1" ]; then
+  printf '#!/bin/sh
+DAWN_STD="%s" exec "%s" "$@"
+' "$SEED_STD" "$SEED_NATIVE" > "$OUT/seed-cli"
+  chmod +x "$OUT/seed-cli"
+  DAWN="$OUT/seed-cli"
+  printf '#!/bin/sh
+cd "%s" && DAWN_STD="%s" exec "%s" "$@"
+' "$FROZEN_ROOT" "$SEED_STD" "$SEED_NATIVE" > "$OUT/frozen-seed-cli"
+  chmod +x "$OUT/frozen-seed-cli"
+  FROZEN_DAWN="$OUT/frozen-seed-cli"
+
+  printf '#!/bin/sh
+DAWN_STD="${DAWN_STD:-%s}" exec "%s" "$@"
+' "$ROOT/std" "$HEAD_DAWNC" > "$OUT/head-cli"
+  chmod +x "$OUT/head-cli"
+  SH=("$OUT/head-cli")
+  printf '#!/bin/sh
+cd "%s" && DAWN_STD="${DAWN_STD:-%s}" exec "%s" "$@"
+' "$FROZEN_ROOT" "$ROOT/std" "$HEAD_DAWNC" > "$OUT/frozen-head-cli"
+  chmod +x "$OUT/frozen-head-cli"
+  FROZEN_SH=("$OUT/frozen-head-cli")
+else
+  # the reference CLI = the previous release's jar, wrapped as one executable.
+  # It runs from a seed_root: the repo with std/ swapped for the seed's own
+  # released std (seedjar.sh), because today's std may be one generation ahead
+  # of the seed's checker. Relative targets resolve through the symlinks
+  # unchanged. Seeds before #291 find that std off the cwd; a seed from #291 on
+  # never reads the cwd and takes DAWN_STD instead, so the wrapper names the
+  # same directory there too, and does not inherit the caller's.
+  # It runs on bin/dawn's JDK, not PATH's (seedjar.sh seed_java).
+  SEEDJAR="$(seed_jar)"
+  case "$SEEDJAR" in
+    /*) ;;
+    *) SEEDJAR="$(cd "$(dirname "$SEEDJAR")" && pwd -P)/$(basename "$SEEDJAR")" ;;
+  esac
+  SEEDJAVA="$(seed_java)"
+  SEED_STD="$(seed_std_dir)"
+  case "$SEED_STD" in
+    /*) ;;
+    *) SEED_STD="$(cd "$SEED_STD" && pwd -P)" ;;
+  esac
+  seed_root "$OUT/seed-root"
+  printf '#!/bin/sh
 cd "%s" && DAWN_STD="%s" exec "%s" -XX:-UsePerfData -XX:TieredStopAtLevel=1 -Xss512m -XX:+UseSerialGC -jar "%s" "$@"
 ' "$OUT/seed-root" "$OUT/seed-root/std" "$SEEDJAVA" "$SEEDJAR" > "$OUT/seed-cli"
-chmod +x "$OUT/seed-cli"
-DAWN=${DAWN_BIN:-"$OUT/seed-cli"}
-printf '#!/bin/sh
+  chmod +x "$OUT/seed-cli"
+  DAWN=${DAWN_BIN:-"$OUT/seed-cli"}
+  printf '#!/bin/sh
 cd "%s" && DAWN_STD="%s" exec "%s" -XX:-UsePerfData -XX:TieredStopAtLevel=1 -Xss512m -XX:+UseSerialGC -jar "%s" "$@"
 ' "$FROZEN_ROOT" "$SEED_STD" "$SEEDJAVA" "$SEEDJAR" > "$OUT/frozen-seed-cli"
-chmod +x "$OUT/frozen-seed-cli"
-if [ -n "${DAWN_BIN:-}" ]; then
-  case "$DAWN_BIN" in
-    /*) FROZEN_DAWN="$DAWN_BIN" ;;
-    */*) FROZEN_DAWN="$(cd "$(dirname "$DAWN_BIN")" && pwd -P)/$(basename "$DAWN_BIN")" ;;
-    *) FROZEN_DAWN="$DAWN_BIN" ;;
-  esac
-else
-  FROZEN_DAWN="$OUT/frozen-seed-cli"
-fi
-# build the HEAD toolchain up front so rebuild chatter stays out of transcripts,
-# then invoke its built JAR directly on bin/dawn's JDK to skip repeating the
-# launcher's full-tree SHA-256 stamp 48 times.
-./bin/dawn --version > /dev/null
-HEAD_JAVA="$(DAWN_LAUNCHER_PRINT_JAVA=1 ./bin/dawn)"
-HEAD_JAR="$ROOT/build/dawn-selfhost.jar"
-printf '#!/bin/sh
+  chmod +x "$OUT/frozen-seed-cli"
+  if [ -n "${DAWN_BIN:-}" ]; then
+    case "$DAWN_BIN" in
+      /*) FROZEN_DAWN="$DAWN_BIN" ;;
+      */*) FROZEN_DAWN="$(cd "$(dirname "$DAWN_BIN")" && pwd -P)/$(basename "$DAWN_BIN")" ;;
+      *) FROZEN_DAWN="$DAWN_BIN" ;;
+    esac
+  else
+    FROZEN_DAWN="$OUT/frozen-seed-cli"
+  fi
+  # build the HEAD toolchain up front so rebuild chatter stays out of transcripts,
+  # then invoke its built JAR directly on bin/dawn's JDK to skip repeating the
+  # launcher's full-tree SHA-256 stamp 48 times.
+  ./bin/dawn --version > /dev/null
+  HEAD_JAVA="$(DAWN_LAUNCHER_PRINT_JAVA=1 ./bin/dawn)"
+  HEAD_JAR="$ROOT/build/dawn-selfhost.jar"
+  printf '#!/bin/sh
 DAWN_STD="${DAWN_STD:-%s}" exec "%s" -XX:-UsePerfData -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g -XX:+UseSerialGC -jar "%s" "$@"
 ' "$ROOT/std" "$HEAD_JAVA" "$HEAD_JAR" > "$OUT/head-cli"
-chmod +x "$OUT/head-cli"
-SH=("$OUT/head-cli")
-printf '#!/bin/sh
+  chmod +x "$OUT/head-cli"
+  SH=("$OUT/head-cli")
+  printf '#!/bin/sh
 cd "%s" && DAWN_STD="${DAWN_STD:-%s}" exec "%s" -XX:-UsePerfData -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g -XX:+UseSerialGC -jar "%s" "$@"
 ' "$FROZEN_ROOT" "$ROOT/std" "$HEAD_JAVA" "$HEAD_JAR" > "$OUT/frozen-head-cli"
-chmod +x "$OUT/frozen-head-cli"
-FROZEN_SH=("$OUT/frozen-head-cli")
+  chmod +x "$OUT/frozen-head-cli"
+  FROZEN_SH=("$OUT/frozen-head-cli")
+fi
 
 . scripts/emitchange.sh
 emitchange_load
