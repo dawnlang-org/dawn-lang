@@ -91,15 +91,25 @@
 # repeated the mistake thirty lines below a comment describing it.
 set -uo pipefail
 
-# JVM CLI regression oracle; keep this consumer independent of the default chain.
-export DAWN_SEED_CHAIN=jar
 cd "$(dirname "$0")/../.." || exit 2
 ROOT=$(pwd)
-DAWN=${DAWN_BIN:-./bin/dawn}
+# shellcheck source=scripts/native_driver_contract.sh
+source "$ROOT/scripts/native_driver_contract.sh"
 DIR=scripts/opaque-twin
 OUT=${TMPDIR:-/tmp}/opaque-twin.$$
 mkdir -p "$OUT"
 trap 'rm -rf "$OUT"' EXIT
+
+DAWNC="${DAWNC_BIN:-}"
+if [ "${1:-}" = "--dawnc" ]; then
+  [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--dawnc <native dawnc>] [--self-check | <case>...]" >&2; exit 2; }
+  DAWNC="$2"
+  shift 2
+elif [[ "${1:-}" == --dawnc=* ]]; then
+  DAWNC="${1#--dawnc=}"
+  [ -n "$DAWNC" ] || { echo "usage: run.sh [--dawnc <native dawnc>] [--self-check | <case>...]" >&2; exit 2; }
+  shift
+fi
 
 default_jobs() {
   python3 - <<'PY'
@@ -167,6 +177,21 @@ STUB
   exit "$sc_fail"
 fi
 
+# Resolve the native driver unless an explicit DAWN_BIN override (e.g.
+# --self-check stub) was supplied.
+NATIVE_DRIVER=0
+if [ -n "${DAWN_BIN:-}" ]; then
+  DAWN="$DAWN_BIN"
+elif [ -n "$DAWNC" ]; then
+  DAWN="$(dawn_resolve_native_driver "$ROOT" "$DAWNC")" || exit $?
+  NATIVE_DRIVER=1
+  unset DAWN_SEED_CHAIN DAWN_SEED
+else
+  DAWN="$(dawn_ensure_native_driver "$ROOT")" || exit $?
+  NATIVE_DRIVER=1
+  unset DAWN_SEED_CHAIN DAWN_SEED
+fi
+
 # ## Liveness, before any comparison is allowed to mean anything (see header)
 if ! "$DAWN" --version > "$OUT/version" 2>&1 || [ ! -s "$OUT/version" ]; then
   echo "opaque-twin: ABORT -- \`$DAWN --version\` did not answer; nothing below would notice" >&2
@@ -174,10 +199,15 @@ if ! "$DAWN" --version > "$OUT/version" 2>&1 || [ ! -s "$OUT/version" ]; then
   exit 2
 fi
 
+RUN_ARGS=(run)
+if [ "$NATIVE_DRIVER" -eq 1 ]; then
+  RUN_ARGS=(run -O0)
+fi
+
 cat > "$OUT/canary.dawn" <<'CANARY'
 pub fn main() -> Unit !io = println("twin-canary")
 CANARY
-"$DAWN" run "$OUT/canary.dawn" > "$OUT/canary.out" 2>&1
+"$DAWN" "${RUN_ARGS[@]}" "$OUT/canary.dawn" > "$OUT/canary.out" 2>&1
 if [ "$(cat "$OUT/canary.out")" != "twin-canary" ]; then
   echo "opaque-twin: ABORT -- the toolchain cannot compile and run a trivial program," >&2
   echo "  so two identical failures below would read as agreement:" >&2
@@ -185,20 +215,7 @@ if [ "$(cat "$OUT/canary.out")" != "twin-canary" ]; then
   exit 2
 fi
 
-# Reuse the warmed selfhost JAR and exact JDK resolved by the launcher when
-# running against the default toolchain; explicit DAWN_BIN overrides stay raw.
 RUNNER="$DAWN"
-if [ -z "${DAWN_BIN:-}" ] && [ -f "$ROOT/build/dawn-selfhost.jar" ]; then
-  JAVA_BIN=$(DAWN_LAUNCHER_PRINT_JAVA=1 "$DAWN" --version 2>/dev/null || true)
-  if [ -n "$JAVA_BIN" ] && [ -x "$JAVA_BIN" ]; then
-    RUNNER="$OUT/dawn-runner"
-    cat > "$RUNNER" <<EOF
-#!/bin/sh
-exec "$JAVA_BIN" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$ROOT/build/dawn-selfhost.jar" "\$@"
-EOF
-    chmod +x "$RUNNER"
-  fi
-fi
 
 if [ $# -gt 0 ]; then
   cases=("$@")
@@ -224,7 +241,7 @@ launch_run() { # src out-file rc-file
     running=$((running - 1))
   done
   (
-    "$RUNNER" run "$src" > "$out" 2>&1
+    "$RUNNER" "${RUN_ARGS[@]}" "$src" > "$out" 2>&1
     printf '%d\n' "$?" > "$rcfile"
   ) &
   running=$((running + 1))

@@ -39,9 +39,6 @@ mutant's jar).
 """
 
 import os
-
-# JVM __lower and parse oracle; preserve the independent JVM consumer.
-os.environ["DAWN_SEED_CHAIN"] = "jar"
 import importlib.util
 from pathlib import Path
 import re
@@ -69,7 +66,10 @@ def configure_native_driver(candidate: str) -> None:
         raise ValueError(f"cannot load {contract_path}")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    resolved, _banner = mod.verify_native_dawnc(candidate)
+    if candidate:
+        resolved, _banner = mod.verify_native_dawnc(candidate)
+    else:
+        resolved, _banner = mod.ensure_default_native_dawnc(ROOT)
     os.environ.pop("DAWN_SEED_CHAIN", None)
     os.environ.pop("DAWN_SEED", None)
     DAWN = [resolved]
@@ -100,6 +100,7 @@ def verify_native_use_java_refusal(name: str, source: Path) -> list:
 # (source, module listing, functions to check or None for all)
 CASES = {
     "corpus": (HERE / "corpus.dawn", None),
+    "native_corpus": (HERE / "native_corpus.dawn", None),
     "flash_attn": (KERNELS, ["flash_attn"]),
     "softmax": (KERNELS, ["softmax"]),
     "vadd": (KERNELS, ["vadd"]),
@@ -334,7 +335,7 @@ def main() -> None:
         else:
             rest.append(argv[i])
             i += 1
-    if dawnc_arg:
+    if dawnc_arg or not os.environ.get("DAWN_BIN"):
         try:
             configure_native_driver(dawnc_arg)
         except ValueError as exc:

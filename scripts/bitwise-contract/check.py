@@ -11,9 +11,6 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import os
-
-# JVM C emitter and independent native oracle; keep this consumer independent of the default chain.
-os.environ["DAWN_SEED_CHAIN"] = "jar"
 from pathlib import Path
 import shutil
 import subprocess
@@ -23,7 +20,14 @@ import threading
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
-DAWN = ROOT / "bin/dawn"
+_SCRIPTS_DIR = str(Path(__file__).resolve().parents[1])
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from native_driver_contract import (  # noqa: E402
+    compile_native_units_o0,
+    ensure_default_native_dawnc,
+    verify_native_dawnc,
+)
 
 
 def load(path):
@@ -61,20 +65,23 @@ def detect_jobs():
     return max(1, min(4, _available_cpus()))
 
 
-def ensure_warm():
+def ensure_warm(dawnc_arg=None):
     global _WARM
     if _WARM is not None:
         return _WARM
     with _WARM_LOCK:
         if _WARM is not None:
             return _WARM
-        env = dict(os.environ, DAWN_SEED_CHAIN="jar")
-        run([DAWN, "--version"], env=env)
-        java_proc = run([DAWN], env={**env, "DAWN_LAUNCHER_PRINT_JAVA": "1"})
-        java_bin = java_proc.stdout.strip().splitlines()[-1].strip()
-        head_jar = ROOT / "build/dawn-selfhost.jar"
-        base_env = dict(env, DAWN_STD=str(ROOT / "std"))
-        _WARM = (java_bin, head_jar, base_env)
+        raw = dawnc_arg if dawnc_arg is not None else os.environ.get("DAWNC_BIN", "").strip()
+        resolved, _banner = (
+            verify_native_dawnc(raw) if raw else ensure_default_native_dawnc(ROOT)
+        )
+        os.environ.pop("DAWN_SEED_CHAIN", None)
+        os.environ.pop("DAWN_SEED", None)
+        base_env = dict(os.environ, DAWN_STD=str(ROOT / "std"))
+        base_env.pop("DAWN_SEED_CHAIN", None)
+        base_env.pop("DAWN_SEED", None)
+        _WARM = (Path(resolved), base_env)
         return _WARM
 
 
@@ -85,23 +92,24 @@ def run(args, *, expected=0, env=None):
     return p
 
 
-def run_head(args, *, expected=0, tmp_dir=None, jar=None, skip_dep_reexec=False):
-    java_bin, head_jar, base_env = ensure_warm()
-    use_jar = head_jar if jar is None else jar
+def run_head(args, *, expected=0, tmp_dir=None, driver=None, skip_dep_reexec=False):
+    head_bin, base_env = ensure_warm()
+    use_bin = head_bin if driver is None else Path(driver)
     env = dict(base_env)
-    cmd = [
-        java_bin, "-XX:-UsePerfData", "-Xss512m", "-Xmx2g",
-        "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1",
-    ]
     if tmp_dir is not None:
         tdir = Path(tmp_dir)
         tdir.mkdir(parents=True, exist_ok=True)
         env["TMPDIR"] = str(tdir)
-        cmd.append(f"-Djava.io.tmpdir={tdir}")
-    if skip_dep_reexec and "DAWN_SELFHOST_CP" not in env:
-        env["DAWN_SELFHOST_CP"] = ""
-    cmd.extend(["-jar", str(use_jar), *map(str, args)])
+    cmd = [str(use_bin), *map(str, args)]
     return run(cmd, expected=expected, env=env)
+
+
+def build_native_mutant(entry, out_bin, cc_cache, tmp_dir):
+    units_dir = out_bin.with_suffix(".units")
+    if units_dir.exists():
+        shutil.rmtree(units_dir)
+    run_head(["emitc", entry, "--split", units_dir, "--std", ROOT / "std"], tmp_dir=tmp_dir / "emitc")
+    compile_native_units_o0(units_dir, out_bin, cc_cache, ROOT, jobs=2)
 
 
 def dawn_list(xs):
@@ -143,7 +151,7 @@ def build_cross_layer_pkg(work, package, src_dir, module):
             tests.append("}")
     with (target / "src" / f"{module}.dawn").open("a") as f:
         f.write("\n".join(tests) + "\n")
-    p = run_head(["test", target], tmp_dir=pkg_root / "tmp", skip_dep_reexec=True)
+    p = run_head(["test", "-O0", target], tmp_dir=pkg_root / "tmp", skip_dep_reexec=True)
     matched = [s for s in p.stdout.splitlines() if s.startswith("PASS  ") and "closeout integer oracle" in s]
     if len(matched) != 28:
         raise RuntimeError(f"{package}: expected 28 executed oracle tests:\n{p.stdout}")
@@ -185,10 +193,10 @@ def run_ubsan_case(work, name, cc_map, rt_objs):
         source = source.with_suffix(".dawn")
     want = (ROOT / "scripts/spike-native" / f"{name}.expect").read_text()
     tdir = work / f"tmp-ubsan-{name}"
-    if run_head(["run", source], tmp_dir=tdir / "jvm").stdout != want:
-        raise RuntimeError(f"{name}: JVM oracle mismatch")
+    if run_head(["run", "-O0", source], tmp_dir=tdir / "native").stdout != want:
+        raise RuntimeError(f"{name}: native oracle mismatch")
     c = work / f"{name}.c"
-    run_head(["__emitc", source, "-o", c], tmp_dir=tdir / "emitc")
+    run_head(["emitc", source, "-o", c], tmp_dir=tdir / "emitc")
     lines = []
     for family, cc in cc_map:
         for opt in ["-O0", "-O2"]:
@@ -201,10 +209,10 @@ def run_ubsan_case(work, name, cc_map, rt_objs):
     return lines
 
 
-def checker(jar, case, std, tmp_dir=None):
+def checker(driver, case, std, tmp_dir=None):
     p = run_head(
         ["__check", "--std", std, ROOT / "scripts/checker-corpus/cases" / case],
-        jar=jar,
+        driver=driver,
         tmp_dir=tmp_dir,
     )
     return "\n".join(s for s in p.stdout.splitlines() if s.startswith("D\t"))
@@ -218,31 +226,32 @@ PROBES = {
 }
 
 
-def run_one_control(work, name, std, cases, rt_objs):
+def run_one_control(work, name, std, cases, rt_objs, cc_cache):
     tree = work / name
+    res = run([sys.executable, "-B", ROOT / "scripts/native-source-tree.py", tree])
+    entry = Path(res.stdout.strip().splitlines()[-1].strip())
     tdir = tree / "tmp"
     tdir.mkdir(parents=True, exist_ok=True)
-    for part in ["selfhost", "compiler-plan", "std"]:
-        shutil.copytree(ROOT / part, tree / part, ignore=shutil.ignore_patterns("build", ".dawn"))
-    run([sys.executable, "-B", ROOT / "scripts/native-source-tree.py", "--link-compiler-packages", tree])
+    if name in PROBES:
+        shutil.copytree(ROOT / "std", tree / "std", ignore=shutil.ignore_patterns("build", ".dawn"))
     run([sys.executable, MUTATOR, name, tree])
     if name in PROBES:
-        (tree / "scripts").mkdir()
+        (tree / "scripts").mkdir(exist_ok=True)
         shutil.copy(ROOT / "scripts/gen-stdsrc.py", tree / "scripts/gen-stdsrc.py")
         run([sys.executable, tree / "scripts/gen-stdsrc.py"])
-    jar = tree / "compiler.jar"
-    run_head(["build", tree / "selfhost", "-o", jar], tmp_dir=tdir / "build")
-    run_head(["--version"], jar=jar, tmp_dir=tdir / "ver")
+    mutant_bin = tree / "dawnc-mutant"
+    build_native_mutant(entry, mutant_bin, cc_cache, tdir)
+    run_head(["--version"], driver=mutant_bin, tmp_dir=tdir / "ver")
     lines = []
     if name == "effect-forward":
-        p = run_head(["test", tree / "selfhost/src/check/checker.dawn"], expected=None,
-                     tmp_dir=tdir / "test", skip_dep_reexec=True)
+        p = run_head(["test", "-O0", tree / "selfhost/src/check/checker.dawn"], expected=None,
+                     driver=mutant_bin, tmp_dir=tdir / "test", skip_dep_reexec=True)
         marker = "FAIL  check/checker :: bitwise Int operators keep native TAST and Amount reduces before a count is checked"
         if p.returncode == 0 or marker not in p.stdout or "\nerror:" in p.stdout + p.stderr:
             raise RuntimeError(f"{name}: missed owning checker test:\n{p.stdout[-4000:]}")
     elif name not in PROBES:
         case = "binary_ops.dawn" if name == "int-trait" else "bitwise_ops.dawn"
-        if checker(jar, case, std, tmp_dir=tdir / "check") == cases[case]:
+        if checker(mutant_bin, case, std, tmp_dir=tdir / "check") == cases[case]:
             raise RuntimeError(f"{name}: checker corpus stayed green")
     else:
         mod, ty, expr, args, want = PROBES[name]
@@ -250,15 +259,15 @@ def run_one_control(work, name, std, cases, rt_objs):
         source.write_text(f"# Runtime operands prevent folding away the mutation.\nuse std/int/{mod}\n"
                           f"fn probe(a: {ty}, n: Int) -> Int = {expr}\n"
                           f'pub fn main() -> Unit !io = println(to_string(probe({args})))\n')
-        if run_head(["run", source], tmp_dir=tdir / "pos").stdout != want:
+        if run_head(["run", "-O0", source], tmp_dir=tdir / "pos").stdout != want:
             raise RuntimeError(f"{name}: positive control failed")
         if name == "c-truncation":
             c, target = tree / "probe.c", tree / "probe.bin"
-            run_head(["__emitc", source, "-o", c], jar=jar, tmp_dir=tdir / "emitc")
+            run_head(["emitc", source, "-o", c], driver=mutant_bin, tmp_dir=tdir / "emitc")
             c_build(c, target, "gcc", "-O2", rt_obj=rt_objs.get(("gcc", "-O2")))
             p = run([target])
         else:
-            p = run_head(["run", "--std", tree / "std", source], jar=jar, tmp_dir=tdir / "mutrun")
+            p = run_head(["run", "-O0", "--std", tree / "std", source], driver=mutant_bin, tmp_dir=tdir / "mutrun")
         if p.stdout == want or p.stderr:
             raise RuntimeError(f"{name}: numerical control stayed green or crashed: {p}")
         lines.append(f"RED {name}: expected={want.strip()} actual={p.stdout.strip()}")
@@ -271,8 +280,9 @@ def main():
     parser.add_argument("--only", choices=NAMES)
     parser.add_argument("--values-only", action="store_true")
     parser.add_argument("--controls-only", action="store_true")
+    parser.add_argument("--dawnc", default=None)
     args = parser.parse_args()
-    ensure_warm()
+    head_bin, _ = ensure_warm(args.dawnc)
     jobs = detect_jobs()
     do_values = not args.only and not args.controls_only
     do_controls = not args.values_only
@@ -286,6 +296,8 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="bitwise-contract-") as tmp:
         work = Path(tmp)
+        cc_cache = work / "cc-cache"
+        cc_cache.mkdir()
         with ThreadPoolExecutor(max_workers=jobs) as pool:
             rt_objs = {}
             if do_values:
@@ -300,11 +312,13 @@ def main():
                 std.mkdir()
                 (std / "modules.txt").write_text("# Prelude-only checker control.\n")
                 case_futs = {
-                    case: pool.submit(checker, ROOT / "build/dawn-selfhost.jar", case, std, work / f"tmp-base-{case}")
+                    case: pool.submit(checker, head_bin, case, std, work / f"tmp-base-{case}")
                     for case in ["binary_ops.dawn", "bitwise_ops.dawn"]
                 }
+                baseline_tree = work / "baseline-native-src"
+                res = run([sys.executable, "-B", ROOT / "scripts/native-source-tree.py", baseline_tree])
                 baseline_checker_fut = pool.submit(
-                    run_head, ["test", ROOT / "selfhost/src/check/checker.dawn"],
+                    run_head, ["test", "-O0", baseline_tree / "selfhost/src/check/checker.dawn"],
                     tmp_dir=work / "tmp-base-checker", skip_dep_reexec=True,
                 )
                 for case, fut in case_futs.items():
@@ -313,7 +327,7 @@ def main():
             # Schedule longest selfhost mutant builds first, alongside value legs,
             # then replay every PASS/RED line in exact registry/matrix order.
             control_futs = [
-                (name, pool.submit(run_one_control, work, name, std, cases, rt_objs))
+                (name, pool.submit(run_one_control, work, name, std, cases, rt_objs, cc_cache))
                 for name in selected_controls
             ]
             cross_futs = []

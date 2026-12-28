@@ -64,9 +64,6 @@ import argparse
 import html
 import io
 import os
-
-# JVM CLI regression oracle; keep this consumer independent of the default chain.
-os.environ["DAWN_SEED_CHAIN"] = "jar"
 import re
 import shutil
 import subprocess
@@ -482,8 +479,20 @@ def main():
         except ValueError as err:
             print(f"lex-properties: {err}", file=sys.stderr)
             return 2
+        os.environ.pop("DAWN_SEED_CHAIN", None)
+        os.environ.pop("DAWN_SEED", None)
     elif a.dawn is None:
-        a.dawn = os.path.join(ROOT, "bin", "dawn")
+        scripts_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from native_driver_contract import ensure_default_native_dawnc
+        try:
+            a.dawn, _ = ensure_default_native_dawnc(ROOT)
+        except ValueError as err:
+            print(f"lex-properties: {err}", file=sys.stderr)
+            return 2
+        os.environ.pop("DAWN_SEED_CHAIN", None)
+        os.environ.pop("DAWN_SEED", None)
     if a.self_test:
         return self_test(a.dawn)
 
