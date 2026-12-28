@@ -81,7 +81,7 @@ with tempfile.TemporaryDirectory(prefix='tile-probe-contract.') as tmp:
     work = Path(tmp)
     evidence = args.out or work / 'evidence'
     evidence.mkdir(parents=True, exist_ok=True)
-    for name in ['work', 'slots', 'empty']:
+    for name in ['work', 'slots', 'empty', 'cc-cache']:
         (work / name).mkdir()
     dawnc = args.dawnc.resolve()
     runner = str(args.runner.resolve())
@@ -93,6 +93,7 @@ with tempfile.TemporaryDirectory(prefix='tile-probe-contract.') as tmp:
     env.update(PLAY_UNSAFE_LOCAL='1', PLAY_PACKAGES=str(tile_pkgs),
                PLAY_WORK_ROOT=str(work / 'work'), PLAY_SLOT_DIR=str(work / 'slots'),
                PLAY_ANSWERS=str(work / 'empty'), JAVA_HOME='/nonexistent')
+    env.setdefault('DAWN_CC_CACHE_DIR', str(work / 'cc-cache'))
     if not env.get('PLAY_TOOLCHAIN_ID'):
         version = subprocess.check_output([str(dawnc), '--version'], text=True).strip().splitlines()[-1]
         env['PLAY_TOOLCHAIN_ID'] = version.removeprefix('dawnc ').replace(' (native)', '')
@@ -106,7 +107,18 @@ p = pathlib.Path(os.environ['PLAY_PROBE_CASE'])
 tool = ''' + repr(str(dawnc)) + '''
 entry = {'tool': 'native', 'command': a[0]}
 if a[0] == 'build':
-    root = pathlib.Path(a[1])
+    pos = []
+    i = 1
+    while i < len(a):
+        if a[i] == '-o':
+            i += 2
+            continue
+        if a[i].startswith('-'):
+            i += 1
+            continue
+        pos.append(a[i])
+        i += 1
+    root = pathlib.Path(pos[0])
     entry['main'] = (root / 'src/main.dawn' if root.is_dir() else root).read_text()
     entry['probe'] = root.is_dir() and (root / 'src/explore_probe.dawn').exists()
     if entry['probe']:
