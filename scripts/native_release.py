@@ -51,15 +51,55 @@ PROOF = "native-bootstrap.json"
 INSTALLER = "install-native.py"
 API = "dawn-pub-api.json"
 API_DIFF = "dawn-pub-api-diff.md"
-# Upload order is part of the protocol (scripts/release-publish.py): the
+# Upload order is part of the protocol (scripts/release_publish.py): the
 # metadata is the seal and is therefore last.
 INSTALL_ASSETS = (JAR, JAR + ".sha256", ASSET, ASSET + ".sha256", installer.METADATA, INSTALLER)
 REPORT_ASSETS = (API, API_DIFF, PROOF)
 UPLOAD_ORDER = (JAR, JAR + ".sha256", ASSET, ASSET + ".sha256", INSTALLER, API, API_DIFF, PROOF,
                 installer.METADATA)
 assert sorted(UPLOAD_ORDER) == sorted(INSTALL_ASSETS + REPORT_ASSETS)
+# Schema 3 pure-native seven-asset protocol: omits dawn-selfhost.jar and its
+# sidecar while replacing jvm_reference with dual_cc_cross_check evidence.
+SCHEMA3_INSTALL_ASSETS = (ASSET, ASSET + ".sha256", installer.METADATA, INSTALLER)
+SCHEMA3_UPLOAD_ORDER = (
+    ASSET,
+    ASSET + ".sha256",
+    INSTALLER,
+    API,
+    API_DIFF,
+    PROOF,
+    installer.METADATA,
+)
+assert sorted(SCHEMA3_UPLOAD_ORDER) == sorted(SCHEMA3_INSTALL_ASSETS + REPORT_ASSETS)
+assert len(SCHEMA3_UPLOAD_ORDER) == 7
+assert JAR not in SCHEMA3_UPLOAD_ORDER and (JAR + ".sha256") not in SCHEMA3_UPLOAD_ORDER
 PROOF_FIELDS = ("schema kind source_commit lock_sha256 qualification_sha256 cold_sha256 "
                 "builder_sha256 native_sha256 identities_sha256")
+
+
+def upload_order_for(schema):
+    if type(schema) is int and schema == 2:
+        return UPLOAD_ORDER
+    if type(schema) is int and schema == 3:
+        return SCHEMA3_UPLOAD_ORDER
+    raise c.Rejected(f"release-metadata: unsupported release schema {schema!r}")
+
+
+def validate_dual_cc_proof(proof_or_path, expected_native_sha256=None):
+    """Load and validate a Schema 3 dual_cc_cross_check JSON proof object or file."""
+    if isinstance(proof_or_path, (str, Path)):
+        raw = Path(proof_or_path).read_bytes()
+        try:
+            dual = installer.parse_json(raw)
+        except ValueError as exc:
+            raise c.Rejected(f"release-dual-cc: invalid JSON: {exc}") from exc
+    else:
+        dual = proof_or_path
+    try:
+        installer.validate_dual_cc_cross_check(dual, expected_native_sha256)
+    except (ValueError, KeyError, TypeError) as exc:
+        raise c.Rejected(f"release-dual-cc: {exc}") from exc
+    return dual
 
 
 def canonical(value):
@@ -94,12 +134,12 @@ def compiler_identity(binary, version=None):
 
 # ---------------------------------------------------------------- aggregate
 
-def aggregate(directory, tag, lock=None):
-    """The nine-asset set is complete, every cross reference holds, nothing else."""
+def aggregate(directory, tag, lock=None, expected_schema=None):
+    """The schema 2 (9-asset) or schema 3 (7-asset) set is complete and cross-checked."""
     directory = Path(directory)
     names = sorted(p.name for p in directory.iterdir())
-    c.require(names == sorted(UPLOAD_ORDER), "release-assets",
-              f"expected exactly the nine release assets, found {names}")
+    c.require(installer.METADATA in names, "release-assets",
+              f"missing metadata {installer.METADATA}; found {names}")
     for name in names:
         c.require((directory / name).is_file() and not (directory / name).is_symlink(),
                   "release-assets", f"{name} is not a regular file")
@@ -108,17 +148,29 @@ def aggregate(directory, tag, lock=None):
         info = installer.metadata_for(raw, tag, environment.MODE.get())
     except (ValueError, KeyError, TypeError) as exc:
         raise c.Rejected(f"release-metadata: {exc}") from exc
+    schema = info["schema"]
+    if expected_schema is not None:
+        c.require(schema == expected_schema, "release-metadata",
+                  f"expected release schema {expected_schema}, found {schema}")
+    expected_order = upload_order_for(schema)
+    c.require(names == sorted(expected_order), "release-assets",
+              f"expected exactly the {len(expected_order)} schema {schema} release assets, found {names}")
     c.require(raw == canonical(info), "release-metadata", "metadata is not in canonical form")
     payload = (directory / ASSET).read_bytes()
     try:
         installer.verify_payload(payload, (directory / (ASSET + ".sha256")).read_bytes(), info)
     except ValueError as exc:
         raise c.Rejected(f"release-payload: {exc}") from exc
-    jar = (directory / JAR).read_bytes()
-    reference = info["jvm_reference"]
-    c.require(sha256(jar) == reference["sha256"] and
-              (directory / (JAR + ".sha256")).read_bytes() == f"{sha256(jar)}  {JAR}\n".encode(),
-              "release-jar", "JVM reference bytes differ from metadata or sidecar")
+    if schema == 2:
+        jar = (directory / JAR).read_bytes()
+        reference = info["jvm_reference"]
+        c.require(sha256(jar) == reference["sha256"] and
+                  (directory / (JAR + ".sha256")).read_bytes() == f"{sha256(jar)}  {JAR}\n".encode(),
+                  "release-jar", "JVM reference bytes differ from metadata or sidecar")
+    else:
+        c.require(JAR not in names and (JAR + ".sha256") not in names,
+                  "release-assets", "schema 3 release must not ship JVM JAR assets")
+        validate_dual_cc_proof(info["dual_cc_cross_check"], info["native"]["sha256"])
     proof_bytes = (directory / PROOF).read_bytes()
     try:
         proof = json.loads(proof_bytes, object_pairs_hook=installer.no_duplicate_keys)
@@ -126,7 +178,7 @@ def aggregate(directory, tag, lock=None):
         raise c.Rejected(f"release-proof: {exc}") from exc
     c.require(type(proof) is dict and set(proof) == set(PROOF_FIELDS.split()), "release-proof",
               "proof must carry exactly its declared fields")
-    c.require(proof["schema"] == 2 and type(proof["schema"]) is int and proof["kind"] == "native-bootstrap" and
+    c.require(proof["schema"] == schema and type(proof["schema"]) is int and proof["kind"] == "native-bootstrap" and
               proof["source_commit"] == info["release"]["commit"] and
               proof["builder_sha256"] == info["builder"]["sha256"] and
               proof["native_sha256"] == info["native"]["sha256"] and
@@ -190,6 +242,9 @@ def produce(args):
 
 
 def _produce(args, chain_receipt):
+    schema = getattr(args, "schema", 2)
+    c.require(type(schema) is int and schema in (2, 3), "release-metadata",
+              f"unsupported producer schema {schema!r}")
     version = source_version()
     tag = args.expect_tag if environment.MODE.get() == 'rehearsal' else "v" + version
     environment.tag(tag)
@@ -206,20 +261,40 @@ def _produce(args, chain_receipt):
     lock_path = Path(args.lock)
     lock = lockchain.release_lock(lock_path)
     native, builder = Path(args.native).absolute(), Path(args.builder).absolute()
-    c.verify_elf(native.read_bytes())
-    c.verify_elf(builder.read_bytes())
+    native_bytes, builder_bytes = native.read_bytes(), builder.read_bytes()
+    c.verify_elf(native_bytes)
+    c.verify_elf(builder_bytes)
     _, b_id = compiler_identity(native, version)
     _, a_id = compiler_identity(builder, version)
-    jdk21, jdk26 = Path(args.jdk21_jar).read_bytes(), Path(args.jdk26_jar).read_bytes()
-    c.require(jdk21 == jdk26, "release-jar", "the JDK 21 and JDK 26 candidates differ")
+    jdk21_path = getattr(args, "jdk21_jar", None)
+    jdk26_path = getattr(args, "jdk26_jar", None)
+    dual_cc_path = getattr(args, "dual_cc_proof", None)
+    if schema == 2:
+        c.require(jdk21_path and jdk26_path, "release-jar",
+                  "schema 2 produce requires --jdk21-jar and --jdk26-jar")
+        c.require(not dual_cc_path, "release-dual-cc",
+                  "schema 2 produce does not accept --dual-cc-proof")
+        jdk21, jdk26 = Path(jdk21_path).read_bytes(), Path(jdk26_path).read_bytes()
+        c.require(jdk21 == jdk26, "release-jar", "the JDK 21 and JDK 26 candidates differ")
+        dual_cc = None
+    else:
+        c.require(not jdk21_path and not jdk26_path, "release-jar",
+                  "schema 3 pure-native produce forbids --jdk21-jar and --jdk26-jar")
+        c.require(bool(dual_cc_path), "release-dual-cc",
+                  "schema 3 produce requires --dual-cc-proof")
+        dual_cc = validate_dual_cc_proof(dual_cc_path, sha256(native_bytes))
+        jdk21 = jdk26 = None
     if not args.skip_smoke:
         smoke(native)
     out.mkdir(parents=True, mode=0o755)
-    native_bytes, builder_bytes = native.read_bytes(), builder.read_bytes()
     (out / ASSET).write_bytes(native_bytes)
     (out / ASSET).chmod(0o755)
-    (out / JAR).write_bytes(jdk21)
-    for name in (ASSET, JAR):
+    if schema == 2:
+        (out / JAR).write_bytes(jdk21)
+        hashed = (ASSET, JAR)
+    else:
+        hashed = (ASSET,)
+    for name in hashed:
         (out / (name + ".sha256")).write_text(f"{sha256((out / name).read_bytes())}  {name}\n")
     import repo_env
     import native_installer_bundle
@@ -229,7 +304,7 @@ def _produce(args, chain_receipt):
     shutil.copyfile(args.pub_api_diff, out / API_DIFF)
     cold = sha256(canonical(chain_receipt))
     info = {
-        "schema": 2,
+        "schema": schema,
         "release": {"tag": tag, "version": version, "commit": commit},
         "native": {"name": ASSET, "kind": "native-elf", "stage": "B", "sha256": sha256(native_bytes),
                    "size": len(native_bytes), "build_id": b_id, "target": installer.TARGET},
@@ -241,11 +316,16 @@ def _produce(args, chain_receipt):
                    "toolchain_sha256": chain_receipt["compilation"]["toolchain_sha256"],
                    "recipe_sha256": chain_receipt["compilation"]["recipe_sha256"]},
         "proof": {"name": PROOF, "sha256": "0" * 64},
-        "jvm_reference": {"name": JAR, "kind": "jvm-jar", "sha256": sha256(jdk21), "commit": commit,
-                          "jdk_equivalence_sha256": sha256(canonical(
-                              {"jdk21": sha256(jdk21), "jdk26": sha256(jdk26)}))},
     }
-    proof = {"schema": 2, "kind": "native-bootstrap", "source_commit": commit,
+    if schema == 2:
+        info["jvm_reference"] = {
+            "name": JAR, "kind": "jvm-jar", "sha256": sha256(jdk21), "commit": commit,
+            "jdk_equivalence_sha256": sha256(canonical(
+                {"jdk21": sha256(jdk21), "jdk26": sha256(jdk26)})),
+        }
+    else:
+        info["dual_cc_cross_check"] = dual_cc
+    proof = {"schema": schema, "kind": "native-bootstrap", "source_commit": commit,
              "lock_sha256": sha256(lock_path.read_bytes()),
              "qualification_sha256": lock["lineage"]["qualification_sha256"],
              "cold_sha256": cold, "builder_sha256": info["builder"]["sha256"],
@@ -254,7 +334,7 @@ def _produce(args, chain_receipt):
     (out / PROOF).write_bytes(proof_bytes)
     info["proof"]["sha256"] = sha256(proof_bytes)
     (out / installer.METADATA).write_bytes(canonical(info))
-    aggregate(out, tag, lock_path)
+    aggregate(out, tag, lock_path, expected_schema=schema)
     with tempfile.TemporaryDirectory(prefix="native-release-install-") as prefix:
         with native_fetch.origin_downloads(installer, tag, environment.MODE.get(), commit):
             installed = installer.install(tag, prefix, str(out), environment.MODE.get())
@@ -287,11 +367,13 @@ def main():
     for name in ('lock', 'chain-receipt', 'native', 'builder'):
         p.add_argument('--' + name, required=True)
     p = sub.add_parser("produce")
+    p.add_argument("--schema", type=int, choices=(2, 3), default=2)
     p.add_argument("--lock", required=True)
     p.add_argument("--native", required=True)
     p.add_argument("--builder", required=True)
-    p.add_argument("--jdk21-jar", required=True)
-    p.add_argument("--jdk26-jar", required=True)
+    p.add_argument("--jdk21-jar")
+    p.add_argument("--jdk26-jar")
+    p.add_argument("--dual-cc-proof")
     p.add_argument("--pub-api", required=True)
     p.add_argument("--pub-api-diff", required=True)
     p.add_argument("--chain-receipt", required=True)
@@ -303,6 +385,7 @@ def main():
     p.add_argument("directory")
     p.add_argument("tag")
     p.add_argument("--lock")
+    p.add_argument("--schema", type=int, choices=(2, 3))
     p.add_argument('--env', choices=('prod', 'rehearsal'), default='prod')
     args = parser.parse_args()
     try:
@@ -318,8 +401,9 @@ def main():
         elif args.command == "produce":
             produce(args)
         else:
-            aggregate(args.directory, args.tag, args.lock)
-            print("OK: nine-asset aggregate")
+            info = aggregate(args.directory, args.tag, args.lock, expected_schema=args.schema)
+            count = len(upload_order_for(info["schema"]))
+            print(f"OK: schema {info['schema']} ({count}-asset) aggregate")
     except (c.Rejected, OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"REJECT {exc}", file=sys.stderr)
         return 1

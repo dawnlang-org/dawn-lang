@@ -135,12 +135,68 @@ def version_key(version):
     return tuple(int(part) for part in version.split("."))
 
 
+def validate_dual_cc_cross_check(dual, native_sha256=None):
+    """Validate Schema 3 dual C-compiler (clang vs gcc) four-invariant proof."""
+    shape(
+        dual,
+        "primary_family secondary_family b_clang_sha256 c_clang_sha256 "
+        "b_gcc_sha256 c_gcc_sha256 cross_clang_sha256 cross_gcc_sha256 "
+        "emit_c_clang_sha256 emit_c_gcc_sha256",
+        "dual_cc_cross_check",
+    )
+    require(
+        dual["primary_family"] == "clang" and dual["secondary_family"] == "gcc",
+        "dual_cc_cross_check families must be primary clang and secondary gcc",
+    )
+    for key in (
+        "b_clang_sha256",
+        "c_clang_sha256",
+        "b_gcc_sha256",
+        "c_gcc_sha256",
+        "cross_clang_sha256",
+        "cross_gcc_sha256",
+        "emit_c_clang_sha256",
+        "emit_c_gcc_sha256",
+    ):
+        require(is_sha(dual[key]), f"dual_cc_cross_check invalid digest for {key}")
+    require(
+        dual["b_clang_sha256"] == dual["c_clang_sha256"],
+        "dual_cc_cross_check invariant 1 failed: clang B != C",
+    )
+    require(
+        native_sha256 is None or dual["b_clang_sha256"] == native_sha256,
+        "dual_cc_cross_check primary clang ELF does not match native asset sha256",
+    )
+    require(
+        dual["b_gcc_sha256"] == dual["c_gcc_sha256"],
+        "dual_cc_cross_check invariant 2 failed: gcc B != C",
+    )
+    require(
+        dual["b_clang_sha256"] != dual["b_gcc_sha256"],
+        "dual_cc_cross_check primary and secondary ELFs must come from distinct C compilers",
+    )
+    require(
+        dual["emit_c_clang_sha256"] == dual["emit_c_gcc_sha256"],
+        "dual_cc_cross_check invariant 3 failed: clang and gcc emitted C differ",
+    )
+    require(
+        dual["cross_clang_sha256"] == dual["b_clang_sha256"]
+        and dual["cross_gcc_sha256"] == dual["b_gcc_sha256"],
+        "dual_cc_cross_check invariant 4 failed: cross-stage closure mismatch",
+    )
+
+
 def metadata_for(raw, tag, environment="prod"):
-    """Validate dawn-toolchain.json, schema 2. There is no schema 1 path."""
+    """Validate dawn-toolchain.json (schema 2 dual-chain or schema 3 pure-native)."""
     info = parse_json(raw)
-    shape(info, "schema release native builder bootstrap recipe proof jvm_reference", "metadata")
-    require(type(info["schema"]) is int and info["schema"] == 2,
-            "unsupported toolchain metadata schema: schema 2 is required")
+    require(type(info) is dict and "schema" in info, "metadata: expected object with schema")
+    schema = info["schema"]
+    require(type(schema) is int and schema in (2, 3),
+            "unsupported toolchain metadata schema: schema 2 or 3 is required")
+    if schema == 2:
+        shape(info, "schema release native builder bootstrap recipe proof jvm_reference", "metadata")
+    else:
+        shape(info, "schema release native builder bootstrap recipe proof dual_cc_cross_check", "metadata")
     release = info["release"]
     shape(release, "tag version commit", "release")
     release_tag(tag, environment)
@@ -189,11 +245,14 @@ def metadata_for(raw, tag, environment="prod"):
     proof = info["proof"]
     shape(proof, "name sha256", "proof")
     require(proof["name"] == "native-bootstrap.json" and is_sha(proof["sha256"]), "invalid proof reference")
-    reference = info["jvm_reference"]
-    shape(reference, "name kind sha256 commit jdk_equivalence_sha256", "JVM reference")
-    require((reference["name"], reference["kind"]) == ("dawn-selfhost.jar", "jvm-jar") and
-            reference["commit"] == release["commit"] and is_sha(reference["sha256"]) and
-            is_sha(reference["jdk_equivalence_sha256"]), "JVM reference identity differs")
+    if schema == 2:
+        reference = info["jvm_reference"]
+        shape(reference, "name kind sha256 commit jdk_equivalence_sha256", "JVM reference")
+        require((reference["name"], reference["kind"]) == ("dawn-selfhost.jar", "jvm-jar") and
+                reference["commit"] == release["commit"] and is_sha(reference["sha256"]) and
+                is_sha(reference["jdk_equivalence_sha256"]), "JVM reference identity differs")
+    else:
+        validate_dual_cc_cross_check(info["dual_cc_cross_check"], native["sha256"])
     return info
 
 

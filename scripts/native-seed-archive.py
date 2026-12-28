@@ -103,8 +103,9 @@ def retain(tag, lock_path=None, qualification=None):
               'sealed release lacks its permanent qualification; publish a new tag')
     c.require(names.count(asset) <= 1, 'qualification-archive', 'duplicate permanent qualification')
     if qualification is not None:
-        c.require(all(names.count(n) == 1 for n in nr.UPLOAD_ORDER), 'qualification-archive',
-                  'a promoted seed needs a complete sealed nine-asset release')
+        order = nr.upload_order_for(info.get('schema', 2))
+        c.require(all(names.count(n) == 1 for n in order), 'qualification-archive',
+                  f'a promoted seed needs a complete sealed {len(order)}-asset schema {info.get("schema", 2)} release')
     with tempfile.TemporaryDirectory(prefix='native-qualification-release-') as tmp:
         directory = Path(tmp)
         archive = directory / asset
