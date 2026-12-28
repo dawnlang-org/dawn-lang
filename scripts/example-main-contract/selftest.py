@@ -56,6 +56,9 @@ def install_contract(root: Path, stdout: str) -> Path:
     target_dir = root / "scripts/example-main-contract"
     target_dir.mkdir(parents=True)
     shutil.copy2(CONTRACT / "run.py", target_dir / "run.py")
+    (root / "scripts/native_driver_contract.py").symlink_to(
+        ROOT / "scripts/native_driver_contract.py"
+    )
     (target_dir / "registry.json").write_text(
         json.dumps(registry(stdout), ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
@@ -66,10 +69,11 @@ def install_contract(root: Path, stdout: str) -> Path:
 
 
 def install_real_toolchain(root: Path) -> None:
+    ndc = root / "scripts/native_driver_contract.py"
+    if not ndc.exists():
+        ndc.parent.mkdir(parents=True, exist_ok=True)
+        ndc.symlink_to(ROOT / "scripts/native_driver_contract.py")
     if os.environ.get("DAWNC_BIN"):
-        (root / "scripts/native_driver_contract.py").symlink_to(
-            ROOT / "scripts/native_driver_contract.py"
-        )
         (root / "std").symlink_to(ROOT / "std", target_is_directory=True)
         return
     jar = ROOT / "build/dawn-selfhost.jar"

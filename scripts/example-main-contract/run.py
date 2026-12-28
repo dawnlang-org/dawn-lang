@@ -412,20 +412,21 @@ def main() -> int:
 
     dawnc: str | None = None
     dawnc_raw = dawnc_arg if dawnc_arg is not None else os.environ.get("DAWNC_BIN")
-    scripts_dir = str(Path(__file__).resolve().parents[1])
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    from native_driver_contract import ensure_default_native_dawnc, verify_native_dawnc
-    try:
-        if dawnc_raw is not None:
-            dawnc, _ = verify_native_dawnc(dawnc_raw)
-        else:
-            dawnc, _ = ensure_default_native_dawnc(ROOT)
-    except ValueError as err:
-        print(f"example-main-contract: {err}", file=sys.stderr)
-        return 2
-    os.environ.pop("DAWN_SEED_CHAIN", None)
-    os.environ.pop("DAWN_SEED", None)
+    if dawnc_raw is not None or os.environ.get("DAWN_SEED_CHAIN") != "jar":
+        scripts_dir = str(Path(__file__).resolve().parents[1])
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from native_driver_contract import ensure_default_native_dawnc, verify_native_dawnc
+        try:
+            if dawnc_raw is not None:
+                dawnc, _ = verify_native_dawnc(dawnc_raw)
+            else:
+                dawnc, _ = ensure_default_native_dawnc(ROOT)
+        except ValueError as err:
+            print(f"example-main-contract: {err}", file=sys.stderr)
+            return 2
+        os.environ.pop("DAWN_SEED_CHAIN", None)
+        os.environ.pop("DAWN_SEED", None)
 
     try:
         registered = validate_targets(load_registry())

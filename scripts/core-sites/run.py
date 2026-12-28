@@ -30,6 +30,9 @@ exactly once, on every push and without building anything.
 """
 
 import os
+
+# JAR build or JVM artifact oracle; keep this consumer independent of the default chain.
+os.environ["DAWN_SEED_CHAIN"] = "jar"
 from pathlib import Path
 import runpy
 import shutil
@@ -40,14 +43,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / "scripts" / "core-sites"
-_SCRIPTS_DIR = str(Path(__file__).resolve().parents[1])
-if _SCRIPTS_DIR not in sys.path:
-    sys.path.insert(0, _SCRIPTS_DIR)
-from native_driver_contract import (  # noqa: E402
-    compile_native_units_o0,
-    ensure_default_native_dawnc,
-    verify_native_dawnc,
-)
+DAWN = os.environ.get("DAWN_BIN", str(ROOT / "bin" / "dawn"))
 
 EXPECT = {
     "absolute": ("is no call the parser sees", "fall in no function of the file"),
@@ -62,56 +58,31 @@ def run(cmd, env=None, timeout=1800):
                           stderr=subprocess.STDOUT, timeout=timeout)
 
 
-def resolve_host_dawnc() -> str:
-    raw = os.environ.get("DAWNC_BIN", "").strip()
-    resolved, _banner = (
-        verify_native_dawnc(raw) if raw else ensure_default_native_dawnc(ROOT)
-    )
-    os.environ.pop("DAWN_SEED_CHAIN", None)
-    os.environ.pop("DAWN_SEED", None)
-    return resolved
+def copy_tree(dest: Path) -> None:
+    for directory in ("selfhost", "compiler-plan"):
+        shutil.copytree(ROOT / directory, dest / directory,
+                        ignore=shutil.ignore_patterns("build", ".dawn"))
+    for link in ("packages", "std"):
+        (dest / link).symlink_to(ROOT / link, target_is_directory=True)
 
 
-def copy_tree(dest: Path) -> Path:
-    res = run([sys.executable, "-B", str(ROOT / "scripts/native-source-tree.py"), str(dest)])
-    if res.returncode != 0:
-        raise SystemExit(f"FAIL: native-source-tree.py failed\n{res.stdout[-3000:]}")
-    return Path(res.stdout.strip().splitlines()[-1].strip())
-
-
-def build_native(host_dawnc: str, entry: Path, out_bin: Path, cc_cache: Path) -> None:
-    units_dir = out_bin.with_suffix(".units")
-    if units_dir.exists():
-        shutil.rmtree(units_dir)
-    emit = run([host_dawnc, "emitc", str(entry), "--split", str(units_dir),
-                "--std", str(ROOT / "std")])
-    if emit.returncode != 0:
-        raise SystemExit(f"FAIL: could not emit C for {out_bin.name}\n{emit.stdout[-3000:]}")
-    try:
-        compile_native_units_o0(units_dir, out_bin, cc_cache, ROOT)
-    except RuntimeError as exc:
-        raise SystemExit(f"FAIL: could not compile {out_bin.name}\n{exc}")
-
-
-def checked(dawnc_bin: Path):
-    env = dict(os.environ, DAWN_STD=str(ROOT / "std"))
-    env.pop("DAWN_SEED_CHAIN", None)
-    env.pop("DAWN_SEED", None)
-    env.pop("DAWNC_BIN", None)
-    return run([sys.executable, str(HERE / "check.py"), "--dawnc", str(dawnc_bin)], env=env)
-
-
-def dumped(dawnc_bin: Path, out: Path) -> str:
-    out.mkdir()
-    env = dict(os.environ, DAWN_STD=str(ROOT / "std"))
-    env.pop("DAWN_SEED_CHAIN", None)
-    env.pop("DAWN_SEED", None)
-    # Use native_corpus.dawn (pure Dawn) so `__lower --dump` runs natively
-    # without `use java` (corpus.dawn beside this file imports java.lang.Math).
-    result = run([str(dawnc_bin), "__lower", "--dump", str(out),
-                  str(HERE / "native_corpus.dawn")], env=env)
+def build(tree: Path, jar: Path) -> None:
+    result = run([DAWN, "build", str(tree / "selfhost"), "-o", str(jar)])
     if result.returncode != 0:
-        raise SystemExit(f"FAIL: `__lower --dump` failed with {dawnc_bin.name}\n{result.stdout[-3000:]}")
+        raise SystemExit(f"FAIL: could not build {jar.name}\n{result.stdout[-3000:]}")
+
+
+def checked(jar: Path):
+    env = dict(os.environ, DAWN_BIN=str(jar), DAWN_STD=str(ROOT / "std"))
+    return run([sys.executable, str(HERE / "check.py")], env=env)
+
+
+def dumped(jar: Path, out: Path) -> str:
+    out.mkdir()
+    result = run(["java", "-XX:-UsePerfData", "-Xss512m", "-Xmx2g", "-jar", str(jar), "__lower", "--dump", str(out),
+                  str(HERE / "corpus.dawn")], env=dict(os.environ, DAWN_STD=str(ROOT / "std")))
+    if result.returncode != 0:
+        raise SystemExit(f"FAIL: `__lower --dump` failed with {jar.name}\n{result.stdout[-3000:]}")
     return "".join(p.read_text(encoding="utf-8") for p in sorted(out.glob("*.core")))
 
 
@@ -121,38 +92,37 @@ def main() -> None:
     registry, apply = mutations["MUTATIONS"], mutations["apply"]
     if set(registry) != set(EXPECT):
         raise SystemExit(f"FAIL: mutate.py and run.py disagree about {sorted(set(registry) ^ set(EXPECT))}")
-    host_dawnc = resolve_host_dawnc()
     failures = []
     with tempfile.TemporaryDirectory(prefix="dawn-core-sites-") as temp:
         temp = Path(temp)
-        cc_cache = temp / "cc-cache"
-        cc_cache.mkdir()
-        head_bin = Path(host_dawnc)
-        positive = checked(head_bin)
+        head = temp / "head"
+        copy_tree(head)
+        head_jar = temp / "head.jar"
+        build(head, head_jar)
+        positive = checked(head_jar)
         if positive.returncode != 0:
             raise SystemExit(f"FAIL: positive control: check.py is red on HEAD\n{positive.stdout[-3000:]}")
         print("OK: positive control, check.py passes on an unmutated compiler", flush=True)
-        head_dump = dumped(head_bin, temp / "head-dump")
+        head_dump = dumped(head_jar, temp / "head-dump")
+        shutil.rmtree(head)
         for name, words in EXPECT.items():
             tree = temp / name
-            entry = copy_tree(tree)
+            copy_tree(tree)
             apply(name, tree)
-            mutant_bin = temp / f"{name}.dawnc"
-            build_native(host_dawnc, entry, mutant_bin, cc_cache)
+            jar = temp / f"{name}.jar"
+            build(tree, jar)
             if words is None:
-                if dumped(mutant_bin, temp / f"{name}-dump") != head_dump:
+                if dumped(jar, temp / f"{name}-dump") != head_dump:
                     print(f"OK: {name} changes the Core dump of the corpus", flush=True)
                 else:
                     failures.append(f"{name}: the Core dump did not change")
             else:
-                result = checked(mutant_bin)
+                result = checked(jar)
                 if result.returncode != 0 and any(w in result.stdout for w in words):
                     print(f"OK: {name} turns check.py red ({' | '.join(words)})", flush=True)
                 else:
                     failures.append(f"{name}: check.py did not fail with `{' | '.join(words)}`\n{result.stdout[-3000:]}")
             shutil.rmtree(tree)
-            mutant_bin.unlink(missing_ok=True)
-            shutil.rmtree(mutant_bin.with_suffix(".units"), ignore_errors=True)
     if failures:
         for f in failures:
             print("FAIL: " + f)

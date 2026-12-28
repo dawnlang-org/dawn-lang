@@ -33,6 +33,10 @@
 # comparison, `fma-two-roundings` the package's fused tests.
 set -euo pipefail
 
+# JAR build or JVM artifact oracle; keep this consumer independent of the default
+# chain unless an explicit --dawnc / DAWNC_BIN native Stage-B driver is supplied.
+export DAWN_SEED_CHAIN=jar
+
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 # shellcheck source=scripts/native_driver_contract.sh
@@ -58,43 +62,61 @@ done
 
 if [ -n "$dawnc" ]; then
   dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
-elif [ -n "${RUNNER_TEMP:-}" ] && [ -x "$RUNNER_TEMP/execution-closure/native/dawnc" ]; then
-  dawnc="$(dawn_resolve_native_driver "$root" "$RUNNER_TEMP/execution-closure/native/dawnc")"
-else
-  dawnc="$(dawn_ensure_native_driver "$root")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
 fi
-unset DAWN_SEED_CHAIN DAWN_SEED
+
+# bin/dawn's own choice of JVM when running without --dawnc / DAWNC_BIN.
+java_bin=java
+if [ -z "$dawnc" ]; then
+  if [ -z "${JAVA_HOME:-}" ]; then
+    for d in "$HOME"/tools/graalvm-*/Contents/Home "$HOME"/tools/graalvm-*; do
+      if [ -x "$d/bin/java" ]; then JAVA_HOME="$d"; break; fi
+    done
+  fi
+  if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/java" ]; then java_bin="$JAVA_HOME/bin/java"; fi
+fi
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/tileinterp-diff.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
-# build_native <dir> <interp package>: the project and its native binary under <dir>.
-build_native() {
+# build_diff <dir> <interp package>: native ELF under --dawnc, else runnable jar.
+build_diff() {
   python3 "$here/build.py" --out "$1/proj" --interp "$2" > "$1/families.txt"
-  "$dawnc" build -O0 "$1/proj" -o "$1/diff" > "$1/build.log" 2>&1 ||
-    { cat "$1/build.log" >&2; fail "the interpreter-against-tileref program does not build"; }
+  if [ -n "$dawnc" ]; then
+    "$dawnc" build -O0 "$1/proj" -o "$1/diff" > "$1/build.log" 2>&1 ||
+      { cat "$1/build.log" >&2; fail "the interpreter-against-tileref program does not build"; }
+  else
+    ./bin/dawn build "$1/proj" -o "$1/diff.jar" > "$1/build.log" 2>&1 ||
+      { cat "$1/build.log" >&2; fail "the interpreter-against-tileref program does not build"; }
+  fi
 }
 
-# run_families <dir> [seconds]: one native run a family, transcripts in <dir>/out. A
-# family program exits 1 on a `fail` verdict; verdicts.py is the judge either
-# way. The bound is for a kernel whose `loop` never exits, which is what a
-# wrong comparison inside one does (the mulf-adds mutant turns loop_until into
-# exactly that): the interpreter's own step limit is 2^24 iterations, which
-# is minutes of interpretation, so a family is cut off well before and its
-# transcript gets a verdict line no judge accepts.
 run_families() {
   mkdir -p "$1/out"
   local fam rc
   while read -r fam _mod _n; do
     rc=0
-    timeout -k 5 "${2:-120}" "$1/diff" "$fam" \
-      > "$1/out/$fam.out" 2> "$1/out/$fam.err" || rc=$?
+    if [ -n "$dawnc" ]; then
+      timeout -k 5 "${2:-120}" "$1/diff" "$fam" \
+        > "$1/out/$fam.out" 2> "$1/out/$fam.err" || rc=$?
+    else
+      timeout -k 5 "${2:-120}" "$java_bin" -XX:-UsePerfData -Xss512m -Xmx2g -jar "$1/diff.jar" "$fam" \
+        > "$1/out/$fam.out" 2> "$1/out/$fam.err" || rc=$?
+    fi
     if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
       echo "  verdict timeout:${2:-120}s" | tee -a "$1/out/$fam.out" >> "$1/out/$fam.err"
     fi
   done < "$1/families.txt"
+}
+
+run_pkg_tests() {
+  if [ -n "$dawnc" ]; then
+    "$dawnc" test -O0 "$1"
+  else
+    ./bin/dawn test "$1"
+  fi
 }
 
 families_of() { cut -d' ' -f1 "$1/families.txt" | tr '\n' ' '; }
@@ -119,7 +141,7 @@ mutant_package() { # dir mutant
 
 if [ "$mode" != selftest ]; then
   start=$(date +%s)
-  build_native "$work" "$root/packages/tileinterp"
+  build_diff "$work" "$root/packages/tileinterp"
   built=$(date +%s)
   run_families "$work"
   ran=$(date +%s)
@@ -154,9 +176,16 @@ pub fn main() -> Unit ! io = {
   println("reference-forwarder complete")
 }
 EOF
-"$dawnc" build -O0 "$d/probe" -o "$d/probe" > "$d/build.log" 2>&1 ||
-  { cat "$d/build.log" >&2; fail "reference-borrows-exp did not compile"; }
-"$d/probe" > "$d/run.out" 2>&1 || fail "reference-borrows-exp did not execute"
+if [ -n "$dawnc" ]; then
+  "$dawnc" build -O0 "$d/probe" -o "$d/probe" > "$d/build.log" 2>&1 ||
+    { cat "$d/build.log" >&2; fail "reference-borrows-exp did not compile"; }
+  "$d/probe" > "$d/run.out" 2>&1 || fail "reference-borrows-exp did not execute"
+else
+  ./bin/dawn build "$d/probe" -o "$d/probe.jar" > "$d/build.log" 2>&1 ||
+    { cat "$d/build.log" >&2; fail "reference-borrows-exp did not compile"; }
+  "$java_bin" -XX:-UsePerfData -Xss512m -Xmx2g -jar "$d/probe.jar" > "$d/run.out" 2>&1 ||
+    fail "reference-borrows-exp did not execute"
+fi
 grep -qx 'reference-forwarder complete' "$d/run.out" || fail "reference-borrows-exp did not finish"
 if python3 - "$root" "$d/tree" > "$d/judge.out" <<'PYCONTROL'
 import runpy
@@ -184,29 +213,29 @@ for m in exp-misrouted mulf-adds bounds-unchecked unsupported-skipped mma-drops-
   pkg="$d/tree/packages/tileinterp"
   case "$m" in
     exp-misrouted)
-      if "$dawnc" test -O0 "$pkg" > "$d/test.out" 2>&1; then fail "$m: the dispatch test stayed green"; fi
+      if run_pkg_tests "$pkg" > "$d/test.out" 2>&1; then fail "$m: the dispatch test stayed green"; fi
       grep -q '^FAIL  interp :: host math dispatch retains the K1 exp witness and IEEE boundaries' "$d/test.out" ||
         { cat "$d/test.out" >&2; fail "$m: the K1 witness oracle did not fail"; }
       echo "PASS  $m: compiled and the K1 exp witness test went red"
       ;;
     mulf-adds)
-      build_native "$d" "$pkg"
+      build_diff "$d" "$pkg"
       run_families "$d" 30
       if judge "$d" > "$d/judge.out" 2>&1; then cat "$d/judge.out" >&2; fail "$m: the comparison stayed green"; fi
       grep -q '^FAIL ' "$d/judge.out" || fail "$m: the comparison failed without naming a case"
       echo "PASS  $m: the comparison went red ($(grep -c '^FAIL ' "$d/judge.out") finding(s), first: $(grep -m1 '^FAIL ' "$d/judge.out" | cut -c1-160))"
       ;;
     bounds-unchecked)
-      if "$dawnc" test -O0 "$pkg" > "$d/test.out" 2>&1; then fail "$m: the package tests stayed green"; fi
+      if run_pkg_tests "$pkg" > "$d/test.out" 2>&1; then fail "$m: the package tests stayed green"; fi
       grep -q '^FAIL  selftest :: a store past the end of its buffer is undefined behaviour, refused' "$d/test.out" ||
         { cat "$d/test.out" >&2; fail "$m: the out-of-bounds test is not the one that failed"; }
       echo "PASS  $m: the out-of-bounds test went red"
       ;;
     unsupported-skipped)
-      if "$dawnc" test -O0 "$pkg" > "$d/test.out" 2>&1; then fail "$m: the package tests stayed green"; fi
+      if run_pkg_tests "$pkg" > "$d/test.out" 2>&1; then fail "$m: the package tests stayed green"; fi
       grep -q '^FAIL  selftest :: an instruction the interpreter does not model is refused by name before anything runs' "$d/test.out" ||
         { cat "$d/test.out" >&2; fail "$m: the refusal test is not the one that failed"; }
-      build_native "$d" "$pkg"
+      build_diff "$d" "$pkg"
       run_families "$d" 30
       if judge "$d" > "$d/judge.out" 2>&1; then cat "$d/judge.out" >&2; fail "$m: the comparison stayed green"; fi
       # Skipping a fence newly covers token_fences. Require that precise
@@ -216,24 +245,24 @@ for m in exp-misrouted mulf-adds bounds-unchecked unsupported-skipped mma-drops-
       echo "PASS  $m: the refusal test went red and the comparison named the incorrectly accepted token_fences"
       ;;
     mma-drops-term | narrow-unrounded)
-      if "$dawnc" test -O0 "$pkg" > "$d/test.out" 2>&1; then fail "$m: the package tests stayed green"; fi
+      if run_pkg_tests "$pkg" > "$d/test.out" 2>&1; then fail "$m: the package tests stayed green"; fi
       want='a matrix product adds every term of k to the accumulator'
       [ "$m" = narrow-unrounded ] && want='a narrow sum is rounded into its format after every operation'
       grep -q "^FAIL  selftest :: $want" "$d/test.out" ||
         { cat "$d/test.out" >&2; fail "$m: the test that names it is not one that failed"; }
-      build_native "$d" "$pkg"
+      build_diff "$d" "$pkg"
       run_families "$d" 30
       if judge "$d" > "$d/judge.out" 2>&1; then cat "$d/judge.out" >&2; fail "$m: the comparison stayed green"; fi
       echo "PASS  $m: the package test and the comparison went red (first finding: $(grep -m1 '^FAIL ' "$d/judge.out" | cut -c1-160))"
       ;;
     shift-ub-restored)
-      if "$dawnc" test -O0 "$pkg" > "$d/test.out" 2>&1; then fail "$m: the package tests stayed green"; fi
+      if run_pkg_tests "$pkg" > "$d/test.out" 2>&1; then fail "$m: the package tests stayed green"; fi
       grep -q '^FAIL  interp :: integer shifts mask all counts even when UB checks are enabled' "$d/test.out" ||
         { cat "$d/test.out" >&2; fail "$m: the count-mask test did not fail"; }
       echo "PASS  $m: raw out-of-width and negative counts made the integer shift test red"
       ;;
     fma-two-roundings)
-      if "$dawnc" test -O0 "$pkg" > "$d/test.out" 2>&1; then fail "$m: the package tests stayed green"; fi
+      if run_pkg_tests "$pkg" > "$d/test.out" 2>&1; then fail "$m: the package tests stayed green"; fi
       grep -q '^FAIL  selftest :: fma rounds once, in f64 and in f32' "$d/test.out" ||
         { cat "$d/test.out" >&2; fail "$m: the fused test is not the one that failed"; }
       echo "PASS  $m: the fused package tests went red ($(grep -c '^FAIL ' "$d/test.out") of them)"
