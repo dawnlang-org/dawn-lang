@@ -40,15 +40,18 @@ def main():
     group = owned(runpy.run_path(str(HERE / 'mutate.py'))['MUTATIONS'], 'body-executor')
     subjects = [('positive', original)] + [
         (name, apply(original, edits, 'selfhost/src/check/checker.dawn')) for name, edits in group.items()]
-    failure = re.compile(r'^FAIL\s+check/checker :: ' + re.escape(owner) +
+    failure = re.compile(r'^FAIL\s+(?:check/checker(?:\$test)? :: )?' + re.escape(owner) +
                          r'\n\s+assertion failed:', re.M)
     with tempfile.TemporaryDirectory(prefix='dawn-body-executor-') as temp:
         def run_subject(slot_root, item):
             name, source = item
             target = slot_root / 'selfhost/src/check/checker.dawn'
+            test_target = slot_root / 'selfhost/src/check/checker.test.dawn'
+            if not test_target.exists():
+                test_target = target
             try:
                 target.write_text(source)
-                status, output = run('test', target)
+                status, output = run('test', test_target)
                 if name == 'positive':
                     if status or 'test(s) passed' not in output:
                         raise RuntimeError('Positive failed\n' + output)

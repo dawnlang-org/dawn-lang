@@ -174,8 +174,16 @@ def run_one_mutant(name, owners, java_bin, dawn_fast, dawn_full, d_env, work, sa
             (tree / dep).symlink_to(ROOT / dep, target_is_directory=True)
     run([sys.executable, HERE / "mutate.py", name, tree])
     if name in owners:
-        r = run([*dawn_fast, "test", tree / "selfhost/src/check/checker.dawn"], good=False, env=d_env)
-        assert r.returncode and ("FAIL  check/checker :: " + owners[name]) in r.stdout, r.stdout + r.stderr
+        checker_test = tree / "selfhost/src/check/checker.test.dawn"
+        if not checker_test.exists():
+            checker_test = tree / "selfhost/src/check/checker.dawn"
+        r = run([*dawn_fast, "test", checker_test], good=False, env=d_env)
+        found = (
+            ("FAIL  " + owners[name]) in r.stdout
+            or ("FAIL  check/checker :: " + owners[name]) in r.stdout
+            or ("FAIL  check/checker$test :: " + owners[name]) in r.stdout
+        )
+        assert r.returncode and found, r.stdout + r.stderr
         return "mutant: " + name + " turns its owning checker test red"
     source = tree / "broken.c"
     if dawnc:

@@ -968,12 +968,93 @@ def mutant_tree(work, name):
     return d
 
 
+def _filter_companion_to_test(src, test_name):
+    """Keep all uses, helper decls, and only `test_name` from an existing companion file."""
+    out = []
+    found = 0
+    i = 0
+    n = len(src)
+    depth = 0
+    while i < n:
+        ch = src[i]
+        if ch == "#":
+            nl = src.find("\n", i)
+            end = n if nl < 0 else nl + 1
+            out.append(src[i:end])
+            i = end
+            continue
+        if ch == '"':
+            end, _ = _scan_dawn_string(src, i)
+            out.append(src[i:end])
+            i = end
+            continue
+        if ch == "'":
+            end = _scan_dawn_char(src, i)
+            out.append(src[i:end])
+            i = end
+            continue
+        if depth == 0 and (i == 0 or src[i - 1] == "\n") and src.startswith("test ", i):
+            j = i + 5
+            while j < n and src[j] in " \t":
+                j += 1
+            if j < n and src[j] == '"':
+                str_end, _ = _scan_dawn_string(src, j)
+                found_name = _decode_dawn_string(src[j + 1:str_end - 1])
+                k = str_end
+                while k < n and src[k] in " \t\r\n":
+                    k += 1
+                if k < n and src[k] == "{":
+                    block_end = k + 1
+                    b_depth = 1
+                    while block_end < n and b_depth > 0:
+                        c = src[block_end]
+                        if c == "#":
+                            nl = src.find("\n", block_end)
+                            block_end = n if nl < 0 else nl + 1
+                            continue
+                        if c == '"':
+                            block_end, _ = _scan_dawn_string(src, block_end)
+                            continue
+                        if c == "'":
+                            block_end = _scan_dawn_char(src, block_end)
+                            continue
+                        if c == "{":
+                            b_depth += 1
+                        elif c == "}":
+                            b_depth -= 1
+                        block_end += 1
+                    if found_name == test_name:
+                        found += 1
+                        out.append(src[i:block_end])
+                    i = block_end
+                    continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+        out.append(ch)
+        i += 1
+    if found != 1:
+        raise RuntimeError(
+            "expected 1 test block named %r, found %d" % (test_name, found)
+        )
+    return "".join(out)
+
+
 def write_owning_test_companion(root_dir, module, test, name):
     """Write a throwaway `<module>.test.dawn` companion holding only `test`."""
     mod_file = os.path.join(root_dir, "selfhost", "src", module + ".dawn")
     companion_file = os.path.join(root_dir, "selfhost", "src", module + ".test.dawn")
     if os.path.exists(companion_file):
-        raise RuntimeError("%s: companion file already exists: %s" % (name, companion_file))
+        with open(mod_file, encoding="utf-8") as f:
+            mod_src = f.read()
+        if re.search(r'^test\s+"', mod_src, re.M):
+            raise RuntimeError("%s: companion file already exists: %s" % (name, companion_file))
+        with open(companion_file, encoding="utf-8") as f:
+            comp_src = f.read()
+        with open(companion_file, "w", encoding="utf-8") as f:
+            f.write(_filter_companion_to_test(comp_src, test))
+        return companion_file
     companion_src = extract_owning_test_companion(mod_file, test)
     with open(companion_file, "w", encoding="utf-8") as f:
         f.write(companion_src)
@@ -982,7 +1063,9 @@ def write_owning_test_companion(root_dir, module, test, name):
 
 def _owning_test_failed(rc, out, module, test):
     return rc != 0 and (
-        ("FAIL  %s" % test) in out or ("FAIL  %s :: %s" % (module, test)) in out
+        ("FAIL  %s" % test) in out
+        or ("FAIL  %s :: %s" % (module, test)) in out
+        or ("FAIL  %s$test :: %s" % (module, test)) in out
     )
 
 

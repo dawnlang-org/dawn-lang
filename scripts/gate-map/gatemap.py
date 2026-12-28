@@ -3595,13 +3595,20 @@ ARM_END = re.compile(r"\}\s*else\b")
 def compiler_imports(tree):
     """Compiler module -> the compiler modules it imports, read from `use`
     lines. A `use` of std, a package or a Java class names no file under
-    selfhost/src and is not an edge here. A `use` line inside a string
-    literal (a test's fixture source) reads as an edge too; that can only
-    give a module one more importer, which rule I answers by claiming less.
+    selfhost/src and is not an edge here. Companion `*.test.dawn` files are
+    test-only and never part of production subcommand builds (`dawn lsp`,
+    `dawn doc`), so they are excluded from the production import graph. A
+    `use` line inside a string literal (a test's fixture source) reads as an
+    edge too; that can only give a module one more importer, which rule I
+    answers by claiming less.
     """
     out = {}
     for f in tree.files:
-        if not (f.startswith(COMPILER_SRC) and f.endswith(".dawn")):
+        if not (
+            f.startswith(COMPILER_SRC)
+            and f.endswith(".dawn")
+            and not f.endswith(".test.dawn")
+        ):
             continue
         edges = set()
         for m in DAWN_USE.finditer(tree.read(f)):

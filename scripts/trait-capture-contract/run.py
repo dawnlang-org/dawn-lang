@@ -563,12 +563,92 @@ def extract_owning_tests_companion(mod_path, test_names):
     return "\n".join(parts)
 
 
+def _filter_companion_to_tests(src, test_names):
+    """Keep all uses, helper decls, and only the requested `test_names` from a companion file."""
+    wanted = set(test_names)
+    found_counts = {name: 0 for name in test_names}
+    out = []
+    i = 0
+    n = len(src)
+    depth = 0
+    while i < n:
+        ch = src[i]
+        if ch == "#":
+            nl = src.find("\n", i)
+            end = n if nl < 0 else nl + 1
+            out.append(src[i:end])
+            i = end
+            continue
+        if ch == '"':
+            end, _ = _scan_dawn_string(src, i)
+            out.append(src[i:end])
+            i = end
+            continue
+        if ch == "'":
+            end = _scan_dawn_char(src, i)
+            out.append(src[i:end])
+            i = end
+            continue
+        if depth == 0 and (i == 0 or src[i - 1] == "\n") and src.startswith("test ", i):
+            j = i + 5
+            while j < n and src[j] in " \t":
+                j += 1
+            if j < n and src[j] == '"':
+                str_end, _ = _scan_dawn_string(src, j)
+                found_name = _decode_dawn_string(src[j + 1:str_end - 1])
+                k = str_end
+                while k < n and src[k] in " \t\r\n":
+                    k += 1
+                if k < n and src[k] == "{":
+                    block_end = k + 1
+                    b_depth = 1
+                    while block_end < n and b_depth > 0:
+                        c = src[block_end]
+                        if c == "#":
+                            nl = src.find("\n", block_end)
+                            block_end = n if nl < 0 else nl + 1
+                            continue
+                        if c == '"':
+                            block_end, _ = _scan_dawn_string(src, block_end)
+                            continue
+                        if c == "'":
+                            block_end = _scan_dawn_char(src, block_end)
+                            continue
+                        if c == "{":
+                            b_depth += 1
+                        elif c == "}":
+                            b_depth -= 1
+                        block_end += 1
+                    if found_name in wanted:
+                        found_counts[found_name] += 1
+                        out.append(src[i:block_end])
+                    i = block_end
+                    continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+        out.append(ch)
+        i += 1
+    for name in test_names:
+        if found_counts[name] != 1:
+            raise RuntimeError(
+                f"expected 1 test block named {name!r}, found {found_counts[name]}"
+            )
+    return "".join(out)
+
+
 def write_owning_tests_companion(tree, module, test_names, mutant_name):
     """Write a throwaway `<module>.test.dawn` companion holding only `test_names`."""
     mod_file = tree / "selfhost/src" / (module + ".dawn")
     companion_file = tree / "selfhost/src" / (module + ".test.dawn")
     if companion_file.exists():
-        raise RuntimeError(f"{mutant_name}: companion file already exists: {companion_file}")
+        mod_src = mod_file.read_text(encoding="utf-8")
+        if re.search(r'^test\s+"', mod_src, re.M):
+            raise RuntimeError(f"{mutant_name}: companion file already exists: {companion_file}")
+        comp_src = companion_file.read_text(encoding="utf-8")
+        companion_file.write_text(_filter_companion_to_tests(comp_src, test_names), encoding="utf-8")
+        return companion_file
     companion_src = extract_owning_tests_companion(mod_file, test_names)
     companion_file.write_text(companion_src, encoding="utf-8")
     return companion_file
@@ -578,6 +658,7 @@ def _test_status_present(stdout, status, module, test_name):
     return (
         f"{status}  {test_name}" in stdout
         or f"{status}  {module} :: {test_name}" in stdout
+        or f"{status}  {module}$test :: {test_name}" in stdout
     )
 
 
