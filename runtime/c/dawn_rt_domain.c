@@ -1055,7 +1055,8 @@ static int dawn_dom_wire_pack_ptr(void *p, int depth, dawn_dom_wire *out) {
   if (depth > DAWN_DOM_WIRE_MAX_DEPTH) return 2;
   dawn_hdr *h = (dawn_hdr *)p;
   if (h->kind == DAWN_K_CLO || h->kind == DAWN_K_I64BUF ||
-      h->kind == DAWN_K_F64BUF || h->kind == DAWN_K_CTL) {
+      h->kind == DAWN_K_F64BUF || h->kind == DAWN_K_CTL ||
+      h->kind == DAWN_K_ARENA) {
     return 1;
   }
   if (h->rc == DAWN_IMMORTAL) {

@@ -75,7 +75,12 @@ enum {
    * activation dies when the last continuation over it does -- and the frames
    * it is holding suspended die with it. Native only: nothing on wasm32-wasi
    * ever allocates one. */
-  DAWN_K_CTL
+  DAWN_K_CTL,
+  /* Outermost scoped arena guard (Wave 2 R3). Owned strictly by its guard
+   * frame (`rc = 1`), never immortalized, and destroyed deterministically in
+   * O(chunks) with zero user callbacks on normal exit, panic/fault unwind,
+   * explicit discard(k), and bare DAWN_K_CTL continuation drop. */
+  DAWN_K_ARENA
 };
 
 /* Never freed, and dup/drop return immediately on it. Static dictionaries are
@@ -1719,5 +1724,28 @@ void *dawn_cell_take(void *c);
  * argument is the language's own failure and panics. */
 void dawn_panic(dawn_str *msg);
 void dawn_fault(dawn_str *msg);
+
+/* ---- scoped arena runtime (Wave 2 R3) -----------------------------------
+ *
+ * An arena guard (`DAWN_K_ARENA`) lives in its own outermost DAWN_OWN_FRAME
+ * (`rc = 1`, never exposed to user RC graphs or `dawn_immortal`). Allocations
+ * live in raw-libc chunked pages so Perceus RC hot paths (`dawn_dup`,
+ * `dawn_drop` fast path, `dawn_adt_reset_masked`) stay completely untouched
+ * and teardown is deterministic O(chunks) with zero user callbacks. */
+typedef struct dawn_arena dawn_arena;
+
+#define DAWN_ARENA_DEFAULT_CHUNK ((size_t)4096)
+#define DAWN_ARENA_MAX_CHUNK ((size_t)1048576)
+#define DAWN_ARENA_MAX_ALIGN ((size_t)4096)
+
+dawn_arena *dawn_arena_new(size_t initial_chunk_bytes);
+void *dawn_arena_alloc(dawn_arena *a, size_t size, size_t align);
+void *dawn_arena_alloc_zero(dawn_arena *a, size_t size, size_t align);
+uint64_t dawn_arena_id(const dawn_arena *a);
+size_t dawn_arena_chunk_count(const dawn_arena *a);
+size_t dawn_arena_bytes_used(const dawn_arena *a);
+size_t dawn_arena_bytes_capacity(const dawn_arena *a);
+void dawn_arena_stats(uint64_t *live_arenas, uint64_t *live_chunks,
+                      uint64_t *destroyed_arenas);
 
 #endif /* DAWN_RT_H */
