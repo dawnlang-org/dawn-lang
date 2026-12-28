@@ -159,6 +159,9 @@ java -jar dawn-selfhost.jar run hello.dawn
 From a checkout, `./bin/dawn` (Python 3.11+) builds the compiler from current
 sources on the native chain (Linux x86_64 and a C toolchain); set
 `DAWN_SEED_CHAIN=jar` for JVM output or Java dependencies ([docs/bootstrap.md](docs/bootstrap.md)).
+The JVM backend and `use java` interop are frozen for new features and scheduled
+for archival at tag `jvm-final` once all native exit gates pass
+([docs/jvm-retirement-policy.md](docs/jvm-retirement-policy.md)).
 
 </details>
 
@@ -188,8 +191,9 @@ backend. The VS Code extension is on the [marketplace](https://marketplace.visua
 ## Status
 
 Current toolchain 0.110.0. <!-- doc-check: version -->
-v0.110.0 is in release preparation ([release notes](docs/v0.110.0-release-notes.en.md));
-source checkouts build with the native chain by default using the published v0.108.0 native seed (and v0.109.0 JAR seed when `DAWN_SEED_CHAIN=jar` is selected).
+v0.110.0 is published ([release notes](docs/v0.110.0-release-notes.en.md));
+source checkouts build with the native chain by default using the published v0.110.0 native seed (`seq5`, and v0.110.0 JAR seed when `DAWN_SEED_CHAIN=jar` is selected).
+The JVM backend and `use java` interop are frozen and scheduled for archival at tag `jvm-final` ([docs/jvm-retirement-policy.md](docs/jvm-retirement-policy.md)).
 
 ## License
 

@@ -44,6 +44,8 @@ prints how many there are on every run.
 
 | [simd-tier1a-bytes-design.md](simd-tier1a-bytes-design.md) | current | CPU 向量化 Tier-1a：5 个双端 `RtBytes` 字节块原语与 `std/bytes` 公开包装（`index_of_byte`/`index_of`/`is_ascii`/`xor_repeating`/`crc32_ieee`），运行期守卫 AVX2/PCLMULQDQ、JVM `CRC32` 4 字节初态恒等式与 Roofline 实测。 |
 
+| [jvm-retirement-policy.md](jvm-retirement-policy.md) | current | JVM 后端、`docs/spec.md` §9、Java 类型解析 LSP 的冻结与 `jvm-final` 归档政策、六道退出门槛（含双 C 编译器交叉验真）与后缀 `!` 进入 Dawn 1.0 移出复审公告。 |
+
 ## 权威规范
 
 | 文档 | 生命周期 | 说明 |

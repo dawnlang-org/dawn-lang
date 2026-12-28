@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of README.md @ 7087d1d6b3be43df -->
+<!-- doc-check: translation-of README.md @ 2bcdc8107b6390ef -->
 
 <p align="center">
   <a href="https://dawnlang.org">
@@ -154,6 +154,8 @@ java -jar dawn-selfhost.jar run hello.dawn
 
 在检出里，`./bin/dawn`（Python 3.11+）用当前源码在 native 链上构建编译器（需要 Linux x86_64
 与 C 工具链）；要 JVM 输出或 Java 依赖时设 `DAWN_SEED_CHAIN=jar`（[docs/bootstrap.md](docs/bootstrap.md)）。
+JVM 后端与 `use java` 互操作已冻结新特性，计划在全部原生退出门槛通过后归档至 `jvm-final` 标签
+（[docs/jvm-retirement-policy.md](docs/jvm-retirement-policy.md)）。
 
 </details>
 
@@ -183,8 +185,9 @@ dawn lsp                # 语言服务器，走 stdio
 ## 状态
 
 当前工具链 0.110.0。
-v0.110.0 处于发版准备阶段（[发布说明](docs/v0.110.0-release-notes.en.md)）；
-源码检出默认使用已发布的 v0.108.0 native 种子通过 native 链构建（显式选择 `DAWN_SEED_CHAIN=jar` 时使用 v0.109.0 JAR 种子）。
+v0.110.0 已发布（[发布说明](docs/v0.110.0-release-notes.en.md)）；
+源码检出默认使用已发布的 v0.110.0 native 种子（`seq5`）通过 native 链构建（显式选择 `DAWN_SEED_CHAIN=jar` 时使用 v0.110.0 JAR 种子）。
+JVM 后端与 `use java` 互操作已冻结，计划归档至 `jvm-final` 标签（[docs/jvm-retirement-policy.md](docs/jvm-retirement-policy.md)）。
 
 ## 许可证
 
