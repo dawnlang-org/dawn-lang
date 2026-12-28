@@ -9,6 +9,7 @@ error. Refusing non-ELF files before execution guarantees the shell launcher is
 never accidentally invoked during verification.
 """
 
+import json
 import os
 from pathlib import Path
 import re
@@ -18,6 +19,45 @@ import sys
 BANNER_RE = re.compile(
     r"^dawnc [0-9]+\.[0-9]+\.[0-9]+ \(native\)(?: b1:[0-9a-f]{12})?$"
 )
+
+
+def ensure_default_native_dawnc(root):
+    """Resolve and verify the repo's default native Stage-B ELF `dawnc` binary."""
+    repo = Path(root).resolve()
+    launcher = repo / "bin/dawn"
+    if not launcher.is_file() or not os.access(launcher, os.X_OK):
+        raise ValueError(f"native source launcher is not executable: {launcher}")
+    env = dict(os.environ)
+    env.pop("DAWN_SEED_CHAIN", None)
+    env.pop("DAWN_SEED", None)
+    env["DAWN_NATIVE_PRINT_GENERATION"] = "1"
+    try:
+        probe = subprocess.run(
+            [str(launcher), "--version"],
+            cwd=str(repo),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"failed to resolve default native dawnc: {exc}") from exc
+    if probe.returncode != 0:
+        detail = (probe.stderr or probe.stdout).strip()
+        raise ValueError(
+            f"default native launcher exited {probe.returncode}: {detail}"
+        )
+    try:
+        payload = json.loads(probe.stdout)
+    except ValueError as exc:
+        raise ValueError(
+            f"invalid generation payload from {launcher}: {probe.stdout.strip()!r}"
+        ) from exc
+    executable = payload.get("executable") if isinstance(payload, dict) else None
+    if not isinstance(executable, str) or not executable:
+        raise ValueError(
+            f"generation payload missing executable path: {payload!r}"
+        )
+    return verify_native_dawnc(executable)
 
 
 def verify_native_dawnc(candidate):
@@ -65,8 +105,19 @@ def verify_native_dawnc(candidate):
 
 def main(argv=None):
     args = sys.argv[1:] if argv is None else list(argv)
+    if len(args) == 2 and args[0] == "--default":
+        try:
+            resolved, _banner = ensure_default_native_dawnc(args[1])
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(resolved)
+        return 0
     if len(args) != 1:
-        print("usage: native_driver_contract.py <path-to-dawnc>", file=sys.stderr)
+        print(
+            "usage: native_driver_contract.py <path-to-dawnc> | --default <repo-root>",
+            file=sys.stderr,
+        )
         return 2
     try:
         resolved, _banner = verify_native_dawnc(args[0])

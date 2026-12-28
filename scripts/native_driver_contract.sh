@@ -25,6 +25,11 @@ dawn_resolve_native_driver() {
   python3 -B "$root/scripts/native_driver_contract.py" "$candidate"
 }
 
+dawn_ensure_native_driver() {
+  local root="$1"
+  python3 -B "$root/scripts/native_driver_contract.py" --default "$root"
+}
+
 dawn_emitc() {
   local root="$1" dawnc="${2:-}"
   shift 2

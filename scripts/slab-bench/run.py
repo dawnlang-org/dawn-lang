@@ -388,9 +388,6 @@ def benchmark_environment(*, native: bool = False) -> tuple[dict[str, str], list
             clean[key] = value
     clean["LANG"] = "C"
     clean["LC_ALL"] = "C"
-    if not native:
-        # Allocator controls are cleared above; the emitter's chain is explicit.
-        clean["DAWN_SEED_CHAIN"] = "jar"
     return clean, sorted(removed)
 
 
@@ -961,13 +958,13 @@ def argument_parser() -> argparse.ArgumentParser:
         "--dawn",
         type=Path,
         default=None,
-        help="JVM launcher path (default: bin/dawn when --dawnc and DAWNC_BIN are unset)",
+        help="explicit launcher path (overrides default native Stage-B dawnc)",
     )
     parser.add_argument(
         "--dawnc",
         type=Path,
         default=None,
-        help="native ELF dawnc binary (uses `emitc` without DAWN_SEED_CHAIN=jar)",
+        help="native ELF dawnc binary (default: repo native Stage-B dawnc)",
     )
     parser.add_argument("--cc", default=os.environ.get("CC", "cc"))
     parser.add_argument(
@@ -1037,21 +1034,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         native_candidate = args.dawnc
     elif args.dawn is None and os.environ.get("DAWNC_BIN"):
         native_candidate = Path(os.environ["DAWNC_BIN"])
-    native_driver = native_candidate is not None
-    if native_driver:
-        contract = load_native_driver_contract()
-        try:
-            resolved_dawnc, compiler_version = contract.verify_native_dawnc(
-                str(native_candidate)
-            )
-        except ValueError as exc:
-            raise BenchError(str(exc)) from exc
-        dawn = Path(resolved_dawnc)
-    else:
-        dawn = (args.dawn if args.dawn is not None else ROOT / "bin/dawn").resolve()
+    if args.dawn is not None:
+        native_driver = False
+        dawn = args.dawn.resolve()
         if not dawn.is_file():
             raise BenchError(f"Dawn compiler not found: {dawn}")
         compiler_version = ""
+    else:
+        native_driver = True
+        contract = load_native_driver_contract()
+        try:
+            if native_candidate is not None:
+                resolved_dawnc, compiler_version = contract.verify_native_dawnc(
+                    str(native_candidate)
+                )
+            else:
+                resolved_dawnc, compiler_version = contract.ensure_default_native_dawnc(
+                    ROOT
+                )
+        except ValueError as exc:
+            raise BenchError(str(exc)) from exc
+        dawn = Path(resolved_dawnc)
 
     workloads = parse_selection(args.workloads, ALL_WORKLOADS, "workload")
     variants = parse_selection(args.variants, ALL_VARIANTS, "variant")

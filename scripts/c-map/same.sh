@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # `--map` never touches the C (docs/source-span-map-design.md section 12.4).
 #
-#   scripts/c-map/same.sh [--dawnc <native dawnc>] [--compare-jvm]
+#   scripts/c-map/same.sh [--dawnc <native dawnc>]
 #
 # For each input, one compiler writes the C twice, once with `--map` and
 # `--split` and once with neither, and the two must be byte for byte the same,
@@ -16,46 +16,38 @@
 # program `emitc` accepts. An example the C backend refuses (`use java`) is
 # skipped by name, and only when the plain run refuses it too.
 #
-# With `--dawnc` (or `DAWNC_BIN`), the entire corpus loop runs directly on the
-# validated native ELF `dawnc` binary with zero JVM calls. Add `--compare-jvm`
-# to also assert that the native and JVM-hosted compilers write byte-identical
-# C and maps for nmain.dawn.
+# Runs directly on the validated native ELF `dawnc` binary (explicit `--dawnc` /
+# `DAWNC_BIN`, or the repo's default native Stage-B binary) with zero JVM calls.
 set -euo pipefail
 
-# JVM C emitter and independent native oracle; keep this consumer independent of the default chain.
-export DAWN_SEED_CHAIN=jar
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 # shellcheck source=scripts/native_driver_contract.sh
 source "$root/scripts/native_driver_contract.sh"
-dawn="${DAWN_BIN:-$root/bin/dawn}"
 dawnc="${DAWNC_BIN:-}"
-compare_jvm=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dawnc)
-      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: same.sh [--dawnc <native dawnc>] [--compare-jvm]" >&2; exit 2; }
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: same.sh [--dawnc <native dawnc>]" >&2; exit 2; }
       dawnc="$2"
       shift 2
       ;;
-    --compare-jvm)
-      compare_jvm=1
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      [ -n "$dawnc" ] || { echo "usage: same.sh [--dawnc <native dawnc>]" >&2; exit 2; }
       shift
       ;;
     *)
-      echo "usage: same.sh [--dawnc <native dawnc>] [--compare-jvm]" >&2
+      echo "usage: same.sh [--dawnc <native dawnc>]" >&2
       exit 2
       ;;
   esac
 done
 if [ -n "$dawnc" ]; then
   dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
-  if [ "$compare_jvm" -eq 0 ]; then
-    unset DAWN_SEED_CHAIN DAWN_SEED
-  fi
-elif [ "$compare_jvm" -eq 1 ]; then
-  echo "error: --compare-jvm requires --dawnc or DAWNC_BIN" >&2
-  exit 2
+else
+  dawnc="$(dawn_ensure_native_driver "$root")"
 fi
+unset DAWN_SEED_CHAIN DAWN_SEED
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/c-map-same.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
@@ -98,15 +90,3 @@ for t in "${inputs[@]}"; do
   same=$((same + 1))
 done
 echo "OK: $same input(s) emit the same C and units with and without --map ($skipped skipped: no C)"
-
-if [ -n "$dawnc" ] && [ "$compare_jvm" -eq 1 ]; then
-  DAWN_SEED_CHAIN=jar "$dawn" __emitc "$native_entry" -o "$work/jvm.c" --map "$work/jvm.dawnmap"
-  "$dawnc" emitc "$native_entry" -o "$work/native.c" --map "$work/native.dawnmap"
-  cmp "$work/jvm.c" "$work/native.c"
-  if ! cmp -s "$work/jvm.dawnmap" "$work/native.dawnmap"; then
-    echo "FAIL: the native compiler writes a different map of nmain.dawn than the JVM-hosted one" >&2
-    diff "$work/jvm.dawnmap" "$work/native.dawnmap" | sed -n '1,20p' >&2
-    exit 1
-  fi
-  echo "OK: dawnc emitc --map and __emitc --map write the same map of nmain.dawn"
-fi

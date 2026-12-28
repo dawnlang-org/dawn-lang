@@ -301,8 +301,8 @@ def native_driver_controls(root):
         slab_spec.loader.exec_module(slab_mod)
         clean_native, _ = slab_mod.benchmark_environment(native=True)
         assert 'DAWN_SEED_CHAIN' not in clean_native, 'native slab-bench set DAWN_SEED_CHAIN'
-        clean_jvm, _ = slab_mod.benchmark_environment(native=False)
-        assert clean_jvm.get('DAWN_SEED_CHAIN') == 'jar', 'default slab-bench lost jar pin'
+        clean_default, _ = slab_mod.benchmark_environment(native=False)
+        assert 'DAWN_SEED_CHAIN' not in clean_default, 'slab-bench set DAWN_SEED_CHAIN'
 
         hits = sent_log.read_text().splitlines() if sent_log.exists() else []
         assert not hits, f'Java sentinel was hit during native driver controls: {hits}'
