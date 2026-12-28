@@ -4,16 +4,42 @@
 # drives the real hidden CLI for the public process boundary, then compiles a
 # Planner-only producer probe for fail-closed boundary cases and mutations.
 #
-# All package and Maven caches are temporary. The repository toolchain is
-# initialized before the local-only mirror is installed; no fixture depends on
-# compiler internals, the selfhost package, ASM, or a host cache.
+# All package caches are temporary. The native driver is resolved explicitly
+# via --dawnc / DAWNC_BIN or the repo's default native launcher; no fixture
+# depends on compiler internals, the selfhost package, ASM, JDK, or a host cache.
 set -euo pipefail
 
-# JAR build or JVM artifact oracle; keep this consumer independent of the default chain.
-export DAWN_SEED_CHAIN=jar
-
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-dawn=${DAWN_BIN:-"$root/bin/dawn"}
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
+
+dawnc="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      [ -n "$dawnc" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      shift
+      ;;
+    *)
+      echo "usage: run.sh [--dawnc <native dawnc>]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
+else
+  dawnc="$(dawn_ensure_native_driver "$root")"
+fi
+unset DAWN_SEED_CHAIN DAWN_SEED
+dawn="$dawnc"
 work=$(mktemp -d "${TMPDIR:-/tmp}/bootstrap-input-manifest-contract.XXXXXX")
 trap 'chmod -R u+rwx "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
 
@@ -40,9 +66,9 @@ run_input_manifest() {
 }
 
 run_producer() {
-  local jar_path=$1 output=$2
+  local bin_path=$1 output=$2
   shift 2
-  java -XX:-UsePerfData -Xss512m -Xmx2g -jar "$jar_path" "$@" > "$output.out" 2> "$output.err"
+  "$bin_path" "$@" > "$output.out" 2> "$output.err"
 }
 
 render_probe_manifest() {
@@ -60,12 +86,12 @@ PY
 }
 
 build_producer() {
-  local compiler_plan=$1 project=$2 jar_path=$3 label=$4
+  local compiler_plan=$1 project=$2 bin_path=$3 label=$4
   mkdir -p "$project/src"
   render_probe_manifest "$project/dawn.toml" "$compiler_plan"
   cp "$root/scripts/bootstrap-input-manifest-contract/fixtures/producer/src/main.dawn" \
     "$project/src/main.dawn"
-  if ! "$dawn" build "$project" -o "$jar_path" --std "$root/std" \
+  if ! "$dawn" build "$project" -o "$bin_path" --std "$root/std" \
       > "$project/build.out" 2>&1; then
     cat "$project/build.out" >&2
     fail "$label producer probe did not compile"
@@ -294,12 +320,12 @@ else
   echo "PASS  source input manifest rejects unreadable trees"
 fi
 
-build_producer "$root/compiler-plan" "$work/producer" "$work/producer.jar" "baseline"
+build_producer "$root/compiler-plan" "$work/producer" "$work/producer.bin" "baseline"
 
 expect_producer_failure() {
   local label=$1 expected=$2
   shift 2
-  if run_producer "$work/producer.jar" "$work/producer-$label" "$@"; then
+  if run_producer "$work/producer.bin" "$work/producer-$label" "$@"; then
     fail "$label Planner producer unexpectedly succeeded"
   fi
   test ! -s "$work/producer-$label.out" || fail "$label Planner producer wrote stdout"
@@ -343,8 +369,8 @@ expect_input_mutant_red() {
   done
   python3 "$root/scripts/bootstrap-input-manifest-contract/mutate.py" \
     "$mutation" "$mutant/compiler-plan/src/source.dawn"
-  build_producer "$mutant/compiler-plan" "$mutant/producer" "$mutant/producer.jar" "$mutation"
-  if ! run_producer "$mutant/producer.jar" "$output" "$input_base" "$input_app"; then
+  build_producer "$mutant/compiler-plan" "$mutant/producer" "$mutant/producer.bin" "$mutation"
+  if ! run_producer "$mutant/producer.bin" "$output" "$input_base" "$input_app"; then
     cat "$output.err" >&2
     fail "$mutation mutant did not execute the Planner producer"
   fi

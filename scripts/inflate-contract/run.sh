@@ -151,6 +151,58 @@ if [ "$run_native" -eq 1 ]; then
 fi
 
 if [ "$run_native" -eq 1 ]; then
+  # Independent zero-JDK external compressor differential, 512 MiB compression
+  # bomb under a bounded virtual-memory ceiling, and 40,000 empty fixed-Huffman
+  # blocks linear-time check (driven by Python's stdlib zlib/gzip/zipfile).
+  python3 -B "$here/zlib_oracle.py" "$work/zlib-fixtures" "$root/selfhost/src/check/types.dawn"
+  mkdir -p "$work/nz/src"
+  cp "$here/native_zlib.dawn" "$work/nz/src/main.dawn"
+  cat > "$work/nz/dawn.toml" <<TOML
+schema = 1
+name = "inflate_native_zlib_contract"
+
+[deps]
+inflate = "$root/packages/inflate"
+TOML
+  dawn_emitc "$root" "$dawnc" "$work/nz" -o "$work/nz.c" > /dev/null
+  "${CC:-cc}" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
+    -I "$root/runtime/c" -o "$work/nz.bin" "$work/nz.c" "$root/runtime/c/dawn_rt.c" -lm
+
+  nz_diff="$("$work/nz.bin" --diff "$work/zlib-fixtures")"
+  if [ "$(printf '%s\n' "$nz_diff" | tail -n 1)" != "mismatches 0" ]; then
+    printf '%s\n' "$nz_diff" >&2
+    echo "FAIL: native packages/inflate disagrees with Python zlib/gzip/zipfile" >&2
+    exit 1
+  fi
+  echo "PASS  packages/inflate reads what Python zlib/gzip/zipfile writes natively (levels 0/1/6/9 + corrupt rejection)"
+
+  if nz_bomb="$( (ulimit -v 1048576 && "$work/nz.bin" --bomb "$work/zlib-fixtures") 2>&1)" &&
+      [ "$(printf '%s\n' "$nz_bomb" | tail -n 1)" = "mismatches 0" ]; then
+    echo "PASS  native 512 MiB compression bomb is refused under a 1 GiB virtual-memory ceiling"
+  else
+    printf '%s\n' "$nz_bomb" | sed 's/^/  | /' >&2
+    echo "FAIL: native output ceiling did not bind before allocating the 512 MiB bomb" >&2
+    exit 1
+  fi
+
+  if nz_def="$( (ulimit -v 1048576 && "$work/nz.bin" --bomb-default "$work/zlib-fixtures") 2>&1)" &&
+      [ "$(printf '%s\n' "$nz_def" | tail -n 1)" = "mismatches 0" ]; then
+    echo "PASS  native default ceiling refuses a 512 MiB bomb at every entry point"
+  else
+    printf '%s\n' "$nz_def" | sed 's/^/  | /' >&2
+    echo "FAIL: native default ceiling did not refuse the 512 MiB bomb at every entry point" >&2
+    exit 1
+  fi
+
+  if nz_empty="$(timeout 30 "$work/nz.bin" --empty-blocks "$work/zlib-fixtures" 2>&1)" &&
+      [ "$(printf '%s\n' "$nz_empty" | tail -n 1)" = "mismatches 0" ]; then
+    echo "PASS  native 40000 empty fixed blocks decode in linear time"
+  else
+    printf '%s\n' "$nz_empty" | sed 's/^/  | /' >&2
+    echo "FAIL: native 40000 empty fixed blocks did not decode within 30 s" >&2
+    exit 1
+  fi
+
   # The fetcher's checksums at byte speed, natively (perf-native-zip).
   #
   # pkgfetch runs CRC-32 over every zip entry and SHA-256 over the whole
@@ -378,5 +430,5 @@ pkg_case zip
 if [ "$jvm_only" -eq 1 ]; then
   echo "PASS  inflate contract JVM-only suite (java.util.zip differential, pure JVM framing, Deflater JVM heap legs, JVM dawn add bomb ceilings)"
 elif [ "$skip_jvm" -eq 1 ]; then
-  echo "PASS  inflate contract native suite (--dawnc/--skip-jvm: gzip framing, 64 MiB checksums, 6 mutants, targz/zip bomb ceilings; java.util.zip differential and Deflater JVM heap legs skipped)"
+  echo "PASS  inflate contract native suite (--dawnc/--skip-jvm: Python zlib/gzip/zip differential, native 512 MiB bombs, 40000 empty blocks, gzip framing, 64 MiB checksums, 6 mutants, targz/zip bomb ceilings; JVM legs skipped)"
 fi
