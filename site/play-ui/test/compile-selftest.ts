@@ -125,7 +125,7 @@ export function compileViewTests(expect: Expect): number {
   // ---- the words ----
   t('lines read as runs', [runs([3]), runs([1, 2, 3, 5, 7, 8])], ['3', '1–3, 5, 7–8'])
   t('the status line says the call, its place and where it landed', statusText(CALLS[0] as never, 'C', [3]), 'f · 2:11–2:21 → C line 3')
-  t('several lines are lines', statusText(CALLS[1] as never, 'JVM', [2, 3, 6]), 'g · 2:13–2:20 → JVM lines 2–3, 6')
+  t('several lines are lines', statusText(CALLS[1] as never, 'Core IR', [2, 3, 6]), 'g · 2:13–2:20 → Core IR lines 2–3, 6')
   t('a call with no lines says so', statusText(CALLS[2] as never, 'C', []), 'k · 2:15–2:19 → C: no lines of its own')
 
   // ---- the editor's ranges ----
@@ -159,7 +159,7 @@ export function compileViewTests(expect: Expect): number {
   // ---- what an answer means ----
   const ok = classify(200, wire(), 'c')
   t('a good answer is a view', [ok.kind, ok.kind === 'ok' ? [ok.cached, ok.ms] : null], ['ok', [false, 12]])
-  t('an answer for the other tab is not this tab\'s', classify(200, wire(), 'jvm').kind, 'unreadable')
+  t('an answer for the other tab is not this tab\'s', classify(200, wire(), 'core').kind, 'unreadable')
   t('a listing that does not check is unreadable', classify(200, wire({ calls: 'x' }), 'c').kind, 'unreadable')
   const diag = classify(200, { ok: false, phase: 'compile', output: 'error: no\n  --> prog.dawn:1:1' }, 'c')
   t('compile errors carry the diagnostics verbatim', diag, { kind: 'diagnostics', text: 'error: no\n  --> prog.dawn:1:1' })
@@ -169,7 +169,7 @@ export function compileViewTests(expect: Expect): number {
   const said = [429, 413, 422, 503, 500].map((s) => messageOf(classify(s, null, 'c')))
   t('every failure has its own sentence', new Set(said).size, 5)
   t('C 503 names native capability', said[3].includes('native dawnc'), true)
-  t('JVM 503 names javap', messageOf(classify(503, null, 'jvm')).includes('javap'), true)
+  t('Core IR 503 names native capability', messageOf(classify(503, null, 'core')).includes('native dawnc'), true)
   t('a network error has a sentence', NETWORK_MESSAGE.length > 0, true)
   t('a clean answer has no notes', notesOf(readView(wire())!, 'C'), [])
   const gappy = readView(wire({ gaps: { count: 2, first: ['a', 'b'] }, calls_truncated: true, calls_total: 9 }))!
@@ -189,7 +189,7 @@ export function compileViewTests(expect: Expect): number {
     ...over,
   })
   t('the tab is offered for a program that imports tileir', [wantsTileir('use tileir/dev.{Dev}\n'), wantsTileir('use std/io\n'), wantsTileir('use tileir.dev')], [true, false, false])
-  t('the tabs are C, JVM and Tile IR', TARGETS.map((x) => x.label), ['C', 'JVM', 'Tile IR'])
+  t('the tabs are C, Core IR and Tile IR', TARGETS.map((x) => x.label), ['C', 'Core IR', 'Tile IR'])
   t('the program\'s text is the pane', classify(200, tileWire(), 'tile'), {
     kind: 'tile', tile: { text: ['cuda_tile.module @m {', '}'], total: 2, truncated: false }, build: 'b1:x', cached: false, ms: 2600,
   })
@@ -218,7 +218,7 @@ export function compileViewTests(expect: Expect): number {
   ], [{ kind: 'program', title: 'Run error', text: 'boom' }, { kind: 'program', title: 'Timed out', text: 'x' }])
   t('a compile error of the tile program is the diagnostics', classify(200, { ok: false, phase: 'compile', output: 'e' }, 'tile').kind, 'diagnostics')
   t('the server\'s one-sentence refusal is what the reader sees', messageOf(classify(400, { ok: false, phase: 'error', output: 'the Tile IR view needs a program that imports tileir' }, 'tile')), 'the Tile IR view needs a program that imports tileir')
-  t('503 for the tile tab does not blame javap', [messageOf(classify(503, null, 'tile')).includes('javap'), messageOf(classify(503, null, 'c')).includes('javap')], [false, false])
+  t('503 for tile, c and core never blames javap', [messageOf(classify(503, null, 'tile')).includes('javap'), messageOf(classify(503, null, 'c')).includes('javap'), messageOf(classify(503, null, 'core')).includes('javap')], [false, false, false])
   t('without tileir the tab says what it needs', TILE_NEEDS.includes('tileir'), true)
   t('a cut tile text says how much is shown', tileNotes({ text: ['a'], total: 9, truncated: true }), ['The Tile IR text is cut: showing 1 of 9 lines.'])
   t('a whole tile text has no notes', tileNotes({ text: ['a'], total: 1, truncated: false }), [])
@@ -233,11 +233,11 @@ export function compileViewTests(expect: Expect): number {
   t('a compile the reader asked for turns it back on', p.auto, true)
 
   // ---- the URL ----
-  t('view names the tab', [targetOfSearch('?view=c'), targetOfSearch('?view=jvm'), targetOfSearch('?view=tile'), targetOfSearch('?a=1&view=jvm')], ['c', 'jvm', 'tile', 'jvm'])
+  t('view names the tab and maps legacy jvm to core', [targetOfSearch('?view=c'), targetOfSearch('?view=core'), targetOfSearch('?view=jvm'), targetOfSearch('?view=tile'), targetOfSearch('?a=1&view=core')], ['c', 'core', 'core', 'tile', 'core'])
   t('no view, or a tab this build does not have, is closed', [targetOfSearch(''), targetOfSearch('?view=asm'), targetOfSearch('?view=output'), targetOfSearch('?view=')], [null, null, null, null])
-  t('the tab goes in the query and the program stays in the hash', withView('https://x.test/play.html#bGV0', 'jvm'), 'https://x.test/play.html?view=jvm#bGV0')
+  t('the tab goes in the query and the program stays in the hash', withView('https://x.test/play.html#bGV0', 'core'), 'https://x.test/play.html?view=core#bGV0')
   t('closing removes only view', withView('https://x.test/play.html?a=1&view=c#bGV0', null), 'https://x.test/play.html?a=1#bGV0')
-  t('switching tabs replaces it', withView('https://x.test/play.html?view=c#h', 'jvm'), 'https://x.test/play.html?view=jvm#h')
+  t('switching tabs replaces it', withView('https://x.test/play.html?view=c#h', 'core'), 'https://x.test/play.html?view=core#h')
 
   const FILES = ['hello.dawn', 'flash_attn.dawn', 'comptime.dawn']
   t('sample names a sidebar file, without its extension', [sampleOfSearch('?sample=hello', FILES), sampleOfSearch('?sample=flash_attn&view=tile', FILES), sampleOfSearch('?view=tile&sample=comptime', FILES)], [0, 1, 2])

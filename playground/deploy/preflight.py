@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Verify local deployment products before any server connection.
+"""Verify local native deployment products before any server connection.
 
 The compiler and runner have different entry points and build manifests. A
 version match alone accepts stale products from the same release. Recompute
-the native compiler's manifest with the existing portable source capture and
-JVM emitter, and compare the runner with its current project manifest. This
-does not reconstruct or qualify a release chain.
+the native compiler's manifest from the current portable source tree with the
+native compiler itself, and compare the runner with its current project
+manifest. This does not reconstruct or qualify a release chain.
 """
 
 import argparse
@@ -27,8 +27,8 @@ def require(condition, message):
 
 
 def command(argv):
-    result = subprocess.run([str(x) for x in argv], cwd=ROOT,
-                            env=dict(os.environ, DAWN_SEED_CHAIN='jar'),
+    env = {k: v for k, v in os.environ.items() if k not in ('DAWN_SEED_CHAIN', 'DAWN_SEED')}
+    result = subprocess.run([str(x) for x in argv], cwd=ROOT, env=env,
                             capture_output=True, text=True, check=True)
     require(not result.stderr, 'unexpected diagnostic: ' + result.stderr)
     return result.stdout
@@ -59,39 +59,28 @@ def emitted_manifest(unit, version):
 
 
 def verify(native, runner):
-    dawn = ROOT / 'bin/dawn'
-    jar = ROOT / 'build/dawn-selfhost.jar'
     version_source = (ROOT / 'selfhost/src/version.dawn').read_text()
     match = re.search(r'^pub const VERSION: String = "([0-9.]+)"$', version_source, re.M)
     require(match is not None, 'missing source VERSION')
     version = match[1]
-    version_line = command([dawn, '--version']).splitlines()[-1]
-    require(jar.is_file() and jar.stat().st_size > 0, 'missing current JAR')
-    jar_identity = listing(command([dawn, 'version', '-m', jar]), version)
-    require(jar_identity == listing(command([dawn, 'version', '-m', 'selfhost']), version),
-            'JAR is stale for the current checkout')
-    require(version_line == f'dawn {version} (selfhost) {jar_identity[1][:15]}',
-            'JVM version line does not match its JAR')
-    native_identity = listing(command([dawn, 'version', '-m', native]), version)
-    require(native_identity == listing(command([native, 'version', '-m', native]), version),
-            'native and JVM manifest readers disagree')
+    native_identity = listing(command([native, 'version', '-m', native]), version)
     require(command([native, '--version']) == f'dawnc {version} (native) {native_identity[1][:15]}\n',
             'native version line does not match its full identity')
     with tempfile.TemporaryDirectory(prefix='deploy-preflight-') as temporary:
         work = Path(temporary)
         entry = command([sys.executable, ROOT / 'scripts/native-source-tree.py', work / 'source']).strip()
         unit = work / 'build-info.c'
-        command([dawn, '__emitc', entry, '-o', work / 'compiler.c', '--build-info', unit])
+        command([native, 'emitc', entry, '-o', work / 'compiler.c', '--build-info', unit])
         require(native_identity == emitted_manifest(unit.read_text(), version),
                 'native compiler is stale for the current portable source')
-    runner_identity = listing(command([dawn, 'version', '-m', runner]), version)
-    require(runner_identity == listing(command([dawn, 'version', '-m', 'playground']), version),
+    runner_identity = listing(command([native, 'version', '-m', runner]), version)
+    require(runner_identity == listing(command([native, 'version', '-m', 'playground']), version),
             'runner is stale for the current playground project')
     products = {}
-    for name, path, identity in (('jar', jar, jar_identity), ('native', native, native_identity),
+    for name, path, identity in (('native', native, native_identity),
                                  ('runner', runner, runner_identity)):
         products[name] = {'sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'build_id': identity[1]}
-    return {'version': version, 'chain': 'jar', 'products': products}
+    return {'version': version, 'chain': 'native', 'products': products}
 
 
 def main():

@@ -11,56 +11,23 @@ by hand, with the server reachable.
    useradd --system --no-create-home --shell /usr/sbin/nologin dawn-play
    ```
 
-2. **A private GraalVM CE 21.0.2, and Python 3.** The runner needs `java` for
-   `/run` and `/check` (the compiler and the user's program) and `javap` for
-   `/compile` (`docs/playground-compile-design.md` section 6.5), which only a
-   JDK has. All of it runs on one pinned GraalVM Community Edition 21.0.2, the
-   JDK the dev box and CI test the compiler on, unpacked to
-   `/opt/dawn/graalvm-21`. It does **not** come from apt:
-   `openjdk-21-jdk-headless` would put `javap` in `/usr/bin` through
-   alternatives and move the patch level of the JRE that every other JVM
-   service on this host shares. This tree is on no PATH and registered with no
-   alternatives; only the sandbox units the runner starts use it (the runner
-   process itself is a native binary). It is outside
-   `$HOME` because the sandbox units run with `ProtectHome=yes`; they see
-   `/opt/dawn` through a read-only bind, and the runner passes absolute paths
-   (`PLAY_JDK` in `dawn-play-native@.service`) while `run-sandboxed.sh` sets the units'
-   `JAVA_HOME` to the same directory, so their empty environment and systemd's
-   default PATH no longer decide which `java` runs. Whatever JRE the host has
-   is left as it is. The bounded WebSocket gateway uses only Python's standard
-   library and the native `dawnc`, no JVM.
-   The language server the gateway starts is the same native `dawnc lsp`, so the
-   collector change for the JVM `dawn lsp` (ParallelGC, see
-   `docs/audit/lsp-robustness-design.md` section 2.2.7) does not apply here and
-   nothing needs to be deployed for it.
+2. **A C compiler and Python 3 (zero JDK required).** The runner compiles and
+   runs user programs natively with `/opt/dawn/bin/dawnc` (`dawnc build`,
+   `dawnc check`, `dawnc emitc`, `dawnc __lower --dump`, `dawnc parse`) inside
+   the throwaway systemd sandbox units. No JDK, `java`, `javap` or
+   `dawn-selfhost.jar` is installed or used on the server. The bounded
+   WebSocket gateway uses only Python's standard library and the native
+   `dawnc`.
    ```sh
-   sudo apt-get install -y python3
+   sudo apt-get install -y python3 clang
    ```
-   The server cannot reach GitHub, where the tarball
-   (`graalvm-community-jdk-21.0.2_linux-x64_bin.tar.gz`, from
-   `graalvm/graalvm-ce-builds` release `jdk-21.0.2`) is hosted, so the helper
-   runs on **your** machine: it downloads the tarball, checks the pinned
-   sha256, rsyncs it to the server and swaps it in atomically (unpacked beside
-   the target, then renamed):
-   ```sh
-   DEPLOY_USER=<server login> ./playground/deploy/install-jdk.sh
-   # its last lines on the server: java and javap -version -> 21.0.2
-   ```
-   `redeploy.sh` asks the server for `/opt/dawn/graalvm-21/bin/java -version`
-   and `javap -version` before it syncs anything, and refuses to ship unless
-   both report 21.0.2. Without `javap` the runner still starts and
-   `POST /compile` answers 503 saying so. To move the pin, change the pinned
-   lines in `install-jdk.sh`, the version check in `redeploy.sh` and
-   `SANDBOX_JAVA_HOME` in `run-sandboxed.sh` together. (The contract test sets
-   `PLAY_JAVA` and `PLAY_JAVAP` to the JDK it runs on; they win over
-   `PLAY_JDK`.)
+   `redeploy.sh` checks that `timeout flock head chmod rm sh cc` exist on the
+   server's default `PATH` before syncing anything.
 
 3. **Layout** under `/opt/dawn` (owned by your deploy user, readable by dawn-play):
    ```
-   /opt/dawn/bin/dawn                      # launcher (rsynced)
    /opt/dawn/bin/dawnc                     # static native compiler and LSP server (rsynced)
    /opt/dawn/bin/dawn-play                 # the runner binary (rsynced beside it, renamed in after the canary)
-   /opt/dawn/build/dawn-selfhost.jar       # compiler (rsynced)
    /opt/dawn/playground/toolchain.env       # PLAY_TOOLCHAIN_ID for the runner unit (written by redeploy.sh)
    /opt/dawn/playground/answers/            # the sample answers for this toolchain, read-only for the runner (made by redeploy.sh, see "Sample answers")
    /opt/dawn/playground/lsp_gateway.py      # loopback WebSocket bridge (rsynced)
@@ -182,8 +149,8 @@ by hand, with the server reachable.
 ```sh
 ./scripts/release-native.sh -o dawnc-linux-x86_64  # or reuse the release asset
 ./dawnc-linux-x86_64 build playground -o dawn-play-linux-x86_64
-DAWN_SEED_CHAIN=jar DAWN_DEPLOY_COMMIT=$(git rev-parse HEAD) playground/deploy/redeploy.sh --preflight
-DAWN_SEED_CHAIN=jar DEPLOY_USER=<server login> DEPLOY_HOST=<server> \
+DAWN_DEPLOY_COMMIT=$(git rev-parse HEAD) playground/deploy/redeploy.sh --preflight
+DEPLOY_USER=<server login> DEPLOY_HOST=<server> \
   DAWN_SITE_PLAY_ORIGIN=<public API origin> \
   DAWN_DEPLOY_COMMIT=$(git rev-parse HEAD) playground/deploy/redeploy.sh
 PLAY_EXPECT_ORIGIN=<public API origin> scripts/play-live-check.py   # then verify what is deployed
@@ -205,21 +172,17 @@ dedicated API host or the site origin itself, when the origin server answers
 `scripts/repo.env`, as for every other reader of that file; the gateway's
 accepted Origin is still the `repo.env` the deploy ships.
 
-The source-side build and JAR version parsing explicitly select the JAR chain.
-`--preflight` runs only the local checks, without a login name or any server
-connection. It checks the current JAR against `selfhost`, compares JVM and
-native readers of the compiler's full build manifest, recomputes that manifest
-from the current portable source with the existing emitter, and checks the
-runner against the current `playground` project. It prints SHA-256 and full
-build IDs separately for all three products. This is a deployment check;
-release stage-B provenance still comes from the release metadata and receipt.
+`--preflight` runs only the local checks, without a login name, server
+connection, or JDK. It checks the native compiler's full build manifest against
+its `--version` line and recomputes that manifest from the current portable
+source with `dawnc emitc`, and checks the runner against the current
+`playground` project. It prints SHA-256 and full build IDs separately for both
+native products (`native` and `runner`). This is a deployment check; release
+stage-B provenance still comes from the release metadata and receipt.
 
-The copied `bin/dawn` is a JVM-only shell launcher: every caller must set
-`DAWN_SEED_CHAIN=jar`; missing, empty, unknown or native selections fail before
-Python or Java is called. It runs the shipped JAR without Python, including
-on a Python 3.10 server. The runner service passes this selection to its
-children, and the sandbox explicitly passes it through its empty environment.
-The native compiler and native LSP continue to execute their own ELF directly.
+The deployed playground is 100% native: neither `redeploy.sh`, `preflight.py`,
+the runner service, the sandbox, nor the LSP gateway sets `DAWN_SEED_CHAIN=jar`
+or invokes Java.
 
 The redeploy's LSP health check is an end-to-end smoke, not only a systemd
 status: `deploy/lsp-smoke.py` performs the WebSocket handshake, initializes the
@@ -286,14 +249,12 @@ runner having sat thirteen days behind the tree with each half self-consistent.
 
 **The site is built on the deploying machine, with a native generator.**
 Prepare the native tool first with `./site/prepare.sh`, then run
-`site/redeploy.sh`. `site/redeploy.sh` runs `site/build.sh`, which runs the
-site generator and the search budget probe as native binaries built with
-`dawnc build` (cached under `site/build/` and keyed on their sources), so site
-deployment needs a C compiler (`cc`) and `clang-20` with no JDK and no
-`DAWN_SEED_CHAIN=jar` (only `playground/deploy/redeploy.sh` still needs the JDK
-and `DAWN_SEED_CHAIN=jar`). The first build of a new commit pays to compile
-`dawnc`; later builds of the same compiler sources reuse it. Nothing about the
-server changes: it still only receives `site/dist`.
+`site/redeploy.sh`. `site/redeploy.sh` runs `site/build.sh` runs the site generator and the search budget probe as native
+binaries built with `dawnc build` (cached under `site/build/` and keyed on
+their sources), so both site and playground deployment need a C compiler (`cc`)
+and `clang-20` with no JDK and no `DAWN_SEED_CHAIN=jar`. The first build of a
+new commit pays to compile `dawnc`; later builds of the same compiler sources
+reuse it. Nothing about the server changes: it still only receives `site/dist`.
 
 `play-live-check.py` is the check that would have caught it: it runs every
 sample against the deployed `/api/run`, compares stdout byte-for-byte with the
@@ -303,18 +264,15 @@ sample against the deployed `/api/run`, compares stdout byte-for-byte with the
 serves carries the current spelling. Health checks cannot see any
 of that — the old runner answered `/health` with `ok` the whole time.
 
-## The native compiler in `/check` and `/compile`
+## The native compiler in `/run`, `/check` and `/compile`
 
-`/check` and the C view of `/compile` run `/opt/dawn/bin/dawnc` (`check` and
-`emitc`) inside the same sandbox unit as before; `/run` and the JVM view stay
-on the JVM compiler. Nothing new has to be configured: `dawnc` is the one
-`redeploy.sh` already ships, and the unit names it (`DAWNC_BIN`). Each such
-request asks `dawnc --version` and compares the release number with the
-toolchain's; a missing `dawnc` or a different release is logged
-(`journalctl -u 'dawn-play-native@*' | grep dawnc`) and that request uses the
-JVM compiler only. A program `dawnc` refuses (`use java`) is compiled again
-by the JVM compiler within the same request. To switch the native path off,
-point `DAWNC_BIN` at a path that does not exist.
+`/run`, `/check`, `/compile` (`c`, `core`, `tile`) and `/api/lsp` all run
+`/opt/dawn/bin/dawnc` inside the sandbox units; no JVM compiler or JDK is
+present. `DAWNC_BIN` names `/opt/dawn/bin/dawnc`. `/compile` targets `c` and
+`core` require valid deployment metadata (`PLAY_TOOLCHAIN_ID`) and a matching
+`dawnc --version`, refusing with 503 if either is missing or mismatched.
+Programs containing `use java` receive the native compiler's refusal diagnostic
+directly.
 
 ## The runner canary
 
@@ -365,7 +323,7 @@ deploy time, so its answer is computed then and the runner only reads it
 before the swap, `redeploy.sh` runs the new binary's `warm` pass as
 `dawn-play` (`canary-check.py --warm`, which gives it the unit's environment
 and this deploy's toolchain id): it sends every sample's `/run`, its `/compile`
-c and jvm views, and for a program that imports tileir its tile view, through
+c and core views, and for a program that imports tileir its tile view, through
 the runner's own routes, sandbox and flock slots, into
 `/var/lib/dawn-play/work/answers-stage`. The deploy user copies that into
 `/opt/dawn/playground/answers.next` and renames it over `answers`; the unit's

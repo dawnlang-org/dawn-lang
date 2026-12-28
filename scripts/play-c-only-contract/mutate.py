@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep the C request and selection regressions anchored for preflight.
+"""Keep the native compile-view and selection regressions anchored for preflight.
 
 Controls build the mutated runner before requiring an assertion failure, so a
 compiler error cannot masquerade as evidence that the contract sees a defect.
@@ -9,22 +9,21 @@ import sys
 
 R = 'playground/src/play/routes.dawn'
 MUTATIONS = {
-    'javap-before-c': (
-        (R, 'let javap = target != "c" && tool_present(javap_bin())', 'let javap = tool_present(javap_bin())'),
-        (R, 'target == "jvm" && not view.javap', '(target == "jvm" || target == "c") && not view.javap'),
-    ),
-    'paired-c-job': (('playground/src/play/job.dawn',
+    'skip-metadata-guard': ((R,
+        'if (target == "c" || target == "core") && view.build == "" {',
+        'if false && view.build == "" {'),),
+    'c-runs-core': (('playground/src/play/job.dawn',
         'JCView(code) -> JCViewRaw(c_view_raw(code))',
-        'JCView(code) -> {\n      let _ = view_raw(code, true)\n      JCViewRaw(c_view_raw(code))\n    }'),),
-    'native-fallback': (('playground/src/play/exec.dawn',
-        'let diags = diagnostics(dir, box, "emitc")',
-        'let diags = diagnostics(dir, box, "emitc")\n        if native_declined(diags) {\n          let _ = emitc_unit(dir, box, prog, true, started)\n          ()\n        }'),),
+        'JCView(code) -> {\n      let _ = core_view_raw(code)\n      JCViewRaw(c_view_raw(code))\n    }'),),
+    'empty-diag-is-fail': (('playground/src/play/exec.dawn',
+        'if diags == "" { CBroken("native C compiler failed without diagnostics") } else { CFail(CompileError(diags)) }',
+        'if diags == "" { CFail(CompileError(diags)) } else { CFail(CompileError(diags)) }'),),
     'old-key': (('playground/src/play/view.dawn',
         'cache_key(schema ++ "\\n" ++ toolchain, code)',
         'cache_key(if schema == "" { "" } else { toolchain }, code)'),),
-    'jvm-writes-c': ((R,
-        'Mapped(_c, jvm, gaps) -> shown(host, view, target, key, started, jvm, gaps)',
-        'Mapped(_c, jvm, gaps) -> {\n      host.keep_put(compile_key("c", view.toolchain, "code"), kept_line(200, "S", _c))\n      shown(host, view, target, key, started, jvm, gaps)\n    }'),),
+    'core-writes-c': ((R,
+        'CoreShown(rest, gaps) -> shown(host, view, target, key, started, rest, gaps)',
+        'CoreShown(rest, gaps) -> {\n      host.keep_put(compile_key("c", view.toolchain, "code"), kept_line(200, "S", "C poison"))\n      shown(host, view, target, key, started, rest, gaps)\n    }'),),
     'numeric-pick': (
         ('site/play-ui/src/compile-view.ts',
          'private clearActive() {\n    this.clearMarks()\n    this.picked = null',

@@ -116,10 +116,10 @@ PY_STUB
   fi
   printf '#!/bin/sh\necho "dawn 9.9.9 b1:aaaaaaaaaaaa (selfhost)"\n' >"$R/bin/dawn"
   # Artifact identity behavior is tested against the real preflight verifier
-  # separately. Here only the deploy ordering and inherited selection matter.
+  # separately. Here only the deploy ordering and native-only environment matter.
   cat >"$R/playground/deploy/preflight.py" <<'PY_STUB'
 import os
-assert os.environ.get('DAWN_SEED_CHAIN') == 'jar'
+assert 'DAWN_SEED_CHAIN' not in os.environ, os.environ.get('DAWN_SEED_CHAIN')
 PY_STUB
   printf 'pub const VERSION: String = "9.9.9"\n' >"$R/selfhost/src/version.dawn"
   cat >"$R/site/build.sh" <<'SH'
@@ -176,7 +176,7 @@ mknative() {
   cat >"$1" <<SH
 #!/bin/sh
 case "\$1" in
-  version) echo '$2' ;;
+  version|--version) echo '$2' ;;
   serve) cat >/dev/null; printf 'HTTP/1.1 200 OK\r\n\r\n%s' '$3' ;;
 esac
 SH
@@ -371,7 +371,16 @@ c_p_native_tail()    { mkrepo play; GOODNATIVE; mknative "$work/dawnc" 'dawnc 9.
 c_p_runner_missing() { mkrepo play; GOODNATIVE; rm "$work/dawn-play"; deploy play; refused 'build playground -o dawn-play-linux-x86_64' "$NOSHIP"; }
 c_p_runner_health()  { mkrepo play; GOODNATIVE; mknative "$work/dawn-play" x '{"ok":true,"version":"0.0.1"}'; deploy play; refused 'does not answer /health as release 9.9.9' "$NOSHIP"; }
 c_p_remote_cmds()    { mkrepo play; GOODNATIVE; deploy play SSH_FAIL='command -v'; refused 'server lacks a command' '^rsync'; }
-c_p_jdk()            { mkrepo play; GOODNATIVE; deploy play SSH_FAIL='-version'; refused 'install the pinned JDK' '^rsync'; }
+c_p_no_java_chain() {
+  mkrepo play; GOODNATIVE
+  deploy play PATH="$java_sentinels/bin:$shims:/usr/bin:/bin" JAVA_HOME="$java_sentinels"
+  shipped && [ ! -s "$LOG.java" ]
+}
+c_p_no_java_exec() {
+  mkrepo play; GOODNATIVE
+  deploy play PATH="$java_sentinels/bin:$shims:/usr/bin:/bin" JAVA_HOME="$java_sentinels"
+  shipped && [ ! -s "$LOG.java" ]
+}
 # The canary runs before the swap and a failing one stops the deploy there:
 # the call that swaps the binary in (and checks it through the socket, --live)
 # is never made, and the LSP gateway was still restarted before it.
@@ -657,7 +666,8 @@ mutant_for() {
     c_p_runner_missing) echo 'if [ ! -x "$PLAY_NATIVE_BIN" ]; then=>if false; then' ;;
     c_p_runner_health) echo "*'\"ok\":true,\"version\":\"'\"\$VERSION\"'\"'*) ;;=>*) ;;" ;;
     c_p_remote_cmds) echo "if ! ssh \"\$HOST\" 'PATH=/usr=>if ! true \"\$HOST\" 'PATH=/usr" ;;
-    c_p_jdk) echo "if ! ssh \"\$HOST\" \"'\$PLAY_JDK_REMOTE/bin/java'=>if ! true \"\$HOST\" \"'\$PLAY_JDK_REMOTE/bin/java'" ;;
+    c_p_no_java_chain) echo 'set -euo pipefail=>set -euo pipefail; export DAWN_SEED_CHAIN=jar' ;;
+    c_p_no_java_exec) echo 'set -euo pipefail=>set -euo pipefail; java -version || true' ;;
     c_p_canary) echo 'if ! ssh "$HOST" "$CANARY_ENV $REMOTE_CANARY"; then=>if ! true "$HOST" "$CANARY_ENV $REMOTE_CANARY"; then' ;;
     c_p_swap_check) echo 'if ! ssh "$HOST" "$CANARY_ENV $REMOTE_SWAP"; then=>if ! true "$HOST" "$CANARY_ENV $REMOTE_SWAP"; then' ;;
     # the swap made before the canary: the order the case reads goes

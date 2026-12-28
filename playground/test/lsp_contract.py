@@ -1283,7 +1283,7 @@ def commit_guard_contract(redeploy):
     block = commit_guard_block(redeploy)
     assert_commit_guard(block)
     # The guard runs before the first build or ssh of the script.
-    assert redeploy.index(COMMIT_GUARD_END) < redeploy.index("./bin/dawn --version")
+    assert redeploy.index(COMMIT_GUARD_END) < redeploy.index("NATIVE_VERSION=")
     assert redeploy.index(COMMIT_GUARD_END) < redeploy.index("ssh ")
     ok("redeploy.sh refuses an unset, short, mismatched or dirty deploy commit and proceeds on a match")
     expect_contract_red(
@@ -1371,68 +1371,41 @@ def assert_native_guard(block):
             assert "error: native artifact says" in result.stdout, (printed, result.stdout)
 
 
-def javap_deploy_contract():
-    """A deploy that cannot run on the pinned JDK must be refused before it ships.
+def native_only_deploy_contract():
+    """The Playground deploy, service unit, sandbox and docs are strictly native.
 
-    The server runs everything on one GraalVM CE 21.0.2 in its own directory,
-    never from apt, so that it matches the toolchain CI tests on and no package
-    moves the JRE other JVM services on the host share. POST /compile needs its
-    `javap`. A runner without it starts and passes its health check, so the
-    only place the gap is visible is the deploy: redeploy.sh asks the server
-    for java and javap there before it syncs anything, and the service unit,
-    the sandbox wrapper (JAVA_HOME of the units), the deploy and the install
-    helper must all name the same directory and version.
+    No JDK, PLAY_JDK, JAVA_HOME, DAWN_SEED_CHAIN=jar, javap or dawn-selfhost.jar
+    may be required or shipped by the Playground runner pipeline, and redeploy.sh
+    checks that `cc` exists on the server before syncing anything.
     """
     redeploy = read_text(os.path.join(DEPLOY, "redeploy.sh"))
-    doc = read_text(os.path.join(DEPLOY, "DEPLOY.md"))
     unit = read_text(os.path.join(DEPLOY, "dawn-play-native@.service"))
-    install = read_text(os.path.join(DEPLOY, "install-jdk.sh"))
     wrapper = read_text(os.path.join(ROOT, "playground", "sandbox", "run-sandboxed.sh"))
 
-    def holds(script, setup, service, helper, sandbox):
-        assert 'PLAY_JDK_REMOTE="$REMOTE/graalvm-21"' in script, "the deploy does not name the isolated JDK"
-        assert "Environment=PLAY_JDK=/opt/dawn/graalvm-21\n" in service, "the unit does not point PLAY_JDK at it"
-        assert "Environment=JAVA_HOME=" not in service, "the runner is not a JVM; only what it launches is"
-        assert "\nSANDBOX_JAVA_HOME=/opt/dawn/graalvm-21\n" in sandbox, "the sandbox units are not on it"
-        assert '--setenv="JAVA_HOME=$SANDBOX_JAVA_HOME"' in sandbox, "the sandbox does not pass it"
-        assert 'TARGET="$REMOTE/graalvm-21"' in helper and "REMOTE=/opt/dawn\n" in helper, "the helper installs elsewhere"
-        guard = script.index("'$PLAY_JDK_REMOTE/bin/java' -version")
-        first_sync = script.index("rsync -avz bin/")
-        assert guard < first_sync, "the JDK is checked after the first sync"
-        assert "exit 1" in script[guard:first_sync], "the JDK check does not stop the deploy"
-        assert "bin/javap' -version" in script[guard:first_sync], "the check does not ask javap"
-        assert script[guard:first_sync].count("21\\\\.0\\\\.2") == 2, "the check does not require 21.0.2 of both"
-        assert "command -v javap" not in script, "the deploy looks for javap on the system PATH"
-        assert "install-jdk.sh" in setup and "/opt/dawn/graalvm-21" in setup, "DEPLOY.md does not install the isolated JDK"
-        assert "apt-get install -y openjdk-21-jdk" not in setup, "DEPLOY.md installs the system JDK package"
-        assert "sha256sum -c" in helper, "the helper does not verify the tarball"
-        assert "graalvm-community-jdk-21.0.2_linux-x64_bin.tar.gz" in helper, "the helper is not on the pinned tarball"
+    def holds(script, service, sandbox):
+        for forbidden in ("DAWN_SEED_CHAIN=jar", "PLAY_JDK", "JAVA_HOME", "dawn-selfhost.jar", "javap"):
+            assert forbidden not in script, f"redeploy.sh still references {forbidden}"
+            assert forbidden not in service, f"dawn-play-native@.service still references {forbidden}"
+            assert forbidden not in sandbox, f"run-sandboxed.sh still references {forbidden}"
+        assert "Environment=DAWNC_BIN=/opt/dawn/bin/dawnc\n" in service, "service missing DAWNC_BIN"
+        cmd_guard = script.index("for c in timeout flock head chmod rm sh cc;")
+        first_sync = script.index('rsync -avz "$NATIVE_BIN"')
+        assert cmd_guard < first_sync, "remote command check runs after rsync"
 
-    holds(redeploy, doc, unit, install, wrapper)
+    holds(redeploy, unit, wrapper)
     expect_contract_red(
-        "javap looked up on the system PATH",
-        lambda: holds(
-            redeploy.replace('PLAY_JDK_REMOTE="$REMOTE/graalvm-21"', "command -v javap"), doc, unit, install, wrapper
-        ),
-    )
-    keeps_going = mutate_once(redeploy, '  exit 1\nfi\n\necho "=== syncing', '  true\nfi\n\necho "=== syncing')
-    expect_contract_red("JDK check that does not stop", lambda: holds(keeps_going, doc, unit, install, wrapper))
-    expect_contract_red(
-        "unit points elsewhere",
-        lambda: holds(redeploy, doc, unit.replace("PLAY_JDK=/opt/dawn/graalvm-21", "PLAY_JDK=/usr"), install, wrapper),
+        "redeploy reintroduces DAWN_SEED_CHAIN=jar",
+        lambda: holds(redeploy + "\nexport DAWN_SEED_CHAIN=jar\n", unit, wrapper),
     )
     expect_contract_red(
-        "sandbox units left on the system java",
-        lambda: holds(redeploy, doc, unit, install, wrapper.replace('  --setenv="JAVA_HOME=$SANDBOX_JAVA_HOME" \\\n', "")),
+        "service unit reintroduces PLAY_JDK",
+        lambda: holds(redeploy, unit + "\nEnvironment=PLAY_JDK=/opt/dawn/graalvm-21\n", wrapper),
     )
     expect_contract_red(
-        "system JDK package",
-        lambda: holds(redeploy, doc + "\n   sudo apt-get install -y openjdk-21-jdk-headless python3\n", unit, install, wrapper),
+        "sandbox reintroduces JAVA_HOME",
+        lambda: holds(redeploy, unit, wrapper + '\n--setenv="JAVA_HOME=/opt/dawn/graalvm-21"\n'),
     )
-    expect_contract_red(
-        "unverified tarball", lambda: holds(redeploy, doc, unit, install.replace("sha256sum -c", "true"), wrapper)
-    )
-    ok("a deploy without the pinned JDK is refused before anything ships")
+    ok("the Playground deploy, unit and sandbox are strictly native with zero JDK references")
 
 
 def native_version_guard_contract():
@@ -1653,7 +1626,7 @@ def smoke_connect_race_contract():
 def main():
     deployment_contract()
     remote_restart_contract()
-    javap_deploy_contract()
+    native_only_deploy_contract()
     native_version_guard_contract()
     measurement_evidence_contract()
     diagnostics_params_contract()

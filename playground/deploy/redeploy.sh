@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
-# Push the playground runner to production. REPEATABLE step — assumes the
-# one-time server setup in DEPLOY.md is already done (dawn-play user, JDK 21,
-# sudoers, the tmpfiles rule, and the gateway service/slice installed).
+# Push the native playground runner and compiler to production. REPEATABLE step
+# — assumes the one-time server setup in DEPLOY.md is already done (dawn-play
+# user, C compiler, sudoers, the tmpfiles rule, and the gateway service/slice).
 #
 # Does NOT run itself as part of any build. Run it by hand when you mean to ship.
-# Prerequisites: SSH key loaded; JAVA_HOME set or a GraalVM under ~/tools;
+# Prerequisites: SSH key loaded; native release binary and runner binary built;
 # DAWN_DEPLOY_COMMIT=$(git rev-parse HEAD) of the checkout this script is in.
 set -euo pipefail
 
-# JAR build or JVM artifact oracle; keep this consumer independent of the default chain.
-export DAWN_SEED_CHAIN=jar
 case "${1:-}" in
   '') preflight_only=0 ;;
   --preflight) preflight_only=1 ;;
@@ -102,24 +100,12 @@ case "$PLAY_NATIVE_BIN" in
   *) PLAY_NATIVE_BIN="$PWD/$PLAY_NATIVE_BIN" ;;
 esac
 
-if [ -z "${JAVA_HOME:-}" ]; then
-  for d in "$HOME"/tools/graalvm-*/Contents/Home "$HOME"/tools/graalvm-*; do
-    [ -x "$d/bin/java" ] && JAVA_HOME="$d" && break
-  done
-fi
-export JAVA_HOME
-
-# Used by the rollback copy below; a function so that the JDK check's own
-# "stops the deploy" contract (playground/test/lsp_contract.py) stays about
-# the JDK check.
+# Used by the rollback copy below.
 backup_failed() {
   echo "error: could not make a rollback copy; nothing was deployed." >&2
   echo "  Free some space, or set DAWN_DEPLOY_NO_BACKUP=1 to deploy without one." >&2
   exit 1
 }
-
-echo "=== building the selfhost toolchain ==="
-./bin/dawn --version > /dev/null
 
 # Building the native release artifact is an independent, expensive gate and
 # is deliberately not hidden inside a production deploy.  Reuse the exact
@@ -143,13 +129,13 @@ if [ "$NATIVE_BUILD" = "$NATIVE_VERSION" ] ||
 fi
 
 # The runner is checked the way the compiler is: before anything is shipped,
-# against what this tree says. The toolchain id is what `dawn --version` prints after its
-# name ("0.85.0 b1:<12 hex>"); the unit gets it as PLAY_TOOLCHAIN_ID so that
-# /health answers without a child, and the binary is asked for /health with
-# that id, here, on this machine (no server, no sandbox: /health runs nothing).
-# A binary built from another tree, or one that cannot start, stops the deploy
-# here and not after the restart.
-PLAY_TOOLCHAIN_ID=$(./bin/dawn --version | tail -n 1 | sed -e 's/^dawn //' -e 's/ (selfhost)//')
+# against what this tree says. The toolchain id is what `dawnc version` prints
+# after its name ("0.110.0 b1:<12 hex>"); the unit gets it as PLAY_TOOLCHAIN_ID
+# so that /health answers without a child, and the binary is asked for /health
+# with that id, here, on this machine (no server, no sandbox: /health runs
+# nothing). A binary built from another tree, or one that cannot start, stops
+# the deploy here and not after the restart.
+PLAY_TOOLCHAIN_ID="${VERSION}${NATIVE_BUILD}"
 if [ ! -x "$PLAY_NATIVE_BIN" ]; then
   echo "error: $PLAY_NATIVE_BIN is missing or not executable" >&2
   echo "build it first with: ./dawnc-linux-x86_64 build playground -o dawn-play-linux-x86_64" >&2
@@ -173,19 +159,18 @@ if [ "$preflight_only" = 1 ]; then
 fi
 
 # The runner runs commands from the unit's default PATH. They are
-# coreutils and util-linux on any Ubuntu, but a minimal image can lack one, and
-# the failure would be a 500 on /run only, behind a green /health: `timeout`
+# coreutils, util-linux and a C compiler for native `dawnc build`: `timeout`
 # bounds a job, `flock` is the gate, `head` bounds a read, `chmod` and `rm`
-# prepare and clear a request's directory.
+# prepare and clear a request's directory, `cc` compiles emitted C to ELF.
 echo "=== checking $HOST has the commands the runner runs ==="
 # shellcheck disable=SC2016  # $c is the remote shell's
 if ! ssh "$HOST" 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
   missing=""
-  for c in timeout flock head chmod rm sh; do
+  for c in timeout flock head chmod rm sh cc; do
     command -v "$c" >/dev/null 2>&1 || missing="$missing $c"
   done
   if [ -n "$missing" ]; then echo "missing:$missing" >&2; exit 1; fi'; then
-  echo "error: the server lacks a command the runner needs (timeout, flock, head, chmod, rm, sh)" >&2
+  echo "error: the server lacks a command the runner needs (timeout, flock, head, chmod, rm, sh, cc)" >&2
   exit 1
 fi
 
@@ -228,31 +213,10 @@ case "$ROUTING_TARGETS" in
 esac
 echo "$ROUTING_LINE"
 
-# The runner runs everything on one pinned GraalVM CE 21.0.2 unpacked for it
-# alone (DEPLOY.md step 2, playground/deploy/install-jdk.sh): the compiler and
-# user programs for /run and /check, and javap for /compile, which only a JDK
-# has. It is the toolchain CI tests on, and it is not the system's, so that no
-# package changes the JRE other JVM services on the host share. The path is the
-# one dawn-play-native@.service gives the runner as PLAY_JDK and
-# run-sandboxed.sh gives the units as JAVA_HOME. A runner without javap still starts and answers every
-# other endpoint, which is how a deploy would go wrong quietly: the editor's
-# output tab would show a 503 and the health check would be green. And a
-# missing java would fail every /run. So both are checked here, before anything
-# is shipped, the way the native artifact's version is.
-PLAY_JDK_REMOTE="$REMOTE/graalvm-21"
-echo "=== checking $HOST has GraalVM 21.0.2 at $PLAY_JDK_REMOTE ==="
-# shellcheck disable=SC2029
-if ! ssh "$HOST" "'$PLAY_JDK_REMOTE/bin/java' -version 2>&1 | grep -q 'version \"21\\.0\\.2\"' &&
-    '$PLAY_JDK_REMOTE/bin/javap' -version 2>&1 | grep -qx '21\\.0\\.2'"; then
-  echo "error: $PLAY_JDK_REMOTE/bin/java or javap is missing or is not 21.0.2 on the server" >&2
-  echo "install the pinned JDK with playground/deploy/install-jdk.sh (DEPLOY.md step 2)" >&2
-  exit 1
-fi
-
 echo "=== syncing to $HOST:$REMOTE ==="
 
 # Rollback point. Before anything on the server is replaced, the live runner
-# side (launcher, jar, runner sources, packages, scripts, samples) is copied to
+# side (bin, playground, packages, scripts, samples) is copied to
 # $REMOTE/.prev-<live version>-<UTC stamp>-runner and the newest 3 are kept
 # (scripts/deploy-backup.sh, which has the reasons). It fails closed: if the
 # copy cannot be made the deploy stops here, before the first rsync. A rerun
@@ -267,14 +231,10 @@ else
   echo "=== keeping a rollback copy on $HOST ==="
   # shellcheck disable=SC2029
   if ! ssh "$HOST" bash -s -- "$REMOTE" "$REMOTE" runner "cmd:$REMOTE/bin/dawnc" "$want_commit" \
-      bin build playground packages scripts site <scripts/deploy-backup.sh; then
+      bin playground packages scripts site <scripts/deploy-backup.sh; then
     backup_failed
   fi
 fi
-# the launcher + the standalone jar it runs (bin/dawn's deployed form needs
-# only build/dawn-selfhost.jar next to it — no seed fetch on the server)
-rsync -avz bin/ "$HOST:$REMOTE/bin/"
-rsync -avz --relative build/dawn-selfhost.jar "$HOST:$REMOTE/"
 # Use a same-directory rename so an interrupted transfer cannot replace the
 # native service binary with a partial file.
 rsync -avz "$NATIVE_BIN" "$HOST:$REMOTE/bin/.dawnc.next"

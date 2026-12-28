@@ -34,9 +34,9 @@ def worker_count():
 root = Path(__file__).resolve().parents[2]
 dawnc = str(Path(sys.argv[1]).resolve())
 jobs = worker_count()
-names = ('javap-before-c', 'paired-c-job', 'native-fallback', 'old-key', 'jvm-writes-c')
-# Schedule jvm-writes-c first (LPT: it runs both dawnc build and dawnc test).
-schedule = ('jvm-writes-c', 'javap-before-c', 'paired-c-job', 'native-fallback', 'old-key')
+names = ('skip-metadata-guard', 'c-runs-core', 'empty-diag-is-fail', 'old-key', 'core-writes-c')
+# Schedule core-writes-c first (LPT: it runs both dawnc build and dawnc test).
+schedule = ('core-writes-c', 'skip-metadata-guard', 'c-runs-core', 'empty-diag-is-fail', 'old-key')
 
 with tempfile.TemporaryDirectory(prefix='play-c-controls.') as work:
     def run_control(name):
@@ -54,9 +54,9 @@ with tempfile.TemporaryDirectory(prefix='play-c-controls.') as work:
         work_root = dest / 'work'
         work_root.mkdir()
         run_env['PLAY_WORK_ROOT'] = str(work_root)
-        if name == 'jvm-writes-c':
+        if name == 'core-writes-c':
             command = [dawnc, 'test', dest / 'playground']
-            expected = b'paired success and cacheable failure only write the requested schema key'
+            expected = b'core success and cacheable failure only write the requested schema key'
         else:
             command = [sys.executable, '-I', '-B', root / 'playground/test/c-only-contract.py', binary, dawnc]
             expected = b'AssertionError'

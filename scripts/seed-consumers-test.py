@@ -147,15 +147,13 @@ def preflight_controls(root):
     spec.loader.exec_module(module)
     with tempfile.TemporaryDirectory(prefix='deploy-identity-') as temporary:
         work = Path(temporary)
-        for name in ('selfhost/src', 'build'):
-            (work / name).mkdir(parents=True)
+        (work / 'selfhost/src').mkdir(parents=True)
         (work / 'selfhost/src/version.dawn').write_text('pub const VERSION: String = "1.2.3"\n')
-        jar = work / 'build/dawn-selfhost.jar'
         native, runner = work / 'compiler', work / 'runner'
-        for path in (jar, native, runner):
+        for path in (native, runner):
             path.write_bytes(b'artifact fixture')
         rows = {name: '\tmain\t' + name + '\t(devel)\ts1:' + 'a' * 64 + '\n'
-                for name in ('jar', 'native', 'runner', 'stale')}
+                for name in ('native', 'runner', 'stale')}
         def identity(name):
             return 'b1:' + hashlib.sha256(rows[name].encode()).hexdigest()
         def listed(name):
@@ -168,21 +166,22 @@ def preflight_controls(root):
             argv = list(map(str, argv))
             if argv[0] == sys.executable:
                 return str(work / 'portable/selfhost/src/nmain.dawn') + '\n'
-            if '__emitc' in argv:
+            if 'emitc' in argv:
+                assert argv[0] == str(native), argv
                 Path(argv[argv.index('--build-info') + 1]).write_text(emitted('native'))
                 return ''
             if argv[1:] == ['--version']:
-                if argv[0] == str(native):
-                    return f'dawnc 1.2.3 (native) {identity(current.get(str(native), "native"))[:15]}\n'
-                return f'dawn 1.2.3 (selfhost) {identity("jar")[:15]}\n'
-            assert argv[1:3] == ['version', '-m'], argv
-            name = {str(jar): 'jar', 'selfhost': 'jar', str(native): 'native',
-                    str(runner): 'runner', 'playground': 'runner'}[argv[-1]]
+                assert argv[0] == str(native), argv
+                return f'dawnc 1.2.3 (native) {identity(current.get(str(native), "native"))[:15]}\n'
+            assert argv[0] == str(native) and argv[1:3] == ['version', '-m'], argv
+            name = {str(native): 'native', str(runner): 'runner', 'playground': 'runner'}[argv[-1]]
             return listed(current.get(argv[-1], name))
         with patch.object(module, 'ROOT', work), patch.object(module, 'command', command):
             result = module.verify(native, runner)
-            assert {v['build_id'] for v in result['products'].values()} == {identity(n) for n in ('jar', 'native', 'runner')}
-            for target, reason in ((str(jar), 'JAR'), (str(native), 'native'), (str(runner), 'runner')):
+            assert result['chain'] == 'native', result
+            assert set(result['products']) == {'native', 'runner'}, result
+            assert {v['build_id'] for v in result['products'].values()} == {identity(n) for n in ('native', 'runner')}
+            for target, reason in ((str(native), 'native'), (str(runner), 'runner')):
                 current[target] = 'stale'
                 try:
                     module.verify(native, runner)
@@ -197,7 +196,7 @@ def preflight_controls(root):
             pass
         else:
             raise AssertionError('accepted corrupt full build identity')
-    print('OK: distinct JAR/native/runner identities; same-version stale products and corrupt manifests refused')
+    print('OK: distinct native/runner identities; same-version stale products and corrupt manifests refused')
 
 
 def native_driver_controls(root):
