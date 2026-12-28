@@ -10,9 +10,6 @@ import concurrent.futures
 import importlib.util
 import json
 import os
-
-# JAR build or JVM artifact oracle; keep this consumer independent of the default chain.
-os.environ["DAWN_SEED_CHAIN"] = "jar"
 from pathlib import Path
 import shutil
 import subprocess
@@ -20,7 +17,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from native_driver_contract import verify_native_dawnc
+from native_driver_contract import ensure_default_native_dawnc, verify_native_dawnc
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
@@ -325,9 +322,18 @@ def main():
         os.environ.pop('DAWN_SEED_CHAIN', None)
         os.environ.pop('DAWN_SEED', None)
         cmd = [resolved, 'lsp']
-    else:
+    elif args.server:
         resolved = None
-        cmd = args.server or [str(ROOT / 'bin/dawn'), 'lsp']
+        cmd = args.server
+    else:
+        try:
+            resolved, _banner = ensure_default_native_dawnc(ROOT)
+        except ValueError as exc:
+            print('lsp-std-documents: ' + str(exc), file=sys.stderr)
+            return 2
+        os.environ.pop('DAWN_SEED_CHAIN', None)
+        os.environ.pop('DAWN_SEED', None)
+        cmd = [resolved, 'lsp']
     failures = []
     assertions = [0]
     def check(owner, condition, detail):

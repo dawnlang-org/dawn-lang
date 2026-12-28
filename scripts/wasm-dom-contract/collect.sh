@@ -29,9 +29,6 @@
 # harness goes quietly blind.
 set -uo pipefail
 
-# JVM CLI regression oracle; keep this consumer independent of the default chain.
-export DAWN_SEED_CHAIN=jar
-
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 here="$root/scripts/wasm-dom-contract"
 # shellcheck source=scripts/native_driver_contract.sh
@@ -68,7 +65,10 @@ if [ "$dawnc_requested" -eq 1 ]; then
     exit 2
   fi
   dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")" || exit $?
+else
+  dawnc="$(dawn_ensure_native_driver "$root")" || exit $?
 fi
+unset DAWN_SEED_CHAIN DAWN_SEED
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT

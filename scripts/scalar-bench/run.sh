@@ -35,15 +35,15 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-# JVM C emitter fallback when no native driver is supplied.
-if [ -z "$DAWNC" ]; then export DAWN_SEED_CHAIN=jar; fi
-
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 . "$root/scripts/native_driver_contract.sh"
 if [ -n "$DAWNC" ]; then
   DAWNC="$(dawn_resolve_native_driver "$root" "$DAWNC")"
+else
+  DAWNC="$(dawn_ensure_native_driver "$root")"
 fi
+unset DAWN_SEED_CHAIN DAWN_SEED
 [ -n "$tileiras" ] || { echo "run.sh: no tileiras (pass --tileiras or set TILEIRAS)" >&2; exit 2; }
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
