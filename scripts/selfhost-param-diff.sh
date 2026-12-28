@@ -41,36 +41,104 @@ set -euo pipefail
 export DAWN_SEED_CHAIN=jar
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
-. scripts/seedjar.sh
-# EMITCHANGE_MODE=range turns "the seed" into the change's base toolchain
-# (scripts/emitrange.sh); the rest of the script is unchanged.
-. scripts/emitrange.sh
-range_enter
+# shellcheck source=scripts/native_driver_contract.sh
+source "$ROOT/scripts/native_driver_contract.sh"
+
+NATIVE_SEED_MODE="${DAWN_DIFF_NATIVE:-0}"
+NATIVE_SEED_BIN="${DAWN_NATIVE_SEED_BIN:-}"
+HEAD_DAWNC="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --native-seed)
+      NATIVE_SEED_MODE=1
+      if [ "$#" -ge 2 ] && [ -n "$2" ] && [ "${2#-}" = "$2" ]; then
+        NATIVE_SEED_BIN="$2"
+        shift 2
+      else
+        shift
+      fi
+      ;;
+    --native-seed=*)
+      NATIVE_SEED_MODE=1
+      NATIVE_SEED_BIN="${1#--native-seed=}"
+      [ -n "$NATIVE_SEED_BIN" ] || { echo "usage: selfhost-param-diff.sh [--native-seed [<seed-dawnc>]] [--dawnc <head-dawnc>]" >&2; exit 2; }
+      shift
+      ;;
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: selfhost-param-diff.sh [--native-seed [<seed-dawnc>]] [--dawnc <head-dawnc>]" >&2; exit 2; }
+      HEAD_DAWNC="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      HEAD_DAWNC="${1#--dawnc=}"
+      [ -n "$HEAD_DAWNC" ] || { echo "usage: selfhost-param-diff.sh [--native-seed [<seed-dawnc>]] [--dawnc <head-dawnc>]" >&2; exit 2; }
+      shift
+      ;;
+    *)
+      echo "usage: selfhost-param-diff.sh [--native-seed [<seed-dawnc>]] [--dawnc <head-dawnc>]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ "$NATIVE_SEED_MODE" = "1" ]; then
+  unset DAWN_SEED_CHAIN DAWN_SEED
+  if [ -n "$HEAD_DAWNC" ]; then
+    HEAD_DAWNC="$(dawn_resolve_native_driver "$ROOT" "$HEAD_DAWNC")"
+  else
+    HEAD_DAWNC="$(dawn_ensure_native_driver "$ROOT")"
+  fi
+else
+  . scripts/seedjar.sh
+  # EMITCHANGE_MODE=range turns "the seed" into the change's base toolchain
+  # (scripts/emitrange.sh); the rest of the script is unchanged.
+  . scripts/emitrange.sh
+  range_enter
+fi
 
 OUT=${TMPDIR:-/tmp}/selfhost-param-diff.$$
 mkdir -p "$OUT/seed-cwd" "$OUT/canary"
 if [ -z "${KEEP:-}" ]; then trap 'rm -rf "$OUT"' EXIT; fi
 
-TAG=${RANGE_TAG:-$(tr -d ' \n' < scripts/seed-release.txt)}
-DECL_RANGE=$TAG..HEAD
-SEEDJAR="$(seed_jar)"
-SEEDJAVA="$(seed_java)"
-SEED_STD="$(seed_std_dir)"
-# seed_std_dir fetches the tag when the clone lacks it; the window below is
-# read from that tag, and an unreadable window would read as "declared
-# nothing", so its absence is an error here rather than an empty log.
-if [ "${EMITCHANGE_MODE:-}" = range ]; then
-  DECL_RANGE=$EMITCHANGE_RANGE
-elif ! git rev-parse -q --verify "refs/tags/$TAG^{commit}" > /dev/null; then
-  echo "FAIL the seed tag $TAG is not in this clone; the declaration window $TAG..HEAD cannot be read"
-  exit 1
-fi
+if [ "$NATIVE_SEED_MODE" = "1" ]; then
+  seed_args=(resolve --repo "$ROOT" --out-tree "$OUT/seed-tree")
+  if [ -n "$NATIVE_SEED_BIN" ]; then
+    seed_args+=(--seed "$NATIVE_SEED_BIN")
+  fi
+  SEED_INFO="$(python3 -B "$ROOT/scripts/native_seed_diff.py" "${seed_args[@]}")"
+  SEED_NATIVE="$(printf '%s\n' "$SEED_INFO" | sed -n 's/^seed_bin=//p')"
+  TAG="$(printf '%s\n' "$SEED_INFO" | sed -n 's/^seed_tag=//p')"
+  SEED_STD="$(printf '%s\n' "$SEED_INFO" | sed -n 's/^seed_std=//p')"
+  DECL_RANGE=$TAG..HEAD
+  if ! git rev-parse -q --verify "refs/tags/$TAG^{commit}" > /dev/null; then
+    echo "FAIL the seed tag $TAG is not in this clone; the declaration window $TAG..HEAD cannot be read"
+    exit 1
+  fi
+  seed_doc() { # std-dir
+    (cd "$OUT/seed-cwd" && "$SEED_NATIVE" doc --stdlib --std "$1")
+  }
+else
+  TAG=${RANGE_TAG:-$(tr -d ' \n' < scripts/seed-release.txt)}
+  DECL_RANGE=$TAG..HEAD
+  SEEDJAR="$(seed_jar)"
+  SEEDJAVA="$(seed_java)"
+  SEED_STD="$(seed_std_dir)"
+  # seed_std_dir fetches the tag when the clone lacks it; the window below is
+  # read from that tag, and an unreadable window would read as "declared
+  # nothing", so its absence is an error here rather than an empty log.
+  if [ "${EMITCHANGE_MODE:-}" = range ]; then
+    DECL_RANGE=$EMITCHANGE_RANGE
+  elif ! git rev-parse -q --verify "refs/tags/$TAG^{commit}" > /dev/null; then
+    echo "FAIL the seed tag $TAG is not in this clone; the declaration window $TAG..HEAD cannot be read"
+    exit 1
+  fi
 
-# The one seed invocation, used for the dump and the canary alike, so the
-# canary tests the very command line that produced the dump.
-seed_doc() { # std-dir
-  (cd "$OUT/seed-cwd" && "$SEEDJAVA" -XX:-UsePerfData -Xss512m -jar "$SEEDJAR" doc --stdlib --std "$1")
-}
+  # The one seed invocation, used for the dump and the canary alike, so the
+  # canary tests the very command line that produced the dump.
+  seed_doc() { # std-dir
+    (cd "$OUT/seed-cwd" && "$SEEDJAVA" -XX:-UsePerfData -Xss512m -jar "$SEEDJAR" doc --stdlib --std "$1")
+  }
+fi
 
 seed_doc "$SEED_STD" > "$OUT/seed.json"
 
@@ -88,8 +156,12 @@ if ! grep -Fq param_diff_canary_missing "$OUT/canary.txt"; then
   exit 1
 fi
 
-./bin/dawn --version > /dev/null
-./bin/dawn doc --stdlib > "$OUT/head.json"
+if [ "$NATIVE_SEED_MODE" = "1" ]; then
+  "$HEAD_DAWNC" doc --stdlib --std "$ROOT/std" > "$OUT/head.json"
+else
+  ./bin/dawn --version > /dev/null
+  ./bin/dawn doc --stdlib > "$OUT/head.json"
+fi
 
 if cmp -s "$OUT/seed.json" "$OUT/head.json"; then
   echo "NOTE the N-1 and HEAD dumps are the same bytes; the canary above proved"

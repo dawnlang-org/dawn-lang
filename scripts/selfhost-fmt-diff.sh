@@ -24,12 +24,62 @@ set -euo pipefail
 export DAWN_SEED_CHAIN=jar
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
-. scripts/seedjar.sh
-# EMITCHANGE_MODE=range turns "the seed" into the change's base toolchain
-# (scripts/emitrange.sh); the rest of the script is unchanged.
-. scripts/emitrange.sh
-range_enter
-TAG=${RANGE_TAG:-$(tr -d ' \n' < scripts/seed-release.txt)}
+# shellcheck source=scripts/native_driver_contract.sh
+source "$ROOT/scripts/native_driver_contract.sh"
+
+NATIVE_SEED_MODE="${DAWN_DIFF_NATIVE:-0}"
+NATIVE_SEED_BIN="${DAWN_NATIVE_SEED_BIN:-}"
+HEAD_DAWNC="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --native-seed)
+      NATIVE_SEED_MODE=1
+      if [ "$#" -ge 2 ] && [ -n "$2" ] && [ "${2#-}" = "$2" ]; then
+        NATIVE_SEED_BIN="$2"
+        shift 2
+      else
+        shift
+      fi
+      ;;
+    --native-seed=*)
+      NATIVE_SEED_MODE=1
+      NATIVE_SEED_BIN="${1#--native-seed=}"
+      [ -n "$NATIVE_SEED_BIN" ] || { echo "usage: selfhost-fmt-diff.sh [--native-seed [<seed-dawnc>]] [--dawnc <head-dawnc>]" >&2; exit 2; }
+      shift
+      ;;
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: selfhost-fmt-diff.sh [--native-seed [<seed-dawnc>]] [--dawnc <head-dawnc>]" >&2; exit 2; }
+      HEAD_DAWNC="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      HEAD_DAWNC="${1#--dawnc=}"
+      [ -n "$HEAD_DAWNC" ] || { echo "usage: selfhost-fmt-diff.sh [--native-seed [<seed-dawnc>]] [--dawnc <head-dawnc>]" >&2; exit 2; }
+      shift
+      ;;
+    *)
+      echo "usage: selfhost-fmt-diff.sh [--native-seed [<seed-dawnc>]] [--dawnc <head-dawnc>]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ "$NATIVE_SEED_MODE" = "1" ]; then
+  unset DAWN_SEED_CHAIN DAWN_SEED
+  if [ -n "$HEAD_DAWNC" ]; then
+    HEAD_DAWNC="$(dawn_resolve_native_driver "$ROOT" "$HEAD_DAWNC")"
+  elif [ -n "${DAWN_SELF:-}" ]; then
+    HEAD_DAWNC="$(dawn_resolve_native_driver "$ROOT" "$DAWN_SELF")"
+  else
+    HEAD_DAWNC="$(dawn_ensure_native_driver "$ROOT")"
+  fi
+else
+  . scripts/seedjar.sh
+  # EMITCHANGE_MODE=range turns "the seed" into the change's base toolchain
+  # (scripts/emitrange.sh); the rest of the script is unchanged.
+  . scripts/emitrange.sh
+  range_enter
+fi
 
 detect_jobs() {
   local raw="${DAWN_DIFF_JOBS:-}"
@@ -58,21 +108,35 @@ OUT=${TMPDIR:-/tmp}/selfhost-fmt-diff.$$
 mkdir -p "$OUT/k" "$OUT/d"
 trap 'rm -rf "$OUT"' EXIT
 
-SEEDJAR="$(seed_jar)"
-SEEDJAVA="$(seed_java)"
-printf '#!/bin/sh\nexec "%s" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -jar "%s" "$@"\n' "$SEEDJAVA" "$SEEDJAR" > "$OUT/seed-cli"
-chmod +x "$OUT/seed-cli"
-DAWN=${DAWN_BIN:-"$OUT/seed-cli"}
-SELF=${DAWN_SELF:-./bin/dawn}
-./bin/dawn --version > /dev/null
-SELF_RUN=("$SELF")
-if [ -z "${DAWN_SELF:-}" ]; then
-  HEAD_JAVA="$(DAWN_LAUNCHER_PRINT_JAVA=1 ./bin/dawn)"
-  HEAD_JAR="$ROOT/build/dawn-selfhost.jar"
-  printf '#!/bin/sh\nDAWN_STD="${DAWN_STD:-%s}" exec "%s" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -jar "%s" "$@"\n' \
-    "$ROOT/std" "$HEAD_JAVA" "$HEAD_JAR" > "$OUT/head-cli"
-  chmod +x "$OUT/head-cli"
-  SELF_RUN=("$OUT/head-cli")
+if [ "$NATIVE_SEED_MODE" = "1" ]; then
+  seed_args=(resolve --repo "$ROOT" --out-tree "$OUT/seed-tree")
+  if [ -n "$NATIVE_SEED_BIN" ]; then
+    seed_args+=(--seed "$NATIVE_SEED_BIN")
+  fi
+  SEED_INFO="$(python3 -B "$ROOT/scripts/native_seed_diff.py" "${seed_args[@]}")"
+  SEED_NATIVE="$(printf '%s\n' "$SEED_INFO" | sed -n 's/^seed_bin=//p')"
+  TAG="$(printf '%s\n' "$SEED_INFO" | sed -n 's/^seed_tag=//p')"
+  DAWN="$SEED_NATIVE"
+  SELF="$HEAD_DAWNC"
+  SELF_RUN=("$HEAD_DAWNC")
+else
+  TAG=${RANGE_TAG:-$(tr -d ' \n' < scripts/seed-release.txt)}
+  SEEDJAR="$(seed_jar)"
+  SEEDJAVA="$(seed_java)"
+  printf '#!/bin/sh\nexec "%s" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -jar "%s" "$@"\n' "$SEEDJAVA" "$SEEDJAR" > "$OUT/seed-cli"
+  chmod +x "$OUT/seed-cli"
+  DAWN=${DAWN_BIN:-"$OUT/seed-cli"}
+  SELF=${DAWN_SELF:-./bin/dawn}
+  ./bin/dawn --version > /dev/null
+  SELF_RUN=("$SELF")
+  if [ -z "${DAWN_SELF:-}" ]; then
+    HEAD_JAVA="$(DAWN_LAUNCHER_PRINT_JAVA=1 ./bin/dawn)"
+    HEAD_JAR="$ROOT/build/dawn-selfhost.jar"
+    printf '#!/bin/sh\nDAWN_STD="${DAWN_STD:-%s}" exec "%s" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -jar "%s" "$@"\n' \
+      "$ROOT/std" "$HEAD_JAVA" "$HEAD_JAR" > "$OUT/head-cli"
+    chmod +x "$OUT/head-cli"
+    SELF_RUN=("$OUT/head-cli")
+  fi
 fi
 
 CURRENT="$OUT/current-files"
