@@ -1215,4 +1215,13 @@ else
   bad "the dual C-compiler flag contract failed"
 fi
 
+# Schema 3 pure-native 7-asset release protocol, dual_cc_cross_check fail-closed
+# controls, and zero-JDK release -> promote -> rollback -> revoke rehearsal (R5-Prep Gate 3).
+if python3 -B "$root/scripts/native-schema3-rehearsal.py" > "$work/schema3-rehearsal.out" 2>&1; then
+  ok "the schema 3 pure-native release and rollback contract holds: $(tail -n 1 "$work/schema3-rehearsal.out")"
+else
+  cat "$work/schema3-rehearsal.out" >&2
+  bad "the schema 3 pure-native release and rollback contract failed"
+fi
+
 exit "$fail"

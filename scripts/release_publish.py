@@ -94,12 +94,12 @@ def validate_report(name, data):
         c.require(len(data) > 0, "published-report", f"{name} is empty")
 
 
-def uploaded_names(assets, tag):
+def uploaded_names(assets, tag, order=nr.UPLOAD_ORDER):
     names = [asset["name"] for asset in assets]
-    for name in nr.UPLOAD_ORDER:
+    for name in order:
         c.require(names.count(name) <= 1, "published-duplicate", f"{name} appears {names.count(name)} times")
     for asset in assets:
-        if asset["name"] in nr.UPLOAD_ORDER:
+        if asset["name"] in order:
             c.require(asset.get("state") == "uploaded", "published-interrupted-upload",
                       f"{asset['name']} on {tag} has state {asset.get('state')!r}; "
                       "interrupted upload: expected 'uploaded'; manual incident handling required; "
@@ -109,22 +109,23 @@ def uploaded_names(assets, tag):
 
 def publish(gh, tag, directory, patience=3, delay=5.0, log=print):
     directory = Path(directory)
-    nr.aggregate(directory, tag)
+    info = nr.aggregate(directory, tag)
+    order = nr.upload_order_for(info["schema"])
     with tempfile.TemporaryDirectory(prefix="release-publish-") as scratch:
         local = Path(scratch) / "assets"
         shutil.copytree(directory, local)
         if not gh.exists(tag):
             log(f"R0: no release {tag}; creating it")
             gh.create(tag)
-        names = uploaded_names(gh.assets(tag), tag)
+        names = uploaded_names(gh.assets(tag), tag, order)
         sealed = SEAL in names
         if sealed:
-            missing = [name for name in nr.UPLOAD_ORDER if name not in names]
+            missing = [name for name in order if name not in names]
             c.require(not missing, "published-sealed-incomplete",
                       f"{tag} is sealed but lacks {missing}; publish a new tag")
             log(f"R2: {tag} is sealed and complete; verifying only")
         else:
-            log(f"R1: {tag} is not sealed; {len(names)} of {len(nr.UPLOAD_ORDER)} assets present")
+            log(f"R1: {tag} is not sealed; {len(names)} of {len(order)} assets present")
 
         def settle(name):
             """An asset that exists must agree with what this run built."""
@@ -139,7 +140,7 @@ def publish(gh, tag, directory, patience=3, delay=5.0, log=print):
                                "nothing was replaced; publish a new tag")
             log(f"{name}: identical to the published bytes")
 
-        for name in nr.UPLOAD_ORDER:
+        for name in order:
             if name in names:
                 settle(name)
                 continue
@@ -151,7 +152,7 @@ def publish(gh, tag, directory, patience=3, delay=5.0, log=print):
                 # moment later. Look again before calling it a failure.
                 for _ in range(patience):
                     time.sleep(delay)
-                    if name in uploaded_names(gh.assets(tag), tag):
+                    if name in uploaded_names(gh.assets(tag), tag, order):
                         break
                 else:
                     raise
@@ -161,13 +162,13 @@ def publish(gh, tag, directory, patience=3, delay=5.0, log=print):
         # Final check on what is actually published, not on what we meant to publish.
         final = Path(scratch) / "published"
         final.mkdir()
-        listing = uploaded_names(gh.assets(tag), tag)
-        for name in nr.UPLOAD_ORDER:
+        listing = uploaded_names(gh.assets(tag), tag, order)
+        for name in order:
             c.require(listing.count(name) == 1, "published-count",
                       f"release asset {name} appears {listing.count(name)} times; expected exactly once")
             (final / name).write_bytes(gh.download(tag, name))
         nr.aggregate(final, tag)
-        log(f"verified: {tag} carries the nine assets and they agree")
+        log(f"verified: {tag} carries the {len(order)} schema {info['schema']} assets and they agree")
 
 
 def main():

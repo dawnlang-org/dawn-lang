@@ -107,8 +107,8 @@ def release_base():
     return base
 
 
-def download_assets(tag, destination):
-    native_consumer.assets(tag, destination, release_base(), nr.installer, nr.UPLOAD_ORDER)
+def download_assets(tag, destination, schema=2):
+    native_consumer.assets(tag, destination, release_base(), nr.installer, nr.upload_order_for(schema))
 
 
 def evidence_from_assets(assets, tag, commit, lock_path, repo, target=c.TARGET):
@@ -163,7 +163,7 @@ def promote(args):
         with tempfile.TemporaryDirectory(prefix='advance-native-seed-') as work:
             assets = Path(args.assets) if args.assets else Path(work) / 'assets'
             if not args.assets:
-                download_assets(tag, assets)
+                download_assets(tag, assets, schema=getattr(args, 'release_schema', 2))
             seed, std, runtime, registration = evidence_from_assets(assets, tag, commit, lock_path, args.repo)
     finally:
         subprocess.run(['git', '-C', str(args.repo), 'update-ref', '-d', ref], capture_output=True)
@@ -185,7 +185,9 @@ def main():
     parser.add_argument('--scripts-dir', type=Path)
     parser.add_argument('--repo', type=Path, default=HERE.parent)
     parser.add_argument('--origin', default=os.environ.get('DAWN_SEED_ORIGIN', 'origin'))
-    parser.add_argument('--assets', type=Path, help='nine already downloaded assets, for a local rehearsal')
+    parser.add_argument('--assets', type=Path, help='already downloaded release assets, for a local rehearsal')
+    parser.add_argument('--release-schema', type=int, choices=(2, 3), default=2,
+                        help='release asset schema to download when --assets is omitted (default: 2)')
     parser.add_argument('--env', choices=('prod', 'rehearsal'), default='prod')
     args = parser.parse_args()
     try:

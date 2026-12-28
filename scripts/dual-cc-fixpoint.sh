@@ -20,7 +20,7 @@
 #
 #   ./scripts/dual-cc-fixpoint.sh [--clang PATH] [--gcc PATH] [--jobs N]
 #                                 [--static|--no-static] [--inline-rc]
-#                                 [--keep-dir DIR]
+#                                 [--keep-dir DIR] [--write-proof FILE]
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -36,6 +36,7 @@ jobs="${DAWN_CC_JOBS:-4}"
 static_flag=(--static)
 inline_flag=()
 keep_dir=""
+proof_out=""
 
 while [ $# -gt 0 ]; do
   case $1 in
@@ -49,8 +50,10 @@ while [ $# -gt 0 ]; do
     --no-static) static_flag=(); shift ;;
     --inline-rc) inline_flag=(--inline-rc); shift ;;
     --keep-dir) keep_dir=${2:?--keep-dir requires a directory}; shift 2 ;;
+    --write-proof) proof_out=${2:?--write-proof requires a file path}; shift 2 ;;
+    --write-proof=*) proof_out=${1#--write-proof=}; shift ;;
     *)
-      echo "usage: $0 [--clang PATH] [--gcc PATH] [--jobs N] [--static|--no-static] [--inline-rc] [--keep-dir DIR]" >&2
+      echo "usage: $0 [--clang PATH] [--gcc PATH] [--jobs N] [--static|--no-static] [--inline-rc] [--keep-dir DIR] [--write-proof FILE]" >&2
       exit 2
       ;;
   esac
@@ -251,14 +254,50 @@ if [ "$smoke_out" != "$expected_smoke" ]; then
 fi
 echo "PASS B_gcc smoke check"
 
+b_clang_sha=$(sha_file "$work/clang/B/dawnc")
+c_clang_sha=$(sha_file "$work/clang/C/dawnc")
+b_gcc_sha=$(sha_file "$work/gcc/B/dawnc")
+c_gcc_sha=$(sha_file "$work/gcc/C/dawnc")
+cross_clang_sha=$(sha_file "$work/cross/dawnc-cross-clang")
+cross_gcc_sha=$(sha_file "$work/cross/dawnc-cross-gcc")
+emit_c_clang_sha=$(emit_digest "$work/clang/C")
+emit_c_gcc_sha=$(emit_digest "$work/gcc/C")
+
+if [ -n "$proof_out" ]; then
+  python3 -B - "$proof_out" \
+    "$b_clang_sha" "$c_clang_sha" "$b_gcc_sha" "$c_gcc_sha" \
+    "$cross_clang_sha" "$cross_gcc_sha" "$emit_c_clang_sha" "$emit_c_gcc_sha" <<'PYEOF'
+import json
+from pathlib import Path
+import sys
+
+out = Path(sys.argv[1])
+out.parent.mkdir(parents=True, exist_ok=True)
+payload = {
+    "primary_family": "clang",
+    "secondary_family": "gcc",
+    "b_clang_sha256": sys.argv[2],
+    "c_clang_sha256": sys.argv[3],
+    "b_gcc_sha256": sys.argv[4],
+    "c_gcc_sha256": sys.argv[5],
+    "cross_clang_sha256": sys.argv[6],
+    "cross_gcc_sha256": sys.argv[7],
+    "emit_c_clang_sha256": sys.argv[8],
+    "emit_c_gcc_sha256": sys.argv[9],
+}
+out.write_bytes((json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8"))
+PYEOF
+  echo "wrote dual_cc_cross_check proof: $proof_out"
+fi
+
 total_s=$(( $(date +%s) - start_epoch ))
 echo "=== DUAL-CC FIXPOINT SUMMARY (${total_s}s) ==="
-echo "B_clang_sha256=$(sha_file "$work/clang/B/dawnc")"
-echo "C_clang_sha256=$(sha_file "$work/clang/C/dawnc")"
-echo "B_gcc_sha256=$(sha_file "$work/gcc/B/dawnc")"
-echo "C_gcc_sha256=$(sha_file "$work/gcc/C/dawnc")"
-echo "cross_clang_sha256=$(sha_file "$work/cross/dawnc-cross-clang")"
-echo "cross_gcc_sha256=$(sha_file "$work/cross/dawnc-cross-gcc")"
-echo "emit_C_clang_sha256=$(emit_digest "$work/clang/C")"
-echo "emit_C_gcc_sha256=$(emit_digest "$work/gcc/C")"
+echo "B_clang_sha256=$b_clang_sha"
+echo "C_clang_sha256=$c_clang_sha"
+echo "B_gcc_sha256=$b_gcc_sha"
+echo "C_gcc_sha256=$c_gcc_sha"
+echo "cross_clang_sha256=$cross_clang_sha"
+echo "cross_gcc_sha256=$cross_gcc_sha"
+echo "emit_C_clang_sha256=$emit_c_clang_sha"
+echo "emit_C_gcc_sha256=$emit_c_gcc_sha"
 echo "OK: all 4 dual-cc invariants verified in ${total_s}s (zero JDK)"
