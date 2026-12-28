@@ -1404,6 +1404,8 @@ dawn_bytes *dawn_bytes_slice(const dawn_bytes *b, int64_t from, int64_t to);
 /* Tier-1a bulk byte primitives (docs/simd-tier1a-bytes-design.md). */
 int64_t dawn_bytes_index_of_byte(const dawn_bytes *b, int64_t byte, int64_t from);
 int64_t dawn_bytes_index_of(const dawn_bytes *b, const dawn_bytes *sub, int64_t from);
+int64_t dawn_bytes_index_of_byte_range(const dawn_bytes *b, int64_t byte, int64_t lo, int64_t hi);
+int64_t dawn_bytes_index_of_range(const dawn_bytes *b, const dawn_bytes *sub, int64_t lo, int64_t hi);
 bool dawn_bytes_is_ascii(const dawn_bytes *b, int64_t from, int64_t to);
 dawn_bytes *dawn_bytes_xor_repeating(const dawn_bytes *b, const dawn_bytes *key);
 int64_t dawn_bytes_crc32_ieee(const dawn_bytes *b, int64_t init);
