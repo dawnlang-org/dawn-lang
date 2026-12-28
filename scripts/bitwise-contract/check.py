@@ -235,10 +235,18 @@ def run_one_control(work, name, std, cases, rt_objs):
     run_head(["--version"], jar=jar, tmp_dir=tdir / "ver")
     lines = []
     if name == "effect-forward":
-        p = run_head(["test", tree / "selfhost/src/check/checker.dawn"], expected=None,
+        checker_test = tree / "selfhost/src/check/checker.test.dawn"
+        if not checker_test.exists():
+            checker_test = tree / "selfhost/src/check/checker.dawn"
+        p = run_head(["test", checker_test], expected=None,
                      tmp_dir=tdir / "test", skip_dep_reexec=True)
-        marker = "FAIL  check/checker :: bitwise Int operators keep native TAST and Amount reduces before a count is checked"
-        if p.returncode == 0 or marker not in p.stdout or "\nerror:" in p.stdout + p.stderr:
+        owner = "bitwise Int operators keep native TAST and Amount reduces before a count is checked"
+        found = (
+            f"FAIL  {owner}" in p.stdout
+            or f"FAIL  check/checker :: {owner}" in p.stdout
+            or f"FAIL  check/checker$test :: {owner}" in p.stdout
+        )
+        if p.returncode == 0 or not found or "\nerror:" in p.stdout + p.stderr:
             raise RuntimeError(f"{name}: missed owning checker test:\n{p.stdout[-4000:]}")
     elif name not in PROBES:
         case = "binary_ops.dawn" if name == "int-trait" else "bitwise_ops.dawn"

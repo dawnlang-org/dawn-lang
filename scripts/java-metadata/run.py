@@ -362,10 +362,14 @@ test "locked metadata directory contract" {
     expected += str(len(cases)) + ' metadata cases passed\n'
     stdout = result.stdout.decode(errors='replace')
     if args.native_host:
-        labels = ['PASS  ' + module + ' :: ' + name + '\n'
-                  for module, names in NATIVE_INLINE_TESTS.items() for name in names]
-        labels.append('PASS  contract/metadata :: locked metadata directory contract\n')
-        valid_output = stdout.count(expected) == 1 and all(stdout.count(label) == 1 for label in labels)
+        label_pairs = [
+            ('PASS  ' + module + ' :: ' + name + '\n', 'PASS  ' + module + '$test :: ' + name + '\n')
+            for module, names in NATIVE_INLINE_TESTS.items() for name in names
+        ]
+        label_pairs.append(('PASS  contract/metadata :: locked metadata directory contract\n', ''))
+        valid_output = stdout.count(expected) == 1 and all(
+            (stdout.count(a) + (stdout.count(b) if b else 0)) == 1 for a, b in label_pairs
+        )
     else:
         valid_output = stdout == expected
     if result.returncode or not valid_output:

@@ -92,10 +92,13 @@ def main():
             strip_java_deps(root / 'selfhost' / 'dawn.toml')
         for name, source in subjects:
             (root / SUBJECT).write_text(source)
+            test_subject = root / 'selfhost/src/ir/lower.test.dawn'
+            if not test_subject.exists():
+                test_subject = root / SUBJECT
             if dawnc is not None:
-                cmd = [dawnc, 'test', '-O0', '--std', str(ROOT / 'std'), str(root / SUBJECT)]
+                cmd = [dawnc, 'test', '-O0', '--std', str(ROOT / 'std'), str(test_subject)]
             else:
-                cmd = [DAWN, 'test', str(root / SUBJECT)]
+                cmd = [DAWN, 'test', str(test_subject)]
             result = subprocess.run(cmd, cwd=ROOT,
                                     text=True, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, timeout=300)
@@ -103,7 +106,7 @@ def main():
                 valid = result.returncode == 0 and 'test(s) passed' in result.stdout
             else:
                 valid = (result.returncode != 0 and re.search(
-                    r'^FAIL\s+ir/lower :: ' + re.escape(OWNER) + r'\n\s+assertion failed:',
+                    r'^FAIL\s+(?:ir/lower(?:\$test)? :: )?' + re.escape(OWNER) + r'\n\s+assertion failed:',
                     result.stdout, re.M) and not re.search(r'^error:', result.stdout, re.M))
             if not valid:
                 raise RuntimeError(f'{name}: did not reach its expected assertion\n{result.stdout}')

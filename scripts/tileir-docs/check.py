@@ -77,6 +77,11 @@ FEATURES = ROOT / "scripts" / "tileir-features" / "features.txt"
 RUNTIME_C = ROOT / "runtime" / "c" / "dawn_rt_gpu_cuda.c"
 RUNTIME_JVM = ROOT / "selfhost" / "src" / "jvm" / "rtclasses.dawn"
 CHECKER = ROOT / "selfhost" / "src" / "check" / "checker.dawn"
+CHECKER_CALLS = ROOT / "selfhost" / "src" / "check" / "checker_calls.dawn"
+
+
+def read_checker():
+    return read(CHECKER) + "\n" + read(CHECKER_CALLS)
 
 LAYERS = ("type check", "record", "emit", "device")
 # The items of the example file the README shows verbatim: "fn <name>" or
@@ -355,7 +360,7 @@ def check_errors(table_text, gpu_text, src_texts, runtime_texts, checker_text):
                 problems.append(f"ERRORS.md:{n}: the fragment `{key}` is not in packages/tileir/src, so the message was reworded or removed")
         elif layer == "type check":
             if key not in checker_text:
-                problems.append(f"ERRORS.md:{n}: the fragment `{key}` is not in selfhost/src/check/checker.dawn, so the message was reworded or removed")
+                problems.append(f"ERRORS.md:{n}: the fragment `{key}` is not in selfhost/src/check/checker.dawn or checker_calls.dawn, so the message was reworded or removed")
     for kind in sorted(want - set(kinds_seen)):
         files = ", ".join(str(p.relative_to(ROOT)) for p in sorted(origins[kind]))
         problems.append(f"{kind} is an error kind and ERRORS.md has no row for it (built by {files})")
@@ -531,7 +536,7 @@ def self_test():
     readme, first = read(README), read(FIRST)
     dev, prog, feats, gpu = read(DEV), read(PROG), read(FEATURES), read(GPU)
     src, runtime = sources()
-    checker = read(CHECKER)
+    checker = read_checker()
 
     def drop(text, key):
         out = [l for l in text.splitlines() if not l.startswith(f"| `{key}` |")]
@@ -650,7 +655,7 @@ def main(argv):
     src, runtime = sources()
     problems = [f"operations: {p}" for p in check_operations(
         read(OPERATIONS), read(DEV), read(PROG), read(FEATURES))]
-    problems += [f"errors: {p}" for p in check_errors(read(ERRORS), read(GPU), src, runtime, read(CHECKER))]
+    problems += [f"errors: {p}" for p in check_errors(read(ERRORS), read(GPU), src, runtime, read_checker())]
     problems += [f"readme: {p}" for p in check_readme(read(README), read(FIRST))]
     for p in problems:
         print("FAIL: " + p)

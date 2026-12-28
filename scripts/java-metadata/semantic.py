@@ -383,16 +383,20 @@ test "locked Java signatures and complete analysis" {
 def compare_native(work, log):
     from run import NATIVE_INLINE_TESTS
     text = log.read_text()
-    labels = ['PASS  ' + module + ' :: ' + name + '\n'
-              for module, names in NATIVE_INLINE_TESTS.items() for name in names]
-    labels += ['PASS  check/jclasssig :: ' + name + '\n' for name in [
-        'metadata signatures retain exposing bridges and remove covered bridges',
-        'metadata signatures exclude Object and static interface inheritance from SAM',
-        'metadata assignability distinguishes reference and primitive array components',
-        'metadata signature indexes isolate same names and bound retained rows',
-        'metadata signature text bounds shared long member names before rendering']]
-    labels.append('PASS  nmain :: locked Java signatures and complete analysis\n')
-    if any(text.count(label) != 1 for label in labels) or text.count('67 metadata cases passed\n') != 1:
+    label_pairs = [
+        ('PASS  ' + module + ' :: ' + name + '\n', 'PASS  ' + module + '$test :: ' + name + '\n')
+        for module, names in NATIVE_INLINE_TESTS.items() for name in names
+    ]
+    label_pairs += [
+        ('PASS  check/jclasssig :: ' + name + '\n', 'PASS  check/jclasssig$test :: ' + name + '\n')
+        for name in [
+            'metadata signatures retain exposing bridges and remove covered bridges',
+            'metadata signatures exclude Object and static interface inheritance from SAM',
+            'metadata assignability distinguishes reference and primitive array components',
+            'metadata signature indexes isolate same names and bound retained rows',
+            'metadata signature text bounds shared long member names before rendering']]
+    label_pairs.append(('PASS  nmain :: locked Java signatures and complete analysis\n', ''))
+    if any((text.count(a) + (text.count(b) if b else 0)) != 1 for a, b in label_pairs) or text.count('67 metadata cases passed\n') != 1:
         raise AssertionError('native metadata test ownership or directory cases differ')
     snapshot(work, 'reflection', work / 'reflection.json')
     compare(work)
