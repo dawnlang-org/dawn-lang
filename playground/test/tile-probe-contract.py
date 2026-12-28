@@ -1,17 +1,14 @@
 #!/usr/bin/env python3
-"""Hold the IO probe boundary through the real parser and HTTP/job path.
+"""Hold the IO probe boundary through the real native parser and HTTP/job path.
 
 Successful fallback output alone also passes with an illegal probe. The tool
-wrappers therefore save parse dumps and build inputs before the runner removes
+wrapper therefore saves parse dumps and build inputs before the runner removes
 its projects. Every boundary fixture must first pass the original Check.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
-
-# JVM CLI regression oracle; keep this consumer independent of the default chain.
-os.environ["DAWN_SEED_CHAIN"] = "jar"
 from pathlib import Path
 import re
 import subprocess
@@ -86,29 +83,28 @@ with tempfile.TemporaryDirectory(prefix='tile-probe-contract.') as tmp:
     evidence.mkdir(parents=True, exist_ok=True)
     for name in ['work', 'slots', 'empty']:
         (work / name).mkdir()
-    dawn = Path(os.environ.get('DAWN_BIN', ROOT / 'bin/dawn')).resolve()
     dawnc = args.dawnc.resolve()
     runner = str(args.runner.resolve())
     tile_pkgs = work / 'tile-pkgs'
     tile_pkgs.mkdir()
     for dep, src in (('tileir', ROOT / 'packages/tileir'), ('tileref', ROOT / 'packages/tileref'), ('tileinterp', ROOT / 'packages/tileinterp')):
         (tile_pkgs / dep).symlink_to(src, target_is_directory=True)
-    env = dict(os.environ, PLAY_UNSAFE_LOCAL='1', PLAY_PACKAGES=str(tile_pkgs),
+    env = {k: v for k, v in os.environ.items() if k not in ('DAWN_SEED_CHAIN', 'DAWN_SEED')}
+    env.update(PLAY_UNSAFE_LOCAL='1', PLAY_PACKAGES=str(tile_pkgs),
                PLAY_WORK_ROOT=str(work / 'work'), PLAY_SLOT_DIR=str(work / 'slots'),
-               PLAY_ANSWERS=str(work / 'empty'))
+               PLAY_ANSWERS=str(work / 'empty'), JAVA_HOME='/nonexistent')
     if not env.get('PLAY_TOOLCHAIN_ID'):
-        version = subprocess.check_output([str(dawn), '--version'], text=True).strip().splitlines()[-1]
-        env['PLAY_TOOLCHAIN_ID'] = version.removeprefix('dawn ').replace(' (selfhost)', '')
-    # Wrappers inspect the compiler input before exec, rather than inferring
+        version = subprocess.check_output([str(dawnc), '--version'], text=True).strip().splitlines()[-1]
+        env['PLAY_TOOLCHAIN_ID'] = version.removeprefix('dawnc ').replace(' (native)', '')
+    # Wrapper inspects the compiler input before exec, rather than inferring
     # project creation from a diagnostic that could have been silenced.
-    for kind, tool in [('jvm', dawn), ('native', dawnc)]:
-        spy = work / kind
-        spy.write_text('''#!/usr/bin/env python3
+    spy = work / 'native'
+    spy.write_text('''#!/usr/bin/env python3
 import json, os, pathlib, subprocess, sys
 a = sys.argv[1:]
 p = pathlib.Path(os.environ['PLAY_PROBE_CASE'])
-kind, tool = ''' + repr((kind, str(tool))) + '''
-entry = {'tool': kind, 'command': a[0]}
+tool = ''' + repr(str(dawnc)) + '''
+entry = {'tool': 'native', 'command': a[0]}
 if a[0] == 'build':
     root = pathlib.Path(a[1])
     entry['main'] = (root / 'src/main.dawn' if root.is_dir() else root).read_text()
@@ -128,8 +124,8 @@ if a[0] == 'build' and entry['probe'] and os.environ.get('PLAY_PROBE_FAULT'):
     sys.exit(1)
 os.execv(tool, [tool] + a)
 ''')
-        spy.chmod(0o755)
-    env.update(DAWN_BIN=str(work / 'jvm'), DAWNC_BIN=str(work / 'native'))
+    spy.chmod(0o755)
+    env.update(DAWNC_BIN=str(spy))
 
     def isolated_env(tag):
         t_work = work / 'work' / tag
@@ -138,15 +134,13 @@ os.execv(tool, [tool] + a)
         t_slots.mkdir(parents=True, exist_ok=True)
         return env | {'PLAY_WORK_ROOT': str(t_work), 'PLAY_SLOT_DIR': str(t_slots)}
 
-    def request(name, code, route='compile', mode='native', changes=None, binary=None, base_env=None):
+    def request(name, code, route='compile', changes=None, binary=None, base_env=None):
         case = evidence / name
         (evidence / (name + '.dawn')).write_text(code)
         body = json.dumps({'code': code, 'target': 'tile'}).encode()
         wire = (f'POST /{route} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n'
                 f'Content-Length: {len(body)}\r\n\r\n').encode() + body
         e = (base_env if base_env is not None else env) | {'PLAY_PROBE_CASE': str(case)}
-        if mode == 'jvm':
-            e['DAWNC_BIN'] = '/nonexistent/tile-probe-dawnc'
         e.update(changes or {})
         Path(str(case) + '.calls').write_text('')
         p = subprocess.run([binary or runner, 'serve'], input=wire, capture_output=True,
@@ -161,18 +155,13 @@ os.execv(tool, [tool] + a)
         calls = [json.loads(l) for l in Path(str(case) + '.calls').read_text().splitlines()]
         return json.loads(raw), raw, calls, p.stderr
 
-    def parse_builds(calls, mode, probe, code):
+    def parse_builds(calls, probe, code):
         parses = [(c['tool'], c['command']) for c in calls if c['command'] == 'parse']
-        assert parses == [('native' if mode == 'native' else 'jvm', 'parse')], parses
+        assert parses == [('native', 'parse')], parses
         builds = [c for c in calls if c['command'] == 'build']
         assert len(builds) == 1 and builds[0]['probe'] is probe, ('probe build audit', builds)
         if not probe:
             assert builds[0]['main'] == code, 'fallback compiled modified source'
-
-    def compare_dumps(a, b):
-        # Only the staging path in the dump's first header differs.
-        dump = lambda n: Path(str(evidence / n) + '.dump').read_bytes().split(b'\n', 1)[1]
-        assert dump(a) == dump(b), ('native/JVM AST mismatch', a, b)
 
     cases = fixtures()
     host, _ = cases['host']
@@ -182,72 +171,60 @@ os.execv(tool, [tool] + a)
 
     def run_boundary(name, code, reason):
         t_env = isolated_env('boundary-' + name)
-        responses = []
-        for mode in ['native', 'jvm']:
-            d, _, _, _ = request(f'{name}-{mode}-check', code, 'check', mode, base_env=t_env)
-            assert d['ok'] and d['phase'] == 'check', ('original Check failed', name, d)
-            d, _, _, _ = request(f'{name}-{mode}-run', code, 'run', mode, base_env=t_env)
-            assert d['ok'] and d['output'] == expected and d['exit'] == 0, (name, d)
-            d, raw, calls, log = request(f'{name}-{mode}-tile', code, mode=mode, base_env=t_env)
-            parse_builds(calls, mode, False, code)
-            assert d['ok'] and d['cached'] is False and 'calls' not in d, (name, d)
-            assert '\n'.join(d['pane']['text']) + '\n' == expected, (name, d)
-            assert reason in d['unmapped'], (name, d)
-            line = code[:code.index('kernel_builder("vadd")')].count('\n') + 1
-            assert f'at line {line} ' in d['unmapped'], ('original position', name, d)
-            if reason == 'in lambda':
-                assert 'IO context cannot be confirmed from the parse tree' in d['unmapped'], d
-            assert b'tile probe did not compile' not in log, log
-            responses.append(raw)
-        assert normalized(responses[0]) == normalized(responses[1]), name
-        compare_dumps(f'{name}-native-tile', f'{name}-jvm-tile')
-        return f'OK: {name}: original Check/Run; native/JVM reason/AST/wire; one parse, original build, zero probe'
+        d, _, _, _ = request(f'{name}-check', code, 'check', base_env=t_env)
+        assert d['ok'] and d['phase'] == 'check', ('original Check failed', name, d)
+        d, _, _, _ = request(f'{name}-run', code, 'run', base_env=t_env)
+        assert d['ok'] and d['output'] == expected and d['exit'] == 0, (name, d)
+        d, _, calls, log = request(f'{name}-tile', code, base_env=t_env)
+        parse_builds(calls, False, code)
+        assert d['ok'] and d['cached'] is False and 'calls' not in d, (name, d)
+        assert '\n'.join(d['pane']['text']) + '\n' == expected, (name, d)
+        assert reason in d['unmapped'], (name, d)
+        line = code[:code.index('kernel_builder("vadd")')].count('\n') + 1
+        assert f'at line {line} ' in d['unmapped'], ('original position', name, d)
+        if reason == 'in lambda':
+            assert 'IO context cannot be confirmed from the parse tree' in d['unmapped'], d
+        assert b'tile probe did not compile' not in log, log
+        return f'OK: {name}: original Check/Run; native reason/wire; one parse, original build, zero probe'
 
     def run_positive(name, code):
         t_env = isolated_env('positive-' + name)
-        responses, programs = [], []
-        for mode in ['native', 'jvm']:
-            d, raw, calls, _ = request(f'{name}-{mode}', code, mode=mode, base_env=t_env)
-            assert d['ok'] and not d['cached'] and 'unmapped' not in d, (name, d)
-            assert d['gaps']['count'] == 0 and d['calls_total'] == len(d['calls']) > 0, d
-            parents = {c['id']: c['parent'] for c in d['calls']}
-            assert {o['call'] for o in d['pane']['outs']} == set(parents), d
-            assert len(d['pane']['outs']) == len(parents), d
-            assert any(o['lines'] for o in d['pane']['outs']), d
-            assert all(1 <= lo < hi <= d['pane']['total'] + 1
-                       for o in d['pane']['outs'] for lo, hi in o['lines']), d
-            for call in parents:
-                seen = set()
-                while call != -1:
-                    assert call in parents and call not in seen, ('invalid parent tree', parents)
-                    seen.add(call)
-                    call = parents[call]
-            parse_builds(calls, mode, True, code)
-            programs.append([c['main'] for c in calls if c['command'] == 'build'])
-            responses.append(raw)
-            reference = os.environ.get('PLAY_TEST_TILE_REFERENCE')
-            if reference:
-                _, ref, _, _ = request(f'{name}-{mode}-baseline', code, mode=mode, binary=reference, base_env=t_env)
-                assert normalized(raw) == normalized(ref), ('baseline mapping changed', name)
-        assert programs[0] == programs[1] and normalized(responses[0]) == normalized(responses[1]), name
-        compare_dumps(f'{name}-native', f'{name}-jvm')
+        d, raw, calls, _ = request(f'{name}-native', code, base_env=t_env)
+        assert d['ok'] and not d['cached'] and 'unmapped' not in d, (name, d)
+        assert d['gaps']['count'] == 0 and d['calls_total'] == len(d['calls']) > 0, d
+        parents = {c['id']: c['parent'] for c in d['calls']}
+        assert {o['call'] for o in d['pane']['outs']} == set(parents), d
+        assert len(d['pane']['outs']) == len(parents), d
+        assert any(o['lines'] for o in d['pane']['outs']), d
+        assert all(1 <= lo < hi <= d['pane']['total'] + 1
+                   for o in d['pane']['outs'] for lo, hi in o['lines']), d
+        for call in parents:
+            seen = set()
+            while call != -1:
+                assert call in parents and call not in seen, ('invalid parent tree', parents)
+                seen.add(call)
+                call = parents[call]
+        parse_builds(calls, True, code)
+        reference = os.environ.get('PLAY_TEST_TILE_REFERENCE')
+        if reference:
+            _, ref, _, _ = request(f'{name}-baseline', code, binary=reference, base_env=t_env)
+            assert normalized(raw) == normalized(ref), ('baseline mapping changed', name)
         return f'OK: {name}: {d["calls_total"]} calls, parent/span/outs/IR parity, gaps=0'
 
     def run_error():
         t_env = isolated_env('error')
         broken = host.replace('  p\n}', '  nope\n}', 1)
-        for mode in ['native', 'jvm']:
-            d, _, _, _ = request(f'broken-{mode}-check', broken, 'check', mode, base_env=t_env)
-            assert not d['ok'] and 'nope' in d['output'], d
-            checked = d['output']
-            d, _, calls, _ = request(f'broken-{mode}-tile', broken, mode=mode, base_env=t_env)
-            assert not d['ok'] and d['phase'] == 'compile' and 'pane' not in d and d['output'] == checked, d
-            parse_builds(calls, mode, False, broken)
-            d, _, calls, log = request(f'fault-{mode}', vadd, mode=mode, changes={'PLAY_PROBE_FAULT': '1'}, base_env=t_env)
-            assert d['ok'] and d['unmapped'] == 'the instrumented program did not compile' and 'calls' not in d, d
-            assert b'tile probe did not compile: error: injected unexpected probe failure' in log, ('missing operator log', log)
-            builds = [c for c in calls if c['command'] == 'build']
-            assert [b['probe'] for b in builds] == [True, False] and builds[1]['main'] == vadd, builds
+        d, _, _, _ = request('broken-check', broken, 'check', base_env=t_env)
+        assert not d['ok'] and 'nope' in d['output'], d
+        checked = d['output']
+        d, _, calls, _ = request('broken-tile', broken, base_env=t_env)
+        assert not d['ok'] and d['phase'] == 'compile' and 'pane' not in d and d['output'] == checked, d
+        parse_builds(calls, False, broken)
+        d, _, calls, log = request('fault', vadd, changes={'PLAY_PROBE_FAULT': '1'}, base_env=t_env)
+        assert d['ok'] and d['unmapped'] == 'the instrumented program did not compile' and 'calls' not in d, d
+        assert b'tile probe did not compile: error: injected unexpected probe failure' in log, ('missing operator log', log)
+        builds = [c for c in calls if c['command'] == 'build']
+        assert [b['probe'] for b in builds] == [True, False] and builds[1]['main'] == vadd, builds
         return 'OK: original diagnostics and unexpected probe failure classification/log; no internal detail in API'
 
     def run_warm():
@@ -256,7 +233,7 @@ os.execv(tool, [tool] + a)
         assert not store.exists(), 'warm must start from a fresh directory'
         cold, raw, calls, _ = request('warm-cold', host, base_env=t_env)
         assert cold['ok'] and not cold['cached'] and 'pure function `vadd_prog` at line 26' in cold['unmapped'], cold
-        parse_builds(calls, 'native', False, host)
+        parse_builds(calls, False, host)
         warm_env = t_env | {'PLAY_PROBE_CASE': str(evidence / 'warm')}
         Path(str(evidence / 'warm') + '.calls').write_text('')
         p = subprocess.run([runner, 'warm', str(ROOT / 'site/play-ui/samples'), str(store)],
@@ -268,26 +245,20 @@ os.execv(tool, [tool] + a)
         samples = list((ROOT / 'site/play-ui/samples').glob('*.dawn'))
         wanted = sum(3 + ('use tileir/' in p.read_text()) for p in samples)
         assert len(saved) == wanted, ('missing sidebar answers', len(saved), wanted)
-        # Preserve raw store answers, including the reason and target key.
         (evidence / 'warm-answers.json').write_text(json.dumps({k: v.decode() for k, v in saved.items()}, indent=2))
-        for mode in ['native', 'jvm']:
-            d, hit, calls, _ = request(f'warm-hit-{mode}', host, mode=mode, changes={'PLAY_ANSWERS': str(store)}, base_env=t_env)
-            assert d['cached'] is True and normalized(hit) == normalized(raw), ('fresh reason/cache mismatch', d, cold)
-            assert not any(c['command'] in ('parse', 'build') for c in calls), calls
-        # Keep native_ready's release version from the canonical compiler ID.
-        # Flipping one hex digit guarantees a miss even for an all-zero digest.
+        d, hit, calls, _ = request('warm-hit', host, changes={'PLAY_ANSWERS': str(store)}, base_env=t_env)
+        assert d['cached'] is True and normalized(hit) == normalized(raw), ('fresh reason/cache mismatch', d, cold)
+        assert not any(c['command'] in ('parse', 'build') for c in calls), calls
         version, digest = env['PLAY_TOOLCHAIN_ID'].split(' b1:')
         miss_digest = ('0' if digest[0] != '0' else '1') + digest[1:]
         miss_toolchain = f'{version} b1:{miss_digest}'
         for name, code, changes in [('byte', host + ' ', {}), ('toolchain', host, {'PLAY_TOOLCHAIN_ID': miss_toolchain})]:
             d, _, calls, _ = request(f'warm-miss-{name}', code, changes={'PLAY_ANSWERS': str(store)} | changes, base_env=t_env)
             assert not d['cached'] and d['unmapped'] == cold['unmapped'], d
-            parse_builds(calls, 'native', False, code)
+            parse_builds(calls, False, code)
         assert saved == {p.name: p.read_bytes() for p in store.iterdir()}, 'serve wrote the answer store'
         return f'OK: full sidebar fresh warm: {len(saved)} answers; exact cold/hot reason/wire; hit has zero parse/build; byte/toolchain misses'
 
-    # Schedule warm first (the longest single item), then independent boundary,
-    # positive and error tasks, and report verdicts in original deterministic order.
     ordered_tasks = []
     if args.only in (None, 'boundary'):
         for name, (code, reason) in cases.items():

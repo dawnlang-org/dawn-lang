@@ -1,25 +1,24 @@
 # dawn-play sandbox
 
-User code submitted to `/run` is arbitrary Dawn, which compiles to arbitrary JVM
-bytecode. Every compile and every run therefore happens inside a throwaway
-`systemd-run` transient unit with the network cut, the filesystem read-only
-except one temp dir, and hard CPU/RAM/PID/time caps.
+User code submitted to `/run` is arbitrary Dawn, compiled to a native binary
+with `dawnc build`. Every compile and every run therefore happens inside a
+throwaway `systemd-run` transient unit with the network cut, the filesystem
+read-only except one temp dir, and hard CPU/RAM/PID/time caps.
 
 ## How it fits together
 
 ```
 dawn-play (unprivileged service user)
   └─ per request: mkdir <root>/dawn-play-<uuid>/box, write box/prog.dawn
-  └─ phase 1  sudo -n run-sandboxed.sh run <id> <dir>/box  dawn build prog.dawn -o prog.jar
+  └─ phase 1  sudo -n run-sandboxed.sh run <id> <dir>/box  dawnc build prog.dawn -o prog
                  output -> <dir>/build.txt
-  └─ phase 2  sudo -n run-sandboxed.sh run <id> <dir>/box  java -Xmx256m -jar prog.jar
+  └─ phase 2  sudo -n run-sandboxed.sh run <id> <dir>/box  box/prog
                  output -> <dir>/run.txt
                 └─ systemd-run --wait --pipe --unit=dawn-play-run-<id>  (DynamicUser, PrivateNetwork, …)
                      └─ the untrusted command; stdout piped back to a file
-  └─ POST /compile instead of phases 1 and 2 (compile only, nothing is run):
-       sudo -n run-sandboxed.sh run <id> <dir>/box  env LC_ALL=C.UTF-8 dawn __emitc …  (C text + map)
-       sudo -n run-sandboxed.sh run <id> <dir>/box  env LC_ALL=C.UTF-8 dawn __emit …   (classes + map), one after the other
-       then   run <id> <dir>/box  env LC_ALL=C.UTF-8 javap -c -p -s box/classes/prog.class
+  └─ POST /compile instead of phases 1 and 2 (compile only for c and core):
+       sudo -n run-sandboxed.sh run <id> <dir>/box  env LC_ALL=C.UTF-8 dawnc emitc …  (C text + map)
+       sudo -n run-sandboxed.sh run <id> <dir>/box  env LC_ALL=C.UTF-8 dawnc __lower --dump …  (Core IR)
   └─ on a timeout: sudo -n run-sandboxed.sh stop <id>, then wait for the phase to end
   └─ rm -rf <dir>, on every way out
 ```

@@ -378,12 +378,12 @@ def flash_call_counts():
     """Read the real sidebar fixture's contract oracles, without a local build.
 
     The static GPU map covers a different recording. The runner contract owns
-    the sidebar's C and Tile totals; its JVM oracle requires the same calls as
-    C. Fail closed if those assertions disappear or become ambiguous.
+    the sidebar's C and Tile totals, and its Core IR oracle has 0 call rows.
+    Fail closed if those assertions disappear or become ambiguous.
     """
     contract = (ROOT / "playground" / "test" / "contract.sh").read_text()
     counts = {}
-    paired_jvm = False
+    has_core = False
     for line in contract.replace("\\\n", " ").splitlines():
         if not line.startswith(("ccheck ", "tile_ccheck ")):
             continue
@@ -392,16 +392,16 @@ def flash_call_counts():
             continue
         target = "tile" if args[0] == "tile_ccheck" else args[3]
         oracle = args[-1]
-        if target == "jvm":
-            paired_jvm = 'd["calls"]==prev["calls"]' in oracle
+        if target == "core":
+            has_core = 'd["pane"]["kind"]=="core"' in oracle
             continue
         matches = re.findall(r'd\["calls_total"\]\s*==\s*([0-9]+)\b', oracle)
         if len(matches) != 1 or target in counts or int(matches[0]) <= 0:
             raise ValueError(f"ambiguous flash {target} call-count oracle")
         counts[target] = int(matches[0])
-    if set(counts) != {"c", "tile"} or not paired_jvm:
-        raise ValueError("missing flash C/Tile totals or paired JVM oracle")
-    return {"c": counts["c"], "jvm": counts["c"], "tile": counts["tile"]}
+    if set(counts) != {"c", "tile"} or not has_core:
+        raise ValueError("missing flash C/Tile totals or Core IR oracle")
+    return {"c": counts["c"], "core": 0, "tile": counts["tile"]}
 
 
 def flash_miss_response(got, route, expected, counts, target=None):
@@ -445,7 +445,7 @@ def check_flash_miss(api, r, pace):
         code = source + ("" if source.endswith("\n") else "\n") + f"# live-check cache miss {secrets.token_hex(16)}\n"
         expected = (SAMPLES / "flash_attn.out").read_bytes()
         for route, target in [("check", None), ("run", None),
-                              ("compile", "c"), ("compile", "jvm"), ("compile", "tile")]:
+                              ("compile", "c"), ("compile", "core"), ("compile", "tile")]:
             name = f"flash cache miss /{route}" + (f" {target} ({counts[target]} calls)" if target else "")
             try:
                 if route == "run":
@@ -999,10 +999,11 @@ def self_test_flash_miss():
         key = ("compile", target)
         cases += [
             (f"wrong {target} call count fails", key, {"calls_total": counts[target] + 1}),
-            (f"truncated {target} calls fail", key, {"calls": good[key]["calls"][:-1]}),
             (f"unmapped {target} spans fail", key, {"unmapped": "unmapped source spans"}),
             (f"{target} gaps fail", key, {"gaps": {"count": 1, "first": ["lost span"]}}),
         ]
+        if counts[target] > 0:
+            cases.append((f"truncated {target} calls fail", key, {"calls": good[key]["calls"][:-1]}))
     failed = 0
     for label, key, change in cases:
         responses = copy.deepcopy(good)

@@ -1,6 +1,6 @@
-// The compile pane: the C, JVM or Tile IR text of the program in the editor, beside
-// it, and the two-way pointing between a call in the source and the lines it
-// wrote. Closed until asked for; opening it compiles.
+// The compile pane: the C, Core IR or Tile IR text of the program in the
+// editor, beside it, and the two-way pointing between a call in the source and
+// the lines it wrote. Closed until asked for; opening it compiles.
 //
 // Why a pane and a listing of its own and not the Output console. The console
 // answers a Run, the pane answers "what does this become", and the second one
@@ -200,7 +200,7 @@ export class ComparePane {
     return a && !this.stale ? a.model : null
   }
 
-  // The tabs on offer: C and JVM always, Tile IR for a program that imports
+  // The tabs on offer: C and Core IR always, Tile IR for a program that imports
   // tileir, or while it is the one open (the tab does not vanish under the
   // reader who is looking at it; its pane says what it needs instead).
   private shownTargets(): Target[] {
@@ -527,8 +527,7 @@ export class ComparePane {
       if (made.length) line.dataset.i = made.join(' ')
       line.append(el('i', undefined, String(n)))
       if (pane.kind === 'c') this.cPieces(line, text, n, m)
-      else if (pane.kind === 'tile') line.append(text)
-      else this.jvmPieces(line, text)
+      else line.append(text)
       this.lineEls.set(n, line)
       frag.appendChild(line)
     })
@@ -563,16 +562,6 @@ export class ComparePane {
       ids.forEach((id) => this.keyEls.set(id, [...(this.keyEls.get(id) ?? []), s]))
       line.append(s)
     }
-  }
-
-  // A javap line with its `// ...` tail (the constant's meaning) faint.
-  private jvmPieces(line: HTMLElement, text: string) {
-    const at = text.indexOf('//')
-    if (at < 0) {
-      line.append(text)
-      return
-    }
-    line.append(text.slice(0, at), el('span', 'ty', text.slice(at)))
   }
 
   // ---- picking ----

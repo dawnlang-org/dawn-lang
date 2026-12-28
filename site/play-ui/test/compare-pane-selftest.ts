@@ -66,22 +66,22 @@ export async function comparePaneTests(expect: Expect): Promise<number> {
     altEnter({ state: editor } as EditorView)
     t('Alt-Enter picks the source span through CodeMirror', [marksOf(editor).picked, marksOf(editor).calls[1].span], [1, [6, 13]])
     t('C installs its local table and pick', [marked.length, picked], [3, 1])
-    pane.open('jvm')
+    pane.open('core')
     t('cold switch clears source marks until its answer arrives', [marked.length, picked], [0, null])
-    await answer(wire('jvm', paired))
-    t('cold JVM switch resolves inner to id zero', picked, 0)
-    t('JVM remapping installs the same CodeMirror source span under its local id', [marksOf(editor).picked, marksOf(editor).calls[0].span], [0, [6, 13]])
+    await answer(wire('core', paired))
+    t('cold Core IR switch resolves inner to id zero', picked, 0)
+    t('Core IR remapping installs the same CodeMirror source span under its local id', [marksOf(editor).picked, marksOf(editor).calls[0].span], [0, [6, 13]])
     pane.open('c')
     t('existing C answer restores inner to id one', picked, 1)
     pane.pick(0)
-    pane.open('jvm')
-    t('C-only outer has no JVM highlight or guessed neighbor', [picked, statusText()], [null, SELECTION_MISSING])
+    pane.open('core')
+    t('C-only outer has no Core IR highlight or guessed neighbor', [picked, statusText()], [null, SELECTION_MISSING])
     pane.open('c')
     t('return restores missing outer', picked, 0)
     pane.open('tile'); await answer({ ...wire('tile'), calls: undefined, pane: { kind: 'tile', text: ['tile'], shown: 1, total: 1, truncated: false } })
     t('plain Tile transit explains the absent selection', [picked, statusText()], [null, SELECTION_MISSING])
     pane.open('c'); t('Tile transit retains source identity', picked, 0)
-    pane.open('jvm'); void pane.compile(true) // fetch remains pending
+    pane.open('core'); void pane.compile(true) // fetch remains pending
   // A request may be pending across switches. Resolve it only after a newer
   // C request, even though the fetch stub deliberately ignores AbortSignal.
   pane.open('c')
@@ -89,20 +89,20 @@ export async function comparePaneTests(expect: Expect): Promise<number> {
   const old = pending.shift()!
   await answer(wire('c', calls, 'b1:same', true))
   await fresh
-  old.resolve({ status: 503, json: async () => ({ output: 'no javap' }) }); await tick()
+  old.resolve({ status: 503, json: async () => ({ output: 'no dawnc' }) }); await tick()
   t('an old target response cannot replace C', [picked, pane.root.classList.contains('dp-stale')], [0, false])
-  pane.open('jvm')
+  pane.open('core')
   const jtask = pane.compile(true)
-  await answer({ ok: false, phase: 'error', output: 'no javap' }, 503)
+  await answer({ ok: false, phase: 'error', output: 'no dawnc' }, 503)
   await jtask
-  t('unavailable JVM keeps tab, marks listing stale, clears active source selection', [
-    pane.root.querySelector('[data-kind="jvm"]')!.hasAttribute('hidden'),
+  t('unavailable Core IR keeps tab, marks listing stale, clears active source selection', [
+    pane.root.querySelector('[data-kind="core"]')!.hasAttribute('hidden'),
     pane.root.classList.contains('dp-stale'), picked, marked.length,
   ], [false, true, null, 0])
-  pane.open('c'); t('JVM failure leaves C and selection intact', [picked, pane.root.classList.contains('dp-stale')], [0, false])
+  pane.open('c'); t('Core IR failure leaves C and selection intact', [picked, pane.root.classList.contains('dp-stale')], [0, false])
   pane.edited(); code += ' '
   t('editing clears retained identity and marks', [pane.hasPick(), picked, marked.length], [false, null, 0])
-  pane.open('jvm'); await answer(wire('jvm', paired))
+  pane.open('core'); await answer(wire('core', paired))
   t('editing never revives an old numeric pick', picked, null)
   pane.pick(0)
   const ev = new window.Event('keydown', { bubbles: true, cancelable: true })

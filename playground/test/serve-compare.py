@@ -20,13 +20,9 @@ typically one built from the commit before it:
 Only `ms`, a timing, is normalized before comparing. Everything else, status
 line included, must be identical.
 
-Environment: JAVA_HOME (as bin/dawn needs), PLAY_TEST_DAWNC (the native dawnc
-of this release).
+Environment: PLAY_TEST_DAWNC (the native dawnc of this release).
 """
 import json, os, re, signal, socket, statistics, subprocess, sys, tempfile, threading, time
-
-# JVM CLI regression oracle; keep this consumer independent of the default chain.
-os.environ["DAWN_SEED_CHAIN"] = "jar"
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
@@ -89,7 +85,7 @@ CASES = [
     ("check ok", "POST", "/check", j(HELLO)),
     ("check error", "POST", "/check", j("pub fn main() -> Unit !io = nope\n")),
     ("compile c", "POST", "/compile", j(HELLO, target="c")),
-    ("compile jvm", "POST", "/compile", j(HELLO, target="jvm")),
+    ("compile core", "POST", "/compile", j(HELLO, target="core")),
     ("compile tile", "POST", "/compile", j("use tileir/dev.{Dev}\npub fn main() -> Unit !io = println(\"x\")\n", target="tile")),
     ("bad json", "POST", "/run", b"{nope"),
     ("bad utf8", "POST", "/run", b'{"code":"\xff\xfe"}'),
@@ -102,9 +98,10 @@ CASES = [
 
 def env_for(work, slots):
     e = dict(os.environ)
+    e.pop("DAWN_SEED_CHAIN", None)
+    e.pop("DAWN_SEED", None)
     dawnc = os.environ.get("PLAY_TEST_DAWNC", os.path.join(ROOT, "dawnc-linux-x86_64"))
     e.update({
-        "DAWN_BIN": os.path.join(ROOT, "bin", "dawn"),
         "DAWNC_BIN": dawnc,
         "PLAY_UNSAFE_LOCAL": "1",
         "PLAY_WORK_ROOT": work,
@@ -113,11 +110,6 @@ def env_for(work, slots):
         "PLAY_TIMEOUT": "3",
         "PLAY_COMPILE_TIMEOUT": "60",
     })
-    jh = e.get("JAVA_HOME", "")
-    e["PLAY_JAVA"] = os.path.join(ROOT, "playground/test/java-no-perf.sh")
-    e["PLAY_JAVAP"] = os.path.join(ROOT, "playground/test/javap-no-perf.sh")
-    if jh:
-        e["PATH"] = os.path.join(jh, "bin") + ":" + e["PATH"]
     return e
 
 
@@ -152,8 +144,8 @@ def main():
         os.makedirs(work)
         env = env_for(work, os.path.join(tmp, name + "-slots"))
         env["PLAY_TOOLCHAIN_ID"] = subprocess.run(
-            [os.path.join(ROOT, "bin", "dawn"), "--version"], capture_output=True, text=True, env=env
-        ).stdout.strip().split("\n")[-1].split(" ", 1)[1].replace(" (selfhost)", "")
+            [env["DAWNC_BIN"], "--version"], capture_output=True, text=True, env=env
+        ).stdout.strip().split("\n")[-1].split(" ", 1)[1].replace(" (native)", "")
         sockpath = f"serve-compare-{os.getpid()}-{name}"  # abstract (inetd.py): no path length limit
         inetd = [sys.executable, "-I", "-B", os.path.join(ROOT, "playground", "test", "inetd.py"), sockpath]
         start(inetd + [exe, "serve"], env,

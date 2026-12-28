@@ -135,9 +135,9 @@ CASES = [
     ("compile c", "POST", "/compile", j(HELLO, target="c"), HELLO,
      lambda st, d, tc: st == "200" and d.get("ok") is True and d.get("phase") == "compile-view"
      and d.get("target") == "c" and d.get("build") == tc[1] and no_server_path(d)),
-    ("compile jvm", "POST", "/compile", j(HELLO, target="jvm"), HELLO,
+    ("compile core", "POST", "/compile", j(HELLO, target="core"), HELLO,
      lambda st, d, tc: st == "200" and d.get("ok") is True and d.get("phase") == "compile-view"
-     and d.get("target") == "jvm" and d.get("build") == tc[1] and no_server_path(d)),
+     and d.get("target") == "core" and d.get("build") == tc[1] and no_server_path(d)),
     ("bad json", "POST", "/run", b"{nope", None,
      lambda st, d, tc: st == "400" and d.get("phase") == "error"),
     ("bad utf8", "POST", "/run", b'{"code":"\xff\xfe"}', None,
@@ -520,11 +520,11 @@ def self_test():
     # the candidate's environment never carries a store, whatever the unit says
     import contextlib, io, tempfile
     with tempfile.NamedTemporaryFile("w", suffix=".service") as f:
-        f.write("[Service]\nEnvironment=PLAY_ANSWERS=/opt/dawn/playground/answers\nEnvironment=PLAY_JDK=/x\n")
+        f.write("[Service]\nEnvironment=PLAY_ANSWERS=/opt/dawn/playground/answers\nEnvironment=DAWNC_BIN=/x/dawnc\n")
         f.flush()
         args = argparse.Namespace(unit=f.name, inherit_env=False, set=[], toolchain_id="0.94.0 b1:96af8ed9c5f2")
         env, _ = candidate_env(args)
-    assert env["PLAY_ANSWERS"] == "" and env["PLAY_JDK"] == "/x" and env["PLAY_TOOLCHAIN_ID"] == args.toolchain_id, env
+    assert env["PLAY_ANSWERS"] == "" and env["DAWNC_BIN"] == "/x/dawnc" and env["PLAY_TOOLCHAIN_ID"] == args.toolchain_id, env
 
     # end-to-end pre_swap() negative controls: HTTP 200 timeout payloads and dual-arm ceiling breaches
     stub_source = '''#!{py}

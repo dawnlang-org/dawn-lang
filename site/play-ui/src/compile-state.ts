@@ -10,11 +10,11 @@
 // gives: it is a reading position, not a thing to share.
 import { readView, type XView, type XCall } from './explorer-core'
 
-export type Target = 'c' | 'jvm' | 'tile'
+export type Target = 'c' | 'core' | 'tile'
 
 export const TARGETS: { target: Target; label: string }[] = [
   { target: 'c', label: 'C' },
-  { target: 'jvm', label: 'JVM' },
+  { target: 'core', label: 'Core IR' },
   { target: 'tile', label: 'Tile IR' },
 ]
 
@@ -30,10 +30,12 @@ export function wantsTileir(code: string): boolean {
 export const TILE_NEEDS = 'The Tile IR view needs a program that imports tileir. Add a line such as `use tileir/dev.{Dev}`.'
 
 // `?view=` as a target; anything else, a missing key and the name of a tab
-// this build does not have (`output`) included, is "closed".
+// this build does not have (`output`) included, is "closed". Legacy shared
+// `?view=jvm` links map silently to `core` so older URLs stay valid.
 export function targetOfSearch(search: string): Target | null {
   const v = new URLSearchParams(search).get('view')
-  return v === 'c' || v === 'jvm' || v === 'tile' ? v : null
+  if (v === 'jvm') return 'core'
+  return v === 'c' || v === 'core' || v === 'tile' ? v : null
 }
 
 // `?sample=flash_attn` as the index of the sidebar sample whose file is
@@ -109,7 +111,7 @@ function readTile(o: Record<string, unknown>): TileText | null {
 // One answer to a request for `target`: the HTTP status and the parsed body
 // (null when the body was not JSON). The statuses are the service's own
 // (playground/src/main.dawn): 429 is the gate, 413 the body limit, 422 a
-// listing too large to show, 503 a server without `javap`.
+// listing too large to show, 503 an unavailable native target.
 export function classify(status: number, body: unknown, target: Target): Outcome {
   if (status === 429) return { kind: 'busy' }
   if (status === 413) return { kind: 'too-long' }
@@ -158,7 +160,7 @@ export function messageOf(o: Outcome): string {
         ? 'The Tile IR view is not available on this server.'
         : o.target === 'c'
           ? `The C view is not available on this server (native dawnc or toolchain metadata is unavailable).${o.detail ? ` ${o.detail}` : ''}`
-          : 'The JVM view is not available on this server (javap is missing).'
+          : `The Core IR view is not available on this server (native dawnc or toolchain metadata is unavailable).${o.detail ? ` ${o.detail}` : ''}`
     case 'unreadable':
       return 'The service sent an answer this page cannot read.'
     case 'failed':

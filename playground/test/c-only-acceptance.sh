@@ -1,12 +1,9 @@
 #!/usr/bin/env bash
-# The paired correctness matrix is a regression gate. Modes 0..4 and all are
-# manual old-vs-new performance acceptance tools, not per-push gates or speed
-# ratchets. The measured five-group data lives in agent-handoff's
-# play-c-only-view-report-20261023.md. Keep their toolchain and limits identical.
+# Native Playground C and Core IR matrix gate. Modes 0..4 and all are manual
+# latency sampling helpers, not per-push speed ratchets.
 set -euo pipefail
 
-# JVM CLI regression oracle; keep this consumer independent of the default chain.
-export DAWN_SEED_CHAIN=jar
+unset DAWN_SEED_CHAIN DAWN_SEED
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 MODE=${1:-matrix}
@@ -21,24 +18,18 @@ trap 'rm -rf "${W:?}"' EXIT
 mkdir -p "$W/work" "$W/slots"
 export PLAY_UNSAFE_LOCAL=1 PLAY_WORK_ROOT="$W/work" PLAY_SLOT_DIR="$W/slots"
 export PLAY_PACKAGES="$ROOT/packages" PLAY_COMPILE_TIMEOUT=60 PLAY_TIMEOUT=10
-export DAWN_BIN="$ROOT/bin/dawn"
-: "${JAVA_HOME:?a JDK is required}"
-export PLAY_JAVAP="$ROOT/playground/test/javap-no-perf.sh" PLAY_JAVA="$ROOT/playground/test/java-no-perf.sh"
-PLAY_TOOLCHAIN_ID=$("$DAWN_BIN" --version | tail -n 1 | sed -e 's/^dawn //' -e 's/ (selfhost)//')
-export PLAY_TOOLCHAIN_ID
-# This tree's dawnc, built with the JVM toolchain (the C text, then the shared
-# compile and link) unless one is named. The site's prepared native tool is the
-# site's own product and needs site/prepare.sh, which this job does not run.
 if [ -z "$DAWNC" ]; then
-  mkdir -p "$W/dawnc-c"
-  { "$DAWN_BIN" __emitc "$ROOT/selfhost/src/nmain.dawn" --split "$W/dawnc-c" &&
-      "$ROOT/scripts/cc-units.sh" -o "$W/dawnc" "$W/dawnc-c"; } >"$W/dawnc-build.log" 2>&1 ||
-    { echo "FAIL: cannot build dawnc" >&2; tail -n 20 "$W/dawnc-build.log" >&2; exit 1; }
-  DAWNC=$W/dawnc
+  if [ -x "$ROOT/dawnc-linux-x86_64" ]; then
+    DAWNC="$ROOT/dawnc-linux-x86_64"
+  else
+    DAWNC=$(bash -euc '. site/dawnc.sh; site_dawnc' 2>/dev/null || true)
+    [ -n "$DAWNC" ] && case "$DAWNC" in /*) ;; *) DAWNC="$ROOT/$DAWNC";; esac
+  fi
+  [ -n "$DAWNC" ] || { echo "FAIL: set PLAY_TEST_DAWNC or run site/prepare.sh first" >&2; exit 1; }
+  DAWNC=$(python3 -I -B "$ROOT/scripts/native_driver_contract.py" "$DAWNC") || exit 2
 fi
+PLAY_TOOLCHAIN_ID=$("$DAWNC" --version | tail -n 1 | sed -e 's/^dawnc //' -e 's/ (native)//')
+export PLAY_TOOLCHAIN_ID
 export DAWNC_BIN="$DAWNC"
-(
-  unset DAWN_SEED_CHAIN DAWN_SEED
-  JAVA_HOME=/nonexistent "$DAWNC" build playground -o "$W/dawn-play"
-)
-python3 -I -B playground/test/c-only-matrix.py "$W/dawn-play" "$DAWNC" "$MODE"
+JAVA_HOME=/nonexistent "$DAWNC" build playground -o "$W/dawn-play"
+JAVA_HOME=/nonexistent python3 -I -B playground/test/c-only-matrix.py "$W/dawn-play" "$DAWNC" "$MODE"
