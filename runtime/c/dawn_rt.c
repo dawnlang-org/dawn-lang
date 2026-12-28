@@ -5666,6 +5666,45 @@ int64_t dawn_bytes_index_of(const dawn_bytes *b, const dawn_bytes *sub, int64_t 
   return -1;
 }
 
+int64_t dawn_bytes_index_of_byte_range(const dawn_bytes *b, int64_t byte, int64_t lo, int64_t hi) {
+  if (byte < 0 || byte > 255) return -1;
+  int64_t end = hi <= 0 ? 0 : (hi > b->len ? b->len : hi);
+  int64_t start = lo <= 0 ? 0 : lo;
+  if (start >= end) return -1;
+  const void *hit = memchr(b->p + start, (int)byte, (size_t)(end - start));
+  if (!hit) return -1;
+  return (int64_t)((const unsigned char *)hit - b->p);
+}
+
+int64_t dawn_bytes_index_of_range(const dawn_bytes *b, const dawn_bytes *sub, int64_t lo, int64_t hi) {
+  int64_t end = hi <= 0 ? 0 : (hi > b->len ? b->len : hi);
+  int64_t start = lo <= 0 ? 0 : lo;
+  if (start > end) return -1;
+  int64_t nlen = sub->len;
+  if (nlen == 0) return start;
+  if (nlen > end - start) return -1;
+  if (nlen == 1) {
+    const void *hit = memchr(b->p + start, (int)sub->p[0], (size_t)(end - start));
+    return hit ? (int64_t)((const unsigned char *)hit - b->p) : -1;
+  }
+  unsigned char first = sub->p[0];
+  unsigned char last = sub->p[nlen - 1];
+  int64_t last_start = end - nlen;
+  int64_t pos = start;
+  while (pos <= last_start) {
+    const unsigned char *hit = (const unsigned char *)memchr(
+        b->p + pos + nlen - 1, (int)last, (size_t)(last_start - pos + 1));
+    if (!hit) return -1;
+    int64_t cand = (int64_t)(hit - b->p) - (nlen - 1);
+    if (b->p[cand] == first &&
+        (nlen == 2 || memcmp(b->p + cand + 1, sub->p + 1, (size_t)(nlen - 2)) == 0)) {
+      return cand;
+    }
+    pos = cand + 1;
+  }
+  return -1;
+}
+
 bool dawn_bytes_is_ascii(const dawn_bytes *b, int64_t from, int64_t to) {
   if (from < 0) from = 0;
   if (from > b->len) from = b->len;
