@@ -80,7 +80,14 @@ enum {
    * frame (`rc = 1`), never immortalized, and destroyed deterministically in
    * O(chunks) with zero user callbacks on normal exit, panic/fault unwind,
    * explicit discard(k), and bare DAWN_K_CTL continuation drop. */
-  DAWN_K_ARENA
+  DAWN_K_ARENA,
+  /* Domain-local RC wrapper over an off-heap 64-bit atomic `dawn_shared_box`
+   * (Wave 2 R4 `std/shared`). Never immortalized; releasing the last local
+   * count decrements the box's 64-bit atomic ledger via hook. */
+  DAWN_K_SHARED,
+  /* Domain-local RC wrapper over an off-heap 64-bit atomic typed channel
+   * `dawn_tchan` (Wave 2 R4 `Chan[T]`). */
+  DAWN_K_TCHAN
 };
 
 /* Never freed, and dup/drop return immediately on it. Static dictionaries are
@@ -1747,5 +1754,123 @@ size_t dawn_arena_bytes_used(const dawn_arena *a);
 size_t dawn_arena_bytes_capacity(const dawn_arena *a);
 void dawn_arena_stats(uint64_t *live_arenas, uint64_t *live_chunks,
                       uint64_t *destroyed_arenas);
+
+/* ---- std/shared compact snapshot & typed channel runtime (Wave 2 R4) ----
+ *
+ * `dawn_shared_handle` (`DAWN_K_SHARED`) and `dawn_tchan_handle`
+ * (`DAWN_K_TCHAN`) are domain-local non-atomic RC wrappers over off-heap
+ * 64-bit checked atomic structures implemented in `dawn_rt_domain.c`.
+ * Neither exposes a raw integer `from_id` forgery surface. */
+typedef struct {
+  const char *module_id;
+  const char *type_name;
+  const char *type_args_sig;
+  const char *layout_sig;
+  uint32_t version;
+  bool is_opaque;
+} dawn_type_desc;
+
+typedef enum {
+  DAWN_SHARED_OK = 0,
+  DAWN_SHARED_ERR_UNSUPPORTED = 1,
+  DAWN_SHARED_ERR_LIMIT_EXCEEDED = 2,
+  DAWN_SHARED_ERR_CYCLE = 3,
+  DAWN_SHARED_ERR_TYPE_MISMATCH = 4,
+  DAWN_SHARED_ERR_UNSENDABLE = 5,
+  DAWN_SHARED_ERR_INVALID_VIEW = 6,
+  DAWN_SHARED_ERR_CLOSED = 7,
+  DAWN_SHARED_ERR_EMPTY = 8,
+  DAWN_SHARED_ERR_FULL = 9,
+  DAWN_SHARED_ERR_SLOT_EXHAUSTED = 10,
+  DAWN_SHARED_ERR_OOM = 11
+} dawn_shared_err;
+
+typedef struct {
+  uint64_t max_bytes;      /* deterministic logical structural byte budget */
+  uint32_t max_depth;      /* max structural depth */
+  uint32_t max_nodes;      /* max logical nodes */
+  uint32_t max_edges;      /* max logical edges */
+  uint64_t max_phys_bytes; /* physical image safety cap (0 = derived) */
+} dawn_shared_limits;
+
+typedef enum {
+  DAWN_SHAPE_ANY = 0,
+  DAWN_SHAPE_BYTES_VIEW = 1,
+  DAWN_SHAPE_ADT = 2,
+  DAWN_SHAPE_ARRAY = 3
+} dawn_shape_kind;
+
+typedef struct dawn_shape dawn_shape;
+struct dawn_shape {
+  dawn_shape_kind kind;
+  int32_t nfields;
+  const dawn_shape *const *fields;
+  const dawn_shape *elem;
+};
+
+typedef struct dawn_shared_box dawn_shared_box;
+typedef struct dawn_tchan dawn_tchan;
+
+typedef struct {
+  dawn_hdr h;
+  dawn_shared_box *box;
+} dawn_shared_handle;
+
+typedef struct {
+  dawn_hdr h;
+  dawn_tchan *ch;
+} dawn_tchan_handle;
+
+#define DAWN_SHARED_DEFAULT_MAX_BYTES ((uint64_t)67108864)
+#define DAWN_SHARED_DEFAULT_MAX_DEPTH ((uint32_t)256)
+#define DAWN_SHARED_DEFAULT_MAX_NODES ((uint32_t)1048576)
+#define DAWN_SHARED_DEFAULT_MAX_EDGES ((uint32_t)4194304)
+
+bool dawn_type_desc_eq(const dawn_type_desc *a, const dawn_type_desc *b);
+dawn_shared_limits dawn_shared_default_limits(void);
+
+dawn_shared_err dawn_shared_freeze(void *value, const dawn_shape *shape,
+                                   const dawn_type_desc *desc,
+                                   const dawn_shared_limits *limits,
+                                   dawn_shared_handle **out_handle);
+dawn_shared_err dawn_shared_get(const dawn_shared_handle *handle,
+                                const dawn_type_desc *expect_desc,
+                                void **out_value);
+uint64_t dawn_shared_logical_bytes(const dawn_shared_handle *handle);
+size_t dawn_shared_image_bytes(const dawn_shared_handle *handle);
+uint64_t dawn_shared_box_refc(const dawn_shared_handle *handle);
+
+/* Checked slot registry for cross-boundary shared box handles with permanent
+ * slot retirement on generation exhaustion. */
+dawn_shared_err dawn_shared_slot_register(const dawn_shared_handle *handle,
+                                          int64_t *out_slot_handle);
+dawn_shared_err dawn_shared_slot_acquire(int64_t slot_handle,
+                                         const dawn_type_desc *expect_desc,
+                                         dawn_shared_handle **out_handle);
+dawn_shared_err dawn_shared_slot_release(int64_t slot_handle);
+
+/* Typed MPMC channel carrying unforgeable per-slot type fingerprints. */
+dawn_shared_err dawn_tchan_new(const dawn_type_desc *elem_desc, int64_t cap,
+                               dawn_tchan_handle **out_chan);
+dawn_tchan_handle *dawn_tchan_clone(const dawn_tchan_handle *ch);
+dawn_shared_err dawn_tchan_close(const dawn_tchan_handle *ch);
+dawn_shared_err dawn_tchan_send_shared(const dawn_tchan_handle *ch,
+                                       const dawn_shared_handle *val,
+                                       bool block);
+dawn_shared_err dawn_tchan_recv_shared(const dawn_tchan_handle *ch,
+                                       const dawn_type_desc *expect_desc,
+                                       bool block,
+                                       dawn_shared_handle **out_handle);
+dawn_shared_err dawn_tchan_send_chan(const dawn_tchan_handle *ch,
+                                     const dawn_tchan_handle *val,
+                                     bool block);
+dawn_shared_err dawn_tchan_recv_chan(const dawn_tchan_handle *ch,
+                                     const dawn_type_desc *expect_desc,
+                                     bool block,
+                                     dawn_tchan_handle **out_chan);
+
+void dawn_shared_stats(uint64_t *live_boxes, uint64_t *freed_boxes,
+                       uint64_t *live_chans, uint64_t *freed_chans,
+                       uint64_t *live_slots, uint64_t *retired_slots);
 
 #endif /* DAWN_RT_H */

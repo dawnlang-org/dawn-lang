@@ -308,6 +308,7 @@ extern DAWN_STACK_LOCAL dawn_failure dawn_inflight;
 
 /* Internal core helpers defined in dawn_rt.c and consumed by optional units. */
 void *dawn_alloc(size_t n);
+void dawn_hdr_init_ext(dawn_hdr *h, int32_t kind);
 dawn_bytes *dawn_bytes_of(const unsigned char *p, int64_t len);
 dawn_adt *dawn_ok(void *boxed);
 dawn_adt *dawn_err(void *boxed);
@@ -326,5 +327,11 @@ typedef int64_t (*dawn_net_alloc_eventfd_fn)(int dup_fd);
 
 extern dawn_net_domain_cleanup_fn dawn_rt_net_cleanup_hook;
 extern dawn_net_alloc_eventfd_fn dawn_rt_net_alloc_eventfd_hook;
+
+/* Zero-cycle dispose hooks owned by dawn_rt.c (default NULL) and registered by
+ * dawn_rt_domain.c when constructing DAWN_K_SHARED / DAWN_K_TCHAN wrappers. */
+typedef void (*dawn_rt_obj_dispose_fn)(void *p);
+extern dawn_rt_obj_dispose_fn dawn_rt_shared_dispose_hook;
+extern dawn_rt_obj_dispose_fn dawn_rt_tchan_dispose_hook;
 
 #endif /* DAWN_RT_INTERNAL_H */
