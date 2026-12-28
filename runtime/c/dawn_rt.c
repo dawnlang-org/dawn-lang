@@ -128,6 +128,8 @@ _Thread_local dawn_domain_head *dawn_dom = &dawn_root_domain.head;
  * dawn_rt_net_linux.c so rt_core never links directly against rt_net_linux. */
 dawn_net_domain_cleanup_fn dawn_rt_net_cleanup_hook = NULL;
 dawn_net_alloc_eventfd_fn dawn_rt_net_alloc_eventfd_hook = NULL;
+dawn_rt_obj_dispose_fn dawn_rt_shared_dispose_hook = NULL;
+dawn_rt_obj_dispose_fn dawn_rt_tchan_dispose_hook = NULL;
 
 static uint32_t dawn_domain_id_next = 1;
 #if DAWN_SLAB_ACTIVE
@@ -1260,6 +1262,10 @@ static void dawn_hdr_init(dawn_hdr *h, int32_t kind) {
   DAWN_LEDGER_BIRTH();
 }
 
+void dawn_hdr_init_ext(dawn_hdr *h, int32_t kind) {
+  dawn_hdr_init(h, kind);
+}
+
 dawn_str dawn_str_empty_obj = {{DAWN_IMMORTAL, DAWN_K_STR}, 0, ""};
 
 dawn_str *dawn_str_new(int64_t len) {
@@ -1956,6 +1962,10 @@ void dawn_immortal(void *p) {
       case DAWN_K_ARENA:
         fprintf(stderr, "dawn: scoped arena guard cannot be immortalized\n");
         exit(1);
+      case DAWN_K_SHARED:
+      case DAWN_K_TCHAN:
+        fprintf(stderr, "dawn: shared/channel handle cannot be immortalized\n");
+        exit(1);
       default:
         fprintf(stderr, "dawn: immortal of an unheaded pointer (kind %d)\n", h->kind);
         exit(1);
@@ -2045,6 +2055,16 @@ __attribute__((noinline)) static void dawn_drop_walk(void *q) {
 #endif
       case DAWN_K_ARENA:
         dawn_arena_dispose(q);
+        break;
+      case DAWN_K_SHARED:
+        if (dawn_rt_shared_dispose_hook != NULL) {
+          dawn_rt_shared_dispose_hook(q);
+        }
+        break;
+      case DAWN_K_TCHAN:
+        if (dawn_rt_tchan_dispose_hook != NULL) {
+          dawn_rt_tchan_dispose_hook(q);
+        }
         break;
       default:
         dawn_drop_bad_kind(h);

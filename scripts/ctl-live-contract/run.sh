@@ -309,4 +309,47 @@ if "$cc_bin" "${cflags[@]}" -g -O1 -fno-omit-frame-pointer \
   echo "OK   domain_safety (TSan)"
 fi
 
+# Scoped arena guard (Wave 2 R3) & std/shared compact snapshot / typed channel
+# (Wave 2 R4) runtime safety checks under ASan+UBSan+LSan and 8-domain TSan.
+"$cc_bin" "${cflags[@]}" -g -O1 -fno-omit-frame-pointer \
+  -fsanitize=address,undefined -DDAWN_ARENA_TEST_HOOKS -DDAWN_OWN_CHECK \
+  "${warn[@]}" -Wno-unused-function -I "$root/runtime/c" \
+  -o "$work/arena_safety_asan" \
+  "$here/arena_safety.c" "$root/runtime/c/dawn_rt.c" -lm ||
+  fail "arena_safety (ASan+UBSan) did not compile"
+timeout "$run_timeout" env ASAN_OPTIONS=detect_leaks=1 \
+  UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+  "$work/arena_safety_asan" ||
+  fail "arena_safety (ASan+UBSan+LSan) failed"
+echo "OK   arena_safety (ASan+UBSan+LSan)"
+
+"$cc_bin" "${cflags[@]}" -g -O1 -fno-omit-frame-pointer \
+  -fsanitize=address,undefined -DDAWN_DOMAIN_TEST_HOOKS \
+  "${warn[@]}" -Wno-unused-function -I "$root/runtime/c" \
+  -o "$work/shared_safety_asan" \
+  "$here/shared_safety.c" "$root/runtime/c/dawn_rt.c" \
+  "$root/runtime/c/dawn_rt_domain.c" -lm ||
+  fail "shared_safety (ASan+UBSan) did not compile"
+timeout "$run_timeout" env ASAN_OPTIONS=detect_leaks=1 \
+  UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+  "$work/shared_safety_asan" ||
+  fail "shared_safety (ASan+UBSan+LSan) failed"
+echo "OK   shared_safety (ASan+UBSan+LSan)"
+
+if "$cc_bin" "${cflags[@]}" -g -O1 -fno-omit-frame-pointer \
+  -fsanitize=thread -DDAWN_DOMAIN_TEST_HOOKS \
+  "${warn[@]}" -Wno-unused-function -I "$root/runtime/c" \
+  -o "$work/shared_safety_tsan" \
+  "$here/shared_safety.c" "$root/runtime/c/dawn_rt.c" \
+  "$root/runtime/c/dawn_rt_domain.c" -lm 2>/dev/null; then
+  tsan_cmd=("$work/shared_safety_tsan")
+  if command -v setarch >/dev/null 2>&1; then
+    tsan_cmd=(setarch "$(uname -m)" -R "${tsan_cmd[@]}")
+  fi
+  timeout "$run_timeout" env TSAN_OPTIONS=halt_on_error=1 \
+    "${tsan_cmd[@]}" ||
+    fail "shared_safety (TSan) failed"
+  echo "OK   shared_safety (TSan)"
+fi
+
 echo "ctl-live contract ok"

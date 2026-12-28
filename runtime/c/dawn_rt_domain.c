@@ -228,6 +228,8 @@ static pthread_once_t dawn_dom_atexit_once = PTHREAD_ONCE_INIT;
 /* Free the global handle table arrays on process exit without freeing any
  * leaked active payloads, so LeakSanitizer catches un-dropped handles while
  * clean programs exit with zero still-reachable table allocations. */
+static void dawn_shared_tables_cleanup(void);
+
 static void dawn_dom_tables_atexit(void) {
   pthread_mutex_lock(&dawn_sb_mu);
   dawn_sys_free(dawn_sb_table);
@@ -258,6 +260,8 @@ static void dawn_dom_tables_atexit(void) {
   dawn_dom_high = 0;
   dawn_dom_free_top = 0;
   pthread_mutex_unlock(&dawn_dom_tbl_mu);
+
+  dawn_shared_tables_cleanup();
 }
 
 static void dawn_dom_register_atexit(void) {
@@ -1056,7 +1060,8 @@ static int dawn_dom_wire_pack_ptr(void *p, int depth, dawn_dom_wire *out) {
   dawn_hdr *h = (dawn_hdr *)p;
   if (h->kind == DAWN_K_CLO || h->kind == DAWN_K_I64BUF ||
       h->kind == DAWN_K_F64BUF || h->kind == DAWN_K_CTL ||
-      h->kind == DAWN_K_ARENA) {
+      h->kind == DAWN_K_ARENA || h->kind == DAWN_K_SHARED ||
+      h->kind == DAWN_K_TCHAN) {
     return 1;
   }
   if (h->rc == DAWN_IMMORTAL) {
@@ -1517,6 +1522,1856 @@ dawn_adt *dawn_io_domain_join(int64_t handle) {
   return result;
 }
 
+/* ---- Wave 2 R4: std/shared compact snapshot image & typed channel -------
+ *
+ * Implements:
+ * 1. Unforgeable full structural type-fingerprint descriptors (never hash-only;
+ *    distinguishes distinct opaque nominal types sharing identical layouts).
+ * 2. 64-bit checked atomic reference ledger for `dawn_shared_box` and
+ *    `dawn_tchan` (forbids 0->1 resurrection, overflow, and underflow; final
+ *    release deallocates exactly once with ACQ_REL).
+ * 3. Bounded iterative worklist + visited-table compact copier:
+ *    - Zero C stack recursion and O(V+E) time/space (zero exponential DAG blowup).
+ *    - Gray-node cycle detection (`DAWN_SHARED_ERR_CYCLE`).
+ *    - Ordinary visited keys: `(ptr, logical_len, 0, repr)`; `BytesView` keys:
+ *      strictly `(backing_ptr, lo, hi, REPR_BYTES_VIEW)` copying only `[lo, hi)`.
+ *    - Deterministic logical `max_bytes`/`max_nodes`/`max_edges`/`max_depth`
+ *      budgeting independent of physical pointer sharing via post-order
+ *      memoized logical subtree costs.
+ *    - `dawn_array` copies only valid prefix `[0, len)`, ignoring `[len, high)`.
+ * 4. Linear post-order pure-private materialization (`dawn_shared_get`) with
+ *    zero pointer sharing to `dawn_shared_box`.
+ * 5. Checked slot registry with permanent slot retirement on generation
+ *    exhaustion (never wraps `gen` back through 0 or 1).
+ * 6. Typed MPMC channel (`dawn_tchan`) with per-slot type fingerprints and
+ *    head-preserving `TypeMismatch` refusal. */
+
+typedef struct {
+  char *module_id;
+  char *type_name;
+  char *type_args_sig;
+  char *layout_sig;
+  uint32_t version;
+  bool is_opaque;
+} dawn_type_desc_owned;
+
+static const char *dawn_td_nz(const char *s) { return s != NULL ? s : ""; }
+
+bool dawn_type_desc_eq(const dawn_type_desc *a, const dawn_type_desc *b) {
+  if (a == NULL || b == NULL) return false;
+  if (a->version != b->version || a->is_opaque != b->is_opaque) return false;
+  return strcmp(dawn_td_nz(a->module_id), dawn_td_nz(b->module_id)) == 0 &&
+         strcmp(dawn_td_nz(a->type_name), dawn_td_nz(b->type_name)) == 0 &&
+         strcmp(dawn_td_nz(a->type_args_sig), dawn_td_nz(b->type_args_sig)) == 0 &&
+         strcmp(dawn_td_nz(a->layout_sig), dawn_td_nz(b->layout_sig)) == 0;
+}
+
+static bool dawn_type_desc_owned_eq(const dawn_type_desc_owned *o,
+                                    const dawn_type_desc *d) {
+  if (o == NULL || d == NULL) return false;
+  dawn_type_desc view = {
+    .module_id = o->module_id,
+    .type_name = o->type_name,
+    .type_args_sig = o->type_args_sig,
+    .layout_sig = o->layout_sig,
+    .version = o->version,
+    .is_opaque = o->is_opaque
+  };
+  return dawn_type_desc_eq(&view, d);
+}
+
+static bool dawn_type_desc_owned_eq_owned(const dawn_type_desc_owned *a,
+                                          const dawn_type_desc_owned *b) {
+  if (a == NULL || b == NULL) return false;
+  dawn_type_desc va = {
+    a->module_id, a->type_name, a->type_args_sig, a->layout_sig,
+    a->version, a->is_opaque
+  };
+  dawn_type_desc vb = {
+    b->module_id, b->type_name, b->type_args_sig, b->layout_sig,
+    b->version, b->is_opaque
+  };
+  return dawn_type_desc_eq(&va, &vb);
+}
+
+static void dawn_type_desc_owned_destroy(dawn_type_desc_owned *o) {
+  dawn_sys_free(o->module_id);
+  dawn_sys_free(o->type_name);
+  dawn_sys_free(o->type_args_sig);
+  dawn_sys_free(o->layout_sig);
+  memset(o, 0, sizeof *o);
+}
+
+static bool dawn_type_desc_owned_copy(dawn_type_desc_owned *dst,
+                                      const dawn_type_desc *src) {
+  memset(dst, 0, sizeof *dst);
+  if (src == NULL || src->module_id == NULL || src->type_name == NULL) {
+    return false;
+  }
+  const char *ta = dawn_td_nz(src->type_args_sig);
+  const char *ls = dawn_td_nz(src->layout_sig);
+  dst->module_id = dawn_sys_strdup_n(src->module_id, strlen(src->module_id));
+  dst->type_name = dawn_sys_strdup_n(src->type_name, strlen(src->type_name));
+  dst->type_args_sig = dawn_sys_strdup_n(ta, strlen(ta));
+  dst->layout_sig = dawn_sys_strdup_n(ls, strlen(ls));
+  dst->version = src->version;
+  dst->is_opaque = src->is_opaque;
+  if (dst->module_id == NULL || dst->type_name == NULL ||
+      dst->type_args_sig == NULL || dst->layout_sig == NULL) {
+    dawn_type_desc_owned_destroy(dst);
+    return false;
+  }
+  return true;
+}
+
+static bool dawn_type_desc_owned_clone(dawn_type_desc_owned *dst,
+                                       const dawn_type_desc_owned *src) {
+  dawn_type_desc view = {
+    src->module_id, src->type_name, src->type_args_sig, src->layout_sig,
+    src->version, src->is_opaque
+  };
+  return dawn_type_desc_owned_copy(dst, &view);
+}
+
+dawn_shared_limits dawn_shared_default_limits(void) {
+  dawn_shared_limits lim = {
+    .max_bytes = DAWN_SHARED_DEFAULT_MAX_BYTES,
+    .max_depth = DAWN_SHARED_DEFAULT_MAX_DEPTH,
+    .max_nodes = DAWN_SHARED_DEFAULT_MAX_NODES,
+    .max_edges = DAWN_SHARED_DEFAULT_MAX_EDGES,
+    .max_phys_bytes = 0
+  };
+  return lim;
+}
+
+/* ---- Compact relative-offset image format ---- */
+
+#define DAWN_IMG_MAGIC 0x44575348u /* "DWSH" */
+#define DAWN_IMG_VERSION 1u
+
+enum {
+  DAWN_IMG_STR = 1,
+  DAWN_IMG_BYTES = 2,
+  DAWN_IMG_BOX = 3,
+  DAWN_IMG_ADT = 4,
+  DAWN_IMG_ARRAY = 5,
+  DAWN_IMG_BYTES_VIEW = 6
+};
+
+typedef struct {
+  uint8_t is_node;
+  uint8_t _pad[3];
+  uint32_t node_idx;
+  uint64_t raw;
+} dawn_img_slot;
+
+typedef struct {
+  uint32_t magic;
+  uint32_t version;
+  uint32_t node_count;
+  uint32_t root_ref;
+  uint64_t root_raw;
+  uint32_t node_table_off;
+  uint8_t root_is_raw;
+  uint8_t _pad[3];
+} dawn_img_hdr;
+
+typedef struct {
+  uint8_t kind;
+  uint8_t _pad[7];
+  int64_t len;
+  /* Followed by (len + 1) bytes including trailing NUL. */
+} dawn_img_str_hdr;
+
+typedef struct {
+  uint8_t kind;
+  uint8_t _pad[3];
+  int32_t tag;
+  int64_t len;
+  /* Followed by (len + 1) visible slice bytes including trailing NUL. */
+} dawn_img_view_hdr;
+
+typedef struct {
+  uint8_t kind;
+  uint8_t _pad[7];
+  int64_t raw_i;
+} dawn_img_box_hdr;
+
+typedef struct {
+  uint8_t kind;
+  uint8_t wide;
+  uint8_t _pad[2];
+  int32_t tag;
+  int32_t nfields;
+  uint32_t mask_words;
+  uint64_t narrow_mask;
+  const uint64_t *wide_mask_rodata;
+  /* Followed by dawn_img_slot[nfields]. */
+} dawn_img_adt_hdr;
+
+typedef struct {
+  uint8_t kind;
+  uint8_t _pad[3];
+  int32_t len;
+  /* Followed by dawn_img_slot[len]. */
+} dawn_img_arr_hdr;
+
+struct dawn_shared_box {
+  uint64_t refc; /* accessed exclusively via __atomic_* */
+  dawn_type_desc_owned desc;
+  uint8_t *img;
+  size_t img_size;
+  uint64_t logical_bytes;
+  uint32_t logical_nodes;
+  uint32_t logical_edges;
+  uint32_t node_count;
+};
+
+enum {
+  DAWN_TCHAN_PAYLOAD_BOX = 1,
+  DAWN_TCHAN_PAYLOAD_TCHAN = 2
+};
+
+typedef struct {
+  uint8_t payload_kind;
+  dawn_type_desc_owned desc;
+  dawn_shared_box *box;
+  dawn_tchan *sub_chan;
+} dawn_tchan_item;
+
+struct dawn_tchan {
+  uint64_t refc; /* accessed exclusively via __atomic_* */
+  dawn_type_desc_owned elem_desc;
+  pthread_mutex_t mu;
+  pthread_cond_t not_empty;
+  pthread_cond_t not_full;
+  dawn_tchan_item *ring;
+  int64_t cap;
+  int64_t buf_cap;
+  int64_t head;
+  int64_t count;
+  bool closed;
+};
+
+/* Global atomic counters for runtime safety assertions. */
+static uint64_t dawn_shared_live_boxes = 0;
+static uint64_t dawn_shared_freed_boxes = 0;
+static uint64_t dawn_shared_live_chans = 0;
+static uint64_t dawn_shared_freed_chans = 0;
+static uint64_t dawn_shared_live_slots = 0;
+static uint64_t dawn_shared_retired_slots = 0;
+
+/* Checked 64-bit atomic refcount operations: forbid 0->1 resurrection,
+ * overflow, and underflow; final release uses ACQ_REL. */
+static void dawn_shared_refc_acquire(uint64_t *refc, const char *noun) {
+  uint64_t cur = __atomic_load_n(refc, __ATOMIC_RELAXED);
+  for (;;) {
+    if (cur == 0) {
+      fprintf(stderr, "dawn: %s resurrection from refc=0\n", noun);
+      abort();
+    }
+    if (cur == UINT64_MAX) {
+      fprintf(stderr, "dawn: %s refc overflow\n", noun);
+      abort();
+    }
+    if (__atomic_compare_exchange_n(refc, &cur, cur + 1u, false,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+      return;
+    }
+  }
+}
+
+static bool dawn_shared_refc_release_is_last(uint64_t *refc, const char *noun) {
+  uint64_t cur = __atomic_load_n(refc, __ATOMIC_RELAXED);
+  for (;;) {
+    if (cur == 0) {
+      fprintf(stderr, "dawn: %s refc underflow\n", noun);
+      abort();
+    }
+    if (__atomic_compare_exchange_n(refc, &cur, cur - 1u, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+      return cur == 1u;
+    }
+  }
+}
+
+static void dawn_shared_box_acquire(dawn_shared_box *box) {
+  dawn_shared_refc_acquire(&box->refc, "shared_box");
+}
+
+static void dawn_shared_box_release(dawn_shared_box *box) {
+  if (box == NULL) return;
+  if (dawn_shared_refc_release_is_last(&box->refc, "shared_box")) {
+    dawn_sys_free(box->img);
+    dawn_type_desc_owned_destroy(&box->desc);
+    dawn_sys_free(box);
+    __atomic_sub_fetch(&dawn_shared_live_boxes, 1u, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&dawn_shared_freed_boxes, 1u, __ATOMIC_RELAXED);
+  }
+}
+
+static void dawn_tchan_acquire(dawn_tchan *tc) {
+  dawn_shared_refc_acquire(&tc->refc, "typed_chan");
+}
+
+static void dawn_tchan_release(dawn_tchan *tc);
+
+static void dawn_tchan_item_release(dawn_tchan_item *it) {
+  if (it->payload_kind == DAWN_TCHAN_PAYLOAD_BOX && it->box != NULL) {
+    dawn_shared_box_release(it->box);
+    it->box = NULL;
+  } else if (it->payload_kind == DAWN_TCHAN_PAYLOAD_TCHAN && it->sub_chan != NULL) {
+    dawn_tchan_release(it->sub_chan);
+    it->sub_chan = NULL;
+  }
+  dawn_type_desc_owned_destroy(&it->desc);
+  it->payload_kind = 0;
+}
+
+static void dawn_tchan_release(dawn_tchan *tc) {
+  if (tc == NULL) return;
+  if (dawn_shared_refc_release_is_last(&tc->refc, "typed_chan")) {
+    if (tc->ring != NULL) {
+      for (int64_t i = 0; i < tc->count; i++) {
+        int64_t idx = (tc->head + i) % tc->buf_cap;
+        dawn_tchan_item_release(&tc->ring[idx]);
+      }
+      dawn_sys_free(tc->ring);
+    }
+    dawn_type_desc_owned_destroy(&tc->elem_desc);
+    pthread_mutex_destroy(&tc->mu);
+    pthread_cond_destroy(&tc->not_empty);
+    pthread_cond_destroy(&tc->not_full);
+    dawn_sys_free(tc);
+    __atomic_sub_fetch(&dawn_shared_live_chans, 1u, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&dawn_shared_freed_chans, 1u, __ATOMIC_RELAXED);
+  }
+}
+
+static void dawn_shared_handle_dispose(void *p) {
+  dawn_shared_handle *h = (dawn_shared_handle *)p;
+  dawn_shared_box_release(h->box);
+  h->box = NULL;
+}
+
+static void dawn_tchan_handle_dispose(void *p) {
+  dawn_tchan_handle *h = (dawn_tchan_handle *)p;
+  dawn_tchan_release(h->ch);
+  h->ch = NULL;
+}
+
+static pthread_once_t dawn_shared_hooks_once = PTHREAD_ONCE_INIT;
+static void dawn_shared_register_hooks_impl(void) {
+  dawn_rt_shared_dispose_hook = dawn_shared_handle_dispose;
+  dawn_rt_tchan_dispose_hook = dawn_tchan_handle_dispose;
+}
+static void dawn_shared_ensure_hooks(void) {
+  pthread_once(&dawn_shared_hooks_once, dawn_shared_register_hooks_impl);
+}
+
+static dawn_shared_handle *dawn_shared_wrap_owned_box(dawn_shared_box *box) {
+  dawn_shared_ensure_hooks();
+  dawn_shared_handle *h = (dawn_shared_handle *)dawn_alloc(sizeof(dawn_shared_handle));
+  dawn_hdr_init_ext(&h->h, DAWN_K_SHARED);
+  h->box = box;
+  return h;
+}
+
+static dawn_tchan_handle *dawn_tchan_wrap_owned(dawn_tchan *tc) {
+  dawn_shared_ensure_hooks();
+  dawn_tchan_handle *h = (dawn_tchan_handle *)dawn_alloc(sizeof(dawn_tchan_handle));
+  dawn_hdr_init_ext(&h->h, DAWN_K_TCHAN);
+  h->ch = tc;
+  return h;
+}
+
+/* ---- Checked overflow-safe arithmetic & compact image builder ---- */
+
+static bool dawn_u64_add_checked(uint64_t a, uint64_t b, uint64_t *out) {
+  if (a > UINT64_MAX - b) return false;
+  *out = a + b;
+  return true;
+}
+
+static size_t dawn_align8(size_t n) {
+  return (n + 7u) & ~(size_t)7u;
+}
+
+typedef struct {
+  uintptr_t key_ptr;
+  int64_t key_a;
+  int64_t key_b;
+  uint32_t key_repr;
+  uint8_t state; /* 1=GRAY, 2=BLACK */
+  uint32_t node_idx;
+  uint64_t logical_bytes;
+  uint64_t logical_nodes;
+  uint64_t logical_edges;
+  uint32_t subtree_height;
+} dawn_visit_entry;
+
+typedef struct {
+  void *obj;
+  const dawn_shape *shape;
+  uint32_t visit_idx;
+  uint32_t depth;
+  uint8_t kind;
+  int32_t parent_slot; /* -1 for root */
+  int32_t total_children;
+  int32_t next_child;
+  dawn_img_slot *slots;
+  uint64_t acc_bytes;
+  uint64_t acc_nodes;
+  uint64_t acc_edges;
+  uint32_t max_child_h;
+} dawn_copy_frame;
+
+typedef struct {
+  dawn_shared_limits lim;
+  uint64_t phys_cap_limit;
+  uint8_t *img;
+  size_t img_len;
+  size_t img_cap;
+  uint32_t *node_offs;
+  uint32_t node_count;
+  uint32_t node_cap;
+
+  /* Open-addressing hash table mapping visit key -> index into `pool` (+1). */
+  uint32_t *ht_buckets;
+  size_t ht_cap;
+  dawn_visit_entry *pool;
+  uint32_t pool_len;
+  uint32_t pool_cap;
+
+  /* Explicit iterative worklist stack. */
+  dawn_copy_frame *stack;
+  size_t stack_len;
+  size_t stack_cap;
+
+  /* Running deterministic logical totals across the whole graph. */
+  uint64_t total_bytes;
+  uint64_t total_nodes;
+  uint64_t total_edges;
+} dawn_freeze_ctx;
+
+static uint64_t dawn_visit_hash(uintptr_t ptr, int64_t a, int64_t b, uint32_t repr) {
+  uint64_t h = (uint64_t)ptr * UINT64_C(0x9e3779b97f4a7c15);
+  h ^= (uint64_t)a * UINT64_C(0xbf58476d1ce4e5b9);
+  h ^= (uint64_t)b * UINT64_C(0x94d049bb133111eb);
+  h ^= (uint64_t)repr * UINT64_C(0x517cc1b727220a95);
+  h ^= h >> 30;
+  h *= UINT64_C(0xbf58476d1ce4e5b9);
+  h ^= h >> 27;
+  return h;
+}
+
+static void dawn_freeze_ctx_destroy(dawn_freeze_ctx *ctx) {
+  if (ctx->stack != NULL) {
+    for (size_t i = 0; i < ctx->stack_len; i++) {
+      dawn_sys_free(ctx->stack[i].slots);
+    }
+    dawn_sys_free(ctx->stack);
+  }
+  dawn_sys_free(ctx->ht_buckets);
+  dawn_sys_free(ctx->pool);
+  dawn_sys_free(ctx->node_offs);
+  dawn_sys_free(ctx->img);
+  memset(ctx, 0, sizeof *ctx);
+}
+
+static dawn_shared_err dawn_freeze_reserve_img(dawn_freeze_ctx *ctx, size_t add_bytes,
+                                               size_t *out_off) {
+  size_t off = dawn_align8(ctx->img_len);
+  if (add_bytes > SIZE_MAX - off) return DAWN_SHARED_ERR_LIMIT_EXCEEDED;
+  size_t need = off + add_bytes;
+  if ((uint64_t)need > ctx->phys_cap_limit) {
+    return DAWN_SHARED_ERR_LIMIT_EXCEEDED;
+  }
+  if (need > ctx->img_cap) {
+    size_t ncap = ctx->img_cap == 0 ? 256u : ctx->img_cap;
+    while (ncap < need) {
+      if (ncap > SIZE_MAX / 2u) {
+        ncap = need;
+        break;
+      }
+      ncap *= 2u;
+    }
+    if ((uint64_t)ncap > ctx->phys_cap_limit) {
+      ncap = (size_t)ctx->phys_cap_limit;
+    }
+    uint8_t *ni = (uint8_t *)dawn_sys_realloc(ctx->img, ncap);
+    if (ni == NULL) return DAWN_SHARED_ERR_OOM;
+    ctx->img = ni;
+    ctx->img_cap = ncap;
+  }
+  if (off > ctx->img_len) {
+    memset(ctx->img + ctx->img_len, 0, off - ctx->img_len);
+  }
+  *out_off = off;
+  ctx->img_len = need;
+  return DAWN_SHARED_OK;
+}
+
+static dawn_shared_err dawn_freeze_record_node_off(dawn_freeze_ctx *ctx, size_t off,
+                                                   uint32_t *out_idx) {
+  if (off > UINT32_MAX) return DAWN_SHARED_ERR_LIMIT_EXCEEDED;
+  if (ctx->node_count == ctx->node_cap) {
+    uint32_t ncap = ctx->node_cap == 0 ? 32u : ctx->node_cap * 2u;
+    uint32_t *no = (uint32_t *)dawn_sys_realloc(ctx->node_offs, (size_t)ncap * sizeof(uint32_t));
+    if (no == NULL) return DAWN_SHARED_ERR_OOM;
+    ctx->node_offs = no;
+    ctx->node_cap = ncap;
+  }
+  uint32_t idx = ctx->node_count++;
+  ctx->node_offs[idx] = (uint32_t)off;
+  *out_idx = idx;
+  return DAWN_SHARED_OK;
+}
+
+static bool dawn_visit_grow_ht(dawn_freeze_ctx *ctx) {
+  size_t ncap = ctx->ht_cap == 0 ? 64u : ctx->ht_cap * 2u;
+  uint32_t *nb = (uint32_t *)dawn_sys_calloc(ncap, sizeof(uint32_t));
+  if (nb == NULL) return false;
+  size_t mask = ncap - 1u;
+  for (uint32_t i = 0; i < ctx->pool_len; i++) {
+    dawn_visit_entry *e = &ctx->pool[i];
+    size_t pos = (size_t)dawn_visit_hash(e->key_ptr, e->key_a, e->key_b, e->key_repr) & mask;
+    while (nb[pos] != 0) pos = (pos + 1u) & mask;
+    nb[pos] = i + 1u;
+  }
+  dawn_sys_free(ctx->ht_buckets);
+  ctx->ht_buckets = nb;
+  ctx->ht_cap = ncap;
+  return true;
+}
+
+static int32_t dawn_visit_find(const dawn_freeze_ctx *ctx, uintptr_t ptr,
+                               int64_t a, int64_t b, uint32_t repr) {
+  if (ctx->ht_cap == 0) return -1;
+  size_t mask = ctx->ht_cap - 1u;
+  size_t pos = (size_t)dawn_visit_hash(ptr, a, b, repr) & mask;
+  while (ctx->ht_buckets[pos] != 0) {
+    uint32_t idx = ctx->ht_buckets[pos] - 1u;
+    const dawn_visit_entry *e = &ctx->pool[idx];
+    if (e->key_ptr == ptr && e->key_a == a && e->key_b == b && e->key_repr == repr) {
+      return (int32_t)idx;
+    }
+    pos = (pos + 1u) & mask;
+  }
+  return -1;
+}
+
+static dawn_shared_err dawn_visit_insert(dawn_freeze_ctx *ctx, uintptr_t ptr,
+                                         int64_t a, int64_t b, uint32_t repr,
+                                         uint8_t state, uint32_t *out_idx) {
+  if (ctx->ht_cap == 0 || (size_t)(ctx->pool_len + 1u) * 10u >= ctx->ht_cap * 7u) {
+    if (!dawn_visit_grow_ht(ctx)) return DAWN_SHARED_ERR_OOM;
+  }
+  if (ctx->pool_len == ctx->pool_cap) {
+    uint32_t ncap = ctx->pool_cap == 0 ? 32u : ctx->pool_cap * 2u;
+    dawn_visit_entry *np = (dawn_visit_entry *)dawn_sys_realloc(
+        ctx->pool, (size_t)ncap * sizeof(dawn_visit_entry));
+    if (np == NULL) return DAWN_SHARED_ERR_OOM;
+    ctx->pool = np;
+    ctx->pool_cap = ncap;
+  }
+  uint32_t idx = ctx->pool_len++;
+  dawn_visit_entry *e = &ctx->pool[idx];
+  memset(e, 0, sizeof *e);
+  e->key_ptr = ptr;
+  e->key_a = a;
+  e->key_b = b;
+  e->key_repr = repr;
+  e->state = state;
+  size_t mask = ctx->ht_cap - 1u;
+  size_t pos = (size_t)dawn_visit_hash(ptr, a, b, repr) & mask;
+  while (ctx->ht_buckets[pos] != 0) pos = (pos + 1u) & mask;
+  ctx->ht_buckets[pos] = idx + 1u;
+  *out_idx = idx;
+  return DAWN_SHARED_OK;
+}
+
+static dawn_shared_err dawn_freeze_charge(dawn_freeze_ctx *ctx,
+                                          uint64_t add_bytes,
+                                          uint64_t add_nodes,
+                                          uint64_t add_edges) {
+  uint64_t nb, nn, ne;
+  if (!dawn_u64_add_checked(ctx->total_bytes, add_bytes, &nb) ||
+      nb > ctx->lim.max_bytes) {
+    return DAWN_SHARED_ERR_LIMIT_EXCEEDED;
+  }
+  if (!dawn_u64_add_checked(ctx->total_nodes, add_nodes, &nn) ||
+      nn > (uint64_t)ctx->lim.max_nodes) {
+    return DAWN_SHARED_ERR_LIMIT_EXCEEDED;
+  }
+  if (!dawn_u64_add_checked(ctx->total_edges, add_edges, &ne) ||
+      ne > (uint64_t)ctx->lim.max_edges) {
+    return DAWN_SHARED_ERR_LIMIT_EXCEEDED;
+  }
+  ctx->total_bytes = nb;
+  ctx->total_nodes = nn;
+  ctx->total_edges = ne;
+  return DAWN_SHARED_OK;
+}
+
+static dawn_shared_err dawn_freeze_push_frame(dawn_freeze_ctx *ctx,
+                                              const dawn_copy_frame *f) {
+  if (ctx->stack_len == ctx->stack_cap) {
+    size_t ncap = ctx->stack_cap == 0 ? 32u : ctx->stack_cap * 2u;
+    dawn_copy_frame *ns = (dawn_copy_frame *)dawn_sys_realloc(
+        ctx->stack, ncap * sizeof(dawn_copy_frame));
+    if (ns == NULL) return DAWN_SHARED_ERR_OOM;
+    ctx->stack = ns;
+    ctx->stack_cap = ncap;
+  }
+  ctx->stack[ctx->stack_len++] = *f;
+  return DAWN_SHARED_OK;
+}
+
+/* Visit one non-NULL, non-immediate heap pointer.
+ * Returns:
+ *   DAWN_SHARED_OK with *out_pushed == true  -> compound frame pushed onto stack
+ *   DAWN_SHARED_OK with *out_pushed == false -> resolved immediately in *out_node_idx
+ *                                               and *out_visit_idx
+ *   error code on cycle / limit / unsendable / invalid view / OOM. */
+static dawn_shared_err dawn_freeze_enter_obj(dawn_freeze_ctx *ctx,
+                                             void *obj,
+                                             const dawn_shape *shape,
+                                             uint32_t depth,
+                                             int32_t parent_slot,
+                                             bool *out_pushed,
+                                             uint32_t *out_node_idx,
+                                             uint32_t *out_visit_idx) {
+  *out_pushed = false;
+  if (depth > ctx->lim.max_depth) {
+    return DAWN_SHARED_ERR_LIMIT_EXCEEDED;
+  }
+  dawn_hdr *h = (dawn_hdr *)obj;
+  if (h->kind == DAWN_K_CLO || h->kind == DAWN_K_I64BUF ||
+      h->kind == DAWN_K_F64BUF || h->kind == DAWN_K_CTL ||
+      h->kind == DAWN_K_ARENA || h->kind == DAWN_K_SHARED ||
+      h->kind == DAWN_K_TCHAN) {
+    return DAWN_SHARED_ERR_UNSENDABLE;
+  }
+
+  /* Specialize BytesView when directed by static type shape. */
+  if (shape != NULL && shape->kind == DAWN_SHAPE_BYTES_VIEW) {
+    if (h->kind != DAWN_K_ADT) return DAWN_SHARED_ERR_INVALID_VIEW;
+    dawn_adt *a = (dawn_adt *)obj;
+    if (a->nfields != 3 || a->ptrmask.narrow != UINT64_C(1)) {
+      return DAWN_SHARED_ERR_INVALID_VIEW;
+    }
+    void *bp = a->fields[0].p;
+    int64_t lo = a->fields[1].i;
+    int64_t hi = a->fields[2].i;
+    if (bp == NULL || dawn_is_imm(bp) || ((dawn_hdr *)bp)->kind != DAWN_K_BYTES) {
+      return DAWN_SHARED_ERR_INVALID_VIEW;
+    }
+    dawn_bytes *bs = (dawn_bytes *)bp;
+    if (lo < 0 || hi < lo || hi > bs->len) {
+      return DAWN_SHARED_ERR_INVALID_VIEW;
+    }
+    int64_t vlen = hi - lo;
+    int32_t found = dawn_visit_find(ctx, (uintptr_t)bs, lo, hi, DAWN_IMG_BYTES_VIEW);
+    if (found >= 0) {
+      dawn_visit_entry *e = &ctx->pool[found];
+      dawn_shared_err ce = dawn_freeze_charge(ctx, e->logical_bytes, e->logical_nodes,
+                                              e->logical_edges);
+      if (ce != DAWN_SHARED_OK) return ce;
+      *out_node_idx = e->node_idx;
+      *out_visit_idx = (uint32_t)found;
+      return DAWN_SHARED_OK;
+    }
+    uint64_t self_bytes = 24u + (uint64_t)vlen + 1u;
+    dawn_shared_err ce = dawn_freeze_charge(ctx, self_bytes, 1u, 0u);
+    if (ce != DAWN_SHARED_OK) return ce;
+    size_t need = sizeof(dawn_img_view_hdr) + (size_t)vlen + 1u;
+    size_t off = 0;
+    ce = dawn_freeze_reserve_img(ctx, need, &off);
+    if (ce != DAWN_SHARED_OK) return ce;
+    dawn_img_view_hdr hdr = {
+      .kind = DAWN_IMG_BYTES_VIEW, ._pad = {0, 0, 0}, .tag = a->tag, .len = vlen
+    };
+    memcpy(ctx->img + off, &hdr, sizeof hdr);
+    if (vlen > 0) {
+      memcpy(ctx->img + off + sizeof hdr, bs->p + lo, (size_t)vlen);
+    }
+    ctx->img[off + sizeof hdr + (size_t)vlen] = 0;
+    uint32_t nidx = 0;
+    ce = dawn_freeze_record_node_off(ctx, off, &nidx);
+    if (ce != DAWN_SHARED_OK) return ce;
+    uint32_t vidx = 0;
+    ce = dawn_visit_insert(ctx, (uintptr_t)bs, lo, hi, DAWN_IMG_BYTES_VIEW, 2u, &vidx);
+    if (ce != DAWN_SHARED_OK) return ce;
+    ctx->pool[vidx].node_idx = nidx;
+    ctx->pool[vidx].logical_bytes = self_bytes;
+    ctx->pool[vidx].logical_nodes = 1u;
+    ctx->pool[vidx].logical_edges = 0u;
+    ctx->pool[vidx].subtree_height = 0u;
+    *out_node_idx = nidx;
+    *out_visit_idx = vidx;
+    return DAWN_SHARED_OK;
+  }
+
+  switch (h->kind) {
+    case DAWN_K_STR: {
+      dawn_str *s = (dawn_str *)obj;
+      if (s->len < 0) return DAWN_SHARED_ERR_LIMIT_EXCEEDED;
+      int32_t found = dawn_visit_find(ctx, (uintptr_t)obj, 0, 0, DAWN_IMG_STR);
+      if (found >= 0) {
+        dawn_visit_entry *e = &ctx->pool[found];
+        dawn_shared_err ce = dawn_freeze_charge(ctx, e->logical_bytes, e->logical_nodes,
+                                                e->logical_edges);
+        if (ce != DAWN_SHARED_OK) return ce;
+        *out_node_idx = e->node_idx;
+        *out_visit_idx = (uint32_t)found;
+        return DAWN_SHARED_OK;
+      }
+      uint64_t self_bytes = 16u + (uint64_t)s->len + 1u;
+      dawn_shared_err ce = dawn_freeze_charge(ctx, self_bytes, 1u, 0u);
+      if (ce != DAWN_SHARED_OK) return ce;
+      size_t need = sizeof(dawn_img_str_hdr) + (size_t)s->len + 1u;
+      size_t off = 0;
+      ce = dawn_freeze_reserve_img(ctx, need, &off);
+      if (ce != DAWN_SHARED_OK) return ce;
+      dawn_img_str_hdr hdr = { .kind = DAWN_IMG_STR, ._pad = {0}, .len = s->len };
+      memcpy(ctx->img + off, &hdr, sizeof hdr);
+      if (s->len > 0) memcpy(ctx->img + off + sizeof hdr, s->p, (size_t)s->len);
+      ctx->img[off + sizeof hdr + (size_t)s->len] = 0;
+      uint32_t nidx = 0;
+      ce = dawn_freeze_record_node_off(ctx, off, &nidx);
+      if (ce != DAWN_SHARED_OK) return ce;
+      uint32_t vidx = 0;
+      ce = dawn_visit_insert(ctx, (uintptr_t)obj, 0, 0, DAWN_IMG_STR, 2u, &vidx);
+      if (ce != DAWN_SHARED_OK) return ce;
+      ctx->pool[vidx].node_idx = nidx;
+      ctx->pool[vidx].logical_bytes = self_bytes;
+      ctx->pool[vidx].logical_nodes = 1u;
+      ctx->pool[vidx].logical_edges = 0u;
+      ctx->pool[vidx].subtree_height = 0u;
+      *out_node_idx = nidx;
+      *out_visit_idx = vidx;
+      return DAWN_SHARED_OK;
+    }
+    case DAWN_K_BYTES: {
+      dawn_bytes *b = (dawn_bytes *)obj;
+      if (b->len < 0) return DAWN_SHARED_ERR_LIMIT_EXCEEDED;
+      int32_t found = dawn_visit_find(ctx, (uintptr_t)obj, 0, 0, DAWN_IMG_BYTES);
+      if (found >= 0) {
+        dawn_visit_entry *e = &ctx->pool[found];
+        dawn_shared_err ce = dawn_freeze_charge(ctx, e->logical_bytes, e->logical_nodes,
+                                                e->logical_edges);
+        if (ce != DAWN_SHARED_OK) return ce;
+        *out_node_idx = e->node_idx;
+        *out_visit_idx = (uint32_t)found;
+        return DAWN_SHARED_OK;
+      }
+      uint64_t self_bytes = 16u + (uint64_t)b->len + 1u;
+      dawn_shared_err ce = dawn_freeze_charge(ctx, self_bytes, 1u, 0u);
+      if (ce != DAWN_SHARED_OK) return ce;
+      size_t need = sizeof(dawn_img_str_hdr) + (size_t)b->len + 1u;
+      size_t off = 0;
+      ce = dawn_freeze_reserve_img(ctx, need, &off);
+      if (ce != DAWN_SHARED_OK) return ce;
+      dawn_img_str_hdr hdr = { .kind = DAWN_IMG_BYTES, ._pad = {0}, .len = b->len };
+      memcpy(ctx->img + off, &hdr, sizeof hdr);
+      if (b->len > 0) memcpy(ctx->img + off + sizeof hdr, b->p, (size_t)b->len);
+      ctx->img[off + sizeof hdr + (size_t)b->len] = 0;
+      uint32_t nidx = 0;
+      ce = dawn_freeze_record_node_off(ctx, off, &nidx);
+      if (ce != DAWN_SHARED_OK) return ce;
+      uint32_t vidx = 0;
+      ce = dawn_visit_insert(ctx, (uintptr_t)obj, 0, 0, DAWN_IMG_BYTES, 2u, &vidx);
+      if (ce != DAWN_SHARED_OK) return ce;
+      ctx->pool[vidx].node_idx = nidx;
+      ctx->pool[vidx].logical_bytes = self_bytes;
+      ctx->pool[vidx].logical_nodes = 1u;
+      ctx->pool[vidx].logical_edges = 0u;
+      ctx->pool[vidx].subtree_height = 0u;
+      *out_node_idx = nidx;
+      *out_visit_idx = vidx;
+      return DAWN_SHARED_OK;
+    }
+    case DAWN_K_BOX: {
+      dawn_box *bx = (dawn_box *)obj;
+      int32_t found = dawn_visit_find(ctx, (uintptr_t)obj, 0, 0, DAWN_IMG_BOX);
+      if (found >= 0) {
+        dawn_visit_entry *e = &ctx->pool[found];
+        dawn_shared_err ce = dawn_freeze_charge(ctx, e->logical_bytes, e->logical_nodes,
+                                                e->logical_edges);
+        if (ce != DAWN_SHARED_OK) return ce;
+        *out_node_idx = e->node_idx;
+        *out_visit_idx = (uint32_t)found;
+        return DAWN_SHARED_OK;
+      }
+      uint64_t self_bytes = 16u;
+      dawn_shared_err ce = dawn_freeze_charge(ctx, self_bytes, 1u, 0u);
+      if (ce != DAWN_SHARED_OK) return ce;
+      size_t off = 0;
+      ce = dawn_freeze_reserve_img(ctx, sizeof(dawn_img_box_hdr), &off);
+      if (ce != DAWN_SHARED_OK) return ce;
+      dawn_img_box_hdr hdr = { .kind = DAWN_IMG_BOX, ._pad = {0}, .raw_i = bx->val.i };
+      memcpy(ctx->img + off, &hdr, sizeof hdr);
+      uint32_t nidx = 0;
+      ce = dawn_freeze_record_node_off(ctx, off, &nidx);
+      if (ce != DAWN_SHARED_OK) return ce;
+      uint32_t vidx = 0;
+      ce = dawn_visit_insert(ctx, (uintptr_t)obj, 0, 0, DAWN_IMG_BOX, 2u, &vidx);
+      if (ce != DAWN_SHARED_OK) return ce;
+      ctx->pool[vidx].node_idx = nidx;
+      ctx->pool[vidx].logical_bytes = self_bytes;
+      ctx->pool[vidx].logical_nodes = 1u;
+      ctx->pool[vidx].logical_edges = 0u;
+      ctx->pool[vidx].subtree_height = 0u;
+      *out_node_idx = nidx;
+      *out_visit_idx = vidx;
+      return DAWN_SHARED_OK;
+    }
+    case DAWN_K_ADT: {
+      dawn_adt *a = (dawn_adt *)obj;
+      if (a->nfields < 0) return DAWN_SHARED_ERR_LIMIT_EXCEEDED;
+      if (a->nfields > 64 && a->ptrmask.wide == NULL) {
+        return DAWN_SHARED_ERR_UNSENDABLE;
+      }
+      int32_t found = dawn_visit_find(ctx, (uintptr_t)obj, 0, 0, DAWN_IMG_ADT);
+      if (found >= 0) {
+        dawn_visit_entry *e = &ctx->pool[found];
+        if (e->state == 1u) return DAWN_SHARED_ERR_CYCLE;
+        if (depth + e->subtree_height > ctx->lim.max_depth) {
+          return DAWN_SHARED_ERR_LIMIT_EXCEEDED;
+        }
+        dawn_shared_err ce = dawn_freeze_charge(ctx, e->logical_bytes, e->logical_nodes,
+                                                e->logical_edges);
+        if (ce != DAWN_SHARED_OK) return ce;
+        *out_node_idx = e->node_idx;
+        *out_visit_idx = (uint32_t)found;
+        return DAWN_SHARED_OK;
+      }
+      uint64_t self_bytes = 16u + (uint64_t)a->nfields * 8u;
+      dawn_shared_err ce = dawn_freeze_charge(ctx, self_bytes, 1u, 0u);
+      if (ce != DAWN_SHARED_OK) return ce;
+      uint32_t vidx = 0;
+      ce = dawn_visit_insert(ctx, (uintptr_t)obj, 0, 0, DAWN_IMG_ADT, 1u, &vidx);
+      if (ce != DAWN_SHARED_OK) return ce;
+      dawn_img_slot *slots = NULL;
+      if (a->nfields > 0) {
+        slots = (dawn_img_slot *)dawn_sys_calloc((size_t)a->nfields, sizeof(dawn_img_slot));
+        if (slots == NULL) return DAWN_SHARED_ERR_OOM;
+      }
+      dawn_copy_frame f = {
+        .obj = obj, .shape = shape, .visit_idx = vidx, .depth = depth,
+        .kind = DAWN_IMG_ADT, .parent_slot = parent_slot,
+        .total_children = a->nfields, .next_child = 0, .slots = slots,
+        .acc_bytes = self_bytes, .acc_nodes = 1u, .acc_edges = 0u, .max_child_h = 0u
+      };
+      ce = dawn_freeze_push_frame(ctx, &f);
+      if (ce != DAWN_SHARED_OK) {
+        dawn_sys_free(slots);
+        return ce;
+      }
+      *out_pushed = true;
+      return DAWN_SHARED_OK;
+    }
+    case DAWN_K_ARRAY: {
+      dawn_array *a = (dawn_array *)obj;
+      if (a->len < 0 || a->len > INT32_MAX) return DAWN_SHARED_ERR_LIMIT_EXCEEDED;
+      if (a->len > 0 && (a->buf == NULL || a->len > a->buf->high)) {
+        return DAWN_SHARED_ERR_UNSENDABLE;
+      }
+      /* Key strictly by (buf_ptr, logical_len) when backed so two versions
+       * sharing a buffer with different logical lengths never collide and
+       * hidden tail slots [len, high) are never visited. */
+      uintptr_t key_ptr = (a->buf != NULL) ? (uintptr_t)a->buf : (uintptr_t)obj;
+      int32_t found = dawn_visit_find(ctx, key_ptr, a->len, 0, DAWN_IMG_ARRAY);
+      if (found >= 0) {
+        dawn_visit_entry *e = &ctx->pool[found];
+        if (e->state == 1u) return DAWN_SHARED_ERR_CYCLE;
+        if (depth + e->subtree_height > ctx->lim.max_depth) {
+          return DAWN_SHARED_ERR_LIMIT_EXCEEDED;
+        }
+        dawn_shared_err ce = dawn_freeze_charge(ctx, e->logical_bytes, e->logical_nodes,
+                                                e->logical_edges);
+        if (ce != DAWN_SHARED_OK) return ce;
+        *out_node_idx = e->node_idx;
+        *out_visit_idx = (uint32_t)found;
+        return DAWN_SHARED_OK;
+      }
+      uint64_t self_bytes = 16u + (uint64_t)a->len * 8u;
+      dawn_shared_err ce = dawn_freeze_charge(ctx, self_bytes, 1u, 0u);
+      if (ce != DAWN_SHARED_OK) return ce;
+      uint32_t vidx = 0;
+      ce = dawn_visit_insert(ctx, key_ptr, a->len, 0, DAWN_IMG_ARRAY, 1u, &vidx);
+      if (ce != DAWN_SHARED_OK) return ce;
+      dawn_img_slot *slots = NULL;
+      if (a->len > 0) {
+        slots = (dawn_img_slot *)dawn_sys_calloc((size_t)a->len, sizeof(dawn_img_slot));
+        if (slots == NULL) return DAWN_SHARED_ERR_OOM;
+      }
+      dawn_copy_frame f = {
+        .obj = obj, .shape = shape, .visit_idx = vidx, .depth = depth,
+        .kind = DAWN_IMG_ARRAY, .parent_slot = parent_slot,
+        .total_children = (int32_t)a->len, .next_child = 0, .slots = slots,
+        .acc_bytes = self_bytes, .acc_nodes = 1u, .acc_edges = 0u, .max_child_h = 0u
+      };
+      ce = dawn_freeze_push_frame(ctx, &f);
+      if (ce != DAWN_SHARED_OK) {
+        dawn_sys_free(slots);
+        return ce;
+      }
+      *out_pushed = true;
+      return DAWN_SHARED_OK;
+    }
+    default:
+      return DAWN_SHARED_ERR_UNSENDABLE;
+  }
+}
+
+static dawn_shared_err dawn_freeze_emit_compound(dawn_freeze_ctx *ctx,
+                                                 const dawn_copy_frame *f,
+                                                 uint32_t *out_nidx) {
+  if (f->kind == DAWN_IMG_ADT) {
+    dawn_adt *a = (dawn_adt *)f->obj;
+    bool wide = (a->nfields > 64);
+    uint32_t mask_words = wide ? (uint32_t)((a->nfields + 63) / 64) : 1u;
+    size_t slots_bytes = (size_t)a->nfields * sizeof(dawn_img_slot);
+    size_t need = sizeof(dawn_img_adt_hdr) + slots_bytes;
+    size_t off = 0;
+    dawn_shared_err ce = dawn_freeze_reserve_img(ctx, need, &off);
+    if (ce != DAWN_SHARED_OK) return ce;
+    dawn_img_adt_hdr hdr = {
+      .kind = DAWN_IMG_ADT,
+      .wide = wide ? 1u : 0u,
+      ._pad = {0, 0},
+      .tag = a->tag,
+      .nfields = a->nfields,
+      .mask_words = mask_words,
+      .narrow_mask = wide ? 0u : a->ptrmask.narrow,
+      .wide_mask_rodata = wide ? a->ptrmask.wide : NULL
+    };
+    memcpy(ctx->img + off, &hdr, sizeof hdr);
+    if (slots_bytes > 0) {
+      memcpy(ctx->img + off + sizeof hdr, f->slots, slots_bytes);
+    }
+    return dawn_freeze_record_node_off(ctx, off, out_nidx);
+  } else {
+    size_t slots_bytes = (size_t)f->total_children * sizeof(dawn_img_slot);
+    size_t need = sizeof(dawn_img_arr_hdr) + slots_bytes;
+    size_t off = 0;
+    dawn_shared_err ce = dawn_freeze_reserve_img(ctx, need, &off);
+    if (ce != DAWN_SHARED_OK) return ce;
+    dawn_img_arr_hdr hdr = {
+      .kind = DAWN_IMG_ARRAY,
+      ._pad = {0, 0, 0},
+      .len = f->total_children
+    };
+    memcpy(ctx->img + off, &hdr, sizeof hdr);
+    if (slots_bytes > 0) {
+      memcpy(ctx->img + off + sizeof hdr, f->slots, slots_bytes);
+    }
+    return dawn_freeze_record_node_off(ctx, off, out_nidx);
+  }
+}
+
+dawn_shared_err dawn_shared_freeze(void *value, const dawn_shape *shape,
+                                   const dawn_type_desc *desc,
+                                   const dawn_shared_limits *limits,
+                                   dawn_shared_handle **out_handle) {
+  if (out_handle == NULL || desc == NULL) return DAWN_SHARED_ERR_TYPE_MISMATCH;
+  *out_handle = NULL;
+  dawn_shared_limits lim = limits != NULL ? *limits : dawn_shared_default_limits();
+  if (lim.max_bytes == 0) lim.max_bytes = DAWN_SHARED_DEFAULT_MAX_BYTES;
+  if (lim.max_depth == 0) lim.max_depth = DAWN_SHARED_DEFAULT_MAX_DEPTH;
+  if (lim.max_nodes == 0) lim.max_nodes = DAWN_SHARED_DEFAULT_MAX_NODES;
+  if (lim.max_edges == 0) lim.max_edges = DAWN_SHARED_DEFAULT_MAX_EDGES;
+
+  dawn_freeze_ctx ctx;
+  memset(&ctx, 0, sizeof ctx);
+  ctx.lim = lim;
+  /* Physical image safety cap allows header/slot metadata overhead while
+   * bounding physical RAM strictly even on adversarial inputs. */
+  if (lim.max_phys_bytes > 0) {
+    ctx.phys_cap_limit = lim.max_phys_bytes;
+  } else {
+    uint64_t mult = lim.max_bytes <= (UINT64_MAX / 4u) ? lim.max_bytes * 4u : UINT64_MAX;
+    uint64_t pad = mult <= (UINT64_MAX - 65536u) ? mult + 65536u : UINT64_MAX;
+    ctx.phys_cap_limit = pad;
+  }
+
+  size_t hdr_off = 0;
+  dawn_shared_err err = dawn_freeze_reserve_img(&ctx, sizeof(dawn_img_hdr), &hdr_off);
+  if (err != DAWN_SHARED_OK) {
+    dawn_freeze_ctx_destroy(&ctx);
+    return err;
+  }
+
+  bool root_is_raw = false;
+  uint64_t root_raw = 0;
+  uint32_t root_ref = UINT32_MAX;
+
+  if (value == NULL || dawn_is_imm(value)) {
+    root_is_raw = true;
+    root_raw = (uint64_t)(uintptr_t)value;
+  } else {
+    bool pushed = false;
+    uint32_t nidx = 0, vidx = 0;
+    err = dawn_freeze_enter_obj(&ctx, value, shape, 0u, -1, &pushed, &nidx, &vidx);
+    if (err != DAWN_SHARED_OK) {
+      dawn_freeze_ctx_destroy(&ctx);
+      return err;
+    }
+    if (!pushed) {
+      root_ref = nidx;
+    } else {
+      while (ctx.stack_len > 0) {
+        dawn_copy_frame *top = &ctx.stack[ctx.stack_len - 1u];
+        if (top->next_child < top->total_children) {
+          int32_t ci = top->next_child++;
+          void *child_ptr = NULL;
+          bool is_ptr = false;
+          const dawn_shape *cshape = NULL;
+          if (top->kind == DAWN_IMG_ADT) {
+            dawn_adt *a = (dawn_adt *)top->obj;
+            if (dawn_mask_bit(&a->ptrmask, a->nfields, ci)) {
+              is_ptr = true;
+              child_ptr = a->fields[ci].p;
+              if (top->shape != NULL && top->shape->kind == DAWN_SHAPE_ADT &&
+                  top->shape->fields != NULL && ci < top->shape->nfields) {
+                cshape = top->shape->fields[ci];
+              }
+            } else {
+              top->slots[ci].is_node = 0;
+              top->slots[ci].raw = (uint64_t)a->fields[ci].i;
+              continue;
+            }
+          } else {
+            dawn_array *a = (dawn_array *)top->obj;
+            is_ptr = true;
+            child_ptr = a->buf->data[ci];
+            if (top->shape != NULL && top->shape->kind == DAWN_SHAPE_ARRAY) {
+              cshape = top->shape->elem;
+            }
+          }
+          if (!is_ptr) continue;
+
+          /* Charge edge count (1 edge per pointer child slot). */
+          err = dawn_freeze_charge(&ctx, 0u, 0u, 1u);
+          if (err != DAWN_SHARED_OK) {
+            dawn_freeze_ctx_destroy(&ctx);
+            return err;
+          }
+          if (!dawn_u64_add_checked(top->acc_edges, 1u, &top->acc_edges)) {
+            dawn_freeze_ctx_destroy(&ctx);
+            return DAWN_SHARED_ERR_LIMIT_EXCEEDED;
+          }
+          if (child_ptr == NULL || dawn_is_imm(child_ptr)) {
+            top->slots[ci].is_node = 0;
+            top->slots[ci].raw = (uint64_t)(uintptr_t)child_ptr;
+            continue;
+          }
+          bool cpushed = false;
+          uint32_t cnidx = 0, cvidx = 0;
+          uint32_t cdepth = top->depth + 1u;
+          err = dawn_freeze_enter_obj(&ctx, child_ptr, cshape, cdepth, ci,
+                                      &cpushed, &cnidx, &cvidx);
+          if (err != DAWN_SHARED_OK) {
+            dawn_freeze_ctx_destroy(&ctx);
+            return err;
+          }
+          if (cpushed) {
+            /* `top` may have been invalidated by stack realloc; resume loop on child. */
+            continue;
+          }
+          /* Leaf or already-BLACK shared node: merge memoized subtree costs. */
+          top = &ctx.stack[ctx.stack_len - 1u];
+          const dawn_visit_entry *ce = &ctx.pool[cvidx];
+          top->slots[ci].is_node = 1;
+          top->slots[ci].node_idx = cnidx;
+          if (!dawn_u64_add_checked(top->acc_bytes, ce->logical_bytes, &top->acc_bytes) ||
+              !dawn_u64_add_checked(top->acc_nodes, ce->logical_nodes, &top->acc_nodes) ||
+              !dawn_u64_add_checked(top->acc_edges, ce->logical_edges, &top->acc_edges)) {
+            dawn_freeze_ctx_destroy(&ctx);
+            return DAWN_SHARED_ERR_LIMIT_EXCEEDED;
+          }
+          uint32_t ch = ce->subtree_height + 1u;
+          if (ch > top->max_child_h) top->max_child_h = ch;
+        } else {
+          /* All children done: finalize node into image and mark BLACK. */
+          uint32_t my_nidx = 0;
+          err = dawn_freeze_emit_compound(&ctx, top, &my_nidx);
+          if (err != DAWN_SHARED_OK) {
+            dawn_freeze_ctx_destroy(&ctx);
+            return err;
+          }
+          dawn_visit_entry *me = &ctx.pool[top->visit_idx];
+          me->state = 2u;
+          me->node_idx = my_nidx;
+          me->logical_bytes = top->acc_bytes;
+          me->logical_nodes = top->acc_nodes;
+          me->logical_edges = top->acc_edges;
+          me->subtree_height = top->max_child_h;
+
+          int32_t pslot = top->parent_slot;
+          uint64_t my_b = top->acc_bytes;
+          uint64_t my_n = top->acc_nodes;
+          uint64_t my_e = top->acc_edges;
+          uint32_t my_h = top->max_child_h;
+
+          dawn_sys_free(top->slots);
+          ctx.stack_len--;
+
+          if (ctx.stack_len == 0) {
+            root_ref = my_nidx;
+          } else {
+            dawn_copy_frame *par = &ctx.stack[ctx.stack_len - 1u];
+            par->slots[pslot].is_node = 1;
+            par->slots[pslot].node_idx = my_nidx;
+            if (!dawn_u64_add_checked(par->acc_bytes, my_b, &par->acc_bytes) ||
+                !dawn_u64_add_checked(par->acc_nodes, my_n, &par->acc_nodes) ||
+                !dawn_u64_add_checked(par->acc_edges, my_e, &par->acc_edges)) {
+              dawn_freeze_ctx_destroy(&ctx);
+              return DAWN_SHARED_ERR_LIMIT_EXCEEDED;
+            }
+            uint32_t ch = my_h + 1u;
+            if (ch > par->max_child_h) par->max_child_h = ch;
+          }
+        }
+      }
+    }
+  }
+
+  /* Append node offset table at end of image and write header. */
+  size_t tbl_off = 0;
+  size_t tbl_bytes = (size_t)ctx.node_count * sizeof(uint32_t);
+  err = dawn_freeze_reserve_img(&ctx, tbl_bytes, &tbl_off);
+  if (err != DAWN_SHARED_OK || tbl_off > UINT32_MAX) {
+    dawn_freeze_ctx_destroy(&ctx);
+    return (err != DAWN_SHARED_OK) ? err : DAWN_SHARED_ERR_LIMIT_EXCEEDED;
+  }
+  if (tbl_bytes > 0) {
+    memcpy(ctx.img + tbl_off, ctx.node_offs, tbl_bytes);
+  }
+  dawn_img_hdr ihdr = {
+    .magic = DAWN_IMG_MAGIC,
+    .version = DAWN_IMG_VERSION,
+    .node_count = ctx.node_count,
+    .root_ref = root_ref,
+    .root_raw = root_raw,
+    .node_table_off = (uint32_t)tbl_off,
+    .root_is_raw = root_is_raw ? 1u : 0u,
+    ._pad = {0, 0, 0}
+  };
+  memcpy(ctx.img, &ihdr, sizeof ihdr);
+
+  /* Shrink image buffer to exact final size for compact off-heap storage. */
+  uint8_t *final_img = (uint8_t *)dawn_sys_malloc(ctx.img_len);
+  if (final_img == NULL) {
+    dawn_freeze_ctx_destroy(&ctx);
+    return DAWN_SHARED_ERR_OOM;
+  }
+  memcpy(final_img, ctx.img, ctx.img_len);
+
+  dawn_shared_box *box = (dawn_shared_box *)dawn_sys_calloc(1u, sizeof(dawn_shared_box));
+  if (box == NULL) {
+    dawn_sys_free(final_img);
+    dawn_freeze_ctx_destroy(&ctx);
+    return DAWN_SHARED_ERR_OOM;
+  }
+  if (!dawn_type_desc_owned_copy(&box->desc, desc)) {
+    dawn_sys_free(box);
+    dawn_sys_free(final_img);
+    dawn_freeze_ctx_destroy(&ctx);
+    return DAWN_SHARED_ERR_OOM;
+  }
+  __atomic_store_n(&box->refc, 1u, __ATOMIC_RELEASE);
+  box->img = final_img;
+  box->img_size = ctx.img_len;
+  box->logical_bytes = ctx.total_bytes;
+  box->logical_nodes = (uint32_t)ctx.total_nodes;
+  box->logical_edges = (uint32_t)ctx.total_edges;
+  box->node_count = ctx.node_count;
+
+  dawn_freeze_ctx_destroy(&ctx);
+  __atomic_add_fetch(&dawn_shared_live_boxes, 1u, __ATOMIC_RELAXED);
+  *out_handle = dawn_shared_wrap_owned_box(box);
+  return DAWN_SHARED_OK;
+}
+
+/* Linear post-order pure-private materialization into caller domain's private
+ * heap. Shares ZERO pointers with `dawn_shared_box`. */
+dawn_shared_err dawn_shared_get(const dawn_shared_handle *handle,
+                                const dawn_type_desc *expect_desc,
+                                void **out_value) {
+  if (out_value == NULL) return DAWN_SHARED_ERR_TYPE_MISMATCH;
+  *out_value = NULL;
+  if (handle == NULL || handle->h.kind != DAWN_K_SHARED || handle->box == NULL) {
+    return DAWN_SHARED_ERR_TYPE_MISMATCH;
+  }
+  dawn_shared_box *box = handle->box;
+  dawn_shared_box_acquire(box);
+
+  if (expect_desc != NULL && !dawn_type_desc_owned_eq(&box->desc, expect_desc)) {
+    dawn_shared_box_release(box);
+    return DAWN_SHARED_ERR_TYPE_MISMATCH;
+  }
+
+  dawn_img_hdr ihdr;
+  memcpy(&ihdr, box->img, sizeof ihdr);
+  if (ihdr.magic != DAWN_IMG_MAGIC || ihdr.version != DAWN_IMG_VERSION) {
+    dawn_shared_box_release(box);
+    return DAWN_SHARED_ERR_TYPE_MISMATCH;
+  }
+  if (ihdr.root_is_raw) {
+    *out_value = (void *)(uintptr_t)ihdr.root_raw;
+    dawn_shared_box_release(box);
+    return DAWN_SHARED_OK;
+  }
+
+  uint32_t n = ihdr.node_count;
+  const uint32_t *offs = (const uint32_t *)(box->img + ihdr.node_table_off);
+  void **mat = (void **)dawn_sys_calloc(n, sizeof(void *));
+  if (mat == NULL) {
+    dawn_shared_box_release(box);
+    return DAWN_SHARED_ERR_OOM;
+  }
+
+  for (uint32_t idx = 0; idx < n; idx++) {
+    const uint8_t *np = box->img + offs[idx];
+    uint8_t kind = np[0];
+    switch (kind) {
+      case DAWN_IMG_STR: {
+        dawn_img_str_hdr sh;
+        memcpy(&sh, np, sizeof sh);
+        /* Always allocate a fresh private string (even for len == 0) so zero
+         * pointers ever refer into the shared box. */
+        dawn_str *s = dawn_str_new(sh.len);
+        if (sh.len > 0) memcpy(dawn_str_data(s), np + sizeof sh, (size_t)sh.len);
+        dawn_str_data(s)[sh.len] = '\0';
+        mat[idx] = s;
+        break;
+      }
+      case DAWN_IMG_BYTES: {
+        dawn_img_str_hdr bh;
+        memcpy(&bh, np, sizeof bh);
+        unsigned char *buf = (unsigned char *)dawn_alloc((size_t)bh.len + 1u);
+        if (bh.len > 0) memcpy(buf, np + sizeof bh, (size_t)bh.len);
+        buf[bh.len] = 0;
+        mat[idx] = dawn_bytes_of(buf, bh.len);
+        break;
+      }
+      case DAWN_IMG_BYTES_VIEW: {
+        dawn_img_view_hdr vh;
+        memcpy(&vh, np, sizeof vh);
+        unsigned char *buf = (unsigned char *)dawn_alloc((size_t)vh.len + 1u);
+        if (vh.len > 0) memcpy(buf, np + sizeof vh, (size_t)vh.len);
+        buf[vh.len] = 0;
+        dawn_bytes *bs = dawn_bytes_of(buf, vh.len);
+        dawn_adt *v = dawn_adt_new(vh.tag, 3, UINT64_C(1));
+        v->fields[0].p = bs;
+        v->fields[1].i = 0;      /* lo reset to 0 */
+        v->fields[2].i = vh.len; /* hi = visible slice length */
+        mat[idx] = v;
+        break;
+      }
+      case DAWN_IMG_BOX: {
+        dawn_img_box_hdr bxh;
+        memcpy(&bxh, np, sizeof bxh);
+        mat[idx] = dawn_box_int_heap(bxh.raw_i);
+        break;
+      }
+      case DAWN_IMG_ADT: {
+        dawn_img_adt_hdr ah;
+        memcpy(&ah, np, sizeof ah);
+        const dawn_img_slot *slots = (const dawn_img_slot *)(np + sizeof ah);
+        dawn_adt *a = ah.wide
+            ? dawn_adt_new_wide(ah.tag, ah.nfields, ah.wide_mask_rodata)
+            : dawn_adt_new(ah.tag, ah.nfields, ah.narrow_mask);
+        for (int32_t i = 0; i < ah.nfields; i++) {
+          if (slots[i].is_node) {
+            a->fields[i].p = dawn_dup(mat[slots[i].node_idx]);
+          } else {
+            a->fields[i].i = (int64_t)slots[i].raw;
+          }
+        }
+        mat[idx] = a;
+        break;
+      }
+      case DAWN_IMG_ARRAY: {
+        dawn_img_arr_hdr arh;
+        memcpy(&arh, np, sizeof arh);
+        const dawn_img_slot *slots = (const dawn_img_slot *)(np + sizeof arh);
+        dawn_array *a = dawn_array_new();
+        for (int32_t i = 0; i < arh.len; i++) {
+          void *el = slots[i].is_node ? dawn_dup(mat[slots[i].node_idx])
+                                      : (void *)(uintptr_t)slots[i].raw;
+          a = dawn_array_push_own(a, el);
+        }
+        mat[idx] = a;
+        break;
+      }
+      default:
+        for (uint32_t j = 0; j < idx; j++) dawn_drop(mat[j]);
+        dawn_sys_free(mat);
+        dawn_shared_box_release(box);
+        return DAWN_SHARED_ERR_TYPE_MISMATCH;
+    }
+  }
+
+  void *root = dawn_dup(mat[ihdr.root_ref]);
+  for (uint32_t i = 0; i < n; i++) {
+    dawn_drop(mat[i]);
+  }
+  dawn_sys_free(mat);
+  dawn_shared_box_release(box);
+  *out_value = root;
+  return DAWN_SHARED_OK;
+}
+
+uint64_t dawn_shared_logical_bytes(const dawn_shared_handle *handle) {
+  if (handle == NULL || handle->h.kind != DAWN_K_SHARED || handle->box == NULL) {
+    return 0;
+  }
+  return handle->box->logical_bytes;
+}
+
+size_t dawn_shared_image_bytes(const dawn_shared_handle *handle) {
+  if (handle == NULL || handle->h.kind != DAWN_K_SHARED || handle->box == NULL) {
+    return 0;
+  }
+  return handle->box->img_size;
+}
+
+uint64_t dawn_shared_box_refc(const dawn_shared_handle *handle) {
+  if (handle == NULL || handle->h.kind != DAWN_K_SHARED || handle->box == NULL) {
+    return 0;
+  }
+  return __atomic_load_n(&handle->box->refc, __ATOMIC_ACQUIRE);
+}
+
+/* ---- Checked Slot Registry with Permanent Generation-Exhaustion Retirement ---- */
+
+typedef struct {
+  dawn_shared_box *box;
+  uint32_t gen;
+  bool active;
+  bool retired;
+} dawn_shared_slot;
+
+static pthread_mutex_t dawn_shared_slot_mu = PTHREAD_MUTEX_INITIALIZER;
+static dawn_shared_slot *dawn_shared_slot_table = NULL;
+static uint32_t *dawn_shared_slot_free_stack = NULL;
+static uint32_t dawn_shared_slot_cap = 0;
+static uint32_t dawn_shared_slot_high = 0;
+static uint32_t dawn_shared_slot_free_top = 0;
+static uint32_t dawn_shared_slot_max = DAWN_DOM_TBL_MAX;
+
+static void dawn_shared_tables_cleanup(void) {
+  pthread_mutex_lock(&dawn_shared_slot_mu);
+  if (dawn_shared_slot_table != NULL) {
+    for (uint32_t i = 0; i < dawn_shared_slot_high; i++) {
+      if (dawn_shared_slot_table[i].active && dawn_shared_slot_table[i].box != NULL) {
+        dawn_shared_box_release(dawn_shared_slot_table[i].box);
+        dawn_shared_slot_table[i].box = NULL;
+        dawn_shared_slot_table[i].active = false;
+        __atomic_sub_fetch(&dawn_shared_live_slots, 1u, __ATOMIC_RELAXED);
+      }
+    }
+    dawn_sys_free(dawn_shared_slot_table);
+    dawn_sys_free(dawn_shared_slot_free_stack);
+    dawn_shared_slot_table = NULL;
+    dawn_shared_slot_free_stack = NULL;
+    dawn_shared_slot_cap = 0;
+    dawn_shared_slot_high = 0;
+    dawn_shared_slot_free_top = 0;
+  }
+  pthread_mutex_unlock(&dawn_shared_slot_mu);
+}
+
+#ifdef DAWN_DOMAIN_TEST_HOOKS
+void dawn_shared_test_set_slot_gen(uint32_t idx, uint32_t gen) {
+  pthread_mutex_lock(&dawn_shared_slot_mu);
+  if (dawn_shared_slot_table != NULL && idx < dawn_shared_slot_high) {
+    dawn_shared_slot_table[idx].gen = gen;
+  }
+  pthread_mutex_unlock(&dawn_shared_slot_mu);
+}
+
+void dawn_shared_test_set_max_slots(uint32_t max_slots) {
+  pthread_mutex_lock(&dawn_shared_slot_mu);
+  dawn_shared_slot_max = (max_slots == 0) ? DAWN_DOM_TBL_MAX : max_slots;
+  pthread_mutex_unlock(&dawn_shared_slot_mu);
+}
+
+void dawn_shared_test_reset_slots(void) {
+  dawn_shared_tables_cleanup();
+  pthread_mutex_lock(&dawn_shared_slot_mu);
+  dawn_shared_slot_max = DAWN_DOM_TBL_MAX;
+  __atomic_store_n(&dawn_shared_retired_slots, 0u, __ATOMIC_RELAXED);
+  pthread_mutex_unlock(&dawn_shared_slot_mu);
+}
+#endif
+
+static bool dawn_shared_slot_grow_locked(void) {
+  if (dawn_shared_slot_cap >= dawn_shared_slot_max) return false;
+  uint32_t next_cap = (dawn_shared_slot_cap == 0) ? 16u : dawn_shared_slot_cap * 2u;
+  if (next_cap > dawn_shared_slot_max) next_cap = dawn_shared_slot_max;
+  dawn_shared_slot *nt = (dawn_shared_slot *)dawn_sys_realloc(
+      dawn_shared_slot_table, (size_t)next_cap * sizeof(dawn_shared_slot));
+  if (nt == NULL) return false;
+  dawn_shared_slot_table = nt;
+  uint32_t *nf = (uint32_t *)dawn_sys_realloc(
+      dawn_shared_slot_free_stack, (size_t)next_cap * sizeof(uint32_t));
+  if (nf == NULL) return false;
+  dawn_shared_slot_free_stack = nf;
+  for (uint32_t i = dawn_shared_slot_cap; i < next_cap; i++) {
+    dawn_shared_slot_table[i].box = NULL;
+    dawn_shared_slot_table[i].gen = 0;
+    dawn_shared_slot_table[i].active = false;
+    dawn_shared_slot_table[i].retired = false;
+  }
+  dawn_shared_slot_cap = next_cap;
+  pthread_once(&dawn_dom_atexit_once, dawn_dom_register_atexit);
+  return true;
+}
+
+dawn_shared_err dawn_shared_slot_register(const dawn_shared_handle *handle,
+                                          int64_t *out_slot_handle) {
+  if (out_slot_handle == NULL || handle == NULL ||
+      handle->h.kind != DAWN_K_SHARED || handle->box == NULL) {
+    return DAWN_SHARED_ERR_TYPE_MISMATCH;
+  }
+  *out_slot_handle = 0;
+  pthread_mutex_lock(&dawn_shared_slot_mu);
+  uint32_t idx = UINT32_MAX;
+  while (dawn_shared_slot_free_top > 0) {
+    uint32_t cand = dawn_shared_slot_free_stack[--dawn_shared_slot_free_top];
+    if (!dawn_shared_slot_table[cand].retired &&
+        dawn_shared_slot_table[cand].gen < UINT32_MAX) {
+      idx = cand;
+      break;
+    }
+  }
+  if (idx == UINT32_MAX) {
+    if (dawn_shared_slot_high >= dawn_shared_slot_cap && !dawn_shared_slot_grow_locked()) {
+      pthread_mutex_unlock(&dawn_shared_slot_mu);
+      return DAWN_SHARED_ERR_SLOT_EXHAUSTED;
+    }
+    if (dawn_shared_slot_high >= dawn_shared_slot_max) {
+      pthread_mutex_unlock(&dawn_shared_slot_mu);
+      return DAWN_SHARED_ERR_SLOT_EXHAUSTED;
+    }
+    idx = dawn_shared_slot_high++;
+  }
+  dawn_shared_slot *s = &dawn_shared_slot_table[idx];
+  /* Checked per-slot generation increment: never wraps past UINT32_MAX. */
+  if (s->retired || s->gen == UINT32_MAX) {
+    s->retired = true;
+    pthread_mutex_unlock(&dawn_shared_slot_mu);
+    return DAWN_SHARED_ERR_SLOT_EXHAUSTED;
+  }
+  s->gen++;
+  dawn_shared_box_acquire(handle->box);
+  s->box = handle->box;
+  s->active = true;
+  uint32_t gen = s->gen;
+  __atomic_add_fetch(&dawn_shared_live_slots, 1u, __ATOMIC_RELAXED);
+  pthread_mutex_unlock(&dawn_shared_slot_mu);
+  *out_slot_handle = (int64_t)(((uint64_t)idx << 32) | (uint64_t)gen);
+  return DAWN_SHARED_OK;
+}
+
+dawn_shared_err dawn_shared_slot_acquire(int64_t slot_handle,
+                                         const dawn_type_desc *expect_desc,
+                                         dawn_shared_handle **out_handle) {
+  if (out_handle == NULL || slot_handle <= 0) return DAWN_SHARED_ERR_TYPE_MISMATCH;
+  *out_handle = NULL;
+  uint64_t u = (uint64_t)slot_handle;
+  uint32_t idx = (uint32_t)(u >> 32);
+  uint32_t gen = (uint32_t)(u & 0xFFFFFFFFu);
+  if (gen == 0) return DAWN_SHARED_ERR_CLOSED;
+
+  /* Verify generation & type AND acquire stable box pointer strictly inside
+   * the table lock; never retain a slot address across unlock. */
+  pthread_mutex_lock(&dawn_shared_slot_mu);
+  if (dawn_shared_slot_table == NULL || idx >= dawn_shared_slot_high) {
+    pthread_mutex_unlock(&dawn_shared_slot_mu);
+    return DAWN_SHARED_ERR_CLOSED;
+  }
+  dawn_shared_slot *s = &dawn_shared_slot_table[idx];
+  if (!s->active || s->gen != gen || s->box == NULL) {
+    pthread_mutex_unlock(&dawn_shared_slot_mu);
+    return DAWN_SHARED_ERR_CLOSED;
+  }
+  if (expect_desc != NULL && !dawn_type_desc_owned_eq(&s->box->desc, expect_desc)) {
+    pthread_mutex_unlock(&dawn_shared_slot_mu);
+    return DAWN_SHARED_ERR_TYPE_MISMATCH;
+  }
+  dawn_shared_box *box = s->box;
+  dawn_shared_box_acquire(box);
+  pthread_mutex_unlock(&dawn_shared_slot_mu);
+
+  *out_handle = dawn_shared_wrap_owned_box(box);
+  return DAWN_SHARED_OK;
+}
+
+dawn_shared_err dawn_shared_slot_release(int64_t slot_handle) {
+  if (slot_handle <= 0) return DAWN_SHARED_ERR_CLOSED;
+  uint64_t u = (uint64_t)slot_handle;
+  uint32_t idx = (uint32_t)(u >> 32);
+  uint32_t gen = (uint32_t)(u & 0xFFFFFFFFu);
+  if (gen == 0) return DAWN_SHARED_ERR_CLOSED;
+
+  dawn_shared_box *box = NULL;
+  pthread_mutex_lock(&dawn_shared_slot_mu);
+  if (dawn_shared_slot_table == NULL || idx >= dawn_shared_slot_high) {
+    pthread_mutex_unlock(&dawn_shared_slot_mu);
+    return DAWN_SHARED_ERR_CLOSED;
+  }
+  dawn_shared_slot *s = &dawn_shared_slot_table[idx];
+  if (!s->active || s->gen != gen || s->box == NULL) {
+    pthread_mutex_unlock(&dawn_shared_slot_mu);
+    return DAWN_SHARED_ERR_CLOSED;
+  }
+  box = s->box;
+  s->box = NULL;
+  s->active = false;
+  __atomic_sub_fetch(&dawn_shared_live_slots, 1u, __ATOMIC_RELAXED);
+  if (s->gen == UINT32_MAX) {
+    /* Permanently retire slot on generation exhaustion; never reuse or wrap. */
+    s->retired = true;
+    __atomic_add_fetch(&dawn_shared_retired_slots, 1u, __ATOMIC_RELAXED);
+  } else {
+    dawn_shared_slot_free_stack[dawn_shared_slot_free_top++] = idx;
+  }
+  pthread_mutex_unlock(&dawn_shared_slot_mu);
+
+  dawn_shared_box_release(box);
+  return DAWN_SHARED_OK;
+}
+
+/* ---- Typed MPMC Channel (`dawn_tchan`) ---- */
+
+dawn_shared_err dawn_tchan_new(const dawn_type_desc *elem_desc, int64_t cap,
+                               dawn_tchan_handle **out_chan) {
+  if (out_chan == NULL || elem_desc == NULL || cap < 0) {
+    return DAWN_SHARED_ERR_TYPE_MISMATCH;
+  }
+  *out_chan = NULL;
+  dawn_tchan *tc = (dawn_tchan *)dawn_sys_calloc(1u, sizeof(dawn_tchan));
+  if (tc == NULL) return DAWN_SHARED_ERR_OOM;
+  if (!dawn_type_desc_owned_copy(&tc->elem_desc, elem_desc)) {
+    dawn_sys_free(tc);
+    return DAWN_SHARED_ERR_OOM;
+  }
+  int64_t init_cap = (cap > 0) ? cap : 16;
+  tc->ring = (dawn_tchan_item *)dawn_sys_calloc((size_t)init_cap, sizeof(dawn_tchan_item));
+  if (tc->ring == NULL) {
+    dawn_type_desc_owned_destroy(&tc->elem_desc);
+    dawn_sys_free(tc);
+    return DAWN_SHARED_ERR_OOM;
+  }
+  __atomic_store_n(&tc->refc, 1u, __ATOMIC_RELEASE);
+  pthread_mutex_init(&tc->mu, NULL);
+  pthread_cond_init(&tc->not_empty, NULL);
+  pthread_cond_init(&tc->not_full, NULL);
+  tc->cap = cap;
+  tc->buf_cap = init_cap;
+  tc->head = 0;
+  tc->count = 0;
+  tc->closed = false;
+  __atomic_add_fetch(&dawn_shared_live_chans, 1u, __ATOMIC_RELAXED);
+  *out_chan = dawn_tchan_wrap_owned(tc);
+  return DAWN_SHARED_OK;
+}
+
+dawn_tchan_handle *dawn_tchan_clone(const dawn_tchan_handle *ch) {
+  if (ch == NULL || ch->h.kind != DAWN_K_TCHAN || ch->ch == NULL) return NULL;
+  dawn_tchan_acquire(ch->ch);
+  return dawn_tchan_wrap_owned(ch->ch);
+}
+
+dawn_shared_err dawn_tchan_close(const dawn_tchan_handle *ch) {
+  if (ch == NULL || ch->h.kind != DAWN_K_TCHAN || ch->ch == NULL) {
+    return DAWN_SHARED_ERR_CLOSED;
+  }
+  dawn_tchan *tc = ch->ch;
+  dawn_tchan_acquire(tc);
+  pthread_mutex_lock(&tc->mu);
+  tc->closed = true;
+  pthread_cond_broadcast(&tc->not_empty);
+  pthread_cond_broadcast(&tc->not_full);
+  pthread_mutex_unlock(&tc->mu);
+  dawn_tchan_release(tc);
+  return DAWN_SHARED_OK;
+}
+
+static bool dawn_tchan_grow_ring_locked(dawn_tchan *tc) {
+  int64_t ncap = tc->buf_cap * 2;
+  dawn_tchan_item *nr =
+      (dawn_tchan_item *)dawn_sys_calloc((size_t)ncap, sizeof(dawn_tchan_item));
+  if (nr == NULL) return false;
+  for (int64_t i = 0; i < tc->count; i++) {
+    nr[i] = tc->ring[(tc->head + i) % tc->buf_cap];
+  }
+  dawn_sys_free(tc->ring);
+  tc->ring = nr;
+  tc->buf_cap = ncap;
+  tc->head = 0;
+  return true;
+}
+
+dawn_shared_err dawn_tchan_send_shared(const dawn_tchan_handle *ch,
+                                       const dawn_shared_handle *val,
+                                       bool block) {
+  if (ch == NULL || ch->h.kind != DAWN_K_TCHAN || ch->ch == NULL ||
+      val == NULL || val->h.kind != DAWN_K_SHARED || val->box == NULL) {
+    return DAWN_SHARED_ERR_TYPE_MISMATCH;
+  }
+  dawn_tchan *tc = ch->ch;
+  dawn_shared_box *box = val->box;
+  dawn_tchan_acquire(tc);
+  dawn_shared_box_acquire(box);
+
+  if (!dawn_type_desc_owned_eq_owned(&tc->elem_desc, &box->desc)) {
+    dawn_shared_box_release(box);
+    dawn_tchan_release(tc);
+    return DAWN_SHARED_ERR_TYPE_MISMATCH;
+  }
+
+  dawn_type_desc_owned slot_desc;
+  if (!dawn_type_desc_owned_clone(&slot_desc, &box->desc)) {
+    dawn_shared_box_release(box);
+    dawn_tchan_release(tc);
+    return DAWN_SHARED_ERR_OOM;
+  }
+
+  pthread_mutex_lock(&tc->mu);
+  while (!tc->closed && tc->cap > 0 && tc->count >= tc->cap) {
+    if (!block) {
+      pthread_mutex_unlock(&tc->mu);
+      dawn_type_desc_owned_destroy(&slot_desc);
+      dawn_shared_box_release(box);
+      dawn_tchan_release(tc);
+      return DAWN_SHARED_ERR_FULL;
+    }
+    dawn_slab_before_block();
+    pthread_cond_wait(&tc->not_full, &tc->mu);
+  }
+  if (tc->closed) {
+    pthread_mutex_unlock(&tc->mu);
+    dawn_type_desc_owned_destroy(&slot_desc);
+    dawn_shared_box_release(box);
+    dawn_tchan_release(tc);
+    return DAWN_SHARED_ERR_CLOSED;
+  }
+  if (tc->count == tc->buf_cap && !dawn_tchan_grow_ring_locked(tc)) {
+    pthread_mutex_unlock(&tc->mu);
+    dawn_type_desc_owned_destroy(&slot_desc);
+    dawn_shared_box_release(box);
+    dawn_tchan_release(tc);
+    return DAWN_SHARED_ERR_OOM;
+  }
+  /* Transfer our acquired `box` ref directly into the queue slot so the
+   * queued message keeps `box` alive even if the producer exits first. */
+  int64_t tail = (tc->head + tc->count) % tc->buf_cap;
+  tc->ring[tail].payload_kind = DAWN_TCHAN_PAYLOAD_BOX;
+  tc->ring[tail].desc = slot_desc;
+  tc->ring[tail].box = box;
+  tc->ring[tail].sub_chan = NULL;
+  tc->count++;
+  pthread_cond_signal(&tc->not_empty);
+  pthread_mutex_unlock(&tc->mu);
+
+  dawn_tchan_release(tc);
+  return DAWN_SHARED_OK;
+}
+
+dawn_shared_err dawn_tchan_recv_shared(const dawn_tchan_handle *ch,
+                                       const dawn_type_desc *expect_desc,
+                                       bool block,
+                                       dawn_shared_handle **out_handle) {
+  if (out_handle == NULL || expect_desc == NULL ||
+      ch == NULL || ch->h.kind != DAWN_K_TCHAN || ch->ch == NULL) {
+    return DAWN_SHARED_ERR_TYPE_MISMATCH;
+  }
+  *out_handle = NULL;
+  dawn_tchan *tc = ch->ch;
+  dawn_tchan_acquire(tc);
+
+  pthread_mutex_lock(&tc->mu);
+  while (tc->count == 0 && !tc->closed) {
+    if (!block) {
+      pthread_mutex_unlock(&tc->mu);
+      dawn_tchan_release(tc);
+      return DAWN_SHARED_ERR_EMPTY;
+    }
+    dawn_slab_before_block();
+    pthread_cond_wait(&tc->not_empty, &tc->mu);
+  }
+  if (tc->count == 0) {
+    pthread_mutex_unlock(&tc->mu);
+    dawn_tchan_release(tc);
+    return DAWN_SHARED_ERR_CLOSED;
+  }
+
+  /* Peek queue head and verify full structural type fingerprint BEFORE
+   * popping: on TypeMismatch, preserve queue head intact and steal 0 refs. */
+  dawn_tchan_item *head_item = &tc->ring[tc->head];
+  if (head_item->payload_kind != DAWN_TCHAN_PAYLOAD_BOX ||
+      !dawn_type_desc_owned_eq(&head_item->desc, expect_desc)) {
+    pthread_mutex_unlock(&tc->mu);
+    dawn_tchan_release(tc);
+    return DAWN_SHARED_ERR_TYPE_MISMATCH;
+  }
+
+  dawn_shared_box *box = head_item->box;
+  dawn_type_desc_owned_destroy(&head_item->desc);
+  head_item->box = NULL;
+  head_item->payload_kind = 0;
+  tc->head = (tc->head + 1) % tc->buf_cap;
+  tc->count--;
+  pthread_cond_signal(&tc->not_full);
+  pthread_mutex_unlock(&tc->mu);
+
+  dawn_tchan_release(tc);
+  /* Transfer queue slot's owned box ref directly into caller's RC wrapper. */
+  *out_handle = dawn_shared_wrap_owned_box(box);
+  return DAWN_SHARED_OK;
+}
+
+dawn_shared_err dawn_tchan_send_chan(const dawn_tchan_handle *ch,
+                                     const dawn_tchan_handle *val,
+                                     bool block) {
+  if (ch == NULL || ch->h.kind != DAWN_K_TCHAN || ch->ch == NULL ||
+      val == NULL || val->h.kind != DAWN_K_TCHAN || val->ch == NULL) {
+    return DAWN_SHARED_ERR_TYPE_MISMATCH;
+  }
+  dawn_tchan *tc = ch->ch;
+  dawn_tchan *sub = val->ch;
+  dawn_tchan_acquire(tc);
+  dawn_tchan_acquire(sub);
+
+  if (!dawn_type_desc_owned_eq_owned(&tc->elem_desc, &sub->elem_desc)) {
+    dawn_tchan_release(sub);
+    dawn_tchan_release(tc);
+    return DAWN_SHARED_ERR_TYPE_MISMATCH;
+  }
+  dawn_type_desc_owned slot_desc;
+  if (!dawn_type_desc_owned_clone(&slot_desc, &sub->elem_desc)) {
+    dawn_tchan_release(sub);
+    dawn_tchan_release(tc);
+    return DAWN_SHARED_ERR_OOM;
+  }
+
+  pthread_mutex_lock(&tc->mu);
+  while (!tc->closed && tc->cap > 0 && tc->count >= tc->cap) {
+    if (!block) {
+      pthread_mutex_unlock(&tc->mu);
+      dawn_type_desc_owned_destroy(&slot_desc);
+      dawn_tchan_release(sub);
+      dawn_tchan_release(tc);
+      return DAWN_SHARED_ERR_FULL;
+    }
+    dawn_slab_before_block();
+    pthread_cond_wait(&tc->not_full, &tc->mu);
+  }
+  if (tc->closed) {
+    pthread_mutex_unlock(&tc->mu);
+    dawn_type_desc_owned_destroy(&slot_desc);
+    dawn_tchan_release(sub);
+    dawn_tchan_release(tc);
+    return DAWN_SHARED_ERR_CLOSED;
+  }
+  if (tc->count == tc->buf_cap && !dawn_tchan_grow_ring_locked(tc)) {
+    pthread_mutex_unlock(&tc->mu);
+    dawn_type_desc_owned_destroy(&slot_desc);
+    dawn_tchan_release(sub);
+    dawn_tchan_release(tc);
+    return DAWN_SHARED_ERR_OOM;
+  }
+  int64_t tail = (tc->head + tc->count) % tc->buf_cap;
+  tc->ring[tail].payload_kind = DAWN_TCHAN_PAYLOAD_TCHAN;
+  tc->ring[tail].desc = slot_desc;
+  tc->ring[tail].box = NULL;
+  tc->ring[tail].sub_chan = sub;
+  tc->count++;
+  pthread_cond_signal(&tc->not_empty);
+  pthread_mutex_unlock(&tc->mu);
+
+  dawn_tchan_release(tc);
+  return DAWN_SHARED_OK;
+}
+
+dawn_shared_err dawn_tchan_recv_chan(const dawn_tchan_handle *ch,
+                                     const dawn_type_desc *expect_desc,
+                                     bool block,
+                                     dawn_tchan_handle **out_chan) {
+  if (out_chan == NULL || expect_desc == NULL ||
+      ch == NULL || ch->h.kind != DAWN_K_TCHAN || ch->ch == NULL) {
+    return DAWN_SHARED_ERR_TYPE_MISMATCH;
+  }
+  *out_chan = NULL;
+  dawn_tchan *tc = ch->ch;
+  dawn_tchan_acquire(tc);
+
+  pthread_mutex_lock(&tc->mu);
+  while (tc->count == 0 && !tc->closed) {
+    if (!block) {
+      pthread_mutex_unlock(&tc->mu);
+      dawn_tchan_release(tc);
+      return DAWN_SHARED_ERR_EMPTY;
+    }
+    dawn_slab_before_block();
+    pthread_cond_wait(&tc->not_empty, &tc->mu);
+  }
+  if (tc->count == 0) {
+    pthread_mutex_unlock(&tc->mu);
+    dawn_tchan_release(tc);
+    return DAWN_SHARED_ERR_CLOSED;
+  }
+  dawn_tchan_item *head_item = &tc->ring[tc->head];
+  if (head_item->payload_kind != DAWN_TCHAN_PAYLOAD_TCHAN ||
+      !dawn_type_desc_owned_eq(&head_item->desc, expect_desc)) {
+    pthread_mutex_unlock(&tc->mu);
+    dawn_tchan_release(tc);
+    return DAWN_SHARED_ERR_TYPE_MISMATCH;
+  }
+  dawn_tchan *sub = head_item->sub_chan;
+  dawn_type_desc_owned_destroy(&head_item->desc);
+  head_item->sub_chan = NULL;
+  head_item->payload_kind = 0;
+  tc->head = (tc->head + 1) % tc->buf_cap;
+  tc->count--;
+  pthread_cond_signal(&tc->not_full);
+  pthread_mutex_unlock(&tc->mu);
+
+  dawn_tchan_release(tc);
+  *out_chan = dawn_tchan_wrap_owned(sub);
+  return DAWN_SHARED_OK;
+}
+
+void dawn_shared_stats(uint64_t *live_boxes, uint64_t *freed_boxes,
+                       uint64_t *live_chans, uint64_t *freed_chans,
+                       uint64_t *live_slots, uint64_t *retired_slots) {
+  if (live_boxes != NULL) {
+    *live_boxes = __atomic_load_n(&dawn_shared_live_boxes, __ATOMIC_ACQUIRE);
+  }
+  if (freed_boxes != NULL) {
+    *freed_boxes = __atomic_load_n(&dawn_shared_freed_boxes, __ATOMIC_ACQUIRE);
+  }
+  if (live_chans != NULL) {
+    *live_chans = __atomic_load_n(&dawn_shared_live_chans, __ATOMIC_ACQUIRE);
+  }
+  if (freed_chans != NULL) {
+    *freed_chans = __atomic_load_n(&dawn_shared_freed_chans, __ATOMIC_ACQUIRE);
+  }
+  if (live_slots != NULL) {
+    *live_slots = __atomic_load_n(&dawn_shared_live_slots, __ATOMIC_ACQUIRE);
+  }
+  if (retired_slots != NULL) {
+    *retired_slots = __atomic_load_n(&dawn_shared_retired_slots, __ATOMIC_ACQUIRE);
+  }
+}
+
 #else /* __wasi__ */
 
 static dawn_adt *dawn_domain_unsupported(const char *call) {
@@ -1601,6 +3456,144 @@ dawn_adt *dawn_io_domain_chan_recv_shared(int64_t handle, bool block) {
 dawn_adt *dawn_io_domain_chan_watch(int64_t handle, bool for_write) {
   (void)handle; (void)for_write;
   return dawn_domain_unsupported("domain.chan_watch");
+}
+
+bool dawn_type_desc_eq(const dawn_type_desc *a, const dawn_type_desc *b) {
+  if (a == NULL || b == NULL) return false;
+  if (a->version != b->version || a->is_opaque != b->is_opaque) return false;
+  const char *am = a->module_id ? a->module_id : "";
+  const char *bm = b->module_id ? b->module_id : "";
+  const char *an = a->type_name ? a->type_name : "";
+  const char *bn = b->type_name ? b->type_name : "";
+  const char *aa = a->type_args_sig ? a->type_args_sig : "";
+  const char *ba = b->type_args_sig ? b->type_args_sig : "";
+  const char *al = a->layout_sig ? a->layout_sig : "";
+  const char *bl = b->layout_sig ? b->layout_sig : "";
+  return strcmp(am, bm) == 0 && strcmp(an, bn) == 0 &&
+         strcmp(aa, ba) == 0 && strcmp(al, bl) == 0;
+}
+
+dawn_shared_limits dawn_shared_default_limits(void) {
+  dawn_shared_limits lim = {
+    .max_bytes = DAWN_SHARED_DEFAULT_MAX_BYTES,
+    .max_depth = DAWN_SHARED_DEFAULT_MAX_DEPTH,
+    .max_nodes = DAWN_SHARED_DEFAULT_MAX_NODES,
+    .max_edges = DAWN_SHARED_DEFAULT_MAX_EDGES,
+    .max_phys_bytes = 0
+  };
+  return lim;
+}
+
+dawn_shared_err dawn_shared_freeze(void *value, const dawn_shape *shape,
+                                   const dawn_type_desc *desc,
+                                   const dawn_shared_limits *limits,
+                                   dawn_shared_handle **out_handle) {
+  (void)value; (void)shape; (void)desc; (void)limits;
+  if (out_handle != NULL) *out_handle = NULL;
+  return DAWN_SHARED_ERR_UNSUPPORTED;
+}
+
+dawn_shared_err dawn_shared_get(const dawn_shared_handle *handle,
+                                const dawn_type_desc *expect_desc,
+                                void **out_value) {
+  (void)handle; (void)expect_desc;
+  if (out_value != NULL) *out_value = NULL;
+  return DAWN_SHARED_ERR_UNSUPPORTED;
+}
+
+uint64_t dawn_shared_logical_bytes(const dawn_shared_handle *handle) {
+  (void)handle;
+  return 0;
+}
+
+size_t dawn_shared_image_bytes(const dawn_shared_handle *handle) {
+  (void)handle;
+  return 0;
+}
+
+uint64_t dawn_shared_box_refc(const dawn_shared_handle *handle) {
+  (void)handle;
+  return 0;
+}
+
+dawn_shared_err dawn_shared_slot_register(const dawn_shared_handle *handle,
+                                          int64_t *out_slot_handle) {
+  (void)handle;
+  if (out_slot_handle != NULL) *out_slot_handle = 0;
+  return DAWN_SHARED_ERR_UNSUPPORTED;
+}
+
+dawn_shared_err dawn_shared_slot_acquire(int64_t slot_handle,
+                                         const dawn_type_desc *expect_desc,
+                                         dawn_shared_handle **out_handle) {
+  (void)slot_handle; (void)expect_desc;
+  if (out_handle != NULL) *out_handle = NULL;
+  return DAWN_SHARED_ERR_UNSUPPORTED;
+}
+
+dawn_shared_err dawn_shared_slot_release(int64_t slot_handle) {
+  (void)slot_handle;
+  return DAWN_SHARED_ERR_UNSUPPORTED;
+}
+
+dawn_shared_err dawn_tchan_new(const dawn_type_desc *elem_desc, int64_t cap,
+                               dawn_tchan_handle **out_chan) {
+  (void)elem_desc; (void)cap;
+  if (out_chan != NULL) *out_chan = NULL;
+  return DAWN_SHARED_ERR_UNSUPPORTED;
+}
+
+dawn_tchan_handle *dawn_tchan_clone(const dawn_tchan_handle *ch) {
+  (void)ch;
+  return NULL;
+}
+
+dawn_shared_err dawn_tchan_close(const dawn_tchan_handle *ch) {
+  (void)ch;
+  return DAWN_SHARED_ERR_UNSUPPORTED;
+}
+
+dawn_shared_err dawn_tchan_send_shared(const dawn_tchan_handle *ch,
+                                       const dawn_shared_handle *val,
+                                       bool block) {
+  (void)ch; (void)val; (void)block;
+  return DAWN_SHARED_ERR_UNSUPPORTED;
+}
+
+dawn_shared_err dawn_tchan_recv_shared(const dawn_tchan_handle *ch,
+                                       const dawn_type_desc *expect_desc,
+                                       bool block,
+                                       dawn_shared_handle **out_handle) {
+  (void)ch; (void)expect_desc; (void)block;
+  if (out_handle != NULL) *out_handle = NULL;
+  return DAWN_SHARED_ERR_UNSUPPORTED;
+}
+
+dawn_shared_err dawn_tchan_send_chan(const dawn_tchan_handle *ch,
+                                     const dawn_tchan_handle *val,
+                                     bool block) {
+  (void)ch; (void)val; (void)block;
+  return DAWN_SHARED_ERR_UNSUPPORTED;
+}
+
+dawn_shared_err dawn_tchan_recv_chan(const dawn_tchan_handle *ch,
+                                     const dawn_type_desc *expect_desc,
+                                     bool block,
+                                     dawn_tchan_handle **out_chan) {
+  (void)ch; (void)expect_desc; (void)block;
+  if (out_chan != NULL) *out_chan = NULL;
+  return DAWN_SHARED_ERR_UNSUPPORTED;
+}
+
+void dawn_shared_stats(uint64_t *live_boxes, uint64_t *freed_boxes,
+                       uint64_t *live_chans, uint64_t *freed_chans,
+                       uint64_t *live_slots, uint64_t *retired_slots) {
+  if (live_boxes != NULL) *live_boxes = 0;
+  if (freed_boxes != NULL) *freed_boxes = 0;
+  if (live_chans != NULL) *live_chans = 0;
+  if (freed_chans != NULL) *freed_chans = 0;
+  if (live_slots != NULL) *live_slots = 0;
+  if (retired_slots != NULL) *retired_slots = 0;
 }
 
 #endif /* __wasi__ */
