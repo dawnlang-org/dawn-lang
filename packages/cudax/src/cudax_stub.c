@@ -25,12 +25,20 @@ static dawn_adt *cudax_unsupported(void) {
 }
 #else
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 /* Frozen CUDA Driver API 12/13 ABI constants verified against cuda.h. */
 #define DAWN_CU_LAUNCH_ATTR_CLUSTER_DIMENSION 4
@@ -51,6 +59,45 @@ static dawn_adt *cudax_unsupported(void) {
 
 #define DAWN_CU_IPC_HANDLE_SIZE 64
 #define DAWN_CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS 0x1u
+
+#define DAWN_CU_DEV_ATTR_MULTICAST_SUPPORTED 132
+#define DAWN_CU_MEM_ALLOC_TYPE_PINNED 1
+#define DAWN_CU_MEM_LOC_TYPE_DEVICE 1
+#define DAWN_CU_MEM_HANDLE_POSIX_FD 1ULL
+#define DAWN_CU_MEM_ACCESS_RW 3
+#define DAWN_CU_MC_GRAN_MIN 0
+
+typedef struct {
+  unsigned int num_devices;
+  size_t size;
+  unsigned long long handle_types;
+  unsigned long long flags;
+} dawn_cu_mc_prop;
+
+typedef struct {
+  int type;
+  int id;
+} dawn_cu_mem_loc;
+
+typedef struct {
+  int type;
+  int req_handle_types;
+  dawn_cu_mem_loc location;
+  void *win32_meta;
+  unsigned char comp_type;
+  unsigned char gpu_direct;
+  unsigned short usage;
+  unsigned char reserved[4];
+} dawn_cu_mem_alloc_prop;
+
+typedef struct {
+  dawn_cu_mem_loc location;
+  int flags;
+} dawn_cu_mem_access_desc;
+
+_Static_assert(sizeof(dawn_cu_mc_prop) == 32, "CUmulticastObjectProp must be 32 bytes");
+_Static_assert(sizeof(dawn_cu_mem_alloc_prop) == 32, "CUmemAllocationProp must be 32 bytes");
+_Static_assert(sizeof(dawn_cu_mem_access_desc) == 12, "CUmemAccessDesc must be 12 bytes");
 
 #define DAWN_CUDAX_ARG_PTR 1
 #define DAWN_CUDAX_ARG_I32 2
@@ -133,6 +180,23 @@ struct cudax_api {
   dawn_cu_res (*ipc_get_mem_handle)(dawn_cu_ipc_mem_handle *, uint64_t);
   dawn_cu_res (*ipc_open_mem_handle)(uint64_t *, dawn_cu_ipc_mem_handle, unsigned int);
   dawn_cu_res (*ipc_close_mem_handle)(uint64_t);
+  dawn_cu_res (*device_get_attr)(int *, int, int);
+  dawn_cu_res (*memcpy_htod)(uint64_t, const void *, size_t);
+  dawn_cu_res (*memset_d8)(uint64_t, unsigned char, size_t);
+  dawn_cu_res (*mc_get_granularity)(size_t *, const dawn_cu_mc_prop *, int);
+  dawn_cu_res (*mc_create)(uint64_t *, const dawn_cu_mc_prop *);
+  dawn_cu_res (*mc_add_device)(uint64_t, int);
+  dawn_cu_res (*mc_bind_mem)(uint64_t, size_t, uint64_t, size_t, size_t, unsigned long long);
+  dawn_cu_res (*mc_unbind)(uint64_t, int, size_t, size_t);
+  dawn_cu_res (*mem_create)(uint64_t *, size_t, const dawn_cu_mem_alloc_prop *, unsigned long long);
+  dawn_cu_res (*mem_release)(uint64_t);
+  dawn_cu_res (*mem_export_handle)(void *, uint64_t, int, unsigned long long);
+  dawn_cu_res (*mem_import_handle)(uint64_t *, void *, int);
+  dawn_cu_res (*mem_addr_reserve)(uint64_t *, size_t, size_t, uint64_t, unsigned long long);
+  dawn_cu_res (*mem_addr_free)(uint64_t, size_t);
+  dawn_cu_res (*mem_map)(uint64_t, size_t, size_t, uint64_t, unsigned long long);
+  dawn_cu_res (*mem_unmap)(uint64_t, size_t);
+  dawn_cu_res (*mem_set_access)(uint64_t, size_t, const dawn_cu_mem_access_desc *, size_t);
 };
 
 static struct cudax_api api;
@@ -189,6 +253,40 @@ static void load_api_once(void) {
     if (p_) memcpy(&api.ipc_open_mem_handle, &p_, sizeof p_);
     p_ = dlsym(lib, "cuIpcCloseMemHandle");
     if (p_) memcpy(&api.ipc_close_mem_handle, &p_, sizeof p_);
+    p_ = dlsym(lib, "cuDeviceGetAttribute");
+    if (p_) memcpy(&api.device_get_attr, &p_, sizeof p_);
+    p_ = dlsym(lib, "cuMemcpyHtoD_v2");
+    if (p_) memcpy(&api.memcpy_htod, &p_, sizeof p_);
+    p_ = dlsym(lib, "cuMemsetD8_v2");
+    if (p_) memcpy(&api.memset_d8, &p_, sizeof p_);
+    p_ = dlsym(lib, "cuMulticastGetGranularity");
+    if (p_) memcpy(&api.mc_get_granularity, &p_, sizeof p_);
+    p_ = dlsym(lib, "cuMulticastCreate");
+    if (p_) memcpy(&api.mc_create, &p_, sizeof p_);
+    p_ = dlsym(lib, "cuMulticastAddDevice");
+    if (p_) memcpy(&api.mc_add_device, &p_, sizeof p_);
+    p_ = dlsym(lib, "cuMulticastBindMem");
+    if (p_) memcpy(&api.mc_bind_mem, &p_, sizeof p_);
+    p_ = dlsym(lib, "cuMulticastUnbind");
+    if (p_) memcpy(&api.mc_unbind, &p_, sizeof p_);
+    p_ = dlsym(lib, "cuMemCreate");
+    if (p_) memcpy(&api.mem_create, &p_, sizeof p_);
+    p_ = dlsym(lib, "cuMemRelease");
+    if (p_) memcpy(&api.mem_release, &p_, sizeof p_);
+    p_ = dlsym(lib, "cuMemExportToShareableHandle");
+    if (p_) memcpy(&api.mem_export_handle, &p_, sizeof p_);
+    p_ = dlsym(lib, "cuMemImportFromShareableHandle");
+    if (p_) memcpy(&api.mem_import_handle, &p_, sizeof p_);
+    p_ = dlsym(lib, "cuMemAddressReserve");
+    if (p_) memcpy(&api.mem_addr_reserve, &p_, sizeof p_);
+    p_ = dlsym(lib, "cuMemAddressFree");
+    if (p_) memcpy(&api.mem_addr_free, &p_, sizeof p_);
+    p_ = dlsym(lib, "cuMemMap");
+    if (p_) memcpy(&api.mem_map, &p_, sizeof p_);
+    p_ = dlsym(lib, "cuMemUnmap");
+    if (p_) memcpy(&api.mem_unmap, &p_, sizeof p_);
+    p_ = dlsym(lib, "cuMemSetAccess");
+    if (p_) memcpy(&api.mem_set_access, &p_, sizeof p_);
   }
   dawn_cu_res r = api.init(0);
   if (r != 0) {
@@ -830,6 +928,629 @@ dawn_adt *DAWN_EXTERN(cudax_ipc_close_mem_handle)(int64_t peer_devptr) {
   }
   dawn_cu_res r = api.ipc_close_mem_handle((uint64_t)peer_devptr);
   if (r != 0) return cudax_cu_fail("cuIpcCloseMemHandle", r);
+  return cudax_ok_unit();
+#endif
+}
+
+/* ---- Read-only POSIX mmap table for zero-syscall Engram RAM / VRAM load ---- */
+
+#ifndef __wasi__
+struct mmap_handle {
+  int64_t token;
+  void *addr;
+  size_t size;
+  int fd;
+  struct mmap_handle *next;
+};
+
+static pthread_mutex_t mmap_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct mmap_handle *mmap_handles;
+static int64_t next_mmap_token = 1;
+
+static struct mmap_handle *find_mmap_locked(int64_t tok) {
+  for (struct mmap_handle *h = mmap_handles; h; h = h->next) {
+    if (h->token == tok) return h;
+  }
+  return NULL;
+}
+struct pagecache_warm_arg {
+  int fd;
+  size_t start;
+  size_t end;
+};
+
+static void *pagecache_warm_worker(void *arg) {
+  struct pagecache_warm_arg *a = (struct pagecache_warm_arg *)arg;
+  const size_t blk = 8u << 20;
+  unsigned char *buf = (unsigned char *)malloc(blk);
+  if (!buf) return NULL;
+  size_t off = a->start;
+  while (off < a->end) {
+    size_t want = a->end - off;
+    if (want > blk) want = blk;
+    ssize_t n = pread(a->fd, buf, want, (off_t)off);
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR) continue;
+      break;
+    }
+    off += (size_t)n;
+  }
+  free(buf);
+  return NULL;
+}
+#endif
+
+dawn_adt *DAWN_EXTERN(cudax_mmap_open)(const dawn_str *path, bool prefault) {
+#ifdef __wasi__
+  (void)path; (void)prefault;
+  return cudax_unsupported();
+#else
+  const char *cpath = dawn_ffi_cstr(path);
+  if (!cpath || dawn_ffi_str_len(path) == 0) {
+    return dawn_ffi_err("cudax.bad_mmap", "cudax_mmap_open: empty or NUL-containing path");
+  }
+  int fd = open(cpath, O_RDONLY);
+  if (fd < 0) {
+    char msg[256];
+    snprintf(msg, sizeof msg, "cudax_mmap_open(%s): open failed (errno=%d)", cpath, errno);
+    return dawn_ffi_err("cudax.mmap_io", msg);
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+    int e = errno;
+    close(fd);
+    char msg[256];
+    snprintf(msg, sizeof msg, "cudax_mmap_open(%s): empty or invalid file (errno=%d)", cpath, e);
+    return dawn_ffi_err("cudax.mmap_io", msg);
+  }
+  size_t sz = (size_t)st.st_size;
+  if (prefault) {
+    (void)posix_fadvise(fd, 0, (off_t)sz, POSIX_FADV_SEQUENTIAL);
+    int n_thr = 16;
+    pthread_t thrs[16];
+    struct pagecache_warm_arg args[16];
+    size_t chunk = (sz + (size_t)n_thr - 1) / (size_t)n_thr;
+    int launched = 0;
+    for (int i = 0; i < n_thr; i++) {
+      size_t s0 = (size_t)i * chunk;
+      if (s0 >= sz) break;
+      size_t s1 = s0 + chunk;
+      if (s1 > sz) s1 = sz;
+      args[i].fd = fd;
+      args[i].start = s0;
+      args[i].end = s1;
+      if (pthread_create(&thrs[i], NULL, pagecache_warm_worker, &args[i]) == 0) {
+        launched++;
+      } else {
+        (void)pagecache_warm_worker(&args[i]);
+      }
+    }
+    for (int i = 0; i < launched; i++) {
+      (void)pthread_join(thrs[i], NULL);
+    }
+    (void)posix_fadvise(fd, 0, (off_t)sz, POSIX_FADV_RANDOM);
+  }
+  void *addr = mmap(NULL, sz, PROT_READ, MAP_SHARED, fd, 0);
+  if (addr == MAP_FAILED) {
+    int e = errno;
+    close(fd);
+    char msg[256];
+    snprintf(msg, sizeof msg, "cudax_mmap_open(%s): mmap failed (errno=%d)", cpath, e);
+    return dawn_ffi_err("cudax.mmap_io", msg);
+  }
+  (void)posix_madvise(addr, sz, POSIX_MADV_RANDOM);
+  struct mmap_handle *h = (struct mmap_handle *)calloc(1, sizeof *h);
+  if (!h) {
+    munmap(addr, sz);
+    close(fd);
+    return dawn_ffi_err("cudax.no_memory", "cudax_mmap_open: handle allocation failed");
+  }
+  pthread_mutex_lock(&mmap_mu);
+  h->token = next_mmap_token++;
+  h->addr = addr;
+  h->size = sz;
+  h->fd = fd;
+  h->next = mmap_handles;
+  mmap_handles = h;
+  int64_t tok = h->token;
+  pthread_mutex_unlock(&mmap_mu);
+  return cudax_ok_int(tok);
+#endif
+}
+
+dawn_adt *DAWN_EXTERN(cudax_mmap_close)(int64_t tok) {
+#ifdef __wasi__
+  (void)tok;
+  return cudax_unsupported();
+#else
+  pthread_mutex_lock(&mmap_mu);
+  struct mmap_handle **pp = &mmap_handles;
+  struct mmap_handle *found = NULL;
+  while (*pp) {
+    if ((*pp)->token == tok) {
+      found = *pp;
+      *pp = found->next;
+      break;
+    }
+    pp = &(*pp)->next;
+  }
+  pthread_mutex_unlock(&mmap_mu);
+  if (!found) {
+    return dawn_ffi_err("cudax.bad_mmap", "cudax_mmap_close: unknown mmap handle");
+  }
+  munmap(found->addr, found->size);
+  close(found->fd);
+  free(found);
+  return cudax_ok_unit();
+#endif
+}
+
+dawn_adt *DAWN_EXTERN(cudax_mmap_gather_engram)(int64_t w_tok, int64_t w_base,
+                                                int64_t s_tok, int64_t s_base,
+                                                const dawn_bytes *ids_bytes) {
+#ifdef __wasi__
+  (void)w_tok; (void)w_base; (void)s_tok; (void)s_base; (void)ids_bytes;
+  return cudax_unsupported();
+#else
+  int64_t id_len = dawn_ffi_bytes_len(ids_bytes);
+  if (id_len < 4 || (id_len % 4) != 0 || w_base < 0 || s_base < 0) {
+    return dawn_ffi_err("cudax.bad_mmap", "cudax_mmap_gather_engram: invalid ids length or base offset");
+  }
+  int64_t n = id_len / 4;
+  pthread_mutex_lock(&mmap_mu);
+  struct mmap_handle *wh = find_mmap_locked(w_tok);
+  struct mmap_handle *sh = find_mmap_locked(s_tok);
+  const unsigned char *wp = wh ? (const unsigned char *)wh->addr : NULL;
+  size_t wsz = wh ? wh->size : 0;
+  const unsigned char *sp = sh ? (const unsigned char *)sh->addr : NULL;
+  size_t ssz = sh ? sh->size : 0;
+  pthread_mutex_unlock(&mmap_mu);
+  if (!wp || !sp) {
+    return dawn_ffi_err("cudax.bad_mmap", "cudax_mmap_gather_engram: unknown mmap handle");
+  }
+  size_t out_bytes = (size_t)n * 264u;
+  unsigned char *out = (unsigned char *)malloc(out_bytes);
+  if (!out) {
+    return dawn_ffi_err("cudax.no_memory", "cudax_mmap_gather_engram: output alloc failed");
+  }
+  const unsigned char *id_raw = dawn_ffi_bytes_data(ids_bytes);
+  unsigned char *dst_w = out;
+  unsigned char *dst_s = out + (size_t)n * 256u;
+  for (int64_t i = 0; i < n; i++) {
+    uint32_t u = (uint32_t)id_raw[i * 4 + 0]
+               | ((uint32_t)id_raw[i * 4 + 1] << 8)
+               | ((uint32_t)id_raw[i * 4 + 2] << 16)
+               | ((uint32_t)id_raw[i * 4 + 3] << 24);
+    uint64_t row = (uint64_t)u;
+    uint64_t w_off = (uint64_t)w_base + row * 256ULL;
+    uint64_t s_off = (uint64_t)s_base + row * 8ULL;
+    if (w_off + 256ULL > (uint64_t)wsz || s_off + 8ULL > (uint64_t)ssz) {
+      free(out);
+      return dawn_ffi_err("cudax.bad_mmap", "cudax_mmap_gather_engram: row index out of mmap bounds");
+    }
+    memcpy(dst_w + (size_t)i * 256u, wp + w_off, 256u);
+    memcpy(dst_s + (size_t)i * 8u, sp + s_off, 8u);
+  }
+  dawn_bytes *res_b = dawn_ffi_bytes_copy(out, (int64_t)out_bytes);
+  free(out);
+  return dawn_ffi_ok(res_b);
+#endif
+}
+
+dawn_adt *DAWN_EXTERN(cudax_mmap_copy_to_gpu)(int64_t tok, int64_t file_off,
+                                              int64_t len_bytes, int64_t dst_devptr) {
+#ifdef __wasi__
+  (void)tok; (void)file_off; (void)len_bytes; (void)dst_devptr;
+  return cudax_unsupported();
+#else
+  if (file_off < 0 || len_bytes < 0 || dst_devptr == 0) {
+    return dawn_ffi_err("cudax.bad_mmap", "cudax_mmap_copy_to_gpu: invalid offset, length, or dst pointer");
+  }
+  dawn_adt *err = load_api();
+  if (err) return err;
+  if (!api.memcpy_htod) {
+    return dawn_ffi_err("cudax.driver_too_old", "libcuda.so.1 missing cuMemcpyHtoD_v2");
+  }
+  pthread_mutex_lock(&mmap_mu);
+  struct mmap_handle *mh = find_mmap_locked(tok);
+  int fd = mh ? mh->fd : -1;
+  size_t sz = mh ? mh->size : 0;
+  pthread_mutex_unlock(&mmap_mu);
+  if (fd < 0) {
+    return dawn_ffi_err("cudax.bad_mmap", "cudax_mmap_copy_to_gpu: unknown mmap handle");
+  }
+  if ((uint64_t)file_off + (uint64_t)len_bytes > (uint64_t)sz) {
+    return dawn_ffi_err("cudax.bad_mmap", "cudax_mmap_copy_to_gpu: range exceeds mmap size");
+  }
+  (void)posix_fadvise(fd, (off_t)file_off, (off_t)len_bytes, POSIX_FADV_SEQUENTIAL);
+  const size_t step = 32u * 1024u * 1024u;
+  unsigned char *buf = (unsigned char *)malloc(step);
+  if (!buf) {
+    return dawn_ffi_err("cudax.no_memory", "cudax_mmap_copy_to_gpu: staging buffer alloc failed");
+  }
+  size_t rem = (size_t)len_bytes;
+  size_t off = (size_t)file_off;
+  uint64_t dst = (uint64_t)dst_devptr;
+  while (rem > 0) {
+    size_t chunk = rem < step ? rem : step;
+    size_t got = 0;
+    while (got < chunk) {
+      size_t want = chunk - got;
+      if (want > step - got) want = step - got;
+      ssize_t n = pread(fd, buf + got, want, (off_t)(off + got));
+      if (n <= 0) {
+        if (n < 0 && errno == EINTR) continue;
+        int e = errno;
+        free(buf);
+        char msg[160];
+        snprintf(msg, sizeof msg, "cudax_mmap_copy_to_gpu: pread failed at off=%zu (errno=%d)", off + got, e);
+        return dawn_ffi_err("cudax.mmap_io", msg);
+      }
+      got += (size_t)n;
+    }
+    dawn_cu_res r = api.memcpy_htod(dst, buf, chunk);
+    if (r != 0) {
+      free(buf);
+      return cudax_cu_fail("cuMemcpyHtoD_v2", r);
+    }
+    off += chunk;
+    dst += chunk;
+    rem -= chunk;
+  }
+  free(buf);
+  return cudax_ok_unit();
+#endif
+}
+
+/* ---- Hardware NVLS Multicast (Hopper sm_90a / Blackwell sm_100a) ---- */
+
+#ifndef __wasi__
+struct nvls_handle {
+  int64_t token;
+  int dev;
+  uint64_t mc_h;
+  uint64_t phys_h;
+  uint64_t uc_ptr;
+  uint64_t mc_ptr;
+  size_t size;
+  struct nvls_handle *next;
+};
+
+static pthread_mutex_t nvls_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct nvls_handle *nvls_handles;
+static int64_t next_nvls_token = 1;
+
+static int unix_send_fd_u64(int sock, int fd_to_send, uint64_t val) {
+  struct msghdr msg;
+  memset(&msg, 0, sizeof msg);
+  struct iovec iov;
+  iov.iov_base = &val;
+  iov.iov_len = sizeof val;
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  char cbuf[CMSG_SPACE(sizeof(int))];
+  memset(cbuf, 0, sizeof cbuf);
+  msg.msg_control = cbuf;
+  msg.msg_controllen = sizeof cbuf;
+  struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+  cmsg->cmsg_level = SOL_SOCKET;
+  cmsg->cmsg_type = SCM_RIGHTS;
+  cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+  memcpy(CMSG_DATA(cmsg), &fd_to_send, sizeof(int));
+  return sendmsg(sock, &msg, 0) == (ssize_t)sizeof(val) ? 0 : -1;
+}
+
+static int unix_recv_fd_u64(int sock, int *out_fd, uint64_t *out_val) {
+  struct msghdr msg;
+  memset(&msg, 0, sizeof msg);
+  struct iovec iov;
+  iov.iov_base = out_val;
+  iov.iov_len = sizeof(*out_val);
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  char cbuf[CMSG_SPACE(sizeof(int))];
+  memset(cbuf, 0, sizeof cbuf);
+  msg.msg_control = cbuf;
+  msg.msg_controllen = sizeof cbuf;
+  ssize_t n = recvmsg(sock, &msg, 0);
+  if (n != (ssize_t)sizeof(*out_val)) return -1;
+  struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+  if (!cmsg || cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) return -1;
+  memcpy(out_fd, CMSG_DATA(cmsg), sizeof(int));
+  return 0;
+}
+
+static int unix_write_all(int fd, const void *buf, size_t n) {
+  const unsigned char *p = (const unsigned char *)buf;
+  while (n > 0) {
+    ssize_t w = write(fd, p, n);
+    if (w <= 0) return -1;
+    p += (size_t)w;
+    n -= (size_t)w;
+  }
+  return 0;
+}
+
+static int unix_read_all(int fd, void *buf, size_t n) {
+  unsigned char *p = (unsigned char *)buf;
+  while (n > 0) {
+    ssize_t r = read(fd, p, n);
+    if (r <= 0) return -1;
+    p += (size_t)r;
+    n -= (size_t)r;
+  }
+  return 0;
+}
+#endif
+
+dawn_adt *DAWN_EXTERN(cudax_nvls_supported)(int64_t dev_ord) {
+#ifdef __wasi__
+  (void)dev_ord;
+  return cudax_unsupported();
+#else
+  if (dev_ord < 0 || dev_ord > INT_MAX) {
+    return dawn_ffi_err("cudax.bad_device", "cudax_nvls_supported: invalid device ordinal");
+  }
+  dawn_adt *err = load_api();
+  if (err) return err;
+  if (!api.device_get || !api.device_get_attr || !api.mc_create || !api.mc_get_granularity ||
+      !api.mc_add_device || !api.mc_bind_mem || !api.mem_create || !api.mem_export_handle ||
+      !api.mem_import_handle || !api.mem_addr_reserve || !api.mem_map || !api.mem_set_access) {
+    return cudax_ok_int(0);
+  }
+  int dev = 0;
+  if (api.device_get(&dev, (int)dev_ord) != 0) return cudax_ok_int(0);
+  int val = 0;
+  if (api.device_get_attr(&val, DAWN_CU_DEV_ATTR_MULTICAST_SUPPORTED, dev) != 0) return cudax_ok_int(0);
+  return cudax_ok_int(val != 0 ? 1 : 0);
+#endif
+}
+
+dawn_adt *DAWN_EXTERN(cudax_nvls_join)(const dawn_str *sock_path, int64_t world_size,
+                                       int64_t rank, int64_t dev_ord, int64_t req_bytes) {
+#ifdef __wasi__
+  (void)sock_path; (void)world_size; (void)rank; (void)dev_ord; (void)req_bytes;
+  return cudax_unsupported();
+#else
+  const char *spath = dawn_ffi_cstr(sock_path);
+  if (!spath || dawn_ffi_str_len(sock_path) == 0 || dawn_ffi_str_len(sock_path) >= 100) {
+    return dawn_ffi_err("cudax.bad_nvls", "cudax_nvls_join: invalid socket path");
+  }
+  if (world_size < 2 || world_size > 16 || rank < 0 || rank >= world_size || dev_ord < 0 || req_bytes <= 0) {
+    return dawn_ffi_err("cudax.bad_nvls", "cudax_nvls_join: invalid world_size, rank, dev_ord, or req_bytes");
+  }
+  dawn_adt *err = load_api();
+  if (err) return err;
+  if (!api.mc_create || !api.mc_get_granularity || !api.mc_add_device || !api.mc_bind_mem ||
+      !api.mem_create || !api.mem_release || !api.mem_export_handle || !api.mem_import_handle ||
+      !api.mem_addr_reserve || !api.mem_addr_free || !api.mem_map || !api.mem_unmap ||
+      !api.mem_set_access || !api.device_get || !api.memset_d8) {
+    return dawn_ffi_err("cudax.nvls_unsupported", "libcuda.so.1 missing NVLS multicast VMM symbols");
+  }
+
+  int dev = 0;
+  dawn_cu_res r = api.device_get(&dev, (int)dev_ord);
+  if (r != 0) return cudax_cu_fail("cuDeviceGet", r);
+
+  int srv_fd = -1;
+  int peer_fds[16];
+  for (int i = 0; i < 16; i++) peer_fds[i] = -1;
+  int cli_fd = -1;
+  uint64_t mc_h = 0, phys_h = 0, uc_ptr = 0, mc_ptr = 0;
+  int mc_bound = 0;
+  size_t alloc_sz = 0;
+  int share_fd = -1;
+  dawn_adt *fail = NULL;
+
+  struct sockaddr_un addr;
+  memset(&addr, 0, sizeof addr);
+  addr.sun_family = AF_UNIX;
+  snprintf(addr.sun_path, sizeof addr.sun_path, "%s", spath);
+
+  if (rank == 0) {
+    dawn_cu_mc_prop prop;
+    memset(&prop, 0, sizeof prop);
+    prop.num_devices = (unsigned int)world_size;
+    prop.size = (size_t)req_bytes;
+    prop.handle_types = DAWN_CU_MEM_HANDLE_POSIX_FD;
+    size_t gran = 0;
+    r = api.mc_get_granularity(&gran, &prop, DAWN_CU_MC_GRAN_MIN);
+    if (r != 0 || gran == 0) { fail = cudax_cu_fail("cuMulticastGetGranularity", r); goto cleanup; }
+    alloc_sz = (((size_t)req_bytes + gran - 1) / gran) * gran;
+    prop.size = alloc_sz;
+    r = api.mc_create(&mc_h, &prop);
+    if (r != 0) { fail = cudax_cu_fail("cuMulticastCreate", r); goto cleanup; }
+    r = api.mem_export_handle(&share_fd, mc_h, (int)DAWN_CU_MEM_HANDLE_POSIX_FD, 0);
+    if (r != 0) { fail = cudax_cu_fail("cuMemExportToShareableHandle", r); goto cleanup; }
+
+    (void)unlink(spath);
+    srv_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (srv_fd < 0 || bind(srv_fd, (struct sockaddr *)&addr, sizeof addr) != 0 || listen(srv_fd, 16) != 0) {
+      fail = dawn_ffi_err("cudax.nvls_ipc", "cudax_nvls_join: rank 0 unix socket listen failed");
+      goto cleanup;
+    }
+    for (int i = 0; i < (int)world_size - 1; i++) {
+      peer_fds[i] = accept(srv_fd, NULL, NULL);
+      if (peer_fds[i] < 0) {
+        fail = dawn_ffi_err("cudax.nvls_ipc", "cudax_nvls_join: rank 0 accept failed");
+        goto cleanup;
+      }
+      if (unix_send_fd_u64(peer_fds[i], share_fd, (uint64_t)alloc_sz) != 0) {
+        fail = dawn_ffi_err("cudax.nvls_ipc", "cudax_nvls_join: rank 0 sendmsg(SCM_RIGHTS) failed");
+        goto cleanup;
+      }
+    }
+    close(share_fd);
+    share_fd = -1;
+  } else {
+    cli_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (cli_fd < 0) {
+      fail = dawn_ffi_err("cudax.nvls_ipc", "cudax_nvls_join: worker socket creation failed");
+      goto cleanup;
+    }
+    int connected = 0;
+    for (int tries = 0; tries < 500; tries++) {
+      if (connect(cli_fd, (struct sockaddr *)&addr, sizeof addr) == 0) { connected = 1; break; }
+      struct timespec ts = { 0, 20000000L };
+      (void)nanosleep(&ts, NULL);
+    }
+    if (!connected) {
+      fail = dawn_ffi_err("cudax.nvls_ipc", "cudax_nvls_join: worker connect to rank 0 timed out");
+      goto cleanup;
+    }
+    uint64_t sz64 = 0;
+    if (unix_recv_fd_u64(cli_fd, &share_fd, &sz64) != 0 || sz64 == 0) {
+      fail = dawn_ffi_err("cudax.nvls_ipc", "cudax_nvls_join: worker recvmsg(SCM_RIGHTS) failed");
+      goto cleanup;
+    }
+    alloc_sz = (size_t)sz64;
+    r = api.mem_import_handle(&mc_h, (void *)(uintptr_t)share_fd, (int)DAWN_CU_MEM_HANDLE_POSIX_FD);
+    close(share_fd);
+    share_fd = -1;
+    if (r != 0) { fail = cudax_cu_fail("cuMemImportFromShareableHandle", r); goto cleanup; }
+  }
+
+  /* Step 1: Every rank adds its device to the multicast object before any bind. */
+  r = api.mc_add_device(mc_h, dev);
+  if (r != 0) { fail = cudax_cu_fail("cuMulticastAddDevice", r); goto cleanup; }
+
+  /* Barrier 1: all devices added. */
+  char tok_b = 1;
+  if (rank == 0) {
+    for (int i = 0; i < (int)world_size - 1; i++) {
+      if (unix_read_all(peer_fds[i], &tok_b, 1) != 0) { fail = dawn_ffi_err("cudax.nvls_ipc", "barrier 1 recv failed"); goto cleanup; }
+    }
+    tok_b = 2;
+    for (int i = 0; i < (int)world_size - 1; i++) {
+      if (unix_write_all(peer_fds[i], &tok_b, 1) != 0) { fail = dawn_ffi_err("cudax.nvls_ipc", "barrier 1 send failed"); goto cleanup; }
+    }
+  } else {
+    if (unix_write_all(cli_fd, &tok_b, 1) != 0 || unix_read_all(cli_fd, &tok_b, 1) != 0) {
+      fail = dawn_ffi_err("cudax.nvls_ipc", "worker barrier 1 failed");
+      goto cleanup;
+    }
+  }
+
+  /* Step 2: Allocate local VMM physical memory and bind to multicast object. */
+  dawn_cu_mem_alloc_prop aprop;
+  memset(&aprop, 0, sizeof aprop);
+  aprop.type = DAWN_CU_MEM_ALLOC_TYPE_PINNED;
+  aprop.req_handle_types = (int)DAWN_CU_MEM_HANDLE_POSIX_FD;
+  aprop.location.type = DAWN_CU_MEM_LOC_TYPE_DEVICE;
+  aprop.location.id = dev;
+  r = api.mem_create(&phys_h, alloc_sz, &aprop, 0);
+  if (r != 0) { fail = cudax_cu_fail("cuMemCreate", r); goto cleanup; }
+  r = api.mc_bind_mem(mc_h, 0, phys_h, 0, alloc_sz, 0);
+  if (r != 0) { fail = cudax_cu_fail("cuMulticastBindMem", r); goto cleanup; }
+  mc_bound = 1;
+
+  /* Step 3: Map both unicast (local RW) and multicast (NVLS RW) VAs. */
+  dawn_cu_mem_access_desc adesc;
+  memset(&adesc, 0, sizeof adesc);
+  adesc.location.type = DAWN_CU_MEM_LOC_TYPE_DEVICE;
+  adesc.location.id = dev;
+  adesc.flags = DAWN_CU_MEM_ACCESS_RW;
+
+  r = api.mem_addr_reserve(&uc_ptr, alloc_sz, alloc_sz, 0, 0);
+  if (r != 0) { fail = cudax_cu_fail("cuMemAddressReserve(uc)", r); goto cleanup; }
+  r = api.mem_map(uc_ptr, alloc_sz, 0, phys_h, 0);
+  if (r != 0) { fail = cudax_cu_fail("cuMemMap(uc)", r); goto cleanup; }
+  r = api.mem_set_access(uc_ptr, alloc_sz, &adesc, 1);
+  if (r != 0) { fail = cudax_cu_fail("cuMemSetAccess(uc)", r); goto cleanup; }
+
+  r = api.mem_addr_reserve(&mc_ptr, alloc_sz, alloc_sz, 0, 0);
+  if (r != 0) { fail = cudax_cu_fail("cuMemAddressReserve(mc)", r); goto cleanup; }
+  r = api.mem_map(mc_ptr, alloc_sz, 0, mc_h, 0);
+  if (r != 0) { fail = cudax_cu_fail("cuMemMap(mc)", r); goto cleanup; }
+  r = api.mem_set_access(mc_ptr, alloc_sz, &adesc, 1);
+  if (r != 0) { fail = cudax_cu_fail("cuMemSetAccess(mc)", r); goto cleanup; }
+
+  r = api.memset_d8(uc_ptr, 0, alloc_sz);
+  if (r != 0) { fail = cudax_cu_fail("cuMemsetD8_v2(nvls)", r); goto cleanup; }
+
+  /* Barrier 2: all ranks bound & zeroed before returning. */
+  tok_b = 3;
+  if (rank == 0) {
+    for (int i = 0; i < (int)world_size - 1; i++) {
+      if (unix_read_all(peer_fds[i], &tok_b, 1) != 0) { fail = dawn_ffi_err("cudax.nvls_ipc", "barrier 2 recv failed"); goto cleanup; }
+    }
+    tok_b = 4;
+    for (int i = 0; i < (int)world_size - 1; i++) {
+      if (unix_write_all(peer_fds[i], &tok_b, 1) != 0) { fail = dawn_ffi_err("cudax.nvls_ipc", "barrier 2 send failed"); goto cleanup; }
+    }
+  } else {
+    if (unix_write_all(cli_fd, &tok_b, 1) != 0 || unix_read_all(cli_fd, &tok_b, 1) != 0) {
+      fail = dawn_ffi_err("cudax.nvls_ipc", "worker barrier 2 failed");
+      goto cleanup;
+    }
+  }
+
+  for (int i = 0; i < 16; i++) if (peer_fds[i] >= 0) close(peer_fds[i]);
+  if (srv_fd >= 0) { close(srv_fd); (void)unlink(spath); }
+  if (cli_fd >= 0) close(cli_fd);
+
+  struct nvls_handle *nh = (struct nvls_handle *)calloc(1, sizeof *nh);
+  if (!nh) { fail = dawn_ffi_err("cudax.no_memory", "cudax_nvls_join: handle alloc failed"); goto cleanup; }
+  pthread_mutex_lock(&nvls_mu);
+  nh->token = next_nvls_token++;
+  nh->dev = dev;
+  nh->mc_h = mc_h;
+  nh->phys_h = phys_h;
+  nh->uc_ptr = uc_ptr;
+  nh->mc_ptr = mc_ptr;
+  nh->size = alloc_sz;
+  nh->next = nvls_handles;
+  nvls_handles = nh;
+  int64_t tok = nh->token;
+  pthread_mutex_unlock(&nvls_mu);
+
+  unsigned char out[32];
+  wr_i64_le(out + 0, tok);
+  wr_i64_le(out + 8, (int64_t)uc_ptr);
+  wr_i64_le(out + 16, (int64_t)mc_ptr);
+  wr_i64_le(out + 24, (int64_t)alloc_sz);
+  return dawn_ffi_ok(dawn_ffi_bytes_copy(out, 32));
+
+cleanup:
+  if (share_fd >= 0) close(share_fd);
+  for (int i = 0; i < 16; i++) if (peer_fds[i] >= 0) close(peer_fds[i]);
+  if (srv_fd >= 0) { close(srv_fd); (void)unlink(spath); }
+  if (cli_fd >= 0) close(cli_fd);
+  if (mc_ptr) { (void)api.mem_unmap(mc_ptr, alloc_sz); (void)api.mem_addr_free(mc_ptr, alloc_sz); }
+  if (uc_ptr) { (void)api.mem_unmap(uc_ptr, alloc_sz); (void)api.mem_addr_free(uc_ptr, alloc_sz); }
+  if (mc_bound && mc_h && api.mc_unbind) (void)api.mc_unbind(mc_h, dev, 0, alloc_sz);
+  if (phys_h) (void)api.mem_release(phys_h);
+  if (mc_h) (void)api.mem_release(mc_h);
+  return fail;
+#endif
+}
+
+dawn_adt *DAWN_EXTERN(cudax_nvls_free)(int64_t tok) {
+#ifdef __wasi__
+  (void)tok;
+  return cudax_unsupported();
+#else
+  pthread_mutex_lock(&nvls_mu);
+  struct nvls_handle **pp = &nvls_handles;
+  struct nvls_handle *found = NULL;
+  while (*pp) {
+    if ((*pp)->token == tok) {
+      found = *pp;
+      *pp = found->next;
+      break;
+    }
+    pp = &(*pp)->next;
+  }
+  pthread_mutex_unlock(&nvls_mu);
+  if (!found) {
+    return dawn_ffi_err("cudax.bad_nvls", "cudax_nvls_free: unknown NVLS handle");
+  }
+  if (found->mc_ptr) { (void)api.mem_unmap(found->mc_ptr, found->size); (void)api.mem_addr_free(found->mc_ptr, found->size); }
+  if (found->uc_ptr) { (void)api.mem_unmap(found->uc_ptr, found->size); (void)api.mem_addr_free(found->uc_ptr, found->size); }
+  if (found->mc_h && api.mc_unbind) (void)api.mc_unbind(found->mc_h, found->dev, 0, found->size);
+  if (found->phys_h) (void)api.mem_release(found->phys_h);
+  if (found->mc_h) (void)api.mem_release(found->mc_h);
+  free(found);
   return cudax_ok_unit();
 #endif
 }
