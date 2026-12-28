@@ -1,0 +1,714 @@
+## Blackwell (`sm_100a`) native `tcgen05` `128 x 128` MXFP8 (`e4m3 x e4m3`,
+## `UE8M0 V=32`) dense Prefill GEMM suite and BF16 Prefill AllReduce cast
+## kernels for 4-GPU TP4 DeepSeek-V4.1 (`dsv41`).
+##
+## Why this module lives beside `dsv41_tc5_moe_ptx.dawn`:
+##   1. DeepSeek-V4.1 dense FP8 projections (`wq_a_wkv`, `wq_b`, `wo_b`,
+##      `sh_w13`, `engram.wkv`, `idx.wq_b`) store `32x32` `UE8M0` scales, which
+##      are a bit-exact subset of OCP MXFP8 `1x32` `UE8M0`. Expanding the raw
+##      `UE8M0` bytes into `32x128b` atoms at load time costs only ~39 MB across
+##      all 40 layers while replacing software-dequant BF16 Tile IR GEMMs
+##      (`19.06 ms` at `T = 1024`) with hardware `tcgen05.mma.kind::mxf8f6f4`.
+##   2. Keeps dense `tcgen05` code cleanly separated from routed MoE PTX so
+##      every Dawn module stays well below the 8,000 B JVM method-size gate.
+##   3. Provides a fast vectorized F32 <-> BF16 cast kernel so `T >= 128`
+##      Prefill AllReduce uses `NcclBF16` (2x lower NVLink traffic) without
+##      changing Decode F32 P2P AllReduce or `hc_post_pre`.
+
+use std/gpu.{DeviceBuffer, GpuStream}
+use std/int/i32.{I32}
+use std/narrow.{BF16, F16, F32, F8E4M3FN}
+use std/str
+use cudax/cudax.{
+  CudaKernel,
+  CudaModule,
+  TensorMap,
+  TmaL2_256B,
+  TmaSwizzle128B,
+  TmaU8,
+  arg_buf,
+  arg_i32,
+  arg_tma,
+  cuda_kernel_attrs,
+  cuda_launch,
+  encode_tma_tiled_2d,
+  get_cuda_kernel,
+  launch_cuda,
+  load_cuda_cubin,
+  unload_cuda_module,
+}
+use cudax/ptx.{compile_ptx}
+use tileops/args.{ceil_div}
+
+## Dynamic SMEM bytes per CTA for 4-stage `128 x 128 x 128` `tcgen05` MXFP8
+## dense GEMM (`4 * (16384 + 16384 + 512 + 512) + 1024 = 136,192 B`).
+pub const DSV41_TC5_DENSE_SMEM_BYTES: Int = 4 * 33792 + 1024
+
+## Loaded Blackwell `sm_100a` `tcgen05` dense MXFP8 GEMM & BF16 AR cast bundle.
+pub type Dsv41Tc5DensePtxBundle = {
+  target_arch: String,
+  repack_sf_mod: CudaModule,
+  repack_sf_k: CudaKernel,
+  quant_dense_mod: CudaModule,
+  quant_dense_k: CudaKernel,
+  mxfp8_gemm_mod: CudaModule,
+  mxfp8_gemm_k: CudaKernel,
+  f32_bf16_mod: CudaModule,
+  f32_bf16_k: CudaKernel,
+  max_local_size_bytes: Int,
+}
+
+## Build 32-bit Blackwell `InstrDescriptorBlockScaled` for MXFP8 `128 x 128`
+## (`A = E4M3 (0)`, `B = E4M3 (0)`, `K-major`, `UE8M0 (1)`, `sf_id = k_sub`).
+pub fn tc5_dense_mxfp8_idesc(k_sub: Int) -> Int =
+  ((k_sub & 3) << 29) |
+  (8 << 24) |
+  (1 << 23) |
+  (16 << 17) |
+  ((k_sub & 3) << 4)
+
+fn td_hex32(v: Int) -> String = {
+  let digits = "0123456789ABCDEF"
+  var out = "0x"
+  var sh = 28
+  while sh >= 0 {
+    let nib = (v >>> sh) & 15
+    out = out ++ str.slice(digits, nib, nib + 1)
+    sh = sh - 4
+  }
+  out
+}
+
+fn td_hdr() -> String =
+  ".version 9.2\n.target sm_100a\n.address_size 64\n"
+
+fn td_mbar_wait(mbar: String, phase: String, lbl: String) -> String =
+  lbl ++ ":\n" ++
+  "  mbarrier.try_wait.parity.shared::cta.b64 %p_mb, [" ++ mbar ++ "], " ++ phase ++ ";\n" ++
+  "  @!%p_mb bra " ++ lbl ++ ";\n"
+
+## Encode 2D `TmaU8` (`SWIZZLE_128B`, `box = (128, 128)`) TMA descriptor for
+## dense row-major FP8 matrix `[rows, cols]` (`rows % 128 == 0`, `cols % 128 == 0`).
+pub fn encode_tc5_dense_tmap_fp8(
+  d_mat: DeviceBuffer[F8E4M3FN],
+  rows: Int,
+  cols: Int,
+) -> Result[TensorMap, ForeignError] !io =
+  encode_tma_tiled_2d(
+    d_mat,
+    TmaU8,
+    cols,
+    rows,
+    cols,
+    128,
+    128,
+    swizzle = TmaSwizzle128B,
+    l2_promo = TmaL2_256B,
+  )
+
+# ---- 1. Load-Time 32x32 UE8M0 -> 32x128b Scale Atom Expander ----
+
+## Generate PTX to expand raw `[rows/32, full_ng]` `UE8M0` scales (starting at
+## column group `off_ng`, width `sub_ng = cols/32`) into `32x128b` `tcgen05`
+## scale atoms `[rows/128, cols/128, 128]` `I32`.
+## Grid: `(rows / 128, cols / 128)`, Block: `128`.
+pub fn ptx_dsv41_repack_fp8_s32_to_tc5_sf_src() -> String =
+  td_hdr() ++
+  ".visible .entry ptx_dsv41_repack_fp8_s32_to_tc5_sf(\n" ++
+  "  .param .u64 p_src_s, .param .u64 p_dst_sf,\n" ++
+  "  .param .u32 full_ng, .param .u32 sub_ng, .param .u32 off_ng\n" ++
+  ") .reqntid 128, 1, 1 {\n" ++
+  "  .reg .b32 %r_tid, %r_rhi, %r_mb, %r_kb, %r_fng, %r_sng, %r_ong, %r_nkb, %r_rblk, %r_g0;\n" ++
+  "  .reg .b32 %rb0, %rb1, %rb2, %rb3, %rw, %rt0;\n" ++
+  "  .reg .u64 %rd_src, %rd_dst, %rd_t0, %rd_t1;\n" ++
+  "  mov.u32 %r_tid, %tid.x; and.b32 %r_rhi, %r_tid, 3;\n" ++
+  "  mov.u32 %r_mb, %ctaid.x; mov.u32 %r_kb, %ctaid.y;\n" ++
+  "  ld.param.u32 %r_fng, [full_ng]; ld.param.u32 %r_sng, [sub_ng]; ld.param.u32 %r_ong, [off_ng];\n" ++
+  "  ld.param.u64 %rd_src, [p_src_s]; ld.param.u64 %rd_dst, [p_dst_sf];\n" ++
+  "  shr.u32 %r_nkb, %r_sng, 2;\n" ++
+  "  shl.b32 %rt0, %r_mb, 2; add.u32 %r_rblk, %rt0, %r_rhi;\n" ++
+  "  shl.b32 %rt0, %r_kb, 2; add.u32 %r_g0, %r_ong, %rt0;\n" ++
+  "  mul.wide.u32 %rd_t0, %r_rblk, %r_fng; cvt.u64.u32 %rd_t1, %r_g0; add.u64 %rd_t0, %rd_t0, %rd_t1;\n" ++
+  "  add.u64 %rd_t0, %rd_src, %rd_t0;\n" ++
+  "  ld.global.nc.u8 %rb0, [%rd_t0]; ld.global.nc.u8 %rb1, [%rd_t0+1];\n" ++
+  "  ld.global.nc.u8 %rb2, [%rd_t0+2]; ld.global.nc.u8 %rb3, [%rd_t0+3];\n" ++
+  "  shl.b32 %rb1, %rb1, 8; shl.b32 %rb2, %rb2, 16; shl.b32 %rb3, %rb3, 24;\n" ++
+  "  or.b32 %rw, %rb0, %rb1; or.b32 %rw, %rw, %rb2; or.b32 %rw, %rw, %rb3;\n" ++
+  "  mad.lo.u32 %rt0, %r_mb, %r_nkb, %r_kb;\n" ++
+  "  cvt.u64.u32 %rd_t0, %rt0; shl.b64 %rd_t0, %rd_t0, 9;\n" ++
+  "  cvt.u64.u32 %rd_t1, %r_tid; shl.b64 %rd_t1, %rd_t1, 2;\n" ++
+  "  add.u64 %rd_t0, %rd_t0, %rd_t1; add.u64 %rd_t0, %rd_dst, %rd_t0;\n" ++
+  "  st.global.u32 [%rd_t0], %rw;\n" ++
+  "  ret;\n}\n"
+
+# ---- 2. Online Dense F16/BF16 -> MXFP8 Quantizer (`M % 128 == 0`, `K % 128 == 0`) ----
+
+## Generate PTX to quantize dense `[M, K]` F16 (`is_f16 = 1`) or BF16
+## (`is_f16 = 0`) activations into `out_f8[M, K]` + `32x128b` `out_sf`.
+## Grid: `(K / 128, M / 128)`, Block: `256`.
+pub fn ptx_dsv41_pf_tc5_quant_dense_src() -> String =
+  td_hdr() ++
+  ".visible .entry ptx_dsv41_pf_tc5_quant_dense(\n" ++
+  "  .param .u64 p_in, .param .u64 p_out_f8, .param .u64 p_out_sf,\n" ++
+  "  .param .u32 m_dim, .param .u32 k_dim, .param .u32 is_f16\n" ++
+  ") .reqntid 256, 1, 1 {\n" ++
+  "  .shared .align 16 .b8 s_sf[512];\n" ++
+  "  .reg .pred %p<5>;\n" ++
+  "  .reg .b16 %rh0, %rh1, %rh2, %rh3, %h0, %h1;\n" ++
+  "  .reg .b32 %r_tid, %r_hw, %r_l16, %r_grp4, %r_sub4, %r_kblk, %r_mblk, %r_k, %r_nk128, %r_isf;\n" ++
+  "  .reg .b32 %r_step, %r_rin, %r_row, %r_col, %r_sm_sf;\n" ++
+  "  .reg .b32 %rx0, %rx1, %rx2, %rx3, %rt0, %rt1, %r_e, %r_inv, %r_rlo, %r_rhi, %rq0, %rq1;\n" ++
+  "  .reg .f32 %f0, %f1, %f2, %f3, %f4, %f5, %f6, %f7, %fa, %fb, %fmax, %fsh, %finv;\n" ++
+  "  .reg .u64 %rd_in, %rd_out, %rd_sf, %rd_off, %rd_t0;\n" ++
+  "  mov.u32 %r_tid, %tid.x; shr.u32 %r_hw, %r_tid, 4; and.b32 %r_l16, %r_tid, 15;\n" ++
+  "  shr.u32 %r_grp4, %r_l16, 2; and.b32 %r_sub4, %r_l16, 3;\n" ++
+  "  mov.u32 %r_kblk, %ctaid.x; mov.u32 %r_mblk, %ctaid.y; mov.u32 %r_sm_sf, s_sf;\n" ++
+  "  ld.param.u32 %r_k, [k_dim]; shr.u32 %r_nk128, %r_k, 7; ld.param.u32 %r_isf, [is_f16];\n" ++
+  "  setp.ne.u32 %p4, %r_isf, 0;\n" ++
+  "  ld.param.u64 %rd_in, [p_in]; ld.param.u64 %rd_out, [p_out_f8]; ld.param.u64 %rd_sf, [p_out_sf];\n" ++
+  "  shl.b32 %rt0, %r_kblk, 7; shl.b32 %rt1, %r_l16, 3; add.u32 %r_col, %rt0, %rt1;\n" ++
+  "  mov.u32 %r_step, 0;\n" ++
+  "ROW_L:\n" ++
+  "  setp.ge.u32 %p0, %r_step, 8; @%p0 bra FLUSH;\n" ++
+  "  shl.b32 %rt0, %r_step, 4; add.u32 %r_rin, %rt0, %r_hw;\n" ++
+  "  shl.b32 %rt0, %r_mblk, 7; add.u32 %r_row, %rt0, %r_rin;\n" ++
+  "  mul.wide.u32 %rd_off, %r_row, %r_k; cvt.u64.u32 %rd_t0, %r_col; add.u64 %rd_off, %rd_off, %rd_t0;\n" ++
+  "  shl.b64 %rd_t0, %rd_off, 1; add.u64 %rd_t0, %rd_in, %rd_t0;\n" ++
+  "  ld.global.nc.v4.b32 {%rx0, %rx1, %rx2, %rx3}, [%rd_t0];\n" ++
+  "  @%p4 bra CVT_F16;\n" ++
+  "  shl.b32 %rt0, %rx0, 16; mov.b32 %f0, %rt0; and.b32 %rt1, %rx0, 0xFFFF0000; mov.b32 %f1, %rt1;\n" ++
+  "  shl.b32 %rt0, %rx1, 16; mov.b32 %f2, %rt0; and.b32 %rt1, %rx1, 0xFFFF0000; mov.b32 %f3, %rt1;\n" ++
+  "  shl.b32 %rt0, %rx2, 16; mov.b32 %f4, %rt0; and.b32 %rt1, %rx2, 0xFFFF0000; mov.b32 %f5, %rt1;\n" ++
+  "  shl.b32 %rt0, %rx3, 16; mov.b32 %f6, %rt0; and.b32 %rt1, %rx3, 0xFFFF0000; mov.b32 %f7, %rt1;\n" ++
+  "  bra DO_AMAX;\n" ++
+  "CVT_F16:\n" ++
+  "  mov.b32 {%h0, %h1}, %rx0; cvt.f32.f16 %f0, %h0; cvt.f32.f16 %f1, %h1;\n" ++
+  "  mov.b32 {%h0, %h1}, %rx1; cvt.f32.f16 %f2, %h0; cvt.f32.f16 %f3, %h1;\n" ++
+  "  mov.b32 {%h0, %h1}, %rx2; cvt.f32.f16 %f4, %h0; cvt.f32.f16 %f5, %h1;\n" ++
+  "  mov.b32 {%h0, %h1}, %rx3; cvt.f32.f16 %f6, %h0; cvt.f32.f16 %f7, %h1;\n" ++
+  "DO_AMAX:\n" ++
+  "  abs.f32 %fa, %f0; abs.f32 %fb, %f1; max.f32 %fmax, %fa, %fb;\n" ++
+  "  abs.f32 %fa, %f2; abs.f32 %fb, %f3; max.f32 %fa, %fa, %fb; max.f32 %fmax, %fmax, %fa;\n" ++
+  "  abs.f32 %fa, %f4; abs.f32 %fb, %f5; max.f32 %fa, %fa, %fb; max.f32 %fmax, %fmax, %fa;\n" ++
+  "  abs.f32 %fa, %f6; abs.f32 %fb, %f7; max.f32 %fa, %fa, %fb; max.f32 %fmax, %fmax, %fa;\n" ++
+  "  shfl.sync.bfly.b32 %fsh, %fmax, 2, 31, 0xFFFFFFFF; max.f32 %fmax, %fmax, %fsh;\n" ++
+  "  shfl.sync.bfly.b32 %fsh, %fmax, 1, 31, 0xFFFFFFFF; max.f32 %fmax, %fmax, %fsh;\n" ++
+  "  setp.gt.f32 %p1, %fmax, 0f00000000; @!%p1 bra ZB;\n" ++
+  "  mul.f32 %fa, %fmax, 0f3B124925;\n" ++
+  "  mov.b32 %rt0, %fa; add.u32 %rt0, %rt0, 0x007FFFFF; shr.u32 %r_e, %rt0, 23;\n" ++
+  "  max.u32 %r_e, %r_e, 1; min.u32 %r_e, %r_e, 254;\n" ++
+  "  sub.u32 %r_inv, 254, %r_e; shl.b32 %r_inv, %r_inv, 23; mov.b32 %finv, %r_inv; bra DQ;\n" ++
+  "ZB:\n" ++
+  "  mov.u32 %r_e, 0; mov.f32 %finv, 0f00000000;\n" ++
+  "DQ:\n" ++
+  "  mul.f32 %f0, %f0, %finv; mul.f32 %f1, %f1, %finv;\n" ++
+  "  mul.f32 %f2, %f2, %finv; mul.f32 %f3, %f3, %finv;\n" ++
+  "  mul.f32 %f4, %f4, %finv; mul.f32 %f5, %f5, %finv;\n" ++
+  "  mul.f32 %f6, %f6, %finv; mul.f32 %f7, %f7, %finv;\n" ++
+  "  cvt.rn.satfinite.e4m3x2.f32 %rh0, %f1, %f0; cvt.rn.satfinite.e4m3x2.f32 %rh1, %f3, %f2;\n" ++
+  "  cvt.rn.satfinite.e4m3x2.f32 %rh2, %f5, %f4; cvt.rn.satfinite.e4m3x2.f32 %rh3, %f7, %f6;\n" ++
+  "  mov.b32 %rq0, {%rh0, %rh1}; mov.b32 %rq1, {%rh2, %rh3};\n" ++
+  "  add.u64 %rd_t0, %rd_out, %rd_off; st.global.v2.b32 [%rd_t0], {%rq0, %rq1};\n" ++
+  "  setp.ne.u32 %p2, %r_sub4, 0; @%p2 bra NX;\n" ++
+  "  and.b32 %r_rlo, %r_rin, 31; shr.u32 %r_rhi, %r_rin, 5;\n" ++
+  "  shl.b32 %rt0, %r_rlo, 4; shl.b32 %rt1, %r_rhi, 2; add.u32 %rt0, %rt0, %rt1; add.u32 %rt0, %rt0, %r_grp4;\n" ++
+  "  add.u32 %rt0, %r_sm_sf, %rt0; st.shared.u8 [%rt0], %r_e;\n" ++
+  "NX:\n" ++
+  "  add.u32 %r_step, %r_step, 1; bra ROW_L;\n" ++
+  "FLUSH:\n" ++
+  "  bar.sync 0; setp.ge.u32 %p3, %r_tid, 32; @%p3 bra DONE;\n" ++
+  "  shl.b32 %rt0, %r_tid, 4; add.u32 %rt1, %r_sm_sf, %rt0;\n" ++
+  "  ld.shared.v4.b32 {%rx0, %rx1, %rx2, %rx3}, [%rt1];\n" ++
+  "  mul.wide.u32 %rd_t0, %r_mblk, %r_nk128; cvt.u64.u32 %rd_off, %r_kblk; add.u64 %rd_t0, %rd_t0, %rd_off;\n" ++
+  "  shl.b64 %rd_t0, %rd_t0, 9; cvt.u64.u32 %rd_off, %rt0; add.u64 %rd_t0, %rd_t0, %rd_off;\n" ++
+  "  add.u64 %rd_t0, %rd_sf, %rd_t0; st.global.v4.b32 [%rd_t0], {%rx0, %rx1, %rx2, %rx3};\n" ++
+  "DONE:\n" ++
+  "  ret;\n}\n"
+
+# ---- 3. Persistent 128x128x128 `tcgen05` MXFP8 Dense GEMM (BF16 or F32 out) ----
+
+fn td_epi_chunk(ch: Int, rel: String) -> String = {
+  let col_off = ch * 32
+  let bf_off = col_off * 2
+  let f32_off = col_off * 4
+  let lbl = "EC" ++ to_string(ch)
+  var ld_regs = ""
+  var i = 0
+  while i < 32 {
+    ld_regs = ld_regs ++ (if i == 0 { "" } else { ", " }) ++ "%rf" ++ to_string(i)
+    i = i + 1
+  }
+  var cvts = ""
+  var j = 0
+  while j < 16 {
+    cvts = cvts ++ "  cvt.rn.bf16x2.f32 %rp" ++ to_string(j) ++ ", %rf" ++ to_string(j * 2 + 1) ++ ", %rf" ++ to_string(j * 2) ++ ";\n"
+    j = j + 1
+  }
+  var f32s = ""
+  var g = 0
+  while g < 8 {
+    f32s = f32s ++
+      "  st.global.cs.v4.f32 [%rd_yrow+" ++ to_string(f32_off + g * 16) ++ "], {%rf" ++
+      to_string(g * 4) ++ ", %rf" ++ to_string(g * 4 + 1) ++ ", %rf" ++ to_string(g * 4 + 2) ++ ", %rf" ++ to_string(g * 4 + 3) ++ "};\n"
+    g = g + 1
+  }
+  "  add.u32 %r_tcol, %r_tmem_row_d, " ++ to_string(col_off) ++ ";\n" ++
+    "  tcgen05.ld.sync.aligned.32x32b.x32.b32 {" ++ ld_regs ++ "}, [%r_tcol];\n" ++
+    "  tcgen05.wait::ld.sync.aligned;\n" ++
+    rel ++
+    "  @%p_f32 bra " ++ lbl ++ "_F32;\n" ++
+    cvts ++
+    "  st.global.cs.v4.b32 [%rd_yrow+" ++ to_string(bf_off) ++ "], {%rp0, %rp1, %rp2, %rp3};\n" ++
+    "  st.global.cs.v4.b32 [%rd_yrow+" ++ to_string(bf_off + 16) ++ "], {%rp4, %rp5, %rp6, %rp7};\n" ++
+    "  st.global.cs.v4.b32 [%rd_yrow+" ++ to_string(bf_off + 32) ++ "], {%rp8, %rp9, %rp10, %rp11};\n" ++
+    "  st.global.cs.v4.b32 [%rd_yrow+" ++ to_string(bf_off + 48) ++ "], {%rp12, %rp13, %rp14, %rp15};\n" ++
+    "  bra " ++ lbl ++ "_D;\n" ++
+    lbl ++ "_F32:\n" ++
+    f32s ++
+    lbl ++ "_D:\n"
+}
+
+fn td_init_mbars() -> String = {
+  var s = ""
+  var i = 0
+  while i < 4 {
+    s = s ++
+      "  mbarrier.init.shared::cta.b64 [%r_meta+${i * 8}], 1;\n" ++
+      "  mbarrier.init.shared::cta.b64 [%r_meta+${64 + i * 8}], 1;\n"
+    i = i + 1
+  }
+  s ++
+    "  mbarrier.init.shared::cta.b64 [%r_meta+128], 1;\n" ++
+    "  mbarrier.init.shared::cta.b64 [%r_meta+136], 1;\n" ++
+    "  mbarrier.init.shared::cta.b64 [%r_meta+144], 128;\n" ++
+    "  mbarrier.init.shared::cta.b64 [%r_meta+152], 128;\n"
+}
+
+## Generate persistent Blackwell `sm_100a` `128 x 128 x 128` `tcgen05` MXFP8
+## dense GEMM (`out_f32 = 0` -> BF16, `out_f32 = 1` -> F32). Block: `192`.
+pub fn ptx_dsv41_pf_tc5_mxfp8_gemm_src() -> String = {
+  let id0 = td_hex32(tc5_dense_mxfp8_idesc(0))
+  let id1 = td_hex32(tc5_dense_mxfp8_idesc(1))
+  let id2 = td_hex32(tc5_dense_mxfp8_idesc(2))
+  let id3 = td_hex32(tc5_dense_mxfp8_idesc(3))
+  let epi =
+    td_epi_chunk(0, "") ++
+    td_epi_chunk(1, "") ++
+    td_epi_chunk(2, "") ++
+    td_epi_chunk(3, "  mbarrier.arrive.shared::cta.b64 %rd_mb_tok, [%r_mb_te];\n")
+  td_hdr() ++
+    ".extern .shared .align 1024 .b8 smem[];\n" ++
+    ".visible .entry ptx_dsv41_pf_tc5_mxfp8_gemm(\n" ++
+    "  .param .align 64 .b8 tmap_a[128],\n" ++
+    "  .param .align 64 .b8 tmap_b[128],\n" ++
+    "  .param .u64 p_sfa, .param .u64 p_sfb, .param .u64 p_y,\n" ++
+    "  .param .u32 m_dim, .param .u32 n_dim, .param .u32 k_dim, .param .u32 out_f32\n" ++
+    ") .reqntid 192, 1, 1 {\n" ++
+    "  .reg .pred %p_mb, %p_d, %p_w, %p_f32, %p0, %p1, %p2;\n" ++
+    "  .reg .b32 %r_tid, %r_warp, %r_lane, %r_sm0, %r_meta, %r_tmem_base;\n" ++
+    "  .reg .b32 %r_m, %r_n, %r_k, %r_nk128, %r_nm, %r_nn, %r_tot, %r_tidx, %r_ncta, %r_titer;\n" ++
+    "  .reg .b32 %r_mt, %r_nt, %r_arow, %r_brow, %r_ke, %r_kstep;\n" ++
+    "  .reg .b32 %r_gstep, %r_stage, %r_pass, %r_phase, %r_acc, %r_apass, %r_aphase;\n" ++
+    "  .reg .b32 %r_sm_st, %r_sm_tmp, %r_sm_sfa, %r_sm_sfb, %r_mb_full, %r_mb_emp, %r_mb_tf, %r_mb_te;\n" ++
+    "  .reg .b32 %r_tmem_d, %r_tsfa, %r_tsfb, %r_lo, %r_hi_swz, %r_hi_sf, %r_tmp, %r_tmem_row_d, %r_tcol;\n" ++
+    "  .reg .b32 %r_id0, %r_id1, %r_id2, %r_id3, %rp<16>;\n" ++
+    "  .reg .f32 %rf<32>;\n" ++
+    "  .reg .u64 %rd_ta, %rd_tb, %rd_sfa, %rd_sfb, %rd_y, %rd_ptr, %rd_tmp, %rd_yrow;\n" ++
+    "  .reg .b64 %rd_mb_tok, %rd_da0, %rd_da1, %rd_da2, %rd_da3, %rd_db0, %rd_db1, %rd_db2, %rd_db3, %rd_dsfa, %rd_dsfb;\n" ++
+    "  mov.u32 %r_tid, %tid.x; shr.u32 %r_warp, %r_tid, 5; and.b32 %r_lane, %r_tid, 31;\n" ++
+    "  mov.u32 %r_sm0, smem; add.u32 %r_meta, %r_sm0, 135168;\n" ++
+    "  setp.ne.u32 %p0, %r_tid, 0; @%p0 bra SKIP_MB;\n" ++
+    td_init_mbars() ++
+    "  fence.mbarrier_init.release.cluster;\n" ++
+    "SKIP_MB:\n" ++
+    "  setp.ne.u32 %p0, %r_warp, 0; @%p0 bra SKIP_TMEM;\n" ++
+    "  tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r_meta+160], 512;\n" ++
+    "SKIP_TMEM:\n" ++
+    "  bar.sync 0; ld.shared.u32 %r_tmem_base, [%r_meta+160];\n" ++
+    "  ld.param.u32 %r_m, [m_dim]; ld.param.u32 %r_n, [n_dim]; ld.param.u32 %r_k, [k_dim];\n" ++
+    "  shr.u32 %r_nm, %r_m, 7; shr.u32 %r_nn, %r_n, 7; shr.u32 %r_nk128, %r_k, 7;\n" ++
+    "  mul.lo.u32 %r_tot, %r_nm, %r_nn;\n" ++
+    "  mov.u32 %r_tidx, %ctaid.x; mov.u32 %r_ncta, %nctaid.x;\n" ++
+    "  ld.param.u64 %rd_sfa, [p_sfa]; ld.param.u64 %rd_sfb, [p_sfb]; ld.param.u64 %rd_y, [p_y];\n" ++
+    "  ld.param.u32 %r_tmp, [out_f32]; setp.ne.u32 %p_f32, %r_tmp, 0;\n" ++
+    "  setp.eq.u32 %p0, %r_warp, 4; @%p0 bra ROLE_TMA;\n" ++
+    "  setp.eq.u32 %p0, %r_warp, 5; @%p0 bra ROLE_MMA;\n" ++
+    "  // ==================== ROLE: EPILOGUE (WARPS 0..3) ====================\n" ++
+    "  mov.u32 %r_titer, 0;\n" ++
+    "EPI_LOOP:\n" ++
+    "  setp.ge.u32 %p0, %r_tidx, %r_tot; @%p0 bra ALL_DONE;\n" ++
+    "  and.b32 %r_acc, %r_titer, 1; shr.u32 %r_apass, %r_titer, 1; and.b32 %r_aphase, %r_apass, 1;\n" ++
+    "  shl.b32 %r_tmp, %r_acc, 3;\n" ++
+    "  add.u32 %r_mb_tf, %r_meta, 128; add.u32 %r_mb_tf, %r_mb_tf, %r_tmp;\n" ++
+    "  add.u32 %r_mb_te, %r_meta, 144; add.u32 %r_mb_te, %r_mb_te, %r_tmp;\n" ++
+    td_mbar_wait("%r_mb_tf", "%r_aphase", "EPI_WAIT") ++
+    "  tcgen05.fence::after_thread_sync;\n" ++
+    "  div.u32 %r_mt, %r_tidx, %r_nn; rem.u32 %r_nt, %r_tidx, %r_nn;\n" ++
+    "  shl.b32 %r_arow, %r_mt, 7; add.u32 %r_arow, %r_arow, %r_tid;\n" ++
+    "  mul.wide.u32 %rd_yrow, %r_arow, %r_n;\n" ++
+    "  shl.b32 %r_tmp, %r_nt, 7; cvt.u64.u32 %rd_tmp, %r_tmp; add.u64 %rd_yrow, %rd_yrow, %rd_tmp;\n" ++
+    "  @%p_f32 shl.b64 %rd_yrow, %rd_yrow, 2;\n" ++
+    "  @!%p_f32 shl.b64 %rd_yrow, %rd_yrow, 1;\n" ++
+    "  add.u64 %rd_yrow, %rd_y, %rd_yrow;\n" ++
+    "  shl.b32 %r_tmem_d, %r_acc, 7; add.u32 %r_tmem_d, %r_tmem_base, %r_tmem_d;\n" ++
+    "  shl.b32 %r_tmp, %r_warp, 21; or.b32 %r_tmem_row_d, %r_tmem_d, %r_tmp;\n" ++
+    epi ++
+    "  add.u32 %r_tidx, %r_tidx, %r_ncta; add.u32 %r_titer, %r_titer, 1; bra EPI_LOOP;\n" ++
+    "  // ==================== ROLE: TMA PRODUCER (WARP 4, LANE 0) ====================\n" ++
+    "ROLE_TMA:\n" ++
+    "  setp.ne.u32 %p0, %r_lane, 0; @%p0 bra ALL_DONE;\n" ++
+    "  mov.b64 %rd_ta, tmap_a; cvta.param.u64 %rd_ta, %rd_ta;\n" ++
+    "  mov.b64 %rd_tb, tmap_b; cvta.param.u64 %rd_tb, %rd_tb;\n" ++
+    "  mov.u32 %r_gstep, 0; mov.u32 %r_stage, 0; mov.u32 %r_phase, 0;\n" ++
+    "TMA_TILE:\n" ++
+    "  setp.ge.u32 %p0, %r_tidx, %r_tot; @%p0 bra ALL_DONE;\n" ++
+    "  div.u32 %r_mt, %r_tidx, %r_nn; rem.u32 %r_nt, %r_tidx, %r_nn;\n" ++
+    "  shl.b32 %r_arow, %r_mt, 7; shl.b32 %r_brow, %r_nt, 7; mov.u32 %r_kstep, 0;\n" ++
+    "TMA_K:\n" ++
+    "  setp.ge.u32 %p0, %r_kstep, %r_nk128; @%p0 bra TMA_NEXT;\n" ++
+    "  shl.b32 %r_tmp, %r_stage, 3; add.u32 %r_mb_full, %r_meta, %r_tmp;\n" ++
+    "  add.u32 %r_mb_emp, %r_meta, 64; add.u32 %r_mb_emp, %r_mb_emp, %r_tmp;\n" ++
+    "  setp.lt.u32 %p1, %r_gstep, 4; @%p1 bra TMA_GO;\n" ++
+    "  xor.b32 %r_pass, %r_phase, 1;\n" ++
+    td_mbar_wait("%r_mb_emp", "%r_pass", "TMA_WAIT") ++
+    "TMA_GO:\n" ++
+    "  mbarrier.arrive.expect_tx.shared::cta.b64 %rd_mb_tok, [%r_mb_full], 33792;\n" ++
+    "  mul.lo.u32 %r_tmp, %r_stage, 33792; add.u32 %r_sm_st, %r_sm0, %r_tmp;\n" ++
+    "  shl.b32 %r_ke, %r_kstep, 7;\n" ++
+    "  cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%r_sm_st], [%rd_ta, {%r_ke, %r_arow}], [%r_mb_full];\n" ++
+    "  add.u32 %r_sm_tmp, %r_sm_st, 16384;\n" ++
+    "  cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%r_sm_tmp], [%rd_tb, {%r_ke, %r_brow}], [%r_mb_full];\n" ++
+    "  add.u32 %r_sm_tmp, %r_sm_st, 32768;\n" ++
+    "  mul.wide.u32 %rd_ptr, %r_mt, %r_nk128; cvt.u64.u32 %rd_tmp, %r_kstep; add.u64 %rd_ptr, %rd_ptr, %rd_tmp;\n" ++
+    "  shl.b64 %rd_ptr, %rd_ptr, 9; add.u64 %rd_ptr, %rd_sfa, %rd_ptr;\n" ++
+    "  cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%r_sm_tmp], [%rd_ptr], 512, [%r_mb_full];\n" ++
+    "  add.u32 %r_sm_tmp, %r_sm_st, 33280;\n" ++
+    "  mul.wide.u32 %rd_ptr, %r_nt, %r_nk128; cvt.u64.u32 %rd_tmp, %r_kstep; add.u64 %rd_ptr, %rd_ptr, %rd_tmp;\n" ++
+    "  shl.b64 %rd_ptr, %rd_ptr, 9; add.u64 %rd_ptr, %rd_sfb, %rd_ptr;\n" ++
+    "  cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%r_sm_tmp], [%rd_ptr], 512, [%r_mb_full];\n" ++
+    "  add.u32 %r_gstep, %r_gstep, 1; add.u32 %r_stage, %r_stage, 1;\n" ++
+    "  setp.eq.u32 %p2, %r_stage, 4; selp.u32 %r_stage, 0, %r_stage, %p2;\n" ++
+    "  @%p2 xor.b32 %r_phase, %r_phase, 1; add.u32 %r_kstep, %r_kstep, 1; bra TMA_K;\n" ++
+    "TMA_NEXT:\n" ++
+    "  add.u32 %r_tidx, %r_tidx, %r_ncta; bra TMA_TILE;\n" ++
+    "  // ==================== ROLE: MMA CONSUMER (WARP 5, LANE 0) ====================\n" ++
+    "ROLE_MMA:\n" ++
+    "  setp.ne.u32 %p0, %r_lane, 0; @%p0 bra ALL_DONE;\n" ++
+    "  mov.b32 %r_hi_swz, 0x40004040; mov.b32 %r_hi_sf, 0x00004008;\n" ++
+    "  mov.b32 %r_id0, " ++ id0 ++ "; mov.b32 %r_id1, " ++ id1 ++ ";\n" ++
+    "  mov.b32 %r_id2, " ++ id2 ++ "; mov.b32 %r_id3, " ++ id3 ++ ";\n" ++
+    "  mov.u32 %r_gstep, 0; mov.u32 %r_stage, 0; mov.u32 %r_phase, 0; mov.u32 %r_titer, 0;\n" ++
+    "MMA_TILE:\n" ++
+    "  setp.ge.u32 %p0, %r_tidx, %r_tot; @%p0 bra ALL_DONE;\n" ++
+    "  and.b32 %r_acc, %r_titer, 1; shl.b32 %r_tmp, %r_acc, 3;\n" ++
+    "  add.u32 %r_mb_tf, %r_meta, 128; add.u32 %r_mb_tf, %r_mb_tf, %r_tmp;\n" ++
+    "  add.u32 %r_mb_te, %r_meta, 144; add.u32 %r_mb_te, %r_mb_te, %r_tmp;\n" ++
+    "  setp.lt.u32 %p1, %r_titer, 2; @%p1 bra MMA_K0;\n" ++
+    "  shr.u32 %r_apass, %r_titer, 1; sub.u32 %r_apass, %r_apass, 1; and.b32 %r_aphase, %r_apass, 1;\n" ++
+    td_mbar_wait("%r_mb_te", "%r_aphase", "MMA_WTE") ++
+    "MMA_K0:\n" ++
+    "  shl.b32 %r_tmem_d, %r_acc, 7; add.u32 %r_tmem_d, %r_tmem_base, %r_tmem_d; mov.u32 %r_kstep, 0;\n" ++
+    "MMA_K:\n" ++
+    "  setp.ge.u32 %p0, %r_kstep, %r_nk128; @%p0 bra MMA_CMT;\n" ++
+    "  shl.b32 %r_tmp, %r_stage, 3; add.u32 %r_mb_full, %r_meta, %r_tmp;\n" ++
+    "  add.u32 %r_mb_emp, %r_meta, 64; add.u32 %r_mb_emp, %r_mb_emp, %r_tmp;\n" ++
+    td_mbar_wait("%r_mb_full", "%r_phase", "MMA_WF") ++
+    "  tcgen05.fence::after_thread_sync;\n" ++
+    "  mul.lo.u32 %r_tmp, %r_stage, 33792; add.u32 %r_sm_st, %r_sm0, %r_tmp;\n" ++
+    "  shl.b32 %r_tmp, %r_stage, 2;\n" ++
+    "  add.u32 %r_tsfa, %r_tmem_base, 256; add.u32 %r_tsfa, %r_tsfa, %r_tmp;\n" ++
+    "  add.u32 %r_tsfb, %r_tmem_base, 272; add.u32 %r_tsfb, %r_tsfb, %r_tmp;\n" ++
+    "  add.u32 %r_sm_sfa, %r_sm_st, 32768;\n" ++
+    "  shr.u32 %r_lo, %r_sm_sfa, 4; and.b32 %r_lo, %r_lo, 0x3FFF; or.b32 %r_lo, %r_lo, 0x00010000;\n" ++
+    "  mov.b64 %rd_dsfa, {%r_lo, %r_hi_sf}; tcgen05.cp.cta_group::1.32x128b.warpx4 [%r_tsfa], %rd_dsfa;\n" ++
+    "  add.u32 %r_sm_sfb, %r_sm_st, 33280;\n" ++
+    "  shr.u32 %r_lo, %r_sm_sfb, 4; and.b32 %r_lo, %r_lo, 0x3FFF; or.b32 %r_lo, %r_lo, 0x00010000;\n" ++
+    "  mov.b64 %rd_dsfb, {%r_lo, %r_hi_sf}; tcgen05.cp.cta_group::1.32x128b.warpx4 [%r_tsfb], %rd_dsfb;\n" ++
+    "  shr.u32 %r_lo, %r_sm_st, 4; and.b32 %r_lo, %r_lo, 0x3FFF; or.b32 %r_lo, %r_lo, 0x00010000;\n" ++
+    "  mov.b64 %rd_da0, {%r_lo, %r_hi_swz};\n" ++
+    "  add.u32 %r_tmp, %r_lo, 2; mov.b64 %rd_da1, {%r_tmp, %r_hi_swz};\n" ++
+    "  add.u32 %r_tmp, %r_lo, 4; mov.b64 %rd_da2, {%r_tmp, %r_hi_swz};\n" ++
+    "  add.u32 %r_tmp, %r_lo, 6; mov.b64 %rd_da3, {%r_tmp, %r_hi_swz};\n" ++
+    "  add.u32 %r_sm_tmp, %r_sm_st, 16384;\n" ++
+    "  shr.u32 %r_lo, %r_sm_tmp, 4; and.b32 %r_lo, %r_lo, 0x3FFF; or.b32 %r_lo, %r_lo, 0x00010000;\n" ++
+    "  mov.b64 %rd_db0, {%r_lo, %r_hi_swz};\n" ++
+    "  add.u32 %r_tmp, %r_lo, 2; mov.b64 %rd_db1, {%r_tmp, %r_hi_swz};\n" ++
+    "  add.u32 %r_tmp, %r_lo, 4; mov.b64 %rd_db2, {%r_tmp, %r_hi_swz};\n" ++
+    "  add.u32 %r_tmp, %r_lo, 6; mov.b64 %rd_db3, {%r_tmp, %r_hi_swz};\n" ++
+    "  setp.ne.u32 %p_d, %r_kstep, 0; setp.eq.u32 %p_w, %r_kstep, %r_kstep;\n" ++
+    "  tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale.scale_vec::1X [%r_tmem_d], %rd_da0, %rd_db0, %r_id0, [%r_tsfa], [%r_tsfb], %p_d;\n" ++
+    "  tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale.scale_vec::1X [%r_tmem_d], %rd_da1, %rd_db1, %r_id1, [%r_tsfa], [%r_tsfb], %p_w;\n" ++
+    "  tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale.scale_vec::1X [%r_tmem_d], %rd_da2, %rd_db2, %r_id2, [%r_tsfa], [%r_tsfb], %p_w;\n" ++
+    "  tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale.scale_vec::1X [%r_tmem_d], %rd_da3, %rd_db3, %r_id3, [%r_tsfa], [%r_tsfb], %p_w;\n" ++
+    "  tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r_mb_emp];\n" ++
+    "  add.u32 %r_gstep, %r_gstep, 1; add.u32 %r_stage, %r_stage, 1;\n" ++
+    "  setp.eq.u32 %p2, %r_stage, 4; selp.u32 %r_stage, 0, %r_stage, %p2;\n" ++
+    "  @%p2 xor.b32 %r_phase, %r_phase, 1; add.u32 %r_kstep, %r_kstep, 1; bra MMA_K;\n" ++
+    "MMA_CMT:\n" ++
+    "  tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r_mb_tf];\n" ++
+    "  add.u32 %r_tidx, %r_tidx, %r_ncta; add.u32 %r_titer, %r_titer, 1; bra MMA_TILE;\n" ++
+    "ALL_DONE:\n" ++
+    "  bar.sync 0; setp.ne.u32 %p0, %r_warp, 0; @%p0 bra EXIT_NOW;\n" ++
+    "  tcgen05.dealloc.cta_group::1.sync.aligned.b32 %r_tmem_base, 512;\n" ++
+    "EXIT_NOW:\n" ++
+    "  ret;\n}\n"
+}
+
+# ---- 4. Vectorized F32 <-> BF16 Cast for `NcclBF16` Prefill AllReduce ----
+
+## Generate vectorized 4-element F32 <-> BF16 cast (`to_f32 = 0`: F32->BF16,
+## `to_f32 = 1`: BF16->F32). Grid: `ceil_div(n_elems, 1024)`, Block: `256`.
+pub fn ptx_dsv41_pf_f32_bf16_cast_src() -> String =
+  td_hdr() ++
+  ".visible .entry ptx_dsv41_pf_f32_bf16_cast(\n" ++
+  "  .param .u64 p_src, .param .u64 p_dst, .param .u32 n_elems, .param .u32 to_f32\n" ++
+  ") .reqntid 256, 1, 1 {\n" ++
+  "  .reg .pred %p0, %p1;\n" ++
+  "  .reg .b32 %r_tid, %r_idx, %r_n, %r_dir, %r0, %r1, %rt0, %rt1;\n" ++
+  "  .reg .f32 %f0, %f1, %f2, %f3;\n" ++
+  "  .reg .u64 %rd_src, %rd_dst, %rd_t0, %rd_t1;\n" ++
+  "  mov.u32 %r_tid, %tid.x; mov.u32 %rt0, %ctaid.x; shl.b32 %rt0, %rt0, 8; add.u32 %r_idx, %rt0, %r_tid;\n" ++
+  "  shl.b32 %r_idx, %r_idx, 2; ld.param.u32 %r_n, [n_elems];\n" ++
+  "  setp.ge.u32 %p0, %r_idx, %r_n; @%p0 bra DONE;\n" ++
+  "  ld.param.u64 %rd_src, [p_src]; ld.param.u64 %rd_dst, [p_dst]; ld.param.u32 %r_dir, [to_f32];\n" ++
+  "  setp.ne.u32 %p1, %r_dir, 0; @%p1 bra BF_TO_F32;\n" ++
+  "  cvt.u64.u32 %rd_t0, %r_idx; shl.b64 %rd_t1, %rd_t0, 2; add.u64 %rd_t1, %rd_src, %rd_t1;\n" ++
+  "  ld.global.cs.v4.f32 {%f0, %f1, %f2, %f3}, [%rd_t1];\n" ++
+  "  cvt.rn.bf16x2.f32 %r0, %f1, %f0; cvt.rn.bf16x2.f32 %r1, %f3, %f2;\n" ++
+  "  shl.b64 %rd_t1, %rd_t0, 1; add.u64 %rd_t1, %rd_dst, %rd_t1;\n" ++
+  "  st.global.cs.v2.b32 [%rd_t1], {%r0, %r1}; bra DONE;\n" ++
+  "BF_TO_F32:\n" ++
+  "  cvt.u64.u32 %rd_t0, %r_idx; shl.b64 %rd_t1, %rd_t0, 1; add.u64 %rd_t1, %rd_src, %rd_t1;\n" ++
+  "  ld.global.cs.v2.b32 {%r0, %r1}, [%rd_t1];\n" ++
+  "  shl.b32 %rt0, %r0, 16; mov.b32 %f0, %rt0; and.b32 %rt1, %r0, 0xFFFF0000; mov.b32 %f1, %rt1;\n" ++
+  "  shl.b32 %rt0, %r1, 16; mov.b32 %f2, %rt0; and.b32 %rt1, %r1, 0xFFFF0000; mov.b32 %f3, %rt1;\n" ++
+  "  shl.b64 %rd_t1, %rd_t0, 2; add.u64 %rd_t1, %rd_dst, %rd_t1;\n" ++
+  "  st.global.cs.v4.f32 [%rd_t1], {%f0, %f1, %f2, %f3};\n" ++
+  "DONE:\n" ++
+  "  ret;\n}\n"
+
+# ---- 5. Compile, Precompile & Launch Wrappers ----
+
+fn td_compile_one(
+  src: String,
+  name: String,
+  target: String,
+  cache_dir: String,
+) -> Result[(CudaModule, CudaKernel, Int), ForeignError] !io = {
+  let r = compile_ptx(src, name, target, cache_root = Some(cache_dir))?
+  let m = load_cuda_cubin(r.cubin)?
+  let k = match get_cuda_kernel(m, name) {
+    Ok(k) -> k
+    Err(e) -> {
+      let _ = unload_cuda_module(m)
+      return Err(e)
+    }
+  }
+  let a = match cuda_kernel_attrs(k) {
+    Ok(a) -> a
+    Err(e) -> {
+      let _ = unload_cuda_module(m)
+      return Err(e)
+    }
+  }
+  if a.local_size_bytes != 0 {
+    let _ = unload_cuda_module(m)
+    return Err(ForeignError {
+      kind = "dsv41.tc5_dense_spill",
+      message = "${name} spilled ${a.local_size_bytes} B local memory",
+      cause = None,
+    })
+  }
+  Ok((m, k, a.local_size_bytes))
+}
+
+## Precompile all 4 `sm_100a` `tc5` dense MXFP8 GEMM & BF16 AR cast PTX kernels.
+pub fn precompile_dsv41_tc5_dense_ptx(
+  arch: String,
+  cache_dir: String,
+) -> Result[Int, ForeignError] !io = {
+  if not str.starts_with(arch, "sm_100") {
+    return Ok(0)
+  }
+  let specs = [
+    ("ptx_dsv41_repack_fp8_s32_to_tc5_sf", ptx_dsv41_repack_fp8_s32_to_tc5_sf_src()),
+    ("ptx_dsv41_pf_tc5_quant_dense", ptx_dsv41_pf_tc5_quant_dense_src()),
+    ("ptx_dsv41_pf_tc5_mxfp8_gemm", ptx_dsv41_pf_tc5_mxfp8_gemm_src()),
+    ("ptx_dsv41_pf_f32_bf16_cast", ptx_dsv41_pf_f32_bf16_cast_src()),
+  ]
+  for (nm, src) in specs {
+    let _ = compile_ptx(src, nm, "sm_100a", cache_root = Some(cache_dir))?
+  }
+  Ok(len(specs))
+}
+
+## Compile and load all 4 `sm_100a` `tc5` dense MXFP8 GEMM & BF16 AR cast PTX kernels.
+pub fn compile_dsv41_tc5_dense_ptx(
+  arch: String,
+  cache_dir: String,
+) -> Result[Dsv41Tc5DensePtxBundle, ForeignError] !io = {
+  let target = if str.starts_with(arch, "sm_100") { "sm_100a" } else { arch }
+  let (m0, k0, l0) = td_compile_one(ptx_dsv41_repack_fp8_s32_to_tc5_sf_src(), "ptx_dsv41_repack_fp8_s32_to_tc5_sf", target, cache_dir)?
+  let (m1, k1, l1) = td_compile_one(ptx_dsv41_pf_tc5_quant_dense_src(), "ptx_dsv41_pf_tc5_quant_dense", target, cache_dir)?
+  let (m2, k2, l2) = td_compile_one(ptx_dsv41_pf_tc5_mxfp8_gemm_src(), "ptx_dsv41_pf_tc5_mxfp8_gemm", target, cache_dir)?
+  let (m3, k3, l3) = td_compile_one(ptx_dsv41_pf_f32_bf16_cast_src(), "ptx_dsv41_pf_f32_bf16_cast", target, cache_dir)?
+  Ok(Dsv41Tc5DensePtxBundle {
+    target_arch = target,
+    repack_sf_mod = m0, repack_sf_k = k0,
+    quant_dense_mod = m1, quant_dense_k = k1,
+    mxfp8_gemm_mod = m2, mxfp8_gemm_k = k2,
+    f32_bf16_mod = m3, f32_bf16_k = k3,
+    max_local_size_bytes = l0 | l1 | l2 | l3,
+  })
+}
+
+## Unload all 4 `tc5` dense MXFP8 CUDA modules.
+pub fn unload_dsv41_tc5_dense_ptx(b: Dsv41Tc5DensePtxBundle) -> Unit !io = {
+  let _ = unload_cuda_module(b.repack_sf_mod)
+  let _ = unload_cuda_module(b.quant_dense_mod)
+  let _ = unload_cuda_module(b.mxfp8_gemm_mod)
+  let _ = unload_cuda_module(b.f32_bf16_mod)
+}
+
+## Launch load-time 32x32 UE8M0 -> 32x128b scale atom expander.
+pub fn launch_repack_fp8_s32_to_tc5_sf(
+  b: Dsv41Tc5DensePtxBundle,
+  stream: GpuStream,
+  src_s: DeviceBuffer[I32],
+  dst_sf: DeviceBuffer[I32],
+  rows: Int,
+  full_ng: Int,
+  sub_ng: Int,
+  off_ng: Int,
+) -> Result[Unit, ForeignError] !io = {
+  let a0 = arg_buf(src_s)?
+  let a1 = arg_buf(dst_sf)?
+  launch_cuda(
+    b.repack_sf_k,
+    stream,
+    cuda_launch(rows / 128, 128, gy = sub_ng / 4),
+    [a0, a1, arg_i32(full_ng), arg_i32(sub_ng), arg_i32(off_ng)],
+  )
+}
+
+## Launch online dense F16 -> MXFP8 (`E4M3` + `32x128b` `UE8M0`) quantizer.
+pub fn launch_pf_tc5_quant_f16_mxfp8(
+  b: Dsv41Tc5DensePtxBundle,
+  stream: GpuStream,
+  x_f16: DeviceBuffer[F16],
+  out_f8: DeviceBuffer[F8E4M3FN],
+  out_sf: DeviceBuffer[I32],
+  m_dim: Int,
+  k_dim: Int,
+) -> Result[Unit, ForeignError] !io = {
+  let a0 = arg_buf(x_f16)?
+  let a1 = arg_buf(out_f8)?
+  let a2 = arg_buf(out_sf)?
+  launch_cuda(
+    b.quant_dense_k,
+    stream,
+    cuda_launch(k_dim / 128, 256, gy = m_dim / 128),
+    [a0, a1, a2, arg_i32(m_dim), arg_i32(k_dim), arg_i32(1)],
+  )
+}
+
+## Launch persistent `128x128x128` `tcgen05` MXFP8 dense GEMM writing BF16.
+pub fn launch_pf_tc5_mxfp8_gemm_bf16(
+  b: Dsv41Tc5DensePtxBundle,
+  stream: GpuStream,
+  tmap_a: TensorMap,
+  tmap_b: TensorMap,
+  sfa: DeviceBuffer[I32],
+  sfb: DeviceBuffer[I32],
+  out_bf16: DeviceBuffer[BF16],
+  m_dim: Int,
+  n_dim: Int,
+  k_dim: Int,
+) -> Result[Unit, ForeignError] !io = {
+  let a0 = arg_buf(sfa)?
+  let a1 = arg_buf(sfb)?
+  let a2 = arg_buf(out_bf16)?
+  let tot = (m_dim / 128) * (n_dim / 128)
+  let gx = if tot < 148 { tot } else { 148 }
+  launch_cuda(
+    b.mxfp8_gemm_k,
+    stream,
+    cuda_launch(gx, 192, smem_bytes = DSV41_TC5_DENSE_SMEM_BYTES),
+    [arg_tma(tmap_a), arg_tma(tmap_b), a0, a1, a2, arg_i32(m_dim), arg_i32(n_dim), arg_i32(k_dim), arg_i32(0)],
+  )
+}
+
+## Launch persistent `128x128x128` `tcgen05` MXFP8 dense GEMM writing F32.
+pub fn launch_pf_tc5_mxfp8_gemm_f32(
+  b: Dsv41Tc5DensePtxBundle,
+  stream: GpuStream,
+  tmap_a: TensorMap,
+  tmap_b: TensorMap,
+  sfa: DeviceBuffer[I32],
+  sfb: DeviceBuffer[I32],
+  out_f32: DeviceBuffer[F32],
+  m_dim: Int,
+  n_dim: Int,
+  k_dim: Int,
+) -> Result[Unit, ForeignError] !io = {
+  let a0 = arg_buf(sfa)?
+  let a1 = arg_buf(sfb)?
+  let a2 = arg_buf(out_f32)?
+  let tot = (m_dim / 128) * (n_dim / 128)
+  let gx = if tot < 148 { tot } else { 148 }
+  launch_cuda(
+    b.mxfp8_gemm_k,
+    stream,
+    cuda_launch(gx, 192, smem_bytes = DSV41_TC5_DENSE_SMEM_BYTES),
+    [arg_tma(tmap_a), arg_tma(tmap_b), a0, a1, a2, arg_i32(m_dim), arg_i32(n_dim), arg_i32(k_dim), arg_i32(1)],
+  )
+}
+
+## Launch vectorized F32 -> BF16 cast (`n_elems % 4 == 0`).
+pub fn launch_pf_f32_to_bf16(
+  b: Dsv41Tc5DensePtxBundle,
+  stream: GpuStream,
+  src: DeviceBuffer[F32],
+  dst: DeviceBuffer[BF16],
+  n_elems: Int,
+) -> Result[Unit, ForeignError] !io = {
+  let a0 = arg_buf(src)?
+  let a1 = arg_buf(dst)?
+  launch_cuda(
+    b.f32_bf16_k,
+    stream,
+    cuda_launch(ceil_div(n_elems, 1024), 256),
+    [a0, a1, arg_i32(n_elems), arg_i32(0)],
+  )
+}
+
+## Launch vectorized BF16 -> F32 cast (`n_elems % 4 == 0`).
+pub fn launch_pf_bf16_to_f32(
+  b: Dsv41Tc5DensePtxBundle,
+  stream: GpuStream,
+  src: DeviceBuffer[BF16],
+  dst: DeviceBuffer[F32],
+  n_elems: Int,
+) -> Result[Unit, ForeignError] !io = {
+  let a0 = arg_buf(src)?
+  let a1 = arg_buf(dst)?
+  launch_cuda(
+    b.f32_bf16_k,
+    stream,
+    cuda_launch(ceil_div(n_elems, 1024), 256),
+    [a0, a1, arg_i32(n_elems), arg_i32(1)],
+  )
+}
+
+# ---- Offline CPU Unit Tests ----
+
+test "tc5 dense MXFP8 idesc, SMEM budget, and all 4 PTX generators" {
+  assert tc5_dense_mxfp8_idesc(0) == 0x08A00000
+  assert tc5_dense_mxfp8_idesc(3) == 0x68A00030
+  assert DSV41_TC5_DENSE_SMEM_BYTES == 136192
+  assert DSV41_TC5_DENSE_SMEM_BYTES <= 227 * 1024
+  assert str.contains(ptx_dsv41_repack_fp8_s32_to_tc5_sf_src(), "ptx_dsv41_repack_fp8_s32_to_tc5_sf")
+  assert str.contains(ptx_dsv41_pf_tc5_quant_dense_src(), "cvt.rn.satfinite.e4m3x2.f32")
+  assert str.contains(ptx_dsv41_pf_tc5_mxfp8_gemm_src(), "0x08A00000")
+  assert str.contains(ptx_dsv41_pf_f32_bf16_cast_src(), "cvt.rn.bf16x2.f32")
+}
