@@ -9,12 +9,15 @@ error. Refusing non-ELF files before execution guarantees the shell launcher is
 never accidentally invoked during verification.
 """
 
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 BANNER_RE = re.compile(
     r"^dawnc [0-9]+\.[0-9]+\.[0-9]+ \(native\)(?: b1:[0-9a-f]{12})?$"
@@ -58,6 +61,95 @@ def ensure_default_native_dawnc(root):
             f"generation payload missing executable path: {payload!r}"
         )
     return verify_native_dawnc(executable)
+
+
+def compile_native_units_o0(units_dir, out_bin, cc_cache, root, jobs=None):
+    """Compile split C units + runtime/c/dawn_rt.c at -O0 with content-addressed .o caching."""
+    units = Path(units_dir)
+    repo = Path(root).resolve()
+    runtime = repo / "runtime/c"
+    cache = Path(cc_cache)
+    cache.mkdir(parents=True, exist_ok=True)
+    cc_bin = os.environ.get("CC") or "cc"
+    ver = subprocess.run([cc_bin, "--version"], capture_output=True, text=True)
+    is_clang = "clang" in (ver.stdout + ver.stderr).lower()
+    flags = [
+        "-std=c11", "-O0", "-fwrapv", "-fexceptions",
+        "-fno-strict-aliasing", "-ffp-contract=off", "-pthread",
+        "-I", str(units), "-I", str(runtime),
+    ]
+    if is_clang:
+        flags.insert(1, "-Wno-parentheses-equality")
+    srcs = sorted(units.glob("tu*.c"))
+    if not srcs:
+        main_c = units / "main.c"
+        if not main_c.is_file():
+            raise RuntimeError(f"{units} holds no translation unit (tu*.c or main.c)")
+        srcs = [main_c]
+    srcs.append(runtime / "dawn_rt.c")
+
+    hdr_hasher = hashlib.sha256()
+    hdr_hasher.update((cc_bin + "\0" + ver.stdout + "\0" + "\0".join(flags)).encode())
+    for hdir in (units, runtime):
+        for h in sorted(hdir.glob("*.h")):
+            hdr_hasher.update(h.name.encode() + b"\0" + h.read_bytes() + b"\0")
+    hdr_digest = hdr_hasher.hexdigest()
+
+    if jobs is None:
+        try:
+            avail = len(os.sched_getaffinity(0))
+        except AttributeError:
+            avail = os.cpu_count() or 1
+        jobs = max(1, min(avail, 4))
+
+    objs = []
+    to_compile = []
+    for src in srcs:
+        src_bytes = src.read_bytes()
+        key = hashlib.sha256(
+            hdr_digest.encode() + b"\0" + src.name.encode() + b"\0" + src_bytes
+        ).hexdigest()[:32]
+        obj = cache / f"{key}.o"
+        objs.append(obj)
+        if not obj.is_file():
+            to_compile.append((len(src_bytes), src, obj))
+
+    def compile_one(item):
+        _, src, obj = item
+        if obj.is_file():
+            return None
+        fd, tmp_name = tempfile.mkstemp(prefix=".obj-", suffix=".o", dir=str(cache))
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            res = subprocess.run(
+                [cc_bin, *flags, "-c", str(src), "-o", str(tmp_path)],
+                capture_output=True, text=True,
+            )
+            if res.returncode != 0:
+                tmp_path.unlink(missing_ok=True)
+                return f"C compile failed for {src.name}:\n{(res.stdout + res.stderr)[-3000:]}"
+            os.replace(tmp_path, obj)
+            return None
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    if to_compile:
+        to_compile.sort(reverse=True)
+        with ThreadPoolExecutor(max_workers=min(jobs, len(to_compile))) as pool:
+            errors = [e for e in pool.map(compile_one, to_compile) if e]
+        if errors:
+            raise RuntimeError("\n".join(errors))
+
+    link = subprocess.run(
+        [cc_bin, *flags, "-o", str(out_bin), *map(str, objs), "-lm"],
+        capture_output=True, text=True,
+    )
+    if link.returncode != 0:
+        raise RuntimeError(
+            f"C link failed for {out_bin}:\n{(link.stdout + link.stderr)[-3000:]}"
+        )
 
 
 def verify_native_dawnc(candidate):
