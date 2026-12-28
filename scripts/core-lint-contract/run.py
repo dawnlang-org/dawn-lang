@@ -32,7 +32,11 @@ which is cheap and runs in tree-policy.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
+
+# JVM C emitter and independent native oracle; keep this consumer independent of the default chain.
+os.environ["DAWN_SEED_CHAIN"] = "jar"
 from pathlib import Path
 import re
 import runpy
@@ -44,12 +48,9 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
-from native_driver_contract import (
-    compile_native_units_o0,
-    ensure_default_native_dawnc,
-    verify_native_dawnc,
-)
+from native_driver_contract import verify_native_dawnc
 HERE = ROOT / "scripts/core-lint-contract"
+DAWN = os.environ.get("DAWN_BIN", str(ROOT / "bin/dawn"))
 SPIKE = ROOT / "scripts/spike-native"
 
 # Static mutants that test JVM emitter modules importing Java ASM classes.
@@ -127,10 +128,12 @@ def module_of(rel: str) -> str:
     return rel.removeprefix("selfhost/src/").removesuffix(".dawn")
 
 
-def probe_static(tree: Path, kind: str, target: str, dawnc: str):
+def probe_static(tree: Path, kind: str, target: str, dawnc: str = ""):
     if kind == "parity":
         return run([sys.executable, str(tree / target)])
-    return run([dawnc, "test", "-O0", str(tree / target)])
+    if dawnc:
+        return run([dawnc, "test", "-O0", str(tree / target)])
+    return run([DAWN, "test", str(tree / target)])
 
 
 def static_red(name: str, kind: str, target: str, owner: str, result) -> bool:
@@ -151,7 +154,25 @@ def static_red(name: str, kind: str, target: str, owner: str, result) -> bool:
         result.stdout, re.M) is not None
 
 
-def build_native(dawnc: str, tree: Path, out_bin: Path, cc_cache: Path) -> None:
+def build(tree: Path, jar: Path) -> None:
+    result = run([DAWN, "build", str(tree / "selfhost"), "-o", str(jar)])
+    if result.returncode != 0:
+        raise SystemExit(f"FAIL: could not build {jar.name}\n{result.stdout}")
+
+
+def precompile_rt(obj_path: Path) -> None:
+    cc = os.environ.get("CC") or "cc"
+    flags = [
+        "-std=c11", "-Wno-parentheses-equality", "-O0", "-fwrapv", "-fexceptions",
+        "-fno-strict-aliasing", "-ffp-contract=off", "-pthread",
+        "-I", str(ROOT / "runtime/c"),
+    ]
+    res = run([cc] + flags + ["-c", str(ROOT / "runtime/c/dawn_rt.c"), "-o", str(obj_path)])
+    if res.returncode != 0:
+        raise SystemExit(f"FAIL: could not precompile runtime/c/dawn_rt.c\n{res.stdout}")
+
+
+def build_native(dawnc: str, tree: Path, out_bin: Path, rt_obj: Path) -> None:
     units_dir = out_bin.with_suffix(".units")
     if units_dir.exists():
         shutil.rmtree(units_dir)
@@ -159,19 +180,51 @@ def build_native(dawnc: str, tree: Path, out_bin: Path, cc_cache: Path) -> None:
                 "--split", str(units_dir), "--std", str(ROOT / "std")])
     if emit.returncode != 0:
         raise SystemExit(f"FAIL: could not emit C for {out_bin.name}\n{emit.stdout}")
-    try:
-        compile_native_units_o0(units_dir, out_bin, cc_cache, ROOT)
-    except RuntimeError as exc:
-        raise SystemExit(f"FAIL: {exc}") from exc
+    cc = os.environ.get("CC") or "cc"
+    avail = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    jobs = max(1, min(avail, 4))
+    srcs = sorted(units_dir.glob("tu*.c"))
+    if not srcs:
+        srcs = [units_dir / "main.c"]
+    flags = [
+        "-std=c11", "-Wno-parentheses-equality", "-O0", "-fwrapv", "-fexceptions",
+        "-fno-strict-aliasing", "-ffp-contract=off", "-pthread",
+        "-I", str(units_dir), "-I", str(ROOT / "runtime/c"),
+    ]
+    with tempfile.TemporaryDirectory(prefix="dawn-core-lint-cc-") as objdir:
+        items = [(p.stat().st_size, idx, str(p), os.path.join(objdir, f"{idx:03d}.o"))
+                 for idx, p in enumerate(srcs)]
+
+        def compile_one(item):
+            _, _, src, obj = item
+            return subprocess.run([cc] + flags + ["-c", src, "-o", obj],
+                                  text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+        with ThreadPoolExecutor(max_workers=min(jobs, len(items))) as pool:
+            results = list(pool.map(compile_one, sorted(items, reverse=True)))
+        for res in results:
+            if res.returncode != 0:
+                raise SystemExit(f"FAIL: C compile failed for {out_bin.name}\n{res.stdout}")
+        objs = [obj for _, _, _, obj in sorted(items, key=lambda item: item[1])]
+        objs.append(str(rt_obj))
+        link = run([cc] + flags + ["-o", str(out_bin)] + objs + ["-lm"])
+        if link.returncode != 0:
+            raise SystemExit(f"FAIL: C link failed for {out_bin.name}\n{link.stdout}")
 
 
-def compile_with(compiler: Path, prog: Path, out: Path, lint: bool):
+def compile_with(compiler: Path, backend: str, prog: Path, out: Path, lint: bool,
+                 native_mode: bool = False):
     env = dict(os.environ)
     env.pop("DAWN_CORE_LINT", None)
     if lint:
         env["DAWN_CORE_LINT"] = "1"
-    target = out / (prog.name + ".c")
-    return run([str(compiler), "emitc", str(prog), "-o", str(target)],
+    if native_mode:
+        target = out / (prog.name + ".c")
+        return run([str(compiler), "emitc", str(prog), "-o", str(target)],
+                   env=env, timeout=300)
+    mode = "__emit" if backend == "jvm" else "__emitc"
+    target = out / (prog.name + (".classes" if backend == "jvm" else ".c"))
+    return run(["java", "-XX:-UsePerfData", "-Xss512m", "-Xmx2g", "-jar", str(compiler), mode, str(prog), "-o", str(target)],
                env=env, timeout=300)
 
 
@@ -195,14 +248,8 @@ def main() -> None:
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
             raise SystemExit(2)
-    else:
-        try:
-            dawnc, _banner = ensure_default_native_dawnc(ROOT)
-        except ValueError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            raise SystemExit(2)
-    os.environ.pop("DAWN_SEED_CHAIN", None)
-    os.environ.pop("DAWN_SEED", None)
+        os.environ.pop("DAWN_SEED_CHAIN", None)
+        os.environ.pop("DAWN_SEED", None)
     started = time.monotonic()
     mutations = runpy.run_path(str(HERE / "mutate.py"))
     registry = mutations["MUTATIONS"]
@@ -210,12 +257,13 @@ def main() -> None:
     missing = set(registry) ^ (set(STATIC) | set(LINT))
     if missing:
         raise SystemExit(f"FAIL: mutate.py and run.py disagree about {sorted(missing)}")
-    active_static = {k: v for k, v in STATIC.items() if k not in JVM_ONLY_STATIC}
+    active_static = {k: v for k, v in STATIC.items()
+                     if not (dawnc and k in JVM_ONLY_STATIC)}
     failures = []
     with tempfile.TemporaryDirectory(prefix="dawn-core-lint-") as temp:
         temp = Path(temp)
         head = temp / "head"
-        copy_tree(head, strip_java=True)
+        copy_tree(head, strip_java=bool(dawnc))
         if args.only in (None, "static"):
             for probe in sorted({(k, t) for k, t, _ in active_static.values()}):
                 result = probe_static(head, *probe, dawnc=dawnc)
@@ -224,7 +272,7 @@ def main() -> None:
                 print(f"OK: positive control {probe[1]}", flush=True)
             for name, (kind, target, owner) in active_static.items():
                 tree = temp / name
-                copy_tree(tree, strip_java=True)
+                copy_tree(tree, strip_java=bool(dawnc))
                 apply(name, tree)
                 result = probe_static(tree, kind, target, dawnc=dawnc)
                 try:
@@ -239,48 +287,67 @@ def main() -> None:
         if args.only in (None, "lint"):
             out = temp / "out"
             out.mkdir()
-            cc_cache = temp / "cc-cache"
-            head_compiler = Path(dawnc)
+            backends = ("c",) if dawnc else ("jvm", "c")
+            rt_obj = temp / "dawn_rt_o0.o"
+            if dawnc:
+                precompile_rt(rt_obj)
+                head_compiler = Path(dawnc)
+            else:
+                head_compiler = temp / "head.jar"
+                build(head, head_compiler)
             for name, (prog, rule) in LINT.items():
-                result = compile_with(head_compiler, prog, out, True)
-                refused = name in REFUSED_ON_HEAD
-                ok = (result.returncode != 0 and "error:" in result.stdout) if refused \
-                    else result.returncode == 0
-                if not ok or "core lint:" in result.stdout:
-                    raise SystemExit(f"FAIL: positive control {prog.name} (c) on HEAD\n"
-                                     f"{result.stdout}")
+                for backend in backends:
+                    result = compile_with(head_compiler, backend, prog, out, True,
+                                          native_mode=bool(dawnc))
+                    refused = name in REFUSED_ON_HEAD
+                    ok = (result.returncode != 0 and "error:" in result.stdout) if refused \
+                        else result.returncode == 0
+                    if not ok or "core lint:" in result.stdout:
+                        raise SystemExit(f"FAIL: positive control {prog.name} ({backend}) on HEAD\n"
+                                         f"{result.stdout}")
                 print(f"OK: positive control {prog.name} compiles lint-clean on HEAD"
                       + (" (refused by the checker, as fixed)" if name in REFUSED_ON_HEAD else ""),
                       flush=True)
             for name, (prog, rule) in LINT.items():
                 tree = temp / name
-                copy_tree(tree, strip_java=True)
+                copy_tree(tree, strip_java=bool(dawnc))
                 apply(name, tree)
-                mutant_compiler = temp / f"{name}.bin"
-                build_native(dawnc, tree, mutant_compiler, cc_cache)
-                plain = compile_with(mutant_compiler, prog, out, False)
-                linted = compile_with(mutant_compiler, prog, out, True)
-                accepted = "error:" not in plain.stdout and "core lint:" not in plain.stdout
-                named = linted.returncode != 0 and f"[{rule}]" in linted.stdout \
-                    and "core lint:" in linted.stdout
-                if accepted and named:
-                    print(f"OK: {name} (c) compiles without the lint and is "
-                          f"refused with it, naming [{rule}]", flush=True)
+                if dawnc:
+                    mutant_compiler = temp / f"{name}.bin"
+                    build_native(dawnc, tree, mutant_compiler, rt_obj)
                 else:
-                    failures.append(f"{name} (c): accepted without lint={accepted}, "
-                                    f"lint named [{rule}]={named}\n--- without\n"
-                                    f"{plain.stdout[-2000:]}\n--- with\n{linted.stdout[-2000:]}")
+                    mutant_compiler = temp / f"{name}.jar"
+                    build(tree, mutant_compiler)
+                for backend in backends:
+                    plain = compile_with(mutant_compiler, backend, prog, out, False,
+                                         native_mode=bool(dawnc))
+                    linted = compile_with(mutant_compiler, backend, prog, out, True,
+                                          native_mode=bool(dawnc))
+                    accepted = "error:" not in plain.stdout and "core lint:" not in plain.stdout
+                    named = linted.returncode != 0 and f"[{rule}]" in linted.stdout \
+                        and "core lint:" in linted.stdout
+                    if accepted and named:
+                        print(f"OK: {name} ({backend}) compiles without the lint and is "
+                              f"refused with it, naming [{rule}]", flush=True)
+                    else:
+                        failures.append(f"{name} ({backend}): accepted without lint={accepted}, "
+                                        f"lint named [{rule}]={named}\n--- without\n"
+                                        f"{plain.stdout[-2000:]}\n--- with\n{linted.stdout[-2000:]}")
                 shutil.rmtree(tree)
     for f in failures:
         print(f"FAIL: {f}", file=sys.stderr)
     if failures:
         sys.exit(1)
-    checked = len(active_static) + len(LINT) if args.only is None else (
-        len(active_static) if args.only == "static" else len(LINT)
-    )
-    print(f"PASS  core-lint contract (native): {checked} native/C restored defects each red "
-          f"in their owning check (JVM emit.dawn static mutants skipped), "
-          f"{time.monotonic() - started:.0f}s")
+    if dawnc:
+        checked = len(active_static) + len(LINT) if args.only is None else (
+            len(active_static) if args.only == "static" else len(LINT)
+        )
+        print(f"PASS  core-lint contract (--dawnc): {checked} native/C restored defects each red "
+              f"in their owning check (JVM emit.dawn static mutants and JVM __emit leg skipped), "
+              f"{time.monotonic() - started:.0f}s")
+    else:
+        print(f"PASS  core-lint contract: {len(registry)} restored defects each red in their "
+              f"owning check, {time.monotonic() - started:.0f}s")
 
 
 if __name__ == "__main__":

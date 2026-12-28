@@ -39,6 +39,10 @@ mutant's jar).
 """
 
 import os
+
+# JVM __lower and parse oracle; keep this consumer independent of the default
+# chain unless an explicit --dawnc / DAWNC_BIN native Stage-B driver is supplied.
+os.environ["DAWN_SEED_CHAIN"] = "jar"
 import importlib.util
 from pathlib import Path
 import re
@@ -335,7 +339,7 @@ def main() -> None:
         else:
             rest.append(argv[i])
             i += 1
-    if dawnc_arg or not os.environ.get("DAWN_BIN"):
+    if dawnc_arg:
         try:
             configure_native_driver(dawnc_arg)
         except ValueError as exc:

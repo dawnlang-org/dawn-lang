@@ -21,6 +21,10 @@
 # that passed.
 set -euo pipefail
 
+# JVM C emitter and independent native oracle; keep this consumer independent of
+# the default chain unless an explicit --dawnc / DAWNC_BIN native driver is supplied.
+export DAWN_SEED_CHAIN=jar
+
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=scripts/native_driver_contract.sh
 source "$root/scripts/native_driver_contract.sh"
@@ -58,10 +62,8 @@ done
 
 if [ -n "$dawnc" ]; then
   dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
-else
-  dawnc="$(dawn_ensure_native_driver "$root")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
 fi
-unset DAWN_SEED_CHAIN DAWN_SEED
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/core-lint-corpus.XXXXXX")
 trap 'rm -rf "$work"' EXIT

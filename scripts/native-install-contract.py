@@ -250,9 +250,9 @@ def main(package):
             reference["object"]["sha"] = info["release"]["commit"]
 
             for key, value, error in (
-                ("schema", 1, "schema 2 is required"),
-                ("schema", 999, "schema 2 is required"),
-                ("schema", True, "schema 2 is required"),
+                ("schema", 1, "schema 2 or 3 is required"),
+                ("schema", 999, "schema 2 or 3 is required"),
+                ("schema", True, "schema 2 or 3 is required"),
                 ("release.tag", "v0.0.0", "tag/version"),
                 ("release.version", "0.0.0", "tag/version"),
                 ("release.commit", "abc", "source commit"),

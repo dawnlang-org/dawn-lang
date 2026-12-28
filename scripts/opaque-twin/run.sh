@@ -91,6 +91,10 @@
 # repeated the mistake thirty lines below a comment describing it.
 set -uo pipefail
 
+# JVM CLI regression oracle; keep this consumer independent of the default chain
+# unless an explicit --dawnc / DAWNC_BIN native Stage-B driver is supplied.
+export DAWN_SEED_CHAIN=jar
+
 cd "$(dirname "$0")/../.." || exit 2
 ROOT=$(pwd)
 # shellcheck source=scripts/native_driver_contract.sh
@@ -177,8 +181,8 @@ STUB
   exit "$sc_fail"
 fi
 
-# Resolve the native driver unless an explicit DAWN_BIN override (e.g.
-# --self-check stub) was supplied.
+# Resolve the native driver when explicitly supplied via --dawnc or DAWNC_BIN;
+# otherwise use DAWN_BIN (e.g. --self-check stub) or ./bin/dawn on the JAR chain.
 NATIVE_DRIVER=0
 if [ -n "${DAWN_BIN:-}" ]; then
   DAWN="$DAWN_BIN"
@@ -187,9 +191,7 @@ elif [ -n "$DAWNC" ]; then
   NATIVE_DRIVER=1
   unset DAWN_SEED_CHAIN DAWN_SEED
 else
-  DAWN="$(dawn_ensure_native_driver "$ROOT")" || exit $?
-  NATIVE_DRIVER=1
-  unset DAWN_SEED_CHAIN DAWN_SEED
+  DAWN=./bin/dawn
 fi
 
 # ## Liveness, before any comparison is allowed to mean anything (see header)
