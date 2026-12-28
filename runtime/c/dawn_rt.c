@@ -1953,6 +1953,9 @@ void dawn_immortal(void *p) {
       case DAWN_K_I64BUF:
       case DAWN_K_F64BUF:
         break; /* no counted children */
+      case DAWN_K_ARENA:
+        fprintf(stderr, "dawn: scoped arena guard cannot be immortalized\n");
+        exit(1);
       default:
         fprintf(stderr, "dawn: immortal of an unheaded pointer (kind %d)\n", h->kind);
         exit(1);
@@ -1967,6 +1970,7 @@ void dawn_immortal(void *p) {
 #ifndef __wasi__
 __attribute__((noinline, cold)) static void dawn_ctl_dispose(void *p);
 #endif
+__attribute__((noinline, cold)) static void dawn_arena_dispose(void *p);
 
 /* Iterative work-list walker for dying multi-child nodes, split out of
  * `dawn_drop_slow` so the entry point pays zero `dawn_ws` stack frame or
@@ -2039,6 +2043,9 @@ __attribute__((noinline)) static void dawn_drop_walk(void *q) {
         dawn_ctl_dispose(q);
         break;
 #endif
+      case DAWN_K_ARENA:
+        dawn_arena_dispose(q);
+        break;
       default:
         dawn_drop_bad_kind(h);
     }
@@ -8071,3 +8078,230 @@ void dawn_domain_destroy(dawn_domain *d) {
 }
 
 uint32_t dawn_domain_id(void) { return dawn_dom->domain_id; }
+
+/* ---- scoped arena runtime (Wave 2 R3) -----------------------------------
+ *
+ * Outermost guard object `DAWN_K_ARENA` paired with raw-libc chunked pages.
+ * Deliberately bypasses Perceus slab/RC fast paths for payload allocations so
+ * normal `dawn_dup`/`dawn_drop`/`dawn_adt_reset_masked` stay unchanged and
+ * teardown is deterministic O(chunks) with zero user callbacks. */
+
+typedef struct dawn_arena_chunk {
+  struct dawn_arena_chunk *prev;
+  size_t cap;
+  size_t used;
+  unsigned char data[];
+} dawn_arena_chunk;
+
+struct dawn_arena {
+  dawn_hdr h;
+  uint64_t id;
+  dawn_arena_chunk *head;
+  dawn_arena_chunk *cur;
+  size_t next_chunk_cap;
+  size_t chunk_count;
+  size_t bytes_used;
+  size_t bytes_capacity;
+};
+
+static uint64_t dawn_arena_next_id = 0;
+static uint64_t dawn_arena_live_arenas = 0;
+static uint64_t dawn_arena_live_chunks = 0;
+static uint64_t dawn_arena_destroyed_arenas = 0;
+
+#ifdef DAWN_ARENA_TEST_HOOKS
+#define DAWN_ARENA_TEST_LOG_MAX 1024u
+uint64_t dawn_arena_test_destroyed_ids[DAWN_ARENA_TEST_LOG_MAX];
+size_t dawn_arena_test_destroyed_len = 0;
+#endif
+
+static void *dawn_arena_chunk_sys_alloc(size_t n) {
+#ifdef __wasi__
+  return dawn_sys_calloc(1u, n);
+#else
+  return dawn_sys_malloc(n);
+#endif
+}
+
+static uint64_t dawn_arena_atomic_inc(uint64_t *p, uint64_t delta) {
+#ifdef __wasi__
+  *p += delta;
+  return *p;
+#else
+  return __atomic_add_fetch(p, delta, __ATOMIC_RELAXED);
+#endif
+}
+
+static void dawn_arena_atomic_dec(uint64_t *p, uint64_t delta) {
+#ifdef __wasi__
+  *p -= delta;
+#else
+  __atomic_sub_fetch(p, delta, __ATOMIC_RELAXED);
+#endif
+}
+
+static dawn_arena_chunk *dawn_arena_push_chunk(dawn_arena *a, size_t cap,
+                                               bool make_current) {
+  if (cap == 0 || cap > SIZE_MAX - sizeof(dawn_arena_chunk)) {
+    return NULL;
+  }
+  dawn_arena_chunk *c =
+      (dawn_arena_chunk *)dawn_arena_chunk_sys_alloc(sizeof(dawn_arena_chunk) + cap);
+  if (c == NULL) {
+    return NULL;
+  }
+  c->prev = a->head;
+  c->cap = cap;
+  c->used = 0;
+  a->head = c;
+  if (make_current) {
+    a->cur = c;
+  }
+  a->chunk_count++;
+  a->bytes_capacity += cap;
+  dawn_arena_atomic_inc(&dawn_arena_live_chunks, 1u);
+  return c;
+}
+
+dawn_arena *dawn_arena_new(size_t initial_chunk_bytes) {
+  if (dawn_rc_leak) {
+    dawn_panic(DAWN_LIT("dawn: scoped arena is not supported with --rc=leak"));
+  }
+  size_t init_cap = initial_chunk_bytes == 0 ? DAWN_ARENA_DEFAULT_CHUNK
+                                             : initial_chunk_bytes;
+  if (init_cap > DAWN_ARENA_MAX_CHUNK) {
+    return NULL;
+  }
+  dawn_arena *a = (dawn_arena *)dawn_alloc(sizeof(dawn_arena));
+  dawn_hdr_init(&a->h, DAWN_K_ARENA);
+  a->id = dawn_arena_atomic_inc(&dawn_arena_next_id, 1u);
+  a->head = NULL;
+  a->cur = NULL;
+  a->next_chunk_cap = init_cap;
+  a->chunk_count = 0;
+  a->bytes_used = 0;
+  a->bytes_capacity = 0;
+  dawn_arena_atomic_inc(&dawn_arena_live_arenas, 1u);
+  return a;
+}
+
+static void *dawn_arena_try_bump(dawn_arena *a, dawn_arena_chunk *c,
+                                 size_t effective, size_t align) {
+  if (c == NULL) {
+    return NULL;
+  }
+  uintptr_t base = (uintptr_t)c->data;
+  uintptr_t cur_ptr = base + c->used;
+  uintptr_t mask = (uintptr_t)(align - 1u);
+  uintptr_t aligned_ptr = (cur_ptr + mask) & ~mask;
+  size_t pad = (size_t)(aligned_ptr - cur_ptr);
+  size_t rem = c->cap - c->used;
+  if (pad > rem || effective > rem - pad) {
+    return NULL;
+  }
+  c->used += pad + effective;
+  a->bytes_used += effective;
+  return (void *)aligned_ptr;
+}
+
+void *dawn_arena_alloc(dawn_arena *a, size_t size, size_t align) {
+  if (a == NULL || a->h.kind != DAWN_K_ARENA || a->h.rc <= 0) {
+    return NULL;
+  }
+  if (align == 0 || (align & (align - 1u)) != 0 || align > DAWN_ARENA_MAX_ALIGN) {
+    return NULL;
+  }
+  size_t effective = (size == 0) ? 1u : size;
+  if (effective > SIZE_MAX - sizeof(dawn_arena_chunk) - align) {
+    return NULL;
+  }
+  void *p = dawn_arena_try_bump(a, a->cur, effective, align);
+  if (p != NULL) {
+    return p;
+  }
+  size_t need = effective + (align - 1u);
+  dawn_arena_chunk *nc;
+  if (need <= a->next_chunk_cap) {
+    size_t cap = a->next_chunk_cap;
+    nc = dawn_arena_push_chunk(a, cap, true);
+    if (nc == NULL) {
+      return NULL;
+    }
+    if (a->next_chunk_cap < DAWN_ARENA_MAX_CHUNK) {
+      size_t doubled = a->next_chunk_cap <= (DAWN_ARENA_MAX_CHUNK / 2u)
+                           ? a->next_chunk_cap * 2u
+                           : DAWN_ARENA_MAX_CHUNK;
+      a->next_chunk_cap = doubled;
+    }
+  } else {
+    /* Dedicated oversized chunk: leave `cur` intact so remaining bump space
+     * in the active standard chunk is not wasted. */
+    nc = dawn_arena_push_chunk(a, need, false);
+    if (nc == NULL) {
+      return NULL;
+    }
+  }
+  return dawn_arena_try_bump(a, nc, effective, align);
+}
+
+void *dawn_arena_alloc_zero(dawn_arena *a, size_t size, size_t align) {
+  void *p = dawn_arena_alloc(a, size, align);
+  if (p != NULL && size > 0) {
+    memset(p, 0, size);
+  }
+  return p;
+}
+
+uint64_t dawn_arena_id(const dawn_arena *a) {
+  return a != NULL ? a->id : 0u;
+}
+
+size_t dawn_arena_chunk_count(const dawn_arena *a) {
+  return a != NULL ? a->chunk_count : 0u;
+}
+
+size_t dawn_arena_bytes_used(const dawn_arena *a) {
+  return a != NULL ? a->bytes_used : 0u;
+}
+
+size_t dawn_arena_bytes_capacity(const dawn_arena *a) {
+  return a != NULL ? a->bytes_capacity : 0u;
+}
+
+void dawn_arena_stats(uint64_t *live_arenas, uint64_t *live_chunks,
+                      uint64_t *destroyed_arenas) {
+  if (live_arenas != NULL) {
+    *live_arenas = DAWN_ATOMIC_LOAD_RELAXED(&dawn_arena_live_arenas);
+  }
+  if (live_chunks != NULL) {
+    *live_chunks = DAWN_ATOMIC_LOAD_RELAXED(&dawn_arena_live_chunks);
+  }
+  if (destroyed_arenas != NULL) {
+    *destroyed_arenas = DAWN_ATOMIC_LOAD_RELAXED(&dawn_arena_destroyed_arenas);
+  }
+}
+
+__attribute__((noinline, cold)) static void dawn_arena_dispose(void *p) {
+  dawn_arena *a = (dawn_arena *)p;
+  dawn_arena_chunk *c = a->head;
+  size_t freed_chunks = 0;
+  while (c != NULL) {
+    dawn_arena_chunk *prev = c->prev;
+    dawn_sys_free(c);
+    freed_chunks++;
+    c = prev;
+  }
+  a->head = NULL;
+  a->cur = NULL;
+  a->chunk_count = 0;
+  a->bytes_used = 0;
+  a->bytes_capacity = 0;
+  dawn_arena_atomic_dec(&dawn_arena_live_chunks, (uint64_t)freed_chunks);
+  dawn_arena_atomic_dec(&dawn_arena_live_arenas, 1u);
+  dawn_arena_atomic_inc(&dawn_arena_destroyed_arenas, 1u);
+#ifdef DAWN_ARENA_TEST_HOOKS
+  if (dawn_arena_test_destroyed_len < DAWN_ARENA_TEST_LOG_MAX) {
+    dawn_arena_test_destroyed_ids[dawn_arena_test_destroyed_len++] = a->id;
+  }
+#endif
+}
