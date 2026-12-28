@@ -48,27 +48,84 @@
 # and 3 are the single-sided invariants that catch that class: their oracle is
 # written down here, not read off the other side.
 #
-#   ./scripts/release-native.sh                        # build + verify
+#   ./scripts/release-native.sh                        # build + verify (schema 2)
 #   ./scripts/release-native.sh -o dawnc-linux-x86_64  # name the output
 #   ./scripts/release-native.sh --jar dawn-selfhost.jar --expect 0.49.0
+#   ./scripts/release-native.sh --schema 3 --dual-cc-proof proof.json [--dawnc PATH]
 set -euo pipefail
 
 # JVM C emitter and independent native oracle; keep this consumer independent of the default chain.
 export DAWN_SEED_CHAIN=jar
+caller_pwd=$(pwd)
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
+# shellcheck source=scripts/native_driver_contract.sh
+source "$ROOT/scripts/native_driver_contract.sh"
 
 OUT="$ROOT/dawnc-linux-x86_64"
 JAR=
 EXPECT=
+SCHEMA=2
+DUAL_CC_PROOF=
+DAWN_NATIVE_ARG=
 while [ $# -gt 0 ]; do
   case $1 in
-    -o) OUT=$2; shift 2 ;;
-    --jar) JAR=$2; shift 2 ;;
-    --expect) EXPECT=$2; shift 2 ;;
-    *) echo "usage: $0 [-o OUT] [--jar JAR] [--expect VERSION]" >&2; exit 2 ;;
+    -o) OUT=${2:?-o needs a path}; shift 2 ;;
+    --jar) JAR=${2:?--jar needs a path}; shift 2 ;;
+    --expect) EXPECT=${2:?--expect needs a version}; shift 2 ;;
+    --schema) SCHEMA=${2:?--schema needs 2 or 3}; shift 2 ;;
+    --schema=*) SCHEMA=${1#--schema=}; shift ;;
+    --dual-cc-proof) DUAL_CC_PROOF=${2:?--dual-cc-proof needs a file}; shift 2 ;;
+    --dual-cc-proof=*) DUAL_CC_PROOF=${1#--dual-cc-proof=}; shift ;;
+    --dawnc) DAWN_NATIVE_ARG=${2:?--dawnc needs a native dawnc path}; shift 2 ;;
+    --dawnc=*) DAWN_NATIVE_ARG=${1#--dawnc=}; shift ;;
+    *) echo "usage: $0 [-o OUT] [--jar JAR] [--expect VERSION] [--schema 2|3] [--dual-cc-proof FILE] [--dawnc PATH]" >&2; exit 2 ;;
   esac
 done
+case "$SCHEMA" in
+  2|3) ;;
+  *) echo "error: --schema must be 2 or 3, got '$SCHEMA'" >&2; exit 2 ;;
+esac
+if [ "$SCHEMA" = "3" ]; then
+  if [ -z "$DUAL_CC_PROOF" ]; then
+    echo "error: --schema 3 requires --dual-cc-proof FILE" >&2
+    exit 2
+  fi
+  if [ -n "$JAR" ]; then
+    echo "error: --schema 3 is pure-native and cannot be combined with --jar" >&2
+    exit 2
+  fi
+  case "$DUAL_CC_PROOF" in
+    /*) ;;
+    *)
+      if [ -e "$caller_pwd/$DUAL_CC_PROOF" ]; then
+        DUAL_CC_PROOF="$caller_pwd/$DUAL_CC_PROOF"
+      else
+        DUAL_CC_PROOF="$ROOT/$DUAL_CC_PROOF"
+      fi ;;
+  esac
+  if [ ! -f "$DUAL_CC_PROOF" ]; then
+    echo "error: --dual-cc-proof file not found: $DUAL_CC_PROOF" >&2
+    exit 2
+  fi
+  unset DAWN_SEED_CHAIN DAWN_SEED
+  if [ -n "$DAWN_NATIVE_ARG" ]; then
+    DAWN_NATIVE_BIN="$(dawn_resolve_native_driver "$ROOT" "$DAWN_NATIVE_ARG")"
+  else
+    DAWN_NATIVE_BIN="$(dawn_ensure_native_driver "$ROOT")"
+  fi
+  python3 -B - "$ROOT/scripts" "$DUAL_CC_PROOF" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import native_release as nr
+nr.validate_dual_cc_proof(sys.argv[2])
+PY
+else
+  if [ -n "$DUAL_CC_PROOF" ] || [ -n "$DAWN_NATIVE_ARG" ]; then
+    echo "error: --dual-cc-proof and --dawnc are only valid with --schema 3" >&2
+    exit 2
+  fi
+fi
 case $OUT in /*) ;; *) OUT="$ROOT/$OUT" ;; esac
 
 if ! command -v readelf >/dev/null 2>&1; then
@@ -108,19 +165,26 @@ echo "building $(basename "$OUT") ($VERSION) from selfhost/src/nmain.dawn..."
 # --build-info writes a second C file, the unit that puts the build manifest in
 # a section of the binary (docs/build-info-design.md §八); nmain.c itself is
 # the same C either way.
-if [ -n "$JAR" ]; then
-  # release.yml hands us the jar it is about to publish, so the binary is that
-  # jar's own output rather than a second toolchain built beside it.
-  DAWN_JVM=(java -XX:-UsePerfData -Xss512m -jar "$JAR")
-else
-  DAWN_JVM=(./bin/dawn)
-fi
-# --split writes the same C again as the files the compile below takes: the
-# shared head and one file per translation unit (docs/c-tu-split-design.md).
-# nmain.c stays the whole text, which is what check 4 compares.
 NATIVE_ENTRY=$(python3 scripts/native-source-tree.py "$WORK/source")
-"${DAWN_JVM[@]}" __emitc "$NATIVE_ENTRY" -o "$WORK/nmain.c" \
-  --build-info "$WORK/build_info.c" --split "$WORK/units"
+if [ "$SCHEMA" = "3" ]; then
+  DAWN_BUILDER=("$DAWN_NATIVE_BIN")
+  (
+    cd "$WORK/source"
+    "${DAWN_BUILDER[@]}" emitc --std "$ROOT/std" "$NATIVE_ENTRY" -o "$WORK/nmain.c" \
+      --build-info "$WORK/build_info.c" --split "$WORK/units"
+  )
+else
+  if [ -n "$JAR" ]; then
+    # release.yml hands us the jar it is about to publish, so the binary is that
+    # jar's own output rather than a second toolchain built beside it.
+    DAWN_JVM=(java -XX:-UsePerfData -Xss512m -jar "$JAR")
+  else
+    DAWN_JVM=(./bin/dawn)
+  fi
+  DAWN_BUILDER=("${DAWN_JVM[@]}")
+  "${DAWN_JVM[@]}" __emitc "$NATIVE_ENTRY" -o "$WORK/nmain.c" \
+    --build-info "$WORK/build_info.c" --split "$WORK/units"
+fi
 
 # -static because the failure it removes is invisible here: a dynamically
 # linked binary built on the runner's glibc refuses to start on an older one,
@@ -304,10 +368,10 @@ else
 fi
 
 # ---- check 2b: it carries the manifest its builder wrote ----
-listed=$("${DAWN_JVM[@]}" version -m "$ARTIFACT" 2>&1 | sed -n 's/^\tbuild\tb1:\([0-9a-f]\{12\}\).*$/\1/p' || true)
+listed=$("${DAWN_BUILDER[@]}" version -m "$ARTIFACT" 2>&1 | sed -n 's/^\tbuild\tb1:\([0-9a-f]\{12\}\).*$/\1/p' || true)
 if [ -z "$listed" ]; then
   echo "FAIL: the toolchain that built the artifact finds no build manifest in it"
-  "${DAWN_JVM[@]}" version -m "$ARTIFACT" 2>&1 | sed -n '1,5p' || true
+  "${DAWN_BUILDER[@]}" version -m "$ARTIFACT" 2>&1 | sed -n '1,5p' || true
   fail=1
 elif [ "$got" != "$want b1:$listed" ]; then
   echo "FAIL: the artifact says '$got', its manifest lists b1:$listed"
@@ -365,21 +429,48 @@ fi
 # package exists to run the producer, the aggregate check and the installer
 # against a real binary, it is never published. A release gets its B from the
 # native chain (release.yml), not from here.
-BUILDER_JAR=${JAR:-$ROOT/build/dawn-selfhost.jar}
 printf '{}\n' > "$WORK/contract-api.json"
 printf 'contract package, not a release\n' > "$WORK/contract-api-diff.md"
 # The lock is a fixture: the protocol needs a qualified lock to build from, and
 # the repository's own lock is only created by an explicit promotion.
 python3 scripts/native-seed-chain.py contract-fixture "$WORK/contract-lock" > /dev/null
-python3 scripts/native-protocol-fixture.py \
-  --lock "$WORK/contract-lock/native-seed-lock.json" \
-  --native "$ARTIFACT" --builder "$ARTIFACT" \
-  --jdk21-jar "$BUILDER_JAR" --jdk26-jar "$BUILDER_JAR" \
-  --pub-api "$WORK/contract-api.json" --pub-api-diff "$WORK/contract-api-diff.md" \
-  --skip-smoke --out "$WORK/package"
-python3 scripts/native-install-contract.py "$WORK/package"
-
 ARTIFACT_SHA=$(sha256sum "$ARTIFACT" | cut -d' ' -f1)
+if [ "$SCHEMA" = "3" ]; then
+  python3 -B - "$ROOT/scripts" "$DUAL_CC_PROOF" "$ARTIFACT_SHA" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import native_release as nr
+nr.validate_dual_cc_proof(sys.argv[2], expected_native_sha256=sys.argv[3])
+PY
+  python3 -B scripts/native-protocol-fixture.py \
+    --schema 3 \
+    --lock "$WORK/contract-lock/native-seed-lock.json" \
+    --native "$ARTIFACT" --builder "$ARTIFACT" \
+    --dual-cc-proof "$DUAL_CC_PROOF" \
+    --pub-api "$WORK/contract-api.json" --pub-api-diff "$WORK/contract-api-diff.md" \
+    --skip-smoke --out "$WORK/package"
+  python3 -B - "$ROOT/scripts" "$WORK/package" "v$VERSION" "$WORK/contract-lock/native-seed-lock.json" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+import native_release as nr
+info = nr.aggregate(Path(sys.argv[2]), sys.argv[3], lock=Path(sys.argv[4]), expected_schema=3)
+names = sorted(p.name for p in Path(sys.argv[2]).iterdir())
+assert len(names) == 7, f"expected 7 Schema 3 assets, got {names}"
+assert "dawn-selfhost.jar" not in names and "dawn-selfhost.jar.sha256" not in names
+print(f"OK   Schema 3 seven-asset package verified (zero JAR, dual_cc_cross_check bound to {info['native']['sha256'][:12]})")
+PY
+else
+  BUILDER_JAR=${JAR:-$ROOT/build/dawn-selfhost.jar}
+  python3 scripts/native-protocol-fixture.py \
+    --lock "$WORK/contract-lock/native-seed-lock.json" \
+    --native "$ARTIFACT" --builder "$ARTIFACT" \
+    --jdk21-jar "$BUILDER_JAR" --jdk26-jar "$BUILDER_JAR" \
+    --pub-api "$WORK/contract-api.json" --pub-api-diff "$WORK/contract-api-diff.md" \
+    --skip-smoke --out "$WORK/package"
+  python3 scripts/native-install-contract.py "$WORK/package"
+fi
+
 CHECKSUM_CANDIDATE="$WORK/$OUT_BASE.sha256"
 printf '%s  %s\n' "$ARTIFACT_SHA" "$OUT_BASE" > "$CHECKSUM_CANDIDATE"
 

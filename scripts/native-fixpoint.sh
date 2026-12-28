@@ -16,6 +16,7 @@
 # run it whenever emitc/rc/lower or the runtime change shape.
 #
 #   ./scripts/native-fixpoint.sh [--qualification] [--emit-stage2 <path>]
+#                                [--native-seed [<seed-dawnc>]]
 set -euo pipefail
 
 # JVM C emitter and independent native oracle; keep this consumer independent of the default chain.
@@ -23,8 +24,13 @@ export DAWN_SEED_CHAIN=jar
 caller_pwd=$(pwd)
 cd "$(dirname "$0")/.."
 root=$(pwd)
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
+
 qualification=()
 emit_stage2=""
+native_seed_mode=0
+native_seed_bin=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --qualification)
@@ -32,7 +38,7 @@ while [ "$#" -gt 0 ]; do
       shift ;;
     --emit-stage2)
       if [ "$#" -lt 2 ] || [ -z "$2" ]; then
-        echo "usage: $0 [--qualification] [--emit-stage2 <path>]" >&2
+        echo "usage: $0 [--qualification] [--emit-stage2 <path>] [--native-seed [<seed-dawnc>]]" >&2
         exit 2
       fi
       emit_stage2="$2"
@@ -40,15 +46,45 @@ while [ "$#" -gt 0 ]; do
     --emit-stage2=*)
       emit_stage2="${1#--emit-stage2=}"
       if [ -z "$emit_stage2" ]; then
-        echo "usage: $0 [--qualification] [--emit-stage2 <path>]" >&2
+        echo "usage: $0 [--qualification] [--emit-stage2 <path>] [--native-seed [<seed-dawnc>]]" >&2
+        exit 2
+      fi
+      shift ;;
+    --native-seed)
+      native_seed_mode=1
+      if [ "$#" -ge 2 ] && [ -n "$2" ] && [ "${2#-}" = "$2" ]; then
+        native_seed_bin="$2"
+        shift 2
+      else
+        shift
+      fi ;;
+    --native-seed=*)
+      native_seed_mode=1
+      native_seed_bin="${1#--native-seed=}"
+      if [ -z "$native_seed_bin" ]; then
+        echo "usage: $0 [--qualification] [--emit-stage2 <path>] [--native-seed [<seed-dawnc>]]" >&2
         exit 2
       fi
       shift ;;
     *)
-      echo "usage: $0 [--qualification] [--emit-stage2 <path>]" >&2
+      echo "usage: $0 [--qualification] [--emit-stage2 <path>] [--native-seed [<seed-dawnc>]]" >&2
       exit 2 ;;
   esac
 done
+if [ "$native_seed_mode" -eq 1 ]; then
+  unset DAWN_SEED_CHAIN DAWN_SEED
+  if [ -n "$native_seed_bin" ]; then
+    case "$native_seed_bin" in
+      /*) ;;
+      *)
+        if [ -e "$caller_pwd/$native_seed_bin" ]; then
+          native_seed_bin="$caller_pwd/$native_seed_bin"
+        else
+          native_seed_bin="$root/$native_seed_bin"
+        fi ;;
+    esac
+  fi
+fi
 if [ -n "$emit_stage2" ]; then
   case "$emit_stage2" in
     /*) ;;
@@ -124,113 +160,198 @@ stamp_is_v2() {
   printf '%s\n' "$stamp" | sed -n '5p' | grep -xE 'jar=[0-9a-f]{64}' >/dev/null || return 1
 }
 
-# generation A: the JVM toolchain emits the native driver
-"$root/bin/dawn" --version > /dev/null   # rebuild build/dawn-selfhost.jar if stale
-expected_source_stamp="$(DAWN_PRINT_STAMP=1 "$root/bin/dawn")"
-if ! stamp_is_v2 "$expected_source_stamp"; then
-  echo "FAIL: cannot guard native fixpoint inputs without a strict v2 generation stamp" >&2
-  echo "  printed stamp: $expected_source_stamp" >&2
-  exit 1
-fi
-if [ ! -f "$root/build/dawn-selfhost.stamp" ]; then
-  echo "FAIL: inputs changed/stale baseline before generation A" >&2
-  echo "  build stamp: missing" >&2
-  echo "  source stamp: $expected_source_stamp" >&2
-  exit 1
-fi
-built_source_stamp="$(cat "$root/build/dawn-selfhost.stamp")"
-if [ "$built_source_stamp" != "$expected_source_stamp" ]; then
-  echo "FAIL: inputs changed/stale baseline before generation A" >&2
-  echo "  build stamp:  $built_source_stamp" >&2
-  echo "  source stamp: $expected_source_stamp" >&2
-  exit 1
-fi
-if ! expected_runtime_stamp="$(runtime_input_stamp)"; then
-  echo "FAIL: cannot snapshot native runtime inputs before generation A" >&2
-  exit 1
-fi
-
-assert_inputs_unchanged() {
-  local stage="$1"
-  local actual_source_stamp
-  local actual_runtime_stamp
-  if ! actual_source_stamp="$(DAWN_PRINT_STAMP=1 "$root/bin/dawn")"; then
-    echo "FAIL: inputs changed during gate ($stage)" >&2
-    echo "  source stamp: unavailable" >&2
+if [ "$native_seed_mode" -eq 1 ]; then
+  seed_args=(resolve --repo "$root" --out-tree "$work/seed-tree")
+  if [ -n "$native_seed_bin" ]; then
+    seed_args+=(--seed "$native_seed_bin")
+  fi
+  seed_info="$(python3 -B "$root/scripts/native_seed_diff.py" "${seed_args[@]}")"
+  seed_native="$(printf '%s\n' "$seed_info" | sed -n 's/^seed_bin=//p')"
+  seed_std="$(printf '%s\n' "$seed_info" | sed -n 's/^seed_std=//p')"
+  seed_runtime="$work/seed-tree/runtime/c"
+  if ! expected_runtime_stamp="$(runtime_input_stamp)"; then
+    echo "FAIL: cannot snapshot native runtime inputs before generation A" >&2
     exit 1
   fi
-  if ! actual_runtime_stamp="$(runtime_input_stamp)"; then
-    echo "FAIL: inputs changed during gate ($stage)" >&2
-    echo "  runtime/c stamp: unavailable" >&2
+  assert_inputs_unchanged() {
+    local stage="$1"
+    local actual_runtime_stamp
+    if ! actual_runtime_stamp="$(runtime_input_stamp)"; then
+      echo "FAIL: inputs changed during gate ($stage)" >&2
+      echo "  runtime/c stamp: unavailable" >&2
+      exit 1
+    fi
+    if [ "$actual_runtime_stamp" != "$expected_runtime_stamp" ]; then
+      echo "FAIL: inputs changed during gate ($stage)" >&2
+      echo "  expected runtime/c stamp: $expected_runtime_stamp" >&2
+      echo "  actual runtime/c stamp:   $actual_runtime_stamp" >&2
+      exit 1
+    fi
+  }
+
+  native_entry=$(python3 -B scripts/native-source-tree.py "$work/source")
+  assert_inputs_unchanged "after portable source capture"
+
+  # generation A: locked native seed S emits HEAD with S's paired std + runtime
+  (
+    cd "$work/source"
+    "$seed_native" emitc --std "$seed_std" "$native_entry" -o "$work/A.c" \
+      --build-info "$work/A.info.c" --split "$work/A.units"
+  )
+  assert_inputs_unchanged "after generation A"
+  "$root/scripts/cc-units.sh" "${qualification[@]+"${qualification[@]}"}" \
+    --runtime "$seed_runtime" -o "$work/dawnc-A" "$work/A.units" "$work/A.info.c"
+
+  # generation B: A compiles HEAD with HEAD std + HEAD runtime
+  assert_inputs_unchanged "before generation B"
+  (
+    cd "$work/source"
+    "$work/dawnc-A" emitc --std "$root/std" "$native_entry" -o "$work/B.c" \
+      --build-info "$work/B.info.c" --split "$work/B.units"
+  )
+  assert_inputs_unchanged "after generation B"
+  "$root/scripts/cc-units.sh" "${qualification[@]+"${qualification[@]}"}" \
+    -o "$work/dawnc-B" "$work/B.units" "$work/B.info.c"
+
+  # generation C: B compiles HEAD; B == C (whole.c, info.c, and units/) is the fixed point
+  (
+    cd "$work/source"
+    "$work/dawnc-B" emitc --std "$root/std" "$native_entry" -o "$work/C.c" \
+      --build-info "$work/C.info.c" --split "$work/C.units"
+  )
+  assert_inputs_unchanged "after generation C"
+  if ! cmp -s "$work/B.c" "$work/C.c"; then
+    echo "FAIL: no fixed point (B != C)" >&2
+    diff "$work/B.c" "$work/C.c" | sed -n '1,40p' >&2
     exit 1
   fi
-  if [ "$actual_source_stamp" != "$expected_source_stamp" ]; then
-    echo "FAIL: inputs changed during gate ($stage)" >&2
-    echo "  expected source stamp: $expected_source_stamp" >&2
-    echo "  actual source stamp:   $actual_source_stamp" >&2
+  if ! cmp -s "$work/B.info.c" "$work/C.info.c"; then
+    echo "FAIL: no fixed point for the build manifest (B != C)" >&2
+    diff "$work/B.info.c" "$work/C.info.c" | sed -n '1,40p' >&2
     exit 1
   fi
-  if [ "$actual_runtime_stamp" != "$expected_runtime_stamp" ]; then
-    echo "FAIL: inputs changed during gate ($stage)" >&2
-    echo "  expected runtime/c stamp: $expected_runtime_stamp" >&2
-    echo "  actual runtime/c stamp:   $actual_runtime_stamp" >&2
+  if ! diff -r "$work/B.units" "$work/C.units" > "$work/units.diff"; then
+    echo "FAIL: no fixed point for split C units (B != C)" >&2
+    sed -n '1,40p' "$work/units.diff" >&2
     exit 1
   fi
-}
 
-native_entry=$(python3 scripts/native-source-tree.py "$work/source")
-assert_inputs_unchanged "after portable source capture"
-java -XX:-UsePerfData -Xss512m -jar "$root/build/dawn-selfhost.jar" __emitc \
-  "$native_entry" -o "$work/A.c" --build-info "$work/A.info.c" \
-  --split "$work/A.units"
-assert_inputs_unchanged "after generation A"
-"$root/scripts/cc-units.sh" "${qualification[@]+"${qualification[@]}"}" -o "$work/dawnc-A" "$work/A.units" "$work/A.info.c"
+  self_line="$("$work/dawnc-B" --version)"
+  listed="$("$work/dawnc-B" version -m "$work/dawnc-B" \
+    | sed -n 's/^\tbuild\tb1:\([0-9a-f]\{12\}\).*$/\1/p')"
+  if [ -z "$listed" ] || [ "$self_line" != "${self_line% b1:*} b1:$listed" ]; then
+    echo "FAIL: dawnc-B says '$self_line', its manifest lists b1:${listed:-<none>}" >&2
+    exit 1
+  fi
+else
+  # generation A: the JVM toolchain emits the native driver
+  "$root/bin/dawn" --version > /dev/null   # rebuild build/dawn-selfhost.jar if stale
+  expected_source_stamp="$(DAWN_PRINT_STAMP=1 "$root/bin/dawn")"
+  if ! stamp_is_v2 "$expected_source_stamp"; then
+    echo "FAIL: cannot guard native fixpoint inputs without a strict v2 generation stamp" >&2
+    echo "  printed stamp: $expected_source_stamp" >&2
+    exit 1
+  fi
+  if [ ! -f "$root/build/dawn-selfhost.stamp" ]; then
+    echo "FAIL: inputs changed/stale baseline before generation A" >&2
+    echo "  build stamp: missing" >&2
+    echo "  source stamp: $expected_source_stamp" >&2
+    exit 1
+  fi
+  built_source_stamp="$(cat "$root/build/dawn-selfhost.stamp")"
+  if [ "$built_source_stamp" != "$expected_source_stamp" ]; then
+    echo "FAIL: inputs changed/stale baseline before generation A" >&2
+    echo "  build stamp:  $built_source_stamp" >&2
+    echo "  source stamp: $expected_source_stamp" >&2
+    exit 1
+  fi
+  if ! expected_runtime_stamp="$(runtime_input_stamp)"; then
+    echo "FAIL: cannot snapshot native runtime inputs before generation A" >&2
+    exit 1
+  fi
 
-# generation B: A compiles the driver itself; the C must match A's exactly
-assert_inputs_unchanged "before generation B"
-"$work/dawnc-A" emitc "$native_entry" -o "$work/B.c" \
-  --build-info "$work/B.info.c" --split "$work/B.units"
-assert_inputs_unchanged "after generation B"
-if ! cmp -s "$work/A.c" "$work/B.c"; then
-  echo "FAIL: the native compiler emits different C than the JVM toolchain (A != B)" >&2
-  diff "$work/A.c" "$work/B.c" | sed -n '1,40p' >&2
-  exit 1
-fi
-if ! cmp -s "$work/A.info.c" "$work/B.info.c"; then
-  echo "FAIL: the native compiler writes a different build manifest than the JVM toolchain (A != B)" >&2
-  diff "$work/A.info.c" "$work/B.info.c" | sed -n '1,40p' >&2
-  exit 1
-fi
-if ! diff -r "$work/A.units" "$work/B.units" > "$work/units.diff"; then
-  echo "FAIL: the native compiler cuts its C into different units than the JVM toolchain (A != B)" >&2
-  sed -n '1,40p' "$work/units.diff" >&2
-  exit 1
-fi
-"$root/scripts/cc-units.sh" "${qualification[@]+"${qualification[@]}"}" -o "$work/dawnc-B" "$work/B.units" "$work/B.info.c"
+  assert_inputs_unchanged() {
+    local stage="$1"
+    local actual_source_stamp
+    local actual_runtime_stamp
+    if ! actual_source_stamp="$(DAWN_PRINT_STAMP=1 "$root/bin/dawn")"; then
+      echo "FAIL: inputs changed during gate ($stage)" >&2
+      echo "  source stamp: unavailable" >&2
+      exit 1
+    fi
+    if ! actual_runtime_stamp="$(runtime_input_stamp)"; then
+      echo "FAIL: inputs changed during gate ($stage)" >&2
+      echo "  runtime/c stamp: unavailable" >&2
+      exit 1
+    fi
+    if [ "$actual_source_stamp" != "$expected_source_stamp" ]; then
+      echo "FAIL: inputs changed during gate ($stage)" >&2
+      echo "  expected source stamp: $expected_source_stamp" >&2
+      echo "  actual source stamp:   $actual_source_stamp" >&2
+      exit 1
+    fi
+    if [ "$actual_runtime_stamp" != "$expected_runtime_stamp" ]; then
+      echo "FAIL: inputs changed during gate ($stage)" >&2
+      echo "  expected runtime/c stamp: $expected_runtime_stamp" >&2
+      echo "  actual runtime/c stamp:   $actual_runtime_stamp" >&2
+      exit 1
+    fi
+  }
 
-# generation C: B compiles the driver; B == C is the fixed point
-"$work/dawnc-B" emitc "$native_entry" -o "$work/C.c" \
-  --build-info "$work/C.info.c"
-assert_inputs_unchanged "after generation C"
-if ! cmp -s "$work/B.c" "$work/C.c"; then
-  echo "FAIL: no fixed point (B != C)" >&2
-  diff "$work/B.c" "$work/C.c" | sed -n '1,40p' >&2
-  exit 1
-fi
-if ! cmp -s "$work/B.info.c" "$work/C.info.c"; then
-  echo "FAIL: no fixed point for the build manifest (B != C)" >&2
-  diff "$work/B.info.c" "$work/C.info.c" | sed -n '1,40p' >&2
-  exit 1
-fi
+  native_entry=$(python3 scripts/native-source-tree.py "$work/source")
+  assert_inputs_unchanged "after portable source capture"
+  java -XX:-UsePerfData -Xss512m -jar "$root/build/dawn-selfhost.jar" __emitc \
+    "$native_entry" -o "$work/A.c" --build-info "$work/A.info.c" \
+    --split "$work/A.units"
+  assert_inputs_unchanged "after generation A"
+  "$root/scripts/cc-units.sh" "${qualification[@]+"${qualification[@]}"}" -o "$work/dawnc-A" "$work/A.units" "$work/A.info.c"
 
-# the fixed-point compiler reads the manifest it was linked with, and the JVM
-# reader finds the same one in the file without running it
-self_line="$("$work/dawnc-B" --version)"
-listed="$(java -XX:-UsePerfData -Xss512m -jar "$root/build/dawn-selfhost.jar" version -m "$work/dawnc-B" \
-  | sed -n 's/^\tbuild\tb1:\([0-9a-f]\{12\}\).*$/\1/p')"
-if [ -z "$listed" ] || [ "$self_line" != "${self_line% b1:*} b1:$listed" ]; then
-  echo "FAIL: dawnc-B says '$self_line', its manifest lists b1:${listed:-<none>}" >&2
-  exit 1
+  # generation B: A compiles the driver itself; the C must match A's exactly
+  assert_inputs_unchanged "before generation B"
+  "$work/dawnc-A" emitc "$native_entry" -o "$work/B.c" \
+    --build-info "$work/B.info.c" --split "$work/B.units"
+  assert_inputs_unchanged "after generation B"
+  if ! cmp -s "$work/A.c" "$work/B.c"; then
+    echo "FAIL: the native compiler emits different C than the JVM toolchain (A != B)" >&2
+    diff "$work/A.c" "$work/B.c" | sed -n '1,40p' >&2
+    exit 1
+  fi
+  if ! cmp -s "$work/A.info.c" "$work/B.info.c"; then
+    echo "FAIL: the native compiler writes a different build manifest than the JVM toolchain (A != B)" >&2
+    diff "$work/A.info.c" "$work/B.info.c" | sed -n '1,40p' >&2
+    exit 1
+  fi
+  if ! diff -r "$work/A.units" "$work/B.units" > "$work/units.diff"; then
+    echo "FAIL: the native compiler cuts its C into different units than the JVM toolchain (A != B)" >&2
+    sed -n '1,40p' "$work/units.diff" >&2
+    exit 1
+  fi
+  "$root/scripts/cc-units.sh" "${qualification[@]+"${qualification[@]}"}" -o "$work/dawnc-B" "$work/B.units" "$work/B.info.c"
+
+  # generation C: B compiles the driver; B == C is the fixed point
+  "$work/dawnc-B" emitc "$native_entry" -o "$work/C.c" \
+    --build-info "$work/C.info.c"
+  assert_inputs_unchanged "after generation C"
+  if ! cmp -s "$work/B.c" "$work/C.c"; then
+    echo "FAIL: no fixed point (B != C)" >&2
+    diff "$work/B.c" "$work/C.c" | sed -n '1,40p' >&2
+    exit 1
+  fi
+  if ! cmp -s "$work/B.info.c" "$work/C.info.c"; then
+    echo "FAIL: no fixed point for the build manifest (B != C)" >&2
+    diff "$work/B.info.c" "$work/C.info.c" | sed -n '1,40p' >&2
+    exit 1
+  fi
+
+  # the fixed-point compiler reads the manifest it was linked with, and the JVM
+  # reader finds the same one in the file without running it
+  self_line="$("$work/dawnc-B" --version)"
+  listed="$(java -XX:-UsePerfData -Xss512m -jar "$root/build/dawn-selfhost.jar" version -m "$work/dawnc-B" \
+    | sed -n 's/^\tbuild\tb1:\([0-9a-f]\{12\}\).*$/\1/p')"
+  if [ -z "$listed" ] || [ "$self_line" != "${self_line% b1:*} b1:$listed" ]; then
+    echo "FAIL: dawnc-B says '$self_line', its manifest lists b1:${listed:-<none>}" >&2
+    exit 1
+  fi
 fi
 
 # smoke: the fixed-point compiler builds and runs a program from a bare
