@@ -817,18 +817,19 @@ def call_origin_control(explicit_dawnc: str | None = None) -> None:
     native_candidate = explicit_dawnc if explicit_dawnc is not None else os.environ.get("DAWNC_BIN", "")
     if native_candidate:
         compiler = dawnc(explicit=explicit_dawnc)
-        run_env = dict(os.environ)
-        run_env.pop("DAWN_SEED_CHAIN", None)
-        run_env.pop("DAWN_SEED", None)
-        if not run_env.get("DAWN_STD") and (ROOT / "std").is_dir():
-            run_env["DAWN_STD"] = str(ROOT / "std")
     else:
-        compiler = str(ROOT / "bin" / "dawn")
-        # Every launch below is this one, and all of them are JVM: the harness runs
-        # of both variants and the parse of each variant's copied source. The
-        # selection is here rather than in the process environment so that a build,
-        # which never reaches this control, starts no JVM at all.
-        run_env = dict(os.environ, DAWN_SEED_CHAIN="jar")
+        spec = importlib.util.spec_from_file_location(
+            "native_driver_contract", ROOT / "scripts" / "native_driver_contract.py")
+        if spec is None or spec.loader is None:
+            fail("cannot load scripts/native_driver_contract.py")
+        contract = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(contract)
+        compiler, _banner = contract.ensure_default_native_dawnc(ROOT)
+    run_env = dict(os.environ)
+    run_env.pop("DAWN_SEED_CHAIN", None)
+    run_env.pop("DAWN_SEED", None)
+    if not run_env.get("DAWN_STD") and (ROOT / "std").is_dir():
+        run_env["DAWN_STD"] = str(ROOT / "std")
     source = KERNELS.read_text(encoding="utf-8")
     products = []
     counts = []

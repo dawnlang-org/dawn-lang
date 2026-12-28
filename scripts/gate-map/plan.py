@@ -809,7 +809,7 @@ def selftest():
     cases = [
         # (name, event, base, paths, error, get_map, expected, rule)
         ("docs-only diff", PR, "b", docs, None, real_map,
-         {"all": False, "jobs": ["docs"]}, "subset"),
+         {"all": False, "jobs": ["docs", "native-stage-b"]}, "subset"),
         ("a push", "push", "b", docs, None, real_map, ALL, "event"),
         ("a merge_group", "merge_group", "b", ["packages/web/src/router.dawn"],
          None, real_map, ALL, "event"),
@@ -830,7 +830,7 @@ def selftest():
         (f"unseen path {unseen[0]}", PR, "b", docs + [unseen[0]], None,
          real_map, ALL, "unseen"),
         (f"unread path {unread[0]}", PR, "b", docs + [unread[0]], None,
-         real_map, {"all": False, "jobs": ["docs"]}, "subset"),
+         real_map, {"all": False, "jobs": ["docs", "native-stage-b"]}, "subset"),
         ("deleted path", PR, "b", docs + ["docs/removed-by-the-selftest.md"],
          None, real_map, ALL, "deleted"),
     ]

@@ -16,9 +16,6 @@
 # costs what one of those costs: a copy of selfhost compiled and tested once.
 set -euo pipefail
 
-# JVM CLI regression oracle; keep this consumer independent of the default chain.
-export DAWN_SEED_CHAIN=jar
-
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=scripts/native_driver_contract.sh
 source "$root/scripts/native_driver_contract.sh"
@@ -40,11 +37,11 @@ done
 
 if [ -n "$dawnc" ]; then
   dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
-  unset DAWN_SEED_CHAIN DAWN_SEED
-  dawn="$dawnc"
 else
-  dawn=${DAWN_BIN:-"$root/bin/dawn"}
+  dawnc="$(dawn_ensure_native_driver "$root")"
 fi
+unset DAWN_SEED_CHAIN DAWN_SEED
+dawn="$dawnc"
 work=$(mktemp -d "${TMPDIR:-/tmp}/comptime-eval-closed-contract.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 

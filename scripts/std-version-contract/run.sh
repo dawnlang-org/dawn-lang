@@ -40,9 +40,6 @@
 #   ./scripts/std-version-contract/run.sh --dawnc <native dawnc>
 set -euo pipefail
 
-# JAR build or JVM artifact oracle; keep this consumer independent of the default chain.
-export DAWN_SEED_CHAIN=jar
-
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=scripts/native_driver_contract.sh
 source "$root/scripts/native_driver_contract.sh"
@@ -68,18 +65,14 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-custom_dawn=0
+custom_dawn=1
 if [ -n "$dawnc" ]; then
   dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
-  unset DAWN_SEED_CHAIN DAWN_SEED
-  custom_dawn=1
-  dawn="$dawnc"
 else
-  if [ -n "${DAWN_BIN:-}" ]; then
-    custom_dawn=1
-  fi
-  dawn=${DAWN_BIN:-"$root/bin/dawn"}
+  dawnc="$(dawn_ensure_native_driver "$root")"
 fi
+unset DAWN_SEED_CHAIN DAWN_SEED
+dawn="$dawnc"
 work=$(mktemp -d "${TMPDIR:-/tmp}/std-version-contract.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 

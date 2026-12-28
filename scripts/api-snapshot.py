@@ -64,14 +64,11 @@ import argparse
 import glob
 import json
 import os
-
-# JVM CLI regression oracle; keep this consumer independent of the default chain.
-os.environ["DAWN_SEED_CHAIN"] = "jar"
 import shlex
 import subprocess
 import sys
 
-from native_driver_contract import verify_native_dawnc
+from native_driver_contract import ensure_default_native_dawnc, verify_native_dawnc
 
 SCHEMA = 1
 
@@ -518,8 +515,17 @@ def main() -> int:
         os.environ.pop("DAWN_SEED_CHAIN", None)
         os.environ.pop("DAWN_SEED", None)
         dawn_cmd = [dawnc]
+    elif args.dawn is not None:
+        dawn_cmd = shlex.split(args.dawn)
     else:
-        dawn_cmd = shlex.split(args.dawn if args.dawn is not None else "./bin/dawn")
+        try:
+            dawnc, _banner = ensure_default_native_dawnc(os.path.abspath(args.root))
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        os.environ.pop("DAWN_SEED_CHAIN", None)
+        os.environ.pop("DAWN_SEED", None)
+        dawn_cmd = [dawnc]
 
     root = os.path.abspath(args.root)
     try:
