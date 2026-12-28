@@ -107,11 +107,12 @@ export DAWNC_BIN="$NATIVE_DIR/dawnc"
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/dawn-play-work.XXXXXX")
 export PLAY_WORK_ROOT="$WORK"
 ANSWERS="$WORK.answers"
-mkdir -p "$ANSWERS"
+mkdir -p "$ANSWERS" "$WORK.cc-cache"
 export PLAY_ANSWERS="$ANSWERS"
+export DAWN_CC_CACHE_DIR="${DAWN_CC_CACHE_DIR:-$WORK.cc-cache}"
 SOCK="dawn-play-test-$$-${WORK##*.}"
 LOG=$(mktemp "${TMPDIR:-/tmp}/dawn-play-test.XXXXXX")
-trap '{ [ -z "${RUNNER_BUILD_PID:-}" ] || kill -TERM "-$RUNNER_BUILD_PID" 2>/dev/null || kill -TERM "$RUNNER_BUILD_PID" 2>/dev/null || true; }; { [ -z "${SRV:-}" ] || kill -TERM "-$SRV" 2>/dev/null || true; }; { [ -z "$DAWNC_DIR" ] || rm -rf "${DAWNC_DIR:?}"; }; rm -rf "${WORK:?}" "${WORK:?}.ref" "${WORK:?}.cases" "${WORK:?}.bin" "${WORK:?}.answers" "${WORK:?}.samples" "${WORK:?}.badsamples"; rm -f "${WORK:?}.canary"; { [ -z "$NATIVE_DIR" ] || rm -rf "$NATIVE_DIR"; }; { [ -z "${SRV2:-}" ] || kill -TERM "-$SRV2" 2>/dev/null || true; }; [ "${fail:-1}" = "0" ] && rm -f "$LOG" || echo "runner log: $LOG"; true' EXIT
+trap '{ [ -z "${RUNNER_BUILD_PID:-}" ] || kill -TERM "-$RUNNER_BUILD_PID" 2>/dev/null || kill -TERM "$RUNNER_BUILD_PID" 2>/dev/null || true; }; { [ -z "${SRV:-}" ] || kill -TERM "-$SRV" 2>/dev/null || true; }; { [ -z "$DAWNC_DIR" ] || rm -rf "${DAWNC_DIR:?}"; }; rm -rf "${WORK:?}" "${WORK:?}.ref" "${WORK:?}.cases" "${WORK:?}.bin" "${WORK:?}.answers" "${WORK:?}.cc-cache" "${WORK:?}.samples" "${WORK:?}.badsamples"; rm -f "${WORK:?}.canary"; { [ -z "$NATIVE_DIR" ] || rm -rf "$NATIVE_DIR"; }; { [ -z "${SRV2:-}" ] || kill -TERM "-$SRV2" 2>/dev/null || true; }; [ "${fail:-1}" = "0" ] && rm -f "$LOG" || echo "runner log: $LOG"; true' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
@@ -369,7 +370,7 @@ TILE_PROJ="$CASES/tileproj"
 mkdir -p "$TILE_PROJ/src"
 cp "$CASES/tile.dawn" "$TILE_PROJ/src/main.dawn"
 printf 'schema = 1\nname = "tp"\nversion = "0.0.0"\n\n[deps]\ntileir = "%s/packages/tileir"\ntileref = "%s/packages/tileref"\ntileinterp = "%s/packages/tileinterp"\n' "$ROOT" "$ROOT" "$ROOT" >"$TILE_PROJ/dawn.toml"
-"$DAWNC_REAL" build "$TILE_PROJ" -o "$CASES/tile_expected_bin" >/dev/null 2>&1 && "$CASES/tile_expected_bin" >"$CASES/tile.expected" 2>/dev/null || true
+"$DAWNC_REAL" build -O0 "$TILE_PROJ" -o "$CASES/tile_expected_bin" >/dev/null 2>&1 && "$CASES/tile_expected_bin" >"$CASES/tile.expected" 2>/dev/null || true
 tile_ccheck() { # name, program file, extra request fields (JSON object), assertion
   RESP_N=$((RESP_N + 1))
   out="$CASES/resp.$RESP_N"
@@ -386,7 +387,7 @@ tile_ccheck "compile: a tileir program's pane is the text dawnc run prints, and 
   'len(expected)>200 and d["ok"] is True and d["phase"]=="compile-view" and d["target"]=="tile" and d["cached"] is False and d["pane"]["kind"]=="tile" and "\n".join(d["pane"]["text"])+"\n"==expected and d["pane"]["shown"]==len(d["pane"]["text"]) and d["pane"]["truncated"] is False and "unmapped" not in d and [c["name"] for c in d["calls"]]==["store_cell","add","load_cell","load_cell"] and [c["parent"] for c in d["calls"]]==[-1,0,1,1] and len(d["pane"]["outs"])==4 and all(o["lines"] for o in d["pane"]["outs"]) and d["gaps"]["count"]==0 and os.environ["PLAY_WORK_ROOT"] not in raw and "dawn-play-" not in raw and "explore_probe" not in raw and "@@tile" not in raw'
 cp "$CASES/tile.expected" "$CASES/tile.vadd.expected"
 cp "$CASES/tile_entry6.dawn" "$TILE_PROJ/src/main.dawn"
-"$DAWNC_REAL" build "$TILE_PROJ" -o "$CASES/tile_entry6_bin" >/dev/null 2>"$CASES/tile.entry6.err" && "$CASES/tile_entry6_bin" >"$CASES/tile.expected" 2>>"$CASES/tile.entry6.err"
+"$DAWNC_REAL" build -O0 "$TILE_PROJ" -o "$CASES/tile_entry6_bin" >/dev/null 2>"$CASES/tile.entry6.err" && "$CASES/tile_entry6_bin" >"$CASES/tile.expected" 2>>"$CASES/tile.entry6.err"
 tile_ccheck "compile: trace6 keeps projected cells and pairs every actual call" "$CASES/tile_entry6.dawn" '{}' \
   'd["ok"] is True and "unmapped" not in d and "\n".join(d["pane"]["text"])+"\n"==expected and d["gaps"]["count"]==0 and len(d["calls"])==len(d["pane"]["outs"]) and any(c["name"]=="tile_shape" for c in d["calls"]) and any(c["name"]=="scalar" for c in d["calls"]) and any("%arg5: tile<i32>" in l for l in d["pane"]["text"])'
 cp "$CASES/tile.vadd.expected" "$CASES/tile.expected"
@@ -531,7 +532,7 @@ RECOVERY_PROJ="$NATIVE_DIR/recovery"
 mkdir -p "$RECOVERY_PROJ/src"
 cp "$CASES/tile.dawn" "$RECOVERY_PROJ/src/main.dawn"
 sed 's/name = "tp"/name = "tile"/' "$TILE_PROJ/dawn.toml" >"$RECOVERY_PROJ/dawn.toml"
-"$DAWNC_REAL" build "$RECOVERY_PROJ" -o "$RECOVERY_PROJ/prog"
+"$DAWNC_REAL" build -O0 "$RECOVERY_PROJ" -o "$RECOVERY_PROJ/prog"
 cat >"$NATIVE_DIR/parse-fault" <<'FAULT'
 #!/bin/sh
 if [ "$1" = --version ]; then
@@ -545,11 +546,11 @@ if [ "$1" = parse ]; then
   esac
 fi
 if [ "$1" = build ] && [ "$PLAY_TEST_PARSE_FAULT" = timeout ]; then
-  [ "$#" -eq 4 ] && [ "$3" = -o ]
-  cmp "$2/src/main.dawn" "$PLAY_TEST_RECOVERY_PROJ/src/main.dawn"
-  cmp "$2/dawn.toml" "$PLAY_TEST_RECOVERY_PROJ/dawn.toml"
-  [ ! -e "$2/src/explore_probe.dawn" ]
-  cp "$PLAY_TEST_RECOVERY_PROJ/prog" "$4"
+  [ "$#" -eq 5 ] && [ "$2" = -O0 ] && [ "$4" = -o ]
+  cmp "$3/src/main.dawn" "$PLAY_TEST_RECOVERY_PROJ/src/main.dawn"
+  cmp "$3/dawn.toml" "$PLAY_TEST_RECOVERY_PROJ/dawn.toml"
+  [ ! -e "$3/src/explore_probe.dawn" ]
+  cp "$PLAY_TEST_RECOVERY_PROJ/prog" "$5"
   echo build >>"$PLAY_TEST_RECOVERY_PROJ/calls"
   exit 0
 fi
