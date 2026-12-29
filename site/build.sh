@@ -64,7 +64,13 @@ trap 'rm -rf "$tea_work"' EXIT
 # lesson of the first run of this script: clang 18 links a trivial wasm program
 # and then crashes its own assembler on the exception tag every Dawn reactor
 # carries. A probe that a broken compiler passes is worse than no probe.
-tea_cc="${DAWN_WASM_CC:-clang}"
+if [ -n "${DAWN_WASM_CC:-}" ]; then
+  tea_cc="$DAWN_WASM_CC"
+elif command -v clang-20 >/dev/null 2>&1; then
+  tea_cc="clang-20"
+else
+  tea_cc="clang"
+fi
 tea_ok=0
 if command -v "$tea_cc" >/dev/null 2>&1; then
   tea_triple=wasm32-wasi
@@ -97,7 +103,7 @@ if [ "$tea_ok" = 1 ]; then
   for tea_demo in tea_dom_counter:counter tea_dom_todo_keyed:todo tea_dom_search:search; do
     tea_project="${tea_demo%%:*}"
     tea_name="${tea_demo##*:}"
-    if ! "$tea_dawnc" build --target wasm --reactor "examples/projects/$tea_project" \
+    if ! DAWN_WASM_CC="$tea_cc" "$tea_dawnc" build --target wasm --reactor "examples/projects/$tea_project" \
         -o "$tea_out/$tea_name.wasm" 2> "$tea_work/build.err"; then
       rm -f "$tea_out/$tea_name.wasm"
       echo "warning: the $tea_project reactor did not build; the demo page will say so" >&2
