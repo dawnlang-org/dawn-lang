@@ -19,7 +19,7 @@
 #                             gcc(emit_C(B_clang)) == ELF(B_gcc).
 #
 #   ./scripts/dual-cc-fixpoint.sh [--clang PATH] [--gcc PATH] [--jobs N]
-#                                 [--static|--no-static] [--inline-rc]
+#                                 [--qualification] [--static|--no-static] [--inline-rc]
 #                                 [--keep-dir DIR] [--write-proof FILE]
 set -euo pipefail
 
@@ -33,6 +33,7 @@ unset DAWN_SEED DAWN_SEED_CHAIN DAWN_NATIVE_SEED_LOCK
 clang_bin=""
 gcc_bin=""
 jobs="${DAWN_CC_JOBS:-4}"
+qual_flag=()
 static_flag=(--static)
 inline_flag=()
 keep_dir=""
@@ -46,6 +47,7 @@ while [ $# -gt 0 ]; do
     --gcc=*) gcc_bin=${1#--gcc=}; shift ;;
     --jobs) jobs=${2:?--jobs requires an integer}; shift 2 ;;
     --jobs=*) jobs=${1#--jobs=}; shift ;;
+    --qualification) qual_flag=(--qualification); shift ;;
     --static) static_flag=(--static); shift ;;
     --no-static) static_flag=(); shift ;;
     --inline-rc) inline_flag=(--inline-rc); shift ;;
@@ -53,7 +55,7 @@ while [ $# -gt 0 ]; do
     --write-proof) proof_out=${2:?--write-proof requires a file path}; shift 2 ;;
     --write-proof=*) proof_out=${1#--write-proof=}; shift ;;
     *)
-      echo "usage: $0 [--clang PATH] [--gcc PATH] [--jobs N] [--static|--no-static] [--inline-rc] [--keep-dir DIR] [--write-proof FILE]" >&2
+      echo "usage: $0 [--clang PATH] [--gcc PATH] [--jobs N] [--qualification] [--static|--no-static] [--inline-rc] [--keep-dir DIR] [--write-proof FILE]" >&2
       exit 2
       ;;
   esac
@@ -91,7 +93,7 @@ fi
 echo "=== dual-cc-fixpoint: compilers and seed ==="
 echo "clang: $clang_bin ($("$clang_bin" --version | head -n 1))"
 echo "gcc:   $gcc_bin ($("$gcc_bin" --version | head -n 1))"
-echo "jobs:  $jobs  static: ${static_flag[*]:-none}  inline-rc: ${inline_flag[*]:-off}"
+echo "jobs:  $jobs  qual: ${qual_flag[*]:-off}  static: ${static_flag[*]:-none}  inline-rc: ${inline_flag[*]:-off}"
 
 python3 -B "$root/scripts/native-seed-chain.py" check
 seed_elf=$(python3 -B "$root/scripts/native-seed-chain.py" seed)
@@ -160,8 +162,15 @@ compile_stage() {
   local rt_dir="$3"
   local emit_dir="$4"
   local out_bin="$5"
-  CC="$cc_path" CC_JOBS="$jobs" "$root/scripts/cc-units.sh" \
+  local cc_dir
+  cc_dir=$(dirname "$cc_path")
+  # Match native_seed/builder.py run_stage() clean compilation environment so
+  # primary clang ELFs are byte-for-byte identical to the release chain.
+  env -i PATH="$cc_dir:/usr/bin:/bin" HOME="$emit_dir" TMPDIR="$emit_dir" \
+    LANG=C.UTF-8 LC_ALL=C.UTF-8 TZ=UTC CC="$cc_path" CC_JOBS="$jobs" \
+    /usr/bin/bash "$root/scripts/cc-units.sh" \
     --cc-family "$family" \
+    "${qual_flag[@]+"${qual_flag[@]}"}" \
     "${static_flag[@]+"${static_flag[@]}"}" \
     "${inline_flag[@]+"${inline_flag[@]}"}" \
     --runtime "$rt_dir" \
