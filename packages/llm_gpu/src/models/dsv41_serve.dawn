@@ -25,6 +25,7 @@ use std/domain.{Channel, channel_from_id, channel_id}
 use std/float
 use std/gpu
 use std/gpu.{Gpu, GpuStream, GpuGraph}
+use std/int/i32.{I32}
 use std/io
 use std/list
 use std/map
@@ -65,7 +66,7 @@ use bpe/stream.{StreamDecoder}
 use llm/chat_template.{
   RenderOptions,
 }
-use nccl/nccl.{NcclComm, NcclF32, all_gather, with_comm, with_event}
+use nccl/nccl.{NcclComm, NcclF32, NcclI32, all_gather, with_comm, with_event}
 use tileops/dsv41_ep4_ops.{dsv41_ep4_all_ops}
 use tileops/dsv41_ep4_fast_ops.{dsv41_ep4_fast_all_ops}
 use tileops/dsv41_prefill_ops.{dsv41_prefill_all_ops}
@@ -4727,6 +4728,64 @@ fn d4s_run_worker_server(eng: Dsv41LiveEngine) -> Result[Unit, ForeignError] !io
   }
 }
 
+## Compute the non-paged `Dsv41Ep4Scratch` KV sequence capacity. Normal
+## `--paged-kv` serving keeps the compact `256`-row scratch, whereas
+## `--profile-prefill` allocates enough rows for both short (`pos0=0`) and
+## long (`pos0=4096`) `T <= max(1024, prefill_chunk)` non-paged profiling.
+pub(pkg) fn d4s_ep4_scratch_kv_seq(
+  paged_kv: Bool,
+  profile_prefill: Bool,
+  max_seq: Int,
+  prefill_chunk: Int,
+) -> Int =
+  if profile_prefill {
+    let pf_t = if prefill_chunk > DSV41_PF_MAX_CHUNK { prefill_chunk } else { DSV41_PF_MAX_CHUNK }
+    let need = 4096 + pf_t + 64
+    if max_seq > need { max_seq } else { need }
+  } else if paged_kv {
+    256
+  } else {
+    max_seq
+  }
+
+## Pure all-rank init vote check: returns `true` iff every rank reported `1`.
+pub(pkg) fn d4s_collective_vote_all_ok(votes: List[Int], world_size: Int) -> Bool =
+  if world_size <= 1 {
+    len(votes) == 0 || votes[0] == 1
+  } else if len(votes) < world_size {
+    false
+  } else {
+    var all_ok = true
+    var i = 0
+    while i < world_size {
+      if votes[i] != 1 {
+        all_ok = false
+      }
+      i = i + 1
+    }
+    all_ok
+  }
+
+fn d4s_all_ranks_ok(
+  comm: Option[NcclComm],
+  world_size: Int,
+  local_ok: Bool,
+  stream: GpuStream,
+) -> Result[Bool, ForeignError] !Gpu !io =
+  match comm {
+    Some(cm) if world_size > 1 -> {
+      let s_dev = gpu.alloc(I32, 1)?
+      let r_dev = gpu.alloc(I32, world_size)?
+      gpu.copy_bytes_from_host(s_dev, 0, bytes.pack_ints([if local_ok { 1 } else { 0 }], 4))?
+      all_gather(cm, s_dev, r_dev, 1, world_size, NcclI32, stream)?
+      gpu.stream_sync(stream)?
+      let raw = gpu.copy_bytes_to_host(r_dev, 0, world_size * 4)?
+      let votes = bytes.unpack_ints(raw, 4, true)
+      Ok(d4s_collective_vote_all_ok(votes, world_size))
+    }
+    _ -> Ok(local_ok)
+  }
+
 fn run_serve_dsv41_inner(
   cubins: Map[String, Bytes],
   arch: String,
@@ -4735,17 +4794,96 @@ fn run_serve_dsv41_inner(
   tok_opt: Option[Tokenizer],
   comm: Option[NcclComm],
 ) -> Result[String, ForeignError] !Gpu !io = {
-  let tok_map = load_engram_token_map(s_cfg.engram_map_path, s_cfg.weights_dir, m_cfg.vocab_size, s_cfg.weights_dir != "")?
-  let pad_comp = tok_map[m_cfg.engram_pad_id]
   let compute_s = gpu.stream_create()?
-  let comm_s = gpu.stream_create()?
-  let ctx0 = load_dsv41_launch_ctx(cubins, arch, s_cfg.cache_dir, compute_s, s_cfg.pdl, fp32_accum = s_cfg.fp32_accum)?
-  let pf_ctx = load_dsv41_prefill_ctx(cubins, arch, s_cfg.cache_dir)?
-  let bd_ctx = load_dsv41_batch_ctx(cubins, arch, s_cfg.cache_dir)?
-  let model = load_model_or_synth(m_cfg, s_cfg.world_size, s_cfg.rank, s_cfg.weights_dir, 2, ctx0.ptx, compute_s, tc5_ptx = ctx0.tc5_ptx, dense_ptx = ctx0.tc5_dense_ptx)?
-  let max_seq = if s_cfg.max_context + 64 > 256 { s_cfg.max_context + 64 } else { 256 }
-  let sc_kv_seq = if s_cfg.paged_kv { 256 } else { max_seq }
-  let sc = alloc_dsv41_ep4_scratch(m_cfg, sc_kv_seq, compute_s, rope_max_seq = max_seq)?
+  let comm_s = match gpu.stream_create() {
+    Ok(s) -> s
+    Err(e) -> {
+      let _ = gpu.stream_destroy(compute_s)
+      return Err(e)
+    }
+  }
+  # Collective-safe single-rank setup: never return early before voting across
+  # all ranks so a single-rank failure cannot strand peer ranks inside
+  # `init_dsv41_p2p`'s NCCL `all_gather`.
+  var init_err: Option[ForeignError] = None
+  var tok_map_opt: Option[List[Int]] = None
+  match load_engram_token_map(s_cfg.engram_map_path, s_cfg.weights_dir, m_cfg.vocab_size, s_cfg.weights_dir != "") {
+    Ok(v) -> { tok_map_opt = Some(v) }
+    Err(e) -> { init_err = Some(e) }
+  }
+  var ctx0_opt: Option[Dsv41LaunchCtx] = None
+  if match init_err { None -> true, Some(_) -> false } {
+    match load_dsv41_launch_ctx(cubins, arch, s_cfg.cache_dir, compute_s, s_cfg.pdl, fp32_accum = s_cfg.fp32_accum) {
+      Ok(v) -> { ctx0_opt = Some(v) }
+      Err(e) -> { init_err = Some(e) }
+    }
+  }
+  var pf_ctx_opt: Option[Dsv41PrefillCtx] = None
+  if match init_err { None -> true, Some(_) -> false } {
+    match load_dsv41_prefill_ctx(cubins, arch, s_cfg.cache_dir) {
+      Ok(v) -> { pf_ctx_opt = Some(v) }
+      Err(e) -> { init_err = Some(e) }
+    }
+  }
+  var bd_ctx_opt: Option[Dsv41BatchCtx] = None
+  if match init_err { None -> true, Some(_) -> false } {
+    match load_dsv41_batch_ctx(cubins, arch, s_cfg.cache_dir) {
+      Ok(v) -> { bd_ctx_opt = Some(v) }
+      Err(e) -> { init_err = Some(e) }
+    }
+  }
+  var model_opt: Option[Dsv41Ep4Model] = None
+  match (init_err, ctx0_opt) {
+    (None, Some(c0)) ->
+      match load_model_or_synth(m_cfg, s_cfg.world_size, s_cfg.rank, s_cfg.weights_dir, 2, c0.ptx, compute_s, tc5_ptx = c0.tc5_ptx, dense_ptx = c0.tc5_dense_ptx) {
+        Ok(v) -> { model_opt = Some(v) }
+        Err(e) -> { init_err = Some(e) }
+      }
+    _ -> ()
+  }
+  let base_max_seq = if s_cfg.max_context + 64 > 256 { s_cfg.max_context + 64 } else { 256 }
+  let sc_kv_seq = d4s_ep4_scratch_kv_seq(s_cfg.paged_kv, s_cfg.profile_prefill, base_max_seq, s_cfg.prefill_chunk)
+  let max_seq = if sc_kv_seq > base_max_seq { sc_kv_seq } else { base_max_seq }
+  var sc_opt: Option[Dsv41Ep4Scratch] = None
+  if match init_err { None -> true, Some(_) -> false } {
+    match alloc_dsv41_ep4_scratch(m_cfg, sc_kv_seq, compute_s, rope_max_seq = max_seq) {
+      Ok(v) -> { sc_opt = Some(v) }
+      Err(e) -> { init_err = Some(e) }
+    }
+  }
+  let local_ok = match (init_err, tok_map_opt, ctx0_opt, pf_ctx_opt, bd_ctx_opt, model_opt, sc_opt) {
+    (None, Some(_), Some(_), Some(_), Some(_), Some(_), Some(_)) -> true
+    _ -> false
+  }
+  let all_ok = match d4s_all_ranks_ok(comm, s_cfg.world_size, local_ok, compute_s) {
+    Ok(v) -> v
+    Err(e) -> {
+      match bd_ctx_opt { Some(b) -> unload_dsv41_batch_ctx(b), None -> () }
+      match pf_ctx_opt { Some(p) -> unload_dsv41_prefill_ctx(p), None -> () }
+      match ctx0_opt { Some(c) -> unload_dsv41_launch_ctx(c), None -> () }
+      let _ = gpu.stream_destroy(compute_s)
+      let _ = gpu.stream_destroy(comm_s)
+      return Err(match init_err { Some(ie) -> ie, None -> e })
+    }
+  }
+  if not all_ok {
+    match bd_ctx_opt { Some(b) -> unload_dsv41_batch_ctx(b), None -> () }
+    match pf_ctx_opt { Some(p) -> unload_dsv41_prefill_ctx(p), None -> () }
+    match ctx0_opt { Some(c) -> unload_dsv41_launch_ctx(c), None -> () }
+    let _ = gpu.stream_destroy(compute_s)
+    let _ = gpu.stream_destroy(comm_s)
+    return Err(match init_err {
+      Some(ie) -> ie
+      None -> ForeignError { kind = "dsv41.peer_init_failed", message = "peer rank failed pre-collective initialization", cause = None }
+    })
+  }
+  let tok_map = match tok_map_opt { Some(v) -> v, None -> [] }
+  let pad_comp = tok_map[m_cfg.engram_pad_id]
+  let ctx0 = match ctx0_opt { Some(v) -> v, None -> return Err(ForeignError { kind = "dsv41.init_unreachable", message = "missing ctx0", cause = None }) }
+  let pf_ctx = match pf_ctx_opt { Some(v) -> v, None -> return Err(ForeignError { kind = "dsv41.init_unreachable", message = "missing pf_ctx", cause = None }) }
+  let bd_ctx = match bd_ctx_opt { Some(v) -> v, None -> return Err(ForeignError { kind = "dsv41.init_unreachable", message = "missing bd_ctx", cause = None }) }
+  let model = match model_opt { Some(v) -> v, None -> return Err(ForeignError { kind = "dsv41.init_unreachable", message = "missing model", cause = None }) }
+  let sc = match sc_opt { Some(v) -> v, None -> return Err(ForeignError { kind = "dsv41.init_unreachable", message = "missing sc", cause = None }) }
   let p2p_opt = if s_cfg.ar_mode != "nccl" {
     let try_nvls = s_cfg.ar_mode == "multimem"
     init_dsv41_p2p(
@@ -5640,4 +5778,18 @@ test "dsv41_serve Stage D enforces --max-queue, tool_choice, 429 overload, and 5
     d4s_close_drop_chan(reject_ch)
   })
   assert match res { Ok(_) -> true, Err(e) -> e.kind == "io.unsupported_backend" }
+}
+
+test "d4s_ep4_scratch_kv_seq and d4s_collective_vote_all_ok enforce profile-prefill capacity and 4-rank unanimity" {
+  assert d4s_ep4_scratch_kv_seq(true, false, 65600, 1024) == 256
+  assert d4s_ep4_scratch_kv_seq(false, false, 8256, 1024) == 8256
+  assert d4s_ep4_scratch_kv_seq(true, true, 2112, 1024) == 5184
+  assert d4s_ep4_scratch_kv_seq(true, true, 65600, 1024) == 65600
+  assert d4s_ep4_scratch_kv_seq(false, true, 2112, 1024) == 5184
+  assert d4s_collective_vote_all_ok([1, 1, 1, 1], 4)
+  assert not d4s_collective_vote_all_ok([1, 0, 1, 1], 4)
+  assert not d4s_collective_vote_all_ok([0, 1, 1, 1], 4)
+  assert not d4s_collective_vote_all_ok([1, 1, 1], 4)
+  assert d4s_collective_vote_all_ok([1], 1)
+  assert not d4s_collective_vote_all_ok([0], 1)
 }
