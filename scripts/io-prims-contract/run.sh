@@ -198,10 +198,10 @@ emit_c() {
   fi
 }
 
-# native <emitted.c> <runtime-dir> <out> [san] [prebuilt-rt-obj]: link against
-# the runtime in <runtime-dir>, reusing precompiled dawn_rt.o when available.
+# native <emitted.c> <runtime-dir> <out> [san] [prebuilt-rt-obj] [extra-src]:
+# link against the runtime in <runtime-dir>, reusing precompiled dawn_rt.o when available.
 native() {
-  local src=$1 rt=$2 out=$3 san=${4:-} rt_obj=${5:-}
+  local src=$1 rt=$2 out=$3 san=${4:-} rt_obj=${5:-} extra=${6:-}
   if [ -z "$rt_obj" ]; then
     if [ "$rt" = "$ROOT/runtime/c" ]; then
       if [ -n "$san" ]; then
@@ -213,11 +213,15 @@ native() {
       rt_obj="$rt/dawn_rt.c"
     fi
   fi
+  local extra_args=()
+  if [ -n "$extra" ]; then
+    extra_args=("$extra")
+  fi
   if [ -n "$san" ]; then
     "$CC_BIN" "${CFLAGS[@]}" -I "$rt" -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
-      -o "$out" "$src" "$rt_obj" -lm
+      -o "$out" "$src" "${extra_args[@]}" "$rt_obj" -lm
   else
-    "$CC_BIN" "${CFLAGS[@]}" -I "$rt" -O1 -o "$out" "$src" "$rt_obj" -lm
+    "$CC_BIN" "${CFLAGS[@]}" -I "$rt" -O1 -o "$out" "$src" "${extra_args[@]}" "$rt_obj" -lm
   fi
 }
 
@@ -298,8 +302,8 @@ run_probe_asan_task() {
 
 pool_spawn "$tasks2/probe-native" run_probe_native_task
 pool_spawn "$tasks2/probe-asan" run_probe_asan_task
-pool_spawn "$tasks2/streams-native" native "$OUT/streams.c" "$ROOT/runtime/c" "$OUT/streams-native"
-pool_spawn "$tasks2/streams-asan" native "$OUT/streams.c" "$ROOT/runtime/c" "$OUT/streams-asan" san
+pool_spawn "$tasks2/streams-native" native "$OUT/streams.c" "$ROOT/runtime/c" "$OUT/streams-native" "" "" "$HERE/streams/src/tty_ffi.c"
+pool_spawn "$tasks2/streams-asan" native "$OUT/streams.c" "$ROOT/runtime/c" "$OUT/streams-asan" san "" "$HERE/streams/src/tty_ffi.c"
 pool_drain
 
 echo "== probe: expected.txt on the JVM, on native, on native under sanitizers =="
@@ -328,7 +332,7 @@ control_native() {
   t=$(mutant "$name")
   "$CC_BIN" "${CFLAGS[@]}" -I "$t/runtime/c" -O1 -c \
     -o "$t/dawn_rt.o" "$t/runtime/c/dawn_rt.c"
-  native "$OUT/streams.c" "$t/runtime/c" "$t/streams" "" "$t/dawn_rt.o"
+  native "$OUT/streams.c" "$t/runtime/c" "$t/streams" "" "$t/dawn_rt.o" "$HERE/streams/src/tty_ffi.c"
   native "$OUT/probe.c" "$t/runtime/c" "$t/probe" "" "$t/dawn_rt.o"
   echo "$t"
 }
@@ -403,6 +407,42 @@ run_ctl_close_stdout_fifo() {
   echo "OK   control: close-stdout-fifo-raw-close turns pipeclose red"
 }
 
+run_ctl_no_tty_lbf() {
+  local t
+  t=$(control_native no-tty-lbf)
+  if "${CHECK[@]}" ttyline --timeout 1.5 -- "$t/streams" > "$OUT/ctl-no-tty-lbf.txt" 2>&1; then
+    cat "$OUT/ctl-no-tty-lbf.txt"
+    echo "FAIL: control no-tty-lbf: ttyline stayed green with _IOFBF on PTY"
+    exit 1
+  fi
+  grep -q "^FAIL ttyline" "$OUT/ctl-no-tty-lbf.txt" || { cat "$OUT/ctl-no-tty-lbf.txt"; echo "FAIL: control no-tty-lbf did not fail on ttyline"; exit 1; }
+  echo "OK   control: no-tty-lbf turns ttyline red"
+}
+
+run_ctl_no_tty_stdin_flush() {
+  local t
+  t=$(control_native no-tty-stdin-flush)
+  if "${CHECK[@]}" ttyprompt --timeout 1.5 -- "$t/streams" > "$OUT/ctl-no-tty-stdin-flush.txt" 2>&1; then
+    cat "$OUT/ctl-no-tty-stdin-flush.txt"
+    echo "FAIL: control no-tty-stdin-flush: ttyprompt stayed green without stdin pre-block stdout flush"
+    exit 1
+  fi
+  grep -q "^FAIL ttyprompt" "$OUT/ctl-no-tty-stdin-flush.txt" || { cat "$OUT/ctl-no-tty-stdin-flush.txt"; echo "FAIL: control no-tty-stdin-flush did not fail on ttyprompt"; exit 1; }
+  echo "OK   control: no-tty-stdin-flush turns ttyprompt red"
+}
+
+run_ctl_pipe_uses_lbf() {
+  local t
+  t=$(control_native pipe-uses-lbf)
+  if "${CHECK[@]}" pipebuf --timeout 2.0 -- "$t/streams" > "$OUT/ctl-pipe-uses-lbf.txt" 2>&1; then
+    cat "$OUT/ctl-pipe-uses-lbf.txt"
+    echo "FAIL: control pipe-uses-lbf: pipebuf stayed green with _IOLBF on a pipe"
+    exit 1
+  fi
+  grep -q "^FAIL pipebuf" "$OUT/ctl-pipe-uses-lbf.txt" || { cat "$OUT/ctl-pipe-uses-lbf.txt"; echo "FAIL: control pipe-uses-lbf did not fail on pipebuf"; exit 1; }
+  echo "OK   control: pipe-uses-lbf turns pipebuf red"
+}
+
 run_ctl_std() {
   local m=$1 t
   t=$(mutant "$m")
@@ -463,15 +503,22 @@ pool_spawn "$tasks3/ctl-append-truncates" run_ctl_append_truncates
 pool_spawn "$tasks3/ctl-range-off-by-one" run_ctl_range_off_by_one
 pool_spawn "$tasks3/ctl-close-noop" run_ctl_close_stdout_noop
 pool_spawn "$tasks3/ctl-close-fifo" run_ctl_close_stdout_fifo
+pool_spawn "$tasks3/ctl-no-tty-lbf" run_ctl_no_tty_lbf
+pool_spawn "$tasks3/ctl-no-tty-stdin-flush" run_ctl_no_tty_stdin_flush
+pool_spawn "$tasks3/ctl-pipe-uses-lbf" run_ctl_pipe_uses_lbf
 pool_spawn "$tasks3/ctl-slurp" run_slurp_ctl
-ctl_order+=(ctl-slurp ctl-no-flush ctl-append-truncates ctl-range-off-by-one ctl-close-noop ctl-close-fifo ctl-std-append ctl-std-range)
+ctl_order+=(ctl-slurp ctl-no-flush ctl-append-truncates ctl-range-off-by-one ctl-close-noop ctl-close-fifo ctl-no-tty-lbf ctl-no-tty-stdin-flush ctl-pipe-uses-lbf ctl-std-append ctl-std-range)
 
 pool_spawn "$tasks3/nat-append" "${CHECK[@]}" append --mb "$MB" --max-rss-mb 32 -- "$OUT/streams-native"
 pool_spawn "$tasks3/nat-range" "${CHECK[@]}" range --mb "$MB" --max-rss-mb 32 -- "$OUT/streams-native"
 pool_spawn "$tasks3/nat-ready" "${CHECK[@]}" ready -- "$OUT/streams-native"
 pool_spawn "$tasks3/nat-halfclose" "${CHECK[@]}" halfclose -- "$OUT/streams-native"
 pool_spawn "$tasks3/nat-pipeclose" "${CHECK[@]}" pipeclose -- "$OUT/streams-native"
-stream_order+=(nat-ready nat-halfclose nat-pipeclose nat-append nat-range)
+pool_spawn "$tasks3/nat-ttyprompt" "${CHECK[@]}" ttyprompt -- "$OUT/streams-native"
+pool_spawn "$tasks3/nat-ttyline" "${CHECK[@]}" ttyline -- "$OUT/streams-native"
+pool_spawn "$tasks3/nat-ttyffi" "${CHECK[@]}" ttyffi -- "$OUT/streams-native"
+pool_spawn "$tasks3/nat-pipebuf" "${CHECK[@]}" pipebuf -- "$OUT/streams-native"
+stream_order+=(nat-ready nat-halfclose nat-pipeclose nat-ttyprompt nat-ttyline nat-ttyffi nat-pipebuf nat-append nat-range)
 
 # under the sanitizers the quarantine inflates the resident set, so only the bytes are held
 pool_spawn "$tasks3/asan-append" run_asan_check append --mb 32 -- "$OUT/streams-asan"
@@ -479,7 +526,11 @@ pool_spawn "$tasks3/asan-range" run_asan_check range --mb 32 -- "$OUT/streams-as
 pool_spawn "$tasks3/asan-ready" run_asan_check ready -- "$OUT/streams-asan"
 pool_spawn "$tasks3/asan-halfclose" run_asan_check halfclose -- "$OUT/streams-asan"
 pool_spawn "$tasks3/asan-pipeclose" run_asan_check pipeclose -- "$OUT/streams-asan"
-stream_order+=(asan-ready asan-halfclose asan-pipeclose asan-append asan-range)
+pool_spawn "$tasks3/asan-ttyprompt" run_asan_check ttyprompt -- "$OUT/streams-asan"
+pool_spawn "$tasks3/asan-ttyline" run_asan_check ttyline -- "$OUT/streams-asan"
+pool_spawn "$tasks3/asan-ttyffi" run_asan_check ttyffi -- "$OUT/streams-asan"
+pool_spawn "$tasks3/asan-pipebuf" run_asan_check pipebuf -- "$OUT/streams-asan"
+stream_order+=(asan-ready asan-halfclose asan-pipeclose asan-ttyprompt asan-ttyline asan-ttyffi asan-pipebuf asan-append asan-range)
 
 pool_drain
 
@@ -494,7 +545,7 @@ for t in "${ctl_order[@]}"; do
 done
 
 if [ -n "$dawnc" ]; then
-  echo "io primitives contract: OK (--dawnc: native, ASan/LSan/UBSan, 8 native controls; JVM legs skipped under --dawnc)"
+  echo "io primitives contract: OK (--dawnc: native, ASan/LSan/UBSan, 11 native controls; JVM legs skipped under --dawnc)"
 else
   echo "io primitives contract: OK"
 fi

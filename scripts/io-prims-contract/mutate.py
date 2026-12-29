@@ -76,6 +76,24 @@ MUTATIONS = {
         "    if (S_ISFIFO(st.st_mode)) {\n      int devnull = open(\"/dev/null\", O_WRONLY | DAWN_O_CLOEXEC);",
         "    if (S_ISFIFO(st.st_mode)) {\n      if (close(STDOUT_FILENO) == 0) return dawn_ok(dawn_box_unit(DAWN_UNIT));\n      int devnull = open(\"/dev/null\", O_WRONLY | DAWN_O_CLOEXEC);",
     ),),
+    # TTY stdout keeps _IOFBF instead of _IOLBF
+    "no-tty-lbf": ((
+        RT,
+        "    setvbuf(stdout, NULL, _IOLBF, 0);",
+        "    setvbuf(stdout, NULL, _IOFBF, 1 << 16);",
+    ),),
+    # Interactive blocking stdin read skips flushing stdout on a TTY
+    "no-tty-stdin-flush": ((
+        RT,
+        "    if (dawn_stdout_is_tty) {\n      fflush(stdout);\n    }",
+        "    if (dawn_stdout_is_tty) {\n    }",
+    ),),
+    # Pipe/file redirection branch uses _IOLBF instead of 64 KiB _IOFBF
+    "pipe-uses-lbf": ((
+        RT,
+        "    /* Pipe or file redirection: 64 KiB block buffer so stdout is not reordered\n     * against stderr and bulk write_stdout keeps full throughput. */\n    setvbuf(stdout, NULL, _IOFBF, 1 << 16);",
+        "    /* Pipe or file redirection: mutated to _IOLBF for pipebuf negative control. */\n    setvbuf(stdout, NULL, _IOLBF, 0);",
+    ),),
 }
 
 

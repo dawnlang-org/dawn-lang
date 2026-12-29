@@ -29,12 +29,16 @@ range    The driver writes an N MiB file; the program streams it to stdout in
 """
 
 import argparse
+import errno
 import hashlib
 import os
+import pty
+import select
 import socket
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 
@@ -294,16 +298,301 @@ def run_jvmclose(cmd):
     print("OK   jvmclose: JVM returns Err(io.unsupported_backend)")
 
 
+def _open_pty_raw_out():
+    master_fd, slave_fd = pty.openpty()
+    attrs = termios.tcgetattr(slave_fd)
+    attrs[1] &= ~termios.ONLCR
+    attrs[3] &= ~termios.ECHO
+    termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
+    return master_fd, slave_fd
+
+
+def _read_until(fd, needle, timeout_s):
+    buf = bytearray()
+    deadline = time.monotonic() + timeout_s
+    while needle not in buf:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return bytes(buf), False
+        r, _, _ = select.select([fd], [], [], rem)
+        if not r:
+            return bytes(buf), False
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError as exc:
+            if exc.errno == errno.EIO:
+                break
+            raise
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return bytes(buf), (needle in buf)
+
+
+def _read_stderr_tail(stderr_file, limit=2000):
+    stderr_file.flush()
+    stderr_file.seek(0)
+    data = stderr_file.read()
+    if not data:
+        return ""
+    text = data.decode("utf-8", errors="replace").strip()
+    if len(text) > limit:
+        text = text[-limit:]
+    return f" (stderr: {text!r})"
+
+
+def _reap_timeout(p, timeout_s, label, stderr_file):
+    deadline = time.monotonic() + timeout_s
+    while True:
+        pid, status, usage = os.wait4(p.pid, os.WNOHANG)
+        if pid != 0:
+            p.returncode = os.waitstatus_to_exitcode(status)
+            return p.returncode, usage.ru_maxrss
+        if time.monotonic() >= deadline:
+            p.kill()
+            reap(p)
+            fail(f"{label}: child did not exit within {timeout_s:.1f}s{_read_stderr_tail(stderr_file)}")
+        time.sleep(0.01)
+
+
+def _read_all_timeout(fd, timeout_s):
+    buf = bytearray()
+    deadline = time.monotonic() + timeout_s
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return bytes(buf), False
+        r, _, _ = select.select([fd], [], [], rem)
+        if not r:
+            return bytes(buf), False
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            return bytes(buf), True
+        buf.extend(chunk)
+
+
+def _release_fifo(path, timeout_s, label, stderr_file, p):
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+            break
+        except OSError as exc:
+            if exc.errno != errno.ENXIO:
+                raise
+            if p.poll() is not None:
+                return False
+            if time.monotonic() >= deadline:
+                p.kill()
+                reap(p)
+                fail(f"{label}: child never opened sync FIFO within {timeout_s:.1f}s{_read_stderr_tail(stderr_file)}")
+            time.sleep(0.01)
+    try:
+        os.write(fd, b"g")
+    finally:
+        os.close(fd)
+    return True
+
+
+def run_ttyprompt(cmd, timeout_s):
+    master_fd, slave_fd = _open_pty_raw_out()
+    stderr_file = tempfile.TemporaryFile()
+    p = None
+    try:
+        p = subprocess.Popen(
+            cmd + ["ttyprompt"],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=stderr_file,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+        slave_fd = -1
+        got, ok = _read_until(master_fd, b"Prompt: ", timeout_s)
+        if not ok:
+            p.kill()
+            reap(p)
+            p = None
+            fail(f"ttyprompt: prompt did not arrive before stdin input within {timeout_s:.1f}s (got {got!r}){_read_stderr_tail(stderr_file)}")
+        os.write(master_fd, b"ok\n")
+        rest, ok_echo = _read_until(master_fd, b"echo:ok\n", timeout_s)
+        code, _ = _reap_timeout(p, timeout_s, "ttyprompt", stderr_file)
+        p = None
+        if code != 0:
+            fail(f"ttyprompt: exit status {code}{_read_stderr_tail(stderr_file)}")
+        if not ok_echo:
+            fail(f"ttyprompt: expected b'echo:ok\\n', got {rest!r}{_read_stderr_tail(stderr_file)}")
+        print("OK   ttyprompt: prompt without newline flushes before blocking read_line on PTY")
+    finally:
+        if slave_fd >= 0:
+            os.close(slave_fd)
+        os.close(master_fd)
+        if p is not None:
+            p.kill()
+            reap(p)
+        stderr_file.close()
+
+
+def run_ttyline(cmd, timeout_s):
+    d = tempfile.mkdtemp(prefix="io-ttyline-")
+    fifo = os.path.join(d, "sync.fifo")
+    os.mkfifo(fifo)
+    master_fd, slave_fd = _open_pty_raw_out()
+    stderr_file = tempfile.TemporaryFile()
+    p = None
+    try:
+        p = subprocess.Popen(
+            cmd + ["ttyline", fifo, "line1\n"],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=stderr_file,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+        slave_fd = -1
+        got, ok = _read_until(master_fd, b"line1\n", timeout_s)
+        if not ok:
+            p.kill()
+            reap(p)
+            p = None
+            fail(f"ttyline: write_stdout('line1\\n') did not flush on newline under PTY within {timeout_s:.1f}s (got {got!r}){_read_stderr_tail(stderr_file)}")
+        _release_fifo(fifo, timeout_s, "ttyline", stderr_file, p)
+        code, _ = _reap_timeout(p, timeout_s, "ttyline", stderr_file)
+        p = None
+        if code != 0:
+            fail(f"ttyline: exit status {code}{_read_stderr_tail(stderr_file)}")
+        print("OK   ttyline: write_stdout flushes on newline under PTY (_IOLBF)")
+    finally:
+        if slave_fd >= 0:
+            os.close(slave_fd)
+        os.close(master_fd)
+        if p is not None:
+            p.kill()
+            reap(p)
+        stderr_file.close()
+        if os.path.exists(fifo):
+            os.remove(fifo)
+        if os.path.isdir(d):
+            os.rmdir(d)
+
+
+def run_ttyffi(cmd, timeout_s):
+    d = tempfile.mkdtemp(prefix="io-ttyffi-")
+    fifo = os.path.join(d, "sync.fifo")
+    os.mkfifo(fifo)
+    master_fd, slave_fd = _open_pty_raw_out()
+    stderr_file = tempfile.TemporaryFile()
+    p = None
+    try:
+        p = subprocess.Popen(
+            cmd + ["ttyffi", fifo],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=stderr_file,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+        slave_fd = -1
+        got, ok = _read_until(master_fd, b"ffi\n", timeout_s)
+        if not ok:
+            p.kill()
+            reap(p)
+            p = None
+            fail(f"ttyffi: C printf('ffi\\n') did not flush on newline under PTY within {timeout_s:.1f}s (got {got!r}){_read_stderr_tail(stderr_file)}")
+        _release_fifo(fifo, timeout_s, "ttyffi", stderr_file, p)
+        code, _ = _reap_timeout(p, timeout_s, "ttyffi", stderr_file)
+        p = None
+        if code != 0:
+            fail(f"ttyffi: exit status {code}{_read_stderr_tail(stderr_file)}")
+        print("OK   ttyffi: C FFI printf flushes on newline under PTY (_IOLBF)")
+    finally:
+        if slave_fd >= 0:
+            os.close(slave_fd)
+        os.close(master_fd)
+        if p is not None:
+            p.kill()
+            reap(p)
+        stderr_file.close()
+        if os.path.exists(fifo):
+            os.remove(fifo)
+        if os.path.isdir(d):
+            os.rmdir(d)
+
+
+def run_pipebuf(cmd, timeout_s):
+    d = tempfile.mkdtemp(prefix="io-pipebuf-")
+    ready_fifo = os.path.join(d, "ready.fifo")
+    release_fifo = os.path.join(d, "release.fifo")
+    os.mkfifo(ready_fifo)
+    os.mkfifo(release_fifo)
+    ready_rd = os.open(ready_fifo, os.O_RDONLY | os.O_NONBLOCK)
+    stderr_file = tempfile.TemporaryFile()
+    p = None
+    try:
+        p = subprocess.Popen(
+            cmd + ["pipebuf", ready_fifo, release_fifo, "part1\n"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=stderr_file,
+        )
+        # Child writes "part1\n" to stdout without flushing, then writes "w" to
+        # ready_fifo (bypassing stdio/stderr so stdout is untouched) and blocks
+        # on release_fifo. Waiting on ready_fifo deterministically proves the
+        # write_stdout call already completed before we inspect the stdout pipe.
+        sig, ok_sig = _read_until(ready_rd, b"w", timeout_s)
+        if not ok_sig:
+            p.kill()
+            reap(p)
+            p = None
+            fail(f"pipebuf: child did not signal post-write ready FIFO within {timeout_s:.1f}s (got {sig!r}){_read_stderr_tail(stderr_file)}")
+        r, _, _ = select.select([p.stdout.fileno()], [], [], 0.05)
+        if r:
+            early = os.read(p.stdout.fileno(), 4096)
+            p.kill()
+            reap(p)
+            p = None
+            fail(f"pipebuf: write_stdout('part1\\n') flushed early on a pipe ({early!r}); expected 64 KiB _IOFBF{_read_stderr_tail(stderr_file)}")
+        _release_fifo(release_fifo, timeout_s, "pipebuf", stderr_file, p)
+        out, ok_eof = _read_all_timeout(p.stdout.fileno(), timeout_s)
+        if not ok_eof:
+            p.kill()
+            reap(p)
+            p = None
+            fail(f"pipebuf: stdout did not reach EOF within {timeout_s:.1f}s (got {out!r}){_read_stderr_tail(stderr_file)}")
+        code, _ = _reap_timeout(p, timeout_s, "pipebuf", stderr_file)
+        p = None
+        if code != 0:
+            fail(f"pipebuf: exit status {code}{_read_stderr_tail(stderr_file)}")
+        if out != b"part1\n":
+            fail(f"pipebuf: stdout at exit was {out!r}, want b'part1\\n'{_read_stderr_tail(stderr_file)}")
+        print("OK   pipebuf: write_stdout stays block-buffered (_IOFBF) on pipe and delivers at exit")
+    finally:
+        os.close(ready_rd)
+        if p is not None:
+            p.kill()
+            reap(p)
+        stderr_file.close()
+        for path in (ready_fifo, release_fifo):
+            if os.path.exists(path):
+                os.remove(path)
+        if os.path.isdir(d):
+            os.rmdir(d)
+
+
 def main():
     argv = sys.argv[1:]
     if "--" not in argv:
         raise SystemExit(__doc__)
     i = argv.index("--")
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["ready", "append", "range", "slurp", "halfclose", "pipeclose", "jvmclose"])
+    ap.add_argument(
+        "mode",
+        choices=["ready", "append", "range", "slurp", "halfclose", "pipeclose", "jvmclose", "ttyprompt", "ttyline", "ttyffi", "pipebuf"],
+    )
     ap.add_argument("--mb", type=int, default=256)
     ap.add_argument("--max-rss-mb", type=float)
     ap.add_argument("--min-rss-mb", type=float)
+    ap.add_argument("--timeout", type=float, default=5.0)
     ap.add_argument("--expect-fail", action="store_true")
     a = ap.parse_args(argv[:i])
     cmd = argv[i + 1:]
@@ -318,6 +607,14 @@ def main():
         run_pipeclose(cmd)
     elif a.mode == "jvmclose":
         run_jvmclose(cmd)
+    elif a.mode == "ttyprompt":
+        run_ttyprompt(cmd, a.timeout)
+    elif a.mode == "ttyline":
+        run_ttyline(cmd, a.timeout)
+    elif a.mode == "ttyffi":
+        run_ttyffi(cmd, a.timeout)
+    elif a.mode == "pipebuf":
+        run_pipebuf(cmd, a.timeout)
     else:
         run_range(cmd, a.mb, a.max_rss_mb)
 
