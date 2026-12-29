@@ -8,9 +8,11 @@
 #ifndef DAWN_RT_H
 #define DAWN_RT_H
 
-/* Shared by generated calls and public stubs; generated code must not
- * include dawn_ffi.h's poison fence over the runtime RC operations. */
+/* Shared by generated calls and public stubs; generated code includes
+ * dawn_rt.h while third-party C stubs include only the opaque dawn_ffi.h. */
+#ifndef DAWN_EXTERN
 #define DAWN_EXTERN(sym) dawn_x_##sym
+#endif
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -18,8 +20,10 @@
 
 /* Unit is a value, not an absence: keeping it uniform means Unit-returning
  * functions need no special case anywhere in the emitter. */
+#ifndef DAWN_UNIT
 typedef unsigned char dawn_unit;
 #define DAWN_UNIT ((dawn_unit)0)
+#endif
 
 /* The argument positions (0-based) a primitive behind an intrinsic CONSUMES
  * rather than borrows. It expands to nothing: it is a declaration the reader
@@ -122,7 +126,7 @@ typedef union {
  * copy now -- `cursor_slice` hands out token-sized strings, and a shared
  * buffer would need a second word of owner to find the header from a
  * mid-buffer pointer. */
-typedef struct {
+typedef struct dawn_str {
   dawn_hdr h;
   int64_t len; /* bytes, not code points */
   const char *p; /* heap: the bytes right after this struct; literal: .rodata */
@@ -175,7 +179,7 @@ typedef union dawn_slot {
  * are separate Dawn types, and conflating them here would let one be passed
  * where the other belongs without the C compiler saying so. `p` is owned and
  * freed with the struct: every constructor allocates it fresh. */
-typedef struct {
+typedef struct dawn_bytes {
   dawn_hdr h;
   const unsigned char *p;
   int64_t len;
@@ -188,7 +192,7 @@ dawn_bytes *dawn_bytes_literal(const char *hex, int64_t len);
 /* Every ADT value, tuple included. `tag` is the constructor index, which is
  * exactly what CIsCtor tests -- the JVM backend uses class identity instead,
  * and that difference is confined to the two emitters. */
-typedef struct {
+typedef struct dawn_adt {
   dawn_hdr h;
   int32_t tag;
   int32_t nfields;

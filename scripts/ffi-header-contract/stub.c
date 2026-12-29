@@ -21,6 +21,7 @@
 #define DAWN_FFI_WANT 1
 #endif
 DAWN_FFI_REQUIRE(DAWN_FFI_WANT);
+DAWN_FFI_REQUIRE_MIN(DAWN_FFI_WANT, 0);
 
 /* String in, Result[Int] out; the C string path, with its refusal. */
 dawn_adt *DAWN_EXTERN(t_cstr_len)(dawn_str *s) {

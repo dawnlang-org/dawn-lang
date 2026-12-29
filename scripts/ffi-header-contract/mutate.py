@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Break one rule of dawn_ffi.h in a copy of the repository tree.
+"""Break one rule of dawn_ffi.h / its dawn_rt.c implementation in a copy of the tree.
 
     scripts/ffi-header-contract/mutate.py <mutation> <tree-root>
 
@@ -15,19 +15,21 @@ What each one breaks, and what must see it:
                     so its compile must fail
   cstr-truncates    a string with an embedded NUL is handed to the library as
                     the C string up to the NUL instead of being refused
-  err-mask-short    the ForeignError the header builds hides two of its three
+  err-mask-short    the ForeignError the runtime builds hides two of its three
                     reference fields from the drop: leaked, and the mask is
                     not the runtime's
   bytes-cut-at-nul  bytes copied from C stop at the first zero byte
-  fence-open        dawn_fault leaves the poison list, so a stub that calls it
-                    compiles (fault_stub.c must then build, which is what
-                    proves its red under the real header was the fence)
+  fence-open        dawn_ffi.h re-includes dawn_rt.h, so fault_stub.c and all
+                    layout/symbol leak probes in layout_leak_stub.c compile
+                    (proving their red under the real header was opaque
+                    encapsulation rather than unrelated syntax mistakes)
 """
 
 from pathlib import Path
 import sys
 
 H = "runtime/c/dawn_ffi.h"
+C = "runtime/c/dawn_rt.c"
 
 MUTATIONS = {
     "abi-mismatch": ((
@@ -36,24 +38,29 @@ MUTATIONS = {
         "#define DAWN_FFI_ABI 2\n",
     ),),
     "cstr-truncates": ((
-        H,
+        C,
         "  if (s->len > 0 && memchr(s->p, 0, (size_t)s->len) != NULL) {\n    return NULL;\n  }\n",
         "",
     ),),
     "err-mask-short": ((
-        H,
-        "dawn_adt_new(DAWN_TAG_FOREIGN_ERROR, 3, DAWN_MASK_THREE_BOXED)",
-        "dawn_adt_new(DAWN_TAG_FOREIGN_ERROR, 3, DAWN_MASK_ONE_BOXED)",
+        C,
+        "  dawn_adt *e = dawn_adt_new(DAWN_TAG_FOREIGN_ERROR, 3, DAWN_MASK_THREE_BOXED);\n"
+        "  e->fields[0].p = dawn_str_copy(k, (int64_t)strlen(k));\n",
+        "  dawn_adt *e = dawn_adt_new(DAWN_TAG_FOREIGN_ERROR, 3, DAWN_MASK_ONE_BOXED);\n"
+        "  e->fields[0].p = dawn_str_copy(k, (int64_t)strlen(k));\n",
     ),),
     "bytes-cut-at-nul": ((
-        H,
-        "dawn_bytes_utf8(dawn_str_lit((const char *)p, n))",
-        "dawn_bytes_utf8(dawn_str_lit((const char *)p, memchr(p, 0, (size_t)n) ? (int64_t)((const char *)memchr(p, 0, (size_t)n) - (const char *)p) : n))",
+        C,
+        "  int64_t copy_n = n;\n"
+        "  unsigned char *buf = (unsigned char *)dawn_alloc((size_t)copy_n + 1);\n",
+        "  const void *nul = memchr(p, 0, (size_t)n);\n"
+        "  int64_t copy_n = nul ? (int64_t)((const char *)nul - (const char *)p) : n;\n"
+        "  unsigned char *buf = (unsigned char *)dawn_alloc((size_t)copy_n + 1);\n",
     ),),
     "fence-open": ((
         H,
-        "#pragma GCC poison dawn_fault dawn_panic dawn_dup",
-        "#pragma GCC poison dawn_panic dawn_dup",
+        "#include <stdint.h>\n",
+        "#include <stdint.h>\n#include \"dawn_rt.h\"\n",
     ),),
 }
 
