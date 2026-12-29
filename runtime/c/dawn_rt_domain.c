@@ -1520,6 +1520,11 @@ dawn_adt *dawn_io_domain_spawn(dawn_clo *entry) {
           if (rc == 3) {
             return dawn_io_foreign_err("domain.oom", "domain.spawn: out of memory");
           }
+          if (rc == 4) {
+            return dawn_io_foreign_err(
+                "domain.rtti_resolve_failed",
+                "domain.spawn: failed to resolve dynamic RTTI shape for generic capture");
+          }
           return dawn_io_foreign_err(
               "domain.unsendable_capture",
               "domain.spawn: closure captures an unsendable value (closure, mutable buffer, or continuation)");
@@ -3907,13 +3912,17 @@ static bool dawn_rtti_resolve(const dawn_dict *dict, dawn_rtti_resolved *out) {
 static int dawn_dom_wire_pack_ptr_with_dict(void *p, const dawn_shape *csh,
                                             const dawn_dict *dict,
                                             dawn_dom_wire *out) {
-  if (csh == NULL && dict != NULL) {
+  /* Whenever a runtime Sendable dictionary is attached to this capture slot,
+   * always resolve the full dynamic shape from it (ignoring any partial static
+   * `csh` such as `(BytesView, T)`) and fail closed if resolution fails. */
+  if (dict != NULL) {
     dawn_rtti_resolved dyn;
-    if (dawn_rtti_resolve(dict, &dyn)) {
-      int rc = dawn_dom_wire_pack_ptr_shaped(p, dyn.shape, 0, out);
-      dawn_rtti_resolved_destroy(&dyn);
-      return rc;
+    if (!dawn_rtti_resolve(dict, &dyn)) {
+      return 4;
     }
+    int rc = dawn_dom_wire_pack_ptr_shaped(p, dyn.shape, 0, out);
+    dawn_rtti_resolved_destroy(&dyn);
+    return rc;
   }
   return dawn_dom_wire_pack_ptr_shaped(p, csh, 0, out);
 }
