@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ 4a4112bf2b231e2e -->
+<!-- doc-check: translation-of docs/spec.md @ 9064c61b2537d877 -->
 
 # Dawn Language Specification
 
@@ -210,6 +210,7 @@ spaced `a < -b` is unaffected, and `dawn fmt` puts a space on both sides of ever
 | `(1, "a")` | `(Int, String)` | tuple, 2 to 8 elements |
 | `'a'`, `'\n'`, `'世'`, `'\u{1F600}'` | `Char` | character literal (see below) |
 | `b'a'`, `b'\n'`, `b'\x7F'` | `Int` when nothing is expected | ASCII code literal (`0x00..0x7F`, see below) |
+| `b"GET "` | `Bytes` | pure ASCII byte string literal (no interpolation, static zero allocation, see below) |
 
 The non-negative magnitude of an integer token must normally be in
 `0..9223372036854775807`. The sole exception is exactly `2^63`, and only when it is the direct
@@ -302,6 +303,17 @@ fixed-width integer types (`I8`, `I16`, `I32`, `U8`, `U16`, `U32`, `U64`), the l
 cleanly to that integer constant; **`Float`, `Char`, and arbitrary user or generic `FromInt`
 targets are explicitly rejected**. Comparing a `Char` with an `Int` (or `std/int/*` integer)
 emits a bridge hint (`write b'...' for the ASCII code, or char.code('...')`).
+
+**Pure ASCII byte string literals `b"..."`** (with `b` directly adjacent to `"`, no whitespace
+between): denote a static read-only pure ASCII byte sequence with no interpolation (`$` is an
+ordinary `0x24` byte) and no multiline `b"""..."""` or raw ``b`...` `` variants. Inside the quotes
+only printable ASCII characters (`0x20..0x7E`, excluding `"`, `\`, and newline) and the exact same
+escape set as `b'x'` (`\n`, `\r`, `\t`, `\0`, `\\`, `\'`, `\"`, `\x00..\x7F`) are accepted;
+unescaped control characters, `\u{...}`, `\x80..\xFF`, and any non-ASCII scalar are lexical errors.
+In expression position the literal has type `Bytes`, lowers to a static read-only constant with
+zero heap allocation on both backends, and evaluates directly in `comptime`. In pattern position
+it is accepted only against `std/view.BytesView` (exact match `b"HTTP/1.1"` or prefix match
+`b"GET " ++ rest`, see §5.1).
 
 ### 1.6 Strings and interpolation
 
@@ -2439,7 +2451,8 @@ Match arm result typing and sibling expectation propagation follow the branch ty
 | Constructor | `Some(x)`, `Rect(w, h)`, `Rect(w = w, ..)` | destructures by position or by name, `..` ignores the remaining fields; parentheses only |
 | Record | `Point { x, y = n, .. }` | field destructuring; braces only |
 | Tuple | `(a, b)` | |
-| List | `[]`, `[x, ..rest]` | empty list / head and rest |
+| List / view sequence | `[]`, `[x, ..rest]`, `[b'"', ..tail]` | empty sequence or head/tail and rest (`List[T]` and `std/view.BytesView` only; view elements are `Int` and `..rest` is a zero-copy `BytesView`) |
+| Byte prefix | `b"GET " ++ rest`, `b"HTTP/1." ++ [d]` | `std/view.BytesView` only; matches a fixed ASCII prefix then matches the zero-copy remainder (suffix and infix concatenation are not allowed) |
 | Or | `0 \| 1 \| 2` | any alternative matches (the bindings of every alternative must agree) |
 | Guard | `pat if cond` | the pattern matches and the guard is true |
 
