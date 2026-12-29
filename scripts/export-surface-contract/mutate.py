@@ -191,7 +191,7 @@ MUTATIONS = {
         "      _ -> ()\n"
         "    }\n"
         "  }\n"
-        "  for d in no_decls_m() {\n",
+        "  for d in list.take(m.decls, 0) {\n",
     ),
     # 18..21, 23..26 -- one per recursive branch (design §十二)
     "skip-list-element": (
@@ -296,8 +296,7 @@ EXTRA_HELPERS = {
     "check-imports-not-exports": (
         PASSES,
         "\nfn no_params_m() -> List[Param] = []\n"
-        "fn no_tref_m() -> Option[TypeRef] = None\n"
-        "fn no_decls_m() -> List[Decl] = []\n",
+        "fn no_tref_m() -> Option[TypeRef] = None\n",
     ),
 }
 
