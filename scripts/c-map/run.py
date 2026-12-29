@@ -40,9 +40,6 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
-
-# JVM C emitter and independent native oracle; keep this consumer independent of the default chain.
-os.environ["DAWN_SEED_CHAIN"] = "jar"
 from pathlib import Path
 import re
 import runpy
@@ -54,7 +51,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
-from native_driver_contract import verify_native_dawnc
+from native_driver_contract import ensure_default_native_dawnc, verify_native_dawnc
 HERE = ROOT / "scripts" / "c-map"
 DAWN = os.environ.get("DAWN_BIN", str(ROOT / "bin" / "dawn"))
 
@@ -226,8 +223,14 @@ def main() -> None:
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
             raise SystemExit(2)
-        os.environ.pop("DAWN_SEED_CHAIN", None)
-        os.environ.pop("DAWN_SEED", None)
+    else:
+        try:
+            dawnc, _banner = ensure_default_native_dawnc(ROOT)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            raise SystemExit(2)
+    os.environ.pop("DAWN_SEED_CHAIN", None)
+    os.environ.pop("DAWN_SEED", None)
 
     started = time.monotonic()
     mutations = runpy.run_path(str(HERE / "mutate.py"))
