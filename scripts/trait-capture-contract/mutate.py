@@ -202,6 +202,33 @@ MUTATIONS["drop-latent-effect"] += MUTATIONS["direct-drop-W"]
 # with no length witness at the closure use also tests the original edit alone.
 MUTATIONS["empty-list-value"] += MUTATIONS["direct-drop-W"]
 
+# Under L5 Option A, unannotated `f` in std/gpu's test helper `masked_lanes`
+# carries a call-scoped capture bound and fails std loading once `list.map`
+# is mutated to `^{}`. Keep `std/gpu.dawn` untouched in the repository and
+# close `masked_lanes`'s helper parameter only in this mutated std copy so
+# the mutant reaches its owning `list_map_buffer` oracle.
+MUTATIONS["close-list-map-environment"] += ((
+    'std/gpu.dawn',
+    'fn masked_lanes(old: List[Float], n: Int, f: fn(Int) -> Float) -> List[Float] =',
+    'fn masked_lanes(old: List[Float], n: Int, f: fn(Int) -> Float ^{}) -> List[Float] =',
+),)
+
+# Under L5 fail-closed projection of unbound TyVar in data_capture.project,
+# withdrawing impl Type defaults rejects `std/list` impls during std loading
+# before the mutant reaches `default_impl_closed`. Restore the pre-L5
+# representation-only TyVar fallback inside this mutant so `std/list` loads
+# and both the whitebox owner and `default_impl_closed` exercise the missing
+# impl-default contract directly.
+MUTATIONS["skip-impl-defaults"] += ((
+    'selfhost/src/check/data_capture.dawn',
+    '      # Unbound or unresolved type variables (whether representation parameters\n'
+    '      # or inference variables) have unknown value capture, never empty capture.\n'
+    '      return Projection { ..out, known = false }',
+    '      if list.contains(capture.representation_types(params), id) {\n'
+    '        return Projection { ..out, known = false }\n'
+    '      }',
+),)
+
 
 
 
