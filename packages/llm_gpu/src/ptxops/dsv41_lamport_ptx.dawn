@@ -1,0 +1,903 @@
+## Four-generation static-stage Lamport AllReduce (`-0.0` / `0x8000` BF16 sentinel) with
+## fused MoE `defer_finalize` (`sum6 + add_sh` inside Publish), single-CTA
+## fused `Collect + mHC + RMSNorm + 1x32 FP8 Quant`, and 1-launch SMEM-resident
+## 5-step persistent DSpark Markov Walk with inline 4-rank P2P argmax.
+##
+## Why a separate module alongside `dsv41_p2p_ptx.dawn`:
+##   1. Keeps every Dawn function cleanly below the 8,000 B JVM method-size gate
+##      while sharing `Dsv41P2pState`'s 4-rank IPC `flag_ptrs` and Lamport
+##      mailbox handles.
+##   2. Replaces two-phase NVLink flag-barrier + peer-read AllReduce (2 RTTs,
+##      20 KiB F32/tok) with a 1-way BF16 Lamport push (1 RTT, 10 KiB BF16/tok)
+##      and local L2/HBM sentinel polling (`0x8000` sanitized to `0x0000`), while
+##      fusing `sum6 + add_sh` directly into Publish (`-40` launches at `T=12..48`).
+##   3. Collapses all 15 sequential DSpark Markov draft launches (`5 x bias_add`
+##      + `5 x argmax_local` + `5 x p2p_pair_argmax`) into 1 cooperative 128-CTA
+##      kernel that caches 100% of TP4 `markov_head_loc` (`<= 32,768 x 512 B`) in
+##      on-chip SMEM (`133 KiB/CTA`) on Step 0 and replays Steps 1..4 with zero
+##      HBM reads of `markov_head_loc`.
+
+use std/bytes
+use std/gpu
+use std/gpu.{DeviceBuffer, Gpu, GpuStream, device_ptr_raw}
+use std/int/i32.{I32}
+use std/narrow.{BF16, F16, F32}
+use std/str
+use cudax/cudax.{
+  CudaKernel,
+  CudaModule,
+  IPC_MEM_HANDLE_BYTES,
+  arg_buf,
+  arg_f32,
+  arg_i32,
+  arg_ptr,
+  cuda_kernel_attrs,
+  cuda_kernel_max_coop_blocks,
+  cuda_launch,
+  get_cuda_kernel,
+  ipc_close_mem_handle,
+  ipc_get_mem_handle,
+  ipc_open_mem_handle,
+  launch_cuda,
+  load_cuda_cubin,
+  unload_cuda_module,
+}
+use cudax/ptx.{compile_ptx}
+use nccl/nccl.{NcclComm, NcclI32, all_gather}
+
+## Maximum decode/verify tokens supported by the 4-gen Lamport mailbox (`T <= 48`).
+pub const DSV41_LAMPORT_MAX_TOK: Int = 48
+
+## Dynamic SMEM bytes per CTA for 128-CTA persistent 5-step DSpark Markov Walk:
+## `4,096 B` (`sm_emb[8][256]` BF16) + `1,024 B` (`sm_key[8]` U64 padded) +
+## `131,072 B` (`sm_w[256][256]` BF16 = 128 KiB, covers `v_loc <= 32,768`).
+pub const DSV41_MARKOV_WALK_SMEM_BYTES: Int = 4096 + 1024 + 131072
+
+## Maximum local vocab rows per TP4 rank for SMEM-resident 5-step Markov Walk.
+pub const DSV41_MARKOV_WALK_MAX_VLOC: Int = 128 * 256
+
+# 4 generations x 4 ranks x 48 tokens x 5120 BF16 = 7,864,320 B = 1,966,080 I32.
+# `80 % 4 == 0` gives an unbroken cyclic 4-stage pipeline across all 40 layers
+# with static launch-time `stage_id` (zero dynamic counter races under PDL).
+const LAMPORT_I32_LEN: Int = 4 * 4 * 48 * 2560
+
+fn lp_err(kind: String, msg: String) -> ForeignError =
+  ForeignError { kind = kind, message = msg, cause = None }
+
+fn lp_ptx_hdr(is_sm100: Bool) -> String =
+  if is_sm100 {
+    ".version 9.2\n.target sm_100a\n.address_size 64\n"
+  } else {
+    ".version 8.5\n.target sm_90a\n.address_size 64\n"
+  }
+
+fn lp_sel_ptr(dst: String, idx: String, p0: String, p1: String, p2: String, p3: String) -> String =
+  "  setp.eq.u32 %p0, " ++ idx ++ ", 1; selp.u64 " ++ dst ++ ", " ++ p1 ++ ", " ++ p0 ++ ", %p0;\n" ++
+  "  setp.eq.u32 %p0, " ++ idx ++ ", 2; selp.u64 " ++ dst ++ ", " ++ p2 ++ ", " ++ dst ++ ", %p0;\n" ++
+  "  setp.eq.u32 %p0, " ++ idx ++ ", 3; selp.u64 " ++ dst ++ ", " ++ p3 ++ ", " ++ dst ++ ", %p0;\n"
+
+# ---- 1. Persistent 1-Launch 128-CTA SMEM-Resident 5-Step DSpark Markov Walk ----
+
+fn mw_dot8_pair(w_reg: String, e_reg: String) -> String =
+  "  shl.b32 %rt0, " ++ w_reg ++ ", 16; mov.b32 %fw0, %rt0; shl.b32 %rt1, " ++ e_reg ++ ", 16; mov.b32 %fe0, %rt1;\n" ++
+  "  fma.rn.f32 %fa, %fw0, %fe0, %fa;\n" ++
+  "  and.b32 %rt0, " ++ w_reg ++ ", 0xFFFF0000; mov.b32 %fw0, %rt0; and.b32 %rt1, " ++ e_reg ++ ", 0xFFFF0000; mov.b32 %fe0, %rt1;\n" ++
+  "  fma.rn.f32 %fa, %fw0, %fe0, %fa;\n"
+
+## Generate PTX for 1-launch 128-CTA SMEM-resident 5-step persistent DSpark
+## Markov Walk + inline 64-bit ordered-float argmax + 4-rank P2P reduction
+## (`ptx_dsv41_p2p_markov_walk_5step`).
+## Grid: `(128, 1, 1)`, Block: `256`, Dynamic SMEM: `DSV41_MARKOV_WALK_SMEM_BYTES`.
+pub fn ptx_dsv41_p2p_markov_walk_5step_src(is_sm100: Bool) -> String =
+  lp_ptx_hdr(is_sm100) ++
+  ".extern .shared .align 1024 .b8 smem[];\n" ++
+  ".visible .entry ptx_dsv41_p2p_markov_walk_5step(\n" ++
+  "  .param .u64 p_f0, .param .u64 p_f1, .param .u64 p_f2, .param .u64 p_f3,\n" ++
+  "  .param .u32 p_rank, .param .u64 p_dids, .param .u64 p_memb, .param .u64 p_mhead,\n" ++
+  "  .param .u64 p_lgs, .param .u32 v_loc, .param .u32 v_start, .param .u32 batch_size\n" ++
+  ") .reqntid 256, 1, 1 {\n" ++
+  "  .reg .pred %p<4>;\n" ++
+  "  .reg .b32 %r_tid, %r_warp, %r_lane, %r_cta, %r_rank, %r_vloc, %r_vst, %r_bs;\n" ++
+  "  .reg .b32 %r_sm0, %r_smk, %r_smw, %r_rbase, %r_rend, %r_myr, %r_rloc, %r_grow;\n" ++
+  "  .reg .b32 %r_step, %r_b, %r_prev, %r_arr, %r_sctr, %r_exp, %r_got, %r_poff;\n" ++
+  "  .reg .b32 %rw0, %rw1, %rw2, %rw3, %re0, %re1, %re2, %re3, %r_fb, %r_msk, %r_ord, %r_inv, %r_lo, %r_hi, %rt0, %rt1;\n" ++
+  "  .reg .f32 %fa, %fw0, %fe0, %ft0, %fv;\n" ++
+  "  .reg .u64 %rd_f0, %rd_f1, %rd_f2, %rd_f3, %rd_myf, %rd_pf, %rd_dids, %rd_me, %rd_mh, %rd_lgs;\n" ++
+  "  .reg .u64 %rd_key, %rd_old, %rd_k0, %rd_k1, %rd_k2, %rd_k3, %rd_t0, %rd_t1;\n" ++
+  "  mov.u32 %r_tid, %tid.x; shr.u32 %r_warp, %r_tid, 5; and.b32 %r_lane, %r_tid, 31; mov.u32 %r_cta, %ctaid.x;\n" ++
+  "  mov.u32 %r_sm0, smem; add.u32 %r_smk, %r_sm0, 4096; add.u32 %r_smw, %r_sm0, 5120;\n" ++
+  "  ld.param.u64 %rd_f0, [p_f0]; ld.param.u64 %rd_f1, [p_f1]; ld.param.u64 %rd_f2, [p_f2]; ld.param.u64 %rd_f3, [p_f3];\n" ++
+  "  ld.param.u32 %r_rank, [p_rank]; ld.param.u64 %rd_dids, [p_dids]; ld.param.u64 %rd_me, [p_memb];\n" ++
+  "  ld.param.u64 %rd_mh, [p_mhead]; ld.param.u64 %rd_lgs, [p_lgs];\n" ++
+  "  ld.param.u32 %r_vloc, [v_loc]; ld.param.u32 %r_vst, [v_start]; ld.param.u32 %r_bs, [batch_size];\n" ++
+  lp_sel_ptr("%rd_myf", "%r_rank", "%rd_f0", "%rd_f1", "%rd_f2", "%rd_f3") ++
+  "  // Row slice owned by this CTA: rows_per_cta = ceil_div(v_loc, 128) <= 256\n" ++
+  "  add.u32 %rt0, %r_vloc, 127; shr.u32 %rt0, %rt0, 7;\n" ++
+  "  mul.lo.u32 %r_rbase, %r_cta, %rt0; add.u32 %r_rend, %r_rbase, %rt0; min.u32 %r_rend, %r_rend, %r_vloc;\n" ++
+  "  setp.lt.u32 %p0, %r_rbase, %r_rend; sub.u32 %rt1, %r_rend, %r_rbase; selp.u32 %r_myr, %rt1, 0, %p0;\n" ++
+  "  // Snapshot local_release counter BEFORE any CTA can arrive at Step 0 cooperative barrier\n" ++
+  "  add.u64 %rd_t0, %rd_myf, 41120; ld.global.cg.u32 %r_exp, [%rd_t0];\n" ++
+  "  mov.u32 %r_step, 0;\n" ++
+  "STEP_LOOP:\n" ++
+  "  setp.lt.u32 %p0, %r_tid, 8; @!%p0 bra LOAD_EMB;\n" ++
+  "  shl.b32 %rt0, %r_tid, 3; add.u32 %rt0, %r_smk, %rt0; mov.u64 %rd_key, 0; st.shared.u64 [%rt0], %rd_key;\n" ++
+  "LOAD_EMB:\n" ++
+  "  // Load B x 256 BF16 embeddings into sm_emb[0..4095] (256 threads = 16 B/thread if B=8 -> 1 thread = 1 BF16 per b)\n" ++
+  "  mov.u32 %r_b, 0;\n" ++
+  "EMB_B:\n" ++
+  "  setp.ge.u32 %p0, %r_b, %r_bs; @%p0 bra EMB_SYNC;\n" ++
+  "  mad.lo.u32 %rt0, %r_b, 6, %r_step; cvt.u64.u32 %rd_t0, %rt0; shl.b64 %rd_t0, %rd_t0, 2;\n" ++
+  "  add.u64 %rd_t0, %rd_dids, %rd_t0; ld.global.cg.u32 %r_prev, [%rd_t0];\n" ++
+  "  mul.wide.u32 %rd_t0, %r_prev, 512; cvt.u64.u32 %rd_t1, %r_tid; shl.b64 %rd_t1, %rd_t1, 1;\n" ++
+  "  add.u64 %rd_t0, %rd_me, %rd_t0; add.u64 %rd_t0, %rd_t0, %rd_t1;\n" ++
+  "  ld.global.nc.u16 %rt0, [%rd_t0];\n" ++
+  "  shl.b32 %rt1, %r_b, 9; add.u32 %rt1, %r_sm0, %rt1; shl.b32 %r_fb, %r_tid, 1; add.u32 %rt1, %rt1, %r_fb;\n" ++
+  "  st.shared.u16 [%rt1], %rt0;\n" ++
+  "  add.u32 %r_b, %r_b, 1; bra EMB_B;\n" ++
+  "EMB_SYNC:\n" ++
+  "  bar.sync 0;\n" ++
+  "  mov.u32 %r_rloc, %r_warp;\n" ++
+  "ROW_LOOP:\n" ++
+  "  setp.ge.u32 %p0, %r_rloc, %r_myr; @%p0 bra CTA_REDUCE;\n" ++
+  "  add.u32 %r_grow, %r_rbase, %r_rloc;\n" ++
+  "  shl.b32 %rt0, %r_rloc, 9; shl.b32 %rt1, %r_lane, 4; add.u32 %rt0, %rt0, %rt1; add.u32 %rt0, %r_smw, %rt0;\n" ++
+  "  setp.eq.u32 %p0, %r_step, 0; @!%p0 bra LD_W_SMEM;\n" ++
+  "  mul.wide.u32 %rd_t0, %r_grow, 512; cvt.u64.u32 %rd_t1, %rt1; add.u64 %rd_t0, %rd_mh, %rd_t0; add.u64 %rd_t0, %rd_t0, %rd_t1;\n" ++
+  "  ld.global.nc.v4.b32 {%rw0, %rw1, %rw2, %rw3}, [%rd_t0];\n" ++
+  "  st.shared.v4.b32 [%rt0], {%rw0, %rw1, %rw2, %rw3}; bra DOT_BATCH;\n" ++
+  "LD_W_SMEM:\n" ++
+  "  ld.shared.v4.b32 {%rw0, %rw1, %rw2, %rw3}, [%rt0];\n" ++
+  "DOT_BATCH:\n" ++
+  "  mov.u32 %r_b, 0;\n" ++
+  "B_LOOP:\n" ++
+  "  setp.ge.u32 %p0, %r_b, %r_bs; @%p0 bra ROW_NEXT;\n" ++
+  "  shl.b32 %rt0, %r_b, 9; shl.b32 %rt1, %r_lane, 4; add.u32 %rt0, %rt0, %rt1; add.u32 %rt0, %r_sm0, %rt0;\n" ++
+  "  ld.shared.v4.b32 {%re0, %re1, %re2, %re3}, [%rt0];\n" ++
+  "  mov.f32 %fa, 0f00000000;\n" ++
+  mw_dot8_pair("%rw0", "%re0") ++
+  mw_dot8_pair("%rw1", "%re1") ++
+  mw_dot8_pair("%rw2", "%re2") ++
+  mw_dot8_pair("%rw3", "%re3") ++
+  "  shfl.sync.bfly.b32 %ft0, %fa, 16, 31, 0xffffffff; add.f32 %fa, %fa, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fa, 8, 31, 0xffffffff; add.f32 %fa, %fa, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fa, 4, 31, 0xffffffff; add.f32 %fa, %fa, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fa, 2, 31, 0xffffffff; add.f32 %fa, %fa, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fa, 1, 31, 0xffffffff; add.f32 %fa, %fa, %ft0;\n" ++
+  "  setp.eq.u32 %p1, %r_lane, 0; @!%p1 bra B_NEXT;\n" ++
+  "  mad.lo.u32 %rt0, %r_b, 5, %r_step; mul.wide.u32 %rd_t0, %rt0, %r_vloc;\n" ++
+  "  cvt.u64.u32 %rd_t1, %r_grow; add.u64 %rd_t0, %rd_t0, %rd_t1; shl.b64 %rd_t0, %rd_t0, 2;\n" ++
+  "  add.u64 %rd_t0, %rd_lgs, %rd_t0; ld.global.nc.f32 %fv, [%rd_t0];\n" ++
+  "  add.f32 %fv, %fv, %fa; add.f32 %fv, %fv, 0f00000000;\n" ++
+  "  mov.b32 %r_fb, %fv; shr.s32 %r_msk, %r_fb, 31; or.b32 %r_msk, %r_msk, 0x80000000; xor.b32 %r_ord, %r_fb, %r_msk;\n" ++
+  "  add.u32 %rt0, %r_vst, %r_grow; not.b32 %r_inv, %rt0; mov.b64 %rd_key, {%r_inv, %r_ord};\n" ++
+  "  shl.b32 %rt0, %r_b, 3; add.u32 %rt0, %r_smk, %rt0;\n" ++
+  "  atom.shared.max.u64 %rd_old, [%rt0], %rd_key;\n" ++
+  "B_NEXT:\n" ++
+  "  add.u32 %r_b, %r_b, 1; bra B_LOOP;\n" ++
+  "ROW_NEXT:\n" ++
+  "  add.u32 %r_rloc, %r_rloc, 8; bra ROW_LOOP;\n" ++
+  "CTA_REDUCE:\n" ++
+  "  bar.sync 0;\n" ++
+  "  setp.lt.u32 %p0, %r_tid, %r_bs; @!%p0 bra ARR_BAR;\n" ++
+  "  shl.b32 %rt0, %r_tid, 3; add.u32 %rt1, %r_smk, %rt0; ld.shared.u64 %rd_key, [%rt1];\n" ++
+  "  cvt.u64.u32 %rd_t0, %rt0; add.u64 %rd_t0, %rd_myf, %rd_t0; add.u64 %rd_t0, %rd_t0, 40960;\n" ++
+  "  red.relaxed.gpu.global.max.u64 [%rd_t0], %rd_key;\n" ++
+  "ARR_BAR:\n" ++
+  "  bar.sync 0;\n" ++
+  "  // Warp 0 lane 0 arrives at 128-CTA counter; last CTA runs 4-rank P2P argmax\n" ++
+  "  setp.eq.u32 %p0, %r_tid, 0; @!%p0 bra WAIT_REL;\n" ++
+  "  add.u64 %rd_t0, %rd_myf, 41088; atom.acq_rel.gpu.global.add.u32 %r_arr, [%rd_t0], 1;\n" ++
+  "  st.shared.u32 [%r_smk+512], %r_arr;\n" ++
+  "WAIT_REL:\n" ++
+  "  bar.sync 0; ld.shared.u32 %r_arr, [%r_smk+512];\n" ++
+  "  add.u32 %r_exp, %r_exp, 1;\n" ++
+  "  setp.eq.u32 %p0, %r_arr, 127; @!%p0 bra FOLLOWER_WAIT;\n" ++
+  "  // ---- LAST CTA (WARP 0) ----\n" ++
+  "  setp.eq.u32 %p0, %r_warp, 0; @!%p0 bra STEP_BAR;\n" ++
+  "  setp.eq.u32 %p1, %r_lane, 0; @!%p1 bra LAST_SCTR;\n" ++
+  "  add.u64 %rd_t0, %rd_myf, 41088; st.global.cg.u32 [%rd_t0], 0;\n" ++
+  "  add.u64 %rd_t0, %rd_myf, 41104; ld.global.cg.u32 %r_sctr, [%rd_t0]; add.u32 %r_sctr, %r_sctr, 1; st.global.cg.u32 [%rd_t0], %r_sctr;\n" ++
+  "LAST_SCTR:\n" ++
+  "  shfl.sync.idx.b32 %r_sctr, %r_sctr, 0, 31, 0xffffffff;\n" ++
+  "  and.b32 %rt0, %r_sctr, 1; setp.ne.u32 %p1, %rt0, 0; selp.u32 %r_poff, 41280, 41216, %p1;\n" ++
+  "  // Publish rank_max_key[0..B-1] into double-buffered pub_key and reset rank_max_key\n" ++
+  "  setp.lt.u32 %p1, %r_lane, %r_bs; @!%p1 bra P2P_BAR;\n" ++
+  "  cvt.u64.u32 %rd_t0, %r_lane; shl.b64 %rd_t0, %rd_t0, 3;\n" ++
+  "  add.u64 %rd_t1, %rd_myf, 40960; add.u64 %rd_t1, %rd_t1, %rd_t0;\n" ++
+  "  ld.global.cg.u64 %rd_key, [%rd_t1]; mov.u64 %rd_old, 0; st.global.cg.u64 [%rd_t1], %rd_old;\n" ++
+  "  cvt.u64.u32 %rd_t1, %r_poff; add.u64 %rd_t1, %rd_myf, %rd_t1; add.u64 %rd_t1, %rd_t1, %rd_t0;\n" ++
+  "  st.global.cg.u64 [%rd_t1], %rd_key;\n" ++
+  "P2P_BAR:\n" ++
+  "  bar.warp.sync 0xffffffff;\n" ++
+  lp_sel_ptr("%rd_pf", "%r_lane", "%rd_f0", "%rd_f1", "%rd_f2", "%rd_f3") ++
+  "  setp.lt.u32 %p1, %r_lane, 4; setp.ne.u32 %p2, %r_lane, %r_rank; and.pred %p1, %p1, %p2;\n" ++
+  "  add.u32 %rt0, %r_rank, 10288; cvt.u64.u32 %rd_t0, %rt0; shl.b64 %rd_t0, %rd_t0, 2; add.u64 %rd_t0, %rd_pf, %rd_t0;\n" ++
+  "  @%p1 st.release.sys.global.u32 [%rd_t0], %r_sctr;\n" ++
+  "  @!%p1 bra P2P_POLL_OK;\n" ++
+  "  add.u32 %rt0, %r_lane, 10288; cvt.u64.u32 %rd_t1, %rt0; shl.b64 %rd_t1, %rd_t1, 2; add.u64 %rd_t1, %rd_myf, %rd_t1;\n" ++
+  "P2P_POLL:\n" ++
+  "  ld.acquire.sys.global.u32 %r_got, [%rd_t1]; setp.lt.u32 %p2, %r_got, %r_sctr; @%p2 bra P2P_POLL;\n" ++
+  "P2P_POLL_OK:\n" ++
+  "  bar.warp.sync 0xffffffff;\n" ++
+  "  // Lanes 0..B-1 reduce all 4 ranks' published u64 keys and write draft_ids[b*6 + step + 1]\n" ++
+  "  setp.lt.u32 %p1, %r_lane, %r_bs; @!%p1 bra REL_CTAS;\n" ++
+  "  cvt.u64.u32 %rd_t0, %r_poff; cvt.u64.u32 %rd_t1, %r_lane; shl.b64 %rd_t1, %rd_t1, 3; add.u64 %rd_t0, %rd_t0, %rd_t1;\n" ++
+  "  add.u64 %rd_t1, %rd_f0, %rd_t0; ld.global.cg.u64 %rd_k0, [%rd_t1];\n" ++
+  "  add.u64 %rd_t1, %rd_f1, %rd_t0; ld.global.cg.u64 %rd_k1, [%rd_t1];\n" ++
+  "  add.u64 %rd_t1, %rd_f2, %rd_t0; ld.global.cg.u64 %rd_k2, [%rd_t1];\n" ++
+  "  add.u64 %rd_t1, %rd_f3, %rd_t0; ld.global.cg.u64 %rd_k3, [%rd_t1];\n" ++
+  "  max.u64 %rd_k0, %rd_k0, %rd_k1; max.u64 %rd_k2, %rd_k2, %rd_k3; max.u64 %rd_k0, %rd_k0, %rd_k2;\n" ++
+  "  mov.b64 {%r_lo, %r_hi}, %rd_k0; not.b32 %rt0, %r_lo;\n" ++
+  "  mad.lo.u32 %rt1, %r_lane, 6, %r_step; add.u32 %rt1, %rt1, 1; cvt.u64.u32 %rd_t0, %rt1; shl.b64 %rd_t0, %rd_t0, 2;\n" ++
+  "  add.u64 %rd_t0, %rd_dids, %rd_t0; st.global.cg.u32 [%rd_t0], %rt0;\n" ++
+  "REL_CTAS:\n" ++
+  "  bar.warp.sync 0xffffffff;\n" ++
+  "  setp.eq.u32 %p1, %r_lane, 0; @!%p1 bra STEP_BAR;\n" ++
+  "  add.u64 %rd_t0, %rd_myf, 41120; st.release.gpu.global.u32 [%rd_t0], %r_exp; bra STEP_BAR;\n" ++
+  "FOLLOWER_WAIT:\n" ++
+  "  setp.eq.u32 %p0, %r_tid, 0; @!%p0 bra STEP_BAR;\n" ++
+  "  add.u64 %rd_t0, %rd_myf, 41120;\n" ++
+  "F_POLL:\n" ++
+  "  ld.acquire.gpu.global.u32 %r_got, [%rd_t0]; setp.lt.u32 %p1, %r_got, %r_exp; @%p1 bra F_POLL;\n" ++
+  "STEP_BAR:\n" ++
+  "  bar.sync 0;\n" ++
+  "  add.u32 %r_step, %r_step, 1; setp.lt.u32 %p0, %r_step, 5; @%p0 bra STEP_LOOP;\n" ++
+  "  ret;\n}\n"
+
+# ---- 2. 3-Gen Lamport AllReduce Publish (Plain F32 + Fused MoE `defer_finalize`) ----
+
+fn lp_sanitize_bf16x2(r: String) -> String =
+  "  and.b32 %rt0, " ++ r ++ ", 0x0000FFFF; setp.eq.u32 %p1, %rt0, 0x00008000; @%p1 and.b32 " ++ r ++ ", " ++ r ++ ", 0xFFFF0000;\n" ++
+  "  and.b32 %rt0, " ++ r ++ ", 0xFFFF0000; setp.eq.u32 %p1, %rt0, 0x80000000; @%p1 and.b32 " ++ r ++ ", " ++ r ++ ", 0x0000FFFF;\n"
+
+fn lp_add_bf16_slot(slot_i: Int) -> String = {
+  let byte_off = slot_i * 10240
+  "  ld.global.cs.v4.b32 {%rs0, %rs1, %rs2, %rs3}, [%rd_sl+" ++ to_string(byte_off) ++ "];\n" ++
+    "  shl.b32 %rt0, %rs0, 16; mov.b32 %ft0, %rt0; add.f32 %f0, %f0, %ft0;\n" ++
+    "  and.b32 %rt0, %rs0, 0xFFFF0000; mov.b32 %ft0, %rt0; add.f32 %f1, %f1, %ft0;\n" ++
+    "  shl.b32 %rt0, %rs1, 16; mov.b32 %ft0, %rt0; add.f32 %f2, %f2, %ft0;\n" ++
+    "  and.b32 %rt0, %rs1, 0xFFFF0000; mov.b32 %ft0, %rt0; add.f32 %f3, %f3, %ft0;\n" ++
+    "  shl.b32 %rt0, %rs2, 16; mov.b32 %ft0, %rt0; add.f32 %f4, %f4, %ft0;\n" ++
+    "  and.b32 %rt0, %rs2, 0xFFFF0000; mov.b32 %ft0, %rt0; add.f32 %f5, %f5, %ft0;\n" ++
+    "  shl.b32 %rt0, %rs3, 16; mov.b32 %ft0, %rt0; add.f32 %f6, %f6, %ft0;\n" ++
+    "  and.b32 %rt0, %rs3, 0xFFFF0000; mov.b32 %ft0, %rt0; add.f32 %f7, %f7, %ft0;\n"
+}
+
+## Generate PTX for 4-gen Lamport AllReduce Publish (`ptx_dsv41_lamport_publish`).
+## `mode = 0`: reads F32 `p_in[tok, 5120]`.
+## `mode = 1`: fused `defer_finalize` MoE `sum6 + add_sh` reading BF16
+## `p_slots[tok*6 + 0..5, 5120]` + F32 `p_sh[tok, 5120]` (sentinel-safe via
+## `p_pos[tok] >= 0`), deleting `launch_pf_moe_sum6_add_sh` and `routed_local_f32`
+## HBM traffic completely.
+## Grid: `(5, n_tok, 1)`, Block: `128` (`8` elems/thread = 5120 cols).
+pub fn ptx_dsv41_lamport_publish_src(is_sm100: Bool) -> String =
+  lp_ptx_hdr(is_sm100) ++
+  ".visible .entry ptx_dsv41_lamport_publish(\n" ++
+  "  .param .u64 p_lp0, .param .u64 p_lp1, .param .u64 p_lp2, .param .u64 p_lp3,\n" ++
+  "  .param .u32 p_stg, .param .u32 p_rank, .param .u32 p_mode,\n" ++
+  "  .param .u64 p_in, .param .u64 p_slots, .param .u64 p_sh, .param .u64 p_pos\n" ++
+  ") .reqntid 128, 1, 1 {\n" ++
+  "  .reg .pred %p<3>;\n" ++
+  "  .reg .b32 %r_tid, %r_bx, %r_tok, %r_col, %r_rank, %r_mode, %r_stg, %r_pos, %rt0;\n" ++
+  "  .reg .b32 %r0, %r1, %r2, %r3, %rs0, %rs1, %rs2, %rs3;\n" ++
+  "  .reg .f32 %f0, %f1, %f2, %f3, %f4, %f5, %f6, %f7, %ft0;\n" ++
+  "  .reg .u64 %rd_lp0, %rd_lp1, %rd_lp2, %rd_lp3, %rd_in, %rd_sl, %rd_sh, %rd_pos, %rd_off, %rd_t0, %rd_t1;\n" ++
+  "  mov.u32 %r_tid, %tid.x; mov.u32 %r_bx, %ctaid.x; mov.u32 %r_tok, %ctaid.y;\n" ++
+  "  shl.b32 %rt0, %r_bx, 7; add.u32 %rt0, %rt0, %r_tid; shl.b32 %r_col, %rt0, 3;\n" ++
+  "  ld.param.u64 %rd_lp0, [p_lp0]; ld.param.u64 %rd_lp1, [p_lp1]; ld.param.u64 %rd_lp2, [p_lp2]; ld.param.u64 %rd_lp3, [p_lp3];\n" ++
+  "  ld.param.u32 %r_stg, [p_stg]; ld.param.u32 %r_rank, [p_rank]; ld.param.u32 %r_mode, [p_mode];\n" ++
+  "  ld.param.u64 %rd_in, [p_in]; ld.param.u64 %rd_sl, [p_slots]; ld.param.u64 %rd_sh, [p_sh]; ld.param.u64 %rd_pos, [p_pos];\n" ++
+  "  griddepcontrol.wait;\n" ++
+  "  setp.ne.u32 %p0, %r_mode, 0; @%p0 bra MODE_SUM6;\n" ++
+  "  mul.wide.u32 %rd_t0, %r_tok, 20480; cvt.u64.u32 %rd_t1, %r_col; shl.b64 %rd_t1, %rd_t1, 2;\n" ++
+  "  add.u64 %rd_t0, %rd_in, %rd_t0; add.u64 %rd_t0, %rd_t0, %rd_t1;\n" ++
+  "  ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd_t0];\n" ++
+  "  ld.global.v4.f32 {%f4, %f5, %f6, %f7}, [%rd_t0+16]; bra PACK_SEND;\n" ++
+  "MODE_SUM6:\n" ++
+  "  cvt.u64.u32 %rd_t0, %r_tok; shl.b64 %rd_t0, %rd_t0, 2; add.u64 %rd_t0, %rd_pos, %rd_t0;\n" ++
+  "  ld.global.nc.s32 %r_pos, [%rd_t0]; setp.lt.s32 %p0, %r_pos, 0; @!%p0 bra DO_SUM6;\n" ++
+  "  mov.u32 %r0, 0; mov.u32 %r1, 0; mov.u32 %r2, 0; mov.u32 %r3, 0; bra DO_PUSH;\n" ++
+  "DO_SUM6:\n" ++
+  "  mul.wide.u32 %rd_t0, %r_tok, 20480; cvt.u64.u32 %rd_t1, %r_col; shl.b64 %rd_t1, %rd_t1, 2;\n" ++
+  "  add.u64 %rd_t0, %rd_sh, %rd_t0; add.u64 %rd_t0, %rd_t0, %rd_t1;\n" ++
+  "  ld.global.cs.v4.f32 {%f0, %f1, %f2, %f3}, [%rd_t0];\n" ++
+  "  ld.global.cs.v4.f32 {%f4, %f5, %f6, %f7}, [%rd_t0+16];\n" ++
+  "  mul.wide.u32 %rd_t0, %r_tok, 61440; cvt.u64.u32 %rd_t1, %r_col; shl.b64 %rd_t1, %rd_t1, 1;\n" ++
+  "  add.u64 %rd_sl, %rd_sl, %rd_t0; add.u64 %rd_sl, %rd_sl, %rd_t1;\n" ++
+  lp_add_bf16_slot(0) ++
+  lp_add_bf16_slot(1) ++
+  lp_add_bf16_slot(2) ++
+  lp_add_bf16_slot(3) ++
+  lp_add_bf16_slot(4) ++
+  lp_add_bf16_slot(5) ++
+  "PACK_SEND:\n" ++
+  "  cvt.rn.bf16x2.f32 %r0, %f1, %f0; cvt.rn.bf16x2.f32 %r1, %f3, %f2;\n" ++
+  "  cvt.rn.bf16x2.f32 %r2, %f5, %f4; cvt.rn.bf16x2.f32 %r3, %f7, %f6;\n" ++
+  lp_sanitize_bf16x2("%r0") ++
+  lp_sanitize_bf16x2("%r1") ++
+  lp_sanitize_bf16x2("%r2") ++
+  lp_sanitize_bf16x2("%r3") ++
+  "DO_PUSH:\n" ++
+  "  // Byte offset = stage*1966080 + rank*491520 + tok*10240 + col*2\n" ++
+  "  mul.wide.u32 %rd_off, %r_stg, 1966080;\n" ++
+  "  mul.wide.u32 %rd_t0, %r_rank, 491520; add.u64 %rd_off, %rd_off, %rd_t0;\n" ++
+  "  mul.wide.u32 %rd_t0, %r_tok, 10240; add.u64 %rd_off, %rd_off, %rd_t0;\n" ++
+  "  cvt.u64.u32 %rd_t0, %r_col; shl.b64 %rd_t0, %rd_t0, 1; add.u64 %rd_off, %rd_off, %rd_t0;\n" ++
+  "  add.u64 %rd_t0, %rd_lp0, %rd_off; st.relaxed.sys.global.v4.b32 [%rd_t0], {%r0, %r1, %r2, %r3};\n" ++
+  "  add.u64 %rd_t0, %rd_lp1, %rd_off; st.relaxed.sys.global.v4.b32 [%rd_t0], {%r0, %r1, %r2, %r3};\n" ++
+  "  add.u64 %rd_t0, %rd_lp2, %rd_off; st.relaxed.sys.global.v4.b32 [%rd_t0], {%r0, %r1, %r2, %r3};\n" ++
+  "  add.u64 %rd_t0, %rd_lp3, %rd_off; st.relaxed.sys.global.v4.b32 [%rd_t0], {%r0, %r1, %r2, %r3};\n" ++
+  "  griddepcontrol.launch_dependents;\n" ++
+  "  ret;\n}\n"
+
+# ---- 3. Single-CTA 3-Gen Lamport Collect + mHC + RMSNorm + 1x32 FP8 Quant ----
+
+fn lp_swar_has_neg0(v: String, acc: String, first: Bool) -> String =
+  "  xor.b32 %rt0, " ++ v ++ ", 0x80008000; sub.u32 %rt1, %rt0, 0x00010001; not.b32 %rt0, %rt0; and.b32 %rt1, %rt1, %rt0;\n" ++
+  (if first { "  mov.b32 " ++ acc ++ ", %rt1;\n" } else { "  or.b32 " ++ acc ++ ", " ++ acc ++ ", %rt1;\n" })
+
+fn lp_poll_rank(r_idx: Int, lbl: String, ptr_reg: String, v0: String, v1: String, v2: String, v3: String) -> String = {
+  let roff = r_idx * 491520
+  "  add.u64 " ++ ptr_reg ++ ", %rd_base, " ++ to_string(roff) ++ ";\n" ++
+    lbl ++ ":\n" ++
+    "  ld.volatile.global.v4.b32 {" ++ v0 ++ ", " ++ v1 ++ ", " ++ v2 ++ ", " ++ v3 ++ "}, [" ++ ptr_reg ++ "];\n" ++
+    lp_swar_has_neg0(v0, "%r_chk", true) ++
+    lp_swar_has_neg0(v1, "%r_chk", false) ++
+    lp_swar_has_neg0(v2, "%r_chk", false) ++
+    lp_swar_has_neg0(v3, "%r_chk", false) ++
+    "  and.b32 %r_chk, %r_chk, 0x80008000; setp.ne.u32 %p0, %r_chk, 0; @%p0 bra " ++ lbl ++ ";\n" ++
+    "  st.relaxed.sys.global.v4.b32 [" ++ ptr_reg ++ "], {%r_sent, %r_sent, %r_sent, %r_sent};\n"
+}
+
+fn lp_unpack_tree_pair(r0: String, r1: String, r2: String, r3: String, f_lo: String, f_hi: String) -> String =
+  "  shl.b32 %rt0, " ++ r0 ++ ", 16; mov.b32 " ++ f_lo ++ ", %rt0; shl.b32 %rt1, " ++ r1 ++ ", 16; mov.b32 %ft0, %rt1; add.f32 " ++ f_lo ++ ", " ++ f_lo ++ ", %ft0;\n" ++
+  "  shl.b32 %rt0, " ++ r2 ++ ", 16; mov.b32 %ft0, %rt0; shl.b32 %rt1, " ++ r3 ++ ", 16; mov.b32 %ft1, %rt1; add.f32 %ft0, %ft0, %ft1; add.f32 " ++ f_lo ++ ", " ++ f_lo ++ ", %ft0;\n" ++
+  "  and.b32 %rt0, " ++ r0 ++ ", 0xFFFF0000; mov.b32 " ++ f_hi ++ ", %rt0; and.b32 %rt1, " ++ r1 ++ ", 0xFFFF0000; mov.b32 %ft0, %rt1; add.f32 " ++ f_hi ++ ", " ++ f_hi ++ ", %ft0;\n" ++
+  "  and.b32 %rt0, " ++ r2 ++ ", 0xFFFF0000; mov.b32 %ft0, %rt0; and.b32 %rt1, " ++ r3 ++ ", 0xFFFF0000; mov.b32 %ft1, %rt1; add.f32 %ft0, %ft0, %ft1; add.f32 " ++ f_hi ++ ", " ++ f_hi ++ ", %ft0;\n"
+
+fn lp_hc_unpack(r: String, f: String, is_hi: Bool) -> String =
+  if is_hi {
+    "  and.b32 %rt0, " ++ r ++ ", 0xFFFF0000; mov.b32 " ++ f ++ ", %rt0;\n"
+  } else {
+    "  shl.b32 %rt0, " ++ r ++ ", 16; mov.b32 " ++ f ++ ", %rt0;\n"
+  }
+
+fn lp_hc_post_elem(fx: String, r0: String, r1: String, r2: String, r3: String, is_hi: Bool, fp: String, h_pfx: String) -> String =
+  lp_hc_unpack(r0, "%fr0", is_hi) ++ lp_hc_unpack(r1, "%fr1", is_hi) ++
+  lp_hc_unpack(r2, "%fr2", is_hi) ++ lp_hc_unpack(r3, "%fr3", is_hi) ++
+  "  mul.f32 %fo0, %pw0, " ++ fx ++ "; fma.rn.f32 %fo0, %c0, %fr0, %fo0; fma.rn.f32 %fo0, %c4, %fr1, %fo0; fma.rn.f32 %fo0, %c8, %fr2, %fo0; fma.rn.f32 %fo0, %c12, %fr3, %fo0;\n" ++
+  "  mul.f32 %fo1, %pw1, " ++ fx ++ "; fma.rn.f32 %fo1, %c1, %fr0, %fo1; fma.rn.f32 %fo1, %c5, %fr1, %fo1; fma.rn.f32 %fo1, %c9, %fr2, %fo1; fma.rn.f32 %fo1, %c13, %fr3, %fo1;\n" ++
+  "  mul.f32 %fo2, %pw2, " ++ fx ++ "; fma.rn.f32 %fo2, %c2, %fr0, %fo2; fma.rn.f32 %fo2, %c6, %fr1, %fo2; fma.rn.f32 %fo2, %c10, %fr2, %fo2; fma.rn.f32 %fo2, %c14, %fr3, %fo2;\n" ++
+  "  mul.f32 %fo3, %pw3, " ++ fx ++ "; fma.rn.f32 %fo3, %c3, %fr0, %fo3; fma.rn.f32 %fo3, %c7, %fr1, %fo3; fma.rn.f32 %fo3, %c11, %fr2, %fo3; fma.rn.f32 %fo3, %c15, %fr3, %fo3;\n" ++
+  "  cvt.rn.bf16.f32 %h_q0, %fo0; cvt.u32.u16 %rt0, %h_q0; shl.b32 %rt0, %rt0, 16; mov.b32 %fo0, %rt0;\n" ++
+  "  cvt.rn.bf16.f32 %h_q1, %fo1; cvt.u32.u16 %rt1, %h_q1; shl.b32 %rt1, %rt1, 16; mov.b32 %fo1, %rt1;\n" ++
+  (if is_hi {
+    "  cvt.u32.u16 %rt0, %h_q0; shl.b32 %rt0, %rt0, 16; or.b32 " ++ h_pfx ++ "0, " ++ h_pfx ++ "0, %rt0;\n" ++
+      "  cvt.u32.u16 %rt1, %h_q1; shl.b32 %rt1, %rt1, 16; or.b32 " ++ h_pfx ++ "1, " ++ h_pfx ++ "1, %rt1;\n"
+  } else {
+    "  cvt.u32.u16 " ++ h_pfx ++ "0, %h_q0; cvt.u32.u16 " ++ h_pfx ++ "1, %h_q1;\n"
+  }) ++
+  "  cvt.rn.bf16.f32 %h_q0, %fo2; cvt.u32.u16 %rt0, %h_q0; shl.b32 %rt0, %rt0, 16; mov.b32 %fo2, %rt0;\n" ++
+  "  cvt.rn.bf16.f32 %h_q1, %fo3; cvt.u32.u16 %rt1, %h_q1; shl.b32 %rt1, %rt1, 16; mov.b32 %fo3, %rt1;\n" ++
+  (if is_hi {
+    "  cvt.u32.u16 %rt0, %h_q0; shl.b32 %rt0, %rt0, 16; or.b32 " ++ h_pfx ++ "2, " ++ h_pfx ++ "2, %rt0;\n" ++
+      "  cvt.u32.u16 %rt1, %h_q1; shl.b32 %rt1, %rt1, 16; or.b32 " ++ h_pfx ++ "3, " ++ h_pfx ++ "3, %rt1;\n"
+  } else {
+    "  cvt.u32.u16 " ++ h_pfx ++ "2, %h_q0; cvt.u32.u16 " ++ h_pfx ++ "3, %h_q1;\n"
+  }) ++
+  "  mul.f32 %ft0, %np0, %fo0; fma.rn.f32 %ft0, %np1, %fo1, %ft0; fma.rn.f32 %ft0, %np2, %fo2, %ft0; fma.rn.f32 %ft0, %np3, %fo3, %ft0;\n" ++
+  "  cvt.rn.bf16.f32 %h_p, %ft0; cvt.u32.u16 %rt0, %h_p; shl.b32 %rt0, %rt0, 16; mov.b32 " ++ fp ++ ", %rt0;\n" ++
+  "  fma.rn.f32 %fsq, " ++ fp ++ ", " ++ fp ++ ", %fsq;\n"
+
+fn lp_norm_pair(fa: String, fb: String, rg: String, ro: String) -> String =
+  "  shl.b32 %rt0, " ++ rg ++ ", 16; mov.b32 %ft0, %rt0; mul.f32 " ++ fa ++ ", " ++ fa ++ ", %frstd; mul.f32 " ++ fa ++ ", " ++ fa ++ ", %ft0;\n" ++
+  "  and.b32 %rt1, " ++ rg ++ ", 0xFFFF0000; mov.b32 %ft1, %rt1; mul.f32 " ++ fb ++ ", " ++ fb ++ ", %frstd; mul.f32 " ++ fb ++ ", " ++ fb ++ ", %ft1;\n" ++
+  "  cvt.rn.bf16x2.f32 " ++ ro ++ ", " ++ fb ++ ", " ++ fa ++ ";\n" ++
+  "  shl.b32 %rt0, " ++ ro ++ ", 16; mov.b32 " ++ fa ++ ", %rt0; and.b32 %rt1, " ++ ro ++ ", 0xFFFF0000; mov.b32 " ++ fb ++ ", %rt1;\n"
+
+fn lp_fp8_pair(fa: String, fb: String, ro: String) -> String =
+  "  mul.f32 %ft0, " ++ fa ++ ", %finv; min.f32 %ft0, %ft0, 0f43E00000; max.f32 %ft0, %ft0, 0fC3E00000;\n" ++
+  "  mul.f32 %ft1, " ++ fb ++ ", %finv; min.f32 %ft1, %ft1, 0f43E00000; max.f32 %ft1, %ft1, 0fC3E00000;\n" ++
+  "  cvt.rn.satfinite.e4m3x2.f32 %h_q8, %ft1, %ft0;\n" ++
+  "  cvt.rn.f16x2.e4m3x2 %rt1, %h_q8; mov.b32 {%h_q0, %h_q1}, %rt1;\n" ++
+  "  cvt.f32.f16 %ft0, %h_q0; mul.f32 %ft0, %ft0, %fsc; cvt.f32.f16 %ft1, %h_q1; mul.f32 %ft1, %ft1, %fsc;\n" ++
+  "  cvt.rn.f16x2.f32 " ++ ro ++ ", %ft1, %ft0;\n"
+
+## Generate PTX for single-CTA (`Block = 640`, 20 warps, 8 contiguous elems/thr)
+## 4-gen Lamport Collect + mHC Post/Pre + RMSNorm(5120) + 1x32 FP8 Quant
+## (`ptx_dsv41_lamport_collect_hc_1cta`). Zero global `.sys` flag barrier, zero
+## `barrier.cluster`, zero peer NVLink reads (polls local L2/HBM mailbox), and
+## 4-lane (`shfl 1, 2`) 1x32 FP8 quantization.
+## Grid: `(1, n_tok, 1)` (`n_tok <= 48`), Block: `640`.
+pub fn ptx_dsv41_lamport_collect_hc_1cta_src(is_sm100: Bool) -> String =
+  lp_ptx_hdr(is_sm100) ++
+  ".visible .entry ptx_dsv41_lamport_collect_hc_1cta(\n" ++
+  "  .param .u64 p_mylp, .param .u32 p_stg, .param .u32 has_gamma,\n" ++
+  "  .param .u64 p_res, .param .u64 p_pw, .param .u64 p_cw, .param .u64 p_npre,\n" ++
+  "  .param .u64 p_gamma, .param .u64 p_hout, .param .u64 p_xin, .param .u64 p_sqp,\n" ++
+  "  .param .u64 p_xnorm, .param .u64 p_xdeq, .param .u64 p_xpair, .param .f32 rms_eps\n" ++
+  ") .reqntid 640, 1, 1 {\n" ++
+  "  .shared .align 16 .b32 sm_w[32];\n" ++
+  "  .reg .pred %p<3>;\n" ++
+  "  .reg .b32 %r_tid, %r_warp, %r_lane, %r_tok, %r_hgam, %r_stg, %r_smw, %r_sent, %r_chk, %rt0, %rt1;\n" ++
+  "  .reg .b32 %rg0, %rg1, %rg2, %rg3, %ro0, %ro1, %ro2, %ro3, %rr0, %rr1, %rr2, %rr3, %rr4, %rr5, %rr6, %rr7;\n" ++
+  "  .reg .b32 %va0, %va1, %va2, %va3, %vb0, %vb1, %vb2, %vb3, %vc0, %vc1, %vc2, %vc3, %vd0, %vd1, %vd2, %vd3;\n" ++
+  "  .reg .b16 %h_p, %h_q8, %h_q0, %h_q1;\n" ++
+  "  .reg .f32 %fp0, %fp1, %fp2, %fp3, %fq0, %fq1, %fq2, %fq3, %fx0, %fx1, %fx2, %fx3;\n" ++
+  "  .reg .f32 %pw0, %pw1, %pw2, %pw3, %np0, %np1, %np2, %np3;\n" ++
+  "  .reg .f32 %c0, %c1, %c2, %c3, %c4, %c5, %c6, %c7, %c8, %c9, %c10, %c11, %c12, %c13, %c14, %c15;\n" ++
+  "  .reg .f32 %fr0, %fr1, %fr2, %fr3, %fo0, %fo1, %fo2, %fo3, %fsq, %fsq0, %frstd, %fa, %fsc, %finv, %ft0, %ft1, %f_eps;\n" ++
+  "  .reg .u64 %rd_mylp, %rd_base, %rd_p, %rd_res, %rd_pw, %rd_cw, %rd_np, %rd_gam;\n" ++
+  "  .reg .u64 %rd_ho, %rd_xi, %rd_sqp, %rd_xn, %rd_xd, %rd_xp, %rd_b16, %rd_t0, %rd_t1;\n" ++
+  "  mov.u32 %r_tid, %tid.x; shr.u32 %r_warp, %r_tid, 5; and.b32 %r_lane, %r_tid, 31; mov.u32 %r_tok, %ctaid.y;\n" ++
+  "  cvt.u64.u32 %rd_b16, %r_tid; shl.b64 %rd_b16, %rd_b16, 4;\n" ++
+  "  mov.u32 %r_smw, sm_w; mov.u32 %r_sent, 0x80008000;\n" ++
+  "  ld.param.u64 %rd_mylp, [p_mylp]; ld.param.u32 %r_stg, [p_stg]; ld.param.u32 %r_hgam, [has_gamma];\n" ++
+  "  ld.param.u64 %rd_res, [p_res]; ld.param.u64 %rd_pw, [p_pw]; ld.param.u64 %rd_cw, [p_cw]; ld.param.u64 %rd_np, [p_npre];\n" ++
+  "  ld.param.u64 %rd_gam, [p_gamma]; ld.param.u64 %rd_ho, [p_hout]; ld.param.u64 %rd_xi, [p_xin]; ld.param.u64 %rd_sqp, [p_sqp];\n" ++
+  "  ld.param.u64 %rd_xn, [p_xnorm]; ld.param.u64 %rd_xd, [p_xdeq]; ld.param.u64 %rd_xp, [p_xpair]; ld.param.f32 %f_eps, [rms_eps];\n" ++
+  "  // Preload gamma (16 B) and first-half res (32 B) BEFORE griddepcontrol.wait\n" ++
+  "  setp.ne.u32 %p2, %r_hgam, 0;\n" ++
+  "  add.u64 %rd_t1, %rd_gam, %rd_b16; @%p2 ld.global.nc.v4.b32 {%rg0, %rg1, %rg2, %rg3}, [%rd_t1];\n" ++
+  "  mul.wide.u32 %rd_t0, %r_tok, 40960; add.u64 %rd_t1, %rd_res, %rd_t0; add.u64 %rd_t1, %rd_t1, %rd_b16;\n" ++
+  "  ld.global.v2.b32 {%rr0, %rr1}, [%rd_t1];\n" ++
+  "  ld.global.v2.b32 {%rr2, %rr3}, [%rd_t1+10240];\n" ++
+  "  ld.global.v2.b32 {%rr4, %rr5}, [%rd_t1+20480];\n" ++
+  "  ld.global.v2.b32 {%rr6, %rr7}, [%rd_t1+30720];\n" ++
+  "  griddepcontrol.wait;\n" ++
+  "  mul.wide.u32 %rd_base, %r_stg, 1966080;\n" ++
+  "  mul.wide.u32 %rd_t0, %r_tok, 10240; add.u64 %rd_base, %rd_base, %rd_t0; add.u64 %rd_base, %rd_base, %rd_b16;\n" ++
+  "  add.u64 %rd_base, %rd_mylp, %rd_base;\n" ++
+  lp_poll_rank(0, "LP_P0", "%rd_p", "%va0", "%va1", "%va2", "%va3") ++
+  lp_poll_rank(1, "LP_P1", "%rd_p", "%vb0", "%vb1", "%vb2", "%vb3") ++
+  lp_poll_rank(2, "LP_P2", "%rd_p", "%vc0", "%vc1", "%vc2", "%vc3") ++
+  lp_poll_rank(3, "LP_P3", "%rd_p", "%vd0", "%vd1", "%vd2", "%vd3") ++
+  "  // Load mHC mixing weights (96 B)\n" ++
+  "  mul.wide.u32 %rd_t0, %r_tok, 16;\n" ++
+  "  add.u64 %rd_t1, %rd_pw, %rd_t0; ld.global.v4.f32 {%pw0, %pw1, %pw2, %pw3}, [%rd_t1];\n" ++
+  "  add.u64 %rd_t1, %rd_np, %rd_t0; ld.global.v4.f32 {%np0, %np1, %np2, %np3}, [%rd_t1];\n" ++
+  "  mul.wide.u32 %rd_t0, %r_tok, 64; add.u64 %rd_t1, %rd_cw, %rd_t0;\n" ++
+  "  ld.global.v4.f32 {%c0, %c1, %c2, %c3}, [%rd_t1];\n" ++
+  "  ld.global.v4.f32 {%c4, %c5, %c6, %c7}, [%rd_t1+16];\n" ++
+  "  ld.global.v4.f32 {%c8, %c9, %c10, %c11}, [%rd_t1+32];\n" ++
+  "  ld.global.v4.f32 {%c12, %c13, %c14, %c15}, [%rd_t1+48];\n" ++
+  "  // ---- First 4 contiguous elems (col = tid*8 + 0..3) ----\n" ++
+  lp_unpack_tree_pair("%va0", "%vb0", "%vc0", "%vd0", "%fx0", "%fx1") ++
+  lp_unpack_tree_pair("%va1", "%vb1", "%vc1", "%vd1", "%fx2", "%fx3") ++
+  "  mov.f32 %fsq, 0f00000000;\n" ++
+  lp_hc_post_elem("%fx0", "%rr0", "%rr2", "%rr4", "%rr6", false, "%fp0", "%ro") ++
+  lp_hc_post_elem("%fx1", "%rr0", "%rr2", "%rr4", "%rr6", true, "%fp1", "%ro") ++
+  "  mov.b32 %rr0, %ro0; mov.b32 %rr2, %ro1; mov.b32 %rr4, %ro2; mov.b32 %rr6, %ro3;\n" ++
+  lp_hc_post_elem("%fx2", "%rr1", "%rr3", "%rr5", "%rr7", false, "%fp2", "%ro") ++
+  lp_hc_post_elem("%fx3", "%rr1", "%rr3", "%rr5", "%rr7", true, "%fp3", "%ro") ++
+  "  mul.wide.u32 %rd_t0, %r_tok, 40960; add.u64 %rd_t1, %rd_ho, %rd_t0; add.u64 %rd_t1, %rd_t1, %rd_b16;\n" ++
+  "  st.global.v2.b32 [%rd_t1], {%rr0, %ro0};\n" ++
+  "  st.global.v2.b32 [%rd_t1+10240], {%rr2, %ro1};\n" ++
+  "  st.global.v2.b32 [%rd_t1+20480], {%rr4, %ro2};\n" ++
+  "  st.global.v2.b32 [%rd_t1+30720], {%rr6, %ro3};\n" ++
+  "  mov.f32 %fsq0, %fsq;\n" ++
+  "  // ---- Second 4 contiguous elems (col = tid*8 + 4..7) ----\n" ++
+  "  add.u64 %rd_t1, %rd_res, %rd_t0; add.u64 %rd_t1, %rd_t1, %rd_b16; add.u64 %rd_t1, %rd_t1, 8;\n" ++
+  "  ld.global.v2.b32 {%rr0, %rr1}, [%rd_t1];\n" ++
+  "  ld.global.v2.b32 {%rr2, %rr3}, [%rd_t1+10240];\n" ++
+  "  ld.global.v2.b32 {%rr4, %rr5}, [%rd_t1+20480];\n" ++
+  "  ld.global.v2.b32 {%rr6, %rr7}, [%rd_t1+30720];\n" ++
+  lp_unpack_tree_pair("%va2", "%vb2", "%vc2", "%vd2", "%fx0", "%fx1") ++
+  lp_unpack_tree_pair("%va3", "%vb3", "%vc3", "%vd3", "%fx2", "%fx3") ++
+  "  mov.f32 %fsq, 0f00000000;\n" ++
+  lp_hc_post_elem("%fx0", "%rr0", "%rr2", "%rr4", "%rr6", false, "%fq0", "%ro") ++
+  lp_hc_post_elem("%fx1", "%rr0", "%rr2", "%rr4", "%rr6", true, "%fq1", "%ro") ++
+  "  mov.b32 %rr0, %ro0; mov.b32 %rr2, %ro1; mov.b32 %rr4, %ro2; mov.b32 %rr6, %ro3;\n" ++
+  lp_hc_post_elem("%fx2", "%rr1", "%rr3", "%rr5", "%rr7", false, "%fq2", "%ro") ++
+  lp_hc_post_elem("%fx3", "%rr1", "%rr3", "%rr5", "%rr7", true, "%fq3", "%ro") ++
+  "  mul.wide.u32 %rd_t0, %r_tok, 40960; add.u64 %rd_t1, %rd_ho, %rd_t0; add.u64 %rd_t1, %rd_t1, %rd_b16; add.u64 %rd_t1, %rd_t1, 8;\n" ++
+  "  st.global.v2.b32 [%rd_t1], {%rr0, %ro0};\n" ++
+  "  st.global.v2.b32 [%rd_t1+10240], {%rr2, %ro1};\n" ++
+  "  st.global.v2.b32 [%rd_t1+20480], {%rr4, %ro2};\n" ++
+  "  st.global.v2.b32 [%rd_t1+30720], {%rr6, %ro3};\n" ++
+  "  setp.ne.u32 %p2, %r_hgam, 0; @%p2 bra FUSED_NORM;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fsq0, 16, 31, 0xffffffff; add.f32 %fsq0, %fsq0, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fsq0, 8, 31, 0xffffffff; add.f32 %fsq0, %fsq0, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fsq0, 4, 31, 0xffffffff; add.f32 %fsq0, %fsq0, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fsq0, 2, 31, 0xffffffff; add.f32 %fsq0, %fsq0, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fsq0, 1, 31, 0xffffffff; add.f32 %fsq0, %fsq0, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fsq, 16, 31, 0xffffffff; add.f32 %fsq, %fsq, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fsq, 8, 31, 0xffffffff; add.f32 %fsq, %fsq, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fsq, 4, 31, 0xffffffff; add.f32 %fsq, %fsq, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fsq, 2, 31, 0xffffffff; add.f32 %fsq, %fsq, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fsq, 1, 31, 0xffffffff; add.f32 %fsq, %fsq, %ft0;\n" ++
+  "  cvt.rn.bf16x2.f32 %ro0, %fp1, %fp0; cvt.rn.bf16x2.f32 %ro1, %fp3, %fp2;\n" ++
+  "  cvt.rn.bf16x2.f32 %ro2, %fq1, %fq0; cvt.rn.bf16x2.f32 %ro3, %fq3, %fq2;\n" ++
+  "  mul.wide.u32 %rd_t0, %r_tok, 10240; add.u64 %rd_t1, %rd_xi, %rd_t0; add.u64 %rd_t1, %rd_t1, %rd_b16;\n" ++
+  "  st.global.v4.b32 [%rd_t1], {%ro0, %ro1, %ro2, %ro3};\n" ++
+  "  setp.eq.u32 %p1, %r_lane, 0; @!%p1 bra DONE;\n" ++
+  "  mul.wide.u32 %rd_t1, %r_tok, 160; cvt.u64.u32 %rd_t0, %r_warp; shl.b64 %rd_t0, %rd_t0, 2;\n" ++
+  "  add.u64 %rd_t0, %rd_t0, %rd_t1; add.u64 %rd_t0, %rd_sqp, %rd_t0;\n" ++
+  "  st.global.cg.f32 [%rd_t0], %fsq0; st.global.cg.f32 [%rd_t0+80], %fsq; bra DONE;\n" ++
+  "FUSED_NORM:\n" ++
+  "  add.f32 %fsq, %fsq, %fsq0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fsq, 16, 31, 0xffffffff; add.f32 %fsq, %fsq, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fsq, 8, 31, 0xffffffff; add.f32 %fsq, %fsq, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fsq, 4, 31, 0xffffffff; add.f32 %fsq, %fsq, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fsq, 2, 31, 0xffffffff; add.f32 %fsq, %fsq, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fsq, 1, 31, 0xffffffff; add.f32 %fsq, %fsq, %ft0;\n" ++
+  "  setp.eq.u32 %p0, %r_lane, 0; @!%p0 bra SQ_BAR;\n" ++
+  "  shl.b32 %rt0, %r_warp, 2; add.u32 %rt0, %r_smw, %rt0; st.shared.f32 [%rt0], %fsq;\n" ++
+  "SQ_BAR:\n" ++
+  "  bar.sync 0;\n" ++
+  "  setp.eq.u32 %p0, %r_warp, 0; @!%p0 bra RSTD_BAR;\n" ++
+  "  mov.f32 %fsq, 0f00000000; setp.lt.u32 %p1, %r_lane, 20;\n" ++
+  "  shl.b32 %rt0, %r_lane, 2; add.u32 %rt0, %r_smw, %rt0; @%p1 ld.shared.f32 %fsq, [%rt0];\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fsq, 16, 31, 0xffffffff; add.f32 %fsq, %fsq, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fsq, 8, 31, 0xffffffff; add.f32 %fsq, %fsq, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fsq, 4, 31, 0xffffffff; add.f32 %fsq, %fsq, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fsq, 2, 31, 0xffffffff; add.f32 %fsq, %fsq, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fsq, 1, 31, 0xffffffff; add.f32 %fsq, %fsq, %ft0;\n" ++
+  "  setp.eq.u32 %p1, %r_lane, 0; @!%p1 bra RSTD_BAR;\n" ++
+  "  mul.f32 %fsq, %fsq, 0f394CCCCD; add.f32 %fsq, %fsq, %f_eps; rsqrt.approx.ftz.f32 %frstd, %fsq;\n" ++
+  "  st.shared.f32 [%r_smw], %frstd;\n" ++
+  "RSTD_BAR:\n" ++
+  "  bar.sync 0; ld.shared.f32 %frstd, [%r_smw];\n" ++
+  lp_norm_pair("%fp0", "%fp1", "%rg0", "%ro0") ++
+  lp_norm_pair("%fp2", "%fp3", "%rg1", "%ro1") ++
+  lp_norm_pair("%fq0", "%fq1", "%rg2", "%ro2") ++
+  lp_norm_pair("%fq2", "%fq3", "%rg3", "%ro3") ++
+  "  mul.wide.u32 %rd_t0, %r_tok, 10240; add.u64 %rd_t0, %rd_t0, %rd_b16;\n" ++
+  "  add.u64 %rd_t1, %rd_xn, %rd_t0; st.global.v4.b32 [%rd_t1], {%ro0, %ro1, %ro2, %ro3};\n" ++
+  (if is_sm100 {
+    ""
+  } else {
+    "  mul.f32 %ft0, %fp0, 0f42800000; mul.f32 %ft1, %fp1, 0f42800000; cvt.rn.f16x2.f32 %ro0, %ft1, %ft0;\n" ++
+      "  mul.f32 %ft0, %fp2, 0f42800000; mul.f32 %ft1, %fp3, 0f42800000; cvt.rn.f16x2.f32 %ro1, %ft1, %ft0;\n" ++
+      "  mul.f32 %ft0, %fq0, 0f42800000; mul.f32 %ft1, %fq1, 0f42800000; cvt.rn.f16x2.f32 %ro2, %ft1, %ft0;\n" ++
+      "  mul.f32 %ft0, %fq2, 0f42800000; mul.f32 %ft1, %fq3, 0f42800000; cvt.rn.f16x2.f32 %ro3, %ft1, %ft0;\n" ++
+      "  add.u64 %rd_t1, %rd_xp, %rd_t0; st.global.v4.b32 [%rd_t1], {%ro0, %ro1, %ro2, %ro3};\n"
+  }) ++
+  "  // 4 adjacent threads x 8 contiguous elems = exact 32-elem 1x32 FP8 block (2 shuffles)\n" ++
+  "  abs.f32 %fa, %fp0; abs.f32 %ft0, %fp1; max.f32 %fa, %fa, %ft0;\n" ++
+  "  abs.f32 %ft0, %fp2; max.f32 %fa, %fa, %ft0; abs.f32 %ft0, %fp3; max.f32 %fa, %fa, %ft0;\n" ++
+  "  abs.f32 %ft0, %fq0; max.f32 %fa, %fa, %ft0; abs.f32 %ft0, %fq1; max.f32 %fa, %fa, %ft0;\n" ++
+  "  abs.f32 %ft0, %fq2; max.f32 %fa, %fa, %ft0; abs.f32 %ft0, %fq3; max.f32 %fa, %fa, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fa, 1, 31, 0xffffffff; max.f32 %fa, %fa, %ft0;\n" ++
+  "  shfl.sync.bfly.b32 %ft0, %fa, 2, 31, 0xffffffff; max.f32 %fa, %fa, %ft0;\n" ++
+  "  max.f32 %fa, %fa, 0f38D1B717; mul.f32 %fa, %fa, 0f3B124925;\n" ++
+  "  mov.b32 %rt0, %fa; add.u32 %rt0, %rt0, 0x007FFFFF; and.b32 %rt0, %rt0, 0x7F800000; mov.b32 %fsc, %rt0;\n" ++
+  "  rcp.approx.ftz.f32 %finv, %fsc;\n" ++
+  lp_fp8_pair("%fp0", "%fp1", "%ro0") ++
+  lp_fp8_pair("%fp2", "%fp3", "%ro1") ++
+  lp_fp8_pair("%fq0", "%fq1", "%ro2") ++
+  lp_fp8_pair("%fq2", "%fq3", "%ro3") ++
+  "  add.u64 %rd_t1, %rd_xd, %rd_t0; st.global.v4.b32 [%rd_t1], {%ro0, %ro1, %ro2, %ro3};\n" ++
+  "DONE:\n" ++
+  "  griddepcontrol.launch_dependents;\n" ++
+  "  ret;\n}\n"
+
+# ---- 4. State, Compilation, Precompile & Launch Wrappers ----
+
+## Loaded 4-rank Lamport AllReduce + persistent 5-step DSpark Markov Walk state.
+pub type Dsv41LamportState = {
+  ep_rank: Int,
+  lamport_buf: DeviceBuffer[I32],
+  lamport_ptrs: List[Int],
+  remote_ptrs: List[Int],
+  flag_ptrs: List[Int],
+  my_flag_ptr: Int,
+  markov_walk_mod: CudaModule,
+  markov_walk_k: CudaKernel,
+  publish_mod: CudaModule,
+  publish_k: CudaKernel,
+  collect_mod: CudaModule,
+  collect_k: CudaKernel,
+  can_coop_markov: Bool,
+  is_sm100: Bool,
+  max_local_size_bytes: Int,
+}
+
+fn lp_compile_one(
+  src: String,
+  name: String,
+  arch: String,
+  cache_dir: String,
+) -> Result[(CudaModule, CudaKernel, Int), ForeignError] !io = {
+  let r = compile_ptx(src, name, arch, cache_root = Some(cache_dir))?
+  let m = load_cuda_cubin(r.cubin)?
+  let k = match get_cuda_kernel(m, name) {
+    Ok(kk) -> kk
+    Err(e) -> {
+      let _ = unload_cuda_module(m)
+      return Err(e)
+    }
+  }
+  let a = match cuda_kernel_attrs(k) {
+    Ok(aa) -> aa
+    Err(e) -> {
+      let _ = unload_cuda_module(m)
+      return Err(e)
+    }
+  }
+  Ok((m, k, a.local_size_bytes))
+}
+
+## Precompile all 3 Lamport AllReduce + persistent Markov Walk PTX kernels.
+pub fn precompile_dsv41_lamport_ptx(arch: String, cache_dir: String) -> Result[Int, ForeignError] !io = {
+  let is_sm100 = str.starts_with(arch, "sm_100") || str.starts_with(arch, "sm_120")
+  let _ = compile_ptx(ptx_dsv41_p2p_markov_walk_5step_src(is_sm100), "ptx_dsv41_p2p_markov_walk_5step", arch, cache_root = Some(cache_dir))?
+  let _ = compile_ptx(ptx_dsv41_lamport_publish_src(is_sm100), "ptx_dsv41_lamport_publish", arch, cache_root = Some(cache_dir))?
+  let _ = compile_ptx(ptx_dsv41_lamport_collect_hc_1cta_src(is_sm100), "ptx_dsv41_lamport_collect_hc_1cta", arch, cache_root = Some(cache_dir))?
+  Ok(3)
+}
+
+fn lp_close_ptrs(ptrs: List[Int]) -> Unit !io = {
+  for p in ptrs {
+    let _ = ipc_close_mem_handle(p)
+  }
+}
+
+fn fill_lamport_sentinel(buf: DeviceBuffer[I32], stream: GpuStream) -> Result[Unit, ForeignError] !Gpu !io = {
+  # Pack 4096-word chunk (`0x80008000` = -0.0 BF16x2) and copy across 480 chunks (`7.5 MiB`).
+  let sent_i32 = -2147450880
+  var chunk_xs: List[Int] = []
+  var i = 0
+  while i < 4096 {
+    chunk_xs = chunk_xs ++ [sent_i32]
+    i = i + 1
+  }
+  let chunk_b = bytes.pack_ints(chunk_xs, 4)
+  var off = 0
+  while off < LAMPORT_I32_LEN {
+    gpu.copy_bytes_from_host(buf, off * 4, chunk_b)?
+    off = off + 4096
+  }
+  gpu.stream_sync(stream)
+}
+
+## Initialize 4-rank symmetric 4-gen Lamport mailbox (`7.5 MiB` initialized to
+## `0x8000` `-0.0` sentinel) and compile all 3 Lamport/Markov kernels with
+## mandatory `LOCAL == 0`.
+pub fn init_dsv41_lamport(
+  comm_opt: Option[NcclComm],
+  ep_size: Int,
+  ep_rank: Int,
+  flag_ptrs: List[Int],
+  arch: String,
+  cache_dir: String,
+  stream: GpuStream,
+) -> Result[Option[Dsv41LamportState], ForeignError] !Gpu !io = {
+  if ep_size != 4 || len(flag_ptrs) != 4 {
+    return Ok(None)
+  }
+  let comm = match comm_opt {
+    Some(c) -> c
+    None -> return Ok(None)
+  }
+  let lamport_buf = gpu.alloc(I32, LAMPORT_I32_LEN)?
+  fill_lamport_sentinel(lamport_buf, stream)?
+  let (my_lp_ptr, _) = device_ptr_raw(lamport_buf)?
+  let h_lp = match ipc_get_mem_handle(lamport_buf) {
+    Ok(h) -> h
+    Err(_) -> return Ok(None)
+  }
+  let send_dev = gpu.alloc(I32, 16)?
+  let recv_dev = gpu.alloc(I32, 64)?
+  gpu.copy_bytes_from_host(send_dev, 0, h_lp)?
+  all_gather(comm, send_dev, recv_dev, 16, 4, NcclI32, stream)?
+  gpu.stream_sync(stream)?
+  let all_h = gpu.copy_bytes_to_host(recv_dev, 0, 256)?
+
+  var lp_ptrs: List[Int] = []
+  var rem_ptrs: List[Int] = []
+  var r = 0
+  while r < 4 {
+    if r == ep_rank {
+      lp_ptrs = lp_ptrs ++ [my_lp_ptr]
+    } else {
+      let base = r * 64
+      let p = match ipc_open_mem_handle(bytes.slice(all_h, base, base + IPC_MEM_HANDLE_BYTES)) {
+        Ok(ptr) -> ptr
+        Err(_) -> {
+          lp_close_ptrs(rem_ptrs)
+          return Ok(None)
+        }
+      }
+      rem_ptrs = rem_ptrs ++ [p]
+      lp_ptrs = lp_ptrs ++ [p]
+    }
+    r = r + 1
+  }
+
+  let is_sm100 = str.starts_with(arch, "sm_100") || str.starts_with(arch, "sm_120")
+  let (m0, k0, l0) = match lp_compile_one(ptx_dsv41_p2p_markov_walk_5step_src(is_sm100), "ptx_dsv41_p2p_markov_walk_5step", arch, cache_dir) {
+    Ok(v) -> v
+    Err(e) -> {
+      lp_close_ptrs(rem_ptrs)
+      return Err(e)
+    }
+  }
+  let (m1, k1, l1) = match lp_compile_one(ptx_dsv41_lamport_publish_src(is_sm100), "ptx_dsv41_lamport_publish", arch, cache_dir) {
+    Ok(v) -> v
+    Err(e) -> {
+      let _ = unload_cuda_module(m0)
+      lp_close_ptrs(rem_ptrs)
+      return Err(e)
+    }
+  }
+  let (m2, k2, l2) = match lp_compile_one(ptx_dsv41_lamport_collect_hc_1cta_src(is_sm100), "ptx_dsv41_lamport_collect_hc_1cta", arch, cache_dir) {
+    Ok(v) -> v
+    Err(e) -> {
+      let _ = unload_cuda_module(m1)
+      let _ = unload_cuda_module(m0)
+      lp_close_ptrs(rem_ptrs)
+      return Err(e)
+    }
+  }
+  let mx = l0 | l1 | l2
+  if mx != 0 {
+    let _ = unload_cuda_module(m2)
+    let _ = unload_cuda_module(m1)
+    let _ = unload_cuda_module(m0)
+    lp_close_ptrs(rem_ptrs)
+    return Err(lp_err("dsv41.lamport_spill", "Lamport/Markov PTX kernel spilled ${mx} B local memory"))
+  }
+  let max_coop = match cuda_kernel_max_coop_blocks(k0, 256, DSV41_MARKOV_WALK_SMEM_BYTES) {
+    Ok(n) -> n
+    Err(_) -> 0
+  }
+  Ok(Some(Dsv41LamportState {
+    ep_rank = ep_rank,
+    lamport_buf = lamport_buf,
+    lamport_ptrs = lp_ptrs,
+    remote_ptrs = rem_ptrs,
+    flag_ptrs = flag_ptrs,
+    my_flag_ptr = flag_ptrs[ep_rank],
+    markov_walk_mod = m0,
+    markov_walk_k = k0,
+    publish_mod = m1,
+    publish_k = k1,
+    collect_mod = m2,
+    collect_k = k2,
+    can_coop_markov = max_coop >= 128,
+    is_sm100 = is_sm100,
+    max_local_size_bytes = mx,
+  }))
+}
+
+## Unload all 3 Lamport/Markov CUDA modules and close remote IPC pointers.
+pub fn destroy_dsv41_lamport(st: Dsv41LamportState) -> Unit !io = {
+  let _ = unload_cuda_module(st.collect_mod)
+  let _ = unload_cuda_module(st.publish_mod)
+  let _ = unload_cuda_module(st.markov_walk_mod)
+  lp_close_ptrs(st.remote_ptrs)
+}
+
+## Launch 1-kernel 128-CTA cooperative (`CU_LAUNCH_ATTRIBUTE_COOPERATIVE = 1`,
+## `pdl = false`, guarded by `st.can_coop_markov`) SMEM-resident 5-step DSpark
+## Markov Walk + 4-rank P2P argmax, replacing all 15 sequential draft launches.
+pub fn launch_p2p_markov_walk_5step(
+  st: Dsv41LamportState,
+  s: GpuStream,
+  draft_ids: DeviceBuffer[I32],
+  markov_embed: DeviceBuffer[BF16],
+  markov_head_loc: DeviceBuffer[BF16],
+  logits_loc: DeviceBuffer[F32],
+  v_loc: Int,
+  v_start: Int,
+  batch_size: Int,
+) -> Result[Unit, ForeignError] !io = {
+  if not st.can_coop_markov {
+    return Err(lp_err("dsv41.markov_coop_unsupported", "device cannot co-reside 128 cooperative CTAs for 5-step Markov Walk"))
+  }
+  let a0 = arg_buf(draft_ids)?
+  let a1 = arg_buf(markov_embed)?
+  let a2 = arg_buf(markov_head_loc)?
+  let a3 = arg_buf(logits_loc)?
+  launch_cuda(
+    st.markov_walk_k,
+    s,
+    cuda_launch(128, 256, smem_bytes = DSV41_MARKOV_WALK_SMEM_BYTES, pdl = false, cooperative = true),
+    [
+      arg_ptr(st.flag_ptrs[0]), arg_ptr(st.flag_ptrs[1]), arg_ptr(st.flag_ptrs[2]), arg_ptr(st.flag_ptrs[3]),
+      arg_i32(st.ep_rank), a0, a1, a2, a3, arg_i32(v_loc), arg_i32(v_start), arg_i32(batch_size),
+    ],
+  )
+}
+
+## Launch 4-gen Lamport Publish (`stage_id in 0..3`; `mode = 0` plain F32 `in_f32`;
+## `mode = 1` fused `defer_finalize` MoE `sum6 + add_sh` over `slots_bf16` + `sh_f32` + `pos_ids`).
+pub fn launch_lamport_publish(
+  st: Dsv41LamportState,
+  s: GpuStream,
+  stage_id: Int,
+  mode: Int,
+  in_f32: DeviceBuffer[F32],
+  slots_bf16: DeviceBuffer[F32],
+  sh_f32: DeviceBuffer[F32],
+  pos_ids: DeviceBuffer[I32],
+  n_tok: Int,
+  pdl: Bool = true,
+) -> Result[Unit, ForeignError] !io = {
+  let a_in = arg_buf(in_f32)?
+  let a_sl = arg_buf(slots_bf16)?
+  let a_sh = arg_buf(sh_f32)?
+  let a_pos = arg_buf(pos_ids)?
+  launch_cuda(
+    st.publish_k,
+    s,
+    cuda_launch(5, 128, gy = n_tok, pdl = pdl),
+    [
+      arg_ptr(st.lamport_ptrs[0]), arg_ptr(st.lamport_ptrs[1]),
+      arg_ptr(st.lamport_ptrs[2]), arg_ptr(st.lamport_ptrs[3]),
+      arg_i32(stage_id & 3), arg_i32(st.ep_rank), arg_i32(mode),
+      a_in, a_sl, a_sh, a_pos,
+    ],
+  )
+}
+
+## Launch single-CTA 4-gen Lamport Collect + mHC Post/Pre + RMSNorm(5120) +
+## 1x32 FP8 Quant (`stage_id in 0..3`, `T <= 48`, zero global `.sys` flag barrier).
+pub fn launch_lamport_collect_hc_1cta(
+  st: Dsv41LamportState,
+  s: GpuStream,
+  stage_id: Int,
+  has_gamma: Bool,
+  res_in: DeviceBuffer[BF16],
+  post_w: DeviceBuffer[F32],
+  comb_w: DeviceBuffer[F32],
+  next_pre: DeviceBuffer[F32],
+  gamma: DeviceBuffer[BF16],
+  h_out: DeviceBuffer[BF16],
+  x_in: DeviceBuffer[BF16],
+  x_sq_part: DeviceBuffer[F32],
+  x_norm: DeviceBuffer[BF16],
+  x_deq_f16: DeviceBuffer[F16],
+  x_paired_f16: DeviceBuffer[F16],
+  rms_eps: Float,
+  n_tok: Int,
+  pdl: Bool = true,
+) -> Result[Unit, ForeignError] !io = {
+  let a_res = arg_buf(res_in)?
+  let a_pw = arg_buf(post_w)?
+  let a_cw = arg_buf(comb_w)?
+  let a_np = arg_buf(next_pre)?
+  let a_gam = arg_buf(gamma)?
+  let a_ho = arg_buf(h_out)?
+  let a_xi = arg_buf(x_in)?
+  let a_sq = arg_buf(x_sq_part)?
+  let a_xn = arg_buf(x_norm)?
+  let a_xd = arg_buf(x_deq_f16)?
+  let a_xp = arg_buf(x_paired_f16)?
+  launch_cuda(
+    st.collect_k,
+    s,
+    cuda_launch(1, 640, gy = n_tok, pdl = pdl),
+    [
+      arg_ptr(st.lamport_ptrs[st.ep_rank]), arg_i32(stage_id & 3),
+      arg_i32(if has_gamma { 1 } else { 0 }),
+      a_res, a_pw, a_cw, a_np, a_gam, a_ho, a_xi, a_sq, a_xn, a_xd, a_xp, arg_f32(rms_eps),
+    ],
+  )
+}
+
+# ---- Pure CPU Unit Tests (Zero GPU Required) ----
+
+test "dsv41_lamport_ptx emits valid Hopper sm_90a and Blackwell sm_100a Lamport and Markov Walk PTX" {
+  for is100 in [false, true] {
+    let tgt = if is100 { ".target sm_100a" } else { ".target sm_90a" }
+    let s0 = ptx_dsv41_p2p_markov_walk_5step_src(is100)
+    let s1 = ptx_dsv41_lamport_publish_src(is100)
+    let s2 = ptx_dsv41_lamport_collect_hc_1cta_src(is100)
+    assert str.contains(s0, tgt)
+    assert not str.contains(s0, "griddepcontrol.")
+    for src in [s1, s2] {
+      assert str.contains(src, tgt)
+      assert str.contains(src, "griddepcontrol.wait;")
+      assert str.contains(src, "griddepcontrol.launch_dependents;")
+    }
+    assert str.contains(s0, "atom.shared.max.u64")
+    assert str.contains(s0, "red.relaxed.gpu.global.max.u64")
+    assert str.contains(s0, "st.release.sys.global.u32")
+    assert str.contains(s1, "st.relaxed.sys.global.v4.b32")
+    assert str.contains(s1, "0x00008000")
+    assert str.contains(s2, "ld.volatile.global.v4.b32")
+    assert str.contains(s2, "0x80008000")
+  }
+}

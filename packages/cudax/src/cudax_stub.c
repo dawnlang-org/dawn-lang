@@ -41,8 +41,12 @@ static dawn_adt *cudax_unsupported(void) {
 #include <unistd.h>
 
 /* Frozen CUDA Driver API 12/13 ABI constants verified against cuda.h. */
+#define DAWN_CU_LAUNCH_ATTR_COOPERATIVE 2
 #define DAWN_CU_LAUNCH_ATTR_CLUSTER_DIMENSION 4
 #define DAWN_CU_LAUNCH_ATTR_PROGRAMMATIC_STREAM_SERIALIZATION 6
+
+#define DAWN_CU_DEV_ATTR_MULTIPROCESSOR_COUNT 16
+#define DAWN_CU_DEV_ATTR_COOPERATIVE_LAUNCH 95
 
 #define DAWN_CU_FUNC_ATTR_MAX_THREADS_PER_BLOCK 0
 #define DAWN_CU_FUNC_ATTR_SHARED_SIZE_BYTES 1
@@ -113,6 +117,7 @@ typedef void *dawn_cu_stream;
 
 typedef union {
   char pad[64];
+  int cooperative;
   struct {
     unsigned int x;
     unsigned int y;
@@ -181,6 +186,8 @@ struct cudax_api {
   dawn_cu_res (*ipc_open_mem_handle)(uint64_t *, dawn_cu_ipc_mem_handle, unsigned int);
   dawn_cu_res (*ipc_close_mem_handle)(uint64_t);
   dawn_cu_res (*device_get_attr)(int *, int, int);
+  dawn_cu_res (*ctx_get_device)(int *);
+  dawn_cu_res (*occ_max_active_blocks)(int *, dawn_cu_fn, int, size_t);
   dawn_cu_res (*memcpy_htod)(uint64_t, const void *, size_t);
   dawn_cu_res (*memset_d8)(uint64_t, unsigned char, size_t);
   dawn_cu_res (*mc_get_granularity)(size_t *, const dawn_cu_mc_prop *, int);
@@ -255,6 +262,10 @@ static void load_api_once(void) {
     if (p_) memcpy(&api.ipc_close_mem_handle, &p_, sizeof p_);
     p_ = dlsym(lib, "cuDeviceGetAttribute");
     if (p_) memcpy(&api.device_get_attr, &p_, sizeof p_);
+    p_ = dlsym(lib, "cuCtxGetDevice");
+    if (p_) memcpy(&api.ctx_get_device, &p_, sizeof p_);
+    p_ = dlsym(lib, "cuOccupancyMaxActiveBlocksPerMultiprocessor");
+    if (p_) memcpy(&api.occ_max_active_blocks, &p_, sizeof p_);
     p_ = dlsym(lib, "cuMemcpyHtoD_v2");
     if (p_) memcpy(&api.memcpy_htod, &p_, sizeof p_);
     p_ = dlsym(lib, "cuMemsetD8_v2");
@@ -672,16 +683,60 @@ dawn_adt *DAWN_EXTERN(cudax_set_max_dynamic_smem)(int64_t kern_tok, int64_t smem
 #endif
 }
 
+dawn_adt *DAWN_EXTERN(cudax_max_coop_grid_blocks)(int64_t kern_tok, int64_t block_size,
+                                                  int64_t smem_bytes) {
+#ifdef __wasi__
+  (void)kern_tok; (void)block_size; (void)smem_bytes;
+  return cudax_unsupported();
+#else
+  if (block_size < 1 || block_size > 1024) {
+    return dawn_ffi_err("cudax.bad_config", "cudax_max_coop_grid_blocks: block_size out of range");
+  }
+  if (smem_bytes < 0 || smem_bytes > INT_MAX) {
+    return dawn_ffi_err("cudax.bad_config", "cudax_max_coop_grid_blocks: smem_bytes out of range");
+  }
+  dawn_adt *err = load_api();
+  if (err) return err;
+  if (!api.ctx_get_device || !api.device_get_attr || !api.occ_max_active_blocks) {
+    return cudax_ok_int(0);
+  }
+  struct kern_handle *kh = find_kern(kern_tok);
+  if (!kh) {
+    return dawn_ffi_err("cudax.invalid_kernel", "unknown or unloaded CUDA kernel handle");
+  }
+  int dev = 0;
+  dawn_cu_res r = api.ctx_get_device(&dev);
+  if (r != 0) return cudax_cu_fail("cuCtxGetDevice", r);
+  int coop_ok = 0;
+  r = api.device_get_attr(&coop_ok, DAWN_CU_DEV_ATTR_COOPERATIVE_LAUNCH, dev);
+  if (r != 0) return cudax_cu_fail("cuDeviceGetAttribute(COOPERATIVE_LAUNCH)", r);
+  if (!coop_ok) return cudax_ok_int(0);
+  int sm_count = 0;
+  r = api.device_get_attr(&sm_count, DAWN_CU_DEV_ATTR_MULTIPROCESSOR_COUNT, dev);
+  if (r != 0) return cudax_cu_fail("cuDeviceGetAttribute(MULTIPROCESSOR_COUNT)", r);
+  if (smem_bytes > (int64_t)kh->max_dyn_smem) {
+    dawn_cu_res sr = api.func_set_attribute(kh->fn, DAWN_CU_FUNC_ATTR_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                                            (int)smem_bytes);
+    if (sr != 0) return cudax_ok_int(0);
+    kh->max_dyn_smem = (int)smem_bytes;
+  }
+  int bpm = 0;
+  r = api.occ_max_active_blocks(&bpm, kh->fn, (int)block_size, (size_t)smem_bytes);
+  if (r != 0 || bpm <= 0 || sm_count <= 0) return cudax_ok_int(0);
+  return cudax_ok_int((int64_t)bpm * (int64_t)sm_count);
+#endif
+}
+
 dawn_adt *DAWN_EXTERN(cudax_launch_ex)(int64_t kern_tok, int64_t stream_ptr,
                                        int64_t gx, int64_t gy, int64_t gz,
                                        int64_t bx, int64_t by, int64_t bz,
                                        int64_t smem_bytes,
                                        int64_t cx, int64_t cy, int64_t cz,
-                                       bool pdl, const dawn_bytes *packed_args) {
+                                       bool pdl, bool cooperative, const dawn_bytes *packed_args) {
 #ifdef __wasi__
   (void)kern_tok; (void)stream_ptr; (void)gx; (void)gy; (void)gz;
   (void)bx; (void)by; (void)bz; (void)smem_bytes;
-  (void)cx; (void)cy; (void)cz; (void)pdl; (void)packed_args;
+  (void)cx; (void)cy; (void)cz; (void)pdl; (void)cooperative; (void)packed_args;
   return cudax_unsupported();
 #else
   if (gx < 1 || gx > 0x7fffffff || gy < 1 || gy > 65535 || gz < 1 || gz > 65535) {
@@ -692,6 +747,9 @@ dawn_adt *DAWN_EXTERN(cudax_launch_ex)(int64_t kern_tok, int64_t stream_ptr,
   }
   if (smem_bytes < 0 || smem_bytes > INT_MAX) {
     return dawn_ffi_err("cudax.bad_config", "cudax_launch_ex: smem_bytes out of range");
+  }
+  if (cooperative && pdl) {
+    return dawn_ffi_err("cudax.bad_config", "cudax_launch_ex: cooperative launch cannot be combined with PDL");
   }
   bool has_cluster = (cx > 0 || cy > 0 || cz > 0);
   if (has_cluster) {
@@ -755,7 +813,7 @@ dawn_adt *DAWN_EXTERN(cudax_launch_ex)(int64_t kern_tok, int64_t stream_ptr,
     unpack_args_into(raw, argc, arg_buf, params);
   }
 
-  dawn_cu_launch_attr attrs[2];
+  dawn_cu_launch_attr attrs[3];
   memset(attrs, 0, sizeof attrs);
   unsigned int num_attrs = 0;
   if (has_cluster) {
@@ -768,6 +826,11 @@ dawn_adt *DAWN_EXTERN(cudax_launch_ex)(int64_t kern_tok, int64_t stream_ptr,
   if (pdl) {
     attrs[num_attrs].id = DAWN_CU_LAUNCH_ATTR_PROGRAMMATIC_STREAM_SERIALIZATION;
     attrs[num_attrs].value.pdl_allowed = 1;
+    num_attrs++;
+  }
+  if (cooperative) {
+    attrs[num_attrs].id = DAWN_CU_LAUNCH_ATTR_COOPERATIVE;
+    attrs[num_attrs].value.cooperative = 1;
     num_attrs++;
   }
 
