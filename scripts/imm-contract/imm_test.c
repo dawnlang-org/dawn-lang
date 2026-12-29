@@ -518,6 +518,7 @@ static const imm_case cases[] = {
 #define NCASES ((int)(sizeof cases / sizeof cases[0]))
 
 int main(int argc, char **argv) {
+  dawn_rt_init(argc, argv);
   if (argc == 2 && strcmp(argv[1], "--list") == 0) {
     for (int i = 0; i < NCASES; i++) puts(cases[i].name);
     return 0;

@@ -347,6 +347,7 @@ static void test_concurrent_self_join_stress(void) {
 }
 
 int main(void) {
+  dawn_rt_init(0, NULL);
   test_wire_two_field_adt();
   test_wire_two_elem_array();
   test_wire_nested_rejection();

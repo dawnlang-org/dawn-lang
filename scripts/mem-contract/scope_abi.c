@@ -12,6 +12,7 @@ static dawn_adt *node(int64_t domain, int64_t payload, void *tail) {
   return p;
 }
 int main(void) {
+  dawn_rt_init(0, NULL);
   dawn_adt *one = node(1, 11, dawn_unit_box);
   dawn_adt *two = node(2, 22, one);
   dawn_adt *bare = node(0, 33, two);

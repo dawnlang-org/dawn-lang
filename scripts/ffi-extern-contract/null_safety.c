@@ -68,6 +68,7 @@ static int failed;
   } while (0)
 
 int main(int argc, char **argv) {
+  dawn_rt_init(argc, argv);
   if (argc == 2 && strcmp(argv[1], "--panic-null") == 0) {
     null_test_panic(NULL);
     return 0;

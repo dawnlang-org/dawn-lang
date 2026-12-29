@@ -106,6 +106,26 @@ grep -qx 'panic: t.checked: index below zero' "$OUT/panic.err" \
 "$OUT/host-plain" --panic-ok > /dev/null || fail "--panic-ok failed"
 echo "OK   dawn_ffi_panic exits 1 with its message; a legal call exits 0"
 
+echo "== concurrency guards: foreign C threads and multi-domain fork-without-exec =="
+for variant in plain san; do
+  for flag in --foreign-ok --foreign-str --foreign-panic; do
+    set +e
+    ASAN_OPTIONS=detect_leaks=0 "$OUT/host-$variant" "$flag" > /dev/null 2> "$OUT/$variant-$flag.err"
+    rc=$?
+    set -e
+    [ "$rc" -ne 0 ] || fail "$variant $flag unexpectedly succeeded (exit 0)"
+    grep -q 'fatal: dawn_ffi called from a non-Dawn thread' "$OUT/$variant-$flag.err" \
+      || { cat "$OUT/$variant-$flag.err" >&2; fail "$variant $flag did not report non-Dawn thread fatal"; }
+  done
+  ASAN_OPTIONS=detect_leaks=0 "$OUT/host-$variant" --mt-fork > /dev/null 2> "$OUT/$variant-mt-fork.err" \
+    || { cat "$OUT/$variant-mt-fork.err" >&2; fail "$variant --mt-fork failed"; }
+  grep -q 'fatal: dawn_ffi called in child process forked from multi-domain Dawn process' "$OUT/$variant-mt-fork.err" \
+    || { cat "$OUT/$variant-mt-fork.err" >&2; fail "$variant --mt-fork did not report multi-domain fork fatal"; }
+  ASAN_OPTIONS=detect_leaks=0 "$OUT/host-$variant" --st-fork > /dev/null 2> "$OUT/$variant-st-fork.err" \
+    || { cat "$OUT/$variant-st-fork.err" >&2; fail "$variant --st-fork failed"; }
+  echo "OK   $variant concurrency guards (foreign-ok/str/panic, mt-fork, st-fork)"
+done
+
 echo "== the opaque boundary: runtime internals and layouts are invisible to stubs =="
 if "$CC_BIN" "${CFLAGS[@]}" -O1 -I "$ROOT/runtime/c" -c -o "$OUT/fault.o" "$HERE/fault_stub.c" \
   > "$OUT/fault.err" 2>&1; then
