@@ -55,7 +55,7 @@ follows is a one-line index.
 | `List[T]` | immutable persistent list (32-way trie + tail block); accumulating with `acc ++ [x]` is linear |
 | `Option[T]` | `Some(T)` or `None`; the language has no null |
 | `Result[T, E]` | `Ok(T)` or `Err(E)`; `?` has syntax for it ([§8.1](spec.html#s8-1)) |
-| `ForeignError` | the structured payload of a foreign failure: a `kind` and one human-readable line ([§9.8.1](spec.html#s9-8-1)) |
+| `ForeignError` | the structured payload of a foreign failure: a `kind` and one human-readable line ([§8.5.1](spec.html#s8-5-1)) |
 | `Map[K, V]` | immutable persistent map, iterated in insertion order; keys need `Eq + Hash` ([§2.2](spec.html#s2-2)) |
 | `Set[T]` | immutable persistent set, likewise |
 | `Bytes` | immutable byte string, equal by content; binary data goes through it instead of borrowing a string ([§9.5.1](spec.html#s9-5-1)) |

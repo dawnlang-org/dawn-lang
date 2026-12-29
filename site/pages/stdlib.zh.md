@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of site/pages/stdlib.md @ d6955a3ac7fab1d2 -->
+<!-- doc-check: translation-of site/pages/stdlib.md @ 7427cdaa10b76d7c -->
 <!-- 本文是 stdlib.md 的译本，stdlib.md 是正本：改文案先改英文，再改这里。
      上面那行标记记着正本的摘要，英文动了而这里没跟，scripts/doc-check.py 会红。 -->
 
@@ -44,7 +44,7 @@
 | `List[T]` | 不可变持久列表（32 叉 trie + 尾块）；`acc ++ [x]` 的累积是线性的 |
 | `Option[T]` | `Some(T)` 或 `None`；语言没有 null |
 | `Result[T, E]` | `Ok(T)` 或 `Err(E)`；`?` 对它有语法支持（[§8.1](spec.html#s8-1)） |
-| `ForeignError` | 外部失败的结构化载荷：`kind` 与一句给人读的说明（[§9.8.1](spec.html#s9-8-1)） |
+| `ForeignError` | 外部失败的结构化载荷：`kind` 与一句给人读的说明（[§8.5.1](spec.html#s8-5-1)） |
 | `Map[K, V]` | 不可变持久映射，迭代按插入序；键需 `Eq + Hash`（[§2.2](spec.html#s2-2)） |
 | `Set[T]` | 不可变持久集合，同上 |
 | `Bytes` | 不可变字节串，按内容相等；二进制数据走它而不借道字符串（[§9.5.1](spec.html#s9-5-1)） |
