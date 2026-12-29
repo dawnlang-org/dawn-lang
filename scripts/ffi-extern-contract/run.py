@@ -363,6 +363,21 @@ def main():
             transcript(run([binary], env=ENV))
             return "native " + label + ": independent transcript; borrowed inputs survive; owned results released"
 
+        def check_null_safety(san_objs_future):
+            rt_san, _ = san_objs_future.result()
+            stub_obj = work / "null_safety.stub.o"
+            host_obj = work / "null_safety.host.o"
+            binary = work / "null_safety"
+            run([CC, *FLAGS, *SAN, "-DDAWN_NULL_TEST_STUB", "-c", HERE / "null_safety.c", "-o", stub_obj])
+            run([CC, *FLAGS, *SAN, "-DDAWN_NULL_TEST_HOST", "-c", HERE / "null_safety.c", "-o", host_obj])
+            run([CC, *FLAGS, *SAN, stub_obj, host_obj, rt_san, "-lm", "-o", binary])
+            r = run([binary], env=ENV)
+            assert r.stdout == "" and r.stderr == "", (r.stdout, r.stderr)
+            panic_env = dict(ENV, ASAN_OPTIONS="detect_leaks=0:halt_on_error=1")
+            p = run([binary, "--panic-null"], good=False, env=panic_env)
+            assert p.returncode == 1 and "panic:" in p.stderr, (p.returncode, p.stdout, p.stderr)
+            return "null safety: dawn_ffi.h accessors, constructors, and panic handle NULL under ASan/UBSan"
+
         def check_jvm_fallback():
             transcript(run([*dawn_fast, "run", HERE / "roundtrip.dawn"], env=d_env))
             return "JVM fallback: independent transcript without a linked C stub"
@@ -412,6 +427,7 @@ def main():
             plain_f = pool.submit(check_native, "plain", [], rt_f, plain_objs_f)
             inline_f = pool.submit(check_native, "inline", ["-O2", "-DDAWN_RT_INLINE_RC"], rt_f, inline_objs_f)
             san_f = pool.submit(check_native, "san", SAN, rt_f, san_objs_f)
+            null_f = pool.submit(check_null_safety, san_objs_f)
             jvm_f = None if dawnc else pool.submit(check_jvm_fallback)
             core_f = pool.submit(check_core_dump)
             wasm_f = pool.submit(check_wasm, rt_f)
@@ -425,6 +441,7 @@ def main():
             ok(plain_f.result())
             ok(inline_f.result())
             ok(san_f.result())
+            ok(null_f.result())
             if jvm_f is not None:
                 ok(jvm_f.result())
             ok(core_f.result())

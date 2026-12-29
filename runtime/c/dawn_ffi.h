@@ -74,28 +74,33 @@
  *
  * Int, Float and Bool arrive as C scalars and need nothing. */
 
-static inline int64_t dawn_ffi_str_len(const dawn_str *s) { return s->len; }
+static inline int64_t dawn_ffi_str_len(const dawn_str *s) { return s ? s->len : 0; }
 
 /* The bytes of a string, `dawn_ffi_str_len` of them, NOT necessarily a C
  * string: a Dawn string may hold NUL. */
-static inline const char *dawn_ffi_str_data(const dawn_str *s) { return s->p; }
+static inline const char *dawn_ffi_str_data(const dawn_str *s) { return s ? s->p : NULL; }
 
 /* The string as a C string, for libraries that take `const char *`; NULL when
- * the string has an embedded NUL, never a truncation. Truncating would make
- * `open("a\0b")` open "a", which is a different file than the program named,
- * and the stub's caller cannot see it happen. The stub answers NULL with
- * `dawn_ffi_err`, in its own error kind. This leans on the runtime's promise
- * that `p[len]` is a NUL (see `dawn_str` in dawn_rt.h). Borrowed: valid for the
- * call and no longer. */
+ * the string is NULL or has an embedded NUL, never a truncation. Truncating
+ * would make `open("a\0b")` open "a", which is a different file than the
+ * program named, and the stub's caller cannot see it happen. The stub answers
+ * NULL with `dawn_ffi_err`, in its own error kind. This leans on the runtime's
+ * promise that `p[len]` is a NUL (see `dawn_str` in dawn_rt.h). Borrowed: valid
+ * for the call and no longer. */
 static inline const char *dawn_ffi_cstr(const dawn_str *s) {
+  if (s == NULL || s->p == NULL) {
+    return NULL;
+  }
   if (s->len > 0 && memchr(s->p, 0, (size_t)s->len) != NULL) {
     return NULL;
   }
   return s->p;
 }
 
-static inline int64_t dawn_ffi_bytes_len(const dawn_bytes *b) { return b->len; }
-static inline const unsigned char *dawn_ffi_bytes_data(const dawn_bytes *b) { return b->p; }
+static inline int64_t dawn_ffi_bytes_len(const dawn_bytes *b) { return b ? b->len : 0; }
+static inline const unsigned char *dawn_ffi_bytes_data(const dawn_bytes *b) {
+  return b ? b->p : NULL;
+}
 
 /* ---- building results ----------------------------------------------------
  *
@@ -109,9 +114,14 @@ static inline void *dawn_ffi_box_bool(bool v) { return dawn_box_bool(v); }
 static inline void *dawn_ffi_box_float(double v) { return dawn_box_float(v); }
 static inline void *dawn_ffi_box_unit(void) { return dawn_box_unit(DAWN_UNIT); }
 
-static inline dawn_str *dawn_ffi_str_copy(const char *p, int64_t n) { return dawn_str_copy(p, n); }
+static inline dawn_str *dawn_ffi_str_copy(const char *p, int64_t n) {
+  if (p == NULL || n <= 0) {
+    return dawn_str_copy("", 0);
+  }
+  return dawn_str_copy(p, n);
+}
 static inline dawn_str *dawn_ffi_str_from_cstr(const char *c) {
-  return dawn_str_copy(c, (int64_t)strlen(c));
+  return c ? dawn_str_copy(c, (int64_t)strlen(c)) : dawn_str_copy("", 0);
 }
 
 /* Fresh bytes holding a copy of `n` bytes at `p`. The runtime has one
@@ -119,6 +129,9 @@ static inline dawn_str *dawn_ffi_str_from_cstr(const char *c) {
  * string over the same bytes is the same copy, and keeps this header from
  * asking the runtime for a name. */
 static inline dawn_bytes *dawn_ffi_bytes_copy(const void *p, int64_t n) {
+  if (p == NULL || n <= 0) {
+    return dawn_bytes_utf8(dawn_str_lit("", 0));
+  }
   return dawn_bytes_utf8(dawn_str_lit((const char *)p, n));
 }
 
@@ -134,9 +147,11 @@ static inline dawn_adt *dawn_ffi_ok(void *payload) {
  * `kind` is `"<package>.<code>"`, as `gpu.no_driver` and `cuda.*` are, so a
  * handler can tell whose failure it holds. */
 static inline dawn_adt *dawn_ffi_err(const char *kind, const char *message) {
+  const char *k = kind ? kind : "";
+  const char *m = message ? message : "";
   dawn_adt *e = dawn_adt_new(DAWN_TAG_FOREIGN_ERROR, 3, DAWN_MASK_THREE_BOXED);
-  e->fields[0].p = dawn_str_copy(kind, (int64_t)strlen(kind));
-  e->fields[1].p = dawn_str_copy(message, (int64_t)strlen(message));
+  e->fields[0].p = dawn_str_copy(k, (int64_t)strlen(k));
+  e->fields[1].p = dawn_str_copy(m, (int64_t)strlen(m));
   e->fields[2].p = dawn_none();
   dawn_adt *a = dawn_adt_new(DAWN_TAG_ERR, 1, DAWN_MASK_ONE_BOXED);
   a->fields[0].p = e;
@@ -152,25 +167,47 @@ static inline dawn_adt *dawn_ffi_none(void) { return dawn_none(); }
  * For a stub that calls another stub, and for a test that holds a stub to what
  * it answered. Everything returned is borrowed from the value read. */
 
-static inline bool dawn_ffi_is_ok(const dawn_adt *r) { return r->tag == DAWN_TAG_OK; }
-static inline bool dawn_ffi_is_some(const dawn_adt *o) { return o->tag == DAWN_TAG_SOME; }
+static inline bool dawn_ffi_is_ok(const dawn_adt *r) { return r != NULL && r->tag == DAWN_TAG_OK; }
+static inline bool dawn_ffi_is_some(const dawn_adt *o) {
+  return o != NULL && o->tag == DAWN_TAG_SOME;
+}
 
 /* The erased payload of an `Ok` or a `Some`; read it back with the matching
  * `peek` below, or as the `dawn_str *`/`dawn_bytes *` it is. */
-static inline void *dawn_ffi_payload(const dawn_adt *a) { return a->fields[0].p; }
+static inline void *dawn_ffi_payload(const dawn_adt *a) {
+  return (a && a->nfields > 0) ? a->fields[0].p : NULL;
+}
 
 /* The `ForeignError` of an `Err`: its kind and message as strings. */
 static inline const dawn_str *dawn_ffi_err_kind(const dawn_adt *r) {
-  return (const dawn_str *)((const dawn_adt *)r->fields[0].p)->fields[0].p;
+  if (r == NULL || r->tag != DAWN_TAG_ERR || r->nfields < 1 || r->fields[0].p == NULL) {
+    return NULL;
+  }
+  const dawn_adt *e = (const dawn_adt *)r->fields[0].p;
+  if (e->nfields < 2) {
+    return NULL;
+  }
+  return (const dawn_str *)e->fields[0].p;
 }
 static inline const dawn_str *dawn_ffi_err_message(const dawn_adt *r) {
-  return (const dawn_str *)((const dawn_adt *)r->fields[0].p)->fields[1].p;
+  if (r == NULL || r->tag != DAWN_TAG_ERR || r->nfields < 1 || r->fields[0].p == NULL) {
+    return NULL;
+  }
+  const dawn_adt *e = (const dawn_adt *)r->fields[0].p;
+  if (e->nfields < 2) {
+    return NULL;
+  }
+  return (const dawn_str *)e->fields[1].p;
 }
 
-static inline int64_t dawn_ffi_peek_int(const void *payload) { return dawn_peek_int(payload); }
-static inline bool dawn_ffi_peek_bool(const void *payload) { return dawn_peek_bool(payload); }
+static inline int64_t dawn_ffi_peek_int(const void *payload) {
+  return payload ? dawn_peek_int(payload) : 0;
+}
+static inline bool dawn_ffi_peek_bool(const void *payload) {
+  return payload ? dawn_peek_bool(payload) : false;
+}
 static inline double dawn_ffi_peek_float(const void *payload) {
-  return ((const dawn_box *)payload)->val.f;
+  return payload ? ((const dawn_box *)payload)->val.f : 0.0;
 }
 
 /* ---- refusing to continue ------------------------------------------------
@@ -183,7 +220,8 @@ static inline double dawn_ffi_peek_float(const void *payload) {
  * through the stub's frame without running anything of the stub's, so call it
  * before the stub holds a C resource, never after. The message is copied. */
 static inline _Noreturn void dawn_ffi_panic(const char *message) {
-  dawn_panic(dawn_str_lit(message, strlen(message)));
+  const char *m = message ? message : "";
+  dawn_panic(dawn_str_lit(m, strlen(m)));
   __builtin_unreachable();
 }
 
