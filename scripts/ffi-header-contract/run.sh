@@ -108,7 +108,7 @@ echo "OK   dawn_ffi_panic exits 1 with its message; a legal call exits 0"
 
 echo "== concurrency guards: foreign C threads, destroyed worker TLS, and multi-threaded fork =="
 for variant in plain san; do
-  for flag in --foreign-ok --foreign-str --foreign-panic --destroyed-worker; do
+  for flag in --foreign-ok --foreign-str --foreign-panic --destroyed-worker --out-of-order-domains; do
     set +e
     ASAN_OPTIONS=detect_leaks=0 "$OUT/host-$variant" "$flag" > /dev/null 2> "$OUT/$variant-$flag.err"
     rc=$?
@@ -125,7 +125,7 @@ for variant in plain san; do
   done
   ASAN_OPTIONS=detect_leaks=0 "$OUT/host-$variant" --st-fork > /dev/null 2> "$OUT/$variant-st-fork.err" \
     || { cat "$OUT/$variant-st-fork.err" >&2; fail "$variant --st-fork failed"; }
-  echo "OK   $variant concurrency guards (foreign-ok/str/panic, destroyed-worker, mt-fork, main-fork, st-fork)"
+  echo "OK   $variant concurrency guards (foreign-ok/str/panic, destroyed-worker, out-of-order-domains, mt-fork, main-fork, st-fork)"
 done
 
 echo "== the opaque boundary: runtime internals and layouts are invisible to stubs =="
