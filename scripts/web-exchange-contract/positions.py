@@ -34,27 +34,36 @@ CASES = {
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--java", required=True)
-    ap.add_argument("--jvm", required=True)
+    ap.add_argument("--java")
+    ap.add_argument("--jvm")
     ap.add_argument("--native", required=True)
+    ap.add_argument("--skip-jvm", action="store_true")
     ap.add_argument("--only")
     a = ap.parse_args()
+    if not a.skip_jvm and (not a.java or not a.jvm):
+        ap.error("--java and --jvm are required unless --skip-jvm is passed")
     names = a.only.split(",") if a.only else list(CASES)
     if set(names) - CASES.keys():
         ap.error("unknown position fixture")
     failures = 0
+    sides = ("native",) if a.skip_jvm else ("jvm", "native")
     with tempfile.TemporaryDirectory(prefix="web-source-positions.") as tmp:
         trace = Path(tmp) / "jvm-trace"
         native_trace = Path(tmp) / "native-trace"
         env = dict(os.environ, TMPDIR=tmp, WEB_SOURCE_TRACE=str(trace))
-        jvm = subprocess.Popen([a.java, "-XX:-UsePerfData", "-jar", a.jvm], stdout=subprocess.PIPE,
-                               stderr=subprocess.DEVNULL, env=env)
+        jvm = None
+        port = None
+        if not a.skip_jvm:
+            jvm = subprocess.Popen([a.java, "-XX:-UsePerfData", "-jar", a.jvm], stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, env=env)
         try:
-            port = int(jvm.stdout.readline())
+            if jvm is not None:
+                port = int(jvm.stdout.readline())
             for name in names:
                 method, target, reads, body = CASES[name]
                 fixture = F(name, req(method, target), 200)
-                for side in ("jvm", "native"):
+                case_failed = False
+                for side in sides:
                     observed = trace if side == "jvm" else native_trace
                     observed.unlink(missing_ok=True)
                     if side == "jvm":
@@ -92,15 +101,20 @@ def main():
                     if not ok:
                         print(f"FAIL {name}: {side} events={events!r}, expected={expected!r}, body={got.get('body', b'')[:40]!r}")
                         failures += 1
-                if not failures:
-                    print(f"OK   {name}: both servers meet the offset and close oracle")
+                        case_failed = True
+                if not case_failed:
+                    if a.skip_jvm:
+                        print(f"OK   {name}: native server meets the offset and close oracle")
+                    else:
+                        print(f"OK   {name}: both servers meet the offset and close oracle")
             leftovers = list(Path(tmp).glob("contract-source-*"))
             if leftovers:
                 print(f"FAIL close-file: {len(leftovers)} source files leaked")
                 failures += 1
         finally:
-            jvm.kill()
-            jvm.wait()
+            if jvm is not None:
+                jvm.kill()
+                jvm.wait()
     return 1 if failures else 0
 
 
