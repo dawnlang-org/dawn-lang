@@ -45,11 +45,15 @@ def listing(text, version):
 
 
 def emitted_manifest(unit, version):
-    # binfo.manifest_unit writes the same byte list for wasm and ELF. Read the
-    # ELF arm only; refuse an absent or changed format instead of guessing it.
+    # binfo.manifest_unit writes the same byte list for wasm, ELF and Mach-O.
+    # Read the ELF arm only, stopping at the next preprocessor directive; refuse
+    # an absent, unterminated or changed format instead of guessing it.
     arm = unit.split('#elif defined(__ELF__)\n')
     require(len(arm) == 2, 'missing ELF build manifest arm')
-    values = re.findall(r'^  "\.byte ([0-9,]+)\\n"$', arm[1], re.M)
+    end = re.search(r'^#(?:elif\b|else\b|endif\b)', arm[1], re.M)
+    require(end is not None, 'unterminated ELF build manifest arm')
+    elf_arm = arm[1][:end.start()]
+    values = re.findall(r'^  "\.byte ([0-9,]+)\\n"$', elf_arm, re.M)
     require(values, 'missing emitted manifest bytes')
     raw = bytes(int(x) for row in values for x in row.split(',')).decode()
     prefix = 'dawn-build-info 1\ntoolchain\tdawn ' + version + '\n'

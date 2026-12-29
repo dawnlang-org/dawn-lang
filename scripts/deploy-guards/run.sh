@@ -382,24 +382,26 @@ c_p_no_java_exec() {
   shipped && [ ! -s "$LOG.java" ]
 }
 # The canary runs before the swap and a failing one stops the deploy there:
-# the call that swaps the binary in (and checks it through the socket, --live)
-# is never made, and the LSP gateway was still restarted before it.
+# no live binary, compiler, packages, sandbox script, toolchain.env, unit, or
+# LSP gateway is touched or restarted.
 c_p_canary() {
   mkrepo play; GOODNATIVE; deploy play SSH_FAIL='canary-check'
   refused 'runner canary failed its check; the new binary was not swapped in' '--live' &&
-    grep -q 'systemctl restart dawn-play-lsp' "$LOG"
+    ! grep -q 'systemctl restart dawn-play-lsp' "$LOG" &&
+    ! grep -qE 'rsync .*:/opt/dawn/packages/|mv .*bin/dawnc|mv .*run-sandboxed\.sh|toolchain\.env' "$LOG"
 }
-# A swapped-in runner that fails through the socket fails the deploy.
+# A swap that fails midway or through the socket fails the deploy.
 c_p_swap_check() {
   mkrepo play; GOODNATIVE; deploy play SSH_FAIL='--live'
-  refused 'new runner is live and failed its check through the socket' 'NEVER_MATCHES_ZZZ'
+  refused 'new runner swap failed and was rolled back' "$DONECALL"
 }
-c_p_green() { # the canary is asked before the swap, with the candidate and the live binary
+c_p_green() { # canary before swap, and LSP gateway restart + smoke after swap
   mkrepo play; GOODNATIVE; deploy play; shipped || return 1
-  local c w
+  local c w r
   c="$(grep -nF -- '--candidate "$B/.dawn-play.next" --previous "$B/dawn-play"' "$LOG" | head -1 | cut -d: -f1)"
   w="$(grep -nF -- 'mv "$B/.dawn-play.next" "$B/dawn-play"' "$LOG" | head -1 | cut -d: -f1)"
-  [ -n "$c" ] && [ -n "$w" ] && [ "$c" -lt "$w" ]
+  r="$(grep -nF -- '/opt/dawn/playground/deploy/lsp-smoke.py' "$LOG" | tail -1 | cut -d: -f1)"
+  [ -n "$c" ] && [ -n "$w" ] && [ -n "$r" ] && [ "$c" -lt "$w" ] && [ "$w" -lt "$r" ]
 }
 # The sample answers are made after the canary and before the swap, by the
 # binary that is about to go live; a sample without an answer stops the deploy
@@ -422,6 +424,290 @@ c_p_warm_fails() {
 c_p_live_store() {
   mkrepo play; GOODNATIVE; deploy play; shipped &&
     grep -qF -- '--live --toolchain-id "$TOOLCHAIN_ID" --samples /opt/dawn/site/play-ui/samples' "$LOG"
+}
+c_p_sandbox_staged() {
+  mkrepo play; GOODNATIVE; deploy play; shipped || return 1
+  local st c w s
+  grep -qF -- "rsync -avz --exclude=/run-sandboxed.sh playground/sandbox/" "$LOG" ||
+    grep -qF -- "rsync -avz --exclude='/run-sandboxed.sh' playground/sandbox/" "$LOG" || return 1
+  ! grep -qE -- '^rsync -avz playground/sandbox/ ' "$LOG" || return 1
+  st="$(grep -nF -- 'playground/sandbox/run-sandboxed.sh ' "$LOG" | grep -F '.run-sandboxed.sh.next' | head -1 | cut -d: -f1)"
+  c="$(grep -nF -- '--candidate "$B/.dawn-play.next"' "$LOG" | head -1 | cut -d: -f1)"
+  w="$(grep -nF -- 'canary-check.py" --warm' "$LOG" | head -1 | cut -d: -f1)"
+  s="$(grep -nF -- 'mv "$P/sandbox/.run-sandboxed.sh.next" "$P/sandbox/run-sandboxed.sh"' "$LOG" | head -1 | cut -d: -f1)"
+  [ -n "$st" ] && [ -n "$c" ] && [ -n "$w" ] && [ -n "$s" ] &&
+    [ "$st" -lt "$c" ] && [ "$c" -lt "$w" ] && [ "$w" -lt "$s" ]
+}
+c_p_staged_dawnc_packages() {
+  mkrepo play; GOODNATIVE; deploy play; shipped || return 1
+  # Live dawnc and packages/ must never be overwritten before REMOTE_SWAP.
+  ! grep -qE -- '^rsync .*:\/opt\/dawn\/packages\/$' "$LOG" || return 1
+  grep -qF -- '.packages.next/' "$LOG" || return 1
+  # Verify REMOTE_CANARY and REMOTE_WARM inject staged DAWNC_BIN, PLAY_PACKAGES, PLAY_SANDBOX_SCRIPT.
+  local snippet rc_log="$work/staged-env.log"
+  for var in REMOTE_CANARY REMOTE_WARM; do
+    snippet="$(python3 -c '
+import sys
+text = open(sys.argv[1]).read()
+marker = sys.argv[2] + "=\x27"
+a = text.index(marker) + len(marker)
+b = text.index("\n\x27\n", a)
+print(text[a:b])
+' "$R/playground/deploy/redeploy.sh" "$var")"
+    : >"$rc_log"
+    mkdir -p "$work/warm-stage"
+    echo x >"$work/warm-stage/a.json"
+    if [ "$var" = REMOTE_CANARY ]; then
+      env -i PATH="$shims:/usr/bin:/bin" STUB_LOG="$rc_log" TOOLCHAIN_ID="9.9.9 b1:0123456789ab" ACCEPT_DIFF="" NO_PREVIOUS=1 bash -c "$snippet" || return 1
+    else
+      grep -qF -- '--set "DAWNC_BIN=$B/.dawnc.next"' <<< "$snippet" &&
+        grep -qF -- '--set "PLAY_PACKAGES=$R/.packages.next"' <<< "$snippet" &&
+        grep -qF -- '--set "PLAY_SANDBOX_SCRIPT=$P/sandbox/.run-sandboxed.sh.next"' <<< "$snippet" || return 1
+      continue
+    fi
+    grep -qF -- '--set DAWNC_BIN=/opt/dawn/bin/.dawnc.next' "$rc_log" &&
+      grep -qF -- '--set PLAY_PACKAGES=/opt/dawn/.packages.next' "$rc_log" &&
+      grep -qF -- '--set PLAY_SANDBOX_SCRIPT=/opt/dawn/playground/sandbox/.run-sandboxed.sh.next' "$rc_log" || return 1
+  done
+}
+extract_remote_swap() {
+  python3 -c '
+import sys
+text = open(sys.argv[1]).read()
+def grab(name):
+    m = name + "=\x27"
+    a = text.index(m) + len(m)
+    b = text.index("\n\x27\n", a)
+    return text[a:b].replace("\x27\\\x27\x27", "\x27")
+out = grab("REMOTE_SWAP_BODY") + "\n" + grab("REMOTE_RESTART") + "\n" + grab("REMOTE_SWAP_CLEANUP") + "\n"
+open(sys.argv[2], "w").write(out)
+' "$R/playground/deploy/redeploy.sh" "$1"
+}
+
+setup_swap_fixture() {
+  local sr="$1" su="$2"
+  rm -rf "$sr" "$su"
+  mkdir -p "$sr/bin" "$sr/packages" "$sr/.packages.next" "$sr/playground/sandbox" "$sr/playground/deploy" "$sr/playground/answers" "$sr/playground/answers.next" "$su"
+  printf 'v110-runner\n' >"$sr/bin/dawn-play"
+  printf 'v111-runner\n' >"$sr/bin/.dawn-play.next"
+  printf 'v110-dawnc\n' >"$sr/bin/dawnc"
+  printf 'v111-dawnc\n' >"$sr/bin/.dawnc.next"
+  printf 'v110-sandbox-jar\n' >"$sr/playground/sandbox/run-sandboxed.sh"
+  printf 'v111-sandbox-native\n' >"$sr/playground/sandbox/.run-sandboxed.sh.next"
+  printf 'PLAY_TOOLCHAIN_ID="0.110.0 b1:old"\n' >"$sr/playground/toolchain.env"
+  printf 'v110-pkg\n' >"$sr/packages/pkg.txt"
+  printf 'v111-pkg\n' >"$sr/.packages.next/pkg.txt"
+  printf 'v110-ans\n' >"$sr/playground/answers/a.json"
+  printf 'v111-ans\n' >"$sr/playground/answers.next/a.json"
+  printf 'v110-sock\n' >"$su/dawn-play-native.socket"
+  printf 'v111-sock\n' >"$sr/playground/deploy/dawn-play-native.socket"
+  printf 'Environment=PLAY_JDK=/opt/dawn/graalvm-21\n' >"$su/dawn-play-native@.service"
+  printf 'Environment=DAWNC_BIN=/opt/dawn/bin/dawnc\n' >"$sr/playground/deploy/dawn-play-native@.service"
+}
+
+c_p_drain_before_swap() {
+  mkrepo play
+  local swap_snippet="$work/remote-swap-drain.sh"
+  extract_remote_swap "$swap_snippet"
+  local dr_shims="$work/dr-shims"
+  mkdir -p "$dr_shims"
+  cat >"$dr_shims/sudo" <<'SH'
+#!/bin/sh
+printf 'sudo %s\n' "$*" >>"$RB_LOG"
+case "$1" in
+  install) shift; exec /usr/bin/install "$@" ;;
+  systemctl)
+    if [ "${2:-}" = list-units ]; then
+      [ "${STUB_LIST_FAIL:-0}" = 1 ] && exit 1
+      if [ "${STUB_STUCK_ACTIVE:-0}" = 1 ]; then
+        printf 'dawn-play-native@1.service loaded active running\n'
+      fi
+    fi
+    exit 0 ;;
+  -n) exit 0 ;;
+esac
+exit 0
+SH
+  cat >"$dr_shims/systemctl" <<'SH'
+#!/bin/sh
+if [ "${1:-}" = cat ]; then exit 1; fi
+exit 0
+SH
+  chmod +x "$dr_shims/sudo" "$dr_shims/systemctl"
+
+  local sr="$work/drain-root" su="$work/drain-units" rb_log="$work/drain.log" rc
+  # 1. Verify stop + list-units drain run before live files are replaced (normal swap succeeds).
+  setup_swap_fixture "$sr" "$su"; : >"$rb_log"
+  rc=0
+  env -i PATH="$dr_shims:/usr/bin:/bin" RB_LOG="$rb_log" STUB_STUCK_ACTIVE=0 \
+    DAWN_REMOTE_ROOT="$sr" DAWN_UNIT_DIR="$su" DAWN_DRAIN_WAIT_SECS=1 TOOLCHAIN_ID="0.111.0 b1:new" \
+    sh "$swap_snippet" >"$OUT" 2>"$ERR" || rc=$?
+  [ "$rc" -eq 0 ] || return 1
+  local l_stop l_drain l_start
+  l_stop="$(grep -nF 'sudo systemctl stop dawn-play-native.socket' "$rb_log" | head -1 | cut -d: -f1)"
+  l_drain="$(grep -nF 'sudo systemctl list-units --type=service --state=active' "$rb_log" | head -1 | cut -d: -f1)"
+  l_start="$(grep -nF 'sudo systemctl start dawn-play-native.socket' "$rb_log" | head -1 | cut -d: -f1)"
+  [ -n "$l_stop" ] && [ -n "$l_drain" ] && [ -n "$l_start" ] && [ "$l_stop" -lt "$l_drain" ] && [ "$l_drain" -lt "$l_start" ] || return 1
+  [ ! -e "$sr"/.swap-prev.* ] || return 1
+
+  # 2. If active instances fail to drain, fail before mutating live files and restart socket.
+  setup_swap_fixture "$sr" "$su"; : >"$rb_log"
+  rc=0
+  env -i PATH="$dr_shims:/usr/bin:/bin" RB_LOG="$rb_log" STUB_STUCK_ACTIVE=1 \
+    DAWN_REMOTE_ROOT="$sr" DAWN_UNIT_DIR="$su" DAWN_DRAIN_WAIT_SECS=1 TOOLCHAIN_ID="0.111.0 b1:new" \
+    sh "$swap_snippet" >"$OUT" 2>"$ERR" || rc=$?
+  [ "$rc" -ne 0 ] && grep -q 'did not drain within 1s' "$ERR" || return 1
+  [ "$(cat "$sr/bin/dawn-play")" = "v110-runner" ] &&
+    [ "$(cat "$sr/playground/sandbox/run-sandboxed.sh")" = "v110-sandbox-jar" ] &&
+    [ "$(cat "$sr/bin/dawnc")" = "v110-dawnc" ] &&
+    grep -qF 'sudo systemctl start dawn-play-native.socket' "$rb_log" || return 1
+
+  # 3. If systemctl list-units fails (non-zero), fail closed immediately without mutating live files.
+  setup_swap_fixture "$sr" "$su"; : >"$rb_log"
+  rc=0
+  env -i PATH="$dr_shims:/usr/bin:/bin" RB_LOG="$rb_log" STUB_LIST_FAIL=1 \
+    DAWN_REMOTE_ROOT="$sr" DAWN_UNIT_DIR="$su" DAWN_DRAIN_WAIT_SECS=1 TOOLCHAIN_ID="0.111.0 b1:new" \
+    sh "$swap_snippet" >"$OUT" 2>"$ERR" || rc=$?
+  [ "$rc" -ne 0 ] && grep -q 'failed to query active dawn-play-native@\* instances' "$ERR" || return 1
+  [ "$(cat "$sr/bin/dawn-play")" = "v110-runner" ] &&
+    [ "$(cat "$sr/playground/sandbox/run-sandboxed.sh")" = "v110-sandbox-jar" ] &&
+    [ "$(cat "$sr/bin/dawnc")" = "v110-dawnc" ] &&
+    [ "$(cat "$sr/packages/pkg.txt")" = "v110-pkg" ] &&
+    grep -qF 'sudo systemctl start dawn-play-native.socket' "$rb_log"
+}
+
+c_p_swap_rollback() {
+  mkrepo play
+  local swap_snippet="$work/remote-swap.sh"
+  extract_remote_swap "$swap_snippet"
+
+  local rb_shims="$work/rb-shims"
+  mkdir -p "$rb_shims"
+  cat >"$rb_shims/sudo" <<'SH'
+#!/bin/sh
+printf 'sudo %s\n' "$*" >>"$RB_LOG"
+if [ -n "${RB_FAIL_MATCH:-}" ] &&
+    printf '%s' "$*" | grep -qF -- "$RB_FAIL_MATCH" &&
+    ! printf '%s' "$*" | grep -qF -- '.swap-prev.'; then
+  exit 1
+fi
+case "$1" in
+  install) shift; exec /usr/bin/install "$@" ;;
+  systemctl) exit 0 ;;
+  -n) exit 0 ;;
+esac
+exit 0
+SH
+  cat >"$rb_shims/systemctl" <<'SH'
+#!/bin/sh
+if [ "${1:-}" = cat ]; then
+  [ "${STUB_LSP_PRESENT:-0}" = 1 ] && exit 0
+  exit 1
+fi
+exit 0
+SH
+  chmod +x "$rb_shims/sudo" "$rb_shims/systemctl"
+
+  local mode sr su rb_log rc lsp_present
+  for mode in "dawn-play-native@.service" "--live" "is-active --quiet dawn-play-lsp"; do
+    sr="$work/swap-root-${mode// /_}"; su="$work/swap-units-${mode// /_}"; rb_log="$work/rb-${mode// /_}.log"
+    setup_swap_fixture "$sr" "$su"; : >"$rb_log"
+    lsp_present=0; [ "$mode" = "is-active --quiet dawn-play-lsp" ] && lsp_present=1
+
+    rc=0
+    env -i PATH="$rb_shims:/usr/bin:/bin" RB_LOG="$rb_log" RB_FAIL_MATCH="$mode" STUB_LSP_PRESENT="$lsp_present" \
+      DAWN_REMOTE_ROOT="$sr" DAWN_UNIT_DIR="$su" DAWN_DRAIN_WAIT_SECS=1 TOOLCHAIN_ID="0.111.0 b1:new" \
+      sh "$swap_snippet" >"$OUT" 2>"$ERR" || rc=$?
+    [ "$rc" -ne 0 ] || return 1
+    [ "$(cat "$sr/bin/dawn-play")" = "v110-runner" ] || return 1
+    [ "$(cat "$sr/bin/dawnc")" = "v110-dawnc" ] || return 1
+    [ "$(cat "$sr/playground/sandbox/run-sandboxed.sh")" = "v110-sandbox-jar" ] || return 1
+    [ "$(cat "$sr/playground/toolchain.env")" = 'PLAY_TOOLCHAIN_ID="0.110.0 b1:old"' ] || return 1
+    [ "$(cat "$sr/packages/pkg.txt")" = "v110-pkg" ] || return 1
+    [ "$(cat "$sr/playground/answers/a.json")" = "v110-ans" ] || return 1
+    [ "$(cat "$su/dawn-play-native.socket")" = "v110-sock" ] || return 1
+    [ "$(cat "$su/dawn-play-native@.service")" = "Environment=PLAY_JDK=/opt/dawn/graalvm-21" ] || return 1
+    grep -qF 'sudo systemctl daemon-reload' "$rb_log" || return 1
+    grep -qF 'sudo systemctl start dawn-play-native.socket' "$rb_log" || return 1
+    if [ "$mode" = "is-active --quiet dawn-play-lsp" ]; then
+      # On LSP failure rollback, restore_prev must stop and drain active runner instances before restoring files.
+      local l_fail l_rb_stop l_rb_drain l_rb_inst
+      l_fail="$(grep -nF 'sudo systemctl is-active --quiet dawn-play-lsp' "$rb_log" | head -1 | cut -d: -f1)"
+      l_rb_stop="$(grep -nF 'sudo systemctl stop dawn-play-native.socket' "$rb_log" | tail -1 | cut -d: -f1)"
+      l_rb_drain="$(grep -nF 'sudo systemctl list-units --type=service --state=active' "$rb_log" | tail -1 | cut -d: -f1)"
+      l_rb_inst="$(grep -nF '.swap-prev.' "$rb_log" | head -1 | cut -d: -f1)"
+      [ -n "$l_fail" ] && [ -n "$l_rb_stop" ] && [ -n "$l_rb_drain" ] && [ -n "$l_rb_inst" ] &&
+        [ "$l_fail" -lt "$l_rb_stop" ] && [ "$l_rb_stop" -lt "$l_rb_drain" ] && [ "$l_rb_drain" -lt "$l_rb_inst" ] || return 1
+    fi
+    # Clean rollback removes $SNAP.
+    [ ! -e "$sr"/.swap-prev.* ] || return 1
+  done
+}
+
+c_p_rollback_keeps_snap() {
+  mkrepo play
+  local swap_snippet="$work/remote-swap-keep.sh"
+  extract_remote_swap "$swap_snippet"
+  local kp_shims="$work/kp-shims"
+  mkdir -p "$kp_shims"
+  cat >"$kp_shims/sudo" <<'SH'
+#!/bin/sh
+printf 'sudo %s\n' "$*" >>"$RB_LOG"
+case "$*" in
+  *--live*) exit 1 ;;
+  *".swap-prev."*dawn-play-native@.service*) exit 1 ;;
+esac
+case "$1" in
+  install) shift; exec /usr/bin/install "$@" ;;
+  systemctl) exit 0 ;;
+  -n) exit 0 ;;
+esac
+exit 0
+SH
+  cat >"$kp_shims/systemctl" <<'SH'
+#!/bin/sh
+if [ "${1:-}" = cat ]; then exit 1; fi
+exit 0
+SH
+  chmod +x "$kp_shims/sudo" "$kp_shims/systemctl"
+
+  local sr="$work/keep-root" su="$work/keep-units" rb_log="$work/keep.log" rc=0
+  setup_swap_fixture "$sr" "$su"; : >"$rb_log"
+  env -i PATH="$kp_shims:/usr/bin:/bin" RB_LOG="$rb_log" \
+    DAWN_REMOTE_ROOT="$sr" DAWN_UNIT_DIR="$su" DAWN_DRAIN_WAIT_SECS=1 TOOLCHAIN_ID="0.111.0 b1:new" \
+    sh "$swap_snippet" >"$OUT" 2>"$ERR" || rc=$?
+  local l_rb_stop l_last_start
+  l_rb_stop="$(grep -nF 'sudo systemctl stop dawn-play-native.socket' "$rb_log" | tail -1 | cut -d: -f1)"
+  l_last_start="$(grep -nF 'sudo systemctl start dawn-play-native.socket' "$rb_log" | tail -1 | cut -d: -f1)"
+  [ "$rc" -ne 0 ] &&
+    grep -q 'refusing to start dawn-play-native.socket after incomplete rollback' "$ERR" &&
+    grep -q 'preserving snapshot at ' "$ERR" &&
+    [ -n "$l_rb_stop" ] && [ -n "$l_last_start" ] && [ "$l_last_start" -lt "$l_rb_stop" ] &&
+    [ -d "$sr"/.swap-prev.* ] && [ -f "$sr"/.swap-prev.*/dawn-play ] && [ -f "$sr"/.swap-prev.*/units/dawn-play-native@.service ]
+}
+c_p_no_previous_bad() {
+  mkrepo play; GOODNATIVE; deploy play DAWN_PLAY_CANARY_NO_PREVIOUS=yes
+  refused 'DAWN_PLAY_CANARY_NO_PREVIOUS must be 0 or 1' "$NOSHIP"
+}
+c_p_no_previous_on() {
+  mkrepo play; GOODNATIVE; deploy play DAWN_PLAY_CANARY_NO_PREVIOUS=1; shipped || return 1
+  grep -qF -- "NO_PREVIOUS='1';" "$LOG" &&
+    grep -qF -- '--candidate "$B/.dawn-play.next" --no-previous' "$LOG" || return 1
+  # Verify REMOTE_CANARY branches cleanly for NO_PREVIOUS=0 vs NO_PREVIOUS=1.
+  local snippet rc_log="$work/rc.log"
+  snippet="$(python3 -c '
+import sys
+text = open(sys.argv[1]).read()
+a = text.index("REMOTE_CANARY=\x27") + len("REMOTE_CANARY=\x27")
+b = text.index("\n\x27\n", a)
+print(text[a:b])
+' "$R/playground/deploy/redeploy.sh")"
+  : >"$rc_log"
+  env -i PATH="$shims:/usr/bin:/bin" STUB_LOG="$rc_log" TOOLCHAIN_ID="9.9.9 b1:0123456789ab" ACCEPT_DIFF="" NO_PREVIOUS=1 bash -c "$snippet" &&
+    grep -qF -- '--no-previous' "$rc_log" && ! grep -qF -- '--previous' "$rc_log" || return 1
+  : >"$rc_log"
+  env -i PATH="$shims:/usr/bin:/bin" STUB_LOG="$rc_log" TOOLCHAIN_ID="9.9.9 b1:0123456789ab" ACCEPT_DIFF="" NO_PREVIOUS=0 bash -c "$snippet" &&
+    grep -qF -- '--previous /opt/dawn/bin/dawn-play' "$rc_log" && ! grep -qF -- '--no-previous' "$rc_log"
 }
 # The JVM runner's unit is never restarted or polled any more.
 c_p_no_jvm() { mkrepo play; GOODNATIVE; deploy play; shipped && ! grep -Eq 'restart dawn-play( |$)|127\.0\.0\.1:8087/health' "$LOG"; }
@@ -675,6 +961,13 @@ mutant_for() {
     c_p_warm_order) printf '%s\n' 'echo "=== warming the sample answers with the new runner ==="=>ssh "$HOST" "$CANARY_ENV $REMOTE_SWAP"' ;;
     c_p_warm_fails) echo 'if ! ssh "$HOST" "$CANARY_ENV $REMOTE_WARM"; then=>if ! true "$HOST" "$CANARY_ENV $REMOTE_WARM"; then' ;;
     c_p_live_store) echo ' --toolchain-id "$TOOLCHAIN_ID" --samples /opt/dawn/site/play-ui/samples=> --toolchain-id "$TOOLCHAIN_ID"' ;;
+    c_p_sandbox_staged) echo "rsync -avz --exclude='/run-sandboxed.sh' playground/sandbox/=>rsync -avz playground/sandbox/" ;;
+    c_p_staged_dawnc_packages) echo 'rsync -avz --delete packages/ "$HOST:$REMOTE/.packages.next/"=>rsync -avz --delete packages/ "$HOST:$REMOTE/packages/"' ;;
+    c_p_drain_before_swap) echo 'sudo systemctl stop dawn-play-native.socket || return 1=>: skip-stop-socket' ;;
+    c_p_swap_rollback) echo 'SWAPPED=1=>SWAPPED=0' ;;
+    c_p_rollback_keeps_snap) echo 'if [ "$restore_ok" = 1 ]; then=>if true; then' ;;
+    c_p_no_previous_bad) echo '  0|1) ;;=>  0|1|*) ;;' ;;
+    c_p_no_previous_on) echo "NO_PREVIOUS='\$canary_no_previous';=>NO_PREVIOUS='0';" ;;
     c_p_no_jvm) echo 'sudo systemctl restart dawn-play-lsp=>sudo systemctl restart dawn-play dawn-play-lsp' ;;
     # the JVM port is not recognised: it ships, with "cannot tell"
     c_p_route_jvm) echo 'http://127.0.0.1:8087/*|http://localhost:8087/*)=>http://never.invalid/*)' ;;
