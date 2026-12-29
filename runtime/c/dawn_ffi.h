@@ -69,9 +69,25 @@ extern "C" {
                          "see docs/ffi-extern-design.md")
 
 /* The linker name of an extern's stub. The compiler spells `extern c "sym"`
- * as `dawn_x_sym`, keeping externs isolated from libc symbols. */
+ * as `dawn_x_sym`, keeping externs isolated from libc symbols.
+ *
+ * In C++ stubs, every `DAWN_EXTERN(sym)` definition MUST have C linkage so the
+ * linker symbol matches emitted Dawn code without C++ name mangling. Mark
+ * individual definitions with `DAWN_FFI_LINKAGE`, or wrap a block of stub
+ * definitions in `DAWN_FFI_BEGIN_STUBS` .. `DAWN_FFI_END_STUBS` (both expand
+ * to nothing in C translation units). */
 #ifndef DAWN_EXTERN
 #define DAWN_EXTERN(sym) dawn_x_##sym
+#endif
+
+#ifdef __cplusplus
+#define DAWN_FFI_LINKAGE extern "C"
+#define DAWN_FFI_BEGIN_STUBS extern "C" {
+#define DAWN_FFI_END_STUBS }
+#else
+#define DAWN_FFI_LINKAGE
+#define DAWN_FFI_BEGIN_STUBS
+#define DAWN_FFI_END_STUBS
 #endif
 
 /* Unit is a 1-byte scalar value across the extern boundary. */

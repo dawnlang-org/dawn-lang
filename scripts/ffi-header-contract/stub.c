@@ -23,6 +23,8 @@
 DAWN_FFI_REQUIRE(DAWN_FFI_WANT);
 DAWN_FFI_REQUIRE_MIN(DAWN_FFI_WANT, 0);
 
+DAWN_FFI_BEGIN_STUBS
+
 /* String in, Result[Int] out; the C string path, with its refusal. */
 dawn_adt *DAWN_EXTERN(t_cstr_len)(dawn_str *s) {
   const char *c = dawn_ffi_cstr(s);
@@ -104,3 +106,5 @@ int64_t DAWN_EXTERN(t_checked)(int64_t i) {
   }
   return i;
 }
+
+DAWN_FFI_END_STUBS
