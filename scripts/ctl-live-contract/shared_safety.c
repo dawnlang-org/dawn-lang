@@ -812,6 +812,110 @@ static void test_domain_spawn_generic_cap_dict_compaction(void) {
   assert_all_zero_live("domain_spawn_generic_cap_dict_compaction");
 }
 
+static void *spawn_mixed_tuple_worker(dawn_clo *self, void *unit_arg) {
+  (void)unit_arg;
+  dawn_adt *pair = (dawn_adt *)self->caps[0].p;
+  assert(pair != NULL && pair->h.kind == DAWN_K_ADT && pair->nfields == 2);
+  dawn_adt *v0 = (dawn_adt *)pair->fields[0].p;
+  dawn_adt *v1 = (dawn_adt *)pair->fields[1].p;
+  assert(v0 != NULL && v0->h.kind == DAWN_K_ADT && v0->nfields == 3);
+  assert(v1 != NULL && v1->h.kind == DAWN_K_ADT && v1->nfields == 3);
+  dawn_bytes *bs0 = (dawn_bytes *)v0->fields[0].p;
+  dawn_bytes *bs1 = (dawn_bytes *)v1->fields[0].p;
+  assert(bs0 != NULL && bs0->h.kind == DAWN_K_BYTES);
+  assert(bs1 != NULL && bs1->h.kind == DAWN_K_BYTES);
+  /* BOTH tuple elements MUST be compacted to 8 bytes at [0, 8), never 16 MiB! */
+  assert(bs0->len == 8 && v0->fields[1].i == 0 && v0->fields[2].i == 8);
+  assert(bs1->len == 8 && v1->fields[1].i == 0 && v1->fields[2].i == 8);
+  for (int i = 0; i < 8; i++) {
+    assert(bs0->p[i] == 0x5Au);
+    assert(bs1->p[i] == 0x59u);
+  }
+  return dawn_box_int(909);
+}
+
+static void test_domain_spawn_mixed_tuple_cap_dict_compaction(void) {
+  const size_t BIG = (size_t)16 << 20;
+  unsigned char *raw0 = (unsigned char *)dawn_alloc(BIG + 1u);
+  unsigned char *raw1 = (unsigned char *)dawn_alloc(BIG + 1u);
+  memset(raw0, 0x11u, BIG);
+  memset(raw0 + ((size_t)8 << 20), 0x5Au, 8u);
+  raw0[BIG] = 0;
+  memset(raw1, 0x22u, BIG);
+  memset(raw1 + ((size_t)4 << 20), 0x59u, 8u);
+  raw1[BIG] = 0;
+  dawn_bytes *b0 = dawn_bytes_of(raw0, (int64_t)BIG);
+  dawn_bytes *b1 = dawn_bytes_of(raw1, (int64_t)BIG);
+  dawn_adt *v0 = make_bytes_view(b0, (int64_t)((size_t)8 << 20),
+                                 (int64_t)(((size_t)8 << 20) + 8u));
+  dawn_adt *v1 = make_bytes_view(b1, (int64_t)((size_t)4 << 20),
+                                 (int64_t)(((size_t)4 << 20) + 8u));
+  dawn_adt *pair = dawn_adt_new(0, 2, UINT64_C(3));
+  pair->fields[0].p = dawn_dup(v0);
+  pair->fields[1].p = dawn_dup(v1);
+
+  /* Partial static cap_shapes only knows field 0 (`(BytesView, T)` with NULL
+   * for field 1); full dynamic cap_dicts knows `(BytesView, DAWN_SHAPE_ARG(0))`
+   * instantiated with `BytesView` and MUST take precedence over `cap_shapes`. */
+  static const dawn_shape *const partial_fields[2] = { &SHAPE_BYTES_VIEW, NULL };
+  static const dawn_shape partial_pair_sh = { DAWN_SHAPE_ADT, 2, partial_fields, NULL };
+  static const dawn_shape *const partial_cap_sh[1] = { &partial_pair_sh };
+
+  static const dawn_shape arg0_sh = { DAWN_SHAPE_ARG, 0, NULL, NULL };
+  static const dawn_shape *const tmpl_fields[2] = { &SHAPE_BYTES_VIEW, &arg0_sh };
+  static const dawn_shape tmpl_pair_sh = { DAWN_SHAPE_ADT, 2, tmpl_fields, NULL };
+  static const dawn_type_desc td_bv = {
+      "std/view", "BytesView", "", "opaque(O:std/view::BytesView)=bytes_view", 1, true
+  };
+  static const dawn_type_desc td_pair = {
+      "prelude", "Tuple2", "O:std/view::BytesView,$N0",
+      "tup(opaque(O:std/view::BytesView)=bytes_view,$L0)", 1, false
+  };
+  static void *const bv_slots[2] = { (void *)&td_bv, (void *)&SHAPE_BYTES_VIEW };
+  static dawn_dict dict_bv = { 2, bv_slots, 0, NULL };
+  static void *const pair_slots[2] = { (void *)&td_pair, (void *)&tmpl_pair_sh };
+  static dawn_dict *const pair_args[1] = { &dict_bv };
+  static const dawn_dict dict_pair = { 2, pair_slots, 1, pair_args };
+
+  dawn_clo *clo0 = dawn_clo_new((void *)spawn_mixed_tuple_worker, 1, UINT64_C(1));
+  clo0->caps[0].p = dawn_dup(pair);
+  clo0->cap_shapes = partial_cap_sh;
+  dawn_clo *clo = dawn_clo_set_cap_dict(clo0, 0, &dict_pair);
+  dawn_drop(clo0);
+
+  dawn_adt *spawn_res = dawn_io_domain_spawn(clo);
+  assert(spawn_res != NULL && spawn_res->tag == 0);
+  uint64_t wire_bytes = dawn_dom_last_spawn_wire_bytes();
+  assert(wire_bytes > 0 && wire_bytes < 4096u);
+  int64_t handle = dawn_unbox_int(spawn_res->fields[0].p);
+  dawn_adt *join_res = dawn_io_domain_join(handle);
+  assert(join_res != NULL && join_res->tag == 0 &&
+         dawn_unbox_int(join_res->fields[0].p) == 909);
+
+  /* Fail-closed: an invalid cap_dict must reject rather than silently falling
+   * back to partial/uncompacted packing. */
+  static const dawn_dict bad_dict = { 0, NULL, 0, NULL };
+  dawn_clo *bad0 = dawn_clo_new((void *)spawn_mixed_tuple_worker, 1, UINT64_C(1));
+  bad0->caps[0].p = dawn_dup(pair);
+  bad0->cap_shapes = partial_cap_sh;
+  dawn_clo *bad = dawn_clo_set_cap_dict(bad0, 0, &bad_dict);
+  dawn_drop(bad0);
+  dawn_adt *bad_res = dawn_io_domain_spawn(bad);
+  assert(bad_res != NULL && bad_res->tag == 1); /* Err(ForeignError) */
+
+  dawn_drop(bad_res);
+  dawn_drop(bad);
+  dawn_drop(join_res);
+  dawn_drop(spawn_res);
+  dawn_drop(clo);
+  dawn_drop(pair);
+  dawn_drop(v0);
+  dawn_drop(v1);
+  dawn_drop(b0);
+  dawn_drop(b1);
+  assert_all_zero_live("domain_spawn_mixed_tuple_cap_dict_compaction");
+}
+
 int main(int argc, char **argv) {
   dawn_rt_init(argc, argv);
   test_bytes_view_same_backing_diff_offsets();
@@ -824,6 +928,7 @@ int main(int argc, char **argv) {
   test_8_domains_concurrent_get_and_private_mutations();
   test_domain_spawn_bytes_view_compaction();
   test_domain_spawn_generic_cap_dict_compaction();
+  test_domain_spawn_mixed_tuple_cap_dict_compaction();
   assert_all_zero_live("final");
   return 0;
 }

@@ -387,14 +387,25 @@ fn spawn_generic[T: Sendable](x: T) -> Result[domain.DomainHandle, ForeignError]
 fn spawn_list_generic[T: Sendable](xs: List[T]) -> Result[domain.DomainHandle, ForeignError] !domain.Domain =
   domain.domain_spawn(() => len(xs))
 
+fn spawn_mixed_tuple[T: Sendable](v: view.BytesView, x: T) -> Result[domain.DomainHandle, ForeignError] !domain.Domain = {
+  let pair: (view.BytesView, T) = (v, x)
+  domain.domain_spawn(() => {
+    let (a, _b) = pair
+    if len(a) == 8 && view.at(a, 0) == 90 && view.at(a, 7) == 90 { 404 } else { -4 }
+  })
+}
+
 pub fn main() -> Unit !io = {
   var big = bytes.utf8("ZZZZZZZZ")
+  var big2 = bytes.utf8("YYYYYYYY")
   var k = 0
   while k < 21 {
     big = big ++ big
+    big2 = big2 ++ big2
     k = k + 1
   }
   let v8 = view.slice(view.of(big), 8 * 1024 * 1024, 8 * 1024 * 1024 + 8)
+  let v8_b = view.slice(view.of(big2), 4 * 1024 * 1024, 4 * 1024 * 1024 + 8)
   let vs = [v8]
   domain.with_domain_real(() => {
     let h1 = match domain.domain_spawn(() => {
@@ -441,6 +452,16 @@ pub fn main() -> Unit !io = {
       panic("generic List[T=BytesView] spawn was not compacted: wire_bytes=" ++ to_string(wb4))
     }
     if domain.domain_join(h4) != Ok(1) { panic("join4 failed") }
+
+    let h5 = match spawn_mixed_tuple(v8, v8_b) {
+      Ok(h) -> h
+      Err(e) -> panic("spawn5: " ++ e.message)
+    }
+    let wb5 = last_wire_bytes()
+    if wb5 <= 0 || wb5 >= 4096 {
+      panic("mixed (BytesView, T=BytesView) tuple spawn was not compacted: wire_bytes=" ++ to_string(wb5))
+    }
+    if domain.domain_join(h5) != Ok(404) { panic("join5 failed") }
   })
 }
 EOF
@@ -457,6 +478,6 @@ timeout "$run_timeout" env ASAN_OPTIONS=detect_leaks=1 \
   UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
   "$work/spawn_compact_asan" ||
   fail "spawn_compact (ASan+UBSan+LSan) failed"
-echo "OK   spawn_compact (compiled Dawn direct + generic BytesView + List[BytesView], ASan+UBSan+LSan)"
+echo "OK   spawn_compact (compiled Dawn direct + generic + mixed-tuple BytesView, ASan+UBSan+LSan)"
 
 echo "ctl-live contract ok"
