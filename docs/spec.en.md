@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ 109cc991c23cafa0 -->
+<!-- doc-check: translation-of docs/spec.md @ 4a4112bf2b231e2e -->
 
 # Dawn Language Specification
 
@@ -2072,10 +2072,12 @@ while queue.non_empty() { ... }
   }
   store_cell(o, acc)
   ```
-- `for pattern in a..b` supports half-open integer ranges (not via `Iter`, with `Int` items).
+- `for pattern in a..b` and `for pattern in a..=b` support half-open and closed integer ranges (not via `Iter`, with `Int` items).
   `a` is evaluated before `b`; each bound is evaluated exactly once, and both are evaluated
   before the loop starts.
-  These guarantees also hold when the range is empty.
+  These guarantees also hold when the range is empty (`a >= b` for `..`, `a > b` for `..=`).
+  Inclusive `a..=b` never computes `b + 1`, avoiding signed overflow even when `b == INT_MAX`.
+  `..=` is not a value expression and is valid only in closed range patterns and `for` loops.
 
 Idiomatic style prefers `map`/`filter`/`fold`; loops are there for performance-sensitive
 spots and for taste.
@@ -2431,6 +2433,7 @@ Match arm result typing and sibling expectation propagation follow the branch ty
 | Pattern | Example | Matches |
 |------|-----|------|
 | Literal | `0`, `"yes"`, `true` | matches if equal |
+| Closed range | `0..=9`, `-5..=-1`, `b'a'..=b'z'`, `'a'..='z'` | matches inclusive `[lo, hi]` (integer, ASCII byte, fixed-width int, or `Char` literal endpoints with `lo <= hi`) |
 | Binding | `x` | always matches, and binds |
 | Wildcard | `_` | always matches, binds nothing |
 | Constructor | `Some(x)`, `Rect(w, h)`, `Rect(w = w, ..)` | destructures by position or by name, `..` ignores the remaining fields; parentheses only |
@@ -2473,9 +2476,12 @@ alternatives only provide another path that assigns its value.
 
 ### 5.2 Exhaustiveness
 
-`match` **must be exhaustive**. The compiler checks exhaustiveness on ADT/Bool/Option/Result/tuple;
-a missing arm is an error and the missing constructors are listed. A match on
-`Int`/`String`/`Float` must have a `_` or a binding arm as the catch-all.
+`match` **must be exhaustive**. The compiler checks exhaustiveness on ADT/Bool/Option/Result/tuple
+and on finite discrete integer/character domains (`U8`/`I8`/`U16`/`I16`/`I32`/`U32`/`Int`/`Char`)
+when closed range patterns are present; a missing arm is an error and missing constructors are listed.
+In a `match` that uses closed range patterns, any arm fully covered by earlier unguarded arms is
+rejected as unreachable, while partial overlap remains legal (first matching arm wins). A match on
+partially covered `Int`/`Char`/`U64` or on `String`/`Float` still requires a `_` or binding catch-all.
 
 `let` also accepts irrefutable patterns: `let (a, b) = pair`, `let Point { x, y } = p`, and
 `let m.Only(x) = value` for an imported single-constructor type. Or-patterns use the same usefulness
