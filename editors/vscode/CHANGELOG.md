@@ -12,6 +12,11 @@
   value parameters and `comptime if`, `extern c`, supertraits, `derive Product`,
   and associated-effect forwarding (`effect E = !T.E`, `!T.E`) in the scope
   contract.
+- Highlight `with` in scoped and destructuring forms (`with @s <- ...`,
+  `with <- ...`, `with (a, b) <- ...`), ASCII code/byte-string literals
+  (`b'x'`, `b"..."`), closed inclusive ranges (`lo..=hi`), `BytesView` prefix
+  patterns (`b"GET " ++ rest`), `let ... else`, and `opaque type ... derive
+  Snapshotable, Sendable` in the TextMate grammar and scope corpus.
 - Update source-checkout setup for the native default chain. Document an
   explicit `DAWN_SEED_CHAIN=jar` wrapper for JVM features and Java-aware
   language-server sessions, alongside direct release JAR configuration.
