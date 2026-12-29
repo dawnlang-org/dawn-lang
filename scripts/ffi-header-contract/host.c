@@ -14,10 +14,16 @@
  *         host --panic    the stub's one panic (exits 1, message on stderr)
  *         host --panic-ok the same call with a legal argument (exits 0) */
 
+#define _POSIX_C_SOURCE 200809L
+
 #include "../rc-contract/unicode_stubs.h"
 
+#include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 /* What emitted code declares for each extern: the stub's `dawn_x_` symbols,
  * typed with the runtime's own types. */
@@ -228,13 +234,141 @@ static const test_case cases[] = {
     {"err_roundtrip", case_err_roundtrip},
 };
 
+static void *foreign_call_ok(void *unused) {
+  (void)unused;
+  (void)dawn_x_t_int(7);
+  return NULL;
+}
+
+static void *foreign_call_str(void *unused) {
+  (void)unused;
+  (void)dawn_x_t_greet(DAWN_LIT("foreign"));
+  return NULL;
+}
+
+static void *foreign_call_panic(void *unused) {
+  (void)unused;
+  (void)dawn_x_t_checked(-1);
+  return NULL;
+}
+
+typedef struct {
+  pthread_mutex_t mu;
+  pthread_cond_t cv;
+  int ready;
+  int release;
+} mt_fork_sync;
+
+static void *mt_fork_worker(void *raw) {
+  mt_fork_sync *s = (mt_fork_sync *)raw;
+  dawn_domain *d = dawn_domain_init();
+  pthread_mutex_lock(&s->mu);
+  s->ready = 1;
+  pthread_cond_signal(&s->cv);
+  while (!s->release) {
+    pthread_cond_wait(&s->cv, &s->mu);
+  }
+  pthread_mutex_unlock(&s->mu);
+  dawn_domain_destroy(d);
+  return NULL;
+}
+
+static int run_mt_fork_test(void) {
+  mt_fork_sync s = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0};
+  pthread_t th;
+  if (pthread_create(&th, NULL, mt_fork_worker, &s) != 0) {
+    return 10;
+  }
+  pthread_mutex_lock(&s.mu);
+  while (!s.ready) {
+    pthread_cond_wait(&s.cv, &s.mu);
+  }
+  pthread_mutex_unlock(&s.mu);
+
+  fflush(stdout);
+  fflush(stderr);
+  pid_t pid = fork();
+  if (pid < 0) {
+    pthread_mutex_lock(&s.mu);
+    s.release = 1;
+    pthread_cond_signal(&s.cv);
+    pthread_mutex_unlock(&s.mu);
+    pthread_join(th, NULL);
+    return 11;
+  }
+  if (pid == 0) {
+    /* Must abort via dawn_ffi_check_thread() due to dawn_forked_from_mt. */
+    (void)dawn_x_t_int(1);
+    _exit(42);
+  }
+  int status = 0;
+  pid_t waited = waitpid(pid, &status, 0);
+  pthread_mutex_lock(&s.mu);
+  s.release = 1;
+  pthread_cond_signal(&s.cv);
+  pthread_mutex_unlock(&s.mu);
+  pthread_join(th, NULL);
+  if (waited != pid) {
+    return 12;
+  }
+  if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT) {
+    return 13;
+  }
+  return 0;
+}
+
+static int run_st_fork_test(void) {
+  fflush(stdout);
+  fflush(stderr);
+  pid_t pid = fork();
+  if (pid < 0) {
+    return 20;
+  }
+  if (pid == 0) {
+    dawn_adt *r = dawn_x_t_int(1);
+    int ok = (r->tag == DAWN_TAG_OK && dawn_peek_int(r->fields[0].p) == 1);
+    dawn_drop(r);
+    _exit(ok ? 0 : 21);
+  }
+  int status = 0;
+  if (waitpid(pid, &status, 0) != pid) {
+    return 22;
+  }
+  return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : 23;
+}
+
 int main(int argc, char **argv) {
+  dawn_rt_init(argc, argv);
   if (argc == 2 && strcmp(argv[1], "--panic") == 0) {
     dawn_x_t_checked(-1);
     return 0; /* not reached: the panic exits 1 */
   }
   if (argc == 2 && strcmp(argv[1], "--panic-ok") == 0) {
     return dawn_x_t_checked(3) == 3 ? 0 : 2;
+  }
+  if (argc == 2 && strcmp(argv[1], "--foreign-ok") == 0) {
+    pthread_t th;
+    if (pthread_create(&th, NULL, foreign_call_ok, NULL) != 0) return 3;
+    pthread_join(th, NULL);
+    return 4;
+  }
+  if (argc == 2 && strcmp(argv[1], "--foreign-str") == 0) {
+    pthread_t th;
+    if (pthread_create(&th, NULL, foreign_call_str, NULL) != 0) return 3;
+    pthread_join(th, NULL);
+    return 4;
+  }
+  if (argc == 2 && strcmp(argv[1], "--foreign-panic") == 0) {
+    pthread_t th;
+    if (pthread_create(&th, NULL, foreign_call_panic, NULL) != 0) return 3;
+    pthread_join(th, NULL);
+    return 4;
+  }
+  if (argc == 2 && strcmp(argv[1], "--mt-fork") == 0) {
+    return run_mt_fork_test();
+  }
+  if (argc == 2 && strcmp(argv[1], "--st-fork") == 0) {
+    return run_st_fork_test();
   }
   int bad = 0;
   for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {

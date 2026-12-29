@@ -119,9 +119,9 @@ static dawn_domain dawn_root_domain = {
 dawn_domain_head *dawn_dom = &dawn_root_domain.head;
 #elif defined(__linux__) && !defined(DAWN_RT_SHARED)
 _Thread_local dawn_domain_head *dawn_dom
-    __attribute__((tls_model("initial-exec"))) = &dawn_root_domain.head;
+    __attribute__((tls_model("initial-exec"))) = NULL;
 #else
-_Thread_local dawn_domain_head *dawn_dom = &dawn_root_domain.head;
+_Thread_local dawn_domain_head *dawn_dom = NULL;
 #endif
 
 /* Default-NULL hooks registered by dawn_rt_net_register() in
@@ -132,8 +132,20 @@ dawn_rt_obj_dispose_fn dawn_rt_shared_dispose_hook = NULL;
 dawn_rt_obj_dispose_fn dawn_rt_tchan_dispose_hook = NULL;
 
 static uint32_t dawn_domain_id_next = 1;
-#if DAWN_SLAB_ACTIVE
+#ifndef __wasi__
 static uint32_t dawn_active_domains = 1;
+static volatile sig_atomic_t dawn_forked_from_mt = 0;
+static pthread_once_t dawn_atfork_once = PTHREAD_ONCE_INIT;
+
+static void dawn_on_fork_child(void) {
+  if (__atomic_load_n(&dawn_active_domains, __ATOMIC_ACQUIRE) > 1u) {
+    dawn_forked_from_mt = 1;
+  }
+}
+
+static void dawn_register_atfork(void) {
+  (void)pthread_atfork(NULL, NULL, dawn_on_fork_child);
+}
 #endif
 
 typedef struct {
@@ -1099,6 +1111,12 @@ static void dawn_on_sigpipe(int sig) { (void)sig; }
 #endif
 
 void dawn_rt_init(int argc, char **argv) {
+#ifndef __wasi__
+  if (dawn_dom == NULL) {
+    dawn_dom = &dawn_root_domain.head;
+  }
+  (void)pthread_once(&dawn_atfork_once, dawn_register_atfork);
+#endif
   dawn_argc = argc;
   dawn_argv = argv;
   /* stdout is compared byte for byte against the JVM backend by the
@@ -1183,6 +1201,7 @@ static bool dawn_entry_has_sigmask = false;
 
 static void *dawn_stack_thread(void *unused) {
   (void)unused;
+  dawn_dom = &dawn_root_domain.head;
 #if (defined(__linux__) || defined(__APPLE__)) && !defined(__wasi__)
   if (dawn_entry_has_sigmask) {
     (void)pthread_sigmask(SIG_SETMASK, &dawn_entry_sigmask, NULL);
@@ -8037,7 +8056,7 @@ dawn_domain *dawn_domain_init(void) {
 #if (defined(__linux__) || defined(__APPLE__)) && !defined(__wasi__)
   d->net_next_gen = 1;
 #endif
-#if DAWN_SLAB_ACTIVE
+#ifndef __wasi__
   __atomic_fetch_add(&dawn_active_domains, 1u, __ATOMIC_RELEASE);
 #endif
   dawn_dom = &d->head;
@@ -8123,7 +8142,7 @@ void dawn_domain_destroy(dawn_domain *d) {
 #endif
 
   dawn_dom = (prev == &d->head) ? &dawn_root_domain.head : prev;
-#if DAWN_SLAB_ACTIVE
+#ifndef __wasi__
   __atomic_fetch_sub(&dawn_active_domains, 1u, __ATOMIC_RELEASE);
 #endif
   dawn_sys_free(d);
@@ -8658,16 +8677,56 @@ int64_t dawn_arena_destroyed_count(void) {
 
 /* ---- public C FFI ABI 1.0 (runtime/c/dawn_ffi.h) ------------------------
  *
- * Including dawn_ffi.h here holds every exported implementation to its exact
- * public prototype under -Wall -Wextra -Werror while keeping dawn_ffi.h free
- * of dawn_rt.h so third-party C/C++ stubs see only opaque forward types. */
+ * Including dawn_ffi.h whenever it sits on the include path holds every
+ * exported implementation to its exact public prototype under -Wall -Wextra
+ * -Werror while keeping dawn_ffi.h free of dawn_rt.h so third-party C/C++
+ * stubs see only opaque forward types. The __has_include guard keeps isolated
+ * single-file runtime mutant harnesses that stage only dawn_rt.{c,h} compiling
+ * without duplicating dawn_ffi.h. */
+#if defined(__has_include)
+#if __has_include("dawn_ffi.h")
 #include "dawn_ffi.h"
+#endif
+#else
+#include "dawn_ffi.h"
+#endif
+#ifndef DAWN_FFI_NORETURN
+#define DAWN_FFI_NORETURN _Noreturn
+#endif
 
-int64_t dawn_ffi_str_len(const dawn_str *s) { return s ? s->len : 0; }
+#ifndef __wasi__
+__attribute__((noinline, cold)) static void dawn_ffi_bad_thread_abort(void) {
+  if (dawn_forked_from_mt) {
+    fputs("fatal: dawn_ffi called in child process forked from multi-domain Dawn process\n",
+          stderr);
+  } else {
+    fputs("fatal: dawn_ffi called from a non-Dawn thread\n", stderr);
+  }
+  fflush(stderr);
+  abort();
+}
 
-const char *dawn_ffi_str_data(const dawn_str *s) { return s ? s->p : NULL; }
+static inline void dawn_ffi_check_thread(void) {
+  if (__builtin_expect(dawn_dom == NULL || dawn_forked_from_mt != 0, 0)) {
+    dawn_ffi_bad_thread_abort();
+  }
+}
+#else
+static inline void dawn_ffi_check_thread(void) {}
+#endif
+
+int64_t dawn_ffi_str_len(const dawn_str *s) {
+  dawn_ffi_check_thread();
+  return s ? s->len : 0;
+}
+
+const char *dawn_ffi_str_data(const dawn_str *s) {
+  dawn_ffi_check_thread();
+  return s ? s->p : NULL;
+}
 
 const char *dawn_ffi_cstr(const dawn_str *s) {
+  dawn_ffi_check_thread();
   if (s == NULL || s->p == NULL) {
     return NULL;
   }
@@ -8677,19 +8736,38 @@ const char *dawn_ffi_cstr(const dawn_str *s) {
   return s->p;
 }
 
-int64_t dawn_ffi_bytes_len(const dawn_bytes *b) { return b ? b->len : 0; }
+int64_t dawn_ffi_bytes_len(const dawn_bytes *b) {
+  dawn_ffi_check_thread();
+  return b ? b->len : 0;
+}
 
-const unsigned char *dawn_ffi_bytes_data(const dawn_bytes *b) { return b ? b->p : NULL; }
+const unsigned char *dawn_ffi_bytes_data(const dawn_bytes *b) {
+  dawn_ffi_check_thread();
+  return b ? b->p : NULL;
+}
 
-void *dawn_ffi_box_int(int64_t v) { return dawn_box_int(v); }
+void *dawn_ffi_box_int(int64_t v) {
+  dawn_ffi_check_thread();
+  return dawn_box_int(v);
+}
 
-void *dawn_ffi_box_bool(bool v) { return dawn_box_bool(v); }
+void *dawn_ffi_box_bool(bool v) {
+  dawn_ffi_check_thread();
+  return dawn_box_bool(v);
+}
 
-void *dawn_ffi_box_float(double v) { return dawn_box_float(v); }
+void *dawn_ffi_box_float(double v) {
+  dawn_ffi_check_thread();
+  return dawn_box_float(v);
+}
 
-void *dawn_ffi_box_unit(void) { return dawn_box_unit(DAWN_UNIT); }
+void *dawn_ffi_box_unit(void) {
+  dawn_ffi_check_thread();
+  return dawn_box_unit(DAWN_UNIT);
+}
 
 dawn_str *dawn_ffi_str_copy(const char *p, int64_t n) {
+  dawn_ffi_check_thread();
   if (p == NULL || n <= 0) {
     return dawn_str_copy("", 0);
   }
@@ -8697,10 +8775,12 @@ dawn_str *dawn_ffi_str_copy(const char *p, int64_t n) {
 }
 
 dawn_str *dawn_ffi_str_from_cstr(const char *c) {
+  dawn_ffi_check_thread();
   return c ? dawn_str_copy(c, (int64_t)strlen(c)) : dawn_str_copy("", 0);
 }
 
 dawn_bytes *dawn_ffi_bytes_copy(const void *p, int64_t n) {
+  dawn_ffi_check_thread();
   if (p == NULL || n <= 0) {
     unsigned char *empty = (unsigned char *)dawn_alloc(1);
     empty[0] = 0;
@@ -8714,12 +8794,14 @@ dawn_bytes *dawn_ffi_bytes_copy(const void *p, int64_t n) {
 }
 
 dawn_adt *dawn_ffi_ok(void *payload) {
+  dawn_ffi_check_thread();
   dawn_adt *a = dawn_adt_new(DAWN_TAG_OK, 1, DAWN_MASK_ONE_BOXED);
   a->fields[0].p = payload;
   return a;
 }
 
 dawn_adt *dawn_ffi_err(const char *kind, const char *message) {
+  dawn_ffi_check_thread();
   const char *k = kind ? kind : "";
   const char *m = message ? message : "";
   dawn_adt *e = dawn_adt_new(DAWN_TAG_FOREIGN_ERROR, 3, DAWN_MASK_THREE_BOXED);
@@ -8731,19 +8813,33 @@ dawn_adt *dawn_ffi_err(const char *kind, const char *message) {
   return a;
 }
 
-dawn_adt *dawn_ffi_some(void *payload) { return dawn_some(payload); }
+dawn_adt *dawn_ffi_some(void *payload) {
+  dawn_ffi_check_thread();
+  return dawn_some(payload);
+}
 
-dawn_adt *dawn_ffi_none(void) { return dawn_none(); }
+dawn_adt *dawn_ffi_none(void) {
+  dawn_ffi_check_thread();
+  return dawn_none();
+}
 
-bool dawn_ffi_is_ok(const dawn_adt *r) { return r != NULL && r->tag == DAWN_TAG_OK; }
+bool dawn_ffi_is_ok(const dawn_adt *r) {
+  dawn_ffi_check_thread();
+  return r != NULL && r->tag == DAWN_TAG_OK;
+}
 
-bool dawn_ffi_is_some(const dawn_adt *o) { return o != NULL && o->tag == DAWN_TAG_SOME; }
+bool dawn_ffi_is_some(const dawn_adt *o) {
+  dawn_ffi_check_thread();
+  return o != NULL && o->tag == DAWN_TAG_SOME;
+}
 
 void *dawn_ffi_payload(const dawn_adt *a) {
+  dawn_ffi_check_thread();
   return (a && a->nfields > 0) ? a->fields[0].p : NULL;
 }
 
 const dawn_str *dawn_ffi_err_kind(const dawn_adt *r) {
+  dawn_ffi_check_thread();
   if (r == NULL || r->tag != DAWN_TAG_ERR || r->nfields < 1 || r->fields[0].p == NULL) {
     return NULL;
   }
@@ -8755,6 +8851,7 @@ const dawn_str *dawn_ffi_err_kind(const dawn_adt *r) {
 }
 
 const dawn_str *dawn_ffi_err_message(const dawn_adt *r) {
+  dawn_ffi_check_thread();
   if (r == NULL || r->tag != DAWN_TAG_ERR || r->nfields < 1 || r->fields[0].p == NULL) {
     return NULL;
   }
@@ -8765,15 +8862,23 @@ const dawn_str *dawn_ffi_err_message(const dawn_adt *r) {
   return (const dawn_str *)e->fields[1].p;
 }
 
-int64_t dawn_ffi_peek_int(const void *payload) { return payload ? dawn_peek_int(payload) : 0; }
+int64_t dawn_ffi_peek_int(const void *payload) {
+  dawn_ffi_check_thread();
+  return payload ? dawn_peek_int(payload) : 0;
+}
 
-bool dawn_ffi_peek_bool(const void *payload) { return payload ? dawn_peek_bool(payload) : false; }
+bool dawn_ffi_peek_bool(const void *payload) {
+  dawn_ffi_check_thread();
+  return payload ? dawn_peek_bool(payload) : false;
+}
 
 double dawn_ffi_peek_float(const void *payload) {
+  dawn_ffi_check_thread();
   return payload ? ((const dawn_box *)payload)->val.f : 0.0;
 }
 
 DAWN_FFI_NORETURN void dawn_ffi_panic(const char *message) {
+  dawn_ffi_check_thread();
   const char *m = message ? message : "";
   dawn_panic(dawn_str_lit(m, strlen(m)));
   __builtin_unreachable();
