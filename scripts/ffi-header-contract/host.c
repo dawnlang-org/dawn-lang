@@ -267,6 +267,23 @@ static void *destroyed_worker_call(void *unused) {
   return NULL;
 }
 
+static void *out_of_order_worker_call(void *unused) {
+  (void)unused;
+  dawn_domain *a = dawn_domain_init();
+  dawn_domain *b = dawn_domain_init();
+  /* Destroy A out of LIFO order while B is active: B->prev_dom must unlink A. */
+  dawn_domain_destroy(a);
+  dawn_adt *ok = dawn_x_t_int(9);
+  if (ok->tag != DAWN_TAG_OK || dawn_peek_int(ok->fields[0].p) != 9) {
+    _exit(31);
+  }
+  dawn_drop(ok);
+  /* Destroying B must cleanly restore TLS dawn_dom to NULL with zero UAF. */
+  dawn_domain_destroy(b);
+  (void)dawn_x_t_int(10);
+  return NULL;
+}
+
 static int main_fork_rc = 0;
 
 static void main_fork_entry(void) {
@@ -415,6 +432,12 @@ int main(int argc, char **argv) {
   if (argc == 2 && strcmp(argv[1], "--destroyed-worker") == 0) {
     pthread_t th;
     if (pthread_create(&th, NULL, destroyed_worker_call, NULL) != 0) return 3;
+    pthread_join(th, NULL);
+    return 4;
+  }
+  if (argc == 2 && strcmp(argv[1], "--out-of-order-domains") == 0) {
+    pthread_t th;
+    if (pthread_create(&th, NULL, out_of_order_worker_call, NULL) != 0) return 3;
     pthread_join(th, NULL);
     return 4;
   }

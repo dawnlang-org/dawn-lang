@@ -8081,7 +8081,24 @@ void dawn_domain_destroy(dawn_domain *d) {
     return;
   }
   dawn_domain_head *prev = dawn_dom;
-  dawn_domain_head *restore = (prev == &d->head) ? d->prev_dom : prev;
+  dawn_domain_head *restore;
+  if (prev == &d->head) {
+    restore = d->prev_dom;
+  } else {
+    restore = prev;
+    /* Unlink `d` from the current thread's nested domain chain if destroyed
+     * out of LIFO order (`init(A) -> init(B) -> destroy(A) -> destroy(B)`) so
+     * no live domain's `prev_dom` can dangle after `d` is freed. */
+    dawn_domain_head *cur = prev;
+    while (cur != NULL && cur != &dawn_root_domain.head) {
+      dawn_domain *cd = (dawn_domain *)cur;
+      if (cd->prev_dom == &d->head) {
+        cd->prev_dom = d->prev_dom;
+        break;
+      }
+      cur = cd->prev_dom;
+    }
+  }
   dawn_dom = &d->head;
 
   if (d->reactor_state != NULL) {
