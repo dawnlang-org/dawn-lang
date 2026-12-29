@@ -81,7 +81,7 @@ DOC_KEYS = {"modules", "groups", "traits"}
 # when a test is named by it.
 MODULE_KEYS = {"path", "doc", "links", "fns", "types", "consts", "traits", "effects", "impls"}
 ENTRY_KEYS = {
-    "fns": {"name", "sig", "paramContracts", "comptime", "doc", "links", "examples"},
+    "fns": {"name", "sig", "paramContracts", "freezeSummary", "comptime", "doc", "links", "examples"},
     "consts": {"name", "type", "doc", "links", "examples"},
     "types": {"name", "record", "typeParams", "ctors", "captureContract", "doc", "links", "examples"},
     "traits": {"name", "typeParam", "captureContract", "supertraits", "assoc", "effectAssoc", "methods", "doc", "links", "examples"},
@@ -91,7 +91,7 @@ CTOR_KEYS = {"name", "fields", "doc", "links", "examples"}
 FIELD_KEYS = {"name", "type", "doc", "links"}
 ASSOC_KEYS = {"name", "captureBound", "doc", "links"}
 EFFECT_ASSOC_KEYS = {"name", "default", "doc", "links"}
-METHOD_KEYS = {"name", "sig", "paramContracts", "hasDefault", "doc", "links"}
+METHOD_KEYS = {"name", "sig", "paramContracts", "freezeSummary", "hasDefault", "doc", "links"}
 PARAM_CONTRACT_KEYS = {"param", "capture"}
 TYPE_CAPTURE_CONTRACT_KEYS = {
     "kind", "scopeParams", "captureParams", "valueParams", "value", "supportParams", "support"
@@ -186,6 +186,14 @@ def clean_type_capture_contract(raw, where: str) -> dict:
     }
 
 
+def clean_freeze_summary(raw, where: str):
+    if raw == "all" or raw == "none":
+        return raw
+    if isinstance(raw, list) and len(raw) > 0 and all(isinstance(x, str) and x for x in raw):
+        return sorted(set(raw))
+    raise SnapshotError(f"{where}: invalid freezeSummary {raw!r}")
+
+
 def clean_entry(kind: str, entry: dict, where: str) -> dict:
     out = strip_doc(entry, ENTRY_KEYS[kind], where)
     name = out.get("name")
@@ -195,6 +203,8 @@ def clean_entry(kind: str, entry: dict, where: str) -> dict:
     if kind == "fns":
         if "paramContracts" in out:
             out["paramContracts"] = clean_param_contracts(out["paramContracts"], at)
+        if "freezeSummary" in out:
+            out["freezeSummary"] = clean_freeze_summary(out["freezeSummary"], at)
     elif kind == "types":
         ctors = []
         for ctor in out.get("ctors", []):
@@ -228,6 +238,8 @@ def clean_entry(kind: str, entry: dict, where: str) -> dict:
             mc = strip_doc(m, METHOD_KEYS, at)
             if "paramContracts" in mc:
                 mc["paramContracts"] = clean_param_contracts(mc["paramContracts"], f"{at} method {mc.get('name')!r}")
+            if "freezeSummary" in mc:
+                mc["freezeSummary"] = clean_freeze_summary(mc["freezeSummary"], f"{at} method {mc.get('name')!r}")
             methods.append(mc)
         out["methods"] = methods
     elif kind == "effects":

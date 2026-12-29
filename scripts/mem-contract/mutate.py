@@ -14,8 +14,8 @@ MUTATIONS = {
          "    if list.any(ty_scope_refs(source), member => match member {",
          "    if false && list.any(ty_scope_refs(source), member => match member {"),),
     "allocate-in-outer-scope": ((CHECKER,
-        "bindings = map.insert(bindings, region.id, ambient[len(ambient) - 1])",
-        "bindings = map.insert(bindings, region.id, ambient[0])"),),
+        "      if not suppress_ambig {",
+        "      if false && not suppress_ambig {"),),
     "jvm-ignore-domain": ((EMIT,
         "    ev_field(g1, cls, p_slot, c.fields[3].name, key_desc)\n"
         "    g1.mv.visitVarInsn(OP_LLOAD, scope_slot)\n"
