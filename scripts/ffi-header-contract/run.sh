@@ -40,6 +40,7 @@ cd "$(dirname "$0")/../.."
 ROOT=$(pwd)
 HERE=scripts/ffi-header-contract
 CC_BIN=${CC:-cc}
+CXX_BIN=${CXX:-c++}
 
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/ffi-header-contract.XXXXXX")
 trap 'rm -rf "$OUT"' EXIT
@@ -105,13 +106,27 @@ grep -qx 'panic: t.checked: index below zero' "$OUT/panic.err" \
 "$OUT/host-plain" --panic-ok > /dev/null || fail "--panic-ok failed"
 echo "OK   dawn_ffi_panic exits 1 with its message; a legal call exits 0"
 
-echo "== the fence: dawn_fault is not reachable from a stub =="
+echo "== the opaque boundary: runtime internals and layouts are invisible to stubs =="
 if "$CC_BIN" "${CFLAGS[@]}" -O1 -I "$ROOT/runtime/c" -c -o "$OUT/fault.o" "$HERE/fault_stub.c" \
   > "$OUT/fault.err" 2>&1; then
-  fail "fault_stub.c compiled against the real header: dawn_fault is not poisoned"
+  fail "fault_stub.c compiled against the real header: dawn_fault leaked through dawn_ffi.h"
 fi
 grep -q "dawn_fault" "$OUT/fault.err" || { cat "$OUT/fault.err" >&2; fail "fault_stub.c failed, but not on dawn_fault"; }
 echo "OK   fault_stub.c does not compile"
+
+for probe in LEAK_SIZEOF LEAK_FIELD LEAK_ARENA LEAK_FAULT; do
+  if "$CC_BIN" "${CFLAGS[@]}" -O1 "-D$probe" -I "$ROOT/runtime/c" -c -o "$OUT/leak-$probe.o" "$HERE/layout_leak_stub.c" \
+    > "$OUT/leak-$probe.err" 2>&1; then
+    fail "layout_leak_stub.c ($probe) compiled against the real header: opaque boundary breached"
+  fi
+  echo "OK   layout_leak_stub.c ($probe) rejected"
+done
+
+echo "== C++17 compatibility =="
+"$CXX_BIN" -std=c++17 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function \
+  -fsyntax-only -I "$ROOT/runtime/c" -x c++ "$HERE/stub.c" \
+  > "$OUT/cpp17.err" 2>&1 || { cat "$OUT/cpp17.err" >&2; fail "stub.c failed C++17 syntax check"; }
+echo "OK   dawn_ffi.h + stub.c compile cleanly under C++17"
 
 # A private copy of the runtime directory with one mutation applied. $1 is the
 # mutation; the path of the copy's runtime/c is printed.
@@ -148,11 +163,15 @@ for m in cstr-truncates err-mask-short bytes-cut-at-nul; do
   echo "OK   control: $m turns the contract red (exit $rc)"
 done
 
-# fence-open: with dawn_fault out of the list, the same stub must compile, so
-# the red above was the fence
+# fence-open: with dawn_rt.h re-included, both fault_stub.c and all four
+# layout/symbol leak probes must compile, proving their red above was opaque
+# encapsulation rather than unrelated errors
 rt=$(mutant fence-open)
 "$CC_BIN" "${CFLAGS[@]}" -O1 -I "$rt" -c -o "$OUT/fault-open.o" "$HERE/fault_stub.c" \
-  > "$OUT/fault-open.err" 2>&1 || { cat "$OUT/fault-open.err" >&2; fail "control fence-open: fault_stub.c still fails with dawn_fault out of the fence, so its red was not the fence"; }
-echo "OK   control: fence-open lets fault_stub.c compile"
+  > "$OUT/fault-open.err" 2>&1 || { cat "$OUT/fault-open.err" >&2; fail "control fence-open: fault_stub.c still fails with dawn_rt.h included"; }
+"$CC_BIN" "${CFLAGS[@]}" -O1 -DLEAK_SIZEOF -DLEAK_FIELD -DLEAK_ARENA -DLEAK_FAULT \
+  -I "$rt" -c -o "$OUT/leak-open.o" "$HERE/layout_leak_stub.c" \
+  > "$OUT/leak-open.err" 2>&1 || { cat "$OUT/leak-open.err" >&2; fail "control fence-open: layout_leak_stub.c still fails with dawn_rt.h included"; }
+echo "OK   control: fence-open lets fault_stub.c and all 4 layout_leak_stub.c probes compile"
 
 echo "ffi header contract: OK"

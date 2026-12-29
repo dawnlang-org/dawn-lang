@@ -8655,3 +8655,126 @@ int64_t dawn_arena_destroyed_count(void) {
   dawn_arena_stats(NULL, NULL, &destroyed);
   return (int64_t)destroyed;
 }
+
+/* ---- public C FFI ABI 1.0 (runtime/c/dawn_ffi.h) ------------------------
+ *
+ * Including dawn_ffi.h here holds every exported implementation to its exact
+ * public prototype under -Wall -Wextra -Werror while keeping dawn_ffi.h free
+ * of dawn_rt.h so third-party C/C++ stubs see only opaque forward types. */
+#include "dawn_ffi.h"
+
+int64_t dawn_ffi_str_len(const dawn_str *s) { return s ? s->len : 0; }
+
+const char *dawn_ffi_str_data(const dawn_str *s) { return s ? s->p : NULL; }
+
+const char *dawn_ffi_cstr(const dawn_str *s) {
+  if (s == NULL || s->p == NULL) {
+    return NULL;
+  }
+  if (s->len > 0 && memchr(s->p, 0, (size_t)s->len) != NULL) {
+    return NULL;
+  }
+  return s->p;
+}
+
+int64_t dawn_ffi_bytes_len(const dawn_bytes *b) { return b ? b->len : 0; }
+
+const unsigned char *dawn_ffi_bytes_data(const dawn_bytes *b) { return b ? b->p : NULL; }
+
+void *dawn_ffi_box_int(int64_t v) { return dawn_box_int(v); }
+
+void *dawn_ffi_box_bool(bool v) { return dawn_box_bool(v); }
+
+void *dawn_ffi_box_float(double v) { return dawn_box_float(v); }
+
+void *dawn_ffi_box_unit(void) { return dawn_box_unit(DAWN_UNIT); }
+
+dawn_str *dawn_ffi_str_copy(const char *p, int64_t n) {
+  if (p == NULL || n <= 0) {
+    return dawn_str_copy("", 0);
+  }
+  return dawn_str_copy(p, n);
+}
+
+dawn_str *dawn_ffi_str_from_cstr(const char *c) {
+  return c ? dawn_str_copy(c, (int64_t)strlen(c)) : dawn_str_copy("", 0);
+}
+
+dawn_bytes *dawn_ffi_bytes_copy(const void *p, int64_t n) {
+  if (p == NULL || n <= 0) {
+    unsigned char *empty = (unsigned char *)dawn_alloc(1);
+    empty[0] = 0;
+    return dawn_bytes_of(empty, 0);
+  }
+  int64_t copy_n = n;
+  unsigned char *buf = (unsigned char *)dawn_alloc((size_t)copy_n + 1);
+  memcpy(buf, p, (size_t)copy_n);
+  buf[copy_n] = 0;
+  return dawn_bytes_of(buf, copy_n);
+}
+
+dawn_adt *dawn_ffi_ok(void *payload) {
+  dawn_adt *a = dawn_adt_new(DAWN_TAG_OK, 1, DAWN_MASK_ONE_BOXED);
+  a->fields[0].p = payload;
+  return a;
+}
+
+dawn_adt *dawn_ffi_err(const char *kind, const char *message) {
+  const char *k = kind ? kind : "";
+  const char *m = message ? message : "";
+  dawn_adt *e = dawn_adt_new(DAWN_TAG_FOREIGN_ERROR, 3, DAWN_MASK_THREE_BOXED);
+  e->fields[0].p = dawn_str_copy(k, (int64_t)strlen(k));
+  e->fields[1].p = dawn_str_copy(m, (int64_t)strlen(m));
+  e->fields[2].p = dawn_none();
+  dawn_adt *a = dawn_adt_new(DAWN_TAG_ERR, 1, DAWN_MASK_ONE_BOXED);
+  a->fields[0].p = e;
+  return a;
+}
+
+dawn_adt *dawn_ffi_some(void *payload) { return dawn_some(payload); }
+
+dawn_adt *dawn_ffi_none(void) { return dawn_none(); }
+
+bool dawn_ffi_is_ok(const dawn_adt *r) { return r != NULL && r->tag == DAWN_TAG_OK; }
+
+bool dawn_ffi_is_some(const dawn_adt *o) { return o != NULL && o->tag == DAWN_TAG_SOME; }
+
+void *dawn_ffi_payload(const dawn_adt *a) {
+  return (a && a->nfields > 0) ? a->fields[0].p : NULL;
+}
+
+const dawn_str *dawn_ffi_err_kind(const dawn_adt *r) {
+  if (r == NULL || r->tag != DAWN_TAG_ERR || r->nfields < 1 || r->fields[0].p == NULL) {
+    return NULL;
+  }
+  const dawn_adt *e = (const dawn_adt *)r->fields[0].p;
+  if (e->nfields < 2) {
+    return NULL;
+  }
+  return (const dawn_str *)e->fields[0].p;
+}
+
+const dawn_str *dawn_ffi_err_message(const dawn_adt *r) {
+  if (r == NULL || r->tag != DAWN_TAG_ERR || r->nfields < 1 || r->fields[0].p == NULL) {
+    return NULL;
+  }
+  const dawn_adt *e = (const dawn_adt *)r->fields[0].p;
+  if (e->nfields < 2) {
+    return NULL;
+  }
+  return (const dawn_str *)e->fields[1].p;
+}
+
+int64_t dawn_ffi_peek_int(const void *payload) { return payload ? dawn_peek_int(payload) : 0; }
+
+bool dawn_ffi_peek_bool(const void *payload) { return payload ? dawn_peek_bool(payload) : false; }
+
+double dawn_ffi_peek_float(const void *payload) {
+  return payload ? ((const dawn_box *)payload)->val.f : 0.0;
+}
+
+DAWN_FFI_NORETURN void dawn_ffi_panic(const char *message) {
+  const char *m = message ? message : "";
+  dawn_panic(dawn_str_lit(m, strlen(m)));
+  __builtin_unreachable();
+}
