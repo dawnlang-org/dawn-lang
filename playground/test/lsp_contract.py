@@ -1394,6 +1394,8 @@ def native_only_deploy_contract():
             assert forbidden not in service, f"dawn-play-native@.service still references {forbidden}"
             assert forbidden not in sandbox, f"run-sandboxed.sh still references {forbidden}"
         assert "Environment=DAWNC_BIN=/opt/dawn/bin/dawnc\n" in service, "service missing DAWNC_BIN"
+        assert "\nSANDBOX_CC_JOBS=1\n" in sandbox, "sandbox missing SANDBOX_CC_JOBS=1"
+        assert "  --setenv=DAWN_CC_JOBS=$SANDBOX_CC_JOBS \\\n" in sandbox, "sandbox missing --setenv=DAWN_CC_JOBS"
         cmd_guard = script.index("for c in timeout flock head chmod rm sh cc;")
         first_sync = script.index('rsync -avz "$NATIVE_BIN"')
         assert cmd_guard < first_sync, "remote command check runs after rsync"
@@ -1410,6 +1412,14 @@ def native_only_deploy_contract():
     expect_contract_red(
         "sandbox reintroduces JAVA_HOME",
         lambda: holds(redeploy, unit, wrapper + '\n--setenv="JAVA_HOME=/opt/dawn/graalvm-21"\n'),
+    )
+    expect_contract_red(
+        "sandbox drops DAWN_CC_JOBS=1",
+        lambda: holds(
+            redeploy,
+            unit,
+            mutate_once(wrapper, "  --setenv=DAWN_CC_JOBS=$SANDBOX_CC_JOBS \\\n", ""),
+        ),
     )
     ok("the Playground deploy, unit and sandbox are strictly native with zero JDK references")
 
