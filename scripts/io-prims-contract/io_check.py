@@ -298,11 +298,15 @@ def run_jvmclose(cmd):
     print("OK   jvmclose: JVM returns Err(io.unsupported_backend)")
 
 
-def _open_pty_raw_out():
+def _open_pty_raw_out(noncanon=False):
     master_fd, slave_fd = pty.openpty()
     attrs = termios.tcgetattr(slave_fd)
     attrs[1] &= ~termios.ONLCR
     attrs[3] &= ~termios.ECHO
+    if noncanon:
+        attrs[3] &= ~termios.ICANON
+        attrs[6][termios.VMIN] = 1
+        attrs[6][termios.VTIME] = 0
     termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
     return master_fd, slave_fd
 
@@ -423,6 +427,87 @@ def run_ttyprompt(cmd, timeout_s):
         if not ok_echo:
             fail(f"ttyprompt: expected b'echo:ok\\n', got {rest!r}{_read_stderr_tail(stderr_file)}")
         print("OK   ttyprompt: prompt without newline flushes before blocking read_line on PTY")
+    finally:
+        if slave_fd >= 0:
+            os.close(slave_fd)
+        os.close(master_fd)
+        if p is not None:
+            p.kill()
+            reap(p)
+        stderr_file.close()
+
+
+def run_ttyhalfline(cmd, timeout_s):
+    # Non-canonical PTY so partial byte "x" (no newline) makes poll(0) return 1
+    # before dawn_io_read_line loops and blocks waiting for '\n'.
+    master_fd, slave_fd = _open_pty_raw_out(noncanon=True)
+    stderr_file = tempfile.TemporaryFile()
+    p = None
+    try:
+        os.write(master_fd, b"x")
+        p = subprocess.Popen(
+            cmd + ["ttyprompt"],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=stderr_file,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+        slave_fd = -1
+        got, ok = _read_until(master_fd, b"Prompt: ", timeout_s)
+        if not ok:
+            p.kill()
+            reap(p)
+            p = None
+            fail(f"ttyhalfline: prompt did not flush when partial non-newline byte was queued within {timeout_s:.1f}s (got {got!r}){_read_stderr_tail(stderr_file)}")
+        os.write(master_fd, b"y\n")
+        rest, ok_echo = _read_until(master_fd, b"echo:xy\n", timeout_s)
+        code, _ = _reap_timeout(p, timeout_s, "ttyhalfline", stderr_file)
+        p = None
+        if code != 0:
+            fail(f"ttyhalfline: exit status {code}{_read_stderr_tail(stderr_file)}")
+        if not ok_echo:
+            fail(f"ttyhalfline: expected b'echo:xy\\n', got {rest!r}{_read_stderr_tail(stderr_file)}")
+        print("OK   ttyhalfline: prompt flushes before read_line even with queued partial byte on PTY")
+    finally:
+        if slave_fd >= 0:
+            os.close(slave_fd)
+        os.close(master_fd)
+        if p is not None:
+            p.kill()
+            reap(p)
+        stderr_file.close()
+
+
+def run_ttystdinprompt(cmd, timeout_s):
+    master_fd, slave_fd = _open_pty_raw_out(noncanon=True)
+    stderr_file = tempfile.TemporaryFile()
+    p = None
+    try:
+        p = subprocess.Popen(
+            cmd + ["ttystdinprompt"],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=stderr_file,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+        slave_fd = -1
+        got, ok = _read_until(master_fd, b"RawPrompt: ", timeout_s)
+        if not ok:
+            p.kill()
+            reap(p)
+            p = None
+            fail(f"ttystdinprompt: prompt did not flush before blocking read_stdin within {timeout_s:.1f}s (got {got!r}){_read_stderr_tail(stderr_file)}")
+        os.write(master_fd, b"z")
+        rest, ok_got = _read_until(master_fd, b"got:z\n", timeout_s)
+        code, _ = _reap_timeout(p, timeout_s, "ttystdinprompt", stderr_file)
+        p = None
+        if code != 0:
+            fail(f"ttystdinprompt: exit status {code}{_read_stderr_tail(stderr_file)}")
+        if not ok_got:
+            fail(f"ttystdinprompt: expected b'got:z\\n', got {rest!r}{_read_stderr_tail(stderr_file)}")
+        print("OK   ttystdinprompt: prompt flushes before blocking read_stdin on PTY")
     finally:
         if slave_fd >= 0:
             os.close(slave_fd)
@@ -587,7 +672,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument(
         "mode",
-        choices=["ready", "append", "range", "slurp", "halfclose", "pipeclose", "jvmclose", "ttyprompt", "ttyline", "ttyffi", "pipebuf"],
+        choices=["ready", "append", "range", "slurp", "halfclose", "pipeclose", "jvmclose", "ttyprompt", "ttyhalfline", "ttystdinprompt", "ttyline", "ttyffi", "pipebuf"],
     )
     ap.add_argument("--mb", type=int, default=256)
     ap.add_argument("--max-rss-mb", type=float)
@@ -609,6 +694,10 @@ def main():
         run_jvmclose(cmd)
     elif a.mode == "ttyprompt":
         run_ttyprompt(cmd, a.timeout)
+    elif a.mode == "ttyhalfline":
+        run_ttyhalfline(cmd, a.timeout)
+    elif a.mode == "ttystdinprompt":
+        run_ttystdinprompt(cmd, a.timeout)
     elif a.mode == "ttyline":
         run_ttyline(cmd, a.timeout)
     elif a.mode == "ttyffi":

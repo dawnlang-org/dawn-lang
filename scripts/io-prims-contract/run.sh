@@ -422,13 +422,25 @@ run_ctl_no_tty_lbf() {
 run_ctl_no_tty_stdin_flush() {
   local t
   t=$(control_native no-tty-stdin-flush)
-  if "${CHECK[@]}" ttyprompt --timeout 1.5 -- "$t/streams" > "$OUT/ctl-no-tty-stdin-flush.txt" 2>&1; then
+  if "${CHECK[@]}" ttystdinprompt --timeout 1.5 -- "$t/streams" > "$OUT/ctl-no-tty-stdin-flush.txt" 2>&1; then
     cat "$OUT/ctl-no-tty-stdin-flush.txt"
-    echo "FAIL: control no-tty-stdin-flush: ttyprompt stayed green without stdin pre-block stdout flush"
+    echo "FAIL: control no-tty-stdin-flush: ttystdinprompt stayed green without stdin pre-block stdout flush"
     exit 1
   fi
-  grep -q "^FAIL ttyprompt" "$OUT/ctl-no-tty-stdin-flush.txt" || { cat "$OUT/ctl-no-tty-stdin-flush.txt"; echo "FAIL: control no-tty-stdin-flush did not fail on ttyprompt"; exit 1; }
-  echo "OK   control: no-tty-stdin-flush turns ttyprompt red"
+  grep -q "^FAIL ttystdinprompt" "$OUT/ctl-no-tty-stdin-flush.txt" || { cat "$OUT/ctl-no-tty-stdin-flush.txt"; echo "FAIL: control no-tty-stdin-flush did not fail on ttystdinprompt"; exit 1; }
+  echo "OK   control: no-tty-stdin-flush turns ttystdinprompt red"
+}
+
+run_ctl_no_tty_readline_flush() {
+  local t
+  t=$(control_native no-tty-readline-flush)
+  if "${CHECK[@]}" ttyhalfline --timeout 1.5 -- "$t/streams" > "$OUT/ctl-no-tty-readline-flush.txt" 2>&1; then
+    cat "$OUT/ctl-no-tty-readline-flush.txt"
+    echo "FAIL: control no-tty-readline-flush: ttyhalfline stayed green without read_line entry stdout flush"
+    exit 1
+  fi
+  grep -q "^FAIL ttyhalfline" "$OUT/ctl-no-tty-readline-flush.txt" || { cat "$OUT/ctl-no-tty-readline-flush.txt"; echo "FAIL: control no-tty-readline-flush did not fail on ttyhalfline"; exit 1; }
+  echo "OK   control: no-tty-readline-flush turns ttyhalfline red"
 }
 
 run_ctl_pipe_uses_lbf() {
@@ -505,9 +517,10 @@ pool_spawn "$tasks3/ctl-close-noop" run_ctl_close_stdout_noop
 pool_spawn "$tasks3/ctl-close-fifo" run_ctl_close_stdout_fifo
 pool_spawn "$tasks3/ctl-no-tty-lbf" run_ctl_no_tty_lbf
 pool_spawn "$tasks3/ctl-no-tty-stdin-flush" run_ctl_no_tty_stdin_flush
+pool_spawn "$tasks3/ctl-no-tty-readline-flush" run_ctl_no_tty_readline_flush
 pool_spawn "$tasks3/ctl-pipe-uses-lbf" run_ctl_pipe_uses_lbf
 pool_spawn "$tasks3/ctl-slurp" run_slurp_ctl
-ctl_order+=(ctl-slurp ctl-no-flush ctl-append-truncates ctl-range-off-by-one ctl-close-noop ctl-close-fifo ctl-no-tty-lbf ctl-no-tty-stdin-flush ctl-pipe-uses-lbf ctl-std-append ctl-std-range)
+ctl_order+=(ctl-slurp ctl-no-flush ctl-append-truncates ctl-range-off-by-one ctl-close-noop ctl-close-fifo ctl-no-tty-lbf ctl-no-tty-stdin-flush ctl-no-tty-readline-flush ctl-pipe-uses-lbf ctl-std-append ctl-std-range)
 
 pool_spawn "$tasks3/nat-append" "${CHECK[@]}" append --mb "$MB" --max-rss-mb 32 -- "$OUT/streams-native"
 pool_spawn "$tasks3/nat-range" "${CHECK[@]}" range --mb "$MB" --max-rss-mb 32 -- "$OUT/streams-native"
@@ -515,10 +528,12 @@ pool_spawn "$tasks3/nat-ready" "${CHECK[@]}" ready -- "$OUT/streams-native"
 pool_spawn "$tasks3/nat-halfclose" "${CHECK[@]}" halfclose -- "$OUT/streams-native"
 pool_spawn "$tasks3/nat-pipeclose" "${CHECK[@]}" pipeclose -- "$OUT/streams-native"
 pool_spawn "$tasks3/nat-ttyprompt" "${CHECK[@]}" ttyprompt -- "$OUT/streams-native"
+pool_spawn "$tasks3/nat-ttyhalfline" "${CHECK[@]}" ttyhalfline -- "$OUT/streams-native"
+pool_spawn "$tasks3/nat-ttystdinprompt" "${CHECK[@]}" ttystdinprompt -- "$OUT/streams-native"
 pool_spawn "$tasks3/nat-ttyline" "${CHECK[@]}" ttyline -- "$OUT/streams-native"
 pool_spawn "$tasks3/nat-ttyffi" "${CHECK[@]}" ttyffi -- "$OUT/streams-native"
 pool_spawn "$tasks3/nat-pipebuf" "${CHECK[@]}" pipebuf -- "$OUT/streams-native"
-stream_order+=(nat-ready nat-halfclose nat-pipeclose nat-ttyprompt nat-ttyline nat-ttyffi nat-pipebuf nat-append nat-range)
+stream_order+=(nat-ready nat-halfclose nat-pipeclose nat-ttyprompt nat-ttyhalfline nat-ttystdinprompt nat-ttyline nat-ttyffi nat-pipebuf nat-append nat-range)
 
 # under the sanitizers the quarantine inflates the resident set, so only the bytes are held
 pool_spawn "$tasks3/asan-append" run_asan_check append --mb 32 -- "$OUT/streams-asan"
@@ -527,10 +542,12 @@ pool_spawn "$tasks3/asan-ready" run_asan_check ready -- "$OUT/streams-asan"
 pool_spawn "$tasks3/asan-halfclose" run_asan_check halfclose -- "$OUT/streams-asan"
 pool_spawn "$tasks3/asan-pipeclose" run_asan_check pipeclose -- "$OUT/streams-asan"
 pool_spawn "$tasks3/asan-ttyprompt" run_asan_check ttyprompt -- "$OUT/streams-asan"
+pool_spawn "$tasks3/asan-ttyhalfline" run_asan_check ttyhalfline -- "$OUT/streams-asan"
+pool_spawn "$tasks3/asan-ttystdinprompt" run_asan_check ttystdinprompt -- "$OUT/streams-asan"
 pool_spawn "$tasks3/asan-ttyline" run_asan_check ttyline -- "$OUT/streams-asan"
 pool_spawn "$tasks3/asan-ttyffi" run_asan_check ttyffi -- "$OUT/streams-asan"
 pool_spawn "$tasks3/asan-pipebuf" run_asan_check pipebuf -- "$OUT/streams-asan"
-stream_order+=(asan-ready asan-halfclose asan-pipeclose asan-ttyprompt asan-ttyline asan-ttyffi asan-pipebuf asan-append asan-range)
+stream_order+=(asan-ready asan-halfclose asan-pipeclose asan-ttyprompt asan-ttyhalfline asan-ttystdinprompt asan-ttyline asan-ttyffi asan-pipebuf asan-append asan-range)
 
 pool_drain
 
@@ -545,7 +562,7 @@ for t in "${ctl_order[@]}"; do
 done
 
 if [ -n "$dawnc" ]; then
-  echo "io primitives contract: OK (--dawnc: native, ASan/LSan/UBSan, 11 native controls; JVM legs skipped under --dawnc)"
+  echo "io primitives contract: OK (--dawnc: native, ASan/LSan/UBSan, 12 native controls; JVM legs skipped under --dawnc)"
 else
   echo "io primitives contract: OK"
 fi

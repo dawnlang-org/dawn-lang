@@ -6350,6 +6350,9 @@ dawn_adt *dawn_io_read_line(void) {
   size_t n = 0;
   char *buf = (char *)dawn_alloc(cap);
   bool any = false;
+  if (dawn_stdout_is_tty) {
+    fflush(stdout);
+  }
   dawn_stdin_may_block();
 #ifndef __wasi__
   pthread_mutex_lock(&dawn_stdio_mu);
