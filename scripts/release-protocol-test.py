@@ -476,6 +476,7 @@ def main():
         ok(not gh.releases, "nothing is created for a package that does not pass the aggregate check")
 
     workflow_schema3_controls()
+    workflow_nightly_native_controls()
     print(f"OK: {passed} release protocol assertions")
 
 
@@ -669,6 +670,126 @@ def workflow_schema3_controls():
         lambda: _validate_release_workflow(
             wf, sh_text.replace("--schema 3", "--schema 3 --jdk21-jar foo.jar", 1)
         ),
+    )
+
+
+def _validate_nightly_workflow(wf):
+    jobs = wf.get("jobs", {})
+    if not isinstance(jobs, dict) or not jobs:
+        raise ValueError("workflow-nightly: missing jobs")
+
+    # Verify DAG acyclicity and valid needs references.
+    state = {}
+    def dfs(node):
+        st = state.get(node, 0)
+        if st == 1:
+            raise ValueError(f"workflow-dag: cycle at nightly job {node}")
+        if st == 2:
+            return
+        state[node] = 1
+        needs = jobs[node].get("needs", [])
+        if isinstance(needs, str):
+            needs = [needs]
+        for dep in needs:
+            if dep not in jobs:
+                raise ValueError(f"workflow-dag: nightly job {node} needs unknown job {dep}")
+            dfs(dep)
+        state[node] = 2
+    for jname in jobs:
+        dfs(jname)
+
+    # Existing JVM nightly coverage must remain intact before jvm-final.
+    for live_job in ("ecosystem-corpus", "core-lint", "native-asan", "native-inline-rc"):
+        if live_job not in jobs:
+            raise ValueError(f"workflow-nightly: missing live nightly job {live_job}")
+    core_lint_runs = "\n".join(str(s.get("run", "")) for s in jobs["core-lint"].get("steps", []))
+    if "DAWN_SEED_CHAIN=jar ./bin/dawn test selfhost" not in core_lint_runs:
+        raise ValueError("workflow-nightly: core-lint must keep JVM selfhost lint leg")
+
+    # Zero-Java core-lint-native job checks.
+    cln = jobs.get("core-lint-native")
+    if not isinstance(cln, dict):
+        raise ValueError("workflow-nightly: missing core-lint-native job")
+    if cln.get("env", {}).get("JAVA_HOME") != "/nonexistent":
+        raise ValueError("workflow-nightly: core-lint-native must pin JAVA_HOME=/nonexistent")
+    cln_blob = json.dumps(cln)
+    for forbidden in ("dawn-toolchain", "DAWN_SEED_CHAIN=jar", "jvm-map", "dawn-selfhost.jar"):
+        if forbidden in cln_blob:
+            raise ValueError(f"workflow-nightly: core-lint-native must not reference {forbidden!r}")
+    cln_runs = "\n".join(str(s.get("run", "")) for s in cln.get("steps", []))
+    # Join nightly-only script paths at check time so gatemap.py does not
+    # record a false push-gate edge from release-protocol-test.py to nightly scripts.
+    for required in (
+        "scripts/nightly-native-b.py run-zero-java",
+        "/".join(("scripts", "core-lint-contract", "run.py")) + " --dawnc",
+        "/".join(("scripts", "c-map", "check.py")) + " --dawnc",
+        "/".join(("scripts", "c-map", "run.py")) + " --dawnc",
+        "/".join(("scripts", "core-lint-contract", "corpus.sh")) + " --dawnc",
+        "scripts/native-source-tree.py",
+        "DAWN_CORE_LINT=1",
+    ):
+        if required not in cln_runs:
+            raise ValueError(f"workflow-nightly: core-lint-native missing {required!r}")
+
+    # Zero-Java native-dual-cc-fixpoint job checks.
+    dcc = jobs.get("native-dual-cc-fixpoint")
+    if not isinstance(dcc, dict):
+        raise ValueError("workflow-nightly: missing native-dual-cc-fixpoint job")
+    if dcc.get("env", {}).get("JAVA_HOME") != "/nonexistent":
+        raise ValueError("workflow-nightly: native-dual-cc-fixpoint must pin JAVA_HOME=/nonexistent")
+    dcc_blob = json.dumps(dcc)
+    for forbidden in ("dawn-toolchain", "DAWN_SEED_CHAIN=jar", "dawn-selfhost.jar"):
+        if forbidden in dcc_blob:
+            raise ValueError(f"workflow-nightly: native-dual-cc-fixpoint must not reference {forbidden!r}")
+    dcc_runs = "\n".join(str(s.get("run", "")) for s in dcc.get("steps", []))
+    for required in (
+        "./scripts/pinned-cc.sh --family clang",
+        "./scripts/pinned-cc.sh --family gcc",
+        "scripts/nightly-native-b.py run-zero-java",
+        "./scripts/dual-cc-fixpoint.sh",
+        "--inline-rc",
+        "--write-proof",
+        "./scripts/web-exchange-contract/run.sh",
+        "--skip-jvm",
+    ):
+        if required not in dcc_runs:
+            raise ValueError(f"workflow-nightly: native-dual-cc-fixpoint missing {required!r}")
+
+
+def workflow_nightly_native_controls():
+    import yaml
+
+    wf_path = ROOT / ".github/workflows/nightly.yml"
+    wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+    _validate_nightly_workflow(wf)
+    ok(True, "nightly.yml passes YAML, DAG, live-JVM preservation, and zero-JDK native job checks")
+
+    def bad_nightly(name, mutate_fn, code):
+        mutated = copy.deepcopy(wf)
+        mutate_fn(mutated)
+        refuses(name, code, lambda: _validate_nightly_workflow(mutated))
+
+    bad_nightly(
+        "nightly core-lint-native dropping JAVA_HOME=/nonexistent",
+        lambda w: w["jobs"]["core-lint-native"]["env"].clear(),
+        "workflow-nightly",
+    )
+    bad_nightly(
+        "nightly core-lint-native pulling dawn-toolchain",
+        lambda w: w["jobs"]["core-lint-native"]["steps"].append({"uses": "./.github/actions/dawn-toolchain"}),
+        "workflow-nightly",
+    )
+    bad_nightly(
+        "nightly native-dual-cc-fixpoint dropping --skip-jvm",
+        lambda w: w["jobs"]["native-dual-cc-fixpoint"]["steps"][-2].__setitem__(
+            "run", w["jobs"]["native-dual-cc-fixpoint"]["steps"][-2]["run"].replace("--skip-jvm", "")
+        ),
+        "workflow-nightly",
+    )
+    bad_nightly(
+        "nightly DAG cycle",
+        lambda w: w["jobs"]["core-lint-native"].__setitem__("needs", ["core-lint-native"]),
+        "workflow-dag",
     )
 
 

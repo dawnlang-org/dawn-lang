@@ -106,12 +106,16 @@ def transfer(java, jar, native, mb, chunked):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--java", required=True)
-    ap.add_argument("--jvm", required=True)
+    ap.add_argument("--java")
+    ap.add_argument("--jvm")
     ap.add_argument("--native", required=True)
+    ap.add_argument("--skip-jvm", action="store_true")
     ap.add_argument("--mb", type=int, default=256)
     a = ap.parse_args()
-    for jar, native, bound in ((a.jvm, None, 160), (None, a.native, 32)):
+    if not a.skip_jvm and (not a.java or not a.jvm):
+        ap.error("--java and --jvm are required unless --skip-jvm is passed")
+    arms = ((None, a.native, 32),) if a.skip_jvm else ((a.jvm, None, 160), (None, a.native, 32))
+    for jar, native, bound in arms:
         # Counted small, chunked large also proves both request framings reach
         # the same file source without changing the response's declared size.
         small = transfer(a.java, jar, native, 4, False)

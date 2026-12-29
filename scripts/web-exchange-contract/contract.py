@@ -11,6 +11,8 @@ answer, and the status is what says it is the right one.
 
     contract.py --jvm <contract_jvm.jar> --native <contract_native binary>
                 [--java <java>] [--only <name,...>] [--list]
+    contract.py --skip-jvm --native <contract_native binary>
+                [--only <name,...>] [--list]
 
 The JVM server is started once and answers every fixture on its port; the native
 binary is started once per fixture, with the request on stdin and the response
@@ -94,6 +96,65 @@ class F:
 BIN = bytes([0, 255, 10, 13, 128])
 X64 = b"x" * 64
 X65 = b"x" * 65
+STREAM_BYTES = b"alpha-beta-\x00\xff\nomega"
+
+# Independent native wire oracle used by `--skip-jvm` mode so pure-native runs
+# verify decoded bodies, headers, chunk termination, and middleware stamping
+# without a JVM server. Each entry is (body_or_None, required_headers, terminated_or_None).
+NATIVE_ORACLE = {
+    "get-hello": (b"hello", {"x-stamped": "1"}, None),
+    "get-empty-body": (b"", {"x-stamped": "1"}, None),
+    "get-204-no-body": (b"", {"x-stamped": "1"}, None),
+    "head-hello": (b"", {"content-length": "5", "x-stamped": "1"}, None),
+    "head-empty": (b"", {"content-type": "text/plain; charset=utf-8", "x-stamped": "1"}, None),
+    "head-204": (b"", {"x-stamped": "1"}, None),
+    "head-404": (b"", {"x-stamped": "1"}, None),
+    "head-stream-sized": (b"", {"content-length": "19", "x-stamped": "1"}, None),
+    "head-stream-chunked": (b"", {"content-type": "application/octet-stream", "x-stamped": "1"}, None),
+    "not-found": (None, {"x-stamped": "1"}, None),
+    "wrong-method": (None, {"x-stamped": "1"}, None),
+    "handler-panic": (b'{"error":"internal server error"}', {"content-type": "application/json; charset=utf-8"}, None),
+    "query-multimap": (
+        b"a=1,2&3,x y first=1 path=/q raw=/q xs=one|two",
+        {"x-stamped": "1"},
+        None,
+    ),
+    "query-none": (b"a= first=- path=/q raw=/q xs=", {"x-stamped": "1"}, None),
+    "path-encoded-slash": (b"name=a/b", {"x-stamped": "1"}, None),
+    "path-utf8": ("name=caf\u00e9".encode("utf-8"), {"x-stamped": "1"}, None),
+    "path-plus-literal": (b"name=a+b", {"x-stamped": "1"}, None),
+    "path-tail-capture": (b"rest=x/y z/w", {"x-stamped": "1"}, None),
+    "path-interior-empty": (b"rest=a//b", {"x-stamped": "1"}, None),
+    "dot-segment-plain": (None, {"x-stamped": "1"}, None),
+    "dot-segment-single": (None, {"x-stamped": "1"}, None),
+    "dot-segment-encoded": (None, {"x-stamped": "1"}, None),
+    "dot-segment-on-a-route": (None, {"x-stamped": "1"}, None),
+    "dot-segment-with-body": (None, {"x-stamped": "1"}, None),
+    "body-content-length": (b"hello", {"x-stamped": "1"}, None),
+    "body-binary": (BIN, {"x-stamped": "1"}, None),
+    "body-empty": (b"", {"x-stamped": "1"}, None),
+    "body-absent": (b"", {"x-stamped": "1"}, None),
+    "body-exact-ceiling": (X64, {"x-stamped": "1"}, None),
+    "body-route-ceiling-ok": (b"x" * 16, {"x-stamped": "1"}, None),
+    "chunked-two-chunks": (b"hello world", {"x-stamped": "1"}, None),
+    "chunked-binary": (BIN + BIN, {"x-stamped": "1"}, None),
+    "chunked-empty": (b"", {"x-stamped": "1"}, None),
+    "chunked-extension": (b"abc", {"x-stamped": "1"}, None),
+    "chunked-trailer": (b"abc", {"x-stamped": "1"}, None),
+    "chunked-upper-hex": (b"x" * 26, {"x-stamped": "1"}, None),
+    "chunked-exact-ceiling": (X64, {"x-stamped": "1"}, None),
+    "guard-refuses": (None, {"www-authenticate": "Token", "x-stamped": "1"}, None),
+    "guard-refuses-without-reading": (None, {"www-authenticate": "Token", "x-stamped": "1"}, None),
+    "guard-passes": (b"granted 5", {"x-stamped": "1"}, None),
+    "guard-passes-chunked": (b"granted 6", {"x-stamped": "1"}, None),
+    "spill-content-length": (b"spilled 10 bytes, body held 0", {"x-stamped": "1"}, None),
+    "spill-chunked": (b"spilled 10 bytes, body held 0", {"x-stamped": "1"}, None),
+    "spill-empty": (b"spilled 0 bytes, body held 0", {"x-stamped": "1"}, None),
+    "spill-no-server-ceiling": (b"spilled 65 bytes, body held 0", {"x-stamped": "1"}, None),
+    "stream-chunked": (STREAM_BYTES, {"transfer-encoding": "chunked", "x-stamped": "1"}, True),
+    "stream-sized": (STREAM_BYTES, {"content-length": "19", "x-stamped": "1"}, None),
+    "stream-on-a-no-body-status": (b"", {"x-stamped": "1"}, None),
+}
 
 FIXTURES = [
     # framing and the verbs
@@ -278,11 +339,33 @@ def show(n):
     return f"{n['status']} {n['headers']} body={n['body'][:200]!r} terminated={n['terminated']}"
 
 
+def check_native_oracle(f, nn):
+    why = []
+    if "raw" in nn:
+        why.append("native response has incomplete HTTP head")
+        return why
+    if (f.raw.startswith(b"HEAD ") or f.status == 204) and nn["body"] != b"":
+        why.append(f"native sent non-empty body ({len(nn['body'])} bytes) on HEAD/204")
+    spec = NATIVE_ORACLE.get(f.name)
+    if spec is not None:
+        want_body, want_headers, want_term = spec
+        if want_body is not None and nn["body"] != want_body:
+            why.append(f"native body {nn['body'][:80]!r}, wanted {want_body[:80]!r}")
+        got_headers = dict(nn["headers"])
+        for k, v in want_headers.items():
+            if got_headers.get(k) != v:
+                why.append(f"native header {k}={got_headers.get(k)!r}, wanted {v!r}")
+        if want_term is not None and nn["terminated"] is not want_term:
+            why.append(f"native chunked terminated={nn['terminated']!r}, wanted {want_term!r}")
+    return why
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--jvm")
     ap.add_argument("--native")
     ap.add_argument("--java", default="java")
+    ap.add_argument("--skip-jvm", action="store_true")
     ap.add_argument("--only")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--verbose", action="store_true")
@@ -291,22 +374,32 @@ def main():
         for f in FIXTURES:
             print(f.name)
         return 0
+    if not a.native:
+        ap.error("--native is required")
+    if not a.skip_jvm and not a.jvm:
+        ap.error("--jvm is required unless --skip-jvm is passed")
     fixtures = FIXTURES
     if a.only:
         want = set(a.only.split(","))
         fixtures = [f for f in FIXTURES if f.name in want]
     tmp = tempfile.mkdtemp(prefix="web-exchange-contract.")
-    jvm = subprocess.Popen([a.java, "-XX:-UsePerfData", "-jar", a.jvm], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=dict(os.environ, TMPDIR=tmp))
+    jvm = None
+    port = None
+    if not a.skip_jvm:
+        jvm = subprocess.Popen([a.java, "-XX:-UsePerfData", "-jar", a.jvm], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=dict(os.environ, TMPDIR=tmp))
     try:
-        port = int(jvm.stdout.readline().decode().strip())
+        if jvm is not None:
+            port = int(jvm.stdout.readline().decode().strip())
         failures, agreed, exact = [], 0, 0
         for f in fixtures:
-            j_raw = exchange_jvm(port, f)
+            j_raw = exchange_jvm(port, f) if jvm is not None else None
             n_raw, n_err = exchange_native(a.native, f, tmp)
-            jn, nn = normalize(j_raw), normalize(n_raw)
+            jn = normalize(j_raw) if j_raw is not None else None
+            nn = normalize(n_raw)
             ok = True
             why = []
-            for side, raw, want in (("jvm", j_raw, f.jvm or f.status), ("native", n_raw, f.status)):
+            sides = (("native", n_raw, f.status),) if a.skip_jvm else (("jvm", j_raw, f.jvm or f.status), ("native", n_raw, f.status))
+            for side, raw, want in sides:
                 if status_of(raw) != f"HTTP/1.1 {want}" and not status_of(raw).startswith(f"HTTP/1.1 {want} "):
                     if not (f.compare == "short" and side == "jvm" and raw == b""):
                         ok = False
@@ -315,7 +408,8 @@ def main():
                 ok = False
                 why.append("native response has no Connection: close")
             if f.compare == "short":
-                for side, n in (("jvm", jn), ("native", nn)):
+                short_sides = (("native", nn),) if a.skip_jvm else (("jvm", jn), ("native", nn))
+                for side, n in short_sides:
                     if "raw" in n:
                         if n["raw"] != b"":
                             ok = False
@@ -325,27 +419,38 @@ def main():
                     if declared is None or len(n["body"]) >= int(declared):
                         ok = False
                         why.append(f"{side} delivered its whole promised length")
-            if f.compare == "full" and f.jvm is None and jn != nn:
+            if a.skip_jvm:
+                if f.compare == "full":
+                    oracle_why = check_native_oracle(f, nn)
+                    if oracle_why:
+                        ok = False
+                        why.extend(oracle_why)
+            elif f.compare == "full" and f.jvm is None and jn != nn:
                 ok = False
                 why.append("responses differ")
             if ok:
                 agreed += 1
-                if j_raw == n_raw:
+                if j_raw is not None and j_raw == n_raw:
                     exact += 1
                 if a.verbose:
                     print(f"ok   {f.name}")
             else:
                 failures.append(f.name)
                 print(f"FAIL {f.name}: {'; '.join(why)}")
-                print(f"     jvm    : {show(jn)}")
+                if jn is not None:
+                    print(f"     jvm    : {show(jn)}")
                 print(f"     native : {show(nn)}")
                 if n_err:
                     print(f"     native stderr: {n_err.decode('utf-8', 'replace')[:300]!r}")
-        print(f"{agreed}/{len(fixtures)} fixtures agree ({exact} of them to the raw byte, the rest after the normalized differences: {', '.join(NORMALIZED)}, header-name case, header order, chunk boundaries)")
+        if a.skip_jvm:
+            print(f"{agreed}/{len(fixtures)} fixtures pass native HTTP/1.1 wire oracle (--skip-jvm)")
+        else:
+            print(f"{agreed}/{len(fixtures)} fixtures agree ({exact} of them to the raw byte, the rest after the normalized differences: {', '.join(NORMALIZED)}, header-name case, header order, chunk boundaries)")
         return 1 if failures else 0
     finally:
-        jvm.kill()
-        jvm.wait()
+        if jvm is not None:
+            jvm.kill()
+            jvm.wait()
         for n in os.listdir(tmp):
             try:
                 os.unlink(os.path.join(tmp, n))
