@@ -82,6 +82,13 @@ if [ "$preflight_only" = 0 ]; then
   fi
   HOST="${DEPLOY_USER:?set DEPLOY_USER to the server login name}@$deploy_host"
 fi
+canary_no_previous="${DAWN_PLAY_CANARY_NO_PREVIOUS:-0}"
+case "$canary_no_previous" in
+  0|1) ;;
+  *)
+    echo "refusing to deploy: DAWN_PLAY_CANARY_NO_PREVIOUS must be 0 or 1 (got \"$canary_no_previous\")." >&2
+    exit 1 ;;
+esac
 REMOTE=/opt/dawn
 NATIVE_BIN="${DAWN_NATIVE_BIN:-dawnc-linux-x86_64}"
 case "$NATIVE_BIN" in
@@ -235,29 +242,19 @@ else
     backup_failed
   fi
 fi
-# Use a same-directory rename so an interrupted transfer cannot replace the
-# native service binary with a partial file.
+# Stage every runtime artifact beside the live paths so live serving stays
+# byte-identical throughout upload, canary, and sample warming. None of
+# bin/dawnc, bin/dawn-play, packages/, playground/sandbox/run-sandboxed.sh,
+# playground/answers, playground/toolchain.env, or the systemd units are
+# replaced until REMOTE_SWAP.
 rsync -avz "$NATIVE_BIN" "$HOST:$REMOTE/bin/.dawnc.next"
-# shellcheck disable=SC2029
-ssh "$HOST" "
-  set -e
-  chmod 755 '$REMOTE/bin/.dawnc.next'
-  mv '$REMOTE/bin/.dawnc.next' '$REMOTE/bin/dawnc'
-  mkdir -p '$REMOTE/site/play-ui/samples'
-"
-# The runner binary goes beside the live one and is not swapped in until the
-# canary below has held it to that one; same directory, so the swap is a
-# rename and a connection that arrives then starts the old binary or the new
-# one, never half of one.
 rsync -avz "$PLAY_NATIVE_BIN" "$HOST:$REMOTE/bin/.dawn-play.next"
-# shellcheck disable=SC2029
-ssh "$HOST" "chmod 755 '$REMOTE/bin/.dawn-play.next'"
+rsync -avz --delete packages/ "$HOST:$REMOTE/.packages.next/"
 # The runner's README and the LSP gateway. Not the runner's sources: until K5
 # the JVM runner compiled them on every start (`dawn run /opt/dawn/playground`);
 # the binary needs none of them, and the packages below ship for the Tile IR
 # view and the language server, which read them per request.
 rsync -avz playground/README.md playground/lsp_gateway.py "$HOST:$REMOTE/playground/"
-rsync -avz --delete packages/ "$HOST:$REMOTE/packages/"
 # The project the language server opens a tileir program in (lsp_gateway.py):
 # its manifest names ../../packages/tileir, tileref and tileinterp, which are
 # $REMOTE/packages above, so the three must ship together.
@@ -266,7 +263,12 @@ rsync -avz --delete playground/lsp-tile/ "$HOST:$REMOTE/playground/lsp-tile/"
 # scripts/repo.env: dawn-play-lsp.service reads it as its EnvironmentFile, and
 # lsp_gateway.py and lsp-smoke.py read it through repo_env.py by path.
 rsync -avz scripts/repo.env scripts/repo_env.py "$HOST:$REMOTE/scripts/"
-rsync -avz playground/sandbox/ "$HOST:$REMOTE/playground/sandbox/"
+# Stage run-sandboxed.sh beside the live wrapper so a failed canary or warm
+# pass never replaces the sandbox script under the previous live runner.
+# sudoers.dawn-play whitelists the exact staged path `.run-sandboxed.sh.next`
+# (no wildcards) so the candidate exercises the new wrapper before swap.
+rsync -avz --exclude='/run-sandboxed.sh' playground/sandbox/ "$HOST:$REMOTE/playground/sandbox/"
+rsync -avz playground/sandbox/run-sandboxed.sh "$HOST:$REMOTE/playground/sandbox/.run-sandboxed.sh.next"
 rsync -avz playground/deploy/ "$HOST:$REMOTE/playground/deploy/"
 # Keep lsp-measure.py's deployed default repo-shaped: its location under
 # /opt/dawn/playground/deploy resolves these samples under /opt/dawn/site.
@@ -274,15 +276,24 @@ rsync -avz playground/deploy/ "$HOST:$REMOTE/playground/deploy/"
 # directory by hand is removed rather than kept beside a measurement run.
 rsync -avz --delete site/play-ui/samples/ \
   "$HOST:$REMOTE/site/play-ui/samples/"
+# shellcheck disable=SC2029
+ssh "$HOST" "
+  set -e
+  chmod 755 '$REMOTE/bin/.dawnc.next' '$REMOTE/bin/.dawn-play.next' '$REMOTE/playground/sandbox/.run-sandboxed.sh.next'
+  mkdir -p '$REMOTE/site/play-ui/samples'
+  if ! sudo cmp -s '$REMOTE/playground/sandbox/sudoers.dawn-play' /etc/sudoers.d/dawn-play 2>/dev/null; then
+    sudo visudo -cf '$REMOTE/playground/sandbox/sudoers.dawn-play'
+    sudo install -m 440 -o root -g root '$REMOTE/playground/sandbox/sudoers.dawn-play' /etc/sudoers.d/dawn-play
+  fi
+"
 
-# The remote half of the restart. It is a variable rather than an inline
-# argument so the contract test can run it here against stubbed systemctl:
-# this is the least-executed code in the deploy, and it used to restart
-# dawn-play-lsp unconditionally under `set -e`, so a machine that had not
-# been through DEPLOY.md step 6 failed its next deploy, after the rsyncs.
-# The runner is not restarted here: it has no resident process (systemd starts
-# one per connection), and the binary swap below is what changes it. Until K5
-# this also restarted the JVM runner and polled its /health on 127.0.0.1:8087.
+# The remote half of the LSP restart (run after REMOTE_SWAP so dawn-play-lsp
+# restarts onto the swapped-in dawnc and packages, and is never touched if the
+# canary or warm pass fails). It is a variable rather than an inline argument
+# so the contract test can run it here against stubbed systemctl: this is the
+# least-executed code in the deploy, and it used to restart dawn-play-lsp
+# unconditionally under `set -e`, so a machine that had not been through
+# DEPLOY.md step 6 failed its next deploy, after the rsyncs.
 # shellcheck disable=SC2016  # $LSP_INSTALLED is the remote shell's, not ours
 REMOTE_RESTART='
   set -e
@@ -298,106 +309,252 @@ REMOTE_RESTART='
   fi
 '
 
-echo "=== restarting the LSP gateway ==="
-# shellcheck disable=SC2029
-ssh "$HOST" "$REMOTE_RESTART"
-
 # The canary, before the swap: the binary this deploy ships against the one
 # that is live, as dawn-play (the user the units run as, whom sudoers lets run
 # the sandbox wrapper), both started per request the way the socket unit
-# starts them, with the unit's environment, on the toolchain synced above
-# (playground/deploy/canary-check.py has the cases and the thresholds): the
-# candidate's own expected answers and access lines, the same answers as the
-# previous runner, and on /run hello and /check hello, 20 spaced requests
-# each, a p95 at most 1.15 x the previous one's + 100 ms. A runner change
-# that is meant to change an answer says so with
+# starts them, with the unit's environment overridden to the staged quartet
+# (.dawnc.next, .packages.next, .run-sandboxed.sh.next) so live serving stays
+# untouched until swap (playground/deploy/canary-check.py has the cases and
+# thresholds): the candidate's own expected answers and access lines, the same
+# answers as the previous runner, and on /run hello and /check hello, 20 spaced
+# requests each, a p95 at most 1.15 x the previous one's + 100 ms. A runner
+# change that is meant to change an answer says so with
 # DAWN_PLAY_CANARY_ACCEPT_DIFF=1; the differences are printed either way. It
-# adds roughly 2 to 4 minutes to a deploy. A failure leaves the previous binary
-# live.
+# adds roughly 2 to 4 minutes to a deploy. A failure leaves the previous live
+# binary, compiler, packages, sandbox script, and units untouched.
+# A deploy crossing an incompatible runtime boundary (for example the one-time
+# JVM to pure-native runner cutover) may set DAWN_PLAY_CANARY_NO_PREVIOUS=1 to
+# skip comparing against the incompatible previous binary while still running
+# all candidate expectations, absolute latency ceilings, warm and live checks.
 # shellcheck disable=SC2016  # the remote shell's variables
 REMOTE_CANARY='
   set -e
+  R=/opt/dawn
   D=/opt/dawn/playground/deploy
   B=/opt/dawn/bin
+  P=/opt/dawn/playground
   ACCEPT=""
   if [ "$ACCEPT_DIFF" = 1 ]; then ACCEPT=--accept-diff; fi
-  # shellcheck disable=SC2086  # ACCEPT is a flag or nothing
-  sudo -n -u dawn-play /usr/bin/python3 -I -B "$D/canary-check.py" \
-    --candidate "$B/.dawn-play.next" --previous "$B/dawn-play" \
-    --unit "$D/dawn-play-native@.service" --toolchain-id "$TOOLCHAIN_ID" $ACCEPT
+  if [ "$NO_PREVIOUS" = 1 ]; then
+    # shellcheck disable=SC2086  # ACCEPT is a flag or nothing
+    sudo -n -u dawn-play /usr/bin/python3 -I -B "$D/canary-check.py" \
+      --candidate "$B/.dawn-play.next" --no-previous \
+      --unit "$D/dawn-play-native@.service" --toolchain-id "$TOOLCHAIN_ID" \
+      --set "DAWNC_BIN=$B/.dawnc.next" \
+      --set "PLAY_PACKAGES=$R/.packages.next" \
+      --set "PLAY_SANDBOX_SCRIPT=$P/sandbox/.run-sandboxed.sh.next" $ACCEPT
+  else
+    # shellcheck disable=SC2086  # ACCEPT is a flag or nothing
+    sudo -n -u dawn-play /usr/bin/python3 -I -B "$D/canary-check.py" \
+      --candidate "$B/.dawn-play.next" --previous "$B/dawn-play" \
+      --unit "$D/dawn-play-native@.service" \
+      --prev-env-from /etc/systemd/system/dawn-play-native@.service \
+      --toolchain-id "$TOOLCHAIN_ID" \
+      --set "DAWNC_BIN=$B/.dawnc.next" \
+      --set "PLAY_PACKAGES=$R/.packages.next" \
+      --set "PLAY_SANDBOX_SCRIPT=$P/sandbox/.run-sandboxed.sh.next" $ACCEPT
+  fi
 '
 # The sample answers (play/answers, docs/playground-native-runner-design.md
-# 4.4), made before the swap and by the binary that is about to go live: its
+# 4.4), made before the swap and by the binary that is about to go live against
+# the staged quartet (.dawnc.next, .packages.next, .run-sandboxed.sh.next). Its
 # `warm` subcommand sends every sample in the tree just synced through its own
 # routes, as dawn-play so that the jobs go through the real sandbox, into a
-# staging directory under the work root. The staged files are then copied into
-# a directory the deploy user owns and swapped in for the live one; the runner
-# (user dawn-play) can read it and, being the only other writer and not
-# writing in a serving process, never changes it. It runs after the canary, so
-# the canary's byte compare sees a runner with no store, and before the swap,
-# so that the first request the new binary answers already finds its samples.
-# A sample that does not get an answer stops the deploy here with the previous
-# binary live: see play/warm.dawn for why that is a failure and not a warning.
+# staging directory under the work root. The staged files are copied into
+# answers.next and only swapped over live answers inside REMOTE_SWAP. A sample
+# that does not get an answer stops the deploy here with the previous live
+# stack untouched: see play/warm.dawn for why that is a failure and not a warning.
 # shellcheck disable=SC2016  # the remote shell's variables
 REMOTE_WARM='
   set -e
+  R=/opt/dawn
   D=/opt/dawn/playground/deploy
   B=/opt/dawn/bin
   P=/opt/dawn/playground
   STAGE=/var/lib/dawn-play/work/answers-stage
   sudo -n -u dawn-play /usr/bin/python3 -I -B "$D/canary-check.py" --warm \
     --candidate "$B/.dawn-play.next" --unit "$D/dawn-play-native@.service" --toolchain-id "$TOOLCHAIN_ID" \
+    --set "DAWNC_BIN=$B/.dawnc.next" \
+    --set "PLAY_PACKAGES=$R/.packages.next" \
+    --set "PLAY_SANDBOX_SCRIPT=$P/sandbox/.run-sandboxed.sh.next" \
     --samples /opt/dawn/site/play-ui/samples --stage "$STAGE"
-  rm -rf /opt/dawn/playground/answers.next /opt/dawn/playground/answers.old
-  mkdir -m 755 /opt/dawn/playground/answers.next
-  cp "$STAGE"/* /opt/dawn/playground/answers.next/
-  chmod 644 /opt/dawn/playground/answers.next/*
-  if [ -d /opt/dawn/playground/answers ]; then mv /opt/dawn/playground/answers /opt/dawn/playground/answers.old; fi
-  mv /opt/dawn/playground/answers.next /opt/dawn/playground/answers
-  rm -rf /opt/dawn/playground/answers.old
+  rm -rf "$P/answers.next"
+  mkdir -m 755 "$P/answers.next"
+  cp "$STAGE"/* "$P/answers.next/"
+  chmod 644 "$P/answers.next/"*
 '
-# The swap, and the check through the socket after it. The toolchain id the
-# units read (their EnvironmentFile) and the binary are each renamed into
-# place; the two units are installed only when they differ from what is
-# installed, and the socket is restarted only when its own unit changed or it
-# is not running, because a restart closes the listening socket that nginx
-# sends every request to. Then /health and /run through the socket itself, as
-# dawn-play, who may connect: this release and build, a /health p95 at most
-# 25 ms over 100 new connections (the real Accept=yes start-up), hello prints
-# hello, and the hello sample out of the answer store (a copy with one more
-# byte compiled instead).
+# The swap, with drain-before-mutate, automatic pre-swap snapshot + rollback
+# trap, socket --live check, and LSP restart/smoke before snapshot cleanup.
+# Before touching any live file:
+#   1. Snapshot the active binaries, sandbox script, toolchain.env, and active
+#      systemd units into $SNAP.
+#   2. Stop dawn-play-native.socket and wait up to DAWN_DRAIN_WAIT_SECS (15s)
+#      for any active dawn-play-native@*.service instances to exit so no live
+#      previous runner can ever mix with a newly swapped sandbox/compiler/packages.
+#   3. Swap packages, answers, dawnc, run-sandboxed.sh, toolchain.env, dawn-play,
+#      and systemd units, daemon-reload, start dawn-play-native.socket, run
+#      canary-check.py --live, and restart + smoke-test dawn-play-lsp.
+# If any step fails, restore_prev stops the socket, restores all live files,
+# directories, and systemd units, reloads and starts the socket, and restarts
+# dawn-play-lsp. restore_prev deletes $SNAP ONLY when every recovery command
+# succeeded; on any rollback error $SNAP is preserved and its path is printed.
 # shellcheck disable=SC2016  # the remote shell's variables
-REMOTE_SWAP='
+REMOTE_SWAP_BODY='
   set -e
-  D=/opt/dawn/playground/deploy
-  B=/opt/dawn/bin
-  P=/opt/dawn/playground
+  R="${DAWN_REMOTE_ROOT:-/opt/dawn}"
+  UNIT_DIR="${DAWN_UNIT_DIR:-/etc/systemd/system}"
+  DRAIN_LIMIT="${DAWN_DRAIN_WAIT_SECS:-15}"
+  D="$R/playground/deploy"
+  B="$R/bin"
+  P="$R/playground"
+  SNAP="$R/.swap-prev.$$"
+  SWAPPED=0
+  SOCK_WAS_ACTIVE=0
+
+  stop_and_drain_play() {
+    sudo systemctl stop dawn-play-native.socket || return 1
+    drain_left="$DRAIN_LIMIT"
+    while :; do
+      if ! active_inst="$(sudo systemctl list-units --type=service --state=active --no-legend --plain '\''dawn-play-native@*'\'')"; then
+        echo "error: failed to query active dawn-play-native@* instances" >&2
+        return 1
+      fi
+      if [ -z "$active_inst" ]; then
+        return 0
+      fi
+      if [ "$drain_left" -le 0 ]; then
+        echo "error: active dawn-play-native@* instances did not drain within ${DRAIN_LIMIT}s" >&2
+        return 1
+      fi
+      sleep 1
+      drain_left=$((drain_left - 1))
+    done
+  }
+
+  restore_prev() {
+    set +e
+    restore_ok=1
+    if [ "$SWAPPED" = 1 ]; then
+      echo "error: swap or post-swap verification failed; rolling back live runner, compiler, packages, sandbox, answers, toolchain.env, and systemd units" >&2
+      if ! stop_and_drain_play; then
+        restore_ok=0
+        echo "error: failed to stop and drain active runner instances before rollback" >&2
+      elif [ -d "$SNAP" ]; then
+        if [ -d "$R/.packages.prev" ]; then
+          rm -rf "$R/.packages.failed" || restore_ok=0
+          if [ -d "$R/packages" ]; then mv "$R/packages" "$R/.packages.failed" || restore_ok=0; fi
+          mv "$R/.packages.prev" "$R/packages" || restore_ok=0
+          rm -rf "$R/.packages.failed" || restore_ok=0
+        fi
+        if [ -d "$P/answers.prev" ]; then
+          rm -rf "$P/answers.failed" || restore_ok=0
+          if [ -d "$P/answers" ]; then mv "$P/answers" "$P/answers.failed" || restore_ok=0; fi
+          mv "$P/answers.prev" "$P/answers" || restore_ok=0
+          rm -rf "$P/answers.failed" || restore_ok=0
+        fi
+        if [ -f "$SNAP/dawnc" ]; then
+          (cp -p "$SNAP/dawnc" "$B/.dawnc.rb" && mv "$B/.dawnc.rb" "$B/dawnc") || restore_ok=0
+        fi
+        if [ -f "$SNAP/run-sandboxed.sh" ]; then
+          (cp -p "$SNAP/run-sandboxed.sh" "$P/sandbox/.run-sandboxed.sh.rb" && mv "$P/sandbox/.run-sandboxed.sh.rb" "$P/sandbox/run-sandboxed.sh") || restore_ok=0
+        fi
+        if [ -f "$SNAP/toolchain.env" ]; then
+          (cp -p "$SNAP/toolchain.env" "$P/toolchain.env.rb" && mv "$P/toolchain.env.rb" "$P/toolchain.env") || restore_ok=0
+        fi
+        if [ -f "$SNAP/dawn-play" ]; then
+          (cp -p "$SNAP/dawn-play" "$B/.dawn-play.rb" && mv "$B/.dawn-play.rb" "$B/dawn-play") || restore_ok=0
+        fi
+        UNIT_RB=0
+        for u in dawn-play-native.socket dawn-play-native@.service; do
+          if [ -f "$SNAP/units/$u" ]; then
+            sudo install -m 644 "$SNAP/units/$u" "$UNIT_DIR/$u" || restore_ok=0
+            UNIT_RB=1
+          fi
+        done
+        if [ "$UNIT_RB" = 1 ]; then
+          sudo systemctl daemon-reload || restore_ok=0
+        fi
+        if [ "$restore_ok" = 1 ]; then
+          if [ "$SOCK_WAS_ACTIVE" = 1 ] || [ "$UNIT_RB" = 1 ]; then
+            sudo systemctl start dawn-play-native.socket || restore_ok=0
+          fi
+          if systemctl cat dawn-play-lsp.service >/dev/null 2>&1; then
+            sudo systemctl restart dawn-play-lsp || restore_ok=0
+          fi
+        else
+          echo "error: refusing to start dawn-play-native.socket after incomplete rollback; restore manually from $SNAP" >&2
+        fi
+      else
+        restore_ok=0
+      fi
+    elif [ "$SOCK_WAS_ACTIVE" = 1 ]; then
+      sudo systemctl start dawn-play-native.socket || restore_ok=0
+    fi
+    if [ "$restore_ok" = 1 ]; then
+      rm -rf "$SNAP"
+    else
+      echo "error: automatic rollback encountered errors; preserving snapshot at $SNAP for manual recovery" >&2
+    fi
+  }
+
+  rm -rf "$SNAP" "$R/.packages.prev" "$P/answers.prev"
+  mkdir -p "$SNAP/units"
+  [ -f "$B/dawn-play" ] && cp -p "$B/dawn-play" "$SNAP/dawn-play"
+  [ -f "$B/dawnc" ] && cp -p "$B/dawnc" "$SNAP/dawnc"
+  [ -f "$P/sandbox/run-sandboxed.sh" ] && cp -p "$P/sandbox/run-sandboxed.sh" "$SNAP/run-sandboxed.sh"
+  [ -f "$P/toolchain.env" ] && cp -p "$P/toolchain.env" "$SNAP/toolchain.env"
+  for u in dawn-play-native.socket dawn-play-native@.service; do
+    [ -f "$UNIT_DIR/$u" ] && cp -p "$UNIT_DIR/$u" "$SNAP/units/$u"
+  done
+
+  trap '\''rc=$?; if [ "$rc" -ne 0 ]; then restore_prev; fi; exit "$rc"'\'' EXIT
+
+  # Stop accepting new connections and wait for in-flight runner instances to
+  # exit before mutating any live file so no old runner mixes with new sandbox.
+  if sudo systemctl is-active --quiet dawn-play-native.socket; then
+    SOCK_WAS_ACTIVE=1
+  fi
+  stop_and_drain_play
+
+  SWAPPED=1
+
+  if [ -d "$R/packages" ]; then mv "$R/packages" "$R/.packages.prev"; fi
+  mv "$R/.packages.next" "$R/packages"
+  if [ -d "$P/answers" ]; then mv "$P/answers" "$P/answers.prev"; fi
+  mv "$P/answers.next" "$P/answers"
+  mv "$B/.dawnc.next" "$B/dawnc"
+  mv "$P/sandbox/.run-sandboxed.sh.next" "$P/sandbox/run-sandboxed.sh"
   printf "PLAY_TOOLCHAIN_ID=\"%s\"\n" "$TOOLCHAIN_ID" >"$P/toolchain.env.next"
   mv "$P/toolchain.env.next" "$P/toolchain.env"
   mv "$B/.dawn-play.next" "$B/dawn-play"
+
   UNITS_CHANGED=0
-  SOCKET_CHANGED=0
   for u in dawn-play-native.socket dawn-play-native@.service; do
-    if ! cmp -s "$D/$u" "/etc/systemd/system/$u"; then
-      sudo install -m 644 "$D/$u" "/etc/systemd/system/$u"
+    if ! cmp -s "$D/$u" "$UNIT_DIR/$u"; then
+      sudo install -m 644 "$D/$u" "$UNIT_DIR/$u"
       UNITS_CHANGED=1
-      if [ "$u" = dawn-play-native.socket ]; then SOCKET_CHANGED=1; fi
     fi
   done
   if [ "$UNITS_CHANGED" = 1 ]; then sudo systemctl daemon-reload; fi
   sudo systemctl enable dawn-play-native.socket
-  if [ "$SOCKET_CHANGED" = 1 ] || ! sudo systemctl is-active --quiet dawn-play-native.socket; then
-    sudo systemctl restart dawn-play-native.socket
-  fi
+  sudo systemctl start dawn-play-native.socket
   sudo systemctl is-active --quiet dawn-play-native.socket
   sudo -n -u dawn-play /usr/bin/python3 -I -B "$D/canary-check.py" --live --toolchain-id "$TOOLCHAIN_ID" --samples /opt/dawn/site/play-ui/samples
 '
-CANARY_ENV="TOOLCHAIN_ID='$PLAY_TOOLCHAIN_ID'; ACCEPT_DIFF='${DAWN_PLAY_CANARY_ACCEPT_DIFF:-}';"
+# shellcheck disable=SC2016  # the remote shell's variables
+REMOTE_SWAP_CLEANUP='
+  trap - EXIT
+  rm -rf "$SNAP" "$R/.packages.prev" "$P/answers.prev"
+'
+REMOTE_SWAP="$REMOTE_SWAP_BODY
+$REMOTE_RESTART
+$REMOTE_SWAP_CLEANUP"
+CANARY_ENV="TOOLCHAIN_ID='$PLAY_TOOLCHAIN_ID'; ACCEPT_DIFF='${DAWN_PLAY_CANARY_ACCEPT_DIFF:-}'; NO_PREVIOUS='$canary_no_previous';"
 echo "=== checking the new runner against the live one (canary) ==="
 # shellcheck disable=SC2029
 if ! ssh "$HOST" "$CANARY_ENV $REMOTE_CANARY"; then
   echo "error: the runner canary failed its check; the new binary was not swapped in." >&2
-  echo "  The previous runner binary is still live, on the toolchain this deploy synced." >&2
+  echo "  The previous live runner, compiler, packages, sandbox script, and units are untouched." >&2
   echo "  Fix and redeploy, or restore the rollback copy (playground/deploy/DEPLOY.md, \"Rollback copies\")." >&2
   exit 1
 fi
@@ -405,15 +562,15 @@ echo "=== warming the sample answers with the new runner ==="
 # shellcheck disable=SC2029
 if ! ssh "$HOST" "$CANARY_ENV $REMOTE_WARM"; then
   echo "error: the sample answers could not be warmed; the new binary was not swapped in." >&2
-  echo "  The previous runner binary is still live. Read the warm: lines above for the sample that got no answer." >&2
+  echo "  The previous live runner, compiler, packages, sandbox script, and units are untouched. Read the warm: lines above." >&2
   exit 1
 fi
-echo "=== swapping the runner in and checking it through the socket ==="
+echo "=== swapping the runner in, checking through the socket, and restarting LSP ==="
 # shellcheck disable=SC2029
 if ! ssh "$HOST" "$CANARY_ENV $REMOTE_SWAP"; then
-  echo "error: the new runner is live and failed its check through the socket." >&2
+  echo "error: the new runner swap failed and was rolled back (or check live status if rollback errored)." >&2
   echo "  Read journalctl -u 'dawn-play-native@*' and systemctl status dawn-play-native.socket;" >&2
-  echo "  restore the rollback copy if it does not recover (playground/deploy/DEPLOY.md, \"Rollback copies\")." >&2
+  echo "  restore the rollback copy if it did not recover (playground/deploy/DEPLOY.md, \"Rollback copies\")." >&2
   exit 1
 fi
 

@@ -1093,10 +1093,16 @@ def deployment_contract():
     )
     assert invalid_id.returncode == 2, invalid_id.stdout
 
-    assert sudoers.count("NOPASSWD:") == 2
-    assert sudoers.count(
-        "/opt/dawn/playground/sandbox/run-lsp-sandboxed.sh"
-    ) == 1
+    assert sudoers.count("NOPASSWD:") == 3
+    for exact_path in (
+        "/opt/dawn/playground/sandbox/run-sandboxed.sh",
+        "/opt/dawn/playground/sandbox/.run-sandboxed.sh.next",
+        "/opt/dawn/playground/sandbox/run-lsp-sandboxed.sh",
+    ):
+        assert f"dawn-play ALL=(root) NOPASSWD: {exact_path}\n" in sudoers, exact_path
+    for line in sudoers.splitlines():
+        if "NOPASSWD:" in line:
+            assert "*" not in line and "?" not in line, line
     assert '*) NATIVE_BIN="$PWD/$NATIVE_BIN" ;;' in redeploy
     assert 'NATIVE_VERSION=$("$NATIVE_BIN" version)' in redeploy
     commit_guard_contract(redeploy)

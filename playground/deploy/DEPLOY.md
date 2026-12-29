@@ -308,12 +308,38 @@ sandbox units and flock slots:
   the differences are printed either way;
 - the latency gate, the two interleaved: for `/run` hello and `/check` hello
   (20 requests each, spaced out), the candidate's p95 is at most 1.15 times
-  the live one's plus 100 ms.
+  the live one's plus 100 ms (and below the absolute ceilings `RUN_CEILING_MS`
+  and `CHECK_CEILING_MS`).
 
-It adds roughly 2 to 4 minutes to a deploy. A failing canary stops the deploy
-with the new binary not swapped in: the previous runner binary stays live, on
-the toolchain this deploy synced. Fix and redeploy, or restore the rollback
-copy.
+For a one-time cross-runtime cutover where the live previous binary cannot run
+under the new service environment (for example migrating from a `v0.110.0` JVM
+runner to the `v0.111.0+` pure-native runner), set
+`DAWN_PLAY_CANARY_NO_PREVIOUS=1` (default `0`). That passes `--no-previous` to
+`canary-check.py`, skipping only the comparison against the incompatible
+previous binary while still enforcing all candidate expectations, access-line
+checks, absolute latency ceilings, `--warm`, and `--live` verification.
+
+Before the swap, `redeploy.sh` stages `.dawnc.next`, `.dawn-play.next`,
+`.packages.next`, `.run-sandboxed.sh.next`, and `answers.next` beside the live
+paths and validates/updates `/etc/sudoers.d/dawn-play` (which whitelists the
+exact fixed path `/opt/dawn/playground/sandbox/.run-sandboxed.sh.next` with no
+wildcards). Both `REMOTE_CANARY` and `REMOTE_WARM` pass explicit `--set`
+overrides (`DAWNC_BIN`, `PLAY_PACKAGES`, `PLAY_SANDBOX_SCRIPT`) to the
+candidate while `canary-check.py` isolates `--previous` onto the live unit
+(`--prev-env-from /etc/systemd/system/dawn-play-native@.service`) and live
+`toolchain.env` without candidate overrides, so the live runner, compiler,
+packages, sandbox script, answers, `toolchain.env`, systemd units, and LSP
+gateway remain untouched. Inside `REMOTE_SWAP`, `redeploy.sh` snapshots all
+live files and active systemd units, stops `dawn-play-native.socket`, waits for
+in-flight `dawn-play-native@*.service` instances to drain before mutating any
+live file, swaps all files and units, starts the socket, verifies `--live`, and
+restarts + smoke-tests `dawn-play-lsp`. Any failure triggers automatic rollback
+(preserving the snapshot directory if rollback itself encounters an error), and
+snapshots are cleaned up only after `--live` and the LSP smoke pass.
+
+It adds roughly 2 to 4 minutes to a deploy. A failing canary or warm pass stops
+the deploy before any live path changes; a failing swap rolls back automatically.
+Fix and redeploy, or restore the rollback copy.
 
 ### Sample answers
 
@@ -437,22 +463,33 @@ deploy stops before the first rsync and nothing on the server has changed.
 `DAWN_DEPLOY_NO_BACKUP=1` skips it and prints a warning; use it only when the
 disk cannot hold a copy, and take one by hand if you can.
 
-The runner copy holds `bin`, `build`, `playground`, `packages`, `scripts` and
-`site` as they were under `/opt/dawn`; the site copy holds `dist`. To restore
-the runner side, pick the copy and put it back with rsync, then restart:
+The runner copy holds `bin`, `playground` (including `toolchain.env`,
+`sandbox/run-sandboxed.sh`, and `deploy/dawn-play-native*` unit templates),
+`packages`, `scripts` and `site` as they were under `/opt/dawn`; the site copy
+holds `dist`. To restore the runner side (including systemd units and
+environment variables such as `PLAY_JDK`, `DAWN_BIN`, and `DAWN_SEED_CHAIN=jar`
+when rolling back across the `v0.110.0` JVM to `v0.111.0` pure-native cutover),
+pick the copy, put the directories and systemd units back, reload systemd, and
+restart:
 
 ```sh
 ls -d /opt/dawn/.prev-*-runner
 B=/opt/dawn/.prev-0.88.0-20261014T101500Z-runner
-for d in bin build playground packages scripts site; do
+for d in bin playground packages scripts site; do
   [ -d "$B/$d" ] && rsync -a --delete "$B/$d/" "/opt/dawn/$d/"
 done
-sudo systemctl restart dawn-play-lsp
+for u in dawn-play-native.socket dawn-play-native@.service; do
+  [ -f "$B/playground/deploy/$u" ] && sudo install -m 644 "$B/playground/deploy/$u" "/etc/systemd/system/$u"
+done
+sudo systemctl daemon-reload
+sudo systemctl restart dawn-play-native.socket dawn-play-lsp
 ```
 
-The `--delete` makes each directory exactly what it was. The runner needs no
-restart: the next connection starts the restored binary with the restored
-`toolchain.env`. Check the result with
+The `--delete` makes each directory (including `playground/toolchain.env` and
+`playground/sandbox/run-sandboxed.sh`) exactly what it was, and reinstalling
+the unit files restores the service `Environment=` lines (`PLAY_JDK`,
+`DAWN_BIN`, `DAWN_SEED_CHAIN=jar` on pre-`v0.111.0` copies, or pure-native
+`DAWNC_BIN` on `v0.111.0+` copies). Check the result with
 `sudo -u dawn-play curl -s --unix-socket /run/dawn-play/http.sock http://localhost/health`.
 A copy made before K5 also holds `playground/src` and `dawn.toml`; they are
 inert without the JVM runner. To restore the site:

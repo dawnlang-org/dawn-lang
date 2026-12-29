@@ -160,7 +160,16 @@ def preflight_controls(root):
             return 'fixture: dawn 1.2.3\n' + rows[name] + '\tbuild\t' + identity(name) + '\n'
         def emitted(name):
             raw = ('dawn-build-info 1\ntoolchain\tdawn 1.2.3\n' + rows[name]).encode()
-            return '#elif defined(__ELF__)\n  ".byte ' + ','.join(map(str, raw)) + '\\n"\n'
+            byte_line = '  ".byte ' + ','.join(map(str, raw)) + '\\n"\n'
+            # Include wasm and Mach-O arms with distinct trailing bytes so a parser
+            # that fails to stop at #elif/#else/#endif immediately mismatches.
+            decoy = '  ".byte 120,121,122\\n"\n'
+            return (
+                '#if defined(__wasm__)\n' + byte_line + decoy +
+                '#elif defined(__ELF__)\n' + byte_line +
+                '#elif defined(__APPLE__)\n' + byte_line + decoy +
+                '#endif\n'
+            )
         current = {}
         def command(argv):
             argv = list(map(str, argv))
@@ -196,6 +205,29 @@ def preflight_controls(root):
             pass
         else:
             raise AssertionError('accepted corrupt full build identity')
+        # Multi-arm manifest_unit parsing: stop strictly at #elif/#else/#endif
+        # and fail closed on missing or unterminated ELF arms.
+        raw_native = ('dawn-build-info 1\ntoolchain\tdawn 1.2.3\n' + rows['native']).encode()
+        byte_line = '  ".byte ' + ','.join(map(str, raw_native)) + '\\n"\n'
+        decoy = '  ".byte 1,2,3\\n"\n'
+        for multi_arm in (
+            '#ifdef _WIN32\n' + decoy + '#elif defined(__ELF__)\n' + byte_line +
+            '#elif defined(__APPLE__)\n' + byte_line + decoy + '#endif\n',
+            '#ifdef _WIN32\n' + decoy + '#elif defined(__ELF__)\n' + byte_line +
+            '#else\n' + byte_line + decoy + '#endif\n',
+            '#ifdef _WIN32\n' + decoy + '#elif defined(__ELF__)\n' + byte_line + '#endif\n',
+        ):
+            assert module.emitted_manifest(multi_arm, '1.2.3') == (rows['native'], identity('native'))
+        for bad_unit, want_msg in (
+            ('#elif defined(__ELF__)\n' + byte_line, 'unterminated ELF build manifest arm'),
+            ('#if defined(__wasm__)\n' + byte_line + '#endif\n', 'missing ELF build manifest arm'),
+        ):
+            try:
+                module.emitted_manifest(bad_unit, '1.2.3')
+            except ValueError as exc:
+                assert want_msg in str(exc), str(exc)
+            else:
+                raise AssertionError('accepted invalid manifest unit: ' + want_msg)
     print('OK: distinct native/runner identities; same-version stale products and corrupt manifests refused')
 
 

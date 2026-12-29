@@ -2,7 +2,8 @@
 """The canary check for the Playground runner. redeploy.sh runs it on the
 server twice: before the new binary replaces the live one, and after.
 
-    canary-check.py --candidate BIN [--previous BIN] --unit UNIT --toolchain-id "V B"
+    canary-check.py --candidate BIN [--previous BIN | --no-previous] --unit UNIT --toolchain-id "V B"
+                    [--prev-env-from UNIT] [--prev-toolchain-env FILE]
                     [--accept-diff] [--slow-requests 20] [--slow-spacing 1.0]
                     [--inherit-env] [--set NAME=VALUE ...]
     canary-check.py --warm --candidate BIN --unit UNIT --toolchain-id "V B"
@@ -48,7 +49,11 @@ put behind the socket until this passes.
    3.0 s and /check about 1.2 s, and 20 samples carry about 100 ms of noise at
    p95.
 
-Without a previous binary (a first install) 2 and 3 are skipped and say so.
+Without a previous binary (a first install or an explicit `--no-previous`
+cross-runtime cutover), byte-compare (2) and the relative ratio arm of (3) are
+skipped and say so, while the candidate's own expectations (1) and the absolute
+latency ceilings in (3) (`RUN_CEILING_MS` and `CHECK_CEILING_MS`) still run in
+full.
 
 Why the previous native runner and not the JVM runner any more: until K5 the
 canary compared the native runner with the JVM runner of the same commit, which
@@ -176,8 +181,12 @@ def parsed(body):
     return d if isinstance(d, dict) else {}
 
 
-def normalize(body):
-    return re.sub(r'"ms":\d+', '"ms":0', body.decode("utf-8", "replace"))
+def normalize(body, *, replace_tokens=()):
+    text = body.decode("utf-8", "replace")
+    for old, new in replace_tokens:
+        if old and old != new:
+            text = text.replace(old, new)
+    return re.sub(r'"ms":\d+', '"ms":0', text)
 
 
 def p95(samples):
@@ -289,9 +298,27 @@ def toolchain_of(tid):
     return words[0], words[1]
 
 
+def env_file_values(path):
+    """Parse systemd EnvironmentFile= KEY=VALUE assignments (quotes stripped)."""
+    env = {}
+    with open(path, encoding="utf-8") as stream:
+        for raw in stream:
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            name, _, val = line.partition("=")
+            name = name.strip()
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                val = val[1:-1]
+            if name:
+                env[name] = val
+    return env
+
+
 def candidate_env(a):
-    """The environment and working directory a request process of the unit gets,
-    with the answer store switched off (see the header)."""
+    """The environment and working directory the candidate process gets,
+    with the answer store switched off and explicit --set overrides applied."""
     unit = open(a.unit, encoding="utf-8").read()
     env = dict(os.environ) if a.inherit_env else {"PATH": SYSTEMD_PATH}
     env.update(unit_environment(unit))
@@ -299,6 +326,31 @@ def candidate_env(a):
         name, _, value = kv.partition("=")
         env[name] = value
     env["PLAY_TOOLCHAIN_ID"] = a.toolchain_id
+    env["PLAY_ANSWERS"] = ""
+    wd = unit_setting(unit, "WorkingDirectory")
+    return env, (wd if wd and os.path.isdir(wd) else None)
+
+
+def previous_env(a):
+    """The isolated environment and working directory the previous runner gets.
+
+    Reads from --prev-env-from (defaulting to --unit when unset) and its
+    EnvironmentFile= (or --prev-toolchain-env), and NEVER applies candidate
+    --set overrides or backfills the candidate's --toolchain-id. Fails closed
+    if the live toolchain identity is missing.
+    """
+    prev_unit_path = getattr(a, "prev_env_from", "") or a.unit
+    unit = open(prev_unit_path, encoding="utf-8").read()
+    env = dict(os.environ) if a.inherit_env else {"PATH": SYSTEMD_PATH}
+    env.update(unit_environment(unit))
+    env_file = getattr(a, "prev_toolchain_env", "") or unit_setting(unit, "EnvironmentFile").lstrip("-")
+    if env_file and os.path.isfile(env_file):
+        env.update(env_file_values(env_file))
+    if not env.get("PLAY_TOOLCHAIN_ID"):
+        raise SystemExit(
+            "previous runner environment has no PLAY_TOOLCHAIN_ID "
+            "(missing or empty live toolchain.env); pass --no-previous for an explicit cross-runtime cutover"
+        )
     env["PLAY_ANSWERS"] = ""
     wd = unit_setting(unit, "WorkingDirectory")
     return env, (wd if wd and os.path.isdir(wd) else None)
@@ -318,11 +370,25 @@ def warm(a):
 
 def pre_swap(a):
     tc = toolchain_of(a.toolchain_id)
-    env, cwd = candidate_env(a)
-    cand = direct(a.candidate, env, cwd)
-    prev = direct(a.previous, env, cwd) if a.previous and os.access(a.previous, os.X_OK) else None
-    if prev is None:
-        print(f"note: no previous runner at {a.previous!r}; checking the candidate's own answers only")
+    if getattr(a, "no_previous", False) and a.previous:
+        raise SystemExit("--no-previous cannot be combined with --previous")
+    cand_env, cand_cwd = candidate_env(a)
+    cand = direct(a.candidate, cand_env, cand_cwd)
+    prev_replace = ()
+    if getattr(a, "no_previous", False):
+        prev = None
+        print("note: --no-previous set; skipping previous runner comparison and checking candidate expectations and absolute ceilings only")
+    else:
+        if a.previous and os.access(a.previous, os.X_OK):
+            prev_env, prev_cwd = previous_env(a)
+            prev = direct(a.previous, prev_env, prev_cwd)
+            prev_tid = prev_env.get("PLAY_TOOLCHAIN_ID", "")
+            if len(prev_tid.split()) == 2:
+                prev_tc = toolchain_of(prev_tid)
+                prev_replace = ((prev_tc[1], tc[1]), (prev_tc[0], tc[0]))
+        else:
+            prev = None
+            print(f"note: no previous runner at {a.previous!r}; checking the candidate's own answers and absolute ceilings only")
     bad = differ = 0
     for name, m, p, b, code, expect in CASES:
         out, err = cand(m, p, b)
@@ -336,7 +402,7 @@ def pre_swap(a):
         bad += 0 if good and logged else 1
         if prev is not None:
             pst, pbody = split(prev(m, p, b)[0])
-            if (pst, normalize(pbody)) != (st, normalize(body)):
+            if (pst, normalize(pbody, replace_tokens=prev_replace)) != (st, normalize(body)):
                 differ += 1
                 print(f"  {'note' if a.accept_diff else 'FAIL'} {name}: previous {pst} / candidate {st} differ")
                 print("    previous :", normalize(pbody)[:300])
@@ -346,15 +412,16 @@ def pre_swap(a):
               + (" (differences accepted)" if differ and a.accept_diff else ""))
         if differ and not a.accept_diff:
             bad += 1
-        n = a.slow_requests
-        slow_specs = (
-            ("/run hello", "/run", run_hello_ok, RUN_CEILING_MS),
-            ("/check hello", "/check", check_hello_ok, CHECK_CEILING_MS),
-        )
-        for name, path, expect, ceiling_ms in slow_specs:
-            pt, ct = [], []
-            sample_failed = False
-            for i in range(n):
+    n = a.slow_requests
+    slow_specs = (
+        ("/run hello", "/run", run_hello_ok, RUN_CEILING_MS),
+        ("/check hello", "/check", check_hello_ok, CHECK_CEILING_MS),
+    )
+    for name, path, expect, ceiling_ms in slow_specs:
+        pt, ct = [], []
+        sample_failed = False
+        for i in range(n):
+            if prev is not None:
                 try:
                     pt.append(timed(prev, "POST", path, j(HELLO), expect=expect))
                 except RuntimeError as exc:
@@ -362,26 +429,32 @@ def pre_swap(a):
                     sample_failed = True
                     bad += 1
                     break
-                try:
-                    ct.append(timed(cand, "POST", path, j(HELLO), expect=expect))
-                except RuntimeError as exc:
-                    print(f"  FAIL {name} (candidate sample {i + 1}/{n}): {exc}")
-                    sample_failed = True
-                    bad += 1
-                    break
-                if a.slow_spacing and i + 1 < n:
-                    time.sleep(a.slow_spacing)
-            if sample_failed:
-                continue
-            pp, cp = p95(pt), p95(ct)
+            try:
+                ct.append(timed(cand, "POST", path, j(HELLO), expect=expect))
+            except RuntimeError as exc:
+                print(f"  FAIL {name} (candidate sample {i + 1}/{n}): {exc}")
+                sample_failed = True
+                bad += 1
+                break
+            if a.slow_spacing and i + 1 < n:
+                time.sleep(a.slow_spacing)
+        if sample_failed:
+            continue
+        cp = p95(ct)
+        if prev is not None:
+            pp = p95(pt)
             rel_limit = SLOW_RATIO * pp + SLOW_SLACK_MS
             limit = min(rel_limit, ceiling_ms)
             ok = gate_ok(cp, pp, ceiling_ms=ceiling_ms)
             print(f"{name} over {n} requests each: previous p95 {pp:.0f} ms, candidate p95 {cp:.0f} ms "
                   f"(limit min({SLOW_RATIO:g} x previous + {SLOW_SLACK_MS:g} = {rel_limit:.0f}, "
                   f"ceiling {ceiling_ms:g}) = {limit:.0f} ms)")
-            print(f"  {'ok  ' if ok else 'FAIL'} candidate {path} p95 within the limit")
-            bad += 0 if ok else 1
+        else:
+            ok = ceiling_ok(cp, ceiling_ms=ceiling_ms)
+            print(f"{name} over {n} requests (no previous): candidate p95 {cp:.0f} ms "
+                  f"(ceiling {ceiling_ms:g} ms)")
+        print(f"  {'ok  ' if ok else 'FAIL'} candidate {path} p95 within the limit")
+        bad += 0 if ok else 1
     return 1 if bad else 0
 
 
@@ -517,14 +590,80 @@ def self_test():
                           "POST", "/compile", "200", tc, None)
     assert access_line_ok("200 GET /health toolchain=0.94.0/b1:96af8ed9c5f2\n", "GET", "/health", "200", tc, None)
     assert access_line_ok("413 (unreadable request)\n", "POST", "/run", "413", tc, None)
-    # the candidate's environment never carries a store, whatever the unit says
+    # the candidate's environment never carries a store, whatever the unit says,
+    # and explicit --set overrides apply ONLY to candidate_env, never to previous_env
     import contextlib, io, tempfile
-    with tempfile.NamedTemporaryFile("w", suffix=".service") as f:
-        f.write("[Service]\nEnvironment=PLAY_ANSWERS=/opt/dawn/playground/answers\nEnvironment=DAWNC_BIN=/x/dawnc\n")
-        f.flush()
-        args = argparse.Namespace(unit=f.name, inherit_env=False, set=[], toolchain_id="0.94.0 b1:96af8ed9c5f2")
-        env, _ = candidate_env(args)
-    assert env["PLAY_ANSWERS"] == "" and env["DAWNC_BIN"] == "/x/dawnc" and env["PLAY_TOOLCHAIN_ID"] == args.toolchain_id, env
+    with tempfile.TemporaryDirectory() as td:
+        cand_unit = os.path.join(td, "cand.service")
+        prev_unit = os.path.join(td, "prev.service")
+        prev_tc_env = os.path.join(td, "toolchain.env")
+        with open(prev_tc_env, "w", encoding="utf-8") as tf:
+            tf.write('PLAY_TOOLCHAIN_ID="0.111.0 b1:111111111111"\n')
+        with open(cand_unit, "w", encoding="utf-8") as cf:
+            cf.write(
+                "[Service]\n"
+                "Environment=PLAY_ANSWERS=/opt/dawn/playground/answers\n"
+                "Environment=DAWNC_BIN=/opt/dawn/bin/dawnc\n"
+                "Environment=PLAY_PACKAGES=/opt/dawn/packages\n"
+                "Environment=PLAY_SANDBOX_SCRIPT=/opt/dawn/playground/sandbox/run-sandboxed.sh\n"
+            )
+        with open(prev_unit, "w", encoding="utf-8") as pf:
+            pf.write(
+                "[Service]\n"
+                "Environment=PLAY_ANSWERS=/opt/dawn/playground/answers\n"
+                "Environment=DAWNC_BIN=/opt/dawn/bin/dawnc\n"
+                "Environment=PLAY_PACKAGES=/opt/dawn/packages\n"
+                "Environment=PLAY_SANDBOX_SCRIPT=/opt/dawn/playground/sandbox/run-sandboxed.sh\n"
+                f"EnvironmentFile={prev_tc_env}\n"
+            )
+        args = argparse.Namespace(
+            unit=cand_unit,
+            prev_env_from=prev_unit,
+            prev_toolchain_env="",
+            inherit_env=False,
+            set=[
+                "DAWNC_BIN=/opt/dawn/bin/.dawnc.next",
+                "PLAY_PACKAGES=/opt/dawn/.packages.next",
+                "PLAY_SANDBOX_SCRIPT=/opt/dawn/playground/sandbox/.run-sandboxed.sh.next",
+            ],
+            toolchain_id="0.112.0 b1:222222222222",
+        )
+        c_env, _ = candidate_env(args)
+        p_env, _ = previous_env(args)
+    assert c_env["PLAY_ANSWERS"] == "", c_env
+    assert c_env["DAWNC_BIN"] == "/opt/dawn/bin/.dawnc.next", c_env
+    assert c_env["PLAY_PACKAGES"] == "/opt/dawn/.packages.next", c_env
+    assert c_env["PLAY_SANDBOX_SCRIPT"] == "/opt/dawn/playground/sandbox/.run-sandboxed.sh.next", c_env
+    assert c_env["PLAY_TOOLCHAIN_ID"] == "0.112.0 b1:222222222222", c_env
+    # Negative control: previous_env must NEVER receive candidate --set overrides or candidate toolchain id
+    assert p_env["PLAY_ANSWERS"] == "", p_env
+    assert p_env["DAWNC_BIN"] == "/opt/dawn/bin/dawnc", p_env
+    assert p_env["PLAY_PACKAGES"] == "/opt/dawn/packages", p_env
+    assert p_env["PLAY_SANDBOX_SCRIPT"] == "/opt/dawn/playground/sandbox/run-sandboxed.sh", p_env
+    assert p_env["PLAY_TOOLCHAIN_ID"] == "0.111.0 b1:111111111111", p_env
+    # Negative control: missing or empty live toolchain.env must fail closed
+    # rather than backfilling candidate's --toolchain-id into previous_env
+    with tempfile.TemporaryDirectory() as td:
+        empty_tc = os.path.join(td, "empty.env")
+        open(empty_tc, "w", encoding="utf-8").close()
+        for env_path in (os.path.join(td, "missing.env"), empty_tc):
+            no_tc_unit = os.path.join(td, "prev-missing.service")
+            with open(no_tc_unit, "w", encoding="utf-8") as nf:
+                nf.write(f"[Service]\nEnvironment=DAWNC_BIN=/opt/dawn/bin/dawnc\nEnvironmentFile={env_path}\n")
+            bad_args = argparse.Namespace(
+                unit=no_tc_unit,
+                prev_env_from=no_tc_unit,
+                prev_toolchain_env="",
+                inherit_env=False,
+                set=[],
+                toolchain_id="0.112.0 b1:222222222222",
+            )
+            try:
+                previous_env(bad_args)
+            except SystemExit as exc:
+                assert "has no PLAY_TOOLCHAIN_ID" in str(exc) and "--no-previous" in str(exc), exc
+            else:
+                raise AssertionError(f"previous_env accepted missing/empty toolchain.env ({env_path})")
 
     # end-to-end pre_swap() negative controls: HTTP 200 timeout payloads and dual-arm ceiling breaches
     stub_source = '''#!{py}
@@ -580,12 +719,13 @@ else:
             seen = [ln.strip() for ln in cf if ln.strip()]
             k = sum(1 for ln in seen if ln == path)
             cf.write(path + "\\n")
-        # First two calls (cand + prev) are the CASES check; k >= 2 is the timed loop.
-        if k >= 2 and delay_ms > 0:
+        # First calls in CASES (2 with previous, 1 without) precede the timed loop.
+        cases_calls = int(os.environ.get("STUB_CASES_CALLS", "2"))
+        if k >= cases_calls and delay_ms > 0:
             time.sleep(delay_ms / 1000.0)
-        if k >= 2 and mode == "timeout-run" and path == "/run":
+        if k >= cases_calls and mode == "timeout-run" and path == "/run":
             respond("200 OK", {{"ok": False, "phase": "timeout", "output": "timed out"}}, sha)
-        elif k >= 2 and mode == "timeout-check" and path == "/check":
+        elif k >= cases_calls and mode == "timeout-check" and path == "/check":
             respond("200 OK", {{"ok": False, "phase": "timeout", "output": "timed out"}}, sha)
         elif path == "/run":
             respond("200 OK", {{"ok": True, "phase": "run", "exit": 0, "output": "hello\\n", "truncated": False, "ms": 1}}, sha)
@@ -594,32 +734,96 @@ else:
 '''.format(py=sys.executable)
 
     with tempfile.TemporaryDirectory() as d:
+        base_tc_file = os.path.join(d, "base-toolchain.env")
+        with open(base_tc_file, "w", encoding="utf-8") as btf:
+            btf.write('PLAY_TOOLCHAIN_ID="0.94.0 b1:96af8ed9c5f2"\n')
         unit_file = os.path.join(d, "play.service")
         with open(unit_file, "w", encoding="utf-8") as uf:
-            uf.write("[Service]\nEnvironment=PLAY_ANSWERS=\n")
+            uf.write(f"[Service]\nEnvironment=PLAY_ANSWERS=\nEnvironmentFile={base_tc_file}\n")
         stub = os.path.join(d, "stub-runner")
         with open(stub, "w", encoding="utf-8") as sf:
             sf.write(stub_source)
         os.chmod(stub, 0o755)
 
-        def run_pre_swap(mode, delay_ms=0.0):
-            cnt = os.path.join(d, f"cnt-{mode}-{delay_ms}")
+        def run_pre_swap(mode, delay_ms=0.0, *, no_previous=False, previous=stub,
+                         prev_env_from="", extra_set=()):
+            cnt = os.path.join(d, f"cnt-{mode}-{delay_ms}-{int(no_previous)}-{bool(prev_env_from)}")
             if os.path.exists(cnt):
                 os.unlink(cnt)
+            cases_calls = 1 if (no_previous or not previous) else 2
             ns = argparse.Namespace(
-                candidate=stub, previous=stub, unit=unit_file,
+                candidate=stub, previous=previous, no_previous=no_previous, unit=unit_file,
+                prev_env_from=prev_env_from, prev_toolchain_env="",
                 toolchain_id="0.94.0 b1:96af8ed9c5f2", accept_diff=False,
-                inherit_env=True, set=[f"STUB_MODE={mode}", f"STUB_COUNT={cnt}", f"STUB_DELAY_MS={delay_ms}"],
+                inherit_env=True, set=list(extra_set),
                 slow_requests=2, slow_spacing=0.0,
             )
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                rc = pre_swap(ns)
+            saved_env = {k: os.environ.get(k) for k in ("STUB_MODE", "STUB_COUNT", "STUB_DELAY_MS", "STUB_CASES_CALLS")}
+            os.environ["STUB_MODE"] = mode
+            os.environ["STUB_COUNT"] = cnt
+            os.environ["STUB_DELAY_MS"] = str(delay_ms)
+            os.environ["STUB_CASES_CALLS"] = str(cases_calls)
+            try:
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = pre_swap(ns)
+            finally:
+                for k, v in saved_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
             calls = open(cnt).read().splitlines() if os.path.exists(cnt) else []
             return rc, buf.getvalue(), calls
 
         rc, out, _ = run_pre_swap("ok")
         assert rc == 0, out
+
+        # End-to-end dual-environment isolation control in pre_swap():
+        # previous binary asserts it sees live env + live toolchain.env, never candidate --set
+        prev_tc_file = os.path.join(d, "live-toolchain.env")
+        with open(prev_tc_file, "w", encoding="utf-8") as ptf:
+            ptf.write('PLAY_TOOLCHAIN_ID="0.93.0 b1:111111111111"\n')
+        prev_unit_file = os.path.join(d, "live.service")
+        with open(prev_unit_file, "w", encoding="utf-8") as puf:
+            puf.write(
+                "[Service]\n"
+                "Environment=DAWNC_BIN=/opt/dawn/bin/dawnc\n"
+                "Environment=PLAY_SANDBOX_SCRIPT=/opt/dawn/playground/sandbox/run-sandboxed.sh\n"
+                f"EnvironmentFile={prev_tc_file}\n"
+            )
+        prev_spy = os.path.join(d, "prev-spy")
+        with open(prev_spy, "w", encoding="utf-8") as psf:
+            psf.write(
+                f"#!{sys.executable}\n"
+                "import os, sys\n"
+                "assert os.environ.get('DAWNC_BIN') == '/opt/dawn/bin/dawnc', os.environ.get('DAWNC_BIN')\n"
+                "assert os.environ.get('PLAY_SANDBOX_SCRIPT') == '/opt/dawn/playground/sandbox/run-sandboxed.sh', os.environ.get('PLAY_SANDBOX_SCRIPT')\n"
+                "assert os.environ.get('PLAY_TOOLCHAIN_ID') == '0.93.0 b1:111111111111', os.environ.get('PLAY_TOOLCHAIN_ID')\n"
+                f"os.execv({stub!r}, [{stub!r}] + sys.argv[1:])\n"
+            )
+        os.chmod(prev_spy, 0o755)
+        rc, out, _ = run_pre_swap(
+            "ok",
+            previous=prev_spy,
+            prev_env_from=prev_unit_file,
+            extra_set=[
+                "DAWNC_BIN=/opt/dawn/bin/.dawnc.next",
+                "PLAY_SANDBOX_SCRIPT=/opt/dawn/playground/sandbox/.run-sandboxed.sh.next",
+            ],
+        )
+        assert rc == 0, out
+
+        # pre_swap() also refuses --previous when live toolchain.env is missing
+        missing_tc_unit = os.path.join(d, "missing-tc.service")
+        with open(missing_tc_unit, "w", encoding="utf-8") as muf:
+            muf.write(f"[Service]\nEnvironmentFile={os.path.join(d, 'no-such.env')}\n")
+        try:
+            run_pre_swap("ok", previous=stub, prev_env_from=missing_tc_unit)
+        except SystemExit as exc:
+            assert "has no PLAY_TOOLCHAIN_ID" in str(exc) and "--no-previous" in str(exc), exc
+        else:
+            raise AssertionError("pre_swap accepted --previous with missing live toolchain.env")
 
         # HTTP 200 timeout payload in timed /run loop fails immediately without taking sample 2
         rc, out, calls = run_pre_swap("timeout-run")
@@ -641,6 +845,36 @@ else:
             globals()["RUN_CEILING_MS"] = saved_ceiling
         assert rc == 1 and "FAIL candidate /run p95 within the limit" in out, out
 
+        # --no-previous cutover mode: skips previous compare, still runs candidate expectations,
+        # timed payload contract checks, and absolute latency ceilings
+        rc, out, calls = run_pre_swap("ok", no_previous=True, previous="")
+        assert rc == 0 and "--no-previous set" in out and "(no previous)" in out, out
+        assert calls.count("/run") == 3 and calls.count("/check") == 3, (calls, out)
+
+        rc, out, calls = run_pre_swap("timeout-run", no_previous=True, previous="")
+        assert rc == 1 and "unexpected payload" in out, out
+        assert calls.count("/run") == 2, (calls, out)
+
+        rc, out, calls = run_pre_swap("timeout-check", no_previous=True, previous="")
+        assert rc == 1 and "unexpected payload" in out, out
+        assert calls.count("/check") == 2, (calls, out)
+
+        saved_ceiling = RUN_CEILING_MS
+        try:
+            globals()["RUN_CEILING_MS"] = 20.0
+            rc, out, _ = run_pre_swap("ok", delay_ms=50.0, no_previous=True, previous="")
+        finally:
+            globals()["RUN_CEILING_MS"] = saved_ceiling
+        assert rc == 1 and "FAIL candidate /run p95 within the limit" in out, out
+
+        # --no-previous combined with --previous fails closed
+        try:
+            run_pre_swap("ok", no_previous=True, previous=stub)
+        except SystemExit as exc:
+            assert "--no-previous cannot be combined with --previous" in str(exc), exc
+        else:
+            raise AssertionError("--no-previous accepted --previous")
+
     print("canary-check self-test ok")
     return 0
 
@@ -651,7 +885,10 @@ def main():
     ap.add_argument("--live", action="store_true")
     ap.add_argument("--candidate")
     ap.add_argument("--previous", default="")
+    ap.add_argument("--no-previous", action="store_true")
     ap.add_argument("--unit")
+    ap.add_argument("--prev-env-from", default="")
+    ap.add_argument("--prev-toolchain-env", default="")
     ap.add_argument("--toolchain-id")
     ap.add_argument("--accept-diff", action="store_true")
     ap.add_argument("--inherit-env", action="store_true")
