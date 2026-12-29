@@ -97,6 +97,224 @@ typedef struct {
   dawn_sb_buf *sb;
 } dawn_chan_item;
 
+/* ---- Shared lazy cross-platform readiness notification pair ---- */
+
+typedef struct dawn_notify_pair {
+  bool initialized;
+#ifdef __linux__
+  int read_fd;
+  int write_fd;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+  int read_pipe[2];
+  int write_pipe[2];
+#endif
+  bool read_signaled;
+  bool write_signaled;
+} dawn_notify_pair;
+
+static void dawn_notify_pair_reset(dawn_notify_pair *np) {
+  np->initialized = false;
+#ifdef __linux__
+  np->read_fd = -1;
+  np->write_fd = -1;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+  np->read_pipe[0] = -1;
+  np->read_pipe[1] = -1;
+  np->write_pipe[0] = -1;
+  np->write_pipe[1] = -1;
+#endif
+  np->read_signaled = false;
+  np->write_signaled = false;
+}
+
+#if !defined(__linux__) && (defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__))
+static bool dawn_notify_set_nonblock_cloexec(int fd) {
+  int fl = fcntl(fd, F_GETFL, 0);
+  if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) return false;
+  int fdfl = fcntl(fd, F_GETFD, 0);
+  if (fdfl < 0 || fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC) < 0) return false;
+  return true;
+}
+#endif
+
+static void dawn_notify_pair_sync_locked(dawn_notify_pair *np,
+                                         bool want_read,
+                                         bool want_write) {
+  if (!np->initialized) return;
+#ifdef __linux__
+  if (want_read != np->read_signaled) {
+    if (want_read) {
+      uint64_t one = 1;
+      ssize_t r;
+      do { r = write(np->read_fd, &one, sizeof one); } while (r < 0 && errno == EINTR);
+      (void)r;
+    } else {
+      uint64_t val = 0;
+      ssize_t r;
+      do { r = read(np->read_fd, &val, sizeof val); } while (r < 0 && errno == EINTR);
+      (void)r;
+    }
+    np->read_signaled = want_read;
+  }
+  if (want_write != np->write_signaled) {
+    if (want_write) {
+      uint64_t one = 1;
+      ssize_t r;
+      do { r = write(np->write_fd, &one, sizeof one); } while (r < 0 && errno == EINTR);
+      (void)r;
+    } else {
+      uint64_t val = 0;
+      ssize_t r;
+      do { r = read(np->write_fd, &val, sizeof val); } while (r < 0 && errno == EINTR);
+      (void)r;
+    }
+    np->write_signaled = want_write;
+  }
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+  if (want_read != np->read_signaled) {
+    if (want_read) {
+      unsigned char b = 1;
+      ssize_t r;
+      do { r = write(np->read_pipe[1], &b, 1); } while (r < 0 && errno == EINTR);
+      (void)r;
+    } else {
+      unsigned char drain[32];
+      for (;;) {
+        ssize_t r = read(np->read_pipe[0], drain, sizeof drain);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+      }
+    }
+    np->read_signaled = want_read;
+  }
+  if (want_write != np->write_signaled) {
+    if (want_write) {
+      unsigned char b = 1;
+      ssize_t r;
+      do { r = write(np->write_pipe[1], &b, 1); } while (r < 0 && errno == EINTR);
+      (void)r;
+    } else {
+      unsigned char drain[32];
+      for (;;) {
+        ssize_t r = read(np->write_pipe[0], drain, sizeof drain);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+      }
+    }
+    np->write_signaled = want_write;
+  }
+#else
+  (void)want_read;
+  (void)want_write;
+#endif
+}
+
+static bool dawn_notify_pair_init_locked(dawn_notify_pair *np,
+                                         bool want_read,
+                                         bool want_write,
+                                         int *out_errno) {
+  if (np->initialized) {
+    dawn_notify_pair_sync_locked(np, want_read, want_write);
+    return true;
+  }
+#ifdef __linux__
+  int rfd = eventfd(want_read ? 1u : 0u, EFD_NONBLOCK | EFD_CLOEXEC);
+  if (rfd < 0) {
+    if (out_errno != NULL) *out_errno = errno;
+    return false;
+  }
+  int wfd = eventfd(want_write ? 1u : 0u, EFD_NONBLOCK | EFD_CLOEXEC);
+  if (wfd < 0) {
+    int err = errno;
+    close(rfd);
+    if (out_errno != NULL) *out_errno = err;
+    return false;
+  }
+  np->read_fd = rfd;
+  np->write_fd = wfd;
+  np->read_signaled = want_read;
+  np->write_signaled = want_write;
+  np->initialized = true;
+  return true;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+  int rp[2] = {-1, -1};
+  int wp[2] = {-1, -1};
+  if (pipe(rp) != 0) {
+    if (out_errno != NULL) *out_errno = errno;
+    return false;
+  }
+  if (pipe(wp) != 0) {
+    int err = errno;
+    close(rp[0]); close(rp[1]);
+    if (out_errno != NULL) *out_errno = err;
+    return false;
+  }
+  if (!dawn_notify_set_nonblock_cloexec(rp[0]) ||
+      !dawn_notify_set_nonblock_cloexec(rp[1]) ||
+      !dawn_notify_set_nonblock_cloexec(wp[0]) ||
+      !dawn_notify_set_nonblock_cloexec(wp[1])) {
+    int err = errno;
+    close(rp[0]); close(rp[1]);
+    close(wp[0]); close(wp[1]);
+    if (out_errno != NULL) *out_errno = err;
+    return false;
+  }
+  np->read_pipe[0] = rp[0];
+  np->read_pipe[1] = rp[1];
+  np->write_pipe[0] = wp[0];
+  np->write_pipe[1] = wp[1];
+  np->read_signaled = false;
+  np->write_signaled = false;
+  np->initialized = true;
+  dawn_notify_pair_sync_locked(np, want_read, want_write);
+  return true;
+#else
+  (void)want_read;
+  (void)want_write;
+  if (out_errno != NULL) *out_errno = ENOSYS;
+  return false;
+#endif
+}
+
+static int dawn_notify_pair_dup_locked(dawn_notify_pair *np,
+                                       bool for_write,
+                                       bool want_read,
+                                       bool want_write,
+                                       int *out_errno) {
+  if (!dawn_notify_pair_init_locked(np, want_read, want_write, out_errno)) {
+    return -1;
+  }
+#ifdef __linux__
+  int src_fd = for_write ? np->write_fd : np->read_fd;
+  int dup_fd = fcntl(src_fd, F_DUPFD_CLOEXEC, 0);
+  if (dup_fd < 0 && out_errno != NULL) *out_errno = errno;
+  return dup_fd;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+  int src_fd = for_write ? np->write_pipe[0] : np->read_pipe[0];
+  int dup_fd = fcntl(src_fd, F_DUPFD_CLOEXEC, 0);
+  if (dup_fd < 0 && out_errno != NULL) *out_errno = errno;
+  return dup_fd;
+#else
+  (void)for_write;
+  if (out_errno != NULL) *out_errno = ENOSYS;
+  return -1;
+#endif
+}
+
+static void dawn_notify_pair_destroy(dawn_notify_pair *np) {
+  if (!np->initialized) return;
+#ifdef __linux__
+  if (np->read_fd >= 0) close(np->read_fd);
+  if (np->write_fd >= 0) close(np->write_fd);
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+  if (np->read_pipe[0] >= 0) close(np->read_pipe[0]);
+  if (np->read_pipe[1] >= 0) close(np->read_pipe[1]);
+  if (np->write_pipe[0] >= 0) close(np->write_pipe[0]);
+  if (np->write_pipe[1] >= 0) close(np->write_pipe[1]);
+#endif
+  dawn_notify_pair_reset(np);
+}
+
 typedef struct {
   int32_t refc; /* accessed exclusively via __atomic_* */
   pthread_mutex_t mu;
@@ -108,18 +326,7 @@ typedef struct {
   int64_t head;
   int64_t count;
   bool closed;
-#ifdef __linux__
-  int read_efd;
-  int write_efd;
-  bool read_sig;
-  bool write_sig;
-#elif defined(__APPLE__)
-  int read_pipe[2];
-  int write_pipe[2];
-  bool watch_pipes_init;
-  bool read_sig;
-  bool write_sig;
-#endif
+  dawn_notify_pair notify;
 } dawn_chan;
 
 typedef struct {
@@ -450,76 +657,9 @@ dawn_adt *dawn_io_domain_shared_drop(int64_t handle) {
 /* ---- Channel helpers & primitives ---- */
 
 static void dawn_chan_sync_efds_locked(dawn_chan *c) {
-#ifdef __linux__
   bool want_read = (c->count > 0 || c->closed);
   bool want_write = (c->closed || c->cap == 0 || c->count < c->cap);
-  if (want_read != c->read_sig) {
-    if (want_read) {
-      uint64_t one = 1;
-      ssize_t r;
-      do { r = write(c->read_efd, &one, sizeof one); } while (r < 0 && errno == EINTR);
-      (void)r;
-    } else {
-      uint64_t val = 0;
-      ssize_t r;
-      do { r = read(c->read_efd, &val, sizeof val); } while (r < 0 && errno == EINTR);
-      (void)r;
-    }
-    c->read_sig = want_read;
-  }
-  if (want_write != c->write_sig) {
-    if (want_write) {
-      uint64_t one = 1;
-      ssize_t r;
-      do { r = write(c->write_efd, &one, sizeof one); } while (r < 0 && errno == EINTR);
-      (void)r;
-    } else {
-      uint64_t val = 0;
-      ssize_t r;
-      do { r = read(c->write_efd, &val, sizeof val); } while (r < 0 && errno == EINTR);
-      (void)r;
-    }
-    c->write_sig = want_write;
-  }
-#elif defined(__APPLE__)
-  if (!c->watch_pipes_init) return;
-  bool want_read = (c->count > 0 || c->closed);
-  bool want_write = (c->closed || c->cap == 0 || c->count < c->cap);
-  if (want_read != c->read_sig) {
-    if (want_read) {
-      unsigned char b = 1;
-      ssize_t r;
-      do { r = write(c->read_pipe[1], &b, 1); } while (r < 0 && errno == EINTR);
-      (void)r;
-    } else {
-      unsigned char drain[32];
-      for (;;) {
-        ssize_t r = read(c->read_pipe[0], drain, sizeof drain);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) break;
-      }
-    }
-    c->read_sig = want_read;
-  }
-  if (want_write != c->write_sig) {
-    if (want_write) {
-      unsigned char b = 1;
-      ssize_t r;
-      do { r = write(c->write_pipe[1], &b, 1); } while (r < 0 && errno == EINTR);
-      (void)r;
-    } else {
-      unsigned char drain[32];
-      for (;;) {
-        ssize_t r = read(c->write_pipe[0], drain, sizeof drain);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) break;
-      }
-    }
-    c->write_sig = want_write;
-  }
-#else
-  (void)c;
-#endif
+  dawn_notify_pair_sync_locked(&c->notify, want_read, want_write);
 }
 
 static void dawn_chan_release(dawn_chan *c) {
@@ -535,17 +675,7 @@ static void dawn_chan_release(dawn_chan *c) {
       }
     }
     dawn_sys_free(c->ring);
-#ifdef __linux__
-    if (c->read_efd >= 0) close(c->read_efd);
-    if (c->write_efd >= 0) close(c->write_efd);
-#elif defined(__APPLE__)
-    if (c->watch_pipes_init) {
-      if (c->read_pipe[0] >= 0) close(c->read_pipe[0]);
-      if (c->read_pipe[1] >= 0) close(c->read_pipe[1]);
-      if (c->write_pipe[0] >= 0) close(c->write_pipe[0]);
-      if (c->write_pipe[1] >= 0) close(c->write_pipe[1]);
-    }
-#endif
+    dawn_notify_pair_destroy(&c->notify);
     pthread_cond_destroy(&c->not_full);
     pthread_cond_destroy(&c->not_empty);
     pthread_mutex_destroy(&c->mu);
@@ -673,31 +803,7 @@ dawn_adt *dawn_io_domain_chan_new(int64_t cap) {
     return dawn_io_foreign_err("domain.oom", "domain.chan_new: out of memory");
   }
   c->buf_cap = init_cap;
-#ifdef __linux__
-  c->read_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-  c->write_efd = eventfd(1, EFD_NONBLOCK | EFD_CLOEXEC);
-  c->read_sig = false;
-  c->write_sig = true;
-  if (c->read_efd < 0 || c->write_efd < 0) {
-    int err = errno;
-    if (c->read_efd >= 0) close(c->read_efd);
-    if (c->write_efd >= 0) close(c->write_efd);
-    dawn_sys_free(c->ring);
-    pthread_cond_destroy(&c->not_full);
-    pthread_cond_destroy(&c->not_empty);
-    pthread_mutex_destroy(&c->mu);
-    dawn_sys_free(c);
-    return dawn_dom_errno_err("domain.chan_failed", "domain.chan_new", err);
-  }
-#elif defined(__APPLE__)
-  c->read_pipe[0] = -1;
-  c->read_pipe[1] = -1;
-  c->write_pipe[0] = -1;
-  c->write_pipe[1] = -1;
-  c->watch_pipes_init = false;
-  c->read_sig = false;
-  c->write_sig = false;
-#endif
+  dawn_notify_pair_reset(&c->notify);
 
   pthread_mutex_lock(&dawn_chan_mu);
   int64_t h = dawn_chan_install_locked(c);
@@ -945,66 +1051,17 @@ dawn_adt *dawn_io_domain_chan_recv_shared(int64_t handle, bool block) {
   return dawn_ok(dawn_some(dawn_box_int(sh)));
 }
 
-#ifdef __APPLE__
-static bool dawn_chan_set_nonblock_cloexec(int fd) {
-  int fl = fcntl(fd, F_GETFL, 0);
-  if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) return false;
-  int fdfl = fcntl(fd, F_GETFD, 0);
-  if (fdfl < 0 || fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC) < 0) return false;
-  return true;
-}
-
-static bool dawn_chan_init_watch_pipes_locked(dawn_chan *c) {
-  if (c->watch_pipes_init) return true;
-  int rp[2] = {-1, -1};
-  int wp[2] = {-1, -1};
-  if (pipe(rp) != 0) return false;
-  if (pipe(wp) != 0) {
-    close(rp[0]); close(rp[1]);
-    return false;
-  }
-  if (!dawn_chan_set_nonblock_cloexec(rp[0]) ||
-      !dawn_chan_set_nonblock_cloexec(rp[1]) ||
-      !dawn_chan_set_nonblock_cloexec(wp[0]) ||
-      !dawn_chan_set_nonblock_cloexec(wp[1])) {
-    close(rp[0]); close(rp[1]);
-    close(wp[0]); close(wp[1]);
-    return false;
-  }
-  c->read_pipe[0] = rp[0];
-  c->read_pipe[1] = rp[1];
-  c->write_pipe[0] = wp[0];
-  c->write_pipe[1] = wp[1];
-  c->read_sig = false;
-  c->write_sig = false;
-  c->watch_pipes_init = true;
-  dawn_chan_sync_efds_locked(c);
-  return true;
-}
-#endif
-
 dawn_adt *dawn_io_domain_chan_watch(int64_t handle, bool for_write) {
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
   dawn_chan *c = NULL;
   int rc = dawn_chan_acquire(handle, &c);
   if (rc != 0) return dawn_dom_handle_err("domain.chan_watch", "Channel", rc);
-#ifdef __linux__
-  int src_fd = for_write ? c->write_efd : c->read_efd;
-  int dup_fd = fcntl(src_fd, F_DUPFD_CLOEXEC, 0);
-  int err = errno;
-#else
   pthread_mutex_lock(&c->mu);
-  int dup_fd = -1;
+  bool want_read = (c->count > 0 || c->closed);
+  bool want_write = (c->closed || c->cap == 0 || c->count < c->cap);
   int err = 0;
-  if (dawn_chan_init_watch_pipes_locked(c)) {
-    int src_fd = for_write ? c->write_pipe[0] : c->read_pipe[0];
-    dup_fd = fcntl(src_fd, F_DUPFD_CLOEXEC, 0);
-    err = errno;
-  } else {
-    err = errno;
-  }
+  int dup_fd = dawn_notify_pair_dup_locked(&c->notify, for_write, want_read, want_write, &err);
   pthread_mutex_unlock(&c->mu);
-#endif
   dawn_chan_release(c);
   if (dup_fd < 0) {
     return dawn_dom_errno_err("domain.watch_failed", "domain.chan_watch", err);
@@ -1025,7 +1082,7 @@ dawn_adt *dawn_io_domain_chan_watch(int64_t handle, bool for_write) {
   (void)handle;
   (void)for_write;
   return dawn_io_foreign_err("io.unsupported_backend",
-                             "domain.chan_watch: channel watch requires Linux or macOS");
+                             "domain.chan_watch: channel watch requires Linux, macOS, or BSD");
 #endif
 }
 
@@ -1904,6 +1961,7 @@ struct dawn_tchan {
   int64_t head;
   int64_t count;
   bool closed;
+  dawn_notify_pair notify;
 };
 
 /* Global atomic counters for runtime safety assertions. */
@@ -1996,6 +2054,7 @@ static void dawn_tchan_release(dawn_tchan *tc) {
       dawn_sys_free(tc->ring);
     }
     dawn_type_desc_owned_destroy(&tc->elem_desc);
+    dawn_notify_pair_destroy(&tc->notify);
     pthread_mutex_destroy(&tc->mu);
     pthread_cond_destroy(&tc->not_empty);
     pthread_cond_destroy(&tc->not_full);
@@ -3215,6 +3274,12 @@ dawn_shared_err dawn_shared_slot_release(int64_t slot_handle) {
   return DAWN_SHARED_OK;
 }
 
+static void dawn_tchan_sync_notify_locked(dawn_tchan *tc) {
+  bool want_read = (tc->count > 0 || tc->closed);
+  bool want_write = (tc->closed || tc->cap == 0 || tc->count < tc->cap);
+  dawn_notify_pair_sync_locked(&tc->notify, want_read, want_write);
+}
+
 /* ---- Typed MPMC Channel (`dawn_tchan`) ---- */
 
 dawn_shared_err dawn_tchan_new(const dawn_type_desc *elem_desc, int64_t cap,
@@ -3245,6 +3310,7 @@ dawn_shared_err dawn_tchan_new(const dawn_type_desc *elem_desc, int64_t cap,
   tc->head = 0;
   tc->count = 0;
   tc->closed = false;
+  dawn_notify_pair_reset(&tc->notify);
   __atomic_add_fetch(&dawn_shared_live_chans, 1u, __ATOMIC_RELAXED);
   *out_chan = dawn_tchan_wrap_owned(tc);
   return DAWN_SHARED_OK;
@@ -3264,6 +3330,7 @@ dawn_shared_err dawn_tchan_close(const dawn_tchan_handle *ch) {
   dawn_tchan_acquire(tc);
   pthread_mutex_lock(&tc->mu);
   tc->closed = true;
+  dawn_tchan_sync_notify_locked(tc);
   pthread_cond_broadcast(&tc->not_empty);
   pthread_cond_broadcast(&tc->not_full);
   pthread_mutex_unlock(&tc->mu);
@@ -3345,6 +3412,7 @@ dawn_shared_err dawn_tchan_send_shared(const dawn_tchan_handle *ch,
   tc->ring[tail].box = box;
   tc->ring[tail].sub_chan = NULL;
   tc->count++;
+  dawn_tchan_sync_notify_locked(tc);
   pthread_cond_signal(&tc->not_empty);
   pthread_mutex_unlock(&tc->mu);
 
@@ -3396,6 +3464,7 @@ dawn_shared_err dawn_tchan_recv_shared(const dawn_tchan_handle *ch,
   head_item->payload_kind = 0;
   tc->head = (tc->head + 1) % tc->buf_cap;
   tc->count--;
+  dawn_tchan_sync_notify_locked(tc);
   pthread_cond_signal(&tc->not_full);
   pthread_mutex_unlock(&tc->mu);
 
@@ -3461,6 +3530,7 @@ dawn_shared_err dawn_tchan_send_chan(const dawn_tchan_handle *ch,
   tc->ring[tail].box = NULL;
   tc->ring[tail].sub_chan = sub;
   tc->count++;
+  dawn_tchan_sync_notify_locked(tc);
   pthread_cond_signal(&tc->not_empty);
   pthread_mutex_unlock(&tc->mu);
 
@@ -3508,6 +3578,7 @@ dawn_shared_err dawn_tchan_recv_chan(const dawn_tchan_handle *ch,
   head_item->payload_kind = 0;
   tc->head = (tc->head + 1) % tc->buf_cap;
   tc->count--;
+  dawn_tchan_sync_notify_locked(tc);
   pthread_cond_signal(&tc->not_full);
   pthread_mutex_unlock(&tc->mu);
 
@@ -3995,6 +4066,7 @@ static dawn_shared_err dawn_tchan_send_wire(const dawn_tchan_handle *ch,
   tc->ring[tail].sub_chan = NULL;
   tc->ring[tail].wire = wire;
   tc->count++;
+  dawn_tchan_sync_notify_locked(tc);
   pthread_cond_signal(&tc->not_empty);
   pthread_mutex_unlock(&tc->mu);
   dawn_tchan_release(tc);
@@ -4040,6 +4112,7 @@ static dawn_shared_err dawn_tchan_recv_wire(const dawn_tchan_handle *ch,
   head_item->payload_kind = 0;
   tc->head = (tc->head + 1) % tc->buf_cap;
   tc->count--;
+  dawn_tchan_sync_notify_locked(tc);
   pthread_cond_signal(&tc->not_full);
   pthread_mutex_unlock(&tc->mu);
   dawn_tchan_release(tc);
@@ -4112,6 +4185,45 @@ dawn_adt *dawn_io_tchan_close(const void *ch) {
                                "domain.tchan_close: invalid channel handle");
   }
   return dawn_ok(dawn_box_unit(DAWN_UNIT));
+}
+
+dawn_adt *dawn_io_tchan_watch(const void *ch, bool for_write) {
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+  const dawn_tchan_handle *h = (const dawn_tchan_handle *)ch;
+  if (h == NULL || h->h.kind != DAWN_K_TCHAN || h->ch == NULL) {
+    return dawn_io_foreign_err("domain.invalid_handle",
+                               "domain.tchan_watch: invalid channel handle");
+  }
+  dawn_tchan *tc = h->ch;
+  dawn_tchan_acquire(tc);
+  pthread_mutex_lock(&tc->mu);
+  bool want_read = (tc->count > 0 || tc->closed);
+  bool want_write = (tc->closed || tc->cap == 0 || tc->count < tc->cap);
+  int err = 0;
+  int dup_fd = dawn_notify_pair_dup_locked(&tc->notify, for_write, want_read, want_write, &err);
+  pthread_mutex_unlock(&tc->mu);
+  dawn_tchan_release(tc);
+  if (dup_fd < 0) {
+    return dawn_dom_errno_err("domain.watch_failed", "domain.tchan_watch", err);
+  }
+  if (dawn_rt_net_alloc_eventfd_hook == NULL) {
+    close(dup_fd);
+    return dawn_io_foreign_err("net.not_linked",
+                               "domain.tchan_watch: network runtime unit is not registered");
+  }
+  int64_t wh = dawn_rt_net_alloc_eventfd_hook(dup_fd);
+  if (wh < 0) {
+    close(dup_fd);
+    return dawn_io_foreign_err("net.table_full",
+                               "domain.tchan_watch: network handle table capacity exceeded");
+  }
+  return dawn_ok(dawn_box_int(wh));
+#else
+  (void)ch;
+  (void)for_write;
+  return dawn_io_foreign_err("io.unsupported_backend",
+                             "domain.tchan_watch: channel watch requires Linux, macOS, or BSD");
+#endif
 }
 
 dawn_adt *dawn_io_tchan_send(const void *ch, void *val, bool block,
@@ -4412,6 +4524,11 @@ dawn_adt *dawn_io_tchan_new(int64_t cap, const dawn_dict *dict) {
 dawn_adt *dawn_io_tchan_close(const void *ch) {
   (void)ch;
   return dawn_domain_unsupported("domain.tchan_close");
+}
+
+dawn_adt *dawn_io_tchan_watch(const void *ch, bool for_write) {
+  (void)ch; (void)for_write;
+  return dawn_domain_unsupported("domain.tchan_watch");
 }
 
 dawn_adt *dawn_io_tchan_send(const void *ch, void *val, bool block,

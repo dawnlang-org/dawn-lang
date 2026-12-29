@@ -509,32 +509,12 @@ dawn_adt *dawn_io_net_accept(int64_t listener_h) {
 
 dawn_adt *dawn_io_net_read(int64_t stream_h, int64_t max_bytes) {
   uint8_t mask = (uint8_t)((1u << DAWN_NET_KIND_TCP_STREAM) |
-                           (1u << DAWN_NET_KIND_UNIX_STREAM) |
-                           (1u << DAWN_NET_KIND_EVENTFD));
+                           (1u << DAWN_NET_KIND_UNIX_STREAM));
   dawn_net_slot *s = NULL;
   int rc = dawn_net_lookup(stream_h, mask, &s);
   if (rc != 0) return dawn_net_handle_err("net.read", rc);
   if (max_bytes < 0) {
     return dawn_io_foreign_err("net.invalid_arg", "net.read: max_bytes must not be negative");
-  }
-  if (s->kind == DAWN_NET_KIND_EVENTFD) {
-    struct pollfd pfd;
-    pfd.fd = s->fd;
-    pfd.events = POLLIN;
-    pfd.revents = 0;
-    int pr;
-    for (;;) {
-      pr = poll(&pfd, 1, 0);
-      if (pr < 0 && errno == EINTR) continue;
-      break;
-    }
-    if (pr < 0) return dawn_net_errno_err("net.read_failed", "net.read", errno);
-    if (pr == 0 || (pfd.revents & (POLLIN | POLLERR | POLLHUP)) == 0) {
-      return dawn_ok(dawn_none());
-    }
-    unsigned char *z = (unsigned char *)dawn_alloc(1);
-    z[0] = 0;
-    return dawn_ok(dawn_some(dawn_bytes_of(z, 0)));
   }
   if (max_bytes == 0) {
     unsigned char *z = (unsigned char *)dawn_alloc(1);
@@ -563,6 +543,28 @@ dawn_adt *dawn_io_net_read(int64_t stream_h, int64_t max_bytes) {
   owned[r] = 0;
   if (buf != stack_buf) dawn_free(buf);
   return dawn_ok(dawn_some(dawn_bytes_of(owned, (int64_t)r)));
+}
+
+dawn_adt *dawn_io_net_watch_poll(int64_t watch_h) {
+  uint8_t mask = (uint8_t)(1u << DAWN_NET_KIND_EVENTFD);
+  dawn_net_slot *s = NULL;
+  int rc = dawn_net_lookup(watch_h, mask, &s);
+  if (rc != 0) return dawn_net_handle_err("net.watch_poll", rc);
+  struct pollfd pfd;
+  pfd.fd = s->fd;
+  pfd.events = POLLIN;
+  pfd.revents = 0;
+  int pr;
+  for (;;) {
+    pr = poll(&pfd, 1, 0);
+    if (pr < 0 && errno == EINTR) continue;
+    break;
+  }
+  if (pr < 0) return dawn_net_errno_err("net.watch_failed", "net.watch_poll", errno);
+  if (pr == 0 || (pfd.revents & (POLLIN | POLLERR | POLLHUP)) == 0) {
+    return dawn_ok(dawn_box_bool(false));
+  }
+  return dawn_ok(dawn_box_bool(true));
 }
 
 dawn_adt *dawn_io_net_write(int64_t stream_h, const dawn_bytes *data, int64_t offset) {
@@ -814,6 +816,10 @@ dawn_adt *dawn_io_net_accept(int64_t l) {
 dawn_adt *dawn_io_net_read(int64_t s, int64_t m) {
   (void)s; (void)m;
   return dawn_net_unsupported("net.read");
+}
+dawn_adt *dawn_io_net_watch_poll(int64_t h) {
+  (void)h;
+  return dawn_net_unsupported("net.watch_poll");
 }
 dawn_adt *dawn_io_net_write(int64_t s, const dawn_bytes *d, int64_t o) {
   (void)s; (void)d; (void)o;

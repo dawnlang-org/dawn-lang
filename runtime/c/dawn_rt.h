@@ -1101,6 +1101,7 @@ dawn_adt *dawn_io_net_unix_connect(dawn_str *path);
 dawn_adt *dawn_io_net_connect_finish(int64_t handle);
 dawn_adt *dawn_io_net_accept(int64_t listener_h);
 dawn_adt *dawn_io_net_read(int64_t stream_h, int64_t max_bytes);
+dawn_adt *dawn_io_net_watch_poll(int64_t watch_h);
 dawn_adt *dawn_io_net_write(int64_t stream_h, const dawn_bytes *data, int64_t offset);
 dawn_adt *dawn_io_net_shutdown_write(int64_t stream_h);
 dawn_adt *dawn_io_net_close(int64_t handle);
@@ -1916,6 +1917,7 @@ dawn_adt *dawn_io_shared_freeze(void *val, int64_t max_bytes, const dawn_dict *d
 void *dawn_io_shared_get(const void *handle, const dawn_dict *dict);
 dawn_adt *dawn_io_tchan_new(int64_t cap, const dawn_dict *dict);
 dawn_adt *dawn_io_tchan_close(const void *ch);
+dawn_adt *dawn_io_tchan_watch(const void *ch, bool for_write);
 dawn_adt *dawn_io_tchan_send(const void *ch, void *val, bool block,
                              const dawn_dict *dict);
 dawn_adt *dawn_io_tchan_recv(const void *ch, bool block,
