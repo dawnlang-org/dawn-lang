@@ -474,7 +474,202 @@ def main():
         gh = FakeGh()
         refuses("publishing a package that fails the aggregate check", "release-", lambda: stage(gh, tampered))
         ok(not gh.releases, "nothing is created for a package that does not pass the aggregate check")
+
+    workflow_schema3_controls()
     print(f"OK: {passed} release protocol assertions")
+
+
+def _validate_release_workflow(wf, rehearsal_sh_text):
+    """Validate release.yml DAG, Schema 2 defaults, and Schema 3 pure-native closure."""
+    triggers = wf.get("on", wf.get(True))
+    if not isinstance(triggers, dict) or "workflow_dispatch" not in triggers:
+        raise ValueError("workflow-schema3: missing workflow_dispatch trigger")
+    inputs = triggers["workflow_dispatch"].get("inputs", {})
+    op_input = inputs.get("operation", {})
+    schema_input = inputs.get("release_schema", {})
+    if "dual-cc-cross-check" not in op_input.get("options", []):
+        raise ValueError("workflow-schema3: operation input must expose dual-cc-cross-check")
+    if schema_input.get("options") != ["2", "3"] or schema_input.get("default") != "2":
+        raise ValueError("workflow-schema3: release_schema must offer ['2', '3'] with default '2'")
+
+    jobs = wf.get("jobs", {})
+    if not isinstance(jobs, dict) or not jobs:
+        raise ValueError("workflow-schema3: missing jobs map")
+
+    # Verify the entire job graph is acyclic and only references declared jobs.
+    visiting = set()
+    visited = set()
+
+    def visit(name):
+        if name in visiting:
+            raise ValueError(f"workflow-dag: cycle at job {name}")
+        if name in visited:
+            return
+        if name not in jobs:
+            raise ValueError(f"workflow-dag: unknown job dependency {name}")
+        visiting.add(name)
+        needs = jobs[name].get("needs", [])
+        if isinstance(needs, str):
+            needs = [needs]
+        for dep in needs:
+            visit(dep)
+        visiting.remove(name)
+        visited.add(name)
+
+    for job_name in jobs:
+        visit(job_name)
+
+    # Schema 2 tag push invariants remain intact.
+    rel_job = jobs.get("release", {})
+    if rel_job.get("needs") != ["release-jar", "native-chain"]:
+        raise ValueError("workflow-schema2: release job must wait for release-jar and native-chain")
+
+    qual_job = jobs.get("qualification", {})
+    if "inputs.operation != 'dual-cc-cross-check'" not in str(qual_job.get("if", "")):
+        raise ValueError("workflow-schema3: qualification must not run for dual-cc-cross-check")
+
+    # dual-cc-cross-check job invariants (zero JDK, clang + gcc, proof upload).
+    dual_job = jobs.get("dual-cc-cross-check")
+    if not isinstance(dual_job, dict):
+        raise ValueError("workflow-schema3: missing dual-cc-cross-check job")
+    if dual_job.get("env", {}).get("JAVA_HOME") != "/nonexistent":
+        raise ValueError("workflow-schema3: dual-cc-cross-check must pin JAVA_HOME=/nonexistent")
+    dual_runs = "\n".join(str(s.get("run", "")) for s in dual_job.get("steps", []))
+    for required in (
+        "./scripts/pinned-cc.sh --family clang",
+        "./scripts/pinned-cc.sh --family gcc",
+        "native-seed-chain.py\" check",
+        "./scripts/dual-cc-fixpoint.sh",
+        "--write-proof",
+        "dual-cc-proof.json",
+    ):
+        if required not in dual_runs:
+            raise ValueError(f"workflow-schema3: dual-cc-cross-check missing {required!r}")
+    proof_uploads = [
+        s for s in dual_job.get("steps", [])
+        if s.get("uses", "").startswith("actions/upload-artifact@")
+        and s.get("with", {}).get("name") == "dual-cc-proof"
+        and s.get("with", {}).get("if-no-files-found") == "error"
+    ]
+    if len(proof_uploads) != 1:
+        raise ValueError("workflow-schema3: dual-cc-cross-check must fail-closed upload dual-cc-proof")
+
+    # Schema 2 rehearsal jobs must skip on release_schema == '3'.
+    for s2_job in ("rehearsal-jar", "rehearsal", "rehearsal-inputs", "rehearsal-collect"):
+        cond = str(jobs.get(s2_job, {}).get("if", ""))
+        if "inputs.release_schema == '2'" not in cond:
+            raise ValueError(f"workflow-schema3: {s2_job} must be gated on inputs.release_schema == '2'")
+
+    # Schema 3 rehearsal producer: zero JDK, no JAR job dep, bound to dual-cc-proof.
+    s3_job = jobs.get("rehearsal-schema3")
+    if not isinstance(s3_job, dict):
+        raise ValueError("workflow-schema3: missing rehearsal-schema3 job")
+    if "inputs.release_schema == '3'" not in str(s3_job.get("if", "")):
+        raise ValueError("workflow-schema3: rehearsal-schema3 must be gated on inputs.release_schema == '3'")
+    s3_needs = s3_job.get("needs", [])
+    if isinstance(s3_needs, str):
+        s3_needs = [s3_needs]
+    if "rehearsal-jar" in s3_needs or "release-jar" in s3_needs:
+        raise ValueError("workflow-schema3: rehearsal-schema3 must not depend on any JAR job")
+    if set(s3_needs) != {"rehearsal-native-chain", "dual-cc-cross-check"}:
+        raise ValueError("workflow-schema3: rehearsal-schema3 must depend on rehearsal-native-chain and dual-cc-cross-check")
+    if s3_job.get("env", {}).get("JAVA_HOME") != "/nonexistent":
+        raise ValueError("workflow-schema3: rehearsal-schema3 must pin JAVA_HOME=/nonexistent")
+    s3_blob = json.dumps(s3_job)
+    for forbidden in ("dawn-selfhost.jar", "build-release-jar.sh", "rehearsal-jar-jdk", "native_fetch.py jdk"):
+        if forbidden in s3_blob:
+            raise ValueError(f"workflow-schema3: rehearsal-schema3 must not reference {forbidden!r}")
+    s3_runs = "\n".join(str(s.get("run", "")) for s in s3_job.get("steps", []))
+    for required in (
+        "--name dual-cc-proof --out dual-cc-proof",
+        "bash scripts/native-rehearsal.sh native-verify",
+        "bash scripts/native-rehearsal.sh api-schema3",
+        "bash scripts/native-rehearsal.sh produce-schema3",
+        "bash scripts/native-rehearsal.sh publish-schema3",
+    ):
+        if required not in s3_runs:
+            raise ValueError(f"workflow-schema3: rehearsal-schema3 missing {required!r}")
+
+    cleanup_s3 = jobs.get("rehearsal-cleanup-schema3", {})
+    if "rehearsal-schema3" not in cleanup_s3.get("needs", []) or cleanup_s3.get("env", {}).get("JAVA_HOME") != "/nonexistent":
+        raise ValueError("workflow-schema3: rehearsal-cleanup-schema3 must depend on rehearsal-schema3 with JAVA_HOME=/nonexistent")
+
+    # Verify native-rehearsal.sh Schema 3 commands bind --schema 3 + --dual-cc-proof and omit JARs.
+    for required in (
+        "api-schema3)",
+        "--skip-java-packages",
+        "produce-schema3)",
+        "--schema 3",
+        "--dual-cc-proof dual-cc-proof/dual-cc-proof.json",
+        "publish-schema3)",
+        "aggregate --schema 3",
+    ):
+        if required not in rehearsal_sh_text:
+            raise ValueError(f"workflow-schema3: native-rehearsal.sh missing {required!r}")
+    p3_start = rehearsal_sh_text.index("produce-schema3)")
+    p3_end = rehearsal_sh_text.index("publish-schema3)", p3_start)
+    p3_block = rehearsal_sh_text[p3_start:p3_end]
+    if "--jdk21-jar" in p3_block or "--jdk26-jar" in p3_block:
+        raise ValueError("workflow-schema3: produce-schema3 must not pass JDK JAR arguments")
+    pub3_start = p3_end
+    pub3_block = rehearsal_sh_text[pub3_start:]
+    if "dawn-selfhost.jar" in pub3_block:
+        raise ValueError("workflow-schema3: publish-schema3 must not declare JAR assets")
+
+
+def workflow_schema3_controls():
+    import yaml
+
+    wf_path = ROOT / ".github/workflows/release.yml"
+    sh_path = ROOT / "scripts/native-rehearsal.sh"
+    wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+    sh_text = sh_path.read_text(encoding="utf-8")
+
+    _validate_release_workflow(wf, sh_text)
+    ok(True, "release.yml passes YAML, DAG, Schema 2 preservation, and Schema 3 pure-native closure checks")
+
+    def bad_wf(name, mutate_fn, code):
+        mutated = copy.deepcopy(wf)
+        mutate_fn(mutated)
+        refuses(name, code, lambda: _validate_release_workflow(mutated, sh_text))
+
+    bad_wf(
+        "release.yml default release_schema changed to 3",
+        lambda w: w.get("on", w.get(True))["workflow_dispatch"]["inputs"]["release_schema"].__setitem__("default", "3"),
+        "workflow-schema3",
+    )
+    bad_wf(
+        "rehearsal-schema3 depending on rehearsal-jar",
+        lambda w: w["jobs"]["rehearsal-schema3"]["needs"].append("rehearsal-jar"),
+        "workflow-schema3",
+    )
+    bad_wf(
+        "rehearsal-schema3 dropping dual-cc-cross-check",
+        lambda w: w["jobs"]["rehearsal-schema3"].__setitem__("needs", ["rehearsal-native-chain"]),
+        "workflow-schema3",
+    )
+    bad_wf(
+        "rehearsal-schema3 dropping JAVA_HOME=/nonexistent",
+        lambda w: w["jobs"]["rehearsal-schema3"]["env"].__setitem__("JAVA_HOME", "/usr/lib/jvm/java-21"),
+        "workflow-schema3",
+    )
+    bad_wf(
+        "dual-cc-cross-check dropping JAVA_HOME=/nonexistent",
+        lambda w: w["jobs"]["dual-cc-cross-check"]["env"].clear(),
+        "workflow-schema3",
+    )
+    bad_wf(
+        "release.yml DAG cycle",
+        lambda w: w["jobs"]["native-chain"].__setitem__("needs", ["release"]),
+        "workflow-dag",
+    )
+    refuses(
+        "native-rehearsal.sh produce-schema3 passing --jdk21-jar",
+        "workflow-schema3",
+        lambda: _validate_release_workflow(
+            wf, sh_text.replace("--schema 3", "--schema 3 --jdk21-jar foo.jar", 1)
+        ),
+    )
 
 
 def _other_lock(work, label):

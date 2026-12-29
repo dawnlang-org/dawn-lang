@@ -26,7 +26,7 @@ from native_seed import builder, contract as c, environment, inputs, lockchain, 
 
 ROOT=Path(__file__).resolve().parents[1]
 EXERCISES=('promotion','rollback','revocation','install','upgrade')
-CONDITION="github.event_name == 'workflow_dispatch' && inputs.operation == 'rehearsal'"
+CONDITION="github.event_name == 'workflow_dispatch' && inputs.operation == 'rehearsal' && inputs.release_schema == '2'"
 CONTROL=('native-seed-lock.json','native-seed-history','native-seed-revoked.txt')
 
 
