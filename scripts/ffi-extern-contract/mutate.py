@@ -16,7 +16,7 @@ MUTATIONS = {
         (CHECKER, 'cx1 = record_effect(cx1, EIo, lo, hi, "extern c " ++ sym)',
          'cx1 = record_effect(cx1, EPure, lo, hi, "extern c " ++ sym)'),
     ),
-    "symbol-open": ((CHECKER, "      if not extern_symbol_ok(sym) {", "      if false {"),),
+    "symbol-open": ((CHECKER, "      if not extern_symbol_ok(sym) {", "      if not extern_symbol_ok(sym) && false {"),),
     "borrow-drop": (("selfhost/src/c/emitc.dawn",
         '      let (st1, cargs) = emit_ordered(st, args, borrowed)\n',
         '      let (st0, cargs) = emit_ordered(st, args, borrowed)\n'
