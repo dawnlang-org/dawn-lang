@@ -154,6 +154,11 @@ true false not
 `selfhost/src/front/parser.dawn` 里 `is_word(…, "<词>")` 的判定点；`scripts/doc-check.py` 与编辑器语法的
 契约测试（`editors/vscode/test/scope-contract.js`）都从这两处读，本节或语法文件漏一个就红。
 
+除上述十五个顶层上下文关键字外，解析器还在两类封闭子位置按名分派五个**子位置保留词**：
+效果行任意位置拒绝 `pure`（§6.1、§6.3、§6.6），以及 `effect E calls(...)` 的角色槽位识别
+`enter`、`exit`、`body_enter`、`body_exit`（§6.5）。这五个词均不属于顶层 `is_word` 上下文关键字表，
+在各自子位置之外一律是普通标识符。
+
 **符号 token 取最长匹配**（同 `>>>`/`>=`/`->`/`|>`）。`with` 语句的绑定箭头
 `<-`（§4.10）也照这条：`a<-b` 读作 `a <- b`，不是 `a < (-b)`。写了空格的
 `a < -b` 不受影响，且 `dawn fmt` 给每个二元运算符两侧加空格（§1.8），
@@ -591,6 +596,11 @@ GHC 的 `GeneralizedNewtypeDeriving` 复用表示的字典，也唯独 `Show`/`R
 GHC 同一条切分：`Num` 不随 newtype 白给，要显式 `deriving newtype`。见
 [arith-operator-traits-design.md](arith-operator-traits-design.md) D4。）
 
+**不透明类型上的 `derive` 边界**。不透明类型不接受 `derive Ord`（`Ord` 已由关系白名单自动继承）、
+`derive Show` 或 `derive Product`（后两者会暴露被隐藏的底层表示）；要提供渲染须在声明模块手写
+`impl Show[N]`。相反，为支持跨计算域安全传输与只读快照，`opaque type` 声明允许显式书写
+`derive Snapshotable` 或 `derive Sendable`（§3.5、§10.6 `std/shared`）：编译器在声明模块内递归校验其底层目标类型满足对应标记契约后授予见证（且 `Snapshotable[T]: Sendable[T]`），未显式声明时外部代码无法看穿不透明表示自动获得该见证。
+
 泛型不透明类型的**实例身份**由声明 identity 与实例化实参共同组成，target 只回答运行期表示。
 即使某个类型参数根本不出现在 target 里，`Phantom[Int]` 与 `Phantom[String]` 仍是两个类型；
 替换、相等、统一、显示与公开面校验都带着这些实参走。「表示不公开」不蕴含「类型参数也隐藏」。
@@ -899,14 +909,10 @@ fn sort2[T: Ord2](xs: List[T]) -> List[T] = ...   # 约束：[T: Trait (+ Trait)
   `opaque type` 另支持显式 `derive Snapshotable` / `derive Sendable`（由声明模块校验底层表示）；
   `Display` 不可 derive（理由见下面 `Display` 那条）。
   元组没有 head，写不出 impl，前四者与 `Product` 对元组由编译器按结构合成。
-- **`derive` 是一张封闭表**：可 derive 的只有 `Ord`、`Show` 与 `Product` 三项，表在编译器里只写一处
-  （`types.derivable_traits`），`derive` 列表里任何别的名字都是编译错误，诊断列出表内各项。
-  `Eq`/`Hash` 不在表里，因为它们**不需要请求**：每个类型都有结构化的 `Eq`/`Hash`（§4.3、
-  下面 `Eq`/`Hash` 那条），写 impl 是覆盖（Go 的结构体 `==` 同此）；`Show` 需要请求，
-  因为渲染把表示印出来，是一个呈现决定，相等与哈希不是（opaque 类型同理，§2.7）。
-  `Product` 为记录合成异构积链表同构（见下面 `Product` 那条），仅接受记录类型，在 enum 上派生是编译错误。
-  用户 trait 不能 derive：derive 要编译器知道该 trait 的结构规则，Dawn 没有让库陈述它的
-  编译期元编程（Haskell 2010 的 deriving 同样只收 Prelude 的封闭集合）。
+- **`derive` 是一张封闭表**：普通 `type` 声明可派生的常规 trait 为 `Ord`、`Show` 与 `Product` 三项（登记在编译器 `types.derivable_traits` 中），另含跨计算域封闭标记 trait `Snapshotable` 与 `Sendable`（`Snapshotable[T]: Sendable[T]`，禁止手写 `impl`），共计五项封闭派生目标；`derive` 列表里任何别的名字都是编译错误，诊断列出允许的派生项。
+  对普通 `type` 而言，`Eq`/`Hash` 不在表里，因为它们**不需要请求**：每个类型都有结构化的 `Eq`/`Hash`（§4.3、下面 `Eq`/`Hash` 那条），写 impl 是覆盖（Go 的结构体 `==` 同此）；`Show` 需要请求，因为渲染把表示印出来，是一个呈现决定，相等与哈希不是（opaque 类型同理，§2.7）；`Product` 为记录合成异构积链表同构（见下面 `Product` 那条），仅接受记录类型，在 enum 上派生是编译错误。
+  对 `opaque type` 而言，仅允许 `derive Snapshotable` 或 `derive Sendable`（由声明模块校验底层目标表示后授予对应标记见证，§2.7），拒绝在 `opaque type` 上 `derive Ord`/`Show`/`Product`。
+  用户 trait 不能 derive：derive 要编译器知道该 trait 的结构规则，Dawn 没有让库陈述它的编译期元编程（Haskell 2010 的 deriving 同样只收 Prelude 的封闭集合）。
 - **`Product`** 与 prelude 积链表类型 `HNil`、`HCons[H, T]`（`head: H, tail: T`）及零载荷幻影类型 `TypeProxy[T]`（单无参构造器 `TypeProxy`）提供领域中立的结构化积同构（设计见 [derive-product-design.md](derive-product-design.md) 与 [fn-product-design.md](fn-product-design.md)）：
   `trait Product[R] { type Repr  fn to_product(r: R) -> R.Repr  fn from_product(repr: R.Repr) -> R  fn field_names(r: R) -> List[String]  fn type_field_names(p: TypeProxy[R]) -> List[String] }`。
   四个方法名随 prelude 注入函数命名空间，可被模块局部声明遮蔽。对任意无局部 Scope 捕获的记录（含单字段、多字段与泛型记录）书写 `derive Product` 时，编译器合成 `type Repr = HCons[F0, HCons[..., HNil]]`（以 `HNil` 作为空列表终结符），对泛型记录不附加字段类型参数的 `Product` 约束；`to_product`/`from_product` 经标准 Core IR 拆装字段，`field_names(r)` 与无需实例的 `type_field_names(p)` 返回按声明序排列的字段名列表。对任意元组 `(T0, ..., Tk-1)`，编译器按需合成 `Product`（`Repr = HCons[T0, ..., HNil]`，字段名为 `["0", ..., "${k - 1}"]`，不要求元素实现 `Product`）。opaque 类型不继承底层记录的 `Product` impl；`HNil`、`HCons` 与 `TypeProxy` 不可被模块重定义，并自带 prelude `Ord`/`Show` impl。
@@ -1706,10 +1712,10 @@ fn classify(n: Int) -> String = {
 ### 4.10 `with` 语句
 
 ```dawn
-fn write_all(path: String, bytes: Bytes) -> Unit !io = {
-  with f <- bracket(FileOutputStream.new(path), s => s.close())
-  f.write(bytes)!
-  f.flush()!
+fn roundtrip_temp(payload: Bytes) -> Result[Bytes, ForeignError] !Fs !io = {
+  with path <- bracket(io.temp_file("dawn-", ".bin")?, p => { let _ = io.remove_file(p) })
+  io.write_bytes(path, payload)?
+  io.read_bytes(path)
 }
 ```
 
@@ -1718,11 +1724,13 @@ fn write_all(path: String, bytes: Bytes) -> Unit !io = {
 上面那段等价于
 
 ```dawn
-bracket(FileOutputStream.new(path), s => s.close(), f => {
-  f.write(bytes)!
-  f.flush()!
+bracket(io.temp_file("dawn-", ".bin")?, p => { let _ = io.remove_file(p) }, path => {
+  io.write_bytes(path, payload)?
+  io.read_bytes(path)
 })
 ```
+
+配合 `std/arena` 的作用域绑定前缀同样免去嵌套回调（例如 `with @s <- arena.with_arena()` 后直接分配与使用 `ArenaBytes[@s]`，退出块时由守卫帧确定性回收）。
 
 - **只在块里**，且只能是语句：它要吃「块剩下的部分」，没有块就没有可吃的
   （`fn f() = with x <- g()` 是语法错误，提示加大括号）。
@@ -3752,7 +3760,7 @@ std 一起捆绑、在 std 内部互相引用，但 **std 之外 `use std/hamt` 
 `parse_*`（§11 的 EBNF）的实现**不导出**，只有内建拼写这一种写法，
 `fmt.atoi`/`fmt.atod`/`fmt.atoi_radix` 不是可写的名字。模块名存在是因为实现是一份
 普通的 Dawn 源码而非某个后端的宿主方法，不是因为它是一层 API。）
-`use std/x` 命中编译器 jar 内的资源而非磁盘（磁盘上 `src/std/` 路径**保留**，落文件报错）；
+`use std/x` 命中工具链捆绑的标准库资源而非项目磁盘目录（原生默认链优先校验并加载随工具链分发的 `share/dawn/std` 或内嵌标准库源码，显式选择 `jar` 链时则读取编译器 jar 内资源；磁盘上 `src/std/` 路径**保留**，落文件报错）；
 之后与普通模块引入完全一致——限定访问 `map.insert(m, k, v)`、选择性引入
 `use std/list.{find}`（§10.2/§10.3）。同名短名跨模块共存（`str.at` / `bytes.at`），
 由限定或选择性引入消歧。
@@ -4055,37 +4063,31 @@ NaN 只承诺分类，不承诺符号或 payload。超越函数尚未提供；�
 
 ### 12.1 产物
 
-有**两个后端**，各有一个驱动。`dawn` 是 JVM 工具链（发字节码），`dawnc` 是 C 后端
-（发 C11 源码，再交给 `cc`）。两者不是同一条路：`dawn build --native` 仍然是 JVM 后端，
-只是把上一步的 jar 交给 GraalVM `native-image`（§12.3）；`dawnc` 根本不产生字节码。
+Dawn 默认采用**原生 C 后端**（发 C11 源码再交给 `cc` 或 `clang`，覆盖 `native` 与 `wasm` 目标，零 JDK 依赖），并保留独立的 **JVM 后端**供显式选择 `jar` 链（`DAWN_SEED_CHAIN=jar` 或直接 `java -jar dawn-selfhost.jar`）时使用。安装器部署的 `dawn` 与独立发布的单文件静态可执行程序 `dawnc` 均默认运行原生编译器；`dawn build --native` 则仍属显式 `jar` 链下的历史路径，只是把上一步的 jar 交给 GraalVM `native-image`（§12.3），与原生 C 后端不共享字节码层。
 
-**JVM 工具链 `dawn`**（本章其余部分若不点名，说的都是它）：
+**原生默认工具链 `dawn` / `dawnc`**（随 release 作为单文件静态可执行程序发布，不依赖 JVM 或本仓库；本章其余部分若不点名，默认以此为准）：
 
 | 命令 | 产物 |
 |------|------|
-| `dawn check <file 或 dir>...` | 只做类型检查。干净时打印 `ok` 退出 0；**有任何诊断则渲染诊断并退出 1**；用法错误退出 2 |
-| `dawn run [compiler-options] <file.dawn 或 dir> [-- <program-args>...]` | 编译到内存/临时目录，起 JVM 执行 |
-| `dawn build <file 或 dir> -o app.jar` | 可执行 jar（`Main-Class: main` 已设） |
-| `dawn build ... --native -o app` | 前一步 + GraalVM `native-image`，独立二进制（§12.3） |
-| `dawn test <file 或 dir>` | 编译含 test 块的变体并执行（目录模式聚合全部模块的 test） |
-| `dawn fmt <file 或 dir>...` | 格式化（目录模式递归全部 `.dawn`；直接点名的文件必须以 `.dawn` 结尾，否则退出 2） |
-| `dawn __emitc <file 或 dir> -o out.c` | C 翻译单元。隐藏子命令：这是 JVM 工具链上的 C 后端入口，`dawnc` 的自举与差分都经它 |
+| `dawn check <file 或 dir>...` | 只做类型检查，聚合全部 target 的诊断。干净时打印 `ok` 退出 0；**有任何诊断则渲染诊断并退出 1**；用法错误退出 2 |
+| `dawn emitc <target> [-o out.c]` | C 翻译单元（配 `runtime/c/` 的运行时一起编） |
+| `dawn build <target> [-o out]` | 前一步 + 调 `cc`（`$CC` 可覆盖），独立可执行文件 |
+| `dawn build --target wasm [--reactor] <target> [-o out]` | 同一份 C 交给 clang，WebAssembly 模块（§12.5） |
+| `dawn run [--std <dir>] <target> [-- <program-args>...]` | 编完直接执行 |
+| `dawn test <target>` | 编译含 test 块的变体并执行（目录模式聚合全部模块的 test） |
+| `dawn fmt` / `doc` / `add` / `lock` / `init` / `lsp` | 格式化、文档生成、包依赖管理与锁文件、项目脚手架、LSP 语言服务（`fmt`/`doc`/`add`/`lsp` 与显式 `jar` 链输出**逐字节一致**） |
+| `dawn version` | 版本号（自报 `(native)`） |
 
-**C 后端驱动 `dawnc`**（单文件静态可执行程序，随 release 发布；不需要 JVM，也不需要
-本仓库）：
+**显式 JVM 工具链（`DAWN_SEED_CHAIN=jar`；已冻结，计划随 §9 于 `jvm-final` 归档）**：
 
 | 命令 | 产物 |
 |------|------|
-| `dawnc check <target>...` | 只做类型检查，聚合全部 target 的诊断 |
-| `dawnc emitc <target> [-o out.c]` | C 翻译单元（配 `runtime/c/` 的运行时一起编） |
-| `dawnc build <target> [-o out]` | 前一步 + 调 `cc`（`$CC` 可覆盖），独立可执行文件 |
-| `dawnc build --target wasm [--reactor] <target> [-o out]` | 同一份 C 交给 clang，WebAssembly 模块（§12.5） |
-| `dawnc run [--std <dir>] <target> [-- <program-args>...]` | 同上，编完直接执行 |
-| `dawnc test <target>` | 编译含 test 块的变体并执行 |
-| `dawnc fmt` / `doc` / `add` / `lsp` | 与 `dawn` 的同名子命令输出**逐字节一致**（`scripts/native-cli-diff.sh` 把这四件钉在 JVM 的字节上） |
-| `dawnc version` | 版本号（自报 `(native)`，故不与 `dawn --version` 逐字相同） |
+| `DAWN_SEED_CHAIN=jar dawn check / run / test / fmt` | JVM 侧类型检查、字节码执行、测试与格式化 |
+| `DAWN_SEED_CHAIN=jar dawn build <file 或 dir> -o app.jar` | 可执行 jar（`Main-Class: main` 已设） |
+| `DAWN_SEED_CHAIN=jar dawn build ... --native -o app` | 前一步 + GraalVM `native-image`，独立二进制（§12.3） |
+| `DAWN_SEED_CHAIN=jar dawn __emitc <file 或 dir> -o out.c` | 隐藏子命令：JVM 工具链上的 C 后端入口，供双链历史对拍使用 |
 
-`dawnc build`、`run`、`test` 接受 `-O0`、`-O1`、`-O2`，选 cc 编发射出的 C 的优化级别（默认 `-O2`，三者相同；
+原生 `build`、`run`、`test` 接受 `-O0`、`-O1`、`-O2`，选 cc 编发射出的 C 的优化级别（默认 `-O2`，三者相同；
 同一命令里写多次时最后一个生效；`run` 只在 target 之前读它，target 之后的词归程序）。这只改 cc 的优化，
 不改发射的 C 与语言语义；其它以 `-O` 开头的词报 `unknown optimization level` 并退出 2，不透传任意 cc 参数。
 理由与实测见 [native-opt-level-design.md](native-opt-level-design.md)。
@@ -4145,9 +4147,8 @@ error: usage: dawn run [compiler-options] <target> [-- <program-args>...]
 都返回启动该程序时传入的同一份列表。JVM 与 native 驱动各自实现 parser，以共同的绝对
 stdout/stderr/exit 契约保持一致；完整理由见 `run-argv-boundary-design.md`。
 
-`dawnc` 少的那几个子命令不是缺口，是后端的边界：**它拒绝 `use java`**（Java 互操作是
-JVM 后端的能力，§9），`build`-to-jar、`lock`、`cache` 同理只在 JVM 侧有意义。
-两个驱动都接受 `--std <dir>` 换标准库源；不给时取 `DAWN_STD`（非空），再不然用编进工具链的那份，
+原生驱动拒绝 `use java`（Java 互操作是显式 JVM 后端的能力，§9），`build`-to-jar 与 `cache` 同理只在显式 JVM 侧有意义；源码包依赖锁定（`dawn lock [--check]`）与项目初始化（`dawn init`）已由原生驱动直接提供。
+两个驱动都接受 `--std <dir>` 换标准库源；不给时取 `DAWN_STD`（非空），再不然按 `share/dawn/std`（配对校验清单）或编进工具链的那份加载，
 从不读工作目录下的 `std/`（`std-dir-loading-design.md`「缺省来源」）。
 
 **参数可为单文件或工程目录**（§10.1）：目录模式加载 `src/` 全部模块，入口
@@ -4211,16 +4212,16 @@ match/if 分支的尾位置、块的末表达式）。
 
 ### 12.5 构建目标
 
-构建目标有三个。选目标就是选驱动与命令；`jvm`、`native` 是本节的称呼，不是可写的拼写。
+构建目标默认以原生驱动为入口，覆盖 `native` 与 `wasm` 两项，另保留显式 `jar` 链的 `jvm` 目标（已冻结，计划随 §9 归档）；`native` 与 `jvm` 是本节的称呼，不是 `--target` 的可写拼写。
 
 | 目标 | 命令 | 产物 |
 |------|------|------|
-| `jvm` | `dawn build <target> -o app.jar`（加 `--native` 再交 GraalVM `native-image`，§12.3） | 可执行 jar |
-| `native` | `dawnc build <target> [-o out]` | `cc` 编出的可执行文件 |
-| `wasm` | `dawnc build --target wasm [--reactor] <target> [-o out]` | WebAssembly 模块（WASI preview 1） |
+| `native`（默认） | `dawn build <target> [-o out]`（或 `dawnc build`） | `cc` 编出的独立可执行文件 |
+| `wasm` | `dawn build --target wasm [--reactor] <target> [-o out]`（或 `dawnc build`） | WebAssembly 模块（WASI preview 1） |
+| `jvm`（显式） | `DAWN_SEED_CHAIN=jar dawn build <target> -o app.jar`（加 `--native` 再交 GraalVM `native-image`，§12.3） | 可执行 jar |
 
-`--target` 只有 `dawnc build` 接受，唯一取值是 `wasm`，其它取值是用法错误（退出 2）。
-`dawn build` 没有 `--target`，写出来同样退出 2。`--reactor` 必须与 `--target wasm` 同时给出，
+`--target` 只有原生 `build` 接受，唯一取值是 `wasm`，其它取值是用法错误（退出 2）。
+显式 JVM 链的 `build` 没有 `--target`，写出来同样退出 2。`--reactor` 必须与 `--target wasm` 同时给出，
 否则退出 2。
 
 **wasm 与 native 是同一个后端**：同一份发出的 C、同一份运行时 `runtime/c/dawn_rt.c`，
@@ -4458,17 +4459,19 @@ pub fn with_gpu_real[T, !e](kernels: Map[String, Bytes], body: fn() -> T !Gpu !e
 ```dawn
 # ---- 声明 ----
 use geo/shape.{Shape, area}
-use java "java.nio.file.Files"
+fn c_puts(s: String) -> Int !io = extern c "puts"   # C FFI 绑定（§3.6）
 
 pub type Color = Red | Green | Blue derive Show
-type Point = { x: Float, y: Float }
-alias Distance = Float           # 透明别名（§2.6）
-pub opaque type UserId = Int     # 模块外看不穿（§2.7）
+type Point = { x: Float, y: Float } derive Product  # 结构化积派生（§3.5）
+alias Distance = Float                              # 透明别名（§2.6）
+pub opaque type UserId = Int derive Snapshotable    # 模块外看不穿，显式派生标记 trait（§2.7、§3.5）
 const ORIGIN: Point = Point { x = 0.0, y = 0.0 }
 
 pub trait Named[T] { fn name(x: T) -> String }
+pub trait Labeled[T]: Named[T] { fn tag(x: T) -> String }  # supertrait（§3.5）
 impl Named[Point] { fn name(p: Point) -> String = "point" }
 pub effect Ask { fn ask() -> Int }
+pub ctl effect Yield { fn yield_val(x: Int) -> Unit }      # 可挂起控制效果（§6.5）
 
 pub fn dist(a: Point, b: Point) -> Float =
   sqrt(pow(a.x - b.x, 2.0) + pow(a.y - b.y, 2.0))
@@ -4482,11 +4485,11 @@ let tag = b"GET "                # 纯 ASCII 字节串字面量（零堆分配 B
 var acc = 0                      # 可变绑定
 acc = acc + 1                    # 赋值（只对 var）
 let (a, b) = pair                # 不可反驳解构
-let Some(v) = opt else { return fallback }  # 提前退出解构（§4.2）
+let Some(v) = opt else { return fallback }  # 提前退出解构（§5.2）
 if x > 0 { "pos" } else { "non-pos" }
 match opt { Some(v) -> v, None -> fallback }
-match code { 0..=9 -> "digit", b'a'..=b'z' -> "lower", _ -> "other" }  # 闭区间模式（§4.4）
-match line { b"GET " ++ rest -> rest, [b'#', ..tail] -> tail, _ -> line }  # BytesView 零拷贝模式（§4.4）
+match code { 0..=9 -> "digit", b'a'..=b'z' -> "lower", _ -> "other" }  # 闭区间模式（§5.1）
+match line { b"GET " ++ rest -> rest, [b'#', ..tail] -> tail, _ -> line }  # BytesView 零拷贝模式（§5.1）
 for i in 0..=n { acc = acc + i } # 含上界整数循环（不溢出的闭区间，§4.7）
 xs |> filter(x => x > 0) |> map(x => to_string(x)) |> join(", ")
 xs[0]                            # 下标：走 Index trait；越界 panic，问询用 get（§4.8）
@@ -4494,8 +4497,11 @@ xs[0]                            # 下标：走 Index trait；越界 panic，问
 read_file(path)?                 # Result 传播
 if n < 0 { return "negative" }   # 提前返回（§4.9）
 xs.map { x => x * 2 }            # 尾块：最后一个实参（§4.3）
+with <- io.with_fs_real          # 零参作用域处理器糖（§4.10）
+with a, b <- pair_provider()     # 多参回调拍平糖（§4.10）
 with f <- bracket(open(p), close)  # 块剩下的部分成为 use 闭包（§4.10）
 with @s <- arena.with_arena()    # 具名作用域资源糖（单活跃作用域可简写 with <- arena.with_arena()，§4.10）
+with handle Ask { ask() => 42 }  # 具名效果处理器（§6.5）
 comptime { heavy_pure_calc() }   # 编译期求值
 
 # ---- 块内局部函数（可递归，§3.1）----

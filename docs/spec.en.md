@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ dcccfed44b892d65 -->
+<!-- doc-check: translation-of docs/spec.md @ dfbcb88cf95891cb -->
 
 # Dawn Language Specification
 
@@ -194,6 +194,12 @@ Both lists are reconciled by machine: the hard keywords are the `keyword` table 
 in `selfhost/src/front/parser.dawn`. `scripts/doc-check.py` and the editor grammar's contract test
 (`editors/vscode/test/scope-contract.js`) both read those two places, so a word missing from this
 section or from the grammar file is red.
+
+Apart from those fifteen top-level contextual keywords, the parser also recognizes five
+**sub-position reserved names** in two closed syntactic slots: `pure` is rejected anywhere inside
+an effect row (§6.1, §6.3, §6.6), and `enter`, `exit`, `body_enter`, and `body_exit` are recognized
+only in the role slots of `effect E calls(...)` (§6.5). None of the five belongs to the top-level
+`is_word` contextual-keyword table, and all five remain ordinary identifiers everywhere else.
 
 **Symbol tokens take the longest match** (as with `>>>`/`>=`/`->`/`|>`). The binding arrow `<-` of
 the `with` statement (§4.10) follows the same rule: `a<-b` reads as `a <- b`, not `a < (-b)`. The
@@ -744,6 +750,16 @@ only because arithmetic accepted nothing but `Int`/`Float`. GHC draws the same l
 come with a newtype for free, it takes an explicit `deriving newtype`. See
 [arith-operator-traits-design.md](arith-operator-traits-design.md) D4.)
 
+**`derive` boundary on opaque types.** An opaque type does not accept `derive Ord` (`Ord` is
+already inherited through the relational allowlist), `derive Show`, or `derive Product` (the latter
+two would expose the hidden representation); to render one, write `impl Show[N]` in the declaring
+module. Conversely, to support safe cross-domain transfer and read-only snapshots, an `opaque type`
+declaration may explicitly opt into `derive Snapshotable` or `derive Sendable` (§3.5, §10.6
+`std/shared`): the compiler verifies recursively inside the declaring module that the underlying
+target type satisfies the marker contract before granting the witness (with
+`Snapshotable[T]: Sendable[T]`), and external code cannot look through the opaque representation to
+obtain those witnesses automatically.
+
 A generic opaque type's **instance identity** is its declaration identity together with its
 instantiated arguments; the target answers only questions about runtime representation. Even when a
 type parameter does not appear in the target at all, `Phantom[Int]` and `Phantom[String]` are two
@@ -1141,17 +1157,23 @@ fn sort2[T: Ord2](xs: List[T]) -> List[T] = ...   # bound: [T: Trait (+ Trait)*]
   `Display` cannot be derived (the reason is under `Display` below).
   A tuple has no head, so no impl can be written for it; the first four and `Product` are synthesised
   structurally for tuples by the compiler.
-- **`derive` is a closed table**: only `Ord`, `Show` and `Product` can be derived, the table is written in
-  exactly one place in the compiler (`types.derivable_traits`), any other name in a `derive` list is
-  a compile error, and the diagnostic lists the table's entries. `Eq`/`Hash` are not in the table
-  because they **need no request**: every type has a structural `Eq`/`Hash` (§4.3 and the
-  `Eq`/`Hash` entry below), and an impl overrides it (as Go's struct `==` does); `Show` has to be
-  requested because rendering prints the representation, which is a presentation decision, while
-  equality and hashing are not (the same reason applies to opaque types, §2.7). `Product` synthesises
-  a heterogeneous product isomorphism for records (see `Product` below) and is rejected on enums. A user trait cannot
-  be derived: a derive needs the compiler to know the trait's structural rule, and Dawn has no
-  compile-time metaprogramming for a library to state one (Haskell 2010's deriving likewise only
-  accepts a closed set from the Prelude).
+- **`derive` is a closed table**: on ordinary `type` declarations, the regular derivable traits are
+  `Ord`, `Show`, and `Product` (listed in `types.derivable_traits`), alongside the two closed
+  cross-domain marker traits `Snapshotable` and `Sendable` (`Snapshotable[T]: Sendable[T]`,
+  forbidding manual `impl`), for five closed derive targets in total; any other name in a `derive`
+  list is a compile error whose diagnostic lists the allowed entries.
+  For ordinary `type` declarations, `Eq`/`Hash` are not in the table because they **need no
+  request**: every type has a structural `Eq`/`Hash` (§4.3 and the `Eq`/`Hash` entry below), and an
+  impl overrides it (as Go's struct `==` does); `Show` has to be requested because rendering prints
+  the representation, which is a presentation decision, while equality and hashing are not (the same
+  reason applies to opaque types, §2.7); `Product` synthesises a heterogeneous product isomorphism
+  for records (see `Product` below) and is rejected on enums.
+  On `opaque type` declarations, only `derive Snapshotable` and `derive Sendable` are accepted
+  (checked against the underlying target representation in the declaring module before granting the
+  witness, §2.7); `derive Ord`, `derive Show`, and `derive Product` are rejected on opaque types.
+  A user trait cannot be derived: a derive needs the compiler to know the trait's structural rule,
+  and Dawn has no compile-time metaprogramming for a library to state one (Haskell 2010's deriving
+  likewise only accepts a closed set from the Prelude).
 - **`Product`** together with the prelude product-list types `HNil` and `HCons[H, T]` (`head: H, tail: T`) and the zero-cost phantom type `TypeProxy[T]` (single nullary constructor `TypeProxy`) provides a domain-neutral structural product isomorphism (designs in [derive-product-design.md](derive-product-design.md) and [fn-product-design.md](fn-product-design.md)):
   `trait Product[R] { type Repr  fn to_product(r: R) -> R.Repr  fn from_product(repr: R.Repr) -> R  fn field_names(r: R) -> List[String]  fn type_field_names(p: TypeProxy[R]) -> List[String] }`.
   All four method names are injected into the prelude function namespace and may be shadowed by local declarations. For any closed record (single-field, multi-field, or generic) with `derive Product`, the compiler synthesises `type Repr = HCons[F0, HCons[..., HNil]]` (terminated by `HNil`) without adding `Product` bounds on generic type parameters; `to_product`/`from_product` lower to standard Core IR field access and construction, and both `field_names(r)` and the instance-free `type_field_names(p)` return the declared field names in order. For any tuple `(T0, ..., Tk-1)`, the compiler synthesises `Product` on demand (`Repr = HCons[T0, ..., HNil]`, field names `["0", ..., "${k - 1}"]`, placing no `Product` bound on element types). Opaque types do not inherit an underlying record's `Product` impl; `HNil`, `HCons`, and `TypeProxy` cannot be redefined and ship with prelude `Ord`/`Show` impls.
@@ -2227,10 +2249,10 @@ fn classify(n: Int) -> String = {
 ### 4.10 The `with` statement
 
 ```dawn
-fn write_all(path: String, bytes: Bytes) -> Unit !io = {
-  with f <- bracket(FileOutputStream.new(path), s => s.close())
-  f.write(bytes)!
-  f.flush()!
+fn roundtrip_temp(payload: Bytes) -> Result[Bytes, ForeignError] !Fs !io = {
+  with path <- bracket(io.temp_file("dawn-", ".bin")?, p => { let _ = io.remove_file(p) })
+  io.write_bytes(path, payload)?
+  io.read_bytes(path)
 }
 ```
 
@@ -2239,11 +2261,15 @@ are packed into `x => { ... }` and attached as `f`'s **last** argument, and the 
 becomes the block's value at that point. The snippet above is equivalent to
 
 ```dawn
-bracket(FileOutputStream.new(path), s => s.close(), f => {
-  f.write(bytes)!
-  f.flush()!
+bracket(io.temp_file("dawn-", ".bin")?, p => { let _ = io.remove_file(p) }, path => {
+  io.write_bytes(path, payload)?
+  io.read_bytes(path)
 })
 ```
+
+The scope-binder prefix works the same way with `std/arena` (for example `with @s <- arena.with_arena()`,
+allocating and using `ArenaBytes[@s]` without nested callbacks while the guard frame reclaims the
+arena deterministically on block exit).
 
 - **Inside a block only**, and only as a statement: it has to eat "the rest of the block",
   and with no block there is nothing to eat (`fn f() = with x <- g()` is a syntax error, and
@@ -4872,8 +4898,11 @@ program depends on it.
 `fmt.atoi`/`fmt.atod`/`fmt.atoi_radix` are not names you can write. The module name exists
 because the implementation is a piece of ordinary Dawn source rather than some backend's
 host method, not because it is an API layer.)
-`use std/x` resolves to a resource inside the compiler jar rather than to disk (the
-`src/std/` path on disk is **reserved**; putting a file there is an error); after that it
+`use std/x` resolves to the standard library sources bundled with the toolchain rather than
+to project disk paths (the default native chain validates and loads `share/dawn/std` shipped
+beside the toolchain or embedded standard library sources; explicitly selecting the `jar`
+chain reads resources inside the compiler jar; the `src/std/` path on disk remains **reserved**,
+and putting a file there is an error); after that it
 behaves exactly like an ordinary module import — qualified access `map.insert(m, k, v)`,
 selective import `use std/list.{find}` (§10.2/§10.3). The same short name can coexist
 across modules (`str.at` / `bytes.at`), disambiguated by qualification or by selective
@@ -5317,40 +5346,39 @@ primitive to implement: `Array`.
 
 ### 12.1 Outputs
 
-There are **two backends**, each with its own driver. `dawn` is the JVM toolchain (it
-emits bytecode); `dawnc` is the C backend (it emits C11 source and then hands it to
-`cc`). They are not the same road: `dawn build --native` is still the JVM backend, it
-just hands the jar from the previous step to GraalVM `native-image` (§12.3); `dawnc`
-produces no bytecode at all.
+Dawn defaults to the **native C backend** (emitting C11 source handed to `cc` or `clang`,
+covering both `native` and `wasm` targets with zero JDK dependency), and keeps a separate
+**JVM backend** when the caller explicitly selects the `jar` chain (`DAWN_SEED_CHAIN=jar` or
+direct `java -jar dawn-selfhost.jar`). Both the installed `dawn` CLI and the standalone
+static release executable `dawnc` run the native compiler by default; `dawn build --native`
+belongs to the explicit `jar` chain and simply hands the jar from the previous step to
+GraalVM `native-image` (§12.3), sharing no bytecode layer with the native C backend.
 
-**The JVM toolchain `dawn`** (wherever the rest of this chapter does not name a driver,
-it means this one):
-
-| Command | Output |
-|------|------|
-| `dawn check <file or dir>...` | Type checking only. Prints `ok` and exits 0 when clean; **renders the diagnostics and exits 1 if there is any**; exits 2 on a usage mistake |
-| `dawn run [compiler-options] <file.dawn or dir> [-- <program-args>...]` | Compiles into memory / a temporary directory, starts a JVM and runs it |
-| `dawn build <file or dir> -o app.jar` | An executable jar (`Main-Class: main` is already set) |
-| `dawn build ... --native -o app` | The previous step + GraalVM `native-image`, a standalone binary (§12.3) |
-| `dawn test <file or dir>` | Compiles the variant that includes the test blocks and runs it (directory mode aggregates the tests of every module) |
-| `dawn fmt <file or dir>...` | Formatting (directory mode recurses over every `.dawn`; a directly named file must end in `.dawn`, or it exits 2) |
-| `dawn __emitc <file or dir> -o out.c` | A C translation unit. A hidden subcommand: this is the C backend's entry point on the JVM toolchain, and `dawnc`'s selfhost and differential comparison both go through it |
-
-**The C backend driver `dawnc`** (a single-file static executable, shipped with each
-release; it needs neither a JVM nor this repository):
+**The default native toolchain `dawn` / `dawnc`** (shipped with each release as a
+single-file static executable, needing neither a JVM nor this repository; wherever the rest
+of this chapter does not name a driver, this is the default):
 
 | Command | Output |
 |------|------|
-| `dawnc check <target>...` | Type checking only, aggregates diagnostics from every target |
-| `dawnc emitc <target> [-o out.c]` | A C translation unit (compiled together with the runtime in `runtime/c/`) |
-| `dawnc build <target> [-o out]` | The previous step + a call to `cc` (`$CC` overrides it), a standalone executable |
-| `dawnc build --target wasm [--reactor] <target> [-o out]` | The same C handed to clang, a WebAssembly module (§12.5) |
-| `dawnc run [--std <dir>] <target> [-- <program-args>...]` | The same, and runs it as soon as it is compiled |
-| `dawnc test <target>` | Compiles the variant that includes the test blocks and runs it |
-| `dawnc fmt` / `doc` / `add` / `lsp` | Output is **byte-for-byte identical** to `dawn`'s subcommands of the same name (`scripts/native-cli-diff.sh` pins these four to the JVM's bytes) |
-| `dawnc version` | The version number (it reports `(native)` itself, so it is not literally identical to `dawn --version`) |
+| `dawn check <file or dir>...` | Type checking only, aggregates diagnostics from every target. Prints `ok` and exits 0 when clean; **renders the diagnostics and exits 1 if there is any**; exits 2 on a usage mistake |
+| `dawn emitc <target> [-o out.c]` | A C translation unit (compiled together with the runtime in `runtime/c/`) |
+| `dawn build <target> [-o out]` | The previous step + a call to `cc` (`$CC` overrides it), a standalone executable |
+| `dawn build --target wasm [--reactor] <target> [-o out]` | The same C handed to clang, a WebAssembly module (§12.5) |
+| `dawn run [--std <dir>] <target> [-- <program-args>...]` | Compiles and runs immediately |
+| `dawn test <target>` | Compiles the variant that includes the test blocks and runs it (directory mode aggregates the tests of every module) |
+| `dawn fmt` / `doc` / `add` / `lock` / `init` / `lsp` | Formatting, documentation generation, dependency and lockfile management, project scaffolding, and LSP language service (`fmt`/`doc`/`add`/`lsp` output is **byte-for-byte identical** to the explicit `jar` chain) |
+| `dawn version` | The version number (reports `(native)`) |
 
-`dawnc build`, `run` and `test` accept `-O0`, `-O1` and `-O2`, the level `cc` optimizes the emitted C at (default `-O2`,
+**The explicit JVM toolchain (`DAWN_SEED_CHAIN=jar`; frozen, planned for archival under `jvm-final` with §9)**:
+
+| Command | Output |
+|------|------|
+| `DAWN_SEED_CHAIN=jar dawn check / run / test / fmt` | JVM-side type checking, bytecode execution, testing, and formatting |
+| `DAWN_SEED_CHAIN=jar dawn build <file or dir> -o app.jar` | An executable jar (`Main-Class: main` is already set) |
+| `DAWN_SEED_CHAIN=jar dawn build ... --native -o app` | The previous step + GraalVM `native-image`, a standalone binary (§12.3) |
+| `DAWN_SEED_CHAIN=jar dawn __emitc <file or dir> -o out.c` | Hidden subcommand: the C backend entry point on the JVM toolchain, used for historical dual-chain cross-checks |
+
+Native `build`, `run`, and `test` accept `-O0`, `-O1`, and `-O2`, the level `cc` optimizes the emitted C at (default `-O2`,
 the same for all three; written more than once in a command, the last one wins; `run` reads it only before the target,
 since the words after the target belong to the program). It changes only cc's optimization, not the emitted C or the
 language's semantics; any other word beginning with `-O` is refused with `unknown optimization level` and exit 2, and
@@ -5427,12 +5455,13 @@ started. The JVM and native drivers keep independent parsers and are held
 to one absolute stdout/stderr/exit contract; see `run-argv-boundary-design.md` for the full
 rationale.
 
-The few subcommands `dawnc` lacks are not holes, they are the backend's boundary: **it
-refuses `use java`** (Java interop is a JVM backend capability, §9), and `build`-to-jar,
-`lock` and `cache` likewise only mean something on the JVM side. Both drivers accept
-`--std <dir>` to swap the standard library source; without it they take `DAWN_STD` (when
-not empty), and otherwise the copy compiled into the toolchain, never a `std/` under the
-working directory (`std-dir-loading-design.md`).
+The native driver refuses `use java` (Java interop is an explicit JVM backend capability,
+§9), and `build`-to-jar and `cache` likewise only mean something on the explicit JVM side;
+source-package lockfiles (`dawn lock [--check]`) and project scaffolding (`dawn init`) are
+provided directly by the native driver. Both drivers accept `--std <dir>` to swap the
+standard library source; without it they take `DAWN_STD` (when not empty), and otherwise
+load `share/dawn/std` (verified against the paired manifest) or the copy compiled into the
+toolchain, never a `std/` under the working directory (`std-dir-loading-design.md`).
 
 **The argument may be a single file or a project directory** (§10.1): directory mode
 loads every module under `src/`, with `src/main.dawn` as the entry point; single-file
@@ -5510,18 +5539,19 @@ branch, the last expression of a block).
 
 ### 12.5 Build targets
 
-There are three build targets. Choosing a target means choosing a driver and a command;
-`jvm` and `native` are this section's names for them, not spellings you can write.
+The default native driver covers the `native` and `wasm` build targets, while the explicit
+`jar` chain retains the `jvm` target (frozen and planned for archival with §9); `native` and
+`jvm` are this section's names for them, not spellings you can pass to `--target`.
 
 | Target | Command | Output |
 |------|------|------|
-| `jvm` | `dawn build <target> -o app.jar` (with `--native`, then handed to GraalVM `native-image`, §12.3) | An executable jar |
-| `native` | `dawnc build <target> [-o out]` | An executable compiled by `cc` |
-| `wasm` | `dawnc build --target wasm [--reactor] <target> [-o out]` | A WebAssembly module (WASI preview 1) |
+| `native` (default) | `dawn build <target> [-o out]` (or `dawnc build`) | A standalone executable compiled by `cc` |
+| `wasm` | `dawn build --target wasm [--reactor] <target> [-o out]` (or `dawnc build`) | A WebAssembly module (WASI preview 1) |
+| `jvm` (explicit) | `DAWN_SEED_CHAIN=jar dawn build <target> -o app.jar` (with `--native`, then handed to GraalVM `native-image`, §12.3) | An executable jar |
 
-Only `dawnc build` accepts `--target`, and its only value is `wasm`; any other value is a
-usage error (exit 2). `dawn build` has no `--target`, and writing one exits 2 as well.
-`--reactor` **must** come with `--target wasm`; otherwise the build exits 2.
+Only native `build` accepts `--target`, and its only value is `wasm`; any other value is a
+usage error (exit 2). The explicit JVM chain's `build` has no `--target`, and writing one
+exits 2 as well. `--reactor` **must** come with `--target wasm`; otherwise the build exits 2.
 
 **wasm and native are one backend**: the same emitted C and the same runtime
 `runtime/c/dawn_rt.c`, which swaps out what the target does not have under `__wasi__`
@@ -5846,17 +5876,19 @@ pub fn with_gpu_real[T, !e](kernels: Map[String, Bytes], body: fn() -> T !Gpu !e
 ```dawn
 # ---- declarations ----
 use geo/shape.{Shape, area}
-use java "java.nio.file.Files"
+fn c_puts(s: String) -> Int !io = extern c "puts"   # C FFI binding (§3.6)
 
 pub type Color = Red | Green | Blue derive Show
-type Point = { x: Float, y: Float }
-alias Distance = Float           # transparent alias (§2.6)
-pub opaque type UserId = Int     # opaque outside this module (§2.7)
+type Point = { x: Float, y: Float } derive Product  # structural product derive (§3.5)
+alias Distance = Float                              # transparent alias (§2.6)
+pub opaque type UserId = Int derive Snapshotable    # opaque outside module, opt-in marker derive (§2.7, §3.5)
 const ORIGIN: Point = Point { x = 0.0, y = 0.0 }
 
 pub trait Named[T] { fn name(x: T) -> String }
+pub trait Labeled[T]: Named[T] { fn tag(x: T) -> String }  # supertrait (§3.5)
 impl Named[Point] { fn name(p: Point) -> String = "point" }
 pub effect Ask { fn ask() -> Int }
+pub ctl effect Yield { fn yield_val(x: Int) -> Unit }      # suspendable control effect (§6.5)
 
 pub fn dist(a: Point, b: Point) -> Float =
   sqrt(pow(a.x - b.x, 2.0) + pow(a.y - b.y, 2.0))
@@ -5870,11 +5902,11 @@ let tag = b"GET "                # pure-ASCII byte string literal (zero-alloc By
 var acc = 0                      # mutable binding
 acc = acc + 1                    # assignment (var only)
 let (a, b) = pair                # irrefutable destructuring
-let Some(v) = opt else { return fallback }  # early-exit destructuring (§4.2)
+let Some(v) = opt else { return fallback }  # early-exit destructuring (§5.2)
 if x > 0 { "pos" } else { "non-pos" }
 match opt { Some(v) -> v, None -> fallback }
-match code { 0..=9 -> "digit", b'a'..=b'z' -> "lower", _ -> "other" }  # closed range patterns (§4.4)
-match line { b"GET " ++ rest -> rest, [b'#', ..tail] -> tail, _ -> line }  # zero-copy BytesView patterns (§4.4)
+match code { 0..=9 -> "digit", b'a'..=b'z' -> "lower", _ -> "other" }  # closed range patterns (§5.1)
+match line { b"GET " ++ rest -> rest, [b'#', ..tail] -> tail, _ -> line }  # zero-copy BytesView patterns (§5.1)
 for i in 0..=n { acc = acc + i } # inclusive integer range loop (overflow-free, §4.7)
 xs |> filter(x => x > 0) |> map(x => to_string(x)) |> join(", ")
 xs[0]                            # subscript: goes through the Index trait; out of range panics, enquire with get (§4.8)
@@ -5882,8 +5914,11 @@ xs[0]                            # subscript: goes through the Index trait; out 
 read_file(path)?                 # Result propagation
 if n < 0 { return "negative" }   # early return (§4.9)
 xs.map { x => x * 2 }            # tail block: the last argument (§4.3)
+with <- io.with_fs_real          # zero-arg scope handler sugar (§4.10)
+with a, b <- pair_provider()     # multi-arg callback flattening sugar (§4.10)
 with f <- bracket(open(p), close)  # the rest of the block becomes the use closure (§4.10)
 with @s <- arena.with_arena()    # named scope resource sugar (or `with <- arena.with_arena()` when unique, §4.10)
+with handle Ask { ask() => 42 }  # named effect handler (§6.5)
 comptime { heavy_pure_calc() }   # compile-time evaluation
 
 # ---- local functions inside a block (recursive, §3.1) ----
