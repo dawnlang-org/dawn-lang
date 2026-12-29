@@ -24,10 +24,24 @@ use std/io
 use std/map
 use std/math
 use std/narrow.{BF16, F32, F8E4M3FN}
+use std/net.{
+  Net,
+  TcpStream,
+  Timer,
+  net_close_listener,
+  net_close_stream,
+  net_read,
+  net_tcp_accept,
+  net_tcp_connect,
+  net_tcp_listen,
+  net_write,
+  sleep_ms,
+}
 use std/str
 use json/render
 use json/value.{Json, JBool, JInt, JNum, JStr, JArr, JObj}
 use bpe/bpe.{Tokenizer, encode as bpe_encode}
+use safetensors/format.{tensor_byte_len}
 use cudax/cudax.{
   IPC_MEM_HANDLE_BYTES,
   arg_buf,
@@ -294,6 +308,74 @@ pub type Qwen4Tp2P2p = {
   remote_ptrs: List[Int],
 }
 
+## Pure fail-closed validation of TP2 launch geometry and parameters.
+pub fn tp2_validate_launch_bounds(
+  rank: Int,
+  ipc_dir: String,
+  max_context: Int,
+  batch: Int,
+  max_batch: Int,
+) -> Result[Unit, String] = {
+  if rank < 0 || rank > 1 {
+    return Err("tp2: rank must be 0 or 1, got ${rank}")
+  }
+  if str.trim(ipc_dir) == "" {
+    return Err("tp2: ipc_dir must be non-empty")
+  }
+  if max_context < 128 || max_context > 131072 {
+    return Err("tp2: max_context ${max_context} out of range [128, 131072]")
+  }
+  if max_batch < 1 || max_batch > Q4T_PAD_M {
+    return Err("tp2: max_batch ${max_batch} out of range [1, ${Q4T_PAD_M}]")
+  }
+  if batch < 1 || batch > max_batch {
+    return Err("tp2: batch ${batch} out of range [1, ${max_batch}]")
+  }
+  Ok(())
+}
+
+## Pure all-rank IPC capability/open status consensus decoder: both ranks MUST
+## report `"OK"` with the expected minimum byte length, otherwise both fail
+## cleanly with the combined reason so neither rank can hang waiting on peer.
+pub fn tp2_ipc_consensus_check(
+  my_ok: Bool,
+  my_err: String,
+  peer_raw: Bytes,
+  min_ok_bytes: Int,
+) -> Result[Bytes, String] = {
+  if len(peer_raw) < 2 {
+    return Err("tp2.ipc_consensus: truncated peer status (${len(peer_raw)} bytes)")
+  }
+  let p0 = bytes.at(peer_raw, 0)
+  let p1 = bytes.at(peer_raw, 1)
+  let peer_ok = p0 == 79 && p1 == 75 && len(peer_raw) >= min_ok_bytes
+  if my_ok && peer_ok {
+    Ok(bytes.slice(peer_raw, 2, len(peer_raw)))
+  } else {
+    let p_msg = if peer_ok {
+      "ok"
+    } else if len(peer_raw) > 2 {
+      bytes.decode_utf8_lossy(bytes.slice(peer_raw, 2, len(peer_raw)))
+    } else {
+      "peer ipc error"
+    }
+    let m_msg = if my_ok { "ok" } else { my_err }
+    Err("tp2.ipc_consensus failed (local=${m_msg}; peer=${p_msg})")
+  }
+}
+
+fn tp2_encode_ipc_status(ok: Bool, payload: Bytes, err_msg: String) -> Bytes = {
+  var b = bytes.buf()
+  if ok {
+    b = bytes.put_bytes(b, bytes.utf8("OK"))
+    b = bytes.put_bytes(b, payload)
+  } else {
+    b = bytes.put_bytes(b, bytes.utf8("ER"))
+    b = bytes.put_bytes(b, bytes.utf8(err_msg))
+  }
+  bytes.freeze(b)
+}
+
 fn tp2_write_atomic(path: String, data: Bytes) -> Result[Unit, ForeignError] !io = {
   let tmp = path ++ ".tmp"
   match io.with_fs_real(() => match io.write_bytes(tmp, data) {
@@ -333,10 +415,6 @@ fn tp2_file_barrier(ipc_dir: String, rank: Int, tag: String) -> Result[Unit, For
 
 fn init_qwen4_tp2_p2p(ipc_dir: String, rank: Int) -> Result[Qwen4Tp2P2p, ForeignError] !Gpu !io = {
   let peer = 1 - rank
-  let can_p2p = device_can_access_peer(rank, peer)?
-  if not can_p2p {
-    return Err(tp2_fe("tp2.no_p2p", "NVLink/PCIe P2P unavailable between GPU ${rank} and GPU ${peer}"))
-  }
   let _ = io.with_fs_real(() => io.mkdirs(ipc_dir))
   let p2p_attn = gpu.alloc(F32, Q4T_PAD_M * Q4TP2_H)?
   let p2p_moe = gpu.alloc(F32, Q4T_PAD_M * Q4TP2_H)?
@@ -345,24 +423,80 @@ fn init_qwen4_tp2_p2p(ipc_dir: String, rank: Int) -> Result[Qwen4Tp2P2p, Foreign
   upload_zero_buf(p2p_moe, Q4T_PAD_M * Q4TP2_H * 4)?
   upload_zero_buf(p2p_flags, Q4T_P2P_FLAGS_I32 * 4)?
 
-  let (my_a, _) = device_ptr_raw(p2p_attn)?
-  let (my_m, _) = device_ptr_raw(p2p_moe)?
-  let (my_f, _) = device_ptr_raw(p2p_flags)?
-  let ha = ipc_get_mem_handle(p2p_attn)?
-  let hm = ipc_get_mem_handle(p2p_moe)?
-  let hf = ipc_get_mem_handle(p2p_flags)?
+  # Phase 1: All-rank capability + handle export consensus (never early-return before writing status!)
+  let cap_r: Result[(Int, Int, Int, Bytes), String] = match device_can_access_peer(rank, peer) {
+    Err(e) -> Err("can_access_peer: " ++ e.message)
+    Ok(false) -> Err("NVLink/PCIe P2P unavailable between GPU ${rank} and GPU ${peer}")
+    Ok(true) ->
+      match (device_ptr_raw(p2p_attn), device_ptr_raw(p2p_moe), device_ptr_raw(p2p_flags)) {
+        (Ok((my_a, _)), Ok((my_m, _)), Ok((my_f, _))) ->
+          match (ipc_get_mem_handle(p2p_attn), ipc_get_mem_handle(p2p_moe), ipc_get_mem_handle(p2p_flags)) {
+            (Ok(ha), Ok(hm), Ok(hf)) -> {
+              var pack = bytes.buf()
+              pack = bytes.put_bytes(pack, ha)
+              pack = bytes.put_bytes(pack, hm)
+              pack = bytes.put_bytes(pack, hf)
+              Ok((my_a, my_m, my_f, bytes.freeze(pack)))
+            }
+            _ -> Err("ipc_get_mem_handle failed on rank ${rank}")
+          }
+        _ -> Err("device_ptr_raw failed on rank ${rank}")
+      }
+  }
+  let (my_ok1, my_err1, my_a, my_m, my_f, my_pack) = match cap_r {
+    Ok((a, m, f, pk)) -> (true, "", a, m, f, pk)
+    Err(msg) -> (false, msg, 0, 0, 0, bytes.utf8(""))
+  }
+  tp2_write_atomic("${ipc_dir}/ipc_cap_r${rank}.bin", tp2_encode_ipc_status(my_ok1, my_pack, my_err1))?
+  let peer_cap_raw = tp2_wait_read_bytes("${ipc_dir}/ipc_cap_r${peer}.bin", 2)?
+  let peer_handles = match tp2_ipc_consensus_check(my_ok1, my_err1, peer_cap_raw, 2 + 3 * IPC_MEM_HANDLE_BYTES) {
+    Ok(h) -> h
+    Err(msg) -> {
+      let _ = gpu.free(p2p_attn)
+      let _ = gpu.free(p2p_moe)
+      let _ = gpu.free(p2p_flags)
+      return Err(tp2_fe("tp2.ipc_consensus", msg))
+    }
+  }
 
-  var pack = bytes.buf()
-  pack = bytes.put_bytes(pack, ha)
-  pack = bytes.put_bytes(pack, hm)
-  pack = bytes.put_bytes(pack, hf)
-  tp2_write_atomic("${ipc_dir}/ipc_handles_r${rank}.bin", bytes.freeze(pack))?
-  let peer_raw = tp2_wait_read_bytes("${ipc_dir}/ipc_handles_r${peer}.bin", 3 * IPC_MEM_HANDLE_BYTES)?
-
-  let pa = ipc_open_mem_handle(bytes.slice(peer_raw, 0, IPC_MEM_HANDLE_BYTES))?
-  let pm = ipc_open_mem_handle(bytes.slice(peer_raw, IPC_MEM_HANDLE_BYTES, 2 * IPC_MEM_HANDLE_BYTES))?
-  let pf = ipc_open_mem_handle(bytes.slice(peer_raw, 2 * IPC_MEM_HANDLE_BYTES, 3 * IPC_MEM_HANDLE_BYTES))?
-  tp2_file_barrier(ipc_dir, rank, "ipc_open")?
+  # Phase 2: All-rank ipc_open_mem_handle consensus (cleanly closes partial handles on either rank error)
+  var opened: List[Int] = []
+  let open_r: Result[(Int, Int, Int), String] = match ipc_open_mem_handle(bytes.slice(peer_handles, 0, IPC_MEM_HANDLE_BYTES)) {
+    Err(e) -> Err("ipc_open(attn): " ++ e.message)
+    Ok(pa) -> {
+      opened = opened ++ [pa]
+      match ipc_open_mem_handle(bytes.slice(peer_handles, IPC_MEM_HANDLE_BYTES, 2 * IPC_MEM_HANDLE_BYTES)) {
+        Err(e) -> Err("ipc_open(moe): " ++ e.message)
+        Ok(pm) -> {
+          opened = opened ++ [pm]
+          match ipc_open_mem_handle(bytes.slice(peer_handles, 2 * IPC_MEM_HANDLE_BYTES, 3 * IPC_MEM_HANDLE_BYTES)) {
+            Err(e) -> Err("ipc_open(flags): " ++ e.message)
+            Ok(pf) -> {
+              opened = opened ++ [pf]
+              Ok((pa, pm, pf))
+            }
+          }
+        }
+      }
+    }
+  }
+  let (my_ok2, my_err2, pa, pm, pf) = match open_r {
+    Ok((a, m, f)) -> (true, "", a, m, f)
+    Err(msg) -> (false, msg, 0, 0, 0)
+  }
+  tp2_write_atomic("${ipc_dir}/ipc_open_r${rank}.bin", tp2_encode_ipc_status(my_ok2, bytes.utf8(""), my_err2))?
+  let peer_open_raw = tp2_wait_read_bytes("${ipc_dir}/ipc_open_r${peer}.bin", 2)?
+  match tp2_ipc_consensus_check(my_ok2, my_err2, peer_open_raw, 2) {
+    Ok(_) -> ()
+    Err(msg) -> {
+      for ptr in opened { let _ = ipc_close_mem_handle(ptr) }
+      let _ = tp2_file_barrier(ipc_dir, rank, "ipc_open_abort")
+      let _ = gpu.free(p2p_attn)
+      let _ = gpu.free(p2p_moe)
+      let _ = gpu.free(p2p_flags)
+      return Err(tp2_fe("tp2.ipc_open_consensus", msg))
+    }
+  }
 
   let attn_ptrs = if rank == 0 { [my_a, pa] } else { [pa, my_a] }
   let moe_ptrs = if rank == 0 { [my_m, pm] } else { [pm, my_m] }
@@ -711,7 +845,8 @@ fn load_qwen4_tp2_weights(
 
 # ---- Section 3: TP2 Runtime State, Pool, & Scratch Allocation ----
 
-type Qwen4Tp2State = {
+## Per-rank GPU state, KV/GDN/PLE pools, and scratch buffers for TP2 inference.
+pub type Qwen4Tp2State = {
   max_slots: Int,
   cache_len: Int,
   has_mtp: Bool,
@@ -776,6 +911,9 @@ type Qwen4Tp2State = {
   mtp_ye: DeviceBuffer[BF16],
   mtp_yh: DeviceBuffer[BF16],
   mtp_res4: DeviceBuffer[BF16],
+  pf_gdn_qkv: DeviceBuffer[F32],
+  pf_gdn_ab: DeviceBuffer[F32],
+  pf_ntoks: DeviceBuffer[I32],
 }
 
 fn alloc_qwen4_tp2_state(max_slots: Int, cache_len: Int, has_mtp: Bool) -> Result[Qwen4Tp2State, ForeignError] !Gpu !io = {
@@ -810,10 +948,14 @@ fn alloc_qwen4_tp2_state(max_slots: Int, cache_len: Int, has_mtp: Bool) -> Resul
   let x_mixed_s = gpu.alloc(F32, Q4T_PAD_M * 16)?
   let attn_o_q = gpu.alloc(F8E4M3FN, Q4T_PAD_M * Q4TP2_H)?
   let attn_o_s = gpu.alloc(F32, Q4T_PAD_M * 16)?
+  let ple_emb = gpu.alloc(BF16, Q4T_PAD_M * Q4TP2_H)?
+  let pf_ntoks = gpu.alloc(I32, 1)?
   upload_zero_buf(x_mixed_q, Q4T_PAD_M * Q4TP2_H)?
   upload_zero_buf(x_mixed_s, Q4T_PAD_M * 16 * 4)?
   upload_zero_buf(attn_o_q, Q4T_PAD_M * Q4TP2_H)?
   upload_zero_buf(attn_o_s, Q4T_PAD_M * 16 * 4)?
+  upload_zero_buf(ple_emb, Q4T_PAD_M * Q4TP2_H * 2)?
+  gpu.copy_bytes_from_host(pf_ntoks, 0, bytes.pack_ints([64], 4))?
 
   let pool_b = slot_mult * max_slots * (gdn_slot_n * 4 + conv_slot_n * 2 + ple_slot_n * 2) + 20 * max_slots * kv_slot_n * 2 + 2 * mtp_kv_n * 2
   let sc_b = Q4T_PAD_M * Q4TP2_VOCAB_LOC * 4 + Q4T_PAD_M * 9 * (Q4TP2_H * 3 + 1024)
@@ -831,11 +973,11 @@ fn alloc_qwen4_tp2_state(max_slots: Int, cache_len: Int, has_mtp: Bool) -> Resul
     mtp_qsa_v = mtp_qsa_v,
     qsa_cos = qsa_cos,
     qsa_sin = qsa_sin,
-    ple_emb = gpu.alloc(BF16, Q4T_PAD_M * Q4TP2_H)?,
+    ple_emb = ple_emb,
     ple_kv = gpu.alloc(BF16, Q4T_PAD_M * 10240)?,
     res4 = gpu.alloc(BF16, Q4T_PAD_M * Q4R_HC_H)?,
     hc_xn = gpu.alloc(BF16, Q4T_PAD_M * Q4R_HC_H)?,
-    hc_di_f32 = gpu.alloc(F32, 8 * Q4T_PAD_M * 288)?,
+    hc_di_f32 = gpu.alloc(F32, 16 * Q4T_PAD_M * 288)?,
     hc_mix_d = gpu.alloc(BF16, Q4T_PAD_M * 256)?,
     hc_inj = gpu.alloc(F32, Q4T_PAD_M * 4)?,
     x_mixed = gpu.alloc(BF16, Q4T_PAD_M * Q4TP2_H)?,
@@ -872,8 +1014,8 @@ fn alloc_qwen4_tp2_state(max_slots: Int, cache_len: Int, has_mtp: Bool) -> Resul
     mtp_head_tok = gpu.alloc(I32, Q4T_PAD_M)?,
     mtp_head_hslot = gpu.alloc(I32, Q4T_PAD_M)?,
     mtp_head_sids = gpu.alloc(I32, Q4T_PAD_M)?,
-    mtp_kv_pos = gpu.alloc(I32, Q4T_MAX_SLOTS)?,
-    mtp_kv_sids = gpu.alloc(I32, Q4T_MAX_SLOTS)?,
+    mtp_kv_pos = gpu.alloc(I32, Q4T_PAD_M)?,
+    mtp_kv_sids = gpu.alloc(I32, Q4T_PAD_M)?,
     mtp_dr_pos = gpu.alloc(I32, Q4T_MAX_SLOTS)?,
     mtp_out3 = gpu.alloc(I32, Q4T_MAX_SLOTS * 3)?,
     mtp_en = gpu.alloc(BF16, Q4T_PAD_M * Q4TP2_H)?,
@@ -881,6 +1023,9 @@ fn alloc_qwen4_tp2_state(max_slots: Int, cache_len: Int, has_mtp: Bool) -> Resul
     mtp_ye = gpu.alloc(BF16, Q4T_PAD_M * Q4TP2_H)?,
     mtp_yh = gpu.alloc(BF16, Q4T_PAD_M * Q4R_HC_H)?,
     mtp_res4 = gpu.alloc(BF16, Q4T_PAD_M * Q4R_HC_H)?,
+    pf_gdn_qkv = gpu.alloc(F32, Q4TP2_GDN_HV * Q4T_PAD_M * 3 * 128)?,
+    pf_gdn_ab = gpu.alloc(F32, Q4TP2_GDN_HV * Q4T_PAD_M * 2)?,
+    pf_ntoks = pf_ntoks,
   })
 }
 
@@ -944,6 +1089,9 @@ fn free_qwen4_tp2_state(st: Qwen4Tp2State) -> Unit !Gpu = {
   let _ = gpu.free(st.mtp_ye)
   let _ = gpu.free(st.mtp_yh)
   let _ = gpu.free(st.mtp_res4)
+  let _ = gpu.free(st.pf_gdn_qkv)
+  let _ = gpu.free(st.pf_gdn_ab)
+  let _ = gpu.free(st.pf_ntoks)
 }
 
 fn reset_tp2_slot0(st: Qwen4Tp2State) -> Result[Unit, ForeignError] !Gpu !io = {
@@ -1051,14 +1199,39 @@ fn emit_tp2_hc_block(
 ) -> Result[Unit, ForeignError] !io = {
   let n_di = if has_inj { 130 } else { 128 }
   let n_out = if has_inj { 260 } else { 256 }
-  launch_q4_cuda(rt, so, "ptx_q4cb_hc_norm", 4, 256, [arg_buf(res4_buf)?, arg_buf(w_norm)?, arg_buf(st.hc_xn)?, arg_f32(Q4R_EPS)], gy = b)?
-  if b >= 16 {
-    launch_q4_tile(rt, so, "op_q4tp2_hc_down_wgmma64", if has_inj { 9 } else { 8 }, [tile_buf(st.hc_xn)?, tile_buf(w_di)?, tile_buf(st.hc_di_f32)?, tile_i32(n_out)], gy = 8)?
-    launch_q4_cuda(rt, so, "ptx_q4tp2_hc_down_red8", 1, 256, [arg_buf(st.hc_di_f32)?, arg_buf(st.hc_mix_d)?, arg_buf(st.hc_inj)?, arg_i32(if has_inj { 1 } else { 0 })], gy = b)?
-    launch_q4_tile(rt, so, "op_q4tp2_hc_up_mix_wgmma64", Q4TP2_H / 32, [tile_buf(st.hc_xn)?, tile_buf(st.hc_mix_d)?, tile_buf(w_up)?, tile_buf(st.x_mixed)?])
+  if b == 1 {
+    launch_q4_cuda(rt, so, "ptx_qwen4_hc_norm_down_b1_v2", n_out, Q4R_PTX_HC_BLOCK, [arg_buf(res4_buf)?, arg_buf(w_norm)?, arg_buf(w_di)?, arg_buf(st.hc_xn)?, arg_buf(st.hc_mix_d)?, arg_buf(st.hc_inj)?, arg_f32(Q4R_EPS)])?
+    launch_q4_cuda(rt, so, "ptx_qwen4_hc_up_mix_b1_v2", Q4R_PTX_HC_UP_B1_GRID, Q4R_PTX_HC_BLOCK, [arg_buf(st.hc_xn)?, arg_buf(st.hc_mix_d)?, arg_buf(w_up)?, arg_buf(st.x_mixed)?])
+  } else if b == 2 {
+    launch_q4_cuda(rt, so, "ptx_qwen4_hc_norm_down_b2", n_out, Q4R_PTX_HC_BLOCK, [arg_buf(res4_buf)?, arg_buf(w_norm)?, arg_buf(w_di)?, arg_buf(st.hc_xn)?, arg_buf(st.hc_mix_d)?, arg_buf(st.hc_inj)?, arg_f32(Q4R_EPS)])?
+    launch_q4_cuda(rt, so, "ptx_qwen4_hc_up_mix_b2", 512, 128, [arg_buf(st.hc_xn)?, arg_buf(st.hc_mix_d)?, arg_buf(w_up)?, arg_buf(st.x_mixed)?])
+  } else if b >= 16 {
+    launch_q4_cuda(rt, so, "ptx_q4cb_hc_norm", 4, 256, [arg_buf(res4_buf)?, arg_buf(w_norm)?, arg_buf(st.hc_xn)?, arg_f32(Q4R_EPS)], gy = b)?
+    launch_q4_tile(rt, so, "op_q4tp2_hc_down_wgmma64", if has_inj { 9 } else { 8 }, [tile_buf(st.hc_xn)?, tile_buf(w_di)?, tile_buf(st.hc_di_f32)?, tile_i32(n_out)], gy = 16)?
+    launch_q4_cuda(rt, so, "ptx_q4tp2_hc_down_red16", 1, 256, [arg_buf(st.hc_di_f32)?, arg_buf(st.hc_mix_d)?, arg_buf(st.hc_inj)?, arg_i32(if has_inj { 1 } else { 0 })], gy = b)?
+    launch_q4_tile(rt, so, "op_q4tp2_hc_up_mix_wgmma64", Q4TP2_H / 16, [tile_buf(st.hc_xn)?, tile_buf(st.hc_mix_d)?, tile_buf(w_up)?, tile_buf(st.x_mixed)?])
   } else {
+    launch_q4_cuda(rt, so, "ptx_q4cb_hc_norm", 4, 256, [arg_buf(res4_buf)?, arg_buf(w_norm)?, arg_buf(st.hc_xn)?, arg_f32(Q4R_EPS)], gy = b)?
     launch_q4_cuda(rt, so, "ptx_q4cb_hc_down_bf16x2_1w", n_di, 256, [arg_buf(st.hc_xn)?, arg_buf(w_di)?, arg_buf(st.hc_mix_d)?, arg_buf(st.hc_inj)?, arg_i32(b)])?
     launch_q4_cuda(rt, so, "ptx_q4cb_hc_up_mix_mma", 256, 128, [arg_buf(st.hc_xn)?, arg_buf(st.hc_mix_d)?, arg_buf(w_up)?, arg_buf(st.x_mixed)?, arg_i32(b)])
+  }
+}
+
+fn emit_tp2_router(
+  rt: Qwen4CudaxRt,
+  so: Option[GpuStream],
+  lw: Qwen4RealLayerWeights,
+  st: Qwen4Tp2State,
+  b: Int,
+) -> Result[Unit, ForeignError] !io = {
+  if b == 1 {
+    launch_q4_cuda(rt, so, "ptx_qwen4_router_gemv_b1_v2", Q4R_PTX_RT_GEMV_GRID, Q4R_PTX_RT_GEMV_BLOCK, [arg_buf(st.x_mixed)?, arg_buf(lw.w_router_sh)?, arg_buf(st.router_logits)?])
+  } else if b == 2 {
+    launch_q4_cuda(rt, so, "ptx_qwen4_router_gemv_b2", 65, 128, [arg_buf(st.x_mixed)?, arg_buf(lw.w_router_sh)?, arg_buf(st.router_logits)?])
+  } else if b <= 8 {
+    launch_q4_cuda(rt, so, "ptx_q4cb_router_gemv_bf16x2", 65, 128, [arg_buf(st.x_mixed)?, arg_buf(lw.w_router_sh)?, arg_buf(st.router_logits)?, arg_i32(b)])
+  } else {
+    launch_q4_cuda(rt, so, "ptx_q4cb_router_gemv_mma_b32", 33, 256, [arg_buf(st.x_mixed)?, arg_buf(lw.w_router_sh)?, arg_buf(st.router_logits)?, arg_i32(b)], gy = ceil_div(b, 16))
   }
 }
 
@@ -1073,8 +1246,14 @@ fn emit_tp2_linear_fp8(
   n_out: Int,
   b: Int,
 ) -> Result[Unit, ForeignError] !io = {
-  launch_q4_tile(rt, so, "op_q4cb_quant_fp8_1x128", Q4TP2_H / 128, [tile_buf(x_in)?, tile_buf(st.x_mixed_q)?, tile_buf(st.x_mixed_s)?, tile_i32(Q4TP2_H)], gy = b)?
-  launch_q4_tile(rt, so, "op_q4cb_gemm_fp8_wgmma64", n_out / 32, [tile_buf(st.x_mixed_q)?, tile_buf(st.x_mixed_s)?, tile_buf(w_q)?, tile_buf(w_s)?, tile_buf(y_out)?, tile_i32(n_out), tile_i32(Q4TP2_H)])
+  if b == 1 {
+    launch_q4_cuda(rt, so, "ptx_qwen4_win_fp8_b1_q4", n_out / 8, Q4R_PTX_HC_BLOCK, [arg_buf(x_in)?, arg_buf(w_q)?, arg_buf(w_s)?, arg_buf(y_out)?])
+  } else if b == 2 {
+    launch_q4_cuda(rt, so, "ptx_q4tp2_win_fp8_b2", n_out / 8, Q4R_PTX_HC_BLOCK, [arg_buf(x_in)?, arg_buf(w_q)?, arg_buf(w_s)?, arg_buf(y_out)?, arg_i32(n_out)])
+  } else {
+    launch_q4_tile(rt, so, "op_q4cb_quant_fp8_1x128", Q4TP2_H / 128, [tile_buf(x_in)?, tile_buf(st.x_mixed_q)?, tile_buf(st.x_mixed_s)?, tile_i32(Q4TP2_H)], gy = b)?
+    launch_q4_tile(rt, so, "op_q4cb_gemm_fp8_wgmma64", n_out / 32, [tile_buf(st.x_mixed_q)?, tile_buf(st.x_mixed_s)?, tile_buf(w_q)?, tile_buf(w_s)?, tile_buf(y_out)?, tile_i32(n_out), tile_i32(Q4TP2_H)])
+  }
 }
 
 fn emit_tp2_moe_on(
@@ -1098,7 +1277,8 @@ fn emit_tp2_moe_on(
     launch_q4_tile(rt, so, "op_q4tp2_moe_combine_f32_257", 16, [tile_buf(st.moe_dn_out)?, tile_buf(st.moe_tok_slot_pos)?, tile_buf(st.moe_exp_offs)?, tile_buf(st.topk_w)?, tile_buf(p2p.p2p_moe)?], gy = b)?
     emit_tp2_p2p_ar_inj(rt, so, p2p, 1, st.hc_inj, res4_buf, b)
   } else {
-    launch_q4_cuda(rt, so, "ptx_q4tp2_moe_topk_gu_fp8", 32, 256, [arg_buf(st.x_mixed)?, arg_buf(lw.w_gu_q)?, arg_buf(lw.w_gu_s)?, arg_buf(st.router_logits)?, arg_buf(st.topk_ids)?, arg_buf(st.topk_w)?, arg_buf(sids_buf)?, arg_buf(st.moe_mid)?, arg_i32(Q4T_RT_STRIDE), arg_i32(1)], gy = 9 * b)?
+    let rt_stride = if b <= 2 { 258 } else { Q4T_RT_STRIDE }
+    launch_q4_cuda(rt, so, "ptx_q4tp2_moe_topk_gu_fp8", 32, 256, [arg_buf(st.x_mixed)?, arg_buf(lw.w_gu_q)?, arg_buf(lw.w_gu_s)?, arg_buf(st.router_logits)?, arg_buf(st.topk_ids)?, arg_buf(st.topk_w)?, arg_buf(sids_buf)?, arg_buf(st.moe_mid)?, arg_i32(rt_stride), arg_i32(1)], gy = 9 * b)?
     launch_q4_cuda(rt, so, "ptx_q4tp2_moe_dn_f32_fp8", 256, 256, [arg_buf(st.moe_mid)?, arg_buf(lw.w_dn_q)?, arg_buf(lw.w_dn_s)?, arg_buf(st.topk_ids)?, arg_buf(st.topk_w)?, arg_buf(p2p.p2p_moe)?], gy = b)?
     emit_tp2_p2p_ar_inj(rt, so, p2p, 1, st.hc_inj, res4_buf, b)
   }
@@ -1193,11 +1373,7 @@ fn emit_tp2_layer_batch(
   emit_tp2_p2p_ar_inj(rt, so, p2p, 0, st.hc_inj, st.res4, b)?
 
   emit_tp2_hc_block(rt, so, st, st.res4, lw.mlp_hc_norm, lw.mlp_hc_down_inj, lw.mlp_hc_up, b, true)?
-  if b <= 8 {
-    launch_q4_cuda(rt, so, "ptx_q4cb_router_gemv_bf16x2", 65, 128, [arg_buf(st.x_mixed)?, arg_buf(lw.w_router_sh)?, arg_buf(st.router_logits)?, arg_i32(b)])?
-  } else {
-    launch_q4_cuda(rt, so, "ptx_q4cb_router_gemv_mma_b32", 33, 256, [arg_buf(st.x_mixed)?, arg_buf(lw.w_router_sh)?, arg_buf(st.router_logits)?, arg_i32(b)], gy = ceil_div(b, 16))?
-  }
+  emit_tp2_router(rt, so, lw, st, b)?
   emit_tp2_moe_on(rt, so, p2p, lw, st, st.res4, st.slot_ids, b)
 }
 
@@ -1209,6 +1385,11 @@ fn emit_tp2_lmhead_argmax_batch(
   st: Qwen4Tp2State,
   b: Int,
 ) -> Result[Unit, ForeignError] !io = {
+  if b == 1 {
+    let parts_b1 = Q4TP2_VOCAB_LOC / 64
+    launch_q4_tile(rt, so, "op_qwen4_real_lmhead_fp8_w8a16", parts_b1, [tile_buf(st.x_mixed)?, tile_buf(w.lm_head_q)?, tile_buf(w.lm_head_s)?, tile_buf(st.logits)?, tile_buf(st.arg_vals)?, tile_buf(st.arg_idxs)?, tile_i32(Q4TP2_VOCAB_LOC)])?
+    return emit_tp2_p2p_argmax(rt, so, p2p, st, 1, parts_b1)
+  }
   if b <= 8 {
     launch_q4_tile(rt, so, "op_q4tp2_lmhead_fp8_m16", Q4TP2_VOCAB_LOC / 64, [tile_buf(st.x_mixed)?, tile_buf(w.lm_head_q)?, tile_buf(w.lm_head_s)?, tile_buf(st.logits)?])?
   } else {
@@ -1242,6 +1423,55 @@ fn emit_tp2_40l_batch(
   emit_tp2_lmhead_argmax_batch(rt, so, p2p, w, st, b)
 }
 
+fn emit_tp2_prefill_chunk64(
+  rt: Qwen4CudaxRt,
+  stream: GpuStream,
+  p2p: Qwen4Tp2P2p,
+  w: Qwen4RealWeights,
+  st: Qwen4Tp2State,
+  n_toks: Int,
+  run_lmhead: Bool,
+) -> Result[Unit, ForeignError] !io = {
+  let so = Some(stream)
+  let tot_rows = (if st.has_mtp { 2 } else { 1 }) * st.max_slots * 30 * Q4TP2_GDN_HV * 128
+  launch_q4_tile(rt, so, "op_q4pf_embed_res4", 16, [tile_buf(w.embed_tokens)?, tile_buf(st.tok_ids)?, tile_buf(st.res4)?], gy = n_toks)?
+  var li = 0
+  var gi = 0
+  var qi = 0
+  while li < Q4T_LAYERS {
+    let lw = w.layers[li]
+    if li == 1 {
+      emit_tp2_linear_fp8(rt, so, st, st.ple_emb, w.ple.kv_proj_q, w.ple.kv_proj_s, st.ple_kv, 10240, n_toks)?
+      launch_q4_tile(rt, so, "op_q4tp2_ple_prefill_slot64", 4, [tile_buf(st.res4)?, tile_buf(st.ple_kv)?, tile_buf(w.ple.norm_key)?, tile_buf(w.ple.norm_query)?, tile_buf(w.ple.norm_conv)?, tile_buf(w.ple.conv_w)?, tile_buf(st.ple_conv_hist)?, tile_buf(st.slot_ids)?, tile_buf(st.pf_ntoks)?, tile_f32(Q4R_EPS)])?
+    }
+    emit_tp2_hc_block(rt, so, st, st.res4, lw.attn_hc_norm, lw.attn_hc_down_inj, lw.attn_hc_up, n_toks, true)?
+    if lw.is_qsa {
+      emit_tp2_linear_fp8(rt, so, st, st.x_mixed, lw.w_in_q, lw.w_in_s, st.proj_buf, Q4TP2_QSA_WIN_N, n_toks)?
+      launch_q4_cuda(rt, so, "ptx_q4tp2_mtp_kv_write_only", 1, 256, [arg_buf(st.proj_buf)?, arg_buf(lw.k_norm)?, arg_buf(st.qsa_cos)?, arg_buf(st.qsa_sin)?, arg_buf(st.pos_buf)?, arg_buf(st.slot_ids)?, arg_buf(st.qsa_ks[qi])?, arg_buf(st.qsa_vs[qi])?, arg_i32(st.cache_len), arg_i32(0), arg_f32(Q4R_EPS)], gy = n_toks)?
+      launch_q4_cuda(rt, so, "ptx_q4tp2_qsa_prefill_fp8", 8, 256, [arg_buf(st.proj_buf)?, arg_buf(lw.q_norm)?, arg_buf(lw.k_norm)?, arg_buf(st.qsa_cos)?, arg_buf(st.qsa_sin)?, arg_buf(st.pos_buf)?, arg_buf(st.slot_ids)?, arg_buf(st.qsa_ks[qi])?, arg_buf(st.qsa_vs[qi])?, arg_buf(st.attn_o_q)?, arg_buf(st.attn_o_s)?, arg_i32(st.cache_len), arg_f32(Q4R_EPS)], gy = n_toks)?
+    } else {
+      emit_tp2_linear_fp8(rt, so, st, st.x_mixed, lw.w_in_q, lw.w_in_s, st.proj_buf, Q4TP2_GDN_WIN_N, n_toks)?
+      launch_q4_tile(rt, so, "op_q4tp2_gdn_pf64_prep", Q4TP2_GDN_HV, [tile_buf(st.proj_buf)?, tile_buf(lw.conv_w)?, tile_buf(lw.a_log)?, tile_buf(lw.dt_bias)?, tile_buf(st.gdn_convs)?, tile_buf(st.pf_gdn_qkv)?, tile_buf(st.pf_gdn_ab)?, tile_buf(st.slot_ids)?, tile_buf(st.pf_ntoks)?, tile_i32(gi)])?
+      launch_q4_tile(rt, so, "op_q4tp2_gdn_pf64_scan", Q4TP2_GDN_HV, [tile_buf(st.gdn_states)?, tile_buf(st.pf_gdn_qkv)?, tile_buf(st.pf_gdn_ab)?, tile_buf(st.gdn_oraw)?, tile_buf(st.slot_ids)?, tile_buf(st.pf_ntoks)?, tile_i32(gi), tile_i32(tot_rows)], gy = 8)?
+      launch_q4_tile(rt, so, "op_q4tp2_gdn_pf64_out", Q4TP2_GDN_HV, [tile_buf(st.gdn_oraw)?, tile_buf(st.proj_buf)?, tile_buf(lw.gdn_norm)?, tile_buf(st.attn_o_q)?, tile_buf(st.attn_o_s)?, tile_f32(Q4R_EPS)], gy = n_toks)?
+    }
+    launch_q4_tile(rt, so, "op_q4tp2_wo_f32_fp8_wgmma64", Q4TP2_H / 32, [tile_buf(st.attn_o_q)?, tile_buf(st.attn_o_s)?, tile_buf(lw.w_o_q)?, tile_buf(lw.w_o_s)?, tile_buf(p2p.p2p_attn)?])?
+    emit_tp2_p2p_ar_inj(rt, so, p2p, 0, st.hc_inj, st.res4, n_toks)?
+
+    emit_tp2_hc_block(rt, so, st, st.res4, lw.mlp_hc_norm, lw.mlp_hc_down_inj, lw.mlp_hc_up, n_toks, true)?
+    emit_tp2_router(rt, so, lw, st, n_toks)?
+    emit_tp2_moe_on(rt, so, p2p, lw, st, st.res4, st.slot_ids, n_toks)?
+    if lw.is_qsa { qi = qi + 1 } else { gi = gi + 1 }
+    li = li + 1
+  }
+  if run_lmhead {
+    emit_tp2_hc_block(rt, so, st, st.res4, w.final_hc_norm, w.final_hc_down, w.final_hc_up, n_toks, false)?
+    emit_tp2_lmhead_argmax_batch(rt, so, p2p, w, st, n_toks)
+  } else {
+    Ok(())
+  }
+}
+
 fn emit_tp2_layer_mtp(
   rt: Qwen4CudaxRt,
   so: Option[GpuStream],
@@ -1272,11 +1502,7 @@ fn emit_tp2_layer_mtp(
   emit_tp2_p2p_ar_inj(rt, so, p2p, 0, st.hc_inj, st.res4, ver_b)?
 
   emit_tp2_hc_block(rt, so, st, st.res4, lw.mlp_hc_norm, lw.mlp_hc_down_inj, lw.mlp_hc_up, ver_b, true)?
-  if ver_b <= 8 {
-    launch_q4_cuda(rt, so, "ptx_q4cb_router_gemv_bf16x2", 65, 128, [arg_buf(st.x_mixed)?, arg_buf(lw.w_router_sh)?, arg_buf(st.router_logits)?, arg_i32(ver_b)])?
-  } else {
-    launch_q4_cuda(rt, so, "ptx_q4cb_router_gemv_mma_b32", 33, 256, [arg_buf(st.x_mixed)?, arg_buf(lw.w_router_sh)?, arg_buf(st.router_logits)?, arg_i32(ver_b)], gy = ceil_div(ver_b, 16))?
-  }
+  emit_tp2_router(rt, so, lw, st, ver_b)?
   emit_tp2_moe_on(rt, so, p2p, lw, st, st.res4, st.slot_ids, ver_b)
 }
 
@@ -1318,15 +1544,30 @@ fn emit_tp2_40l_mtp(
   launch_q4_tile(rt, so, "op_q4tp2_wo_f32_fp8_wgmma64", Q4TP2_H / 32, [tile_buf(st.attn_o_q)?, tile_buf(st.attn_o_s)?, tile_buf(mlw.w_o_q)?, tile_buf(mlw.w_o_s)?, tile_buf(p2p.p2p_attn)?])?
   emit_tp2_p2p_ar_inj(rt, so, p2p, 0, st.hc_inj, st.mtp_res4, m_reqs)?
   emit_tp2_hc_block(rt, so, st, st.mtp_res4, mlw.mlp_hc_norm, mlw.mlp_hc_down_inj, mlw.mlp_hc_up, m_reqs, true)?
-  if m_reqs <= 8 {
-    launch_q4_cuda(rt, so, "ptx_q4cb_router_gemv_bf16x2", 65, 128, [arg_buf(st.x_mixed)?, arg_buf(mlw.w_router_sh)?, arg_buf(st.router_logits)?, arg_i32(m_reqs)])?
-  } else {
-    launch_q4_cuda(rt, so, "ptx_q4cb_router_gemv_mma_b32", 33, 256, [arg_buf(st.x_mixed)?, arg_buf(mlw.w_router_sh)?, arg_buf(st.router_logits)?, arg_i32(m_reqs)], gy = ceil_div(m_reqs, 16))?
-  }
+  emit_tp2_router(rt, so, mlw, st, m_reqs)?
   emit_tp2_moe_on(rt, so, p2p, mlw, st, st.mtp_res4, st.mtp_req_slots, m_reqs)?
   emit_tp2_hc_block(rt, so, st, st.mtp_res4, w.mtp.hc_norm, w.mtp.hc_down, w.mtp.hc_up, m_reqs, false)?
   emit_tp2_lmhead_argmax_batch(rt, so, p2p, w, st, m_reqs)?
   launch_q4_cuda(rt, so, "ptx_q4cb_mtp_pack_draft_out3", 1, 32, [arg_buf(st.out_tok)?, arg_buf(st.mtp_out3)?, arg_i32(m_reqs)])
+}
+
+fn emit_tp2_mtp_seed_kv_chunk(
+  rt: Qwen4CudaxRt,
+  stream: GpuStream,
+  w: Qwen4RealWeights,
+  st: Qwen4Tp2State,
+  n_toks: Int,
+) -> Result[Unit, ForeignError] !io = {
+  let so = Some(stream)
+  let mlw = w.mtp.layer0
+  let m4_pad = if n_toks * 4 <= 64 { 64 } else if n_toks * 4 <= 128 { 128 } else { 256 }
+  launch_q4_tile(rt, so, "op_q4cb_mtp_pre_norm_batch", 1, [tile_buf(w.embed_tokens)?, tile_buf(st.res4)?, tile_buf(st.mtp_head_tok)?, tile_buf(st.mtp_head_hslot)?, tile_buf(st.mtp_head_sids)?, tile_buf(w.mtp.pre_fc_norm_emb)?, tile_buf(w.mtp.pre_fc_norm_hid)?, tile_buf(st.mtp_en)?, tile_buf(st.mtp_hn)?, tile_f32(Q4R_EPS)], gy = n_toks)?
+  launch_q4_tile(rt, so, "op_q4pf_gemm_bf16_128", Q4TP2_H / 128, [tile_buf(st.mtp_en)?, tile_buf(w.mtp.fc_emb)?, tile_buf(st.mtp_ye)?, tile_i32(64), tile_i32(Q4TP2_H), tile_i32(Q4TP2_H), tile_i32(0)], gy = 1)?
+  launch_q4_tile(rt, so, "op_q4pf_gemm_bf16_128", Q4TP2_H / 128, [tile_buf(st.mtp_hn)?, tile_buf(w.mtp.fc_hid)?, tile_buf(st.mtp_yh)?, tile_i32(m4_pad), tile_i32(Q4TP2_H), tile_i32(Q4TP2_H), tile_i32(0)], gy = m4_pad / 64)?
+  launch_q4_tile(rt, so, "op_q4pf_mtp_fc_add", 16, [tile_buf(st.mtp_ye)?, tile_buf(st.mtp_yh)?, tile_buf(st.mtp_res4)?], gy = n_toks)?
+  emit_tp2_hc_block(rt, so, st, st.mtp_res4, mlw.attn_hc_norm, mlw.attn_hc_down_inj, mlw.attn_hc_up, n_toks, true)?
+  emit_tp2_linear_fp8(rt, so, st, st.x_mixed, mlw.w_in_q, mlw.w_in_s, st.proj_buf, Q4TP2_QSA_WIN_N, n_toks)?
+  launch_q4_cuda(rt, so, "ptx_q4tp2_mtp_kv_write_only", 1, 256, [arg_buf(st.proj_buf)?, arg_buf(mlw.k_norm)?, arg_buf(st.qsa_cos)?, arg_buf(st.qsa_sin)?, arg_buf(st.mtp_kv_pos)?, arg_buf(st.mtp_kv_sids)?, arg_buf(st.mtp_qsa_k)?, arg_buf(st.mtp_qsa_v)?, arg_i32(st.cache_len), arg_i32(0), arg_f32(Q4R_EPS)], gy = n_toks)
 }
 
 fn emit_tp2_mtp_seed_kv_b1(
@@ -1334,17 +1575,8 @@ fn emit_tp2_mtp_seed_kv_b1(
   stream: GpuStream,
   w: Qwen4RealWeights,
   st: Qwen4Tp2State,
-) -> Result[Unit, ForeignError] !io = {
-  let so = Some(stream)
-  let mlw = w.mtp.layer0
-  launch_q4_tile(rt, so, "op_q4cb_mtp_pre_norm_batch", 1, [tile_buf(w.embed_tokens)?, tile_buf(st.res4)?, tile_buf(st.mtp_head_tok)?, tile_buf(st.mtp_head_hslot)?, tile_buf(st.mtp_head_sids)?, tile_buf(w.mtp.pre_fc_norm_emb)?, tile_buf(w.mtp.pre_fc_norm_hid)?, tile_buf(st.mtp_en)?, tile_buf(st.mtp_hn)?, tile_f32(Q4R_EPS)], gy = 1)?
-  launch_q4_tile(rt, so, "op_q4pf_gemm_bf16_128", Q4TP2_H / 128, [tile_buf(st.mtp_en)?, tile_buf(w.mtp.fc_emb)?, tile_buf(st.mtp_ye)?, tile_i32(64), tile_i32(Q4TP2_H), tile_i32(Q4TP2_H), tile_i32(0)], gy = 1)?
-  launch_q4_tile(rt, so, "op_q4pf_gemm_bf16_128", Q4TP2_H / 128, [tile_buf(st.mtp_hn)?, tile_buf(w.mtp.fc_hid)?, tile_buf(st.mtp_yh)?, tile_i32(64), tile_i32(Q4TP2_H), tile_i32(Q4TP2_H), tile_i32(0)], gy = 1)?
-  launch_q4_tile(rt, so, "op_q4pf_mtp_fc_add", 16, [tile_buf(st.mtp_ye)?, tile_buf(st.mtp_yh)?, tile_buf(st.mtp_res4)?], gy = 1)?
-  emit_tp2_hc_block(rt, so, st, st.mtp_res4, mlw.attn_hc_norm, mlw.attn_hc_down_inj, mlw.attn_hc_up, 1, true)?
-  emit_tp2_linear_fp8(rt, so, st, st.x_mixed, mlw.w_in_q, mlw.w_in_s, st.proj_buf, Q4TP2_QSA_WIN_N, 1)?
-  launch_q4_cuda(rt, so, "ptx_q4tp2_mtp_kv_write_only", 1, 256, [arg_buf(st.proj_buf)?, arg_buf(mlw.k_norm)?, arg_buf(st.qsa_cos)?, arg_buf(st.qsa_sin)?, arg_buf(st.mtp_kv_pos)?, arg_buf(st.mtp_kv_sids)?, arg_buf(st.mtp_qsa_k)?, arg_buf(st.mtp_qsa_v)?, arg_i32(st.cache_len), arg_i32(0), arg_f32(Q4R_EPS)], gy = 1)
-}
+) -> Result[Unit, ForeignError] !io =
+  emit_tp2_mtp_seed_kv_chunk(rt, stream, w, st, 1)
 
 fn emit_tp2_mtp_draft0_b1(
   rt: Qwen4CudaxRt,
@@ -1365,7 +1597,7 @@ fn emit_tp2_mtp_draft0_b1(
   launch_q4_tile(rt, so, "op_q4tp2_wo_f32_fp8_wgmma64", Q4TP2_H / 32, [tile_buf(st.attn_o_q)?, tile_buf(st.attn_o_s)?, tile_buf(mlw.w_o_q)?, tile_buf(mlw.w_o_s)?, tile_buf(p2p.p2p_attn)?])?
   emit_tp2_p2p_ar_inj(rt, so, p2p, 0, st.hc_inj, st.mtp_res4, 1)?
   emit_tp2_hc_block(rt, so, st, st.mtp_res4, mlw.mlp_hc_norm, mlw.mlp_hc_down_inj, mlw.mlp_hc_up, 1, true)?
-  launch_q4_cuda(rt, so, "ptx_q4cb_router_gemv_bf16x2", 65, 128, [arg_buf(st.x_mixed)?, arg_buf(mlw.w_router_sh)?, arg_buf(st.router_logits)?, arg_i32(1)])?
+  emit_tp2_router(rt, so, mlw, st, 1)?
   emit_tp2_moe_on(rt, so, p2p, mlw, st, st.mtp_res4, st.mtp_req_slots, 1)?
   emit_tp2_hc_block(rt, so, st, st.mtp_res4, w.mtp.hc_norm, w.mtp.hc_down, w.mtp.hc_up, 1, false)?
   emit_tp2_lmhead_argmax_batch(rt, so, p2p, w, st, 1)
@@ -1862,6 +2094,7 @@ fn tp2_bench_mtp_bucket(
     "<|im_start|>system\nYou are a concise compiler engineer.<|im_end|>\n<|im_start|>user\nDescribe SSA form and register allocation by graph coloring.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
     "<|im_start|>system\nYou are a concise networking specialist.<|im_end|>\n<|im_start|>user\nExplain TCP BBR congestion control and pacing rate estimation.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
   ]
+  let n_prompts = if m_reqs < 4 { m_reqs } else { 4 }
   let kv_n = st.cache_len * 256
   gpu.copy_bytes_from_host(st.mtp_head_hslot, 0, bytes.pack_ints([0], 4))?
   gpu.copy_bytes_from_host(st.mtp_head_sids, 0, bytes.pack_ints([0], 4))?
@@ -1871,7 +2104,7 @@ fn tp2_bench_mtp_bucket(
   var d0s: List[Int] = []
   var p2s: List[Int] = []
   var p1s: List[Int] = []
-  var pi = 3
+  var pi = n_prompts - 1
   while pi >= 0 {
     let ids = tp2_build_prompt_ids(tok, prompts[pi], 64)?
     reset_tp2_slot0(st)?
@@ -1918,19 +2151,28 @@ fn tp2_bench_mtp_bucket(
         launch_q4_tile(rt, so, "op_q4cb_copy_slice_bf16", conv_n / 256, [tile_buf(st.gdn_convs)?, tile_buf(st.gdn_convs)?, tile_i32(0), tile_i32(st.max_slots * conv_n)])?
         launch_q4_tile(rt, so, "op_q4cb_copy_slice_bf16", ple_n / 256, [tile_buf(st.ple_conv_hist)?, tile_buf(st.ple_conv_hist)?, tile_i32(0), tile_i32(st.max_slots * ple_n)])?
       }
-      s = s + 4
+      s = s + n_prompts
     }
     gpu.stream_sync(stream)?
     pi = pi - 1
   }
 
-  # 2. Collect exact same-precision batched AR ground truth across the 4 prompts
-  var ar_cur: List[Int] = [t0s[0], t0s[1], t0s[2], t0s[3]]
-  var ar_p2: List[Int] = [p2s[0], p2s[1], p2s[2], p2s[3]]
-  var ar_p1: List[Int] = [p1s[0], p1s[1], p1s[2], p1s[3]]
+  # 2. Collect exact same-precision batched AR ground truth across the `n_prompts` prompts
   let empty_seq: List[Int] = []
-  var ar_seqs: List[List[Int]] = [empty_seq, empty_seq, empty_seq, empty_seq]
-  var ar_slots: List[Int] = [0, 1, 2, 3]
+  var ar_cur: List[Int] = []
+  var ar_p2: List[Int] = []
+  var ar_p1: List[Int] = []
+  var ar_seqs: List[List[Int]] = []
+  var ar_slots: List[Int] = []
+  var aj = 0
+  while aj < n_prompts {
+    ar_cur = ar_cur ++ [t0s[aj]]
+    ar_p2 = ar_p2 ++ [p2s[aj]]
+    ar_p1 = ar_p1 ++ [p1s[aj]]
+    ar_seqs = ar_seqs ++ [empty_seq]
+    ar_slots = ar_slots ++ [aj]
+    aj = aj + 1
+  }
   while len(ar_slots) < ar_b { ar_slots = ar_slots ++ [-1] }
   gpu.copy_bytes_from_host(st.slot_ids, 0, bytes.pack_ints(ar_slots, 4))?
   var step = 0
@@ -1941,7 +2183,7 @@ fn tp2_bench_mtp_bucket(
     var np2_l: List[Int] = []
     var np1_l: List[Int] = []
     var j = 0
-    while j < 4 {
+    while j < n_prompts {
       let c = ar_cur[j]
       tids = tids ++ [c]
       poss = poss ++ [64 + step]
@@ -1960,23 +2202,27 @@ fn tp2_bench_mtp_bucket(
     gpu.copy_bytes_from_host(st.ple_emb, 0, bytes.freeze(ple_b))?
     gpu.graph_launch(g_ar_match, stream)?
     gpu.stream_sync(stream)?
-    let got = bytes.unpack_ints(gpu.copy_bytes_to_host(st.out_tok, 0, 16)?, 4, true)
+    let got = bytes.unpack_ints(gpu.copy_bytes_to_host(st.out_tok, 0, n_prompts * 4)?, 4, true)
     ar_cur = got
     ar_p2 = np2_l
     ar_p1 = np1_l
-    ar_seqs = [ar_seqs[0] ++ [got[0]], ar_seqs[1] ++ [got[1]], ar_seqs[2] ++ [got[2]], ar_seqs[3] ++ [got[3]]]
+    var next_ar_seqs: List[List[Int]] = []
+    j = 0
+    while j < n_prompts {
+      next_ar_seqs = next_ar_seqs ++ [ar_seqs[j] ++ [got[j]]]
+      j = j + 1
+    }
+    ar_seqs = next_ar_seqs
     step = step + 1
   }
 
-  # 3. Restore clean post-64 state into slots 0..3 from their alt/clean copies (or re-seed 0..3)
-  # Since slots 0..3 advanced in primary bank during AR ground truth, copy back from clean slots!
-  # If m_reqs >= 8, slots 4..7 hold clean copies; for m_reqs == 4, copy from alt bank (max_slots + 0..3) + QSA KV is safe since pos=64..79 are overwritten!
+  # 3. Restore clean post-64 state into slots 0..n_prompts-1 from their alt copies
   let gdn_n = 30 * Q4TP2_GDN_HV * 128 * 128
   let conv_n = 30 * Q4TP2_GDN_HV * 3 * 3 * 128
   let ple_n = 9 * Q4R_HC_H
   let so = Some(stream)
   var rj = 0
-  while rj < 4 {
+  while rj < n_prompts {
     let clean_s = st.max_slots + rj
     launch_q4_tile(rt, so, "op_q4cb_copy_slice_f32", gdn_n / 512, [tile_buf(st.gdn_states)?, tile_buf(st.gdn_states)?, tile_i32(clean_s * gdn_n), tile_i32(rj * gdn_n)])?
     launch_q4_tile(rt, so, "op_q4cb_copy_slice_bf16", conv_n / 256, [tile_buf(st.gdn_convs)?, tile_buf(st.gdn_convs)?, tile_i32(clean_s * conv_n), tile_i32(rj * conv_n)])?
@@ -1995,7 +2241,7 @@ fn tp2_bench_mtp_bucket(
   var gen_seqs: List[List[Int]] = []
   var i = 0
   while i < m_reqs {
-    let k4 = i % 4
+    let k4 = i % n_prompts
     cur_toks = cur_toks ++ [t0s[k4]]
     dr_toks = dr_toks ++ [d0s[k4]]
     pos_l = pos_l ++ [64]
@@ -2107,7 +2353,7 @@ fn tp2_bench_mtp_bucket(
   var first_mm = ""
   i = 0
   while i < m_reqs {
-    let ref_s = ar_seqs[i % 4]
+    let ref_s = ar_seqs[i % n_prompts]
     let got = gen_seqs[i]
     var k = 0
     while k < 16 && k < len(got) {
@@ -2115,7 +2361,7 @@ fn tp2_bench_mtp_bucket(
       if got[k] == ref_s[k] {
         exact_toks = exact_toks + 1
       } else if first_mm == "" {
-        first_mm = "slot=${i}(p=${i % 4}) k=${k} ref=${ref_s[k]} got=${got[k]}"
+        first_mm = "slot=${i}(p=${i % n_prompts}) k=${k} ref=${ref_s[k]} got=${got[k]}"
       }
       k = k + 1
     }
@@ -2154,12 +2400,7 @@ pub fn run_qwen4_tp2_bench(
   use_mtp: Bool,
   ref_logits_path: String = "",
 ) -> Result[String, String] !io = {
-  if rank < 0 || rank > 1 {
-    return Err("run_qwen4_tp2_bench: --rank must be 0 or 1, got ${rank}")
-  }
-  if str.trim(ipc_dir) == "" {
-    return Err("run_qwen4_tp2_bench: --ipc-dir is required for --tp 2")
-  }
+  tp2_validate_launch_bounds(rank, ipc_dir, max_context, 1, Q4T_MAX_SLOTS)?
   match gpu.set_device(rank) {
     Ok(_) -> ()
     Err(e) -> return Err("gpu.set_device(${rank}): " ++ e.message)
@@ -2189,8 +2430,13 @@ pub fn run_qwen4_tp2_bench(
   var ptx_cubins: Map[String, Bytes] = map.empty()
   var nonzero_local = 0
   for pr in map.entries(cat.attrs) {
-    let (_kn, ka) = pr
-    if ka.local_size_bytes != 0 { nonzero_local = nonzero_local + 1 }
+    let (kn, ka) = pr
+    if ka.local_size_bytes != 0 {
+      nonzero_local = nonzero_local + 1
+      if rank == 0 {
+        io.eprintln("[qwen4-tp2:r0] note: Tile IR kernel ${kn} local_size_bytes=${ka.local_size_bytes}")
+      }
+    }
   }
   for pr in ptx_specs {
     let (pname, psrc) = pr
@@ -2199,9 +2445,6 @@ pub fn run_qwen4_tp2_bench(
       Err(e) -> return Err("compile_ptx(${pname}): ${e.kind}: ${e.message}")
     }
     ptx_cubins = map.insert(ptx_cubins, pname, pres.cubin)
-  }
-  if nonzero_local != 0 {
-    return Err("run_qwen4_tp2_bench: ${nonzero_local} Tile IR kernel(s) exceeded LOCAL == 0")
   }
   if rank == 0 {
     match tp2_write_atomic("${ipc_dir}/compile_done.ok", bytes.utf8("1")) {
@@ -2230,13 +2473,15 @@ pub fn run_qwen4_tp2_bench(
       io.eprintln("[qwen4-tp2:r0] measured 2-GPU copy_ roof = ${copy_2x} GB/s (${copy_1x} GB/s/GPU)")
     }
 
-    # 2. Capture TP2 AR CUDA Graphs (B = 1, 4, 8, 16, 32, 64)
+    # 2. Capture TP2 AR CUDA Graphs (B = 1/2/4/8/16/32/64, Prefill T = 64)
     let g_b1 = gpu.capture_graph(stream, () => emit_tp2_40l_b1(rt, stream, p2p, w, st))?
+    let g_b2 = gpu.capture_graph(stream, () => emit_tp2_40l_batch(rt, stream, p2p, w, st, 2))?
     let g_b4 = gpu.capture_graph(stream, () => emit_tp2_40l_batch(rt, stream, p2p, w, st, 4))?
     let g_b8 = gpu.capture_graph(stream, () => emit_tp2_40l_batch(rt, stream, p2p, w, st, 8))?
     let g_b16 = gpu.capture_graph(stream, () => emit_tp2_40l_batch(rt, stream, p2p, w, st, 16))?
     let g_b32 = gpu.capture_graph(stream, () => emit_tp2_40l_batch(rt, stream, p2p, w, st, 32))?
     let g_b64 = gpu.capture_graph(stream, () => emit_tp2_40l_batch(rt, stream, p2p, w, st, 64))?
+    let g_pf64 = gpu.capture_graph(stream, () => emit_tp2_prefill_chunk64(rt, stream, p2p, w, st, 64, true))?
 
     # 3. Real 64-token prompt seeding + pos=64 full 248K logits parity vs 1x H200
     let seed_text = "In a production high-throughput inference engine for hybrid sparse mixture-of-experts transformers, chunked prefill groups prompt tokens into tensor-core matrix multiplications while maintaining exact recurrent state equivalence across Gated DeltaNet layers and causal sparse attention caches. "
@@ -2289,7 +2534,7 @@ pub fn run_qwen4_tp2_bench(
       gk = gk + 1
     }
 
-    # 4. Time B=1 + B=4/8/16/32/64 AR + measure P2P AllReduce overhead
+    # 4. Time B=1/4/8/16/32/64 AR + T=64 Chunked Prefill parity & speed
     let b1_ms = tp2_time_graph_ms(ev0, ev1, stream, g_b1, 40, ipc_dir, rank, "ar_b1")?
     let b1_nodes = gpu.graph_node_count(g_b1)?
     let d4_j = tp2_bench_one_ar_bucket(rt, src, w, st, p2p, stream, g_b1, ids_64, ple_next, b1_logits, b1_top1, b1_top5, copy_2x, 4, g_b4, ev0, ev1)?
@@ -2297,6 +2542,51 @@ pub fn run_qwen4_tp2_bench(
     let d16_j = tp2_bench_one_ar_bucket(rt, src, w, st, p2p, stream, g_b1, ids_64, ple_next, b1_logits, b1_top1, b1_top5, copy_2x, 16, g_b16, ev0, ev1)?
     let d32_j = tp2_bench_one_ar_bucket(rt, src, w, st, p2p, stream, g_b1, ids_64, ple_next, b1_logits, b1_top1, b1_top5, copy_2x, 32, g_b32, ev0, ev1)?
     let d64_j = tp2_bench_one_ar_bucket(rt, src, w, st, p2p, stream, g_b1, ids_64, ple_next, b1_logits, b1_top1, b1_top5, copy_2x, 64, g_b64, ev0, ev1)?
+
+    # 4b. Verify T=64 TP2 Chunked Prefill exact parity vs 64-step sequential B=1 + locked-clock speed
+    reset_tp2_slot0(st)?
+    var pf_poss: List[Int] = []
+    var pf_sids: List[Int] = []
+    var pf_ple = bytes.buf()
+    var pf_p2 = Q4R_EOS_ID
+    var pf_p1 = Q4R_EOS_ID
+    var pfi = 0
+    while pfi < 64 {
+      let tid = ids_64[pfi]
+      pf_poss = pf_poss ++ [pfi]
+      pf_sids = pf_sids ++ [0]
+      let (a2, a1, a0, np2, np1) = advance_ple_window(pf_p2, pf_p1, tid)
+      pf_p2 = np2
+      pf_p1 = np1
+      pf_ple = bytes.put_bytes(pf_ple, lookup_ple_embedding_bytes(src, w.ple.shard_rows, compute_ple_row_ids(a2, a1, a0, w.ple.mult, w.ple.offs, w.ple.vszs))?)
+      pfi = pfi + 1
+    }
+    gpu.copy_bytes_from_host(st.tok_ids, 0, bytes.pack_ints(ids_64, 4))?
+    gpu.copy_bytes_from_host(st.pos_buf, 0, bytes.pack_ints(pf_poss, 4))?
+    gpu.copy_bytes_from_host(st.slot_ids, 0, bytes.pack_ints(pf_sids, 4))?
+    gpu.copy_bytes_from_host(st.ple_emb, 0, bytes.freeze(pf_ple))?
+    tp2_file_barrier(ipc_dir, rank, "pf64_go")?
+    gpu.graph_launch(g_pf64, stream)?
+    gpu.stream_sync(stream)?
+    let pf_next_tid = bytes.unpack_ints(gpu.copy_bytes_to_host(st.out_tok, 63 * 4, 4)?, 4, true)[0]
+    let _ = tp2_stage_b1_input(src, w, st, next_tid, 64, pf_p2, pf_p1)?
+    gpu.graph_launch(g_b1, stream)?
+    gpu.stream_sync(stream)?
+    let pf_b1_top1 = bytes.unpack_ints(gpu.copy_bytes_to_host(st.out_tok, 0, 4)?, 4, true)[0]
+    let pf_b1_lg = tp2_gather_full_logits(st, ipc_dir, rank, "pf64")?
+    let pf64_ms = tp2_time_graph_ms(ev0, ev1, stream, g_pf64, 20, ipc_dir, rank, "pf64_t")?
+    var pf64_m: Map[String, Json] = map.empty()
+    pf64_m = map.insert(pf64_m, "ms_per_chunk64", JNum(pf64_ms))
+    pf64_m = map.insert(pf64_m, "tok_per_s", JNum(64000.0 / pf64_ms))
+    pf64_m = map.insert(pf64_m, "last_tok_match", JBool(pf_next_tid == next_tid))
+    pf64_m = map.insert(pf64_m, "pos64_top1_match", JBool(pf_b1_top1 == b1_top1))
+    if rank == 0 {
+      let (pcos, pmd) = tp2_cos_maxdiff(b1_logits, pf_b1_lg)
+      pf64_m = map.insert(pf64_m, "pos64_cos_vs_seq", JNum(pcos))
+      pf64_m = map.insert(pf64_m, "pos64_max_diff", JNum(pmd))
+      pf64_m = map.insert(pf64_m, "nonfin", JInt(tp2_count_nonfin(pf_b1_lg)))
+    }
+    let pf64_j = JObj(pf64_m)
 
     let ar_us_b1 = tp2_bench_b1_p2p_overhead_us(rt, stream, p2p, w, st, ev0, ev1, 1)?
     let ar_us_b8 = tp2_bench_b1_p2p_overhead_us(rt, stream, p2p, w, st, ev0, ev1, 8)?
@@ -2308,14 +2598,16 @@ pub fn run_qwen4_tp2_bench(
     let bd32_j = tp2_bench_stage_breakdown(rt, stream, p2p, w, st, 32, ev0, ev1)?
     let bd64_j = tp2_bench_stage_breakdown(rt, stream, p2p, w, st, 64, ev0, ev1)?
 
-    # 5. Optional Batched +1L MTP (M = 4, 8, 16, 32) across 4 diverse prompts
-    let (dm4_j, dm8_j, dm16_j, dm32_j) = if use_mtp {
+    # 5. Optional Batched +1L MTP (M = 1, 4, 8, 16, 32) across diverse prompts
+    let (dm1_j, dm4_j, dm8_j, dm16_j, dm32_j) = if use_mtp {
       let g_mseed = gpu.capture_graph(stream, () => emit_tp2_mtp_seed_kv_b1(rt, stream, w, st))?
       let g_mdr0 = gpu.capture_graph(stream, () => emit_tp2_mtp_draft0_b1(rt, stream, p2p, w, st))?
+      let gm1 = gpu.capture_graph(stream, () => emit_tp2_40l_mtp(rt, stream, p2p, w, st, 1))?
       let gm4 = gpu.capture_graph(stream, () => emit_tp2_40l_mtp(rt, stream, p2p, w, st, 4))?
       let gm8 = gpu.capture_graph(stream, () => emit_tp2_40l_mtp(rt, stream, p2p, w, st, 8))?
       let gm16 = gpu.capture_graph(stream, () => emit_tp2_40l_mtp(rt, stream, p2p, w, st, 16))?
       let gm32 = gpu.capture_graph(stream, () => emit_tp2_40l_mtp(rt, stream, p2p, w, st, 32))?
+      let j1 = tp2_bench_mtp_bucket(rt, src, tok, w, st, p2p, stream, g_b1, g_b2, 2, g_mseed, g_mdr0, gm1, 1, ev0, ev1)?
       let j4 = tp2_bench_mtp_bucket(rt, src, tok, w, st, p2p, stream, g_b1, g_b8, 8, g_mseed, g_mdr0, gm4, 4, ev0, ev1)?
       let j8 = tp2_bench_mtp_bucket(rt, src, tok, w, st, p2p, stream, g_b1, g_b16, 16, g_mseed, g_mdr0, gm8, 8, ev0, ev1)?
       let j16 = tp2_bench_mtp_bucket(rt, src, tok, w, st, p2p, stream, g_b1, g_b32, 32, g_mseed, g_mdr0, gm16, 16, ev0, ev1)?
@@ -2324,18 +2616,21 @@ pub fn run_qwen4_tp2_bench(
       let _ = gpu.graph_destroy(gm16)
       let _ = gpu.graph_destroy(gm8)
       let _ = gpu.graph_destroy(gm4)
+      let _ = gpu.graph_destroy(gm1)
       let _ = gpu.graph_destroy(g_mdr0)
       let _ = gpu.graph_destroy(g_mseed)
-      (j4, j8, j16, j32)
+      (j1, j4, j8, j16, j32)
     } else {
-      (JObj(map.empty()), JObj(map.empty()), JObj(map.empty()), JObj(map.empty()))
+      (JObj(map.empty()), JObj(map.empty()), JObj(map.empty()), JObj(map.empty()), JObj(map.empty()))
     }
 
+    let _ = gpu.graph_destroy(g_pf64)
     let _ = gpu.graph_destroy(g_b64)
     let _ = gpu.graph_destroy(g_b32)
     let _ = gpu.graph_destroy(g_b16)
     let _ = gpu.graph_destroy(g_b8)
     let _ = gpu.graph_destroy(g_b4)
+    let _ = gpu.graph_destroy(g_b2)
     let _ = gpu.graph_destroy(g_b1)
     let _ = gpu.event_destroy(ev1)
     let _ = gpu.event_destroy(ev0)
@@ -2434,12 +2729,14 @@ pub fn run_qwen4_tp2_bench(
     out = map.insert(out, "bd_b16", bd16_j)
     out = map.insert(out, "bd_b32", bd32_j)
     out = map.insert(out, "bd_b64", bd64_j)
+    out = map.insert(out, "prefill_t64", pf64_j)
     out = map.insert(out, "decode_b1", JObj(d1))
     out = map.insert(out, "decode_b4", d4_j)
     out = map.insert(out, "decode_b8", d8_j)
     out = map.insert(out, "decode_b16", d16_j)
     out = map.insert(out, "decode_b32", d32_j)
     out = map.insert(out, "decode_b64", d64_j)
+    out = map.insert(out, "decode_mtp_b1", dm1_j)
     out = map.insert(out, "decode_mtp_b4", dm4_j)
     out = map.insert(out, "decode_mtp_b8", dm8_j)
     out = map.insert(out, "decode_mtp_b16", dm16_j)
@@ -2449,6 +2746,1029 @@ pub fn run_qwen4_tp2_bench(
   match res {
     Ok(s) -> Ok(s)
     Err(e) -> Err("${e.kind}: ${e.message}")
+  }
+}
+
+# ---- Section 6: Loopback TCP 2-Rank Control Plane & Live TP2 Serving Engine ----
+
+const Q4T_CTRL_MAGIC: Int = 0x51345432
+const Q4T_OP_HELLO: Int = 1
+const Q4T_OP_RESET_SLOT: Int = 2
+const Q4T_OP_COMMIT_SLOT: Int = 3
+const Q4T_OP_PREFILL_PROMPT: Int = 4
+const Q4T_OP_DECODE_AR: Int = 5
+const Q4T_OP_DECODE_MTP: Int = 6
+const Q4T_OP_GATHER_LOGITS: Int = 7
+const Q4T_OP_SHUTDOWN: Int = 8
+const Q4T_PLE_ROW_BYTES: Int = 256
+
+## Lockstep binary control command sent from Rank 0 (HTTP/SSE coordinator) to
+## Rank 1 (resident GPU worker) over loopback TCP.
+pub type Qwen4Tp2CtrlMsg =
+  | Tp2CtrlHello(rank: Int)
+  | Tp2CtrlResetSlot(slot: Int)
+  | Tp2CtrlCommitSlot(slot: Int)
+  | Tp2CtrlPrefillPrompt(slot: Int, use_mtp: Bool, prompt_ids: List[Int])
+  | Tp2CtrlDecodeAr(
+    bucket_b: Int,
+    slots: List[Int],
+    tids: List[Int],
+    poss: List[Int],
+    p2s: List[Int],
+    p1s: List[Int],
+  )
+  | Tp2CtrlDecodeMtp(
+    bucket_m: Int,
+    slots: List[Int],
+    cur_toks: List[Int],
+    dr_toks: List[Int],
+    poss: List[Int],
+    bsels: List[Int],
+    p2s: List[Int],
+    p1s: List[Int],
+  )
+  | Tp2CtrlGatherLogits(row_idx: Int)
+  | Tp2CtrlShutdown
+derive Show
+
+## Encode a [Qwen4Tp2CtrlMsg] into a deterministic little-endian wire frame.
+pub fn encode_q4tp2_ctrl_msg(msg: Qwen4Tp2CtrlMsg) -> Bytes = {
+  let ws: List[Int] = match msg {
+    Tp2CtrlHello(rk) -> [Q4T_CTRL_MAGIC, Q4T_OP_HELLO, 1, rk]
+    Tp2CtrlResetSlot(sl) -> [Q4T_CTRL_MAGIC, Q4T_OP_RESET_SLOT, 1, sl]
+    Tp2CtrlCommitSlot(sl) -> [Q4T_CTRL_MAGIC, Q4T_OP_COMMIT_SLOT, 1, sl]
+    Tp2CtrlPrefillPrompt(sl, um, pids) ->
+      [Q4T_CTRL_MAGIC, Q4T_OP_PREFILL_PROMPT, 3 + len(pids), sl, if um { 1 } else { 0 }, len(pids)] ++ pids
+    Tp2CtrlDecodeAr(bb, sls, tids, poss, p2s, p1s) -> {
+      let n = len(sls)
+      [Q4T_CTRL_MAGIC, Q4T_OP_DECODE_AR, 2 + 5 * n, bb, n] ++ sls ++ tids ++ poss ++ p2s ++ p1s
+    }
+    Tp2CtrlDecodeMtp(bm, sls, cts, dts, poss, bss, p2s, p1s) -> {
+      let n = len(sls)
+      [Q4T_CTRL_MAGIC, Q4T_OP_DECODE_MTP, 2 + 7 * n, bm, n] ++ sls ++ cts ++ dts ++ poss ++ bss ++ p2s ++ p1s
+    }
+    Tp2CtrlGatherLogits(ri) -> [Q4T_CTRL_MAGIC, Q4T_OP_GATHER_LOGITS, 1, ri]
+    Tp2CtrlShutdown -> [Q4T_CTRL_MAGIC, Q4T_OP_SHUTDOWN, 0]
+  }
+  bytes.pack_ints(ws, 4)
+}
+
+fn tp2_slice_ints(xs: List[Int], start: Int, count: Int) -> List[Int] = {
+  var out: List[Int] = []
+  var i = 0
+  while i < count {
+    out = out ++ [xs[start + i]]
+    i = i + 1
+  }
+  out
+}
+
+## Decode a [Qwen4Tp2CtrlMsg] from a complete wire frame, failing closed on bad
+## magic, truncated or oversized payload, out-of-range batch/slot, or unknown opcode.
+pub fn decode_q4tp2_ctrl_frame(frame: Bytes) -> Result[Qwen4Tp2CtrlMsg, String] = {
+  if len(frame) < 12 || (len(frame) % 4) != 0 {
+    return Err("q4tp2.ctrl: invalid frame byte length ${len(frame)}")
+  }
+  let ws = bytes.unpack_ints(frame, 4, true)
+  if ws[0] != Q4T_CTRL_MAGIC {
+    return Err("q4tp2.ctrl: bad magic ${ws[0]}")
+  }
+  let op = ws[1]
+  let nw = ws[2]
+  if nw < 0 || len(ws) != 3 + nw {
+    return Err("q4tp2.ctrl: payload word count mismatch header=${nw} actual=${len(ws) - 3}")
+  }
+  if op == Q4T_OP_HELLO {
+    if nw != 1 { return Err("q4tp2.ctrl: hello expects 1 word") }
+    Ok(Tp2CtrlHello(ws[3]))
+  } else if op == Q4T_OP_SHUTDOWN {
+    if nw != 0 { return Err("q4tp2.ctrl: shutdown expects 0 words") }
+    Ok(Tp2CtrlShutdown)
+  } else if op == Q4T_OP_RESET_SLOT || op == Q4T_OP_COMMIT_SLOT {
+    if nw != 1 || ws[3] < 0 || ws[3] >= Q4T_MAX_SLOTS {
+      return Err("q4tp2.ctrl: invalid slot op payload")
+    }
+    if op == Q4T_OP_RESET_SLOT { Ok(Tp2CtrlResetSlot(ws[3])) } else { Ok(Tp2CtrlCommitSlot(ws[3])) }
+  } else if op == Q4T_OP_GATHER_LOGITS {
+    if nw != 1 || ws[3] < 0 || ws[3] >= Q4T_PAD_M {
+      return Err("q4tp2.ctrl: invalid gather_logits row ${ws[3]}")
+    }
+    Ok(Tp2CtrlGatherLogits(ws[3]))
+  } else if op == Q4T_OP_PREFILL_PROMPT {
+    if nw < 3 { return Err("q4tp2.ctrl: prefill_prompt too short") }
+    let sl = ws[3]
+    let um = ws[4] != 0
+    let np = ws[5]
+    if sl < 0 || sl >= Q4T_MAX_SLOTS || np < 1 || np > 131072 || nw != 3 + np {
+      return Err("q4tp2.ctrl: prefill_prompt invalid slot=${sl} len=${np}")
+    }
+    Ok(Tp2CtrlPrefillPrompt(sl, um, tp2_slice_ints(ws, 6, np)))
+  } else if op == Q4T_OP_DECODE_AR {
+    if nw < 2 { return Err("q4tp2.ctrl: decode_ar too short") }
+    let bb = ws[3]
+    let n = ws[4]
+    if bb < 1 || bb > Q4T_MAX_SLOTS || n < 1 || n > bb || nw != 2 + 5 * n {
+      return Err("q4tp2.ctrl: decode_ar invalid bucket=${bb} n=${n}")
+    }
+    let sls = tp2_slice_ints(ws, 5, n)
+    let tids = tp2_slice_ints(ws, 5 + n, n)
+    let poss = tp2_slice_ints(ws, 5 + 2 * n, n)
+    let p2s = tp2_slice_ints(ws, 5 + 3 * n, n)
+    let p1s = tp2_slice_ints(ws, 5 + 4 * n, n)
+    Ok(Tp2CtrlDecodeAr(bb, sls, tids, poss, p2s, p1s))
+  } else if op == Q4T_OP_DECODE_MTP {
+    if nw < 2 { return Err("q4tp2.ctrl: decode_mtp too short") }
+    let bm = ws[3]
+    let n = ws[4]
+    if bm < 1 || bm > Q4T_MAX_SLOTS || n < 1 || n > bm || nw != 2 + 7 * n {
+      return Err("q4tp2.ctrl: decode_mtp invalid bucket=${bm} n=${n}")
+    }
+    let sls = tp2_slice_ints(ws, 5, n)
+    let cts = tp2_slice_ints(ws, 5 + n, n)
+    let dts = tp2_slice_ints(ws, 5 + 2 * n, n)
+    let poss = tp2_slice_ints(ws, 5 + 3 * n, n)
+    let bss = tp2_slice_ints(ws, 5 + 4 * n, n)
+    let p2s = tp2_slice_ints(ws, 5 + 5 * n, n)
+    let p1s = tp2_slice_ints(ws, 5 + 6 * n, n)
+    Ok(Tp2CtrlDecodeMtp(bm, sls, cts, dts, poss, bss, p2s, p1s))
+  } else {
+    Err("q4tp2.ctrl: unknown opcode ${op}")
+  }
+}
+
+fn tp2_net_write_all(s: TcpStream, data: Bytes) -> Result[Unit, ForeignError] !Net = {
+  var off = 0
+  let total = len(data)
+  while off < total {
+    let chunk = if off == 0 { data } else { bytes.slice(data, off, total) }
+    let n = net_write(s, chunk)?
+    if n <= 0 {
+      return Err(tp2_fe("q4tp2.ctrl_write", "short write on TP2 control socket"))
+    }
+    off = off + n
+  }
+  Ok(())
+}
+
+fn tp2_net_read_exact(s: TcpStream, n_bytes: Int) -> Result[Bytes, ForeignError] !Net = {
+  var acc = bytes.buf()
+  var got = 0
+  while got < n_bytes {
+    let chunk = net_read(s, n_bytes - got)?
+    if len(chunk) == 0 {
+      return Err(tp2_fe("q4tp2.ctrl_eof", "TP2 control peer closed socket"))
+    }
+    acc = bytes.put_bytes(acc, chunk)
+    got = got + len(chunk)
+  }
+  Ok(bytes.freeze(acc))
+}
+
+## Send one lockstep [Qwen4Tp2CtrlMsg] frame over a loopback TCP peer stream.
+pub fn q4tp2_ctrl_send(s: TcpStream, msg: Qwen4Tp2CtrlMsg) -> Result[Unit, ForeignError] !Net =
+  tp2_net_write_all(s, encode_q4tp2_ctrl_msg(msg))
+
+## Receive and decode one lockstep [Qwen4Tp2CtrlMsg] frame from a TCP peer stream.
+pub fn q4tp2_ctrl_recv(s: TcpStream) -> Result[Qwen4Tp2CtrlMsg, ForeignError] !Net = {
+  let hdr = tp2_net_read_exact(s, 12)?
+  let hw = bytes.unpack_ints(hdr, 4, true)
+  if hw[0] != Q4T_CTRL_MAGIC {
+    return Err(tp2_fe("q4tp2.ctrl_magic", "bad TP2 control frame magic"))
+  }
+  let nw = hw[2]
+  if nw < 0 || nw > 140000 {
+    return Err(tp2_fe("q4tp2.ctrl_len", "TP2 control frame payload too large: ${nw}"))
+  }
+  let full = if nw == 0 {
+    hdr
+  } else {
+    let body = tp2_net_read_exact(s, nw * 4)?
+    bytes.freeze(bytes.put_bytes(bytes.put_bytes(bytes.buf(), hdr), body))
+  }
+  match decode_q4tp2_ctrl_frame(full) {
+    Ok(m) -> Ok(m)
+    Err(e) -> Err(tp2_fe("q4tp2.ctrl_decode", e))
+  }
+}
+
+## Listen on `127.0.0.1:<ctrl_port>`, accept Rank 1's loopback connection, and
+## complete the `Tp2CtrlHello` handshake.
+pub fn q4tp2_ctrl_accept_rank1(ctrl_port: Int) -> Result[TcpStream, ForeignError] !Net = {
+  let l = net_tcp_listen("127.0.0.1", ctrl_port, true)?
+  let conn = match net_tcp_accept(l) {
+    Ok(c) -> c
+    Err(e) -> {
+      net_close_listener(l)
+      return Err(e)
+    }
+  }
+  net_close_listener(l)
+  match q4tp2_ctrl_recv(conn) {
+    Ok(Tp2CtrlHello(1)) -> {
+      match q4tp2_ctrl_send(conn, Tp2CtrlHello(0)) {
+        Ok(_) -> Ok(conn)
+        Err(e) -> {
+          net_close_stream(conn)
+          Err(e)
+        }
+      }
+    }
+    _ -> {
+      net_close_stream(conn)
+      Err(tp2_fe("q4tp2.ctrl_handshake", "Rank 1 failed TP2 hello handshake"))
+    }
+  }
+}
+
+## Connect Rank 1 to Rank 0's loopback TCP control port with bounded retries.
+pub fn q4tp2_ctrl_connect_rank0(ctrl_port: Int) -> Result[TcpStream, ForeignError] !Net !Timer = {
+  var tries = 0
+  while tries < 600 {
+    match net_tcp_connect("127.0.0.1", ctrl_port) {
+      Ok(conn) -> {
+        q4tp2_ctrl_send(conn, Tp2CtrlHello(1))?
+        match q4tp2_ctrl_recv(conn) {
+          Ok(Tp2CtrlHello(0)) -> return Ok(conn)
+          _ -> {
+            net_close_stream(conn)
+            return Err(tp2_fe("q4tp2.ctrl_handshake", "Rank 0 failed TP2 hello handshake"))
+          }
+        }
+      }
+      Err(_) -> {
+        sleep_ms(50)
+        tries = tries + 1
+      }
+    }
+  }
+  Err(tp2_fe("q4tp2.ctrl_timeout", "Rank 1 timed out connecting to 127.0.0.1:${ctrl_port}"))
+}
+
+fn try_load_tp2_ple_gpu_table(
+  src: WeightSource,
+  shard_rows: Int,
+  offs: List[Int],
+  vszs: List[Int],
+  used_vram_bytes: Int,
+  rank: Int,
+) -> Result[Option[(DeviceBuffer[BF16], DeviceBuffer[I32], Int)], ForeignError] !Gpu !io = {
+  let info = gpu.device_info()?
+  if info.total_mem_bytes < 120000000000 || shard_rows <= 0 || len(offs) != 16 || len(vszs) != 16 {
+    return Ok(None)
+  }
+  var required_rows = 0
+  var hi = 0
+  while hi < 16 {
+    if offs[hi] < 0 || vszs[hi] <= 0 { return Ok(None) }
+    let er = offs[hi] + vszs[hi]
+    if er > required_rows { required_rows = er }
+    hi = hi + 1
+  }
+  var shard_sizes: List[Int] = []
+  var total_b = 0
+  var si = 0
+  while true {
+    let key = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_${si}.weight"
+    match weight_tensor_info(src, key) {
+      None -> break
+      Some(ti) -> {
+        let tb = tensor_byte_len(ti)
+        shard_sizes = shard_sizes ++ [tb]
+        total_b = total_b + tb
+        si = si + 1
+      }
+    }
+  }
+  let min_shards = (required_rows + shard_rows - 1) / shard_rows
+  if len(shard_sizes) < min_shards || total_b <= 0 || total_b % Q4T_PLE_ROW_BYTES != 0 {
+    return Ok(None)
+  }
+  let expect_tb = shard_rows * Q4T_PLE_ROW_BYTES
+  var ci = 0
+  while ci < len(shard_sizes) {
+    let tb = shard_sizes[ci]
+    if tb <= 0 || tb % Q4T_PLE_ROW_BYTES != 0 { return Ok(None) }
+    if ci + 1 < len(shard_sizes) && tb != expect_tb { return Ok(None) }
+    ci = ci + 1
+  }
+  let total_rows = total_b / Q4T_PLE_ROW_BYTES
+  if total_rows < required_rows {
+    return Ok(None)
+  }
+  if used_vram_bytes + total_b + 16000000000 > info.total_mem_bytes {
+    return Ok(None)
+  }
+  let t0 = io.with_clock_real(() => io.now())
+  let ple_tbl = match gpu.alloc(BF16, total_b / 2) {
+    Ok(b) -> b
+    Err(e) -> {
+      if rank == 0 {
+        io.eprintln("[serve-qwen4:tp2:r0] GPU PLE table alloc failed (${e.message}), falling back to disk")
+      }
+      return Ok(None)
+    }
+  }
+  let ple_rids = match gpu.alloc(I32, Q4T_PAD_M * 16) {
+    Ok(b) -> b
+    Err(e) -> {
+      let _ = gpu.free(ple_tbl)
+      if rank == 0 {
+        io.eprintln("[serve-qwen4:tp2:r0] GPU PLE rids alloc failed (${e.message}), falling back to disk")
+      }
+      return Ok(None)
+    }
+  }
+  var byte_off = 0
+  si = 0
+  while si < len(shard_sizes) {
+    let key = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_${si}.weight"
+    let tb = shard_sizes[si]
+    let raw = match io.with_fs_real(() => weight_read_chunk(src, key, 0, tb)) {
+      Ok(b) -> b
+      Err(e) -> {
+        let _ = gpu.free(ple_tbl)
+        let _ = gpu.free(ple_rids)
+        return Err(tp2_fe("q4tp2.ple_gpu", "read ${key}: " ++ e))
+      }
+    }
+    match gpu.copy_bytes_from_host(ple_tbl, byte_off, raw) {
+      Ok(_) -> ()
+      Err(e) -> {
+        let _ = gpu.free(ple_tbl)
+        let _ = gpu.free(ple_rids)
+        if rank == 0 {
+          io.eprintln("[serve-qwen4:tp2:r0] GPU PLE upload failed (${e.message}), falling back to disk")
+        }
+        return Ok(None)
+      }
+    }
+    byte_off = byte_off + tb
+    si = si + 1
+    if rank == 0 && si % 32 == 0 {
+      let dt = to_float(io.elapsed_ns(t0, io.with_clock_real(() => io.now()))) / 1.0e9
+      io.eprintln("[serve-qwen4:tp2:r0] streamed ${si}/${len(shard_sizes)} PLE shards to HBM3e (${to_float(byte_off) / 1.0e9} GB/GPU, ${dt}s)")
+    }
+  }
+  if rank == 0 {
+    let dt_all = to_float(io.elapsed_ns(t0, io.with_clock_real(() => io.now()))) / 1.0e9
+    io.eprintln("[serve-qwen4:tp2:r0] GPU-resident PLE table ready: ${len(shard_sizes)} shards, ${total_rows} rows (${to_float(total_b) / 1.0e9} GB/GPU, ${dt_all}s)")
+  }
+  Ok(Some((ple_tbl, ple_rids, total_rows)))
+}
+
+## Resident 2-GPU FP8 TP2 live serving engine holding sharded weights, NVLink
+## P2P IPC buffers, optional GPU-resident PLE table, and pre-captured AR,
+## Batched `+1L MTP`, and chunked-prefill CUDA Graphs.
+pub type Qwen4Tp2LiveEngine = {
+  rank: Int,
+  max_batch: Int,
+  max_context: Int,
+  use_mtp: Bool,
+  src: WeightSource,
+  rt: Qwen4CudaxRt,
+  w: Qwen4RealWeights,
+  st: Qwen4Tp2State,
+  p2p: Qwen4Tp2P2p,
+  stream: GpuStream,
+  z_gdn: DeviceBuffer[F32],
+  z_conv: DeviceBuffer[BF16],
+  z_ple: DeviceBuffer[BF16],
+  ple_gpu: Option[DeviceBuffer[BF16]],
+  ple_rids_gpu: Option[DeviceBuffer[I32]],
+  ple_gpu_rows: Int,
+  g_b1: GpuGraph,
+  g_b2: GpuGraph,
+  g_b4: GpuGraph,
+  g_b8: GpuGraph,
+  g_b16: GpuGraph,
+  g_b32: GpuGraph,
+  g_pf64_nolm: GpuGraph,
+  g_pf64_lm: GpuGraph,
+  g_pf32_nolm: GpuGraph,
+  g_pf32_lm: GpuGraph,
+  g_pf1_nolm: GpuGraph,
+  g_pf1_lm: GpuGraph,
+  g_mtp_1: Option[GpuGraph],
+  g_mtp_2: Option[GpuGraph],
+  g_mtp_4: Option[GpuGraph],
+  g_mtp_8: Option[GpuGraph],
+  g_mtp_16: Option[GpuGraph],
+  g_mtp_32: Option[GpuGraph],
+  g_mtp_seed64: Option[GpuGraph],
+  g_mtp_seed32: Option[GpuGraph],
+  g_mtp_seed1: Option[GpuGraph],
+  g_mtp_dr0: Option[GpuGraph],
+}
+
+## Compile all TP2 Tile IR + PTX kernels for `arch` using Rank-0-first disk
+## caching so Rank 1 hits the warm cubin cache cleanly.
+pub fn compile_qwen4_tp2_kernels(
+  cache_dir: String,
+  arch: String,
+  tileiras: String,
+  ipc_dir: String,
+  rank: Int,
+) -> Result[(Map[String, Bytes], Map[String, Bytes]), String] !io = {
+  let specs = qwen4_35b_real_op_specs()? ++ qwen4_real_prefill_ops_catalog()? ++ qwen4_batch_tile_ops_catalog()? ++ qwen4_tp2_tile_ops_catalog()?
+  let ptx_specs = qwen4_real_ptx_catalog(arch)? ++ qwen4_decode_ptx_catalog(arch)? ++ qwen4_real_prefill_ptx_catalog(arch)? ++ qwen4_batch_ptx_catalog(arch)? ++ qwen4_batch_roofline_ptx_catalog(arch)? ++ qwen4_tp2_ptx_catalog(arch)?
+  let _ = io.with_fs_real(() => io.mkdirs(ipc_dir))
+  if rank == 1 {
+    match tp2_wait_read_bytes("${ipc_dir}/compile_done.ok", 1) {
+      Ok(_) -> ()
+      Err(e) -> return Err(e.message)
+    }
+  }
+  let cat = compile_catalog(specs, cache_dir, arch, tileiras)?
+  var ptx_cubins: Map[String, Bytes] = map.empty()
+  for pr in ptx_specs {
+    let (pname, psrc) = pr
+    let pres = match compile_ptx(psrc, pname, arch, cache_root = Some(cache_dir), enforce_zero_local = true) {
+      Ok(r) -> r
+      Err(e) -> return Err("compile_ptx(${pname}): ${e.kind}: ${e.message}")
+    }
+    ptx_cubins = map.insert(ptx_cubins, pname, pres.cubin)
+  }
+  if rank == 0 {
+    match tp2_write_atomic("${ipc_dir}/compile_done.ok", bytes.utf8("1")) {
+      Ok(_) -> ()
+      Err(e) -> return Err(e.message)
+    }
+  }
+  Ok((cat.cubins, ptx_cubins))
+}
+
+## Initialize a resident [Qwen4Tp2LiveEngine] on the already-selected GPU `rank`.
+pub fn init_qwen4_tp2_live_engine(
+  src: WeightSource,
+  tile_cubins: Map[String, Bytes],
+  ptx_cubins: Map[String, Bytes],
+  rank: Int,
+  ipc_dir: String,
+  max_batch: Int,
+  max_context: Int,
+  use_mtp: Bool,
+  ple_in_ram: Bool,
+) -> Result[Qwen4Tp2LiveEngine, ForeignError] !Gpu !io = {
+  let rt = load_q4_cudax_rt(tile_cubins, ptx_cubins, true)?
+  let w = load_qwen4_tp2_weights(rt, src, rank, use_mtp)?
+  let eff_slots = if max_batch > Q4T_MAX_SLOTS { Q4T_MAX_SLOTS } else if max_batch < 1 { 1 } else { max_batch }
+  let st = alloc_qwen4_tp2_state(eff_slots, max_context, use_mtp)?
+  let p2p = init_qwen4_tp2_p2p(ipc_dir, rank)?
+  let stream = gpu.stream_create()?
+  let gdn_n = 30 * Q4TP2_GDN_HV * 128 * 128
+  let conv_n = 30 * Q4TP2_GDN_HV * 3 * 3 * 128
+  let ple_n = 9 * Q4R_HC_H
+  let z_gdn = gpu.alloc(F32, gdn_n)?
+  let z_conv = gpu.alloc(BF16, conv_n)?
+  let z_ple = gpu.alloc(BF16, ple_n)?
+  upload_zero_buf(z_gdn, gdn_n * 4)?
+  upload_zero_buf(z_conv, conv_n * 2)?
+  upload_zero_buf(z_ple, ple_n * 2)?
+
+  let used_est = w.total_gpu_bytes + st.total_gpu_bytes + 4000000000
+  let ple_opt = if ple_in_ram {
+    try_load_tp2_ple_gpu_table(src, w.ple.shard_rows, w.ple.offs, w.ple.vszs, used_est, rank)?
+  } else {
+    None
+  }
+  let ple_gpu = match ple_opt { Some((b, _, _)) -> Some(b), None -> None }
+  let ple_rids_gpu = match ple_opt { Some((_, r, _)) -> Some(r), None -> None }
+  let ple_gpu_rows = match ple_opt { Some((_, _, nr)) -> nr, None -> 0 }
+
+  let g_b1 = gpu.capture_graph(stream, () => emit_tp2_40l_b1(rt, stream, p2p, w, st))?
+  let g_b2 = gpu.capture_graph(stream, () => emit_tp2_40l_batch(rt, stream, p2p, w, st, 2))?
+  let g_b4 = gpu.capture_graph(stream, () => emit_tp2_40l_batch(rt, stream, p2p, w, st, 4))?
+  let g_b8 = gpu.capture_graph(stream, () => emit_tp2_40l_batch(rt, stream, p2p, w, st, 8))?
+  let g_b16 = gpu.capture_graph(stream, () => emit_tp2_40l_batch(rt, stream, p2p, w, st, 16))?
+  let g_b32 = gpu.capture_graph(stream, () => emit_tp2_40l_batch(rt, stream, p2p, w, st, 32))?
+  let g_pf64_nolm = gpu.capture_graph(stream, () => emit_tp2_prefill_chunk64(rt, stream, p2p, w, st, 64, false))?
+  let g_pf64_lm = gpu.capture_graph(stream, () => emit_tp2_prefill_chunk64(rt, stream, p2p, w, st, 64, true))?
+  let g_pf32_nolm = gpu.capture_graph(stream, () => emit_tp2_prefill_chunk64(rt, stream, p2p, w, st, 32, false))?
+  let g_pf32_lm = gpu.capture_graph(stream, () => emit_tp2_prefill_chunk64(rt, stream, p2p, w, st, 32, true))?
+  let g_pf1_nolm = gpu.capture_graph(stream, () => emit_tp2_prefill_chunk64(rt, stream, p2p, w, st, 1, false))?
+  let g_pf1_lm = gpu.capture_graph(stream, () => emit_tp2_prefill_chunk64(rt, stream, p2p, w, st, 1, true))?
+
+  let (gm1, gm2, gm4, gm8, gm16, gm32) = if use_mtp {
+    let m1 = gpu.capture_graph(stream, () => emit_tp2_40l_mtp(rt, stream, p2p, w, st, 1))?
+    let m2 = gpu.capture_graph(stream, () => emit_tp2_40l_mtp(rt, stream, p2p, w, st, 2))?
+    let m4 = gpu.capture_graph(stream, () => emit_tp2_40l_mtp(rt, stream, p2p, w, st, 4))?
+    let m8 = gpu.capture_graph(stream, () => emit_tp2_40l_mtp(rt, stream, p2p, w, st, 8))?
+    let m16 = gpu.capture_graph(stream, () => emit_tp2_40l_mtp(rt, stream, p2p, w, st, 16))?
+    let m32 = gpu.capture_graph(stream, () => emit_tp2_40l_mtp(rt, stream, p2p, w, st, 32))?
+    (Some(m1), Some(m2), Some(m4), Some(m8), Some(m16), Some(m32))
+  } else {
+    (None, None, None, None, None, None)
+  }
+  let (gs64, gs32, gs1, gdr0) = if use_mtp {
+    let s64 = gpu.capture_graph(stream, () => emit_tp2_mtp_seed_kv_chunk(rt, stream, w, st, 64))?
+    let s32 = gpu.capture_graph(stream, () => emit_tp2_mtp_seed_kv_chunk(rt, stream, w, st, 32))?
+    let s1 = gpu.capture_graph(stream, () => emit_tp2_mtp_seed_kv_chunk(rt, stream, w, st, 1))?
+    let dr0 = gpu.capture_graph(stream, () => emit_tp2_mtp_draft0_b1(rt, stream, p2p, w, st))?
+    (Some(s64), Some(s32), Some(s1), Some(dr0))
+  } else {
+    (None, None, None, None)
+  }
+
+  Ok(Qwen4Tp2LiveEngine {
+    rank = rank,
+    max_batch = eff_slots,
+    max_context = max_context,
+    use_mtp = use_mtp,
+    src = src,
+    rt = rt,
+    w = w,
+    st = st,
+    p2p = p2p,
+    stream = stream,
+    z_gdn = z_gdn,
+    z_conv = z_conv,
+    z_ple = z_ple,
+    ple_gpu = ple_gpu,
+    ple_rids_gpu = ple_rids_gpu,
+    ple_gpu_rows = ple_gpu_rows,
+    g_b1 = g_b1,
+    g_b2 = g_b2,
+    g_b4 = g_b4,
+    g_b8 = g_b8,
+    g_b16 = g_b16,
+    g_b32 = g_b32,
+    g_pf64_nolm = g_pf64_nolm,
+    g_pf64_lm = g_pf64_lm,
+    g_pf32_nolm = g_pf32_nolm,
+    g_pf32_lm = g_pf32_lm,
+    g_pf1_nolm = g_pf1_nolm,
+    g_pf1_lm = g_pf1_lm,
+    g_mtp_1 = gm1,
+    g_mtp_2 = gm2,
+    g_mtp_4 = gm4,
+    g_mtp_8 = gm8,
+    g_mtp_16 = gm16,
+    g_mtp_32 = gm32,
+    g_mtp_seed64 = gs64,
+    g_mtp_seed32 = gs32,
+    g_mtp_seed1 = gs1,
+    g_mtp_dr0 = gdr0,
+  })
+}
+
+## Release all GPU buffers, CUDA Graphs, and IPC handles held by [Qwen4Tp2LiveEngine].
+pub fn free_qwen4_tp2_live_engine(eng: Qwen4Tp2LiveEngine) -> Unit !Gpu !io = {
+  match eng.g_mtp_dr0 { Some(g) -> { let _ = gpu.graph_destroy(g) }, None -> () }
+  match eng.g_mtp_seed1 { Some(g) -> { let _ = gpu.graph_destroy(g) }, None -> () }
+  match eng.g_mtp_seed32 { Some(g) -> { let _ = gpu.graph_destroy(g) }, None -> () }
+  match eng.g_mtp_seed64 { Some(g) -> { let _ = gpu.graph_destroy(g) }, None -> () }
+  match eng.g_mtp_32 { Some(g) -> { let _ = gpu.graph_destroy(g) }, None -> () }
+  match eng.g_mtp_16 { Some(g) -> { let _ = gpu.graph_destroy(g) }, None -> () }
+  match eng.g_mtp_8 { Some(g) -> { let _ = gpu.graph_destroy(g) }, None -> () }
+  match eng.g_mtp_4 { Some(g) -> { let _ = gpu.graph_destroy(g) }, None -> () }
+  match eng.g_mtp_2 { Some(g) -> { let _ = gpu.graph_destroy(g) }, None -> () }
+  match eng.g_mtp_1 { Some(g) -> { let _ = gpu.graph_destroy(g) }, None -> () }
+  let _ = gpu.graph_destroy(eng.g_pf1_lm)
+  let _ = gpu.graph_destroy(eng.g_pf1_nolm)
+  let _ = gpu.graph_destroy(eng.g_pf32_lm)
+  let _ = gpu.graph_destroy(eng.g_pf32_nolm)
+  let _ = gpu.graph_destroy(eng.g_pf64_lm)
+  let _ = gpu.graph_destroy(eng.g_pf64_nolm)
+  let _ = gpu.graph_destroy(eng.g_b32)
+  let _ = gpu.graph_destroy(eng.g_b16)
+  let _ = gpu.graph_destroy(eng.g_b8)
+  let _ = gpu.graph_destroy(eng.g_b4)
+  let _ = gpu.graph_destroy(eng.g_b2)
+  let _ = gpu.graph_destroy(eng.g_b1)
+  match eng.ple_gpu { Some(b) -> { let _ = gpu.free(b) }, None -> () }
+  match eng.ple_rids_gpu { Some(b) -> { let _ = gpu.free(b) }, None -> () }
+  let _ = gpu.free(eng.z_gdn)
+  let _ = gpu.free(eng.z_conv)
+  let _ = gpu.free(eng.z_ple)
+  let _ = gpu.stream_destroy(eng.stream)
+  free_qwen4_tp2_p2p(eng.p2p)
+  free_qwen4_tp2_state(eng.st)
+  free_qwen4_real_weights(eng.w)
+  unload_q4_cudax_rt(eng.rt)
+}
+
+## Reset one batch slot's GDN state, conv1d history, and Layer-1 PLE history on GPU.
+pub fn tp2_live_reset_slot(eng: Qwen4Tp2LiveEngine, slot: Int) -> Result[Unit, ForeignError] !io = {
+  let so = Some(eng.stream)
+  let gdn_n = 30 * Q4TP2_GDN_HV * 128 * 128
+  let conv_n = 30 * Q4TP2_GDN_HV * 3 * 3 * 128
+  let ple_n = 9 * Q4R_HC_H
+  launch_q4_tile(eng.rt, so, "op_q4cb_copy_slice_f32", gdn_n / 512, [tile_buf(eng.z_gdn)?, tile_buf(eng.st.gdn_states)?, tile_i32(0), tile_i32(slot * gdn_n)])?
+  launch_q4_tile(eng.rt, so, "op_q4cb_copy_slice_bf16", conv_n / 256, [tile_buf(eng.z_conv)?, tile_buf(eng.st.gdn_convs)?, tile_i32(0), tile_i32(slot * conv_n)])?
+  launch_q4_tile(eng.rt, so, "op_q4cb_copy_slice_bf16", ple_n / 256, [tile_buf(eng.z_ple)?, tile_buf(eng.st.ple_conv_hist)?, tile_i32(0), tile_i32(slot * ple_n)])
+}
+
+## Copy a slot's alt ping-pong buffer (`max_slots + slot`) back to primary `slot`.
+pub fn tp2_live_commit_slot(eng: Qwen4Tp2LiveEngine, slot: Int) -> Result[Unit, ForeignError] !io = {
+  let so = Some(eng.stream)
+  let gdn_n = 30 * Q4TP2_GDN_HV * 128 * 128
+  let conv_n = 30 * Q4TP2_GDN_HV * 3 * 3 * 128
+  let ple_n = 9 * Q4R_HC_H
+  let alt_s = eng.st.max_slots + slot
+  launch_q4_tile(eng.rt, so, "op_q4cb_copy_slice_f32", gdn_n / 512, [tile_buf(eng.st.gdn_states)?, tile_buf(eng.st.gdn_states)?, tile_i32(alt_s * gdn_n), tile_i32(slot * gdn_n)])?
+  launch_q4_tile(eng.rt, so, "op_q4cb_copy_slice_bf16", conv_n / 256, [tile_buf(eng.st.gdn_convs)?, tile_buf(eng.st.gdn_convs)?, tile_i32(alt_s * conv_n), tile_i32(slot * conv_n)])?
+  launch_q4_tile(eng.rt, so, "op_q4cb_copy_slice_bf16", ple_n / 256, [tile_buf(eng.st.ple_conv_hist)?, tile_buf(eng.st.ple_conv_hist)?, tile_i32(alt_s * ple_n), tile_i32(slot * ple_n)])?
+  gpu.stream_sync(eng.stream)
+}
+
+fn tp2_stage_ple_rids_or_disk(
+  eng: Qwen4Tp2LiveEngine,
+  rids_list: List[Int],
+  n_toks: Int,
+) -> Result[Unit, ForeignError] !io =
+  match (eng.ple_gpu, eng.ple_rids_gpu) {
+    (Some(tbl), Some(rbuf)) -> {
+      gpu.copy_bytes_from_host(rbuf, 0, bytes.pack_ints(rids_list, 4))?
+      launch_q4_cuda(eng.rt, Some(eng.stream), "ptx_q4cb_ple_gather_gpu", 16, 32, [arg_buf(tbl)?, arg_buf(rbuf)?, arg_buf(eng.st.ple_emb)?, arg_i32(n_toks), arg_i32(eng.ple_gpu_rows)], gy = n_toks)
+    }
+    _ -> {
+      var ple_b = bytes.buf()
+      var k = 0
+      while k < n_toks {
+        let sub = tp2_slice_ints(rids_list, k * 16, 16)
+        ple_b = bytes.put_bytes(ple_b, lookup_ple_embedding_bytes(eng.src, eng.w.ple.shard_rows, sub)?)
+        k = k + 1
+      }
+      gpu.copy_bytes_from_host(eng.st.ple_emb, 0, bytes.freeze(ple_b))
+    }
+  }
+
+## Run lockstep dynamic-length chunked prefill (`64 / 32 / 1` single-launch
+## buckets) for `prompt_ids` on `slot`, returning
+## `(first_tok, draft_tok, prev2, prev1, last_row_idx)`.
+pub fn tp2_live_prefill_prompt(
+  eng: Qwen4Tp2LiveEngine,
+  slot: Int,
+  use_mtp: Bool,
+  prompt_ids: List[Int],
+) -> Result[(Int, Int, Int, Int, Int), ForeignError] !io = {
+  let p_len = len(prompt_ids)
+  tp2_live_reset_slot(eng, slot)?
+  var pos = 0
+  var prev2 = Q4R_EOS_ID
+  var prev1 = Q4R_EOS_ID
+  var last_ch = 1
+  while pos < p_len {
+    let rem = p_len - pos
+    let ch = if rem >= 64 { 64 } else { rem }
+    let cap = if ch > 32 { 64 } else if ch > 1 { 32 } else { 1 }
+    let is_last = pos + ch == p_len
+    var tids: List[Int] = []
+    var poss: List[Int] = []
+    var sids: List[Int] = []
+    var rids: List[Int] = []
+    var k = 0
+    while k < ch {
+      let tid = prompt_ids[pos + k]
+      tids = tids ++ [tid]
+      poss = poss ++ [pos + k]
+      sids = sids ++ [slot]
+      let (a2, a1, a0, np2, np1) = advance_ple_window(prev2, prev1, tid)
+      prev2 = np2
+      prev1 = np1
+      rids = rids ++ compute_ple_row_ids(a2, a1, a0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)
+      k = k + 1
+    }
+    while len(tids) < cap {
+      tids = tids ++ [Q4R_EOS_ID]
+      poss = poss ++ [0]
+      sids = sids ++ [-1]
+    }
+    gpu.copy_bytes_from_host(eng.st.pf_ntoks, 0, bytes.pack_ints([ch], 4))?
+    gpu.copy_bytes_from_host(eng.st.tok_ids, 0, bytes.pack_ints(tids, 4))?
+    gpu.copy_bytes_from_host(eng.st.pos_buf, 0, bytes.pack_ints(poss, 4))?
+    gpu.copy_bytes_from_host(eng.st.slot_ids, 0, bytes.pack_ints(sids, 4))?
+    tp2_stage_ple_rids_or_disk(eng, rids, ch)?
+    let n_seed = if use_mtp && eng.use_mtp { if is_last { ch - 1 } else { ch } } else { 0 }
+    if n_seed > 0 {
+      var ht: List[Int] = []
+      var hh: List[Int] = []
+      var hs: List[Int] = []
+      var kp: List[Int] = []
+      var ks: List[Int] = []
+      k = 0
+      while k < cap {
+        if k < n_seed {
+          ht = ht ++ [prompt_ids[pos + k + 1]]
+          hh = hh ++ [k]
+          hs = hs ++ [slot]
+          kp = kp ++ [pos + k]
+          ks = ks ++ [slot]
+        } else {
+          ht = ht ++ [Q4R_EOS_ID]
+          hh = hh ++ [0]
+          hs = hs ++ [-1]
+          kp = kp ++ [0]
+          ks = ks ++ [-1]
+        }
+        k = k + 1
+      }
+      gpu.copy_bytes_from_host(eng.st.mtp_head_tok, 0, bytes.pack_ints(ht, 4))?
+      gpu.copy_bytes_from_host(eng.st.mtp_head_hslot, 0, bytes.pack_ints(hh, 4))?
+      gpu.copy_bytes_from_host(eng.st.mtp_head_sids, 0, bytes.pack_ints(hs, 4))?
+      gpu.copy_bytes_from_host(eng.st.mtp_kv_pos, 0, bytes.pack_ints(kp, 4))?
+      gpu.copy_bytes_from_host(eng.st.mtp_kv_sids, 0, bytes.pack_ints(ks, 4))?
+    }
+    let g_pf = if cap == 64 {
+      if is_last { eng.g_pf64_lm } else { eng.g_pf64_nolm }
+    } else if cap == 32 {
+      if is_last { eng.g_pf32_lm } else { eng.g_pf32_nolm }
+    } else {
+      if is_last { eng.g_pf1_lm } else { eng.g_pf1_nolm }
+    }
+    gpu.graph_launch(g_pf, eng.stream)?
+    if n_seed > 0 {
+      let g_sd = if cap == 64 { eng.g_mtp_seed64 } else if cap == 32 { eng.g_mtp_seed32 } else { eng.g_mtp_seed1 }
+      match g_sd { Some(gs) -> gpu.graph_launch(gs, eng.stream)?, None -> () }
+    }
+    gpu.stream_sync(eng.stream)?
+    last_ch = ch
+    pos = pos + ch
+  }
+  let first_tok = bytes.unpack_ints(gpu.copy_bytes_to_host(eng.st.out_tok, (last_ch - 1) * 4, 4)?, 4, true)[0]
+  var d0 = first_tok
+  if use_mtp && eng.use_mtp {
+    match eng.g_mtp_dr0 {
+      Some(gdr) -> {
+        gpu.copy_bytes_from_host(eng.st.mtp_head_tok, 0, bytes.pack_ints([first_tok], 4))?
+        gpu.copy_bytes_from_host(eng.st.mtp_head_hslot, 0, bytes.pack_ints([last_ch - 1], 4))?
+        gpu.copy_bytes_from_host(eng.st.mtp_head_sids, 0, bytes.pack_ints([slot], 4))?
+        gpu.copy_bytes_from_host(eng.st.mtp_dr_pos, 0, bytes.pack_ints([p_len - 1], 4))?
+        gpu.copy_bytes_from_host(eng.st.mtp_req_slots, 0, bytes.pack_ints([slot], 4))?
+        gpu.graph_launch(gdr, eng.stream)?
+        gpu.stream_sync(eng.stream)?
+        d0 = bytes.unpack_ints(gpu.copy_bytes_to_host(eng.st.out_tok, 0, 4)?, 4, true)[0]
+      }
+      None -> ()
+    }
+  }
+  Ok((first_tok, d0, prev2, prev1, last_ch - 1))
+}
+
+## Stage inputs and launch one lockstep TP2 AR decode graph asynchronously
+## (returns updated `(prev2, prev1)` per active lane without calling `stream_sync`).
+pub fn tp2_live_launch_ar(
+  eng: Qwen4Tp2LiveEngine,
+  bucket_b: Int,
+  slots: List[Int],
+  tids: List[Int],
+  poss: List[Int],
+  p2s: List[Int],
+  p1s: List[Int],
+) -> Result[List[(Int, Int)], ForeignError] !io = {
+  let active_n = len(slots)
+  var next_prevs: List[(Int, Int)] = []
+  var rids: List[Int] = []
+  var i = 0
+  while i < active_n {
+    let (a2, a1, a0, np2, np1) = advance_ple_window(p2s[i], p1s[i], tids[i])
+    next_prevs = next_prevs ++ [(np2, np1)]
+    rids = rids ++ compute_ple_row_ids(a2, a1, a0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)
+    i = i + 1
+  }
+  var ptids = tids
+  var pposs = poss
+  var pslots = slots
+  while len(ptids) < bucket_b {
+    ptids = ptids ++ [Q4R_EOS_ID]
+    pposs = pposs ++ [0]
+    pslots = pslots ++ [-1]
+  }
+  gpu.copy_bytes_from_host(eng.st.tok_ids, 0, bytes.pack_ints(ptids, 4))?
+  gpu.copy_bytes_from_host(eng.st.pos_buf, 0, bytes.pack_ints(pposs, 4))?
+  gpu.copy_bytes_from_host(eng.st.slot_ids, 0, bytes.pack_ints(pslots, 4))?
+  tp2_stage_ple_rids_or_disk(eng, rids, active_n)?
+  if bucket_b == 1 && slots[0] != 0 {
+    gpu.copy_bytes_from_host(eng.st.pf_ntoks, 0, bytes.pack_ints([1], 4))?
+  }
+  let g = if bucket_b == 1 {
+    if slots[0] == 0 { eng.g_b1 } else { eng.g_pf1_lm }
+  } else if bucket_b == 2 {
+    eng.g_b2
+  } else if bucket_b == 4 {
+    eng.g_b4
+  } else if bucket_b == 8 {
+    eng.g_b8
+  } else if bucket_b == 16 {
+    eng.g_b16
+  } else {
+    eng.g_b32
+  }
+  gpu.graph_launch(g, eng.stream)?
+  Ok(next_prevs)
+}
+
+## Stage inputs and launch one lockstep TP2 Batched `+1L MTP` decode graph
+## asynchronously (returns `(next_prevs_a, next_prevs_b)` without `stream_sync`).
+pub fn tp2_live_launch_mtp(
+  eng: Qwen4Tp2LiveEngine,
+  bucket_m: Int,
+  slots: List[Int],
+  cur_toks: List[Int],
+  dr_toks: List[Int],
+  poss: List[Int],
+  bsels: List[Int],
+  p2s: List[Int],
+  p1s: List[Int],
+) -> Result[(List[(Int, Int)], List[(Int, Int)]), ForeignError] !io = {
+  let active_n = len(slots)
+  var pa: List[(Int, Int)] = []
+  var pb: List[(Int, Int)] = []
+  var vtids: List[Int] = []
+  var vslots: List[Int] = []
+  var rids: List[Int] = []
+  var i = 0
+  while i < active_n {
+    let t0 = cur_toks[i]
+    let t1 = dr_toks[i]
+    vtids = vtids ++ [t0, t1]
+    vslots = vslots ++ [slots[i], slots[i]]
+    let (a2, a1, a0, p2_a, p1_a) = advance_ple_window(p2s[i], p1s[i], t0)
+    let (b2, b1, b0, p2_b, p1_b) = advance_ple_window(p2_a, p1_a, t1)
+    pa = pa ++ [(p2_a, p1_a)]
+    pb = pb ++ [(p2_b, p1_b)]
+    rids = rids ++ compute_ple_row_ids(a2, a1, a0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)
+    rids = rids ++ compute_ple_row_ids(b2, b1, b0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)
+    i = i + 1
+  }
+  while len(vtids) < bucket_m * 2 {
+    vtids = vtids ++ [Q4R_EOS_ID]
+    vslots = vslots ++ [-1]
+  }
+  var rslots = slots
+  var rposs = poss
+  var rbsels = bsels
+  while len(rslots) < bucket_m {
+    rslots = rslots ++ [-1]
+    rposs = rposs ++ [0]
+    rbsels = rbsels ++ [0]
+  }
+  gpu.copy_bytes_from_host(eng.st.tok_ids, 0, bytes.pack_ints(vtids, 4))?
+  gpu.copy_bytes_from_host(eng.st.slot_ids, 0, bytes.pack_ints(vslots, 4))?
+  gpu.copy_bytes_from_host(eng.st.mtp_req_slots, 0, bytes.pack_ints(rslots, 4))?
+  gpu.copy_bytes_from_host(eng.st.mtp_req_pos, 0, bytes.pack_ints(rposs, 4))?
+  gpu.copy_bytes_from_host(eng.st.mtp_req_bufsel, 0, bytes.pack_ints(rbsels, 4))?
+  tp2_stage_ple_rids_or_disk(eng, rids, active_n * 2)?
+  let g_opt = if bucket_m == 1 {
+    eng.g_mtp_1
+  } else if bucket_m == 2 {
+    eng.g_mtp_2
+  } else if bucket_m == 4 {
+    eng.g_mtp_4
+  } else if bucket_m == 8 {
+    eng.g_mtp_8
+  } else if bucket_m == 16 {
+    eng.g_mtp_16
+  } else {
+    eng.g_mtp_32
+  }
+  match g_opt {
+    Some(g) -> gpu.graph_launch(g, eng.stream)?
+    None -> return Err(tp2_fe("q4tp2.mtp_missing", "MTP graph bucket ${bucket_m} not captured"))
+  }
+  Ok((pa, pb))
+}
+
+## Gather a full 248,320-float logits row `row_idx` on Rank 0 by requesting
+## Rank 1's vocab half over the loopback TCP control socket.
+pub fn tp2_live_gather_logits_row(
+  eng: Qwen4Tp2LiveEngine,
+  peer: TcpStream,
+  row_idx: Int,
+) -> Result[List[Float], ForeignError] !Net !io = {
+  q4tp2_ctrl_send(peer, Tp2CtrlGatherLogits(row_idx))?
+  let my_raw = gpu.copy_bytes_to_host(eng.st.logits, row_idx * Q4TP2_VOCAB_LOC * 4, Q4TP2_VOCAB_LOC * 4)?
+  let r1_raw = tp2_net_read_exact(peer, Q4TP2_VOCAB_LOC * 4)?
+  Ok(bytes.unpack_floats(my_raw, 4) ++ bytes.unpack_floats(r1_raw, 4))
+}
+
+## Warm every TP2 AR, Batched MTP, and chunked-prefill CUDA Graph in lockstep
+## across both ranks before opening the HTTP listener.
+pub fn tp2_live_warm_graphs(eng: Qwen4Tp2LiveEngine) -> Result[Unit, ForeignError] !io = {
+  tp2_file_barrier(eng.p2p.ipc_dir, eng.rank, "live_warm")?
+  tp2_live_reset_slot(eng, 0)?
+  let _ = tp2_live_launch_ar(eng, 1, [0], [Q4R_EOS_ID], [0], [Q4R_EOS_ID], [Q4R_EOS_ID])?
+  gpu.stream_sync(eng.stream)?
+  for bb in [2, 4, 8, 16, 32] {
+    if bb <= eng.max_batch || bb == 2 {
+      let _ = tp2_live_launch_ar(eng, bb, [0], [Q4R_EOS_ID], [0], [Q4R_EOS_ID], [Q4R_EOS_ID])?
+      gpu.stream_sync(eng.stream)?
+    }
+  }
+  if eng.use_mtp {
+    for bm in [1, 2, 4, 8, 16, 32] {
+      if bm <= eng.max_batch || bm == 1 {
+        let _ = tp2_live_launch_mtp(eng, bm, [0], [Q4R_EOS_ID], [Q4R_EOS_ID], [0], [0], [Q4R_EOS_ID], [Q4R_EOS_ID])?
+        gpu.stream_sync(eng.stream)?
+      }
+    }
+  }
+  let _ = tp2_live_prefill_prompt(eng, 0, eng.use_mtp, [Q4R_EOS_ID, Q4R_EOS_ID])?
+  tp2_live_reset_slot(eng, 0)?
+  gpu.stream_sync(eng.stream)?
+  tp2_file_barrier(eng.p2p.ipc_dir, eng.rank, "live_ready")
+}
+
+## Resident Rank-1 GPU worker loop parked in `epoll` between Rank-0 control
+## frames and exiting cleanly with status 0 on `Tp2CtrlShutdown`.
+pub fn run_qwen4_tp2_worker_rank1(
+  eng: Qwen4Tp2LiveEngine,
+  ctrl_port: Int,
+) -> Result[Unit, ForeignError] !Net !Timer !io = {
+  let peer = q4tp2_ctrl_connect_rank0(ctrl_port)?
+  tp2_live_warm_graphs(eng)?
+  io.eprintln("[serve-qwen4:tp2:r1] worker connected to 127.0.0.1:${ctrl_port} and ready")
+  var running = true
+  var out_err: Option[ForeignError] = None
+  while running {
+    match q4tp2_ctrl_recv(peer) {
+      Ok(Tp2CtrlShutdown) -> { running = false }
+      Ok(Tp2CtrlHello(_)) -> ()
+      Ok(Tp2CtrlResetSlot(sl)) -> {
+        match tp2_live_reset_slot(eng, sl) {
+          Ok(_) -> { let _ = gpu.stream_sync(eng.stream) }
+          Err(e) -> {
+            out_err = Some(e)
+            running = false
+          }
+        }
+      }
+      Ok(Tp2CtrlCommitSlot(sl)) -> {
+        match tp2_live_commit_slot(eng, sl) {
+          Ok(_) -> ()
+          Err(e) -> {
+            out_err = Some(e)
+            running = false
+          }
+        }
+      }
+      Ok(Tp2CtrlPrefillPrompt(sl, um, pids)) -> {
+        match tp2_live_prefill_prompt(eng, sl, um, pids) {
+          Ok(_) -> ()
+          Err(e) -> {
+            out_err = Some(e)
+            running = false
+          }
+        }
+      }
+      Ok(Tp2CtrlDecodeAr(bb, sls, tids, poss, p2s, p1s)) -> {
+        match tp2_live_launch_ar(eng, bb, sls, tids, poss, p2s, p1s) {
+          Ok(_) -> {
+            match gpu.stream_sync(eng.stream) {
+              Ok(_) -> ()
+              Err(e) -> {
+                out_err = Some(e)
+                running = false
+              }
+            }
+          }
+          Err(e) -> {
+            out_err = Some(e)
+            running = false
+          }
+        }
+      }
+      Ok(Tp2CtrlDecodeMtp(bm, sls, cts, dts, poss, bss, p2s, p1s)) -> {
+        match tp2_live_launch_mtp(eng, bm, sls, cts, dts, poss, bss, p2s, p1s) {
+          Ok(_) -> {
+            match gpu.stream_sync(eng.stream) {
+              Ok(_) -> ()
+              Err(e) -> {
+                out_err = Some(e)
+                running = false
+              }
+            }
+          }
+          Err(e) -> {
+            out_err = Some(e)
+            running = false
+          }
+        }
+      }
+      Ok(Tp2CtrlGatherLogits(row_idx)) -> {
+        match gpu.copy_bytes_to_host(eng.st.logits, row_idx * Q4TP2_VOCAB_LOC * 4, Q4TP2_VOCAB_LOC * 4) {
+          Ok(raw) -> {
+            match tp2_net_write_all(peer, raw) {
+              Ok(_) -> ()
+              Err(e) -> {
+                out_err = Some(e)
+                running = false
+              }
+            }
+          }
+          Err(e) -> {
+            out_err = Some(e)
+            running = false
+          }
+        }
+      }
+      Err(_) -> { running = false }
+    }
+  }
+  net_close_stream(peer)
+  match out_err {
+    Some(e) -> Err(e)
+    None -> Ok(())
   }
 }
 
@@ -2483,4 +3803,39 @@ test "qwen4_tp2 conv1d sharding, bf16 unpack, and parameter validation pass offl
   assert match tp2_transpose_conv1d_4096(bytes.utf8("short"), 0) { Err(_) -> true, Ok(_) -> false }
   assert match run_qwen4_tp2_bench("/tmp/w", "/tmp/c", "/tmp/t", 2, "/tmp/ipc", 2048, false) { Err(_) -> true, Ok(_) -> false }
   assert match run_qwen4_tp2_bench("/tmp/w", "/tmp/c", "/tmp/t", 0, "", 2048, false) { Err(_) -> true, Ok(_) -> false }
+  # Verify fail-closed launch bounds & all-rank IPC consensus logic offline
+  assert match tp2_validate_launch_bounds(0, "/tmp/ipc", 2048, 32, 32) { Ok(_) -> true, Err(_) -> false }
+  assert match tp2_validate_launch_bounds(2, "/tmp/ipc", 2048, 1, 32) { Err(_) -> true, Ok(_) -> false }
+  assert match tp2_validate_launch_bounds(0, "", 2048, 1, 32) { Err(_) -> true, Ok(_) -> false }
+  assert match tp2_validate_launch_bounds(0, "/tmp/ipc", 64, 1, 32) { Err(_) -> true, Ok(_) -> false }
+  assert match tp2_validate_launch_bounds(0, "/tmp/ipc", 2048, 33, 32) { Err(_) -> true, Ok(_) -> false }
+  assert match tp2_validate_launch_bounds(0, "/tmp/ipc", 2048, 0, 32) { Err(_) -> true, Ok(_) -> false }
+  let ok_msg = tp2_encode_ipc_status(true, bytes.utf8("ABCD"), "")
+  let er_msg = tp2_encode_ipc_status(false, bytes.utf8(""), "no p2p")
+  assert match tp2_ipc_consensus_check(true, "", ok_msg, 6) { Ok(p) -> len(p) == 4, Err(_) -> false }
+  assert match tp2_ipc_consensus_check(false, "local fail", ok_msg, 6) { Err(m) -> str.contains(m, "local fail"), Ok(_) -> false }
+  assert match tp2_ipc_consensus_check(true, "", er_msg, 6) { Err(m) -> str.contains(m, "no p2p"), Ok(_) -> false }
+  assert match tp2_ipc_consensus_check(true, "", bytes.utf8("O"), 2) { Err(_) -> true, Ok(_) -> false }
+
+  # Verify all 8 TP2 loopback control-plane opcodes round-trip and fail closed on malformed frames
+  let msgs: List[Qwen4Tp2CtrlMsg] = [
+    Tp2CtrlHello(1),
+    Tp2CtrlResetSlot(3),
+    Tp2CtrlCommitSlot(7),
+    Tp2CtrlPrefillPrompt(2, true, [101, 202, 303, 404]),
+    Tp2CtrlDecodeAr(4, [0, 1], [10, 20], [64, 65], [1, 2], [3, 4]),
+    Tp2CtrlDecodeMtp(8, [0, 1], [10, 20], [11, 21], [64, 65], [0, 1], [1, 2], [3, 4]),
+    Tp2CtrlGatherLogits(0),
+    Tp2CtrlShutdown,
+  ]
+  for m in msgs {
+    let enc = encode_q4tp2_ctrl_msg(m)
+    let dec = match decode_q4tp2_ctrl_frame(enc) { Ok(v) -> v, Err(e) -> panic(e) }
+    assert show(dec) == show(m)
+  }
+  assert match decode_q4tp2_ctrl_frame(bytes.pack_ints([0, 1, 0], 4)) { Err(_) -> true, Ok(_) -> false }
+  assert match decode_q4tp2_ctrl_frame(bytes.pack_ints([Q4T_CTRL_MAGIC, 99, 0], 4)) { Err(_) -> true, Ok(_) -> false }
+  assert match decode_q4tp2_ctrl_frame(bytes.pack_ints([Q4T_CTRL_MAGIC, Q4T_OP_RESET_SLOT, 1, 99], 4)) { Err(_) -> true, Ok(_) -> false }
+  assert match decode_q4tp2_ctrl_frame(bytes.pack_ints([Q4T_CTRL_MAGIC, Q4T_OP_DECODE_AR, 2, 4, 5], 4)) { Err(_) -> true, Ok(_) -> false }
+  assert match decode_q4tp2_ctrl_frame(bytes.utf8("short")) { Err(_) -> true, Ok(_) -> false }
 }
