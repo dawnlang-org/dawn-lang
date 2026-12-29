@@ -195,9 +195,24 @@ static inline _Noreturn void dawn_ffi_panic(const char *message) {
  * The list is the counting, the fault, the raw constructors and the boxing
  * representation. A translation unit that includes dawn_rt.h and not this
  * header, the emitted code and the runtime itself, is not touched. */
-#pragma GCC poison dawn_fault dawn_panic dawn_dup dawn_drop dawn_drop_slow
+#pragma GCC poison dawn_fault dawn_panic dawn_dup dawn_drop dawn_drop_slow dawn_immortal
 #pragma GCC poison dawn_adt_new dawn_adt_new_wide dawn_str_new dawn_str_copy
 #pragma GCC poison dawn_some dawn_none dawn_box_int dawn_box_bool dawn_box_float dawn_box_unit
 #pragma GCC poison dawn_peek_int dawn_peek_bool dawn_bytes_utf8
+#pragma GCC poison dawn_own dawn_own_drop dawn_own_leftover dawn_ctl_enter dawn_ctl_yield
+#pragma GCC poison dawn_arena dawn_arena_new dawn_arena_alloc dawn_arena_alloc_zero dawn_arena_id
+#pragma GCC poison dawn_arena_run_guard dawn_arena_stats dawn_arena_chunk_count
+#pragma GCC poison dawn_arena_live_count dawn_arena_live_chunk_count dawn_arena_destroyed_count
+#pragma GCC poison dawn_arena_bytes_new dawn_arena_bytes_len dawn_arena_bytes_used dawn_arena_bytes_capacity
+#pragma GCC poison dawn_arena_bytes_at dawn_arena_bytes_set dawn_arena_bytes_push
+#pragma GCC poison dawn_arena_bytes_append dawn_arena_bytes_append_str dawn_arena_bytes_copy_from dawn_arena_bytes_to_bytes
+#pragma GCC poison dawn_arena_i64_new dawn_arena_i64_len dawn_arena_i64_at dawn_arena_i64_set dawn_arena_i64_fill
+#pragma GCC poison dawn_arena_f64_new dawn_arena_f64_len dawn_arena_f64_at dawn_arena_f64_set
+#pragma GCC poison dawn_shared_box dawn_shared_box_refc dawn_shared_default_limits dawn_shared_err
+#pragma GCC poison dawn_shared_freeze dawn_shared_get dawn_shared_handle dawn_shared_image_bytes
+#pragma GCC poison dawn_shared_limits dawn_shared_logical_bytes dawn_shared_slot_acquire
+#pragma GCC poison dawn_shared_slot_register dawn_shared_slot_release dawn_shared_stats
+#pragma GCC poison dawn_tchan dawn_tchan_new dawn_tchan_clone dawn_tchan_close dawn_tchan_handle
+#pragma GCC poison dawn_tchan_send_shared dawn_tchan_recv_shared dawn_tchan_send_chan dawn_tchan_recv_chan
 
 #endif /* DAWN_FFI_H */

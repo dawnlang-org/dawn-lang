@@ -7154,7 +7154,7 @@ static bool dawn_os_random(unsigned char *buf, size_t want) {
 }
 #else
 static bool dawn_urandom_fill(unsigned char *p, size_t n) {
-  int fd = open("/dev/urandom", O_RDONLY);
+  int fd = open("/dev/urandom", O_RDONLY | DAWN_O_CLOEXEC);
   if (fd < 0) return false;
   size_t got = 0;
   while (got < n) {
