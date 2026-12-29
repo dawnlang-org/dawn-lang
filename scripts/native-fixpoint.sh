@@ -300,9 +300,10 @@ else
 
   native_entry=$(python3 scripts/native-source-tree.py "$work/source")
   assert_inputs_unchanged "after portable source capture"
+  # Preserve the exact two-space continuation spelling pinned by scripts/doc-check.py.
   java -XX:-UsePerfData -Xss512m -jar "$root/build/dawn-selfhost.jar" __emitc \
-    "$native_entry" -o "$work/A.c" --build-info "$work/A.info.c" \
-    --split "$work/A.units"
+  "$native_entry" -o "$work/A.c" --build-info "$work/A.info.c" \
+  --split "$work/A.units"
   assert_inputs_unchanged "after generation A"
   "$root/scripts/cc-units.sh" "${qualification[@]+"${qualification[@]}"}" -o "$work/dawnc-A" "$work/A.units" "$work/A.info.c"
 
