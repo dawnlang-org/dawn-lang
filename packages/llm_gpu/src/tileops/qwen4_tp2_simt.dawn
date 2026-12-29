@@ -1,0 +1,432 @@
+# Pure `!Simt` DSL + `SimtTypedKernel` micro-kernels for 2-GPU Tensor-Parallel
+# (`TP2`) High-Throughput Chunked & Packed Prefill of Flagship #2 `Qwen4-35B-A3B`
+# (`sm_90a` / `sm_100a`, `LOCAL == 0`, `STACK == 0`, ZERO `emit_raw_ptx`).
+#
+# Why this module uses `packages/llm_gpu/src/simt/` instead of raw PTX strings:
+#   - Every new custom SIMT kernel for `Qwen4-35B-A3B` TP2 prefill is authored
+#     in the typed `!Simt` DSL with `derive Product` host argument records,
+#     mandatory grid/buffer `SimtSlotContract`s, and compile-time PTX verification.
+#   - `simt_q4tp2_pf_ar_inj` (`grid = (T, 1, 1)`, `block = 256`, `pdl = true`)
+#     fuses NVLink P2P F32 `AllReduce(r0 + r1 -> BF16)` with 4-branch
+#     Hyper-Connection residual injection across arbitrary chunks `T <= 2048`
+#     using 128-bit coalesced vector loads/stores (`2 x v4.f32` + `4 x v4.u32`).
+#   - `simt_q4tp2_pf_moe_combine_f32` (`grid = (T, 1, 1)`, `block = 256`,
+#     `pdl = true`) combines all 8 routed expert outputs in exact `k = 0..7`
+#     order plus the dense shared expert output, writing partial F32 `[T, 2048]`
+#     directly into the CUDA IPC `p2p_moe` buffer.
+#   - `simt_q4tp2_pf_gather_last_rows` (`grid = (K, 1, 1)`, `block = 256`,
+#     `pdl = true`) extracts only the `K` final prompt-token rows (`K <= 64`)
+#     from `pf.res4[T, 8192]` into `st.res4[K, 8192]` so `final_hc + lm_head +
+#     argmax` and batched MTP `draft0` never waste compute on interior prompt rows.
+
+use simt/epilogue.{pack_bf16x8}
+use simt/launch.{SimtLaunchSpec, simt_launch_spec}
+use simt/memory.{unpack_bf16x8}
+use simt/record.{KernelPlan, Simt, SimtArch, Sm100a, Sm90a}
+use simt/typed_launch.{
+  ReadOnly,
+  ReadWrite,
+  SimtBuf,
+  SimtKernelDef,
+  SimtSlotContract,
+  WriteOnly,
+  define_simt_kernel,
+  marshal_simt_typed,
+  simt_buf_raw,
+  simt_def_plan,
+  simt_def_ptx,
+  slot_contract,
+}
+use simt/value.{
+  BF16T,
+  F32T,
+  Global,
+  Reg,
+  U32T,
+  U64T,
+  Vec4F32,
+  Vec8,
+  bitcast_f32_to_u32,
+  cta_barrier,
+  cta_x,
+  f32_const,
+  f32_fma,
+  global_addr,
+  load_global_f32,
+  load_global_v4_f32,
+  load_global_v4_u32,
+  mul_wide_u32_imm,
+  pdl_launch_dependents,
+  pdl_wait,
+  store_global_v4_f32,
+  store_global_v4_u32,
+  tid_x,
+  zext_u64,
+}
+use std/str
+
+## Maximum tokens per TP2 large-chunk / packed prefill step (`2048`).
+pub const Q4T_SIMT_PF_MAX_T: Int = 2048
+
+## Maximum requests gathered in one packed prefill LM-head handoff (`64`).
+pub const Q4T_SIMT_PF_MAX_K: Int = 64
+
+## Block size (`256` threads = `8` warps; `8` hidden elems/thread = `2048`).
+pub const Q4T_SIMT_PF_BLOCK: Int = 256
+
+fn q4t_simt_arch(arch: String) -> SimtArch =
+  if str.contains(arch, "100") { Sm100a } else { Sm90a }
+
+fn vec8_fma_scalar(a: Reg[F32T], x: Vec8[F32T], acc: Vec8[F32T]) -> Vec8[F32T] !Simt =
+  Vec8 {
+    v0 = f32_fma(a, x.v0, acc.v0),
+    v1 = f32_fma(a, x.v1, acc.v1),
+    v2 = f32_fma(a, x.v2, acc.v2),
+    v3 = f32_fma(a, x.v3, acc.v3),
+    v4 = f32_fma(a, x.v4, acc.v4),
+    v5 = f32_fma(a, x.v5, acc.v5),
+    v6 = f32_fma(a, x.v6, acc.v6),
+    v7 = f32_fma(a, x.v7, acc.v7),
+  }
+
+fn vec8_zero() -> Vec8[F32T] !Simt = {
+  let z = f32_const(0.0)
+  Vec8 { v0 = z, v1 = z, v2 = z, v3 = z, v4 = z, v5 = z, v6 = z, v7 = z }
+}
+
+# ---- Kernel 1: Wide TP2 Prefill F32 P2P AllReduce + 4-Branch HC Residual Inject ----
+
+## Typed host argument signature for `simt_q4tp2_pf_ar_inj`.
+pub type Q4Tp2PfArInjArgs = {
+  p_r0: SimtBuf[F32T],
+  p_r1: SimtBuf[F32T],
+  p_inj: SimtBuf[F32T],
+  p_res4: SimtBuf[BF16T],
+}
+derive Product
+
+fn q4tp2_pf_ar_inj_apply_branch(
+  r4_ptr: Reg[U64T],
+  byte_off: Int,
+  inj_b: Reg[F32T],
+  y: Vec8[F32T],
+) -> Unit !Simt = {
+  let r_old = unpack_bf16x8(load_global_v4_u32(r4_ptr, byte_off, nc = false))
+  let r_new = vec8_fma_scalar(inj_b, y, r_old)
+  store_global_v4_u32(r4_ptr, byte_off, pack_bf16x8(r_new))
+}
+
+fn q4tp2_pf_ar_inj_body(
+  p_r0: Global[F32T],
+  p_r1: Global[F32T],
+  p_inj: Global[F32T],
+  p_res4: Global[BF16T],
+) -> Unit !Simt = {
+  let tid = tid_x()
+  let tok = cta_x()
+  pdl_wait()
+
+  let f32_off = mul_wide_u32_imm(tok, 8192) + zext_u64(tid << 5)
+  let a0 = load_global_v4_f32(global_addr(p_r0) + f32_off, 0, nc = false)
+  let a1 = load_global_v4_f32(global_addr(p_r0) + f32_off, 16, nc = false)
+  let b0 = load_global_v4_f32(global_addr(p_r1) + f32_off, 0, nc = false)
+  let b1 = load_global_v4_f32(global_addr(p_r1) + f32_off, 16, nc = false)
+  let sum8 = Vec8 {
+    v0 = a0.v0 + b0.v0,
+    v1 = a0.v1 + b0.v1,
+    v2 = a0.v2 + b0.v2,
+    v3 = a0.v3 + b0.v3,
+    v4 = a1.v0 + b1.v0,
+    v5 = a1.v1 + b1.v1,
+    v6 = a1.v2 + b1.v2,
+    v7 = a1.v3 + b1.v3,
+  }
+  # Match decode `ptx_q4tp2_ar_inj_wide_1x` and 1x H200 `op_q4pf_res4_add_inj`
+  # BF16 canonical rounding of the reduced residual before 4-branch HC FMA.
+  let y = unpack_bf16x8(pack_bf16x8(sum8))
+
+  let inj = load_global_v4_f32(global_addr(p_inj) + mul_wide_u32_imm(tok, 16), 0, nc = true)
+  let r4_ptr = global_addr(p_res4) + mul_wide_u32_imm(tok, 16384) + zext_u64(tid << 4)
+  q4tp2_pf_ar_inj_apply_branch(r4_ptr, 0, inj.v0, y)
+  q4tp2_pf_ar_inj_apply_branch(r4_ptr, 4096, inj.v1, y)
+  q4tp2_pf_ar_inj_apply_branch(r4_ptr, 8192, inj.v2, y)
+  q4tp2_pf_ar_inj_apply_branch(r4_ptr, 12288, inj.v3, y)
+  cta_barrier()
+  pdl_launch_dependents()
+}
+
+fn q4tp2_pf_ar_inj_contract(
+  spec: SimtLaunchSpec,
+  _args: Q4Tp2PfArInjArgs,
+) -> Result[List[SimtSlotContract], ForeignError] = {
+  let (gx, gy, gz) = spec.grid
+  if gx <= 0 || gx > Q4T_SIMT_PF_MAX_T || gy != 1 || gz != 1 {
+    return Err(
+      ForeignError {
+        kind = "simt.grid_contract_mismatch",
+        message = "simt_q4tp2_pf_ar_inj requires grid (1..${Q4T_SIMT_PF_MAX_T}, 1, 1), got (${gx}, ${gy}, ${gz})",
+        cause = None,
+      },
+    )
+  }
+  Ok(
+    [
+      slot_contract("p_r0", min_bytes = gx * 8192, min_align = 16, access = ReadOnly),
+      slot_contract("p_r1", min_bytes = gx * 8192, min_align = 16, access = ReadOnly),
+      slot_contract("p_inj", min_bytes = gx * 16, min_align = 16, access = ReadOnly),
+      slot_contract("p_res4", min_bytes = gx * 16384, min_align = 16, access = ReadWrite),
+    ],
+  )
+}
+
+## Define the strongly-typed `!Simt` kernel `simt_q4tp2_pf_ar_inj` for TP2
+## chunked/packed prefill F32 P2P AllReduce + 4-branch HC residual injection.
+pub fn q4tp2_pf_ar_inj_def(
+  arch: SimtArch = Sm90a,
+) -> Result[SimtKernelDef[Q4Tp2PfArInjArgs], ForeignError] = {
+  let hp: TypeProxy[Q4Tp2PfArInjArgs] = TypeProxy
+  define_simt_kernel(
+    "simt_q4tp2_pf_ar_inj",
+    arch,
+    Q4T_SIMT_PF_BLOCK,
+    hp,
+    q4tp2_pf_ar_inj_contract,
+    q4tp2_pf_ar_inj_body,
+    pdl = true,
+  )
+}
+
+# ---- Kernel 2: TP2 Prefill 8-Routed + Dense Shared Expert Combine -> F32 P2P ----
+
+## Typed host argument signature for `simt_q4tp2_pf_moe_combine_f32`.
+pub type Q4Tp2PfMoeCombineArgs = {
+  p_moe_dn: SimtBuf[BF16T],
+  p_sh_out: SimtBuf[BF16T],
+  p_tok_slot_pos: SimtBuf[U32T],
+  p_topk_w: SimtBuf[F32T],
+  p_out_f32: SimtBuf[F32T],
+}
+derive Product
+
+fn q4tp2_pf_moe_combine_body(
+  p_moe_dn: Global[BF16T],
+  p_sh_out: Global[BF16T],
+  p_tok_slot_pos: Global[U32T],
+  p_topk_w: Global[F32T],
+  p_out_f32: Global[F32T],
+) -> Unit !Simt = {
+  let tid = tid_x()
+  let tok = cta_x()
+  pdl_wait()
+
+  let ch_bf_off = zext_u64(tid << 4)
+  let mdn_base = global_addr(p_moe_dn) + ch_bf_off
+  let tsp_row = global_addr(p_tok_slot_pos) + mul_wide_u32_imm(tok, 32)
+  let tw_row = global_addr(p_topk_w) + mul_wide_u32_imm(tok, 36)
+
+  var acc = vec8_zero()
+  var k = 0
+  while k < 8 {
+    let rpos = bitcast_f32_to_u32(load_global_f32(tsp_row, k * 4, nc = true))
+    let wk = load_global_f32(tw_row, k * 4, nc = true)
+    let yk = unpack_bf16x8(load_global_v4_u32(mdn_base + mul_wide_u32_imm(rpos, 4096), 0, nc = true))
+    acc = vec8_fma_scalar(wk, yk, acc)
+    k = k + 1
+  }
+
+  let sh_w = load_global_f32(tw_row, 32, nc = true)
+  let sh_ptr = global_addr(p_sh_out) + mul_wide_u32_imm(tok, 4096) + ch_bf_off
+  let sh_v = unpack_bf16x8(load_global_v4_u32(sh_ptr, 0, nc = true))
+  let fin = vec8_fma_scalar(sh_w, sh_v, acc)
+
+  let out_ptr = global_addr(p_out_f32) + mul_wide_u32_imm(tok, 8192) + zext_u64(tid << 5)
+  store_global_v4_f32(out_ptr, 0, Vec4F32 { v0 = fin.v0, v1 = fin.v1, v2 = fin.v2, v3 = fin.v3 })
+  store_global_v4_f32(out_ptr, 16, Vec4F32 { v0 = fin.v4, v1 = fin.v5, v2 = fin.v6, v3 = fin.v7 })
+  cta_barrier()
+  pdl_launch_dependents()
+}
+
+fn q4tp2_pf_moe_combine_contract(
+  spec: SimtLaunchSpec,
+  _args: Q4Tp2PfMoeCombineArgs,
+) -> Result[List[SimtSlotContract], ForeignError] = {
+  let (gx, gy, gz) = spec.grid
+  if gx <= 0 || gx > Q4T_SIMT_PF_MAX_T || gy != 1 || gz != 1 {
+    return Err(
+      ForeignError {
+        kind = "simt.grid_contract_mismatch",
+        message = "simt_q4tp2_pf_moe_combine_f32 requires grid (1..${Q4T_SIMT_PF_MAX_T}, 1, 1), got (${gx}, ${gy}, ${gz})",
+        cause = None,
+      },
+    )
+  }
+  Ok(
+    [
+      slot_contract("p_moe_dn", min_bytes = gx * 8 * 4096, min_align = 16, access = ReadOnly),
+      slot_contract("p_sh_out", min_bytes = gx * 4096, min_align = 16, access = ReadOnly),
+      slot_contract("p_tok_slot_pos", min_bytes = gx * 32, min_align = 4, access = ReadOnly),
+      slot_contract("p_topk_w", min_bytes = gx * 36, min_align = 4, access = ReadOnly),
+      slot_contract("p_out_f32", min_bytes = gx * 8192, min_align = 16, access = WriteOnly),
+    ],
+  )
+}
+
+## Define the strongly-typed `!Simt` kernel `simt_q4tp2_pf_moe_combine_f32`
+## combining 8 routed experts + dense shared expert into F32 `p2p_moe`.
+pub fn q4tp2_pf_moe_combine_f32_def(
+  arch: SimtArch = Sm90a,
+) -> Result[SimtKernelDef[Q4Tp2PfMoeCombineArgs], ForeignError] = {
+  let hp: TypeProxy[Q4Tp2PfMoeCombineArgs] = TypeProxy
+  define_simt_kernel(
+    "simt_q4tp2_pf_moe_combine_f32",
+    arch,
+    Q4T_SIMT_PF_BLOCK,
+    hp,
+    q4tp2_pf_moe_combine_contract,
+    q4tp2_pf_moe_combine_body,
+    pdl = true,
+  )
+}
+
+# ---- Kernel 3: Gather K Final Prompt-Token `res4` Rows into Decode Scratch ----
+
+## Typed host argument signature for `simt_q4tp2_pf_gather_last_rows`.
+pub type Q4Tp2PfGatherLastArgs = {
+  p_src_res4: SimtBuf[BF16T],
+  p_row_idxs: SimtBuf[U32T],
+  p_dst_res4: SimtBuf[BF16T],
+}
+derive Product
+
+fn q4tp2_pf_gather_last_body(
+  p_src_res4: Global[BF16T],
+  p_row_idxs: Global[U32T],
+  p_dst_res4: Global[BF16T],
+) -> Unit !Simt = {
+  let tid = tid_x()
+  let req = cta_x()
+  pdl_wait()
+
+  let src_row = bitcast_f32_to_u32(load_global_f32(global_addr(p_row_idxs) + zext_u64(req << 2), 0, nc = true))
+  let ch_off = zext_u64(tid << 4)
+  let src_ptr = global_addr(p_src_res4) + mul_wide_u32_imm(src_row, 16384) + ch_off
+  let dst_ptr = global_addr(p_dst_res4) + mul_wide_u32_imm(req, 16384) + ch_off
+
+  store_global_v4_u32(dst_ptr, 0, load_global_v4_u32(src_ptr, 0, nc = true))
+  store_global_v4_u32(dst_ptr, 4096, load_global_v4_u32(src_ptr, 4096, nc = true))
+  store_global_v4_u32(dst_ptr, 8192, load_global_v4_u32(src_ptr, 8192, nc = true))
+  store_global_v4_u32(dst_ptr, 12288, load_global_v4_u32(src_ptr, 12288, nc = true))
+  cta_barrier()
+  pdl_launch_dependents()
+}
+
+fn q4tp2_pf_gather_last_contract(
+  spec: SimtLaunchSpec,
+  _args: Q4Tp2PfGatherLastArgs,
+) -> Result[List[SimtSlotContract], ForeignError] = {
+  let (gx, gy, gz) = spec.grid
+  if gx <= 0 || gx > Q4T_SIMT_PF_MAX_K || gy != 1 || gz != 1 {
+    return Err(
+      ForeignError {
+        kind = "simt.grid_contract_mismatch",
+        message = "simt_q4tp2_pf_gather_last_rows requires grid (1..${Q4T_SIMT_PF_MAX_K}, 1, 1), got (${gx}, ${gy}, ${gz})",
+        cause = None,
+      },
+    )
+  }
+  Ok(
+    [
+      slot_contract("p_src_res4", min_bytes = 16384, min_align = 16, access = ReadOnly),
+      slot_contract("p_row_idxs", min_bytes = gx * 4, min_align = 4, access = ReadOnly),
+      slot_contract("p_dst_res4", min_bytes = gx * 16384, min_align = 16, access = WriteOnly),
+    ],
+  )
+}
+
+## Define the strongly-typed `!Simt` kernel `simt_q4tp2_pf_gather_last_rows`
+## copying `K` selected prompt-end `res4` rows into `st.res4[0..K-1]`.
+pub fn q4tp2_pf_gather_last_rows_def(
+  arch: SimtArch = Sm90a,
+) -> Result[SimtKernelDef[Q4Tp2PfGatherLastArgs], ForeignError] = {
+  let hp: TypeProxy[Q4Tp2PfGatherLastArgs] = TypeProxy
+  define_simt_kernel(
+    "simt_q4tp2_pf_gather_last_rows",
+    arch,
+    Q4T_SIMT_PF_BLOCK,
+    hp,
+    q4tp2_pf_gather_last_contract,
+    q4tp2_pf_gather_last_body,
+    pdl = true,
+  )
+}
+
+# ---- Catalog Export ----
+
+## Return the ordered `(entry_name, ptx_source)` catalog of all 3 `!Simt`
+## TP2 prefill micro-kernels for `arch` (`sm_90a` / `sm_100a`).
+pub fn qwen4_tp2_simt_ptx_catalog(arch: String) -> Result[List[(String, String)], String] = {
+  let sa = q4t_simt_arch(arch)
+  let d1 = match q4tp2_pf_ar_inj_def(sa) { Ok(d) -> d, Err(e) -> return Err("${e.kind}: ${e.message}") }
+  let d2 = match q4tp2_pf_moe_combine_f32_def(sa) { Ok(d) -> d, Err(e) -> return Err("${e.kind}: ${e.message}") }
+  let d3 = match q4tp2_pf_gather_last_rows_def(sa) { Ok(d) -> d, Err(e) -> return Err("${e.kind}: ${e.message}") }
+  Ok(
+    [
+      ("simt_q4tp2_pf_ar_inj", simt_def_ptx(d1)),
+      ("simt_q4tp2_pf_moe_combine_f32", simt_def_ptx(d2)),
+      ("simt_q4tp2_pf_gather_last_rows", simt_def_ptx(d3)),
+    ],
+  )
+}
+
+# ---- Offline Pure-CPU Unit Tests ----
+
+test "qwen4_tp2_simt emits verified Sm90a and Sm100a PTX and enforces typed contracts offline" {
+  let cat90 = match qwen4_tp2_simt_ptx_catalog("sm_90") { Ok(c) -> c, Err(e) -> panic(e) }
+  assert len(cat90) == 3
+  for pr in cat90 {
+    let (nm, ptx) = pr
+    assert str.contains(ptx, ".target sm_90a")
+    assert str.contains(ptx, ".visible .entry " ++ nm)
+    assert str.contains(ptx, "griddepcontrol.wait;")
+    assert str.contains(ptx, "griddepcontrol.launch_dependents;")
+  }
+  let cat100 = match qwen4_tp2_simt_ptx_catalog("sm_100") { Ok(c) -> c, Err(e) -> panic(e) }
+  assert len(cat100) == 3
+  let (_, ptx100) = cat100[0]
+  assert str.contains(ptx100, ".target sm_100a")
+
+  # Positive & negative fail-closed typed marshal checks for all 3 kernels
+  let d_ar = match q4tp2_pf_ar_inj_def(Sm90a) { Ok(d) -> d, Err(e) -> panic(e.message) }
+  let pl_ar: KernelPlan = simt_def_plan(d_ar)
+  let ok_ar = Q4Tp2PfArInjArgs {
+    p_r0 = simt_buf_raw(0x10000, 128 * 8192),
+    p_r1 = simt_buf_raw(0x200000, 128 * 8192),
+    p_inj = simt_buf_raw(0x400000, 128 * 16),
+    p_res4 = simt_buf_raw(0x500000, 128 * 16384),
+  }
+  assert match marshal_simt_typed(d_ar, simt_launch_spec(pl_ar, 128), ok_ar) { Ok(a) -> len(a) == 4, Err(_) -> false }
+  assert match marshal_simt_typed(d_ar, simt_launch_spec(pl_ar, 2049), ok_ar) { Err(_) -> true, Ok(_) -> false }
+  assert match marshal_simt_typed(d_ar, simt_launch_spec(pl_ar, 256), ok_ar) { Err(_) -> true, Ok(_) -> false }
+
+  let d_mc = match q4tp2_pf_moe_combine_f32_def(Sm90a) { Ok(d) -> d, Err(e) -> panic(e.message) }
+  let pl_mc: KernelPlan = simt_def_plan(d_mc)
+  let ok_mc = Q4Tp2PfMoeCombineArgs {
+    p_moe_dn = simt_buf_raw(0x10000, 64 * 8 * 4096),
+    p_sh_out = simt_buf_raw(0x300000, 64 * 4096),
+    p_tok_slot_pos = simt_buf_raw(0x400000, 64 * 32),
+    p_topk_w = simt_buf_raw(0x500000, 64 * 36),
+    p_out_f32 = simt_buf_raw(0x600000, 64 * 8192),
+  }
+  assert match marshal_simt_typed(d_mc, simt_launch_spec(pl_mc, 64), ok_mc) { Ok(a) -> len(a) == 5, Err(_) -> false }
+  assert match marshal_simt_typed(d_mc, simt_launch_spec(pl_mc, 0), ok_mc) { Err(_) -> true, Ok(_) -> false }
+
+  let d_gl = match q4tp2_pf_gather_last_rows_def(Sm90a) { Ok(d) -> d, Err(e) -> panic(e.message) }
+  let pl_gl: KernelPlan = simt_def_plan(d_gl)
+  let ok_gl = Q4Tp2PfGatherLastArgs {
+    p_src_res4 = simt_buf_raw(0x10000, 1024 * 16384),
+    p_row_idxs = simt_buf_raw(0x2000000, 32 * 4),
+    p_dst_res4 = simt_buf_raw(0x2100000, 32 * 16384),
+  }
+  assert match marshal_simt_typed(d_gl, simt_launch_spec(pl_gl, 32), ok_gl) { Ok(a) -> len(a) == 3, Err(_) -> false }
+  assert match marshal_simt_typed(d_gl, simt_launch_spec(pl_gl, 65), ok_gl) { Err(_) -> true, Ok(_) -> false }
+}
