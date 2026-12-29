@@ -1,0 +1,808 @@
+# Comprehensive H200 Roofline & Real-Weight Parity Benchmark for Flagship #1
+# `Qwen4-35B-A3B` (`serve-qwen4 --bench-roofline`).
+#
+# Why this module is separated from `models/qwen4_serve.dawn`:
+#   - Keeping real-weight `copy_` ceiling calibration, `B = 1 / 4 / 8` batched
+#     decode graph timing, `T = 256 / 1024 / 4096` chunked Tensor-Core prefill
+#     timing, per-subsystem micro-breakdowns, and 40-layer numerical parity
+#     checks in their own module keeps `qwen4_serve.dawn` focused on HTTP/SSE
+#     serving and keeps every function well under JVM method-size limits.
+#   - Reusing the exact loaded weights, streams, scratch pools, and captured
+#     CUDA Graphs of `serve-qwen4` guarantees zero drift between benchmarked
+#     code paths and live production serving.
+
+use std/bytes
+use std/float
+use std/gpu
+use std/gpu.{Gpu, GpuStream, GpuGraph, DeviceBuffer}
+use std/io
+use std/map
+use std/math
+use std/narrow.{F32}
+use json/render
+use json/value.{Json, JBool, JInt, JNum, JStr, JObj}
+use bpe/bpe.{Tokenizer, encode as bpe_encode}
+use cudax/cudax.{tile_buf, tile_i32, tile_f32, arg_buf, arg_i32, arg_f32}
+use tileops/args.{ceil_div}
+use runtime/weights.{WeightSource}
+use models/qwen4_35b_real.{
+  Q4R_EOS_ID,
+  Q4R_EPS,
+  Q4R_H,
+  Q4R_HC_H,
+  Q4R_VOCAB,
+  Qwen4CudaxRt,
+  Qwen4RealState,
+  Qwen4RealWeights,
+  advance_ple_window,
+  compute_ple_row_ids,
+  launch_q4_cuda,
+  launch_q4_tile,
+  lookup_ple_embedding_bytes,
+  stage_token_inputs,
+}
+use models/qwen4_35b_prefill.{
+  Q4PF_MAX_CHUNK,
+  Qwen4RealPrefillState,
+  emit_real_prefill_chunk,
+  qwen4_prefill_exact_flops,
+}
+use models/qwen4_batch.{
+  Q4CB_PAD_M,
+  Qwen4BatchPool,
+  Qwen4BatchScratch,
+}
+
+const Q4B_H200_HBM_GBPS: Float = 4800.0
+const Q4B_H200_BF16_TFLOPS: Float = 989.0
+const Q4B_H200_FP8_TFLOPS: Float = 1979.0
+
+fn q4b_time_op_us(
+  ev0: gpu.GpuEvent,
+  ev1: gpu.GpuEvent,
+  stream: GpuStream,
+  iters: Int,
+  body: fn() -> Result[Unit, ForeignError] !Gpu !io,
+) -> Result[Float, ForeignError] !Gpu !io = {
+  let g = gpu.capture_graph(stream, () => {
+    var i = 0
+    while i < iters {
+      body()?
+      i = i + 1
+    }
+    Ok(())
+  })?
+  var r = 0
+  while r < 2 {
+    gpu.graph_launch(g, stream)?
+    r = r + 1
+  }
+  gpu.stream_sync(stream)?
+  gpu.event_record_on(ev0, stream)?
+  gpu.graph_launch(g, stream)?
+  gpu.event_record_on(ev1, stream)?
+  gpu.stream_sync(stream)?
+  let ms = gpu.event_elapsed_ms(ev0, ev1)?
+  let _ = gpu.graph_destroy(g)
+  Ok((ms * 1000.0) / to_float(iters))
+}
+
+fn q4b_time_graph_ms(
+  ev0: gpu.GpuEvent,
+  ev1: gpu.GpuEvent,
+  stream: GpuStream,
+  g: GpuGraph,
+  iters: Int,
+) -> Result[Float, ForeignError] !Gpu !io = {
+  var r = 0
+  while r < 5 {
+    gpu.graph_launch(g, stream)?
+    r = r + 1
+  }
+  gpu.stream_sync(stream)?
+  gpu.event_record_on(ev0, stream)?
+  r = 0
+  while r < iters {
+    gpu.graph_launch(g, stream)?
+    r = r + 1
+  }
+  gpu.event_record_on(ev1, stream)?
+  gpu.stream_sync(stream)?
+  Ok(gpu.event_elapsed_ms(ev0, ev1)? / to_float(iters))
+}
+
+## Compute theoretical minimum active HBM bytes per decode step at batch size
+## `b` and KV position `pos`, accounting for shared dense weights, distinct
+## routed experts (`256 * (1 - (248/256)^B) + 1`), 30L GDN F32 state R/W, and
+## 10L QSA KV cache reads.
+pub fn qwen4_decode_min_bytes(use_fp8: Bool, b: Int, pos: Int) -> Float = {
+  let bf = to_float(b)
+  let dense_b = if use_fp8 { 2543.5e6 } else { 4361.4e6 }
+  let uniq_routed = 256.0 * (1.0 - math.pow(248.0 / 256.0, bf))
+  let per_exp_b = if use_fp8 { 3.145728e6 } else { 6.291456e6 }
+  let moe_b = 40.0 * (uniq_routed + 1.0) * per_exp_b
+  let gdn_state_b = bf * 30.0 * 32.0 * 128.0 * 128.0 * 4.0 * 2.0
+  let kv_b = bf * 10.0 * 2.0 * to_float(pos + 1) * 256.0 * 2.0 * 2.0
+  dense_b + moe_b + gdn_state_b + kv_b
+}
+
+fn q4b_count_nonfin(xs: List[Float]) -> Int = {
+  var bad = 0
+  for v in xs {
+    if not float.is_finite(v) { bad = bad + 1 }
+  }
+  bad
+}
+
+fn q4b_cos_maxdiff(a: List[Float], b: List[Float]) -> (Float, Float) = {
+  var dot = 0.0
+  var na = 0.0
+  var nb = 0.0
+  var md = 0.0
+  var i = 0
+  let n = len(a)
+  while i < n {
+    let x = a[i]
+    let y = b[i]
+    dot = dot + x * y
+    na = na + x * x
+    nb = nb + y * y
+    let d = math.abs(x - y)
+    if d > md { md = d }
+    i = i + 1
+  }
+  let den = math.sqrt(na) * math.sqrt(nb)
+  (if den > 0.0 { dot / den } else { 0.0 }, md)
+}
+
+fn q4b_top5_ids(logits: List[Float]) -> List[Int] = {
+  let n = len(logits)
+  var picked: List[Int] = []
+  var k = 0
+  while k < 5 {
+    var best_i = -1
+    var best_v = 0.0 - 1.0e30
+    var i = 0
+    while i < n {
+      let v = logits[i]
+      if v > best_v {
+        var used = false
+        for p in picked { if p == i { used = true } }
+        if not used {
+          best_v = v
+          best_i = i
+        }
+      }
+      i = i + 1
+    }
+    picked = picked ++ [best_i]
+    k = k + 1
+  }
+  picked
+}
+
+fn q4b_top5_overlap(a: List[Int], b: List[Int]) -> Int = {
+  var hits = 0
+  for x in a {
+    for y in b {
+      if x == y { hits = hits + 1 }
+    }
+  }
+  hits
+}
+
+fn bench_copy_ceiling_gbps(
+  rt: Qwen4CudaxRt,
+  stream: GpuStream,
+  src_buf: DeviceBuffer[F32],
+  dst_buf: DeviceBuffer[F32],
+  ev0: gpu.GpuEvent,
+  ev1: gpu.GpuEvent,
+) -> Result[Float, ForeignError] !Gpu !io = {
+  let n_elems = 30 * 32 * 128 * 128
+  let so = Some(stream)
+  let us = q4b_time_op_us(ev0, ev1, stream, 40, () => {
+    launch_q4_tile(rt, so, "op_qwen4_real_copy_f32", n_elems / 512, [tile_buf(src_buf)?, tile_buf(dst_buf)?, tile_i32(n_elems)])
+  })?
+  let rw_bytes = to_float(n_elems) * 4.0 * 2.0
+  Ok(rw_bytes / (us * 1.0e3))
+}
+
+fn bench_batch_breakdown(
+  rt: Qwen4CudaxRt,
+  stream: GpuStream,
+  w: Qwen4RealWeights,
+  st: Qwen4RealState,
+  pool: Qwen4BatchPool,
+  bsc: Qwen4BatchScratch,
+  bucket_b: Int,
+  ev0: gpu.GpuEvent,
+  ev1: gpu.GpuEvent,
+) -> Result[Json, ForeignError] !Gpu !io = {
+  let gdn_l = w.layers[0]
+  let qsa_l = w.layers[3]
+  let so = Some(stream)
+  let gdn_stride = if w.use_fp8 { 12416 } else { 12352 }
+  let tot_rows = pool.max_batch * 30 * 32 * 128
+  let it = 25
+
+  let hc_norm_us = q4b_time_op_us(ev0, ev1, stream, it, () => {
+    launch_q4_cuda(rt, so, "ptx_q4cb_hc_norm", 4, 256, [arg_buf(bsc.res4)?, arg_buf(gdn_l.attn_hc_norm)?, arg_buf(bsc.hc_xn)?, arg_f32(Q4R_EPS)], gy = bucket_b)
+  })?
+  let hc_dn_us = q4b_time_op_us(ev0, ev1, stream, it, () => {
+    launch_q4_cuda(rt, so, "ptx_q4cb_hc_down", 260, 256, [arg_buf(bsc.hc_xn)?, arg_buf(gdn_l.attn_hc_down_inj)?, arg_buf(bsc.hc_mix_d)?, arg_buf(bsc.hc_inj)?, arg_i32(bucket_b)])
+  })?
+  let hc_up_us = q4b_time_op_us(ev0, ev1, stream, it, () => {
+    launch_q4_cuda(rt, so, "ptx_q4cb_hc_up_mix", 512, 128, [arg_buf(bsc.hc_xn)?, arg_buf(bsc.hc_mix_d)?, arg_buf(gdn_l.attn_hc_up)?, arg_buf(bsc.x_mixed)?, arg_i32(bucket_b)])
+  })?
+  let win_gdn_us = q4b_time_op_us(ev0, ev1, stream, it, () => {
+    if w.use_fp8 {
+      launch_q4_tile(rt, so, "op_q4cb_gemm_fp8_m16", 12416 / 64, [tile_buf(bsc.x_mixed)?, tile_buf(gdn_l.w_in_q)?, tile_buf(gdn_l.w_in_s)?, tile_buf(bsc.proj_buf)?, tile_i32(12416), tile_i32(Q4R_H)])
+    } else {
+      launch_q4_tile(rt, so, "op_q4pf_gemm_bf16_128", ceil_div(12352, 128), [tile_buf(bsc.x_mixed)?, tile_buf(gdn_l.w_in)?, tile_buf(bsc.proj_buf)?, tile_i32(Q4CB_PAD_M), tile_i32(12352), tile_i32(Q4R_H), tile_i32(0)], gy = 1)
+    }
+  })?
+  let win_qsa_us = q4b_time_op_us(ev0, ev1, stream, it, () => {
+    if w.use_fp8 {
+      launch_q4_tile(rt, so, "op_q4cb_gemm_fp8_m16", 9216 / 64, [tile_buf(bsc.x_mixed)?, tile_buf(qsa_l.w_in_q)?, tile_buf(qsa_l.w_in_s)?, tile_buf(bsc.proj_buf)?, tile_i32(9216), tile_i32(Q4R_H)])
+    } else {
+      launch_q4_tile(rt, so, "op_q4pf_gemm_bf16_128", ceil_div(9216, 128), [tile_buf(bsc.x_mixed)?, tile_buf(qsa_l.w_in)?, tile_buf(bsc.proj_buf)?, tile_i32(Q4CB_PAD_M), tile_i32(9216), tile_i32(Q4R_H), tile_i32(0)], gy = 1)
+    }
+  })?
+  let gdn_us = q4b_time_op_us(ev0, ev1, stream, it, () => {
+    launch_q4_tile(rt, so, "op_q4cb_gdn_decode_batch", 32, [tile_buf(bsc.proj_buf)?, tile_buf(gdn_l.conv_w)?, tile_buf(gdn_l.a_log)?, tile_buf(gdn_l.dt_bias)?, tile_buf(gdn_l.gdn_norm)?, tile_buf(pool.gdn_convs)?, tile_buf(pool.gdn_states)?, tile_buf(bsc.gdn_oraw)?, tile_buf(bsc.attn_o)?, tile_buf(bsc.slot_ids)?, tile_i32(0), tile_i32(gdn_stride), tile_i32(tot_rows), tile_f32(Q4R_EPS)], gy = bucket_b)
+  })?
+  let qsa_us = q4b_time_op_us(ev0, ev1, stream, it, () => {
+    launch_q4_cuda(rt, so, "ptx_q4cb_qsa_fused_decode", 16, 256, [arg_buf(bsc.proj_buf)?, arg_buf(qsa_l.q_norm)?, arg_buf(qsa_l.k_norm)?, arg_buf(st.qsa_cos)?, arg_buf(st.qsa_sin)?, arg_buf(bsc.pos_buf)?, arg_buf(bsc.slot_ids)?, arg_buf(pool.qsa_ks[0])?, arg_buf(pool.qsa_vs[0])?, arg_buf(bsc.attn_o)?, arg_i32(pool.cache_len), arg_f32(Q4R_EPS)], gy = bucket_b)
+  })?
+  let wo_us = q4b_time_op_us(ev0, ev1, stream, it, () => {
+    if w.use_fp8 {
+      launch_q4_cuda(rt, so, "ptx_q4cb_wo_inj_fp8", 256, 256, [arg_buf(bsc.attn_o)?, arg_buf(gdn_l.w_o_q)?, arg_buf(gdn_l.w_o_s)?, arg_buf(bsc.hc_inj)?, arg_buf(bsc.res4)?, arg_i32(bucket_b)])
+    } else {
+      launch_q4_cuda(rt, so, "ptx_q4cb_wo_inj_bf16", 256, 256, [arg_buf(bsc.attn_o)?, arg_buf(gdn_l.w_o)?, arg_buf(bsc.hc_inj)?, arg_buf(bsc.res4)?, arg_i32(bucket_b)])
+    }
+  })?
+  let rt_us = q4b_time_op_us(ev0, ev1, stream, it, () => {
+    launch_q4_cuda(rt, so, "ptx_q4cb_router_gemv", 65, 128, [arg_buf(bsc.x_mixed)?, arg_buf(gdn_l.w_router_sh)?, arg_buf(bsc.router_logits)?, arg_i32(bucket_b)])
+  })?
+  let tk_us = q4b_time_op_us(ev0, ev1, stream, it, () => {
+    launch_q4_cuda(rt, so, "ptx_q4cb_topk8", 1, 256, [arg_buf(bsc.router_logits)?, arg_buf(bsc.topk_ids)?, arg_buf(bsc.topk_w)?, arg_i32(bucket_b)])
+  })?
+  let moe_gu_us = q4b_time_op_us(ev0, ev1, stream, it, () => {
+    if w.use_fp8 {
+      launch_q4_cuda(rt, so, "ptx_q4cb_moe_gu_fp8", 64, 256, [arg_buf(bsc.x_mixed)?, arg_buf(gdn_l.w_gu_q)?, arg_buf(gdn_l.w_gu_s)?, arg_buf(bsc.topk_ids)?, arg_buf(bsc.slot_ids)?, arg_buf(bsc.moe_mid)?], gy = 9 * bucket_b)
+    } else {
+      launch_q4_cuda(rt, so, "ptx_q4cb_moe_gu_bf16", 64, 256, [arg_buf(bsc.x_mixed)?, arg_buf(gdn_l.w_gu)?, arg_buf(bsc.topk_ids)?, arg_buf(bsc.slot_ids)?, arg_buf(bsc.moe_mid)?], gy = 9 * bucket_b)
+    }
+  })?
+  let moe_dn_us = q4b_time_op_us(ev0, ev1, stream, it, () => {
+    if w.use_fp8 {
+      launch_q4_cuda(rt, so, "ptx_qwen4_moe_dn_inj_fp8", 256, 256, [arg_buf(bsc.moe_mid)?, arg_buf(gdn_l.w_dn_q)?, arg_buf(gdn_l.w_dn_s)?, arg_buf(bsc.topk_ids)?, arg_buf(bsc.topk_w)?, arg_buf(bsc.hc_inj)?, arg_buf(bsc.res4)?], gy = bucket_b)
+    } else {
+      launch_q4_cuda(rt, so, "ptx_qwen4_moe_dn_inj_bf16", 256, 256, [arg_buf(bsc.moe_mid)?, arg_buf(gdn_l.w_dn)?, arg_buf(bsc.topk_ids)?, arg_buf(bsc.topk_w)?, arg_buf(bsc.hc_inj)?, arg_buf(bsc.res4)?], gy = bucket_b)
+    }
+  })?
+  let lmh_us = q4b_time_op_us(ev0, ev1, stream, it, () => {
+    if w.use_fp8 {
+      launch_q4_tile(rt, so, "op_q4cb_lmhead_fp8_m16", Q4R_VOCAB / 64, [tile_buf(bsc.x_mixed)?, tile_buf(w.lm_head_q)?, tile_buf(w.lm_head_s)?, tile_buf(bsc.logits)?])
+    } else {
+      launch_q4_tile(rt, so, "op_q4cb_lmhead_bf16_wgmma", Q4R_VOCAB / 128, [tile_buf(bsc.x_mixed)?, tile_buf(w.lm_head)?, tile_buf(bsc.logits)?])
+    }
+  })?
+  let arg_us = q4b_time_op_us(ev0, ev1, stream, it, () => {
+    launch_q4_tile(rt, so, "op_q4cb_argmax_part", 256, [tile_buf(bsc.logits)?, tile_buf(bsc.arg_vals)?, tile_buf(bsc.arg_idxs)?], gy = bucket_b)?
+    launch_q4_tile(rt, so, "op_qwen4_real_argmax_final_b2", 1, [tile_buf(bsc.arg_vals)?, tile_buf(bsc.arg_idxs)?, tile_buf(bsc.out_tok)?, tile_i32(256)], gy = bucket_b)
+  })?
+
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "hc_x81_ms", JNum(((hc_norm_us + hc_dn_us + hc_up_us) * 81.0) / 1000.0))
+  m = map.insert(m, "win_gdn_x30_ms", JNum((win_gdn_us * 30.0) / 1000.0))
+  m = map.insert(m, "win_qsa_x10_ms", JNum((win_qsa_us * 10.0) / 1000.0))
+  m = map.insert(m, "gdn_x30_ms", JNum((gdn_us * 30.0) / 1000.0))
+  m = map.insert(m, "qsa_x10_ms", JNum((qsa_us * 10.0) / 1000.0))
+  m = map.insert(m, "wo_x40_ms", JNum((wo_us * 40.0) / 1000.0))
+  m = map.insert(m, "router_topk_x40_ms", JNum(((rt_us + tk_us) * 40.0) / 1000.0))
+  m = map.insert(m, "moe_gu_x40_ms", JNum((moe_gu_us * 40.0) / 1000.0))
+  m = map.insert(m, "moe_dn_x40_ms", JNum((moe_dn_us * 40.0) / 1000.0))
+  m = map.insert(m, "lmhead_ms", JNum(lmh_us / 1000.0))
+  m = map.insert(m, "argmax_ms", JNum(arg_us / 1000.0))
+  Ok(JObj(m))
+}
+
+fn bench_prefill_breakdown(
+  rt: Qwen4CudaxRt,
+  stream: GpuStream,
+  w: Qwen4RealWeights,
+  st: Qwen4RealState,
+  pf: Qwen4RealPrefillState,
+  t_chunk: Int,
+  ev0: gpu.GpuEvent,
+  ev1: gpu.GpuEvent,
+) -> Result[Json, ForeignError] !Gpu !io = {
+  let rt_pf = Qwen4CudaxRt {
+    tile_mods = rt.tile_mods,
+    tile_kernels = rt.tile_kernels,
+    cuda_mods = rt.cuda_mods,
+    cuda_kernels = rt.cuda_kernels,
+    use_pdl = false,
+  }
+  let so = Some(stream)
+  let gdn_l = w.layers[0]
+  let qsa_l = w.layers[3]
+  let m_pad = ceil_div(t_chunk, 64) * 64
+  let my_tiles = m_pad / 64
+  let t_pad_qsa = ceil_div(t_chunk, 8) * 8
+  let gdn_stride = if w.use_fp8 { 12416 } else { 12352 }
+  let n_wy_chunks = t_chunk / 64
+  let n_wy_full = n_wy_chunks * 64
+  let total_rows = 32 * n_wy_full
+  let total_state_rows = 32 * n_wy_chunks * 128
+  let routed_slots = t_chunk * 8
+  let it = 8
+
+  let hc_us = q4b_time_op_us(ev0, ev1, stream, it, () => {
+    launch_q4_cuda(rt_pf, so, "ptx_q4cb_hc_norm", 4, 256, [arg_buf(pf.res4)?, arg_buf(gdn_l.attn_hc_norm)?, arg_buf(pf.hc_xn)?, arg_f32(Q4R_EPS)], gy = t_chunk)?
+    launch_q4_tile(rt_pf, so, "op_q4pf_gemm_bf16_n64_f32", 320 / 64, [tile_buf(pf.hc_xn)?, tile_buf(gdn_l.attn_hc_down_inj)?, tile_buf(pf.hc_di_f32)?, tile_i32(m_pad), tile_i32(260), tile_i32(320), tile_i32(Q4R_HC_H)], gy = my_tiles)?
+    launch_q4_tile(rt_pf, so, "op_q4pf_hc_split_di", 1, [tile_buf(pf.hc_di_f32)?, tile_buf(pf.hc_mix_d)?, tile_buf(pf.hc_inj)?, tile_i32(320), tile_i32(1)], gy = t_chunk)?
+    launch_q4_tile(rt_pf, so, "op_q4pf_gemm_bf16_128_f32", Q4R_HC_H / 128, [tile_buf(pf.hc_mix_d)?, tile_buf(gdn_l.attn_hc_up)?, tile_buf(pf.hc_up_out)?, tile_i32(m_pad), tile_i32(Q4R_HC_H), tile_i32(256)], gy = my_tiles)?
+    launch_q4_tile(rt_pf, so, "op_q4pf_hc_mix_mean", 16, [tile_buf(pf.hc_xn)?, tile_buf(pf.hc_up_out)?, tile_buf(pf.x_mixed)?], gy = t_chunk)
+  })?
+  let win_gdn_us = q4b_time_op_us(ev0, ev1, stream, it, () => {
+    if w.use_fp8 {
+      launch_q4_tile(rt_pf, so, "op_q4pf_gemm_fp8_w8a16_128", 12416 / 128, [tile_buf(pf.x_mixed)?, tile_buf(gdn_l.w_in_q)?, tile_buf(gdn_l.w_in_s)?, tile_buf(pf.proj_buf)?, tile_i32(m_pad), tile_i32(12416), tile_i32(Q4R_H), tile_i32(0)], gy = my_tiles)
+    } else {
+      launch_q4_tile(rt_pf, so, "op_q4pf_gemm_bf16_128", ceil_div(12352, 128), [tile_buf(pf.x_mixed)?, tile_buf(gdn_l.w_in)?, tile_buf(pf.proj_buf)?, tile_i32(m_pad), tile_i32(12352), tile_i32(Q4R_H), tile_i32(0)], gy = my_tiles)
+    }
+  })?
+  let gdn_core_us = q4b_time_op_us(ev0, ev1, stream, it, () => {
+    launch_q4_tile(rt_pf, so, "op_q4pf_gdn_conv_prep", 32, [tile_buf(pf.proj_buf)?, tile_buf(gdn_l.conv_w)?, tile_buf(gdn_l.a_log)?, tile_buf(gdn_l.dt_bias)?, tile_buf(st.gdn_convs)?, tile_buf(pf.gdn_q)?, tile_buf(pf.gdn_k)?, tile_buf(pf.gdn_v)?, tile_buf(pf.gdn_a)?, tile_buf(pf.gdn_g)?, tile_buf(pf.gdn_b)?, tile_i32(gdn_stride), tile_i32(0)], gy = t_chunk)?
+    launch_q4_tile(rt_pf, so, "op_q4pf_gdn_conv_ring_save", 32, [tile_buf(pf.proj_buf)?, tile_buf(st.gdn_convs)?, tile_i32(gdn_stride), tile_i32(0), tile_i32(t_chunk)])?
+    launch_q4_tile(rt_pf, so, "op_q4pf_gdn_wy_pack_a", n_wy_chunks, [tile_buf(pf.gdn_q)?, tile_buf(pf.gdn_k)?, tile_buf(pf.gdn_v)?, tile_buf(pf.gdn_g)?, tile_buf(pf.gdn_b)?, tile_buf(pf.wy_q)?, tile_buf(pf.wy_k)?, tile_buf(pf.wy_v)?, tile_buf(pf.wy_gcum)?, tile_buf(pf.wy_beta)?, tile_buf(pf.wy_a)?, tile_i32(n_wy_chunks), tile_i32(n_wy_full), tile_i32(total_rows)], gy = 32)?
+    launch_q4_tile(rt_pf, so, "op_q4pf_gdn_wy_solve_t", n_wy_chunks, [tile_buf(pf.wy_a)?, tile_i32(n_wy_chunks), tile_i32(total_rows)], gy = 32)?
+    launch_q4_tile(rt_pf, so, "op_q4pf_gdn_wy_wu", n_wy_chunks * 4, [tile_buf(pf.wy_a)?, tile_buf(pf.wy_k)?, tile_buf(pf.wy_v)?, tile_buf(pf.wy_gcum)?, tile_buf(pf.wy_beta)?, tile_buf(pf.wy_w)?, tile_buf(pf.wy_u)?, tile_i32(n_wy_chunks), tile_i32(total_rows)], gy = 32)?
+    launch_q4_tile(rt_pf, so, "op_q4pf_gdn_wy_scan", 4, [tile_buf(pf.wy_k)?, tile_buf(pf.wy_w)?, tile_buf(pf.wy_u)?, tile_buf(pf.wy_gcum)?, tile_buf(pf.wy_s_chunks)?, tile_buf(pf.wy_ueff)?, tile_buf(st.gdn_states)?, tile_i32(0), tile_i32(n_wy_chunks), tile_i32(total_rows), tile_i32(total_state_rows)], gy = 32)?
+    launch_q4_tile(rt_pf, so, "op_q4pf_gdn_wy_out", n_wy_chunks, [tile_buf(pf.wy_q)?, tile_buf(pf.wy_k)?, tile_buf(pf.wy_ueff)?, tile_buf(pf.wy_s_chunks)?, tile_buf(pf.wy_gcum)?, tile_buf(pf.gdn_oraw)?, tile_i32(n_wy_chunks), tile_i32(n_wy_full), tile_i32(total_rows), tile_i32(total_state_rows)], gy = 32)?
+    launch_q4_tile(rt_pf, so, "op_q4pf_gdn_out_norm_gate", 32, [tile_buf(pf.gdn_oraw)?, tile_buf(pf.proj_buf)?, tile_buf(gdn_l.gdn_norm)?, tile_buf(pf.attn_o)?, tile_i32(gdn_stride), tile_f32(Q4R_EPS)], gy = t_chunk)
+  })?
+  let win_qsa_us = q4b_time_op_us(ev0, ev1, stream, it, () => {
+    if w.use_fp8 {
+      launch_q4_tile(rt_pf, so, "op_q4pf_gemm_fp8_w8a16_128", 9216 / 128, [tile_buf(pf.x_mixed)?, tile_buf(qsa_l.w_in_q)?, tile_buf(qsa_l.w_in_s)?, tile_buf(pf.proj_buf)?, tile_i32(m_pad), tile_i32(9216), tile_i32(Q4R_H), tile_i32(0)], gy = my_tiles)
+    } else {
+      launch_q4_tile(rt_pf, so, "op_q4pf_gemm_bf16_128", ceil_div(9216, 128), [tile_buf(pf.x_mixed)?, tile_buf(qsa_l.w_in)?, tile_buf(pf.proj_buf)?, tile_i32(m_pad), tile_i32(9216), tile_i32(Q4R_H), tile_i32(0)], gy = my_tiles)
+    }
+  })?
+  let qsa_core_us = q4b_time_op_us(ev0, ev1, stream, it, () => {
+    launch_q4_tile(rt_pf, so, "op_q4pf_qsa_norm_rope_kv", 20, [tile_buf(pf.proj_buf)?, tile_buf(qsa_l.q_norm)?, tile_buf(qsa_l.k_norm)?, tile_buf(st.qsa_cos)?, tile_buf(st.qsa_sin)?, tile_buf(pf.qsa_q_grp)?, tile_buf(pf.qsa_gate)?, tile_buf(st.qsa_ks[0])?, tile_buf(st.qsa_vs[0])?, tile_i32(0), tile_i32(t_pad_qsa), tile_i32(st.cache_len), tile_f32(Q4R_EPS)], gy = t_chunk)?
+    launch_q4_tile(rt_pf, so, "op_q4pf_qsa_flash_attn", t_pad_qsa / 8, [tile_buf(pf.qsa_q_grp)?, tile_buf(st.qsa_ks[0])?, tile_buf(st.qsa_vs[0])?, tile_buf(pf.qsa_o_grp)?, tile_i32(0), tile_i32(t_pad_qsa), tile_i32(st.cache_len)], gy = 2)?
+    launch_q4_tile(rt_pf, so, "op_q4pf_qsa_gate_unpack", 16, [tile_buf(pf.qsa_o_grp)?, tile_buf(pf.qsa_gate)?, tile_buf(pf.attn_o)?, tile_i32(t_pad_qsa)], gy = t_chunk)
+  })?
+  let wo_us = q4b_time_op_us(ev0, ev1, stream, it, () => {
+    if w.use_fp8 {
+      launch_q4_tile(rt_pf, so, "op_q4pf_gemm_fp8_w8a16_128", Q4R_H / 128, [tile_buf(pf.attn_o)?, tile_buf(gdn_l.w_o_q)?, tile_buf(gdn_l.w_o_s)?, tile_buf(pf.y_tmp)?, tile_i32(m_pad), tile_i32(Q4R_H), tile_i32(4096), tile_i32(0)], gy = my_tiles)?
+    } else {
+      launch_q4_tile(rt_pf, so, "op_q4pf_gemm_bf16_128", ceil_div(Q4R_H, 128), [tile_buf(pf.attn_o)?, tile_buf(gdn_l.w_o)?, tile_buf(pf.y_tmp)?, tile_i32(m_pad), tile_i32(Q4R_H), tile_i32(4096), tile_i32(0)], gy = my_tiles)?
+    }
+    launch_q4_tile(rt_pf, so, "op_q4pf_res4_add_inj", 16, [tile_buf(pf.y_tmp)?, tile_buf(pf.hc_inj)?, tile_buf(pf.res4)?], gy = t_chunk)
+  })?
+  let moe_route_us = q4b_time_op_us(ev0, ev1, stream, it, () => {
+    launch_q4_tile(rt_pf, so, "op_q4pf_gemm_bf16_n64_f32", 320 / 64, [tile_buf(pf.x_mixed)?, tile_buf(gdn_l.w_router_sh)?, tile_buf(pf.router_logits)?, tile_i32(m_pad), tile_i32(258), tile_i32(320), tile_i32(Q4R_H)], gy = my_tiles)?
+    launch_q4_cuda(rt_pf, so, "ptx_q4pf_moe_topk8", ceil_div(t_chunk, 8), 256, [arg_buf(pf.router_logits)?, arg_buf(pf.topk_ids)?, arg_buf(pf.topk_w)?, arg_i32(t_chunk), arg_i32(320)])?
+    launch_q4_cuda(rt_pf, so, "ptx_q4pf_moe_bucket", 1, 256, [arg_buf(pf.topk_ids)?, arg_buf(pf.exp_offs)?, arg_buf(pf.sorted_tok)?, arg_buf(pf.tok_slot_pos)?, arg_i32(t_chunk)])?
+    launch_q4_tile(rt_pf, so, "op_q4pf_moe_gather_x", 16, [tile_buf(pf.x_mixed)?, tile_buf(pf.sorted_tok)?, tile_buf(pf.x_sorted)?], gy = routed_slots)
+  })?
+  let moe_gu_us = q4b_time_op_us(ev0, ev1, stream, it, () => {
+    if w.use_fp8 {
+      launch_q4_tile(rt_pf, so, "op_q4pf_moe_wgmma_gu_fp8", 8, [tile_buf(pf.x_sorted)?, tile_buf(gdn_l.w_gu_q)?, tile_buf(gdn_l.w_gu_s)?, tile_buf(pf.exp_offs)?, tile_buf(pf.moe_gu_buf)?], gy = 256)
+    } else {
+      launch_q4_tile(rt_pf, so, "op_q4pf_moe_wgmma_gu_bf16", 8, [tile_buf(pf.x_sorted)?, tile_buf(gdn_l.w_gu)?, tile_buf(pf.exp_offs)?, tile_buf(pf.moe_gu_buf)?], gy = 256)
+    }
+  })?
+  let moe_dn_us = q4b_time_op_us(ev0, ev1, stream, it, () => {
+    launch_q4_tile(rt_pf, so, "op_q4pf_swiglu_sh", 4, [tile_buf(pf.moe_gu_buf)?, tile_buf(pf.moe_mid)?], gy = routed_slots)?
+    if w.use_fp8 {
+      launch_q4_tile(rt_pf, so, "op_q4pf_moe_wgmma_dn_fp8", 16, [tile_buf(pf.moe_mid)?, tile_buf(gdn_l.w_dn_q)?, tile_buf(gdn_l.w_dn_s)?, tile_buf(pf.exp_offs)?, tile_buf(pf.moe_dn_out)?], gy = 256)?
+    } else {
+      launch_q4_tile(rt_pf, so, "op_q4pf_moe_wgmma_dn_bf16", 16, [tile_buf(pf.moe_mid)?, tile_buf(gdn_l.w_dn)?, tile_buf(pf.exp_offs)?, tile_buf(pf.moe_dn_out)?], gy = 256)?
+    }
+    launch_q4_tile(rt_pf, so, "op_q4pf_moe_combine_inj", 16, [tile_buf(pf.moe_dn_out)?, tile_buf(pf.tok_slot_pos)?, tile_buf(pf.y_tmp)?, tile_buf(pf.topk_w)?, tile_buf(pf.hc_inj)?, tile_buf(pf.res4)?], gy = t_chunk)
+  })?
+  let moe_sh_us = q4b_time_op_us(ev0, ev1, stream, it, () => {
+    if w.use_fp8 {
+      launch_q4_tile(rt_pf, so, "op_q4pf_gemm_fp8_w8a16_128", 1024 / 128, [tile_buf(pf.x_mixed)?, tile_buf(gdn_l.w_gu_q)?, tile_buf(gdn_l.w_gu_s)?, tile_buf(pf.sh_gu)?, tile_i32(m_pad), tile_i32(1024), tile_i32(Q4R_H), tile_i32(2048)], gy = my_tiles)?
+      launch_q4_tile(rt_pf, so, "op_q4pf_swiglu_sh", 4, [tile_buf(pf.sh_gu)?, tile_buf(pf.sh_mid)?], gy = t_chunk)?
+      launch_q4_tile(rt_pf, so, "op_q4pf_gemm_fp8_w8a16_128", Q4R_H / 128, [tile_buf(pf.sh_mid)?, tile_buf(gdn_l.w_dn_q)?, tile_buf(gdn_l.w_dn_s)?, tile_buf(pf.y_tmp)?, tile_i32(m_pad), tile_i32(Q4R_H), tile_i32(512), tile_i32(4096)], gy = my_tiles)
+    } else {
+      launch_q4_tile(rt_pf, so, "op_q4pf_gemm_bf16_128", 1024 / 128, [tile_buf(pf.x_mixed)?, tile_buf(gdn_l.w_gu)?, tile_buf(pf.sh_gu)?, tile_i32(m_pad), tile_i32(1024), tile_i32(Q4R_H), tile_i32(2048)], gy = my_tiles)?
+      launch_q4_tile(rt_pf, so, "op_q4pf_swiglu_sh", 4, [tile_buf(pf.sh_gu)?, tile_buf(pf.sh_mid)?], gy = t_chunk)?
+      launch_q4_tile(rt_pf, so, "op_q4pf_gemm_bf16_128", Q4R_H / 128, [tile_buf(pf.sh_mid)?, tile_buf(gdn_l.w_dn)?, tile_buf(pf.y_tmp)?, tile_i32(m_pad), tile_i32(Q4R_H), tile_i32(512), tile_i32(4096)], gy = my_tiles)
+    }
+  })?
+
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "t_chunk", JInt(t_chunk))
+  m = map.insert(m, "hc_x80_ms", JNum((hc_us * 80.0) / 1000.0))
+  m = map.insert(m, "win_gdn_x30_ms", JNum((win_gdn_us * 30.0) / 1000.0))
+  m = map.insert(m, "gdn_core_x30_ms", JNum((gdn_core_us * 30.0) / 1000.0))
+  m = map.insert(m, "win_qsa_x10_ms", JNum((win_qsa_us * 10.0) / 1000.0))
+  m = map.insert(m, "qsa_core_x10_ms", JNum((qsa_core_us * 10.0) / 1000.0))
+  m = map.insert(m, "wo_inj_x40_ms", JNum((wo_us * 40.0) / 1000.0))
+  m = map.insert(m, "moe_route_bucket_gather_x40_ms", JNum((moe_route_us * 40.0) / 1000.0))
+  m = map.insert(m, "moe_shared_x40_ms", JNum((moe_sh_us * 40.0) / 1000.0))
+  m = map.insert(m, "moe_routed_gu_x40_ms", JNum((moe_gu_us * 40.0) / 1000.0))
+  m = map.insert(m, "moe_routed_dn_swiglu_comb_x40_ms", JNum((moe_dn_us * 40.0) / 1000.0))
+  Ok(JObj(m))
+}
+
+fn build_prompt_ids_len(tok: Tokenizer, seed_text: String, target_len: Int) -> Result[List[Int], ForeignError] = {
+  let base_ids = match bpe_encode(tok, seed_text, allow_special = true) {
+    Ok(ids) -> ids
+    Err(e) -> return Err(ForeignError { kind = "bench.tok", message = show(e), cause = None })
+  }
+  var out: List[Int] = []
+  while len(out) < target_len {
+    var i = 0
+    while i < len(base_ids) && len(out) < target_len {
+      out = out ++ [base_ids[i]]
+      i = i + 1
+    }
+  }
+  Ok(out)
+}
+
+fn stage_prefill_chunk_inputs(
+  src: WeightSource,
+  w: Qwen4RealWeights,
+  pf: Qwen4RealPrefillState,
+  chunk_ids: List[Int],
+  prev2: Int,
+  prev1: Int,
+) -> Result[(Int, Int), ForeignError] !io = {
+  var p2 = prev2
+  var p1 = prev1
+  let n = len(chunk_ids)
+  gpu.copy_bytes_from_host(pf.tok_ids, 0, bytes.pack_ints(chunk_ids, 4))?
+  var i = 0
+  while i < n {
+    let (a2, a1, a0, np2, np1) = advance_ple_window(p2, p1, chunk_ids[i])
+    let rids = compute_ple_row_ids(a2, a1, a0, w.ple.mult, w.ple.offs, w.ple.vszs)
+    let ple_b = lookup_ple_embedding_bytes(src, w.ple.shard_rows, rids)?
+    gpu.copy_bytes_from_host(pf.ple_emb, i * Q4R_H * 2, ple_b)?
+    p2 = np2
+    p1 = np1
+    i = i + 1
+  }
+  Ok((p2, p1))
+}
+
+fn bench_one_prefill_len(
+  rt: Qwen4CudaxRt,
+  src: WeightSource,
+  w: Qwen4RealWeights,
+  st: Qwen4RealState,
+  pf: Qwen4RealPrefillState,
+  stream: GpuStream,
+  g_reset: GpuGraph,
+  prompt_ids: List[Int],
+  ev0: gpu.GpuEvent,
+  ev1: gpu.GpuEvent,
+) -> Result[(Json, List[Float], Int), ForeignError] !Gpu !io = {
+  let total_t = len(prompt_ids)
+  let n_chunks = ceil_div(total_t, Q4PF_MAX_CHUNK)
+
+  # Pre-stage chunk 0 PLE inputs once so GPU timing isolates pure GPU prefill compute.
+  let c0_end = if total_t < Q4PF_MAX_CHUNK { total_t } else { Q4PF_MAX_CHUNK }
+  var c0_ids: List[Int] = []
+  var j = 0
+  while j < c0_end {
+    c0_ids = c0_ids ++ [prompt_ids[j]]
+    j = j + 1
+  }
+  let _ = stage_prefill_chunk_inputs(src, w, pf, c0_ids, Q4R_EOS_ID, Q4R_EOS_ID)?
+
+  # Accuracy run with exact per-chunk staging
+  gpu.graph_launch(g_reset, stream)?
+  gpu.stream_sync(stream)?
+  var p2 = Q4R_EOS_ID
+  var p1 = Q4R_EOS_ID
+  var pos = 0
+  while pos < total_t {
+    let rem = total_t - pos
+    let take = if rem > Q4PF_MAX_CHUNK { Q4PF_MAX_CHUNK } else { rem }
+    var cids: List[Int] = []
+    var k = 0
+    while k < take {
+      cids = cids ++ [prompt_ids[pos + k]]
+      k = k + 1
+    }
+    let (np2, np1) = stage_prefill_chunk_inputs(src, w, pf, cids, p2, p1)?
+    p2 = np2
+    p1 = np1
+    let is_last = pos + take == total_t
+    emit_real_prefill_chunk(rt, stream, w, st, pf, pos, take, 0, is_last, save_last_res4 = is_last)?
+    pos = pos + take
+  }
+  gpu.stream_sync(stream)?
+  let logits_out = bytes.unpack_floats(gpu.copy_bytes_to_host(st.logits, 0, Q4R_VOCAB * 4)?, 4)
+  let top1_out = bytes.unpack_ints(gpu.copy_bytes_to_host(st.out_tok, 0, 4)?, 4, true)[0]
+  let nonfin = q4b_count_nonfin(logits_out)
+
+  # Pure GPU-event timed prefill (1 warmup + 3 timed reps -> min)
+  var best_ms = 1.0e9
+  var rep = 0
+  while rep < 4 {
+    gpu.graph_launch(g_reset, stream)?
+    gpu.stream_sync(stream)?
+    gpu.event_record_on(ev0, stream)?
+    var p = 0
+    while p < total_t {
+      let rem = total_t - p
+      let take = if rem > Q4PF_MAX_CHUNK { Q4PF_MAX_CHUNK } else { rem }
+      let is_last = p + take == total_t
+      emit_real_prefill_chunk(rt, stream, w, st, pf, p, take, 0, is_last, save_last_res4 = is_last)?
+      p = p + take
+    }
+    gpu.event_record_on(ev1, stream)?
+    gpu.stream_sync(stream)?
+    let ms = gpu.event_elapsed_ms(ev0, ev1)?
+    if rep >= 1 && ms < best_ms { best_ms = ms }
+    rep = rep + 1
+  }
+
+  let flops = qwen4_prefill_exact_flops(total_t, false)
+  let tflops = flops / (best_ms * 1.0e9)
+  let hw_peak = if w.use_fp8 { Q4B_H200_FP8_TFLOPS } else { Q4B_H200_BF16_TFLOPS }
+  let bf16_mfu = (tflops / Q4B_H200_BF16_TFLOPS) * 100.0
+  let fp8_mfu = (tflops / hw_peak) * 100.0
+  let tok_s = (to_float(total_t) * 1000.0) / best_ms
+
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "prompt_tokens", JInt(total_t))
+  m = map.insert(m, "chunk_size", JInt(Q4PF_MAX_CHUNK))
+  m = map.insert(m, "num_chunks", JInt(n_chunks))
+  m = map.insert(m, "ttft_gpu_ms", JNum(best_ms))
+  m = map.insert(m, "prefill_tok_s", JNum(tok_s))
+  m = map.insert(m, "tflops", JNum(tflops))
+  m = map.insert(m, "mfu_bf16_pct", JNum(bf16_mfu))
+  m = map.insert(m, "mfu_prec_pct", JNum(fp8_mfu))
+  m = map.insert(m, "top1_id", JInt(top1_out))
+  m = map.insert(m, "nonfin", JInt(nonfin))
+  Ok((JObj(m), logits_out, top1_out))
+}
+
+## Run the comprehensive real-weight H200 Roofline and numerical parity suite
+## covering `copy_` ceiling, `B = 1 / 4 / 8` Decode graphs + module breakdowns,
+## `T = 256 / 1024 / 4096` Prefill + module breakdowns, and 40L logits parity.
+pub fn run_qwen4_roofline_bench(
+  src: WeightSource,
+  tok: Tokenizer,
+  rt: Qwen4CudaxRt,
+  w: Qwen4RealWeights,
+  st: Qwen4RealState,
+  pf: Qwen4RealPrefillState,
+  pool: Qwen4BatchPool,
+  bsc: Qwen4BatchScratch,
+  stream: GpuStream,
+  g_reset: GpuGraph,
+  g40: GpuGraph,
+  z_gdn: DeviceBuffer[F32],
+) -> Result[String, ForeignError] !Gpu !io = {
+  let ev0 = gpu.event_create()?
+  let ev1 = gpu.event_create()?
+
+  # 1. Measure exact H200 HBM3e copy_ bandwidth roof on this GPU
+  let copy_gbps = bench_copy_ceiling_gbps(rt, stream, z_gdn, st.gdn_states, ev0, ev1)?
+  io.eprintln("[qwen4-bench] measured copy_ roof = ${copy_gbps} GB/s")
+
+  # 2. Seed real state at pos = 64 via chunked prefill of a real prompt, then
+  #    verify B=1 vs B=4 vs B=8 decode parity and benchmark B=1 / B=4 / B=8!
+  let seed_text = "In a production high-throughput inference engine for hybrid sparse mixture-of-experts transformers, chunked prefill groups prompt tokens into tensor-core matrix multiplications while maintaining exact recurrent state equivalence across Gated DeltaNet layers and causal sparse attention caches. "
+  let ids_64 = build_prompt_ids_len(tok, seed_text, 64)?
+  gpu.graph_launch(g_reset, stream)?
+  gpu.stream_sync(stream)?
+  let (p2_64, p1_64) = stage_prefill_chunk_inputs(src, w, pf, ids_64, Q4R_EOS_ID, Q4R_EOS_ID)?
+  emit_real_prefill_chunk(rt, stream, w, st, pf, 0, 64, 0, true, save_last_res4 = true)?
+  gpu.stream_sync(stream)?
+  let next_tid = bytes.unpack_ints(gpu.copy_bytes_to_host(st.out_tok, 0, 4)?, 4, true)[0]
+
+  # Import identical post-64 state into all 8 batch pool slots for fair B=4/8 timing & parity
+  var si = 0
+  while si < pool.max_batch {
+    gpu.graph_launch(pool.g_import[si], stream)?
+    si = si + 1
+  }
+  gpu.stream_sync(stream)?
+
+  # 2a. B=1 real step at pos=64 for reference logits
+  let (a2, a1, a0, _, _) = advance_ple_window(p2_64, p1_64, next_tid)
+  let ple_next = lookup_ple_embedding_bytes(src, w.ple.shard_rows, compute_ple_row_ids(a2, a1, a0, w.ple.mult, w.ple.offs, w.ple.vszs))?
+  let _ = stage_token_inputs(src, w, st, next_tid, 64, p2_64, p1_64)?
+  gpu.graph_launch(g40, stream)?
+  gpu.stream_sync(stream)?
+  let b1_logits = bytes.unpack_floats(gpu.copy_bytes_to_host(st.logits, 0, Q4R_VOCAB * 4)?, 4)
+  let b1_top1 = bytes.unpack_ints(gpu.copy_bytes_to_host(st.out_tok, 0, 4)?, 4, true)[0]
+  let b1_top5 = q4b_top5_ids(b1_logits)
+  let b1_nonfin = q4b_count_nonfin(b1_logits)
+
+  # Stage B=8 inputs (all 8 lanes valid at pos=64, distinct tokens across lanes 1..7 for realistic MoE diversity!)
+  let lane_tids = [next_tid, ids_64[10], ids_64[20], ids_64[30], ids_64[40], ids_64[50], ids_64[55], ids_64[60]]
+  let lane_pos = [64, 64, 64, 64, 64, 64, 64, 64]
+  let lane_slots = [0, 1, 2, 3, 4, 5, 6, 7]
+  gpu.copy_bytes_from_host(bsc.tok_ids, 0, bytes.pack_ints(lane_tids, 4))?
+  gpu.copy_bytes_from_host(bsc.pos_buf, 0, bytes.pack_ints(lane_pos, 4))?
+  gpu.copy_bytes_from_host(bsc.slot_ids, 0, bytes.pack_ints(lane_slots, 4))?
+  var li = 0
+  while li < 8 {
+    gpu.copy_bytes_from_host(bsc.ple_emb, li * Q4R_H * 2, ple_next)?
+    li = li + 1
+  }
+
+  # 2b. B=4 & B=8 parity check on lane 0 (whose state + token + PLE match B=1!)
+  let (b4_ms, b4_cos, b4_md, b4_t1_ok, b4_t5_ok, b4_nf, b4_nodes, b4_bd) = match bsc.g_batch_4 {
+    Some(g4) -> {
+      gpu.graph_launch(g4, stream)?
+      gpu.stream_sync(stream)?
+      let lg4 = bytes.unpack_floats(gpu.copy_bytes_to_host(bsc.logits, 0, Q4R_VOCAB * 4)?, 4)
+      let t1_4 = bytes.unpack_ints(gpu.copy_bytes_to_host(bsc.out_tok, 0, 4)?, 4, true)[0]
+      let (c4, md4) = q4b_cos_maxdiff(b1_logits, lg4)
+      let t5_4 = q4b_top5_overlap(b1_top5, q4b_top5_ids(lg4))
+      let nf4 = q4b_count_nonfin(lg4)
+      let ms4 = q4b_time_graph_ms(ev0, ev1, stream, g4, 30)?
+      let n4 = gpu.graph_node_count(g4)?
+      let bd4 = bench_batch_breakdown(rt, stream, w, st, pool, bsc, 4, ev0, ev1)?
+      (ms4, c4, md4, t1_4 == b1_top1, t5_4, nf4, n4, bd4)
+    }
+    None -> (0.0, 0.0, 0.0, false, 0, 0, 0, JObj(map.empty()))
+  }
+
+  # Re-import clean post-64 state into slot 0 before B=8 parity check
+  gpu.graph_launch(pool.g_import[0], stream)?
+  gpu.stream_sync(stream)?
+  # Restore st from post-64? Wait: pool.g_import[1] still had post-64 before B=4 ran;
+  # re-run 64-tok prefill quickly so B=8 parity starts from exact post-64 state!
+  gpu.graph_launch(g_reset, stream)?
+  gpu.stream_sync(stream)?
+  let _ = stage_prefill_chunk_inputs(src, w, pf, ids_64, Q4R_EOS_ID, Q4R_EOS_ID)?
+  emit_real_prefill_chunk(rt, stream, w, st, pf, 0, 64, 0, true, save_last_res4 = true)?
+  gpu.graph_launch(pool.g_import[0], stream)?
+  gpu.stream_sync(stream)?
+
+  let (b8_ms, b8_cos, b8_md, b8_t1_ok, b8_t5_ok, b8_nf, b8_nodes, b8_bd) = match bsc.g_batch_8 {
+    Some(g8) -> {
+      gpu.graph_launch(g8, stream)?
+      gpu.stream_sync(stream)?
+      let lg8 = bytes.unpack_floats(gpu.copy_bytes_to_host(bsc.logits, 0, Q4R_VOCAB * 4)?, 4)
+      let t1_8 = bytes.unpack_ints(gpu.copy_bytes_to_host(bsc.out_tok, 0, 4)?, 4, true)[0]
+      let (c8, md8) = q4b_cos_maxdiff(b1_logits, lg8)
+      let t5_8 = q4b_top5_overlap(b1_top5, q4b_top5_ids(lg8))
+      let nf8 = q4b_count_nonfin(lg8)
+      let ms8 = q4b_time_graph_ms(ev0, ev1, stream, g8, 30)?
+      let n8 = gpu.graph_node_count(g8)?
+      let bd8 = bench_batch_breakdown(rt, stream, w, st, pool, bsc, 8, ev0, ev1)?
+      (ms8, c8, md8, t1_8 == b1_top1, t5_8, nf8, n8, bd8)
+    }
+    None -> (0.0, 0.0, 0.0, false, 0, 0, 0, JObj(map.empty()))
+  }
+
+  # 2c. Time B=1 graph at pos=64
+  let b1_ms = q4b_time_graph_ms(ev0, ev1, stream, g40, 40)?
+  let b1_nodes = gpu.graph_node_count(g40)?
+
+  # 3. Prefill T = 256 / 1024 / 4096 + T=256 vs sequential B=1 parity + breakdown
+  let ids_256 = build_prompt_ids_len(tok, seed_text, 256)?
+  let (pf256_j, pf256_logits, pf256_top1) = bench_one_prefill_len(rt, src, w, st, pf, stream, g_reset, ids_256, ev0, ev1)?
+
+  # Sequential B=1 256-token reference for exact prefill accuracy parity
+  gpu.graph_launch(g_reset, stream)?
+  gpu.stream_sync(stream)?
+  var sp2 = Q4R_EOS_ID
+  var sp1 = Q4R_EOS_ID
+  var sp = 0
+  while sp < 256 {
+    let (np2, np1) = stage_token_inputs(src, w, st, ids_256[sp], sp, sp2, sp1)?
+    sp2 = np2
+    sp1 = np1
+    gpu.graph_launch(g40, stream)?
+    gpu.stream_sync(stream)?
+    sp = sp + 1
+  }
+  let seq256_logits = bytes.unpack_floats(gpu.copy_bytes_to_host(st.logits, 0, Q4R_VOCAB * 4)?, 4)
+  let seq256_top1 = bytes.unpack_ints(gpu.copy_bytes_to_host(st.out_tok, 0, 4)?, 4, true)[0]
+  let (pf256_cos, pf256_md) = q4b_cos_maxdiff(seq256_logits, pf256_logits)
+  let pf256_t5 = q4b_top5_overlap(q4b_top5_ids(seq256_logits), q4b_top5_ids(pf256_logits))
+
+  let pf_bd_256 = bench_prefill_breakdown(rt, stream, w, st, pf, 256, ev0, ev1)?
+  let pf_bd_max = bench_prefill_breakdown(rt, stream, w, st, pf, 1024, ev0, ev1)?
+
+  let ids_1024 = build_prompt_ids_len(tok, seed_text, 1024)?
+  let (pf1024_j, _, _) = bench_one_prefill_len(rt, src, w, st, pf, stream, g_reset, ids_1024, ev0, ev1)?
+
+  let pf4096_j = if st.cache_len >= 4096 {
+    let ids_4096 = build_prompt_ids_len(tok, seed_text, 4096)?
+    let (j4096, _, _) = bench_one_prefill_len(rt, src, w, st, pf, stream, g_reset, ids_4096, ev0, ev1)?
+    j4096
+  } else {
+    JObj(map.empty())
+  }
+
+  let _ = gpu.event_destroy(ev0)
+  let _ = gpu.event_destroy(ev1)
+
+  let b1_bytes = qwen4_decode_min_bytes(w.use_fp8, 1, 64)
+  let b4_bytes = qwen4_decode_min_bytes(w.use_fp8, 4, 64)
+  let b8_bytes = qwen4_decode_min_bytes(w.use_fp8, 8, 64)
+  let b1_gbps = b1_bytes / (b1_ms * 1.0e6)
+  let b4_gbps = b4_bytes / (b4_ms * 1.0e6)
+  let b8_gbps = b8_bytes / (b8_ms * 1.0e6)
+
+  var d1: Map[String, Json] = map.empty()
+  d1 = map.insert(d1, "ms_per_step", JNum(b1_ms))
+  d1 = map.insert(d1, "tok_per_s", JNum(1000.0 / b1_ms))
+  d1 = map.insert(d1, "min_bytes_gb", JNum(b1_bytes / 1.0e9))
+  d1 = map.insert(d1, "eff_gbps", JNum(b1_gbps))
+  d1 = map.insert(d1, "hbm3e_pct", JNum((b1_gbps / Q4B_H200_HBM_GBPS) * 100.0))
+  d1 = map.insert(d1, "copy_roof_pct", JNum((b1_gbps / copy_gbps) * 100.0))
+  d1 = map.insert(d1, "graph_nodes", JInt(b1_nodes))
+  d1 = map.insert(d1, "nonfin", JInt(b1_nonfin))
+
+  var d4: Map[String, Json] = map.empty()
+  d4 = map.insert(d4, "ms_per_step", JNum(b4_ms))
+  d4 = map.insert(d4, "tok_per_s", JNum(4000.0 / b4_ms))
+  d4 = map.insert(d4, "min_bytes_gb", JNum(b4_bytes / 1.0e9))
+  d4 = map.insert(d4, "eff_gbps", JNum(b4_gbps))
+  d4 = map.insert(d4, "hbm3e_pct", JNum((b4_gbps / Q4B_H200_HBM_GBPS) * 100.0))
+  d4 = map.insert(d4, "copy_roof_pct", JNum((b4_gbps / copy_gbps) * 100.0))
+  d4 = map.insert(d4, "graph_nodes", JInt(b4_nodes))
+  d4 = map.insert(d4, "parity_cos_vs_b1", JNum(b4_cos))
+  d4 = map.insert(d4, "parity_max_diff", JNum(b4_md))
+  d4 = map.insert(d4, "parity_top1_match", JBool(b4_t1_ok))
+  d4 = map.insert(d4, "parity_top5_overlap", JInt(b4_t5_ok))
+  d4 = map.insert(d4, "nonfin", JInt(b4_nf))
+  d4 = map.insert(d4, "breakdown", b4_bd)
+
+  var d8: Map[String, Json] = map.empty()
+  d8 = map.insert(d8, "ms_per_step", JNum(b8_ms))
+  d8 = map.insert(d8, "tok_per_s", JNum(8000.0 / b8_ms))
+  d8 = map.insert(d8, "min_bytes_gb", JNum(b8_bytes / 1.0e9))
+  d8 = map.insert(d8, "eff_gbps", JNum(b8_gbps))
+  d8 = map.insert(d8, "hbm3e_pct", JNum((b8_gbps / Q4B_H200_HBM_GBPS) * 100.0))
+  d8 = map.insert(d8, "copy_roof_pct", JNum((b8_gbps / copy_gbps) * 100.0))
+  d8 = map.insert(d8, "graph_nodes", JInt(b8_nodes))
+  d8 = map.insert(d8, "parity_cos_vs_b1", JNum(b8_cos))
+  d8 = map.insert(d8, "parity_max_diff", JNum(b8_md))
+  d8 = map.insert(d8, "parity_top1_match", JBool(b8_t1_ok))
+  d8 = map.insert(d8, "parity_top5_overlap", JInt(b8_t5_ok))
+  d8 = map.insert(d8, "nonfin", JInt(b8_nf))
+  d8 = map.insert(d8, "breakdown", b8_bd)
+
+  var pf_par: Map[String, Json] = map.empty()
+  pf_par = map.insert(pf_par, "t256_cos_vs_seq", JNum(pf256_cos))
+  pf_par = map.insert(pf_par, "t256_max_diff", JNum(pf256_md))
+  pf_par = map.insert(pf_par, "t256_top1_match", JBool(seq256_top1 == pf256_top1))
+  pf_par = map.insert(pf_par, "t256_top5_overlap", JInt(pf256_t5))
+
+  var out: Map[String, Json] = map.empty()
+  out = map.insert(out, "ok", JBool(true))
+  out = map.insert(out, "precision", JStr(if w.use_fp8 { "fp8_w8a16_128x128" } else { "bf16" }))
+  out = map.insert(out, "gpu_weight_gb", JNum(to_float(w.total_gpu_bytes) / 1.0e9))
+  out = map.insert(out, "h200_copy_roof_gbps", JNum(copy_gbps))
+  out = map.insert(out, "decode_b1", JObj(d1))
+  out = map.insert(out, "decode_b4", JObj(d4))
+  out = map.insert(out, "decode_b8", JObj(d8))
+  out = map.insert(out, "prefill_t256", pf256_j)
+  out = map.insert(out, "prefill_t1024", pf1024_j)
+  out = map.insert(out, "prefill_t4096", pf4096_j)
+  out = map.insert(out, "prefill_parity", JObj(pf_par))
+  out = map.insert(out, "prefill_breakdown_256", pf_bd_256)
+  out = map.insert(out, "prefill_breakdown_chunk", pf_bd_max)
+  Ok(render.render(JObj(out)))
+}
+
+test "qwen4_bench decode active byte model scales monotonically with batch size" {
+  let b1_fp8 = qwen4_decode_min_bytes(true, 1, 64)
+  let b4_fp8 = qwen4_decode_min_bytes(true, 4, 64)
+  let b8_fp8 = qwen4_decode_min_bytes(true, 8, 64)
+  assert b1_fp8 > 3.7e9 && b1_fp8 < 3.9e9
+  assert b4_fp8 > b1_fp8 && b8_fp8 > b4_fp8
+  let b1_bf16 = qwen4_decode_min_bytes(false, 1, 64)
+  assert b1_bf16 > 6.6e9 && b1_bf16 < 6.9e9
+}
