@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ 6ff09da7119f1343 -->
+<!-- doc-check: translation-of docs/spec.md @ 63ba740c2ba34ced -->
 
 # Dawn Language Specification
 
@@ -2236,6 +2236,8 @@ bracket(FileOutputStream.new(path), s => s.close(), f => {
   - **Single-argument discard**: `with _ <- f()` desugars to a one-parameter closure ignoring its argument; `_` does not enter scope and may repeat across slots;
   - **Single-argument name or irrefutable pattern destructuring**: `with x <- f()`, `with (a, b) <- f()`, `with Point { x, y } <- f()`, `with [..all] <- f()`, where compound patterns desugar through a hygienic synthetic parameter to a leading `let pat = ...` inside the closure body and undergo the same irrefutability check as `let` (refutable patterns such as `with Some(x) <- f()` are rejected at compile time);
   - **Multi-argument callback**: `with a, b <- f()` desugars to `(a, b) => { ... }`, with each comma-separated slot independently accepting an identifier, `_`, or an irrefutable pattern; parentheses always denote single-argument tuple destructuring while unparenthesised commas always denote multiple parameters. Ordinary calls `with(a, b)` and indexing `with[0]` without a trailing `<-` continue to parse as ordinary identifiers.
+  - **Scope binder prefix**: `with @s <- f()` and `with @s, @t, a, b <- f(args)` desugar leading `@name` binders into scope-polymorphic lambdas `f(args, [@s, @t] (a, b) => { ... })`. Scope binders must precede all value binders (`with a, @s <- ...` is a syntax error), and `with @_ <- ...` is rejected (omitting `@...` introduces an anonymous scope). Whenever any lambda omits scope binders against an expected single-scope `fn[@s](...) -> R` (whether written `with <- f()`, `with x <- f()`, or `f(() => ...)`), the checker synthesizes an unspellable anonymous scope; passing `@s` to a non-scoped runner or mismatching scope arity is rejected at compile time.
+  - **Single-function scope ambiguity**: when two or more active scopes of the same effect family are live simultaneously inside the same function body (named or anonymous), any call whose target scope is not determined by arguments or an expected type annotation is rejected with an actionable disambiguation hint (such as `let b: I64Buf@s = ...`). Calling an independent library function that opens its own scope without taking the outer scope as a parameter introduces no ambiguity.
 
 > Why `bracket` and not `defer`: the protected interval is always exactly one closure call,
 > `return`/`break` cannot get out of it at the language level, and so the compiler owes no
@@ -2659,10 +2661,23 @@ explicit upper bounds `^{c}`, and call-duration parameter contracts:
   Data declarations and constructors retain their declared quantification, and
   recursive ADTs compute stable parameter dependencies by strongly connected
   components.
-- **Public API and incremental boundaries**: function parameter capture contracts
-  and `(V, S)` contracts for nominal, opaque, and alias types are exported in
-  `dawn doc`, `dawn-pub-api.json`, and incremental export surface checks. Revoking
-  a call-duration contract or widening capture dependencies is a breaking change.
+- **Public API and incremental boundaries**: function parameter capture contracts,
+  effect-evidence freeze summaries, and `(V, S)` contracts for nominal, opaque,
+  and alias types are exported in `dawn doc`, `dawn-pub-api.json`, and
+  incremental export surface checks. Revoking a call-duration contract, widening
+  capture dependencies, or widening a freeze summary is a breaking change.
+- **Provenance-tracked effect-evidence freeze summaries**: each function
+  computes a monotone fixed-point summary of which external effect handlers'
+  evidence it may retain past its return (through escaping closures, escaping
+  `ctl` continuations, Java SAM snapshots, or transitive calls). Local handlers
+  back-project outer evidence captured by their arms and distinguish pure
+  same-name shadowing from forwarding shadowing. At a call site, `FreezeAll`
+  narrows by intersection only when the instantiated effect row is completely
+  concrete and closed; unresolved effect variables `!e`, associated effects, or
+  unknown evidence packs retain a deferred freeze obligation and fail closed
+  when an active scoped handler flows into them. Editing only a private helper
+  body that changes a public caller's freeze summary invalidates downstream
+  incremental checks identically to a cold check.
 
 Surface spelling and full constraints are in [mem-capture-scope-design.md](mem-capture-scope-design.md).
 

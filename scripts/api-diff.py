@@ -455,6 +455,14 @@ def validate_param_contracts(raw, where: str) -> None:
         seen.add(param)
 
 
+def validate_freeze_summary(raw, where: str) -> None:
+    if raw in ("none", "all"):
+        return
+    if isinstance(raw, list) and len(raw) > 0 and all(isinstance(x, str) and x for x in raw):
+        return
+    raise DiffError(f"{where}: invalid freezeSummary {raw!r}")
+
+
 def validate_type_capture_contract(raw, where: str) -> None:
     if not isinstance(raw, dict):
         raise DiffError(f"{where}: captureContract must be an object")
@@ -507,6 +515,8 @@ def load_obj(snap, where: str) -> dict:
             for fname, fn_entry in entry["fns"].items():
                 if "paramContracts" in fn_entry:
                     validate_param_contracts(fn_entry["paramContracts"], f"{at}: fn {fname!r}")
+                if "freezeSummary" in fn_entry:
+                    validate_freeze_summary(fn_entry["freezeSummary"], f"{at}: fn {fname!r}")
             for tname, ty_entry in entry["types"].items():
                 if "captureContract" in ty_entry:
                     validate_type_capture_contract(ty_entry["captureContract"], f"{at}: type {tname!r}")
@@ -518,6 +528,8 @@ def load_obj(snap, where: str) -> dict:
                 for method in trait.get("methods") or []:
                     if isinstance(method, dict) and "paramContracts" in method:
                         validate_param_contracts(method["paramContracts"], f"{at}: trait {tname!r} method {method.get('name')!r}")
+                    if isinstance(method, dict) and "freezeSummary" in method:
+                        validate_freeze_summary(method["freezeSummary"], f"{at}: trait {tname!r} method {method.get('name')!r}")
             impls = module.get("impls", [])
             if not isinstance(impls, list):
                 raise DiffError(f"{at}: impls is not a list")
@@ -559,6 +571,45 @@ def diff_param_contracts(d: Diff, where: str, what: str, old: dict, new: dict) -
         else:
             d.add(BREAK, where, f"{what}: parameter `{pname}` capture contract changed",
                   was_now(o_cap, n_cap))
+
+
+def _norm_freeze(raw):
+    if raw is None or raw == "none":
+        return ("none", frozenset())
+    if raw == "all":
+        return ("all", frozenset())
+    return ("effects", frozenset(raw))
+
+
+def _fmt_freeze(norm) -> str:
+    kind, effs = norm
+    if kind == "none":
+        return "none"
+    if kind == "all":
+        return "all"
+    return "[" + ", ".join(sorted(effs)) + "]"
+
+
+def diff_freeze_summary(d: Diff, where: str, what: str, old: dict, new: dict) -> None:
+    if "freezeSummary" not in old and "freezeSummary" not in new:
+        return
+    o_norm = _norm_freeze(old.get("freezeSummary"))
+    n_norm = _norm_freeze(new.get("freezeSummary"))
+    if o_norm == n_norm:
+        return
+    o_kind, o_set = o_norm
+    n_kind, n_set = n_norm
+    # Strictly shrinking frozen effects (all -> effects/none, or subset -> none)
+    # is narrowing; expanding frozen effects or moving to all is breaking.
+    narrowed = (
+        n_kind == "none"
+        or (o_kind == "all" and n_kind == "effects")
+        or (o_kind == "effects" and n_kind == "effects" and n_set <= o_set)
+    )
+    severity = NARROW if narrowed else BREAK
+    verb = "narrowed" if narrowed else "widened"
+    d.add(severity, where, f"{what}: freezeSummary {verb}",
+          was_now(_fmt_freeze(o_norm), _fmt_freeze(n_norm)))
 
 
 def diff_type_capture_contract(d: Diff, where: str, what: str, old: dict, new: dict) -> None:
@@ -672,6 +723,7 @@ def diff_trait(d: Diff, where: str, name: str, old: dict, new: dict) -> None:
         d.signature(where, f"{what}: method `{mname}`",
                     om[mname].get("sig"), nm[mname].get("sig"))
         diff_param_contracts(d, where, f"{what}: method `{mname}`", om[mname], nm[mname])
+        diff_freeze_summary(d, where, f"{what}: method `{mname}`", om[mname], nm[mname])
 
 
 def diff_effect(d: Diff, where: str, name: str, old: dict, new: dict) -> None:
@@ -699,6 +751,7 @@ def diff_module(d: Diff, where: str, old: dict, new: dict) -> None:
             if kind == "fns":
                 d.signature(where, f"`fn {name}`", om[name].get("sig"), nm[name].get("sig"))
                 diff_param_contracts(d, where, f"`fn {name}`", om[name], nm[name])
+                diff_freeze_summary(d, where, f"`fn {name}`", om[name], nm[name])
             elif kind == "consts":
                 d.signature(where, f"const `{name}`", om[name].get("type"),
                             nm[name].get("type"))
@@ -1176,6 +1229,30 @@ GOLDEN = (
             "    - now: `V=([0],[]) S=([0],[])`",
         ],
     ),
+    (
+        "widening freezeSummary is breaking and narrowing is narrowing",
+        _one(_mod("m", fns=[
+            {"name": "f", "sig": "fn f() -> Unit !Log"},
+            {"name": "g", "sig": "fn g() -> Unit !Log", "freezeSummary": "all"},
+        ])),
+        _one(_mod("m", fns=[
+            {"name": "f", "sig": "fn f() -> Unit !Log", "freezeSummary": ["m::Log"]},
+            {"name": "g", "sig": "fn g() -> Unit !Log", "freezeSummary": ["m::Log"]},
+        ])),
+        [
+            "## Breaking (1)",
+            "",
+            "- `u` `m`: `fn f`: freezeSummary widened",
+            "    - was: `none`",
+            "    - now: `[m::Log]`",
+            "",
+            "## Narrowings (1)",
+            "",
+            "- `u` `m`: `fn g`: freezeSummary narrowed",
+            "    - was: `all`",
+            "    - now: `[m::Log]`",
+        ],
+    ),
 )
 
 # Inputs the loader must refuse. An empty report is the normal output of this
@@ -1214,6 +1291,9 @@ MUTANTS = (
      '{"name": "T", "record": true, "typeParams": [], "ctors": [], '
      '"captureContract": {"kind": "bogus", "scopeParams": [], "captureParams": [], '
      '"valueParams": [], "value": [], "supportParams": [], "support": []}}]}]}}}'),
+    ("freezeSummary invalid value",
+     '{"schema": 1, "units": {"u": {"modules": [{"path": "m", "fns": ['
+     '{"name": "f", "sig": "fn f()", "freezeSummary": []}]}]}}}'),
 )
 
 

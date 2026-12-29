@@ -269,7 +269,7 @@ def main():
                 for source, expected in remaining_runs
             ]
             f_esc = None if jvm_only else pool.submit(check_refusal, "scope_escape.dawn", "escape.log", "escapes its scoped callback")
-            f_rel = None if jvm_only else pool.submit(check_refusal, "scope_relabel.dawn", "relabel.log", "I64Buf@outer but the initializer is I64Buf@inner")
+            f_rel = None if jvm_only else pool.submit(check_refusal, "scope_relabel.dawn", "relabel.log", "ambiguous active scope for `new`")
             f_cbase = None if jvm_only else pool.submit(c_probe, cbase, ROOT)
 
             f_jbase = None
