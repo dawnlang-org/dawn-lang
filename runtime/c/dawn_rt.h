@@ -1797,7 +1797,9 @@ typedef enum {
   DAWN_SHAPE_ANY = 0,
   DAWN_SHAPE_BYTES_VIEW = 1,
   DAWN_SHAPE_ADT = 2,
-  DAWN_SHAPE_ARRAY = 3
+  DAWN_SHAPE_ARRAY = 3,
+  DAWN_SHAPE_ARG = 4,
+  DAWN_SHAPE_ENUM = 5
 } dawn_shape_kind;
 
 typedef struct dawn_shape dawn_shape;
@@ -1872,5 +1874,15 @@ dawn_shared_err dawn_tchan_recv_chan(const dawn_tchan_handle *ch,
 void dawn_shared_stats(uint64_t *live_boxes, uint64_t *freed_boxes,
                        uint64_t *live_chans, uint64_t *freed_chans,
                        uint64_t *live_slots, uint64_t *retired_slots);
+
+/* Compiler-facing runtime entry points for `std/shared` and typed `Chan[T]`. */
+dawn_adt *dawn_io_shared_freeze(void *val, int64_t max_bytes, const dawn_dict *dict);
+void *dawn_io_shared_get(const void *handle, const dawn_dict *dict);
+dawn_adt *dawn_io_tchan_new(int64_t cap, const dawn_dict *dict);
+dawn_adt *dawn_io_tchan_close(const void *ch);
+dawn_adt *dawn_io_tchan_send(const void *ch, void *val, bool block,
+                             const dawn_dict *dict);
+dawn_adt *dawn_io_tchan_recv(const void *ch, bool block,
+                             const dawn_dict *dict);
 
 #endif /* DAWN_RT_H */

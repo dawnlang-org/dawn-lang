@@ -3762,12 +3762,13 @@ use java "java.lang.Math"      # Java 互操作（§9），形式不变
   [`fs-real-path-design.md`](fs-real-path-design.md)
 - `std/net`：基于原生非阻塞 `epoll` 反应堆与 `ctl` 纤程的协作式网络与定时器效果（`Fiber`、`Timer`、`Net` 与 `with_reactor`），设计见
   [`reactor-net-design.md`](reactor-net-design.md)
-- `std/domain`：Share-Nothing 多核计算域、堆外原子引用计数 `SharedBytes` 与接入 `epoll` 反应堆的 MPMC `Channel`（`Domain` 效果与 `with_domain_real`），设计见
+- `std/domain`：Share-Nothing 多核计算域、堆外原子引用计数 `SharedBytes`、接入 `epoll` 反应堆的 MPMC `Channel` 与静态受 `Sendable` 约束的类型化 MPMC 通道 `Chan[T]`（`Domain` 效果、`with_domain_real`、`tchan_*` 与 `with_tchan`），`domain_spawn` / `with_domain` 编译期校验闭包捕获全部满足 `Sendable`；设计见
   [`std-domain-design.md`](std-domain-design.md)
 - `std/simd`：定宽可移植 CPU SIMD 向量（128 位与 256 位零堆分配非指针值类型 `U8x16`、`I32x4`、`U32x4`、`F32x4`、`F64x2`、`U8x32`、`U32x8`、`F32x8`、`F64x4`，以及按块越界校验的内存读写、掩码、查表、FMA 与固定二叉树归约原语），设计见
   [`simd-tier2-design.md`](simd-tier2-design.md)
-- `std/view`：零拷贝不可变字节切片视图 `BytesView`（严格 `[lo, hi)` 有界扫描、按窗口内容定义 `Eq`/`Ord`/`Hash`/`Show`、显式 `copy` 与 `to_bytes`），设计见
+- `std/view`：零拷贝不可变字节切片视图 `BytesView`（`derive Snapshotable`、严格 `[lo, hi)` 有界扫描、按窗口内容定义 `Eq`/`Ord`/`Hash`/`Show`、显式 `copy` 与 `to_bytes`），设计见
   [`bytes-view-design.md`](bytes-view-design.md)
+- `std/shared`：堆外原子引用计数不可变跨计算域快照 `Shared[T]`（纯操作 `freeze[T: Snapshotable]` / `get[T: Snapshotable]` 与 `SharedError`），依赖 prelude 双层封闭标记 trait `Snapshotable[T]: Sendable` 与 `Sendable[T]`（均禁止手写 `impl`；`opaque type` 须显式 `derive Snapshotable` 或 `derive Sendable`；`Chan[T]` / `Shared[T]` / `SharedBytes` 属于 `Sendable` 但不属于 `Snapshotable` 以消除跨通道引用循环；函数值永不满足 `Sendable`）
 
 `std/hamt` 与 `std/pvec` 是**内部模块**——`Map`/`Set`/`List` 的表示（§11）。它们随
 std 一起捆绑、在 std 内部互相引用，但 **std 之外 `use std/hamt` / `use std/pvec` 是编译

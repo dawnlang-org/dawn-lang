@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ 63ba740c2ba34ced -->
+<!-- doc-check: translation-of docs/spec.md @ f8aede32ee917437 -->
 
 # Dawn Language Specification
 
@@ -4814,16 +4814,25 @@ two together; one module too many or too few fails it):
 - `std/net`: cooperative non-blocking networking and timers (`Fiber`, `Timer`, `Net`, and
   `with_reactor`) built on the native `epoll` reactor and `ctl` fibers; its design is in
   [`reactor-net-design.md`](reactor-net-design.md)
-- `std/domain`: share-nothing multi-core domains, off-heap atomic refc `SharedBytes`, and
-  `eventfd`-integrated MPMC channels (`Domain` effect and `with_domain_real`); its design
-  is in [`std-domain-design.md`](std-domain-design.md)
+- `std/domain`: share-nothing multi-core domains, off-heap atomic refc `SharedBytes`,
+  `eventfd`-integrated MPMC channels (`Domain` effect and `with_domain_real`), and
+  statically `Sendable`-checked typed MPMC channels `Chan[T]` (`tchan_*` and `with_tchan`);
+  `domain_spawn` and `with_domain` verify at compile time that every closure capture is
+  `Sendable`; its design is in [`std-domain-design.md`](std-domain-design.md)
 - `std/simd`: fixed-width portable CPU SIMD vectors (128-bit and 256-bit zero-heap non-pointer
   value types `U8x16`, `I32x4`, `U32x4`, `F32x4`, `F64x2`, `U8x32`, `U32x8`, `F32x8`, `F64x4`,
   plus block bounds-checked memory loads/stores, masks, swizzle, FMA, and fixed binary-tree
   reductions); its design is in [`simd-tier2-design.md`](simd-tier2-design.md)
-- `std/view`: zero-copy immutable byte slice views (`BytesView`, strictly bounded `[lo, hi)`
-  scanning, content-based `Eq`/`Ord`/`Hash`/`Show`, and explicit `copy` vs `to_bytes`); its
-  design is in [`bytes-view-design.md`](bytes-view-design.md)
+- `std/view`: zero-copy immutable byte slice views (`BytesView`, `derive Snapshotable`,
+  strictly bounded `[lo, hi)` scanning, content-based `Eq`/`Ord`/`Hash`/`Show`, and explicit
+  `copy` vs `to_bytes`); its design is in [`bytes-view-design.md`](bytes-view-design.md)
+- `std/shared`: off-heap atomically reference-counted immutable cross-domain snapshots
+  `Shared[T]` (pure `freeze[T: Snapshotable]` / `get[T: Snapshotable]` and `SharedError`),
+  backed by the closed prelude marker traits `Snapshotable[T]: Sendable` and `Sendable[T]`
+  (manual `impl` forbidden; `opaque type` declarations opt in via `derive Snapshotable` or
+  `derive Sendable`; `Chan[T]`, `Shared[T]`, and `SharedBytes` are `Sendable` but not
+  `Snapshotable` to rule out channel reference-count cycles; function values are never
+  `Sendable`)
 
 `std/hamt` and `std/pvec` are **internal modules** — the representations
 of `Map`/`Set`/`List` (§11). They are bundled along with std and reference each other

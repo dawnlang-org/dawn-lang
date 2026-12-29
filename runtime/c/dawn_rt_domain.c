@@ -144,7 +144,10 @@ enum {
   DAWN_WIRE_BYTES = 2,
   DAWN_WIRE_BOX = 3,
   DAWN_WIRE_ADT = 4,
-  DAWN_WIRE_ARRAY = 5
+  DAWN_WIRE_ARRAY = 5,
+  DAWN_WIRE_SHARED = 6,
+  DAWN_WIRE_TCHAN = 7,
+  DAWN_WIRE_BYTES_VIEW = 8
 };
 
 typedef struct dawn_dom_wire dawn_dom_wire;
@@ -229,6 +232,12 @@ static pthread_once_t dawn_dom_atexit_once = PTHREAD_ONCE_INIT;
  * leaked active payloads, so LeakSanitizer catches un-dropped handles while
  * clean programs exit with zero still-reachable table allocations. */
 static void dawn_shared_tables_cleanup(void);
+static void dawn_shared_box_acquire(dawn_shared_box *box);
+static void dawn_shared_box_release(dawn_shared_box *box);
+static dawn_shared_handle *dawn_shared_wrap_owned_box(dawn_shared_box *box);
+static void dawn_tchan_acquire(dawn_tchan *tc);
+static void dawn_tchan_release(dawn_tchan *tc);
+static dawn_tchan_handle *dawn_tchan_wrap_owned(dawn_tchan *tc);
 
 static void dawn_dom_tables_atexit(void) {
   pthread_mutex_lock(&dawn_sb_mu);
@@ -1022,10 +1031,22 @@ dawn_adt *dawn_io_domain_chan_watch(int64_t handle, bool for_write) {
 
 /* ---- Share-nothing Domain spawn / join & wire capture deep-copy ---- */
 
+static void dawn_shared_box_acquire(dawn_shared_box *box);
+static void dawn_shared_box_release(dawn_shared_box *box);
+static dawn_shared_handle *dawn_shared_wrap_owned_box(dawn_shared_box *box);
+static void dawn_tchan_acquire(dawn_tchan *tc);
+static void dawn_tchan_release(dawn_tchan *tc);
+static dawn_tchan_handle *dawn_tchan_wrap_owned(dawn_tchan *tc);
+
 static void dawn_dom_wire_free(dawn_dom_wire *w) {
   if (w == NULL) return;
-  if (w->kind == DAWN_WIRE_STR || w->kind == DAWN_WIRE_BYTES) {
+  if (w->kind == DAWN_WIRE_STR || w->kind == DAWN_WIRE_BYTES ||
+      w->kind == DAWN_WIRE_BYTES_VIEW) {
     dawn_sys_free(w->data);
+  } else if (w->kind == DAWN_WIRE_SHARED) {
+    dawn_shared_box_release((dawn_shared_box *)w->raw.p);
+  } else if (w->kind == DAWN_WIRE_TCHAN) {
+    dawn_tchan_release((dawn_tchan *)w->raw.p);
   } else if (w->kind == DAWN_WIRE_ADT) {
     if (w->children != NULL) {
       for (int32_t i = 0; i < w->nfields; i++) {
@@ -1049,7 +1070,8 @@ static void dawn_dom_wire_free(dawn_dom_wire *w) {
  * publishes to `out` only on complete success, leaving `*out` zeroed on any
  * error so outer rollback never double-frees or dereferences NULL children.
  * Returns 0 on success, 1 on unsendable kind, 2 on depth limit, 3 on OOM. */
-static int dawn_dom_wire_pack_ptr(void *p, int depth, dawn_dom_wire *out) {
+static int dawn_dom_wire_pack_ptr_shaped(void *p, const dawn_shape *shape,
+                                         int depth, dawn_dom_wire *out) {
   memset(out, 0, sizeof *out);
   if (p == NULL || dawn_is_imm(p)) {
     out->kind = DAWN_WIRE_RAW_SLOT;
@@ -1060,13 +1082,48 @@ static int dawn_dom_wire_pack_ptr(void *p, int depth, dawn_dom_wire *out) {
   dawn_hdr *h = (dawn_hdr *)p;
   if (h->kind == DAWN_K_CLO || h->kind == DAWN_K_I64BUF ||
       h->kind == DAWN_K_F64BUF || h->kind == DAWN_K_CTL ||
-      h->kind == DAWN_K_ARENA || h->kind == DAWN_K_SHARED ||
-      h->kind == DAWN_K_TCHAN) {
+      h->kind == DAWN_K_ARENA) {
     return 1;
+  }
+  if (h->kind == DAWN_K_SHARED) {
+    dawn_shared_handle *sh = (dawn_shared_handle *)p;
+    if (sh->box == NULL) return 1;
+    dawn_shared_box_acquire(sh->box);
+    out->kind = DAWN_WIRE_SHARED;
+    out->raw.p = sh->box;
+    return 0;
+  }
+  if (h->kind == DAWN_K_TCHAN) {
+    dawn_tchan_handle *tc = (dawn_tchan_handle *)p;
+    if (tc->ch == NULL) return 1;
+    dawn_tchan_acquire(tc->ch);
+    out->kind = DAWN_WIRE_TCHAN;
+    out->raw.p = tc->ch;
+    return 0;
   }
   if (h->rc == DAWN_IMMORTAL) {
     out->kind = DAWN_WIRE_RAW_SLOT;
     out->raw.p = p;
+    return 0;
+  }
+  if (shape != NULL && shape->kind == DAWN_SHAPE_BYTES_VIEW && h->kind == DAWN_K_ADT) {
+    dawn_adt *a = (dawn_adt *)p;
+    if (a->nfields != 3 || !dawn_mask_bit(&a->ptrmask, 3, 0)) return 1;
+    void *bp = a->fields[0].p;
+    if (bp == NULL || dawn_is_imm(bp) || ((dawn_hdr *)bp)->kind != DAWN_K_BYTES) return 1;
+    dawn_bytes *bs = (dawn_bytes *)bp;
+    int64_t lo = a->fields[1].i;
+    int64_t hi = a->fields[2].i;
+    if (lo < 0 || hi < lo || hi > bs->len) return 1;
+    int64_t vlen = hi - lo;
+    unsigned char *buf = (unsigned char *)dawn_dom_wire_malloc((size_t)vlen + 1u);
+    if (buf == NULL) return 3;
+    if (vlen > 0) memcpy(buf, bs->p + lo, (size_t)vlen);
+    buf[vlen] = 0;
+    out->kind = DAWN_WIRE_BYTES_VIEW;
+    out->tag = a->tag;
+    out->len = vlen;
+    out->data = buf;
     return 0;
   }
   dawn_dom_wire staged;
@@ -1111,8 +1168,22 @@ static int dawn_dom_wire_pack_ptr(void *p, int depth, dawn_dom_wire *out) {
             (size_t)a->nfields, sizeof(dawn_dom_wire));
         if (kids == NULL) return 3;
         for (int32_t i = 0; i < a->nfields; i++) {
+          const dawn_shape *fsh = NULL;
+          if (shape != NULL) {
+            if (shape->kind == DAWN_SHAPE_ADT && shape->fields != NULL &&
+                i < shape->nfields) {
+              fsh = shape->fields[i];
+            } else if (shape->kind == DAWN_SHAPE_ENUM && shape->fields != NULL &&
+                       a->tag >= 0 && a->tag < shape->nfields) {
+              const dawn_shape *csh = shape->fields[a->tag];
+              if (csh != NULL && csh->kind == DAWN_SHAPE_ADT &&
+                  csh->fields != NULL && i < csh->nfields) {
+                fsh = csh->fields[i];
+              }
+            }
+          }
           if (dawn_mask_bit(&a->ptrmask, a->nfields, i)) {
-            int rc = dawn_dom_wire_pack_ptr(a->fields[i].p, depth + 1, &kids[i]);
+            int rc = dawn_dom_wire_pack_ptr_shaped(a->fields[i].p, fsh, depth + 1, &kids[i]);
             if (rc != 0) {
               for (int32_t j = 0; j < i; j++) dawn_dom_wire_free(&kids[j]);
               dawn_sys_free(kids);
@@ -1136,12 +1207,15 @@ static int dawn_dom_wire_pack_ptr(void *p, int depth, dawn_dom_wire *out) {
     case DAWN_K_ARRAY: {
       dawn_array *a = (dawn_array *)p;
       dawn_dom_wire *kids = NULL;
+      const dawn_shape *esh = (shape != NULL && shape->kind == DAWN_SHAPE_ARRAY)
+                                  ? shape->elem
+                                  : NULL;
       if (a->len > 0) {
         kids = (dawn_dom_wire *)dawn_dom_wire_calloc(
             (size_t)a->len, sizeof(dawn_dom_wire));
         if (kids == NULL) return 3;
         for (int64_t i = 0; i < a->len; i++) {
-          int rc = dawn_dom_wire_pack_ptr(a->buf->data[i], depth + 1, &kids[i]);
+          int rc = dawn_dom_wire_pack_ptr_shaped(a->buf->data[i], esh, depth + 1, &kids[i]);
           if (rc != 0) {
             for (int64_t j = 0; j < i; j++) dawn_dom_wire_free(&kids[j]);
             dawn_sys_free(kids);
@@ -1160,6 +1234,10 @@ static int dawn_dom_wire_pack_ptr(void *p, int depth, dawn_dom_wire *out) {
   }
 }
 
+static int dawn_dom_wire_pack_ptr(void *p, int depth, dawn_dom_wire *out) {
+  return dawn_dom_wire_pack_ptr_shaped(p, NULL, depth, out);
+}
+
 static void *dawn_dom_wire_materialize(const dawn_dom_wire *w) {
   switch (w->kind) {
     case DAWN_WIRE_RAW_SLOT:
@@ -1171,6 +1249,27 @@ static void *dawn_dom_wire_materialize(const dawn_dom_wire *w) {
       if (w->len > 0) memcpy(p, w->data, (size_t)w->len);
       p[w->len] = 0;
       return dawn_bytes_of(p, w->len);
+    }
+    case DAWN_WIRE_BYTES_VIEW: {
+      unsigned char *p = (unsigned char *)dawn_alloc((size_t)w->len + 1u);
+      if (w->len > 0) memcpy(p, w->data, (size_t)w->len);
+      p[w->len] = 0;
+      dawn_bytes *bs = dawn_bytes_of(p, w->len);
+      dawn_adt *v = dawn_adt_new(w->tag, 3, UINT64_C(1));
+      v->fields[0].p = bs;
+      v->fields[1].i = 0;
+      v->fields[2].i = w->len;
+      return v;
+    }
+    case DAWN_WIRE_SHARED: {
+      dawn_shared_box *box = (dawn_shared_box *)w->raw.p;
+      dawn_shared_box_acquire(box);
+      return dawn_shared_wrap_owned_box(box);
+    }
+    case DAWN_WIRE_TCHAN: {
+      dawn_tchan *tc = (dawn_tchan *)w->raw.p;
+      dawn_tchan_acquire(tc);
+      return dawn_tchan_wrap_owned(tc);
     }
     case DAWN_WIRE_BOX:
       return dawn_box_int_heap(w->raw.i);
@@ -1729,7 +1828,8 @@ struct dawn_shared_box {
 
 enum {
   DAWN_TCHAN_PAYLOAD_BOX = 1,
-  DAWN_TCHAN_PAYLOAD_TCHAN = 2
+  DAWN_TCHAN_PAYLOAD_TCHAN = 2,
+  DAWN_TCHAN_PAYLOAD_WIRE = 3
 };
 
 typedef struct {
@@ -1737,6 +1837,7 @@ typedef struct {
   dawn_type_desc_owned desc;
   dawn_shared_box *box;
   dawn_tchan *sub_chan;
+  dawn_dom_wire *wire;
 } dawn_tchan_item;
 
 struct dawn_tchan {
@@ -1823,6 +1924,10 @@ static void dawn_tchan_item_release(dawn_tchan_item *it) {
   } else if (it->payload_kind == DAWN_TCHAN_PAYLOAD_TCHAN && it->sub_chan != NULL) {
     dawn_tchan_release(it->sub_chan);
     it->sub_chan = NULL;
+  } else if (it->payload_kind == DAWN_TCHAN_PAYLOAD_WIRE && it->wire != NULL) {
+    dawn_dom_wire_free(it->wire);
+    dawn_sys_free(it->wire);
+    it->wire = NULL;
   }
   dawn_type_desc_owned_destroy(&it->desc);
   it->payload_kind = 0;
@@ -2534,9 +2639,19 @@ dawn_shared_err dawn_shared_freeze(void *value, const dawn_shape *shape,
             if (dawn_mask_bit(&a->ptrmask, a->nfields, ci)) {
               is_ptr = true;
               child_ptr = a->fields[ci].p;
-              if (top->shape != NULL && top->shape->kind == DAWN_SHAPE_ADT &&
-                  top->shape->fields != NULL && ci < top->shape->nfields) {
-                cshape = top->shape->fields[ci];
+              if (top->shape != NULL) {
+                if (top->shape->kind == DAWN_SHAPE_ADT &&
+                    top->shape->fields != NULL && ci < top->shape->nfields) {
+                  cshape = top->shape->fields[ci];
+                } else if (top->shape->kind == DAWN_SHAPE_ENUM &&
+                           top->shape->fields != NULL &&
+                           a->tag >= 0 && a->tag < top->shape->nfields) {
+                  const dawn_shape *csh = top->shape->fields[a->tag];
+                  if (csh != NULL && csh->kind == DAWN_SHAPE_ADT &&
+                      csh->fields != NULL && ci < csh->nfields) {
+                    cshape = csh->fields[ci];
+                  }
+                }
               }
             } else {
               top->slots[ci].is_node = 0;
@@ -3372,6 +3487,597 @@ void dawn_shared_stats(uint64_t *live_boxes, uint64_t *freed_boxes,
   }
 }
 
+/* ---- Dictionary-carried RTTI resolution & compiler-facing entry points --
+ *
+ * `Snapshotable` and `Sendable` trait dictionaries carry:
+ *   slots[0] = const dawn_type_desc *  (template descriptor; uses $0/$1 when nargs > 0)
+ *   slots[1] = const dawn_shape *      (template shape, NULL == DAWN_SHAPE_ANY)
+ * Ground dictionaries (`nargs == 0`) resolve in O(1) with zero allocation.
+ * Parameterized dictionaries substitute `$i` in `type_args_sig`/`layout_sig`
+ * and `DAWN_SHAPE_ARG` in `dawn_shape` (supporting recursive generic shapes). */
+
+typedef struct {
+  char *buf;
+  size_t len;
+  size_t cap;
+} dawn_sbuf;
+
+static bool dawn_sbuf_append_n(dawn_sbuf *sb, const char *s, size_t n) {
+  if (n == 0) return true;
+  if (sb->len + n + 1u > sb->cap) {
+    size_t ncap = sb->cap == 0 ? 64u : sb->cap * 2u;
+    while (ncap < sb->len + n + 1u) {
+      if (ncap > ((size_t)1 << 28)) return false;
+      ncap *= 2u;
+    }
+    char *nb = (char *)dawn_sys_realloc(sb->buf, ncap);
+    if (nb == NULL) return false;
+    sb->buf = nb;
+    sb->cap = ncap;
+  }
+  memcpy(sb->buf + sb->len, s, n);
+  sb->len += n;
+  sb->buf[sb->len] = '\0';
+  return true;
+}
+
+static bool dawn_sbuf_append_cstr(dawn_sbuf *sb, const char *s) {
+  if (s == NULL) return true;
+  return dawn_sbuf_append_n(sb, s, strlen(s));
+}
+
+static bool dawn_sbuf_append_td_canonical(dawn_sbuf *sb, const dawn_type_desc *d) {
+  char vbuf[24];
+  int vn = snprintf(vbuf, sizeof vbuf, "%u", (unsigned)d->version);
+  if (vn < 0) return false;
+  return dawn_sbuf_append_cstr(sb, d->is_opaque ? "O:" : "T:") &&
+         dawn_sbuf_append_cstr(sb, dawn_td_nz(d->module_id)) &&
+         dawn_sbuf_append_cstr(sb, "::") &&
+         dawn_sbuf_append_cstr(sb, dawn_td_nz(d->type_name)) &&
+         dawn_sbuf_append_cstr(sb, "<") &&
+         dawn_sbuf_append_cstr(sb, dawn_td_nz(d->type_args_sig)) &&
+         dawn_sbuf_append_cstr(sb, ">{") &&
+         dawn_sbuf_append_cstr(sb, dawn_td_nz(d->layout_sig)) &&
+         dawn_sbuf_append_cstr(sb, "}@") &&
+         dawn_sbuf_append_n(sb, vbuf, (size_t)vn);
+}
+
+static char *dawn_td_subst_str(const char *tmpl, int32_t nargs,
+                               const dawn_type_desc *args) {
+  const char *src = dawn_td_nz(tmpl);
+  dawn_sbuf sb = {NULL, 0, 0};
+  if (!dawn_sbuf_append_n(&sb, "", 0)) return NULL;
+  if (sb.buf == NULL) {
+    sb.buf = (char *)dawn_sys_malloc(1u);
+    if (sb.buf == NULL) return NULL;
+    sb.buf[0] = '\0';
+    sb.cap = 1u;
+  }
+  const char *p = src;
+  while (*p != '\0') {
+    if (*p == '$') {
+      if (p[1] == '$') {
+        if (!dawn_sbuf_append_n(&sb, "$", 1u)) { dawn_sys_free(sb.buf); return NULL; }
+        p += 2;
+        continue;
+      }
+      if (p[1] >= '0' && p[1] <= '9') {
+        int32_t idx = 0;
+        const char *q = p + 1;
+        while (*q >= '0' && *q <= '9') {
+          if (idx < 100000) idx = idx * 10 + (*q - '0');
+          q++;
+        }
+        if (idx >= 0 && idx < nargs) {
+          if (!dawn_sbuf_append_td_canonical(&sb, &args[idx])) {
+            dawn_sys_free(sb.buf);
+            return NULL;
+          }
+          p = q;
+          continue;
+        }
+      }
+    }
+    if (!dawn_sbuf_append_n(&sb, p, 1u)) { dawn_sys_free(sb.buf); return NULL; }
+    p++;
+  }
+  return sb.buf;
+}
+
+typedef struct {
+  const dawn_shape *src;
+  dawn_shape *dst;
+} dawn_shape_memo_entry;
+
+typedef struct {
+  dawn_shape **shapes;
+  size_t shapes_len;
+  size_t shapes_cap;
+  const dawn_shape ***field_arrs;
+  size_t field_arrs_len;
+  size_t field_arrs_cap;
+} dawn_rtti_arena;
+
+static void dawn_rtti_arena_destroy(dawn_rtti_arena *a) {
+  if (a->shapes != NULL) {
+    for (size_t i = 0; i < a->shapes_len; i++) dawn_sys_free(a->shapes[i]);
+    dawn_sys_free(a->shapes);
+  }
+  if (a->field_arrs != NULL) {
+    for (size_t i = 0; i < a->field_arrs_len; i++) dawn_sys_free(a->field_arrs[i]);
+    dawn_sys_free(a->field_arrs);
+  }
+  memset(a, 0, sizeof *a);
+}
+
+static dawn_shape *dawn_rtti_arena_alloc_shape(dawn_rtti_arena *a) {
+  if (a->shapes_len == a->shapes_cap) {
+    size_t ncap = a->shapes_cap == 0 ? 16u : a->shapes_cap * 2u;
+    dawn_shape **na = (dawn_shape **)dawn_sys_realloc(a->shapes, ncap * sizeof *na);
+    if (na == NULL) return NULL;
+    a->shapes = na;
+    a->shapes_cap = ncap;
+  }
+  dawn_shape *s = (dawn_shape *)dawn_sys_calloc(1u, sizeof(dawn_shape));
+  if (s == NULL) return NULL;
+  a->shapes[a->shapes_len++] = s;
+  return s;
+}
+
+static const dawn_shape **dawn_rtti_arena_alloc_fields(dawn_rtti_arena *a, int32_t n) {
+  if (n <= 0) return NULL;
+  if (a->field_arrs_len == a->field_arrs_cap) {
+    size_t ncap = a->field_arrs_cap == 0 ? 16u : a->field_arrs_cap * 2u;
+    const dawn_shape ***na =
+        (const dawn_shape ***)dawn_sys_realloc(a->field_arrs, ncap * sizeof *na);
+    if (na == NULL) return NULL;
+    a->field_arrs = na;
+    a->field_arrs_cap = ncap;
+  }
+  const dawn_shape **arr =
+      (const dawn_shape **)dawn_sys_calloc((size_t)n, sizeof(const dawn_shape *));
+  if (arr == NULL) return NULL;
+  a->field_arrs[a->field_arrs_len++] = arr;
+  return arr;
+}
+
+typedef struct {
+  dawn_shape_memo_entry *entries;
+  size_t len;
+  size_t cap;
+} dawn_shape_memo;
+
+static dawn_shape *dawn_shape_memo_find(const dawn_shape_memo *m, const dawn_shape *src) {
+  for (size_t i = 0; i < m->len; i++) {
+    if (m->entries[i].src == src) return m->entries[i].dst;
+  }
+  return NULL;
+}
+
+static bool dawn_shape_memo_put(dawn_shape_memo *m, const dawn_shape *src, dawn_shape *dst) {
+  if (m->len == m->cap) {
+    size_t ncap = m->cap == 0 ? 16u : m->cap * 2u;
+    dawn_shape_memo_entry *ne =
+        (dawn_shape_memo_entry *)dawn_sys_realloc(m->entries, ncap * sizeof *ne);
+    if (ne == NULL) return false;
+    m->entries = ne;
+    m->cap = ncap;
+  }
+  m->entries[m->len].src = src;
+  m->entries[m->len].dst = dst;
+  m->len++;
+  return true;
+}
+
+static bool dawn_rtti_shape_subst(const dawn_shape *sh, int32_t nargs,
+                                  const dawn_shape *const *arg_shapes,
+                                  dawn_rtti_arena *arena, dawn_shape_memo *memo,
+                                  int depth, const dawn_shape **out) {
+  *out = NULL;
+  if (sh == NULL || sh->kind == DAWN_SHAPE_ANY) return true;
+  if (sh->kind == DAWN_SHAPE_BYTES_VIEW) {
+    *out = sh;
+    return true;
+  }
+  if (sh->kind == DAWN_SHAPE_ARG) {
+    if (sh->nfields >= 0 && sh->nfields < nargs) {
+      *out = arg_shapes[sh->nfields];
+    }
+    return true;
+  }
+  if (depth > 64) return false;
+  dawn_shape *existing = dawn_shape_memo_find(memo, sh);
+  if (existing != NULL) {
+    *out = existing;
+    return true;
+  }
+  dawn_shape *dst = dawn_rtti_arena_alloc_shape(arena);
+  if (dst == NULL) return false;
+  dst->kind = sh->kind;
+  dst->nfields = sh->nfields;
+  if (!dawn_shape_memo_put(memo, sh, dst)) return false;
+
+  if (sh->kind == DAWN_SHAPE_ARRAY) {
+    const dawn_shape *el = NULL;
+    if (!dawn_rtti_shape_subst(sh->elem, nargs, arg_shapes, arena, memo,
+                               depth + 1, &el)) {
+      return false;
+    }
+    dst->elem = el;
+    *out = dst;
+    return true;
+  }
+  if (sh->kind == DAWN_SHAPE_ADT || sh->kind == DAWN_SHAPE_ENUM) {
+    if (sh->nfields > 0 && sh->fields != NULL) {
+      const dawn_shape **farr = dawn_rtti_arena_alloc_fields(arena, sh->nfields);
+      if (farr == NULL) return false;
+      for (int32_t i = 0; i < sh->nfields; i++) {
+        const dawn_shape *fsh = NULL;
+        if (!dawn_rtti_shape_subst(sh->fields[i], nargs, arg_shapes, arena, memo,
+                                   depth + 1, &fsh)) {
+          return false;
+        }
+        farr[i] = fsh;
+      }
+      dst->fields = farr;
+    }
+    *out = dst;
+    return true;
+  }
+  *out = NULL;
+  return true;
+}
+
+typedef struct {
+  dawn_type_desc desc;
+  dawn_type_desc_owned owned;
+  bool has_owned;
+  const dawn_shape *shape;
+  dawn_rtti_arena arena;
+} dawn_rtti_resolved;
+
+static void dawn_rtti_resolved_destroy(dawn_rtti_resolved *r) {
+  if (r->has_owned) {
+    dawn_type_desc_owned_destroy(&r->owned);
+  }
+  dawn_rtti_arena_destroy(&r->arena);
+  memset(r, 0, sizeof *r);
+}
+
+static bool dawn_rtti_resolve_inner(const dawn_dict *dict, int depth,
+                                    dawn_rtti_arena *arena,
+                                    dawn_type_desc_owned *out_owned,
+                                    bool *out_has_owned,
+                                    dawn_type_desc *out_desc,
+                                    const dawn_shape **out_shape) {
+  memset(out_owned, 0, sizeof *out_owned);
+  *out_has_owned = false;
+  memset(out_desc, 0, sizeof *out_desc);
+  *out_shape = NULL;
+  if (dict == NULL || dict->nslots < 2 || dict->slots == NULL ||
+      dict->slots[0] == NULL || depth > 32) {
+    return false;
+  }
+  const dawn_type_desc *tmpl = (const dawn_type_desc *)dict->slots[0];
+  const dawn_shape *sh_tmpl = (const dawn_shape *)dict->slots[1];
+  if (dict->nargs <= 0) {
+    *out_desc = *tmpl;
+    *out_shape = sh_tmpl;
+    return true;
+  }
+  if (dict->args == NULL || dict->nargs > 64) return false;
+  int32_t n = dict->nargs;
+  dawn_type_desc_owned *child_owned =
+      (dawn_type_desc_owned *)dawn_sys_calloc((size_t)n, sizeof *child_owned);
+  bool *child_has_owned = (bool *)dawn_sys_calloc((size_t)n, sizeof *child_has_owned);
+  dawn_type_desc *child_descs =
+      (dawn_type_desc *)dawn_sys_calloc((size_t)n, sizeof *child_descs);
+  const dawn_shape **child_shapes =
+      (const dawn_shape **)dawn_sys_calloc((size_t)n, sizeof *child_shapes);
+  if (child_owned == NULL || child_has_owned == NULL ||
+      child_descs == NULL || child_shapes == NULL) {
+    dawn_sys_free(child_owned);
+    dawn_sys_free(child_has_owned);
+    dawn_sys_free(child_descs);
+    dawn_sys_free(child_shapes);
+    return false;
+  }
+  bool ok = true;
+  for (int32_t i = 0; i < n; i++) {
+    if (!dawn_rtti_resolve_inner(dict->args[i], depth + 1, arena,
+                                 &child_owned[i], &child_has_owned[i],
+                                 &child_descs[i], &child_shapes[i])) {
+      ok = false;
+      break;
+    }
+  }
+  if (ok) {
+    const char *mod = dawn_td_nz(tmpl->module_id);
+    const char *name = dawn_td_nz(tmpl->type_name);
+    out_owned->module_id = dawn_sys_strdup_n(mod, strlen(mod));
+    out_owned->type_name = dawn_sys_strdup_n(name, strlen(name));
+    out_owned->type_args_sig = dawn_td_subst_str(tmpl->type_args_sig, n, child_descs);
+    out_owned->layout_sig = dawn_td_subst_str(tmpl->layout_sig, n, child_descs);
+    out_owned->version = tmpl->version;
+    out_owned->is_opaque = tmpl->is_opaque;
+    if (out_owned->module_id == NULL || out_owned->type_name == NULL ||
+        out_owned->type_args_sig == NULL || out_owned->layout_sig == NULL) {
+      dawn_type_desc_owned_destroy(out_owned);
+      ok = false;
+    } else {
+      *out_has_owned = true;
+      out_desc->module_id = out_owned->module_id;
+      out_desc->type_name = out_owned->type_name;
+      out_desc->type_args_sig = out_owned->type_args_sig;
+      out_desc->layout_sig = out_owned->layout_sig;
+      out_desc->version = out_owned->version;
+      out_desc->is_opaque = out_owned->is_opaque;
+    }
+  }
+  if (ok && sh_tmpl != NULL) {
+    dawn_shape_memo memo = {NULL, 0, 0};
+    ok = dawn_rtti_shape_subst(sh_tmpl, n, child_shapes, arena, &memo, 0, out_shape);
+    dawn_sys_free(memo.entries);
+  }
+  for (int32_t i = 0; i < n; i++) {
+    if (child_has_owned[i]) dawn_type_desc_owned_destroy(&child_owned[i]);
+  }
+  dawn_sys_free(child_owned);
+  dawn_sys_free(child_has_owned);
+  dawn_sys_free(child_descs);
+  dawn_sys_free(child_shapes);
+  if (!ok && *out_has_owned) {
+    dawn_type_desc_owned_destroy(out_owned);
+    *out_has_owned = false;
+  }
+  return ok;
+}
+
+static bool dawn_rtti_resolve(const dawn_dict *dict, dawn_rtti_resolved *out) {
+  memset(out, 0, sizeof *out);
+  if (!dawn_rtti_resolve_inner(dict, 0, &out->arena, &out->owned,
+                               &out->has_owned, &out->desc, &out->shape)) {
+    dawn_rtti_resolved_destroy(out);
+    return false;
+  }
+  return true;
+}
+
+static dawn_shared_err dawn_tchan_send_wire(const dawn_tchan_handle *ch,
+                                            void *val,
+                                            const dawn_shape *shape,
+                                            const dawn_type_desc *val_desc,
+                                            bool block) {
+  if (ch == NULL || ch->h.kind != DAWN_K_TCHAN || ch->ch == NULL ||
+      val_desc == NULL) {
+    return DAWN_SHARED_ERR_TYPE_MISMATCH;
+  }
+  dawn_tchan *tc = ch->ch;
+  if (!dawn_type_desc_owned_eq(&tc->elem_desc, val_desc)) {
+    return DAWN_SHARED_ERR_TYPE_MISMATCH;
+  }
+  dawn_dom_wire *wire = (dawn_dom_wire *)dawn_sys_calloc(1u, sizeof(dawn_dom_wire));
+  if (wire == NULL) return DAWN_SHARED_ERR_OOM;
+  int prc = dawn_dom_wire_pack_ptr_shaped(val, shape, 0, wire);
+  if (prc != 0) {
+    dawn_dom_wire_free(wire);
+    dawn_sys_free(wire);
+    if (prc == 2) return DAWN_SHARED_ERR_LIMIT_EXCEEDED;
+    if (prc == 3) return DAWN_SHARED_ERR_OOM;
+    return DAWN_SHARED_ERR_UNSENDABLE;
+  }
+  dawn_type_desc_owned slot_desc;
+  if (!dawn_type_desc_owned_copy(&slot_desc, val_desc)) {
+    dawn_dom_wire_free(wire);
+    dawn_sys_free(wire);
+    return DAWN_SHARED_ERR_OOM;
+  }
+  dawn_tchan_acquire(tc);
+  pthread_mutex_lock(&tc->mu);
+  while (!tc->closed && tc->cap > 0 && tc->count >= tc->cap) {
+    if (!block) {
+      pthread_mutex_unlock(&tc->mu);
+      dawn_type_desc_owned_destroy(&slot_desc);
+      dawn_dom_wire_free(wire);
+      dawn_sys_free(wire);
+      dawn_tchan_release(tc);
+      return DAWN_SHARED_ERR_FULL;
+    }
+    dawn_slab_before_block();
+    pthread_cond_wait(&tc->not_full, &tc->mu);
+  }
+  if (tc->closed) {
+    pthread_mutex_unlock(&tc->mu);
+    dawn_type_desc_owned_destroy(&slot_desc);
+    dawn_dom_wire_free(wire);
+    dawn_sys_free(wire);
+    dawn_tchan_release(tc);
+    return DAWN_SHARED_ERR_CLOSED;
+  }
+  if (tc->count == tc->buf_cap && !dawn_tchan_grow_ring_locked(tc)) {
+    pthread_mutex_unlock(&tc->mu);
+    dawn_type_desc_owned_destroy(&slot_desc);
+    dawn_dom_wire_free(wire);
+    dawn_sys_free(wire);
+    dawn_tchan_release(tc);
+    return DAWN_SHARED_ERR_OOM;
+  }
+  int64_t tail = (tc->head + tc->count) % tc->buf_cap;
+  tc->ring[tail].payload_kind = DAWN_TCHAN_PAYLOAD_WIRE;
+  tc->ring[tail].desc = slot_desc;
+  tc->ring[tail].box = NULL;
+  tc->ring[tail].sub_chan = NULL;
+  tc->ring[tail].wire = wire;
+  tc->count++;
+  pthread_cond_signal(&tc->not_empty);
+  pthread_mutex_unlock(&tc->mu);
+  dawn_tchan_release(tc);
+  return DAWN_SHARED_OK;
+}
+
+static dawn_shared_err dawn_tchan_recv_wire(const dawn_tchan_handle *ch,
+                                            const dawn_type_desc *expect_desc,
+                                            bool block,
+                                            void **out_val) {
+  if (out_val == NULL || expect_desc == NULL ||
+      ch == NULL || ch->h.kind != DAWN_K_TCHAN || ch->ch == NULL) {
+    return DAWN_SHARED_ERR_TYPE_MISMATCH;
+  }
+  *out_val = NULL;
+  dawn_tchan *tc = ch->ch;
+  dawn_tchan_acquire(tc);
+  pthread_mutex_lock(&tc->mu);
+  while (tc->count == 0 && !tc->closed) {
+    if (!block) {
+      pthread_mutex_unlock(&tc->mu);
+      dawn_tchan_release(tc);
+      return DAWN_SHARED_ERR_EMPTY;
+    }
+    dawn_slab_before_block();
+    pthread_cond_wait(&tc->not_empty, &tc->mu);
+  }
+  if (tc->count == 0) {
+    pthread_mutex_unlock(&tc->mu);
+    dawn_tchan_release(tc);
+    return DAWN_SHARED_ERR_CLOSED;
+  }
+  dawn_tchan_item *head_item = &tc->ring[tc->head];
+  if (head_item->payload_kind != DAWN_TCHAN_PAYLOAD_WIRE ||
+      !dawn_type_desc_owned_eq(&head_item->desc, expect_desc)) {
+    pthread_mutex_unlock(&tc->mu);
+    dawn_tchan_release(tc);
+    return DAWN_SHARED_ERR_TYPE_MISMATCH;
+  }
+  dawn_dom_wire *wire = head_item->wire;
+  dawn_type_desc_owned_destroy(&head_item->desc);
+  head_item->wire = NULL;
+  head_item->payload_kind = 0;
+  tc->head = (tc->head + 1) % tc->buf_cap;
+  tc->count--;
+  pthread_cond_signal(&tc->not_full);
+  pthread_mutex_unlock(&tc->mu);
+  dawn_tchan_release(tc);
+
+  *out_val = dawn_dom_wire_materialize(wire);
+  dawn_dom_wire_free(wire);
+  dawn_sys_free(wire);
+  return DAWN_SHARED_OK;
+}
+
+dawn_adt *dawn_io_shared_freeze(void *val, int64_t max_bytes, const dawn_dict *dict) {
+  if (max_bytes <= 0) {
+    return dawn_err(dawn_box_int((int64_t)DAWN_SHARED_ERR_LIMIT_EXCEEDED));
+  }
+  dawn_rtti_resolved rtti;
+  if (!dawn_rtti_resolve(dict, &rtti)) {
+    return dawn_err(dawn_box_int((int64_t)DAWN_SHARED_ERR_TYPE_MISMATCH));
+  }
+  dawn_shared_limits lim = dawn_shared_default_limits();
+  lim.max_bytes = (uint64_t)max_bytes;
+  dawn_shared_handle *h = NULL;
+  dawn_shared_err err = dawn_shared_freeze(val, rtti.shape, &rtti.desc, &lim, &h);
+  dawn_rtti_resolved_destroy(&rtti);
+  if (err != DAWN_SHARED_OK) {
+    return dawn_err(dawn_box_int((int64_t)err));
+  }
+  return dawn_ok(h);
+}
+
+void *dawn_io_shared_get(const void *handle, const dawn_dict *dict) {
+  dawn_rtti_resolved rtti;
+  if (!dawn_rtti_resolve(dict, &rtti)) {
+    dawn_panic(DAWN_LIT("shared.get: invalid type descriptor"));
+  }
+  void *out = NULL;
+  dawn_shared_err err = dawn_shared_get((const dawn_shared_handle *)handle, &rtti.desc, &out);
+  dawn_rtti_resolved_destroy(&rtti);
+  if (err == DAWN_SHARED_ERR_TYPE_MISMATCH) {
+    dawn_panic(DAWN_LIT("shared.get: type descriptor mismatch"));
+  }
+  if (err != DAWN_SHARED_OK) {
+    dawn_panic(DAWN_LIT("shared.get: failed to materialize shared snapshot"));
+  }
+  return out;
+}
+
+dawn_adt *dawn_io_tchan_new(int64_t cap, const dawn_dict *dict) {
+  if (cap < 0) {
+    return dawn_io_foreign_err("domain.invalid_cap",
+                               "domain.tchan_new: capacity must be >= 0");
+  }
+  dawn_rtti_resolved rtti;
+  if (!dawn_rtti_resolve(dict, &rtti)) {
+    return dawn_io_foreign_err("domain.type_mismatch",
+                               "domain.tchan_new: invalid element type descriptor");
+  }
+  dawn_tchan_handle *h = NULL;
+  dawn_shared_err err = dawn_tchan_new(&rtti.desc, cap, &h);
+  dawn_rtti_resolved_destroy(&rtti);
+  if (err != DAWN_SHARED_OK) {
+    return dawn_io_foreign_err("domain.oom", "domain.tchan_new: out of memory");
+  }
+  return dawn_ok(h);
+}
+
+dawn_adt *dawn_io_tchan_close(const void *ch) {
+  dawn_shared_err err = dawn_tchan_close((const dawn_tchan_handle *)ch);
+  if (err != DAWN_SHARED_OK) {
+    return dawn_io_foreign_err("domain.invalid_handle",
+                               "domain.tchan_close: invalid channel handle");
+  }
+  return dawn_ok(dawn_box_unit(DAWN_UNIT));
+}
+
+dawn_adt *dawn_io_tchan_send(const void *ch, void *val, bool block,
+                             const dawn_dict *dict) {
+  dawn_rtti_resolved rtti;
+  if (!dawn_rtti_resolve(dict, &rtti)) {
+    return dawn_io_foreign_err("domain.channel_type_mismatch",
+                               "domain.tchan_send: invalid element type descriptor");
+  }
+  dawn_shared_err err = dawn_tchan_send_wire((const dawn_tchan_handle *)ch, val, rtti.shape, &rtti.desc, block);
+  dawn_rtti_resolved_destroy(&rtti);
+  if (err == DAWN_SHARED_OK) return dawn_ok(dawn_box_bool(true));
+  if (err == DAWN_SHARED_ERR_CLOSED) return dawn_ok(dawn_box_bool(false));
+  if (err == DAWN_SHARED_ERR_FULL) {
+    return dawn_io_foreign_err("domain.would_block",
+                               "domain.tchan_send: channel is full");
+  }
+  if (err == DAWN_SHARED_ERR_TYPE_MISMATCH) {
+    return dawn_io_foreign_err("domain.channel_type_mismatch",
+                               "domain.tchan_send: element type mismatch");
+  }
+  if (err == DAWN_SHARED_ERR_UNSENDABLE) {
+    return dawn_io_foreign_err("domain.unsendable",
+                               "domain.tchan_send: value is not Sendable");
+  }
+  if (err == DAWN_SHARED_ERR_LIMIT_EXCEEDED) {
+    return dawn_io_foreign_err("domain.depth_exceeded",
+                               "domain.tchan_send: value nesting depth exceeded");
+  }
+  return dawn_io_foreign_err("domain.oom", "domain.tchan_send: out of memory");
+}
+
+dawn_adt *dawn_io_tchan_recv(const void *ch, bool block,
+                             const dawn_dict *dict) {
+  dawn_rtti_resolved rtti;
+  if (!dawn_rtti_resolve(dict, &rtti)) {
+    return dawn_io_foreign_err("domain.channel_type_mismatch",
+                               "domain.tchan_recv: invalid element type descriptor");
+  }
+  void *val = NULL;
+  dawn_shared_err err = dawn_tchan_recv_wire((const dawn_tchan_handle *)ch, &rtti.desc, block, &val);
+  dawn_rtti_resolved_destroy(&rtti);
+  if (err == DAWN_SHARED_OK) return dawn_ok(dawn_some(val));
+  if (err == DAWN_SHARED_ERR_CLOSED) return dawn_ok(dawn_none());
+  if (err == DAWN_SHARED_ERR_EMPTY) {
+    return dawn_io_foreign_err("domain.would_block",
+                               "domain.tchan_recv: empty");
+  }
+  return dawn_io_foreign_err("domain.channel_type_mismatch",
+                             "domain.tchan_recv: element type mismatch");
+}
+
 #else /* __wasi__ */
 
 static dawn_adt *dawn_domain_unsupported(const char *call) {
@@ -3594,6 +4300,39 @@ void dawn_shared_stats(uint64_t *live_boxes, uint64_t *freed_boxes,
   if (freed_chans != NULL) *freed_chans = 0;
   if (live_slots != NULL) *live_slots = 0;
   if (retired_slots != NULL) *retired_slots = 0;
+}
+
+dawn_adt *dawn_io_shared_freeze(void *val, int64_t max_bytes, const dawn_dict *dict) {
+  (void)val; (void)max_bytes; (void)dict;
+  return dawn_err(dawn_box_int((int64_t)DAWN_SHARED_ERR_UNSUPPORTED));
+}
+
+void *dawn_io_shared_get(const void *handle, const dawn_dict *dict) {
+  (void)handle; (void)dict;
+  dawn_panic(DAWN_LIT("shared.get: shared snapshots are not supported on wasm32-wasi"));
+  return NULL;
+}
+
+dawn_adt *dawn_io_tchan_new(int64_t cap, const dawn_dict *dict) {
+  (void)cap; (void)dict;
+  return dawn_domain_unsupported("domain.tchan_new");
+}
+
+dawn_adt *dawn_io_tchan_close(const void *ch) {
+  (void)ch;
+  return dawn_domain_unsupported("domain.tchan_close");
+}
+
+dawn_adt *dawn_io_tchan_send(const void *ch, void *val, bool block,
+                             const dawn_dict *dict) {
+  (void)ch; (void)val; (void)block; (void)dict;
+  return dawn_domain_unsupported("domain.tchan_send");
+}
+
+dawn_adt *dawn_io_tchan_recv(const void *ch, bool block,
+                             const dawn_dict *dict) {
+  (void)ch; (void)block; (void)dict;
+  return dawn_domain_unsupported("domain.tchan_recv");
 }
 
 #endif /* __wasi__ */
