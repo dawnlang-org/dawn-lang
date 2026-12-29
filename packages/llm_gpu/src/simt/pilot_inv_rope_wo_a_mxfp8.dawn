@@ -1,0 +1,444 @@
+# Phase 5 `!Simt` DSL Pilot 7: 8-CTA Cluster Split-K Fused
+# `inv-RoPE + wo_a BF16 GEMM + 128x4 Swizzled UE8M0 MXFP8` Kernel.
+#
+# Combines all `!Simt` subsystems (`pipeline.dawn`, `cluster.dawn`, `mma.dawn`,
+# `epilogue.dawn`, `quant.dawn`, `memory.dawn`, `verify.dawn` `PdlGate`, and
+# `launch.dawn`) in a single TP4 DeepSeek-V4.1 `wo_a` kernel (`G = 2`,
+# `N = 2048`, `K = 4096`, `M <= 64`):
+#   - Grid `(8, 16, 2)`, Hardware Cluster `(8, 1, 1)`, Block `(256, 1, 1)`
+#     (`8` warps, `16` output columns/warp = `128` columns/cluster = 1 exact
+#     `128x4` UE8M0 scale atom).
+#   - `pipeline.dawn` `make_pipeline` + `with_write_stage` + `async_copy`
+#     prefetches static `cos`/`sin` (`16,384 B` auto-computed `expect_tx`)
+#     before `pdl_wait()`.
+#   - `8` K-stages (`kBlockK = 64` BF16 = `128 B/row`, `512` dims per Split-K CTA):
+#       * Coalesced 128-bit `W` (`16 KiB`) and `X` (`8 KiB`) loads into
+#         16-byte XOR-swizzled SMEM (`col ^ ((row & 7) << 4)`) eliminating
+#         all 8-way SMEM bank conflicts;
+#       * Stage `7` (trailing `64` dims of every `512`-dim head) awaits
+#         `rope_pipe` and applies in-place `gptj_inv_rope_bf16` directly in
+#         SMEM + mandatory `fence_proxy_async_shared()` before MMA;
+#       * Swap-AB `mma_sync_m16n8k16_bf16` (`A = W[16, 16]`, `B = X[8, 16]`)
+#         reads `W` once across all `M <= 64` while skipping inactive `M`-tiles.
+#   - Active-M-pruned 8-CTA cluster reduce-scatter reuses the `40 KiB` SMEM
+#     pool (`s_red[8][8][128] = 32 KiB`, total static SMEM `40.03 KiB <= 48 KiB`):
+#     `mapa_shared_cluster` + `st_async_shared_cluster_f32_tx` (`expect_tx = 32768`),
+#     only scattering to active peer ranks (`pt * 8 < M`).
+#   - Active ranks reduce owned rows `[rank*8..rank*8+7]` across all 8 Split-K
+#     partials -> BF16 `y` -> full-warp convergent `quantize_mxfp8` + `128x4`
+#     swizzled UE8M0 scales + trailing pad-row zeroing `[M..127]` ->
+#     `cluster_barrier()` + `PdlGate`-verified `cta_barrier()` ->
+#     `pdl_launch_dependents()`.
+
+use simt/cluster.{
+  cluster_barrier,
+  cluster_rank,
+  fence_mbarrier_init_cluster,
+  mapa_shared_cluster,
+  mbar_arrive_expect_tx,
+  mbar_wait_parity,
+  st_async_shared_cluster_f32_tx,
+}
+use simt/emit_ptx.{emit_ptx}
+use simt/epilogue.{gptj_inv_rope_bf16, pack_bf16x8}
+use simt/launch.{plan_static_smem_bytes, simt_launch_spec, validate_simt_launch}
+use simt/memory.{
+  load_shared_vec8_f32,
+  store_scale_128x4_global,
+  store_u8x8,
+  unpack_bf16x8,
+}
+use simt/mma.{fence_proxy_async_shared, mma_sync_m16n8k16_bf16}
+use simt/pipeline.{MBarrier, async_copy, make_pipeline, mbar_init, release_read, wait_read, with_write_stage}
+use simt/quant.{quantize_mxfp8}
+use simt/record.{KernelPlan, Simt, SimtArch, Sm100a, Sm90a, record_kernel}
+use simt/value.{
+  F32T,
+  Reg,
+  U32T,
+  Vec2U32,
+  Vec4F32,
+  Vec4U32,
+  Vec8,
+  alloc_smem,
+  bitcast_u32_to_f32,
+  cta_barrier,
+  cta_y,
+  cta_z,
+  device_range,
+  eq_u32,
+  f32_const,
+  global_addr,
+  load_global_v4_u32,
+  load_shared_f32,
+  load_shared_u32,
+  lt_u32,
+  lt_u32_reg,
+  mul_wide_u32_imm,
+  param_global_bf16,
+  param_global_f32,
+  param_global_u8,
+  param_u32,
+  pdl_launch_dependents,
+  pdl_wait,
+  store_global_v4_u32,
+  store_shared_u32,
+  store_shared_v4_u32,
+  tid_x,
+  u32_add_imm,
+  u32_and_imm,
+  u32_const,
+  zext_u64,
+}
+use simt/verify.{VerifyError}
+use simt/warp.{group4, group_leader}
+use std/str
+
+## TP4 `wo_a` group count (`grid.z`).
+pub const WOA_GROUPS: Int = 2
+
+## TP4 `wo_a` output width per group (`16` tiles of `128` columns).
+pub const WOA_N: Int = 2048
+
+## TP4 `wo_a` input reduction width per group (`8` Split-K heads of `512` dims).
+pub const WOA_K: Int = 4096
+
+## Hardware cluster Split-K factor (`cluster = (8, 1, 1)`).
+pub const WOA_SPLIT_K: Int = 8
+
+## CTA thread count (`8` warps x `16` output columns = `128` columns/cluster).
+pub const WOA_BLOCK: Int = 256
+
+fn zero_acc() -> Vec4F32 !Simt =
+  Vec4F32 {
+    v0 = f32_const(0.0),
+    v1 = f32_const(0.0),
+    v2 = f32_const(0.0),
+    v3 = f32_const(0.0),
+  }
+
+fn vec8_add(a: Vec8[F32T], b: Vec8[F32T]) -> Vec8[F32T] !Simt =
+  Vec8 {
+    v0 = a.v0 + b.v0,
+    v1 = a.v1 + b.v1,
+    v2 = a.v2 + b.v2,
+    v3 = a.v3 + b.v3,
+    v4 = a.v4 + b.v4,
+    v5 = a.v5 + b.v5,
+    v6 = a.v6 + b.v6,
+    v7 = a.v7 + b.v7,
+  }
+
+fn scatter_acc_to_peer(
+  s_red_base: Reg[U32T],
+  s_mb_base: Reg[U32T],
+  src_rank: Reg[U32T],
+  peer_id: Int,
+  n0: Reg[U32T],
+  n1: Reg[U32T],
+  m0: Reg[U32T],
+  m1: Reg[U32T],
+  acc: Vec4F32,
+) -> Unit !Simt = {
+  let peer_red = mapa_shared_cluster(s_red_base, u32_const(peer_id))
+  let peer_mb = mapa_shared_cluster(s_mb_base, u32_const(peer_id))
+  let r_base = peer_red + (src_rank << 12)
+  let m0_off = m0 << 9
+  let m1_off = m1 << 9
+  let n0_off = n0 << 2
+  let n1_off = n1 << 2
+  st_async_shared_cluster_f32_tx(r_base + m0_off + n0_off, acc.v0, peer_mb)
+  st_async_shared_cluster_f32_tx(r_base + m1_off + n0_off, acc.v1, peer_mb)
+  st_async_shared_cluster_f32_tx(r_base + m0_off + n1_off, acc.v2, peer_mb)
+  st_async_shared_cluster_f32_tx(r_base + m1_off + n1_off, acc.v3, peer_mb)
+}
+
+## Record Pilot 7 (`simt_pilot_inv_rope_wo_a_mxfp8`): 8-CTA Cluster Split-K
+## `inv-RoPE + wo_a BF16 GEMM + 128x4 Swizzled UE8M0 MXFP8` single-kernel fusion.
+pub fn pilot_inv_rope_wo_a_mxfp8_plan(arch: SimtArch = Sm100a) -> KernelPlan = {
+  with <- record_kernel(
+    "simt_pilot_inv_rope_wo_a_mxfp8",
+    arch,
+    reqntid = WOA_BLOCK,
+    pdl = true,
+  )
+  let x_ptr = param_global_bf16("p_x")
+  let w_ptr = param_global_bf16("p_w")
+  let cos_ptr = param_global_f32("p_cos")
+  let sin_ptr = param_global_f32("p_sin")
+  let y_bf16_ptr = param_global_bf16("p_y_bf16")
+  let y_fp8_ptr = param_global_u8("p_y_fp8")
+  let y_sf_ptr = param_global_u8("p_y_sf")
+  let m_param = param_u32("p_m")
+
+  # Phased 40 KiB SMEM pool (fits strictly under 48 KiB static SMEM ceiling):
+  #   Phase 1 (GEMM): s_w[0..16384), s_x[16384..24576), s_cos[24576..32768), s_sin[32768..40960)
+  #   Phase 2 (DSMEM reduce): s_red[0..32768) = [8 src_ranks][8 rows][128 cols] F32
+  let s_pool = alloc_smem("s_pool", 40960, align = 16)
+  let s_mb = alloc_smem("s_mb", 16, align = 8)
+  let rope_pipe = make_pipeline("rope_pipe", 1)
+
+  let s_w_base = s_pool.base
+  let s_x_base = u32_add_imm(s_pool.base, 16384)
+  let s_cos_base = u32_add_imm(s_pool.base, 24576)
+  let s_sin_base = u32_add_imm(s_pool.base, 32768)
+
+  let tid = tid_x()
+  let rank = cluster_rank()
+  let n_tile = cta_y()
+  let g = cta_z()
+  let warp = tid >> 5
+  let lane = u32_and_imm(tid, 31)
+  let group_id = lane >> 2
+  let t_in_g = u32_and_imm(lane, 3)
+
+  # Prefetch static RoPE cos/sin (16,384 B auto-summed expect_tx) and init
+  # cluster DSMEM reduction mbarrier (32,768 B) before waiting on PDL predecessor.
+  if eq_u32(tid, 0) {
+    mbar_init(MBarrier { addr = s_mb.base }, 1)
+    mbar_arrive_expect_tx(s_mb.base, 32768)
+    with st <- with_write_stage(rope_pipe, u32_const(0))
+    async_copy(st, s_cos_base, global_addr(cos_ptr), 8192)
+    async_copy(st, s_sin_base, global_addr(sin_ptr), 8192)
+  }
+  fence_mbarrier_init_cluster()
+  cluster_barrier()
+  pdl_wait()
+
+  let acc0 = zero_acc()
+  let acc1 = zero_acc()
+  let acc2 = zero_acc()
+  let acc3 = zero_acc()
+  let acc4 = zero_acc()
+  let acc5 = zero_acc()
+  let acc6 = zero_acc()
+  let acc7 = zero_acc()
+  let accs = [acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7]
+
+  let row32 = tid >> 3
+  let col16 = u32_and_imm(tid, 7) << 4
+  let col16_sw = col16 ^ (u32_and_imm(row32, 7) << 4)
+  let g_m_base = g * m_param
+  let w_tile_base = global_addr(w_ptr) + mul_wide_u32_imm(g, 16777216) +
+    mul_wide_u32_imm((n_tile << 7) + row32, 8192)
+  let zero4 = Vec4U32 {
+    w0 = u32_const(0),
+    w1 = u32_const(0),
+    w2 = u32_const(0),
+    w3 = u32_const(0),
+  }
+
+  # Phase 1: 8 K-stages of 64 BF16 dims (512 dims per Split-K CTA) using
+  # bank-conflict-free 16-byte XOR-swizzled SMEM.
+  for stage in device_range(0, 8) {
+    let k_byte_off = (rank << 10) + (stage << 7)
+    let k_col_off = zext_u64(k_byte_off + col16)
+    let w_stage_ptr = w_tile_base + k_col_off
+    let smem_w_dst = s_w_base + (row32 << 7) + col16_sw
+    var wr = 0
+    while wr < 4 {
+      let wv = load_global_v4_u32(w_stage_ptr, wr * 262144, nc = true)
+      store_shared_v4_u32(smem_w_dst, wv, wr * 4096)
+      wr = wr + 1
+    }
+
+    let smem_x_dst = s_x_base + (row32 << 7) + col16_sw
+    if lt_u32_reg(row32, m_param) {
+      let x0_ptr = global_addr(x_ptr) + mul_wide_u32_imm(g_m_base + row32, 8192) + k_col_off
+      store_shared_v4_u32(smem_x_dst, load_global_v4_u32(x0_ptr, 0, nc = true), 0)
+    } else {
+      store_shared_v4_u32(smem_x_dst, zero4, 0)
+    }
+    let row32_hi = u32_add_imm(row32, 32)
+    if lt_u32_reg(row32_hi, m_param) {
+      let x1_ptr = global_addr(x_ptr) + mul_wide_u32_imm(g_m_base + row32_hi, 8192) + k_col_off
+      store_shared_v4_u32(smem_x_dst, load_global_v4_u32(x1_ptr, 0, nc = true), 4096)
+    } else {
+      store_shared_v4_u32(smem_x_dst, zero4, 4096)
+    }
+    cta_barrier()
+
+    # Stage 7 = trailing 64 dims of each 512-dim head: in-place BF16 inv-RoPE in SMEM.
+    if eq_u32(stage, 7) {
+      let rs = wait_read(rope_pipe, u32_const(0), u32_const(0))
+      if eq_u32(tid, 0) {
+        release_read(rs)
+      }
+      var rp = 0
+      while rp < 8 {
+        let pg = u32_add_imm(tid, rp * 256)
+        let r_idx = pg >> 5
+        let pair_idx = u32_and_imm(pg, 31)
+        if lt_u32_reg(r_idx, m_param) {
+          let p_off_cs = (r_idx << 7) + (pair_idx << 2)
+          let p_off_x = (r_idx << 7) + ((pair_idx << 2) ^ (u32_and_imm(r_idx, 7) << 4))
+          let word = load_shared_u32(s_x_base + p_off_x)
+          let even_f = bitcast_u32_to_f32(word << 16)
+          let odd_f = bitcast_u32_to_f32(u32_and_imm(word, 4294901760))
+          let cos_v = load_shared_f32(s_cos_base + p_off_cs)
+          let sin_v = load_shared_f32(s_sin_base + p_off_cs)
+          store_shared_u32(s_x_base + p_off_x, gptj_inv_rope_bf16(even_f, odd_f, cos_v, sin_v))
+        }
+        rp = rp + 1
+      }
+    }
+    fence_proxy_async_shared()
+    cta_barrier()
+
+    # 4 unrolled k=16 MMA sub-steps across active M-tiles (Swap-AB: W is read once).
+    let sw_row_base = s_w_base + (warp << 11) + (group_id << 7)
+    let sx_row_base = s_x_base + (group_id << 7)
+    let sw_mask = group_id << 4
+    let t_col4 = t_in_g << 2
+    var ks = 0
+    while ks < 4 {
+      let kb = ks * 32
+      let c_lo = (u32_const(kb) ^ sw_mask) + t_col4
+      let c_hi = (u32_const(kb + 16) ^ sw_mask) + t_col4
+      let a = Vec4U32 {
+        w0 = load_shared_u32(sw_row_base + c_lo, 0),
+        w1 = load_shared_u32(sw_row_base + c_lo, 1024),
+        w2 = load_shared_u32(sw_row_base + c_hi, 0),
+        w3 = load_shared_u32(sw_row_base + c_hi, 1024),
+      }
+      let sx_lo = sx_row_base + c_lo
+      let sx_hi = sx_row_base + c_hi
+      var mt = 0
+      while mt < 8 {
+        let mt_i = mt
+        let acc_cur = accs[mt_i]
+        if lt_u32_reg(u32_const(mt_i * 8), m_param) {
+          let m_off = mt_i * 1024
+          let b = Vec2U32 {
+            w0 = load_shared_u32(sx_lo, m_off),
+            w1 = load_shared_u32(sx_hi, m_off),
+          }
+          let _ = mma_sync_m16n8k16_bf16(acc_cur, a, b)
+        }
+        mt = mt + 1
+      }
+      ks = ks + 1
+    }
+    cta_barrier()
+  }
+
+  # Phase 2: Active-M-pruned 8-CTA Cluster Split-K DSMEM reduce-scatter.
+  # Only scatter to active peer ranks (pt * 8 < M), cutting DSMEM traffic by
+  # up to 8x at low batch (M=1..8).
+  cluster_barrier()
+  let n0_in_tile = (warp << 4) + group_id
+  let n1_in_tile = u32_add_imm(n0_in_tile, 8)
+  let m0_in_tile = t_in_g << 1
+  let m1_in_tile = u32_add_imm(m0_in_tile, 1)
+  var pt = 0
+  while pt < 8 {
+    let pt_i = pt
+    let acc_pt = accs[pt_i]
+    if lt_u32_reg(u32_const(pt_i * 8), m_param) {
+      scatter_acc_to_peer(
+        s_pool.base,
+        s_mb.base,
+        rank,
+        pt_i,
+        n0_in_tile,
+        n1_in_tile,
+        m0_in_tile,
+        m1_in_tile,
+        acc_pt,
+      )
+    }
+    pt = pt + 1
+  }
+
+  let rank_row_base = rank << 3
+  if lt_u32_reg(rank_row_base, m_param) {
+    if eq_u32(tid, 0) {
+      mbar_wait_parity(s_mb.base, u32_const(0))
+    }
+  }
+  cta_barrier()
+
+  # Phase 3: Active ranks reduce owned rows [rank*8..rank*8+7] -> BF16 + 128x4 MXFP8;
+  # inactive ranks & Warps 4..7 zero trailing pad rows [M..127] in parallel.
+  let zero2 = Vec2U32 { w0 = u32_const(0), w1 = u32_const(0) }
+  let l16 = u32_and_imm(tid, 15)
+  let grp4 = group4(l16)
+  let col_in_tile = l16 << 3
+  let n_col = (n_tile << 7) + col_in_tile
+  if lt_u32(tid, 128) {
+    let row_local = tid >> 4
+    let row = rank_row_base + row_local
+    if lt_u32_reg(rank_row_base, m_param) {
+      let base_cell = s_pool.base + (row_local << 9) + (col_in_tile << 2)
+      var sum8 = load_shared_vec8_f32(base_cell)
+      var sr = 1
+      while sr < 8 {
+        sum8 = vec8_add(sum8, load_shared_vec8_f32(u32_add_imm(base_cell, sr * 4096)))
+        sr = sr + 1
+      }
+      let bf16_4 = pack_bf16x8(sum8)
+      let bf16_f32 = unpack_bf16x8(bf16_4)
+      let q = quantize_mxfp8(bf16_f32, grp4)
+      if lt_u32_reg(row, m_param) {
+        let y_b_ptr = global_addr(y_bf16_ptr) + mul_wide_u32_imm(g_m_base + row, 4096) + (zext_u64(n_col) << 1)
+        store_global_v4_u32(y_b_ptr, 0, bf16_4)
+        store_u8x8(y_fp8_ptr, (g << 7) + row, WOA_N, n_col, q.data)
+        if group_leader(grp4) {
+          store_scale_128x4_global(y_sf_ptr, g, n_tile, 16, row, grp4, q.scale)
+        }
+      } else {
+        store_u8x8(y_fp8_ptr, (g << 7) + row, WOA_N, n_col, zero2)
+        if group_leader(grp4) {
+          store_scale_128x4_global(y_sf_ptr, g, n_tile, 16, row, grp4, u32_const(0))
+        }
+      }
+    } else {
+      store_u8x8(y_fp8_ptr, (g << 7) + row, WOA_N, n_col, zero2)
+      if group_leader(grp4) {
+        store_scale_128x4_global(y_sf_ptr, g, n_tile, 16, row, grp4, u32_const(0))
+      }
+    }
+  } else {
+    let row_hi = u32_add_imm(rank_row_base + ((tid - u32_const(128)) >> 4), 64)
+    store_u8x8(y_fp8_ptr, (g << 7) + row_hi, WOA_N, n_col, zero2)
+    if group_leader(grp4) {
+      store_scale_128x4_global(y_sf_ptr, g, n_tile, 16, row_hi, grp4, u32_const(0))
+    }
+  }
+  cluster_barrier()
+  cta_barrier()
+  pdl_launch_dependents()
+}
+
+## Emit verified PTX for Pilot 7 (`simt_pilot_inv_rope_wo_a_mxfp8`) on `arch`.
+pub fn pilot_inv_rope_wo_a_mxfp8_ptx(arch: SimtArch = Sm100a) -> Result[String, VerifyError] =
+  emit_ptx(pilot_inv_rope_wo_a_mxfp8_plan(arch))
+
+# ---- Dual-arch & launch-spec verification tests ----
+
+test "pilot 7 inv-RoPE + wo_a + 128x4 MXFP8 verifies and emits valid dual-arch PTX under 48 KiB SMEM" {
+  for arch in [Sm100a, Sm90a] {
+    let plan = pilot_inv_rope_wo_a_mxfp8_plan(arch)
+    assert len(plan.params) == 8
+    assert plan.pdl
+    assert plan_static_smem_bytes(plan) <= 49152
+    let spec = simt_launch_spec(plan, WOA_SPLIT_K, WOA_N / 128, WOA_GROUPS, cluster = Some((8, 1, 1)))
+    assert match validate_simt_launch(plan, spec) { Ok(_) -> true, Err(_) -> false }
+    let ptx = match pilot_inv_rope_wo_a_mxfp8_ptx(arch) {
+      Ok(s) -> s
+      Err(e) -> panic("emit failed: ${e.code}: ${e.message}")
+    }
+    assert str.contains(ptx, ".entry simt_pilot_inv_rope_wo_a_mxfp8(")
+    assert str.contains(ptx, ".reqntid 256, 1, 1")
+    assert str.contains(ptx, "mbarrier.arrive.expect_tx.shared::cta.b64 _, [")
+    assert str.contains(ptx, "], 16384;")
+    assert str.contains(ptx, "], 32768;")
+    assert str.contains(ptx, "griddepcontrol.wait;")
+    assert str.contains(ptx, "fence.proxy.async.shared::cta;")
+    assert str.contains(ptx, "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32")
+    assert str.contains(ptx, "mapa.shared::cluster.u32")
+    assert str.contains(ptx, "st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.f32")
+    assert str.contains(ptx, "cvt.rn.satfinite.e4m3x2.f32")
+    assert str.contains(ptx, "griddepcontrol.launch_dependents;")
+  }
+}
