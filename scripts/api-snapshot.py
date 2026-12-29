@@ -258,8 +258,30 @@ def java_signature_inputs(specs: list) -> dict:
     return inputs
 
 
-def snapshot(root: str, dawn: list, java_signatures=None) -> dict:
+def package_uses_java(pkg_dir: str, manifest_path: str) -> bool:
+    """Return True if a package declares [java-deps] or contains `use java`."""
+    with open(manifest_path, encoding="utf-8") as fh:
+        for line in fh:
+            if line.strip() == "[java-deps]":
+                return True
+    src_dir = os.path.join(pkg_dir, "src")
+    if os.path.isdir(src_dir):
+        for dirpath, _, filenames in os.walk(src_dir):
+            for fname in filenames:
+                if not fname.endswith(".dawn"):
+                    continue
+                with open(os.path.join(dirpath, fname), encoding="utf-8") as fh:
+                    for line in fh:
+                        stripped = line.lstrip()
+                        if stripped.startswith("use java ") or stripped.startswith("use java."):
+                            return True
+    return False
+
+
+def snapshot(root: str, dawn: list, java_signatures=None, skip_java_packages: bool = False) -> dict:
     java_signatures = {} if java_signatures is None else java_signatures
+    if skip_java_packages and java_signatures:
+        raise SnapshotError("--skip-java-packages cannot be combined with --java-signatures")
     packages = sorted(glob.glob(os.path.join(root, "packages", "*", "dawn.toml")))
     targets = {os.path.relpath(os.path.dirname(path), root) for path in packages}
     unknown = sorted(set(java_signatures) - targets)
@@ -274,6 +296,8 @@ def snapshot(root: str, dawn: list, java_signatures=None) -> dict:
     for manifest_path in packages:
         pkg = os.path.dirname(manifest_path)
         rel = os.path.relpath(pkg, root)
+        if skip_java_packages and package_uses_java(pkg, manifest_path):
+            continue
         fields = manifest(manifest_path)
         name = fields["name"]
         if name in units:
@@ -491,6 +515,8 @@ def main() -> int:
                     help="repository root (default: the one holding this script)")
     ap.add_argument("--java-signatures", action="append", default=[], metavar="TARGET=MANIFEST",
                     help="pass raw Java metadata to this package directory (repeatable)")
+    ap.add_argument("--skip-java-packages", action="store_true",
+                    help="omit packages requiring Java metadata (used by zero-JDK Schema 3)")
     args = ap.parse_args()
     if args.self_test:
         return self_test()
@@ -529,7 +555,8 @@ def main() -> int:
 
     root = os.path.abspath(args.root)
     try:
-        snap = snapshot(root, dawn_cmd, java_signature_inputs(args.java_signatures))
+        snap = snapshot(root, dawn_cmd, java_signature_inputs(args.java_signatures),
+                        skip_java_packages=args.skip_java_packages)
     except SnapshotError as exc:
         print(f"api-snapshot: {exc}", file=sys.stderr)
         return 1

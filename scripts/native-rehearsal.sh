@@ -131,5 +131,54 @@ case ${1:?rehearsal command required} in
     python3 scripts/release_publish.py --env rehearsal \
       --tag "$TAG" --dir "$RUNNER_TEMP/rehearsal-assets"
     ;;
+  api-schema3)
+    python3 scripts/api-diff.py --self-test
+    python3 scripts/api-snapshot.py \
+      --dawnc "$PWD/dawnc-linux-x86_64" \
+      --skip-java-packages \
+      -o dawn-pub-api.json
+    python3 -B scripts/native_fetch.py previous-api --current "$TAG" --out previous
+    if [ -f previous/dawn-pub-api.json ]; then
+      python3 scripts/api-diff.py previous/dawn-pub-api.json dawn-pub-api.json -o dawn-pub-api-diff.md
+    else
+      python3 scripts/api-diff.py dawn-pub-api.json -o dawn-pub-api-diff.md
+    fi
+    ;;
+  produce-schema3)
+    test -f dual-cc-proof/dual-cc-proof.json
+    python3 scripts/native_release.py produce \
+      --schema 3 \
+      --lock scripts/native-seed-lock.json \
+      --native dawnc-linux-x86_64 \
+      --builder native-chain/dawnc-stage-a \
+      --dual-cc-proof dual-cc-proof/dual-cc-proof.json \
+      --pub-api dawn-pub-api.json --pub-api-diff dawn-pub-api-diff.md \
+      --chain-receipt native-chain/chain-receipt.json \
+      --env rehearsal --expect-tag "$TAG" \
+      --out "$RUNNER_TEMP/rehearsal-assets"
+    ;;
+  publish-schema3)
+    SCHEMA3_INSTALL_ASSETS=(
+      dawnc-linux-x86_64
+      dawnc-linux-x86_64.sha256
+      dawn-toolchain.json
+      install-native.py
+    )
+    REPORT_ASSETS=(
+      dawn-pub-api.json
+      dawn-pub-api-diff.md
+      native-bootstrap.json
+    )
+    EXPECTED_ASSETS=("${SCHEMA3_INSTALL_ASSETS[@]}" "${REPORT_ASSETS[@]}")
+    if [ "$(ls "$RUNNER_TEMP/rehearsal-assets" | sort)" != "$(printf '%s\n' "${EXPECTED_ASSETS[@]}" | sort)" ]; then
+      echo "::error::the assembled schema 3 assets are not the declared seven-asset contract"
+      exit 1
+    fi
+    python3 scripts/native_release.py aggregate --schema 3 --env rehearsal \
+      --lock scripts/native-seed-lock.json \
+      "$RUNNER_TEMP/rehearsal-assets" "$TAG"
+    python3 scripts/release_publish.py --env rehearsal \
+      --tag "$TAG" --dir "$RUNNER_TEMP/rehearsal-assets"
+    ;;
   *) echo "unknown rehearsal command" >&2; exit 2 ;;
 esac
