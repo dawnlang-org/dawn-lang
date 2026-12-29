@@ -78,18 +78,18 @@ MUTATIONS = {
         "src/check/checker.dawn",
         ((
             '''  cx1 = pop_scope(cx1)
-  (cx1, TSFor(tp, loop_t, fx, tx_to, wit, bx, hj, owner_off(cx, lo), owner_off(cx, hi)))
+  (cx1, TSFor(tp, loop_t, fx, tx_to, inclusive, wit, bx, hj, owner_off(cx, lo), owner_off(cx, hi)))
 ''',
-            "  (cx1, TSFor(tp, loop_t, fx, tx_to, wit, bx, hj, owner_off(cx, lo), owner_off(cx, hi)))\n",
+            "  (cx1, TSFor(tp, loop_t, fx, tx_to, inclusive, wit, bx, hj, owner_off(cx, lo), owner_off(cx, hi)))\n",
         ),),
     ),
     "skip-LSP-visit": (
         "src/lsp/lspq.dawn",
         ((
-            '''        Some(TSFor(tpat, _, tfrom, tto, _, tbody, _, _, _)) -> {
+            '''        Some(TSFor(tpat, _, tfrom, tto, _, _, tbody, _, _, _)) -> {
           q = visit_pat(qc, q, pat, Some(tpat))
 ''',
-            '''        Some(TSFor(tpat, _, tfrom, tto, _, tbody, _, _, _)) -> {
+            '''        Some(TSFor(tpat, _, tfrom, tto, _, _, tbody, _, _, _)) -> {
           q = q
 ''',
         ),),

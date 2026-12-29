@@ -46,6 +46,8 @@ prints how many there are on every run.
 
 | [jvm-retirement-policy.md](jvm-retirement-policy.md) | current | JVM 后端、`docs/spec.md` §9、Java 类型解析 LSP 的冻结与 `jvm-final` 归档政策、六道退出门槛（含双 C 编译器交叉验真）与后缀 `!` 进入 Dawn 1.0 移出复审公告。 |
 
+| [l4b-range-patterns-design.md](l4b-range-patterns-design.md) | current | Wave 3 `L4b-1`：闭区间模式 `lo..=hi`（整数、ASCII 字节、`std/int` 定宽整数与 `Char`）、防溢出区间穷尽性与不可达臂判定，以及 `INT_MAX` 安全的含上界循环 `for i in lo..=hi`。 |
+
 ## 权威规范
 
 | 文档 | 生命周期 | 说明 |
