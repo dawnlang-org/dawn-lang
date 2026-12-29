@@ -88,6 +88,12 @@ MUTATIONS = {
         "    if (dawn_stdout_is_tty) {\n      fflush(stdout);\n    }",
         "    if (dawn_stdout_is_tty) {\n    }",
     ),),
+    # dawn_io_read_line skips its unconditional TTY flush before dawn_stdin_may_block
+    "no-tty-readline-flush": ((
+        RT,
+        "  if (dawn_stdout_is_tty) {\n    fflush(stdout);\n  }\n  dawn_stdin_may_block();",
+        "  dawn_stdin_may_block();",
+    ),),
     # Pipe/file redirection branch uses _IOLBF instead of 64 KiB _IOFBF
     "pipe-uses-lbf": ((
         RT,

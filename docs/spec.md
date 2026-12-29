@@ -1713,7 +1713,7 @@ fn classify(n: Int) -> String = {
 
 ```dawn
 fn roundtrip_temp(payload: Bytes) -> Result[Bytes, ForeignError] !Fs !io = {
-  with path <- bracket(io.temp_file("dawn-", ".bin")?, p => { let _ = io.remove_file(p) })
+  with path <- bracket(io.temp_file("", "dawn-")?, p => { let _ = io.delete(p) })
   io.write_bytes(path, payload)?
   io.read_bytes(path)
 }
@@ -1724,7 +1724,7 @@ fn roundtrip_temp(payload: Bytes) -> Result[Bytes, ForeignError] !Fs !io = {
 上面那段等价于
 
 ```dawn
-bracket(io.temp_file("dawn-", ".bin")?, p => { let _ = io.remove_file(p) }, path => {
+bracket(io.temp_file("", "dawn-")?, p => { let _ = io.delete(p) }, path => {
   io.write_bytes(path, payload)?
   io.read_bytes(path)
 })

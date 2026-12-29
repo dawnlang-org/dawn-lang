@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ dfbcb88cf95891cb -->
+<!-- doc-check: translation-of docs/spec.md @ 531ec6eb6646b9e4 -->
 
 # Dawn Language Specification
 
@@ -2250,7 +2250,7 @@ fn classify(n: Int) -> String = {
 
 ```dawn
 fn roundtrip_temp(payload: Bytes) -> Result[Bytes, ForeignError] !Fs !io = {
-  with path <- bracket(io.temp_file("dawn-", ".bin")?, p => { let _ = io.remove_file(p) })
+  with path <- bracket(io.temp_file("", "dawn-")?, p => { let _ = io.delete(p) })
   io.write_bytes(path, payload)?
   io.read_bytes(path)
 }
@@ -2261,7 +2261,7 @@ are packed into `x => { ... }` and attached as `f`'s **last** argument, and the 
 becomes the block's value at that point. The snippet above is equivalent to
 
 ```dawn
-bracket(io.temp_file("dawn-", ".bin")?, p => { let _ = io.remove_file(p) }, path => {
+bracket(io.temp_file("", "dawn-")?, p => { let _ = io.delete(p) }, path => {
   io.write_bytes(path, payload)?
   io.read_bytes(path)
 })
