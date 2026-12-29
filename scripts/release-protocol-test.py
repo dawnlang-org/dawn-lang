@@ -722,6 +722,8 @@ def _validate_nightly_workflow(wf):
     for required in (
         "scripts/nightly-native-b.py run-zero-java",
         "/".join(("scripts", "core-lint-contract", "run.py")) + " --dawnc",
+        "/".join(("scripts", "core-sites", "check.py")) + " --dawnc",
+        "/".join(("scripts", "core-sites", "run.py")) + " --dawnc",
         "/".join(("scripts", "c-map", "check.py")) + " --dawnc",
         "/".join(("scripts", "c-map", "run.py")) + " --dawnc",
         "/".join(("scripts", "core-lint-contract", "corpus.sh")) + " --dawnc",
@@ -730,6 +732,30 @@ def _validate_nightly_workflow(wf):
     ):
         if required not in cln_runs:
             raise ValueError(f"workflow-nightly: core-lint-native missing {required!r}")
+
+    # Zero-Java nightly property jobs (fmt/diag/lex).
+    for prop_job, prop_dir in (
+        ("fmt-properties", "fmt-properties"),
+        ("diag-properties", "diag-properties"),
+        ("lex-properties", "lex-properties"),
+    ):
+        pj = jobs.get(prop_job)
+        if not isinstance(pj, dict):
+            raise ValueError(f"workflow-nightly: missing {prop_job} job")
+        if pj.get("env", {}).get("JAVA_HOME") != "/nonexistent":
+            raise ValueError(f"workflow-nightly: {prop_job} must pin JAVA_HOME=/nonexistent")
+        pj_blob = json.dumps(pj)
+        for forbidden in ("dawn-toolchain", "DAWN_SEED_CHAIN=jar", "dawn-selfhost.jar"):
+            if forbidden in pj_blob:
+                raise ValueError(f"workflow-nightly: {prop_job} must not reference {forbidden!r}")
+        pj_runs = "\n".join(str(s.get("run", "")) for s in pj.get("steps", []))
+        script_path = "/".join(("scripts", prop_dir, "run.py"))
+        for required in (
+            "scripts/nightly-native-b.py run-zero-java",
+            f"{script_path} --dawnc",
+        ):
+            if required not in pj_runs:
+                raise ValueError(f"workflow-nightly: {prop_job} missing {required!r}")
 
     # Zero-Java native-dual-cc-fixpoint job checks.
     dcc = jobs.get("native-dual-cc-fixpoint")

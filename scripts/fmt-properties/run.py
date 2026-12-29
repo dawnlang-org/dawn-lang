@@ -87,10 +87,6 @@ kind of finding appears or goes, not every night the same files are listed.
 
 import argparse
 import os
-
-# JVM CLI regression oracle; keep this consumer independent of the default chain
-# unless an explicit --dawnc / DAWNC_BIN native driver is supplied.
-os.environ["DAWN_SEED_CHAIN"] = "jar"
 import random
 import re
 import shutil
@@ -845,7 +841,17 @@ def main():
         os.environ.pop("DAWN_SEED_CHAIN", None)
         os.environ.pop("DAWN_SEED", None)
     elif a.dawn is None:
-        a.dawn = os.path.join(ROOT, "bin", "dawn")
+        scripts_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from native_driver_contract import ensure_default_native_dawnc
+        try:
+            a.dawn, _ = ensure_default_native_dawnc(ROOT)
+        except ValueError as err:
+            print(f"fmt-properties: {err}", file=sys.stderr)
+            return 2
+        os.environ.pop("DAWN_SEED_CHAIN", None)
+        os.environ.pop("DAWN_SEED", None)
     if a.self_test:
         return self_test(a.dawn)
 

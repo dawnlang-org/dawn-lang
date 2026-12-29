@@ -56,9 +56,6 @@ mutant's jar).
 """
 
 import os
-
-# JVM __emitc source-map oracle; preserve the independent JVM consumer.
-os.environ["DAWN_SEED_CHAIN"] = "jar"
 import importlib.util
 from pathlib import Path
 import re
@@ -72,8 +69,8 @@ HERE = ROOT / "scripts" / "c-map"
 sys.path.insert(0, str(HERE))
 from dawnmap import load, unit_line  # noqa: E402
 
-DAWN_BIN = os.environ.get("DAWN_BIN", str(ROOT / "bin" / "dawn"))
-DAWN = (["java", "-XX:-UsePerfData", "-Xss512m", "-Xmx4g", "-jar", DAWN_BIN] if DAWN_BIN.endswith(".jar") else [DAWN_BIN])
+DAWN_BIN = os.environ.get("DAWN_BIN", "")
+DAWN = (["java", "-XX:-UsePerfData", "-Xss512m", "-Xmx4g", "-jar", DAWN_BIN] if DAWN_BIN.endswith(".jar") else ([DAWN_BIN] if DAWN_BIN else []))
 NATIVE_MODE = False
 KERNELS = ROOT / "scripts" / "tile-golden" / "kernels.dawn"
 
@@ -86,7 +83,10 @@ def configure_native_driver(candidate: str) -> None:
         raise ValueError(f"cannot load {contract_path}")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    resolved, _banner = mod.verify_native_dawnc(candidate)
+    if candidate:
+        resolved, _banner = mod.verify_native_dawnc(candidate)
+    else:
+        resolved, _banner = mod.ensure_default_native_dawnc(ROOT)
     os.environ.pop("DAWN_SEED_CHAIN", None)
     os.environ.pop("DAWN_SEED", None)
     DAWN = [resolved]
@@ -459,14 +459,14 @@ def main():
         else:
             rest.append(argv[i])
             i += 1
-    if dawnc_arg:
+    if rest == ["--self-test"]:
+        return self_test()
+    if dawnc_arg or not DAWN:
         try:
             configure_native_driver(dawnc_arg)
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
             sys.exit(2)
-    if rest == ["--self-test"]:
-        return self_test()
     names = rest or CASES
     unknown = [n for n in names if n not in CASES]
     if unknown:
