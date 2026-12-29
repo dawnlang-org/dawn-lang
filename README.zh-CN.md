@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of README.md @ 2bcdc8107b6390ef -->
+<!-- doc-check: translation-of README.md @ 9decea0d1c88e834 -->
 
 <p align="center">
   <a href="https://dawnlang.org">
@@ -94,7 +94,7 @@ NVIDIA GPU 上验证。
 ## 亮点
 
 - **效果写在类型里。** 函数默认是纯的，做 IO 要写 `!io`。具名效果用 `effect` 声明、用
-  `with handle` 应答，这一层的内部使用者就在本仓（`std/io`、`std/gpu`、`std/mem`）。
+  `with handle` 应答，这一层的内部使用者就在本仓（`std/io`、`std/gpu`、`std/mem`、`std/arena`、`std/net`、`std/domain`）。
   （[spec §6.5](docs/spec.md)）
 - **两个平级后端，同一个答案。** 每次 push，差分语料都把每个程序分别放到 JVM 与 C 后端上跑，
   比对 stdout、stderr 与退出码；自举链必须到达逐字节一致的不动点 B == C。

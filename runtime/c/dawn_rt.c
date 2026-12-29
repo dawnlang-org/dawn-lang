@@ -8325,3 +8325,301 @@ __attribute__((noinline, cold)) static void dawn_arena_dispose(void *p) {
   }
 #endif
 }
+
+/* ---- Compiler-facing std/arena runtime primitives (Wave 2 R3-B) ---------
+ *
+ * `dawn_arena_run_guard` owns the single `DAWN_K_ARENA` guard object in its
+ * own outermost `DAWN_OWN_FRAME(1)` (`rc = 1`, never exposed to user RC) and
+ * invokes `thunk` inside a strictly inner `noinline` child frame so all
+ * callback locals unwind before `dawn_arena_dispose` runs on all 4 exit paths
+ * (normal return, panic/fault/catch_panic, explicit discard(k), and bare drop
+ * of a suspended `DAWN_K_CTL` continuation with zero user callbacks).
+ *
+ * All arena payload headers and data buffers live strictly inside raw-libc
+ * arena chunks with zero `dawn_hdr` headers and zero Perceus RC traffic. */
+
+#define DAWN_ARENA_MAX_BYTES_CAP ((int64_t)2147483639)
+#define DAWN_ARENA_MAX_ELEMS ((int64_t)268435455)
+
+typedef struct {
+  dawn_arena *arena;
+  int64_t len;
+  int64_t cap;
+  unsigned char *data;
+} dawn_arena_bytes_hdr;
+
+typedef struct {
+  int64_t len;
+  int64_t *data;
+} dawn_arena_i64_hdr;
+
+typedef struct {
+  int64_t len;
+  double *data;
+} dawn_arena_f64_hdr;
+
+static __attribute__((noinline)) void *dawn_arena_run_child(
+    dawn_arena *a, dawn_clo *thunk) {
+  void *(*fn)(dawn_clo *, void *, void *) =
+      (void *(*)(dawn_clo *, void *, void *))thunk->fn;
+  return fn(thunk, dawn_box_int((int64_t)(intptr_t)a), dawn_box_unit(DAWN_UNIT));
+}
+
+void *dawn_arena_run_guard(dawn_clo *thunk) {
+  DAWN_OWN_FRAME(1);
+  dawn_arena *a = dawn_arena_new(DAWN_ARENA_DEFAULT_CHUNK);
+  dawn_own[1] = a;
+  void *res = dawn_arena_run_child(a, thunk);
+  dawn_drop(dawn_take(&dawn_own[1]));
+  DAWN_RETURN(res);
+}
+
+static dawn_arena *dawn_arena_from_raw(int64_t arena_raw) {
+  dawn_arena *a = (dawn_arena *)(intptr_t)arena_raw;
+  if (a == NULL || a->h.kind != DAWN_K_ARENA || a->h.rc <= 0) {
+    dawn_panic(DAWN_LIT("arena: invalid or destroyed arena scope"));
+  }
+  return a;
+}
+
+static void dawn_arena_bytes_ensure(dawn_arena_bytes_hdr *hdr, int64_t extra) {
+  if (extra <= 0) return;
+  if (hdr->len > DAWN_ARENA_MAX_BYTES_CAP - extra) {
+    dawn_panic(DAWN_LIT("ArenaBytes length exceeds limit"));
+  }
+  int64_t need = hdr->len + extra;
+  if (need <= hdr->cap) return;
+  int64_t ncap = hdr->cap > 0 ? hdr->cap : 16;
+  while (ncap < need) {
+    if (ncap > DAWN_ARENA_MAX_BYTES_CAP / 2) {
+      ncap = DAWN_ARENA_MAX_BYTES_CAP;
+      break;
+    }
+    ncap *= 2;
+  }
+  unsigned char *nb = (unsigned char *)dawn_arena_alloc(hdr->arena, (size_t)ncap, 8u);
+  if (nb == NULL) dawn_panic(DAWN_LIT("arena: out of memory"));
+  if (hdr->len > 0 && hdr->data != NULL) {
+    memcpy(nb, hdr->data, (size_t)hdr->len);
+  }
+  hdr->data = nb;
+  hdr->cap = ncap;
+}
+
+int64_t dawn_arena_bytes_new(int64_t arena_raw, int64_t cap) {
+  if (cap < 0 || cap > DAWN_ARENA_MAX_BYTES_CAP) {
+    dawn_panic(DAWN_LIT("ArenaBytes capacity out of range"));
+  }
+  dawn_arena *a = dawn_arena_from_raw(arena_raw);
+  dawn_arena_bytes_hdr *hdr = (dawn_arena_bytes_hdr *)dawn_arena_alloc(
+      a, sizeof(dawn_arena_bytes_hdr), _Alignof(dawn_arena_bytes_hdr));
+  if (hdr == NULL) dawn_panic(DAWN_LIT("arena: out of memory"));
+  hdr->arena = a;
+  hdr->len = 0;
+  hdr->cap = cap;
+  if (cap > 0) {
+    hdr->data = (unsigned char *)dawn_arena_alloc(a, (size_t)cap, 8u);
+    if (hdr->data == NULL) dawn_panic(DAWN_LIT("arena: out of memory"));
+  } else {
+    hdr->data = NULL;
+  }
+  return (int64_t)(intptr_t)hdr;
+}
+
+int64_t dawn_arena_bytes_len(int64_t h) {
+  const dawn_arena_bytes_hdr *hdr = (const dawn_arena_bytes_hdr *)(intptr_t)h;
+  return hdr->len;
+}
+
+int64_t dawn_arena_bytes_at(int64_t h, int64_t i) {
+  const dawn_arena_bytes_hdr *hdr = (const dawn_arena_bytes_hdr *)(intptr_t)h;
+  if (i < 0 || i >= hdr->len) {
+    char msg[96];
+    snprintf(msg, sizeof msg, "ArenaBytes index %lld out of bounds for length %lld",
+             (long long)i, (long long)hdr->len);
+    dawn_panic(dawn_str_copy(msg, (int64_t)strlen(msg)));
+  }
+  return (int64_t)hdr->data[i];
+}
+
+dawn_unit dawn_arena_bytes_set(int64_t h, int64_t i, int64_t v) {
+  dawn_arena_bytes_hdr *hdr = (dawn_arena_bytes_hdr *)(intptr_t)h;
+  if (i < 0 || i >= hdr->len) {
+    char msg[96];
+    snprintf(msg, sizeof msg, "ArenaBytes index %lld out of bounds for length %lld",
+             (long long)i, (long long)hdr->len);
+    dawn_panic(dawn_str_copy(msg, (int64_t)strlen(msg)));
+  }
+  hdr->data[i] = (unsigned char)(v & 0xFF);
+  return DAWN_UNIT;
+}
+
+dawn_unit dawn_arena_bytes_push(int64_t h, int64_t v) {
+  dawn_arena_bytes_hdr *hdr = (dawn_arena_bytes_hdr *)(intptr_t)h;
+  dawn_arena_bytes_ensure(hdr, 1);
+  hdr->data[hdr->len++] = (unsigned char)(v & 0xFF);
+  return DAWN_UNIT;
+}
+
+dawn_unit dawn_arena_bytes_append(int64_t h, const dawn_bytes *src) {
+  dawn_arena_bytes_hdr *hdr = (dawn_arena_bytes_hdr *)(intptr_t)h;
+  if (src == NULL || src->len <= 0) return DAWN_UNIT;
+  dawn_arena_bytes_ensure(hdr, src->len);
+  memcpy(hdr->data + hdr->len, src->p, (size_t)src->len);
+  hdr->len += src->len;
+  return DAWN_UNIT;
+}
+
+dawn_unit dawn_arena_bytes_append_str(int64_t h, const dawn_str *src) {
+  dawn_arena_bytes_hdr *hdr = (dawn_arena_bytes_hdr *)(intptr_t)h;
+  if (src == NULL || src->len <= 0) return DAWN_UNIT;
+  dawn_arena_bytes_ensure(hdr, src->len);
+  memcpy(hdr->data + hdr->len, src->p, (size_t)src->len);
+  hdr->len += src->len;
+  return DAWN_UNIT;
+}
+
+dawn_unit dawn_arena_bytes_copy_from(int64_t dst, int64_t src) {
+  dawn_arena_bytes_hdr *dh = (dawn_arena_bytes_hdr *)(intptr_t)dst;
+  const dawn_arena_bytes_hdr *sh = (const dawn_arena_bytes_hdr *)(intptr_t)src;
+  if (sh->len <= 0) return DAWN_UNIT;
+  int64_t slen = sh->len;
+  if (dh == sh) {
+    dawn_arena_bytes_ensure(dh, slen);
+    memcpy(dh->data + slen, dh->data, (size_t)slen);
+    dh->len += slen;
+    return DAWN_UNIT;
+  }
+  dawn_arena_bytes_ensure(dh, slen);
+  memcpy(dh->data + dh->len, sh->data, (size_t)slen);
+  dh->len += slen;
+  return DAWN_UNIT;
+}
+
+dawn_bytes *dawn_arena_bytes_to_bytes(int64_t h) {
+  const dawn_arena_bytes_hdr *hdr = (const dawn_arena_bytes_hdr *)(intptr_t)h;
+  int64_t n = hdr->len;
+  unsigned char *p = (unsigned char *)dawn_alloc((size_t)n + 1u);
+  if (n > 0 && hdr->data != NULL) memcpy(p, hdr->data, (size_t)n);
+  p[n] = 0;
+  return dawn_bytes_of(p, n);
+}
+
+int64_t dawn_arena_i64_new(int64_t arena_raw, int64_t n) {
+  if (n < 0 || n > DAWN_ARENA_MAX_ELEMS) {
+    dawn_panic(DAWN_LIT("ArenaI64Buf length out of range"));
+  }
+  dawn_arena *a = dawn_arena_from_raw(arena_raw);
+  dawn_arena_i64_hdr *hdr = (dawn_arena_i64_hdr *)dawn_arena_alloc(
+      a, sizeof(dawn_arena_i64_hdr), _Alignof(dawn_arena_i64_hdr));
+  if (hdr == NULL) dawn_panic(DAWN_LIT("arena: out of memory"));
+  hdr->len = n;
+  if (n > 0) {
+    hdr->data = (int64_t *)dawn_arena_alloc_zero(a, (size_t)n * sizeof(int64_t), _Alignof(int64_t));
+    if (hdr->data == NULL) dawn_panic(DAWN_LIT("arena: out of memory"));
+  } else {
+    hdr->data = NULL;
+  }
+  return (int64_t)(intptr_t)hdr;
+}
+
+int64_t dawn_arena_i64_len(int64_t h) {
+  const dawn_arena_i64_hdr *hdr = (const dawn_arena_i64_hdr *)(intptr_t)h;
+  return hdr->len;
+}
+
+int64_t dawn_arena_i64_at(int64_t h, int64_t i) {
+  const dawn_arena_i64_hdr *hdr = (const dawn_arena_i64_hdr *)(intptr_t)h;
+  if (i < 0 || i >= hdr->len) {
+    char msg[96];
+    snprintf(msg, sizeof msg, "ArenaI64Buf index %lld out of bounds for length %lld",
+             (long long)i, (long long)hdr->len);
+    dawn_panic(dawn_str_copy(msg, (int64_t)strlen(msg)));
+  }
+  return hdr->data[i];
+}
+
+dawn_unit dawn_arena_i64_set(int64_t h, int64_t i, int64_t v) {
+  dawn_arena_i64_hdr *hdr = (dawn_arena_i64_hdr *)(intptr_t)h;
+  if (i < 0 || i >= hdr->len) {
+    char msg[96];
+    snprintf(msg, sizeof msg, "ArenaI64Buf index %lld out of bounds for length %lld",
+             (long long)i, (long long)hdr->len);
+    dawn_panic(dawn_str_copy(msg, (int64_t)strlen(msg)));
+  }
+  hdr->data[i] = v;
+  return DAWN_UNIT;
+}
+
+dawn_unit dawn_arena_i64_fill(int64_t h, int64_t from, int64_t to, int64_t v) {
+  dawn_arena_i64_hdr *hdr = (dawn_arena_i64_hdr *)(intptr_t)h;
+  if (from < 0 || to < from || to > hdr->len) {
+    dawn_panic(DAWN_LIT("ArenaI64Buf fill range out of bounds"));
+  }
+  for (int64_t i = from; i < to; i++) hdr->data[i] = v;
+  return DAWN_UNIT;
+}
+
+int64_t dawn_arena_f64_new(int64_t arena_raw, int64_t n) {
+  if (n < 0 || n > DAWN_ARENA_MAX_ELEMS) {
+    dawn_panic(DAWN_LIT("ArenaF64Buf length out of range"));
+  }
+  dawn_arena *a = dawn_arena_from_raw(arena_raw);
+  dawn_arena_f64_hdr *hdr = (dawn_arena_f64_hdr *)dawn_arena_alloc(
+      a, sizeof(dawn_arena_f64_hdr), _Alignof(dawn_arena_f64_hdr));
+  if (hdr == NULL) dawn_panic(DAWN_LIT("arena: out of memory"));
+  hdr->len = n;
+  if (n > 0) {
+    hdr->data = (double *)dawn_arena_alloc_zero(a, (size_t)n * sizeof(double), _Alignof(double));
+    if (hdr->data == NULL) dawn_panic(DAWN_LIT("arena: out of memory"));
+  } else {
+    hdr->data = NULL;
+  }
+  return (int64_t)(intptr_t)hdr;
+}
+
+int64_t dawn_arena_f64_len(int64_t h) {
+  const dawn_arena_f64_hdr *hdr = (const dawn_arena_f64_hdr *)(intptr_t)h;
+  return hdr->len;
+}
+
+double dawn_arena_f64_at(int64_t h, int64_t i) {
+  const dawn_arena_f64_hdr *hdr = (const dawn_arena_f64_hdr *)(intptr_t)h;
+  if (i < 0 || i >= hdr->len) {
+    char msg[96];
+    snprintf(msg, sizeof msg, "ArenaF64Buf index %lld out of bounds for length %lld",
+             (long long)i, (long long)hdr->len);
+    dawn_panic(dawn_str_copy(msg, (int64_t)strlen(msg)));
+  }
+  return hdr->data[i];
+}
+
+dawn_unit dawn_arena_f64_set(int64_t h, int64_t i, double v) {
+  dawn_arena_f64_hdr *hdr = (dawn_arena_f64_hdr *)(intptr_t)h;
+  if (i < 0 || i >= hdr->len) {
+    char msg[96];
+    snprintf(msg, sizeof msg, "ArenaF64Buf index %lld out of bounds for length %lld",
+             (long long)i, (long long)hdr->len);
+    dawn_panic(dawn_str_copy(msg, (int64_t)strlen(msg)));
+  }
+  hdr->data[i] = v;
+  return DAWN_UNIT;
+}
+
+int64_t dawn_arena_live_count(void) {
+  uint64_t live = 0;
+  dawn_arena_stats(&live, NULL, NULL);
+  return (int64_t)live;
+}
+
+int64_t dawn_arena_live_chunk_count(void) {
+  uint64_t chunks = 0;
+  dawn_arena_stats(NULL, &chunks, NULL);
+  return (int64_t)chunks;
+}
+
+int64_t dawn_arena_destroyed_count(void) {
+  uint64_t destroyed = 0;
+  dawn_arena_stats(NULL, NULL, &destroyed);
+  return (int64_t)destroyed;
+}
