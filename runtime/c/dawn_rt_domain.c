@@ -1470,6 +1470,10 @@ int64_t dawn_io_domain_cpu_count(void) {
   return (n > 0) ? (int64_t)n : 1;
 }
 
+static int dawn_dom_wire_pack_ptr_with_dict(void *p, const dawn_shape *csh,
+                                            const dawn_dict *dict,
+                                            dawn_dom_wire *out);
+
 dawn_adt *dawn_io_domain_spawn(dawn_clo *entry) {
   if (entry == NULL || entry->h.kind != DAWN_K_CLO) {
     return dawn_io_foreign_err("domain.invalid_arg",
@@ -1501,7 +1505,10 @@ dawn_adt *dawn_io_domain_spawn(dawn_clo *entry) {
       if (dawn_mask_bit(&entry->capmask, entry->ncap, i)) {
         const dawn_shape *csh =
             (entry->cap_shapes != NULL) ? entry->cap_shapes[i] : NULL;
-        int rc = dawn_dom_wire_pack_ptr_shaped(entry->caps[i].p, csh, 0, &task->caps[i]);
+        const dawn_dict *cdict =
+            (entry->cap_dicts != NULL) ? entry->cap_dicts[i] : NULL;
+        int rc = dawn_dom_wire_pack_ptr_with_dict(entry->caps[i].p, csh, cdict,
+                                                  &task->caps[i]);
         if (rc != 0) {
           dawn_dom_task_free_caps_n(task, packed);
           dawn_sys_free(task);
@@ -3739,7 +3746,7 @@ static bool dawn_rtti_shape_subst(const dawn_shape *sh, int32_t nargs,
     }
     return true;
   }
-  if (depth > 64) return false;
+  if (depth > 256) return false;
   dawn_shape *existing = dawn_shape_memo_find(memo, sh);
   if (existing != NULL) {
     *out = existing;
@@ -3809,7 +3816,7 @@ static bool dawn_rtti_resolve_inner(const dawn_dict *dict, int depth,
   memset(out_desc, 0, sizeof *out_desc);
   *out_shape = NULL;
   if (dict == NULL || dict->nslots < 2 || dict->slots == NULL ||
-      dict->slots[0] == NULL || depth > 32) {
+      dict->slots[0] == NULL || depth > 256) {
     return false;
   }
   const dawn_type_desc *tmpl = (const dawn_type_desc *)dict->slots[0];
@@ -3895,6 +3902,20 @@ static bool dawn_rtti_resolve(const dawn_dict *dict, dawn_rtti_resolved *out) {
     return false;
   }
   return true;
+}
+
+static int dawn_dom_wire_pack_ptr_with_dict(void *p, const dawn_shape *csh,
+                                            const dawn_dict *dict,
+                                            dawn_dom_wire *out) {
+  if (csh == NULL && dict != NULL) {
+    dawn_rtti_resolved dyn;
+    if (dawn_rtti_resolve(dict, &dyn)) {
+      int rc = dawn_dom_wire_pack_ptr_shaped(p, dyn.shape, 0, out);
+      dawn_rtti_resolved_destroy(&dyn);
+      return rc;
+    }
+  }
+  return dawn_dom_wire_pack_ptr_shaped(p, csh, 0, out);
 }
 
 static dawn_shared_err dawn_tchan_send_wire(const dawn_tchan_handle *ch,
@@ -4142,6 +4163,10 @@ static dawn_adt *dawn_domain_unsupported(const char *call) {
 
 uint64_t dawn_dom_last_spawn_wire_bytes(void) { return 0; }
 int64_t dawn_io_domain_cpu_count(void) { return 1; }
+static int dawn_dom_wire_pack_ptr_with_dict(void *p, const dawn_shape *csh,
+                                            const dawn_dict *dict,
+                                            dawn_dom_wire *out);
+
 dawn_adt *dawn_io_domain_spawn(dawn_clo *entry) {
   (void)entry;
   return dawn_domain_unsupported("domain.spawn");

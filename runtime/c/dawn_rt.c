@@ -1475,6 +1475,7 @@ dawn_clo *dawn_clo_new(void *fn, int32_t ncap, uint64_t mask) {
   c->ncap = ncap;
   c->capmask.narrow = mask;
   c->cap_shapes = NULL;
+  c->cap_dicts = NULL;
   return c;
 }
 
@@ -1486,6 +1487,22 @@ dawn_clo *dawn_clo_new_wide(void *fn, int32_t ncap, const uint64_t *mask) {
   c->ncap = ncap;
   c->capmask.wide = mask;
   c->cap_shapes = NULL;
+  c->cap_dicts = NULL;
+  return c;
+}
+
+dawn_clo *dawn_clo_set_cap_dict(dawn_clo *c, int64_t idx, const dawn_dict *d) {
+  if (c != NULL && c->h.kind == DAWN_K_CLO && idx >= 0 && idx < c->ncap && d != NULL) {
+    if (c->cap_dicts == NULL) {
+      c->cap_dicts = (const dawn_dict **)calloc((size_t)c->ncap, sizeof(const dawn_dict *));
+      if (c->cap_dicts == NULL) {
+        fprintf(stderr, "dawn: out of memory allocating closure capture dicts\n");
+        exit(1);
+      }
+    }
+    c->cap_dicts[idx] = d;
+  }
+  dawn_dup(c);
   return c;
 }
 
@@ -1822,6 +1839,9 @@ static void dawn_ws_push(dawn_ws *s, void *p) {
           dawn_clo *c = (dawn_clo *)p;
           if (c->ncap <= 64 && dawn_narrow_mask(c->capmask.narrow, c->ncap) == 0) {
             h->rc = 0;
+            if (c->cap_dicts != NULL) {
+              free((void *)c->cap_dicts);
+            }
             DAWN_LEDGER_DEATH();
             free(p);
             return;
@@ -1942,6 +1962,9 @@ void dawn_immortal(void *p) {
       }
       case DAWN_K_CLO: {
         dawn_clo *c = (dawn_clo *)q;
+        if (c->cap_dicts != NULL) {
+          DAWN_LSAN_OWN((void *)c->cap_dicts);
+        }
         dawn_ws_push_masked(&s, &c->capmask, c->ncap, c->caps);
         break;
       }
@@ -2010,6 +2033,10 @@ __attribute__((noinline)) static void dawn_drop_walk(void *q) {
           mask = &c->capmask;
           n = c->ncap;
           slots = c->caps;
+          if (c->cap_dicts != NULL) {
+            free((void *)c->cap_dicts);
+            c->cap_dicts = NULL;
+          }
         }
         dawn_ws_push_masked(&s, mask, n, slots);
         break;
@@ -2161,6 +2188,9 @@ void dawn_drop(void *p) {
         dawn_clo *c = (dawn_clo *)p;
         if (__builtin_expect(c->ncap <= 64, 1) &&
             dawn_narrow_mask(c->capmask.narrow, c->ncap) == 0) {
+          if (c->cap_dicts != NULL) {
+            free((void *)c->cap_dicts);
+          }
           goto free_leaf;
         }
         h->rc = 0;

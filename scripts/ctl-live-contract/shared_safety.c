@@ -770,6 +770,48 @@ static void test_domain_spawn_bytes_view_compaction(void) {
   assert_all_zero_live("domain_spawn_bytes_view_compaction");
 }
 
+static void test_domain_spawn_generic_cap_dict_compaction(void) {
+  const size_t BIG = (size_t)16 << 20;
+  unsigned char *raw = (unsigned char *)dawn_alloc(BIG + 1u);
+  memset(raw, 0x22u, BIG);
+  memset(raw + ((size_t)8 << 20), 0x5Au, 8u);
+  raw[BIG] = 0;
+  dawn_bytes *backing = dawn_bytes_of(raw, (int64_t)BIG);
+  dawn_adt *v8 = make_bytes_view(backing, (int64_t)((size_t)8 << 20),
+                                 (int64_t)(((size_t)8 << 20) + 8u));
+
+  static const dawn_type_desc td_bv = {
+      "std/view", "BytesView", "", "opaque(O:std/view::BytesView)=bytes_view", 1, true
+  };
+  static void *const dict_slots[2] = { (void *)&td_bv, (void *)&SHAPE_BYTES_VIEW };
+  static const dawn_dict dict_bv = { 2, dict_slots, 0, NULL };
+
+  /* Simulate generic `domain_spawn[T: Sendable](x: T)`: static `cap_shapes` is NULL,
+   * while `dawn_clo_set_cap_dict` attaches `Sendable[BytesView]` to slot 0. */
+  dawn_clo *clo0 = dawn_clo_new((void *)spawn_bytes_view_worker, 1, UINT64_C(1));
+  clo0->caps[0].p = dawn_dup(v8);
+  assert(clo0->cap_shapes == NULL);
+  dawn_clo *clo = dawn_clo_set_cap_dict(clo0, 0, &dict_bv);
+  dawn_drop(clo0);
+
+  dawn_adt *spawn_res = dawn_io_domain_spawn(clo);
+  assert(spawn_res != NULL && spawn_res->tag == 0); /* Ok(handle) */
+  uint64_t wire_bytes = dawn_dom_last_spawn_wire_bytes();
+  assert(wire_bytes > 0 && wire_bytes < 4096u);
+
+  int64_t handle = dawn_unbox_int(spawn_res->fields[0].p);
+  dawn_adt *join_res = dawn_io_domain_join(handle);
+  assert(join_res != NULL && join_res->tag == 0 &&
+         dawn_unbox_int(join_res->fields[0].p) == 808);
+
+  dawn_drop(join_res);
+  dawn_drop(spawn_res);
+  dawn_drop(clo);
+  dawn_drop(v8);
+  dawn_drop(backing);
+  assert_all_zero_live("domain_spawn_generic_cap_dict_compaction");
+}
+
 int main(int argc, char **argv) {
   dawn_rt_init(argc, argv);
   test_bytes_view_same_backing_diff_offsets();
@@ -781,6 +823,7 @@ int main(int argc, char **argv) {
   test_producer_exits_before_consumer_receives();
   test_8_domains_concurrent_get_and_private_mutations();
   test_domain_spawn_bytes_view_compaction();
+  test_domain_spawn_generic_cap_dict_compaction();
   assert_all_zero_live("final");
   return 0;
 }

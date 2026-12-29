@@ -469,6 +469,7 @@ int64_t dawn_popcount(int64_t n);
  * piece of native codegen. `fn` always points at the generated adapter, so
  * every call site is one indirect call regardless of capture count. */
 typedef struct dawn_shape dawn_shape;
+typedef struct dawn_dict dawn_dict;
 
 typedef struct {
   dawn_hdr h;
@@ -477,11 +478,13 @@ typedef struct {
   int32_t _pad;
   dawn_mask capmask;
   const dawn_shape *const *cap_shapes;
+  const dawn_dict **cap_dicts;
   dawn_slot caps[];
 } dawn_clo;
 
 dawn_clo *dawn_clo_new(void *fn, int32_t ncap, uint64_t mask);
 dawn_clo *dawn_clo_new_wide(void *fn, int32_t ncap, const uint64_t *mask);
+dawn_clo *dawn_clo_set_cap_dict(dawn_clo *c, int64_t idx, const dawn_dict *d);
 
 /* A trait dictionary: a flat table of function pointers in the trait's
  * declaration order. Dawn is dictionary-passing rather than monomorphising,
