@@ -378,6 +378,15 @@ use std/view
 
 fn last_wire_bytes() -> Int !io = extern c "probe_last_spawn_wire_bytes"
 
+fn spawn_generic[T: Sendable](x: T) -> Result[domain.DomainHandle, ForeignError] !domain.Domain =
+  domain.domain_spawn(() => {
+    let _ = x
+    303
+  })
+
+fn spawn_list_generic[T: Sendable](xs: List[T]) -> Result[domain.DomainHandle, ForeignError] !domain.Domain =
+  domain.domain_spawn(() => len(xs))
+
 pub fn main() -> Unit !io = {
   var big = bytes.utf8("ZZZZZZZZ")
   var k = 0
@@ -412,6 +421,26 @@ pub fn main() -> Unit !io = {
       panic("List[BytesView] spawn was not compacted: wire_bytes=" ++ to_string(wb2))
     }
     if domain.domain_join(h2) != Ok(202) { panic("join2 failed") }
+
+    let h3 = match spawn_generic(v8) {
+      Ok(h) -> h
+      Err(e) -> panic("spawn3: " ++ e.message)
+    }
+    let wb3 = last_wire_bytes()
+    if wb3 <= 0 || wb3 >= 4096 {
+      panic("generic T=BytesView spawn was not compacted: wire_bytes=" ++ to_string(wb3))
+    }
+    if domain.domain_join(h3) != Ok(303) { panic("join3 failed") }
+
+    let h4 = match spawn_list_generic(vs) {
+      Ok(h) -> h
+      Err(e) -> panic("spawn4: " ++ e.message)
+    }
+    let wb4 = last_wire_bytes()
+    if wb4 <= 0 || wb4 >= 4096 {
+      panic("generic List[T=BytesView] spawn was not compacted: wire_bytes=" ++ to_string(wb4))
+    }
+    if domain.domain_join(h4) != Ok(1) { panic("join4 failed") }
   })
 }
 EOF
@@ -428,6 +457,6 @@ timeout "$run_timeout" env ASAN_OPTIONS=detect_leaks=1 \
   UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
   "$work/spawn_compact_asan" ||
   fail "spawn_compact (ASan+UBSan+LSan) failed"
-echo "OK   spawn_compact (compiled Dawn BytesView + List[BytesView], ASan+UBSan+LSan)"
+echo "OK   spawn_compact (compiled Dawn direct + generic BytesView + List[BytesView], ASan+UBSan+LSan)"
 
 echo "ctl-live contract ok"
