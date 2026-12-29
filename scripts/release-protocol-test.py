@@ -536,13 +536,22 @@ def _validate_release_workflow(wf, rehearsal_sh_text):
     if dual_job.get("env", {}).get("JAVA_HOME") != "/nonexistent":
         raise ValueError("workflow-schema3: dual-cc-cross-check must pin JAVA_HOME=/nonexistent")
     dual_runs = "\n".join(str(s.get("run", "")) for s in dual_job.get("steps", []))
+    dual_checkouts = [
+        s for s in dual_job.get("steps", [])
+        if s.get("uses", "").startswith("actions/checkout@")
+        and s.get("with", {}).get("fetch-depth") == 0
+    ]
+    if len(dual_checkouts) != 1:
+        raise ValueError("workflow-schema3: dual-cc-cross-check must checkout with fetch-depth: 0 for seed pair preparation")
     for required in (
         "./scripts/pinned-cc.sh --family clang",
         "./scripts/pinned-cc.sh --family gcc",
         "native-seed-chain.py\" check",
+        "set -euo pipefail",
         "./scripts/dual-cc-fixpoint.sh",
         "--write-proof",
         "dual-cc-proof.json",
+        'test -s "$RUNNER_TEMP/dual-cc/dual-cc-proof.json"',
     ):
         if required not in dual_runs:
             raise ValueError(f"workflow-schema3: dual-cc-cross-check missing {required!r}")
@@ -657,6 +666,18 @@ def workflow_schema3_controls():
     bad_wf(
         "dual-cc-cross-check dropping JAVA_HOME=/nonexistent",
         lambda w: w["jobs"]["dual-cc-cross-check"]["env"].clear(),
+        "workflow-schema3",
+    )
+    bad_wf(
+        "dual-cc-cross-check dropping fetch-depth: 0",
+        lambda w: w["jobs"]["dual-cc-cross-check"]["steps"][0].pop("with", None),
+        "workflow-schema3",
+    )
+    bad_wf(
+        "dual-cc-cross-check dropping pipefail before tee",
+        lambda w: w["jobs"]["dual-cc-cross-check"]["steps"][4].__setitem__(
+            "run", w["jobs"]["dual-cc-cross-check"]["steps"][4]["run"].replace("set -euo pipefail", "")
+        ),
         "workflow-schema3",
     )
     bad_wf(
