@@ -1,0 +1,338 @@
+# Pilot 10: Single-Launch Cooperative Grid-Sync Persistent FP32 Global Reduction
+# in pure `!Simt` with `Product`/`FnProduct` typed launches (zero `emit_raw_ptx`).
+#
+# Demonstrates end-to-end Phase 9 cooperative launch, SM residency capacity
+# enforcement (`cuda_kernel_max_coop_blocks`), and mandatory `SimtBuf` slot
+# contracts on a real two-phase cross-CTA reduction kernel:
+#   - Geometry: `COOP_GRID = 64` CTAs x `COOP_BLOCK = 256` threads (`8` warps),
+#     `COOP_VEC4_PER_THREAD = 4` (`16` FP32/thread, `4,096` FP32/CTA,
+#     `COOP_TOTAL_ELEMS = 262,144` FP32 = `1,048,576` bytes total).
+#   - Phase 1 (all 64 CTAs): coalesced `ld.global.nc.v4.f32` accumulation of
+#     `(sum, sum_sq, max_abs)`, 32-lane warp butterfly reduction, 8-warp SMEM
+#     collapse (`96 B` static SMEM), and per-CTA publish to `partials_ptr[bid]`.
+#   - Full-grid barrier: `grid_sync(global_addr(flag_buf), COOP_GRID)` emits
+#     `bar.sync 0` -> `atom.global.release.gpu.add.u32` -> `ld.acquire.gpu.global.u32`
+#     spin -> `bar.sync 0`, making all 64 CTA partials globally visible to CTA 0.
+#   - Phase 2 (CTA 0, warp 0): coherent global `ld.global.v4.f32` (`nc = false`)
+#     over all 64 partials (2 per lane), 32-lane warp butterfly collapse (zero
+#     conditional `cta_barrier`), and lane 0 store of `(sum, sum_sq, max_abs,
+#     inv_rms)` to `out_ptr`.
+#   - Host contract: `flag_ptr` is zero-initialized by the host before each
+#     launch so peer CTAs exiting `grid_sync` never observe a premature reset.
+
+use simt/cluster.{grid_sync}
+use simt/emit_ptx.{emit_ptx}
+use simt/launch.{
+  SimtLaunchSpec,
+  plan_static_smem_bytes,
+  simt_launch_spec,
+  validate_simt_launch,
+}
+use simt/record.{KernelPlan, Simt, SimtArch, Sm100a, Sm90a}
+use simt/typed_launch.{
+  F32Arg,
+  ReadOnly,
+  ReadWrite,
+  SimtBuf,
+  SimtKernelDef,
+  SimtSlotContract,
+  WriteOnly,
+  define_simt_kernel,
+  f32_arg,
+  marshal_simt_typed,
+  simt_buf_raw,
+  simt_def_plan,
+  slot_contract,
+}
+use simt/value.{
+  F32T,
+  Global,
+  Reg,
+  U32T,
+  Vec4F32,
+  alloc_smem,
+  cta_barrier,
+  cta_x,
+  device_range,
+  eq_u32,
+  f32_abs,
+  f32_const,
+  f32_max,
+  f32_rsqrt_approx,
+  global_addr,
+  load_global_v4_f32,
+  load_shared_f32,
+  lt_u32,
+  mul_wide_u32_imm,
+  shfl_bfly_f32,
+  store_global_v4_f32,
+  store_shared_f32,
+  tid_x,
+  u32_add_imm,
+  u32_and_imm,
+  zext_u64,
+}
+use std/str
+
+## Co-resident cooperative grid size (CTAs).
+pub const COOP_GRID: Int = 64
+
+## Threads per CTA (`8` warps).
+pub const COOP_BLOCK: Int = 256
+
+## `Vec4F32` vectors processed per thread (`16` FP32 elements per thread).
+pub const COOP_VEC4_PER_THREAD: Int = 4
+
+## Total FP32 elements reduced in one cooperative kernel launch (`262,144` = 1 MiB).
+pub const COOP_TOTAL_ELEMS: Int = COOP_GRID * COOP_BLOCK * COOP_VEC4_PER_THREAD * 4
+
+## Typed host argument signature for Pilot 10 (`simt_pilot_coop_reduce_f32`).
+pub type CoopReduceArgs = {
+  x_ptr: SimtBuf[F32T],
+  partials_ptr: SimtBuf[F32T],
+  flag_ptr: SimtBuf[U32T],
+  out_ptr: SimtBuf[F32T],
+  eps: F32Arg,
+}
+derive Product
+
+fn warp_reduce_sum_f32(v: Reg[F32T], width: Int) -> Reg[F32T] !Simt = {
+  var acc = v
+  if width >= 32 { acc = acc + shfl_bfly_f32(acc, 16) }
+  if width >= 16 { acc = acc + shfl_bfly_f32(acc, 8) }
+  if width >= 8 { acc = acc + shfl_bfly_f32(acc, 4) }
+  acc = acc + shfl_bfly_f32(acc, 2)
+  acc + shfl_bfly_f32(acc, 1)
+}
+
+fn warp_reduce_max_f32(v: Reg[F32T], width: Int) -> Reg[F32T] !Simt = {
+  var acc = v
+  if width >= 32 { acc = f32_max(acc, shfl_bfly_f32(acc, 16)) }
+  if width >= 16 { acc = f32_max(acc, shfl_bfly_f32(acc, 8)) }
+  if width >= 8 { acc = f32_max(acc, shfl_bfly_f32(acc, 4)) }
+  acc = f32_max(acc, shfl_bfly_f32(acc, 2))
+  f32_max(acc, shfl_bfly_f32(acc, 1))
+}
+
+fn coop_reduce_body(
+  x_buf: Global[F32T],
+  partials_buf: Global[F32T],
+  flag_buf: Global[U32T],
+  out_buf: Global[F32T],
+  eps: Reg[F32T],
+) -> Unit !Simt = {
+  let x_ptr = global_addr(x_buf)
+  let partials_ptr = global_addr(partials_buf)
+  let flag_ptr = global_addr(flag_buf)
+  let out_ptr = global_addr(out_buf)
+
+  let s_sum = alloc_smem("s_sum", 32, align = 16)
+  let s_sq = alloc_smem("s_sq", 32, align = 16)
+  let s_max = alloc_smem("s_max", 32, align = 16)
+
+  let tid = tid_x()
+  let bid = cta_x()
+  let warp_id = tid >> 5
+  let lane = u32_and_imm(tid, 31)
+
+  # Phase 1: coalesced vector accumulation across all 64 CTAs.
+  let cta_base = mul_wide_u32_imm(bid, 16384)
+  var sum_acc: Reg[F32T] = f32_const(0.0)
+  var sq_acc: Reg[F32T] = f32_const(0.0)
+  var max_acc: Reg[F32T] = f32_const(0.0)
+
+  for v in device_range(0, COOP_VEC4_PER_THREAD) {
+    let vec_idx = (v << 8) + tid
+    let ptr = x_ptr + cta_base + zext_u64(vec_idx << 4)
+    let x4 = load_global_v4_f32(ptr, 0, nc = true)
+    sum_acc = sum_acc + x4.v0 + x4.v1 + x4.v2 + x4.v3
+    sq_acc = sq_acc + (x4.v0 * x4.v0) + (x4.v1 * x4.v1) + (x4.v2 * x4.v2) + (x4.v3 * x4.v3)
+    let m01 = f32_max(f32_abs(x4.v0), f32_abs(x4.v1))
+    let m23 = f32_max(f32_abs(x4.v2), f32_abs(x4.v3))
+    max_acc = f32_max(max_acc, f32_max(m01, m23))
+  }
+
+  let w_sum = warp_reduce_sum_f32(sum_acc, 32)
+  let w_sq = warp_reduce_sum_f32(sq_acc, 32)
+  let w_max = warp_reduce_max_f32(max_acc, 32)
+
+  if eq_u32(lane, 0) {
+    let w_off = warp_id << 2
+    store_shared_f32(s_sum.base + w_off, w_sum)
+    store_shared_f32(s_sq.base + w_off, w_sq)
+    store_shared_f32(s_max.base + w_off, w_max)
+  }
+  cta_barrier()
+
+  if lt_u32(tid, 32) {
+    var b_sum: Reg[F32T] = f32_const(0.0)
+    var b_sq: Reg[F32T] = f32_const(0.0)
+    var b_max: Reg[F32T] = f32_const(0.0)
+    if lt_u32(tid, 8) {
+      let off = tid << 2
+      b_sum = load_shared_f32(s_sum.base + off)
+      b_sq = load_shared_f32(s_sq.base + off)
+      b_max = load_shared_f32(s_max.base + off)
+    }
+    let cta_sum = warp_reduce_sum_f32(b_sum, 8)
+    let cta_sq = warp_reduce_sum_f32(b_sq, 8)
+    let cta_max = warp_reduce_max_f32(b_max, 8)
+    if eq_u32(tid, 0) {
+      store_global_v4_f32(
+        partials_ptr + zext_u64(bid << 4),
+        0,
+        Vec4F32 { v0 = cta_sum, v1 = cta_sq, v2 = cta_max, v3 = f32_const(0.0) },
+      )
+    }
+  }
+
+  # Full-grid cooperative barrier (release-gpu atomic increment + acquire-gpu spin).
+  grid_sync(flag_ptr, COOP_GRID)
+
+  # Phase 2: CTA 0 warp 0 reads all 64 partials coherently (nc = false) and writes final summary.
+  if eq_u32(bid, 0) {
+    if lt_u32(tid, 32) {
+      let p0 = load_global_v4_f32(partials_ptr + zext_u64(tid << 4), 0, nc = false)
+      let p1 = load_global_v4_f32(partials_ptr + zext_u64(u32_add_imm(tid, 32) << 4), 0, nc = false)
+      let tot_sum = warp_reduce_sum_f32(p0.v0 + p1.v0, 32)
+      let tot_sq = warp_reduce_sum_f32(p0.v1 + p1.v1, 32)
+      let tot_max = warp_reduce_max_f32(f32_max(p0.v2, p1.v2), 32)
+      if eq_u32(tid, 0) {
+        let inv_n = f32_const(1.0 / 262144.0)
+        let inv_rms = f32_rsqrt_approx(tot_sq * inv_n + eps)
+        store_global_v4_f32(
+          out_ptr,
+          0,
+          Vec4F32 { v0 = tot_sum, v1 = tot_sq, v2 = tot_max, v3 = inv_rms },
+        )
+      }
+    }
+  }
+}
+
+## Grid-bound slot contract for Pilot 10 (`simt_pilot_coop_reduce_f32`).
+pub fn coop_reduce_contract(
+  spec: SimtLaunchSpec,
+  args: CoopReduceArgs,
+) -> Result[List[SimtSlotContract], ForeignError] = {
+  let (gx, gy, gz) = spec.grid
+  if gx != COOP_GRID || gy != 1 || gz != 1 {
+    return Err(
+      ForeignError {
+        kind = "simt.grid_contract_mismatch",
+        message = "coop_reduce requires grid (${COOP_GRID}, 1, 1), got (${gx}, ${gy}, ${gz})",
+        cause = None,
+      },
+    )
+  }
+  if not spec.cooperative {
+    return Err(
+      ForeignError {
+        kind = "simt.cooperative_mismatch",
+        message = "coop_reduce requires cooperative = true launch spec",
+        cause = None,
+      },
+    )
+  }
+  if args.eps.value < 0.0 {
+    return Err(
+      ForeignError {
+        kind = "simt.invalid_eps",
+        message = "coop_reduce eps must be >= 0.0, got ${args.eps.value}",
+        cause = None,
+      },
+    )
+  }
+  Ok(
+    [
+      slot_contract("x_ptr", min_bytes = COOP_TOTAL_ELEMS * 4, min_align = 16, access = ReadOnly),
+      slot_contract("partials_ptr", min_bytes = COOP_GRID * 16, min_align = 16, access = ReadWrite),
+      slot_contract("flag_ptr", min_bytes = 4, min_align = 4, access = ReadWrite),
+      slot_contract("out_ptr", min_bytes = 16, min_align = 16, access = WriteOnly),
+    ],
+  )
+}
+
+## Define the strongly-typed cooperative grid-sync FP32 reduction pilot kernel.
+pub fn pilot_coop_reduce_def(
+  arch: SimtArch = Sm100a,
+) -> Result[SimtKernelDef[CoopReduceArgs], ForeignError] = {
+  let hp: TypeProxy[CoopReduceArgs] = TypeProxy
+  define_simt_kernel(
+    "simt_pilot_coop_reduce_f32",
+    arch,
+    COOP_BLOCK,
+    hp,
+    coop_reduce_contract,
+    coop_reduce_body,
+    cooperative = true,
+  )
+}
+
+## Record the cooperative grid-sync FP32 reduction kernel plan.
+pub fn record_coop_reduce_plan(arch: SimtArch = Sm100a) -> KernelPlan =
+  match pilot_coop_reduce_def(arch) {
+    Ok(def) -> simt_def_plan(def)
+    Err(e) -> panic("pilot_coop_reduce_def failed: ${e.kind}: ${e.message}")
+  }
+
+## Emit verified PTX for Pilot 10 (`simt_pilot_coop_reduce_f32`).
+pub fn emit_coop_reduce_ptx(arch: SimtArch = Sm100a) -> Result[String, String] =
+  match emit_ptx(record_coop_reduce_plan(arch)) {
+    Ok(s) -> Ok(s)
+    Err(e) -> Err("${e.code}: ${e.message}")
+  }
+
+# ---- Dual-arch offline verification & contract tests ----
+
+fn coop_err_kind[T](r: Result[T, ForeignError]) -> String =
+  match r {
+    Ok(_) -> "ok"
+    Err(e) -> e.kind
+  }
+
+test "pilot 10 cooperative grid-sync FP32 reduction verifies and emits valid PTX on sm_100a and sm_90a" {
+  for arch in [Sm100a, Sm90a] {
+    let def = match pilot_coop_reduce_def(arch) {
+      Ok(d) -> d
+      Err(e) -> panic("pilot_coop_reduce_def failed: ${e.kind}: ${e.message}")
+    }
+    let plan = simt_def_plan(def)
+    assert plan.cooperative
+    assert not plan.pdl
+    assert len(plan.params) == 5
+    assert plan_static_smem_bytes(plan) == 96
+
+    let ptx = match emit_coop_reduce_ptx(arch) {
+      Ok(s) -> s
+      Err(msg) -> panic("emit failed: ${msg}")
+    }
+    assert str.contains(ptx, ".entry simt_pilot_coop_reduce_f32(")
+    assert str.contains(ptx, ".reqntid 256, 1, 1")
+    assert str.contains(ptx, "atom.global.release.gpu.add.u32")
+    assert str.contains(ptx, "ld.acquire.gpu.global.u32")
+    assert str.contains(ptx, "ld.global.v4.f32")
+    assert str.contains(ptx, "rsqrt.approx.ftz.f32")
+
+    let spec_ok = simt_launch_spec(plan, COOP_GRID, sm_count = 148)
+    let cfg = match validate_simt_launch(plan, spec_ok) {
+      Ok(c) -> c
+      Err(e) -> panic("expected Ok cooperative launch, got ${e.kind}: ${e.message}")
+    }
+    assert cfg.cooperative
+    assert not cfg.pdl
+
+    let ok_args = CoopReduceArgs {
+      x_ptr = simt_buf_raw(65536, COOP_TOTAL_ELEMS * 4),
+      partials_ptr = simt_buf_raw(2097152, COOP_GRID * 16),
+      flag_ptr = simt_buf_raw(2162688, 4),
+      out_ptr = simt_buf_raw(2166784, 16),
+      eps = f32_arg(0.000001),
+    }
+    assert coop_err_kind(marshal_simt_typed(def, spec_ok, ok_args)) == "ok"
+    assert coop_err_kind(marshal_simt_typed(def, simt_launch_spec(plan, COOP_GRID, sm_count = 32), ok_args)) == "simt.coop_grid_exceeds_capacity"
+    assert coop_err_kind(marshal_simt_typed(def, simt_launch_spec(plan, 32, sm_count = 148), ok_args)) == "simt.grid_contract_mismatch"
+    assert coop_err_kind(marshal_simt_typed(def, spec_ok, CoopReduceArgs { ..ok_args, x_ptr = simt_buf_raw(65536, 1024) })) == "simt.insufficient_buf_bytes"
+    assert coop_err_kind(marshal_simt_typed(def, spec_ok, CoopReduceArgs { ..ok_args, out_ptr = simt_buf_raw(2097152, 16) })) == "simt.buffer_overlap"
+  }
+}
