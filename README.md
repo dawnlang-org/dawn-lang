@@ -95,7 +95,7 @@ it against a GPU-free interpreter and verifies it on a real NVIDIA GPU.
 
 - **Effects are in the type.** Functions are pure by default and IO needs `!io`. You
   declare named effects with `effect` and answer them with `with handle`;
-  the tier's internal consumers are in this repository (`std/io`, `std/gpu`, `std/mem`).
+  the tier's internal consumers are in this repository (`std/io`, `std/gpu`, `std/mem`, `std/arena`, `std/net`, `std/domain`).
   ([spec §6.5](docs/spec.md))
 - **Two peer backends, one answer.** A differential corpus runs every program on the JVM
   and C backends and compares stdout, stderr and exit code on every push; the self-hosted

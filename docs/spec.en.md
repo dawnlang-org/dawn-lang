@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ f8aede32ee917437 -->
+<!-- doc-check: translation-of docs/spec.md @ 109cc991c23cafa0 -->
 
 # Dawn Language Specification
 
@@ -4833,6 +4833,13 @@ two together; one module too many or too few fails it):
   `derive Sendable`; `Chan[T]`, `Shared[T]`, and `SharedBytes` are `Sendable` but not
   `Snapshotable` to rule out channel reference-count cycles; function values are never
   `Sendable`)
+- `std/arena`: scoped bump-allocated pure-value buffers (trusted scoped effect `Arena[@s]`,
+  `with_arena`, and `@s`-tagged opaque handles `ArenaBytes[@s]`, `ArenaI64Buf[@s]`, and
+  `ArenaF64Buf[@s]`), storing raw scalar/byte payloads with zero Perceus RC hot-path
+  overhead and deterministic single-sweep disposal via an independent outermost
+  `DAWN_K_ARENA` guard frame across all four exit paths (normal return, panic/fault/
+  `catch_panic`, explicit `discard(k)`, and bare drop of an abandoned `DAWN_K_CTL`
+  continuation); native `--rc=leak` mode explicitly rejects `with_arena`
 
 `std/hamt` and `std/pvec` are **internal modules** — the representations
 of `Map`/`Set`/`List` (§11). They are bundled along with std and reference each other

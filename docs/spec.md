@@ -3769,6 +3769,7 @@ use java "java.lang.Math"      # Java 互操作（§9），形式不变
 - `std/view`：零拷贝不可变字节切片视图 `BytesView`（`derive Snapshotable`、严格 `[lo, hi)` 有界扫描、按窗口内容定义 `Eq`/`Ord`/`Hash`/`Show`、显式 `copy` 与 `to_bytes`），设计见
   [`bytes-view-design.md`](bytes-view-design.md)
 - `std/shared`：堆外原子引用计数不可变跨计算域快照 `Shared[T]`（纯操作 `freeze[T: Snapshotable]` / `get[T: Snapshotable]` 与 `SharedError`），依赖 prelude 双层封闭标记 trait `Snapshotable[T]: Sendable` 与 `Sendable[T]`（均禁止手写 `impl`；`opaque type` 须显式 `derive Snapshotable` 或 `derive Sendable`；`Chan[T]` / `Shared[T]` / `SharedBytes` 属于 `Sendable` 但不属于 `Snapshotable` 以消除跨通道引用循环；函数值永不满足 `Sendable`）
+- `std/arena`：作用域块分配纯值缓冲（`Arena[@s]` 受信任作用域效果族、`with_arena` 与携带 `@s` 隔离标记的 `ArenaBytes[@s]`、`ArenaI64Buf[@s]`、`ArenaF64Buf[@s]`），底层仅存纯标量/字节数据且零 Perceus RC 热路径开销，由独立最外层 `DAWN_K_ARENA` 守卫帧保证四路径（正常返回、panic/fault/`catch_panic`、显式 `discard(k)`、悬挂 `DAWN_K_CTL` 续体直接丢弃）确定性一次回收；原生端拒绝 `--rc=leak` 模式下的作用域 Arena 分配
 
 `std/hamt` 与 `std/pvec` 是**内部模块**——`Map`/`Set`/`List` 的表示（§11）。它们随
 std 一起捆绑、在 std 内部互相引用，但 **std 之外 `use std/hamt` / `use std/pvec` 是编译

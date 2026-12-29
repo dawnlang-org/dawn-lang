@@ -1755,6 +1755,32 @@ size_t dawn_arena_bytes_capacity(const dawn_arena *a);
 void dawn_arena_stats(uint64_t *live_arenas, uint64_t *live_chunks,
                       uint64_t *destroyed_arenas);
 
+/* Compiler-facing runtime entry points for `std/arena` (Wave 2 R3-B).
+ * `dawn_arena_run_guard` owns `DAWN_K_ARENA` in its own outermost
+ * `DAWN_OWN_FRAME(1)` while running `thunk` in a strictly inner frame. */
+void *dawn_arena_run_guard(dawn_clo *thunk);
+int64_t dawn_arena_bytes_new(int64_t arena_raw, int64_t cap);
+int64_t dawn_arena_bytes_len(int64_t h);
+int64_t dawn_arena_bytes_at(int64_t h, int64_t i);
+dawn_unit dawn_arena_bytes_set(int64_t h, int64_t i, int64_t v);
+dawn_unit dawn_arena_bytes_push(int64_t h, int64_t v);
+dawn_unit dawn_arena_bytes_append(int64_t h, const dawn_bytes *src);
+dawn_unit dawn_arena_bytes_append_str(int64_t h, const dawn_str *src);
+dawn_unit dawn_arena_bytes_copy_from(int64_t dst, int64_t src);
+dawn_bytes *dawn_arena_bytes_to_bytes(int64_t h);
+int64_t dawn_arena_i64_new(int64_t arena_raw, int64_t n);
+int64_t dawn_arena_i64_len(int64_t h);
+int64_t dawn_arena_i64_at(int64_t h, int64_t i);
+dawn_unit dawn_arena_i64_set(int64_t h, int64_t i, int64_t v);
+dawn_unit dawn_arena_i64_fill(int64_t h, int64_t from, int64_t to, int64_t v);
+int64_t dawn_arena_f64_new(int64_t arena_raw, int64_t n);
+int64_t dawn_arena_f64_len(int64_t h);
+double dawn_arena_f64_at(int64_t h, int64_t i);
+dawn_unit dawn_arena_f64_set(int64_t h, int64_t i, double v);
+int64_t dawn_arena_live_count(void);
+int64_t dawn_arena_live_chunk_count(void);
+int64_t dawn_arena_destroyed_count(void);
+
 /* ---- std/shared compact snapshot & typed channel runtime (Wave 2 R4) ----
  *
  * `dawn_shared_handle` (`DAWN_K_SHARED`) and `dawn_tchan_handle`
