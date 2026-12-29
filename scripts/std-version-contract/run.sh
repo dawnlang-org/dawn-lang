@@ -367,6 +367,7 @@ elif name == "every-failure-is-a-bug":
         "  match e.origin {\n"
         "    StdEmbedded -> true\n"
         "    StdFromDir(_) -> false\n"
+        "    StdFromShare(_) -> false\n"
         "  }",
         "pub fn std_load_is_bug(_e: StdLoadError) -> Bool = true",
     )
