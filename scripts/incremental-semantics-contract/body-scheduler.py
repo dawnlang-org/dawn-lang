@@ -60,7 +60,7 @@ def main():
                 stitched = edit(
                     stitched,
                     'use check/checker_flow.{',
-                    'use check/checker_flow.{rs_bind, ',
+                    'use check/checker_flow.{rs_bind, ref_scope, name_refs, ',
                 )
                 target.write_text(stitched + '\n' + reference)
                 status, output = run('build', '--cp', oracle, fixture, '-o', jar_path)
