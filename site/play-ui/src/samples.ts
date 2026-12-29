@@ -22,6 +22,7 @@ import shapes from '../samples/shapes.dawn?raw'
 import generics from '../samples/generics.dawn?raw'
 import narrow from '../samples/narrow.dawn?raw'
 import chars from '../samples/chars.dawn?raw'
+import bytes_view from '../samples/bytes_view.dawn?raw'
 import traits from '../samples/traits.dawn?raw'
 import effects from '../samples/effects.dawn?raw'
 import barriers from '../samples/barriers.dawn?raw'
@@ -47,6 +48,7 @@ export const SAMPLES: Sample[] = [
   { label: 'generics', file: 'generics.dawn', code: generics },
   { label: 'narrow floats', file: 'narrow.dawn', code: narrow },
   { label: 'strings + chars', file: 'chars.dawn', code: chars },
+  { label: 'BytesView + parsing', file: 'bytes_view.dawn', code: bytes_view },
   { label: 'traits', file: 'traits.dawn', code: traits },
   { label: 'effects', file: 'effects.dawn', code: effects },
   { label: 'Result + bracket', file: 'barriers.dawn', code: barriers },
