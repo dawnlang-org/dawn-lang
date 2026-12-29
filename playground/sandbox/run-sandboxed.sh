@@ -75,9 +75,18 @@ esac
 # megabytes and the runner shows 64 KB of output, so 32 MB is far from both.
 SANDBOX_FSIZE=32M
 
+# Cap native C backend parallelism inside the 512M transient unit: systemd-run
+# starts with a clean environment, so an uncapped `dawnc build` defaults to
+# host `nproc` parallel `cc1` workers alongside resident `dawnc`, which trips
+# MemoryMax=512M OOM kill on heavy Tile IR samples (flash_attn, host_launch).
+# Pinning DAWN_CC_JOBS=1 keeps peak memory well inside 512M without relaxing
+# the cgroup ceiling or host slice budget.
+SANDBOX_CC_JOBS=1
+
 exec systemd-run \
   --quiet --wait --pipe --collect \
   --unit="$unit" \
+  --setenv=DAWN_CC_JOBS=$SANDBOX_CC_JOBS \
   --property=DynamicUser=yes \
   --property=PrivateNetwork=yes \
   --property=PrivateDevices=yes \

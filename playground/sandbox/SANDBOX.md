@@ -55,10 +55,9 @@ output exhausted the runner's heap.)
 | Privilege          | `NoNewPrivileges`, `CapabilityBoundingSet=` (empty) |
 | Syscalls           | `SystemCallFilter=@system-service` minus privileged |
 | Memory             | `MemoryMax=512M`, `MemorySwapMax=0`                 |
-| Compiler JVM       | `DAWN_JVM_OPTS=-Xss512m -Xmx256m -XX:+UseSerialGC -XX:TieredStopAtLevel=1` via `--setenv` |
-| Run-phase heap     | `java -Xmx256m` on the runner's argv (`play/exec.dawn`) |
+| Native C compiler  | `DAWN_CC_JOBS=1` via `--setenv` (caps `cc1` fan-out inside `512M`) |
 | Disk, per file     | `LimitFSIZE=32M` (stdout included; writes past it fail) |
-| Fork bomb          | `TasksMax=64` (the JVM itself needs a few dozen)    |
+| Fork bomb          | `TasksMax=64`                                       |
 | CPU                | `CPUQuota=200%` (two cores)                          |
 | Wall clock         | `RuntimeMaxSec=15` (a hard backstop over the runner's own `PLAY_TIMEOUT`) |
 
