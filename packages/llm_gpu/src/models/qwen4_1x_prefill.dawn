@@ -1,0 +1,744 @@
+# Single-GPU (`1x H200` / `sm_90a`, `sm_100a`) Multi-Request Packed Prefill and
+# Pre-Captured Prefill CUDA Graph engine for Flagship #2 `Qwen4-35B-A3B`.
+#
+# Why this module is separated from `models/qwen4_35b_prefill.dawn` and `qwen4_serve.dawn`:
+#   - Keeps single-request chunked prefill (`qwen4_35b_prefill.dawn`) and the
+#     HTTP/SSE server (`qwen4_serve.dawn`) modular and well under the JVM
+#     `method-size-gate` threshold while backporting the proven TP2 multi-request
+#     packed prefill + pre-captured CUDA Graph admission architecture onto 1x H200.
+#   - Reuses all heavy matrix scratch buffers already owned by
+#     [Qwen4RealPrefillState] (`0` extra heavy VRAM, `< 100 KB` metadata buffers),
+#     runs 40-layer FP8 WGMMA + parallel 32*K*8-CTA GDN + 16*T-CTA QSA + flat
+#     tile-scheduled 256-expert MoE directly on `batch_pool` slots with ZERO
+#     `g_import` state copies, and produces first tokens + batched 1L MTP `draft0`
+#     for up to 32 concurrently arriving requests in ONE GPU sync.
+
+use std/bytes
+use std/gpu
+use std/gpu.{DeviceBuffer, Gpu, GpuGraph, GpuStream}
+use std/int/i32.{I32}
+use std/narrow.{BF16, F32, F8E4M3FN}
+use cudax/cudax.{arg_buf, arg_f32, arg_i32, arg_ptr, tile_buf, tile_f32, tile_i32}
+use tileops/args.{ceil_div}
+use models/qwen4_35b_real.{
+  Q4R_EOS_ID,
+  Q4R_EPS,
+  Q4R_H,
+  Q4R_HC_H,
+  Qwen4CudaxRt,
+  Qwen4RealLayerWeights,
+  Qwen4RealState,
+  Qwen4RealWeights,
+  launch_q4_cuda,
+  launch_q4_tile,
+  upload_zero_buf,
+}
+use models/qwen4_35b_prefill.{
+  Qwen4RealPrefillState,
+  q41x_pf_moe_max_tiles,
+}
+use models/qwen4_batch.{
+  Q4CB_MAX_BATCH,
+  Qwen4BatchPool,
+  Qwen4BatchScratch,
+  emit_q41x_pack_lmhead_batch,
+  emit_q41x_pack_mtp_draft0_batch,
+  select_batch_bucket,
+}
+
+## Maximum total tokens packed into one single-GPU multi-request prefill graph (`2048`).
+pub const Q41X_PACK_MAX_T: Int = 2048
+
+## Maximum single-prompt length eligible for multi-request packing (`1024`).
+pub const Q41X_PACK_MAX_PROMPT: Int = 1024
+
+const Q41X_PACK_MAX_REQS: Int = 64
+const Q41X_PACK_RT_STRIDE: Int = 320
+
+## Choose the smallest pre-captured packed prefill graph bucket (`256 / 512 /
+## 1024 / 2048`) covering `t_pack` tokens (`0` when `t_pack <= 0` or `> 2048`).
+pub fn q41x_pf_pack_bucket(t_pack: Int) -> Int = {
+  if t_pack <= 0 || t_pack > Q41X_PACK_MAX_T {
+    0
+  } else if t_pack <= 256 {
+    256
+  } else if t_pack <= 512 {
+    512
+  } else if t_pack <= 1024 {
+    1024
+  } else {
+    2048
+  }
+}
+
+## Verify that admitting a new request into the active packed prefill batch does
+## not mix MTP `draft0` requests with non-greedy requests that must read back
+## `bsc.logits` (since `emit_q41x_pack_mtp_draft0_batch` overwrites `bsc.logits`).
+pub fn q41x_admit_batch_compatible(
+  batch_needs_logits: Bool,
+  batch_uses_mtp: Bool,
+  req_needs_logits: Bool,
+  req_uses_mtp: Bool,
+) -> Bool = {
+  let next_logits = batch_needs_logits || req_needs_logits
+  let next_mtp = batch_uses_mtp || req_uses_mtp
+  not (next_logits && next_mtp)
+}
+
+## Compute validated byte offset (`slot * 4`) into the static read-only
+## `zero_slot_iota` table for race-free single-slot GPU reset.
+pub fn q41x_zero_slot_ptr_offset(slot: Int, max_slots: Int) -> Result[Int, String] = {
+  if max_slots <= 0 {
+    return Err("q41x_reset_slot: invalid max_slots ${max_slots}")
+  }
+  if slot < 0 || slot >= max_slots {
+    return Err("q41x_reset_slot: slot ${slot} out of range 0..${max_slots - 1}")
+  }
+  Ok(slot * 4)
+}
+
+## Lightweight metadata buffers (`< 100 KB`) and pre-captured packed prefill,
+## MTP KV-seed, K-row LM Head, and batched `draft0` CUDA Graphs for 1x H200.
+pub type Qwen41xPackedPrefill = {
+  max_reqs: Int,
+  has_mtp: Bool,
+  pos_buf: DeviceBuffer[I32],
+  local_pos: DeviceBuffer[I32],
+  slot_ids: DeviceBuffer[I32],
+  req_offs: DeviceBuffer[I32],
+  req_slots: DeviceBuffer[I32],
+  last_rows: DeviceBuffer[I32],
+  zero_slot_iota: DeviceBuffer[I32],
+  mtp_head_tok: DeviceBuffer[I32],
+  mtp_head_hslot: DeviceBuffer[I32],
+  mtp_head_sids: DeviceBuffer[I32],
+  mtp_kv_pos: DeviceBuffer[I32],
+  mtp_kv_sids: DeviceBuffer[I32],
+  g_pack_256: GpuGraph,
+  g_pack_512: GpuGraph,
+  g_pack_1024: GpuGraph,
+  g_pack_2048: GpuGraph,
+  g_pack_lmhead_32: GpuGraph,
+  g_pack_mtp_seed_256: Option[GpuGraph],
+  g_pack_mtp_seed_512: Option[GpuGraph],
+  g_pack_mtp_seed_1024: Option[GpuGraph],
+  g_pack_mtp_seed_2048: Option[GpuGraph],
+  g_pack_mtp_dr0_2: Option[GpuGraph],
+  g_pack_mtp_dr0_4: Option[GpuGraph],
+  g_pack_mtp_dr0_8: Option[GpuGraph],
+  g_pack_mtp_dr0_16: Option[GpuGraph],
+  g_pack_mtp_dr0_32: Option[GpuGraph],
+}
+
+fn emit_1x_pack_gemm_fp8(
+  rt: Qwen4CudaxRt,
+  so: Option[GpuStream],
+  x_q: DeviceBuffer[F8E4M3FN],
+  x_s: DeviceBuffer[F32],
+  w_q: DeviceBuffer[F8E4M3FN],
+  w_s: DeviceBuffer[F32],
+  y_out: DeviceBuffer[BF16],
+  t_chunk: Int,
+  n_fp8: Int,
+  k_dim: Int,
+  w_off_tiles: Int,
+) -> Result[Unit, ForeignError] !io = {
+  if t_chunk > 64 {
+    launch_q4_tile(rt, so, "op_q4pf_gemm_fp8_e4m3_128x128", n_fp8 / 128, [tile_buf(x_q)?, tile_buf(x_s)?, tile_buf(w_q)?, tile_buf(w_s)?, tile_buf(y_out)?, tile_i32(t_chunk), tile_i32(n_fp8), tile_i32(k_dim), tile_i32(w_off_tiles)], gy = ceil_div(t_chunk, 128))
+  } else {
+    launch_q4_tile(rt, so, "op_q4pf_gemm_fp8_e4m3_64x128", n_fp8 / 128, [tile_buf(x_q)?, tile_buf(x_s)?, tile_buf(w_q)?, tile_buf(w_s)?, tile_buf(y_out)?, tile_i32(t_chunk), tile_i32(n_fp8), tile_i32(k_dim), tile_i32(w_off_tiles)], gy = ceil_div(t_chunk, 64))
+  }
+}
+
+fn emit_1x_pack_hc_block(
+  rt: Qwen4CudaxRt,
+  so: Option[GpuStream],
+  pf: Qwen4RealPrefillState,
+  res4_in: DeviceBuffer[BF16],
+  w_norm: DeviceBuffer[BF16],
+  w_di: DeviceBuffer[BF16],
+  w_up: DeviceBuffer[BF16],
+  t_chunk: Int,
+  m_pad: Int,
+) -> Result[Unit, ForeignError] !io = {
+  let my_tiles = m_pad / 64
+  let my_tiles128 = ceil_div(t_chunk, 128)
+  launch_q4_cuda(rt, so, "simt_q41x_pf_hc_norm_inj", 4, 256, [arg_buf(res4_in)?, arg_buf(w_norm)?, arg_buf(w_di)?, arg_buf(pf.hc_xn)?, arg_buf(pf.hc_inj_part)?, arg_i32(1)], gy = t_chunk)?
+  launch_q4_tile(rt, so, "op_q4tp2_pf_hc_down_sk2", 2, [tile_buf(pf.hc_xn)?, tile_buf(w_di)?, tile_buf(pf.hc_di_sk2_f32)?, tile_i32(t_chunk)], gy = my_tiles * 2)?
+  launch_q4_cuda(rt, so, "simt_q41x_pf_hc_red2_silu", t_chunk, 64, [arg_buf(pf.hc_di_sk2_f32)?, arg_buf(pf.hc_inj_part)?, arg_buf(pf.hc_mix_d)?, arg_buf(pf.hc_inj)?, arg_i32(t_chunk), arg_i32(1)])?
+  if t_chunk > 64 {
+    launch_q4_tile(rt, so, "op_q4tp2_pf_hc_up_128x128_bf16", Q4R_HC_H / 128, [tile_buf(pf.hc_mix_d)?, tile_buf(w_up)?, tile_buf(pf.hc_up_bf16)?, tile_i32(t_chunk), tile_i32(Q4R_HC_H), tile_i32(256)], gy = my_tiles128)?
+  } else {
+    launch_q4_tile(rt, so, "op_q4pf_gemm_bf16_128", Q4R_HC_H / 128, [tile_buf(pf.hc_mix_d)?, tile_buf(w_up)?, tile_buf(pf.hc_up_bf16)?, tile_i32(m_pad), tile_i32(Q4R_HC_H), tile_i32(256), tile_i32(0)], gy = my_tiles)?
+  }
+  launch_q4_cuda(rt, so, "simt_q41x_pf_hc_mix_mean_fp8", t_chunk, 512, [arg_buf(pf.hc_xn)?, arg_buf(pf.hc_up_bf16)?, arg_buf(pf.x_mixed)?, arg_buf(pf.x_fp8_q)?, arg_buf(pf.x_fp8_s)?])
+}
+
+fn emit_1x_pack_layer(
+  rt: Qwen4CudaxRt,
+  so: Option[GpuStream],
+  w: Qwen4RealWeights,
+  lw: Qwen4RealLayerWeights,
+  st: Qwen4RealState,
+  pool: Qwen4BatchPool,
+  pf: Qwen4RealPrefillState,
+  pos_buf: DeviceBuffer[I32],
+  local_pos: DeviceBuffer[I32],
+  slot_ids: DeviceBuffer[I32],
+  req_offs: DeviceBuffer[I32],
+  req_slots: DeviceBuffer[I32],
+  tot_gdn_rows: Int,
+  l_idx: Int,
+  gdn_idx: Int,
+  qsa_idx: Int,
+  t_chunk: Int,
+  m_pad: Int,
+  n_reqs: Int,
+) -> Result[Unit, ForeignError] !io = {
+  let my_tiles = m_pad / 64
+  if l_idx == 1 {
+    launch_q4_cuda(rt, so, "simt_q41x_quant_fp8_1x128", t_chunk, 512, [arg_buf(pf.ple_emb)?, arg_buf(pf.x_fp8_q)?, arg_buf(pf.x_fp8_s)?])?
+    emit_1x_pack_gemm_fp8(rt, so, pf.x_fp8_q, pf.x_fp8_s, w.ple.kv_proj_q, w.ple.kv_proj_s, pf.ple_kv, t_chunk, 10240, Q4R_H, 0)?
+    launch_q4_tile(rt, so, "op_q4pf_ple_gvn", 4, [tile_buf(pf.res4)?, tile_buf(pf.ple_kv)?, tile_buf(w.ple.norm_key)?, tile_buf(w.ple.norm_query)?, tile_buf(w.ple.norm_conv)?, tile_buf(pf.hc_xn)?, tile_buf(pf.proj_buf)?, tile_f32(Q4R_EPS)], gy = t_chunk)?
+    launch_q4_tile(rt, so, "op_q4tp2_pf_ple_conv_add", 64, [tile_buf(pf.res4)?, tile_buf(pf.hc_xn)?, tile_buf(pf.proj_buf)?, tile_buf(w.ple.conv_w)?, tile_buf(pool.ple_conv_hist)?, tile_buf(local_pos)?, tile_buf(slot_ids)?], gy = t_chunk)?
+    launch_q4_tile(rt, so, "op_q4tp2_pf_ple_hist_save", 64, [tile_buf(pf.proj_buf)?, tile_buf(pool.ple_conv_hist)?, tile_buf(req_offs)?, tile_buf(req_slots)?], gy = n_reqs)?
+  }
+
+  # 1. Pre-attn/GDN HC + online 1x128 FP8 quant
+  emit_1x_pack_hc_block(rt, so, pf, pf.res4, lw.attn_hc_norm, lw.attn_hc_down_inj, lw.attn_hc_up, t_chunk, m_pad)?
+
+  # 2. 10L QSA or 30L GDN directly on `pool` slots
+  if lw.is_qsa {
+    emit_1x_pack_gemm_fp8(rt, so, pf.x_fp8_q, pf.x_fp8_s, lw.w_in_q, lw.w_in_s, pf.proj_buf, t_chunk, 9216, Q4R_H, 0)?
+    launch_q4_cuda(rt, so, "ptx_q4cb_mtp_kv_write_only", 2, 256, [arg_buf(pf.proj_buf)?, arg_buf(lw.k_norm)?, arg_buf(st.qsa_cos)?, arg_buf(st.qsa_sin)?, arg_buf(pos_buf)?, arg_buf(slot_ids)?, arg_buf(pool.qsa_ks[qsa_idx])?, arg_buf(pool.qsa_vs[qsa_idx])?, arg_i32(pool.cache_len), arg_i32(0), arg_f32(Q4R_EPS)], gy = t_chunk)?
+    launch_q4_tile(rt, so, "op_q41x_pf_qsa_attend_multi_fp8", 16, [tile_buf(pf.proj_buf)?, tile_buf(lw.q_norm)?, tile_buf(st.qsa_cos)?, tile_buf(st.qsa_sin)?, tile_buf(pos_buf)?, tile_buf(slot_ids)?, tile_buf(pool.qsa_ks[qsa_idx])?, tile_buf(pool.qsa_vs[qsa_idx])?, tile_buf(pf.x_fp8_q)?, tile_buf(pf.x_fp8_s)?, tile_i32(pool.cache_len), tile_f32(Q4R_EPS)], gy = t_chunk)?
+  } else {
+    emit_1x_pack_gemm_fp8(rt, so, pf.x_fp8_q, pf.x_fp8_s, lw.w_in_q, lw.w_in_s, pf.proj_buf, t_chunk, 12416, Q4R_H, 0)?
+    launch_q4_cuda(rt, so, "simt_q41x_pf_gdn_conv_prep", t_chunk, 512, [arg_buf(pf.proj_buf)?, arg_buf(lw.conv_w)?, arg_buf(lw.a_log)?, arg_buf(lw.dt_bias)?, arg_buf(pool.gdn_convs)?, arg_buf(pf.gdn_q)?, arg_buf(pf.gdn_k)?, arg_buf(pf.gdn_v)?, arg_buf(pf.gdn_a)?, arg_buf(pf.gdn_g)?, arg_buf(pf.gdn_b)?, arg_buf(local_pos)?, arg_buf(slot_ids)?, arg_i32(gdn_idx)])?
+    launch_q4_tile(rt, so, "op_q41x_pf_gdn_conv_ring_save", 32, [tile_buf(pf.proj_buf)?, tile_buf(pool.gdn_convs)?, tile_buf(req_offs)?, tile_buf(req_slots)?, tile_i32(gdn_idx)], gy = n_reqs)?
+    launch_q4_tile(rt, so, "op_q41x_pf_gdn_scan_multi", 32, [tile_buf(pool.gdn_states)?, tile_buf(pf.gdn_q)?, tile_buf(pf.gdn_k)?, tile_buf(pf.gdn_v)?, tile_buf(pf.gdn_a)?, tile_buf(pf.gdn_b)?, tile_buf(pf.gdn_oraw)?, tile_buf(req_offs)?, tile_buf(req_slots)?, tile_i32(0), tile_i32(gdn_idx), tile_i32(tot_gdn_rows)], gy = n_reqs * 8)?
+    launch_q4_cuda(rt, so, "simt_q41x_pf_gdn_out_fp8", t_chunk, 512, [arg_buf(pf.gdn_oraw)?, arg_buf(pf.proj_buf)?, arg_buf(lw.gdn_norm)?, arg_buf(pf.x_fp8_q)?, arg_buf(pf.x_fp8_s)?])?
+  }
+
+  # 3. Full-width FP8 WGMMA O-proj + `!Simt` 4-branch HC residual injection
+  emit_1x_pack_gemm_fp8(rt, so, pf.x_fp8_q, pf.x_fp8_s, lw.w_o_q, lw.w_o_s, pf.y_tmp, t_chunk, Q4R_H, 4096, 0)?
+  launch_q4_cuda(rt, so, "simt_q41x_pf_res4_add_inj", t_chunk, 256, [arg_buf(pf.y_tmp)?, arg_buf(pf.hc_inj)?, arg_buf(pf.res4)?])?
+
+  # 4. Pre-MoE HC + Router + Top-8 + Bucketing + `!Simt` Flat Tile Planner
+  emit_1x_pack_hc_block(rt, so, pf, pf.res4, lw.mlp_hc_norm, lw.mlp_hc_down_inj, lw.mlp_hc_up, t_chunk, m_pad)?
+  launch_q4_tile(rt, so, "op_q4pf_gemm_bf16_n64_f32", Q41X_PACK_RT_STRIDE / 64, [tile_buf(pf.x_mixed)?, tile_buf(lw.w_router_sh)?, tile_buf(pf.router_logits)?, tile_i32(m_pad), tile_i32(258), tile_i32(Q41X_PACK_RT_STRIDE), tile_i32(Q4R_H)], gy = my_tiles)?
+  launch_q4_cuda(rt, so, "ptx_q4pf_moe_topk8", ceil_div(t_chunk, 8), 256, [arg_buf(pf.router_logits)?, arg_buf(pf.topk_ids)?, arg_buf(pf.topk_w)?, arg_i32(t_chunk), arg_i32(Q41X_PACK_RT_STRIDE)])?
+  launch_q4_cuda(rt, so, "ptx_q4pf_moe_bucket", 1, 256, [arg_buf(pf.topk_ids)?, arg_buf(pf.exp_offs)?, arg_buf(pf.sorted_tok)?, arg_buf(pf.tok_slot_pos)?, arg_i32(t_chunk)])?
+  launch_q4_cuda(rt, so, "simt_q41x_pf_moe_plan_tiles", 1, 512, [arg_buf(pf.exp_offs)?, arg_buf(pf.tile_eid)?, arg_buf(pf.tile_bm)?, arg_buf(pf.tile_meta)?])?
+
+  # 5. Dense Shared Expert `#256` (`d_ff = 512`)
+  emit_1x_pack_gemm_fp8(rt, so, pf.x_fp8_q, pf.x_fp8_s, lw.w_gu_q, lw.w_gu_s, pf.sh_gu, t_chunk, 1024, Q4R_H, 2048)?
+  launch_q4_cuda(rt, so, "simt_q41x_swiglu_quant_fp8", t_chunk, 128, [arg_buf(pf.sh_gu)?, arg_buf(pf.sh_mid_q)?, arg_buf(pf.sh_mid_s)?])?
+  emit_1x_pack_gemm_fp8(rt, so, pf.sh_mid_q, pf.sh_mid_s, lw.w_dn_q, lw.w_dn_s, pf.y_tmp, t_chunk, Q4R_H, 512, 4096)?
+
+  # 6. Flat Tile-Scheduled 256-Expert Routed MoE + `!Simt` Combine + HC Inject
+  let routed_slots = t_chunk * 8
+  let max_tiles = q41x_pf_moe_max_tiles(t_chunk)
+  launch_q4_cuda(rt, so, "simt_q41x_moe_gather_x_fp8", routed_slots, 128, [arg_buf(pf.x_fp8_q)?, arg_buf(pf.x_fp8_s)?, arg_buf(pf.sorted_tok)?, arg_buf(pf.x_sorted_q)?, arg_buf(pf.x_sorted_s)?])?
+  launch_q4_tile(rt, so, "op_q41x_moe_wgmma_gu_tiled", 8, [tile_buf(pf.x_sorted_q)?, tile_buf(pf.x_sorted_s)?, tile_buf(lw.w_gu_q)?, tile_buf(lw.w_gu_s)?, tile_buf(pf.exp_offs)?, tile_buf(pf.tile_eid)?, tile_buf(pf.tile_bm)?, tile_buf(pf.tile_meta)?, tile_buf(pf.moe_gu_buf)?], gy = max_tiles)?
+  launch_q4_cuda(rt, so, "simt_q41x_swiglu_quant_fp8", routed_slots, 128, [arg_buf(pf.moe_gu_buf)?, arg_buf(pf.moe_mid_q)?, arg_buf(pf.moe_mid_s)?])?
+  launch_q4_tile(rt, so, "op_q41x_moe_wgmma_dn_tiled", 8, [tile_buf(pf.moe_mid_q)?, tile_buf(pf.moe_mid_s)?, tile_buf(lw.w_dn_q)?, tile_buf(lw.w_dn_s)?, tile_buf(pf.exp_offs)?, tile_buf(pf.tile_eid)?, tile_buf(pf.tile_bm)?, tile_buf(pf.tile_meta)?, tile_buf(pf.moe_dn_out)?], gy = max_tiles)?
+  launch_q4_cuda(rt, so, "simt_q41x_pf_moe_combine_inj_bf16", t_chunk, 256, [arg_buf(pf.moe_dn_out)?, arg_buf(pf.y_tmp)?, arg_buf(pf.tok_slot_pos)?, arg_buf(pf.topk_w)?, arg_buf(pf.hc_inj)?, arg_buf(pf.res4)?])
+}
+
+fn emit_1x_pack_40l(
+  rt: Qwen4CudaxRt,
+  stream: GpuStream,
+  w: Qwen4RealWeights,
+  st: Qwen4RealState,
+  pool: Qwen4BatchPool,
+  pf: Qwen4RealPrefillState,
+  pos_buf: DeviceBuffer[I32],
+  local_pos: DeviceBuffer[I32],
+  slot_ids: DeviceBuffer[I32],
+  req_offs: DeviceBuffer[I32],
+  req_slots: DeviceBuffer[I32],
+  t_chunk: Int,
+  n_reqs: Int,
+) -> Result[Unit, ForeignError] !io = {
+  let so = Some(stream)
+  let rt_np = Qwen4CudaxRt { ..rt, use_pdl = false }
+  let m_pad = ceil_div(t_chunk, 64) * 64
+  let tot_gdn_rows = (if pool.has_mtp { 2 } else { 1 }) * pool.max_batch * 30 * 32 * 128
+  launch_q4_tile(rt_np, so, "op_q4pf_embed_res4", 16, [tile_buf(w.embed_tokens)?, tile_buf(pf.tok_ids)?, tile_buf(pf.res4)?], gy = t_chunk)?
+  var li = 0
+  var gi = 0
+  var qi = 0
+  while li < 40 {
+    let lw = w.layers[li]
+    emit_1x_pack_layer(rt_np, so, w, lw, st, pool, pf, pos_buf, local_pos, slot_ids, req_offs, req_slots, tot_gdn_rows, li, gi, qi, t_chunk, m_pad, n_reqs)?
+    if lw.is_qsa { qi = qi + 1 } else { gi = gi + 1 }
+    li = li + 1
+  }
+  Ok(())
+}
+
+fn emit_1x_pack_mtp_seed_kv(
+  rt: Qwen4CudaxRt,
+  stream: GpuStream,
+  w: Qwen4RealWeights,
+  st: Qwen4RealState,
+  pool: Qwen4BatchPool,
+  pf: Qwen4RealPrefillState,
+  mtp_head_tok: DeviceBuffer[I32],
+  mtp_head_hslot: DeviceBuffer[I32],
+  mtp_head_sids: DeviceBuffer[I32],
+  mtp_kv_pos: DeviceBuffer[I32],
+  mtp_kv_sids: DeviceBuffer[I32],
+  n_seed: Int,
+) -> Result[Unit, ForeignError] !io = {
+  let so = Some(stream)
+  let rt_np = Qwen4CudaxRt { ..rt, use_pdl = false }
+  let mlw = w.mtp.layer0
+  let m_pad = ceil_div(n_seed, 64) * 64
+  let m4_pad = ceil_div(n_seed * 4, 64) * 64
+  launch_q4_tile(rt_np, so, "op_q4cb_mtp_pre_norm_batch", 1, [tile_buf(w.embed_tokens)?, tile_buf(pf.res4)?, tile_buf(mtp_head_tok)?, tile_buf(mtp_head_hslot)?, tile_buf(mtp_head_sids)?, tile_buf(w.mtp.pre_fc_norm_emb)?, tile_buf(w.mtp.pre_fc_norm_hid)?, tile_buf(pf.mtp_en)?, tile_buf(pf.mtp_hn)?, tile_f32(Q4R_EPS)], gy = n_seed)?
+  launch_q4_tile(rt_np, so, "op_q4pf_gemm_bf16_128", Q4R_H / 128, [tile_buf(pf.mtp_en)?, tile_buf(w.mtp.fc_emb)?, tile_buf(pf.mtp_ye)?, tile_i32(m_pad), tile_i32(Q4R_H), tile_i32(Q4R_H), tile_i32(0)], gy = m_pad / 64)?
+  launch_q4_tile(rt_np, so, "op_q4pf_gemm_bf16_128", Q4R_H / 128, [tile_buf(pf.mtp_hn)?, tile_buf(w.mtp.fc_hid)?, tile_buf(pf.mtp_yh)?, tile_i32(m4_pad), tile_i32(Q4R_H), tile_i32(Q4R_H), tile_i32(0)], gy = m4_pad / 64)?
+  launch_q4_tile(rt_np, so, "op_q4pf_mtp_fc_add", 16, [tile_buf(pf.mtp_ye)?, tile_buf(pf.mtp_yh)?, tile_buf(pf.mtp_res4)?], gy = n_seed)?
+  emit_1x_pack_hc_block(rt_np, so, pf, pf.mtp_res4, mlw.attn_hc_norm, mlw.attn_hc_down_inj, mlw.attn_hc_up, n_seed, m_pad)?
+  emit_1x_pack_gemm_fp8(rt_np, so, pf.x_fp8_q, pf.x_fp8_s, mlw.w_in_q, mlw.w_in_s, pf.proj_buf, n_seed, 9216, Q4R_H, 0)?
+  launch_q4_cuda(rt_np, so, "ptx_q4cb_mtp_kv_write_only", 2, 256, [arg_buf(pf.proj_buf)?, arg_buf(mlw.k_norm)?, arg_buf(st.qsa_cos)?, arg_buf(st.qsa_sin)?, arg_buf(mtp_kv_pos)?, arg_buf(mtp_kv_sids)?, arg_buf(pool.mtp_qsa_k)?, arg_buf(pool.mtp_qsa_v)?, arg_i32(pool.cache_len), arg_i32(0), arg_f32(Q4R_EPS)], gy = n_seed)
+}
+
+## Allocate lightweight packed-prefill metadata buffers and pre-capture
+## `g_pack_{256,512,1024,2048}`, `g_pack_lmhead_32`, and optional batched MTP
+## seed / `draft0` CUDA Graphs directly targeting `pool` slots.
+pub fn alloc_qwen4_1x_packed_prefill(
+  rt: Qwen4CudaxRt,
+  stream: GpuStream,
+  w: Qwen4RealWeights,
+  st: Qwen4RealState,
+  pf: Qwen4RealPrefillState,
+  pool: Qwen4BatchPool,
+  bsc: Qwen4BatchScratch,
+) -> Result[Qwen41xPackedPrefill, ForeignError] !Gpu !io = {
+  let max_r = if pool.max_batch > Q4CB_MAX_BATCH { Q4CB_MAX_BATCH } else { pool.max_batch }
+  let lm_bkt = select_batch_bucket(max_r, Q4CB_MAX_BATCH)
+  let has_mtp = pool.has_mtp && w.mtp.loaded
+  let pos_buf = gpu.alloc(I32, Q41X_PACK_MAX_T)?
+  let local_pos = gpu.alloc(I32, Q41X_PACK_MAX_T)?
+  let slot_ids = gpu.alloc(I32, Q41X_PACK_MAX_T)?
+  let req_offs = gpu.alloc(I32, Q41X_PACK_MAX_REQS + 1)?
+  let req_slots = gpu.alloc(I32, Q41X_PACK_MAX_REQS)?
+  let last_rows = gpu.alloc(I32, Q41X_PACK_MAX_REQS)?
+  let zero_slot_iota = gpu.alloc(I32, Q41X_PACK_MAX_REQS)?
+  let mtp_head_tok = gpu.alloc(I32, Q41X_PACK_MAX_T)?
+  let mtp_head_hslot = gpu.alloc(I32, Q41X_PACK_MAX_T)?
+  let mtp_head_sids = gpu.alloc(I32, Q41X_PACK_MAX_T)?
+  let mtp_kv_pos = gpu.alloc(I32, Q41X_PACK_MAX_T)?
+  let mtp_kv_sids = gpu.alloc(I32, Q41X_PACK_MAX_T)?
+
+  # Initialize metadata and padded scratch safely to zero / -1 before capture.
+  upload_zero_buf(pf.tok_ids, Q41X_PACK_MAX_T * 4)?
+  upload_zero_buf(pf.res4, Q41X_PACK_MAX_T * Q4R_HC_H * 2)?
+  upload_zero_buf(pf.proj_buf, Q41X_PACK_MAX_T * 12416 * 2)?
+  upload_zero_buf(pf.gdn_oraw, Q41X_PACK_MAX_T * 4096 * 4)?
+  upload_zero_buf(pf.x_fp8_q, Q41X_PACK_MAX_T * 4096)?
+  upload_zero_buf(pf.x_fp8_s, Q41X_PACK_MAX_T * 32 * 4)?
+  upload_zero_buf(pos_buf, Q41X_PACK_MAX_T * 4)?
+  upload_zero_buf(local_pos, Q41X_PACK_MAX_T * 4)?
+  upload_zero_buf(req_offs, (Q41X_PACK_MAX_REQS + 1) * 4)?
+  upload_zero_buf(last_rows, Q41X_PACK_MAX_REQS * 4)?
+  upload_zero_buf(mtp_head_tok, Q41X_PACK_MAX_T * 4)?
+  upload_zero_buf(mtp_head_hslot, Q41X_PACK_MAX_T * 4)?
+  upload_zero_buf(mtp_kv_pos, Q41X_PACK_MAX_T * 4)?
+
+  var neg_t: List[Int] = []
+  var ti = 0
+  while ti < Q41X_PACK_MAX_T {
+    neg_t = neg_t ++ [-1]
+    ti = ti + 1
+  }
+  let neg_t_b = bytes.pack_ints(neg_t, 4)
+  gpu.copy_bytes_from_host(slot_ids, 0, neg_t_b)?
+  gpu.copy_bytes_from_host(mtp_head_sids, 0, neg_t_b)?
+  gpu.copy_bytes_from_host(mtp_kv_sids, 0, neg_t_b)?
+
+  var neg_r: List[Int] = []
+  var iota_r: List[Int] = []
+  var ri = 0
+  while ri < Q41X_PACK_MAX_REQS {
+    neg_r = neg_r ++ [-1]
+    iota_r = iota_r ++ [ri]
+    ri = ri + 1
+  }
+  gpu.copy_bytes_from_host(req_slots, 0, bytes.pack_ints(neg_r, 4))?
+  gpu.copy_bytes_from_host(zero_slot_iota, 0, bytes.pack_ints(iota_r, 4))?
+
+  let g256 = gpu.capture_graph(stream, () => emit_1x_pack_40l(rt, stream, w, st, pool, pf, pos_buf, local_pos, slot_ids, req_offs, req_slots, 256, max_r))?
+  let g512 = gpu.capture_graph(stream, () => emit_1x_pack_40l(rt, stream, w, st, pool, pf, pos_buf, local_pos, slot_ids, req_offs, req_slots, 512, max_r))?
+  let g1024 = gpu.capture_graph(stream, () => emit_1x_pack_40l(rt, stream, w, st, pool, pf, pos_buf, local_pos, slot_ids, req_offs, req_slots, 1024, max_r))?
+  let g2048 = gpu.capture_graph(stream, () => emit_1x_pack_40l(rt, stream, w, st, pool, pf, pos_buf, local_pos, slot_ids, req_offs, req_slots, 2048, max_r))?
+  let glm32 = gpu.capture_graph(stream, () => emit_q41x_pack_lmhead_batch(rt, stream, w, pf.res4, last_rows, bsc, lm_bkt))?
+
+  let gs256 = if has_mtp { Some(gpu.capture_graph(stream, () => emit_1x_pack_mtp_seed_kv(rt, stream, w, st, pool, pf, mtp_head_tok, mtp_head_hslot, mtp_head_sids, mtp_kv_pos, mtp_kv_sids, 256))?) } else { None }
+  let gs512 = if has_mtp { Some(gpu.capture_graph(stream, () => emit_1x_pack_mtp_seed_kv(rt, stream, w, st, pool, pf, mtp_head_tok, mtp_head_hslot, mtp_head_sids, mtp_kv_pos, mtp_kv_sids, 512))?) } else { None }
+  let gs1024 = if has_mtp { Some(gpu.capture_graph(stream, () => emit_1x_pack_mtp_seed_kv(rt, stream, w, st, pool, pf, mtp_head_tok, mtp_head_hslot, mtp_head_sids, mtp_kv_pos, mtp_kv_sids, 1024))?) } else { None }
+  let gs2048 = if has_mtp { Some(gpu.capture_graph(stream, () => emit_1x_pack_mtp_seed_kv(rt, stream, w, st, pool, pf, mtp_head_tok, mtp_head_hslot, mtp_head_sids, mtp_kv_pos, mtp_kv_sids, 2048))?) } else { None }
+
+  let gd2 = if has_mtp && max_r >= 2 { Some(gpu.capture_graph(stream, () => emit_q41x_pack_mtp_draft0_batch(rt, stream, w, st, pool, bsc, 2))?) } else { None }
+  let gd4 = if has_mtp && max_r >= 3 { Some(gpu.capture_graph(stream, () => emit_q41x_pack_mtp_draft0_batch(rt, stream, w, st, pool, bsc, 4))?) } else { None }
+  let gd8 = if has_mtp && max_r >= 5 { Some(gpu.capture_graph(stream, () => emit_q41x_pack_mtp_draft0_batch(rt, stream, w, st, pool, bsc, 8))?) } else { None }
+  let gd16 = if has_mtp && max_r >= 9 { Some(gpu.capture_graph(stream, () => emit_q41x_pack_mtp_draft0_batch(rt, stream, w, st, pool, bsc, 16))?) } else { None }
+  let gd32 = if has_mtp && max_r >= 17 { Some(gpu.capture_graph(stream, () => emit_q41x_pack_mtp_draft0_batch(rt, stream, w, st, pool, bsc, 32))?) } else { None }
+
+  Ok(Qwen41xPackedPrefill {
+    max_reqs = max_r,
+    has_mtp = has_mtp,
+    pos_buf = pos_buf,
+    local_pos = local_pos,
+    slot_ids = slot_ids,
+    req_offs = req_offs,
+    req_slots = req_slots,
+    last_rows = last_rows,
+    zero_slot_iota = zero_slot_iota,
+    mtp_head_tok = mtp_head_tok,
+    mtp_head_hslot = mtp_head_hslot,
+    mtp_head_sids = mtp_head_sids,
+    mtp_kv_pos = mtp_kv_pos,
+    mtp_kv_sids = mtp_kv_sids,
+    g_pack_256 = g256,
+    g_pack_512 = g512,
+    g_pack_1024 = g1024,
+    g_pack_2048 = g2048,
+    g_pack_lmhead_32 = glm32,
+    g_pack_mtp_seed_256 = gs256,
+    g_pack_mtp_seed_512 = gs512,
+    g_pack_mtp_seed_1024 = gs1024,
+    g_pack_mtp_seed_2048 = gs2048,
+    g_pack_mtp_dr0_2 = gd2,
+    g_pack_mtp_dr0_4 = gd4,
+    g_pack_mtp_dr0_8 = gd8,
+    g_pack_mtp_dr0_16 = gd16,
+    g_pack_mtp_dr0_32 = gd32,
+  })
+}
+
+## Warm all pre-captured packed prefill and batched MTP draft0 graphs with `-1`
+## slot guards so CUDA Graph runtime tables are primed before opening TCP.
+pub fn warm_qwen4_1x_packed_prefill(
+  pack: Qwen41xPackedPrefill,
+  stream: GpuStream,
+) -> Result[Unit, ForeignError] !io = {
+  gpu.graph_launch(pack.g_pack_256, stream)?
+  gpu.graph_launch(pack.g_pack_512, stream)?
+  gpu.graph_launch(pack.g_pack_1024, stream)?
+  gpu.graph_launch(pack.g_pack_2048, stream)?
+  gpu.graph_launch(pack.g_pack_lmhead_32, stream)?
+  match pack.g_pack_mtp_seed_256 { Some(g) -> gpu.graph_launch(g, stream)?, None -> () }
+  match pack.g_pack_mtp_seed_512 { Some(g) -> gpu.graph_launch(g, stream)?, None -> () }
+  match pack.g_pack_mtp_seed_1024 { Some(g) -> gpu.graph_launch(g, stream)?, None -> () }
+  match pack.g_pack_mtp_seed_2048 { Some(g) -> gpu.graph_launch(g, stream)?, None -> () }
+  match pack.g_pack_mtp_dr0_2 { Some(g) -> gpu.graph_launch(g, stream)?, None -> () }
+  match pack.g_pack_mtp_dr0_4 { Some(g) -> gpu.graph_launch(g, stream)?, None -> () }
+  match pack.g_pack_mtp_dr0_8 { Some(g) -> gpu.graph_launch(g, stream)?, None -> () }
+  match pack.g_pack_mtp_dr0_16 { Some(g) -> gpu.graph_launch(g, stream)?, None -> () }
+  match pack.g_pack_mtp_dr0_32 { Some(g) -> gpu.graph_launch(g, stream)?, None -> () }
+  Ok(())
+}
+
+## Release all GPU buffers and pre-captured graphs owned by [Qwen41xPackedPrefill].
+pub fn free_qwen4_1x_packed_prefill(pack: Qwen41xPackedPrefill) -> Unit !Gpu !io = {
+  match pack.g_pack_mtp_dr0_32 { Some(g) -> { let _ = gpu.graph_destroy(g) }, None -> () }
+  match pack.g_pack_mtp_dr0_16 { Some(g) -> { let _ = gpu.graph_destroy(g) }, None -> () }
+  match pack.g_pack_mtp_dr0_8 { Some(g) -> { let _ = gpu.graph_destroy(g) }, None -> () }
+  match pack.g_pack_mtp_dr0_4 { Some(g) -> { let _ = gpu.graph_destroy(g) }, None -> () }
+  match pack.g_pack_mtp_dr0_2 { Some(g) -> { let _ = gpu.graph_destroy(g) }, None -> () }
+  match pack.g_pack_mtp_seed_2048 { Some(g) -> { let _ = gpu.graph_destroy(g) }, None -> () }
+  match pack.g_pack_mtp_seed_1024 { Some(g) -> { let _ = gpu.graph_destroy(g) }, None -> () }
+  match pack.g_pack_mtp_seed_512 { Some(g) -> { let _ = gpu.graph_destroy(g) }, None -> () }
+  match pack.g_pack_mtp_seed_256 { Some(g) -> { let _ = gpu.graph_destroy(g) }, None -> () }
+  let _ = gpu.graph_destroy(pack.g_pack_lmhead_32)
+  let _ = gpu.graph_destroy(pack.g_pack_2048)
+  let _ = gpu.graph_destroy(pack.g_pack_1024)
+  let _ = gpu.graph_destroy(pack.g_pack_512)
+  let _ = gpu.graph_destroy(pack.g_pack_256)
+  let _ = gpu.free(pack.mtp_kv_sids)
+  let _ = gpu.free(pack.mtp_kv_pos)
+  let _ = gpu.free(pack.mtp_head_sids)
+  let _ = gpu.free(pack.mtp_head_hslot)
+  let _ = gpu.free(pack.mtp_head_tok)
+  let _ = gpu.free(pack.zero_slot_iota)
+  let _ = gpu.free(pack.last_rows)
+  let _ = gpu.free(pack.req_slots)
+  let _ = gpu.free(pack.req_offs)
+  let _ = gpu.free(pack.slot_ids)
+  let _ = gpu.free(pack.local_pos)
+  let _ = gpu.free(pack.pos_buf)
+}
+
+## Reset one batch pool slot using the read-only static `zero_slot_iota` table
+## (zero H2D copy, race-free on non-blocking streams).
+pub fn q41x_reset_pool_slot(
+  rt: Qwen4CudaxRt,
+  stream: GpuStream,
+  pool: Qwen4BatchPool,
+  pack: Qwen41xPackedPrefill,
+  slot: Int,
+) -> Result[Unit, ForeignError] !io = {
+  let off = match q41x_zero_slot_ptr_offset(slot, pool.max_batch) {
+    Ok(v) -> v
+    Err(m) -> return Err(ForeignError { kind = "q41x.reset_slot_bounds", message = m, cause = None })
+  }
+  let (iota_ptr, _) = gpu.device_ptr_raw(pack.zero_slot_iota)?
+  launch_q4_cuda(rt, Some(stream), "simt_q41x_zero_slots", 128, 256, [
+    arg_buf(pool.gdn_states)?,
+    arg_buf(pool.gdn_convs)?,
+    arg_buf(pool.ple_conv_hist)?,
+    arg_ptr(iota_ptr + off),
+  ], gy = 1)
+}
+
+## Round a packed-prefill request count `k_reqs in 2..32` up to the captured
+## power-of-2 batched MTP `draft0` graph bucket (`2, 4, 8, 16, 32`), returning
+## `0` when out of bounds.
+pub fn q41x_pack_draft0_bucket(k_reqs: Int) -> Int =
+  if k_reqs < 2 || k_reqs > 32 {
+    0
+  } else if k_reqs <= 2 {
+    2
+  } else if k_reqs <= 4 {
+    4
+  } else if k_reqs <= 8 {
+    8
+  } else if k_reqs <= 16 {
+    16
+  } else {
+    32
+  }
+
+## Execute one full pre-captured multi-request packed prefill pass (`2 <= K <=
+## max_reqs`, `sum(lens) <= 2048`) directly into `pool` slots, followed by
+## `K`-row LM Head + optional batched MTP KV seeding + batched `draft0`.
+## Caller stages `pf.ple_emb` for the `t_pack` tokens before invoking this.
+## Returns `(first_toks, draft_toks)` of length `K`.
+pub fn q41x_run_packed_prefill_graphs(
+  rt: Qwen4CudaxRt,
+  stream: GpuStream,
+  pool: Qwen4BatchPool,
+  bsc: Qwen4BatchScratch,
+  pf: Qwen4RealPrefillState,
+  pack: Qwen41xPackedPrefill,
+  slots: List[Int],
+  use_mtps: List[Bool],
+  prompt_lens: List[Int],
+  flat_ids: List[Int],
+) -> Result[(List[Int], List[Int]), ForeignError] !io = {
+  let k_reqs = len(slots)
+  let t_pack = len(flat_ids)
+  let bkt = q41x_pf_pack_bucket(t_pack)
+  if k_reqs < 2 || k_reqs > pack.max_reqs || bkt == 0 || len(use_mtps) != k_reqs || len(prompt_lens) != k_reqs {
+    return Err(ForeignError { kind = "q41x.pack_bounds", message = "invalid packed prefill k=${k_reqs} t=${t_pack}", cause = None })
+  }
+  var sum_lens = 0
+  var vi = 0
+  while vi < k_reqs {
+    let sl = slots[vi]
+    let plen = prompt_lens[vi]
+    if sl < 0 || sl >= pool.max_batch || plen <= 0 {
+      return Err(ForeignError { kind = "q41x.pack_bounds", message = "invalid packed prefill slot=${sl} plen=${plen}", cause = None })
+    }
+    sum_lens = sum_lens + plen
+    vi = vi + 1
+  }
+  if sum_lens != t_pack {
+    return Err(ForeignError { kind = "q41x.pack_bounds", message = "packed prefill length mismatch sum=${sum_lens} flat=${t_pack}", cause = None })
+  }
+  var tids: List[Int] = []
+  var poss: List[Int] = []
+  var sids: List[Int] = []
+  var req_offs: List[Int] = [0]
+  var req_slots: List[Int] = []
+  var last_rows: List[Int] = []
+  var ht: List[Int] = []
+  var hh: List[Int] = []
+  var hs: List[Int] = []
+  var kp: List[Int] = []
+  var ks: List[Int] = []
+  var any_mtp = false
+  var off = 0
+  var ri = 0
+  while ri < k_reqs {
+    let sl = slots[ri]
+    let plen = prompt_lens[ri]
+    let um = use_mtps[ri] && pack.has_mtp
+    if um { any_mtp = true }
+    var k = 0
+    while k < plen {
+      let tid = flat_ids[off + k]
+      tids = tids ++ [tid]
+      poss = poss ++ [k]
+      sids = sids ++ [sl]
+      if um && k + 1 < plen {
+        ht = ht ++ [flat_ids[off + k + 1]]
+        hh = hh ++ [off + k]
+        hs = hs ++ [sl]
+        kp = kp ++ [k]
+        ks = ks ++ [sl]
+      }
+      k = k + 1
+    }
+    last_rows = last_rows ++ [off + plen - 1]
+    off = off + plen
+    req_offs = req_offs ++ [off]
+    req_slots = req_slots ++ [sl]
+    ri = ri + 1
+  }
+
+  while len(tids) < bkt {
+    tids = tids ++ [Q4R_EOS_ID]
+    poss = poss ++ [0]
+    sids = sids ++ [-1]
+  }
+  let lm_bkt = select_batch_bucket(pack.max_reqs, Q4CB_MAX_BATCH)
+  while len(req_slots) < pack.max_reqs {
+    req_slots = req_slots ++ [-1]
+    req_offs = req_offs ++ [off]
+  }
+  while len(last_rows) < lm_bkt {
+    last_rows = last_rows ++ [0]
+  }
+
+  gpu.copy_bytes_from_host(pf.tok_ids, 0, bytes.pack_ints(tids, 4))?
+  let pos_b = bytes.pack_ints(poss, 4)
+  gpu.copy_bytes_from_host(pack.pos_buf, 0, pos_b)?
+  gpu.copy_bytes_from_host(pack.local_pos, 0, pos_b)?
+  gpu.copy_bytes_from_host(pack.slot_ids, 0, bytes.pack_ints(sids, 4))?
+  gpu.copy_bytes_from_host(pack.req_offs, 0, bytes.pack_ints(req_offs, 4))?
+  gpu.copy_bytes_from_host(pack.req_slots, 0, bytes.pack_ints(req_slots, 4))?
+  gpu.copy_bytes_from_host(pack.last_rows, 0, bytes.pack_ints(last_rows, 4))?
+
+  let n_seed = len(ht)
+  let s_bkt = if any_mtp && n_seed > 0 { q41x_pf_pack_bucket(n_seed) } else { 0 }
+  if s_bkt > 0 {
+    while len(ht) < s_bkt {
+      ht = ht ++ [Q4R_EOS_ID]
+      hh = hh ++ [0]
+      hs = hs ++ [-1]
+      kp = kp ++ [0]
+      ks = ks ++ [-1]
+    }
+    gpu.copy_bytes_from_host(pack.mtp_head_tok, 0, bytes.pack_ints(ht, 4))?
+    gpu.copy_bytes_from_host(pack.mtp_head_hslot, 0, bytes.pack_ints(hh, 4))?
+    gpu.copy_bytes_from_host(pack.mtp_head_sids, 0, bytes.pack_ints(hs, 4))?
+    gpu.copy_bytes_from_host(pack.mtp_kv_pos, 0, bytes.pack_ints(kp, 4))?
+    gpu.copy_bytes_from_host(pack.mtp_kv_sids, 0, bytes.pack_ints(ks, 4))?
+  }
+
+  # 1. Zero all K target pool slots in ONE write-only `!Simt` kernel launch
+  launch_q4_cuda(rt, Some(stream), "simt_q41x_zero_slots", 128, 256, [
+    arg_buf(pool.gdn_states)?,
+    arg_buf(pool.gdn_convs)?,
+    arg_buf(pool.ple_conv_hist)?,
+    arg_buf(pack.req_slots)?,
+  ], gy = k_reqs)?
+
+  # 2. Launch ONE pre-captured 40-layer packed prefill graph + K-row LM Head
+  let g_pf = if bkt == 256 {
+    pack.g_pack_256
+  } else if bkt == 512 {
+    pack.g_pack_512
+  } else if bkt == 1024 {
+    pack.g_pack_1024
+  } else {
+    pack.g_pack_2048
+  }
+  gpu.graph_launch(g_pf, stream)?
+  gpu.graph_launch(pack.g_pack_lmhead_32, stream)?
+
+  # 3. Optional batched MTP KV seed into `pool.mtp_qsa_k/v` (same stream, zero sync)
+  if s_bkt > 0 {
+    let g_sd = if s_bkt == 256 {
+      pack.g_pack_mtp_seed_256
+    } else if s_bkt == 512 {
+      pack.g_pack_mtp_seed_512
+    } else if s_bkt == 1024 {
+      pack.g_pack_mtp_seed_1024
+    } else {
+      pack.g_pack_mtp_seed_2048
+    }
+    match g_sd { Some(g) -> gpu.graph_launch(g, stream)?, None -> () }
+  }
+
+  # 4. Sync once to read first_tok[0..K-1], then launch ONE batched draft0 graph
+  gpu.stream_sync(stream)?
+  let first_toks = bytes.unpack_ints(gpu.copy_bytes_to_host(bsc.out_tok, 0, k_reqs * 4)?, 4, true)
+  var draft_toks = first_toks
+  if any_mtp {
+    let m_bkt = q41x_pack_draft0_bucket(k_reqs)
+    let g_dr_opt = if m_bkt == 2 {
+      pack.g_pack_mtp_dr0_2
+    } else if m_bkt == 4 {
+      pack.g_pack_mtp_dr0_4
+    } else if m_bkt == 8 {
+      pack.g_pack_mtp_dr0_8
+    } else if m_bkt == 16 {
+      pack.g_pack_mtp_dr0_16
+    } else if m_bkt == 32 {
+      pack.g_pack_mtp_dr0_32
+    } else {
+      None
+    }
+    match g_dr_opt {
+      Some(g_dr) -> {
+        var d_tok: List[Int] = []
+        var d_hs: List[Int] = []
+        var d_sids: List[Int] = []
+        var d_pos: List[Int] = []
+        var i = 0
+        while i < m_bkt {
+          if i < k_reqs && use_mtps[i] {
+            d_tok = d_tok ++ [first_toks[i]]
+            d_hs = d_hs ++ [i]
+            d_sids = d_sids ++ [slots[i]]
+            d_pos = d_pos ++ [prompt_lens[i] - 1]
+          } else {
+            d_tok = d_tok ++ [Q4R_EOS_ID]
+            d_hs = d_hs ++ [0]
+            d_sids = d_sids ++ [-1]
+            d_pos = d_pos ++ [0]
+          }
+          i = i + 1
+        }
+        let sids_b = bytes.pack_ints(d_sids, 4)
+        gpu.copy_bytes_from_host(bsc.mtp_head_tok, 0, bytes.pack_ints(d_tok, 4))?
+        gpu.copy_bytes_from_host(bsc.mtp_head_hslot, 0, bytes.pack_ints(d_hs, 4))?
+        gpu.copy_bytes_from_host(bsc.mtp_head_sids, 0, sids_b)?
+        gpu.copy_bytes_from_host(bsc.mtp_dr_pos, 0, bytes.pack_ints(d_pos, 4))?
+        gpu.copy_bytes_from_host(bsc.mtp_req_slots, 0, sids_b)?
+        gpu.graph_launch(g_dr, stream)?
+        gpu.stream_sync(stream)?
+        draft_toks = bytes.unpack_ints(gpu.copy_bytes_to_host(bsc.out_tok, 0, k_reqs * 4)?, 4, true)
+      }
+      None -> ()
+    }
+  }
+  Ok((first_toks, draft_toks))
+}
+
+test "qwen4_1x_prefill pure bucket, compatibility, and slot-offset invariants" {
+  assert q41x_pf_pack_bucket(0) == 0 && q41x_pf_pack_bucket(2049) == 0
+  assert q41x_pf_pack_bucket(1) == 256 && q41x_pf_pack_bucket(256) == 256
+  assert q41x_pf_pack_bucket(257) == 512 && q41x_pf_pack_bucket(512) == 512
+  assert q41x_pf_pack_bucket(513) == 1024 && q41x_pf_pack_bucket(1024) == 1024
+  assert q41x_pf_pack_bucket(1025) == 2048 && q41x_pf_pack_bucket(2048) == 2048
+  assert q41x_pack_draft0_bucket(0) == 0 && q41x_pack_draft0_bucket(1) == 0 && q41x_pack_draft0_bucket(33) == 0
+  assert q41x_pack_draft0_bucket(2) == 2 && q41x_pack_draft0_bucket(3) == 4 && q41x_pack_draft0_bucket(4) == 4
+  assert q41x_pack_draft0_bucket(5) == 8 && q41x_pack_draft0_bucket(8) == 8
+  assert q41x_pack_draft0_bucket(9) == 16 && q41x_pack_draft0_bucket(16) == 16
+  assert q41x_pack_draft0_bucket(17) == 32 && q41x_pack_draft0_bucket(32) == 32
+  assert q41x_admit_batch_compatible(false, true, false, true)
+  assert q41x_admit_batch_compatible(true, false, true, false)
+  assert not q41x_admit_batch_compatible(false, true, true, false)
+  assert not q41x_admit_batch_compatible(true, false, false, true)
+  assert match q41x_zero_slot_ptr_offset(0, 32) { Ok(0) -> true, _ -> false }
+  assert match q41x_zero_slot_ptr_offset(31, 32) { Ok(124) -> true, _ -> false }
+  assert match q41x_zero_slot_ptr_offset(-1, 32) { Err(_) -> true, Ok(_) -> false }
+  assert match q41x_zero_slot_ptr_offset(32, 32) { Err(_) -> true, Ok(_) -> false }
+}
