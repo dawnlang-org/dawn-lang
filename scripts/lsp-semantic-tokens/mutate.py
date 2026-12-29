@@ -95,6 +95,12 @@ MUTATIONS = {
         '                let ecol = col + t.hi - t.lo\n'),
 }
 
+EXTRA_EDITS = {
+    'columns-in-bytes': (SERVER,
+        'use std/str\n',
+        'use std/str\nuse std/bytes\n'),
+}
+
 
 def replace_once(text, old, new, label):
     count = text.count(old)
@@ -112,6 +118,10 @@ def main() -> None:
     rel, old, new = MUTATIONS[mutation]
     path = root / rel
     path.write_text(replace_once(path.read_text(), old, new, mutation))
+    if mutation in EXTRA_EDITS:
+        erel, eold, enew = EXTRA_EDITS[mutation]
+        epath = root / erel
+        epath.write_text(replace_once(epath.read_text(), eold, enew, mutation))
 
 
 if __name__ == "__main__":

@@ -190,8 +190,9 @@ seam_expected() {
 ./scripts/wasm-dom-contract/mutate.py
 ./scripts/wasm-dom-contract/retained-rc.c
 ./selfhost/builtins.dawn
-./selfhost/src/check/checker.dawn
+./selfhost/src/check/checker.test.dawn
 ./selfhost/src/check/types.dawn
+./selfhost/src/check/types.test.dawn
 ./selfhost/src/embed/rtsrc.dawn
 ./selfhost/src/embed/stdsrc.dawn
 ./selfhost/src/ir/interp.dawn

@@ -54,9 +54,13 @@ def dawn_dir(path):
     for name in os.listdir(path):
         p = os.path.join(path, name)
         if os.path.isdir(p):
-            if any(f.endswith(".dawn") for _, _, fs in os.walk(p) for f in fs):
+            if any(
+                f.endswith(".dawn") and not f.endswith(".test.dawn")
+                for _, _, fs in os.walk(p)
+                for f in fs
+            ):
                 out.add(name + "/")
-        elif name.endswith(".dawn"):
+        elif name.endswith(".dawn") and not name.endswith(".test.dawn"):
             out.add(name[:-5])
     return out
 

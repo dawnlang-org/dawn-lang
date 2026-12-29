@@ -564,9 +564,10 @@ def extract_owning_tests_companion(mod_path, test_names):
 
 
 def _filter_companion_to_tests(src, test_names):
-    """Keep all uses, helper decls, and only the requested `test_names` from a companion file."""
+    """Keep helper decls, only `test_names`, and the `use` imports they reference."""
     wanted = set(test_names)
     found_counts = {name: 0 for name in test_names}
+    uses = []
     out = []
     i = 0
     n = len(src)
@@ -589,41 +590,65 @@ def _filter_companion_to_tests(src, test_names):
             out.append(src[i:end])
             i = end
             continue
-        if depth == 0 and (i == 0 or src[i - 1] == "\n") and src.startswith("test ", i):
-            j = i + 5
-            while j < n and src[j] in " \t":
-                j += 1
-            if j < n and src[j] == '"':
-                str_end, _ = _scan_dawn_string(src, j)
-                found_name = _decode_dawn_string(src[j + 1:str_end - 1])
-                k = str_end
-                while k < n and src[k] in " \t\r\n":
-                    k += 1
-                if k < n and src[k] == "{":
-                    block_end = k + 1
-                    b_depth = 1
-                    while block_end < n and b_depth > 0:
-                        c = src[block_end]
-                        if c == "#":
-                            nl = src.find("\n", block_end)
-                            block_end = n if nl < 0 else nl + 1
-                            continue
-                        if c == '"':
-                            block_end, _ = _scan_dawn_string(src, block_end)
-                            continue
-                        if c == "'":
-                            block_end = _scan_dawn_char(src, block_end)
-                            continue
-                        if c == "{":
-                            b_depth += 1
-                        elif c == "}":
-                            b_depth -= 1
-                        block_end += 1
-                    if found_name in wanted:
-                        found_counts[found_name] += 1
-                        out.append(src[i:block_end])
-                    i = block_end
-                    continue
+        if depth == 0 and (i == 0 or src[i - 1] == "\n"):
+            if src.startswith("use ", i) or src.startswith("pub use ", i):
+                start = i
+                j = i
+                u_depth = 0
+                while j < n:
+                    c = src[j]
+                    if c == "#":
+                        nl = src.find("\n", j)
+                        j = n if nl < 0 else nl + 1
+                        if u_depth == 0:
+                            break
+                        continue
+                    if c == "{":
+                        u_depth += 1
+                    elif c == "}":
+                        u_depth = max(0, u_depth - 1)
+                    elif c == "\n" and u_depth == 0:
+                        j += 1
+                        break
+                    j += 1
+                uses.append(src[start:j].strip())
+                i = j
+                continue
+            if src.startswith("test ", i):
+                j = i + 5
+                while j < n and src[j] in " \t":
+                    j += 1
+                if j < n and src[j] == '"':
+                    str_end, _ = _scan_dawn_string(src, j)
+                    found_name = _decode_dawn_string(src[j + 1:str_end - 1])
+                    k = str_end
+                    while k < n and src[k] in " \t\r\n":
+                        k += 1
+                    if k < n and src[k] == "{":
+                        block_end = k + 1
+                        b_depth = 1
+                        while block_end < n and b_depth > 0:
+                            c = src[block_end]
+                            if c == "#":
+                                nl = src.find("\n", block_end)
+                                block_end = n if nl < 0 else nl + 1
+                                continue
+                            if c == '"':
+                                block_end, _ = _scan_dawn_string(src, block_end)
+                                continue
+                            if c == "'":
+                                block_end = _scan_dawn_char(src, block_end)
+                                continue
+                            if c == "{":
+                                b_depth += 1
+                            elif c == "}":
+                                b_depth -= 1
+                            block_end += 1
+                        if found_name in wanted:
+                            found_counts[found_name] += 1
+                            out.append(src[i:block_end])
+                        i = block_end
+                        continue
         if ch == "{":
             depth += 1
         elif ch == "}":
@@ -635,7 +660,16 @@ def _filter_companion_to_tests(src, test_names):
             raise RuntimeError(
                 f"expected 1 test block named {name!r}, found {found_counts[name]}"
             )
-    return "".join(out)
+    body_src = "".join(out)
+    bare_idents, qualified_mod_idents = _collect_code_idents(body_src)
+    kept_uses = []
+    for u in uses:
+        filtered = _filter_use_decl(u, bare_idents, qualified_mod_idents)
+        if filtered:
+            kept_uses.append(filtered)
+    if kept_uses:
+        return "\n".join(kept_uses) + "\n\n" + body_src.lstrip("\n")
+    return body_src
 
 
 def write_owning_tests_companion(tree, module, test_names, mutant_name):

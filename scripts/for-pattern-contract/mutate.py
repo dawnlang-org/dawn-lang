@@ -34,7 +34,11 @@ MUTATIONS = {
           "use match or filter before the loop to handle items this pattern does not match")
       }
 ''',
-            "      Some(true) -> ()\n",
+            '''      Some(true) -> {
+        let _ = if false { refutable_span(cx1, pat) } else { None }
+        ()
+      }
+''',
         ),),
     ),
     "drop-bindings": (

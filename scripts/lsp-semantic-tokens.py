@@ -969,7 +969,8 @@ def mutant_tree(work, name):
 
 
 def _filter_companion_to_test(src, test_name):
-    """Keep all uses, helper decls, and only `test_name` from an existing companion file."""
+    """Keep helper decls, only `test_name`, and the `use` imports they reference."""
+    uses = []
     out = []
     found = 0
     i = 0
@@ -993,41 +994,65 @@ def _filter_companion_to_test(src, test_name):
             out.append(src[i:end])
             i = end
             continue
-        if depth == 0 and (i == 0 or src[i - 1] == "\n") and src.startswith("test ", i):
-            j = i + 5
-            while j < n and src[j] in " \t":
-                j += 1
-            if j < n and src[j] == '"':
-                str_end, _ = _scan_dawn_string(src, j)
-                found_name = _decode_dawn_string(src[j + 1:str_end - 1])
-                k = str_end
-                while k < n and src[k] in " \t\r\n":
-                    k += 1
-                if k < n and src[k] == "{":
-                    block_end = k + 1
-                    b_depth = 1
-                    while block_end < n and b_depth > 0:
-                        c = src[block_end]
-                        if c == "#":
-                            nl = src.find("\n", block_end)
-                            block_end = n if nl < 0 else nl + 1
-                            continue
-                        if c == '"':
-                            block_end, _ = _scan_dawn_string(src, block_end)
-                            continue
-                        if c == "'":
-                            block_end = _scan_dawn_char(src, block_end)
-                            continue
-                        if c == "{":
-                            b_depth += 1
-                        elif c == "}":
-                            b_depth -= 1
-                        block_end += 1
-                    if found_name == test_name:
-                        found += 1
-                        out.append(src[i:block_end])
-                    i = block_end
-                    continue
+        if depth == 0 and (i == 0 or src[i - 1] == "\n"):
+            if src.startswith("use ", i) or src.startswith("pub use ", i):
+                start = i
+                j = i
+                u_depth = 0
+                while j < n:
+                    c = src[j]
+                    if c == "#":
+                        nl = src.find("\n", j)
+                        j = n if nl < 0 else nl + 1
+                        if u_depth == 0:
+                            break
+                        continue
+                    if c == "{":
+                        u_depth += 1
+                    elif c == "}":
+                        u_depth = max(0, u_depth - 1)
+                    elif c == "\n" and u_depth == 0:
+                        j += 1
+                        break
+                    j += 1
+                uses.append(src[start:j].strip())
+                i = j
+                continue
+            if src.startswith("test ", i):
+                j = i + 5
+                while j < n and src[j] in " \t":
+                    j += 1
+                if j < n and src[j] == '"':
+                    str_end, _ = _scan_dawn_string(src, j)
+                    found_name = _decode_dawn_string(src[j + 1:str_end - 1])
+                    k = str_end
+                    while k < n and src[k] in " \t\r\n":
+                        k += 1
+                    if k < n and src[k] == "{":
+                        block_end = k + 1
+                        b_depth = 1
+                        while block_end < n and b_depth > 0:
+                            c = src[block_end]
+                            if c == "#":
+                                nl = src.find("\n", block_end)
+                                block_end = n if nl < 0 else nl + 1
+                                continue
+                            if c == '"':
+                                block_end, _ = _scan_dawn_string(src, block_end)
+                                continue
+                            if c == "'":
+                                block_end = _scan_dawn_char(src, block_end)
+                                continue
+                            if c == "{":
+                                b_depth += 1
+                            elif c == "}":
+                                b_depth -= 1
+                            block_end += 1
+                        if found_name == test_name:
+                            found += 1
+                            out.append(src[i:block_end])
+                        i = block_end
+                        continue
         if ch == "{":
             depth += 1
         elif ch == "}":
@@ -1038,7 +1063,16 @@ def _filter_companion_to_test(src, test_name):
         raise RuntimeError(
             "expected 1 test block named %r, found %d" % (test_name, found)
         )
-    return "".join(out)
+    body_src = "".join(out)
+    bare_idents, qualified_mod_idents = _collect_code_idents(body_src)
+    kept_uses = []
+    for u in uses:
+        filtered = _filter_use_decl(u, bare_idents, qualified_mod_idents)
+        if filtered:
+            kept_uses.append(filtered)
+    if kept_uses:
+        return "\n".join(kept_uses) + "\n\n" + body_src.lstrip("\n")
+    return body_src
 
 
 def write_owning_test_companion(root_dir, module, test, name):
@@ -1215,7 +1249,8 @@ def _scan_dawn_char(src, i):
 
 def _collect_code_idents(src):
     """Collect identifier tokens in Dawn code, skipping comments and literal text."""
-    idents = set()
+    bare_idents = set()
+    qualified_mod_idents = set()
     queue = [src]
     while queue:
         text = queue.pop()
@@ -1250,13 +1285,18 @@ def _collect_code_idents(src):
                     j += 1
                 tok = text[i:j]
                 if prev_tok != ".":
-                    idents.add(tok)
+                    bare_idents.add(tok)
+                    k = j
+                    while k < n and text[k] in " \t":
+                        k += 1
+                    if k < n and text[k] == "." and not (k + 1 < n and text[k + 1] == "."):
+                        qualified_mod_idents.add(tok)
                 prev_tok = tok
                 i = j
                 continue
             prev_tok = ch
             i += 1
-    return idents
+    return bare_idents, qualified_mod_idents
 
 
 def _extract_top_level_uses_and_test(src, test_name):
@@ -1351,8 +1391,8 @@ def _extract_top_level_uses_and_test(src, test_name):
     return uses, matches[0]
 
 
-def _filter_use_decl(use_decl, body_idents):
-    """Keep only imports from `use_decl` whose local name is referenced in `body_idents`."""
+def _filter_use_decl(use_decl, bare_idents, qualified_mod_idents):
+    """Keep only imports from `use_decl` whose local name is referenced in kept code."""
     stmt = re.sub(r"#[^\n]*", "", use_decl).strip()
     if stmt.startswith("pub "):
         stmt = stmt[4:].strip()
@@ -1366,7 +1406,7 @@ def _filter_use_decl(use_decl, body_idents):
                 continue
             as_m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s+as\s+([A-Za-z_][A-Za-z0-9_]*)$", item)
             local = as_m.group(2) if as_m else item
-            if local in body_idents:
+            if local in bare_idents:
                 kept.append(item)
         if not kept:
             return None
@@ -1376,11 +1416,11 @@ def _filter_use_decl(use_decl, body_idents):
         return stmt
     m_as = re.match(r"^use\s+([A-Za-z0-9_/]+)\s+as\s+([A-Za-z_][A-Za-z0-9_]*)$", stmt)
     if m_as:
-        return stmt if m_as.group(2) in body_idents else None
+        return stmt if m_as.group(2) in qualified_mod_idents else None
     m_plain = re.match(r"^use\s+([A-Za-z0-9_/]+)$", stmt)
     if m_plain:
         local = m_plain.group(1).rsplit("/", 1)[-1]
-        return stmt if local in body_idents else None
+        return stmt if local in qualified_mod_idents else None
     return stmt
 
 
@@ -1396,10 +1436,10 @@ def extract_owning_test_companion(mod_path, test_name):
     with open(mod_path, encoding="utf-8") as f:
         src = f.read()
     uses, test_block = _extract_top_level_uses_and_test(src, test_name)
-    body_idents = _collect_code_idents(test_block)
+    bare_idents, qualified_mod_idents = _collect_code_idents(test_block)
     kept_uses = []
     for u in uses:
-        filtered = _filter_use_decl(u, body_idents)
+        filtered = _filter_use_decl(u, bare_idents, qualified_mod_idents)
         if filtered:
             kept_uses.append(filtered)
     parts = kept_uses + ["", test_block, ""]
