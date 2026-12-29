@@ -1,0 +1,263 @@
+# Reusable dual-flagship fusion combinators for `!Simt` (DeepSeek-V4.1 & Qwen4).
+#
+# Provides exact numerical building blocks shared across fused decode/prefill
+# micro-kernels:
+#   - `silu_mul8_clamped_bf16`: clamped SwiGLU with explicit [Bf16Round] mode.
+#   - `warp_reduce_sum` / `warp_reduce_max`: full 32-lane butterfly reductions.
+#   - `rmsnorm_256_rstd`, `rmsnorm_f32`, `rmsnorm_bf16`: CTA-wide RMSNorm.
+#   - `gptj_rope_bf16`: GPT-J interleaved-pair RoPE with explicit BF16 rounding.
+#   - `sinkhorn_butterfly_16` & `sinkhorn_inline_ilp4`: 20-iteration Sinkhorn-Knopp
+#     with explicit `isinf(d) -> 0.0` NaN guards on both `+inf` divisors and
+#     underflowed `0 -> +inf` reciprocals.
+
+use simt/record.{Simt}
+use simt/value.{
+  Bf16Rn,
+  Bf16Round,
+  F32T,
+  Reg,
+  SmemTile,
+  U32T,
+  Vec4F32,
+  Vec4U32,
+  Vec8,
+  cta_barrier,
+  cvt_bf16x2,
+  device_range,
+  eq_u32,
+  f32_ex2_approx,
+  f32_fma,
+  f32_fma_hex,
+  f32_hex,
+  f32_max,
+  f32_mul_hex,
+  f32_rcp_approx,
+  f32_rsqrt_approx,
+  is_inf_f32,
+  load_shared_f32,
+  load_shared_v4_f32,
+  selp_f32,
+  shfl_bfly_f32,
+  store_shared_f32,
+  u32_and_imm,
+}
+use simt/warp.{silu_mul8_clamped}
+
+## 4x4 `F32` matrix held across 16 SSA registers (4 rows of [Vec4F32]).
+pub type Mat4x4F32 = {
+  r0: Vec4F32,
+  r1: Vec4F32,
+  r2: Vec4F32,
+  r3: Vec4F32,
+}
+
+## Pack eight `F32` registers into four BF16x2 words with an explicit [Bf16Round] mode.
+pub fn pack_bf16x8(v: Vec8[F32T], round: Bf16Round = Bf16Rn) -> Vec4U32 !Simt =
+  Vec4U32 {
+    w0 = cvt_bf16x2(round, v.v1, v.v0),
+    w1 = cvt_bf16x2(round, v.v3, v.v2),
+    w2 = cvt_bf16x2(round, v.v5, v.v4),
+    w3 = cvt_bf16x2(round, v.v7, v.v6),
+  }
+
+## Clamped `silu(min(gate, limit)) * clamp(up, -limit, limit)` packed to BF16x8
+## using an explicit [Bf16Round] rounding mode (`Bf16Rn` or `Bf16Rz`).
+pub fn silu_mul8_clamped_bf16(
+  gate: Vec8[F32T],
+  up: Vec8[F32T],
+  limit: Float,
+  round: Bf16Round = Bf16Rn,
+) -> Vec4U32 !Simt =
+  pack_bf16x8(silu_mul8_clamped(gate, up, limit), round = round)
+
+## Fast `sigmoid(x) = 1 / (1 + exp(-x))` matching DeepSeek-V4.1 PTX (`0fBFB8AA3B`).
+pub fn sigmoid_fast(x: Reg[F32T]) -> Reg[F32T] !Simt = {
+  let e = f32_ex2_approx(f32_mul_hex(x, "BFB8AA3B"))
+  f32_rcp_approx(e + f32_hex("3F800000"))
+}
+
+## Full 32-lane butterfly warp sum reduction (`shfl.sync.bfly` 16, 8, 4, 2, 1).
+pub fn warp_reduce_sum(x: Reg[F32T]) -> Reg[F32T] !Simt = {
+  let s1 = x + shfl_bfly_f32(x, 16)
+  let s2 = s1 + shfl_bfly_f32(s1, 8)
+  let s3 = s2 + shfl_bfly_f32(s2, 4)
+  let s4 = s3 + shfl_bfly_f32(s3, 2)
+  s4 + shfl_bfly_f32(s4, 1)
+}
+
+## Full 32-lane butterfly warp max reduction (`shfl.sync.bfly` 16, 8, 4, 2, 1).
+pub fn warp_reduce_max(x: Reg[F32T]) -> Reg[F32T] !Simt = {
+  let m1 = f32_max(x, shfl_bfly_f32(x, 16))
+  let m2 = f32_max(m1, shfl_bfly_f32(m1, 8))
+  let m3 = f32_max(m2, shfl_bfly_f32(m2, 4))
+  let m4 = f32_max(m3, shfl_bfly_f32(m3, 2))
+  f32_max(m4, shfl_bfly_f32(m4, 1))
+}
+
+## Accumulate sum of squares across an 8-element `Vec8[F32T]` into `acc` via `fma.rn.f32`.
+pub fn vec8_accum_sq(acc: Reg[F32T], v: Vec8[F32T]) -> Reg[F32T] !Simt = {
+  let a0 = f32_fma(v.v0, v.v0, acc)
+  let a1 = f32_fma(v.v1, v.v1, a0)
+  let a2 = f32_fma(v.v2, v.v2, a1)
+  let a3 = f32_fma(v.v3, v.v3, a2)
+  let a4 = f32_fma(v.v4, v.v4, a3)
+  let a5 = f32_fma(v.v5, v.v5, a4)
+  let a6 = f32_fma(v.v6, v.v6, a5)
+  f32_fma(v.v7, v.v7, a6)
+}
+
+## 256-thread (8-warp) CTA RMSNorm inverse-RMS reduction matching
+## `ptx_reduce_rmsnorm_256`: warp butterfly sum -> 8-float SMEM -> lane-0
+## `fma.rn(sum, inv_dim, eps)` -> `rsqrt.approx.ftz` -> broadcast via SMEM.
+pub fn rmsnorm_256_rstd(
+  partial_ss: Reg[F32T],
+  s_warp: SmemTile,
+  tid: Reg[U32T],
+  inv_dim_hex: String = "394CCCCD",
+  eps_hex: String = "358637BD",
+) -> Reg[F32T] !Simt = {
+  let wsum = warp_reduce_sum(partial_ss)
+  if eq_u32(u32_and_imm(tid, 31), 0) {
+    let w_off = (tid >> 5) << 2
+    store_shared_f32(s_warp.base + w_off, wsum)
+  }
+  cta_barrier()
+  if eq_u32(tid, 0) {
+    let lo4 = load_shared_v4_f32(s_warp.base, 0)
+    let hi4 = load_shared_v4_f32(s_warp.base, 16)
+    let s_lo = (lo4.v0 + lo4.v1) + (lo4.v2 + lo4.v3)
+    let s_hi = (hi4.v0 + hi4.v1) + (hi4.v2 + hi4.v3)
+    let mean_eps = f32_fma_hex(s_lo + s_hi, inv_dim_hex, eps_hex)
+    let rstd = f32_rsqrt_approx(mean_eps)
+    store_shared_f32(s_warp.base, rstd)
+  }
+  cta_barrier()
+  load_shared_f32(s_warp.base)
+}
+
+## Apply RMSNorm scale `vals * rstd * weight` across 8 lanes in `F32`.
+pub fn rmsnorm_f32(vals: Vec8[F32T], weight: Vec8[F32T], rstd: Reg[F32T]) -> Vec8[F32T] !Simt =
+  Vec8 {
+    v0 = (vals.v0 * rstd) * weight.v0,
+    v1 = (vals.v1 * rstd) * weight.v1,
+    v2 = (vals.v2 * rstd) * weight.v2,
+    v3 = (vals.v3 * rstd) * weight.v3,
+    v4 = (vals.v4 * rstd) * weight.v4,
+    v5 = (vals.v5 * rstd) * weight.v5,
+    v6 = (vals.v6 * rstd) * weight.v6,
+    v7 = (vals.v7 * rstd) * weight.v7,
+  }
+
+## Apply RMSNorm `vals * rstd * weight` and pack 8 lanes to BF16x8 (`Vec4U32`).
+pub fn rmsnorm_bf16(
+  vals: Vec8[F32T],
+  weight: Vec8[F32T],
+  rstd: Reg[F32T],
+  round: Bf16Round = Bf16Rn,
+) -> Vec4U32 !Simt =
+  pack_bf16x8(rmsnorm_f32(vals, weight, rstd), round = round)
+
+## GPT-J interleaved-pair RoPE rotation packed to BF16x2 with explicit [Bf16Round]:
+## `out_even = even * cos - odd * sin`, `out_odd = even * sin + odd * cos`.
+pub fn gptj_rope_bf16(
+  even_f32: Reg[F32T],
+  odd_f32: Reg[F32T],
+  cos_v: Reg[F32T],
+  sin_v: Reg[F32T],
+  round: Bf16Round = Bf16Rn,
+) -> Reg[U32T] !Simt = {
+  let out_even = even_f32 * cos_v - odd_f32 * sin_v
+  let out_odd = f32_fma(odd_f32, cos_v, even_f32 * sin_v)
+  cvt_bf16x2(round, out_odd, out_even)
+}
+
+# ---- 20-Iteration Bit-Exact Sinkhorn-Knopp with Explicit `isinf(d) -> 0.0` Guard ----
+
+fn safe_rcp_sinkhorn(d: Reg[F32T]) -> Reg[F32T] !Simt = {
+  let zero = f32_hex("00000000")
+  let r = f32_rcp_approx(d)
+  let r_no_inf_d = selp_f32(is_inf_f32(d), zero, r)
+  selp_f32(is_inf_f32(r_no_inf_d), zero, r_no_inf_d)
+}
+
+## 16-lane butterfly 4x4 Sinkhorn-Knopp (row-max stabilization + `iters` alternating
+## row/column normalizations) with explicit `isinf(d) -> 0.0` NaN protection.
+pub fn sinkhorn_butterfly_16(
+  x0: Reg[F32T],
+  eps: Reg[F32T],
+  iters: Int = 20,
+) -> Reg[F32T] !Simt = {
+  let rmax1 = f32_max(x0, shfl_bfly_f32(x0, 1))
+  let rmax = f32_max(rmax1, shfl_bfly_f32(rmax1, 2))
+  let shifted = f32_mul_hex(x0 - rmax, "3FB8AA3B")
+  var cur: Reg[F32T] = f32_ex2_approx(shifted)
+  for _it in device_range(0, iters) {
+    let rs1 = cur + shfl_bfly_f32(cur, 1)
+    let rsum = rs1 + shfl_bfly_f32(rs1, 2) + eps
+    let row_norm = cur * safe_rcp_sinkhorn(rsum)
+    let cs1 = row_norm + shfl_bfly_f32(row_norm, 4)
+    let csum = cs1 + shfl_bfly_f32(cs1, 8) + eps
+    cur = row_norm * safe_rcp_sinkhorn(csum)
+  }
+  cur
+}
+
+fn sk_exp_row(r: Vec4F32, mx: Reg[F32T]) -> Vec4F32 !Simt =
+  Vec4F32 {
+    v0 = f32_ex2_approx(f32_mul_hex(r.v0 - mx, "3FB8AA3B")),
+    v1 = f32_ex2_approx(f32_mul_hex(r.v1 - mx, "3FB8AA3B")),
+    v2 = f32_ex2_approx(f32_mul_hex(r.v2 - mx, "3FB8AA3B")),
+    v3 = f32_ex2_approx(f32_mul_hex(r.v3 - mx, "3FB8AA3B")),
+  }
+
+fn sk_norm_row(r: Vec4F32, eps: Reg[F32T]) -> Vec4F32 !Simt = {
+  let inv = safe_rcp_sinkhorn(f32_max((r.v0 + r.v1) + (r.v2 + r.v3), eps))
+  Vec4F32 { v0 = r.v0 * inv, v1 = r.v1 * inv, v2 = r.v2 * inv, v3 = r.v3 * inv }
+}
+
+fn sk_transpose(m: Mat4x4F32) -> Mat4x4F32 =
+  Mat4x4F32 {
+    r0 = Vec4F32 { v0 = m.r0.v0, v1 = m.r1.v0, v2 = m.r2.v0, v3 = m.r3.v0 },
+    r1 = Vec4F32 { v0 = m.r0.v1, v1 = m.r1.v1, v2 = m.r2.v1, v3 = m.r3.v1 },
+    r2 = Vec4F32 { v0 = m.r0.v2, v1 = m.r1.v2, v2 = m.r2.v2, v3 = m.r3.v2 },
+    r3 = Vec4F32 { v0 = m.r0.v3, v1 = m.r1.v3, v2 = m.r2.v3, v3 = m.r3.v3 },
+  }
+
+fn sk_row_max(r: Vec4F32) -> Reg[F32T] !Simt =
+  f32_max(f32_max(r.v0, r.v1), f32_max(r.v2, r.v3))
+
+## Zero-shuffle 16-register ILP-4 4x4 Sinkhorn-Knopp matching `K3C` (`dsv41_k3_micro_ptx`)
+## with explicit `isinf(d) -> 0.0` NaN protection on every row and column divisor.
+pub fn sinkhorn_inline_ilp4(
+  m: Mat4x4F32,
+  eps_hex: String = "2B8CBCCC",
+  iters: Int = 20,
+) -> Mat4x4F32 !Simt = {
+  let mx = f32_max(f32_max(sk_row_max(m.r0), sk_row_max(m.r1)), f32_max(sk_row_max(m.r2), sk_row_max(m.r3)))
+  let eps = f32_hex(eps_hex)
+  var cur = Mat4x4F32 {
+    r0 = sk_exp_row(m.r0, mx),
+    r1 = sk_exp_row(m.r1, mx),
+    r2 = sk_exp_row(m.r2, mx),
+    r3 = sk_exp_row(m.r3, mx),
+  }
+  var it = 0
+  while it < iters {
+    let row_done = Mat4x4F32 {
+      r0 = sk_norm_row(cur.r0, eps),
+      r1 = sk_norm_row(cur.r1, eps),
+      r2 = sk_norm_row(cur.r2, eps),
+      r3 = sk_norm_row(cur.r3, eps),
+    }
+    let tr = sk_transpose(row_done)
+    let col_done = Mat4x4F32 {
+      r0 = sk_norm_row(tr.r0, eps),
+      r1 = sk_norm_row(tr.r1, eps),
+      r2 = sk_norm_row(tr.r2, eps),
+      r3 = sk_norm_row(tr.r3, eps),
+    }
+    cur = sk_transpose(col_done)
+    it = it + 1
+  }
+  cur
+}
