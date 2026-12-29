@@ -549,6 +549,9 @@ def _validate_release_workflow(wf, rehearsal_sh_text):
         "native-seed-chain.py\" check",
         "set -euo pipefail",
         "./scripts/dual-cc-fixpoint.sh",
+        "--qualification",
+        "--static",
+        "--inline-rc",
         "--write-proof",
         "dual-cc-proof.json",
         'test -s "$RUNNER_TEMP/dual-cc/dual-cc-proof.json"',
@@ -677,6 +680,20 @@ def workflow_schema3_controls():
         "dual-cc-cross-check dropping pipefail before tee",
         lambda w: w["jobs"]["dual-cc-cross-check"]["steps"][4].__setitem__(
             "run", w["jobs"]["dual-cc-cross-check"]["steps"][4]["run"].replace("set -euo pipefail", "")
+        ),
+        "workflow-schema3",
+    )
+    bad_wf(
+        "dual-cc-cross-check dropping --qualification flag",
+        lambda w: w["jobs"]["dual-cc-cross-check"]["steps"][4].__setitem__(
+            "run", w["jobs"]["dual-cc-cross-check"]["steps"][4]["run"].replace("--qualification", "")
+        ),
+        "workflow-schema3",
+    )
+    bad_wf(
+        "dual-cc-cross-check dropping --inline-rc flag",
+        lambda w: w["jobs"]["dual-cc-cross-check"]["steps"][4].__setitem__(
+            "run", w["jobs"]["dual-cc-cross-check"]["steps"][4]["run"].replace("--inline-rc", "")
         ),
         "workflow-schema3",
     )
