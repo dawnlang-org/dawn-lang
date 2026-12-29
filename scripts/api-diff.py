@@ -423,6 +423,55 @@ def by_name(entries: list, where: str, kind: str) -> dict:
     return out
 
 
+TYPE_CAPTURE_CONTRACT_KEYS = {
+    "kind", "scopeParams", "captureParams", "valueParams", "value", "supportParams", "support"
+}
+TYPE_CAPTURE_CONTRACT_KINDS = {"nominal", "opaque", "alias"}
+DEFAULT_TYPE_CAPTURE_CONTRACT = {
+    "kind": "nominal",
+    "scopeParams": [],
+    "captureParams": [],
+    "valueParams": [],
+    "value": [],
+    "supportParams": [],
+    "support": [],
+}
+
+
+def validate_param_contracts(raw, where: str) -> None:
+    if not isinstance(raw, list):
+        raise DiffError(f"{where}: paramContracts must be a list")
+    seen = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            raise DiffError(f"{where}: paramContracts entry must be an object")
+        if set(item) != {"param", "capture"}:
+            raise DiffError(f"{where}: paramContracts entry must have keys param and capture")
+        param, cap = item["param"], item["capture"]
+        if not isinstance(param, str) or not param or not isinstance(cap, str) or not cap:
+            raise DiffError(f"{where}: invalid paramContracts entry")
+        if param in seen:
+            raise DiffError(f"{where}: duplicate paramContracts entry {param!r}")
+        seen.add(param)
+
+
+def validate_type_capture_contract(raw, where: str) -> None:
+    if not isinstance(raw, dict):
+        raise DiffError(f"{where}: captureContract must be an object")
+    if set(raw) != TYPE_CAPTURE_CONTRACT_KEYS:
+        raise DiffError(f"{where}: captureContract keys mismatch")
+    if raw["kind"] not in TYPE_CAPTURE_CONTRACT_KINDS:
+        raise DiffError(f"{where}: captureContract has invalid kind {raw['kind']!r}")
+    for key in ("scopeParams", "captureParams", "value", "support"):
+        vals = raw[key]
+        if not isinstance(vals, list) or any(not isinstance(v, str) or not v for v in vals):
+            raise DiffError(f"{where}: captureContract.{key} must be a list of strings")
+    for key in ("valueParams", "supportParams"):
+        vals = raw[key]
+        if not isinstance(vals, list) or any(not isinstance(v, int) or isinstance(v, bool) or v < 0 for v in vals):
+            raise DiffError(f"{where}: captureContract.{key} must be a list of non-negative integers")
+
+
 def load_obj(snap, where: str) -> dict:
     """Validate a snapshot and index it by name.
 
@@ -455,11 +504,20 @@ def load_obj(snap, where: str) -> dict:
                 raise DiffError(f"{where}: unit {uname!r} lists module {path!r} twice")
             at = f"{where} {uname}/{path}"
             entry = {k: by_name(module.get(k, []), at, SINGULAR[k]) for k in KINDS}
+            for fname, fn_entry in entry["fns"].items():
+                if "paramContracts" in fn_entry:
+                    validate_param_contracts(fn_entry["paramContracts"], f"{at}: fn {fname!r}")
+            for tname, ty_entry in entry["types"].items():
+                if "captureContract" in ty_entry:
+                    validate_type_capture_contract(ty_entry["captureContract"], f"{at}: type {tname!r}")
             for tname, trait in entry["traits"].items():
                 if "supertraits" in trait:
                     supers = trait["supertraits"]
                     if not isinstance(supers, list) or any(not isinstance(s, str) or not s for s in supers):
                         raise DiffError(f"{at}: trait {tname!r} supertraits must be a list of strings")
+                for method in trait.get("methods") or []:
+                    if isinstance(method, dict) and "paramContracts" in method:
+                        validate_param_contracts(method["paramContracts"], f"{at}: trait {tname!r} method {method.get('name')!r}")
             impls = module.get("impls", [])
             if not isinstance(impls, list):
                 raise DiffError(f"{at}: impls is not a list")
@@ -484,6 +542,56 @@ def load(path: str) -> dict:
 # classification
 
 
+def diff_param_contracts(d: Diff, where: str, what: str, old: dict, new: dict) -> None:
+    if "paramContracts" not in old and "paramContracts" not in new:
+        return
+    oc = {e["param"]: e["capture"] for e in (old.get("paramContracts") or [])}
+    nc = {e["param"]: e["capture"] for e in (new.get("paramContracts") or [])}
+    for pname in sorted(set(oc) & set(nc)):
+        o_cap, n_cap = oc[pname], nc[pname]
+        if o_cap == n_cap:
+            continue
+        # Moving from empty/omitted to call_scoped accepts strictly more caller
+        # closures; revoking call_scoped or changing explicit capture bounds is breaking.
+        if o_cap in ("explicit_empty", "omitted") and n_cap == "call_scoped":
+            d.add(NARROW, where, f"{what}: parameter `{pname}` capture contract widened to call-scoped",
+                  was_now(o_cap, n_cap))
+        else:
+            d.add(BREAK, where, f"{what}: parameter `{pname}` capture contract changed",
+                  was_now(o_cap, n_cap))
+
+
+def diff_type_capture_contract(d: Diff, where: str, what: str, old: dict, new: dict) -> None:
+    if "captureContract" not in old and "captureContract" not in new:
+        return
+    oc = old.get("captureContract") or DEFAULT_TYPE_CAPTURE_CONTRACT
+    nc = new.get("captureContract") or DEFAULT_TYPE_CAPTURE_CONTRACT
+    if oc == nc:
+        return
+    if oc["kind"] != nc["kind"]:
+        d.add(BREAK, where, f"{what}: capture contract kind changed",
+              was_now(oc["kind"], nc["kind"]))
+        return
+    if oc["scopeParams"] != nc["scopeParams"] or oc["captureParams"] != nc["captureParams"]:
+        d.add(BREAK, where, f"{what}: scope/capture parameter axes changed",
+              was_now(f"scopes={oc['scopeParams']}, captures={oc['captureParams']}",
+                      f"scopes={nc['scopeParams']}, captures={nc['captureParams']}"))
+        return
+    widened = (
+        not (set(nc["valueParams"]) <= set(oc["valueParams"]))
+        or not (set(nc["value"]) <= set(oc["value"]))
+        or not (set(nc["supportParams"]) <= set(oc["supportParams"]))
+        or not (set(nc["support"]) <= set(oc["support"]))
+    )
+    severity = BREAK if widened else NARROW
+    verb = "widened" if widened else "narrowed"
+    d.add(severity, where, f"{what}: capture contract {verb}",
+          was_now(
+              f"V=({oc['valueParams']},{oc['value']}) S=({oc['supportParams']},{oc['support']})",
+              f"V=({nc['valueParams']},{nc['value']}) S=({nc['supportParams']},{nc['support']})",
+          ))
+
+
 def diff_type(d: Diff, where: str, name: str, old: dict, new: dict) -> None:
     what = f"type `{name}`"
     if bool(old.get("record")) != bool(new.get("record")):
@@ -492,6 +600,7 @@ def diff_type(d: Diff, where: str, name: str, old: dict, new: dict) -> None:
         d.add(BREAK, where, f"{what} type parameters changed",
               was_now(", ".join(old.get("typeParams") or []),
                       ", ".join(new.get("typeParams") or [])))
+    diff_type_capture_contract(d, where, what, old, new)
     oc = by_name(old.get("ctors", []), where, "ctor")
     nc = by_name(new.get("ctors", []), where, "ctor")
     for cname in sorted(set(oc) - set(nc)):
@@ -562,6 +671,7 @@ def diff_trait(d: Diff, where: str, name: str, old: dict, new: dict) -> None:
             d.add(ADD, where, f"{what}: method `{mname}` gained a default")
         d.signature(where, f"{what}: method `{mname}`",
                     om[mname].get("sig"), nm[mname].get("sig"))
+        diff_param_contracts(d, where, f"{what}: method `{mname}`", om[mname], nm[mname])
 
 
 def diff_effect(d: Diff, where: str, name: str, old: dict, new: dict) -> None:
@@ -588,6 +698,7 @@ def diff_module(d: Diff, where: str, old: dict, new: dict) -> None:
         for name in sorted(set(om) & set(nm)):
             if kind == "fns":
                 d.signature(where, f"`fn {name}`", om[name].get("sig"), nm[name].get("sig"))
+                diff_param_contracts(d, where, f"`fn {name}`", om[name], nm[name])
             elif kind == "consts":
                 d.signature(where, f"const `{name}`", om[name].get("type"),
                             nm[name].get("type"))
@@ -1018,6 +1129,53 @@ GOLDEN = (
         _one(_mod("m", fns=[_fn("map", _FN_MAP_NEW)])),
         [],
     ),
+    (
+        "revoking call-scoped fn parameter contract is breaking",
+        _one(_mod("m", fns=[{
+            "name": "apply",
+            "sig": "fn apply(f: fn(Int) -> Int) -> Int",
+            "paramContracts": [{"param": "f", "capture": "call_scoped"}],
+        }])),
+        _one(_mod("m", fns=[{
+            "name": "apply",
+            "sig": "fn apply(f: fn(Int) -> Int ^{}) -> Int",
+            "paramContracts": [{"param": "f", "capture": "explicit_empty"}],
+        }])),
+        [
+            "## Breaking (2)",
+            "",
+            "- `u` `m`: `fn apply` signature changed",
+            "    - was: `fn apply(f: fn(Int) -> Int) -> Int`",
+            "    - now: `fn apply(f: fn(Int) -> Int ^{}) -> Int`",
+            "- `u` `m`: `fn apply`: parameter `f` capture contract changed",
+            "    - was: `call_scoped`",
+            "    - now: `explicit_empty`",
+        ],
+    ),
+    (
+        "widening type captureContract is breaking and narrowing is narrowing",
+        _one(_mod("m", types=[{
+            "name": "Box", "record": True, "typeParams": ["T"], "ctors": [],
+            "captureContract": {
+                "kind": "nominal", "scopeParams": [], "captureParams": [],
+                "valueParams": [], "value": [], "supportParams": [0], "support": [],
+            },
+        }])),
+        _one(_mod("m", types=[{
+            "name": "Box", "record": True, "typeParams": ["T"], "ctors": [],
+            "captureContract": {
+                "kind": "nominal", "scopeParams": [], "captureParams": [],
+                "valueParams": [0], "value": [], "supportParams": [0], "support": [],
+            },
+        }])),
+        [
+            "## Breaking (1)",
+            "",
+            "- `u` `m`: type `Box`: capture contract widened",
+            "    - was: `V=([],[]) S=([0],[])`",
+            "    - now: `V=([0],[]) S=([0],[])`",
+        ],
+    ),
 )
 
 # Inputs the loader must refuse. An empty report is the normal output of this
@@ -1048,6 +1206,14 @@ MUTANTS = (
     ("trait supertrait is not a string",
      '{"schema": 1, "units": {"u": {"modules": [{"path": "m", "traits": ['
      '{"name": "Row", "supertraits": [7]}]}]}}}'),
+    ("paramContracts entry missing capture",
+     '{"schema": 1, "units": {"u": {"modules": [{"path": "m", "fns": ['
+     '{"name": "f", "sig": "fn f()", "paramContracts": [{"param": "x"}]}]}]}}}'),
+    ("type captureContract invalid kind",
+     '{"schema": 1, "units": {"u": {"modules": [{"path": "m", "types": ['
+     '{"name": "T", "record": true, "typeParams": [], "ctors": [], '
+     '"captureContract": {"kind": "bogus", "scopeParams": [], "captureParams": [], '
+     '"valueParams": [], "value": [], "supportParams": [], "support": []}}]}]}}}'),
 )
 
 

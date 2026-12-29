@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/tutorial.md @ d35aac04a4d0a76e -->
+<!-- doc-check: translation-of docs/tutorial.md @ 533f3e3b1336c76b -->
 
 # Dawn 教程
 
@@ -414,7 +414,7 @@ pub fn main() -> Unit !io = {
 两个函数参数的效果之并写作 `!(e1 | e2)`——纯 ∘ 纯还是纯，沾 io 便是 io。
 
 ```dawn run
-fn compose[A, B, C](f: fn(A) -> B !e1, g: fn(B) -> C !e2) -> fn(A) -> C !(e1 | e2) =
+fn compose[A, B, C](f: fn(A) -> B !e1 ^{}, g: fn(B) -> C !e2 ^{}) -> fn(A) -> C !(e1 | e2) =
   a => g(f(a))
 
 fn inc(x: Int) -> Int = x + 1

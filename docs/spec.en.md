@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ d08577157847c79b -->
+<!-- doc-check: translation-of docs/spec.md @ 6ff09da7119f1343 -->
 
 # Dawn Language Specification
 
@@ -2605,45 +2605,66 @@ outside effect position, and is refused everywhere inside one (§6.3).
    in a parameter position binds to the argument's row, and a bound one is compared in the direction
    above.
 
-#### 6.2.1 Mem scopes and captures (settled, pending implementation)
+#### 6.2.1 Mem scopes, capture boundaries, and call-duration function parameters
 
 Ordinary closures hide their environment representation. Their capture contract C
 unions the reachable value dependencies V of captured ordinary values, rather
-than those values' type-only free Scope support F. The public function arrow
-retains free Scopes in its parameters, result, calling row and C. Moving a closure
-checks that public contract without reopening hidden ordinary fields. Thus an
-empty-value-capture phantom or an empty-environment function with a scoped input
-may be hidden in an otherwise independent closure; delivering either original
-type directly still checks F and refuses escape. This does not provide an
-existential Scope, Scope renaming or implicit arguments. Real resources, permitted
-mutable cells, frozen evidence and continuations keep their dependencies.
+than mixing type-only free Scope support S into value capture. The public function
+arrow retains free Scopes in its parameters, result, calling row, and C. Moving a
+closure checks that public contract without reopening hidden ordinary fields. Thus
+an empty-value-capture phantom or an empty-environment function with a scoped
+input (such as `fn(I64Buf@s) -> Int ^{}`, which has `V = {}` and `s in S`) may
+satisfy an empty value bound, while delivering the original type directly,
+crossing `@s`, or writing into an outer state cell still checks full static
+support S and refuses escape. This does not provide existential Scopes, Scope
+renaming, or implicit arguments. Real resources, permitted mutable cells, frozen
+evidence, and continuations keep their dependencies.
 
-A Type bound T:^{c} limits V(T) only. The generic bind factory proves its result
-using V(T), the reader environment and its calling row. Dictionaries separately
-contribute their complete witness contract W; ordinary hiding does not eliminate
-W or weaken S(Subject) contained in W. Cell writes check full delivery support,
-invariant content and the location's installation lifetime, including aliases
-and handler or staged channels. Omitted Type value bounds in computation
-contracts are now empty. Data representations and generated introductions
-retain their declared quantification. Len, Iter and Index declare Capture
-parameters (defaulting to `^{}` when omitted, while partial omission is rejected);
-their complete witness support obligation remains independent of an ordinary value bound.
+Capture and boundary checks keep four orthogonal axes distinct:
+1. **Value capture `V(T)`**: the set of Scopes reachable in a value's runtime
+   environment. Omitted Type value bounds in computation contracts default to empty.
+2. **Complete static support `S(T)`**: every free Scope mentioned anywhere in the
+   type and its components (parameters, results, effect rows, and phantom arguments).
+   Unknown types, error types, unresolved inference variables, and unvalidated
+   interfaces fail closed as unknown rather than empty capture.
+3. **Witness support `W`**: a trait witness's static contract carries the trait
+   identity, subject, Capture arguments, and subwitnesses; `W` remains independent
+   of ordinary value bounds and must cover the subject's reachable captures and
+   full type support. `Len`, `Iter`, and `Index` declare Capture parameters
+   (defaulting to `^{}` when omitted, rejecting partial omission), and default
+   methods are checked at their definition under rigid subject and Capture
+   parameters without inferring a wider contract from use sites.
+4. **Cross-thread sendability**: orthogonal to `V` and `S`; a value with empty
+   capture (such as a closure or handle) is not automatically safe to send across
+   threads.
 
-A trait witness's static contract contains the trait identity, subject, Capture arguments and
-subwitnesses. The union W of Capture arguments must cover the subject's reachable captures and
-free Scope support in its complete type. Subject and Item bounds, subwitnesses and Scope keys must
-also fit W. Captures have no runtime slots; Scope keys follow the existing dictionary parameters.
-Default methods are checked at their definition under rigid subject and Capture parameters,
-without inferring a wider contract from a use site. Interfaces, module reloads, projections and
-substitution retain complete applications, with no legacy reader that drops Capture information.
-The ordinary Type empty value default and required library contracts activate
-together in the third K3b-2 slice, following the real seed closure audit.
+Function type capture suffixes distinguish omitted, explicitly empty `^{}`,
+explicit upper bounds `^{c}`, and call-duration parameter contracts:
+- **Direct function parameters (call-duration contract)**: when a direct parameter
+  of a top-level `fn`, local `fn`, or trait/impl method has a function type with
+  no capture suffix (`f: fn(A) -> B !e`), it is a call-duration callback. Callers
+  may pass closures that capture local scopes, and the callee may invoke it
+  synchronously or forward it to another call-duration parameter. If the callee
+  stores `f` in a record, ADT, collection, or outer cell, returns it, captures it
+  in an escaping closure, passes it to a position requiring `^{}` or `^{c}`, lets
+  it escape across a `ctl` continuation, or crosses a Java SAM boundary, the
+  signature must declare what `f` may carry (`^{}` or `^{c}`).
+- **All other type positions**: in `alias` declarations, record fields, ADT
+  payloads, return types, and type arguments, an omitted capture suffix on a
+  function type continues to default to `^{}`. Parameters typed via a function
+  type alias (such as `Handler`) keep the alias's `^{}` contract.
+- **Opaque types and aliases**: `alias` expands to its nominal head; `opaque type`
+  validates its representation at its definition site, and clients inspect only
+  the public head and parameter dependencies without seeing through the target.
+  Data declarations and constructors retain their declared quantification, and
+  recursive ADTs compute stable parameter dependencies by strongly connected
+  components.
+- **Public API and incremental boundaries**: function parameter capture contracts
+  and `(V, S)` contracts for nominal, opaque, and alias types are exported in
+  `dawn doc`, `dawn-pub-api.json`, and incremental export surface checks. Revoking
+  a call-duration contract or widening capture dependencies is a breaking change.
 
-**This section describes the settled contract.** Computation defaults, data
-summaries and actual dependency propagation are implemented in K3b-2. The
-remaining exits are a separate slice; domain discharge and control boundaries
-remain in K4. This does not claim that #847 is complete. Surface spelling and
-full constraints are in [mem-capture-scope-design.md](mem-capture-scope-design.md).
+Surface spelling and full constraints are in [mem-capture-scope-design.md](mem-capture-scope-design.md).
 
 - Each `with_mem` activation introduces a fresh scope s distinct from every other
   activation. Buffers, reachable aggregates, generic instances and function
@@ -3871,8 +3892,6 @@ fn sums() -> Unit = assert_eq(1 + 1, 3)   # panic: 2 != 3 at src/t.dawn:4:21
 ---
 
 ## 9. Java interop
-
-> **Frozen (scheduled for `jvm-final` archive)**: Java interop defined in this section, the JVM backend, and Java type-resolution LSP are frozen for new features and scheduled to be permanently archived at tag `jvm-final` (mirroring `kotlin-final`) once all six exit gates pass. Postfix `!` is likewise under removal review for Dawn 1.0; prefer `.expect(...)` or explicit pattern matching in new code. See [docs/jvm-retirement-policy.md](jvm-retirement-policy.md).
 
 ### 9.1 Importing and calling
 

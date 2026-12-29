@@ -154,12 +154,14 @@ MUTATIONS = {
     "allow-storage-parameter": ((
         PASSES,
         '''    for p in d.params {
-      let (cx4, t) = resolve_type(cx1, p.tref)''',
+      let (cx4, t, call_cap) = resolve_param_type(cx1, p.name, p.tref)''',
         '''    for p in d.params {
-      let (cx4, t) = if d.name == "storage_parameter_contract" {
-        resolve_return_type(cx1, p.tref)
+      let (cx4, t, call_cap) = if d.name == "storage_parameter_contract" {
+        let (cxr, tr) = resolve_return_type(cx1, p.tref)
+        let none_cap: Option[capture.CaptureParam] = None
+        (cxr, tr, none_cap)
       } else {
-        resolve_type(cx1, p.tref)
+        resolve_param_type(cx1, p.name, p.tref)
       }''',
     ),),
     "allow-storage-field": ((
