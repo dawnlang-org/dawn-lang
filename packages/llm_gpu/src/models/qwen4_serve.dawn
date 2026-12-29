@@ -22,6 +22,7 @@ use std/domain.{Channel, channel_from_id, channel_id}
 use std/float
 use std/gpu
 use std/gpu.{Gpu, GpuStream, GpuGraph, DeviceBuffer}
+use std/int/i32.{I32}
 use std/io
 use std/map
 use std/math
@@ -50,7 +51,7 @@ use llm/chat_template.{
   RenderOptions,
   ToolDef,
 }
-use cudax/cudax.{tile_buf, tile_i32}
+use cudax/cudax.{arg_buf, arg_i32, tile_buf, tile_i32}
 use cudax/ptx.{compile_ptx}
 use tileops/registry.{compile_catalog}
 use tileops/qwen4_real_ptx.{qwen4_real_ptx_catalog}
@@ -243,6 +244,7 @@ use models/qwen4_35b_real.{
   emit_real_40l_step_b2,
   free_qwen4_real_state,
   free_qwen4_real_weights,
+  launch_q4_cuda,
   launch_q4_tile,
   load_q4_cudax_rt,
   load_qwen4_real_weights,
@@ -859,6 +861,8 @@ type Qwen4LiveEngine = {
   cfg: Qwen4ServeConfig,
   src: WeightSource,
   ple_ram: List[Bytes],
+  ple_gpu: Option[DeviceBuffer[BF16]],
+  ple_rids_gpu: Option[DeviceBuffer[I32]],
   tok: Tokenizer,
   rt: Qwen4CudaxRt,
   w: Qwen4RealWeights,
@@ -888,6 +892,89 @@ type Qwen4LiveEngine = {
 }
 
 const Q4S_PLE_ROW_BYTES: Int = 256
+
+fn try_load_ple_gpu_table(
+  src: WeightSource,
+  shard_rows: Int,
+  used_vram_bytes: Int,
+) -> Result[Option[(DeviceBuffer[BF16], DeviceBuffer[I32])], ForeignError] !Gpu !io = {
+  let info = gpu.device_info()?
+  if info.total_mem_bytes < 120000000000 {
+    return Ok(None)
+  }
+  var shard_sizes: List[Int] = []
+  var total_b = 0
+  var si = 0
+  while true {
+    let key = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_${si}.weight"
+    match weight_tensor_info(src, key) {
+      None -> break
+      Some(ti) -> {
+        let tb = tensor_byte_len(ti)
+        shard_sizes = shard_sizes ++ [tb]
+        total_b = total_b + tb
+        si = si + 1
+      }
+    }
+  }
+  if len(shard_sizes) == 0 || total_b % 2 != 0 {
+    return Ok(None)
+  }
+  # Verify every non-final shard has exact `shard_rows * 256` stride so `rid * 256` indexes contiguously.
+  let expect_tb = shard_rows * Q4S_PLE_ROW_BYTES
+  var ci = 0
+  while ci + 1 < len(shard_sizes) {
+    if shard_sizes[ci] != expect_tb {
+      return Ok(None)
+    }
+    ci = ci + 1
+  }
+  if used_vram_bytes + total_b + 16000000000 > info.total_mem_bytes {
+    return Ok(None)
+  }
+  let t0 = io.with_clock_real(() => io.now())
+  let ple_tbl = gpu.alloc(BF16, total_b / 2)?
+  let ple_rids = gpu.alloc(I32, Q4PF_MAX_CHUNK * 16)?
+  var byte_off = 0
+  si = 0
+  while si < len(shard_sizes) {
+    let key = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_${si}.weight"
+    let tb = shard_sizes[si]
+    let raw = match io.with_fs_real(() => weight_read_chunk(src, key, 0, tb)) {
+      Ok(b) -> b
+      Err(e) -> {
+        let _ = gpu.free(ple_tbl)
+        let _ = gpu.free(ple_rids)
+        return Err(ForeignError { kind = "ple.gpu_preload", message = "read ${key}: " ++ e, cause = None })
+      }
+    }
+    gpu.copy_bytes_from_host(ple_tbl, byte_off, raw)?
+    byte_off = byte_off + tb
+    si = si + 1
+    if si % 32 == 0 {
+      let dt = to_float(io.elapsed_ns(t0, io.with_clock_real(() => io.now()))) / 1.0e9
+      io.eprintln("[serve-qwen4] streamed ${si}/${len(shard_sizes)} PLE shards to GPU HBM3e (${to_float(byte_off) / 1.0e9} GB, ${dt}s)")
+    }
+  }
+  let dt_all = to_float(io.elapsed_ns(t0, io.with_clock_real(() => io.now()))) / 1.0e9
+  io.eprintln("[serve-qwen4] GPU-resident PLE table ready: ${len(shard_sizes)} shards (${to_float(total_b) / 1.0e9} GB HBM3e, ${dt_all}s)")
+  Ok(Some((ple_tbl, ple_rids)))
+}
+
+fn gather_ple_gpu_from_rids(
+  eng: Qwen4LiveEngine,
+  rids: List[Int],
+  out_buf: DeviceBuffer[BF16],
+  n_toks: Int,
+) -> Result[Bool, ForeignError] !io =
+  match (eng.ple_gpu, eng.ple_rids_gpu) {
+    (Some(tbl), Some(rids_buf)) -> {
+      gpu.copy_bytes_from_host(rids_buf, 0, bytes.pack_ints(rids, 4))?
+      launch_q4_cuda(eng.rt, Some(eng.stream), "ptx_q4cb_ple_gather_gpu", 16, 32, [arg_buf(tbl)?, arg_buf(rids_buf)?, arg_buf(out_buf)?, arg_i32(n_toks)], gy = n_toks)?
+      Ok(true)
+    }
+    _ -> Ok(false)
+  }
 
 fn load_ple_ram_shards(src: WeightSource) -> Result[List[Bytes], ForeignError] !io = {
   let t0 = io.with_clock_real(() => io.now())
@@ -971,14 +1058,17 @@ fn stage_serve_inputs_b1(
   prev1: Int,
 ) -> Result[(Int, Int), ForeignError] !io = {
   let (t2, t1, t0, np2, np1) = advance_ple_window(prev2, prev1, tid)
-  let ple_b = if len(eng.ple_ram) > 0 {
-    pack_ple_token_from_ram(eng.ple_ram, eng.w.ple.shard_rows, t2, t1, t0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)?
-  } else {
-    lookup_ple_embedding_bytes(eng.src, eng.w.ple.shard_rows, compute_ple_row_ids(t2, t1, t0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs))?
-  }
   gpu.copy_bytes_from_host(eng.st.tok_ids, 0, bytes.pack_ints([tid], 4))?
   gpu.copy_bytes_from_host(eng.st.pos_buf, 0, bytes.pack_ints([pos], 4))?
-  gpu.copy_bytes_from_host(eng.st.ple_emb, 0, ple_b)?
+  let rids = compute_ple_row_ids(t2, t1, t0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)
+  if not gather_ple_gpu_from_rids(eng, rids, eng.st.ple_emb, 1)? {
+    let ple_b = if len(eng.ple_ram) > 0 {
+      pack_ple_token_from_ram(eng.ple_ram, eng.w.ple.shard_rows, t2, t1, t0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)?
+    } else {
+      lookup_ple_embedding_bytes(eng.src, eng.w.ple.shard_rows, rids)?
+    }
+    gpu.copy_bytes_from_host(eng.st.ple_emb, 0, ple_b)?
+  }
   Ok((np2, np1))
 }
 
@@ -992,18 +1082,22 @@ fn stage_serve_inputs_b2(
 ) -> Result[(Int, Int, Int, Int), ForeignError] !io = {
   let (a2, a1, a0, p2_a, p1_a) = advance_ple_window(prev2, prev1, tid0)
   let (b2, b1, b0, p2_b, p1_b) = advance_ple_window(p2_a, p1_a, tid1)
-  let (ple0, ple1) = if len(eng.ple_ram) > 0 {
-    let q0 = pack_ple_token_from_ram(eng.ple_ram, eng.w.ple.shard_rows, a2, a1, a0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)?
-    let q1 = pack_ple_token_from_ram(eng.ple_ram, eng.w.ple.shard_rows, b2, b1, b0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)?
-    (q0, q1)
-  } else {
-    let q0 = lookup_ple_embedding_bytes(eng.src, eng.w.ple.shard_rows, compute_ple_row_ids(a2, a1, a0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs))?
-    let q1 = lookup_ple_embedding_bytes(eng.src, eng.w.ple.shard_rows, compute_ple_row_ids(b2, b1, b0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs))?
-    (q0, q1)
-  }
   gpu.copy_bytes_from_host(eng.st.tok_ids, 0, bytes.pack_ints([tid0, tid1], 4))?
   gpu.copy_bytes_from_host(eng.st.pos_buf, 0, bytes.pack_ints([pos], 4))?
-  gpu.copy_bytes_from_host(eng.st.ple_emb, 0, ple0 ++ ple1)?
+  let rids0 = compute_ple_row_ids(a2, a1, a0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)
+  let rids1 = compute_ple_row_ids(b2, b1, b0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)
+  if not gather_ple_gpu_from_rids(eng, rids0 ++ rids1, eng.st.ple_emb, 2)? {
+    let (ple0, ple1) = if len(eng.ple_ram) > 0 {
+      let q0 = pack_ple_token_from_ram(eng.ple_ram, eng.w.ple.shard_rows, a2, a1, a0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)?
+      let q1 = pack_ple_token_from_ram(eng.ple_ram, eng.w.ple.shard_rows, b2, b1, b0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)?
+      (q0, q1)
+    } else {
+      let q0 = lookup_ple_embedding_bytes(eng.src, eng.w.ple.shard_rows, rids0)?
+      let q1 = lookup_ple_embedding_bytes(eng.src, eng.w.ple.shard_rows, rids1)?
+      (q0, q1)
+    }
+    gpu.copy_bytes_from_host(eng.st.ple_emb, 0, ple0 ++ ple1)?
+  }
   Ok((p2_a, p1_a, p2_b, p1_b))
 }
 
@@ -1123,8 +1217,10 @@ fn stage_prefill_chunk_inputs(
   var nxt_list: List[Int] = []
   var ple_batch: List[Bytes] = []
   var batch_start = 0
+  let use_gpu_ple = match (eng.ple_gpu, eng.ple_rids_gpu) { (Some(_), Some(_)) -> true, _ -> false }
   let use_ram = len(eng.ple_ram) > 0
   let s_rows = eng.w.ple.shard_rows
+  var all_rids: List[Int] = []
   var prev2 = prev2_0
   var prev1 = prev1_0
   var k = 0
@@ -1137,24 +1233,31 @@ fn stage_prefill_chunk_inputs(
     let (t2, t1, t0, np2, np1) = advance_ple_window(prev2, prev1, tid)
     prev2 = np2
     prev1 = np1
-    let tok_ple = if use_ram {
-      pack_ple_token_from_ram(eng.ple_ram, s_rows, t2, t1, t0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)?
+    if use_gpu_ple {
+      all_rids = all_rids ++ compute_ple_row_ids(t2, t1, t0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)
     } else {
-      let rids = compute_ple_row_ids(t2, t1, t0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)
-      lookup_ple_embedding_bytes(eng.src, s_rows, rids)?
-    }
-    ple_batch = ple_batch ++ [tok_ple]
-    if len(ple_batch) == 64 || k + 1 == t_chunk {
-      let batch_bytes = join_bytes_balanced(ple_batch, 0, len(ple_batch))
-      gpu.copy_bytes_from_host(eng.pf.ple_emb, batch_start * Q4R_H * 2, batch_bytes)?
-      batch_start = k + 1
-      ple_batch = []
+      let tok_ple = if use_ram {
+        pack_ple_token_from_ram(eng.ple_ram, s_rows, t2, t1, t0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)?
+      } else {
+        let rids = compute_ple_row_ids(t2, t1, t0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)
+        lookup_ple_embedding_bytes(eng.src, s_rows, rids)?
+      }
+      ple_batch = ple_batch ++ [tok_ple]
+      if len(ple_batch) == 64 || k + 1 == t_chunk {
+        let batch_bytes = join_bytes_balanced(ple_batch, 0, len(ple_batch))
+        gpu.copy_bytes_from_host(eng.pf.ple_emb, batch_start * Q4R_H * 2, batch_bytes)?
+        batch_start = k + 1
+        ple_batch = []
+      }
     }
     k = k + 1
   }
   gpu.copy_bytes_from_host(eng.pf.tok_ids, 0, bytes.pack_ints(ids_list, 4))?
   if mtp_sync_count > 0 {
     gpu.copy_bytes_from_host(eng.pf.mtp_next_ids, 0, bytes.pack_ints(nxt_list, 4))?
+  }
+  if use_gpu_ple && t_chunk > 0 {
+    let _ = gather_ple_gpu_from_rids(eng, all_rids, eng.pf.ple_emb, t_chunk)?
   }
   Ok((prev2, prev1))
 }
@@ -2109,6 +2212,7 @@ fn admit_batch_request(
   sub: BatchSubmitReq,
   can_stay_solo: Bool,
   slots0: BatchSlotTracker,
+  want_mtp_draft: Bool = true,
 ) -> (BatchSlotTracker, Option[ActiveBatchReq], Int, Float) !io = {
   let reply_ch = channel_from_id(sub.reply_chan_id)
   let cancel_ch = if sub.cancel_chan_id != 0 { Some(channel_from_id(sub.cancel_chan_id)) } else { None }
@@ -2273,7 +2377,7 @@ fn admit_batch_request(
       (slots1, None, ADMIT_ERROR, ttft_ms)
     }
     Some(sid) -> {
-      let allow_bm = use_mtp_greedy && eng.cfg.use_fp8 && eng.batch_pool.has_mtp
+      let allow_bm = use_mtp_greedy && eng.cfg.use_fp8 && eng.batch_pool.has_mtp && want_mtp_draft
       let (d0, hd0) = if allow_bm {
         draft_next_mtp_token(eng, first_tok, 0, pos0 - 1)
       } else {
@@ -2353,15 +2457,13 @@ fn select_batch_graph_opt(bsc: Qwen4BatchScratch, bucket_b: Int) -> Option[GpuGr
     bsc.g_batch_32
   }
 
-# Locked-1830 MHz H200 A/B routing: M=2/4 (ver_b=4/8) and M=16 (ver_b=32) stay on
-# the same MoE precision tier as AR and strictly beat AR (+18%..+23% offline,
-# +8.6%..+20.3% live SSE), while M=8 (ver_b=16) crosses the W8A16->W8A8 MoE jump
-# and stays on full-speed B=8 AR with zero regression.
 fn select_batch_mtp_graph_opt(bsc: Qwen4BatchScratch, bucket_m: Int) -> Option[GpuGraph] =
   if bucket_m == 2 {
     bsc.g_batch_mtp_2
   } else if bucket_m == 4 {
     bsc.g_batch_mtp_4
+  } else if bucket_m == 8 {
+    bsc.g_batch_mtp_8
   } else if bucket_m == 16 {
     bsc.g_batch_mtp_16
   } else {
@@ -2613,27 +2715,33 @@ fn stage_multi_batch_gpu_inputs(
 ) -> List[(Int, Int)] !io = {
   let active_n = len(tok_list0)
   let bsc = eng.batch_scratch
+  let use_gpu_ple = match (eng.ple_gpu, eng.ple_rids_gpu) { (Some(_), Some(_)) -> true, _ -> false }
   let use_ram = len(eng.ple_ram) > 0
   let s_rows = eng.w.ple.shard_rows
   var next_prevs: List[(Int, Int)] = []
+  var all_rids: List[Int] = []
   var ple_buf = bytes.buf()
   var i = 0
   while i < active_n {
     let (t2, t1, t0, np2, np1) = advance_ple_window(prev2_list[i], prev1_list[i], tok_list0[i])
     next_prevs = next_prevs ++ [(np2, np1)]
-    let ple_b = if use_ram {
-      match pack_ple_token_from_ram(eng.ple_ram, s_rows, t2, t1, t0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs) {
-        Ok(b) -> b
-        Err(_) -> bytes.utf8("")
-      }
+    if use_gpu_ple {
+      all_rids = all_rids ++ compute_ple_row_ids(t2, t1, t0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)
     } else {
-      let rids = compute_ple_row_ids(t2, t1, t0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)
-      match lookup_ple_embedding_bytes(eng.src, s_rows, rids) {
-        Ok(b) -> b
-        Err(_) -> bytes.utf8("")
+      let ple_b = if use_ram {
+        match pack_ple_token_from_ram(eng.ple_ram, s_rows, t2, t1, t0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs) {
+          Ok(b) -> b
+          Err(_) -> bytes.utf8("")
+        }
+      } else {
+        let rids = compute_ple_row_ids(t2, t1, t0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)
+        match lookup_ple_embedding_bytes(eng.src, s_rows, rids) {
+          Ok(b) -> b
+          Err(_) -> bytes.utf8("")
+        }
       }
+      ple_buf = bytes.put_bytes(ple_buf, ple_b)
     }
-    ple_buf = bytes.put_bytes(ple_buf, ple_b)
     i = i + 1
   }
   var tok_list = tok_list0
@@ -2642,7 +2750,6 @@ fn stage_multi_batch_gpu_inputs(
     tok_list = tok_list ++ [Q4R_EOS_ID]
     pos_list = pos_list ++ [0]
   }
-  let ple_joined = bytes.freeze(ple_buf)
   let _ = gpu.copy_bytes_from_host(bsc.tok_ids, 0, bytes.pack_ints(tok_list, 4))
   let _ = gpu.copy_bytes_from_host(bsc.pos_buf, 0, bytes.pack_ints(pos_list, 4))
   if upload_slots {
@@ -2652,8 +2759,13 @@ fn stage_multi_batch_gpu_inputs(
     }
     let _ = gpu.copy_bytes_from_host(bsc.slot_ids, 0, bytes.pack_ints(slot_list, 4))
   }
-  if len(ple_joined) == active_n * Q4R_H * 2 {
-    let _ = gpu.copy_bytes_from_host(bsc.ple_emb, 0, ple_joined)
+  if use_gpu_ple {
+    let _ = gather_ple_gpu_from_rids(eng, all_rids, bsc.ple_emb, active_n)
+  } else {
+    let ple_joined = bytes.freeze(ple_buf)
+    if len(ple_joined) == active_n * Q4R_H * 2 {
+      let _ = gpu.copy_bytes_from_host(bsc.ple_emb, 0, ple_joined)
+    }
   }
   next_prevs
 }
@@ -2911,12 +3023,14 @@ fn stage_multi_batch_mtp_gpu_inputs(
 ) -> (List[(Int, Int)], List[(Int, Int)]) !io = {
   let active_n = len(cur_toks)
   let bsc = eng.batch_scratch
+  let use_gpu_ple = match (eng.ple_gpu, eng.ple_rids_gpu) { (Some(_), Some(_)) -> true, _ -> false }
   let use_ram = len(eng.ple_ram) > 0
   let s_rows = eng.w.ple.shard_rows
   var next_prevs_a: List[(Int, Int)] = []
   var next_prevs_b: List[(Int, Int)] = []
   var ver_toks: List[Int] = []
   var ver_slots: List[Int] = []
+  var all_rids: List[Int] = []
   var ple_buf = bytes.buf()
   var i = 0
   while i < active_n {
@@ -2930,25 +3044,30 @@ fn stage_multi_batch_mtp_gpu_inputs(
     let (b2, b1, b0, p2_b, p1_b) = advance_ple_window(p2_a, p1_a, t1)
     next_prevs_a = next_prevs_a ++ [(p2_a, p1_a)]
     next_prevs_b = next_prevs_b ++ [(p2_b, p1_b)]
-    let (q0, q1) = if use_ram {
-      let b_a = match pack_ple_token_from_ram(eng.ple_ram, s_rows, a2, a1, a0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs) {
-        Ok(b) -> b
-        Err(_) -> bytes.utf8("")
-      }
-      let b_b = match pack_ple_token_from_ram(eng.ple_ram, s_rows, b2, b1, b0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs) {
-        Ok(b) -> b
-        Err(_) -> bytes.utf8("")
-      }
-      (b_a, b_b)
+    if use_gpu_ple {
+      all_rids = all_rids ++ compute_ple_row_ids(a2, a1, a0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)
+      all_rids = all_rids ++ compute_ple_row_ids(b2, b1, b0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)
     } else {
-      let r0 = compute_ple_row_ids(a2, a1, a0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)
-      let r1 = compute_ple_row_ids(b2, b1, b0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)
-      let b_a = match lookup_ple_embedding_bytes(eng.src, s_rows, r0) { Ok(b) -> b, Err(_) -> bytes.utf8("") }
-      let b_b = match lookup_ple_embedding_bytes(eng.src, s_rows, r1) { Ok(b) -> b, Err(_) -> bytes.utf8("") }
-      (b_a, b_b)
+      let (q0, q1) = if use_ram {
+        let b_a = match pack_ple_token_from_ram(eng.ple_ram, s_rows, a2, a1, a0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs) {
+          Ok(b) -> b
+          Err(_) -> bytes.utf8("")
+        }
+        let b_b = match pack_ple_token_from_ram(eng.ple_ram, s_rows, b2, b1, b0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs) {
+          Ok(b) -> b
+          Err(_) -> bytes.utf8("")
+        }
+        (b_a, b_b)
+      } else {
+        let r0 = compute_ple_row_ids(a2, a1, a0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)
+        let r1 = compute_ple_row_ids(b2, b1, b0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)
+        let b_a = match lookup_ple_embedding_bytes(eng.src, s_rows, r0) { Ok(b) -> b, Err(_) -> bytes.utf8("") }
+        let b_b = match lookup_ple_embedding_bytes(eng.src, s_rows, r1) { Ok(b) -> b, Err(_) -> bytes.utf8("") }
+        (b_a, b_b)
+      }
+      ple_buf = bytes.put_bytes(ple_buf, q0)
+      ple_buf = bytes.put_bytes(ple_buf, q1)
     }
-    ple_buf = bytes.put_bytes(ple_buf, q0)
-    ple_buf = bytes.put_bytes(ple_buf, q1)
     i = i + 1
   }
   while len(ver_toks) < bucket_m * 2 {
@@ -2974,9 +3093,13 @@ fn stage_multi_batch_mtp_gpu_inputs(
     let _ = gpu.copy_bytes_from_host(bsc.slot_ids, 0, bytes.pack_ints(ver_slots, 4))
     let _ = gpu.copy_bytes_from_host(bsc.mtp_req_slots, 0, bytes.pack_ints(req_slots, 4))
   }
-  let ple_joined = bytes.freeze(ple_buf)
-  if len(ple_joined) == active_n * 2 * Q4R_H * 2 {
-    let _ = gpu.copy_bytes_from_host(bsc.ple_emb, 0, ple_joined)
+  if use_gpu_ple {
+    let _ = gather_ple_gpu_from_rids(eng, all_rids, bsc.ple_emb, active_n * 2)
+  } else {
+    let ple_joined = bytes.freeze(ple_buf)
+    if len(ple_joined) == active_n * 2 * Q4R_H * 2 {
+      let _ = gpu.copy_bytes_from_host(bsc.ple_emb, 0, ple_joined)
+    }
   }
   (next_prevs_a, next_prevs_b)
 }
@@ -3374,7 +3497,8 @@ fn qwen4_batch_coordinator(
       let sub = waiting[0]
       waiting = drop_list_head_req(waiting)
       let can_solo = max_b == 1 || (len(active) == 0 && len(waiting) == 0)
-      let (sl2, req_opt, outcome, ttft_ms) = admit_batch_request(eng, sub, can_solo, slots)
+      let want_dr = (len(active) + len(waiting) + 1) <= 16
+      let (sl2, req_opt, outcome, ttft_ms) = admit_batch_request(eng, sub, can_solo, slots, want_mtp_draft = want_dr)
       slots = sl2
       admitted_any = true
       if ttft_ms > 0.0 {
@@ -4161,7 +4285,6 @@ fn run_serve_qwen4_inner(cfg: Qwen4ServeConfig) -> Result[String, String] !io = 
   let run_r: Result[String, ForeignError] = gpu.with_gpu_real(cat.cubins, () => {
     let rt = load_q4_cudax_rt(cat.cubins, ptx_cubins_v, true)?
     let w = load_qwen4_real_weights(src, cfg.use_fp8, cfg.use_mtp)?
-    let ple_ram = if cfg.ple_in_ram { load_ple_ram_shards(src)? } else { [] }
     let st = alloc_qwen4_real_state(cfg.max_context, cfg.use_mtp)?
     let pf = alloc_qwen4_real_prefill_state(cfg.use_mtp)?
     let z_gdn = gpu.alloc(F32, 30 * 32 * 128 * 128)?
@@ -4200,6 +4323,19 @@ fn run_serve_qwen4_inner(cfg: Qwen4ServeConfig) -> Result[String, String] !io = 
     if eff_max_batch >= 2 {
       io.eprintln("[serve-qwen4] continuous batching ready: max_batch=${eff_max_batch} batch_mtp=${use_batch_mtp} (${to_float(batch_pool.total_gpu_bytes) / 1.0e9} GB pool + ${to_float(batch_scratch.total_gpu_bytes) / 1.0e9} GB scratch)")
     }
+    let used_vram_est = w.total_gpu_bytes + prefix_pool.total_gpu_bytes + batch_pool.total_gpu_bytes + batch_scratch.total_gpu_bytes + 4000000000
+    let ple_gpu_opt = if cfg.ple_in_ram && not cfg.bench_roofline {
+      try_load_ple_gpu_table(src, w.ple.shard_rows, used_vram_est)?
+    } else {
+      None
+    }
+    let empty_ple_ram: List[Bytes] = []
+    let ple_gpu: Option[DeviceBuffer[BF16]] = match ple_gpu_opt { Some((ptbl, _)) -> Some(ptbl), None -> None }
+    let ple_rids_gpu: Option[DeviceBuffer[I32]] = match ple_gpu_opt { Some((_, prids)) -> Some(prids), None -> None }
+    let ple_ram: List[Bytes] = match ple_gpu_opt {
+      Some(_) -> empty_ple_ram
+      None -> if cfg.ple_in_ram && not cfg.bench_roofline { load_ple_ram_shards(src)? } else { empty_ple_ram }
+    }
     let prefix_meta_ch = domain.with_domain_real(() => domain.chan_new(1))?
     let prefix_stats_ch = domain.with_domain_real(() => domain.chan_new(1))?
     let batch_stats_ch = domain.with_domain_real(() => domain.chan_new(1))?
@@ -4212,6 +4348,8 @@ fn run_serve_qwen4_inner(cfg: Qwen4ServeConfig) -> Result[String, String] !io = 
       cfg = cfg,
       src = src,
       ple_ram = ple_ram,
+      ple_gpu = ple_gpu,
+      ple_rids_gpu = ple_rids_gpu,
       tok = tok,
       rt = rt,
       w = w,
@@ -4266,6 +4404,8 @@ fn run_serve_qwen4_inner(cfg: Qwen4ServeConfig) -> Result[String, String] !io = 
 
     close_drop_q4_chan(prod_metrics_ch)
     close_drop_q4_chan(batch_stats_ch)
+    match ple_gpu { Some(b) -> { let _ = gpu.free(b) }, None -> () }
+    match ple_rids_gpu { Some(b) -> { let _ = gpu.free(b) }, None -> () }
     free_qwen4_batch_scratch(batch_scratch)
     free_qwen4_batch_pool(batch_pool)
     close_drop_q4_chan(prefix_meta_ch)
