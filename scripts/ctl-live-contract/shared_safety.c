@@ -720,6 +720,56 @@ static void test_8_domains_concurrent_get_and_private_mutations(void) {
   assert_all_zero_live("8_domains_concurrent");
 }
 
+/* ---- 9. domain_spawn cap_shapes compacts 16 MiB BytesView to 8 bytes ---- */
+
+static void *spawn_bytes_view_worker(dawn_clo *self, void *unit_arg) {
+  (void)unit_arg;
+  dawn_adt *v = (dawn_adt *)self->caps[0].p;
+  assert(v != NULL && v->h.kind == DAWN_K_ADT && v->nfields == 3);
+  dawn_bytes *bs = (dawn_bytes *)v->fields[0].p;
+  assert(bs != NULL && bs->h.kind == DAWN_K_BYTES);
+  /* Materialized window MUST be compacted to 8 bytes at offset [0, 8), never 16 MiB! */
+  assert(bs->len == 8);
+  assert(v->fields[1].i == 0 && v->fields[2].i == 8);
+  for (int i = 0; i < 8; i++) {
+    assert(bs->p[i] == 0x5Au);
+  }
+  return dawn_box_int(808);
+}
+
+static void test_domain_spawn_bytes_view_compaction(void) {
+  const size_t BIG = (size_t)16 << 20;
+  unsigned char *raw = (unsigned char *)dawn_alloc(BIG + 1u);
+  memset(raw, 0x11u, BIG);
+  memset(raw + ((size_t)8 << 20), 0x5Au, 8u);
+  raw[BIG] = 0;
+  dawn_bytes *backing = dawn_bytes_of(raw, (int64_t)BIG);
+  dawn_adt *v8 = make_bytes_view(backing, (int64_t)((size_t)8 << 20),
+                                 (int64_t)(((size_t)8 << 20) + 8u));
+
+  static const dawn_shape *const cap_sh[1] = { &SHAPE_BYTES_VIEW };
+  dawn_clo *clo = dawn_clo_new((void *)spawn_bytes_view_worker, 1, UINT64_C(1));
+  clo->caps[0].p = dawn_dup(v8);
+  clo->cap_shapes = cap_sh;
+
+  dawn_adt *spawn_res = dawn_io_domain_spawn(clo);
+  assert(spawn_res != NULL && spawn_res->tag == 0); /* Ok(handle) */
+  uint64_t wire_bytes = dawn_dom_last_spawn_wire_bytes();
+  assert(wire_bytes > 0 && wire_bytes < 4096u);
+
+  int64_t handle = dawn_unbox_int(spawn_res->fields[0].p);
+  dawn_adt *join_res = dawn_io_domain_join(handle);
+  assert(join_res != NULL && join_res->tag == 0 &&
+         dawn_unbox_int(join_res->fields[0].p) == 808);
+
+  dawn_drop(join_res);
+  dawn_drop(spawn_res);
+  dawn_drop(clo);
+  dawn_drop(v8);
+  dawn_drop(backing);
+  assert_all_zero_live("domain_spawn_bytes_view_compaction");
+}
+
 int main(int argc, char **argv) {
   dawn_rt_init(argc, argv);
   test_bytes_view_same_backing_diff_offsets();
@@ -730,6 +780,7 @@ int main(int argc, char **argv) {
   test_typed_channel_opaque_mismatch_and_head_preservation();
   test_producer_exits_before_consumer_receives();
   test_8_domains_concurrent_get_and_private_mutations();
+  test_domain_spawn_bytes_view_compaction();
   assert_all_zero_live("final");
   return 0;
 }

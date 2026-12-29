@@ -1433,6 +1433,38 @@ static void *dawn_dom_worker_main(void *arg) {
   return NULL;
 }
 
+static uint64_t dawn_dom_last_spawn_wire_bytes_val = 0;
+
+static uint64_t dawn_dom_wire_byte_size(const dawn_dom_wire *w) {
+  if (w == NULL) return 0;
+  uint64_t total = (uint64_t)sizeof(dawn_dom_wire);
+  switch (w->kind) {
+    case DAWN_WIRE_STR:
+    case DAWN_WIRE_BYTES:
+    case DAWN_WIRE_BYTES_VIEW:
+      if (w->len > 0) total += (uint64_t)w->len;
+      return total;
+    case DAWN_WIRE_ADT:
+      for (int32_t i = 0; i < w->nfields; i++) {
+        if (dawn_mask_bit(&w->ptrmask, w->nfields, i)) {
+          total += dawn_dom_wire_byte_size(&w->children[i]);
+        }
+      }
+      return total;
+    case DAWN_WIRE_ARRAY:
+      for (int64_t i = 0; i < w->len; i++) {
+        total += dawn_dom_wire_byte_size(&w->children[i]);
+      }
+      return total;
+    default:
+      return total;
+  }
+}
+
+uint64_t dawn_dom_last_spawn_wire_bytes(void) {
+  return __atomic_load_n(&dawn_dom_last_spawn_wire_bytes_val, __ATOMIC_ACQUIRE);
+}
+
 int64_t dawn_io_domain_cpu_count(void) {
   long n = sysconf(_SC_NPROCESSORS_ONLN);
   return (n > 0) ? (int64_t)n : 1;
@@ -1456,6 +1488,7 @@ dawn_adt *dawn_io_domain_spawn(dawn_clo *entry) {
   task->wide_mask = (entry->ncap > 64);
   task->capmask = entry->capmask;
 
+  uint64_t spawn_wire_bytes = 0;
   if (entry->ncap > 0) {
     task->caps = (dawn_dom_wire *)dawn_dom_wire_calloc(
         (size_t)entry->ncap, sizeof(dawn_dom_wire));
@@ -1466,7 +1499,9 @@ dawn_adt *dawn_io_domain_spawn(dawn_clo *entry) {
     int32_t packed = 0;
     for (int32_t i = 0; i < entry->ncap; i++) {
       if (dawn_mask_bit(&entry->capmask, entry->ncap, i)) {
-        int rc = dawn_dom_wire_pack_ptr(entry->caps[i].p, 0, &task->caps[i]);
+        const dawn_shape *csh =
+            (entry->cap_shapes != NULL) ? entry->cap_shapes[i] : NULL;
+        int rc = dawn_dom_wire_pack_ptr_shaped(entry->caps[i].p, csh, 0, &task->caps[i]);
         if (rc != 0) {
           dawn_dom_task_free_caps_n(task, packed);
           dawn_sys_free(task);
@@ -1482,6 +1517,7 @@ dawn_adt *dawn_io_domain_spawn(dawn_clo *entry) {
               "domain.unsendable_capture",
               "domain.spawn: closure captures an unsendable value (closure, mutable buffer, or continuation)");
         }
+        spawn_wire_bytes += dawn_dom_wire_byte_size(&task->caps[i]);
       } else {
         task->caps[i].kind = DAWN_WIRE_RAW_SLOT;
         task->caps[i].raw = entry->caps[i];
@@ -1489,6 +1525,8 @@ dawn_adt *dawn_io_domain_spawn(dawn_clo *entry) {
       packed = i + 1;
     }
   }
+  __atomic_store_n(&dawn_dom_last_spawn_wire_bytes_val, spawn_wire_bytes,
+                   __ATOMIC_RELEASE);
 
   /* Reserve handle slot in CREATING state so table_full is caught before
    * creating an OS thread, while concurrent joiners cannot observe or join
@@ -3526,20 +3564,22 @@ static bool dawn_sbuf_append_cstr(dawn_sbuf *sb, const char *s) {
   return dawn_sbuf_append_n(sb, s, strlen(s));
 }
 
-static bool dawn_sbuf_append_td_canonical(dawn_sbuf *sb, const dawn_type_desc *d) {
-  char vbuf[24];
-  int vn = snprintf(vbuf, sizeof vbuf, "%u", (unsigned)d->version);
-  if (vn < 0) return false;
-  return dawn_sbuf_append_cstr(sb, d->is_opaque ? "O:" : "T:") &&
-         dawn_sbuf_append_cstr(sb, dawn_td_nz(d->module_id)) &&
-         dawn_sbuf_append_cstr(sb, "::") &&
-         dawn_sbuf_append_cstr(sb, dawn_td_nz(d->type_name)) &&
-         dawn_sbuf_append_cstr(sb, "<") &&
-         dawn_sbuf_append_cstr(sb, dawn_td_nz(d->type_args_sig)) &&
-         dawn_sbuf_append_cstr(sb, ">{") &&
-         dawn_sbuf_append_cstr(sb, dawn_td_nz(d->layout_sig)) &&
-         dawn_sbuf_append_cstr(sb, "}@") &&
-         dawn_sbuf_append_n(sb, vbuf, (size_t)vn);
+static bool dawn_sbuf_append_td_nominal(dawn_sbuf *sb, const dawn_type_desc *d) {
+  const char *asig = dawn_td_nz(d->type_args_sig);
+  if (!dawn_sbuf_append_cstr(sb, d->is_opaque ? "O:" : "T:") ||
+      !dawn_sbuf_append_cstr(sb, dawn_td_nz(d->module_id)) ||
+      !dawn_sbuf_append_cstr(sb, "::") ||
+      !dawn_sbuf_append_cstr(sb, dawn_td_nz(d->type_name))) {
+    return false;
+  }
+  if (asig[0] != '\0') {
+    if (!dawn_sbuf_append_cstr(sb, "<") ||
+        !dawn_sbuf_append_cstr(sb, asig) ||
+        !dawn_sbuf_append_cstr(sb, ">")) {
+      return false;
+    }
+  }
+  return true;
 }
 
 static char *dawn_td_subst_str(const char *tmpl, int32_t nargs,
@@ -3561,15 +3601,29 @@ static char *dawn_td_subst_str(const char *tmpl, int32_t nargs,
         p += 2;
         continue;
       }
-      if (p[1] >= '0' && p[1] <= '9') {
+      bool is_layout = false;
+      const char *q = NULL;
+      if (p[1] == 'N' && p[2] >= '0' && p[2] <= '9') {
+        is_layout = false;
+        q = p + 2;
+      } else if (p[1] == 'L' && p[2] >= '0' && p[2] <= '9') {
+        is_layout = true;
+        q = p + 2;
+      } else if (p[1] >= '0' && p[1] <= '9') {
+        is_layout = false;
+        q = p + 1;
+      }
+      if (q != NULL) {
         int32_t idx = 0;
-        const char *q = p + 1;
         while (*q >= '0' && *q <= '9') {
           if (idx < 100000) idx = idx * 10 + (*q - '0');
           q++;
         }
         if (idx >= 0 && idx < nargs) {
-          if (!dawn_sbuf_append_td_canonical(&sb, &args[idx])) {
+          bool ok = is_layout
+              ? dawn_sbuf_append_cstr(&sb, dawn_td_nz(args[idx].layout_sig))
+              : dawn_sbuf_append_td_nominal(&sb, &args[idx]);
+          if (!ok) {
             dawn_sys_free(sb.buf);
             return NULL;
           }
@@ -4086,6 +4140,7 @@ static dawn_adt *dawn_domain_unsupported(const char *call) {
   return dawn_io_foreign_err("io.unsupported_backend", msg);
 }
 
+uint64_t dawn_dom_last_spawn_wire_bytes(void) { return 0; }
 int64_t dawn_io_domain_cpu_count(void) { return 1; }
 dawn_adt *dawn_io_domain_spawn(dawn_clo *entry) {
   (void)entry;
