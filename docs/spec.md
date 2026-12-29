@@ -874,24 +874,27 @@ fn sort2[T: Ord2](xs: List[T]) -> List[T] = ...   # 约束：[T: Trait (+ Trait)
   每个声明的 Capture 参数自动默认为 `^{}`（见 [trait-default-empty-capture-design.md](trait-default-empty-capture-design.md)）；
   显式书写 `^{}` 仍合法，半省略（给出了部分但非全部捕获实参）拒绝；实参按不变性比较；同主体的同 trait 不同实参 bound
   拒绝，coherence 仍按 trait 与主体 head 唯一。方法进入模块函数命名空间（可直呼、可 UFCS、可管道）。
-  Omitted Type value bounds in computation contracts are empty. Data
-  representation parameters and generated introductions retain their own duty.
+  计算契约中省略捕获上界的类型参数默认空捕获；数据表示参数与生成的引入契约各自保留原有约束。
 - **注入是逐 trait 的属性**：一个 trait 的方法名是否占据函数命名空间由该 trait 决定。
-  今天 `trait` 声明恒注入，`Ord`/`Eq`/`Hash`/`Show`/`Iter`/`Len` 六个预置 trait 也注入；
+  今天 `trait` 声明恒注入，`Ord`/`Eq`/`Hash`/`Show`/`Iter`/`Len`/`Product`/`FnProduct` 八个预置 trait 也注入；
+  `Snapshotable` 与 `Sendable` 是零方法封闭标记 trait（无方法名可注入，见 §10.6 `std/shared`）；
   **方法名由语言代用户消费掉的二十一个不注入**，它们的方法名只在 impl 体、文档与错误消息里
   出现：`Index`（`[]` 消费它，§4.8）、`Display`（`to_string` 与 `${...}` 消费它，§4.3）、
   六个算术 trait `Add`/`Sub`/`Mul`/`Div`/`Rem`/`Neg`（运算符消费它们，§4.3）、
   `FromInt`/`FromFloat`（数字字面量消费它们，§1.5）与
   `StagedIter`/`StagedVar`（staged `for` 消费它们，§4.7）与 `StagedCond`/`StagedResult`（staged `if`，§4.6），以及七个按位与移位 trait（下文）。
-- **预置 trait 二十七个**：`Ord`（`cmp`，背后是 `<`/`<=` 之外的排序）、`Eq`（`eq`，
+- **预置 trait 三十一个**：`Ord`（`cmp`，背后是 `<`/`<=` 之外的排序）、`Eq`（`eq`，
   背后是 `==`/`!=`）、`Hash`（`hash`）、`Show`（`show`，**嵌套**渲染，也是 `to_string`
   要的 bound）、`Iter`（背后是 `for..in`，§4.7）、`Len`（`len`，容器的元素个数）、`Index`（背后是 `[]`，§4.8）、
-  `Display`（`display`，**顶层**渲染，背后是 `to_string` 与 `${...}`，§4.3），
+  `Display`（`display`，**顶层**渲染，背后是 `to_string` 与 `${...}`，§4.3）、
+  `Product` 与 `FnProduct`（结构化积同构与参数积同构，见下文）、
+  `Snapshotable` 与 `Sendable`（跨计算域传输与不可变快照封闭标记 trait，无方法、禁止手写 impl，且 `Snapshotable[T]: Sendable[T]`，见 §10.6 `std/shared`）、
   背后是 `+ - * / %` 与一元 `-` 的六个算术 trait（见下面那条）、背后是数字字面量的
   `FromInt`/`FromFloat`（再下一条），以及背后是 staged `for` 的 `StagedIter`/`StagedVar`
   （再下一条）、背后是 staged `if` 的 `StagedCond`/`StagedResult`，以及七个按位与移位 trait。
   标量的 impl 随语言提供；
   `derive Ord` / `derive Show` / `derive Product` 铸的是普通 impl，泛型类型上铸的是条件 impl（其中 `derive Product` 仅适用于记录且不要求字段实现 `Product`）；
+  `opaque type` 另支持显式 `derive Snapshotable` / `derive Sendable`（由声明模块校验底层表示）；
   `Display` 不可 derive（理由见下面 `Display` 那条）。
   元组没有 head，写不出 impl，前四者与 `Product` 对元组由编译器按结构合成。
 - **`derive` 是一张封闭表**：可 derive 的只有 `Ord`、`Show` 与 `Product` 三项，表在编译器里只写一处
@@ -908,36 +911,15 @@ fn sort2[T: Ord2](xs: List[T]) -> List[T] = ...   # 约束：[T: Trait (+ Trait)
 - **`FnProduct`** 为任意闭合函数类型与闭包提供领域中立的参数积同构（设计见 [fn-product-design.md](fn-product-design.md)）：
   `trait FnProduct[F] { type Args  type Ret  effect FnCall = !()  fn apply_product(f: F, args: F.Args) -> F.Ret !F.FnCall }`。
   `apply_product` 随 prelude 注入函数命名空间，可被模块局部声明遮蔽。对任意无局部 Scope 捕获、非作用域多态的函数类型 `fn(T0, ..., Tk-1) -> R !E`（`k >= 0`，含 0 参函数与捕获普通值的闭包），编译器按需合成 `FnProduct`：`F.Args` 归约为 `HCons[T0, ..., HNil]`（0 参为 `HNil`），`F.Ret` 归约为 `R`，`F.FnCall` 归约为 `E`，`apply_product` 经标准 Core IR 展开 `HCons` 链并转发证据包调用函数值。`FnProduct` 不可手写 impl，也不暴露形参名。
-- **`Iter`** declares two associated types and four methods (associated types are covered further
-  down this section):
+- **`Iter`** 声明两个关联类型与四个方法（关联类型见本节下文）：
   `trait Iter[C: ^{dep}, ^dep] { type Cur: ^{dep}  type Item: ^{dep}  fn iter_start(it: C) -> C.Cur
   fn iter_done(it: C, c: C.Cur) -> Bool  fn iter_next(it: C, c: C.Cur) -> C.Cur
-  fn iter_get(it: C, c: C.Cur) -> C.Item }`; four cursor methods rather than a `next` that
-  returns a pair, so that one step forces no allocation (the shape of the cursor is up to the
-  impl). std provides one impl each for `List`/`String`/`Bytes`/`Map`/`Set` (the elements are
-  `T` / a single-character `String` / an `Int` byte / `(K, V)` / `T` respectively); a user type
-  that implements `Iter` can be iterated by `for`. The four method names are injected into the
-  function namespace along with the prelude, and get the same treatment as the rest of the
-  prelude names; **they can be shadowed by a declaration in this module** (§10.3).
-  The parameter names come from this declaration (named arguments, §4.3): the receiver is `it`
-  and the cursor is `c`, so a caller writes `xs.iter_done(c = k)`.
-- **`Len`** declares one method and no associated types: `trait Len[C: ^{dep}, ^dep] { fn len(x: C) -> Int }`.
-  `len(c)` and `c.len()` find the impl by the receiver's type; the impl for `List` ships with std,
-  and a user type gets `len` by writing `impl Len[T]` (or explicitly `impl Len[T, ^{}]`). The name `len` is injected with the prelude
-  (the entry above), but an `fn len` inside an impl body is not a top-level declaration of the
-  module and **shadows nothing**, which is the point of it: a module may write `len` for its own
-  type while `len(xs)` on a `List` in the same module keeps working. At a `List`, `Len` is the
-  language's `len` primitive, not a call on the impl's method; the impl body serves only the
-  dictionary slot of a `[C: Len]` / `[C: Len[^{}]]` bound, and calls an internal name (calling itself is
-  unconditional self-recursion, which the checker rejects).
-- **`Index`** declares two associated types and one method:
-  `trait Index[C: ^{dep}, ^dep] { type Idx: ^{dep}  type Item: ^{dep}  fn index(c: C, i: C.Idx) -> C.Item }`.
-  The language provides impls for `List` (`Idx = Int`) and `Map` (`Idx = key type`); a user type
-  that implements `Index` can use `[]` (example in §4.8). The method name `index` does **not**
-  enter the function namespace (see the injection rule above), and appears only in impl bodies,
-  in documentation and in error messages. A type has exactly one index type: `Index` has
-  one Type subject and one invariant Capture argument. A second kind of subscript on the
-  same container, such as slicing, cannot be selected through a different index type.
+  fn iter_get(it: C, c: C.Cur) -> C.Item }`；采用四个游标方法而非返回二元组的 `next`，使每一步迭代无需堆分配（游标形态由 impl 自行决定）。std 为 `List`/`String`/`Bytes`/`Map`/`Set` 各提供一份 impl（元素分别为 `T` / 单字符 `String` / `Int` 字节值 / `(K, V)` / `T`）；用户类型实现 `Iter` 后即可由 `for` 遍历。四个方法名随 prelude 注入函数命名空间，与其余 prelude 名称同等待遇，**可被本模块内的声明遮蔽**（§10.3）。形参名来自此处声明（命名参数，§4.3）：接收者为 `it`、游标为 `c`，调用方可写作 `xs.iter_done(c = k)`。
+- **`Len`** 声明一个方法、无关联类型：`trait Len[C: ^{dep}, ^dep] { fn len(x: C) -> Int }`。
+  `len(c)` 与 `c.len()` 按接收者类型选择 impl；`List` 的 impl 随 std 提供，用户类型通过 `impl Len[T]`（或显式 `impl Len[T, ^{}]`）获得 `len`。`len` 随 prelude 注入函数命名空间（见上条），但 impl 体内的 `fn len` 不是模块顶层声明，**不会遮蔽任何名称**，因此模块为自有类型实现 `Len` 时，同一模块内对 `List` 的 `len(xs)` 照常工作。对 `List` 而言 `Len` 归约为语言内建 `len` 原语而非经由 impl 间接调用；impl 体仅填充 `[C: Len]` / `[C: Len[^{}]]` 泛型字典槽，内部调用专用原语（直接自调用属于无条件自递归，会被检查器拒绝）。
+- **`Index`** 声明两个关联类型与一个方法：
+  `trait Index[C: ^{dep}, ^dep] { type Idx: ^{dep}  type Item: ^{dep}  fn index(c: C, i: C.Idx) -> C.Item }`。
+  语言为 `List`（`Idx = Int`）与 `Map`（`Idx =` 键类型）提供 impl；用户类型实现 `Index` 后即可使用 `[]`（示例见 §4.8）。方法名 `index` **不**进入函数命名空间（见上条注入规则），仅出现在 impl 体、文档与报错消息中。每个类型恰有一种下标键类型：`Index` 仅有一个类型主体与一个不变捕获参数，不支持通过不同下标类型在同一容器上重载切片等第二种下标操作。
 - **`Display`** 声明一个方法、无关联类型：
   `trait Display[T] { fn display(x: T) -> String }`。它是**顶层渲染**那一层：
   `to_string(x)` 与 `"${x}"` 有 impl 就用它，没有就照 §4.3 的既有规则渲染。方法名
@@ -972,14 +954,7 @@ fn sort2[T: Ord2](xs: List[T]) -> List[T] = ...   # 约束：[T: Trait (+ Trait)
   `FromInt[Float]`（不精确即 panic，与 §1.5 的编译期判据相同）与 `FromFloat[Float]`，
   不提供 `FromFloat[Int]`。泛型代码里 `[T: FromInt]` 下的 `0` 就是 `from_int(0)`。
   两个名字同样从此在 trait 与效果位置被占用。
-Each staged protocol below has one Capture parameter (defaulting to `^{}` when omitted;
-a closed impl may write `^{}` or omit it). The subject value bound and associated output upper bound use this argument;
-complete subject and output support must also fit the selected witness. Cond and
-Iter callbacks use the same bound. Quantified applications solve all actual callback
-obligations jointly, while fixed applications remain invariant. Unknown support is
-never an empty environment. Item, row and method instantiation retain the same
-application across module boundaries. Cell content support and installation lifetime
-checks remain independent of ordinary closure value captures.
+下面各分阶段协议 trait 均带一个捕获参数（省略时默认 `^{}`；闭合 impl 可显式写 `^{}` 或省略）。主体值上界与关联输出上界共享该捕获实参；主体与输出的完整静态支撑同样须满足所选见证。条件分支与循环回调使用同一捕获上界。带量词的协议应用联合求解全部回调义务，而固定应用保持不变性比较；未知支撑永不视为空环境。项、效果行与方法实例化跨模块边界保持同一应用契约；状态槽内容支撑与安装期生命周期检查独立于普通闭包的值捕获。
 
 - **`StagedIter`** 与 **`StagedVar`**（背后是 staged `for`，§4.7）：
   `trait StagedIter[R: ^{c}, ^c] { type Item: ^{c}  effect StagedIter = !()  fn staged_for(r: R, body: fn(R.Item) -> Unit !R.StagedIter ^{c}, at: Loc = caller()) -> Unit !R.StagedIter }`，
@@ -1003,7 +978,7 @@ checks remain independent of ordinary closure value captures.
   七个方法 `bit_and`、`bit_or`、`bit_xor`、`shl`、`shr`、`ushr`、`bit_not` 不注入函数命名空间。
   各带同名关联效果，默认纯，泛型转发写 `!T.Shl` 等；条件 impl 同样可写 `effect Shl = !T.Shl` 等受约束投影转发。
   语言仅为 Int 提供七份 impl，三个 Amount 都绑定 Int；opaque 不继承它们，主体模块须显式实现。
-  多个 bound 的 Amount 不自动相等，不提供关联类型相等约束。七个名字占用 trait 与 effect 声明位置。
+  多个 bound 的 Amount 不自动相等，如需统一可在方括号参数表中显式写出关联类型相等约束（例如 `T.ShlAmount = Int`，见下文）。七个名字占用 trait 与 effect 声明位置。
 
 #### 一致性、关联类型与关联效果
 
@@ -1018,7 +993,7 @@ checks remain independent of ordinary closure value captures.
 - **条件 impl**：`impl[T: Eq] Eq[List[T]]` 的方法是泛型函数，按约束接收字典；
   `Eq[List[Int]]` 这样的具体目标在编译期解成常量字典，`Eq[List[T]]`（`T` 刚性）
   则在运行期由 `Eq[T]` 构造。无 dyn（异构集合的写法见本节末「异构集合」；裁决理由与
-  重开条件见 [trait.md](trait.md) §10）、无 supertrait、无特化（不问「哪个更特化」）。
+  重开条件见 [trait.md](trait.md) §10）、无特化（不问「哪个更特化」）；supertrait 的声明与蕴含规则见本节开头。
   trait 方法的效果行是完整的行：纯、`!io`、效果变量、具名标签、关联效果投影都可以
   （§6.5 边界）；impl 的效果 ⊑ trait 声明（经该 impl 的关联效果绑定归约后），效果变量
   按位置配对，**标签与转发的关联效果投影两边必须恰相等**：每个标签与每个转发投影都是一格隐藏证据参数，是方法形状的一部分。
@@ -1125,8 +1100,7 @@ fn head_or[C: Head[c] + ^{c}, ^c](c: C, d: C.Item) -> C.Item =   # The projectio
       （内容相同 ⟹ 哈希相同），不必与任何序同货币，序的货币变时哈希**不跟走**。
     - `Bytes`：种子 `1`，逐字节 `h = 31*h + b`，`b` 取**有符号** byte（−128..127）。
       恰与上面的复合规则同形——把每个字节当一个 part 折。
-  - `List` 不在此列：std 写了 `impl[T: Eq] Eq[List[T]]` 与对应的 `Hash`/`Ord`。
-    `Map`/`Set`/元组仍走合成。
+  - `List`、`Map` 与 `Set` 不在此列：std 分别为三者手写了显式条件 `impl Eq` 与 `impl Hash`（`List` 另含 `Ord`）；元组与未覆盖的 ADT 走结构合成。
 - **trait 方法与带约束的函数可以直接当函数值**：期望的函数类型定型主体之后，编译器
   写出 eta 展开，约束在展开处解析成字典。约束落在**外层**函数的类型参数上时，合成的
   闭包捕获外层那个字典参数，与手写 lambda 同形。主体没有定型（`let f = to_string`）
@@ -1606,8 +1580,7 @@ while queue.non_empty() { ... }
   循环前恰好求值一次；迭代脱糖为对
   `iter_start/iter_done/iter_next/iter_get` 的普通 trait 调用，元素类型是该 impl
   的 `Item`。std 的五个容器（`List`/`String`/`Bytes`/`Map`/`Set`）开箱可迭代；
-  A generic `[C: Iter[^{}]]` forwards its dictionary for `for`; iteration follows
-  the impl cursor order. String walks code points; Map and Set follow entries and to_list.
+  泛型约束 `[C: Iter]`（即 `[C: Iter[^{}]]`）在 `for` 循环中转发其字典，迭代顺序遵循该 impl 的游标顺序（`String` 按码点遍历，`Map` 与 `Set` 分别遵循 `entries` 与 `to_list` 顺序）。
 - **staged `for`**：`e` 的类型实现了 `StagedIter` 时，`for pattern in e { body }` 不是宿主
   循环，而是交给该 impl 的 `staged_for`：`body` 成为一个闭包，由 impl 决定怎么跑（tileir
   用它记录设备循环）。`e` 仍在外层恰好求值一次，先于一切格子。体中提到的每个外层 `var`
@@ -2124,12 +2097,6 @@ fn light(c: Color) -> Int =
   panic/catch_panic 与尾恢复 handler 保留，读写效果不改成 io，也不在闭包创建点结算。
 
 
-K2 已提供类型与语法基础；K3a 已接入新域生成、分配归域和完整 Mem[s] 契约。
-K3b-1 provides trait Capture syntax and static contracts. K3b-2 adds actual
-environments, data summaries, computation defaults and required library contracts.
-The remaining exits are a separate slice. Domain discharge and control boundaries
-remain in K4; ctl_cross and ctl_store keep their established baseline. This
-staging does not claim that #847 is complete.
 Scope 与 Capture 分别具有独立身份和参数轴，不是普通类型或运行时值；函数环境上界
 与调用效果分别保存。内部 Scope binder 按 alpha 等价比较，替换须同时避免身份与显示名捕获。
 
@@ -2151,11 +2118,7 @@ scope_lambda   := "[" scope_binder ("," scope_binder)* "]" "(" params ")" "=>" e
 名义类型的域实参写作 `Holder[s]`；捕获实参可为集合参数名或 `^{s, c}`。
 格式化对无注释的捕获集合去重并排序，保留集合内注释。
 
-Explicit applications check kinds and substitute static contracts. Calls infer
-declared axes from arguments and result expectations. Omitted computation Type
-value bounds are empty; data representation and generated introduction contracts
-retain their separate duty. Remaining exits and K4 obligations follow their
-respective implementation slices.
+显式应用校验种类并替换静态契约；调用点按实参与返回期望自动推断声明轴。计算签名中省略捕获上界的类型参数默认空捕获；数据表示与生成的引入契约各自保留原有约束。
 
 ### 6.3 效果多态
 
@@ -3759,16 +3722,11 @@ use java "java.lang.Math"      # Java 互操作（§9），形式不变
 - `std/set`：`Set`
 - `std/hamt`：内部模块，`Map`/`Set` 的表示
 - `std/pvec`：内部模块，`List` 的表示
-- `std/mem`：平铺的可变 64 位整数缓冲 `I64Buf`，与它的作用域效果 `Mem` 和 `with_mem`（设计见
-  [`mem-buffer-design.md`](mem-buffer-design.md)）。缓冲只存在于 `with_mem` 之内：读写缓冲的函数带 `!Mem`，
-  检查器按 `std/mem` 的 `Mem` 这个效果拒绝四类逃逸（`with_mem` 的结果类型不得含缓冲、带 `Mem` 的函数类型或任何类型变量；
-  只有 `std/mem` 能为 `Mem` 装 handler；效果操作的签名与 handler 的 `var` 不得含缓冲；带 `Mem` 的函数值不得越过 `use java`）。
-  The handler cell restriction in the preceding list is superseded by the
-  installation lifetime rule in §6.2.1. Cells installed and used within a buffer's
-  Scope may retain that buffer. Writes and aliases preserve full support and
-  invariant contents.
-  **现行四规则不足以封住隐藏捕获及纯度缺口**；已裁定、待实现的替代语义见 §6.2.1，
-  不能把上述实现限制读作完整的不可逃逸保证。
+- `std/mem`：平铺的可变 64 位整数缓冲 `I64Buf` 与 64 位浮点缓冲 `F64Buf`，及其作用域效果 `Mem[s]` 与 `with_mem`（设计见
+  [`mem-buffer-design.md`](mem-buffer-design.md)）。缓冲受 §6.2.1 的作用域与捕获契约隔离：
+  读写缓冲的函数带 `!Mem[s]`，只有 `std/mem` 可安装 `Mem` handler，缓冲不得越出其词法作用域或带过 `use java`；
+  在缓冲所在作用域内安装并使用的 handler 状态槽允许持有该缓冲，赋值与别名保持完整静态支撑与内容不变性；
+  溯源效果证据冻结摘要与调用期函数形参契约一并封堵经闭包、高阶函数或续延的逃逸路径（详见 §6.2.1）。
 - `std/gpu`：GPU 的宿主层，`Gpu` 效果与设备缓冲（§12.6）
 - `std/memfs`：内存中的 `Fs` handler，供测试用；本规范别处不再讲它，设计见
   [`fs-real-path-design.md`](fs-real-path-design.md)
@@ -4513,20 +4471,27 @@ pub fn dist(a: Point, b: Point) -> Float =
 
 fn double(x: Int) = x * 2        # 私有函数可省返回类型（§3.1）
 
-# ---- 表达式 ----
+# ---- 表达式与模式 ----
 let n = 42                       # 不可变绑定
+let ch = b'{'                    # ASCII 码字面量（Int 0..127，§1.5）
+let tag = b"GET "                # 纯 ASCII 字节串字面量（零堆分配 Bytes，§1.5）
 var acc = 0                      # 可变绑定
 acc = acc + 1                    # 赋值（只对 var）
-let (a, b) = pair                # 解构
+let (a, b) = pair                # 不可反驳解构
+let Some(v) = opt else { return fallback }  # 提前退出解构（§4.2）
 if x > 0 { "pos" } else { "non-pos" }
 match opt { Some(v) -> v, None -> fallback }
+match code { 0..=9 -> "digit", b'a'..=b'z' -> "lower", _ -> "other" }  # 闭区间模式（§4.4）
+match line { b"GET " ++ rest -> rest, [b'#', ..tail] -> tail, _ -> line }  # BytesView 零拷贝模式（§4.4）
+for i in 0..=n { acc = acc + i } # 含上界整数循环（不溢出的闭区间，§4.7）
 xs |> filter(x => x > 0) |> map(x => to_string(x)) |> join(", ")
 xs[0]                            # 下标：走 Index trait；越界 panic，问询用 get（§4.8）
 [a, ..xs, if c { b }]            # 列表元素形式：展开 / 条件元素；多行时换行也分隔（§4.11）
 read_file(path)?                 # Result 传播
 if n < 0 { return "negative" }   # 提前返回（§4.9）
-xs.each { x => println("${x}") }  # 尾块：最后一个实参（§4.3）
+xs.map { x => x * 2 }            # 尾块：最后一个实参（§4.3）
 with f <- bracket(open(p), close)  # 块剩下的部分成为 use 闭包（§4.10）
+with @s <- arena.with_arena()    # 具名作用域资源糖（单活跃作用域可简写 with <- arena.with_arena()，§4.10）
 comptime { heavy_pure_calc() }   # 编译期求值
 
 # ---- 块内局部函数（可递归，§3.1）----
