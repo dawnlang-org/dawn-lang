@@ -60,6 +60,8 @@ use tileops/qwen4_real_prefill_ops.{qwen4_real_prefill_ops_catalog}
 use tileops/qwen4_real_prefill_ptx.{qwen4_real_prefill_ptx_catalog}
 use tileops/qwen4_batch_ops.{qwen4_batch_ptx_catalog, qwen4_batch_tile_ops_catalog}
 use tileops/qwen4_batch_ptx.{qwen4_batch_roofline_ptx_catalog}
+use tileops/qwen4_1x_ops.{qwen4_1x_tile_ops_catalog}
+use tileops/qwen4_1x_simt.{qwen4_1x_simt_ptx_catalog}
 use models/qwen4_batch.{
   BATCH_CMD_STOP,
   BATCH_CMD_SUBMIT,
@@ -100,6 +102,16 @@ use models/qwen4_35b_prefill.{
   emit_real_prefill_chunk,
   free_qwen4_real_prefill_state,
   qwen4_prefill_exact_flops,
+}
+use models/qwen4_1x_prefill.{
+  Q41X_PACK_MAX_PROMPT,
+  Q41X_PACK_MAX_T,
+  Qwen41xPackedPrefill,
+  alloc_qwen4_1x_packed_prefill,
+  free_qwen4_1x_packed_prefill,
+  q41x_admit_batch_compatible,
+  q41x_run_packed_prefill_graphs,
+  warm_qwen4_1x_packed_prefill,
 }
 use models/qwen4_bench.{run_qwen4_roofline_bench}
 use models/qwen4_tp2.{
@@ -958,6 +970,7 @@ type Qwen4LiveEngine = {
   prefix_stats_ch: Channel,
   batch_pool: Qwen4BatchPool,
   batch_scratch: Qwen4BatchScratch,
+  pack_pf: Option[Qwen41xPackedPrefill],
   batch_stats_ch: Channel,
   prod_metrics_ch: Channel,
 }
@@ -2568,6 +2581,374 @@ fn admit_batch_request(
   }
 }
 
+type Q41xPreparedAdmit = {
+  sub: BatchSubmitReq,
+  reply_ch: Channel,
+  cancel_ch: Option[Channel],
+  job: Qwen4ChatJob,
+  prompt_ids: List[Int],
+  eff_max_new: Int,
+  slot_id: Int,
+  use_mtp: Bool,
+  sst0: Qwen4StreamState,
+  t_start: io.Instant,
+}
+
+fn stage_1x_packed_ple(
+  eng: Qwen4LiveEngine,
+  prepped: List[Q41xPreparedAdmit],
+  t_pack: Int,
+) -> Result[List[(Int, Int)], ForeignError] !io = {
+  let use_gpu_ple = match (eng.ple_gpu, eng.ple_rids_gpu) { (Some(_), Some(_)) -> true, _ -> false }
+  let use_ram = len(eng.ple_ram) > 0
+  let s_rows = eng.w.ple.shard_rows
+  var rids_buf = bytes.buf()
+  var ple_buf = bytes.buf()
+  var prevs: List[(Int, Int)] = []
+  for p in prepped {
+    var prev2 = Q4R_EOS_ID
+    var prev1 = Q4R_EOS_ID
+    for tid in p.prompt_ids {
+      let (t2, t1, t0, np2, np1) = advance_ple_window(prev2, prev1, tid)
+      prev2 = np2
+      prev1 = np1
+      if use_gpu_ple {
+        rids_buf = bytes.put_bytes(rids_buf, bytes.pack_ints(compute_ple_row_ids(t2, t1, t0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs), 4))
+      } else {
+        let tok_ple = if use_ram {
+          pack_ple_token_from_ram(eng.ple_ram, s_rows, t2, t1, t0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)?
+        } else {
+          let rids = compute_ple_row_ids(t2, t1, t0, eng.w.ple.mult, eng.w.ple.offs, eng.w.ple.vszs)
+          lookup_ple_embedding_bytes(eng.src, s_rows, rids)?
+        }
+        ple_buf = bytes.put_bytes(ple_buf, tok_ple)
+      }
+    }
+    prevs = prevs ++ [(prev2, prev1)]
+  }
+  if use_gpu_ple {
+    let _ = gather_ple_gpu_from_bytes(eng, bytes.freeze(rids_buf), eng.pf.ple_emb, t_pack)?
+  } else {
+    gpu.copy_bytes_from_host(eng.pf.ple_emb, 0, bytes.freeze(ple_buf))?
+  }
+  Ok(prevs)
+}
+
+fn admit_1x_live_batch(
+  eng: Qwen4LiveEngine,
+  pack: Qwen41xPackedPrefill,
+  waiting0: List[BatchSubmitReq],
+  max_take: Int,
+  slots0: BatchSlotTracker,
+) -> (List[BatchSubmitReq], BatchSlotTracker, List[ActiveBatchReq], Int, Int, Int, List[Float]) !io = {
+  var rem_wait = waiting0
+  var slots = slots0
+  var prepped: List[Q41xPreparedAdmit] = []
+  var batch_needs_logits = false
+  var batch_uses_mtp = false
+  var tot_toks = 0
+  var done_ok = 0
+  var aborted = 0
+  var errored = 0
+  var ttfts: List[Float] = []
+  let max_ctx = eng.st.cache_len
+
+  while len(rem_wait) > 0 && len(prepped) < max_take {
+    let sub = rem_wait[0]
+    let reply_ch = channel_from_id(sub.reply_chan_id)
+    let cancel_ch = if sub.cancel_chan_id != 0 { Some(channel_from_id(sub.cancel_chan_id)) } else { None }
+    if q4s_is_cancelled(cancel_ch) {
+      rem_wait = drop_list_head_req(rem_wait)
+      close_drop_q4_chan(reply_ch)
+      drop_opt_cancel_ch(cancel_ch)
+      aborted = aborted + 1
+      continue
+    }
+    let body_json = match json_parse(sub.raw_body_json, duplicates = Reject) {
+      Ok(v) -> v
+      Err(_) -> {
+        rem_wait = drop_list_head_req(rem_wait)
+        send_batch_error_and_close(reply_ch, cancel_ch, "invalid request JSON")
+        errored = errored + 1
+        continue
+      }
+    }
+    let job = match parse_qwen4_chat_job(body_json, eng.cfg.default_max_tokens) {
+      Ok(j) -> j
+      Err(e) -> {
+        rem_wait = drop_list_head_req(rem_wait)
+        send_batch_error_and_close(reply_ch, cancel_ch, e.message)
+        errored = errored + 1
+        continue
+      }
+    }
+    let prompt_ids = match bpe_encode(eng.tok, job.formatted.prompt, allow_special = true) {
+      Ok(ids) -> ids
+      Err(e) -> {
+        rem_wait = drop_list_head_req(rem_wait)
+        send_batch_error_and_close(reply_ch, cancel_ch, "bpe encode failed: " ++ show(e))
+        errored = errored + 1
+        continue
+      }
+    }
+    let p_len = len(prompt_ids)
+    if p_len == 0 || p_len + 2 >= max_ctx {
+      rem_wait = drop_list_head_req(rem_wait)
+      send_batch_error_and_close(reply_ch, cancel_ch, "prompt length ${p_len} exceeds server max_context ${max_ctx}")
+      errored = errored + 1
+      continue
+    }
+    let eff_max_new = if p_len + job.max_tokens >= max_ctx { max_ctx - p_len - 2 } else { job.max_tokens }
+    if eff_max_new <= 0 {
+      rem_wait = drop_list_head_req(rem_wait)
+      send_batch_error_and_close(reply_ch, cancel_ch, "no context budget remaining for completion tokens")
+      errored = errored + 1
+      continue
+    }
+    if p_len > Q41X_PACK_MAX_PROMPT || (len(prepped) > 0 && tot_toks + p_len > Q41X_PACK_MAX_T) {
+      break
+    }
+    let req_needs_logits = not is_greedy_no_penalty(job.sampler_cfg)
+    let use_mtp_req = eng.cfg.use_mtp && pack.has_mtp && (not req_needs_logits)
+    if len(prepped) > 0 && not q41x_admit_batch_compatible(batch_needs_logits, batch_uses_mtp, req_needs_logits, use_mtp_req) {
+      break
+    }
+    let (slots1, slot_opt) = batch_slot_alloc(slots)
+    let sid = match slot_opt {
+      Some(s) -> s
+      None -> break
+    }
+    rem_wait = drop_list_head_req(rem_wait)
+    slots = slots1
+    let t_start = io.with_clock_real(() => io.now())
+    let sst0 = new_stream_state(sub.req_id, sub.created, eng.cfg.model_id, job, eng.stop_ids, eng.think_open_id, eng.think_close_id, eng.force_close_ids, None)
+    if sub.is_stream {
+      if not send_batch_sse_payload(reply_ch, render_sse_role_payload(sub.req_id, sub.created, eng.cfg.model_id)) {
+        close_drop_q4_chan(reply_ch)
+        drop_opt_cancel_ch(cancel_ch)
+        slots = batch_slot_free(slots, sid)
+        aborted = aborted + 1
+        continue
+      }
+    }
+    if req_needs_logits { batch_needs_logits = true }
+    if use_mtp_req { batch_uses_mtp = true }
+    tot_toks = tot_toks + p_len
+    prepped = prepped ++ [Q41xPreparedAdmit {
+      sub = sub,
+      reply_ch = reply_ch,
+      cancel_ch = cancel_ch,
+      job = job,
+      prompt_ids = prompt_ids,
+      eff_max_new = eff_max_new,
+      slot_id = sid,
+      use_mtp = use_mtp_req,
+      sst0 = sst0,
+      t_start = t_start,
+    }]
+  }
+
+  let k = len(prepped)
+  if k == 0 {
+    return (rem_wait, slots, [], done_ok, aborted, errored, ttfts)
+  }
+  if k == 1 {
+    # Single eligible request: free temp slot and re-prepend so caller uses solo/prefix-cache path
+    let p0 = prepped[0]
+    slots = batch_slot_free(slots, p0.slot_id)
+    let sub0 = p0.sub
+    # Note: role SSE already sent for sub0 if stream; run single-slot prefill directly via st -> g_import
+    let (pos0, prev2_0, prev1_0, cached_toks) = match prefill_live_prompt_with_prefix_cache(eng, p0.prompt_ids, eng.cfg.use_mtp) {
+      Ok(t) -> t
+      Err(e) -> {
+        send_batch_error_and_close(p0.reply_ch, p0.cancel_ch, e.message)
+        return (rem_wait, slots, [], done_ok, aborted, errored + 1, ttfts)
+      }
+    }
+    let (first_tok, rng1) = match pick_next_token_from_state(eng.st, p0.job, [], rng_new(p0.job.seed)) {
+      Ok(pr) -> pr
+      Err(e) -> {
+        send_batch_error_and_close(p0.reply_ch, p0.cancel_ch, e.message)
+        return (rem_wait, slots, [], done_ok, aborted, errored + 1, ttfts)
+      }
+    }
+    let t_first = io.with_clock_real(() => io.now())
+    let ttft_ms = to_float(io.elapsed_ns(p0.t_start, t_first)) / 1.0e6
+    if ttft_ms > 0.0 { ttfts = ttfts ++ [ttft_ms] }
+    let (dec1, piece0) = decode_piece_step(stream_decoder(skip_special = false), eng.tok, first_tok)
+    let sst1 = ingest_generated_token_chan(p0.sst0, first_tok, piece0, true, p0.sub.is_stream, p0.reply_ch)
+    if sst1.sse_closed || q4s_is_cancelled(p0.cancel_ch) {
+      close_drop_q4_chan(p0.reply_ch)
+      drop_opt_cancel_ch(p0.cancel_ch)
+      return (rem_wait, slots, [], done_ok, aborted + 1, errored, ttfts)
+    }
+    let (slots2, sid_opt) = batch_slot_alloc(slots)
+    slots = slots2
+    let sid = match sid_opt { Some(s) -> s, None -> -1 }
+    if sid < 0 {
+      send_batch_error_and_close(p0.reply_ch, p0.cancel_ch, "no batch slot available")
+      return (rem_wait, slots, [], done_ok, aborted, errored + 1, ttfts)
+    }
+    let (d0, hd0) = if p0.use_mtp { draft_next_mtp_token(eng, first_tok, 0, pos0 - 1) } else { (first_tok, false) }
+    match gpu.graph_launch(eng.batch_pool.g_import[sid], eng.stream) {
+      Ok(_) -> ()
+      Err(e) -> {
+        slots = batch_slot_free(slots, sid)
+        send_batch_error_and_close(p0.reply_ch, p0.cancel_ch, e.message)
+        return (rem_wait, slots, [], done_ok, aborted, errored + 1, ttfts)
+      }
+    }
+    match gpu.stream_sync(eng.stream) {
+      Ok(_) -> ()
+      Err(e) -> {
+        slots = batch_slot_free(slots, sid)
+        send_batch_error_and_close(p0.reply_ch, p0.cancel_ch, e.message)
+        return (rem_wait, slots, [], done_ok, aborted, errored + 1, ttfts)
+      }
+    }
+    let req = ActiveBatchReq {
+      req_id = sub0.req_id,
+      created = sub0.created,
+      reply_ch = p0.reply_ch,
+      cancel_ch = p0.cancel_ch,
+      is_stream = sub0.is_stream,
+      job = p0.job,
+      prompt_tokens = len(p0.prompt_ids),
+      cached_tokens = cached_toks,
+      eff_max_new = p0.eff_max_new,
+      slot_id = sid,
+      allow_mtp = p0.use_mtp,
+      used_batch = true,
+      pos = pos0,
+      prev2 = prev2_0,
+      prev1 = prev1_0,
+      cur_tok = first_tok,
+      draft_tok = d0,
+      have_draft = hd0,
+      mtp_buf_sel = 0,
+      dec = dec1,
+      history = [first_tok],
+      rng = rng1,
+      mtp_ctrl = mtp_ctrl_new(qwen4_mtp_config(MtpGreedy), pos0, p0.job.seed),
+      sst = sst1,
+      t_dec0 = t_first,
+      ttft_ms = ttft_ms,
+    }
+    if sst1.stopped || sst1.gen_tokens >= p0.eff_max_new {
+      let (ab, _) = retire_batch_request(req)
+      slots = batch_slot_free(slots, sid)
+      if ab { aborted = aborted + 1 } else { done_ok = done_ok + 1 }
+      return (rem_wait, slots, [], done_ok, aborted, errored, ttfts)
+    }
+    return (rem_wait, slots, [req], done_ok, aborted, errored, ttfts)
+  }
+
+  let prevs = match stage_1x_packed_ple(eng, prepped, tot_toks) {
+    Ok(v) -> v
+    Err(e) -> {
+      for p in prepped {
+        slots = batch_slot_free(slots, p.slot_id)
+        send_batch_error_and_close(p.reply_ch, p.cancel_ch, e.message)
+        errored = errored + 1
+      }
+      return (rem_wait, slots, [], done_ok, aborted, errored, ttfts)
+    }
+  }
+  var sls: List[Int] = []
+  var ums: List[Bool] = []
+  var lens: List[Int] = []
+  var flat: List[Int] = []
+  for p in prepped {
+    sls = sls ++ [p.slot_id]
+    ums = ums ++ [p.use_mtp]
+    lens = lens ++ [len(p.prompt_ids)]
+    flat = flat ++ p.prompt_ids
+  }
+  let (raw_firsts, draft_toks) = match q41x_run_packed_prefill_graphs(eng.rt, eng.stream, eng.batch_pool, eng.batch_scratch, eng.pf, pack, sls, ums, lens, flat) {
+    Ok(pr) -> pr
+    Err(e) -> {
+      for p in prepped {
+        slots = batch_slot_free(slots, p.slot_id)
+        send_batch_error_and_close(p.reply_ch, p.cancel_ch, e.message)
+        errored = errored + 1
+      }
+      return (rem_wait, slots, [], done_ok, aborted, errored, ttfts)
+    }
+  }
+
+  let t_first = io.with_clock_real(() => io.now())
+  var admitted: List[ActiveBatchReq] = []
+  var ri = 0
+  while ri < k {
+    let p = prepped[ri]
+    let (prev2_0, prev1_0) = prevs[ri]
+    let raw_ft = raw_firsts[ri]
+    let d0 = draft_toks[ri]
+    let (first_tok, rng1) = if is_greedy_no_penalty(p.job.sampler_cfg) {
+      (raw_ft, rng_new(p.job.seed))
+    } else {
+      match gpu.copy_bytes_to_host(eng.batch_scratch.logits, ri * Q4R_VOCAB * 4, Q4R_VOCAB * 4) {
+        Ok(lb) ->
+          match sample_logits_f32(bytes.unpack_floats(lb, 4), [], p.job.sampler_cfg, rng_new(p.job.seed)) {
+            Ok((so, rr)) -> (so.token_id, rr)
+            Err(_) -> (raw_ft, rng_new(p.job.seed))
+          }
+        Err(_) -> (raw_ft, rng_new(p.job.seed))
+      }
+    }
+    let ttft_ms = to_float(io.elapsed_ns(p.t_start, t_first)) / 1.0e6
+    if ttft_ms > 0.0 { ttfts = ttfts ++ [ttft_ms] }
+    let (dec1, piece0) = decode_piece_step(stream_decoder(skip_special = false), eng.tok, first_tok)
+    let sst1 = ingest_generated_token_chan(p.sst0, first_tok, piece0, true, p.sub.is_stream, p.reply_ch)
+    if sst1.sse_closed || q4s_is_cancelled(p.cancel_ch) {
+      close_drop_q4_chan(p.reply_ch)
+      drop_opt_cancel_ch(p.cancel_ch)
+      slots = batch_slot_free(slots, p.slot_id)
+      aborted = aborted + 1
+      ri = ri + 1
+      continue
+    }
+    let p_len = len(p.prompt_ids)
+    let req = ActiveBatchReq {
+      req_id = p.sub.req_id,
+      created = p.sub.created,
+      reply_ch = p.reply_ch,
+      cancel_ch = p.cancel_ch,
+      is_stream = p.sub.is_stream,
+      job = p.job,
+      prompt_tokens = p_len,
+      cached_tokens = 0,
+      eff_max_new = p.eff_max_new,
+      slot_id = p.slot_id,
+      allow_mtp = p.use_mtp,
+      used_batch = true,
+      pos = p_len,
+      prev2 = prev2_0,
+      prev1 = prev1_0,
+      cur_tok = first_tok,
+      draft_tok = d0,
+      have_draft = p.use_mtp,
+      mtp_buf_sel = 0,
+      dec = dec1,
+      history = [first_tok],
+      rng = rng1,
+      mtp_ctrl = mtp_ctrl_new(qwen4_mtp_config(MtpGreedy), p_len, p.job.seed),
+      sst = sst1,
+      t_dec0 = t_first,
+      ttft_ms = ttft_ms,
+    }
+    if sst1.stopped || sst1.gen_tokens >= p.eff_max_new {
+      let (ab, _) = retire_batch_request(req)
+      slots = batch_slot_free(slots, p.slot_id)
+      if ab { aborted = aborted + 1 } else { done_ok = done_ok + 1 }
+    } else {
+      admitted = admitted ++ [req]
+    }
+    ri = ri + 1
+  }
+  (rem_wait, slots, admitted, done_ok, aborted, errored, ttfts)
+}
+
 type PendingSoloMtp = {
   p2_a: Int,
   p1_a: Int,
@@ -3637,6 +4018,36 @@ fn qwen4_batch_coordinator(
           let (w1, st1) = drain_submit_inbox(submit_ch, waiting, stopping)
           waiting = w1
           stopping = st1
+          # When a concurrent burst (>= 2 requests) wakes an idle server, coalesce
+          # straggler TCP arrivals via zero-sleep reactor pumps + at most 2x 1 ms
+          # checks so a full B=32 burst packs into ONE pre-captured prefill graph
+          # with 0 ms tax on solo B=1 requests.
+          if not stopping && len(waiting) >= 2 && len(waiting) < max_b {
+            var idle_ticks = 0
+            var pumps = 0
+            while pumps < max_b * 2 && idle_ticks < 2 && len(waiting) < max_b && not stopping {
+              let prev_n = len(waiting)
+              pump_reactor_io(pump_req_ch, pump_ack_ch)
+              let (w2, st2) = drain_submit_inbox(submit_ch, waiting, stopping)
+              waiting = w2
+              stopping = st2
+              if len(waiting) > prev_n {
+                idle_ticks = 0
+              } else {
+                sleep_ms(1)
+                pump_reactor_io(pump_req_ch, pump_ack_ch)
+                let (w3, st3) = drain_submit_inbox(submit_ch, waiting, stopping)
+                waiting = w3
+                stopping = st3
+                if len(waiting) > prev_n {
+                  idle_ticks = 0
+                } else {
+                  idle_ticks = idle_ticks + 1
+                }
+              }
+              pumps = pumps + 1
+            }
+          }
         }
         _ -> break
       }
@@ -3669,6 +4080,37 @@ fn qwen4_batch_coordinator(
           }
           None -> break
         }
+      }
+      let free_slots = max_b - len(active)
+      let did_packed = match eng.pack_pf {
+        Some(pack) if len(waiting) >= 2 && free_slots >= 2 -> {
+          let (w_rem, sl_p, new_reqs, dn_ok, ab_n, er_n, ttfts) = admit_1x_live_batch(eng, pack, waiting, free_slots, slots)
+          waiting = w_rem
+          slots = sl_p
+          for tm in ttfts { prod_m = q4_prod_observe_ttft(prod_m, tm) }
+          let n_new = len(new_reqs)
+          if n_new > 0 {
+            active = active ++ new_reqs
+            let cur_n = len(active)
+            let peak = if cur_n > bstats.peak_batch_size { cur_n } else { bstats.peak_batch_size }
+            bstats = BatchMetricsStats { ..bstats, active_batch_size = cur_n, peak_batch_size = peak, requests_admitted_total = bstats.requests_admitted_total + n_new }
+          }
+          if dn_ok > 0 {
+            bstats = BatchMetricsStats { ..bstats, requests_admitted_total = bstats.requests_admitted_total + dn_ok, requests_completed_total = bstats.requests_completed_total + dn_ok }
+            prod_m = Qwen4ProdMetrics { ..prod_m, requests_completed = prod_m.requests_completed + dn_ok }
+          }
+          if ab_n > 0 { prod_m = Qwen4ProdMetrics { ..prod_m, requests_aborted = prod_m.requests_aborted + ab_n } }
+          if er_n > 0 { prod_m = Qwen4ProdMetrics { ..prod_m, requests_error = prod_m.requests_error + er_n } }
+          admitted_any = true
+          n_new > 0 || dn_ok > 0 || ab_n > 0 || er_n > 0
+        }
+        _ -> false
+      }
+      if did_packed {
+        let (w2, st2) = drain_submit_inbox(submit_ch, waiting, stopping)
+        waiting = w2
+        stopping = st2
+        continue
       }
       let sub = waiting[0]
       waiting = drop_list_head_req(waiting)
@@ -4183,6 +4625,10 @@ fn warm_live_engine(eng: Qwen4LiveEngine) -> Result[Unit, ForeignError] !io = {
       match bsc.g_batch_mtp_16 { Some(g) -> gpu.graph_launch(g, stream)?, None -> () }
       match bsc.g_batch_mtp_32 { Some(g) -> gpu.graph_launch(g, stream)?, None -> () }
     }
+  }
+  match eng.pack_pf {
+    Some(pack) -> warm_qwen4_1x_packed_prefill(pack, stream)?
+    None -> ()
   }
   gpu.graph_launch(eng.g_reset, stream)?
   gpu.stream_sync(stream)
@@ -5727,10 +6173,10 @@ fn run_serve_qwen4_inner(cfg: Qwen4ServeConfig) -> Result[String, String] !io = 
     Ok(s) -> s
     Err(e) -> return Err("open_weight_source: " ++ e)
   }
-  let specs = qwen4_35b_real_op_specs()? ++ qwen4_real_prefill_ops_catalog()? ++ qwen4_batch_tile_ops_catalog()?
+  let specs = qwen4_35b_real_op_specs()? ++ qwen4_real_prefill_ops_catalog()? ++ qwen4_batch_tile_ops_catalog()? ++ qwen4_1x_tile_ops_catalog()?
   io.eprintln("[serve-qwen4] compiling ${len(specs)} Tile IR kernels for ${arch}...")
   let cat = compile_catalog(specs, cfg.cache_dir, arch, cfg.tileiras)?
-  let ptx_specs = qwen4_real_ptx_catalog(arch)? ++ qwen4_decode_ptx_catalog(arch)? ++ qwen4_real_prefill_ptx_catalog(arch)? ++ qwen4_batch_ptx_catalog(arch)? ++ qwen4_batch_roofline_ptx_catalog(arch)?
+  let ptx_specs = qwen4_real_ptx_catalog(arch)? ++ qwen4_decode_ptx_catalog(arch)? ++ qwen4_real_prefill_ptx_catalog(arch)? ++ qwen4_batch_ptx_catalog(arch)? ++ qwen4_batch_roofline_ptx_catalog(arch)? ++ qwen4_1x_simt_ptx_catalog(arch)?
   io.eprintln("[serve-qwen4] compiling ${len(ptx_specs)} Hopper/Blackwell PTX kernels for ${arch}...")
   var ptx_cubins: Map[String, Bytes] = map.empty()
   var nonzero_local = 0
@@ -5789,6 +6235,11 @@ fn run_serve_qwen4_inner(cfg: Qwen4ServeConfig) -> Result[String, String] !io = 
     let use_batch_mtp = cfg.use_mtp && cfg.use_fp8 && eff_max_batch >= 2
     let batch_pool = alloc_qwen4_batch_pool(rt, stream, st, eff_max_batch, has_mtp = use_batch_mtp)?
     let batch_scratch = alloc_qwen4_batch_scratch(rt, stream, w, st, batch_pool)?
+    let pack_pf: Option[Qwen41xPackedPrefill] = if eff_max_batch >= 2 && cfg.use_fp8 && not cfg.bench_roofline && not cfg.verify_prefill {
+      Some(alloc_qwen4_1x_packed_prefill(rt, stream, w, st, pf, batch_pool, batch_scratch)?)
+    } else {
+      None
+    }
     if eff_max_batch >= 2 {
       io.eprintln("[serve-qwen4] continuous batching ready: max_batch=${eff_max_batch} batch_mtp=${use_batch_mtp} (${to_float(batch_pool.total_gpu_bytes) / 1.0e9} GB pool + ${to_float(batch_scratch.total_gpu_bytes) / 1.0e9} GB scratch)")
     }
@@ -5845,6 +6296,7 @@ fn run_serve_qwen4_inner(cfg: Qwen4ServeConfig) -> Result[String, String] !io = 
       prefix_stats_ch = prefix_stats_ch,
       batch_pool = batch_pool,
       batch_scratch = batch_scratch,
+      pack_pf = pack_pf,
       batch_stats_ch = batch_stats_ch,
       prod_metrics_ch = prod_metrics_ch,
     }
@@ -5877,6 +6329,7 @@ fn run_serve_qwen4_inner(cfg: Qwen4ServeConfig) -> Result[String, String] !io = 
     close_drop_q4_chan(batch_stats_ch)
     match ple_gpu { Some(b) -> { let _ = gpu.free(b) }, None -> () }
     match ple_rids_gpu { Some(b) -> { let _ = gpu.free(b) }, None -> () }
+    match pack_pf { Some(pk) -> free_qwen4_1x_packed_prefill(pk), None -> () }
     free_qwen4_batch_scratch(batch_scratch)
     free_qwen4_batch_pool(batch_pool)
     close_drop_q4_chan(prefix_meta_ch)
