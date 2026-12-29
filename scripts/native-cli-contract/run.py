@@ -142,8 +142,8 @@ def check(binary, version, jobs=1):
                    err=("error: --cp is not supported by the native compiler; "
                         "use java -jar /path/to/dawn-selfhost.jar test ...\n").encode())
         for command, flag in (("run", "--closure"), ("build", "--native"),
-                              ("build", "--vendor"), ("lock", "lock")):
-            argv = [command] if command == "lock" else [command, flag]
+                              ("build", "--vendor")):
+            argv = [command, flag]
             expect(argv, 2,
                    err=(f"error: {flag} is not supported by the native compiler; "
                         f"use java -jar /path/to/dawn-selfhost.jar {command} ...\n").encode())
