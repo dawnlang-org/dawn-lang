@@ -83,7 +83,7 @@ MODULE_KEYS = {"path", "doc", "links", "fns", "types", "consts", "traits", "effe
 ENTRY_KEYS = {
     "fns": {"name", "sig", "paramContracts", "freezeSummary", "comptime", "doc", "links", "examples"},
     "consts": {"name", "type", "doc", "links", "examples"},
-    "types": {"name", "record", "typeParams", "ctors", "captureContract", "doc", "links", "examples"},
+    "types": {"name", "record", "typeParams", "ctors", "captureContract", "sendableContract", "doc", "links", "examples"},
     "traits": {"name", "typeParam", "captureContract", "supertraits", "assoc", "effectAssoc", "methods", "doc", "links", "examples"},
     "effects": {"name", "ops", "doc", "links", "examples"},
 }
@@ -186,6 +186,15 @@ def clean_type_capture_contract(raw, where: str) -> dict:
     }
 
 
+SENDABLE_CONTRACT_KINDS = {"snapshotable", "sendable"}
+
+
+def clean_sendable_contract(raw, where: str) -> str:
+    if raw not in SENDABLE_CONTRACT_KINDS:
+        raise SnapshotError(f"{where}: invalid sendableContract {raw!r}")
+    return raw
+
+
 def clean_freeze_summary(raw, where: str):
     if raw == "all" or raw == "none":
         return raw
@@ -214,6 +223,8 @@ def clean_entry(kind: str, entry: dict, where: str) -> dict:
         out["ctors"] = ctors
         if "captureContract" in out:
             out["captureContract"] = clean_type_capture_contract(out["captureContract"], at)
+        if "sendableContract" in out:
+            out["sendableContract"] = clean_sendable_contract(out["sendableContract"], at)
     elif kind == "traits":
         if "supertraits" in out:
             supers = out["supertraits"]
@@ -548,6 +559,8 @@ def self_test(verbose: bool = True) -> int:
                 lambda f: f.update({"mutable": True}))),
         ("a module with no path",
          mutate(["modules", 0], lambda m: m.pop("path"))),
+        ("an invalid sendableContract value",
+         mutate(["modules", 0, "types", 0], lambda t: t.update({"sendableContract": "bogus"}))),
         ("a function with no name",
          mutate(["modules", 0, "fns", 0], lambda f: f.pop("name"))),
         ("an associated type that is neither a name nor an object",

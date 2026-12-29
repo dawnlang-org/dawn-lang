@@ -520,6 +520,8 @@ def load_obj(snap, where: str) -> dict:
             for tname, ty_entry in entry["types"].items():
                 if "captureContract" in ty_entry:
                     validate_type_capture_contract(ty_entry["captureContract"], f"{at}: type {tname!r}")
+                if "sendableContract" in ty_entry:
+                    validate_sendable_contract(ty_entry["sendableContract"], f"{at}: type {tname!r}")
             for tname, trait in entry["traits"].items():
                 if "supertraits" in trait:
                     supers = trait["supertraits"]
@@ -643,6 +645,27 @@ def diff_type_capture_contract(d: Diff, where: str, what: str, old: dict, new: d
           ))
 
 
+SENDABLE_CONTRACT_RANK = {None: 0, "sendable": 1, "snapshotable": 2}
+
+
+def validate_sendable_contract(raw, where: str) -> None:
+    if raw not in ("sendable", "snapshotable"):
+        raise DiffError(f"{where}: invalid sendableContract {raw!r}")
+
+
+def diff_sendable_contract(d: Diff, where: str, what: str, old: dict, new: dict) -> None:
+    o = old.get("sendableContract")
+    n = new.get("sendableContract")
+    if o == n:
+        return
+    if SENDABLE_CONTRACT_RANK[n] < SENDABLE_CONTRACT_RANK[o]:
+        d.add(BREAK, where, f"{what}: sendableContract weakened",
+              was_now(o or "none", n or "none"))
+    else:
+        d.add(NARROW, where, f"{what}: sendableContract strengthened",
+              was_now(o or "none", n or "none"))
+
+
 def diff_type(d: Diff, where: str, name: str, old: dict, new: dict) -> None:
     what = f"type `{name}`"
     if bool(old.get("record")) != bool(new.get("record")):
@@ -652,6 +675,7 @@ def diff_type(d: Diff, where: str, name: str, old: dict, new: dict) -> None:
               was_now(", ".join(old.get("typeParams") or []),
                       ", ".join(new.get("typeParams") or [])))
     diff_type_capture_contract(d, where, what, old, new)
+    diff_sendable_contract(d, where, what, old, new)
     oc = by_name(old.get("ctors", []), where, "ctor")
     nc = by_name(new.get("ctors", []), where, "ctor")
     for cname in sorted(set(oc) - set(nc)):
@@ -1227,6 +1251,30 @@ GOLDEN = (
             "- `u` `m`: type `Box`: capture contract widened",
             "    - was: `V=([],[]) S=([0],[])`",
             "    - now: `V=([0],[]) S=([0],[])`",
+        ],
+    ),
+    (
+        "weakening sendableContract is breaking and strengthening is narrowing",
+        _one(_mod("m", types=[
+            {"name": "A", "record": True, "typeParams": [], "ctors": [], "sendableContract": "snapshotable"},
+            {"name": "B", "record": True, "typeParams": [], "ctors": [], "sendableContract": "sendable"},
+        ])),
+        _one(_mod("m", types=[
+            {"name": "A", "record": True, "typeParams": [], "ctors": [], "sendableContract": "sendable"},
+            {"name": "B", "record": True, "typeParams": [], "ctors": [], "sendableContract": "snapshotable"},
+        ])),
+        [
+            "## Breaking (1)",
+            "",
+            "- `u` `m`: type `A`: sendableContract weakened",
+            "    - was: `snapshotable`",
+            "    - now: `sendable`",
+            "",
+            "## Narrowings (1)",
+            "",
+            "- `u` `m`: type `B`: sendableContract strengthened",
+            "    - was: `sendable`",
+            "    - now: `snapshotable`",
         ],
     ),
     (
