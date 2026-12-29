@@ -244,6 +244,7 @@ struct dawn_domain {
   size_t dict_used;
   uint64_t scope_serial;
   void *reactor_state;
+  dawn_domain_head *prev_dom;
 #ifdef __wasi__
   int64_t wasi_live_objs;
   void ***wasi_owns;
@@ -333,5 +334,15 @@ extern dawn_net_alloc_eventfd_fn dawn_rt_net_alloc_eventfd_hook;
 typedef void (*dawn_rt_obj_dispose_fn)(void *p);
 extern dawn_rt_obj_dispose_fn dawn_rt_shared_dispose_hook;
 extern dawn_rt_obj_dispose_fn dawn_rt_tchan_dispose_hook;
+
+#ifndef __wasi__
+extern uint32_t dawn_process_multithreaded;
+
+static inline void dawn_rt_mark_multithreaded(void) {
+  __atomic_store_n(&dawn_process_multithreaded, 1u, __ATOMIC_RELEASE);
+}
+#else
+static inline void dawn_rt_mark_multithreaded(void) {}
+#endif
 
 #endif /* DAWN_RT_INTERNAL_H */

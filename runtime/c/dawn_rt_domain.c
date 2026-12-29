@@ -1411,6 +1411,7 @@ static void __attribute__((noinline)) dawn_dom_worker_exec(
 
 static void *dawn_dom_worker_main(void *arg) {
   dawn_dom_task *task = (dawn_dom_task *)arg;
+  dawn_rt_mark_multithreaded();
   dawn_domain *d = dawn_domain_init();
 
   dawn_clo *clo = task->wide_mask
@@ -1597,6 +1598,7 @@ dawn_adt *dawn_io_domain_spawn(dawn_clo *entry) {
     return dawn_dom_errno_err("domain.spawn_failed", "domain.spawn", err);
   }
   /* Publish RUNNING state under mutex so task->thr happens-before any joiner. */
+  dawn_rt_mark_multithreaded();
   task->state = DAWN_DOM_STATE_RUNNING;
   pthread_mutex_unlock(&dawn_dom_tbl_mu);
   return dawn_ok(dawn_box_int(h));

@@ -252,6 +252,50 @@ static void *foreign_call_panic(void *unused) {
   return NULL;
 }
 
+static void *destroyed_worker_call(void *unused) {
+  (void)unused;
+  dawn_domain *d = dawn_domain_init();
+  /* Legal while worker domain is live. */
+  dawn_adt *ok = dawn_x_t_int(7);
+  if (ok->tag != DAWN_TAG_OK || dawn_peek_int(ok->fields[0].p) != 7) {
+    _exit(30);
+  }
+  dawn_drop(ok);
+  dawn_domain_destroy(d);
+  /* Illegal after worker domain is destroyed: TLS dawn_dom restored to NULL. */
+  (void)dawn_x_t_int(8);
+  return NULL;
+}
+
+static int main_fork_rc = 0;
+
+static void main_fork_entry(void) {
+  /* Normal Dawn program entry runs on dawn_stack_thread while the joiner thread
+   * is alive (single domain, two OS threads). Forking here must trigger the
+   * multi-threaded fork guard in the child. */
+  fflush(stdout);
+  fflush(stderr);
+  pid_t pid = fork();
+  if (pid < 0) {
+    main_fork_rc = 40;
+    return;
+  }
+  if (pid == 0) {
+    (void)dawn_x_t_int(1);
+    _exit(42);
+  }
+  int status = 0;
+  if (waitpid(pid, &status, 0) != pid) {
+    main_fork_rc = 41;
+    return;
+  }
+  if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT) {
+    main_fork_rc = 43;
+    return;
+  }
+  main_fork_rc = 0;
+}
+
 typedef struct {
   pthread_mutex_t mu;
   pthread_cond_t cv;
@@ -338,6 +382,10 @@ static int run_st_fork_test(void) {
 }
 
 int main(int argc, char **argv) {
+  if (argc == 2 && strcmp(argv[1], "--main-fork") == 0) {
+    (void)dawn_rt_main(argc, argv, main_fork_entry);
+    return main_fork_rc;
+  }
   dawn_rt_init(argc, argv);
   if (argc == 2 && strcmp(argv[1], "--panic") == 0) {
     dawn_x_t_checked(-1);
@@ -361,6 +409,12 @@ int main(int argc, char **argv) {
   if (argc == 2 && strcmp(argv[1], "--foreign-panic") == 0) {
     pthread_t th;
     if (pthread_create(&th, NULL, foreign_call_panic, NULL) != 0) return 3;
+    pthread_join(th, NULL);
+    return 4;
+  }
+  if (argc == 2 && strcmp(argv[1], "--destroyed-worker") == 0) {
+    pthread_t th;
+    if (pthread_create(&th, NULL, destroyed_worker_call, NULL) != 0) return 3;
     pthread_join(th, NULL);
     return 4;
   }

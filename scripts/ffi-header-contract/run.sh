@@ -106,9 +106,9 @@ grep -qx 'panic: t.checked: index below zero' "$OUT/panic.err" \
 "$OUT/host-plain" --panic-ok > /dev/null || fail "--panic-ok failed"
 echo "OK   dawn_ffi_panic exits 1 with its message; a legal call exits 0"
 
-echo "== concurrency guards: foreign C threads and multi-domain fork-without-exec =="
+echo "== concurrency guards: foreign C threads, destroyed worker TLS, and multi-threaded fork =="
 for variant in plain san; do
-  for flag in --foreign-ok --foreign-str --foreign-panic; do
+  for flag in --foreign-ok --foreign-str --foreign-panic --destroyed-worker; do
     set +e
     ASAN_OPTIONS=detect_leaks=0 "$OUT/host-$variant" "$flag" > /dev/null 2> "$OUT/$variant-$flag.err"
     rc=$?
@@ -117,13 +117,15 @@ for variant in plain san; do
     grep -q 'fatal: dawn_ffi called from a non-Dawn thread' "$OUT/$variant-$flag.err" \
       || { cat "$OUT/$variant-$flag.err" >&2; fail "$variant $flag did not report non-Dawn thread fatal"; }
   done
-  ASAN_OPTIONS=detect_leaks=0 "$OUT/host-$variant" --mt-fork > /dev/null 2> "$OUT/$variant-mt-fork.err" \
-    || { cat "$OUT/$variant-mt-fork.err" >&2; fail "$variant --mt-fork failed"; }
-  grep -q 'fatal: dawn_ffi called in child process forked from multi-domain Dawn process' "$OUT/$variant-mt-fork.err" \
-    || { cat "$OUT/$variant-mt-fork.err" >&2; fail "$variant --mt-fork did not report multi-domain fork fatal"; }
+  for flag in --mt-fork --main-fork; do
+    ASAN_OPTIONS=detect_leaks=0 "$OUT/host-$variant" "$flag" > /dev/null 2> "$OUT/$variant-$flag.err" \
+      || { cat "$OUT/$variant-$flag.err" >&2; fail "$variant $flag failed"; }
+    grep -q 'fatal: dawn_ffi called in child process forked from multi-threaded Dawn process' "$OUT/$variant-$flag.err" \
+      || { cat "$OUT/$variant-$flag.err" >&2; fail "$variant $flag did not report multi-threaded fork fatal"; }
+  done
   ASAN_OPTIONS=detect_leaks=0 "$OUT/host-$variant" --st-fork > /dev/null 2> "$OUT/$variant-st-fork.err" \
     || { cat "$OUT/$variant-st-fork.err" >&2; fail "$variant --st-fork failed"; }
-  echo "OK   $variant concurrency guards (foreign-ok/str/panic, mt-fork, st-fork)"
+  echo "OK   $variant concurrency guards (foreign-ok/str/panic, destroyed-worker, mt-fork, main-fork, st-fork)"
 done
 
 echo "== the opaque boundary: runtime internals and layouts are invisible to stubs =="
@@ -142,11 +144,26 @@ for probe in LEAK_SIZEOF LEAK_FIELD LEAK_ARENA LEAK_FAULT; do
   echo "OK   layout_leak_stub.c ($probe) rejected"
 done
 
-echo "== C++17 compatibility =="
-"$CXX_BIN" -std=c++17 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function \
-  -fsyntax-only -I "$ROOT/runtime/c" -x c++ "$HERE/stub.c" \
-  > "$OUT/cpp17.err" 2>&1 || { cat "$OUT/cpp17.err" >&2; fail "stub.c failed C++17 syntax check"; }
-echo "OK   dawn_ffi.h + stub.c compile cleanly under C++17"
+echo "== C++17 stub compile, link to C host, and run =="
+"$CXX_BIN" -std=c++17 -O1 -g -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
+  -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function \
+  -I "$ROOT/runtime/c" -c -x c++ "$HERE/stub.c" -o "$OUT/stub-cpp17.o" \
+  > "$OUT/cpp17.err" 2>&1 || { cat "$OUT/cpp17.err" >&2; fail "stub.c failed C++17 object compile"; }
+"$CC_BIN" "${CFLAGS[@]}" -O1 -I "$ROOT/runtime/c" -c "$HERE/host.c" -o "$OUT/host-cpp17.o" \
+  > "$OUT/cpp17-host.err" 2>&1 || { cat "$OUT/cpp17-host.err" >&2; fail "host.c failed C11 compile for C++17 link"; }
+"$CC_BIN" "${CFLAGS[@]}" -O1 -I "$ROOT/runtime/c" -c "$ROOT/runtime/c/dawn_rt.c" -o "$OUT/rt-cpp17.o" \
+  > "$OUT/cpp17-rt.err" 2>&1 || { cat "$OUT/cpp17-rt.err" >&2; fail "dawn_rt.c failed C11 compile for C++17 link"; }
+"$CXX_BIN" -pthread -o "$OUT/host-cpp17" "$OUT/host-cpp17.o" "$OUT/stub-cpp17.o" "$OUT/rt-cpp17.o" -lm \
+  > "$OUT/cpp17-link.err" 2>&1 || { cat "$OUT/cpp17-link.err" >&2; fail "C++17 stub failed to link against C host + dawn_rt"; }
+if ! run_host "$OUT/host-cpp17" > "$OUT/transcript-cpp17.txt" 2> "$OUT/host-cpp17.err"; then
+  cat "$OUT/host-cpp17.err" >&2
+  cat "$OUT/transcript-cpp17.txt" >&2
+  fail "the C++17 linked host reported a failure"
+fi
+if ! diff -u "$HERE/expected.txt" "$OUT/transcript-cpp17.txt"; then
+  fail "the C++17 linked transcript disagrees with expected.txt"
+fi
+echo "OK   C++17 stub compiled, linked to C host + dawn_rt, and matched expected.txt"
 
 # A private copy of the runtime directory with one mutation applied. $1 is the
 # mutation; the path of the copy's runtime/c is printed.

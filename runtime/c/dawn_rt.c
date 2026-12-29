@@ -134,17 +134,24 @@ dawn_rt_obj_dispose_fn dawn_rt_tchan_dispose_hook = NULL;
 static uint32_t dawn_domain_id_next = 1;
 #ifndef __wasi__
 static uint32_t dawn_active_domains = 1;
+uint32_t dawn_process_multithreaded = 0;
 static volatile sig_atomic_t dawn_forked_from_mt = 0;
 static pthread_once_t dawn_atfork_once = PTHREAD_ONCE_INIT;
 
 static void dawn_on_fork_child(void) {
-  if (__atomic_load_n(&dawn_active_domains, __ATOMIC_ACQUIRE) > 1u) {
+  if (__atomic_load_n(&dawn_process_multithreaded, __ATOMIC_ACQUIRE) != 0u) {
     dawn_forked_from_mt = 1;
   }
 }
 
 static void dawn_register_atfork(void) {
-  (void)pthread_atfork(NULL, NULL, dawn_on_fork_child);
+  if (pthread_atfork(NULL, NULL, dawn_on_fork_child) != 0) {
+    static const char msg[] =
+        "fatal: dawn_rt_init failed to register pthread_atfork guard\n";
+    ssize_t r = write(STDERR_FILENO, msg, sizeof(msg) - 1u);
+    (void)r;
+    abort();
+  }
 }
 #endif
 
@@ -1201,6 +1208,7 @@ static bool dawn_entry_has_sigmask = false;
 
 static void *dawn_stack_thread(void *unused) {
   (void)unused;
+  dawn_rt_mark_multithreaded();
   dawn_dom = &dawn_root_domain.head;
 #if (defined(__linux__) || defined(__APPLE__)) && !defined(__wasi__)
   if (dawn_entry_has_sigmask) {
@@ -1234,6 +1242,7 @@ int dawn_rt_main(int argc, char **argv, void (*entry)(void)) {
              pthread_create(&th, &at, dawn_stack_thread, NULL) == 0;
     pthread_attr_destroy(&at);
     if (ok) {
+      dawn_rt_mark_multithreaded();
       pthread_join(th, NULL);
 #if (defined(__linux__) || defined(__APPLE__)) && !defined(__wasi__)
       if (dawn_entry_has_sigmask) {
@@ -4014,6 +4023,7 @@ static void dawn_ctl_hand_back_final(dawn_carrier *c) {
 
 static void *dawn_ctl_carrier_main(void *arg) {
   dawn_carrier *c = (dawn_carrier *)arg;
+  dawn_rt_mark_multithreaded();
   dawn_dom = c->dom;
   dawn_ctl *f = c->act;
   pthread_mutex_lock(&c->m);
@@ -4072,6 +4082,7 @@ static dawn_carrier *dawn_ctl_carrier_new(dawn_ctl *f) {
     dawn_ctl_carrier_refused(msg);
   }
   pthread_attr_destroy(&at);
+  dawn_rt_mark_multithreaded();
   c->spawned = true;
   dawn_ctl_live++;
   return c;
@@ -8050,6 +8061,7 @@ dawn_domain *dawn_domain_init(void) {
     exit(1);
   }
   d->head.domain_id = DAWN_ATOMIC_ADD_RELAXED(&dawn_domain_id_next, 1u);
+  d->prev_dom = dawn_dom;
 #if !defined(__wasi__) && DAWN_CTL_FIBER
   d->stack_cur = &d->root_stack_state;
 #endif
@@ -8057,6 +8069,7 @@ dawn_domain *dawn_domain_init(void) {
   d->net_next_gen = 1;
 #endif
 #ifndef __wasi__
+  dawn_rt_mark_multithreaded();
   __atomic_fetch_add(&dawn_active_domains, 1u, __ATOMIC_RELEASE);
 #endif
   dawn_dom = &d->head;
@@ -8068,6 +8081,7 @@ void dawn_domain_destroy(dawn_domain *d) {
     return;
   }
   dawn_domain_head *prev = dawn_dom;
+  dawn_domain_head *restore = (prev == &d->head) ? d->prev_dom : prev;
   dawn_dom = &d->head;
 
   if (d->reactor_state != NULL) {
@@ -8141,14 +8155,14 @@ void dawn_domain_destroy(dawn_domain *d) {
   }
 #endif
 
-  dawn_dom = (prev == &d->head) ? &dawn_root_domain.head : prev;
+  dawn_dom = restore;
 #ifndef __wasi__
   __atomic_fetch_sub(&dawn_active_domains, 1u, __ATOMIC_RELEASE);
 #endif
   dawn_sys_free(d);
 }
 
-uint32_t dawn_domain_id(void) { return dawn_dom->domain_id; }
+uint32_t dawn_domain_id(void) { return dawn_dom ? dawn_dom->domain_id : 0u; }
 
 /* ---- scoped arena runtime (Wave 2 R3) -----------------------------------
  *
@@ -8696,13 +8710,18 @@ int64_t dawn_arena_destroyed_count(void) {
 
 #ifndef __wasi__
 __attribute__((noinline, cold)) static void dawn_ffi_bad_thread_abort(void) {
+  /* Async-signal-safe write(2) only: never touch stdio locks after fork(). */
   if (dawn_forked_from_mt) {
-    fputs("fatal: dawn_ffi called in child process forked from multi-domain Dawn process\n",
-          stderr);
+    static const char msg[] =
+        "fatal: dawn_ffi called in child process forked from multi-threaded Dawn process\n";
+    ssize_t r = write(STDERR_FILENO, msg, sizeof(msg) - 1u);
+    (void)r;
   } else {
-    fputs("fatal: dawn_ffi called from a non-Dawn thread\n", stderr);
+    static const char msg[] =
+        "fatal: dawn_ffi called from a non-Dawn thread\n";
+    ssize_t r = write(STDERR_FILENO, msg, sizeof(msg) - 1u);
+    (void)r;
   }
-  fflush(stderr);
   abort();
 }
 
