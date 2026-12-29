@@ -81,9 +81,9 @@ DOC_KEYS = {"modules", "groups", "traits"}
 # when a test is named by it.
 MODULE_KEYS = {"path", "doc", "links", "fns", "types", "consts", "traits", "effects", "impls"}
 ENTRY_KEYS = {
-    "fns": {"name", "sig", "comptime", "doc", "links", "examples"},
+    "fns": {"name", "sig", "paramContracts", "comptime", "doc", "links", "examples"},
     "consts": {"name", "type", "doc", "links", "examples"},
-    "types": {"name", "record", "typeParams", "ctors", "doc", "links", "examples"},
+    "types": {"name", "record", "typeParams", "ctors", "captureContract", "doc", "links", "examples"},
     "traits": {"name", "typeParam", "captureContract", "supertraits", "assoc", "effectAssoc", "methods", "doc", "links", "examples"},
     "effects": {"name", "ops", "doc", "links", "examples"},
 }
@@ -91,7 +91,12 @@ CTOR_KEYS = {"name", "fields", "doc", "links", "examples"}
 FIELD_KEYS = {"name", "type", "doc", "links"}
 ASSOC_KEYS = {"name", "captureBound", "doc", "links"}
 EFFECT_ASSOC_KEYS = {"name", "default", "doc", "links"}
-METHOD_KEYS = {"name", "sig", "hasDefault", "doc", "links"}
+METHOD_KEYS = {"name", "sig", "paramContracts", "hasDefault", "doc", "links"}
+PARAM_CONTRACT_KEYS = {"param", "capture"}
+TYPE_CAPTURE_CONTRACT_KEYS = {
+    "kind", "scopeParams", "captureParams", "valueParams", "value", "supportParams", "support"
+}
+TYPE_CAPTURE_CONTRACT_KINDS = {"nominal", "opaque", "alias"}
 OP_KEYS = {"name", "sig", "doc", "links"}
 DOC_ONLY = {"doc", "links", "examples"}
 GROUP_KEYS = {"name", "fns"}
@@ -130,19 +135,75 @@ def assoc_name(assoc, where: str) -> str:
     raise SnapshotError(f"{where}: an associated type has no name")
 
 
+def clean_param_contracts(raw, where: str) -> list:
+    if not isinstance(raw, list):
+        raise SnapshotError(f"{where}: paramContracts must be a list")
+    cleaned = []
+    seen = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            raise SnapshotError(f"{where}: paramContracts item must be an object")
+        check_keys(item, PARAM_CONTRACT_KEYS, f"{where} paramContracts")
+        param = item.get("param")
+        cap = item.get("capture")
+        if not isinstance(param, str) or not param:
+            raise SnapshotError(f"{where}: paramContracts entry has invalid param")
+        if not isinstance(cap, str) or not cap:
+            raise SnapshotError(f"{where}: paramContracts entry for {param!r} has invalid capture")
+        if param in seen:
+            raise SnapshotError(f"{where}: duplicate paramContracts entry for {param!r}")
+        seen.add(param)
+        cleaned.append({"param": param, "capture": cap})
+    return cleaned
+
+
+def clean_type_capture_contract(raw, where: str) -> dict:
+    if not isinstance(raw, dict):
+        raise SnapshotError(f"{where}: captureContract must be an object")
+    check_keys(raw, TYPE_CAPTURE_CONTRACT_KEYS, f"{where} captureContract")
+    missing = sorted(TYPE_CAPTURE_CONTRACT_KEYS - set(raw))
+    if missing:
+        raise SnapshotError(f"{where}: captureContract missing key(s): {', '.join(missing)}")
+    kind = raw["kind"]
+    if kind not in TYPE_CAPTURE_CONTRACT_KINDS:
+        raise SnapshotError(f"{where}: captureContract has invalid kind {kind!r}")
+    for key in ("scopeParams", "captureParams", "value", "support"):
+        vals = raw[key]
+        if not isinstance(vals, list) or any(not isinstance(v, str) or not v for v in vals):
+            raise SnapshotError(f"{where}: captureContract.{key} must be a list of strings")
+    for key in ("valueParams", "supportParams"):
+        vals = raw[key]
+        if not isinstance(vals, list) or any(not isinstance(v, int) or isinstance(v, bool) or v < 0 for v in vals):
+            raise SnapshotError(f"{where}: captureContract.{key} must be a list of non-negative integers")
+    return {
+        "kind": kind,
+        "scopeParams": list(raw["scopeParams"]),
+        "captureParams": list(raw["captureParams"]),
+        "valueParams": sorted(set(raw["valueParams"])),
+        "value": sorted(set(raw["value"])),
+        "supportParams": sorted(set(raw["supportParams"])),
+        "support": sorted(set(raw["support"])),
+    }
+
+
 def clean_entry(kind: str, entry: dict, where: str) -> dict:
     out = strip_doc(entry, ENTRY_KEYS[kind], where)
     name = out.get("name")
     if not isinstance(name, str):
         raise SnapshotError(f"{where}: a {kind} entry has no name")
     at = f"{where}: {kind[:-1]} {name!r}"
-    if kind == "types":
+    if kind == "fns":
+        if "paramContracts" in out:
+            out["paramContracts"] = clean_param_contracts(out["paramContracts"], at)
+    elif kind == "types":
         ctors = []
         for ctor in out.get("ctors", []):
             ctor = strip_doc(ctor, CTOR_KEYS, at)
             ctor["fields"] = [strip_doc(f, FIELD_KEYS, at) for f in ctor.get("fields", [])]
             ctors.append(ctor)
         out["ctors"] = ctors
+        if "captureContract" in out:
+            out["captureContract"] = clean_type_capture_contract(out["captureContract"], at)
     elif kind == "traits":
         if "supertraits" in out:
             supers = out["supertraits"]
@@ -162,7 +223,13 @@ def clean_entry(kind: str, entry: dict, where: str) -> dict:
             out["effectAssoc"] = [
                 strip_doc(a, EFFECT_ASSOC_KEYS, at) for a in out["effectAssoc"]
             ]
-        out["methods"] = [strip_doc(m, METHOD_KEYS, at) for m in out.get("methods", [])]
+        methods = []
+        for m in out.get("methods", []):
+            mc = strip_doc(m, METHOD_KEYS, at)
+            if "paramContracts" in mc:
+                mc["paramContracts"] = clean_param_contracts(mc["paramContracts"], f"{at} method {mc.get('name')!r}")
+            methods.append(mc)
+        out["methods"] = methods
     elif kind == "effects":
         out["ops"] = [strip_doc(o, OP_KEYS, at) for o in out.get("ops", [])]
     return out

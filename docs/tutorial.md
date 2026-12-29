@@ -444,7 +444,7 @@ effects is written `!(e1 | e2)` — pure ∘ pure is still pure, and anything th
 io is io.
 
 ```dawn run
-fn compose[A, B, C](f: fn(A) -> B !e1, g: fn(B) -> C !e2) -> fn(A) -> C !(e1 | e2) =
+fn compose[A, B, C](f: fn(A) -> B !e1 ^{}, g: fn(B) -> C !e2 ^{}) -> fn(A) -> C !(e1 | e2) =
   a => g(f(a))
 
 fn inc(x: Int) -> Int = x + 1

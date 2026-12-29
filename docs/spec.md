@@ -2063,41 +2063,37 @@ fn light(c: Color) -> Int =
    奇数层形参位置翻转，偶数层翻回，容器类型的类型实参随所在位置；赋值、返回、调用实参与泛型实例化
    用同一条判断。效果变量不受影响：形参位置里尚未绑定的变量绑到实参的行，已绑定的则按上述方向比较。
 
-#### 6.2.1 Mem 域与捕获（已裁定，待实现）
+#### 6.2.1 Mem 域、捕获边界与调用期函数形参
 
-Ordinary closures hide their environment representation. Their capture contract C
-unions the reachable value dependencies V of captured ordinary values, rather
-than those values' type-only free Scope support F. The public function arrow
-retains free Scopes in its parameters, result, calling row and C. Moving a closure
-checks that public contract without reopening hidden ordinary fields. Thus an
-empty-value-capture phantom or an empty-environment function with a scoped input
-may be hidden in an otherwise independent closure; delivering either original
-type directly still checks F and refuses escape. This does not provide an
-existential Scope, Scope renaming or implicit arguments. Real resources, permitted
-mutable cells, frozen evidence and continuations keep their dependencies.
+普通闭包对外隐藏其捕获环境的具体表示，对外暴露的捕获契约 `C` 是被捕获普通值的可达值依赖 `V` 的并集，
+而不把仅出现在类型签名里的自由作用域支撑 `S` 混入值捕获。公开的函数箭头在形参、返回类型、调用效果行与
+捕获契约 `C` 中保留自由作用域。移动闭包时只检查公开契约，不重新打开被隐藏的普通环境字段；因此值捕获为空
+的幽灵类型或带作用域形参但捕获为空的函数值（例如 `fn(I64Buf@s) -> Int ^{}`，其 `V = ∅` 而 `s ∈ S`）
+允许满足空值捕获上界，但按原类型直接交付、越出 `@s` 或写入外层状态槽时仍检查完整静态支撑 `S` 并拒绝逃逸。
+这套规则不引入存在量化作用域、作用域改名或隐式实参；真实资源、受控可变状态槽、冻结证据与续延保留完整依赖。
 
-A Type bound T:^{c} limits V(T) only. The generic bind factory proves its result
-using V(T), the reader environment and its calling row. Dictionaries separately
-contribute their complete witness contract W; ordinary hiding does not eliminate
-W or weaken S(Subject) contained in W. Cell writes check full delivery support,
-invariant content and the location's installation lifetime, including aliases
-and handler or staged channels. Omitted Type value bounds in computation
-contracts are now empty. Data representations and generated introductions
-retain their declared quantification. Len, Iter and Index declare Capture
-parameters (defaulting to `^{}` when omitted, while partial omission is rejected);
-their complete witness support obligation remains independent of an ordinary value bound.
+捕获与跨边界检查严格区分四条正交轴：
+1. **值捕获 `V(T)`**：值在运行期环境中可达的作用域集合；计算签名中未写上界的类型参数默认 `V(T) = ∅`。
+2. **完整静态支撑 `S(T)`**：类型及其全部子成分（含函数形参、返回值、效果行与幽灵实参）提及的全部自由作用域；
+   未知类型、错误类型、未解推断变量与未校验接口一律按未知处理，绝不视为空捕获。
+3. **见证支撑 `W`**：trait 见证的静态契约含 trait 身份、主体、Capture 实参与子见证；`W` 独立于普通值上界，
+   必须覆盖主体的可达值捕获与完整类型自由域支撑。`Len`、`Iter`、`Index` 声明 Capture 参数（省略默认 `^{}`，
+   部分省略被拒绝），默认方法在定义处按刚性主体与捕获参数检查，不借使用点倒推契约。
+4. **跨线程可发送性**：与 `V`/`S` 正交，捕获为空的值（如闭包、句柄）并不自动可跨线程发送。
 
-trait 见证的静态契约含 trait identity、主体、Capture 实参与子见证。Capture 实参并集 W
-必须覆盖主体可达捕获与完整类型自由域的 support；impl 的主体/Item 上界、子见证和 Scope 键
-也须由 W 覆盖。Capture 无运行时槽，Scope 键沿既有字典参数传递。默认方法在定义处
-以刚性主体/捕获参数检查，不借使用点回推契约。接口摘要、模块再载入、投影和类型替换
-保存完整应用；第一版不保留丢失 Capture 信息的接口读取分支。
+函数类型的捕获后缀显式区分「省略」「显式空 `^{}`」「显式上界 `^{c}`」与形参调用期契约：
+- **函数形参位置（调用期契约）**：函数形参未写捕获后缀时（顶层 `fn`、局部 `fn`、trait/impl 方法），默认是
+  一次调用期间的匿名作用域回调，调用方可以传入捕获局部作用域的闭包，函数体内只能同步调用或透传给另一个
+  调用期函数形参；函数若要把它存入记录/ADT/集合/外层状态槽、返回、捕入逃逸闭包、传给要求 `^{}`/`^{c}`
+  的位置、带过逃逸 `ctl` 续延或跨 Java SAM 传递，签名必须写出它能带走什么（`^{}` 或 `^{c}`）。
+- **其他类型位置**：在 `alias`、记录字段、ADT 载荷、返回类型与类型实参位置，省略后缀的函数类型继续默认 `^{}`；
+  通过函数类型别名（如 `Handler`）声明的形参保持别名自身的 `^{}` 契约。
+- **不透明类型与别名**：`alias` 展开至名义头即停；`opaque type` 在定义点校验底层表示，客户端只看公开头与
+  实参依赖，不穿透底层目标。数据声明与构造器保留声明处量化，递归 ADT 沿强连通分量求稳定参数依赖。
+- **接口与增量边界**：公开函数形参的调用期/显式捕获契约以及名义、不透明与别名类型的 `(V, S)` 契约均写入
+  `dawn doc`、`dawn-pub-api.json` 与增量缓存导出面校验；撤销调用期契约或扩大捕获依赖均为破坏性变更。
 
-**This section describes the settled contract.** Computation defaults, data
-summaries and actual dependency propagation are implemented in K3b-2. The
-remaining exits are a separate slice; domain discharge and control boundaries
-remain in K4. This does not claim that #847 is complete. Surface spelling and
-full constraints are in [mem-capture-scope-design.md](mem-capture-scope-design.md).
+具体表层拼写与完整约束见 [mem-capture-scope-design.md](mem-capture-scope-design.md)。
 
 - 每次 `with_mem` 运行引入不可与别次合一的新域 s；缓冲、可达聚合、泛型实例与函数环境
   保留域依赖。函数值的捕获上界与调用效果分别检查，赋值、合流、字段、opaque、导出、

@@ -646,6 +646,20 @@ for idx in "${!TARGETS[@]}"; do
     exit 1
   fi
   if [ "$(cat "$OUT/head-$idx.status")" != 0 ]; then
+    if [ "$t" != "selfhost" ] && [ -n "$(declared_for "emit $t")" ]; then
+      # An intentional breaking language tightening may reject a frozen
+      # baseline target. Verify HEAD still emits HEAD's own live target cleanly
+      # before accepting the declared Emit-Change(emit <target>).
+      live_target="$t"
+      mkdir -p "$OUT/head-live/$live_target"
+      if ! "${HEAD_BIN[@]}" __emit "$live_target" -o "$OUT/head-live/$live_target" > /dev/null 2>"$OUT/head-live-$idx.err"; then
+        echo "FAIL head __emit (live HEAD) $t failed:" >&2
+        cat "$OUT/head-live-$idx.err" >&2
+        exit 1
+      fi
+      gate "emit $t" 1
+      continue
+    fi
     echo "FAIL head __emit $t failed:" >&2
     cat "$OUT/head-$idx.err" >&2
     exit 1
