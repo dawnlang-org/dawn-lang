@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ 7f48ccbdf364acda -->
+<!-- doc-check: translation-of docs/spec.md @ dcccfed44b892d65 -->
 
 # Dawn Language Specification
 
@@ -135,17 +135,20 @@ separate token):
 values use `lower_snake_case` (`[a-z][a-z0-9_]*`), types use `UpperCamelCase`
 (`[A-Z][A-Za-z0-9]*`).
 
-> **On non-ASCII**: "uppercase / lowercase" is decided by Java's `Character.isUpperCase`, and
-> subsequent characters by `Character.isLetterOrDigit` or `_`. So `fn 中文()` and `fn _hidden()`
-> both compile — a Han character is neither uppercase nor lowercase, so it takes the "not
-> uppercase" branch, i.e. it is a value identifier.
+> **Non-ASCII identifier rules**: the lexer does not depend on a host runtime's character
+> predicates. Every non-ASCII code point (leading byte `>= 128`) is classified by the
+> toolchain's embedded Unicode tables (`embed/unicode_class.dawn`, via `char_is_letter`,
+> `char_is_alnum`, and `char_is_upper`):
 >
-> This is **implementation-defined**, not designed: Unicode's XID_Start/XID_Continue,
-> normalization (whether the two spellings of `é` count as the same name), and homoglyphs are
-> **all undefined** by this specification, and code that depends on them is not portable. Scripts
-> without case (Han, Arabic, kana) can therefore only be value names; there is no natural way to
-> write them as type names. Converging on a well-defined Unicode identifier syntax is open work
-> (SYN-01 in docs/codebase-audit.md).
+> - The leading code point must satisfy `char_is_letter`; if it satisfies `char_is_upper`
+>   (Unicode `Uppercase_Letter`), the token is `TYPEIDENT`, and any other letter (including
+>   caseless scripts such as Han, kana, and Arabic) is a value identifier `IDENT` (so `fn 中文()`
+>   and `fn _hidden()` both compile, and caseless scripts cannot name types or constructors).
+> - Subsequent non-ASCII code points must satisfy `char_is_alnum` (ASCII bytes remain
+>   `[A-Za-z_]` for the start and `[A-Za-z0-9_]` for continuations).
+> - **No Unicode normalization (NFC / NFKC)**: identifiers are compared strictly by their raw
+>   UTF-8 code-point sequences as written in source; differently encoded combining sequences
+>   (such as precomposed `é` versus `e` + combining acute accent) are distinct names.
 
 ### 1.4 Keywords
 
@@ -165,8 +168,8 @@ named `test` are both legal):
 
 | Word | Its one syntactic position |
 |---|---|
-| `extern` | the `extern c "sym"` prefix in a function body (§9.1) |
-| `c` | after `extern`, followed by a string, binding a package C stub (§9.1) |
+| `extern` | the `extern c "sym"` prefix in a function body (§3.6) |
+| `c` | after `extern`, followed by a string, binding a package C stub (§3.6) |
 | `java` | `use java "a.B"`: after `use`, followed by a class-name string (§9.1) |
 | `test` | at the head of a top-level declaration: `test "name" { … }` (§3.4) |
 | `assert` | at the start of a statement, followed by an expression (§3.4); in `assert = 1` and `assert.x` it is a name |
@@ -1522,6 +1525,34 @@ Where it applies:
   "the same type" has nowhere to live in the type of `Shown`. Corollary: nothing like
   `Map[Shown, V]` can be built.
 
+### 3.6 C interop: `extern c`
+
+This chapter defines package-local C stubs (`extern c`), a permanent part of the Dawn specification independent of the retiring Java interop chapter (§9).
+
+An ordinary top-level function may use `extern c "sym"` as its entire body,
+optionally followed by `else expression` as its JVM fallback:
+
+```dawn
+fn native_add(x: Int) -> Int !io = extern c "native_add" else x + 1
+```
+
+An extern must be private or `pub(pkg)` and declare exactly `!io`. All parameters
+are borrowed and the return value is owned; there is no `owned` parameter syntax.
+Boundary types are `Int`, `Float`, `Bool`, `String`, `Bytes`, and recursive
+`Option[T]` and `Result[T, ForeignError]`. `Unit` is allowed only as a return value
+or a payload. A short symbol matches `[a-z][a-z0-9]*(_[a-z0-9]+)*`;
+`DAWN_EXTERN(sym)` places it in the `dawn_x_<sym>` namespace, so it cannot bind libc directly.
+The fallback is checked against the same signature and cannot call Java. The JVM
+compiles the fallback or rejects the declaration when none exists; native and
+wasm call the C stub. The compile-time interpreter refuses extern evaluation.
+The syntax is restricted to a whole top-level function body, excluding methods,
+nested functions, closures and local expressions.
+
+F1 syntax, checking, Core and backends, F2 package manifest `[native] sources`
+and build integration, and the F3 sqlite package and focused contracts are
+implemented. Broader syntax contract coverage remains for F4. See the
+[extern design](ffi-extern-design.md) for the full contract.
+
 ---
 
 ## 4. Expressions
@@ -1699,7 +1730,7 @@ implementations are cross-checked against this, "happens to agree" is not allowe
   dividend** (`-7 % 2 == -1`, `7 % -2 == 1`), and `a == (a / b) * b + a % b` always holds.
 - Division by zero with `/` and `%` is a **panic** (message `Int division by zero` /
   `Int modulo by zero`) — a panic and not a Java exception, so `catch_fault` does not catch
-  it and only `catch_panic` does (§9.8).
+  it and only `catch_panic` does (§8.5).
 - `Float` arithmetic follows IEEE 754: division by zero does not panic (you get
   `±Inf`/`NaN`); `==` and `< <= > >=` are IEEE comparisons — NaN compares false against any
   value, itself included, and `-0.0 == 0.0` is true.
@@ -2218,7 +2249,7 @@ bracket(FileOutputStream.new(path), s => s.close(), f => {
   and with no block there is nothing to eat (`fn f() = with x <- g()` is a syntax error, and
   the hint says to add braces).
 - **Several `with`s in one block nest naturally** — the second eats the part after itself.
-  With `bracket`, the release order is therefore **inside out** by construction (§9.8.2).
+  With `bracket`, the release order is therefore **inside out** by construction (§8.5.2).
 - **The landing point is the same one as the tail block's** (§4.3): `f(a, b)` grows
   one argument, `r.m(a)` grows one argument, and a bare name `g` becomes `g(x => ...)`. So
   `with` combined with a tail block is just an ordinary call; there is no third rule.
@@ -3240,7 +3271,7 @@ binding clause is legal under a `ctl` effect.
   installation point and handed to the continuation, so whoever calls it neither has to supply one
   nor can. The io bit travels because it occupies no evidence slot and asks the caller for nothing;
   the one thing it forbids is resuming or discarding a rest that does io from a frame whose
-  signature says pure. So §9.8.1's "a fault only comes from io" needs no exception for
+  signature says pure. So §8.5.1's "a fault only comes from io" needs no exception for
   continuations.
 - **`k` is deep**: calling it reinstalls this installation, so the rest of the block performing the
   same effect again after the resumption is answered by this installation, reading the cells of this
@@ -3425,7 +3456,7 @@ Four more rules:
 - **The poison is not a failure**: neither `catch_panic` nor `catch_fault` sees it. This is
   necessary rather than convenient: catching it would mean the abandoned computation can be
   resurrected out of its own cleanup and carry on from the barrier to the end. `bracket` releases as
-  it always does, because it guards without catching (§9.8.2).
+  it always does, because it guards without catching (§8.5.2).
 - **An inner activation inside the frozen span is discarded with it**: an inner handler activation
   that a bubble passed over is inside the abandoned span too, and the `release`s under it run as
   well, innermost first.
@@ -3433,9 +3464,9 @@ Four more rules:
   own, but it may not perform a `ctl` operation. The frames below the walk are already committed to
   going away and nothing can resume into them, so an unwind that suspends is an unwind that may
   never finish.
-- **A failure escaping a `release` during the unwind does not follow §9.8.2's replacement rule**:
+- **A failure escaping a `release` during the unwind does not follow §8.5.2's replacement rule**:
   the remaining `release`s still run, and the first failure is the one delivered, handed to whoever
-  called `discard` after the walk is finished. The reasoning is recorded in §9.8.2.
+  called `discard` after the walk is finished. The reasoning is recorded in §8.5.2.
 
 **The two backends promise observational agreement and nothing more.** The mechanism of freezing and
 resuming is **deliberately left out of this specification**: the JVM freezes the stack, native stops
@@ -3815,7 +3846,7 @@ compiler at compile time from the call site:
   diagnostic's `--> path:line:col`. They point at the start of the failing expression: the
   name `panic`/`todo`, the `o` of `o.expect(..)` and of `o!`, the `assert` keyword.
 - The location is part of the message; the `message` that `catch_panic` hands back carries it
-  too (§9.8).
+  too (§8.5).
 - std has no position path: a failure in std that omits `at` carries no location. Used as a
   function value, `panic`'s `at` is an ordinary parameter (`fn(String, Loc) -> Never`), and
   the caller must supply a `Loc`.
@@ -3924,9 +3955,250 @@ fn sums() -> Unit = assert_eq(1 + 1, 3)   # panic: 2 != 3 at src/t.dawn:4:21
   callers and never hands one of its own back to a program.
 - At comptime nothing changes: the location is a constant before anything is evaluated.
 
+### 8.5 The foreign-failure barrier: `catch_fault`
+
+> Up to v0.30.0 this builtin was called `java_try`; v0.31.0 renamed it. What it
+> intercepts is a **fault** — a failure caused by the outside world — and ever since
+> native grew failure kinds that classification has been shared by both backends
+> ([`native-backend-plan.md`](native-backend-plan.md) §14.9) and has nothing to do with Java; the name outlived its
+> reason by a while. The old name's migration hint was withdrawn together with the
+> `std/moved.txt` mechanism ([`std-moved-design.md`](std-moved-design.md)), so
+> writing `java_try` today gets the ordinary undefined-function diagnostic.
+
+Dawn has no exceptions: an exception thrown by a Java call passes through unchanged by
+default and terminates the program (panic semantics). But **an expected foreign failure**
+(the network drops, a SQL constraint is violated, a parse fails) is expressed in the Java
+world as an exception; those are not bugs and belong in a `Result`. The builtin
+`catch_fault` is the one conversion point:
+
+```dawn
+use java "java.lang.Long"
+
+fn parse(s: String) -> Result[Int, ForeignError] !io =
+  catch_fault(() => Long.parseLong(s))
+  # Err(ForeignError { kind = "java.lang.NumberFormatException", message = ..., cause = None })
+```
+
+- Signature `catch_fault[T, !e](f: fn() -> T !e) -> Result[T, ForeignError] !e`. The
+  protected closure's row is an **effect parameter** `!e`: the closure may be pure, may be
+  `!io`, and may carry a label or an effect variable, as long as those effects have a
+  handler answering them outside the barrier. The whole call's row **is** that row — the
+  barrier adds nothing of its own to it. Its companion `catch_panic` has the same shape
+  (the two differed between 2026-09-01 and 2026-09-24); the reason is at the end of §8.5.1
+  and in [`docs/effects-window-design.md`](effects-window-design.md) §4.
+- It only intercepts `java.lang.Exception` and its subclasses; `Error` is not intercepted
+  — **a Dawn panic (`dawn.rt.PanicError` is a subclass of `Error`) passes through
+  unchanged**, a panic is still a bug and is not recoverable.
+- The `Err` payload is a `ForeignError` — a prelude record whose fields and values are in
+  §8.5.1. Up to v0.32.0 it was a single **rendered string** (`Throwable.toString()`), and
+  this section also used to advise "match the string by prefix when you need to tell
+  exception kinds apart"; that advice is withdrawn, and `kind` is its replacement.
+- Failures inside the boundary propagate as usual: wrapping `catch_fault` around a whole
+  compound call is enough, there is no need to wrap call by call.
+
+The companion `catch_panic[T, !e](f: fn() -> T !e) -> Result[T, ForeignError] !e` has the
+same shape: the protected closure's row is the whole call's row, and the barrier adds no
+effect of its own (the end of §8.5.1 puts the three barriers side by side). It intercepts
+**two kinds, a Dawn panic (`PanicError`) and `Exception`** — not any `Throwable`: `VirtualMachineError` (heap
+exhausted, stack overflow) passes through, resource exhaustion is not a value. It is for a
+**supervision boundary** — one request on a server, one execution of a task runner: a
+panic in one request should become a 500 and be logged, rather than take down the whole
+connection or process. Its division of labour with `catch_fault` is clear: `catch_fault` handles
+**expected foreign failure** and lets panics through; `catch_panic` is an **isolation
+point**. Ordinary business failures still go through `Result` — do not use `catch_panic`
+as routine error handling.
+
+> **This division of labour is backend-independent.** The JVM gets it for free from the
+> class hierarchy (`Error` versus `Exception`); native has no exceptions, every failure
+> travels the same `longjmp`, so a failure carries a **kind** and a handler remembers
+> whether it takes panics. The criterion is one and the same: **a failure the language
+> defines itself is a panic** (`panic`, `expect`, an out-of-range subscript, division by
+> zero, an illegal code point), **a failure caused by the outside world is not** (the io
+> primitives — counted up, that is the only such class). The measured comparison of the
+> two backends is in `scripts/spike-native/catch_kinds.dawn`; before it was written,
+> native's `catch_fault` intercepted every panic that should have passed through.
+
+#### 8.5.1 The payload `ForeignError`
+
+"Match the string by prefix" used to be this section's advice and is now **withdrawn**:
+it builds control flow on one piece of text that can be refactored, localised, or changed
+by the next JDK. The payload is a prelude record:
+
+```dawn
+type ForeignError = { kind: String, message: String, cause: Option[String] }
+```
+
+- `kind` is **the name the backend itself gives to that class of failure**, and it is a
+  **name**, not a rendering: on the JVM it is the binary name (`getClass().getName()`,
+  e.g. `java.lang.NumberFormatException`, `dawn.rt.PanicError`), on native it is the
+  runtime's failure kind (`"panic"` / `"fault"`).
+- **Code that dispatches on `kind` is backend-dependent code.** The only portable match
+  is the `Ok`/`Err` level. The table of values and the reasoning are in
+  `docs/runtime-intrinsics-design.md` §12.4.
+- `message` is what the failure says about itself (the JVM's `getMessage()`, the empty
+  string if there is none); `cause` is the rendering of the failure underneath, `None` if
+  there is none. No stack: rendering a stack costs something at every single barrier.
+
+**The payload contract** (on every backend):
+
+- `message` has **no length limit** and equals, byte for byte, the String the failure
+  was raised with; **a failure the language itself raises has a byte-identical message on
+  both backends** — `panic(m)`, `assert`, an out-of-bounds index, division by zero, an
+  invalid code point, `expect`, without exception (pinned by differential corpora in
+  `scripts/spike-native/` such as `divzero_messages`, `index_panic_text` and `catch_kinds`). Setting a limit means picking a number, and any number will one day
+  be crossed by a legitimate message; truncation would also have to handle character
+  boundaries — so this is "no truncation clause", not "a generous limit".
+- `message` is well-formed UTF-8. A direct consequence of the String invariant (§4.8),
+  written out separately because it has been violated: a payload cut at a byte count
+  landed mid-character.
+- A failure's payload belongs to **the barrier that is going to take it**: from the
+  raise until that barrier builds the `ForeignError` (or `bracket` hands it to the next
+  barrier out), no other barrier can read or write it. A nested catch therefore cannot
+  affect a failure in flight (the unfolding of §8.5.2 guarantee 2).
+- The panic/fault split is **observable** — by which barrier takes the failure, not by
+  the `kind` string (whose values remain the backend's own).
+
+There is only this one pair of barriers (only this pair **intercepts** failure; the
+`bracket` of §8.5.2 intercepts nothing), only the `ForeignError` payload, and **the
+String version is not kept**.
+
+This pair's effect row is **one row**: the protected closure's, with nothing added by the
+barrier. The promise of a pure function is **the same arguments give the same value, within
+one program and one build** (§6.2 rule 4), checked against **which** failure is observed:
+
+- **A fault is a failure caused by the outside world**, and every route out there is
+  charged before it can raise one (an io primitive and a `use java` call are both
+  unconditionally `!io`). So whoever can reach that `Err` is impure already, and a second
+  charge from the barrier is one nobody owes.
+- **A panic is a failure the language defines itself, and its arguments decide it**:
+  evaluation is strict and its order is fixed, so whether a pure closure panics on given
+  arguments, and with what message, is settled, folding or deduplicating pure calls cannot
+  change what is caught, and how many times the catch happens is not observable. Source
+  text inside a message (an `assert`'s expression) and the call-site location (§8.2, which
+  depends only on the source tree) are part of the program, as a string literal is; the **backend** part of a message is excluded by the payload contract above
+  (byte-identical on both). Comptime still refuses `catch_panic` outright (§7), so the
+  compiler never folds a build machine's message into an artifact.
+
+So **the three barriers share one row**: the `bracket` of §8.5.2 observes nothing,
+`catch_fault` observes a failure `io` has already been charged for, and `catch_panic`
+observes one its arguments decide. All three carry the variable.
+
+> **The line rests on an invariant**: **a fault only comes from io.** It used to carry one
+> named exception: a continuation's row was once unconditionally pure, so a function with a
+> **pure signature** that resumed or discarded one brought the remainder's io, and its
+> faults, back into its own frame (both backends were measured doing this). Since
+> 2026-09-02 a continuation carries its remainder's io bit (§6.5 "Control arms"): a
+> remainder that can fault hands out an `!io` continuation, no pure frame can call it, and
+> the exception is gone. `k` is still an ordinary function value with no type of its own;
+> what changed is the io bit of its row and nothing else
+> ([`docs/oneshot-design.md`](oneshot-design.md) §11.2, postscript). The one shape left is a
+> remainder whose only effects are labels, where a label's arm does io at **its own
+> installation point**: that is the standing supply-point doctrine (the boundary clause
+> under §6.5 "Implementation", the same one the SAM snapshot rests on), the arm's io is
+> charged to the frame that installed it, and it is not an exception to this clause.
+
+The full argument, and the condition under which it reopens, is in
+[`docs/audit/error-model-design.md`](audit/error-model-design.md) §7.
+
+> **History**: moving the payload from String to `ForeignError` took three releases,
+> because a builtin's **signature** is bound by seed discipline just as its name is, and
+> more tightly — a rename can have both tables know two spellings within one stage, a
+> payload type cannot: the compiler's own call sites cannot satisfy a
+> `Result[T, String]` table and a `Result[T, ForeignError]` table at the same time. So
+> the new shape landed first under the transitional spellings
+> `catch_fault_e`/`catch_panic_e` with zero call sites (v0.32.0); one release taught the
+> previous generation of the compiler about them; the call sites moved and the entries
+> under the original names were flipped (v0.33.0); then the call sites moved back to the
+> original names and the transitional spellings were deleted (this release). That pair of
+> names appeared in `dawn doc --builtins` for v0.32.0/v0.33.0 and does not exist after
+> that. The staging is in `docs/audit/error-model-design.md` §6.
+
+#### 8.5.2 Releasing, not intercepting: `bracket`
+
+Dawn has no `try`/`finally`, and does not intend to (the pair of barriers in §8.5
+**intercept**, they do not **release**). "Whichever way you leave, hand the resource
+back" is carried by a third builtin:
+
+```dawn
+fn bracket[A, B, !e](resource: A, release: fn(A) -> Unit !e, body: fn(A) -> B !e) -> B !e
+```
+
+The third parameter is named `body`: `use` is a keyword, so the call
+`bracket(r, close, use = f)` cannot be written at all, and that spelling never had a
+caller -- it only ever appeared in the rendered signature.
+
+```dawn
+let f = FileOutputStream.new(path)          # acquire the resource: ordinary code, before the call
+bracket(f, s => s.close(), s => write_all(s, bytes))
+```
+
+**The resource is a value, not an acquire closure.** Haskell's `bracket` takes a thunk in
+order to close the window for asynchronous exceptions — another thread or a timer could
+interrupt between "acquired" and "handler installed". Dawn has no such thing: a failure
+is only raised from code the program itself calls, and between evaluating the arguments
+and this builtin installing its handler none of the caller's code runs, so a thunk closes
+no window at all (Koka's `finally` is the same, and likewise takes the resource
+directly). **Acquiring the resource is therefore ordinary code before the call** — a
+failure there needs no release, because nothing has been acquired yet.
+
+**It comes last** to leave the road open for `with` (§4.10, landed 2026-07-31): that
+sugar attaches "the rest of the block" as the **last** argument, so a primitive holding
+it in the middle would have to be respelled. Once the resource is acquired up front,
+such a site does not need a single lambda:
+
+```dawn
+with f <- bracket(open(path), close)
+...the rest of the block is the body...
+```
+
+Three guarantees:
+
+- **`release` runs exactly once on every path** — `body` returning normally, panicking,
+  faulting; all three run it, and run it only once.
+- **The original failure keeps propagating unchanged**: `kind`/`message` verbatim, **a
+  panic is still a panic and a fault is still a fault**. So `catch_fault` still does not
+  intercept a panic that passes through bracket (on native that kind bit is restored by
+  re-raising, not re-inferred; the measured comparison of the two backends is in
+  `scripts/spike-native/bracket.dawn` and `bracket_fatal.dawn`). A failure `release`
+  catches for itself **does not affect** the one in flight — raising and swallowing a
+  new failure inside a release is legal code, and the crossing failure comes out as it
+  went in (`scripts/spike-native/bracket_release_fails.dawn`). A failure that
+  **escapes** the release itself (raised and not caught) replaces the original, with no
+  suppressed chain: that is what both backends do today, written here so it is a ruling
+  rather than a coincidence.
+
+  > **This replacement rule has exactly one exception: the unwind that discards a
+  > continuation** (§6.5's `discard`). What is passing through on that path is not a
+  > failure but a poison, and a poison is by definition uncatchable; letting a `release`'s
+  > failure replace it would turn it into an ordinary failure, so a `catch_panic` inside the
+  > frozen span would take it and the abandoned computation would be resurrected out of its
+  > own cleanup and run to the end. So a different rule applies there, Lua's `__close` rule:
+  > **the walk is not stopped** and the remaining `release`s still run; **the first failure
+  > is the one delivered**, handed to whoever called `discard` once the unwind is finished.
+  > The corpus is `release_failure` in `scripts/spike-native/ctl_discard.dawn`.
+- **`bracket` intercepts nothing**, so it returns `B` and not `Result` — guarding and
+  intercepting are two orthogonal things (neither Haskell's `bracket`, Kotlin's `use`,
+  Koka's `finally` nor Go's `defer` returns a Result). To take the failure as a value,
+  write `catch_fault(() => bracket(...))`; each of the two primitives does one thing.
+- **The effect row is a variable `!e`**: `release`, `use` and the call as a whole share
+  one row, and `bracket` adds no effect of its own. So a `bracket` over a pure resource is
+  pure, an `!io` one is `!io`, and a labelled one passes its label straight through. The
+  pair of barriers in §8.5 binds an effect parameter too (`catch_fault[T, !e]`), so a free
+  row on the closure being run is common to all three, and so is the primitive's **own**
+  row being that variable (`catch_panic`'s was pinned to `!io` before 2026-09-24). The
+  reason is at the end of §8.5.1 and in
+  [`docs/effects-window-design.md`](effects-window-design.md) §4.
+
+> It gets no surface syntax like `defer`: the protected region is always **one closure
+> call**, so `return`/`?`/`break` cannot cross out of it at the language level, and the
+> compiler owes no escape rewriting. The criteria, and the earlier conclusion they
+> overturned, are in `docs/core-move2-design.md` §2.6 and §6.
+
 ---
 
 ## 9. Java interop
+
+> **Frozen (scheduled for archival at `jvm-final`)**: this chapter covers Java interop only (§9.1–§9.7). Together with the JVM backend and Java-resolving LSP, it receives no new features and will be permanently archived at the immutable `jvm-final` tag (matching `kotlin-final`) once all six exit gates pass. Backend-independent runtime failure barriers (`catch_fault`/`catch_panic`/`ForeignError`/`bracket`) live permanently in §8.5, and package C FFI (`extern c`) lives permanently in §3.6. The postfix `!` operator is under Dawn 1.0 removal review; prefer `.expect(...)` or explicit pattern matching. See [docs/jvm-retirement-policy.md](jvm-retirement-policy.md).
 
 ### 9.1 Importing and calling
 
@@ -3997,32 +4269,6 @@ fn build() -> String !io = {
   **generic methods** of a nested class still return an opaque `Object` after erasure
   (§9.2) — `HttpResponse.body()` for instance returns `Object`, and a string body is
   bridged back with `String.valueOf(...)`.
-
-#### 9.1.1 Package C stubs: `extern c`
-
-An ordinary top-level function may use `extern c "sym"` as its entire body,
-optionally followed by `else expression` as its JVM fallback:
-
-```dawn
-fn native_add(x: Int) -> Int !io = extern c "native_add" else x + 1
-```
-
-An extern must be private or `pub(pkg)` and declare exactly `!io`. All parameters
-are borrowed and the return value is owned; there is no `owned` parameter syntax.
-Boundary types are `Int`, `Float`, `Bool`, `String`, `Bytes`, and recursive
-`Option[T]` and `Result[T, ForeignError]`. `Unit` is allowed only as a return value
-or a payload. A short symbol matches `[a-z][a-z0-9]*(_[a-z0-9]+)*`;
-`DAWN_EXTERN(sym)` places it in the `dawn_x_<sym>` namespace, so it cannot bind libc directly.
-The fallback is checked against the same signature and cannot call Java. The JVM
-compiles the fallback or rejects the declaration when none exists; native and
-wasm call the C stub. The compile-time interpreter refuses extern evaluation.
-The syntax is restricted to a whole top-level function body, excluding methods,
-nested functions, closures and local expressions.
-
-F1 syntax, checking, Core and backends, F2 package manifest `[native] sources`
-and build integration, and the F3 sqlite package and focused contracts are
-implemented. Broader syntax contract coverage remains for F4. See the
-[extern design](ffi-extern-design.md) for the full contract.
 
 ### 9.2 Type mapping
 
@@ -4262,7 +4508,7 @@ with `BodyHandlers.ofByteArray()`), use the generic builtin
 from the expected type at the call site, e.g.
 `let b: Result[Bytes, ForeignError] = cast(...)`) — the claim does one runtime
 check, and **a type mismatch is an `Err`, not an exception passing through**; for the
-payload see §9.8.1 (on the JVM the `kind` is `java.lang.ClassCastException`). T must be a
+payload see §8.5.1 (on the JVM the `kind` is `java.lang.ClassCastException`). T must be a
 reference type (a primitive, or no expected type, is rejected at compile time). Java array or
 parameterized targets that cannot currently be named in Dawn get no implicit exception either;
 when a real use case needs one, the surface must first gain a writable target type.
@@ -4311,245 +4557,6 @@ constants are read directly (`TimeUnit.SECONDS`, `Integer.MAX_VALUE`); writing a
 field, and instance fields, are still unsupported. Arrays cannot be created, indexed or
 named (§9.5); `Map`/`Set` are not bridged, and Java collections are not converted back
 into Dawn values (§9.6); passing null for an `Option` argument is unsupported (§9.2).
-
-### 9.8 The foreign-failure barrier: `catch_fault`
-
-> Up to v0.30.0 this builtin was called `java_try`; v0.31.0 renamed it. What it
-> intercepts is a **fault** — a failure caused by the outside world — and ever since
-> native grew failure kinds that classification has been shared by both backends
-> ([`native-backend-plan.md`](native-backend-plan.md) §14.9) and has nothing to do with Java; the name outlived its
-> reason by a while. The old name's migration hint was withdrawn together with the
-> `std/moved.txt` mechanism ([`std-moved-design.md`](std-moved-design.md)), so
-> writing `java_try` today gets the ordinary undefined-function diagnostic.
-
-Dawn has no exceptions: an exception thrown by a Java call passes through unchanged by
-default and terminates the program (panic semantics). But **an expected foreign failure**
-(the network drops, a SQL constraint is violated, a parse fails) is expressed in the Java
-world as an exception; those are not bugs and belong in a `Result`. The builtin
-`catch_fault` is the one conversion point:
-
-```dawn
-use java "java.lang.Long"
-
-fn parse(s: String) -> Result[Int, ForeignError] !io =
-  catch_fault(() => Long.parseLong(s))
-  # Err(ForeignError { kind = "java.lang.NumberFormatException", message = ..., cause = None })
-```
-
-- Signature `catch_fault[T, !e](f: fn() -> T !e) -> Result[T, ForeignError] !e`. The
-  protected closure's row is an **effect parameter** `!e`: the closure may be pure, may be
-  `!io`, and may carry a label or an effect variable, as long as those effects have a
-  handler answering them outside the barrier. The whole call's row **is** that row — the
-  barrier adds nothing of its own to it. Its companion `catch_panic` has the same shape
-  (the two differed between 2026-09-01 and 2026-09-24); the reason is at the end of §9.8.1
-  and in [`docs/effects-window-design.md`](effects-window-design.md) §4.
-- It only intercepts `java.lang.Exception` and its subclasses; `Error` is not intercepted
-  — **a Dawn panic (`dawn.rt.PanicError` is a subclass of `Error`) passes through
-  unchanged**, a panic is still a bug and is not recoverable.
-- The `Err` payload is a `ForeignError` — a prelude record whose fields and values are in
-  §9.8.1. Up to v0.32.0 it was a single **rendered string** (`Throwable.toString()`), and
-  this section also used to advise "match the string by prefix when you need to tell
-  exception kinds apart"; that advice is withdrawn, and `kind` is its replacement.
-- Failures inside the boundary propagate as usual: wrapping `catch_fault` around a whole
-  compound call is enough, there is no need to wrap call by call.
-
-The companion `catch_panic[T, !e](f: fn() -> T !e) -> Result[T, ForeignError] !e` has the
-same shape: the protected closure's row is the whole call's row, and the barrier adds no
-effect of its own (the end of §9.8.1 puts the three barriers side by side). It intercepts
-**two kinds, a Dawn panic (`PanicError`) and `Exception`** — not any `Throwable`: `VirtualMachineError` (heap
-exhausted, stack overflow) passes through, resource exhaustion is not a value. It is for a
-**supervision boundary** — one request on a server, one execution of a task runner: a
-panic in one request should become a 500 and be logged, rather than take down the whole
-connection or process. Its division of labour with `catch_fault` is clear: `catch_fault` handles
-**expected foreign failure** and lets panics through; `catch_panic` is an **isolation
-point**. Ordinary business failures still go through `Result` — do not use `catch_panic`
-as routine error handling.
-
-> **This division of labour is backend-independent.** The JVM gets it for free from the
-> class hierarchy (`Error` versus `Exception`); native has no exceptions, every failure
-> travels the same `longjmp`, so a failure carries a **kind** and a handler remembers
-> whether it takes panics. The criterion is one and the same: **a failure the language
-> defines itself is a panic** (`panic`, `expect`, an out-of-range subscript, division by
-> zero, an illegal code point), **a failure caused by the outside world is not** (the io
-> primitives — counted up, that is the only such class). The measured comparison of the
-> two backends is in `scripts/spike-native/catch_kinds.dawn`; before it was written,
-> native's `catch_fault` intercepted every panic that should have passed through.
-
-#### 9.8.1 The payload `ForeignError`
-
-"Match the string by prefix" used to be this section's advice and is now **withdrawn**:
-it builds control flow on one piece of text that can be refactored, localised, or changed
-by the next JDK. The payload is a prelude record:
-
-```dawn
-type ForeignError = { kind: String, message: String, cause: Option[String] }
-```
-
-- `kind` is **the name the backend itself gives to that class of failure**, and it is a
-  **name**, not a rendering: on the JVM it is the binary name (`getClass().getName()`,
-  e.g. `java.lang.NumberFormatException`, `dawn.rt.PanicError`), on native it is the
-  runtime's failure kind (`"panic"` / `"fault"`).
-- **Code that dispatches on `kind` is backend-dependent code.** The only portable match
-  is the `Ok`/`Err` level. The table of values and the reasoning are in
-  `docs/runtime-intrinsics-design.md` §12.4.
-- `message` is what the failure says about itself (the JVM's `getMessage()`, the empty
-  string if there is none); `cause` is the rendering of the failure underneath, `None` if
-  there is none. No stack: rendering a stack costs something at every single barrier.
-
-**The payload contract** (on every backend):
-
-- `message` has **no length limit** and equals, byte for byte, the String the failure
-  was raised with; **a failure the language itself raises has a byte-identical message on
-  both backends** — `panic(m)`, `assert`, an out-of-bounds index, division by zero, an
-  invalid code point, `expect`, without exception (pinned by differential corpora in
-  `scripts/spike-native/` such as `divzero_messages`, `index_panic_text` and `catch_kinds`). Setting a limit means picking a number, and any number will one day
-  be crossed by a legitimate message; truncation would also have to handle character
-  boundaries — so this is "no truncation clause", not "a generous limit".
-- `message` is well-formed UTF-8. A direct consequence of the String invariant (§4.8),
-  written out separately because it has been violated: a payload cut at a byte count
-  landed mid-character.
-- A failure's payload belongs to **the barrier that is going to take it**: from the
-  raise until that barrier builds the `ForeignError` (or `bracket` hands it to the next
-  barrier out), no other barrier can read or write it. A nested catch therefore cannot
-  affect a failure in flight (the unfolding of §9.8.2 guarantee 2).
-- The panic/fault split is **observable** — by which barrier takes the failure, not by
-  the `kind` string (whose values remain the backend's own).
-
-There is only this one pair of barriers (only this pair **intercepts** failure; the
-`bracket` of §9.8.2 intercepts nothing), only the `ForeignError` payload, and **the
-String version is not kept**.
-
-This pair's effect row is **one row**: the protected closure's, with nothing added by the
-barrier. The promise of a pure function is **the same arguments give the same value, within
-one program and one build** (§6.2 rule 4), checked against **which** failure is observed:
-
-- **A fault is a failure caused by the outside world**, and every route out there is
-  charged before it can raise one (an io primitive and a `use java` call are both
-  unconditionally `!io`). So whoever can reach that `Err` is impure already, and a second
-  charge from the barrier is one nobody owes.
-- **A panic is a failure the language defines itself, and its arguments decide it**:
-  evaluation is strict and its order is fixed, so whether a pure closure panics on given
-  arguments, and with what message, is settled, folding or deduplicating pure calls cannot
-  change what is caught, and how many times the catch happens is not observable. Source
-  text inside a message (an `assert`'s expression) and the call-site location (§8.2, which
-  depends only on the source tree) are part of the program, as a string literal is; the **backend** part of a message is excluded by the payload contract above
-  (byte-identical on both). Comptime still refuses `catch_panic` outright (§7), so the
-  compiler never folds a build machine's message into an artifact.
-
-So **the three barriers share one row**: the `bracket` of §9.8.2 observes nothing,
-`catch_fault` observes a failure `io` has already been charged for, and `catch_panic`
-observes one its arguments decide. All three carry the variable.
-
-> **The line rests on an invariant**: **a fault only comes from io.** It used to carry one
-> named exception: a continuation's row was once unconditionally pure, so a function with a
-> **pure signature** that resumed or discarded one brought the remainder's io, and its
-> faults, back into its own frame (both backends were measured doing this). Since
-> 2026-09-02 a continuation carries its remainder's io bit (§6.5 "Control arms"): a
-> remainder that can fault hands out an `!io` continuation, no pure frame can call it, and
-> the exception is gone. `k` is still an ordinary function value with no type of its own;
-> what changed is the io bit of its row and nothing else
-> ([`docs/oneshot-design.md`](oneshot-design.md) §11.2, postscript). The one shape left is a
-> remainder whose only effects are labels, where a label's arm does io at **its own
-> installation point**: that is the standing supply-point doctrine (the boundary clause
-> under §6.5 "Implementation", the same one the SAM snapshot rests on), the arm's io is
-> charged to the frame that installed it, and it is not an exception to this clause.
-
-The full argument, and the condition under which it reopens, is in
-[`docs/audit/error-model-design.md`](audit/error-model-design.md) §7.
-
-> **History**: moving the payload from String to `ForeignError` took three releases,
-> because a builtin's **signature** is bound by seed discipline just as its name is, and
-> more tightly — a rename can have both tables know two spellings within one stage, a
-> payload type cannot: the compiler's own call sites cannot satisfy a
-> `Result[T, String]` table and a `Result[T, ForeignError]` table at the same time. So
-> the new shape landed first under the transitional spellings
-> `catch_fault_e`/`catch_panic_e` with zero call sites (v0.32.0); one release taught the
-> previous generation of the compiler about them; the call sites moved and the entries
-> under the original names were flipped (v0.33.0); then the call sites moved back to the
-> original names and the transitional spellings were deleted (this release). That pair of
-> names appeared in `dawn doc --builtins` for v0.32.0/v0.33.0 and does not exist after
-> that. The staging is in `docs/audit/error-model-design.md` §6.
-
-#### 9.8.2 Releasing, not intercepting: `bracket`
-
-Dawn has no `try`/`finally`, and does not intend to (the pair of barriers in §9.8
-**intercept**, they do not **release**). "Whichever way you leave, hand the resource
-back" is carried by a third builtin:
-
-```dawn
-fn bracket[A, B, !e](resource: A, release: fn(A) -> Unit !e, body: fn(A) -> B !e) -> B !e
-```
-
-The third parameter is named `body`: `use` is a keyword, so the call
-`bracket(r, close, use = f)` cannot be written at all, and that spelling never had a
-caller -- it only ever appeared in the rendered signature.
-
-```dawn
-let f = FileOutputStream.new(path)          # acquire the resource: ordinary code, before the call
-bracket(f, s => s.close(), s => write_all(s, bytes))
-```
-
-**The resource is a value, not an acquire closure.** Haskell's `bracket` takes a thunk in
-order to close the window for asynchronous exceptions — another thread or a timer could
-interrupt between "acquired" and "handler installed". Dawn has no such thing: a failure
-is only raised from code the program itself calls, and between evaluating the arguments
-and this builtin installing its handler none of the caller's code runs, so a thunk closes
-no window at all (Koka's `finally` is the same, and likewise takes the resource
-directly). **Acquiring the resource is therefore ordinary code before the call** — a
-failure there needs no release, because nothing has been acquired yet.
-
-**It comes last** to leave the road open for `with` (§4.10, landed 2026-07-31): that
-sugar attaches "the rest of the block" as the **last** argument, so a primitive holding
-it in the middle would have to be respelled. Once the resource is acquired up front,
-such a site does not need a single lambda:
-
-```dawn
-with f <- bracket(open(path), close)
-...the rest of the block is the body...
-```
-
-Three guarantees:
-
-- **`release` runs exactly once on every path** — `body` returning normally, panicking,
-  faulting; all three run it, and run it only once.
-- **The original failure keeps propagating unchanged**: `kind`/`message` verbatim, **a
-  panic is still a panic and a fault is still a fault**. So `catch_fault` still does not
-  intercept a panic that passes through bracket (on native that kind bit is restored by
-  re-raising, not re-inferred; the measured comparison of the two backends is in
-  `scripts/spike-native/bracket.dawn` and `bracket_fatal.dawn`). A failure `release`
-  catches for itself **does not affect** the one in flight — raising and swallowing a
-  new failure inside a release is legal code, and the crossing failure comes out as it
-  went in (`scripts/spike-native/bracket_release_fails.dawn`). A failure that
-  **escapes** the release itself (raised and not caught) replaces the original, with no
-  suppressed chain: that is what both backends do today, written here so it is a ruling
-  rather than a coincidence.
-
-  > **This replacement rule has exactly one exception: the unwind that discards a
-  > continuation** (§6.5's `discard`). What is passing through on that path is not a
-  > failure but a poison, and a poison is by definition uncatchable; letting a `release`'s
-  > failure replace it would turn it into an ordinary failure, so a `catch_panic` inside the
-  > frozen span would take it and the abandoned computation would be resurrected out of its
-  > own cleanup and run to the end. So a different rule applies there, Lua's `__close` rule:
-  > **the walk is not stopped** and the remaining `release`s still run; **the first failure
-  > is the one delivered**, handed to whoever called `discard` once the unwind is finished.
-  > The corpus is `release_failure` in `scripts/spike-native/ctl_discard.dawn`.
-- **`bracket` intercepts nothing**, so it returns `B` and not `Result` — guarding and
-  intercepting are two orthogonal things (neither Haskell's `bracket`, Kotlin's `use`,
-  Koka's `finally` nor Go's `defer` returns a Result). To take the failure as a value,
-  write `catch_fault(() => bracket(...))`; each of the two primitives does one thing.
-- **The effect row is a variable `!e`**: `release`, `use` and the call as a whole share
-  one row, and `bracket` adds no effect of its own. So a `bracket` over a pure resource is
-  pure, an `!io` one is `!io`, and a labelled one passes its label straight through. The
-  pair of barriers in §9.8 binds an effect parameter too (`catch_fault[T, !e]`), so a free
-  row on the closure being run is common to all three, and so is the primitive's **own**
-  row being that variable (`catch_panic`'s was pinned to `!io` before 2026-09-24). The
-  reason is at the end of §9.8.1 and in
-  [`docs/effects-window-design.md`](effects-window-design.md) §4.
-
-> It gets no surface syntax like `defer`: the protected region is always **one closure
-> call**, so `return`/`?`/`break` cannot cross out of it at the language level, and the
-> compiler owes no escape rewriting. The criteria, and the earlier conclusion they
-> overturned, are in `docs/core-move2-design.md` §2.6 and §6.
 
 ---
 
@@ -5114,7 +5121,7 @@ two modules either. The semantics of the containers (persistent interface, keys 
 **Where IO stands.** `std/io`'s console, environment and subprocess functions are `!io`; the
 file functions ride the named effect `Fs` (§6.5), whose production handler is `io.with_fs_real`
 and which a test answers from a table. Anything that can fail returns
-`Result[T, ForeignError]` (§9.8.1) — a structured payload rather than the sentence a
+`Result[T, ForeignError]` (§8.5.1) — a structured payload rather than the sentence a
 barrier has already rendered; the reasoning is in
 [`audit/error-model-design.md`](audit/error-model-design.md). The further normative
 behaviours are:
@@ -5469,7 +5476,7 @@ inconsistency.
 | `Int`/`Float`/`Bool` | native `long`/`double`/`boolean`, boxed only in generic positions |
 | `Unit` | `Ldawn/rt/Unit;` — a singleton reference; it takes one slot and is no different from any other reference in parameter/field/capture positions |
 | `Never` | Static Dawn calls use return descriptor `V`. Calls through erased `FnN.apply` return `Object`; the caller discards it with `POP` before terminating. When a SAM adapter calls its bridge, it follows the SAM return descriptor: `void` produces no stack value, a one-slot result is discarded with `POP`, and a two-slot result with `POP2`; the adapter then emits `aconst_null; athrow`. `Never` has no parameter, field, or other storage representation |
-| `panic` | Throws `dawn.rt.PanicError` (a subclass of Error, so `catch_fault` does not catch it; only the isolation point `catch_panic` does, see §9.8) |
+| `panic` | Throws `dawn.rt.PanicError` (a subclass of Error, so `catch_fault` does not catch it; only the isolation point `catch_panic` does, see §8.5) |
 
 The runtime support classes (`dawn/rt/Lists`, `Strings`, `Io`, `Show`, `Maps`, `Tuple*`,
 `Fn*`, and so on) are generated once per program and shared by all module classes.

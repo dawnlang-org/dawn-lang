@@ -102,15 +102,17 @@ Rust、Zig、Gleam 的 `///` 都是同一个形状。链接的记号取 Rust 与
 **风格约定**——工具链不强制，但全仓遵守：值用 `lower_snake_case`
 （`[a-z][a-z0-9_]*`），类型用 `UpperCamelCase`（`[A-Z][A-Za-z0-9]*`）。
 
-> **关于非 ASCII**：「大写 / 小写」按 Java 的 `Character.isUpperCase`
-> 判定，后续字符按 `Character.isLetterOrDigit` 或 `_`。于是 `fn 中文()`、
-> `fn _hidden()` 都能编译——汉字既非大写也非小写，走「不是大写」这一支，即值标识符。
+> **非 ASCII 标识符规则**：词法器不依赖宿主运行时的字符判定，而是按工具链内嵌的
+> 固定 Unicode 分类表（`embed/unicode_class.dawn` 驱动的 `char_is_letter`、
+> `char_is_alnum`、`char_is_upper`）判定所有非 ASCII 码点（首字节 `>= 128`）：
 >
-> 这是**实现定义**的，不是设计过的：Unicode 的 XID_Start/XID_Continue、
-> normalization（`é` 的两种写法算不算同一个名字）、同形字符，本规范**全部未定义**，
-> 依赖它们的代码不可移植。无大小写文字（汉字、阿拉伯文、假名）因此只能作值名，
-> 作类型名没有自然写法。收敛到明确定义的 Unicode 标识符语法是一项未决工作
-> （docs/codebase-audit.md 的 SYN-01）。
+> - 首码点须满足 `char_is_letter`；其中满足 `char_is_upper`（Unicode `Uppercase_Letter`）的
+>   归入 `TYPEIDENT`，其余字母（包括汉字、假名、阿拉伯文等无大小写文字）归入值标识符
+>   `IDENT`（故 `fn 中文()`、`fn _hidden()` 均合法，无大小写文字不可作类型或构造器名）。
+> - 后续非 ASCII 码点须满足 `char_is_alnum`（ASCII 字节规则仍为首字符 `[A-Za-z_]`、后续
+>   `[A-Za-z0-9_]`）。
+> - **不做 Unicode 规范化（NFC / NFKC）**：标识符一律按源码原始 UTF-8 码点序列逐码点
+>   精确比较，不同编码序列的组合字符（如预组合 `é` 与分解序列 `e` + 组合重音符）视为不同名字。
 
 ### 1.4 关键字
 
@@ -128,8 +130,8 @@ true false not
 
 | 词 | 唯一的语法位置 |
 |---|---|
-| `extern` | 函数体的 `extern c "sym"` 前缀（§9.1） |
-| `c` | `extern` 后且下一个 token 是字符串，绑定包自带 C 桩（§9.1） |
+| `extern` | 函数体的 `extern c "sym"` 前缀（§3.6） |
+| `c` | `extern` 后且下一个 token 是字符串，绑定包自带 C 桩（§3.6） |
 | `java` | `use java "a.B"`：`use` 之后且后面跟类名字符串（§9.1） |
 | `test` | 顶层声明首：`test "名字" { … }`（§3.4） |
 | `assert` | 语句首且后面跟一个表达式（§3.4）；`assert = 1`、`assert.x` 里是名字 |
@@ -1163,6 +1165,25 @@ true
   而两个 `Shown` 的真实类型可以不同——「同类型」这件事在 `Shown` 的类型里无处安放。
   推论：`Map[Shown, V]` 这样的东西做不出来。
 
+### 3.6 C 互操作：`extern c`
+
+本节定义后端无关的包自带 C 桩机制，属于 Dawn 永久语言规范，不随 §9 的 Java 互操作归档。
+
+普通顶层函数可把整个函数体写成 `extern c "sym"`，也可接 `else 表达式` 作为 JVM 回退体：
+
+```dawn
+fn native_add(x: Int) -> Int !io = extern c "native_add" else x + 1
+```
+
+extern 只许私有或 `pub(pkg)`，效果行必须显式且恰为 `!io`。参数一律借用，返回值 owned；没有 `owned` 参数拼写。
+边界类型限 `Int`、`Float`、`Bool`、`String`、`Bytes` 以及递归的 `Option[T]`、`Result[T, ForeignError]`；`Unit` 只许返回或载荷。
+符号短名满足 `[a-z][a-z0-9]*(_[a-z0-9]+)*`，发射时由 `DAWN_EXTERN(sym)` 隔离为 `dawn_x_<sym>`，不会直连 libc。
+回退体按同一签名检查，不许 Java 调用。JVM 编译回退体，没有回退体则编译期拒绝；native 与 wasm 调 C 桩。
+解释器拒绝求值 extern。此语法只许整个顶层函数体，不能出现在方法、嵌套函数、闭包或局部表达式中。
+
+F1 的语法、检查、Core 与后端，F2 的包清单 `[native] sources` 与构建链路，以及 F3 的 sqlite 包与目标明确的契约均已实现；完整语法门禁扩展待 F4。完整契约见
+[extern 设计](ffi-extern-design.md)。
+
 ---
 
 ## 4. 表达式
@@ -1305,7 +1326,7 @@ let area = {
 - `/` **向零取整**（`-7 / 2 == -3`，不是 floor）；`%` 的**符号随被除数**
   （`-7 % 2 == -1`、`7 % -2 == 1`），恒满足 `a == (a / b) * b + a % b`。
 - `/` 与 `%` 除零是 **panic**（消息 `Int division by zero` / `Int modulo by zero`）——
-  panic 而非 Java 异常，故 `catch_fault` 不拦、只有 `catch_panic` 拦（§9.8）。
+  panic 而非 Java 异常，故 `catch_fault` 不拦、只有 `catch_panic` 拦（§8.5）。
 - `Float` 算术遵循 IEEE 754：除零不 panic（得 `±Inf`/`NaN`）；`==` 与 `< <= > >=`
   是 IEEE 比较——NaN 与任何值（含自身）比较均为 false，`-0.0 == 0.0` 为 true。
 - **`Float` 没有 `Ord`**（2026-07-26 改；此前照 Java `Double.compare` 给了一个
@@ -1706,7 +1727,7 @@ bracket(FileOutputStream.new(path), s => s.close(), f => {
 - **只在块里**，且只能是语句：它要吃「块剩下的部分」，没有块就没有可吃的
   （`fn f() = with x <- g()` 是语法错误，提示加大括号）。
 - **一个块里多个 `with` 自然嵌套**——第二个吃的是它自己之后的部分。配合 `bracket`
-  时释放顺序因此天然是**由内向外**（§9.8.2）。
+  时释放顺序因此天然是**由内向外**（§8.5.2）。
 - **落点与尾块同一处**（§4.3）：`f(a, b)` 长一个实参、`r.m(a)` 长一个实参、
   裸名字 `g` 变成 `g(x => ...)`。所以 `with` 与尾块组合起来只是普通调用，
   没有第三条规则。
@@ -2495,7 +2516,7 @@ pub fn main() -> Unit !io = {
   `fn(R) -> A !io`；否则是纯的 `fn(R) -> A`。标签一律不带。不带标签不是宽容，是供给点
   纪律的直接推论（见下面的「实现」）：剩余要的那份证据包在安装点就建好并交给了续延，调用
   它的人不必也不能再供一次。io 位带着，是因为它不占证据槽、对调用者一无所求；它禁止的只有
-  一件事：从一个签名说纯的帧里恢复或丢弃一条会做 io 的剩余。于是 §9.8.1 的「fault 只从
+  一件事：从一个签名说纯的帧里恢复或丢弃一条会做 io 的剩余。于是 §8.5.1 的「fault 只从
   io 来」不需要为续延开例外。
 - **`k` 是深的**：调用它会重装本次安装，所以恢复之后的剩余再发同一个效果，仍由这次安装
   应答，读到的仍是这次激活的格子。
@@ -2664,14 +2685,14 @@ dawn: a `ctl` operation was raised while a continuation was being discarded
 
 - **毒药不是失败**：`catch_panic` 与 `catch_fault` 都拦不住它。这条是必须的而不是方便：
   拦得住就意味着被放弃的计算可以从自己的清理里复活，从屏障那里接着往下跑完。`bracket`
-  照旧释放，它护而不拦（§9.8.2）。
+  照旧释放，它护而不拦（§8.5.2）。
 - **冻结跨度里的内层激活一起丢**：一次冒泡越过的内层 handler 激活也在被丢弃的那一段里，
   它底下的 `release` 同样跑，由内向外。
 - **展开途中不许挂起**：`release` 里做 io、失败、开自己的 `bracket` 都可以，唯独不能发
   `ctl` 操作。展开下面的帧已经注定要走，没有任何东西能恢复进去，所以一次会挂起的展开
   就是一次可能永远不完成的展开。
-- **展开途中 `release` 逃逸的失败不按 §9.8.2 的替换规则**：剩下的 `release` 照跑，第一条
-  失败是被交付的那一条，在展开跑完之后交给调用 `discard` 的人。理由记在 §9.8.2 的补注里。
+- **展开途中 `release` 逃逸的失败不按 §8.5.2 的替换规则**：剩下的 `release` 照跑，第一条
+  失败是被交付的那一条，在展开跑完之后交给调用 `discard` 的人。理由记在 §8.5.2 的补注里。
 
 **两个后端只承诺可观察的一致。** 冻结与恢复的**机制不写进本规范**：JVM 上是把栈冻起来，
 native 上是停下那条栈、换另一条来跑，两者不同是刻意的。本规范承诺的是同一份源程序在两个
@@ -2956,7 +2977,7 @@ fn as_http[T](r: Result[T, String], status: Int) -> Result[T, HttpError] =
   单文件相对入口文件所在目录（`p.dawn`），`[deps]` 包是 `<包名>/<包内路径>`。
 - `<line>`、`<col>` 从 1 起，列按码点计，与诊断的 `--> path:line:col` 同一把尺子。
   指向失败表达式的起点：`panic`/`todo` 的名字、`o.expect(..)` 与 `o!` 的 `o`、`assert` 关键字。
-- 位置是消息的一部分，`catch_panic` 拿到的 `message` 同样带它（§9.8）。
+- 位置是消息的一部分，`catch_panic` 拿到的 `message` 同样带它（§8.5）。
 - std 没有位置路径：std 里省掉 `at` 的失败不带位置。把 `panic` 当函数值用时 `at` 是普通形参
   （`fn(String, Loc) -> Never`），调用方必须给出一个 `Loc`。
 - 没有运行期栈迹。Core 已带静态调用 span（`CSite`/`CAt`），供按需生成源码映射侧表，
@@ -3040,11 +3061,195 @@ fn sums() -> Unit = assert_eq(1 + 1, 3)   # panic: 2 != 3 at src/t.dawn:4:21
   std 只从调用方接收 `Loc`，不把自己的交还给程序。
 - comptime 中照常：位置在求值之前已是常量。
 
+### 8.5 外部失败屏障：`catch_fault`
+
+> 这个内建到 v0.30.0 为止叫 `java_try`，v0.31.0 改名。它拦的是 **fault**——外部世界
+> 造成的失败——而这个分类自 native 有了失败种类之后就是两个后端共用的
+> （[`native-backend-plan.md`](native-backend-plan.md) §14.9），和 Java 无关了；名字比理由多活了一阵。
+> 旧名字的迁移提示已随 `std/moved.txt` 机制一并撤回（[`std-moved-design.md`](std-moved-design.md)），
+> 今天写 `java_try` 得到的是普通的未定义函数诊断。
+
+Dawn 无异常：Java 调用抛出的异常默认原样穿透并终止程序（等同 panic 语义）。
+但**预期中的外部失败**（网络断开、SQL 约束冲突、解析失败）在 Java 世界以异常表达，
+它们不是 bug，应进 `Result`。内建 `catch_fault` 是唯一的转换点：
+
+```dawn
+use java "java.lang.Long"
+
+fn parse(s: String) -> Result[Int, ForeignError] !io =
+  catch_fault(() => Long.parseLong(s))
+  # Err(ForeignError { kind = "java.lang.NumberFormatException", message = ..., cause = None })
+```
+
+- 签名 `catch_fault[T, !e](f: fn() -> T !e) -> Result[T, ForeignError] !e`。被护闭包的行
+  是一个**效果参数** `!e`：闭包可为纯函数，可为 `!io`，也可带标签或效果变量，只要那些
+  效果在屏障之外有 handler 答。整个调用的行**就是**那一行——屏障自己不往里加任何东西。
+  配套的 `catch_panic` 与它同形（2026-09-01 到 2026-09-24 之间两者不同形），理由见 §8.5.1 末与
+  [`docs/effects-window-design.md`](effects-window-design.md) §4。
+- 只拦 `java.lang.Exception` 及其子类；`Error` 不拦——**Dawn 的 panic
+  （`dawn.rt.PanicError` 是 `Error` 子类）原样穿透**，panic 仍然是 bug、不可恢复。
+- `Err` 载荷是 `ForeignError`——一个 prelude record，字段与取值见 §8.5.1。它到
+  v0.32.0 为止是一句**渲染好的字符串**（`Throwable.toString()`），本节也曾建议
+  「需要区分异常种类时按前缀匹配字符串」；那条建议已被撤销，`kind` 是它的替代物。
+- 边界之内失败照常传播：`catch_fault` 包住整段复合调用即可，无需逐调用包裹。
+
+配套的 `catch_panic[T, !e](f: fn() -> T !e) -> Result[T, ForeignError] !e` 与它同形：
+被护闭包的行就是整个调用的行，屏障自己不加任何效果（§8.5.1 末把三个屏障排在一起）。
+它拦的是**Dawn panic（`PanicError`）与 `Exception` 两类**——不是任意 `Throwable`：
+`VirtualMachineError`（堆耗尽、栈溢出）穿透，资源耗尽不是一个值。它用于**监督边界**——
+服务器的单个请求、任务 runner 的单次执行：一个请求 panic 应变成 500 并记录，而非掀翻
+整条连接或进程。它与 `catch_fault` 分工明确：`catch_fault` 处理**预期外部失败**、放
+panic 穿透；`catch_panic` 是**隔离点**。普通业务失败仍走 `Result`，别拿 `catch_panic`
+当常规错误处理。
+
+> **这条分工与后端无关。** JVM 从类层次白拿它（`Error` 对 `Exception`）；native
+> 没有异常，一切失败走同一条 `longjmp`，所以失败带一个**种类**、handler 记住自己
+> 收不收 panic。判据是同一条：**语言自己定义的失败是 panic**（`panic`、`expect`、
+> 越界下标、除零、非法码点），**外部世界造成的失败不是**（io 原语——量下来也只有
+> 这一类）。两个后端的实测比对在 `scripts/spike-native/catch_kinds.dawn`；
+> 在它写出来之前 native 的 `catch_fault` 拦下了本该穿透的每一个 panic。
+
+#### 8.5.1 载荷 `ForeignError`
+
+「按前缀匹配字符串」曾是本节的建议，现已**撤销**：它把控制流建在一句可以被重构、被
+本地化、被换一版 JDK 改掉的文本上。载荷是一个 prelude record：
+
+```dawn
+type ForeignError = { kind: String, message: String, cause: Option[String] }
+```
+
+- `kind` 是**后端自己给这类失败起的名字**，而且是个**名字**不是一句渲染：JVM 上是
+  二进制名（`getClass().getName()`，如 `java.lang.NumberFormatException`、
+  `dawn.rt.PanicError`），native 上是运行时的失败种类（`"panic"` / `"fault"`）。
+- **按 `kind` 分流的代码是后端相关的代码。** 可移植的匹配只有 `Ok`/`Err` 这一层。
+  取值表与理由在 `docs/runtime-intrinsics-design.md` §12.4。
+- `message` 是失败自己说的话（JVM 的 `getMessage()`，无则空串）；`cause` 是底下那层
+  失败的渲染，没有则 `None`。不带栈：渲染栈的代价要付在每一次屏障上。
+
+**载荷契约**（对每个后端）：
+
+- `message` **没有长度上限**，逐字节等于失败发出时的那个 String；**语言自己发出的失败，
+  消息两后端逐字节相同**——`panic(m)`、`assert`、下标越界、除零、非法码点、`expect`，
+  没有例外（`scripts/spike-native/` 的 `divzero_messages`、`index_panic_text`、`catch_kinds`
+  等语料两后端对拍钉住）。设上限就得选一个数字，而任何数字都会被某条合法消息
+  越过；截断还得处理字符边界——所以是「没有截断条款」而不是「上限较大」。
+- `message` 是良构 UTF-8。这是 String 不变式（§4.8）的直接推论，单独写出来是因为
+  它曾被违反：按字节截断的载荷把切点落在字符中间。
+- 一个失败的载荷属于**将要接住它的那个屏障**：从 raise 到该屏障造出 `ForeignError`
+  （或 `bracket` 交给下一个屏障）为止，其它任何屏障读不到也写不到它。嵌套捕获因此
+  不影响正在传播的失败（§8.5.2 保证 2 的展开）。
+- panic/fault 这个二分是**可观察的**——由哪个屏障收得下体现，不由 `kind` 字符串体现
+  （`kind` 的取值仍是后端自有）。
+
+屏障只有这一对（**拦**失败的只有这一对；§8.5.2 的 `bracket` 什么都不拦），
+载荷只有 `ForeignError`，**不保留 String 版本**。
+
+这一对的效果行**是同一个**：被护闭包的行，屏障自己什么都不加。纯函数的承诺是
+**同一程序、同一构建里，相同实参得相同值**（§6.2 第 4 条），按**观察的是哪一种失败**逐个对：
+
+- **fault 是外部世界造成的失败**，而通往外部世界的每一条路在能失败之前就已经记过账
+  （io 原语与 `use java` 调用无条件记 `!io`）。所以拿得到这个 `Err` 的人本来就不纯，
+  屏障再记一笔是记了一笔没人欠的账。
+- **panic 是语言自己定义的失败**，由实参决定：求值是严格的、次序是规定的，一个纯闭包
+  在给定实参上 panic 与否、消息是什么都已确定，所以折叠与消重纯调用不改变捕获的结果，
+  捕获几次也不可观察。消息里的源码文本（`assert` 的表达式）与调用点位置（§8.2，只取决于
+  源码树）是程序的一部分，与字符串字面量同理；消息里的**后端**成分由上面的载荷契约排除（两后端逐字节相同）。comptime 仍无条件拒绝
+  `catch_panic`（§7），编译器不会把构建机上的消息折进产物。
+
+于是**三个屏障共用一条行**：§8.5.2 的 `bracket` 什么都不观察，`catch_fault` 观察的失败
+已经被 io 记过账，`catch_panic` 观察的失败由实参决定。三个的行都是那个变量。
+
+> **这条线依赖一条不变式**：**fault 只从 io 来。** 它曾带一个具名例外：续延的行一度
+> 无条件是纯的，于是一个**纯签名**的函数恢复或丢弃一条续延，就能把 remainder 里的 io 和
+> 它的 fault 带回自己的帧（两个后端都实测过）。自 2026-09-02 起续延带着 remainder 的
+> io 位（§6.5「控制臂」），会 fault 的 remainder 交出的续延是 `!io` 的，纯帧调不动它，
+> 例外随之取消；`k` 仍是普通函数值、仍没有自己的类型，变的只是行里 io 这一格
+> （[`docs/oneshot-design.md`](oneshot-design.md) §11.2 后记）。剩下的一种形状是 remainder
+> 只带具名标签、而标签的臂在**自己的安装点**做 io：那是供给点记账的既有教义（§6.5
+> 「实现」的边界条款，SAM 快照同款），臂的 io 记在安装它的帧上，不是本条的例外。
+
+完整论证与重开条件见
+[`docs/audit/error-model-design.md`](audit/error-model-design.md) §七。
+
+> **历史**：把载荷从 String 换成 `ForeignError` 花了三个 release，因为一个内建的
+> **签名**和它的名字一样受种子纪律约束，而且更紧——改名可以一期内让两张表都认识两个
+> 拼法，改载荷类型不行：编译器自己的调用点没法同时满足 `Result[T, String]` 和
+> `Result[T, ForeignError]` 两张表。所以新形状先以零调用点的过渡拼法
+> `catch_fault_e`/`catch_panic_e` 落地（v0.32.0），发一次 release 教会上一代编译器，
+> 迁调用点并翻转原名的表项（v0.33.0），再把调用点迁回原名、删掉过渡拼法（本版）。
+> 那对名字在 v0.32.0/v0.33.0 的 `dawn doc --builtins` 里出现过，此后不再存在。
+> 分期见 [`error-model-design.md`](audit/error-model-design.md) §六。
+
+#### 8.5.2 释放，而不是拦截：`bracket`
+
+Dawn 没有 `try`/`finally`，也不打算有（§8.5 那对屏障是**拦**，不是**放**）。
+「无论怎么退出都要把资源还回去」这件事由第三个内建承担：
+
+```dawn
+fn bracket[A, B, !e](resource: A, release: fn(A) -> Unit !e, body: fn(A) -> B !e) -> B !e
+```
+
+第三个参数叫 `body`：`use` 是关键字，`bracket(r, close, use = f)` 这个调用写不出来，
+所以那个拼写从来没有调用方，只在渲染出的签名里出现。
+
+```dawn
+let f = FileOutputStream.new(path)          # 取资源：普通代码，在调用之前
+bracket(f, s => s.close(), s => write_all(s, bytes))
+```
+
+**资源是个值，不是 acquire 闭包。** Haskell 的 `bracket` 收 thunk 是为了堵住
+asynchronous exception 的窗口——别的线程或定时器可能在「取到」和「装上 handler」之间打断它。
+Dawn 没有这种东西：失败只从程序自己调用的代码里发出，而实参求值与本内建装 handler 之间
+不跑调用方的任何代码，所以 thunk 堵不到任何窗口（Koka 的 `finally` 同理，也是直接收资源）。
+**取资源因此是调用之前的普通代码**——那里失败无需释放，因为还没取到。
+
+**它在最后**是给 `with` 留的路（§4.10，2026-07-31 落地）：那个糖把「剩下的块」当
+**最后一个**实参附加，把它放在中间的原语就得改拼写。资源提前取之后，那种站点一个
+lambda 都不用写：
+
+```dawn
+with f <- bracket(open(path), close)
+...块剩下的部分就是 body...
+```
+
+三条保证：
+
+- **`release` 每条路径恰好跑一次**——`body` 正常返回、panic、fault，三条都跑，且只跑一次。
+- **原失败原样继续传播**：`kind`/`message` 逐字不变，**panic 仍是 panic、fault 仍是 fault**。
+  所以 `catch_fault` 依然不拦一个穿过 bracket 的 panic（native 侧靠 re-raise 复原那个
+  种类位，不是重新推断；两个后端的实测比对在 `scripts/spike-native/bracket.dawn` 与
+  `bracket_fatal.dawn`）。`release` 内部自己接住的失败**不影响**正在传播的那个——
+  release 里 raise 并咽下一个新失败是合法代码，穿越中的失败原样出去
+  （`scripts/spike-native/bracket_release_fails.dawn`）。`release` 自己**逃逸**一个
+  失败（raise 而不接）则顶掉原失败、无 suppressed 链：这是两后端的现状，写在这里
+  使它成为裁决而非巧合。
+
+  > **这条替换规则有且只有一个例外：丢弃一条续延时的那次展开**（§6.5 的 `discard`）。
+  > 那条路径上被穿过的不是一个失败而是一剂毒药，而毒药按定义拦不住；让 `release` 的失败
+  > 顶掉它，就等于把它换成一次普通失败，于是冻结跨度里的 `catch_panic` 会接住它，
+  > 被放弃的计算从自己的清理里复活、接着跑完。所以那里改用另一条规则（Lua `__close` 的那条）：
+  > **走查不停**，剩下的 `release` 照跑；**第一条失败是被交付的那一条**，在展开跑完之后
+  > 交给调用 `discard` 的人。语料是 `scripts/spike-native/ctl_discard.dawn` 的
+  > `release_failure`。
+- **`bracket` 不拦任何东西**，故返回 `B` 而非 `Result`——护与拦是两件正交的事
+  （Haskell `bracket`、Kotlin `use`、Koka `finally`、Go `defer` 无一返回 Result）。
+  要把失败拿成值就写 `catch_fault(() => bracket(...))`，两个原语各做一件事。
+- **效果行是变量 `!e`**：`release`、`use` 与整个调用共用同一行，`bracket` 自己不加任何
+  效果。所以纯资源的 `bracket` 是纯的，`!io` 的是 `!io` 的，带标签的把标签原样传出去。
+  §8.5 那对屏障同样绑一个效果参数（`catch_fault[T, !e]`），所以「被跑的闭包行是自由的」
+  这一点三个原语都一样，而且三个原语**自己的行**也都就是那个变量（`catch_panic` 在
+  2026-09-24 之前钉死 `!io`）。理由见 §8.5.1 末与
+  [`docs/effects-window-design.md`](effects-window-design.md) §4。
+
+> 它不给 `defer` 那样的面语法：受保护的区间恒为**一次闭包调用**，所以
+> `return`/`?`/`break` 在语言层面就跨不出去，编译器也就不欠一套逃逸改写。
+> 判据与被推翻的旧结论见 `docs/core-move2-design.md` §2.6 与 §6。
+
 ---
 
 ## 9. Java 互操作
 
-> **已冻结（计划于 `jvm-final` 归档）**：本章定义的 Java 互操作特性、JVM 后端与 Java 类型解析 LSP 已停止新增特性，并计划在六道退出门槛全部达成后以不可变标签 `jvm-final` 永久归档（方式同 `kotlin-final`）。后缀 `!` 运算符同步进入 Dawn 1.0 移出复审，新代码请优先使用 `.expect(...)` 或显式模式匹配。详见 [docs/jvm-retirement-policy.md](jvm-retirement-policy.md)。
+> **已冻结（计划于 `jvm-final` 归档）**：本章仅涵盖 Java 互操作特性（§9.1–§9.7），与 JVM 后端及 Java 类型解析 LSP 一同停止新增特性，并计划在六道退出门槛全部达成后以不可变标签 `jvm-final` 永久归档（方式同 `kotlin-final`）。与后端无关的永久运行时失败屏障（`catch_fault`/`catch_panic`/`ForeignError`/`bracket`）已独立归入 §8.5，包自带 C 桩（`extern c`）已独立归入 §3.6。后缀 `!` 运算符同步进入 Dawn 1.0 移出复审，新代码请优先使用 `.expect(...)` 或显式模式匹配。详见 [docs/jvm-retirement-policy.md](jvm-retirement-policy.md)。
 
 ### 9.1 引入与调用
 
@@ -3095,23 +3300,6 @@ fn build() -> String !io = {
   `.` 逐个换成 `$` 重试，故任意嵌套深度都能用点号书写；绑定名取最后一段
   （`BodyHandlers`）。嵌套类的**泛型方法**仍按擦除返回不透明 `Object`（§9.2）——
   如 `HttpResponse.body()` 返回 `Object`，取字符串体用 `String.valueOf(...)` 桥回。
-
-#### 9.1.1 包自带 C 桩：`extern c`
-
-普通顶层函数可把整个函数体写成 `extern c "sym"`，也可接 `else 表达式` 作为 JVM 回退体：
-
-```dawn
-fn native_add(x: Int) -> Int !io = extern c "native_add" else x + 1
-```
-
-extern 只许私有或 `pub(pkg)`，效果行必须显式且恰为 `!io`。参数一律借用，返回值 owned；没有 `owned` 参数拼写。
-边界类型限 `Int`、`Float`、`Bool`、`String`、`Bytes` 以及递归的 `Option[T]`、`Result[T, ForeignError]`；`Unit` 只许返回或载荷。
-符号短名满足 `[a-z][a-z0-9]*(_[a-z0-9]+)*`，发射时由 `DAWN_EXTERN(sym)` 隔离为 `dawn_x_<sym>`，不会直连 libc。
-回退体按同一签名检查，不许 Java 调用。JVM 编译回退体，没有回退体则编译期拒绝；native 与 wasm 调 C 桩。
-解释器拒绝求值 extern。此语法只许整个顶层函数体，不能出现在方法、嵌套函数、闭包或局部表达式中。
-
-F1 的语法、检查、Core 与后端，F2 的包清单 `[native] sources` 与构建链路，以及 F3 的 sqlite 包与目标明确的契约均已实现；完整语法门禁扩展待 F4。完整契约见
-[extern 设计](ffi-extern-design.md)。
 
 ### 9.2 类型映射
 
@@ -3304,7 +3492,7 @@ fn slurp(p: String) -> String !io = {
 `BodyHandlers.ofByteArray()` 时是 `byte[]`），用泛型内建
 `cast[T](x: Object) -> Result[T, ForeignError]` 把它**认领**成该类型
 （T 取自调用点的期望类型，如 `let b: Result[Bytes, ForeignError] = cast(...)`）——
-认领处做一次运行期检查，**类型不符是 `Err` 而不是穿透的异常**，载荷见 §9.8.1
+认领处做一次运行期检查，**类型不符是 `Err` 而不是穿透的异常**，载荷见 §8.5.1
 （JVM 上 `kind` 是 `java.lang.ClassCastException`）。T 须是引用类型
 （编译期拒绝 primitive / 无期望类型）。当前表面无法命名的 Java array 或参数化类型也
 不获得隐式例外；真实用例需要它们时，应先补可书写的目标类型。
@@ -3341,190 +3529,6 @@ Java 形参声明为 `java.util.List` / `java.util.Collection` / `java.lang.Iter
 （`TimeUnit.SECONDS`、`Integer.MAX_VALUE`）；写静态字段、实例字段仍不支持。数组不可创建/索引/命名（§9.5）；
 `Map`/`Set` 不桥接、Java 集合不反向转换为 Dawn 值（§9.6）；`Option` 实参传 null
 不支持（§9.2）。
-
-### 9.8 外部失败屏障：`catch_fault`
-
-> 这个内建到 v0.30.0 为止叫 `java_try`，v0.31.0 改名。它拦的是 **fault**——外部世界
-> 造成的失败——而这个分类自 native 有了失败种类之后就是两个后端共用的
-> （[`native-backend-plan.md`](native-backend-plan.md) §14.9），和 Java 无关了；名字比理由多活了一阵。
-> 旧名字的迁移提示已随 `std/moved.txt` 机制一并撤回（[`std-moved-design.md`](std-moved-design.md)），
-> 今天写 `java_try` 得到的是普通的未定义函数诊断。
-
-Dawn 无异常：Java 调用抛出的异常默认原样穿透并终止程序（等同 panic 语义）。
-但**预期中的外部失败**（网络断开、SQL 约束冲突、解析失败）在 Java 世界以异常表达，
-它们不是 bug，应进 `Result`。内建 `catch_fault` 是唯一的转换点：
-
-```dawn
-use java "java.lang.Long"
-
-fn parse(s: String) -> Result[Int, ForeignError] !io =
-  catch_fault(() => Long.parseLong(s))
-  # Err(ForeignError { kind = "java.lang.NumberFormatException", message = ..., cause = None })
-```
-
-- 签名 `catch_fault[T, !e](f: fn() -> T !e) -> Result[T, ForeignError] !e`。被护闭包的行
-  是一个**效果参数** `!e`：闭包可为纯函数，可为 `!io`，也可带标签或效果变量，只要那些
-  效果在屏障之外有 handler 答。整个调用的行**就是**那一行——屏障自己不往里加任何东西。
-  配套的 `catch_panic` 与它同形（2026-09-01 到 2026-09-24 之间两者不同形），理由见 §9.8.1 末与
-  [`docs/effects-window-design.md`](effects-window-design.md) §4。
-- 只拦 `java.lang.Exception` 及其子类；`Error` 不拦——**Dawn 的 panic
-  （`dawn.rt.PanicError` 是 `Error` 子类）原样穿透**，panic 仍然是 bug、不可恢复。
-- `Err` 载荷是 `ForeignError`——一个 prelude record，字段与取值见 §9.8.1。它到
-  v0.32.0 为止是一句**渲染好的字符串**（`Throwable.toString()`），本节也曾建议
-  「需要区分异常种类时按前缀匹配字符串」；那条建议已被撤销，`kind` 是它的替代物。
-- 边界之内失败照常传播：`catch_fault` 包住整段复合调用即可，无需逐调用包裹。
-
-配套的 `catch_panic[T, !e](f: fn() -> T !e) -> Result[T, ForeignError] !e` 与它同形：
-被护闭包的行就是整个调用的行，屏障自己不加任何效果（§9.8.1 末把三个屏障排在一起）。
-它拦的是**Dawn panic（`PanicError`）与 `Exception` 两类**——不是任意 `Throwable`：
-`VirtualMachineError`（堆耗尽、栈溢出）穿透，资源耗尽不是一个值。它用于**监督边界**——
-服务器的单个请求、任务 runner 的单次执行：一个请求 panic 应变成 500 并记录，而非掀翻
-整条连接或进程。它与 `catch_fault` 分工明确：`catch_fault` 处理**预期外部失败**、放
-panic 穿透；`catch_panic` 是**隔离点**。普通业务失败仍走 `Result`，别拿 `catch_panic`
-当常规错误处理。
-
-> **这条分工与后端无关。** JVM 从类层次白拿它（`Error` 对 `Exception`）；native
-> 没有异常，一切失败走同一条 `longjmp`，所以失败带一个**种类**、handler 记住自己
-> 收不收 panic。判据是同一条：**语言自己定义的失败是 panic**（`panic`、`expect`、
-> 越界下标、除零、非法码点），**外部世界造成的失败不是**（io 原语——量下来也只有
-> 这一类）。两个后端的实测比对在 `scripts/spike-native/catch_kinds.dawn`；
-> 在它写出来之前 native 的 `catch_fault` 拦下了本该穿透的每一个 panic。
-
-#### 9.8.1 载荷 `ForeignError`
-
-「按前缀匹配字符串」曾是本节的建议，现已**撤销**：它把控制流建在一句可以被重构、被
-本地化、被换一版 JDK 改掉的文本上。载荷是一个 prelude record：
-
-```dawn
-type ForeignError = { kind: String, message: String, cause: Option[String] }
-```
-
-- `kind` 是**后端自己给这类失败起的名字**，而且是个**名字**不是一句渲染：JVM 上是
-  二进制名（`getClass().getName()`，如 `java.lang.NumberFormatException`、
-  `dawn.rt.PanicError`），native 上是运行时的失败种类（`"panic"` / `"fault"`）。
-- **按 `kind` 分流的代码是后端相关的代码。** 可移植的匹配只有 `Ok`/`Err` 这一层。
-  取值表与理由在 `docs/runtime-intrinsics-design.md` §12.4。
-- `message` 是失败自己说的话（JVM 的 `getMessage()`，无则空串）；`cause` 是底下那层
-  失败的渲染，没有则 `None`。不带栈：渲染栈的代价要付在每一次屏障上。
-
-**载荷契约**（对每个后端）：
-
-- `message` **没有长度上限**，逐字节等于失败发出时的那个 String；**语言自己发出的失败，
-  消息两后端逐字节相同**——`panic(m)`、`assert`、下标越界、除零、非法码点、`expect`，
-  没有例外（`scripts/spike-native/` 的 `divzero_messages`、`index_panic_text`、`catch_kinds`
-  等语料两后端对拍钉住）。设上限就得选一个数字，而任何数字都会被某条合法消息
-  越过；截断还得处理字符边界——所以是「没有截断条款」而不是「上限较大」。
-- `message` 是良构 UTF-8。这是 String 不变式（§4.8）的直接推论，单独写出来是因为
-  它曾被违反：按字节截断的载荷把切点落在字符中间。
-- 一个失败的载荷属于**将要接住它的那个屏障**：从 raise 到该屏障造出 `ForeignError`
-  （或 `bracket` 交给下一个屏障）为止，其它任何屏障读不到也写不到它。嵌套捕获因此
-  不影响正在传播的失败（§9.8.2 保证 2 的展开）。
-- panic/fault 这个二分是**可观察的**——由哪个屏障收得下体现，不由 `kind` 字符串体现
-  （`kind` 的取值仍是后端自有）。
-
-屏障只有这一对（**拦**失败的只有这一对；§9.8.2 的 `bracket` 什么都不拦），
-载荷只有 `ForeignError`，**不保留 String 版本**。
-
-这一对的效果行**是同一个**：被护闭包的行，屏障自己什么都不加。纯函数的承诺是
-**同一程序、同一构建里，相同实参得相同值**（§6.2 第 4 条），按**观察的是哪一种失败**逐个对：
-
-- **fault 是外部世界造成的失败**，而通往外部世界的每一条路在能失败之前就已经记过账
-  （io 原语与 `use java` 调用无条件记 `!io`）。所以拿得到这个 `Err` 的人本来就不纯，
-  屏障再记一笔是记了一笔没人欠的账。
-- **panic 是语言自己定义的失败**，由实参决定：求值是严格的、次序是规定的，一个纯闭包
-  在给定实参上 panic 与否、消息是什么都已确定，所以折叠与消重纯调用不改变捕获的结果，
-  捕获几次也不可观察。消息里的源码文本（`assert` 的表达式）与调用点位置（§8.2，只取决于
-  源码树）是程序的一部分，与字符串字面量同理；消息里的**后端**成分由上面的载荷契约排除（两后端逐字节相同）。comptime 仍无条件拒绝
-  `catch_panic`（§7），编译器不会把构建机上的消息折进产物。
-
-于是**三个屏障共用一条行**：§9.8.2 的 `bracket` 什么都不观察，`catch_fault` 观察的失败
-已经被 io 记过账，`catch_panic` 观察的失败由实参决定。三个的行都是那个变量。
-
-> **这条线依赖一条不变式**：**fault 只从 io 来。** 它曾带一个具名例外：续延的行一度
-> 无条件是纯的，于是一个**纯签名**的函数恢复或丢弃一条续延，就能把 remainder 里的 io 和
-> 它的 fault 带回自己的帧（两个后端都实测过）。自 2026-09-02 起续延带着 remainder 的
-> io 位（§6.5「控制臂」），会 fault 的 remainder 交出的续延是 `!io` 的，纯帧调不动它，
-> 例外随之取消；`k` 仍是普通函数值、仍没有自己的类型，变的只是行里 io 这一格
-> （[`docs/oneshot-design.md`](oneshot-design.md) §11.2 后记）。剩下的一种形状是 remainder
-> 只带具名标签、而标签的臂在**自己的安装点**做 io：那是供给点记账的既有教义（§6.5
-> 「实现」的边界条款，SAM 快照同款），臂的 io 记在安装它的帧上，不是本条的例外。
-
-完整论证与重开条件见
-[`docs/audit/error-model-design.md`](audit/error-model-design.md) §七。
-
-> **历史**：把载荷从 String 换成 `ForeignError` 花了三个 release，因为一个内建的
-> **签名**和它的名字一样受种子纪律约束，而且更紧——改名可以一期内让两张表都认识两个
-> 拼法，改载荷类型不行：编译器自己的调用点没法同时满足 `Result[T, String]` 和
-> `Result[T, ForeignError]` 两张表。所以新形状先以零调用点的过渡拼法
-> `catch_fault_e`/`catch_panic_e` 落地（v0.32.0），发一次 release 教会上一代编译器，
-> 迁调用点并翻转原名的表项（v0.33.0），再把调用点迁回原名、删掉过渡拼法（本版）。
-> 那对名字在 v0.32.0/v0.33.0 的 `dawn doc --builtins` 里出现过，此后不再存在。
-> 分期见 [`error-model-design.md`](audit/error-model-design.md) §六。
-
-#### 9.8.2 释放，而不是拦截：`bracket`
-
-Dawn 没有 `try`/`finally`，也不打算有（§9.8 那对屏障是**拦**，不是**放**）。
-「无论怎么退出都要把资源还回去」这件事由第三个内建承担：
-
-```dawn
-fn bracket[A, B, !e](resource: A, release: fn(A) -> Unit !e, body: fn(A) -> B !e) -> B !e
-```
-
-第三个参数叫 `body`：`use` 是关键字，`bracket(r, close, use = f)` 这个调用写不出来，
-所以那个拼写从来没有调用方，只在渲染出的签名里出现。
-
-```dawn
-let f = FileOutputStream.new(path)          # 取资源：普通代码，在调用之前
-bracket(f, s => s.close(), s => write_all(s, bytes))
-```
-
-**资源是个值，不是 acquire 闭包。** Haskell 的 `bracket` 收 thunk 是为了堵住
-asynchronous exception 的窗口——别的线程或定时器可能在「取到」和「装上 handler」之间打断它。
-Dawn 没有这种东西：失败只从程序自己调用的代码里发出，而实参求值与本内建装 handler 之间
-不跑调用方的任何代码，所以 thunk 堵不到任何窗口（Koka 的 `finally` 同理，也是直接收资源）。
-**取资源因此是调用之前的普通代码**——那里失败无需释放，因为还没取到。
-
-**它在最后**是给 `with` 留的路（§4.10，2026-07-31 落地）：那个糖把「剩下的块」当
-**最后一个**实参附加，把它放在中间的原语就得改拼写。资源提前取之后，那种站点一个
-lambda 都不用写：
-
-```dawn
-with f <- bracket(open(path), close)
-...块剩下的部分就是 body...
-```
-
-三条保证：
-
-- **`release` 每条路径恰好跑一次**——`body` 正常返回、panic、fault，三条都跑，且只跑一次。
-- **原失败原样继续传播**：`kind`/`message` 逐字不变，**panic 仍是 panic、fault 仍是 fault**。
-  所以 `catch_fault` 依然不拦一个穿过 bracket 的 panic（native 侧靠 re-raise 复原那个
-  种类位，不是重新推断；两个后端的实测比对在 `scripts/spike-native/bracket.dawn` 与
-  `bracket_fatal.dawn`）。`release` 内部自己接住的失败**不影响**正在传播的那个——
-  release 里 raise 并咽下一个新失败是合法代码，穿越中的失败原样出去
-  （`scripts/spike-native/bracket_release_fails.dawn`）。`release` 自己**逃逸**一个
-  失败（raise 而不接）则顶掉原失败、无 suppressed 链：这是两后端的现状，写在这里
-  使它成为裁决而非巧合。
-
-  > **这条替换规则有且只有一个例外：丢弃一条续延时的那次展开**（§6.5 的 `discard`）。
-  > 那条路径上被穿过的不是一个失败而是一剂毒药，而毒药按定义拦不住；让 `release` 的失败
-  > 顶掉它，就等于把它换成一次普通失败，于是冻结跨度里的 `catch_panic` 会接住它，
-  > 被放弃的计算从自己的清理里复活、接着跑完。所以那里改用另一条规则（Lua `__close` 的那条）：
-  > **走查不停**，剩下的 `release` 照跑；**第一条失败是被交付的那一条**，在展开跑完之后
-  > 交给调用 `discard` 的人。语料是 `scripts/spike-native/ctl_discard.dawn` 的
-  > `release_failure`。
-- **`bracket` 不拦任何东西**，故返回 `B` 而非 `Result`——护与拦是两件正交的事
-  （Haskell `bracket`、Kotlin `use`、Koka `finally`、Go `defer` 无一返回 Result）。
-  要把失败拿成值就写 `catch_fault(() => bracket(...))`，两个原语各做一件事。
-- **效果行是变量 `!e`**：`release`、`use` 与整个调用共用同一行，`bracket` 自己不加任何
-  效果。所以纯资源的 `bracket` 是纯的，`!io` 的是 `!io` 的，带标签的把标签原样传出去。
-  §9.8 那对屏障同样绑一个效果参数（`catch_fault[T, !e]`），所以「被跑的闭包行是自由的」
-  这一点三个原语都一样，而且三个原语**自己的行**也都就是那个变量（`catch_panic` 在
-  2026-09-24 之前钉死 `!io`）。理由见 §9.8.1 末与
-  [`docs/effects-window-design.md`](effects-window-design.md) §4。
-
-> 它不给 `defer` 那样的面语法：受保护的区间恒为**一次闭包调用**，所以
-> `return`/`?`/`break` 在语言层面就跨不出去，编译器也就不欠一套逃逸改写。
-> 判据与被推翻的旧结论见 `docs/core-move2-design.md` §2.6 与 §6。
 
 ---
 
@@ -3926,7 +3930,7 @@ RFC 4648 section 4 的标准字母表，`Url*` 用 section 5 的 url/文件名�
 ### 11.3 IO、文件系统与子进程
 
 **IO 的表态。** `std/io` 的控制台、环境与子进程函数是 `!io`；文件函数走具名效果 `Fs`（§6.5），
-生产 handler 是 `io.with_fs_real`，测试用一张表应答。会失败的一律回 `Result[T, ForeignError]`（§9.8.1）——
+生产 handler 是 `io.with_fs_real`，测试用一张表应答。会失败的一律回 `Result[T, ForeignError]`（§8.5.1）——
 结构化载荷而非屏障渲染好的那句话，理由见
 [`audit/error-model-design.md`](audit/error-model-design.md)。另有以下规范性行为：
 
@@ -4181,7 +4185,7 @@ native-image，责任在库，见 §12.3）。
 | `Int`/`Float`/`Bool` | 原生 `long`/`double`/`boolean`，仅泛型位置装箱 |
 | `Unit` | `Ldawn/rt/Unit;`——单例引用，占一个槽位，形参/字段/捕获位与别的引用无异 |
 | `Never` | Dawn 静态调用使用返回描述符 `V`。擦除后的 `FnN.apply` 调用返回 `Object`，调用方先用 `POP` 丢弃它再终止。SAM adapter 调 bridge 时按 SAM 返回描述符处理结果：`void` 不产生栈值，单槽结果用 `POP` 丢弃，双槽结果用 `POP2` 丢弃；随后生成 `aconst_null; athrow`。`Never` 没有形参、字段或其他存储表示 |
-| `panic` | 抛 `dawn.rt.PanicError`（Error 子类，故 `catch_fault` 不拦；只有隔离点 `catch_panic` 拦，见 §9.8） |
+| `panic` | 抛 `dawn.rt.PanicError`（Error 子类，故 `catch_fault` 不拦；只有隔离点 `catch_panic` 拦，见 §8.5） |
 
 运行时支持类（`dawn/rt/Lists`、`Strings`、`Io`、`Show`、`Maps`、`Tuple*`、`Fn*` 等）
 每个程序生成一份，被全部模块类共享。
