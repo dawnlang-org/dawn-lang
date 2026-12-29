@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ 9064c61b2537d877 -->
+<!-- doc-check: translation-of docs/spec.md @ 7f48ccbdf364acda -->
 
 # Dawn Language Specification
 
@@ -1111,24 +1111,30 @@ fn sort2[T: Ord2](xs: List[T]) -> List[T] = ...   # bound: [T: Trait (+ Trait)*]
   Omitted Type value bounds in computation contracts are empty. Data
   representation parameters and generated introductions retain their own duty.
 - **Injection is a per-trait property**: whether a trait's method names occupy the function
-  namespace is decided by that trait. Today a `trait` declaration always injects, and the six
-  built-in traits `Ord`/`Eq`/`Hash`/`Show`/`Iter`/`Len` inject too; **the twenty-one whose method name the
+  namespace is decided by that trait. Today a `trait` declaration always injects, and the eight
+  built-in traits `Ord`/`Eq`/`Hash`/`Show`/`Iter`/`Len`/`Product`/`FnProduct` inject too;
+  `Snapshotable` and `Sendable` are zero-method closed marker traits (no method names to inject;
+  see §10.6 `std/shared`); **the twenty-one whose method name the
   language consumes on the user's behalf do not**, and their method names appear only in impl
   bodies, in documentation and in error messages: `Index` (consumed by `[]`, §4.8), `Display`
   (consumed by `to_string` and `${...}`, §4.3), the six arithmetic traits
   `Add`/`Sub`/`Mul`/`Div`/`Rem`/`Neg` (consumed by the operators, §4.3), `FromInt`/`FromFloat`
   (consumed by numeric literals, §1.5) and `StagedIter`/`StagedVar` (consumed by the staged
   `for`, §4.7), `StagedCond`/`StagedResult` (staged `if`, §4.6), and the seven bitwise and shift traits below.
-- **Twenty-seven built-in traits**: `Ord` (`cmp`, behind ordering beyond `<`/`<=`), `Eq` (`eq`, behind
+- **Thirty-one built-in traits**: `Ord` (`cmp`, behind ordering beyond `<`/`<=`), `Eq` (`eq`, behind
   `==`/`!=`), `Hash` (`hash`), `Show` (`show`, the **nested** rendering, and the bound
   `to_string` asks for), `Iter` (behind `for..in`, §4.7), `Len` (`len`, the number of elements a
   container holds), `Index` (behind `[]`, §4.8),
   `Display` (`display`, the **top-level** rendering, behind `to_string` and `${...}`, §4.3),
+  `Product` and `FnProduct` (structural product and parameter-product isomorphisms, below),
+  `Snapshotable` and `Sendable` (closed zero-method marker traits for cross-domain transfer and
+  immutable snapshots, forbidding manual impls, with `Snapshotable[T]: Sendable[T]`, §10.6 `std/shared`),
   the six arithmetic traits behind `+ - * / %` and unary `-` (see their entry below),
   `FromInt`/`FromFloat` behind numeric literals (the entry after that), and
   `StagedIter`/`StagedVar` behind the staged `for`, `StagedCond`/`StagedResult` behind the staged `if`, and the seven bitwise and shift traits.
   The impls for the scalars ship with the language;
   `derive Ord` / `derive Show` / `derive Product` cast an ordinary impl, and on a generic type a conditional impl (`derive Product` applies only to records and places no `Product` bound on field type parameters);
+  `opaque type` additionally supports explicit `derive Snapshotable` / `derive Sendable` (checked against the underlying representation in the declaring module);
   `Display` cannot be derived (the reason is under `Display` below).
   A tuple has no head, so no impl can be written for it; the first four and `Product` are synthesised
   structurally for tuples by the compiler.
@@ -1262,7 +1268,8 @@ checks remain independent of ordinary closure value captures.
   `effect Shl = !T.Shl`.
   The language provides the seven impls only for Int, binding each Amount to Int. Opaque types
   inherit none of them and need explicit impls in their declaring module. Amounts from different
-  bounds are distinct; no associated-type equality constraint is provided. All seven trait
+  bounds are distinct; when they need to coincide, write an explicit associated-type equality
+  constraint in the bracketed parameter list (such as `T.ShlAmount = Int`, below). All seven trait
   names also reserve effect declaration positions.
 
 #### Coherence, associated types, and associated effects
@@ -1282,8 +1289,8 @@ checks remain independent of ordinary closure value captures.
   constant dictionary at compile time, while `Eq[List[T]]` (with `T` rigid) is built at run time
   from `Eq[T]`. No dyn (for heterogeneous collections see "Heterogeneous collections" at the end
   of this section; the reasoning behind the verdict and the conditions for reopening it are in
-  [trait.md](trait.md) §10), no supertraits, no specialisation (no asking "which one is more
-  specific"). A trait method's effect row is a full row: pure, `!io`, effect variables, named
+  [trait.md](trait.md) §10), no specialisation (no asking "which one is more
+  specific"); supertrait declarations and entailment are covered at the start of this section. A trait method's effect row is a full row: pure, `!io`, effect variables, named
   labels and associated-effect projections are all admitted (§6.5 Boundaries); an impl's effect ⊑
   the trait declaration's (after reduction through that impl's bindings), the two sides' effect
   variables are paired by position, and **the labels and forwarded associated-effect projections must match exactly on both sides**: each
@@ -1442,8 +1449,9 @@ fn head_or[C: Head[c] + ^{c}, ^c](c: C, d: C.Item) -> C.Item =   # the projectio
     - `Bytes`: seed `1`, then `h = 31*h + b` byte by byte, with `b` the **signed** byte
       (−128..127). Exactly the same shape as the composite rule above — fold each byte as one
       part.
-  - `List` is not in this list: std writes `impl[T: Eq] Eq[List[T]]` and the corresponding
-    `Hash`/`Ord`. `Map`/`Set`/tuples still go through synthesis.
+  - `List`, `Map`, and `Set` are not in this list: std provides explicit conditional `impl Eq`
+    and `impl Hash` for all three (plus `Ord` for `List`). Tuples and non-overridden ADTs go
+    through structural synthesis.
 - **Trait methods and functions with bounds can be used as function values directly**: once the
   expected function type settles the subject, the compiler writes the eta expansion and the
   bound is discharged to a dictionary there. When the bound belongs to the **enclosing**
@@ -2726,12 +2734,6 @@ Surface spelling and full constraints are in [mem-capture-scope-design.md](mem-c
   io and effects are not settled at closure creation.
 
 
-K2 provides the type and syntax foundation. K3a supplies fresh domains, allocation
-domains and the complete Mem[s] contract. K3b-1 provides trait Capture syntax and static contracts. K3b-2 adds actual
-environments, data summaries, computation defaults and required library contracts.
-The remaining exits are a separate slice. Domain discharge and control boundaries
-remain in K4; ctl_cross and ctl_store keep their established baseline. This
-staging does not claim that #847 is complete.
 Scope and Capture have separate identities and
 parameter axes rather than being value types. Function environment bounds and
 calling effects are stored separately. Internal Scope binders compare modulo
@@ -2762,8 +2764,7 @@ without comments and preserves comments inside a set.
 Explicit applications check kinds and substitute static contracts. Calls infer
 declared axes from arguments and result expectations. Omitted computation Type
 value bounds are empty; data representation and generated introduction contracts
-retain their separate duty. Remaining exits and K4 obligations follow their
-respective implementation slices.
+retain their separate duty.
 
 ### 6.3 Effect polymorphism
 
@@ -4812,21 +4813,14 @@ two together; one module too many or too few fails it):
 - `std/set`: `Set`
 - `std/hamt`: internal module, the representation of `Map`/`Set`
 - `std/pvec`: internal module, the representation of `List`
-- `std/mem`: flat, mutable buffers of 64-bit integers, `I64Buf`, with their scope
-  effect `Mem` and `with_mem` (design in [`mem-buffer-design.md`](mem-buffer-design.md)).
-  A buffer exists only inside `with_mem`: a function that reads or writes one carries
-  `!Mem`, and the checker refuses four kinds of escape by the identity of `std/mem`'s
-  `Mem` (the result type of `with_mem` may not contain a buffer, a function type
-  whose row carries `Mem`, or any type variable; only `std/mem` may install a handler for `Mem`; an effect
-  operation's signature and a handler's `var` may not contain a buffer; a function
-  value carrying `Mem` may not cross a `use java` call)
-  The handler cell restriction in the preceding list is superseded by the
-  installation lifetime rule in §6.2.1. Cells installed and used within a buffer's
-  Scope may retain that buffer. Writes and aliases preserve full support and
-  invariant contents.
-  **The current four rules do not close hidden-capture and purity gaps.**
-  Their settled replacement is pending implementation in §6.2.1; the current
-  restrictions above are not a complete guarantee against escape.
+- `std/mem`: flat, mutable buffers of 64-bit integers (`I64Buf`) and 64-bit floats (`F64Buf`),
+  with their scope effect `Mem[s]` and `with_mem` (design in [`mem-buffer-design.md`](mem-buffer-design.md)).
+  Buffers are isolated by the scope and capture contract in §6.2.1: functions reading or writing
+  a buffer carry `!Mem[s]`, only `std/mem` may install a handler for `Mem`, and buffers cannot
+  leave their lexical scope or cross a `use java` boundary. Handler cells installed and used
+  within a buffer's Scope may retain that buffer while writes and aliases preserve full static
+  support and invariant contents; provenance-tracked freeze summaries and call-scoped function
+  parameter contracts close escape paths through closures, higher-order calls, and continuations (§6.2.1).
 - `std/gpu`: the host side of a GPU, the `Gpu` effect and device buffers (§12.6)
 - `std/memfs`: an in-memory `Fs` handler for tests; the rest of this specification does
   not discuss it, and its design is in [`fs-real-path-design.md`](fs-real-path-design.md)
@@ -5862,20 +5856,27 @@ pub fn dist(a: Point, b: Point) -> Float =
 
 fn double(x: Int) = x * 2        # a private function may omit the return type (§3.1)
 
-# ---- expressions ----
+# ---- expressions and patterns ----
 let n = 42                       # immutable binding
+let ch = b'{'                    # ASCII code literal (Int 0..127, §1.5)
+let tag = b"GET "                # pure-ASCII byte string literal (zero-alloc Bytes, §1.5)
 var acc = 0                      # mutable binding
 acc = acc + 1                    # assignment (var only)
-let (a, b) = pair                # destructuring
+let (a, b) = pair                # irrefutable destructuring
+let Some(v) = opt else { return fallback }  # early-exit destructuring (§4.2)
 if x > 0 { "pos" } else { "non-pos" }
 match opt { Some(v) -> v, None -> fallback }
+match code { 0..=9 -> "digit", b'a'..=b'z' -> "lower", _ -> "other" }  # closed range patterns (§4.4)
+match line { b"GET " ++ rest -> rest, [b'#', ..tail] -> tail, _ -> line }  # zero-copy BytesView patterns (§4.4)
+for i in 0..=n { acc = acc + i } # inclusive integer range loop (overflow-free, §4.7)
 xs |> filter(x => x > 0) |> map(x => to_string(x)) |> join(", ")
 xs[0]                            # subscript: goes through the Index trait; out of range panics, enquire with get (§4.8)
 [a, ..xs, if c { b }]            # list elements: spread / conditional; newlines separate too (§4.11)
 read_file(path)?                 # Result propagation
 if n < 0 { return "negative" }   # early return (§4.9)
-xs.each { x => println("${x}") }  # tail block: the last argument (§4.3)
+xs.map { x => x * 2 }            # tail block: the last argument (§4.3)
 with f <- bracket(open(p), close)  # the rest of the block becomes the use closure (§4.10)
+with @s <- arena.with_arena()    # named scope resource sugar (or `with <- arena.with_arena()` when unique, §4.10)
 comptime { heavy_pure_calc() }   # compile-time evaluation
 
 # ---- local functions inside a block (recursive, §3.1) ----
