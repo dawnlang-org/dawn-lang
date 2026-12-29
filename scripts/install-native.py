@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install the Linux x86_64 release as bin/dawn, without a runtime launcher."""
+"""Install a Dawn native release binary as bin/dawn, without a runtime launcher."""
 
 import argparse
 import hashlib
@@ -22,10 +22,39 @@ if REPOSITORY.startswith("@"):
     # that the downloaded installer remains a single file.
     import repo_env
     REPOSITORY = "https://github.com/" + repo_env.github_repo()
-ASSET = "dawnc-linux-x86_64"
-TARGET = "x86_64-unknown-linux-gnu"
+ASSET = platforms.LINUX_X86_64.asset
+TARGET = platforms.LINUX_X86_64.target
 METADATA = "dawn-toolchain.json"
 INSTALL_INPUTS = (ASSET, ASSET + ".sha256", METADATA)
+# Release artifacts currently publish linux-x86_64; expand this tuple when
+# additional native platform binaries are shipped alongside it.
+PUBLISHED_PLATFORMS = (platforms.LINUX_X86_64,)
+PLATFORM_ALIASES = {
+    "linux-arm64": "linux-aarch64",
+    "macos-arm64": "darwin-arm64",
+}
+
+
+def resolve_install_platform(platform_name=None):
+    """Resolve the target PlatformSpec from an explicit --platform override or
+    by detecting the current host (system, machine)."""
+    if platform_name is None:
+        return platforms.detect_host_platform(platform.system(), platform.machine())
+    trimmed = platform_name.strip()
+    canonical = PLATFORM_ALIASES.get(trimmed.lower(), trimmed)
+    try:
+        return platforms.resolve_platform(canonical)
+    except ValueError as exc:
+        supported = ", ".join(spec.key for spec in platforms.PLATFORMS)
+        raise ValueError(
+            f"unsupported platform {platform_name!r}: expected one of {supported} "
+            "(aliases: linux-arm64, macos-arm64) or a supported target triple/asset name"
+        ) from exc
+
+
+def install_inputs_for(spec=None):
+    resolved = platforms.LINUX_X86_64 if spec is None else spec
+    return (resolved.asset, resolved.asset + ".sha256", METADATA)
 
 
 def download(url, *, expected=None, validate=None, pin=None):
@@ -186,8 +215,13 @@ def validate_dual_cc_cross_check(dual, native_sha256=None):
     )
 
 
-def metadata_for(raw, tag, environment="prod"):
+def metadata_for(raw, tag, environment="prod", spec=None):
     """Validate dawn-toolchain.json (schema 2 dual-chain or schema 3 pure-native)."""
+    target_spec = (
+        platforms.LINUX_X86_64
+        if spec is None
+        else (spec if isinstance(spec, platforms.PlatformSpec) else resolve_install_platform(spec))
+    )
     info = parse_json(raw)
     require(type(info) is dict and "schema" in info, "metadata: expected object with schema")
     schema = info["schema"]
@@ -207,12 +241,12 @@ def metadata_for(raw, tag, environment="prod"):
     native = info["native"]
     shape(native, "name kind stage sha256 size build_id target", "native")
     require((native["name"], native["kind"], native["stage"], native["target"]) ==
-            (ASSET, "native-elf", "B", TARGET), "native identity differs")
+            (target_spec.asset, target_spec.kind, "B", target_spec.target), "native identity differs")
     require(is_sha(native["sha256"]) and type(native["size"]) is int and native["size"] > 0 and
             is_build_id(native["build_id"]), "native digest, size or build id is invalid")
     builder = info["builder"]
     shape(builder, "name kind stage sha256 version build_id", "builder")
-    require((builder["name"], builder["kind"], builder["stage"]) == ("dawnc-stage-a", "native-elf", "A"),
+    require((builder["name"], builder["kind"], builder["stage"]) == ("dawnc-stage-a", target_spec.kind, "A"),
             "builder must be the native stage A")
     require(builder["version"] == release["version"], "builder version differs from the release")
     require(is_sha(builder["sha256"]) and is_build_id(builder["build_id"]), "builder identity is invalid")
@@ -225,7 +259,8 @@ def metadata_for(raw, tag, environment="prod"):
     historical = type(seed_tag) is str and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", seed_tag)
     if not historical:
         release_tag(seed_tag, environment)
-    require(seed["kind"] == "native-elf" and seed["asset"] == ASSET and seed["target"] == TARGET and
+    require(seed["kind"] == target_spec.kind and seed["asset"] == target_spec.asset and
+            seed["target"] == target_spec.target and
             seed_version and (not historical or seed_version[1] == seed_tag[1:]) and
             version_key(seed_version[1]) <= version_key(release["version"]),
             "invalid bootstrap seed identity")
@@ -260,19 +295,24 @@ def verify_elf(data, target=TARGET):
     platforms.verify_binary(data, target=target)
 
 
-def verify_payload(payload, checksum, info, asset=ASSET, target=TARGET):
+def verify_payload(payload, checksum, info, asset=None, target=None):
+    resolved_asset = ASSET if asset is None else asset
+    resolved_target = TARGET if target is None else target
     digest = hashlib.sha256(payload).hexdigest()
-    require(checksum.decode("ascii") == f"{digest}  {asset}\n", "native checksum mismatch")
+    require(checksum.decode("ascii") == f"{digest}  {resolved_asset}\n", "native checksum mismatch")
     require(info["native"]["sha256"] == digest and info["native"]["size"] == len(payload),
             "metadata native SHA-256 or size mismatch")
-    platforms.verify_binary(payload, target=target)
+    platforms.verify_binary(payload, target=resolved_target)
 
 
-def install(tag=None, prefix=None, from_dir=None, environment="prod"):
-    host = platforms.detect_host_platform()
-    require(host == platforms.LINUX_X86_64,
-            f"unsupported platform: release schema 2 native installation ships only {ASSET}; "
-            f"detected {host.key} ({host.target}); select the explicit JVM toolchain for other platforms")
+def install(tag=None, prefix=None, from_dir=None, environment="prod", platform_name=None,
+            supported_platforms=None):
+    spec = resolve_install_platform(platform_name)
+    allowed = PUBLISHED_PLATFORMS if supported_platforms is None else tuple(supported_platforms)
+    published_assets = ", ".join(item.asset for item in allowed)
+    require(spec in allowed,
+            f"unsupported platform: release native installation currently ships {published_assets}; "
+            f"selected {spec.key} ({spec.target}); select the explicit JVM toolchain for other platforms")
     require(not from_dir or tag, "--from-dir requires --tag")
     if environment == "rehearsal":
         rehearsal_destination(prefix)
@@ -288,16 +328,21 @@ def install(tag=None, prefix=None, from_dir=None, environment="prod"):
             return raw
         return download(base + "/" + name, validate=validate, pin=pin)
 
-    info = metadata_for(fetch(METADATA, lambda raw: metadata_for(raw, tag, environment),
-                              dict(tag=tag, schema=2)), tag, environment)
+    info = metadata_for(fetch(METADATA, lambda raw: metadata_for(raw, tag, environment, spec=spec),
+                              dict(tag=tag, schema=2, platform=spec.key)), tag, environment, spec=spec)
     # Rehearsal never treats local files as origin evidence.
     if not from_dir or environment == "rehearsal":
         release_origin(tag, environment, info["release"]["commit"])
     def checksum_check(raw):
-        require(re.fullmatch(rb"[0-9a-f]{64}  " + ASSET.encode() + rb"\n", raw), "native checksum mismatch")
-    checksum = fetch(ASSET + ".sha256", checksum_check, dict(algorithm="sha256", name=ASSET))
-    payload = fetch(ASSET, lambda raw: verify_payload(raw, checksum, info), info["native"]["sha256"])
-    verify_payload(payload, checksum, info)
+        require(re.fullmatch(rb"[0-9a-f]{64}  " + re.escape(spec.asset.encode()) + rb"\n", raw),
+                "native checksum mismatch")
+    checksum = fetch(spec.asset + ".sha256", checksum_check, dict(algorithm="sha256", name=spec.asset))
+    payload = fetch(
+        spec.asset,
+        lambda raw: verify_payload(raw, checksum, info, asset=spec.asset, target=spec.target),
+        info["native"]["sha256"],
+    )
+    verify_payload(payload, checksum, info, asset=spec.asset, target=spec.target)
     destination = Path(prefix or Path.home() / ".local").absolute() / "bin"
     destination.mkdir(parents=True, exist_ok=True)
     # Refuse a bin symlink. Replacing a dawn symlink below replaces its directory
@@ -334,9 +379,10 @@ def main():
     parser.add_argument("--prefix", help="install prefix (default: ~/.local)")
     parser.add_argument("--from-dir", help="use an already downloaded release set with --tag")
     parser.add_argument("--env", choices=("prod", "rehearsal"), default="prod")
+    parser.add_argument("--platform", help="target platform (default: auto-detect host; e.g. linux-x86_64, linux-arm64, macos-arm64)")
     args = parser.parse_args()
     try:
-        target = install(args.tag, args.prefix, args.from_dir, args.env)
+        target = install(args.tag, args.prefix, args.from_dir, args.env, platform_name=args.platform)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

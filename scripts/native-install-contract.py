@@ -344,6 +344,11 @@ def main(package):
                                  "--from-dir", str(package), "--prefix", str(prefix)],
                                 capture_output=True, text=True)
         ok(result.returncode == 0 and not result.stderr, "public installer consumes the downloaded release set")
+        result = subprocess.run([sys.executable, "scripts/install-native.py", "--tag", tag,
+                                 "--platform", "linux-x86_64",
+                                 "--from-dir", str(package), "--prefix", str(prefix)],
+                                capture_output=True, text=True)
+        ok(result.returncode == 0 and not result.stderr, "public installer accepts explicit --platform linux-x86_64")
         distributed = root / "downloaded-installer.py"
         distributed.write_bytes((package / "install-native.py").read_bytes())
         result = subprocess.run([sys.executable, str(distributed), "--tag", tag,
@@ -352,8 +357,183 @@ def main(package):
                                 capture_output=True, text=True)
         ok(result.returncode == 0 and not result.stderr,
            "published standalone installer works outside the checkout")
+        platform_parameterization_tests(ok)
         smoke(installed, root, ok)
     print(f"OK: {passed} native installation assertions")
+
+
+def _synthetic_elf64(machine):
+    """Build a minimal valid static little-endian ELF64 binary for `machine`."""
+    ehsize, phsize, shsize = 64, 56, 64
+    phoff = ehsize
+    code_off = phoff + phsize
+    code = b"\xc3" * 8
+    shoff = code_off + len(code)
+    entry = 0x400000 + code_off
+    ehdr = bytearray(64)
+    ehdr[0:7] = b"\x7fELF\x02\x01\x01"
+    struct.pack_into("<HHIQQQIHHHHHH", ehdr, 16,
+                     2, machine, 1, entry, phoff, shoff, 0, ehsize, phsize, 1, shsize, 1, 0)
+    phdr = struct.pack("<IIQQQQQQ", 1, 5, code_off, entry, entry, len(code), len(code), 0x1000)
+    shdr = struct.pack("<IIQQQQIIQQ", 0, 1, 0, entry, code_off, len(code), 0, 0, 1, 0)
+    return bytes(ehdr) + phdr + code + shdr
+
+
+def _synthetic_macho_arm64():
+    """Build a minimal valid ARM64 Mach-O executable with __TEXT, LC_MAIN, and libSystem."""
+    seg_cmd = struct.pack("<II16sQQQQIIII",
+                          installer.platforms.LC_SEGMENT_64, 72, b"__TEXT".ljust(16, b"\x00"),
+                          0x100000000, 0x1000, 0, 128, 5, 5, 0, 0)
+    main_cmd = struct.pack("<IIQQ", installer.platforms.LC_MAIN, 24, 0, 0)
+    dylib_path = b"/usr/lib/libSystem.B.dylib\x00"
+    dylib_size = 24 + ((len(dylib_path) + 3) & ~3)
+    dylib_cmd = struct.pack("<IIIIII", installer.platforms.LC_LOAD_DYLIB, dylib_size, 24, 0, 0, 0) + \
+        dylib_path.ljust(dylib_size - 24, b"\x00")
+    cmds = seg_cmd + main_cmd + dylib_cmd
+    hdr = struct.pack("<IIIIIIII", 0xfeedfacf, installer.platforms.CPU_TYPE_ARM64, 0,
+                      installer.platforms.MH_EXECUTE, 3, len(cmds), 0, 0)
+    return (hdr + cmds).ljust(256, b"\x00")
+
+
+def _synthetic_metadata(spec, payload, schema=3):
+    digest = hashlib.sha256(payload).hexdigest()
+    other_digest = hashlib.sha256(b"gcc-secondary-" + payload).hexdigest()
+    commit = "a" * 40
+    seed_commit = "b" * 40
+    sha_a = "c" * 64
+    meta = {
+        "schema": schema,
+        "release": {"tag": "v0.111.0", "version": "0.111.0", "commit": commit},
+        "native": {
+            "name": spec.asset, "kind": spec.kind, "stage": "B",
+            "sha256": digest, "size": len(payload), "build_id": "b1:" + "1" * 64,
+            "target": spec.target,
+        },
+        "builder": {
+            "name": "dawnc-stage-a", "kind": spec.kind, "stage": "A",
+            "sha256": sha_a, "version": "0.111.0", "build_id": "b1:" + "2" * 64,
+        },
+        "bootstrap": {
+            "seed": {
+                "kind": spec.kind, "tag": "v0.110.0", "commit": seed_commit,
+                "asset": spec.asset, "sha256": "d" * 64, "size": 1024,
+                "target": spec.target, "version": "dawnc 0.110.0 (native)",
+                "build_id": "b1:" + "3" * 64,
+            },
+            "std": {"algorithm": "sha256", "commit": seed_commit, "sha256": "e" * 64},
+            "runtime": {"algorithm": "sha256", "commit": seed_commit, "sha256": "f" * 64},
+            "parent_receipt_sha256": None,
+        },
+        "recipe": {
+            "inputs_sha256": "1" * 64, "toolchain_sha256": "2" * 64, "recipe_sha256": "3" * 64,
+        },
+        "proof": {"name": "native-bootstrap.json", "sha256": "4" * 64},
+    }
+    if schema == 2:
+        meta["jvm_reference"] = {
+            "name": "dawn-selfhost.jar", "kind": "jvm-jar", "sha256": "5" * 64,
+            "commit": commit, "jdk_equivalence_sha256": "6" * 64,
+        }
+    else:
+        meta["dual_cc_cross_check"] = {
+            "primary_family": "clang", "secondary_family": "gcc",
+            "b_clang_sha256": digest, "c_clang_sha256": digest,
+            "b_gcc_sha256": other_digest, "c_gcc_sha256": other_digest,
+            "cross_clang_sha256": digest, "cross_gcc_sha256": other_digest,
+            "emit_c_clang_sha256": "7" * 64, "emit_c_gcc_sha256": "7" * 64,
+        }
+    return meta
+
+
+def platform_parameterization_tests(ok):
+    """Exercise T3-05 multi-arch platform detection, --platform override, and fail-closed checks."""
+    # 1. Auto-detection across supported hosts and fail-closed on unsupported hosts.
+    for system, machine, expected in (
+        ("Linux", "x86_64", installer.platforms.LINUX_X86_64),
+        ("Linux", "amd64", installer.platforms.LINUX_X86_64),
+        ("Linux", "aarch64", installer.platforms.LINUX_AARCH64),
+        ("Linux", "arm64", installer.platforms.LINUX_AARCH64),
+        ("Darwin", "arm64", installer.platforms.DARWIN_ARM64),
+        ("Darwin", "aarch64", installer.platforms.DARWIN_ARM64),
+    ):
+        with patch.object(installer.platform, "system", return_value=system), \
+             patch.object(installer.platform, "machine", return_value=machine):
+            ok(installer.resolve_install_platform(None) == expected,
+               f"auto-detect ({system}, {machine}) -> {expected.key}")
+    for bad_sys, bad_mach in (("Windows", "AMD64"), ("Darwin", "x86_64"), ("FreeBSD", "riscv64")):
+        with patch.object(installer.platform, "system", return_value=bad_sys), \
+             patch.object(installer.platform, "machine", return_value=bad_mach):
+            caught = None
+            try:
+                installer.resolve_install_platform(None)
+            except ValueError as exc:
+                caught = exc
+            ok(caught is not None and "unsupported platform" in str(caught),
+               f"auto-detect ({bad_sys}, {bad_mach}) fails closed")
+
+    # 2. Explicit --platform resolution (canonical keys, aliases, triples, assets) and unknown fail-closed.
+    for name, expected in (
+        ("linux-x86_64", installer.platforms.LINUX_X86_64),
+        ("x86_64-unknown-linux-gnu", installer.platforms.LINUX_X86_64),
+        ("dawnc-linux-x86_64", installer.platforms.LINUX_X86_64),
+        ("linux-aarch64", installer.platforms.LINUX_AARCH64),
+        ("linux-arm64", installer.platforms.LINUX_AARCH64),
+        ("aarch64-unknown-linux-gnu", installer.platforms.LINUX_AARCH64),
+        ("dawnc-linux-aarch64", installer.platforms.LINUX_AARCH64),
+        ("darwin-arm64", installer.platforms.DARWIN_ARM64),
+        ("macos-arm64", installer.platforms.DARWIN_ARM64),
+        ("aarch64-apple-darwin", installer.platforms.DARWIN_ARM64),
+        ("dawnc-darwin-arm64", installer.platforms.DARWIN_ARM64),
+    ):
+        ok(installer.resolve_install_platform(name) == expected,
+           f"--platform {name} -> {expected.key}")
+        ok(installer.install_inputs_for(expected) ==
+           (expected.asset, expected.asset + ".sha256", installer.METADATA),
+           f"install_inputs_for({expected.key}) matches asset tuple")
+    for bad in ("", "windows-x86_64", "macos-x86_64", "plan9-mips"):
+        caught = None
+        try:
+            installer.resolve_install_platform(bad)
+        except ValueError as exc:
+            caught = exc
+        ok(caught is not None and "unsupported platform" in str(caught),
+           f"--platform {bad!r} fails closed")
+
+    # 3. Parameterized metadata_for + verify_payload for linux-aarch64 and darwin-arm64 (schema 2 & 3).
+    payloads = {
+        installer.platforms.LINUX_X86_64: _synthetic_elf64(installer.platforms.EM_X86_64),
+        installer.platforms.LINUX_AARCH64: _synthetic_elf64(installer.platforms.EM_AARCH64),
+        installer.platforms.DARWIN_ARM64: _synthetic_macho_arm64(),
+    }
+    for spec, payload in payloads.items():
+        digest = hashlib.sha256(payload).hexdigest()
+        checksum = f"{digest}  {spec.asset}\n".encode("ascii")
+        for schema in (2, 3):
+            raw_meta = json.dumps(_synthetic_metadata(spec, payload, schema=schema)).encode("utf-8")
+            parsed = installer.metadata_for(raw_meta, "v0.111.0", "prod", spec=spec)
+            ok(parsed["native"]["target"] == spec.target,
+               f"metadata_for schema {schema} accepts {spec.key}")
+            installer.verify_payload(payload, checksum, parsed, asset=spec.asset, target=spec.target)
+            ok(True, f"verify_payload accepts {spec.key} schema {schema} binary")
+            other = installer.platforms.LINUX_X86_64 if spec != installer.platforms.LINUX_X86_64 else installer.platforms.LINUX_AARCH64
+            caught = None
+            try:
+                installer.metadata_for(raw_meta, "v0.111.0", "prod", spec=other)
+            except ValueError as exc:
+                caught = exc
+            ok(caught is not None and "native identity differs" in str(caught),
+               f"metadata_for rejects {spec.key} metadata when requesting {other.key}")
+
+    # 4. CLI --platform fail-closed on unpublished or unknown platforms before any download.
+    for cli_plat in ("linux-arm64", "macos-arm64", "windows-x86_64"):
+        res = subprocess.run(
+            [sys.executable, str(Path(__file__).with_name("install-native.py")),
+             "--tag", "v0.111.0", "--platform", cli_plat],
+            env={"PATH": "/nonexistent", "HOME": "/nonexistent", "LANG": "C.UTF-8"},
+            capture_output=True, text=True,
+        )
+        ok(res.returncode == 1 and "unsupported platform" in res.stderr,
+           f"CLI --platform {cli_plat} fails closed with clear diagnostic")
 
 
 def smoke(installed, root, ok):
@@ -450,5 +630,22 @@ def smoke(installed, root, ok):
        "consumer uses embedded std/runtime without a source tree or seed cache")
 
 
+def run_self_test():
+    count = 0
+
+    def _ok(condition, name):
+        nonlocal count
+        if not condition:
+            raise AssertionError(name)
+        count += 1
+        print("OK  " + name, flush=True)
+
+    platform_parameterization_tests(_ok)
+    print(f"OK: {count} native installer platform parameterization assertions")
+
+
 if __name__ == "__main__":
-    main(sys.argv[1])
+    if len(sys.argv) == 2 and sys.argv[1] == "--self-test":
+        run_self_test()
+    else:
+        main(sys.argv[1])
