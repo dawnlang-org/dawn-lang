@@ -48,6 +48,8 @@ prints how many there are on every run.
 
 | [l4b-range-patterns-design.md](l4b-range-patterns-design.md) | current | Wave 3 `L4b-1`：闭区间模式 `lo..=hi`（整数、ASCII 字节、`std/int` 定宽整数与 `Char`）、防溢出区间穷尽性与不可达臂判定，以及 `INT_MAX` 安全的含上界循环 `for i in lo..=hi`。 |
 
+| [l4b2-bytesview-patterns-design.md](l4b2-bytesview-patterns-design.md) | current | Wave 3 `L4b-2`：最小纯 ASCII `b"..."` 字面量（常量零分配 `CBytes`）与 `BytesView` 零拷贝序列/前缀模式（`b"GET " ++ rest`、`[b'"', ..tail]`、受控 `std/view` 降级协议）。 |
+
 ## 权威规范
 
 | 文档 | 生命周期 | 说明 |
