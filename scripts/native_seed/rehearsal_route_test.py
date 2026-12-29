@@ -14,13 +14,14 @@ from native_seed import contract as c, environment, test_support
 
 ROOT = Path(__file__).resolve().parents[2]
 CONDITION = "github.event_name == 'workflow_dispatch' && inputs.operation == 'rehearsal'"
-# Exact production job bytes, refreshed for P3-5b's verified acquisition steps.
+# Exact production job bytes, refreshed for P3-5b's verified acquisition steps
+# and the explicit GH_TOKEN env on release's produce step.
 # Independent goldens also run in shallow hosted checkouts without fetching history.
 PRODUCTION_JOBS = {
     'verified': '6232206575bd93e8d60bf8f7a6a70a08cbee77b0c826dd0056b7db2ab50c51af',
     'release-jar': 'bbe095bb7aee437191cc0d564b1861decd34e71d94ba6444006da4a3f40cdff9',
     'native-chain': '80901be52356af011fbb085b852539ef03c76d9c978a12eef548f0648e7f3f86',
-    'release': '39eadbbfa38c4f97b159d4f9a7abb21c5b4639faed44b7da50bf00e15ed0aa24',
+    'release': 'b7c91c7e9463c52a0bbd713e685b99f1e957241630772257231b953688c81d0c',
 }
 
 

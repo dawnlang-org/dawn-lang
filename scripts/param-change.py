@@ -316,6 +316,20 @@ def compare(old, new, decls):
     changes = 0
     for (item, name), news in sorted(decls.items()):
         if item not in old:
+            if item in new:
+                if len(news) > 1:
+                    fails.append(f"FAIL Param-Change({item}): {name} is declared as"
+                                 f" {' and '.join(sorted(news))}; one slot, one new name")
+                else:
+                    (z,) = tuple(news)
+                    if z == "-" or z in new[item]:
+                        notes.append(f"NOTE Param-Change({item}): {name} -> {z}"
+                                     " is declared for a callee added after N-1")
+                    else:
+                        fails.append(f"FAIL Param-Change({item}): {name} -> {z}, but HEAD"
+                                     f" has ({', '.join(new[item]) or 'none'})")
+                used.add((item, name))
+                continue
             near = difflib.get_close_matches(item, list(old), n=3)
             fails.append(f"FAIL Param-Change({item}): no such N-1 item"
                          + (f" (closest: {', '.join(near)})" if near else ""))
@@ -487,6 +501,21 @@ CASES = (
     ("one slot declared two ways",
      _with(fns=("split", "fn split(s: String, delim: String) -> List[String]")),
      ["Param-Change(str.split): sep -> delim", "Param-Change(str.split): sep -> by"], 1),
+    ("a callee added after N-1, renamed in a later range commit",
+     _doc(fns=[_SPLIT, _REMF, _MAP, ("added", "fn added(s: String, to: Int) -> String")],
+          builtins=_BASE["builtins"], prelude=_BASE["prelude"],
+          traits=_BASE["traits"], effects=_BASE["effects"]),
+     ["Param-Change(str.added): end -> to"], 0),
+    ("a callee added after N-1 with a declared name HEAD does not have",
+     _doc(fns=[_SPLIT, _REMF, _MAP, ("added", "fn added(s: String, to: Int) -> String")],
+          builtins=_BASE["builtins"], prelude=_BASE["prelude"],
+          traits=_BASE["traits"], effects=_BASE["effects"]),
+     ["Param-Change(str.added): end -> until"], 1),
+    ("a callee added after N-1 with one slot declared two ways",
+     _doc(fns=[_SPLIT, _REMF, _MAP, ("added", "fn added(s: String, to: Int) -> String")],
+          builtins=_BASE["builtins"], prelude=_BASE["prelude"],
+          traits=_BASE["traits"], effects=_BASE["effects"]),
+     ["Param-Change(str.added): end -> to", "Param-Change(str.added): end -> s"], 1),
 )
 
 # Inputs the reader must refuse rather than read as "no callees".

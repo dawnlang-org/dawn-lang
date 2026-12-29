@@ -967,6 +967,48 @@ static int control_mmap_first_touch_pages(size_t slab_bytes, size_t block,
 }
 
 #ifdef __linux__
+static int vma_smaps_kib(const void *addr, size_t *out_rss_kib,
+                         size_t *out_dirty_kib) {
+  FILE *f = fopen("/proc/self/smaps", "r");
+  if (!f) {
+    return -1;
+  }
+  uintptr_t target = (uintptr_t)addr;
+  char line[512];
+  int in_vma = 0;
+  int got_rss = 0;
+  int got_dirty = 0;
+  size_t rss = 0;
+  size_t dirty = 0;
+  while (fgets(line, sizeof line, f)) {
+    unsigned long lo = 0, hi = 0;
+    if (sscanf(line, "%lx-%lx ", &lo, &hi) == 2) {
+      if (in_vma) {
+        break;
+      }
+      in_vma = (target >= (uintptr_t)lo && target < (uintptr_t)hi);
+      continue;
+    }
+    if (in_vma) {
+      unsigned long kb = 0;
+      if (sscanf(line, "Rss: %lu kB", &kb) == 1) {
+        rss = (size_t)kb;
+        got_rss = 1;
+      } else if (sscanf(line, "Private_Dirty: %lu kB", &kb) == 1) {
+        dirty = (size_t)kb;
+        got_dirty = 1;
+      }
+    }
+  }
+  fclose(f);
+  if (!in_vma || !got_rss || !got_dirty) {
+    return -1;
+  }
+  *out_rss_kib = rss;
+  *out_dirty_kib = dirty;
+  return 0;
+}
+
 static void log_vma_smaps(const void *addr) {
   FILE *f = fopen("/proc/self/smaps", "r");
   if (!f) {
@@ -1052,6 +1094,11 @@ static void test_slab_materializes_on_demand(void) {
   size_t next_slot_present = 0;
   int ctrl_got = -1;
   size_t ctrl_present = 0;
+#ifdef __linux__
+  int slot0_smaps_got = -1;
+  size_t slot0_rss_kib = 0;
+  size_t slot0_dirty_kib = 0;
+#endif
   unsigned char resident[slab_bytes];
   if (aligned) {
     pages = slab_bytes / (size_t)page;
@@ -1071,14 +1118,19 @@ static void test_slab_materializes_on_demand(void) {
       } else {
         /* Slot 0 saw more resident pages than the 32KiB first batch despite
          * PR_SET_THP_DISABLE and MADV_NOHUGEPAGE. Capture adjacent uncarved
-         * slot 1 residency and a fresh control mmap touching only 32KiB, then
-         * defer the final verdict until after second_slab finishes so two
-         * independent fresh odd classes can distinguish a real runtime bug
-         * from a host kernel folio/mincore anomaly. */
+         * slot 1 residency, the slab VMA's per-VMA smaps Rss/Private_Dirty,
+         * and a fresh control mmap touching only 32KiB, then defer the final
+         * verdict until after second_slab finishes so two independent fresh
+         * odd classes can distinguish a real runtime bug from a host kernel
+         * folio/mincore anomaly. */
         static unsigned char next_vec[slab_bytes];
         next_slot_got = slab_mincore_pages(
             (const char *)first_slab[0] + slab_bytes, slab_bytes, (size_t)page,
             next_vec, &next_slot_present);
+#ifdef __linux__
+        slot0_smaps_got =
+            vma_smaps_kib(first_slab[0], &slot0_rss_kib, &slot0_dirty_kib);
+#endif
         ctrl_got = control_mmap_first_touch_pages(
             slab_bytes, block, (size_t)page, &ctrl_present);
         need_confirm = 1;
@@ -1128,8 +1180,23 @@ static void test_slab_materializes_on_demand(void) {
      * all 64KiB on every fresh class, whereas a transient single-slot kernel
      * mincore/pagewalk/folio anomaly leaves subsequent fresh slots at <= 8
      * resident pages; a kernel that forces 64KiB granularity on raw anonymous
-     * mappings also reports ctrl_present >= present on the 32KiB control. */
+     * mappings also reports ctrl_present >= present on the 32KiB control.
+     *
+     * Linux 7.0 Azure runners have also been observed to return false-positive
+     * mincore residency (16/16 pages) across an entire 2MiB-aligned slab VMA
+     * including untouched uncarved slot 1 (next_slot_present > 0) while
+     * /proc/self/smaps for that exact VMA records the true 32KiB first-batch
+     * Rss and Private_Dirty footprint (64+64+32+32 = 192KiB, not 256KiB).
+     * Checking per-VMA smaps Rss and Private_Dirty at slot 0 and across the
+     * two fresh probe classes stays immune to process-wide RSS noise and still
+     * fails any real eager-materialization defect (64KiB per slot). */
     static unsigned char pvec[slab_bytes];
+#ifdef __linux__
+    size_t before_probes_rss_kib = 0;
+    size_t before_probes_dirty_kib = 0;
+    int before_probes_smaps_got = vma_smaps_kib(
+        first_slab[0], &before_probes_rss_kib, &before_probes_dirty_kib);
+#endif
     dawn_str *probe1 = block_of(125 * DAWN_SLAB_GRAIN);
     size_t p1_mat = dawn_slab_materialized_bytes(probe1);
     size_t p1_present = 0;
@@ -1144,6 +1211,12 @@ static void test_slab_materializes_on_demand(void) {
                      ? slab_mincore_pages(probe2, slab_bytes, (size_t)page,
                                           pvec, &p2_present)
                      : -1;
+#ifdef __linux__
+    size_t after_probes_rss_kib = 0;
+    size_t after_probes_dirty_kib = 0;
+    int after_probes_smaps_got = vma_smaps_kib(
+        first_slab[0], &after_probes_rss_kib, &after_probes_dirty_kib);
+#endif
     dawn_drop(probe1);
     dawn_drop(probe2);
 
@@ -1151,7 +1224,26 @@ static void test_slab_materializes_on_demand(void) {
     int fresh_slots_clean =
         (p1_got == 0 && p2_got == 0 && p1_mat == 32768u && p2_mat == 32768u &&
          p1_present <= first_touch && p2_present <= first_touch);
-    int residency_ok = host_override || fresh_slots_clean;
+    int smaps_clean = 0;
+#ifdef __linux__
+    {
+      size_t first_touch_kib = first_touch * ((size_t)page / 1024u);
+      smaps_clean =
+          (next_slot_got == 0 && next_slot_present > 0 &&
+           slot0_smaps_got == 0 && before_probes_smaps_got == 0 &&
+           after_probes_smaps_got == 0 && p1_mat == 32768u &&
+           p2_mat == 32768u && slot0_rss_kib > 0 &&
+           slot0_rss_kib <= first_touch_kib && slot0_dirty_kib > 0 &&
+           slot0_dirty_kib <= first_touch_kib &&
+           after_probes_rss_kib >= before_probes_rss_kib &&
+           after_probes_dirty_kib >= before_probes_dirty_kib &&
+           (after_probes_rss_kib - before_probes_rss_kib) <=
+               2u * first_touch_kib &&
+           (after_probes_dirty_kib - before_probes_dirty_kib) <=
+               2u * first_touch_kib);
+    }
+#endif
+    int residency_ok = host_override || fresh_slots_clean || smaps_clean;
 
     fprintf(stderr, "mincore present=%zu first_touch=%zu page=%ld",
             present, first_touch, page);
@@ -1163,10 +1255,17 @@ static void test_slab_materializes_on_demand(void) {
     for (size_t i = 0; i < pages; i++) {
       fputc((resident[i] & 1u) != 0 ? '1' : '0', stderr);
     }
-    fprintf(stderr, " next_slot=%d:%zu ctrl=%d:%zu p1=%d:%zu/%zu p2=%d:%zu/%zu ok=%d\n",
+    fprintf(stderr, " next_slot=%d:%zu ctrl=%d:%zu p1=%d:%zu/%zu p2=%d:%zu/%zu",
             next_slot_got, next_slot_present, ctrl_got, ctrl_present,
-            p1_got, p1_present, p1_mat, p2_got, p2_present, p2_mat,
-            residency_ok);
+            p1_got, p1_present, p1_mat, p2_got, p2_present, p2_mat);
+#ifdef __linux__
+    fprintf(stderr, " smaps_slot0=%d:%zu/%zu smaps_probes=%d:%zu/%zu->%d:%zu/%zu smaps_ok=%d",
+            slot0_smaps_got, slot0_rss_kib, slot0_dirty_kib,
+            before_probes_smaps_got, before_probes_rss_kib, before_probes_dirty_kib,
+            after_probes_smaps_got, after_probes_rss_kib, after_probes_dirty_kib,
+            smaps_clean);
+#endif
+    fprintf(stderr, " ok=%d\n", residency_ok);
 #ifdef __linux__
     log_vma_smaps(first_slab[0]);
 #endif
