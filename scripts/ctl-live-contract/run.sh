@@ -352,4 +352,82 @@ if "$cc_bin" "${cflags[@]}" -g -O1 -fno-omit-frame-pointer \
   echo "OK   shared_safety (TSan)"
 fi
 
+# End-to-end compiled Dawn verification: `domain_spawn` capturing an 8-byte
+# `BytesView` (direct and nested inside a List) over a 16 MiB backing buffer
+# must emit `cap_shapes` and transfer << 16 MiB (< 4096 B) under ASan+UBSan+LSan.
+mkdir -p "$work/spawn_compact/src"
+cat > "$work/spawn_compact/dawn.toml" <<'EOF'
+schema = 1
+name = "spawn_compact"
+
+[native]
+sources = ["src/probe.c"]
+EOF
+cat > "$work/spawn_compact/src/probe.c" <<'EOF'
+#include <stdint.h>
+#include "dawn_ffi.h"
+extern uint64_t dawn_dom_last_spawn_wire_bytes(void);
+int64_t DAWN_EXTERN(probe_last_spawn_wire_bytes)(void) {
+  return (int64_t)dawn_dom_last_spawn_wire_bytes();
+}
+EOF
+cat > "$work/spawn_compact/src/main.dawn" <<'EOF'
+use std/bytes
+use std/domain
+use std/view
+
+fn last_wire_bytes() -> Int !io = extern c "probe_last_spawn_wire_bytes"
+
+pub fn main() -> Unit !io = {
+  var big = bytes.utf8("ZZZZZZZZ")
+  var k = 0
+  while k < 21 {
+    big = big ++ big
+    k = k + 1
+  }
+  let v8 = view.slice(view.of(big), 8 * 1024 * 1024, 8 * 1024 * 1024 + 8)
+  let vs = [v8]
+  domain.with_domain_real(() => {
+    let h1 = match domain.domain_spawn(() => {
+      if len(v8) == 8 && view.at(v8, 0) == 90 && view.at(v8, 7) == 90 { 101 } else { -1 }
+    }) {
+      Ok(h) -> h
+      Err(e) -> panic("spawn1: " ++ e.message)
+    }
+    let wb1 = last_wire_bytes()
+    if wb1 <= 0 || wb1 >= 4096 {
+      panic("direct BytesView spawn was not compacted: wire_bytes=" ++ to_string(wb1))
+    }
+    if domain.domain_join(h1) != Ok(101) { panic("join1 failed") }
+
+    let h2 = match domain.domain_spawn(() => {
+      let w = vs[0]
+      if len(w) == 8 && view.at(w, 0) == 90 && view.at(w, 7) == 90 { 202 } else { -2 }
+    }) {
+      Ok(h) -> h
+      Err(e) -> panic("spawn2: " ++ e.message)
+    }
+    let wb2 = last_wire_bytes()
+    if wb2 <= 0 || wb2 >= 4096 {
+      panic("List[BytesView] spawn was not compacted: wire_bytes=" ++ to_string(wb2))
+    }
+    if domain.domain_join(h2) != Ok(202) { panic("join2 failed") }
+  })
+}
+EOF
+dawn_emitc "$root" "$DAWNC" "$work/spawn_compact" -o "$work/spawn_compact.c"
+"$cc_bin" "${cflags[@]}" -g -O1 -fno-omit-frame-pointer \
+  -fsanitize=address,undefined \
+  "${warn[@]}" -Wno-unused-function -Wno-parentheses-equality \
+  -I "$root/runtime/c" -o "$work/spawn_compact_asan" \
+  "$work/spawn_compact.c" "$work/spawn_compact/src/probe.c" \
+  "$root/runtime/c/dawn_rt.c" "$root/runtime/c/dawn_rt_net_linux.c" \
+  "$root/runtime/c/dawn_rt_domain.c" -lm ||
+  fail "spawn_compact (ASan+UBSan) did not compile"
+timeout "$run_timeout" env ASAN_OPTIONS=detect_leaks=1 \
+  UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+  "$work/spawn_compact_asan" ||
+  fail "spawn_compact (ASan+UBSan+LSan) failed"
+echo "OK   spawn_compact (compiled Dawn BytesView + List[BytesView], ASan+UBSan+LSan)"
+
 echo "ctl-live contract ok"

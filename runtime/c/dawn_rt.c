@@ -1474,6 +1474,7 @@ dawn_clo *dawn_clo_new(void *fn, int32_t ncap, uint64_t mask) {
   c->fn = fn;
   c->ncap = ncap;
   c->capmask.narrow = mask;
+  c->cap_shapes = NULL;
   return c;
 }
 
@@ -1484,6 +1485,7 @@ dawn_clo *dawn_clo_new_wide(void *fn, int32_t ncap, const uint64_t *mask) {
   c->fn = fn;
   c->ncap = ncap;
   c->capmask.wide = mask;
+  c->cap_shapes = NULL;
   return c;
 }
 

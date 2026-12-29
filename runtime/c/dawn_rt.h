@@ -468,12 +468,15 @@ int64_t dawn_popcount(int64_t n);
  * is written out, which llvm-backend-research.md 3 called the biggest single
  * piece of native codegen. `fn` always points at the generated adapter, so
  * every call site is one indirect call regardless of capture count. */
+typedef struct dawn_shape dawn_shape;
+
 typedef struct {
   dawn_hdr h;
   void *fn;
   int32_t ncap;
   int32_t _pad;
   dawn_mask capmask;
+  const dawn_shape *const *cap_shapes;
   dawn_slot caps[];
 } dawn_clo;
 
@@ -1828,7 +1831,6 @@ typedef enum {
   DAWN_SHAPE_ENUM = 5
 } dawn_shape_kind;
 
-typedef struct dawn_shape dawn_shape;
 struct dawn_shape {
   dawn_shape_kind kind;
   int32_t nfields;
@@ -1900,6 +1902,7 @@ dawn_shared_err dawn_tchan_recv_chan(const dawn_tchan_handle *ch,
 void dawn_shared_stats(uint64_t *live_boxes, uint64_t *freed_boxes,
                        uint64_t *live_chans, uint64_t *freed_chans,
                        uint64_t *live_slots, uint64_t *retired_slots);
+uint64_t dawn_dom_last_spawn_wire_bytes(void);
 
 /* Compiler-facing runtime entry points for `std/shared` and typed `Chan[T]`. */
 dawn_adt *dawn_io_shared_freeze(void *val, int64_t max_bytes, const dawn_dict *dict);
