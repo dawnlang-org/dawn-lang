@@ -132,9 +132,15 @@ MUTATIONS = {
     "slab-blocks-without-returning": (
         "dawn_rt.c",
         """  if (poll(&p, 1, 0) == 0) {
+    if (dawn_stdout_is_tty) {
+      fflush(stdout);
+    }
     dawn_slab_before_block();
   }""",
         """  if (poll(&p, 1, 0) == 0) {
+    if (dawn_stdout_is_tty) {
+      fflush(stdout);
+    }
   }""",
     ),
     # The cap on what a size class covers is raised, so blocks the allocator

@@ -1117,6 +1117,10 @@ static void dawn_rt_register_atexit_once(void) {
 static void dawn_on_sigpipe(int sig) { (void)sig; }
 #endif
 
+/* Cached once in dawn_rt_init so dawn_stdin_may_block never pays an
+ * ioctl(TCGETS) syscall on redirected pipelines. Always false on WASI. */
+static bool dawn_stdout_is_tty = false;
+
 void dawn_rt_init(int argc, char **argv) {
 #ifndef __wasi__
   if (dawn_dom == NULL) {
@@ -1126,10 +1130,20 @@ void dawn_rt_init(int argc, char **argv) {
 #endif
   dawn_argc = argc;
   dawn_argv = argv;
-  /* stdout is compared byte for byte against the JVM backend by the
-   * differential harness, so it must not be reordered by buffering
-   * when stdout is a pipe and stderr is not. */
+#ifndef __wasi__
+  dawn_stdout_is_tty = (isatty(STDOUT_FILENO) == 1);
+  if (dawn_stdout_is_tty) {
+    /* POSIX interactive terminal: line-buffered so write_stdout and C FFI
+     * printf/puts flush on newline while keeping stderr unbuffered. */
+    setvbuf(stdout, NULL, _IOLBF, 0);
+  } else {
+    /* Pipe or file redirection: 64 KiB block buffer so stdout is not reordered
+     * against stderr and bulk write_stdout keeps full throughput. */
+    setvbuf(stdout, NULL, _IOFBF, 1 << 16);
+  }
+#else
   setvbuf(stdout, NULL, _IOFBF, 1 << 16);
+#endif
 #ifndef __wasi__
   /* A closed stdout is not the end of the program. On the JVM backend
    * `print` and `println` go through System.out, a PrintStream, which catches
@@ -6324,6 +6338,9 @@ static void dawn_stdin_may_block(void) {
   p.events = POLLIN;
   p.revents = 0;
   if (poll(&p, 1, 0) == 0) {
+    if (dawn_stdout_is_tty) {
+      fflush(stdout);
+    }
     dawn_slab_before_block();
   }
 }
