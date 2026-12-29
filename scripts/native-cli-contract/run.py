@@ -13,7 +13,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 
 COMMANDS = ("check", "build", "emitc", "run", "test", "fmt", "doc", "add",
-            "cache", "lsp", "parse", "version")
+            "init", "lock", "cache", "lsp", "parse", "version")
 
 
 def detect_jobs():
@@ -116,7 +116,7 @@ def check(binary, version, jobs=1):
                command_help(expected, "build"))
         # A help-shaped value is consumed. The final help is the request.
         for command, flag in (("build", "-o"), ("emitc", "--map"), ("add", "--as"),
-                              ("check", "--std"), ("version", "-m"),
+                              ("init", "--name"), ("check", "--std"), ("version", "-m"),
                               ("doc", "--java-signatures")):
             expect([command, flag, "--help", "-h"], 0, command_help(expected, command))
         # A JVM-looking option used as a value is not a capability request.
