@@ -190,8 +190,8 @@ backend. The VS Code extension is on the [marketplace](https://marketplace.visua
 
 ## Status
 
-Current toolchain 0.110.0. <!-- doc-check: version -->
-v0.110.0 is published ([release notes](docs/v0.110.0-release-notes.en.md));
+Current toolchain 0.111.0. <!-- doc-check: version -->
+v0.111.0 is in release preparation ([release notes](docs/v0.111.0-release-notes.en.md));
 source checkouts build with the native chain by default using the published v0.110.0 native seed (`seq5`, and v0.110.0 JAR seed when `DAWN_SEED_CHAIN=jar` is selected).
 The JVM backend and `use java` interop are frozen and scheduled for archival at tag `jvm-final` ([docs/jvm-retirement-policy.md](docs/jvm-retirement-policy.md)).
 

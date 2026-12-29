@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of README.md @ 9decea0d1c88e834 -->
+<!-- doc-check: translation-of README.md @ 5f7a80bcbf185c1d -->
 
 <p align="center">
   <a href="https://dawnlang.org">
@@ -184,8 +184,8 @@ dawn lsp                # 语言服务器，走 stdio
 
 ## 状态
 
-当前工具链 0.110.0。
-v0.110.0 已发布（[发布说明](docs/v0.110.0-release-notes.en.md)）；
+当前工具链 0.111.0。
+v0.111.0 处于发版准备阶段（[发布说明](docs/v0.111.0-release-notes.en.md)）；
 源码检出默认使用已发布的 v0.110.0 native 种子（`seq5`）通过 native 链构建（显式选择 `DAWN_SEED_CHAIN=jar` 时使用 v0.110.0 JAR 种子）。
 JVM 后端与 `use java` 互操作已冻结，计划归档至 `jvm-final` 标签（[docs/jvm-retirement-policy.md](docs/jvm-retirement-policy.md)）。
 

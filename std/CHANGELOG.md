@@ -3,6 +3,15 @@
 The standard library ships with the compiler release. Source package versions
 are recorded separately in their own changelogs.
 
+## 0.111.0 (release preparation)
+
+- Add `std/view` (`BytesView` zero-copy slice view with `Eq`/`Ord`/`Hash`/`Show`/`Len`/`Iter`, `to_utf8 -> Result[String, Utf8Error]`, `to_utf8_lossy`, `slice(v, from, to)`, and strictly bounded SIMD scanning intrinsics `index_of_byte`, `index_of`, and `is_ascii`).
+- Add `std/arena` (`Arena[@s]`, `with_arena`, `ArenaBytes@s`, `ArenaI64Buf@s`, `ArenaF64Buf@s`, and cross-scope `bytes_copy_from`) backed by the pure-C `DAWN_K_ARENA` guard-frame runtime.
+- Add `std/shared` (`Shared[T]` immutable off-heap snapshots) and typed `std/domain.Chan[T]` channels with prelude closed marker traits `Snapshotable` and `Sendable`.
+- **Breaking:** replace the raw `TcpStream` return of `std/domain.chan_watch` with opaque `std/net.WatchHandle` (`net_watch_wait`, `net_watch_close`), add cross-platform lazy notification handles (Linux `eventfd`, BSD/macOS lazy `pipe`), and add cooperative async typed channel helpers (`tchan_watch_read`, `tchan_watch_write`, `tchan_recv_async`, `tchan_send_async`) to `std/domain`.
+- Add nanosecond `Timer.sleep_ns` with saturating deadlines, cooperative `io.Clock` handling inside `std/net.with_reactor` / `with_timeout` (`with_reactor_clock`), and single-turn ready-queue fairness budgets.
+- Propagate polymorphic `!e` effects through all eight `std/io` `with_*_real` handlers, and enable POSIX TTY `_IOLBF` line buffering plus pre-block stdin `stdout` flushing in `runtime/c/dawn_rt.c` while keeping pipe `_IOFBF` and flush contracts unchanged.
+
 ## 0.110.0 (release preparation)
 
 - Add `std/simd` (CPU SIMD Tier-2 portable fixed-width vectors `U8x16`, `I32x4`, `U32x4`, `F32x4`, `F64x2`, `U8x32`, `U32x8`, `F32x8`, and `F64x4`, lane/load/store/arithmetic/bitwise operations, and `has_avx2_fma`) backed by three-backend runtime support across native C, JVM, and the interpreter.
