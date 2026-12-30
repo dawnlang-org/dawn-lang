@@ -480,4 +480,102 @@ timeout "$run_timeout" env ASAN_OPTIONS=detect_leaks=1 \
   fail "spawn_compact (ASan+UBSan+LSan) failed"
 echo "OK   spawn_compact (compiled Dawn direct + generic + mixed-tuple BytesView, ASan+UBSan+LSan)"
 
+# End-to-end compiled Dawn verification: module-level structured constants
+# (`List[String]`, `List[(String, Int)]` tuples, `Record`, nested ADTs, and
+# nested const dependencies) initialized concurrently by 4 worker domains
+# before the root domain touches them must survive worker `domain_join()` slab
+# teardown under both `-O2` (slab active) and ASan+UBSan+LSan (zero UAF, zero
+# race, zero LSan leak).
+cat > "$work/const_domain_slab.dawn" <<'EOF'
+use std/domain
+use std/map
+
+type Leaf =
+  | LTag(label: String, weight: Int)
+
+type Entry = { key: String, value: Int }
+
+type Node =
+  | NPair(left: Leaf, right: Leaf, items: List[String], entry: Entry)
+
+const C_TAGS: List[String] = ["alpha", "beta", "gamma", "delta"]
+const C_LEAF_A: Leaf = LTag("first", 11)
+const C_LEAF_B: Leaf = LTag("second", 22)
+const C_ENTRY: Entry = Entry { key = "k1", value = 101 }
+const C_NODE: Node = NPair(C_LEAF_A, C_LEAF_B, C_TAGS, C_ENTRY)
+const C_NESTED: List[Node] = [C_NODE, C_NODE]
+const C_PAIRS: List[(String, Int)] = [("k1", 101), ("k2", 202), ("k3", 303)]
+
+fn verify_consts() -> Int = {
+  let ok_tags = len(C_TAGS) == 4 && C_TAGS[0] == "alpha" && C_TAGS[3] == "delta"
+  let ok_node = match C_NODE {
+    NPair(LTag(a, wa), LTag(b, wb), xs, ent) ->
+      a == "first" && wa == 11 && b == "second" && wb == 22 &&
+      len(xs) == 4 && xs[2] == "gamma" && ent.key == "k1" && ent.value == 101
+  }
+  let ok_nested = len(C_NESTED) == 2 && match C_NESTED[1] {
+    NPair(LTag(a, wa), _, xs, ent) ->
+      a == "first" && wa == 11 && xs[1] == "beta" && ent.value == 101
+  }
+  var m: Map[String, Int] = map.empty()
+  for pr in C_PAIRS {
+    let (k, v) = pr
+    m = map.insert(m, k, v)
+  }
+  let miss: Option[Int] = None
+  let ok_map = map.get(m, "k1") == Some(101) && map.get(m, "k3") == Some(303) &&
+    map.get(m, "missing") == miss
+  if ok_tags && ok_node && ok_nested && ok_map { 42 } else { -1 }
+}
+
+pub fn main() -> Unit !io = {
+  domain.with_domain_real(() => {
+    var handles: List[domain.DomainHandle] = []
+    var i = 0
+    while i < 4 {
+      match domain.domain_spawn(() => verify_consts()) {
+        Ok(h) -> { handles = handles ++ [h] }
+        Err(e) -> panic("spawn failed: " ++ e.message)
+      }
+      i = i + 1
+    }
+    for h in handles {
+      if domain.domain_join(h) != Ok(42) { panic("worker join failed") }
+    }
+    # All 4 worker domains and their private slabs have been destroyed.
+    if verify_consts() != 42 { panic("main post-join verify failed") }
+    match domain.domain_spawn(() => verify_consts()) {
+      Ok(h5) -> {
+        if domain.domain_join(h5) != Ok(42) { panic("worker5 join failed") }
+      }
+      Err(e) -> panic("spawn5 failed: " ++ e.message)
+    }
+  })
+}
+EOF
+dawn_emitc "$root" "$DAWNC" "$work/const_domain_slab.dawn" -o "$work/const_domain_slab.c"
+"$cc_bin" "${cflags[@]}" -O2 \
+  "${warn[@]}" -Wno-unused-function -Wno-parentheses-equality \
+  -I "$root/runtime/c" -o "$work/const_domain_slab_o2" \
+  "$work/const_domain_slab.c" \
+  "$root/runtime/c/dawn_rt.c" "$root/runtime/c/dawn_rt_net_linux.c" \
+  "$root/runtime/c/dawn_rt_domain.c" -lm ||
+  fail "const_domain_slab (-O2) did not compile"
+timeout "$run_timeout" "$work/const_domain_slab_o2" ||
+  fail "const_domain_slab (-O2, slab active) failed"
+echo "OK   const_domain_slab (compiled Dawn multi-domain const init, -O2 slab)"
+"$cc_bin" "${cflags[@]}" -g -O1 -fno-omit-frame-pointer \
+  -fsanitize=address,undefined \
+  "${warn[@]}" -Wno-unused-function -Wno-parentheses-equality \
+  -I "$root/runtime/c" -o "$work/const_domain_slab_asan" \
+  "$work/const_domain_slab.c" \
+  "$root/runtime/c/dawn_rt.c" "$root/runtime/c/dawn_rt_net_linux.c" \
+  "$root/runtime/c/dawn_rt_domain.c" -lm ||
+  fail "const_domain_slab (ASan+UBSan) did not compile"
+timeout "$run_timeout" env ASAN_OPTIONS=detect_leaks=1 \
+  UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+  "$work/const_domain_slab_asan" ||
+  fail "const_domain_slab (ASan+UBSan+LSan) failed"
+echo "OK   const_domain_slab (compiled Dawn multi-domain const init, ASan+UBSan+LSan)"
+
 echo "ctl-live contract ok"

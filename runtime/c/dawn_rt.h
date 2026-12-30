@@ -982,6 +982,30 @@ void dawn_own_leftover(void *frame);
  * carry no children. */
 void dawn_immortal(void *p);
 
+/* Thread-safe, process-lifetime initialization for emitter-generated
+ * structured constants (`dawn_const_<hex24>`).
+ *
+ * Fast path: a single acquire load on `*slot` (plain load on WASI) with zero
+ * locking or TLS switching once initialized. Slow path (`dawn_const_once_slow`):
+ * serializes on a recursive mutex, switches TLS `dawn_dom` to the dedicated
+ * process-lifetime constant domain (whose slab reserve is permanently refused
+ * so surviving objects live in process-global libc heap rather than any worker
+ * domain's private slab), runs `init()`, immortalizes the resulting graph,
+ * release-stores `*slot`, and restores the caller's `dawn_dom`. */
+void *dawn_const_once_slow(void **slot, void *(*init)(void));
+
+static inline void *dawn_const_once(void **slot, void *(*init)(void)) {
+#ifdef __wasi__
+  void *v = *slot;
+#else
+  void *v = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+#endif
+  if (__builtin_expect(v != NULL, 1)) {
+    return v;
+  }
+  return dawn_const_once_slow(slot, init);
+}
+
 /* THE CALLING CONVENTION FOR EVERY PRIMITIVE BELOW: arguments are BORROWED,
  * and anything a primitive keeps it dups for itself. So `array_push` counts
  * both the element it stores and the buffer it goes on sharing, and the
