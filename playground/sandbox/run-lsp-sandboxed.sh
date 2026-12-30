@@ -45,6 +45,7 @@ fi
 exec /usr/bin/systemd-run \
   --quiet --wait --pipe --collect \
   --unit="$unit" \
+  --setenv=DAWN_COMPILER_JOBS=1 \
   --property=BindsTo=dawn-play-lsp.service \
   --property=After=dawn-play-lsp.service \
   --property=Slice=dawn-play-lsp.slice \

@@ -164,7 +164,21 @@ if [ ${#srcs[@]} -eq 0 ]; then
     exit 1
   fi
 fi
-srcs+=("$runtime/dawn_rt.c" "$@")
+unit_srcs=("${srcs[@]}")
+srcs+=("$runtime/dawn_rt.c")
+if grep -q -E 'dawn_rt_net_register|dawn_io_net_' "${unit_srcs[@]}"; then
+  net_rt="$runtime/dawn_rt_net_linux.c"
+  if [ "$(uname -s)" = Darwin ] && [ -f "$runtime/dawn_rt_net_kqueue.c" ]; then
+    net_rt="$runtime/dawn_rt_net_kqueue.c"
+  fi
+  if [ -f "$net_rt" ]; then
+    srcs+=("$net_rt")
+  fi
+fi
+if [ -f "$runtime/dawn_rt_domain.c" ] && grep -q -E 'dawn_io_domain_|dawn_io_tchan_|dawn_shared_' "${unit_srcs[@]}"; then
+  srcs+=("$runtime/dawn_rt_domain.c")
+fi
+srcs+=("$@")
 
 objdir=$(mktemp -d "${TMPDIR:-/tmp}/cc-units.XXXXXX")
 trap 'rm -rf "$objdir"' EXIT

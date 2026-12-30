@@ -1,0 +1,576 @@
+# Lightweight 1/W sharded parallel Lex/Parse driver (Stage 2C-1,
+# docs/compile-speed-stage2c-design.md).
+#
+# Why path-only 1/W sharding instead of freezing a whole-program context:
+# `std/shared` deep-copies values across domains and enforces hard structural
+# caps (`max_depth = 256`, `max_nodes = 1,048,576`, `max_edges = 4,194,304`).
+# Whole-program graphs for large packages easily exceed those caps and would
+# multiply deep-copy cost by `W`. Here, each worker domain receives only its
+# 1/W slice of `(idx, path)` pairs (< 200 nodes), reads source text locally
+# from the host filesystem, runs `lexer` + `parser`, and returns each parsed
+# module individually over a per-worker bounded `Chan[ParParseMsg]`.
+#
+# Dual-layer fail-closed fallback:
+#   1. Backend refusal (`io.unsupported_backend` on JVM or wasm32-wasi) or
+#      `jobs <= 1` or small inputs (< 16 files or < 256 KB) short-circuit
+#      silently to serial parsing with zero thread overhead.
+#   2. Any single deeply nested AST (> 256 depth or > 1M nodes) that hits
+#      channel wire limits sends a tiny `ParFallback(idx)` marker instead of
+#      aborting the shard; the parent parses only that file serially.
+#   3. Shard 0 executes on the parent thread concurrently with workers 1..W-1
+#      and results are reassembled strictly by original index `0..N-1`,
+#      preserving byte-identical diagnostics, topological order, and outputs.
+
+use std/bytes
+use std/domain
+use std/domain.{DomainHandle, Chan}
+use std/io
+use std/io.{Env}
+use std/map
+use std/set
+use std/str
+use front/ast.{Module, ParseMarks}
+use front/token.{Diag}
+use front/lexer
+use front/parser
+use compiler_plan/envmem
+
+## Minimum file count required to consider spawning parallel parse workers.
+pub(pkg) const MIN_PAR_FILES: Int = 16
+
+## Minimum total source bytes (256 KB) required to spawn parallel parse workers.
+pub(pkg) const MIN_PAR_BYTES: Int = 262144
+
+## Hard upper bound on compiler parallel worker count (`DAWN_COMPILER_JOBS`).
+pub(pkg) const MAX_COMPILER_JOBS: Int = 8
+
+## Default adaptive worker ceiling when `DAWN_COMPILER_JOBS` is unset or invalid.
+pub(pkg) const DEFAULT_COMPILER_JOBS_CAP: Int = 4
+
+## Self-contained parse product returned for one source file.
+pub(pkg) type ParsedFile = {
+  text: String,
+  line_starts: List[Int],
+  m: Module,
+  pdiags: List[Diag],
+  marks: ParseMarks
+}
+
+## Diagnostic/test summary of one parallel pre-parse batch.
+pub(pkg) type ParBatchResult = {
+  parsed: Map[Int, ParsedFile],
+  fallbacks: Set[Int],
+  parallel_hits: Int,
+  backend_supported: Bool
+}
+
+type ParParseMsg =
+  | ParOk(idx: Int, text: String, m: Module, pdiags: List[Diag], marks: ParseMarks)
+  | ParFallback(idx: Int)
+  | ParWorkerDone
+
+# ---- DAWN_COMPILER_JOBS parsing ----
+
+fn parse_pos_int(raw: String) -> Option[Int] = {
+  let s = str.trim(raw)
+  let bs = bytes.utf8(s)
+  if len(bs) == 0 { return None }
+  var acc = 0
+  var i = 0
+  while i < len(bs) {
+    let b = bytes.at(bs, i) & 0xFF
+    if b < 48 || b > 57 { return None }
+    let d = b - 48
+    if acc > 1000000 { return Some(1000000) }
+    acc = acc * 10 + d
+    i = i + 1
+  }
+  if acc <= 0 { None } else { Some(acc) }
+}
+
+pub(pkg) fn parse_compiler_jobs_opt(raw: String) -> Option[Int] = {
+  let n = parse_pos_int(raw)?
+  if n > MAX_COMPILER_JOBS {
+    Some(MAX_COMPILER_JOBS)
+  } else {
+    Some(n)
+  }
+}
+
+fn clamp_default_jobs(cpus: Int) -> Int =
+  if cpus <= 1 {
+    1
+  } else if cpus > DEFAULT_COMPILER_JOBS_CAP {
+    DEFAULT_COMPILER_JOBS_CAP
+  } else {
+    cpus
+  }
+
+fn default_compiler_jobs() -> Int !io =
+  clamp_default_jobs(domain.with_domain_real(() => domain.domain_cpu_count()))
+
+## Resolve the compiler frontend worker count from `DAWN_COMPILER_JOBS`.
+##
+## Explicit valid values (`1..MAX_COMPILER_JOBS`, clamped above) take priority
+## without probing host CPU count; `DAWN_COMPILER_JOBS=1` strictly forces
+## single-threaded execution with zero `domain_spawn` calls. Unset or invalid
+## values adapt to `min(domain_cpu_count(), DEFAULT_COMPILER_JOBS_CAP)`.
+pub(pkg) fn compiler_jobs() -> Int !Env !io =
+  match io.getenv("DAWN_COMPILER_JOBS") {
+    Some(v) ->
+      match parse_compiler_jobs_opt(v) {
+        Some(n) -> n
+        None -> default_compiler_jobs()
+      }
+    None -> default_compiler_jobs()
+  }
+
+# ---- greedy LPT 1/W sharding ----
+
+fn sort_items_desc(items: List[(Int, String, Int)]) -> List[(Int, String, Int)] =
+  sort_by(items, (a, b) => {
+    let (ia, _, sa) = a
+    let (ib, _, sb) = b
+    if sa > sb {
+      -1
+    } else if sa < sb {
+      1
+    } else if ia < ib {
+      -1
+    } else if ia > ib {
+      1
+    } else {
+      0
+    }
+  })
+
+## Partition `(orig_idx, path, byte_size)` items into at most `workers`
+## byte-balanced shards using deterministic greedy Longest Processing Time
+## (LPT) assignment.
+pub(pkg) fn plan_lpt_shards(
+  items: List[(Int, String, Int)],
+  workers: Int
+) -> List[List[(Int, String)]] = {
+  let n = len(items)
+  if n == 0 || workers <= 0 { return [] }
+  let w = if workers > n { n } else { workers }
+  let sorted = sort_items_desc(items)
+  var buckets: List[List[(Int, String)]] = []
+  var loads: List[Int] = []
+  var bi = 0
+  let empty_bucket: List[(Int, String)] = []
+  while bi < w {
+    buckets = buckets ++ [empty_bucket]
+    loads = loads ++ [0]
+    bi = bi + 1
+  }
+  for it in sorted {
+    let (idx, path, sz) = it
+    var best = 0
+    var best_load = loads[0]
+    var j = 1
+    while j < w {
+      if loads[j] < best_load {
+        best = j
+        best_load = loads[j]
+      }
+      j = j + 1
+    }
+    var next_buckets: List[List[(Int, String)]] = []
+    var next_loads: List[Int] = []
+    var k = 0
+    while k < w {
+      if k == best {
+        next_buckets = next_buckets ++ [buckets[k] ++ [(idx, path)]]
+        next_loads = next_loads ++ [loads[k] + sz]
+      } else {
+        next_buckets = next_buckets ++ [buckets[k]]
+        next_loads = next_loads ++ [loads[k]]
+      }
+      k = k + 1
+    }
+    buckets = next_buckets
+    loads = next_loads
+  }
+  var non_empty: List[List[(Int, String)]] = []
+  for b in buckets {
+    if len(b) > 0 { non_empty = non_empty ++ [b] }
+  }
+  non_empty
+}
+
+# ---- parsing core ----
+
+pub(pkg) fn parse_text_file(text: String) -> ParsedFile = {
+  let (m, pdiags, marks) = parser.parse_module_marked(text)
+  ParsedFile {
+    text = text,
+    line_starts = lexer.line_starts_of(text),
+    m = m,
+    pdiags = pdiags,
+    marks = marks
+  }
+}
+
+fn run_shards_parallel(shards: List[List[(Int, String)]]) -> ParBatchResult !io = {
+  let empty_parsed: Map[Int, ParsedFile] = map.empty()
+  if len(shards) < 2 {
+    return ParBatchResult {
+      parsed = empty_parsed,
+      fallbacks = set.empty(),
+      parallel_hits = 0,
+      backend_supported = true
+    }
+  }
+  # Pre-initialize process-global lazy constants (`dawn_const_*`, notably
+  # `front/ast.EMPTY_SCOPE_SYNTAX`) on the main domain's immortal Slab before
+  # spawning worker domains so no worker ever initializes a static constant in
+  # its ephemeral per-domain Slab.
+  let _ = parse_text_file("fn _warm() -> Unit = ()\n")
+
+  domain.with_domain_real(() => {
+    let ch_res: Result[Chan[ParParseMsg], ForeignError] = domain.tchan_new(0)
+    let out_ch = match ch_res {
+      Err(e) -> {
+        let supported = e.kind != "io.unsupported_backend"
+        return ParBatchResult {
+          parsed = empty_parsed,
+          fallbacks = set.empty(),
+          parallel_hits = 0,
+          backend_supported = supported
+        }
+      }
+      Ok(c) -> c
+    }
+
+    var spawned: List[(DomainHandle, List[(Int, String)])] = []
+    var local_shards: List[List[(Int, String)]] = []
+    var wi = 0
+    while wi < len(shards) {
+      let shard = shards[wi]
+      match domain.domain_spawn(() => {
+        with c <- bracket(out_ch, x => {
+          let _ = domain.tchan_send(x, ParWorkerDone)
+          ()
+        })
+        var sent = 0
+        for pair in shard {
+          let (idx, path) = pair
+          let msg = match io.with_fs_real(() => io.read_file(path)) {
+            Err(_) -> ParFallback(idx)
+            Ok(text) -> {
+              # Omit `line_starts: List[Int]` from the cross-domain message so
+              # workers do not freeze/thaw hundreds of thousands of `pvec` Int
+              # nodes; the parent computes line starts locally on receive.
+              let (m, pdiags, marks) = parser.parse_module_marked(text)
+              ParOk(idx, text, m, pdiags, marks)
+            }
+          }
+          match domain.tchan_send(c, msg) {
+            Ok(true) -> { sent = sent + 1 }
+            Ok(false) -> break
+            Err(_) -> {
+              # Deeply nested AST (> 256 depth) or node limit exceeded on
+              # wire send: send a tiny fallback marker so the parent parses
+              # only this file serially without aborting the shard.
+              match domain.tchan_send(c, ParFallback(idx)) {
+                Ok(_) -> ()
+                Err(_) -> break
+              }
+            }
+          }
+        }
+        sent
+      }) {
+        Ok(dh) -> { spawned = spawned ++ [(dh, shard)] }
+        Err(e) -> {
+          if wi == 0 && e.kind == "io.unsupported_backend" {
+            let _ = domain.tchan_close(out_ch)
+            return ParBatchResult {
+              parsed = empty_parsed,
+              fallbacks = set.empty(),
+              parallel_hits = 0,
+              backend_supported = false
+            }
+          }
+          local_shards = local_shards ++ [shard]
+        }
+      }
+      wi = wi + 1
+    }
+
+    var out: Map[Int, ParsedFile] = map.empty()
+    var fallbacks: Set[Int] = set.empty()
+    var parallel_hits = 0
+
+    # Pipeline parent-side `tchan_recv` thawing concurrently while worker
+    # domains lex, parse, and freeze remaining files.
+    let expected_done = len(spawned)
+    var done_workers = 0
+    while done_workers < expected_done {
+      match domain.tchan_recv(out_ch) {
+        Ok(Some(ParOk(idx, text, m, pdiags, marks))) -> {
+          let pf = ParsedFile {
+            text = text,
+            line_starts = lexer.line_starts_of(text),
+            m = m,
+            pdiags = pdiags,
+            marks = marks
+          }
+          out = map.insert(out, idx, pf)
+          parallel_hits = parallel_hits + 1
+        }
+        Ok(Some(ParFallback(idx))) -> {
+          fallbacks = set.insert(fallbacks, idx)
+        }
+        Ok(Some(ParWorkerDone)) -> {
+          done_workers = done_workers + 1
+        }
+        Ok(None) -> break
+        Err(_) -> break
+      }
+    }
+    let _ = domain.tchan_close(out_ch)
+    for w in spawned {
+      let (dh, shard) = w
+      let _ = domain.domain_join(dh)
+      for pair in shard {
+        let (idx, _) = pair
+        if not map.has(out, idx) {
+          fallbacks = set.insert(fallbacks, idx)
+        }
+      }
+    }
+
+    # Parse any shards whose worker failed to spawn locally on the parent.
+    for lshard in local_shards {
+      for pair in lshard {
+        let (idx, path) = pair
+        match io.with_fs_real(() => io.read_file(path)) {
+          Ok(text) -> { out = map.insert(out, idx, parse_text_file(text)) }
+          Err(_) -> { fallbacks = set.insert(fallbacks, idx) }
+        }
+      }
+    }
+
+    ParBatchResult {
+      parsed = out,
+      fallbacks = fallbacks,
+      parallel_hits = parallel_hits,
+      backend_supported = true
+    }
+  })
+}
+
+fn parse_files_parallel_forced(
+  items: List[(Int, String, Int)],
+  jobs: Int
+) -> ParBatchResult !io = {
+  let empty_parsed: Map[Int, ParsedFile] = map.empty()
+  if jobs <= 1 || len(items) < 2 {
+    return ParBatchResult {
+      parsed = empty_parsed,
+      fallbacks = set.empty(),
+      parallel_hits = 0,
+      backend_supported = true
+    }
+  }
+  let w = if jobs > MAX_COMPILER_JOBS { MAX_COMPILER_JOBS } else { jobs }
+  let shards = plan_lpt_shards(items, w)
+  run_shards_parallel(shards)
+}
+
+## Pre-parse a batch of `(orig_idx, path, byte_size)` files across `jobs`
+## sharded worker domains when all safety thresholds are met:
+##   * `jobs > 1` (clamped to `MAX_COMPILER_JOBS = 8`)
+##   * `len(items) >= MIN_PAR_FILES` (`16`)
+##   * total source bytes `>= MIN_PAR_BYTES` (`256 KB`)
+##
+## Returns an empty map immediately when below threshold, when `jobs <= 1`, or
+## when the runtime backend refuses domains (`io.unsupported_backend`). Any
+## individual file that hits channel wire limits (`LimitExceeded`) is omitted
+## from the map so the caller parses only that single file serially.
+pub(pkg) fn parse_files_parallel(
+  items: List[(Int, String, Int)],
+  jobs: Int
+) -> Map[Int, ParsedFile] !io = {
+  let empty_parsed: Map[Int, ParsedFile] = map.empty()
+  if jobs <= 1 || len(items) < MIN_PAR_FILES { return empty_parsed }
+  var total_bytes = 0
+  for it in items {
+    let (_, _, sz) = it
+    total_bytes = total_bytes + sz
+  }
+  if total_bytes < MIN_PAR_BYTES { return empty_parsed }
+  parse_files_parallel_forced(items, jobs).parsed
+}
+
+# ---- inline tests ----
+
+fn make_deep_expr_source(depth: Int) -> String = {
+  var prefix = ""
+  var suffix = ""
+  var i = 0
+  while i < depth {
+    prefix = prefix ++ "(1 + "
+    suffix = suffix ++ ")"
+    i = i + 1
+  }
+  "pub fn deep() -> Int = " ++ prefix ++ "0" ++ suffix ++ "\n"
+}
+
+test "par: compiler_jobs parses DAWN_COMPILER_JOBS with clamping and single-thread pin" {
+  assert parse_compiler_jobs_opt("1") == Some(1)
+  assert parse_compiler_jobs_opt(" 4 ") == Some(4)
+  assert parse_compiler_jobs_opt("8") == Some(8)
+  assert parse_compiler_jobs_opt("64") == Some(MAX_COMPILER_JOBS)
+  for bad in ["", "   ", "0", "-2", "abc", "4x"] {
+    assert parse_compiler_jobs_opt(bad) == None
+  }
+  assert clamp_default_jobs(0) == 1
+  assert clamp_default_jobs(1) == 1
+  assert clamp_default_jobs(3) == 3
+  assert clamp_default_jobs(16) == DEFAULT_COMPILER_JOBS_CAP
+
+  let (one, log_one) = envmem.with_env_table("/", [("DAWN_COMPILER_JOBS", "1")], () => compiler_jobs())
+  assert one == 1
+  assert envmem.asked_names(log_one) == ["DAWN_COMPILER_JOBS"]
+
+  let (eight, _) = envmem.with_env_table("/", [("DAWN_COMPILER_JOBS", "32")], () => compiler_jobs())
+  assert eight == MAX_COMPILER_JOBS
+}
+
+test "par: plan_lpt_shards balances largest files first deterministically" {
+  let items = [
+    (0, "s0.dawn", 10),
+    (1, "s1.dawn", 100),
+    (2, "s2.dawn", 90),
+    (3, "s3.dawn", 80),
+    (4, "s4.dawn", 70),
+    (5, "s5.dawn", 20)
+  ]
+  let shards = plan_lpt_shards(items, 3)
+  assert len(shards) == 3
+  # Largest three files (100, 90, 80) must land in distinct shards first.
+  let (i0, _) = shards[0][0]
+  let (i1, _) = shards[1][0]
+  let (i2, _) = shards[2][0]
+  assert i0 == 1
+  assert i1 == 2
+  assert i2 == 3
+  # Every input index appears exactly once across shards.
+  var seen: Set[Int] = set.empty()
+  for sh in shards {
+    for p in sh {
+      let (idx, _) = p
+      assert not set.has(seen, idx)
+      seen = set.insert(seen, idx)
+    }
+  }
+  assert len(set.to_list(seen)) == 6
+}
+
+test "par: threshold and jobs=1 short-circuit without spawning" {
+  let small_items = [
+    (0, "/nonexistent/a.dawn", 100),
+    (1, "/nonexistent/b.dawn", 100)
+  ]
+  assert len(map.keys(parse_files_parallel(small_items, 4))) == 0
+
+  var sixteen_small: List[(Int, String, Int)] = []
+  var i = 0
+  while i < 16 {
+    sixteen_small = sixteen_small ++ [(i, "/nonexistent/f" ++ to_string(i) ++ ".dawn", 100)]
+    i = i + 1
+  }
+  # 16 files * 100 B = 1,600 B < 256 KB -> short-circuits cleanly.
+  assert len(map.keys(parse_files_parallel(sixteen_small, 4))) == 0
+
+  var sixteen_large: List[(Int, String, Int)] = []
+  i = 0
+  while i < 16 {
+    sixteen_large = sixteen_large ++ [(i, "/nonexistent/g" ++ to_string(i) ++ ".dawn", 32768)]
+    i = i + 1
+  }
+  # jobs=1 must short-circuit even above both thresholds.
+  assert len(map.keys(parse_files_parallel(sixteen_large, 1))) == 0
+}
+
+test "par: parallel parse matches serial and silently falls back on depth > 256 LimitExceeded" {
+  io.with_fs_real(() => {
+    let Ok(dir) = io.temp_dir("/tmp", "dawn-par-parse-") else { panic("temp_dir failed") }
+    with d <- bracket(dir, root => {
+      var k = 0
+      while k < 20 {
+        let _ = io.delete(root ++ "/m" ++ to_string(k) ++ ".dawn")
+        k = k + 1
+      }
+      let _ = io.delete(root)
+      ()
+    })
+
+    # Write 20 real files: file #1 has a 300-level nested expression (> max_depth 256)
+    # and is given the second-largest byte size so LPT assigns it to worker shard 1
+    # (not parent shard 0), actively exercising worker Chan send LimitExceeded!
+    let deep_idx = 1
+    let deep_src = make_deep_expr_source(300)
+    var pad_big = "pub fn big() -> Int = 0\n"
+    var pi = 0
+    while pi < 250 {
+      pad_big = pad_big ++ "# padding line " ++ to_string(pi) ++ "\n"
+      pi = pi + 1
+    }
+
+    var items: List[(Int, String, Int)] = []
+    var expected: Map[Int, ParsedFile] = map.empty()
+    var i = 0
+    while i < 20 {
+      let path = d ++ "/m" ++ to_string(i) ++ ".dawn"
+      let src = if i == 0 {
+        pad_big
+      } else if i == deep_idx {
+        deep_src
+      } else {
+        "pub fn f" ++ to_string(i) ++ "(x: Int) -> Int = x + " ++ to_string(i) ++ "\n"
+      }
+      let Ok(_) = io.write_file(path, src) else { panic("write_file failed") }
+      let sz = len(src)
+      items = items ++ [(i, path, sz)]
+      expected = map.insert(expected, i, parse_text_file(src))
+      i = i + 1
+    }
+
+    let res = parse_files_parallel_forced(items, 4)
+    if res.backend_supported {
+      # Native backend: workers actually parsed normal files in parallel, AND
+      # the 300-level nested file on worker shard 1 triggered LimitExceeded fallback.
+      assert res.parallel_hits > 0
+      assert set.has(res.fallbacks, deep_idx)
+      assert not map.has(res.parsed, deep_idx)
+    } else {
+      # JVM / WASI backend: honest silent fallback with zero parallel hits.
+      assert res.parallel_hits == 0
+    }
+
+    # Reassemble by original index, falling back serially for any omitted file,
+    # and assert 100% exact equality against serial parsing on all 20 files.
+    var j = 0
+    while j < 20 {
+      let (_, path, _) = items[j]
+      let got = match map.get(res.parsed, j) {
+        Some(pf) -> pf
+        None -> {
+          let Ok(txt) = io.read_file(path) else { panic("fallback read failed") }
+          parse_text_file(txt)
+        }
+      }
+      let want = map.get(expected, j).expect("expected parse")
+      assert got.text == want.text
+      assert got.line_starts == want.line_starts
+      assert got.m == want.m
+      assert got.pdiags == want.pdiags
+      assert got.marks == want.marks
+      j = j + 1
+    }
+  })
+}

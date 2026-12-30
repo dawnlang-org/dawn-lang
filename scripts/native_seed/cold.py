@@ -104,10 +104,15 @@ def check_link(audit, stage, units, compiler):
                if row['path'].startswith('tu') and row['path'].endswith('.c')]
     if not sources:
         sources = ['/out/units/main.c']
-    sources += ['/seed/runtime/c/dawn_rt.c' if stage == 'A' else '/src/runtime/c/dawn_rt.c',
-                '/out/info.c']
+    rt_root = '/seed/runtime/c/' if stage == 'A' else '/src/runtime/c/'
     commands = [event['argv'] for event in audit['execs']
                 if event['success'] and event['path'] == compiler]
+    compiled = {command[command.index('-c') + 1] for command in commands if '-c' in command}
+    sources.append(rt_root + 'dawn_rt.c')
+    for opt in (rt_root + 'dawn_rt_net_linux.c', rt_root + 'dawn_rt_domain.c'):
+        if opt in compiled:
+            sources.append(opt)
+    sources.append('/out/info.c')
     objects, links = {}, []
     for command in commands:
         if '-c' in command:
