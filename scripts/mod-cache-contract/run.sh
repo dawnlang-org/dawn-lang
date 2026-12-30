@@ -23,6 +23,10 @@
 #      produces byte-identical native output.
 #   9. Companion .test.dawn edits keep the main module cached while updating test
 #      behavior cleanly.
+#  10. Lazy ct_world hydration closes over transitive deps + trait defaults in
+#      topological order when an unrelated comptime module misses cache first.
+#  11. Shared DAWN_CACHE_DIR across two directories reuses .dmc hits cleanly and
+#      rewrites src_path so diagnostics never leak the original checkout path.
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -96,6 +100,7 @@ use lib
 pub fn main() -> Unit !io = println(to_string(lib.answer() + 1))
 EOF
 DAWN_CACHE_DIR="$cache1" "$dawn_bin" check "$proj1" >/dev/null
+[ "$(dmc_count "$cache1")" -ge 2 ] || fail "Mutation #1 expected >= 2 .dmc files before edit"
 rm -rf "$cache1/v1"
 cat > "$proj1/src/lib.dawn" <<'EOF'
 pub fn answer() -> String = "42"
@@ -143,6 +148,7 @@ pub fn entry() -> Int = {
 pub fn main() -> Unit !io = println(to_string(entry()))
 EOF
 DAWN_CACHE_DIR="$cache2" "$dawn_bin" check "$proj2" >/dev/null
+[ "$(dmc_count "$cache2")" -ge 2 ] || fail "Mutation #2 expected >= 2 .dmc files before edit"
 rm -rf "$cache2/v1"
 cat > "$proj2/src/mid.dawn" <<'EOF'
 use eff.{Log, Yield, Saved, note, pause}
@@ -182,6 +188,7 @@ pub fn main() -> Unit !io = println(to_string(VAL))
 EOF
 DAWN_CACHE_DIR="$cache3" "$dawn_bin" build "$proj3" -o "$work/m3_a" >/dev/null
 [ "$("$work/m3_a")" = "105" ] || fail "Mutation #3 baseline expected 105"
+[ "$(dmc_count "$cache3")" -ge 2 ] || fail "Mutation #3 expected >= 2 .dmc files before edit"
 rm -rf "$cache3/v1"
 cat > "$proj3/src/provider.dawn" <<'EOF'
 pub fn magic() -> Int = 200
@@ -209,6 +216,7 @@ pub fn main() -> Unit !io = println(to_string(DERIVED))
 EOF
 DAWN_CACHE_DIR="$cache4" "$dawn_bin" build "$proj4" -o "$work/m4_a" >/dev/null
 [ "$("$work/m4_a")" = "33" ] || fail "Mutation #4 baseline expected 33"
+[ "$(dmc_count "$cache4")" -ge 2 ] || fail "Mutation #4 expected >= 2 .dmc files before edit"
 rm -rf "$cache4/v1"
 cat > "$proj4/src/secret.dawn" <<'EOF'
 const PRIV_SEED: Int = 29
@@ -236,6 +244,7 @@ pub fn main() -> Unit !io = println(to_string(CT_V) ++ ":" ++ to_string(defaults
 EOF
 DAWN_CACHE_DIR="$cache5" "$dawn_bin" build "$proj5" -o "$work/m5_a" >/dev/null
 [ "$("$work/m5_a")" = "15:15" ] || fail "Mutation #5 baseline expected 15:15"
+[ "$(dmc_count "$cache5")" -ge 2 ] || fail "Mutation #5 expected >= 2 .dmc files before edit"
 rm -rf "$cache5/v1"
 cat > "$proj5/src/defaults.dawn" <<'EOF'
 pub fn add_default(x: Int, delta: Int = 40) -> Int = x + delta
@@ -262,6 +271,7 @@ pub type Node = { next: Option[Link[Node]] } derive Sendable
 pub fn main() -> Unit !io = println("ok")
 EOF
 DAWN_CACHE_DIR="$cache6" "$dawn_bin" check "$proj6" >/dev/null
+[ "$(dmc_count "$cache6")" -ge 2 ] || fail "Mutation #6 expected >= 2 .dmc files before edit"
 rm -rf "$cache6/v1"
 cat > "$proj6/src/link.dawn" <<'EOF'
 use std/domain
@@ -290,6 +300,7 @@ pub fn main() -> Unit !io = println(show(Boxed { v = 3 }))
 EOF
 DAWN_CACHE_DIR="$cache7" "$dawn_bin" build "$proj7" -o "$work/m7_ok" >/dev/null
 [ "$("$work/m7_ok")" = "boxed:3" ] || fail "Mutation #7 baseline expected boxed:3"
+[ "$(dmc_count "$cache7")" -ge 2 ] || fail "Mutation #7 expected >= 2 .dmc files before edit"
 rm -rf "$cache7/v1"
 # 7a: warm main.dawn edit still sees cached boxed.dawn's impl Show[Boxed].
 cat > "$proj7/src/main.dawn" <<'EOF'
@@ -366,5 +377,114 @@ fi
 cnt9_dmc_after=$(dmc_count "$cache9")
 [ "$cnt9_dmc_after" = "$cnt9_dmc_before" ] || fail "Companion edit unexpectedly rewrote main .dmc count ($cnt9_dmc_before -> $cnt9_dmc_after)"
 pass "9. Companion .test.dawn edit preserves main .dmc while updating test outcome"
+
+# ---- 10. Lazy ct_world hydration order & transitive closure (P0-1 regression) ----
+proj10="$work/proj10"
+cache10="$work/cache10"
+mkdir -p "$proj10/src" "$cache10"
+cat > "$proj10/dawn.toml" <<'EOF'
+schema = 1
+name = "mut10"
+EOF
+cat > "$proj10/src/a.dawn" <<'EOF'
+pub fn f(comptime n: Int, x: Int) -> Int = x + n
+EOF
+cat > "$proj10/src/b.dawn" <<'EOF'
+use a
+pub type Tag = { v: Int }
+impl Show[Tag] { fn show(t: Tag) -> String = "tag:" ++ to_string(t.v) }
+pub fn g(x: Int) -> Int = a.f(10, x)
+EOF
+cat > "$proj10/src/b2_trait.dawn" <<'EOF'
+use a
+pub trait Extra[T] {
+  fn extra(x: T) -> Int = a.f(30, 2)
+}
+EOF
+cat > "$proj10/src/c_indep.dawn" <<'EOF'
+pub const X_VAL: Int = comptime { 3 + 4 }
+EOF
+cat > "$proj10/src/main.dawn" <<'EOF'
+use b
+use b2_trait.{Extra, extra}
+use c_indep
+type LocalTag = { v: Int }
+impl Extra[LocalTag] {}
+const V: Int = comptime { b.g(5) + extra(LocalTag { v = 1 }) + c_indep.X_VAL }
+pub fn main() -> Unit !io = println(to_string(V))
+EOF
+DAWN_CACHE_DIR="$cache10" "$dawn_bin" check "$proj10" >/dev/null
+cnt10=$(dmc_count "$cache10")
+[ "$cnt10" -ge 5 ] || fail "Case 10 expected >= 5 .dmc files after cold check, got $cnt10"
+rm -rf "$cache10/v1"
+# Edit independent comptime module c_indep (topo-before main) AND main:
+# c_indep triggers lazy hydration first; a MUST be hydrated strictly before b
+# and b2_trait so cross-module comptime specializations stay materialized.
+cat > "$proj10/src/c_indep.dawn" <<'EOF'
+pub const X_VAL: Int = comptime { 3 + 5 }
+EOF
+cat > "$proj10/src/main.dawn" <<'EOF'
+use b
+use b2_trait.{Extra, extra}
+use c_indep
+type LocalTag = { v: Int }
+impl Extra[LocalTag] {}
+const V: Int = comptime { b.g(6) + extra(LocalTag { v = 1 }) + c_indep.X_VAL }
+pub fn main() -> Unit !io = println(to_string(V))
+EOF
+DAWN_CACHE_DIR="$cache10" "$dawn_bin" check "$proj10" >/dev/null
+DAWN_NO_CACHE=1 "$dawn_bin" build "$proj10" -o "$work/p10_cold" >/dev/null
+rm -rf "$cache10/v1"
+DAWN_CACHE_DIR="$cache10" "$dawn_bin" build "$proj10" -o "$work/p10_warm" >/dev/null
+[ "$("$work/p10_cold")" = "56" ] || fail "Case 10 cold expected 56, got $("$work/p10_cold")"
+[ "$("$work/p10_warm")" = "56" ] || fail "Case 10 warm expected 56, got $("$work/p10_warm")"
+cmp -s "$work/p10_cold" "$work/p10_warm" || fail "Case 10 B_cold != B_warm"
+pass "10. Lazy ct_world hydration preserves cross-module comptime specs & trait defaults ($cnt10 .dmc entries)"
+
+# ---- 11. Shared DAWN_CACHE_DIR across two directories rewrites src_path (P1-1) ----
+proj11a="$work/dirA_sentinel/proj11"
+proj11b="$work/dirB_target/proj11"
+cache11="$work/cache11"
+mkdir -p "$proj11a/src" "$cache11"
+cat > "$proj11a/dawn.toml" <<'EOF'
+schema = 1
+name = "mut11"
+EOF
+cat > "$proj11a/src/tr.dawn" <<'EOF'
+pub trait Tag[T] { fn tag(x: T) -> Int }
+pub type Item = { v: Int }
+impl Tag[Item] { fn tag(x: Item) -> Int = x.v }
+EOF
+cat > "$proj11a/src/main.dawn" <<'EOF'
+use tr.{Item, tag}
+pub fn main() -> Unit !io = println(to_string(tag(Item { v = 7 })))
+EOF
+DAWN_CACHE_DIR="$cache11" "$dawn_bin" check "$proj11a" >/dev/null
+cnt11_a=$(dmc_count "$cache11")
+[ "$cnt11_a" -ge 2 ] || fail "Case 11 expected >= 2 .dmc files after dirA check, got $cnt11_a"
+mkdir -p "$work/dirB_target"
+cp -r "$proj11a" "$proj11b"
+rm -rf "$cache11/v1"
+DAWN_CACHE_DIR="$cache11" "$dawn_bin" check "$proj11b" >/dev/null
+cnt11_b=$(dmc_count "$cache11")
+[ "$cnt11_b" = "$cnt11_a" ] || fail "Case 11 cross-directory check missed cache ($cnt11_a -> $cnt11_b .dmc files)"
+rm -rf "$cache11/v1"
+DAWN_CACHE_DIR="$cache11" "$dawn_bin" build "$proj11b" -o "$work/p11_b" >/dev/null
+[ "$("$work/p11_b")" = "7" ] || fail "Case 11 dirB output expected 7, got $("$work/p11_b")"
+# Trigger a diagnostic in dirB against cached tr.dawn and verify dirA path never leaks.
+cat > "$proj11b/src/main.dawn" <<'EOF'
+use tr.{Tag, Item}
+impl Tag[Item] { fn tag(x: Item) -> Int = x.v + 1 }
+pub fn main() -> Unit !io = println("bad")
+EOF
+rm -rf "$cache11/v1"
+if DAWN_CACHE_DIR="$cache11" "$dawn_bin" check "$proj11b" >"$work/m11.out" 2>"$work/m11.err"; then
+  fail "Case 11 invalid impl in dirB falsely passed check"
+fi
+if grep -q "dirA_sentinel" "$work/m11.err"; then
+  fail "Case 11 leaked dirA path in dirB diagnostic: $(cat "$work/m11.err")"
+fi
+grep -q "dirB_target" "$work/m11.err" || fail "Case 11 diagnostic missing dirB path: $(cat "$work/m11.err")"
+pass "11. Shared DAWN_CACHE_DIR across directories hits cleanly ($cnt11_b .dmc) with zero dirA src_path leakage"
 
 echo "ALL MOD-CACHE CONTRACT CHECKS PASSED"
