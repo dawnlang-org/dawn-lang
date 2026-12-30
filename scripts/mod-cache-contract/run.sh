@@ -736,4 +736,95 @@ DAWN_CACHE_DIR="$cache17" "$dawn_bin" build "$proj17" -o "$work/p17_body_recover
 cmp -s "$work/p17_cold" "$work/p17_body_recovered" || fail "Case 17 corrupted .dmi body recovery != B_cold"
 pass "17. v2/mod-ir truncated/corrupted .dmi (header & body) and .dme fail closed cleanly (B_cold == B_warm)"
 
+# ---- 18. Stage 2B-2 Fail-Closed: corrupted .dmc Body + missing .dmi/.dme recovers cold on build & test ----
+proj18="$work/proj18"
+cache18="$work/cache18"
+mkdir -p "$proj18/src" "$cache18"
+cat > "$proj18/dawn.toml" <<'EOF'
+schema = 1
+name = "dmc_body_corrupt_2b2"
+EOF
+cat > "$proj18/src/lib.dawn" <<'EOF'
+pub fn compute(x: Int) -> Int = x * 5 + 2
+test "compute works" {
+  assert compute(8) == 42
+}
+EOF
+cat > "$proj18/src/main.dawn" <<'EOF'
+use lib
+pub fn main() -> Unit !io = println(to_string(lib.compute(8)))
+EOF
+DAWN_NO_CACHE=1 "$dawn_bin" build "$proj18" -o "$work/p18_cold" >/dev/null
+DAWN_CACHE_DIR="$cache18" "$dawn_bin" build "$proj18" -o "$work/p18_warm_build" >/dev/null
+DAWN_CACHE_DIR="$cache18" "$dawn_bin" test "$proj18" >/dev/null
+# Flip 1 byte at the tail of every .dmc (Body section only, leaving Header intact)
+# and remove .dmi/.dme + v1 so lazy hydration hits the corrupted .dmc body.
+python3 - "$cache18/v2/mod-check" <<'PY'
+import pathlib, sys
+dmcs = list(pathlib.Path(sys.argv[1]).rglob("*.dmc"))
+assert len(dmcs) >= 2, f"expected >=2 .dmc files, got {len(dmcs)}"
+for p in dmcs:
+    b = bytearray(p.read_bytes())
+    assert len(b) > 64
+    b[-1] ^= 0xFF
+    p.write_bytes(bytes(b))
+PY
+rm -rf "$cache18/v2/mod-ir" "$cache18/v1"
+DAWN_CACHE_DIR="$cache18" "$dawn_bin" build "$proj18" -o "$work/p18_recovered_build" >/dev/null
+cmp -s "$work/p18_cold" "$work/p18_recovered_build" || fail "Case 18 corrupted .dmc body build recovery != B_cold"
+[ "$("$work/p18_recovered_build")" = "42" ] || fail "Case 18 recovered build output expected 42"
+# Exercise the same corrupted-.dmc-body fail-closed recovery on dawn test with its own fresh cache.
+cache18t="$work/cache18_test"
+mkdir -p "$cache18t"
+DAWN_CACHE_DIR="$cache18t" "$dawn_bin" test "$proj18" >/dev/null
+python3 - "$cache18t/v2/mod-check" <<'PY'
+import pathlib, sys
+dmcs = list(pathlib.Path(sys.argv[1]).rglob("*.dmc"))
+assert len(dmcs) >= 2, f"expected >=2 .dmc files, got {len(dmcs)}"
+for p in dmcs:
+    b = bytearray(p.read_bytes())
+    assert len(b) > 64
+    b[-1] ^= 0xFF
+    p.write_bytes(bytes(b))
+PY
+rm -rf "$cache18t/v2/mod-ir" "$cache18t/v1"
+p18_test_out=$(DAWN_CACHE_DIR="$cache18t" "$dawn_bin" test "$proj18" 2>&1) || fail "Case 18 corrupted .dmc body test recovery failed: $p18_test_out"
+printf '%s\n' "$p18_test_out" | grep -q "1 test(s) passed" || fail "Case 18 unexpected test output: $p18_test_out"
+pass "18. Corrupted .dmc body with missing .dmi/.dme fails closed via cold re-analysis on build & test"
+
+# ---- 19. Companion .test.dawn reading main module's cross-module comptime const invalidates cleanly ----
+proj19="$work/proj19"
+cache19="$work/cache19"
+mkdir -p "$proj19/src" "$cache19"
+cat > "$proj19/dawn.toml" <<'EOF'
+schema = 1
+name = "comp_ct_const_inval"
+EOF
+cat > "$proj19/src/other.dawn" <<'EOF'
+pub fn secret() -> Int = 1
+EOF
+cat > "$proj19/src/foo.dawn" <<'EOF'
+use other
+pub const K: Int = comptime { other.secret() }
+pub fn runtime_val() -> Int = other.secret()
+EOF
+cat > "$proj19/src/foo.test.dawn" <<'EOF'
+test "companion observes refreshed cross-module comptime const" {
+  assert K == runtime_val()
+}
+EOF
+cat > "$proj19/src/main.dawn" <<'EOF'
+use foo
+pub fn main() -> Unit !io = println(to_string(foo.K))
+EOF
+p19_v1=$(DAWN_CACHE_DIR="$cache19" "$dawn_bin" test "$proj19" 2>&1) || fail "Case 19 v1 test failed: $p19_v1"
+printf '%s\n' "$p19_v1" | grep -q "1 test(s) passed" || fail "Case 19 v1 unexpected output: $p19_v1"
+# Mutate ONLY other.dawn's private function body (interface unchanged); foo.dawn and foo.test.dawn untouched.
+cat > "$proj19/src/other.dawn" <<'EOF'
+pub fn secret() -> Int = 2
+EOF
+p19_v2=$(DAWN_CACHE_DIR="$cache19" "$dawn_bin" test "$proj19" 2>&1) || fail "Case 19 v2 stale companion const regression: $p19_v2"
+printf '%s\n' "$p19_v2" | grep -q "1 test(s) passed" || fail "Case 19 v2 unexpected output: $p19_v2"
+pass "19. Companion .test.dawn refreshes .dmt/.dmi/.dme when main module cross-module comptime const changes"
+
 echo "ALL MOD-CACHE CONTRACT CHECKS PASSED"

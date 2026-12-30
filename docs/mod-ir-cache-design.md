@@ -30,9 +30,9 @@ Stage 2B-2 落地第二层模块级持久化缓存 `v2/mod-ir`，在不改变语
 
 ### 3.1 `.dmi` 键（模块级 Core IR）
 
-- **用户模块键 `dmi_key_user`**：覆盖 `compiler_id`、格式魔数 `DMI2`、模块类名 `cls`、`with_tests` 标志、`body_hash`（与伴生 `comp_body_hash`）、`ct_out_digest(cm.ct)`、`impl_table_digest(impl_table)`、本模块可见 `adts` 与 `prog_fns_s` 子集摘要、合并常量摘要。纳入 `ct_out_digest` 保证了跨模块 `comptime` 读取上游私有实现或常量发生变化时，即便预求值 `body_hash` 未变也能精准失效。
-- **Std 模块键 `dmi_key_std`**：覆盖 `compiler_id`、`std_digest`、模块名、`impl_table_digest` 与 `prog_fns_s` 摘要，保证同一工具链和标准库下的 std 模块在跨项目共享 `DAWN_CACHE_DIR` 时持续命中。
-- **跨模块 `$ct$` 特化键 `dmi_key_spec`**：覆盖 `compiler_id`、属主模块 `body_hash`、`ct_out_digest`、`spec_name`、`CtSpec` 规范签名/参数摘要与 `impl_table_digest`，与属主基础 `.dmi` 完全解耦。
+- **用户模块键 `dmi_key_user`**：与 `ir_cache.dawn` 逐字对齐，覆盖 `dom`（`DMI_USER_DOMAIN`）、`ver`（`DMI_SCHEMA_VER`）、`cid`（`cfg.compiler_id`）、`std`（`cfg.std_fp`）、`cls`（`class_name`）、`bh`（`mod_body_hash`）、`ct`（`ct_out_digest(cm.ct)`）、`tst`（`with_tests` 布尔）与 `imp`（`impls_digest`）。其中 `mod_body_hash` 在 `v2/mod-check` 层已传递覆盖全部导入模块的 `iface_hash`、`sym_hashes` 与 `id_table_slice_hash`，因而自动锁定本模块可见的 `adts`、`prog_fns` 与导入常量签名；纳入 `ct_out_digest` 保证了跨模块 `comptime` 读取上游私有实现或常量发生变化时，即便预求值 `mod_body_hash` 未变也能精准失效；对伴生测试 `.test.dawn`，其 `comp_body_hash` 进一步纳入主模块求值后的 `ct.consts` 规范摘要（`main-ct-consts`），使伴生测试的 `.dmt` 与 `dmi_key_user` 在主模块跨模块 `comptime` 常量变化时同步失效。
+- **Std 模块键 `dmi_key_std`**：与 `ir_cache.dawn` 逐字对齐，覆盖 `dom`（`DMI_STD_DOMAIN`）、`ver`（`DMI_SCHEMA_VER`）、`cid`（`cfg.compiler_id`）、`std`（`cfg.std_fp`）、`cls`（模块名）、`tst`（`with_tests` 布尔）与 `imp`（`impls_digest`）。由于标准库只依赖自身与全局 `impl_table`，同一工具链和标准库下的 std 模块在跨项目共享 `DAWN_CACHE_DIR` 时可持续命中。
+- **跨模块 `$ct$` 特化键 `dmi_key_spec`**：覆盖 `compiler_id`、`std_fp`、属主模块 `callee_body_hash`、`callee_ct_digest`、`spec_name`、`CtSpec` 规范签名/参数摘要与 `impls_digest`，与属主基础 `.dmi` 完全解耦。
 
 ### 3.2 `.dme` 键（模块级预发射 C 片段）
 
@@ -52,7 +52,7 @@ Stage 2B-2 落地第二层模块级持久化缓存 `v2/mod-ir`，在不改变语
 
 - 当 `DAWN_NO_CACHE` 非空、`DAWN_CORE_LINT=1`、`DAWN_RC_MODE_FLIPS` 非空、`DAWN_FRAME_QUIET_MUTANT` 非空、`--stdlib` 或 `--map` 生效时，自动旁路磁盘读写。
 - `.dmi` Header、`.dmi` Body 与 `.dme` 均采用同目录临时文件写盘加原子 `rename`；读取时严格校验魔数、版本、边界长度与 SHA-256，任意字节损坏或截断立即按 miss 处理并回退到按需水合与冷降级/冷发射。
-- 契约套件 `scripts/mod-cache-contract/run.sh` 扩展至 18 项（新增 Cases 12 至 17），实证覆盖：`B_cold == B_warm == B_revert`、跨模块借用模式翻转、跨模块 `quiet` 标志翻转、跨模块 `fn_shapes` / `musttail` 翻转、跨模块 `$ct$` 特化隔离与 `.dmi`（Header/Body）/ `.dme` 损坏截断 fail-closed 恢复。
+- 契约套件 `scripts/mod-cache-contract/run.sh` 扩展至 20 项（新增 Cases 12 至 19），实证覆盖：`B_cold == B_warm == B_revert`、跨模块借用模式翻转、跨模块 `quiet` 标志翻转、跨模块 `fn_shapes` / `musttail` 翻转、跨模块 `$ct$` 特化隔离、`.dmi`（Header/Body）/ `.dme` / `.dmc` Body 损坏截断 fail-closed 冷恢复，以及伴生 `.test.dawn` 读取主模块跨模块 `comptime` 常量联动失效。
 
 ## 4. 实测数据（独占租约成对 A/B 基准）
 
