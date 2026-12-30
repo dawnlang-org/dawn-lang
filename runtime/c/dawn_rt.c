@@ -105,6 +105,8 @@ void *dawn_sys_realloc(void *p, size_t n) { return realloc(p, n); }
 #endif
 void dawn_sys_free(void *p) { free(p); }
 
+#define DAWN_CONST_DOMAIN_ID (UINT32_MAX - 1u)
+
 static dawn_domain dawn_root_domain = {
   .head = { .domain_id = 0 },
 #if !defined(__wasi__) && DAWN_CTL_FIBER
@@ -114,6 +116,41 @@ static dawn_domain dawn_root_domain = {
   .net_next_gen = 1,
 #endif
 };
+
+#ifndef __wasi__
+/* Dedicated process-lifetime domain for structured constant builders
+ * (`dawn_const_once_slow`). Setting `sl_refused = 1` bypasses the 2 GiB
+ * per-domain slab reserve so constant graphs allocate on process-global libc
+ * heap, surviving worker `domain_join()` teardown while remaining reachable
+ * from each builder's static root slot for LSan. Guarded exclusively by the
+ * recursive `dawn_const_mu`, so it never races with `dawn_root_domain`. */
+static dawn_domain dawn_const_domain = {
+  .head = {
+    .domain_id = DAWN_CONST_DOMAIN_ID,
+    .sl_refused = 1,
+  },
+#if DAWN_CTL_FIBER
+  .stack_cur = &dawn_const_domain.root_stack_state,
+#endif
+#if defined(__linux__) || defined(__APPLE__)
+  .net_next_gen = 1,
+#endif
+};
+
+static pthread_mutex_t dawn_const_mu;
+static pthread_once_t dawn_const_mu_once = PTHREAD_ONCE_INIT;
+
+static void dawn_const_mu_init(void) {
+  pthread_mutexattr_t attr;
+  if (pthread_mutexattr_init(&attr) != 0 ||
+      pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE) != 0 ||
+      pthread_mutex_init(&dawn_const_mu, &attr) != 0) {
+    fputs("dawn: failed to initialize constant mutex\n", stderr);
+    abort();
+  }
+  (void)pthread_mutexattr_destroy(&attr);
+}
+#endif
 
 #ifdef __wasi__
 dawn_domain_head *dawn_dom = &dawn_root_domain.head;
@@ -1056,27 +1093,42 @@ static void dawn_wasi_balance_dump(void) {
 #endif
 
 /* Stderr, so a differential run comparing stdout byte for byte stays clean
- * even with the stats on. Sums the root domain with retired worker domains. */
+ * even with the stats on. Sums the root, constant, and retired worker domains. */
+#ifdef __wasi__
+#define DAWN_CONST_STAT(field) (0ULL)
+#else
+#define DAWN_CONST_STAT(field) DAWN_ATOMIC_LOAD_RELAXED(&dawn_const_domain.head.field)
+#endif
 static void dawn_rc_stats_dump(void) {
   uint64_t awi = dawn_root_domain.head.array_with_inplace +
+                 DAWN_CONST_STAT(array_with_inplace) +
                  DAWN_ATOMIC_LOAD_RELAXED(&dawn_rc_stats_retired.array_with_inplace);
   uint64_t awc = dawn_root_domain.head.array_with_copied +
+                 DAWN_CONST_STAT(array_with_copied) +
                  DAWN_ATOMIC_LOAD_RELAXED(&dawn_rc_stats_retired.array_with_copied);
   uint64_t ast = dawn_root_domain.head.array_steal_taken +
+                 DAWN_CONST_STAT(array_steal_taken) +
                  DAWN_ATOMIC_LOAD_RELAXED(&dawn_rc_stats_retired.array_steal_taken);
   uint64_t asd = dawn_root_domain.head.array_steal_dup +
+                 DAWN_CONST_STAT(array_steal_dup) +
                  DAWN_ATOMIC_LOAD_RELAXED(&dawn_rc_stats_retired.array_steal_dup);
   uint64_t a0h = dawn_root_domain.head.adt0_hits +
+                 DAWN_CONST_STAT(adt0_hits) +
                  DAWN_ATOMIC_LOAD_RELAXED(&dawn_rc_stats_retired.adt0_hits);
   uint64_t a0m = dawn_root_domain.head.adt0_missed +
+                 DAWN_CONST_STAT(adt0_missed) +
                  DAWN_ATOMIC_LOAD_RELAXED(&dawn_rc_stats_retired.adt0_missed);
   uint64_t art = dawn_root_domain.head.adt_reuse_taken +
+                 DAWN_CONST_STAT(adt_reuse_taken) +
                  DAWN_ATOMIC_LOAD_RELAXED(&dawn_rc_stats_retired.adt_reuse_taken);
   uint64_t arm = dawn_root_domain.head.adt_reuse_missed +
+                 DAWN_CONST_STAT(adt_reuse_missed) +
                  DAWN_ATOMIC_LOAD_RELAXED(&dawn_rc_stats_retired.adt_reuse_missed);
   uint64_t asu = dawn_root_domain.head.adt_steal_unique +
+                 DAWN_CONST_STAT(adt_steal_unique) +
                  DAWN_ATOMIC_LOAD_RELAXED(&dawn_rc_stats_retired.adt_steal_unique);
   uint64_t ass = dawn_root_domain.head.adt_steal_shared +
+                 DAWN_CONST_STAT(adt_steal_shared) +
                  DAWN_ATOMIC_LOAD_RELAXED(&dawn_rc_stats_retired.adt_steal_shared);
   fprintf(stderr,
           "rc-stats: array_with in-place %llu, copied %llu, "
@@ -1096,10 +1148,12 @@ static void dawn_rc_stats_dump(void) {
           (unsigned long long)ass);
 #ifdef DAWN_RC_CONTRACT
   uint64_t aa = dawn_root_domain.head.adt_allocs +
+                DAWN_CONST_STAT(adt_allocs) +
                 DAWN_ATOMIC_LOAD_RELAXED(&dawn_rc_stats_retired.adt_allocs);
   fprintf(stderr, "rc-contract: adt allocs %llu\n", (unsigned long long)aa);
 #endif
 }
+#undef DAWN_CONST_STAT
 
 #ifndef __wasi__
 static void dawn_rt_register_atexit_once(void) {
@@ -1621,7 +1675,7 @@ static void dawn_dict_grow(void) {
   size_t cap = dawn_dict_cap == 0 ? 64 : dawn_dict_cap * 2;
   dawn_dict_entry *tab = (dawn_dict_entry *)dawn_alloc(cap * sizeof *tab);
   memset(tab, 0, cap * sizeof *tab);
-  if (dawn_dom->domain_id == 0) {
+  if (dawn_dom->domain_id == 0 || dawn_dom->domain_id == DAWN_CONST_DOMAIN_ID) {
     DAWN_LSAN_OWN(tab);
   }
   for (size_t i = 0; i < dawn_dict_cap; i++) {
@@ -1657,7 +1711,7 @@ dawn_dict *dawn_dict_new(const dawn_dict *tmpl, int32_t nargs,
 
   size_t tail = (size_t)nargs * sizeof(dawn_dict *);
   dawn_dict *d = (dawn_dict *)dawn_alloc(sizeof(dawn_dict) + tail);
-  if (dawn_dom->domain_id == 0) {
+  if (dawn_dom->domain_id == 0 || dawn_dom->domain_id == DAWN_CONST_DOMAIN_ID) {
     DAWN_LSAN_OWN(d);
   }
   d->nslots = tmpl->nslots;
@@ -2039,6 +2093,43 @@ void dawn_immortal(void *p) {
     }
   }
   dawn_ws_free(&s);
+}
+
+void *dawn_const_once_slow(void **slot, void *(*init)(void)) {
+#ifdef __wasi__
+  void *v = *slot;
+  if (v != NULL) {
+    return v;
+  }
+  v = init();
+  if (v != NULL) {
+    dawn_immortal(v);
+  }
+  *slot = v;
+  return v;
+#else
+  if (pthread_once(&dawn_const_mu_once, dawn_const_mu_init) != 0) {
+    fputs("dawn: pthread_once failed for constant mutex\n", stderr);
+    abort();
+  }
+  if (pthread_mutex_lock(&dawn_const_mu) != 0) {
+    fputs("dawn: failed to lock constant mutex\n", stderr);
+    abort();
+  }
+  void *v = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+  if (v == NULL) {
+    dawn_domain_head *saved_dom = dawn_dom;
+    dawn_dom = &dawn_const_domain.head;
+    v = init();
+    if (v != NULL) {
+      dawn_immortal(v);
+    }
+    __atomic_store_n(slot, v, __ATOMIC_RELEASE);
+    dawn_dom = saved_dom;
+  }
+  (void)pthread_mutex_unlock(&dawn_const_mu);
+  return v;
+#endif
 }
 
 /* An activation of a control handler releases the frames it is holding
@@ -8110,7 +8201,11 @@ dawn_domain *dawn_domain_init(void) {
 }
 
 void dawn_domain_destroy(dawn_domain *d) {
-  if (d == NULL || d == &dawn_root_domain) {
+  if (d == NULL || d == &dawn_root_domain
+#ifndef __wasi__
+      || d == &dawn_const_domain
+#endif
+  ) {
     return;
   }
   dawn_domain_head *prev = dawn_dom;

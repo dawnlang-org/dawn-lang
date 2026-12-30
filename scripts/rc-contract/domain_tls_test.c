@@ -410,6 +410,122 @@ static void run_cross_domain_death_tests(void) {
 }
 #endif
 
+typedef struct {
+  pthread_barrier_t *bar;
+  void *outer_ptr;
+  void *inner_ptr;
+} const_once_arg;
+
+static void *const_inner_slot = NULL;
+static void *const_outer_slot = NULL;
+static int const_inner_calls = 0;
+static int const_outer_calls = 0;
+
+static void *const_inner_init(void) {
+  __atomic_fetch_add(&const_inner_calls, 1, __ATOMIC_RELAXED);
+  return dawn_str_copy("nested-const-payload", 20);
+}
+
+static void *const_inner_get(void) {
+  return dawn_const_once(&const_inner_slot, const_inner_init);
+}
+
+static void *const_outer_init(void) {
+  __atomic_fetch_add(&const_outer_calls, 1, __ATOMIC_RELAXED);
+  void *inner = const_inner_get();
+  dawn_adt *node = dawn_adt_new2(
+      1, 3u, (dawn_slot){.p = inner}, (dawn_slot){.p = inner});
+  return node;
+}
+
+static void *const_outer_get(void) {
+  return dawn_const_once(&const_outer_slot, const_outer_init);
+}
+
+static void *const_once_worker(void *raw) {
+  const_once_arg *a = (const_once_arg *)raw;
+  dawn_domain *d = dawn_domain_init();
+  /* Touch worker slab first so this worker owns an active private slab. */
+  dawn_str *tmp = dawn_str_copy("worker-slab-warmup", 18);
+  pthread_barrier_wait(a->bar);
+  dawn_adt *outer = (dawn_adt *)const_outer_get();
+  dawn_str *inner = (dawn_str *)outer->fields[0].p;
+  CHECK(outer->h.rc == DAWN_IMMORTAL, "outer const must be immortal");
+  CHECK(inner->h.rc == DAWN_IMMORTAL, "inner const must be immortal");
+  CHECK(inner->len == 20 && memcmp(inner->p, "nested-const-payload", 20) == 0,
+        "worker must read intact nested const");
+  CHECK(!dawn_slab_owns(outer), "outer const must not live in worker slab");
+  CHECK(!dawn_slab_owns(inner), "inner const must not live in worker slab");
+  a->outer_ptr = outer;
+  a->inner_ptr = inner;
+  dawn_drop(tmp);
+  dawn_domain_destroy(d);
+  return NULL;
+}
+
+static void *const_once_post_worker(void *raw) {
+  (void)raw;
+  dawn_domain *d = dawn_domain_init();
+  dawn_adt *outer = (dawn_adt *)const_outer_get();
+  dawn_str *inner = (dawn_str *)outer->fields[0].p;
+  CHECK(inner->len == 20 && memcmp(inner->p, "nested-const-payload", 20) == 0,
+        "5th worker must read intact nested const");
+  dawn_dup(outer);
+  dawn_drop(outer);
+  dawn_domain_destroy(d);
+  return NULL;
+}
+
+static void test_const_once_survives_worker_teardown(void) {
+  pthread_barrier_t bar;
+  CHECK(pthread_barrier_init(&bar, NULL, NTHREADS) == 0, "const barrier init");
+  pthread_t threads[NTHREADS];
+  const_once_arg args[NTHREADS];
+  for (int i = 0; i < NTHREADS; i++) {
+    args[i].bar = &bar;
+    args[i].outer_ptr = NULL;
+    args[i].inner_ptr = NULL;
+    CHECK(pthread_create(&threads[i], NULL, const_once_worker, &args[i]) == 0,
+          "pthread_create const worker");
+  }
+  for (int i = 0; i < NTHREADS; i++) {
+    CHECK(pthread_join(threads[i], NULL) == 0, "pthread_join const worker");
+  }
+  pthread_barrier_destroy(&bar);
+
+  /* All 4 worker domains and their private slabs have now been unmapped. */
+  CHECK(__atomic_load_n(&const_inner_calls, __ATOMIC_ACQUIRE) == 1,
+        "nested inner const must initialize exactly once");
+  CHECK(__atomic_load_n(&const_outer_calls, __ATOMIC_ACQUIRE) == 1,
+        "outer const must initialize exactly once");
+  for (int i = 1; i < NTHREADS; i++) {
+    CHECK(args[i].outer_ptr == args[0].outer_ptr,
+          "all workers must observe identical outer const pointer");
+    CHECK(args[i].inner_ptr == args[0].inner_ptr,
+          "all workers must observe identical inner const pointer");
+  }
+
+  /* Root domain reads after all initializing worker slabs were destroyed. */
+  dawn_adt *outer = (dawn_adt *)const_outer_get();
+  dawn_str *inner0 = (dawn_str *)outer->fields[0].p;
+  dawn_str *inner1 = (dawn_str *)outer->fields[1].p;
+  CHECK(outer == args[0].outer_ptr, "root must see same outer const");
+  CHECK(inner0 == inner1 && inner0 == args[0].inner_ptr,
+        "root must see same nested inner const");
+  CHECK(inner0->len == 20 && memcmp(inner0->p, "nested-const-payload", 20) == 0,
+        "const payload must survive worker slab munmap");
+  /* Dup/drop from root domain must remain no-ops on immortal consts. */
+  dawn_dup(outer);
+  dawn_drop(outer);
+  CHECK(outer->h.rc == DAWN_IMMORTAL, "const must remain immortal after drop");
+
+  /* Fresh 5th worker domain reads the same immortal constant. */
+  pthread_t th5;
+  CHECK(pthread_create(&th5, NULL, const_once_post_worker, NULL) == 0,
+        "pthread_create 5th const worker");
+  CHECK(pthread_join(th5, NULL) == 0, "pthread_join 5th const worker");
+}
+
 int main(int argc, char **argv) {
   dawn_rt_init(argc, argv);
   CHECK(dawn_domain_id() == 0, "initial domain id must be 0");
@@ -446,6 +562,8 @@ int main(int argc, char **argv) {
       }
     }
   }
+
+  test_const_once_survives_worker_teardown();
 
 #if DAWN_SLAB_ACTIVE
   run_cross_domain_death_tests();
