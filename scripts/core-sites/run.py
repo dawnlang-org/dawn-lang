@@ -133,8 +133,31 @@ def build_native(dawnc: str, tree: Path, out_bin: Path, cc: str, flags: list[str
     srcs = sorted(units_dir.glob("tu*.c"))
     if not srcs:
         raise SystemExit(f"FAIL: emitc --split produced no tu*.c in {units_dir}")
+    rt_dir = ROOT / "runtime/c"
+    need_net = False
+    need_domain = False
+    for src in srcs:
+        data = src.read_bytes()
+        if not need_net and (b"dawn_rt_net_register" in data or b"dawn_io_net_" in data):
+            need_net = True
+        if not need_domain and (
+            b"dawn_io_domain_" in data or b"dawn_io_tchan_" in data
+            or b"dawn_io_shared_" in data or b"dawn_shared_" in data
+        ):
+            need_domain = True
+        if need_net and need_domain:
+            break
+    if need_net:
+        net_rt = rt_dir / ("dawn_rt_net_kqueue.c" if sys.platform == "darwin" and (rt_dir / "dawn_rt_net_kqueue.c").is_file() else "dawn_rt_net_linux.c")
+        if net_rt.is_file():
+            srcs.append(net_rt)
+    if need_domain and (rt_dir / "dawn_rt_domain.c").is_file():
+        srcs.append(rt_dir / "dawn_rt_domain.c")
     hdr = (units_dir / "dawn_prog.h").read_bytes()
-    rt_hdr = (ROOT / "runtime/c/dawn_rt.h").read_bytes()
+    rt_h_hasher = hashlib.sha256()
+    for h in sorted(rt_dir.glob("*.h")):
+        rt_h_hasher.update(b"R:" + h.name.encode("utf-8") + b"\0" + h.read_bytes() + b"\0")
+    rt_hdr = rt_h_hasher.digest()
     base_h = hashlib.sha256(cc.encode() + b"\0" + " ".join(flags).encode() + b"\0" + hdr + b"\0" + rt_hdr).digest()
     cflags = [*flags, "-I", str(units_dir), "-I", str(ROOT / "runtime/c")]
     objs = []
