@@ -16,10 +16,27 @@
 ##   4. `dsv41_simt_comp_norm_idxk_norm` fuses `rmsnorm_512 + idx_wk GEMV +
 ##      rmsnorm_128` into one PDL launch (`2.6 KiB` static SMEM), eliminating
 ##      two non-PDL Tile IR launches and a 4-CTA GEMM on KV source layers.
+##   5. `dsv41_simt_tc5_gather_prequant_x` gathers pre-quantized `dense_a_f8` +
+##      `32x128b` `dense_a_sf` into `tc5` MoE 32-token tiles (`128 B` SMEM,
+##      zero redundant BF16 -> MXFP8 quantization).
+##   6. `dsv41_simt_hc_mixes_sinkhorn` (`Cluster=(16, 1, 1)`, `Block=256`,
+##      `13.4 KiB` static SMEM) computes all 24 HC projections, RMS norm, and
+##      20-iteration Sinkhorn-Knopp via Cluster DSMEM `st.async` directly into
+##      Rank 0 SMEM with zero global partial buffers, atomics, or GPU fences.
 
 use std/gpu.{DeviceBuffer, GpuStream}
-use std/narrow.{BF16, F32}
+use std/int/i32.{I32}
+use std/narrow.{BF16, F16, F32, F8E4M3FN}
 use std/str
+use simt/cluster.{
+  cluster_barrier,
+  cluster_rank,
+  fence_mbarrier_init_cluster,
+  mapa_shared_cluster,
+  mbar_arrive_expect_tx,
+  mbar_wait_parity,
+  st_async_shared_cluster_f32_tx,
+}
 use simt/epilogue.{warp_reduce_sum}
 use simt/launch.{
   SimtLaunchSpec,
@@ -32,7 +49,10 @@ use simt/launch.{
 use simt/memory.{
   load_bf16x8_nc,
   load_shared_vec8_f32,
+  unpack_bf16x8,
 }
+use simt/mma.{fence_proxy_async_shared}
+use simt/pipeline.{MBarrier, mbar_init}
 use simt/record.{KernelPlan, Simt, SimtArch, Sm100a, Sm90a}
 use simt/typed_launch.{
   F32Arg,
@@ -58,6 +78,7 @@ use simt/typed_launch.{
   unload_simt_typed,
 }
 use simt/value.{
+  B16T,
   BF16T,
   Bf16Rn,
   F32T,
@@ -65,7 +86,9 @@ use simt/value.{
   Reg,
   U32T,
   U64T,
+  U8T,
   Vec4F32,
+  Vec4U32,
   Vec8,
   alloc_smem,
   bitcast_f32_to_u32,
@@ -74,28 +97,48 @@ use simt/value.{
   cta_x,
   cta_y,
   cvt_bf16x2,
+  cvt_f16_to_f32,
   device_range,
+  div_u32_imm,
   eq_u32,
+  f32_add_hex,
+  f32_ex2_approx,
   f32_fma,
   f32_hex,
+  f32_max,
+  f32_mul_hex,
+  f32_neg,
+  f32_rcp_approx,
   f32_rsqrt_approx,
   global_addr,
   load_global_f32,
+  load_global_u32,
+  load_global_v4_u32,
   load_shared_f32,
+  load_shared_u32,
+  load_shared_v4_u32,
   lt_u32,
   lt_u32_reg,
   mul_wide_u32_imm,
   pdl_launch_dependents,
   pdl_wait,
+  selp_u32,
+  shfl_bfly_f32,
+  shfl_idx_f32,
   store_global_f32,
   store_global_u32,
+  store_global_v4_u32,
   store_shared_f32,
+  store_shared_u32,
+  store_shared_v4_u32,
   tid_x,
   u32_add_imm,
   u32_and_imm,
   u32_const,
+  unpack_b16x2,
   zext_u64,
 }
+use simt/warp.{warp_barrier}
 
 ## Maximum supported batch rows for `dsv41_simt_comp_norm_idxk_norm`.
 pub const DSV41_SIMT_COMP_MAX_TOK: Int = 1024
@@ -696,9 +739,474 @@ pub fn dsv41_simt_gate_k5120_t6_bf16_def(
   )
 }
 
+# ---- 2f. Blackwell Cluster-16 DSMEM HC Mixes + 20-Iter Sinkhorn-Knopp (`T <= 48`) ----
+
+## Typed parameter record for `dsv41_simt_hc_mixes_sinkhorn`.
+pub type Dsv41SimtHcMixSkParams[BH, BFN, BSC, BBASE, BPRE, BPOST, BCOMB, SU, SF] = {
+  p_h: BH,
+  p_fn: BFN,
+  p_sc: BSC,
+  p_base: BBASE,
+  p_pre: BPRE,
+  p_post: BPOST,
+  p_comb: BCOMB,
+  n_tok: SU,
+  rms_eps: SF,
+  hc_eps: SF,
+}
+derive Product
+
+alias HcMixSkHost = Dsv41SimtHcMixSkParams[
+  SimtBuf[BF16T], SimtBuf[B16T], SimtBuf[F32T], SimtBuf[F32T],
+  SimtBuf[F32T], SimtBuf[F32T], SimtBuf[F32T], U32Arg, F32Arg,
+]
+alias HcMixSkDev = Dsv41SimtHcMixSkParams[
+  Global[BF16T], Global[B16T], Global[F32T], Global[F32T],
+  Global[F32T], Global[F32T], Global[F32T], Reg[U32T], Reg[F32T],
+]
+
+fn hc_mix_sk_contract(spec: SimtLaunchSpec, a: HcMixSkHost) -> Result[List[SimtSlotContract], ForeignError] = {
+  let nt = a.n_tok.value
+  if nt <= 0 || nt > 48 {
+    return Err(dsv41_simt_err("dsv41.simt_hc_mix_bad_ntok", "hc_mixes_sinkhorn requires n_tok in 1..48, got ${nt}"))
+  }
+  let want_gy = (nt + 5) / 6
+  let (gx, gy, gz) = spec.grid
+  if gx != 16 || gy != want_gy || gz != 1 {
+    return Err(
+      dsv41_simt_err(
+        "dsv41.simt_hc_mix_bad_grid",
+        "hc_mixes_sinkhorn requires grid (16, ${want_gy}, 1), got (${gx}, ${gy}, ${gz})",
+      ),
+    )
+  }
+  let cl_ok = match spec.cluster {
+    Some((16, 1, 1)) -> true
+    _ -> false
+  }
+  if not cl_ok {
+    return Err(dsv41_simt_err("dsv41.simt_hc_mix_bad_cluster", "hc_mixes_sinkhorn requires cluster (16, 1, 1)"))
+  }
+  Ok([
+    slot_contract("p_h", min_bytes = nt * 40960, min_align = 16, access = ReadOnly),
+    slot_contract("p_fn", min_bytes = 24 * 40960, min_align = 16, access = ReadOnly),
+    slot_contract("p_sc", min_bytes = 12, min_align = 4, access = ReadOnly),
+    slot_contract("p_base", min_bytes = 96, min_align = 4, access = ReadOnly),
+    slot_contract("p_pre", min_bytes = nt * 16, min_align = 4, access = WriteOnly),
+    slot_contract("p_post", min_bytes = nt * 16, min_align = 4, access = WriteOnly),
+    slot_contract("p_comb", min_bytes = nt * 64, min_align = 4, access = WriteOnly),
+  ])
+}
+
+fn dsv41_unpack_f16x8(raw: Vec4U32) -> Vec8[F32T] !Simt = {
+  let (h0, h1) = unpack_b16x2(raw.w0)
+  let (h2, h3) = unpack_b16x2(raw.w1)
+  let (h4, h5) = unpack_b16x2(raw.w2)
+  let (h6, h7) = unpack_b16x2(raw.w3)
+  Vec8 {
+    v0 = cvt_f16_to_f32(h0),
+    v1 = cvt_f16_to_f32(h1),
+    v2 = cvt_f16_to_f32(h2),
+    v3 = cvt_f16_to_f32(h3),
+    v4 = cvt_f16_to_f32(h4),
+    v5 = cvt_f16_to_f32(h5),
+    v6 = cvt_f16_to_f32(h6),
+    v7 = cvt_f16_to_f32(h7),
+  }
+}
+
+fn dsv41_hc_store_warp_partials(
+  s_loc_base: Reg[U32T],
+  warp: Reg[U32T],
+  lane: Reg[U32T],
+  t: Int,
+  a0: Reg[F32T],
+  a1: Reg[F32T],
+  a2: Reg[F32T],
+  sq: Reg[F32T],
+) -> Unit !Simt = {
+  let s0 = warp_reduce_sum(a0)
+  let s1 = warp_reduce_sum(a1)
+  let s2 = warp_reduce_sum(a2)
+  let ssq = warp_reduce_sum(sq)
+  if eq_u32(lane, 0) {
+    let t_off = u32_const(t * 25)
+    let w3 = (warp << 1) + warp
+    store_shared_f32(s_loc_base + ((t_off + w3) << 2), s0, 0)
+    store_shared_f32(s_loc_base + ((t_off + w3) << 2), s1, 4)
+    store_shared_f32(s_loc_base + ((t_off + w3) << 2), s2, 8)
+    if eq_u32(warp, 0) {
+      store_shared_f32(s_loc_base + ((t_off + u32_const(24)) << 2), ssq, 0)
+    }
+  }
+}
+
+fn dsv41_hc_mix_sk_body(p: HcMixSkDev, use_pdl: Bool) -> Unit !Simt = {
+  let s_h = alloc_smem("s_h", 3072, align = 16)
+  let s_loc = alloc_smem("s_loc", 608, align = 16)
+  let s_col = alloc_smem("s_col", 9600, align = 16)
+  let s_sk = alloc_smem("s_sk", 384, align = 16)
+  let s_mb = alloc_smem("s_mb", 16, align = 8)
+
+  let tid = tid_x()
+  let warp = tid >> 5
+  let lane = u32_and_imm(tid, 31)
+  let rank = cluster_rank()
+  let by = cta_y()
+  let tbase = (by << 2) + (by << 1)
+  let rem = p.n_tok - tbase
+  let n_val = selp_u32(lt_u32(rem, 6), rem, u32_const(6))
+
+  if eq_u32(tid, 0) {
+    mbar_init(MBarrier { addr = s_mb.base }, 1)
+  }
+  fence_proxy_async_shared()
+  fence_mbarrier_init_cluster()
+  if eq_u32(tid, 0) {
+    if eq_u32(rank, 0) {
+      mbar_arrive_expect_tx(s_mb.base, 9600)
+    }
+  }
+  cluster_barrier()
+  if use_pdl {
+    pdl_wait()
+  }
+
+  let zf = f32_hex("00000000")
+  var fa00: Reg[F32T] = zf
+  var fa01: Reg[F32T] = zf
+  var fa02: Reg[F32T] = zf
+  var fa10: Reg[F32T] = zf
+  var fa11: Reg[F32T] = zf
+  var fa12: Reg[F32T] = zf
+  var fa20: Reg[F32T] = zf
+  var fa21: Reg[F32T] = zf
+  var fa22: Reg[F32T] = zf
+  var fa30: Reg[F32T] = zf
+  var fa31: Reg[F32T] = zf
+  var fa32: Reg[F32T] = zf
+  var fa40: Reg[F32T] = zf
+  var fa41: Reg[F32T] = zf
+  var fa42: Reg[F32T] = zf
+  var fa50: Reg[F32T] = zf
+  var fa51: Reg[F32T] = zf
+  var fa52: Reg[F32T] = zf
+  var fsq0: Reg[F32T] = zf
+  var fsq1: Reg[F32T] = zf
+  var fsq2: Reg[F32T] = zf
+  var fsq3: Reg[F32T] = zf
+  var fsq4: Reg[F32T] = zf
+  var fsq5: Reg[F32T] = zf
+
+  let lane_b = lane << 4
+  let h_row_ptr = global_addr(p.p_h) + mul_wide_u32_imm(tbase + warp, 40960)
+  let w3 = (warp << 1) + warp
+  let w_row_ptr = global_addr(p.p_fn) + mul_wide_u32_imm(w3, 40960)
+  let k_rank_b = ((rank << 2) + rank) << 9
+
+  for ks in device_range(0, 5) {
+    let kb_off = zext_u64(k_rank_b + (ks << 9) + lane_b)
+    if lt_u32_reg(warp, n_val) {
+      let hv = load_global_v4_u32(h_row_ptr + kb_off, 0, nc = false)
+      store_shared_v4_u32(s_h.base + (warp << 9) + lane_b, hv, 0)
+    }
+    cta_barrier()
+
+    let wp = w_row_ptr + kb_off
+    let wf0 = dsv41_unpack_f16x8(load_global_v4_u32(wp, 0, nc = true))
+    let wf1 = dsv41_unpack_f16x8(load_global_v4_u32(wp, 40960, nc = true))
+    let wf2 = dsv41_unpack_f16x8(load_global_v4_u32(wp, 81920, nc = true))
+
+    let h0 = unpack_bf16x8(load_shared_v4_u32(s_h.base + lane_b))
+    fa00 = dsv41_dot8(fa00, h0, wf0)
+    fa01 = dsv41_dot8(fa01, h0, wf1)
+    fa02 = dsv41_dot8(fa02, h0, wf2)
+    if eq_u32(warp, 0) {
+      fsq0 = dsv41_dot8(fsq0, h0, h0)
+    }
+    if lt_u32_reg(u32_const(1), n_val) {
+      let h1 = unpack_bf16x8(load_shared_v4_u32(s_h.base + u32_const(512) + lane_b))
+      fa10 = dsv41_dot8(fa10, h1, wf0)
+      fa11 = dsv41_dot8(fa11, h1, wf1)
+      fa12 = dsv41_dot8(fa12, h1, wf2)
+      if eq_u32(warp, 0) { fsq1 = dsv41_dot8(fsq1, h1, h1) }
+    }
+    if lt_u32_reg(u32_const(2), n_val) {
+      let h2 = unpack_bf16x8(load_shared_v4_u32(s_h.base + u32_const(1024) + lane_b))
+      fa20 = dsv41_dot8(fa20, h2, wf0)
+      fa21 = dsv41_dot8(fa21, h2, wf1)
+      fa22 = dsv41_dot8(fa22, h2, wf2)
+      if eq_u32(warp, 0) { fsq2 = dsv41_dot8(fsq2, h2, h2) }
+    }
+    if lt_u32_reg(u32_const(3), n_val) {
+      let h3 = unpack_bf16x8(load_shared_v4_u32(s_h.base + u32_const(1536) + lane_b))
+      fa30 = dsv41_dot8(fa30, h3, wf0)
+      fa31 = dsv41_dot8(fa31, h3, wf1)
+      fa32 = dsv41_dot8(fa32, h3, wf2)
+      if eq_u32(warp, 0) { fsq3 = dsv41_dot8(fsq3, h3, h3) }
+    }
+    if lt_u32_reg(u32_const(4), n_val) {
+      let h4 = unpack_bf16x8(load_shared_v4_u32(s_h.base + u32_const(2048) + lane_b))
+      fa40 = dsv41_dot8(fa40, h4, wf0)
+      fa41 = dsv41_dot8(fa41, h4, wf1)
+      fa42 = dsv41_dot8(fa42, h4, wf2)
+      if eq_u32(warp, 0) { fsq4 = dsv41_dot8(fsq4, h4, h4) }
+    }
+    if lt_u32_reg(u32_const(5), n_val) {
+      let h5 = unpack_bf16x8(load_shared_v4_u32(s_h.base + u32_const(2560) + lane_b))
+      fa50 = dsv41_dot8(fa50, h5, wf0)
+      fa51 = dsv41_dot8(fa51, h5, wf1)
+      fa52 = dsv41_dot8(fa52, h5, wf2)
+      if eq_u32(warp, 0) { fsq5 = dsv41_dot8(fsq5, h5, h5) }
+    }
+    cta_barrier()
+  }
+
+  dsv41_hc_store_warp_partials(s_loc.base, warp, lane, 0, fa00, fa01, fa02, fsq0)
+  dsv41_hc_store_warp_partials(s_loc.base, warp, lane, 1, fa10, fa11, fa12, fsq1)
+  dsv41_hc_store_warp_partials(s_loc.base, warp, lane, 2, fa20, fa21, fa22, fsq2)
+  dsv41_hc_store_warp_partials(s_loc.base, warp, lane, 3, fa30, fa31, fa32, fsq3)
+  dsv41_hc_store_warp_partials(s_loc.base, warp, lane, 4, fa40, fa41, fa42, fsq4)
+  dsv41_hc_store_warp_partials(s_loc.base, warp, lane, 5, fa50, fa51, fa52, fsq5)
+  cta_barrier()
+
+  if lt_u32(tid, 150) {
+    let pv = load_shared_f32(s_loc.base + (tid << 2), 0)
+    let peer_col = mapa_shared_cluster(s_col.base, u32_const(0))
+    let peer_mb = mapa_shared_cluster(s_mb.base, u32_const(0))
+    let dst_off = (rank * u32_const(150) + tid) << 2
+    st_async_shared_cluster_f32_tx(peer_col + dst_off, pv, peer_mb)
+  }
+
+  if eq_u32(rank, 0) {
+    if eq_u32(tid, 0) {
+      mbar_wait_parity(s_mb.base, u32_const(0))
+    }
+  }
+  cta_barrier()
+
+  if eq_u32(rank, 0) {
+    if lt_u32_reg(warp, n_val) {
+      var fmix: Reg[F32T] = zf
+      if lt_u32(lane, 25) {
+        let tok_off = warp * u32_const(25) + lane
+        for r in device_range(0, 16) {
+          let idx = r * u32_const(150) + tok_off
+          fmix = fmix + load_shared_f32(s_col.base + (idx << 2), 0)
+        }
+      }
+      let fsq = shfl_idx_f32(fmix, 24)
+      let rstd = f32_rsqrt_approx(f32_mul_hex(fsq, "384CCCCD") + p.rms_eps)
+      let fsc0 = load_global_f32(global_addr(p.p_sc), 0, nc = true)
+      let fsc1 = load_global_f32(global_addr(p.p_sc), 4, nc = true)
+      let fsc2 = load_global_f32(global_addr(p.p_sc), 8, nc = true)
+      let tok_g = tbase + warp
+      let pre_base = global_addr(p.p_pre) + mul_wide_u32_imm(tok_g, 16)
+      let post_base = global_addr(p.p_post) + mul_wide_u32_imm(tok_g, 16)
+      let comb_base = global_addr(p.p_comb) + mul_wide_u32_imm(tok_g, 64)
+      let sk_w = s_sk.base + (warp << 6)
+      if lt_u32(lane, 24) {
+        let fbase = load_global_f32(global_addr(p.p_base) + zext_u64(lane << 2), 0, nc = true)
+        let fmn = fmix * rstd
+        if lt_u32(lane, 4) {
+          let v = f32_fma(fmn, fsc0, fbase)
+          let sig = f32_rcp_approx(f32_add_hex(f32_ex2_approx(f32_mul_hex(f32_neg(v), "3FB8AA3B")), "3F800000"))
+          store_global_f32(pre_base + zext_u64(lane << 2), 0, sig + p.hc_eps)
+        } else {
+          if lt_u32(lane, 8) {
+            let v = f32_fma(fmn, fsc1, fbase)
+            let sig = f32_rcp_approx(f32_add_hex(f32_ex2_approx(f32_mul_hex(f32_neg(v), "3FB8AA3B")), "3F800000"))
+            let l4 = lane - u32_const(4)
+            store_global_f32(post_base + zext_u64(l4 << 2), 0, f32_mul_hex(sig, "40000000"))
+          } else {
+            let v = f32_fma(fmn, fsc2, fbase)
+            let l8 = lane - u32_const(8)
+            store_shared_f32(sk_w + (l8 << 2), v, 0)
+          }
+        }
+      }
+      warp_barrier()
+      let l16 = u32_and_imm(lane, 15)
+      var fc: Reg[F32T] = load_shared_f32(sk_w + (l16 << 2), 0)
+      let rm1 = f32_max(fc, shfl_bfly_f32(fc, 1))
+      let frmax = f32_max(rm1, shfl_bfly_f32(rm1, 2))
+      fc = f32_ex2_approx(f32_mul_hex(fc - frmax, "3FB8AA3B"))
+      let rs0 = fc + shfl_bfly_f32(fc, 1)
+      let rsum0 = rs0 + shfl_bfly_f32(rs0, 2)
+      fc = fc * f32_rcp_approx(rsum0) + p.hc_eps
+      let cs0 = fc + shfl_bfly_f32(fc, 4)
+      let csum0 = cs0 + shfl_bfly_f32(cs0, 8) + p.hc_eps
+      fc = fc * f32_rcp_approx(csum0)
+      for _it in device_range(0, 19) {
+        let rs = fc + shfl_bfly_f32(fc, 1)
+        let rsum = rs + shfl_bfly_f32(rs, 2) + p.hc_eps
+        fc = fc * f32_rcp_approx(rsum)
+        let cs = fc + shfl_bfly_f32(fc, 4)
+        let csum = cs + shfl_bfly_f32(cs, 8) + p.hc_eps
+        fc = fc * f32_rcp_approx(csum)
+      }
+      if lt_u32(lane, 16) {
+        store_global_f32(comb_base + zext_u64(lane << 2), 0, fc)
+      }
+    }
+  }
+  cta_barrier()
+  cluster_barrier()
+  if use_pdl {
+    pdl_launch_dependents()
+  }
+}
+
+## Build the Blackwell (`Sm100a`) typed `!Simt` def for Cluster-16 DSMEM HC mixes + Sinkhorn.
+pub fn dsv41_simt_hc_mixes_sinkhorn_def(
+  use_pdl: Bool = true,
+) -> Result[SimtKernelDef[HcMixSkHost], ForeignError] = {
+  let hp: TypeProxy[HcMixSkHost] = TypeProxy
+  let dp: TypeProxy[HcMixSkDev] = TypeProxy
+  define_simt_record_kernel(
+    dsv41_simt_sym("dsv41_simt_hc_mixes_sinkhorn", use_pdl),
+    Sm100a,
+    256,
+    hp,
+    dp,
+    hc_mix_sk_contract,
+    p => dsv41_hc_mix_sk_body(p, use_pdl),
+    pdl = use_pdl,
+  )
+}
+
+# ---- 2h. Blackwell Pre-Quantized MXFP8 Tile Gather (`dense_a_f8 -> x_f8/x_sf`) ----
+
+## Typed parameter record for `dsv41_simt_tc5_gather_prequant_x`.
+pub type Dsv41SimtGatherPrequantParams[BDF, BDS, BSTS, BTS, BTC, BNT, BOF, BOS, SU] = {
+  p_df8: BDF,
+  p_dsf: BDS,
+  p_sts: BSTS,
+  p_tstart: BTS,
+  p_tcnt: BTC,
+  p_ntiles: BNT,
+  p_out_f8: BOF,
+  p_out_sf: BOS,
+  k_dim: SU,
+  n_tok: SU,
+}
+derive Product
+
+alias GatherPrequantHost = Dsv41SimtGatherPrequantParams[
+  SimtBuf[U8T], SimtBuf[U32T], SimtBuf[U32T], SimtBuf[U32T], SimtBuf[U32T],
+  SimtBuf[U32T], SimtBuf[U8T], SimtBuf[U32T], U32Arg,
+]
+alias GatherPrequantDev = Dsv41SimtGatherPrequantParams[
+  Global[U8T], Global[U32T], Global[U32T], Global[U32T], Global[U32T],
+  Global[U32T], Global[U8T], Global[U32T], Reg[U32T],
+]
+
+fn gather_prequant_contract(spec: SimtLaunchSpec, a: GatherPrequantHost) -> Result[List[SimtSlotContract], ForeignError] = {
+  let k = a.k_dim.value
+  let nt = a.n_tok.value
+  if k <= 0 || (k % 128) != 0 || nt <= 0 || (nt % 128) != 0 || nt > 1024 {
+    return Err(dsv41_simt_err("dsv41.simt_gather_pq_bad_dims", "gather_prequant requires 128-aligned k and n_tok in 128..1024, got (${k}, ${nt})"))
+  }
+  let (gx, gy, gz) = spec.grid
+  if gx != k / 128 || gy < 1 || gz != 1 {
+    return Err(dsv41_simt_err("dsv41.simt_gather_pq_bad_grid", "gather_prequant requires grid (${k / 128}, gy>=1, 1), got (${gx}, ${gy}, ${gz})"))
+  }
+  let nk128 = k / 128
+  let nm128 = nt / 128
+  Ok([
+    slot_contract("p_df8", min_bytes = nt * k, min_align = 16, access = ReadOnly),
+    slot_contract("p_dsf", min_bytes = nm128 * nk128 * 512, min_align = 16, access = ReadOnly),
+    slot_contract("p_sts", min_bytes = nt * 6 * 4, min_align = 4, access = ReadOnly),
+    slot_contract("p_tstart", min_bytes = gy * 4, min_align = 4, access = ReadOnly),
+    slot_contract("p_tcnt", min_bytes = gy * 4, min_align = 4, access = ReadOnly),
+    slot_contract("p_ntiles", min_bytes = 4, min_align = 4, access = ReadOnly),
+    slot_contract("p_out_f8", min_bytes = gy * 32 * k, min_align = 16, access = WriteOnly),
+    slot_contract("p_out_sf", min_bytes = gy * nk128 * 512, min_align = 16, access = WriteOnly),
+  ])
+}
+
+fn dsv41_tc5_gather_prequant_body(p: GatherPrequantDev, use_pdl: Bool) -> Unit !Simt = {
+  let s_tok = alloc_smem("s_tok", 128, 16)
+  let tid = tid_x()
+  let kblk = cta_x()
+  let tt = cta_y()
+  if use_pdl {
+    pdl_wait()
+  }
+  let nt_live = load_global_u32(global_addr(p.p_ntiles), 0, nc = false)
+  let active = lt_u32_reg(tt, nt_live)
+  var cnt: Reg[U32T] = u32_const(0)
+  if active {
+    let tt_b = zext_u64(tt << 2)
+    let start = load_global_u32(global_addr(p.p_tstart) + tt_b, 0, nc = false)
+    cnt = load_global_u32(global_addr(p.p_tcnt) + tt_b, 0, nc = false)
+    if lt_u32(tid, 32) {
+      var tok_v: Reg[U32T] = u32_const(0)
+      if lt_u32_reg(tid, cnt) {
+        let ts = load_global_u32(global_addr(p.p_sts) + zext_u64((start + tid) << 2), 0, nc = false)
+        tok_v = div_u32_imm(ts, 6)
+      }
+      store_shared_u32(s_tok.base + (tid << 2), tok_v)
+    }
+  }
+  cta_barrier()
+  if active {
+    let rin = tid >> 3
+    let seg = u32_and_imm(tid, 7)
+    let col = (kblk << 7) + (seg << 4)
+    let out_row = (tt << 5) + rin
+    let dst_f8 = global_addr(p.p_out_f8) + zext_u64(out_row) * zext_u64(p.k_dim) + zext_u64(col)
+    let z0 = u32_const(0)
+    if lt_u32_reg(rin, cnt) {
+      let tok = load_shared_u32(s_tok.base + (rin << 2), 0)
+      let src_f8 = global_addr(p.p_df8) + zext_u64(tok) * zext_u64(p.k_dim) + zext_u64(col)
+      let v = load_global_v4_u32(src_f8, 0, nc = false)
+      store_global_v4_u32(dst_f8, 0, v)
+    } else {
+      store_global_v4_u32(dst_f8, 0, Vec4U32 { w0 = z0, w1 = z0, w2 = z0, w3 = z0 })
+    }
+    if lt_u32(tid, 32) {
+      let nk128 = p.k_dim >> 7
+      let dst_sf = global_addr(p.p_out_sf) + ((zext_u64(tt) * zext_u64(nk128) + zext_u64(kblk)) << 9) + zext_u64(tid << 4)
+      var sf_w: Reg[U32T] = z0
+      if lt_u32_reg(tid, cnt) {
+        let tok = load_shared_u32(s_tok.base + (tid << 2), 0)
+        let m_blk = tok >> 7
+        let rlo = u32_and_imm(tok, 31)
+        let rhi = (u32_and_imm(tok, 127)) >> 5
+        let src_sf = global_addr(p.p_dsf) + ((zext_u64(m_blk) * zext_u64(nk128) + zext_u64(kblk)) << 9) + zext_u64((rlo << 4) + (rhi << 2))
+        sf_w = load_global_u32(src_sf, 0, nc = false)
+      }
+      store_global_v4_u32(dst_sf, 0, Vec4U32 { w0 = sf_w, w1 = z0, w2 = z0, w3 = z0 })
+    }
+  }
+  if use_pdl {
+    cta_barrier()
+    pdl_launch_dependents()
+  }
+}
+
+## Build the Blackwell (`Sm100a`) typed `!Simt` def for pre-quantized MXFP8 `N=32` tile gather.
+pub fn dsv41_simt_tc5_gather_prequant_x_def(
+  use_pdl: Bool = true,
+) -> Result[SimtKernelDef[GatherPrequantHost], ForeignError] = {
+  let hp: TypeProxy[GatherPrequantHost] = TypeProxy
+  let dp: TypeProxy[GatherPrequantDev] = TypeProxy
+  define_simt_record_kernel(
+    dsv41_simt_sym("dsv41_simt_tc5_gather_prequant_x", use_pdl),
+    Sm100a,
+    256,
+    hp,
+    dp,
+    gather_prequant_contract,
+    p => dsv41_tc5_gather_prequant_body(p, use_pdl),
+    pdl = use_pdl,
+  )
+}
+
 # ---- 3. Bundle Compilation, Validation & Typed Launchers ----
 
-## Loaded bundle of all 5 pure-`!Simt` typed kernels (both PDL and non-PDL variants) for DeepSeek-V4.1.
+## Loaded bundle of all pure-`!Simt` typed kernels (PDL and non-PDL) for DeepSeek-V4.1.
 pub type Dsv41SimtBundle = {
   target_arch: String,
   gemv_m1_f32: SimtTypedKernel[GemvF32Host],
@@ -711,10 +1219,13 @@ pub type Dsv41SimtBundle = {
   gate_t6_nopdl: SimtTypedKernel[GateT6Host],
   gate_t6_bf16: SimtTypedKernel[GateT6Bf16Host],
   gate_t6_bf16_nopdl: SimtTypedKernel[GateT6Bf16Host],
+  tc5_gather_pq: Option[(SimtTypedKernel[GatherPrequantHost], SimtTypedKernel[GatherPrequantHost])],
+  hc_mix_sk: Option[(SimtTypedKernel[HcMixSkHost], SimtTypedKernel[HcMixSkHost])],
   max_local_size_bytes: Int,
 }
 
-## Return all 10 verified pure-`!Simt` [KernelPlan] definitions (5 PDL + 5 non-PDL) for `arch`.
+## Return all verified pure-`!Simt` [KernelPlan] definitions for `arch`
+## (`10` on Hopper `Sm90a`; `14` on Blackwell `Sm100a`).
 pub fn dsv41_simt_all_plans(arch: SimtArch) -> Result[List[KernelPlan], ForeignError] = {
   let d0 = dsv41_simt_gemv_k5120_m1_f32_def(arch, use_pdl = true)?
   let d0n = dsv41_simt_gemv_k5120_m1_f32_def(arch, use_pdl = false)?
@@ -726,7 +1237,7 @@ pub fn dsv41_simt_all_plans(arch: SimtArch) -> Result[List[KernelPlan], ForeignE
   let d3n = dsv41_simt_gate_k5120_t6_def(arch, use_pdl = false)?
   let d4 = dsv41_simt_gate_k5120_t6_bf16_def(arch, use_pdl = true)?
   let d4n = dsv41_simt_gate_k5120_t6_bf16_def(arch, use_pdl = false)?
-  Ok([
+  let base = [
     simt_def_plan(d0),
     simt_def_plan(d0n),
     simt_def_plan(d1),
@@ -737,10 +1248,20 @@ pub fn dsv41_simt_all_plans(arch: SimtArch) -> Result[List[KernelPlan], ForeignE
     simt_def_plan(d3n),
     simt_def_plan(d4),
     simt_def_plan(d4n),
-  ])
+  ]
+  match arch {
+    Sm100a -> {
+      let d5 = dsv41_simt_tc5_gather_prequant_x_def(use_pdl = true)?
+      let d5n = dsv41_simt_tc5_gather_prequant_x_def(use_pdl = false)?
+      let d6 = dsv41_simt_hc_mixes_sinkhorn_def(use_pdl = true)?
+      let d6n = dsv41_simt_hc_mixes_sinkhorn_def(use_pdl = false)?
+      Ok(base ++ [simt_def_plan(d5), simt_def_plan(d5n), simt_def_plan(d6), simt_def_plan(d6n)])
+    }
+    Sm90a -> Ok(base)
+  }
 }
 
-## Precompile all 10 pure-`!Simt` `dsv41` kernels into `cache_dir/ptx/` for `arch`.
+## Precompile all pure-`!Simt` `dsv41` kernels into `cache_dir/ptx/` for `arch`.
 pub fn precompile_dsv41_simt_ptx(arch: String, cache_dir: String) -> Result[Int, ForeignError] !io = {
   let sa = dsv41_simt_arch(arch)
   let plans = dsv41_simt_all_plans(sa)?
@@ -781,7 +1302,7 @@ fn unload_pair[H](p: (SimtTypedKernel[H], SimtTypedKernel[H])) -> Unit !io = {
   ()
 }
 
-## Compile and load all 5 PDL + 5 non-PDL pure-`!Simt` `dsv41` kernels for `arch`
+## Compile and load all PDL and non-PDL pure-`!Simt` `dsv41` kernels for `arch`
 ## with leak-free cleanup on any partial failure.
 pub fn compile_dsv41_simt_bundle(arch: String, cache_dir: String) -> Result[Dsv41SimtBundle, ForeignError] !io = {
   let sa = dsv41_simt_arch(arch)
@@ -821,11 +1342,44 @@ pub fn compile_dsv41_simt_bundle(arch: String, cache_dir: String) -> Result[Dsv4
       return Err(e)
     }
   }
+  let p5_opt = match sa {
+    Sm100a ->
+      match compile_pair(dsv41_simt_tc5_gather_prequant_x_def(use_pdl = true), dsv41_simt_tc5_gather_prequant_x_def(use_pdl = false), cr) {
+        Ok(v) -> Some(v)
+        Err(e) -> {
+          unload_pair(p4)
+          unload_pair(p3)
+          unload_pair(p2)
+          unload_pair(p1)
+          unload_pair(p0)
+          return Err(e)
+        }
+      }
+    Sm90a -> None
+  }
+  let p6_opt = match sa {
+    Sm100a ->
+      match compile_pair(dsv41_simt_hc_mixes_sinkhorn_def(use_pdl = true), dsv41_simt_hc_mixes_sinkhorn_def(use_pdl = false), cr) {
+        Ok(v) -> Some(v)
+        Err(e) -> {
+          match p5_opt { Some(p) -> unload_pair(p), None -> () }
+          unload_pair(p4)
+          unload_pair(p3)
+          unload_pair(p2)
+          unload_pair(p1)
+          unload_pair(p0)
+          return Err(e)
+        }
+      }
+    Sm90a -> None
+  }
   let (k0, k0n) = p0
   let (k1, k1n) = p1
   let (k2, k2n) = p2
   let (k3, k3n) = p3
   let (k4, k4n) = p4
+  let lbs5 = match p5_opt { Some((a, b)) -> [simt_local_bytes(a), simt_local_bytes(b)], None -> [] }
+  let lbs6 = match p6_opt { Some((a, b)) -> [simt_local_bytes(a), simt_local_bytes(b)], None -> [] }
   let lbs = [
     simt_local_bytes(k0),
     simt_local_bytes(k0n),
@@ -837,7 +1391,7 @@ pub fn compile_dsv41_simt_bundle(arch: String, cache_dir: String) -> Result[Dsv4
     simt_local_bytes(k3n),
     simt_local_bytes(k4),
     simt_local_bytes(k4n),
-  ]
+  ] ++ lbs5 ++ lbs6
   var mx = 0
   for lb in lbs {
     if lb > mx {
@@ -857,6 +1411,8 @@ pub fn compile_dsv41_simt_bundle(arch: String, cache_dir: String) -> Result[Dsv4
       gate_t6_nopdl = k3n,
       gate_t6_bf16 = k4,
       gate_t6_bf16_nopdl = k4n,
+      tc5_gather_pq = p5_opt,
+      hc_mix_sk = p6_opt,
       max_local_size_bytes = mx,
     },
   )
@@ -874,7 +1430,95 @@ pub fn unload_dsv41_simt_bundle(b: Dsv41SimtBundle) -> Unit !io = {
   let _ = unload_simt_typed(b.gate_t6_nopdl)
   let _ = unload_simt_typed(b.gate_t6_bf16)
   let _ = unload_simt_typed(b.gate_t6_bf16_nopdl)
+  match b.tc5_gather_pq { Some(p) -> unload_pair(p), None -> () }
+  match b.hc_mix_sk { Some(p) -> unload_pair(p), None -> () }
   ()
+}
+
+## Launch Blackwell (`Sm100a`) Cluster-16 DSMEM HC mixes + 20-iter Sinkhorn-Knopp
+## (`n_tok in 1..48`, zero global partial buffer / atomics / GPU fences).
+pub fn launch_dsv41_simt_hc_mixes_sinkhorn(
+  b: Dsv41SimtBundle,
+  s: GpuStream,
+  h_in: DeviceBuffer[BF16],
+  hc_fn: DeviceBuffer[F16],
+  hc_scale: DeviceBuffer[F32],
+  hc_base: DeviceBuffer[F32],
+  pre_out: DeviceBuffer[F32],
+  post_out: DeviceBuffer[F32],
+  comb_out: DeviceBuffer[F32],
+  n_tok: Int,
+  rms_eps: Float,
+  hc_eps: Float,
+  pdl: Bool = true,
+) -> Result[Unit, ForeignError] !io = {
+  let (kp, kn) = match b.hc_mix_sk {
+    Some(p) -> p
+    None -> return Err(dsv41_simt_err("dsv41.simt_hc_mix_arch", "hc_mixes_sinkhorn requires Blackwell sm_100a"))
+  }
+  if n_tok <= 0 || n_tok > 48 {
+    return Err(dsv41_simt_err("dsv41.simt_hc_mix_bad_ntok", "hc_mixes_sinkhorn requires n_tok in 1..48, got ${n_tok}"))
+  }
+  let k = if pdl { kp } else { kn }
+  let args: HcMixSkHost = Dsv41SimtHcMixSkParams {
+    p_h = simt_buf(h_in)?,
+    p_fn = simt_buf(hc_fn)?,
+    p_sc = simt_buf(hc_scale)?,
+    p_base = simt_buf(hc_base)?,
+    p_pre = simt_buf(pre_out)?,
+    p_post = simt_buf(post_out)?,
+    p_comb = simt_buf(comb_out)?,
+    n_tok = u32_arg(n_tok),
+    rms_eps = f32_arg(rms_eps),
+    hc_eps = f32_arg(hc_eps),
+  }
+  let gy = (n_tok + 5) / 6
+  launch_simt_typed(k, s, simt_launch_spec(simt_typed_compiled(k).plan, 16, gy = gy, cluster = Some((16, 1, 1))), args)
+}
+
+## Launch Blackwell pre-quantized MXFP8 tile gather (`dense_a_f8/dense_a_sf -> x_f8/x_sf`).
+pub fn launch_dsv41_simt_tc5_gather_prequant_x(
+  b: Dsv41SimtBundle,
+  s: GpuStream,
+  dense_a_f8: DeviceBuffer[F8E4M3FN],
+  dense_a_sf: DeviceBuffer[I32],
+  sorted_ts: DeviceBuffer[I32],
+  tile_start: DeviceBuffer[I32],
+  tile_cnt: DeviceBuffer[I32],
+  num_tiles: DeviceBuffer[I32],
+  out_f8: DeviceBuffer[F8E4M3FN],
+  out_sf: DeviceBuffer[I32],
+  k_dim: Int,
+  n_tok: Int,
+  max_tiles: Int,
+  pdl: Bool = true,
+) -> Result[Unit, ForeignError] !io = {
+  let (kp, kn) = match b.tc5_gather_pq {
+    Some(p) -> p
+    None -> return Err(dsv41_simt_err("dsv41.simt_gather_pq_arch", "tc5_gather_prequant_x requires Blackwell sm_100a"))
+  }
+  if k_dim <= 0 || (k_dim % 128) != 0 || n_tok <= 0 || (n_tok % 128) != 0 || n_tok > 1024 || max_tiles <= 0 {
+    return Err(
+      dsv41_simt_err(
+        "dsv41.simt_gather_pq_bad_dims",
+        "tc5_gather_prequant_x requires 128-aligned k/n_tok in 128..1024 and positive max_tiles, got (${k_dim}, ${n_tok}, ${max_tiles})",
+      ),
+    )
+  }
+  let k = if pdl { kp } else { kn }
+  let args: GatherPrequantHost = Dsv41SimtGatherPrequantParams {
+    p_df8 = simt_buf(dense_a_f8)?,
+    p_dsf = simt_buf(dense_a_sf)?,
+    p_sts = simt_buf(sorted_ts)?,
+    p_tstart = simt_buf(tile_start)?,
+    p_tcnt = simt_buf(tile_cnt)?,
+    p_ntiles = simt_buf(num_tiles)?,
+    p_out_f8 = simt_buf(out_f8)?,
+    p_out_sf = simt_buf(out_sf)?,
+    k_dim = u32_arg(k_dim),
+    n_tok = u32_arg(n_tok),
+  }
+  launch_simt_typed(k, s, simt_launch_spec(simt_typed_compiled(k).plan, k_dim / 128, gy = max_tiles), args)
 }
 
 ## Validate dimensions for `dsv41_simt_bf16_gate_k5120_t6_bf16` (fail-closed).
@@ -1075,11 +1719,36 @@ test "dsv41_simt emits verified Sm90a and Sm100a PTX for all 5 PDL and 5 non-PDL
       }
     }
     let plans = match dsv41_simt_all_plans(sa) { Ok(ps) -> ps, Err(e) -> panic(e.message) }
-    assert len(plans) == 10
+    let expect_n = match sa { Sm100a -> 14, Sm90a -> 10 }
+    assert len(plans) == expect_n
     for pl in plans {
       assert plan_static_smem_bytes(pl) <= 49152
     }
   }
+  let dgq = match dsv41_simt_tc5_gather_prequant_x_def(use_pdl = true) { Ok(d) -> d, Err(e) -> panic(e.message) }
+  assert str.contains(simt_def_ptx(dgq), "griddepcontrol.wait;")
+  let dhc = match dsv41_simt_hc_mixes_sinkhorn_def(use_pdl = true) { Ok(d) -> d, Err(e) -> panic(e.message) }
+  assert str.contains(simt_def_ptx(dhc), "mapa.shared::cluster")
+  assert str.contains(simt_def_ptx(dhc), "st.async.weak.shared::cluster")
+  assert str.contains(simt_def_ptx(dhc), "griddepcontrol.wait;")
+  let sp_hc_ok = simt_launch_spec(simt_def_plan(dhc), 16, gy = 1, cluster = Some((16, 1, 1)))
+  let ok_hc: HcMixSkHost = Dsv41SimtHcMixSkParams {
+    p_h = simt_buf_raw(1048576, 6 * 40960),
+    p_fn = simt_buf_raw(16777216, 24 * 40960),
+    p_sc = simt_buf_raw(33554432, 12),
+    p_base = simt_buf_raw(33558528, 96),
+    p_pre = simt_buf_raw(33562624, 6 * 16),
+    p_post = simt_buf_raw(33566720, 6 * 16),
+    p_comb = simt_buf_raw(33570816, 6 * 64),
+    n_tok = u32_arg(6),
+    rms_eps = f32_arg(1.0e-6),
+    hc_eps = f32_arg(1.0e-6),
+  }
+  assert match marshal_simt_typed(dhc, sp_hc_ok, ok_hc) { Ok(_) -> true, Err(_) -> false }
+  let sp_hc_bad_cl = simt_launch_spec(simt_def_plan(dhc), 16, gy = 1, cluster = Some((8, 1, 1)))
+  assert match marshal_simt_typed(dhc, sp_hc_bad_cl, ok_hc) { Err(_) -> true, Ok(_) -> false }
+  let bad_hc: HcMixSkHost = Dsv41SimtHcMixSkParams { ..ok_hc, n_tok = u32_arg(49) }
+  assert match marshal_simt_typed(dhc, sp_hc_ok, bad_hc) { Err(_) -> true, Ok(_) -> false }
 }
 
 test "dsv41_simt typed contracts and validators fail closed on bad dims and undersized buffers" {
