@@ -133,10 +133,11 @@ def cpu_command(command, limit=30):
     return [sys.executable, str(ROOT / 'scripts/cpu-limit.py'), str(limit), '--', *command]
 
 
-# C1-only JVM oracle CPU cap for large pure-Dawn packages (packages/llm_gpu is
-# 136 files / ~229K lines: 10.7s CPU locally vs 18.2s with C2 tiered JIT and
-# 5.1s native, crossing 30 CPU seconds under concurrent hosted CI load).
-# Native invocations keep the strict 30s default above.
+# Bounded CPU caps for large pure-Dawn packages (packages/llm_gpu is 194 files /
+# ~316K lines / 2.4 MB JSON: 9.33s native CPU and 15.58s C1-only JVM CPU locally,
+# crossing the 30s default under concurrent hosted CI load). verify_oracle keeps
+# the strict 30s default above.
+NATIVE_DOC_CPU_LIMIT = 60
 JVM_DOC_CPU_LIMIT = 90
 
 
@@ -207,7 +208,8 @@ def check(binary, work):
 
     def run_native(label, args, code=0, fragment=None):
         result = subprocess.run(cpu_command([
-            str(binary), 'doc', '--std', str(ROOT / 'std'), *map(str, args)]),
+            str(binary), 'doc', '--std', str(ROOT / 'std'), *map(str, args)],
+            limit=NATIVE_DOC_CPU_LIMIT),
             cwd=work, env=env, capture_output=True)
         (work / (label + '.native.stdout')).write_bytes(result.stdout)
         (work / (label + '.native.stderr')).write_bytes(result.stderr)
