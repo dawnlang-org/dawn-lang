@@ -134,3 +134,33 @@ digest <64-hex SHA-256 of lines 1..4 including trailing newlines>
    - 诊断输出携带调用方拼写的相对路径（`LocDiag.path`）且易受终端/路径拼写影响；失败路径本身处于开发者高频迭代中，始终走冷路径可保证 100% 诊断精确性。
 4. **不在无 `dawn.toml` 且未设 `DAWN_CACHE_DIR` 时写向 `$HOME`**：
    - 避免在隔离测试、容器和临时脚本运行中污染用户主目录或引入隐式 `$HOME` 环境依赖（与 `nmain.dawn` `cc_cache_dir` 裁决一致）。
+
+## 九、Phase 2 扩展：测试二进制缓存（`v1/test`）、原生 C 桩 `.o` 缓存与自适应并发
+
+### 9.1 `v1/test` 已编译测试可执行文件缓存
+
+- **只缓存编译产物，绝不缓存测试结果**：`dawnc test`（非 `--stdlib`）在解析前探测 `v1/test`（`DAWN_CACHE_DIR/v1/test`、`DAWN_CC_CACHE_DIR/test-v1` 或 `<project>/.dawn/cache/v1/test`），键控与 `v1/build` 隔离（独立 schema `dawn-cli-test-dir-v1` / `dawn-cli-test-file-v1`，强制 `inline_rc = false`），完整覆盖编译器身份、`std` 指纹、comptime fuel、C 工具链/优化级别/标志、全部源码与伴生 `*.test.dawn`（含单文件模式下缺失伴生测试文件的负记录）、传递依赖树、`[native]` C 源码/头文件与 URL 包完整性。
+- 命中后经原子复制与 SHA-256 校验恢复测试 ELF 到临时目录并**完整执行真实测试二进制**，保留真实退出码与标准输出。任何源码/头文件/伴生文件变更或缓存篡改一律 fail-closed 回退冷编译。
+
+### 9.2 `[native]` C 桩内容寻址 `.o` 缓存
+
+- `compile_native_packages_cached` 将包内 `[native]` C 桩（如 `nccl_stub.c`、`cudax_stub.c`、`sqlite` 桩）纳入 `cc/v1` 内容寻址 `.o` 缓存。键控覆盖编译器指纹、编译标志、运行时/FFI 头文件摘要、包名、源路径与 `pkg/src/` 下全部非 `.dawn` 文件（所有 `.c`/`.h` 及同目录辅助头/源）的内容摘要；仅修改 `.dawn` 源码不会误使 C 桩 `.o` 失效，且全命中时跳过 `stage_native_headers` 与 `nativeplan.stage` 临时写盘。
+
+### 9.3 自适应默认 `DAWN_CC_JOBS`
+
+- 未显式设置 `DAWN_CC_JOBS`（或值非法）时，在 Linux 上读取 `/sys/devices/system/cpu/online` 并将默认并发设为 `min(online_cpus, 8)`（4 核 CI 仍保持 `4`，8C/16T 开发机自动提升至 `8`，非 Linux 或不可读时回退 `4`）。显式设置 `DAWN_CC_JOBS`（如 Playground 沙箱的 `DAWN_CC_JOBS=1`）始终优先且不触碰 `/sys`。
+
+### 9.4 实测收益（Ryzen 7 9700X，GCC 13.3.0 `-O2`）
+
+- `dawnc test packages/llm_gpu`（929 项测试）：
+  - 冷测试：`165.30 s` -> **`111.90 s` (`-32.3%`, `1.48x`)**；
+  - 零改动重跑：`35.31 s` -> **`7.10 s` (`-79.9%`, `4.97x`)**（`0` 次 `cc`、`0` 次 `ld`，纯恢复与真实运行 929 项测试）；
+  - 改 1 行（`simt/emit_ptx.dawn`）：`59.25 s` -> **`40.11 s` (`-32.3%`, `1.48x`)**，其中 `cc` 由 `24.31 s`（3 单元）压至 **`4.18 s`**（仅 1 个脏 TU，C 桩 100% 命中）。
+- `dawnc test selfhost` 原生图（1,173 项测试）：
+  - 冷测试：`90.73 s` -> **`54.77 s` (`-39.6%`, `1.66x`)**；
+  - 零改动重跑：`36.59 s` -> **`18.68 s` (`-49.0%`, `1.96x`)**（纯真实测试执行）。
+
+### 9.5 不做的（理由）
+
+- **不缓存测试通过/失败结果**：测试可能依赖工作目录、环境变量、时钟或外部服务状态，跳过执行会引入假绿；缓存编译后二进制已消除 `80%` 重复测试墙钟。
+- **不为无 `dawn.toml` 独立单文件引入 `$HOME` 缓存**：`nmain.dawn` 已支持通过 `rt_prebuilt_dir()` 复用发行版 `lib/dawn/libdawn_rt_core.a`（以及显式 `DAWN_CACHE_DIR`/`DAWN_CC_CACHE_DIR`）；未设环境变量时继续禁止写 `$HOME`，守住 `native-install-contract.py` 的无副作用边界。
