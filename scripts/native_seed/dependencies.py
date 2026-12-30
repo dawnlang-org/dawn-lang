@@ -98,6 +98,16 @@ def unchanged(value, cache):
     return True
 
 
+def runtime_unit_count(unit_text):
+    count = 1
+    if 'dawn_rt_net_register' in unit_text or 'dawn_io_net_' in unit_text:
+        count += 1
+    if ('dawn_io_domain_' in unit_text or 'dawn_io_tchan_' in unit_text or
+            'dawn_io_shared_' in unit_text or 'dawn_shared_' in unit_text):
+        count += 1
+    return count
+
+
 def capture(directory, tc):
     directory = Path(directory).absolute()
     headers, depfiles = set(), {}
@@ -108,12 +118,7 @@ def capture(directory, tc):
         files = sorted((output / 'deps').glob('*.d'))
         units = list((output / 'units').glob('tu*.c')) or list((output / 'units').glob('main.c'))
         unit_text = '\n'.join(c.regular_bytes(u).decode('utf-8', errors='replace') for u in units)
-        rt_count = 1
-        if 'dawn_rt_net_register' in unit_text or 'dawn_io_net_' in unit_text:
-            rt_count += 1
-        if ('dawn_io_domain_' in unit_text or 'dawn_io_tchan_' in unit_text or
-                'dawn_shared_' in unit_text):
-            rt_count += 1
+        rt_count = runtime_unit_count(unit_text)
         c.require(len(files) == len(units) + rt_count + 1, 'depfile',
                   'every unit, runtime and build-info needs a depfile')
         for path in files:

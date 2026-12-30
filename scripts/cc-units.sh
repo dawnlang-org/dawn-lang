@@ -175,7 +175,7 @@ if grep -q -E 'dawn_rt_net_register|dawn_io_net_' "${unit_srcs[@]}"; then
     srcs+=("$net_rt")
   fi
 fi
-if [ -f "$runtime/dawn_rt_domain.c" ] && grep -q -E 'dawn_io_domain_|dawn_io_tchan_|dawn_shared_' "${unit_srcs[@]}"; then
+if [ -f "$runtime/dawn_rt_domain.c" ] && grep -q -E 'dawn_io_domain_|dawn_io_tchan_|dawn_io_shared_|dawn_shared_' "${unit_srcs[@]}"; then
   srcs+=("$runtime/dawn_rt_domain.c")
 fi
 srcs+=("$@")

@@ -7,11 +7,55 @@ controls reject an incomplete depfile or search-directory implementation.
 import os
 from pathlib import Path
 import subprocess
+import sys
+import tempfile
 from types import SimpleNamespace
+import unittest
 from unittest.mock import patch
+
+SCRIPTS_DIR = str(Path(__file__).resolve().parents[1])
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
 
 from native_seed import contract as c
 from native_seed.stat_cache import DigestCache, GRAIN_NS
+
+
+def check_io_shared_domain_runtime(work):
+    from native_seed import dependencies
+    assert dependencies.runtime_unit_count('int main(void) { return 0; }\n') == 1
+    shared_only = 'extern int dawn_io_shared_freeze(void);\nint main(void) { return dawn_io_shared_freeze(); }\n'
+    assert dependencies.runtime_unit_count(shared_only) == 2
+
+    root = work / 'io-shared-rt'
+    units = root / 'units'
+    rt = root / 'rt'
+    deps = root / 'deps'
+    units.mkdir(parents=True)
+    rt.mkdir()
+    deps.mkdir()
+    (units / 'tu000.c').write_text(shared_only)
+    (rt / 'dawn_rt.h').write_text('/* stub */\n')
+    (rt / 'dawn_rt.c').write_text('int dawn_rt_stub(void) { return 0; }\n')
+    (rt / 'dawn_rt_domain.c').write_text('int dawn_io_shared_freeze(void) { return 0; }\n')
+    out_bin = root / 'prog'
+    cc_units = Path(SCRIPTS_DIR) / 'cc-units.sh'
+    env = dict(os.environ, CC_JOBS='1')
+    run_cc = subprocess.run(
+        ['bash', str(cc_units), '--runtime', str(rt), '--depfiles', str(deps),
+         '-o', str(out_bin), str(units)],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert run_cc.returncode == 0, run_cc.stderr or run_cc.stdout
+    dep_files = sorted(deps.glob('*.d'))
+    assert len(dep_files) == 1 + dependencies.runtime_unit_count(shared_only), dep_files
+    assert subprocess.run([str(out_bin)], check=False).returncode == 0
+
+
+class DomainRuntimeSelectionTest(unittest.TestCase):
+    def test_dawn_io_shared_freeze_pulls_in_domain_runtime(self):
+        with tempfile.TemporaryDirectory(prefix='dawn-dep-test-') as tmp:
+            check_io_shared_domain_runtime(Path(tmp))
 
 
 def run(work):
@@ -98,3 +142,5 @@ def run(work):
     finally:
         toolchain.ACTIVE.reset(token)
     print('OK compiler-relative ldd paths retain the validated warm branch')
+    check_io_shared_domain_runtime(work)
+    print('OK dawn_io_shared_freeze pulls in dawn_rt_domain.c in both cc-units.sh and dependencies.py')

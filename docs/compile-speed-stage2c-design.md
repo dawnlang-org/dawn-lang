@@ -15,7 +15,7 @@
 - `DAWN_SHARED_DEFAULT_MAX_NODES = 1,048,576`
 - `DAWN_SHARED_DEFAULT_MAX_EDGES = 4,194,304`
 
-若试图冻结整个 `Program` 或全量 `EmitSharedCtx`，大型工程会直接撞破 `1,048,576` 节点与 `4,194,304` 边上限，并产生 `W` 倍全程序深拷贝。因此 Stage 2C-1 采用**只传 `1/W` 路径列表的轻量分片并行 Lex/Parse**：每个工作域只接收约 25 个 `(idx, path)` 短字符串对（`< 200` 节点），各自在本地 Slab 读取源码、完成 `lexer.line_starts_of` 与 `parser.parse_module_marked`，再按**单文件逐条**经 `Chan[ParParseMsg]` 回传。
+若试图冻结整个 `Program` 或全量 `EmitSharedCtx`，大型工程会直接撞破 `1,048,576` 节点与 `4,194,304` 边上限，并产生 `W` 倍全程序深拷贝。因此 Stage 2C-1 采用**只传 `1/W` 路径列表的轻量分片并行 Lex/Parse**：全部 `W` 个分片（`wi = 0..W-1`）派发到工作域，每个工作域只接收约 25 个 `(idx, path)` 短字符串对（`< 200` 节点），各自在本地 Slab 读取源码并执行 `parser.parse_module_marked`（不计算 `line_starts`），再按**单文件逐条**将 5 参数 `ParOk(idx, text, m, pdiags, marks)` 经单条共享无界通道 `domain.tchan_new(0)` 回传，由父线程并发解冻并在本地计算 `lexer.line_starts_of(text)`。
 
 ## 2. 架构与关键不变量
 
@@ -27,12 +27,12 @@
    - 未设置或非法值自适应 `min(domain_cpu_count(), DEFAULT_COMPILER_JOBS_CAP)`（默认上限经本机配对实测校准，见 §4）。
 2. **双阈值短路**：批量预解析仅在同时满足 `jobs > 1`、文件数 `>= MIN_PAR_FILES (16)` 且总字节数 `>= MIN_PAR_BYTES (262,144 B = 256 KB)` 时启动；单文件目标或小型项目直接原地单线程，零线程开销。
 3. **确定性 LPT 分片**：按文件字节数降序（同字节按原始下标升序）贪心分配到 `W` 个负载最轻的桶，避免超大文件（如 300 KB+ 核模块）聚在同一工作域形成长尾拖尾。
-4. **父线程并发吃掉分片 0**：分片 `0` 由父线程与工作域 `1..W-1` 并发执行，省去 1 次线程派生与 `1/W` 文件的通道序列化开销。每个工作域独占独立有界通道（容量 `len(shard) + 2`），既消除多生产者锁竞争，又保证工作域绝不会因通道满阻塞，且借助 `bracket` 在退出或 panic 退栈时必关通道，彻底杜绝死锁。
+4. **全 `W` 分片派发与父线程并发流水线解冻**：全部 `W` 个分片（`wi = 0..W-1`）均派发到工作域，共用一条共享无界通道 `domain.tchan_new(0)` 回传 5 参数 `ParOk(idx, text, m, pdiags, marks)`（不回传 `line_starts`）；父线程在工作域解析的同时并发执行 `tchan_recv` 解冻并本地计算 `lexer.line_starts_of(text)`。无界通道保证工作域绝不会因通道满阻塞，且借助 `bracket` 在退出或 panic 退栈时必发 `ParWorkerDone` 哨兵通知父线程计数结束（若某分片派生失败则留给父线程本地补跑），彻底杜绝死锁。
 
 ### 2.2 双层静默 Fail-Closed 回退与逐字节确定性
 
 1. **后端不支持回退（JVM / `wasm32-wasi`）**：首个通道或工作域返回 `io.unsupported_backend` 时立即静默返回空预解析表，主线程无缝退回单线程解析。
-2. **单文件深嵌套 AST 回退（`LimitExceeded`）**：工作域对每个文件调用 `domain.tchan_send(ch, ParOk(idx, pf))`；若某个极端深嵌套文件（如嵌套深度 `> 256`）触发 wire 限额错误，工作域捕获 `Err(_)` 并改发极小的 `ParFallback(idx)`，继续处理分片内其余文件，主线程仅对该单个文件执行串行 `fresh_parse`。
+2. **单文件深嵌套 AST 回退（`LimitExceeded`）**：工作域对每个文件调用 `domain.tchan_send(c, ParOk(idx, text, m, pdiags, marks))`；若某个极端深嵌套文件（如嵌套深度 `> 256`）触发 wire 限额错误，工作域捕获 `Err(_)` 并改发极小的 `ParFallback(idx)`，继续处理分片内其余文件，主线程仅对该单个文件执行串行 `fresh_parse`。
 3. **严格下标重装与 `ParseMemo` 复用**：主线程严格按原始下标 `0..N-1` 将 `ParsedFile` 写入 `ParseMemo`，同时复用于常规模块加载（`resolve`）、直接 `[deps]` 依赖批次预解析与伴生 `.test.dawn` 文件（`attach_companions`）。`resolve` 仍按原拓扑顺序遍历并校验文本一致，确保诊断排序、模块拓扑、`doc` JSON、`emitc` C 源码与最终 ELF 二进制与 `DAWN_COMPILER_JOBS=1` 100% 逐字节一致。
 
 ### 2.3 Playground / LSP 沙箱护栏与自举运行时链接
@@ -49,7 +49,7 @@
 
 ## 4. 成对 A/B 实测数据与默认并发上限校准
 
-在本机 Linux x86_64（`16` 逻辑核，独占计时租约，独立 Stage-B `dawnc 0.111.0 (native) b1:11f2835fc844`，无 `--std` 启动）上对 `packages/llm_gpu`（`197` 文件 / `13.65 MB`）与 `selfhost` 原生目录子集（`175` 文件 / `8.65 MB`）执行 3 轮交错（`jobs=1, 4, 8`）成对实测，原始数据记录于 `/home/dawn/workspace/gx-out/stage2c1-ab-bench.json`：
+在本机 Linux x86_64（`16` 逻辑核，独占计时租约，独立 Stage-B `dawnc 0.111.0 (native) b1:11f2835fc844`，无 `--std` 启动）上对 `packages/llm_gpu`（`197` 文件 / `13.65 MB`）与 `selfhost` 原生目录子集（`175` 文件 / `8.68 MB`）执行 3 轮交错（`jobs=1, 4, 8`）成对实测，原始数据记录于 `/home/dawn/workspace/gx-out/stage2c1-ab-bench.json`：
 
 | 工作负载与模式 | `jobs=1` 中位数 | `jobs=4` 中位数（加速比） | `jobs=8` 中位数（加速比） |
 | --- | --- | --- | --- |
