@@ -134,10 +134,53 @@ def header_bundle_digest(units_dir: Path, rt_dir: Path) -> str:
         h.update(b"\0")
         h.update(hdr.read_bytes())
         h.update(b"\0")
-    rt_h = rt_dir / "dawn_rt.h"
-    h.update(b"R:dawn_rt.h\0")
-    h.update(rt_h.read_bytes())
+    rt_headers = sorted(
+        (p for p in rt_dir.iterdir() if p.is_file() and p.name.endswith(".h")),
+        key=lambda p: p.name.encode("utf-8"),
+    )
+    for hdr in rt_headers:
+        h.update(b"R:")
+        h.update(hdr.name.encode("utf-8"))
+        h.update(b"\0")
+        h.update(hdr.read_bytes())
+        h.update(b"\0")
     return h.hexdigest()
+
+
+def optional_runtime_sources(unit_srcs: list[Path], runtime_dir: Path) -> list[Path]:
+    """Detect optional C runtime units referenced by emitted C units.
+
+    Mirrors `scripts/cc-units.sh` so mutant compilers whose selfhost tree uses
+    `std/net` or `std/domain`/`std/shared` link cleanly without changing
+    `BUILDER_FILES`.
+    """
+    need_net = False
+    need_domain = False
+    for src in unit_srcs:
+        data = src.read_bytes()
+        if not need_net and (b"dawn_rt_net_register" in data or b"dawn_io_net_" in data):
+            need_net = True
+        if not need_domain and (
+            b"dawn_io_domain_" in data
+            or b"dawn_io_tchan_" in data
+            or b"dawn_io_shared_" in data
+            or b"dawn_shared_" in data
+        ):
+            need_domain = True
+        if need_net and need_domain:
+            break
+    out: list[Path] = []
+    if need_net:
+        net_rt = runtime_dir / "dawn_rt_net_linux.c"
+        if sys.platform == "darwin" and (runtime_dir / "dawn_rt_net_kqueue.c").is_file():
+            net_rt = runtime_dir / "dawn_rt_net_kqueue.c"
+        if net_rt.is_file():
+            out.append(net_rt)
+    if need_domain:
+        dom_rt = runtime_dir / "dawn_rt_domain.c"
+        if dom_rt.is_file():
+            out.append(dom_rt)
+    return out
 
 
 def unit_cache_key(
@@ -392,6 +435,17 @@ def build_units(
                 else None
             )
             compile_tasks.append((rt_c.stat().st_size, order_pos, rt_c, obj, key))
+
+        for r_idx, opt_rt in enumerate(optional_runtime_sources(unit_srcs, runtime_dir)):
+            obj = objdir / f"rt_opt_{r_idx:02d}.o"
+            order_pos = len(ordered_objs)
+            ordered_objs.append(obj)
+            key = (
+                unit_cache_key(cc_fp, opt, sorted_sem, hdr_digest, opt_rt)
+                if (cache_dir is not None and cc_fp is not None and hdr_digest is not None)
+                else None
+            )
+            compile_tasks.append((opt_rt.stat().st_size, order_pos, opt_rt, obj, key))
 
         for e_idx, extra in enumerate(extra_srcs):
             obj = objdir / f"x_{e_idx:04d}.o"

@@ -86,7 +86,27 @@ def compile_native_units_o0(units_dir, out_bin, cc_cache, root, jobs=None):
         if not main_c.is_file():
             raise RuntimeError(f"{units} holds no translation unit (tu*.c or main.c)")
         srcs = [main_c]
+    unit_srcs = list(srcs)
     srcs.append(runtime / "dawn_rt.c")
+    need_net = False
+    need_domain = False
+    for src in unit_srcs:
+        data = src.read_bytes()
+        if not need_net and (b"dawn_rt_net_register" in data or b"dawn_io_net_" in data):
+            need_net = True
+        if not need_domain and (
+            b"dawn_io_domain_" in data or b"dawn_io_tchan_" in data
+            or b"dawn_io_shared_" in data or b"dawn_shared_" in data
+        ):
+            need_domain = True
+        if need_net and need_domain:
+            break
+    if need_net:
+        net_rt = runtime / ("dawn_rt_net_kqueue.c" if sys.platform == "darwin" and (runtime / "dawn_rt_net_kqueue.c").is_file() else "dawn_rt_net_linux.c")
+        if net_rt.is_file():
+            srcs.append(net_rt)
+    if need_domain and (runtime / "dawn_rt_domain.c").is_file():
+        srcs.append(runtime / "dawn_rt_domain.c")
 
     hdr_hasher = hashlib.sha256()
     hdr_hasher.update((cc_bin + "\0" + ver.stdout + "\0" + "\0".join(flags)).encode())

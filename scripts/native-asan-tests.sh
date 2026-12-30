@@ -104,7 +104,8 @@ if [ -z "$DAWNC" ]; then
   # the driver itself is not under test here, so it is built the plain way
   "$CC_REAL" -std=c11 -Wno-parentheses-equality -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
     -I "$ROOT/runtime/c" \
-    -o "$OUT/dawnc" "$OUT/nmain.c" "$ROOT/runtime/c/dawn_rt.c" -lm
+    -o "$OUT/dawnc" "$OUT/nmain.c" "$ROOT/runtime/c/dawn_rt.c" \
+    "$ROOT/runtime/c/dawn_rt_net_linux.c" "$ROOT/runtime/c/dawn_rt_domain.c" -lm
   DAWNC="$(dawn_resolve_native_driver "$ROOT" "$OUT/dawnc")"
 fi
 

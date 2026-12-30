@@ -136,12 +136,39 @@ def build_native(dawnc: str, tree: Path, out_bin: Path, cc: str, flags: list[str
     srcs = sorted(units_dir.glob("tu*.c"))
     if not srcs:
         srcs = [units_dir / "main.c"]
+    rt_dir = ROOT / "runtime/c"
+    need_net = False
+    need_domain = False
+    for src in srcs:
+        data = src.read_bytes()
+        if not need_net and (b"dawn_rt_net_register" in data or b"dawn_io_net_" in data):
+            need_net = True
+        if not need_domain and (
+            b"dawn_io_domain_" in data or b"dawn_io_tchan_" in data
+            or b"dawn_io_shared_" in data or b"dawn_shared_" in data
+        ):
+            need_domain = True
+        if need_net and need_domain:
+            break
+    opt_rt_srcs: list[Path] = []
+    if need_net:
+        net_rt = rt_dir / ("dawn_rt_net_kqueue.c" if sys.platform == "darwin" and (rt_dir / "dawn_rt_net_kqueue.c").is_file() else "dawn_rt_net_linux.c")
+        if net_rt.is_file():
+            opt_rt_srcs.append(net_rt)
+    if need_domain and (rt_dir / "dawn_rt_domain.c").is_file():
+        opt_rt_srcs.append(rt_dir / "dawn_rt_domain.c")
+    all_srcs = srcs + opt_rt_srcs
+    hdr_hasher = hashlib.sha256()
     hdr_path = units_dir / "dawn_prog.h"
-    hdr_digest = hashlib.sha256(hdr_path.read_bytes()).hexdigest() if hdr_path.exists() else ""
-    cc_flags = flags + ["-I", str(units_dir), "-I", str(ROOT / "runtime/c")]
+    if hdr_path.exists():
+        hdr_hasher.update(b"U:" + hdr_path.read_bytes() + b"\0")
+    for h in sorted(rt_dir.glob("*.h")):
+        hdr_hasher.update(b"R:" + h.name.encode("utf-8") + b"\0" + h.read_bytes() + b"\0")
+    hdr_digest = hdr_hasher.hexdigest()
+    cc_flags = flags + ["-I", str(units_dir), "-I", str(rt_dir)]
     objs_by_idx = {}
     to_compile = []
-    for idx, src in enumerate(srcs):
+    for idx, src in enumerate(all_srcs):
         key = hashlib.sha256(
             (hdr_digest + "\n" + " ".join(flags) + "\n").encode("utf-8") + src.read_bytes()
         ).hexdigest()
@@ -167,7 +194,9 @@ def build_native(dawnc: str, tree: Path, out_bin: Path, cc: str, flags: list[str
         for res in results:
             if res.returncode != 0:
                 raise SystemExit(f"FAIL: C compile failed for {out_bin.name}\n{res.stdout[-3000:]}")
-    objs = [objs_by_idx[i] for i in range(len(srcs))] + [str(rt_obj)]
+    unit_objs = [objs_by_idx[i] for i in range(len(srcs))]
+    opt_rt_objs = [objs_by_idx[len(srcs) + i] for i in range(len(opt_rt_srcs))]
+    objs = unit_objs + [str(rt_obj)] + opt_rt_objs
     link = run([cc] + flags + ["-o", str(out_bin)] + objs + ["-lm"])
     if link.returncode != 0:
         raise SystemExit(f"FAIL: C link failed for {out_bin.name}\n{link.stdout[-3000:]}")
