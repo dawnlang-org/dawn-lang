@@ -1,0 +1,1804 @@
+# Persistent module-level incremental check cache (`v2/mod-check`,
+# docs/mod-check-cache-design.md).
+#
+# Why a separate module above `driver/analyze` and `driver/mod_codec`:
+# `driver/incremental.dawn` keeps an in-memory LSP session that disappears
+# when a CLI process exits, while `driver/cli_cache.dawn` (`v1/check`) keys on
+# the entire source tree and invalidates every module on a single-line edit.
+# This module layers persistent per-module caching on top of `analyze`'s
+# existing `analyze_module_step` and `analyze_companion_step` without altering
+# the checker, Core IR, or JVM driver:
+#
+#   * Dual-layer fingerprinting (`iface_hash` + per-symbol `sym_hashes` +
+#     transitive `id_table_slice_hash` vs `body_hash`) gives early cutoff when
+#     function bodies change while staying zero-false-negative on `opaque type`
+#     targets, `FreezeSummary`, `$default$k` parameter defaults, `pub const`
+#     values, selective imports, and cross-module `comptime` reads.
+#   * Two-section `.dmc` files let `dawn check` (`need_bodies = false`) verify
+#     and decode only the light Header section; Body sections (`TModule` +
+#     `MainCxSnap`) are decoded only for `build`/`test`/`run`/`emitc` or lazily
+#     hydrated when a downstream cold module executes `comptime`.
+#   * Companion `.test.dawn` files cache independently (`comp_body_hash`) and
+#     re-check against a cached main module's `MainCxSnap` without re-checking
+#     the main module.
+#   * Every failure path is fail-closed: only zero-diagnostic non-std modules
+#     are stored via atomic temp-file + rename, and any corruption, schema
+#     mismatch, identity collision, impl coherence clash, or bypass env var
+#     silently falls back to cold analysis.
+
+use std/bytes
+use std/io
+use std/io.{Fs, Env}
+use std/map
+use std/set
+use std/str
+use sha2/sha256
+use front/ast.{
+  Module, Expr, EInt, EByteInt, EByteStr, EFloat, EBool, EUnit, EStr, EUnary,
+  SPText, OpNeg, OpNot, module_uses, module_consts
+}
+use check/cx.{Cx, ModExports, OLocal, OImport, AliasE, cx_new, exports_seen_by}
+use check/passes.{seed_prelude}
+use check/checker.{exported_impl, exports_of}
+use check/identity.{Minted, DeclSpans, declaration_spans, FunctionDecl, Named}
+use check/capture.{empty_params}
+use check/types.{
+  AdtI, Adts, TraitI, Traits, EffectI, Effects, Sig, Ty, TyInt, Head, ImplI, Impls,
+  Sym, adt_of, PkgRoot, PkgDep,
+  HInt, HFloat, HBool, HString, HBytes, HI64Buf, HF64Buf, HUnit,
+  HAdt, HList, HMap, HSet, HArray, HJava, HOpaque
+}
+use compiler_plan/envmem
+use check/tast.{TFun, TModule}
+use check/jsig.{Jsig}
+use ir/interp.{
+  CtOpts, CtOut, CtWorld, ConstScope, ct_world_add, ct_size
+}
+use driver/stdlib.{StdCtx}
+use driver/cli_cache
+use driver/analyze.{
+  LoadedModule, LoadedCompanion, LoadResult, LocDiag, CheckedMod, Program,
+  AnalysisCarry, initial_carry, std_identity, analyze_module_step,
+  analyze_companion_step, analyze_observed
+}
+use driver/mod_codec.{
+  DMC_SCHEMA_VER, ModExportsCore, DmcHeader, MainCxSnap, DmcBody, DmcCompanion,
+  put_int, put_bool, put_str, put_ty, put_sig, put_adt,
+  put_trait, put_effect, put_head, put_impl, put_alias_e, put_minted,
+  put_const_val, put_tfun, put_pkg_id,
+  encode_dmc, decode_dmc_header, decode_dmc_body,
+  encode_dmc_companion, decode_dmc_companion
+}
+
+const MOD_CACHE_SUBDIR: String = "/v2/mod-check"
+const BODY_HASH_DOMAIN: String = "dawn-mod-check-body-v1"
+const COMP_HASH_DOMAIN: String = "dawn-mod-check-comp-v1"
+
+## Configuration for one cached analysis invocation.
+pub(pkg) type ModCacheCfg = {
+  cache_root: String,
+  compiler_id: String,
+  std_fp: String,
+  need_bodies: Bool
+}
+
+type ModHashMeta = {
+  body_hash: String,
+  iface_hash: String,
+  id_table_slice_hash: String,
+  sym_hashes: Map[String, String]
+}
+
+type PendingCtBody = {
+  mod_path: String,
+  class_name: String,
+  cache_path: String,
+  expected_key: String,
+  scope: ConstScope,
+  ct: CtOut,
+  has_own_impls: Bool
+}
+
+type ImplHashState = {
+  by_key: Map[String, String],
+  digest: String
+}
+
+type CacheLoopState = {
+  diags: List[LocDiag],
+  carry: AnalysisCarry,
+  impl_st: ImplHashState,
+  upstream_hash: String,
+  mod_meta: Map[String, ModHashMeta],
+  mod_deps: Map[String, Set[String]],
+  ct_param_mods: Set[String],
+  pending_ct: List[PendingCtBody],
+  out: List[CheckedMod],
+  checked_cx: Map[String, Cx],
+  comptime_ok: Set[String]
+}
+
+# ---- bypass & cache root resolution ----
+
+fn env_non_empty(name: String) -> Bool !Env =
+  match io.getenv(name) {
+    Some(v) -> v != ""
+    None -> false
+  }
+
+## Whether persistent module check caching must be completely bypassed.
+pub fn mod_cache_disabled() -> Bool !Env =
+  env_non_empty("DAWN_NO_CACHE") ||
+  env_non_empty("DAWN_CORE_LINT") ||
+  env_non_empty("DAWN_RC_MODE_FLIPS") ||
+  env_non_empty("DAWN_FRAME_QUIET_MUTANT")
+
+## Resolve `.dawn/cache/v2/mod-check` (or `$DAWN_CACHE_DIR/v2/mod-check`) for
+## `target`, returning `None` when disabled or when no project root exists.
+pub fn mod_cache_root_for(target: String) -> Option[String] !Fs !Env = {
+  if mod_cache_disabled() { return None }
+  match io.getenv("DAWN_CACHE_DIR") {
+    Some(p) -> if p != "" { return Some(p ++ MOD_CACHE_SUBDIR) }
+    None -> ()
+  }
+  Some(cli_cache.find_project_root(target)? ++ "/.dawn/cache" ++ MOD_CACHE_SUBDIR)
+}
+
+## Build a `ModCacheCfg` for `target`, or `None` when caching is disabled or
+## compiler/std identity cannot be established fail-closed.
+pub(pkg) fn config_for(
+  target: String,
+  compiler_id: Option[String],
+  std_fp: Option[String],
+  need_bodies: Bool
+) -> Option[ModCacheCfg] !Fs !Env = {
+  let root = mod_cache_root_for(target)?
+  let cid = compiler_id?
+  let sfp = std_fp?
+  Some(ModCacheCfg {
+    cache_root = root,
+    compiler_id = cid,
+    std_fp = sfp,
+    need_bodies = need_bodies
+  })
+}
+
+fn dmc_path(root: String, key: String) -> String =
+  root ++ "/" ++ str.take(key, 2) ++ "/" ++ key ++ ".dmc"
+
+fn dmt_path(root: String, key: String) -> String =
+  root ++ "/" ++ str.take(key, 2) ++ "/" ++ key ++ ".dmt"
+
+fn write_atomic(root: String, key: String, ext: String, payload: Bytes) -> Unit !Fs = {
+  let bucket = root ++ "/" ++ str.take(key, 2)
+  match io.mkdirs(bucket) {
+    Err(_) -> return ()
+    Ok(_) -> ()
+  }
+  let dest = bucket ++ "/" ++ key ++ ext
+  let Ok(tmp) = io.temp_file(bucket, "tmp-") else { return () }
+  match io.write_bytes(tmp, payload) {
+    Err(_) -> { let _ = io.delete(tmp) }
+    Ok(_) ->
+      match io.rename(tmp, dest) {
+        Ok(_) -> ()
+        Err(_) -> { let _ = io.delete(tmp) }
+      }
+  }
+}
+
+# ---- canonical hashing helpers ----
+
+fn feed_tag_str(d: sha256.Digest, tag: String, s: String) -> sha256.Digest = {
+  let bs = bytes.utf8(s)
+  let d1 = sha256.update(d, bytes.utf8(tag ++ ":" ++ to_string(len(bs)) ++ ":"))
+  let d2 = sha256.update(d1, bs)
+  sha256.update(d2, bytes.utf8("\n"))
+}
+
+fn feed_tag_int(d: sha256.Digest, tag: String, n: Int) -> sha256.Digest =
+  feed_tag_str(d, tag, to_string(n))
+
+fn feed_tag_bool(d: sha256.Digest, tag: String, b: Bool) -> sha256.Digest =
+  feed_tag_str(d, tag, if b { "1" } else { "0" })
+
+fn head_key(h: Head) -> String =
+  match h {
+    HInt -> "0"
+    HFloat -> "1"
+    HBool -> "2"
+    HString -> "3"
+    HBytes -> "4"
+    HI64Buf -> "5"
+    HF64Buf -> "6"
+    HUnit -> "7"
+    HAdt(a) -> "8:" ++ to_string(a)
+    HList -> "9"
+    HMap -> "10"
+    HSet -> "11"
+    HArray -> "12"
+    HJava(f) -> "13:" ++ f
+    HOpaque(i) -> "14:" ++ to_string(i)
+  }
+
+fn impl_key_str(tid: Int, h: Head) -> String =
+  to_string(tid) ++ "/" ++ head_key(h)
+
+fn hash_impl_entry(tid: Int, h: Head, im: ImplI) -> String = {
+  let b = put_impl(put_head(put_int(bytes.buf(), tid), h), exported_impl(im))
+  sha256.hex(bytes.freeze(b))
+}
+
+fn recompute_impl_digest(by_key: Map[String, String]) -> String = {
+  let keys = sort(map.keys(by_key))
+  var d = sha256.new()
+  d = feed_tag_int(d, "impls", len(keys))
+  for k in keys {
+    let h = map.get(by_key, k).unwrap_or("")
+    d = feed_tag_str(d, k, h)
+  }
+  sha256.finish(d)
+}
+
+fn init_impl_hash_state(impls: Impls) -> ImplHashState = {
+  var by_key: Map[String, String] = map.empty()
+  for pr in map.entries(impls) {
+    let (k, im) = pr
+    let (tid, h) = k
+    let ks = impl_key_str(tid, h)
+    by_key = map.insert(by_key, ks, hash_impl_entry(tid, h, im))
+  }
+  ImplHashState { by_key = by_key, digest = recompute_impl_digest(by_key) }
+}
+
+fn advance_impl_hash_state(st: ImplHashState, added: List[((Int, Head), ImplI)]) -> ImplHashState = {
+  if len(added) == 0 { return st }
+  var by_key = st.by_key
+  for pr in added {
+    let (k, im) = pr
+    let (tid, h) = k
+    let ks = impl_key_str(tid, h)
+    by_key = map.insert(by_key, ks, hash_impl_entry(tid, h, im))
+  }
+  ImplHashState { by_key = by_key, digest = recompute_impl_digest(by_key) }
+}
+
+fn hash_upstream_chain(prev_hash: String, mod_path: String, body_hash: String) -> String = {
+  var d = sha256.new()
+  d = feed_tag_str(d, "prev", prev_hash)
+  d = feed_tag_str(d, "mod", mod_path)
+  d = feed_tag_str(d, "bh", body_hash)
+  sha256.finish(d)
+}
+
+# ---- delta ID-table helpers ----
+
+fn graft_uses_tables(
+  adts0: Adts,
+  traits0: Traits,
+  effs0: Effects,
+  m: Module,
+  exports: Map[String, ModExports]
+) -> (Adts, Traits, Effects) = {
+  var adts = adts0
+  var traits = traits0
+  var effs = effs0
+  var seen: Set[String] = set.empty()
+  for u in module_uses(m) {
+    if not set.has(seen, u.path) {
+      seen = set.insert(seen, u.path)
+      match map.get(exports, u.path) {
+        Some(exp) -> {
+          if len(exp.adt_infos) > 0 {
+            for pr in map.entries(exp.adt_infos) {
+              let (k, v) = pr
+              if not map.has(adts, k) { adts = map.insert(adts, k, v) }
+            }
+          }
+          if len(exp.trait_infos) > 0 {
+            for pr in map.entries(exp.trait_infos) {
+              let (k, v) = pr
+              if not map.has(traits, k) { traits = map.insert(traits, k, v) }
+            }
+          }
+          if len(exp.effect_infos) > 0 {
+            for pr in map.entries(exp.effect_infos) {
+              let (k, v) = pr
+              if not map.has(effs, k) { effs = map.insert(effs, k, v) }
+            }
+          }
+        }
+        None -> ()
+      }
+    }
+  }
+  (adts, traits, effs)
+}
+
+fn graft_base_tables(
+  std: StdCtx,
+  mf: LoadedModule,
+  exports: Map[String, ModExports]
+) -> (Adts, Traits, Effects) = {
+  let base_cx = seed_prelude(cx_new(Some(mf.class_name), Some(mf.path), std.prelude))
+  graft_uses_tables(base_cx.adts, base_cx.traits, base_cx.effect_infos, mf.m, exports)
+}
+
+fn compute_adt_delta(base: Adts, full: Adts) -> List[(Int, AdtI)] = {
+  var out: List[(Int, AdtI)] = []
+  for pr in map.entries(full) {
+    let (k, v) = pr
+    if not map.has(base, k) { out = out ++ [(k, v)] }
+  }
+  out
+}
+
+fn compute_trait_delta(base: Traits, full: Traits) -> List[(Int, TraitI)] = {
+  var out: List[(Int, TraitI)] = []
+  for pr in map.entries(full) {
+    let (k, v) = pr
+    if not map.has(base, k) { out = out ++ [(k, v)] }
+  }
+  out
+}
+
+fn compute_effect_delta(base: Effects, full: Effects) -> List[(Int, EffectI)] = {
+  var out: List[(Int, EffectI)] = []
+  for pr in map.entries(full) {
+    let (k, v) = pr
+    if not map.has(base, k) { out = out ++ [(k, v)] }
+  }
+  out
+}
+
+fn apply_deltas(
+  base_adts: Adts,
+  base_traits: Traits,
+  base_effs: Effects,
+  adt_delta: List[(Int, AdtI)],
+  trait_delta: List[(Int, TraitI)],
+  effect_delta: List[(Int, EffectI)]
+) -> (Adts, Traits, Effects) = {
+  var adts = base_adts
+  var traits = base_traits
+  var effs = base_effs
+  for pr in adt_delta {
+    let (k, v) = pr
+    adts = map.insert(adts, k, v)
+  }
+  for pr in trait_delta {
+    let (k, v) = pr
+    traits = map.insert(traits, k, v)
+  }
+  for pr in effect_delta {
+    let (k, v) = pr
+    effs = map.insert(effs, k, v)
+  }
+  (adts, traits, effs)
+}
+
+fn compute_own_impls(before_impls: Impls, after_impls: Impls) -> List[((Int, Head), ImplI)] = {
+  var out: List[((Int, Head), ImplI)] = []
+  for pr in map.entries(after_impls) {
+    let (k, v) = pr
+    if not map.has(before_impls, k) {
+      out = out ++ [(k, exported_impl(v))]
+    }
+  }
+  out
+}
+
+fn compute_minted_delta(before_ids: Map[Int, Minted], after_ids: Map[Int, Minted]) -> List[(Int, Minted)] = {
+  var out: List[(Int, Minted)] = []
+  for pr in map.entries(after_ids) {
+    let (k, v) = pr
+    if not map.has(before_ids, k) {
+      out = out ++ [(k, v)]
+    }
+  }
+  out
+}
+
+# ---- interface & symbol hashes ----
+
+fn compute_id_table_slice_hash(
+  adt_delta: List[(Int, AdtI)],
+  trait_delta: List[(Int, TraitI)],
+  effect_delta: List[(Int, EffectI)],
+  own_impls: List[((Int, Head), ImplI)],
+  minted_rows: List[(Int, Minted)],
+  exp: ModExports,
+  direct_import_slice_hashes: List[(String, String)]
+) -> String = {
+  var b = bytes.buf()
+  b = put_int(b, len(adt_delta))
+  for pr in adt_delta {
+    let (id, a) = pr
+    b = put_adt(put_int(b, id), a)
+  }
+  b = put_int(b, len(trait_delta))
+  for pr in trait_delta {
+    let (id, t) = pr
+    b = put_trait(put_int(b, id), t)
+  }
+  b = put_int(b, len(effect_delta))
+  for pr in effect_delta {
+    let (id, e) = pr
+    b = put_effect(put_int(b, id), e)
+  }
+  let al_keys = sort(map.keys(exp.aliases))
+  b = put_int(b, len(al_keys))
+  for k in al_keys {
+    b = put_str(b, k)
+    match map.get(exp.aliases, k) {
+      Some(ae) -> { b = put_alias_e(b, ae) }
+      None -> ()
+    }
+    match map.get(exp.alias_resolved, k) {
+      Some(ty) -> { b = put_ty(put_bool(b, true), ty) }
+      None -> { b = put_bool(b, false) }
+    }
+  }
+  b = put_int(b, len(own_impls))
+  for pr in own_impls {
+    let (k, im) = pr
+    let (tid, h) = k
+    b = put_impl(put_head(put_int(b, tid), h), im)
+  }
+  b = put_int(b, len(minted_rows))
+  for pr in minted_rows {
+    let (id, m) = pr
+    b = put_minted(put_int(b, id), m)
+  }
+  b = put_int(b, len(direct_import_slice_hashes))
+  for pr in direct_import_slice_hashes {
+    let (mp, h) = pr
+    b = put_str(put_str(b, mp), h)
+  }
+  sha256.hex(bytes.freeze(b))
+}
+
+fn default_fns_by_parent(tm: TModule) -> Map[String, List[TFun]] = {
+  var out: Map[String, List[TFun]] = map.empty()
+  for f in tm.fns {
+    match str.index_of(f.name, "\$default\$") {
+      Some(idx) -> {
+        let parent = str.take(f.name, idx)
+        let cur = map.get(out, parent).unwrap_or([])
+        out = map.insert(out, parent, cur ++ [f])
+      }
+      None -> ()
+    }
+  }
+  out
+}
+
+fn hash_one_symbol(
+  name: String,
+  exp: ModExports,
+  defs_by_parent: Map[String, List[TFun]],
+  pkg_only_set: Set[String],
+  ct: CtOut
+) -> String = {
+  var b = bytes.buf()
+  b = put_str(b, name)
+  b = put_pkg_id(b, exp.package)
+  b = put_bool(b, set.has(pkg_only_set, name))
+  match map.get(exp.fns, name) {
+    Some(sig) -> {
+      b = put_sig(put_bool(b, true), sig)
+      let defs = map.get(defs_by_parent, name).unwrap_or([])
+      b = put_int(b, len(defs))
+      for df in defs { b = put_tfun(b, df) }
+    }
+    None -> { b = put_bool(b, false) }
+  }
+  match map.get(exp.types_by_name, name) {
+    Some(aid) -> {
+      b = put_int(put_bool(b, true), aid)
+      match map.get(exp.adt_infos, aid) {
+        Some(ai) -> { b = put_adt(put_bool(b, true), ai) }
+        None -> { b = put_bool(b, false) }
+      }
+    }
+    None -> { b = put_bool(b, false) }
+  }
+  match map.get(exp.aliases, name) {
+    Some(ae) -> {
+      b = put_alias_e(put_bool(b, true), ae)
+      match map.get(exp.alias_resolved, name) {
+        Some(ty) -> { b = put_ty(put_bool(b, true), ty) }
+        None -> { b = put_bool(b, false) }
+      }
+    }
+    None -> { b = put_bool(b, false) }
+  }
+  match map.get(exp.ctors, name) {
+    Some(pr) -> {
+      let (aid, ci) = pr
+      b = put_int(put_int(put_bool(b, true), aid), ci)
+      match map.get(exp.adt_infos, aid) {
+        Some(ai) -> { b = put_adt(put_bool(b, true), ai) }
+        None -> { b = put_bool(b, false) }
+      }
+    }
+    None -> { b = put_bool(b, false) }
+  }
+  match map.get(exp.consts, name) {
+    Some(ty) -> {
+      b = put_ty(put_bool(b, true), ty)
+      match map.get(ct.consts, name) {
+        Some(cv) -> { b = put_const_val(put_bool(b, true), cv) }
+        None -> { b = put_bool(b, false) }
+      }
+    }
+    None -> { b = put_bool(b, false) }
+  }
+  match map.get(exp.traits_by_name, name) {
+    Some(tid) -> {
+      b = put_int(put_bool(b, true), tid)
+      match map.get(exp.trait_infos, tid) {
+        Some(ti) -> {
+          b = put_trait(put_bool(b, true), ti)
+          if ti.injects {
+            for me in ti.methods {
+              let (mname, _) = me
+              match map.get(exp.fns, mname) {
+                Some(msig) -> { b = put_sig(put_str(put_bool(b, true), mname), msig) }
+                None -> { b = put_bool(b, false) }
+              }
+            }
+          }
+        }
+        None -> { b = put_bool(b, false) }
+      }
+    }
+    None -> { b = put_bool(b, false) }
+  }
+  match map.get(exp.effects, name) {
+    Some(eid) -> {
+      b = put_int(put_bool(b, true), eid)
+      match map.get(exp.effect_infos, eid) {
+        Some(ei) -> {
+          b = put_effect(put_bool(b, true), ei)
+          for op in ei.ops {
+            match map.get(exp.fns, op) {
+              Some(osig) -> { b = put_sig(put_str(put_bool(b, true), op), osig) }
+              None -> { b = put_bool(b, false) }
+            }
+          }
+        }
+        None -> { b = put_bool(b, false) }
+      }
+    }
+    None -> { b = put_bool(b, false) }
+  }
+  sha256.hex(bytes.freeze(b))
+}
+
+fn compute_sym_hashes(
+  exp: ModExports,
+  tm: TModule,
+  ct: CtOut
+) -> Map[String, String] = {
+  var names_set: Set[String] = set.empty()
+  for k in map.keys(exp.fns) { names_set = set.insert(names_set, k) }
+  for k in map.keys(exp.types_by_name) { names_set = set.insert(names_set, k) }
+  for k in map.keys(exp.aliases) { names_set = set.insert(names_set, k) }
+  for k in map.keys(exp.ctors) { names_set = set.insert(names_set, k) }
+  for k in map.keys(exp.consts) { names_set = set.insert(names_set, k) }
+  for k in map.keys(exp.traits_by_name) { names_set = set.insert(names_set, k) }
+  for k in map.keys(exp.effects) { names_set = set.insert(names_set, k) }
+
+  let defs_by_parent = default_fns_by_parent(tm)
+  var pkg_only_set: Set[String] = set.empty()
+  for n in exp.pkg_only { pkg_only_set = set.insert(pkg_only_set, n) }
+
+  var out: Map[String, String] = map.empty()
+  for name in sort(set.to_list(names_set)) {
+    out = map.insert(out, name, hash_one_symbol(name, exp, defs_by_parent, pkg_only_set, ct))
+  }
+  out
+}
+
+fn compute_iface_hash(
+  exp: ModExports,
+  id_table_slice_hash: String,
+  sym_hashes: Map[String, String]
+) -> String = {
+  var d = sha256.new()
+  d = feed_tag_str(d, "mod", exp.mod_path)
+  d = feed_tag_str(d, "cls", exp.class_name)
+  d = feed_tag_str(d, "id-slice", id_table_slice_hash)
+  d = feed_tag_int(d, "all-names", len(exp.all_names))
+  for n in exp.all_names { d = feed_tag_str(d, "an", n) }
+  d = feed_tag_int(d, "pkg-only", len(exp.pkg_only))
+  for n in exp.pkg_only { d = feed_tag_str(d, "po", n) }
+  let syms = sort(map.keys(sym_hashes))
+  d = feed_tag_int(d, "syms", len(syms))
+  for s in syms {
+    d = feed_tag_str(d, "sym:" ++ s, map.get(sym_hashes, s).unwrap_or(""))
+  }
+  var ib = bytes.buf()
+  ib = put_pkg_id(ib, exp.package)
+  ib = put_int(ib, len(exp.impls))
+  for im in exp.impls { ib = put_impl(ib, im) }
+  d = feed_tag_str(d, "impls", sha256.hex(bytes.freeze(ib)))
+  sha256.finish(d)
+}
+
+fn feed_uses_hashes(
+  d0: sha256.Digest,
+  m: Module,
+  std: StdCtx,
+  mod_meta: Map[String, ModHashMeta]
+) -> sha256.Digest = {
+  let uses = module_uses(m)
+  var d = feed_tag_int(d0, "uses", len(uses))
+  for u in uses {
+    match map.get(mod_meta, u.path) {
+      Some(meta) ->
+        match u.selective {
+          None -> {
+            d = feed_tag_str(d, "use-whole", u.path ++ "=" ++ meta.iface_hash)
+          }
+          Some(items) -> {
+            d = feed_tag_str(d, "use-sel-id", u.path ++ "=" ++ meta.id_table_slice_hash)
+            for item in items {
+              let sh = map.get(meta.sym_hashes, item.name).unwrap_or("missing")
+              d = feed_tag_str(d, "use-sel-sym", u.path ++ "." ++ item.name ++ "=" ++ sh)
+            }
+          }
+        }
+      None ->
+        if map.has(std.exports, u.path) {
+          d = feed_tag_str(d, "use-std", u.path)
+        } else {
+          d = feed_tag_str(d, "use-absent", u.path)
+        }
+    }
+  }
+  d
+}
+
+fn compute_body_hash(
+  cfg: ModCacheCfg,
+  mf: LoadedModule,
+  is_std: Bool,
+  tests: Bool,
+  opts: CtOpts,
+  std: StdCtx,
+  mod_meta: Map[String, ModHashMeta],
+  impl_digest: String
+) -> String = {
+  var d = sha256.new()
+  d = feed_tag_str(d, "domain", BODY_HASH_DOMAIN)
+  d = feed_tag_int(d, "schema", DMC_SCHEMA_VER)
+  d = feed_tag_str(d, "cid", cfg.compiler_id)
+  d = feed_tag_str(d, "std", cfg.std_fp)
+  d = feed_tag_bool(d, "std-hdr-only", len(std.by_owner) == 0)
+  d = feed_tag_int(d, "fuel", opts.fuel)
+  d = feed_tag_int(d, "depth", opts.depth)
+  d = feed_tag_int(d, "blob", opts.blob_limit)
+  d = feed_tag_int(d, "mod-lim", opts.module_limit)
+  d = feed_tag_int(d, "alloc", opts.alloc_limit)
+  d = feed_tag_int(d, "sess", opts.session_limit)
+  d = feed_tag_str(d, "mod", mf.mod_path)
+  d = feed_tag_str(d, "cls", mf.class_name)
+  d = feed_tag_str(d, "site", mf.site_path)
+  d = feed_tag_bool(d, "entry", mf.entry)
+  d = feed_tag_bool(d, "is-std", is_std)
+  d = feed_tag_bool(d, "tests", tests)
+  let pkg_name = match mf.pkg {
+    Some(p) -> p.name
+    None -> ""
+  }
+  d = feed_tag_str(d, "pkg", pkg_name)
+  d = feed_tag_str(d, "src", sha256.hex(bytes.utf8(mf.text)))
+  d = feed_uses_hashes(d, mf.m, std, mod_meta)
+  d = feed_tag_str(d, "impl-tbl", impl_digest)
+  sha256.finish(d)
+}
+
+fn compute_comp_body_hash(
+  cfg: ModCacheCfg,
+  main_body_hash: String,
+  comp: LoadedCompanion,
+  main_comptime_ok: Bool,
+  opts: CtOpts,
+  std: StdCtx,
+  mod_meta: Map[String, ModHashMeta],
+  final_impl_digest: String
+) -> String = {
+  var d = sha256.new()
+  d = feed_tag_str(d, "domain", COMP_HASH_DOMAIN)
+  d = feed_tag_int(d, "schema", DMC_SCHEMA_VER)
+  d = feed_tag_str(d, "cid", cfg.compiler_id)
+  d = feed_tag_str(d, "std", cfg.std_fp)
+  d = feed_tag_bool(d, "std-hdr-only", len(std.by_owner) == 0)
+  d = feed_tag_int(d, "fuel", opts.fuel)
+  d = feed_tag_int(d, "depth", opts.depth)
+  d = feed_tag_int(d, "blob", opts.blob_limit)
+  d = feed_tag_int(d, "mod-lim", opts.module_limit)
+  d = feed_tag_int(d, "alloc", opts.alloc_limit)
+  d = feed_tag_int(d, "sess", opts.session_limit)
+  d = feed_tag_str(d, "main-bh", main_body_hash)
+  d = feed_tag_str(d, "comp-mod", comp.mod_path)
+  d = feed_tag_str(d, "comp-site", comp.site_path)
+  d = feed_tag_bool(d, "main-ct-ok", main_comptime_ok)
+  d = feed_tag_str(d, "comp-src", sha256.hex(bytes.utf8(comp.text)))
+  d = feed_uses_hashes(d, comp.m, std, mod_meta)
+  d = feed_tag_str(d, "final-impl-tbl", final_impl_digest)
+  sha256.finish(d)
+}
+
+# ---- snapshots & reconstruction ----
+
+fn capture_main_cx_snap(cx: Cx, std: StdCtx) -> MainCxSnap = {
+  let fresh = seed_prelude(cx_new(cx.owner_class, cx.src_path, std.prelude))
+  var own_fns: List[(String, Sig, Option[String], Option[(Int, Int)])] = []
+  for pr in map.entries(cx.fns) {
+    let (name, sig) = pr
+    match map.get(cx.fn_origin, name) {
+      Some(OLocal(kind)) -> {
+        let sp = map.get(cx.fn_def_spans, name)
+        own_fns = own_fns ++ [(name, sig, Some(kind), sp)]
+      }
+      Some(_) -> ()
+      None ->
+        if not map.has(fresh.fns, name) && not map.has(cx.imported_names, name) {
+          let no_kind: Option[String] = None
+          let no_sp: Option[(Int, Int)] = None
+          own_fns = own_fns ++ [(name, sig, no_kind, no_sp)]
+        }
+    }
+  }
+  var own_adts: List[(String, Int)] = []
+  for pr in map.entries(cx.adts_by_name) {
+    let (name, aid) = pr
+    if not map.has(cx.imported_names, name) && not map.has(fresh.adts_by_name, name) {
+      own_adts = own_adts ++ [(name, aid)]
+    }
+  }
+  var own_ctors: List[(String, (Int, Int))] = []
+  for pr in map.entries(cx.ctors_by_name) {
+    let (name, cpair) = pr
+    if not map.has(fresh.ctors_by_name, name) {
+      let (aid, _) = cpair
+      let info = adt_of(cx.adts, aid)
+      if info.owner == cx.owner_class {
+        own_ctors = own_ctors ++ [(name, cpair)]
+      }
+    }
+  }
+  var own_aliases: List[(String, AliasE)] = []
+  var own_alias_res: List[(String, Ty)] = []
+  for pr in map.entries(cx.aliases) {
+    let (name, ae) = pr
+    if not map.has(cx.imported_names, name) {
+      own_aliases = own_aliases ++ [(name, AliasE { ..ae, target = None, nlo = 0, nhi = 0 })]
+      match map.get(cx.alias_resolved, name) {
+        Some(ty) -> { own_alias_res = own_alias_res ++ [(name, ty)] }
+        None -> ()
+      }
+    }
+  }
+  var own_consts: List[(String, Ty)] = []
+  for name in cx.const_order {
+    if not map.has(cx.imported_names, name) {
+      match map.get(cx.consts, name) {
+        Some(ty) -> { own_consts = own_consts ++ [(name, ty)] }
+        None -> ()
+      }
+    }
+  }
+  var all_consts: List[(String, Ty)] = []
+  for pr in map.entries(cx.consts) {
+    all_consts = all_consts ++ [pr]
+  }
+  var own_traits: List[(String, Int)] = []
+  for pr in map.entries(cx.traits_by_name) {
+    let (name, tid) = pr
+    if not map.has(cx.imported_names, name) && not map.has(fresh.traits_by_name, name) {
+      own_traits = own_traits ++ [(name, tid)]
+    }
+  }
+  var own_effects: List[(String, Int)] = []
+  for pr in map.entries(cx.effects) {
+    let (name, eid) = pr
+    if not map.has(cx.imported_names, name) && not map.has(fresh.effects, name) {
+      own_effects = own_effects ++ [(name, eid)]
+    }
+  }
+  MainCxSnap {
+    own_fns = own_fns,
+    own_adts_by_name = own_adts,
+    own_ctors_by_name = own_ctors,
+    own_aliases = own_aliases,
+    own_alias_resolved = own_alias_res,
+    own_consts = own_consts,
+    all_consts = all_consts,
+    own_traits_by_name = own_traits,
+    own_effects = own_effects,
+    decl_slots = cx.decl_slots
+  }
+}
+
+fn empty_tmodule() -> TModule = {
+  let no_syms: Map[Int, Sym] = map.empty()
+  TModule { fns = [], consts = [], comptime_asserts = [], tests = [], syms = no_syms }
+}
+
+fn direct_fn_sigs_of(tm: TModule) -> List[(String, Sig)] = {
+  var out: List[(String, Sig)] = []
+  for f in tm.fns {
+    if not f.is_test && f.impl_of == None && f.default_of == None {
+      out = out ++ [(f.name, f.sig)]
+    }
+  }
+  out
+}
+
+fn mod_has_comptime_work(m: Module, text: String, ct: CtOut, tm: TModule) -> Bool =
+  len(ct.consts) > 0 ||
+  len(ct.blocks) > 0 ||
+  len(ct.if_choices) > 0 ||
+  len(ct.call_specs) > 0 ||
+  len(ct.specs) > 0 ||
+  len(ct.reads) > 0 ||
+  ct.missed ||
+  len(tm.consts) > 0 ||
+  len(tm.comptime_asserts) > 0 ||
+  len(module_consts(m)) > 0 ||
+  str.contains(text, "comptime")
+
+fn exp_to_core(exp: ModExports) -> ModExportsCore =
+  ModExportsCore {
+    mod_path = exp.mod_path,
+    class_name = exp.class_name,
+    fns = exp.fns,
+    types_by_name = exp.types_by_name,
+    aliases = exp.aliases,
+    alias_resolved = exp.alias_resolved,
+    ctors = exp.ctors,
+    consts = exp.consts,
+    all_names = exp.all_names,
+    src_path = exp.src_path,
+    traits_by_name = exp.traits_by_name,
+    effects = exp.effects,
+    impls = exp.impls,
+    package = exp.package,
+    pkg_only = exp.pkg_only
+  }
+
+fn core_to_exp(c: ModExportsCore, adts: Adts, traits: Traits, effs: Effects) -> ModExports =
+  ModExports {
+    mod_path = c.mod_path,
+    class_name = c.class_name,
+    fns = c.fns,
+    types_by_name = c.types_by_name,
+    aliases = c.aliases,
+    alias_resolved = c.alias_resolved,
+    ctors = c.ctors,
+    consts = c.consts,
+    all_names = c.all_names,
+    src_path = c.src_path,
+    traits_by_name = c.traits_by_name,
+    effects = c.effects,
+    effect_infos = effs,
+    impls = c.impls,
+    adt_infos = adts,
+    trait_infos = traits,
+    package = c.package,
+    pkg_only = c.pkg_only
+  }
+
+fn reconstruct_cx(
+  mf: LoadedModule,
+  std: StdCtx,
+  js: Jsig,
+  adts: Adts,
+  traits: Traits,
+  effs: Effects,
+  impls: Impls,
+  identities: Map[Int, Minted],
+  const_scope: ConstScope,
+  exports: Map[String, ModExports],
+  snap_opt: Option[MainCxSnap]
+) -> Cx = {
+  let base = seed_prelude(cx_new(Some(mf.class_name), Some(mf.path), std.prelude))
+  var fns = base.fns
+  var fn_origin = base.fn_origin
+  var fn_def_spans = base.fn_def_spans
+  var adts_by_name = base.adts_by_name
+  var ctors_by_name = base.ctors_by_name
+  var aliases = base.aliases
+  var alias_resolved = base.alias_resolved
+  var consts = base.consts
+  var const_order = base.const_order
+  var traits_by_name = base.traits_by_name
+  var effects = base.effects
+  var decl_slots = base.decl_slots
+
+  match snap_opt {
+    None -> ()
+    Some(snap) -> {
+      for pr in map.entries(const_scope.imported) {
+        let (local_name, from_mod) = pr
+        let declared = map.get(const_scope.renames, local_name).unwrap_or(local_name)
+        match map.get(exports, from_mod) {
+          Some(fexp) ->
+            match map.get(fexp.fns, declared) {
+              Some(fsig) -> {
+                fns = map.insert(fns, local_name, fsig)
+                fn_origin = map.insert(fn_origin, local_name, OImport(from_mod))
+              }
+              None -> ()
+            }
+          None -> ()
+        }
+      }
+      for row in snap.own_fns {
+        let (name, sig, kind_opt, sp_opt) = row
+        fns = map.insert(fns, name, sig)
+        match kind_opt {
+          Some(k) -> { fn_origin = map.insert(fn_origin, name, OLocal(k)) }
+          None -> ()
+        }
+        match sp_opt {
+          Some(sp) -> { fn_def_spans = map.insert(fn_def_spans, name, sp) }
+          None -> ()
+        }
+      }
+      for pr in snap.own_adts_by_name {
+        let (k, v) = pr
+        adts_by_name = map.insert(adts_by_name, k, v)
+      }
+      for pr in snap.own_ctors_by_name {
+        let (k, v) = pr
+        ctors_by_name = map.insert(ctors_by_name, k, v)
+      }
+      for pr in snap.own_aliases {
+        let (k, v) = pr
+        aliases = map.insert(aliases, k, v)
+      }
+      for pr in snap.own_alias_resolved {
+        let (k, v) = pr
+        alias_resolved = map.insert(alias_resolved, k, v)
+      }
+      for pr in snap.own_consts {
+        let (k, v) = pr
+        consts = map.insert(consts, k, v)
+        const_order = const_order ++ [k]
+      }
+      for pr in snap.all_consts {
+        let (k, v) = pr
+        consts = map.insert(consts, k, v)
+      }
+      for pr in snap.own_traits_by_name {
+        let (k, v) = pr
+        traits_by_name = map.insert(traits_by_name, k, v)
+      }
+      for pr in snap.own_effects {
+        let (k, v) = pr
+        effects = map.insert(effects, k, v)
+      }
+      decl_slots = snap.decl_slots
+    }
+  }
+
+  let dep_pkg = match mf.pkg {
+    Some(p) -> Some(p.name)
+    None -> None
+  }
+  let viewer_pkg = match dep_pkg {
+    Some(n) -> PkgDep(n)
+    None -> PkgRoot
+  }
+  var mod_exps = base.module_exports
+  for u in module_uses(mf.m) {
+    if u.selective == None {
+      match map.get(exports, u.path) {
+        Some(e) -> { mod_exps = map.insert(mod_exps, u.alias_name, exports_seen_by(e, viewer_pkg)) }
+        None -> ()
+      }
+    }
+  }
+  Cx {
+    ..base,
+    is_entry_module = mf.entry,
+    is_std_module = false,
+    dep_package = dep_pkg,
+    std_fns = std.std_fns,
+    moved = std.moved,
+    line_starts = mf.line_starts,
+    source = mf.text,
+    site_path = Some(mf.site_path),
+    mod_path = Some(mf.mod_path),
+    identities = identities,
+    decl_slots = decl_slots,
+    adts = adts,
+    traits = traits,
+    effect_infos = effs,
+    impl_table = impls,
+    fns = fns,
+    fn_origin = fn_origin,
+    fn_def_spans = fn_def_spans,
+    adts_by_name = adts_by_name,
+    ctors_by_name = ctors_by_name,
+    aliases = aliases,
+    alias_resolved = alias_resolved,
+    consts = consts,
+    const_order = const_order,
+    traits_by_name = traits_by_name,
+    effects = effects,
+    module_exports = mod_exps,
+    imported_names = const_scope.imported,
+    import_renames = const_scope.renames,
+    jsig = js
+  }
+}
+
+fn ct_world_add_light(
+  w: CtWorld,
+  owner: String,
+  scope: ConstScope,
+  direct_sigs: List[(String, Sig)],
+  ct: CtOut
+) -> CtWorld = {
+  var sigs = w.sigs
+  var ct_param_sigs = w.ct_param_sigs
+  for pr in direct_sigs {
+    let (name, sig) = pr
+    sigs = map.insert(sigs, (owner, name), sig)
+    if len(sig.comptime_params) > 0 {
+      ct_param_sigs = map.insert(ct_param_sigs, (owner, name), sig)
+    }
+  }
+  CtWorld {
+    ..w,
+    sigs = sigs,
+    ct_param_sigs = ct_param_sigs,
+    payload = w.payload + ct_size(ct),
+    scopes = map.insert(w.scopes, owner, scope),
+    consts = map.insert(w.consts, scope.path, ct.consts),
+    blocks = map.insert(w.blocks, owner, ct.blocks)
+  }
+}
+
+fn hydrate_selected_ct_world(
+  w0: CtWorld,
+  pending: List[PendingCtBody],
+  needed_mods: Option[Set[String]]
+) -> Option[(CtWorld, List[PendingCtBody])] !Fs = {
+  if len(pending) == 0 { return Some((w0, [])) }
+  let saved_payload = w0.payload
+  var w = w0
+  var remaining: List[PendingCtBody] = []
+  for item in pending {
+    let take = match needed_mods {
+      None -> true
+      Some(ns) -> item.has_own_impls || set.has(ns, item.mod_path)
+    }
+    if take {
+      let Ok(raw) = io.read_bytes(item.cache_path) else { return None }
+      let Some(body) = decode_dmc_body(raw) else { return None }
+      w = ct_world_add(w, item.class_name, item.scope, body.tm, item.ct, true)
+    } else {
+      remaining = remaining ++ [item]
+    }
+  }
+  Some((CtWorld { ..w, payload = saved_payload }, remaining))
+}
+
+# ---- header validation (CtOut + identities + coherence) ----
+
+fn validate_ct_guards(
+  ct_payload_in: Int,
+  ct_has_work: Bool,
+  ct_reads_hashes: List[(String, String)],
+  ct_missed: Bool,
+  missed_upstream_hash: String,
+  current_payload: Int,
+  current_upstream_hash: String,
+  mod_meta: Map[String, ModHashMeta]
+) -> Bool = {
+  if ct_has_work && current_payload != ct_payload_in { return false }
+  if ct_missed && current_upstream_hash != missed_upstream_hash { return false }
+  for pr in ct_reads_hashes {
+    let (q, expected_bh) = pr
+    match map.get(mod_meta, q) {
+      None -> return false
+      Some(meta) -> if meta.body_hash != expected_bh { return false }
+    }
+  }
+  true
+}
+
+fn replay_identities(
+  before_ids: Map[Int, Minted],
+  minted_rows: List[(Int, Minted)]
+) -> Option[Map[Int, Minted]] = {
+  var ids = before_ids
+  for pr in minted_rows {
+    let (id, m) = pr
+    match map.get(ids, id) {
+      Some(existing) -> if existing != m { return None }
+      None -> { ids = map.insert(ids, id, m) }
+    }
+  }
+  Some(ids)
+}
+
+fn replay_impls(
+  before_impls: Impls,
+  own_impls: List[((Int, Head), ImplI)]
+) -> Option[Impls] = {
+  var impls = before_impls
+  for pr in own_impls {
+    let (k, im) = pr
+    if map.has(impls, k) { return None }
+    impls = map.insert(impls, k, im)
+  }
+  Some(impls)
+}
+
+fn collect_reads_hashes(
+  reads: Set[String],
+  mod_meta: Map[String, ModHashMeta]
+) -> List[(String, String)] = {
+  var out: List[(String, String)] = []
+  for q in sort(set.to_list(reads)) {
+    match map.get(mod_meta, q) {
+      Some(meta) -> { out = out ++ [(q, meta.body_hash)] }
+      None -> ()
+    }
+  }
+  out
+}
+
+fn direct_import_slices(
+  m: Module,
+  mod_meta: Map[String, ModHashMeta]
+) -> List[(String, String)] = {
+  var seen: Set[String] = set.empty()
+  var out: List[(String, String)] = []
+  for u in module_uses(m) {
+    if not set.has(seen, u.path) {
+      seen = set.insert(seen, u.path)
+      match map.get(mod_meta, u.path) {
+        Some(meta) -> { out = out ++ [(u.path, meta.id_table_slice_hash)] }
+        None -> ()
+      }
+    }
+  }
+  out
+}
+
+fn is_literal_const_expr(e: Expr) -> Bool =
+  match e {
+    EInt(_, _, _) | EByteInt(_, _, _) | EByteStr(_, _, _) | EFloat(_, _, _) | EBool(_, _, _) | EUnit(_, _) -> true
+    EStr(parts, _, _) -> {
+      for p in parts {
+        match p {
+          SPText(_) -> ()
+          _ -> return false
+        }
+      }
+      true
+    }
+    EUnary(op, inner, _, _) ->
+      (op == OpNeg || op == OpNot) && is_literal_const_expr(inner)
+    _ -> false
+  }
+
+fn compute_transitive_deps(m: Module, mod_deps: Map[String, Set[String]]) -> Set[String] = {
+  var out: Set[String] = set.empty()
+  for u in module_uses(m) {
+    out = set.insert(out, u.path)
+    match map.get(mod_deps, u.path) {
+      Some(sub) -> {
+        for p in set.to_list(sub) { out = set.insert(out, p) }
+      }
+      None -> ()
+    }
+  }
+  out
+}
+
+fn has_ct_param_fn(sigs: List[(String, Sig)]) -> Bool = {
+  for pr in sigs {
+    let (_, sig) = pr
+    if len(sig.comptime_params) > 0 { return true }
+  }
+  false
+}
+
+fn might_run_upstream_comptime(mf: LoadedModule, ct_param_mods: Set[String]) -> Bool = {
+  if str.contains(mf.text, "comptime") { return true }
+  for cd in module_consts(mf.m) {
+    if not is_literal_const_expr(cd.init) { return true }
+  }
+  for u in module_uses(mf.m) {
+    if set.has(ct_param_mods, u.path) { return true }
+  }
+  false
+}
+
+# ---- per-module hit / miss / companion helpers ----
+
+fn try_module_hit(
+  cfg: ModCacheCfg,
+  mf: LoadedModule,
+  body_hash: String,
+  st: CacheLoopState,
+  std: StdCtx,
+  js: Jsig
+) -> Option[CacheLoopState] !Fs = {
+  let path_dmc = dmc_path(cfg.cache_root, body_hash)
+  if not io.exists(path_dmc) { return None }
+  let Ok(raw) = io.read_bytes(path_dmc) else { return None }
+  let Some(hdr) = decode_dmc_header(raw, body_hash) else { return None }
+  if not validate_ct_guards(
+    hdr.ct_payload_in,
+    hdr.ct_has_work,
+    hdr.ct_reads_hashes,
+    hdr.ct.missed,
+    hdr.missed_upstream_hash,
+    st.carry.ct_world.payload,
+    st.upstream_hash,
+    st.mod_meta
+  ) {
+    return None
+  }
+  let Some(next_ids) = replay_identities(st.carry.identities, hdr.minted_rows) else { return None }
+  let Some(next_impls) = replay_impls(st.carry.impls, hdr.own_impls) else { return None }
+  let need_body_here = cfg.need_bodies || match mf.companion { Some(_) -> true, None -> false }
+  let (tm, snap_opt) = if need_body_here {
+    let Some(b) = decode_dmc_body(raw) else { return None }
+    (b.tm, Some(b.cx_snap))
+  } else {
+    (empty_tmodule(), None)
+  }
+  let (base_adts, base_traits, base_effs) = graft_base_tables(std, mf, st.carry.exports)
+  let (adts, traits, effs) = apply_deltas(
+    base_adts, base_traits, base_effs,
+    hdr.adt_delta, hdr.trait_delta, hdr.effect_delta
+  )
+  let exp = core_to_exp(hdr.exp_core, adts, traits, effs)
+  let cx = reconstruct_cx(
+    mf, std, js, adts, traits, effs, next_impls, next_ids,
+    hdr.const_scope, st.carry.exports, snap_opt
+  )
+  let spans = declaration_spans(mf.m)
+  let checked = CheckedMod {
+    mod_path = mf.mod_path,
+    class_name = mf.class_name,
+    path = mf.path,
+    m = mf.m,
+    cx = cx,
+    tm = tm,
+    ct = hdr.ct
+  }
+  let (next_world, next_pending) = if need_body_here {
+    (ct_world_add(st.carry.ct_world, mf.class_name, hdr.const_scope, tm, hdr.ct, true), st.pending_ct)
+  } else {
+    let p = PendingCtBody {
+      mod_path = mf.mod_path,
+      class_name = mf.class_name,
+      cache_path = path_dmc,
+      expected_key = body_hash,
+      scope = hdr.const_scope,
+      ct = hdr.ct,
+      has_own_impls = len(hdr.own_impls) > 0
+    }
+    (ct_world_add_light(st.carry.ct_world, mf.class_name, hdr.const_scope, hdr.direct_fn_sigs, hdr.ct),
+      st.pending_ct ++ [p])
+  }
+  let next_carry = AnalysisCarry {
+    exports = map.insert(st.carry.exports, mf.mod_path, exp),
+    impls = next_impls,
+    identities = next_ids,
+    decl_spans = map.insert(st.carry.decl_spans, mf.mod_path, spans),
+    ct_world = next_world
+  }
+  let meta = ModHashMeta {
+    body_hash = body_hash,
+    iface_hash = hdr.iface_hash,
+    id_table_slice_hash = hdr.id_table_slice_hash,
+    sym_hashes = hdr.sym_hashes
+  }
+  let deps = compute_transitive_deps(mf.m, st.mod_deps)
+  let next_ct_mods = if has_ct_param_fn(hdr.direct_fn_sigs) {
+    set.insert(st.ct_param_mods, mf.mod_path)
+  } else {
+    st.ct_param_mods
+  }
+  Some(CacheLoopState {
+    diags = st.diags,
+    carry = next_carry,
+    impl_st = advance_impl_hash_state(st.impl_st, hdr.own_impls),
+    upstream_hash = hash_upstream_chain(st.upstream_hash, mf.mod_path, body_hash),
+    mod_meta = map.insert(st.mod_meta, mf.mod_path, meta),
+    mod_deps = map.insert(st.mod_deps, mf.mod_path, deps),
+    ct_param_mods = next_ct_mods,
+    pending_ct = next_pending,
+    out = st.out ++ [checked],
+    checked_cx = map.insert(st.checked_cx, mf.mod_path, checked.cx),
+    comptime_ok = set.insert(st.comptime_ok, mf.mod_path)
+  })
+}
+
+fn run_module_miss(
+  cfg: ModCacheCfg,
+  mf0: LoadedModule,
+  mf: LoadedModule,
+  body_hash: String,
+  can_cache: Bool,
+  st0: CacheLoopState,
+  std: StdCtx,
+  opts: CtOpts,
+  js: Jsig,
+  dependency_tests: Bool
+) -> Option[CacheLoopState] !Fs !Env !io = {
+  var st = st0
+  let deps = compute_transitive_deps(mf.m, st.mod_deps)
+  if len(st.pending_ct) > 0 && len(mf.pdiags) == 0 && might_run_upstream_comptime(mf, st.ct_param_mods) {
+    let Some(hres) = hydrate_selected_ct_world(st.carry.ct_world, st.pending_ct, Some(deps)) else {
+      return None
+    }
+    let (hw, rem_pending) = hres
+    st = CacheLoopState { ..st, carry = AnalysisCarry { ..st.carry, ct_world = hw }, pending_ct = rem_pending }
+  }
+  let before_carry = st.carry
+  let step = analyze_module_step(mf0, before_carry, std, opts, js, None, dependency_tests)
+  let own_impls = compute_own_impls(before_carry.impls, step.after.impls)
+  let minted_rows = compute_minted_delta(before_carry.identities, step.after.identities)
+  let exp = map.get(step.after.exports, mf.mod_path).unwrap_or(
+    exports_of(step.checked.cx, mf.m, mf.mod_path, mf.class_name)
+  )
+  let (base_adts, base_traits, base_effs) = graft_base_tables(std, mf, before_carry.exports)
+  let adt_delta = compute_adt_delta(base_adts, step.checked.cx.adts)
+  let trait_delta = compute_trait_delta(base_traits, step.checked.cx.traits)
+  let effect_delta = compute_effect_delta(base_effs, step.checked.cx.effect_infos)
+  let slice_h = compute_id_table_slice_hash(
+    adt_delta, trait_delta, effect_delta, own_impls, minted_rows, exp,
+    direct_import_slices(mf.m, st.mod_meta)
+  )
+  let sym_hs = compute_sym_hashes(exp, step.checked.tm, step.checked.ct)
+  let iface_h = compute_iface_hash(exp, slice_h, sym_hs)
+  let meta = ModHashMeta {
+    body_hash = body_hash,
+    iface_hash = iface_h,
+    id_table_slice_hash = slice_h,
+    sym_hashes = sym_hs
+  }
+  if can_cache && len(step.diags) == 0 && step.comptime_runs == 1 {
+    let ct_has_work = mod_has_comptime_work(mf.m, mf.text, step.checked.ct, step.checked.tm)
+    let reads_hashes = collect_reads_hashes(step.checked.ct.reads, st.mod_meta)
+    let missed_h = if step.checked.ct.missed { st.upstream_hash } else { "" }
+    let const_scope = ConstScope {
+      path = mf.mod_path,
+      imported = step.checked.cx.imported_names,
+      renames = step.checked.cx.import_renames
+    }
+    let hdr = DmcHeader {
+      key = body_hash,
+      iface_hash = iface_h,
+      id_table_slice_hash = slice_h,
+      sym_hashes = sym_hs,
+      exp_core = exp_to_core(exp),
+      adt_delta = adt_delta,
+      trait_delta = trait_delta,
+      effect_delta = effect_delta,
+      own_impls = own_impls,
+      minted_rows = minted_rows,
+      ct = step.checked.ct,
+      ct_payload_in = before_carry.ct_world.payload,
+      ct_has_work = ct_has_work,
+      ct_reads_hashes = reads_hashes,
+      missed_upstream_hash = missed_h,
+      const_scope = const_scope,
+      direct_fn_sigs = direct_fn_sigs_of(step.checked.tm)
+    }
+    let body = DmcBody {
+      tm = step.checked.tm,
+      cx_snap = capture_main_cx_snap(step.checked.cx, std)
+    }
+    write_atomic(cfg.cache_root, body_hash, ".dmc", encode_dmc(hdr, body))
+  }
+  let next_ct_ok = if step.comptime_runs == 1 && len(step.checked.ct.diags) == 0 {
+    set.insert(st.comptime_ok, mf.mod_path)
+  } else {
+    st.comptime_ok
+  }
+  let next_ct_mods = if has_ct_param_fn(direct_fn_sigs_of(step.checked.tm)) {
+    set.insert(st.ct_param_mods, mf.mod_path)
+  } else {
+    st.ct_param_mods
+  }
+  Some(CacheLoopState {
+    diags = st.diags ++ step.diags,
+    carry = step.after,
+    impl_st = advance_impl_hash_state(st.impl_st, own_impls),
+    upstream_hash = hash_upstream_chain(st.upstream_hash, mf.mod_path, body_hash),
+    mod_meta = map.insert(st.mod_meta, mf.mod_path, meta),
+    mod_deps = map.insert(st.mod_deps, mf.mod_path, deps),
+    ct_param_mods = next_ct_mods,
+    pending_ct = st.pending_ct,
+    out = st.out ++ [step.checked],
+    checked_cx = map.insert(st.checked_cx, mf.mod_path, step.checked.cx),
+    comptime_ok = next_ct_ok
+  })
+}
+
+fn capture_companion_own_fns(ccx: Cx, std: StdCtx) -> List[(String, Sig)] = {
+  let fresh = seed_prelude(cx_new(ccx.owner_class, ccx.src_path, std.prelude))
+  var out: List[(String, Sig)] = []
+  for pr in map.entries(ccx.fns) {
+    let (name, sig) = pr
+    if not map.has(fresh.fns, name) {
+      out = out ++ [(name, sig)]
+    }
+  }
+  out
+}
+
+fn reconstruct_companion_cx(
+  mf: LoadedModule,
+  comp: LoadedCompanion,
+  main_cx: Cx,
+  carry: AnalysisCarry,
+  std: StdCtx,
+  js: Jsig,
+  cached: DmcCompanion
+) -> Cx = {
+  let comp_class = mf.class_name ++ "\$test"
+  let (base_adts, base_traits, base_effs) = graft_uses_tables(
+    main_cx.adts, main_cx.traits, main_cx.effect_infos, comp.m, carry.exports
+  )
+  let (adts, traits, effs) = apply_deltas(
+    base_adts, base_traits, base_effs,
+    cached.adt_delta, cached.trait_delta, cached.effect_delta
+  )
+  let base = seed_prelude(cx_new(Some(comp_class), Some(comp.path), std.prelude))
+  var fns = base.fns
+  for pr in cached.own_fns {
+    let (k, v) = pr
+    fns = map.insert(fns, k, v)
+  }
+  var consts = base.consts
+  for pr in cached.all_consts {
+    let (k, v) = pr
+    consts = map.insert(consts, k, v)
+  }
+  let dep_pkg = match mf.pkg {
+    Some(p) -> Some(p.name)
+    None -> None
+  }
+  let viewer_pkg = match dep_pkg {
+    Some(n) -> PkgDep(n)
+    None -> PkgRoot
+  }
+  var mod_exps = base.module_exports
+  for u in module_uses(comp.m) {
+    if u.selective == None {
+      match map.get(carry.exports, u.path) {
+        Some(e) -> { mod_exps = map.insert(mod_exps, u.alias_name, exports_seen_by(e, viewer_pkg)) }
+        None -> ()
+      }
+    }
+  }
+  Cx {
+    ..base,
+    is_entry_module = false,
+    is_std_module = false,
+    dep_package = dep_pkg,
+    std_fns = std.std_fns,
+    moved = std.moved,
+    line_starts = comp.line_starts,
+    source = comp.text,
+    site_path = Some(comp.site_path),
+    mod_path = Some(comp.mod_path),
+    identities = carry.identities,
+    adts = adts,
+    traits = traits,
+    effect_infos = effs,
+    impl_table = carry.impls,
+    fns = fns,
+    consts = consts,
+    module_exports = mod_exps,
+    imported_names = cached.const_scope.imported,
+    import_renames = cached.const_scope.renames,
+    jsig = js
+  }
+}
+
+fn try_companion_hit(
+  cfg: ModCacheCfg,
+  mf: LoadedModule,
+  comp: LoadedCompanion,
+  main_cx: Cx,
+  comp_key: String,
+  st: CacheLoopState,
+  std: StdCtx,
+  js: Jsig
+) -> Option[CheckedMod] !Fs = {
+  let path_dmt = dmt_path(cfg.cache_root, comp_key)
+  if not io.exists(path_dmt) { return None }
+  let Ok(raw) = io.read_bytes(path_dmt) else { return None }
+  let Some(cc) = decode_dmc_companion(raw, comp_key) else { return None }
+  if not validate_ct_guards(
+    cc.ct_payload_in,
+    cc.ct_has_work,
+    cc.ct_reads_hashes,
+    cc.ct.missed,
+    cc.missed_upstream_hash,
+    st.carry.ct_world.payload,
+    st.upstream_hash,
+    st.mod_meta
+  ) {
+    return None
+  }
+  let ccx = reconstruct_companion_cx(mf, comp, main_cx, st.carry, std, js, cc)
+  Some(CheckedMod {
+    mod_path = comp.mod_path,
+    class_name = mf.class_name ++ "\$test",
+    path = comp.path,
+    m = comp.m,
+    cx = ccx,
+    tm = cc.tm,
+    ct = cc.ct
+  })
+}
+
+fn analyze_companions_cached(
+  cfg: ModCacheCfg,
+  modules: List[LoadedModule],
+  st0: CacheLoopState,
+  std: StdCtx,
+  opts: CtOpts,
+  js: Jsig
+) -> Option[(List[CheckedMod], List[LocDiag], Map[String, DeclSpans])] !Fs !Env !io = {
+  var st = st0
+  var comp_out: List[CheckedMod] = []
+  var comp_diags: List[LocDiag] = []
+  var final_spans = st.carry.decl_spans
+  for mf0 in modules {
+    let (mf, is_std) = std_identity(std, mf0)
+    match mf.companion {
+      None -> ()
+      Some(comp) ->
+        match map.get(st.checked_cx, mf.mod_path) {
+          None -> {
+            final_spans = map.insert(final_spans, comp.mod_path, declaration_spans(comp.m))
+            for d in comp.pdiags { comp_diags = comp_diags ++ [LocDiag { path = comp.path, d = d }] }
+          }
+          Some(main_cx) -> {
+            let main_bh = match map.get(st.mod_meta, mf.mod_path) {
+              Some(m) -> m.body_hash
+              None -> ""
+            }
+            let main_ct_ok = set.has(st.comptime_ok, mf.mod_path)
+            let comp_key = compute_comp_body_hash(
+              cfg, main_bh, comp, main_ct_ok, opts, std, st.mod_meta, st.impl_st.digest
+            )
+            let can_cache_comp = not is_std && len(comp.pdiags) == 0 && len(mf.pdiags) == 0 && main_bh != ""
+            let hit_opt = if can_cache_comp {
+              try_companion_hit(cfg, mf, comp, main_cx, comp_key, st, std, js)
+            } else {
+              None
+            }
+            match hit_opt {
+              Some(cm) -> {
+                final_spans = map.insert(final_spans, comp.mod_path, declaration_spans(comp.m))
+                comp_out = comp_out ++ [cm]
+              }
+              None -> {
+                if len(st.pending_ct) > 0 {
+                  let Some(hres) = hydrate_selected_ct_world(st.carry.ct_world, st.pending_ct, None) else {
+                    return None
+                  }
+                  let (hw, rem_pending) = hres
+                  st = CacheLoopState { ..st, carry = AnalysisCarry { ..st.carry, ct_world = hw }, pending_ct = rem_pending }
+                }
+                let (checked_opt, c_diags, c_spans, _, _) = analyze_companion_step(
+                  mf, comp, main_cx, main_ct_ok, st.carry, std, opts
+                )
+                final_spans = map.insert(final_spans, comp.mod_path, c_spans)
+                comp_diags = comp_diags ++ c_diags
+                match checked_opt {
+                  Some(cm) -> {
+                    comp_out = comp_out ++ [cm]
+                    if can_cache_comp && len(c_diags) == 0 {
+                      let (ba, bt, be) = graft_uses_tables(
+                        main_cx.adts, main_cx.traits, main_cx.effect_infos, comp.m, st.carry.exports
+                      )
+                      var all_consts: List[(String, Ty)] = []
+                      for pr in map.entries(cm.cx.consts) { all_consts = all_consts ++ [pr] }
+                      let entry = DmcCompanion {
+                        key = comp_key,
+                        adt_delta = compute_adt_delta(ba, cm.cx.adts),
+                        trait_delta = compute_trait_delta(bt, cm.cx.traits),
+                        effect_delta = compute_effect_delta(be, cm.cx.effect_infos),
+                        const_scope = ConstScope {
+                          path = comp.mod_path,
+                          imported = cm.cx.imported_names,
+                          renames = cm.cx.import_renames
+                        },
+                        own_fns = capture_companion_own_fns(cm.cx, std),
+                        all_consts = all_consts,
+                        tm = cm.tm,
+                        ct = cm.ct,
+                        ct_payload_in = st.carry.ct_world.payload,
+                        ct_has_work = mod_has_comptime_work(comp.m, comp.text, cm.ct, cm.tm),
+                        ct_reads_hashes = collect_reads_hashes(cm.ct.reads, st.mod_meta),
+                        missed_upstream_hash = if cm.ct.missed { st.upstream_hash } else { "" }
+                      }
+                      write_atomic(cfg.cache_root, comp_key, ".dmt", encode_dmc_companion(entry))
+                    }
+                  }
+                  None -> ()
+                }
+              }
+            }
+          }
+        }
+    }
+  }
+  Some((comp_out, comp_diags, final_spans))
+}
+
+# ---- main entry point ----
+
+## Analyze a loaded program using persistent per-module caching (`v2/mod-check`).
+##
+## When `cfg_opt` is `None`, delegates directly to `analyze_observed`. When
+## enabled, each clean non-std module probes `.dawn/cache/v2/mod-check/<xx>/<key>.dmc`
+## and skips `check_module` + `eval_comptime_in` on a verified hit. On any
+## unrecoverable hydration failure, falls back cleanly to cold `analyze_observed`.
+pub(pkg) fn analyze_cached(
+  loaded: LoadResult,
+  std: StdCtx,
+  opts: CtOpts,
+  js: Jsig,
+  cfg_opt: Option[ModCacheCfg],
+  dependency_tests: Bool = true
+) -> Program !Fs !Env !io = {
+  let Some(cfg) = cfg_opt else {
+    return analyze_observed(loaded, std, opts, js, None, dependency_tests)
+  }
+
+  let init_carry = initial_carry(std)
+  let no_meta: Map[String, ModHashMeta] = map.empty()
+  let no_deps: Map[String, Set[String]] = map.empty()
+  let no_cx: Map[String, Cx] = map.empty()
+  var st = CacheLoopState {
+    diags = loaded.diags,
+    carry = init_carry,
+    impl_st = init_impl_hash_state(init_carry.impls),
+    upstream_hash = sha256.hex(bytes.utf8("init")),
+    mod_meta = no_meta,
+    mod_deps = no_deps,
+    ct_param_mods = set.empty(),
+    pending_ct = [],
+    out = [],
+    checked_cx = no_cx,
+    comptime_ok = set.empty()
+  }
+
+  for mf0 in loaded.modules {
+    let (mf, is_std) = std_identity(std, mf0)
+    let tests = dependency_tests || mf.pkg == None
+    let can_cache = len(mf.pdiags) == 0 && not is_std
+    let body_hash = compute_body_hash(cfg, mf, is_std, tests, opts, std, st.mod_meta, st.impl_st.digest)
+    let hit_opt = if can_cache {
+      try_module_hit(cfg, mf, body_hash, st, std, js)
+    } else {
+      None
+    }
+    match hit_opt {
+      Some(next_st) -> { st = next_st }
+      None -> {
+        match run_module_miss(cfg, mf0, mf, body_hash, can_cache, st, std, opts, js, dependency_tests) {
+          Some(next_st) -> { st = next_st }
+          None -> return analyze_observed(loaded, std, opts, js, None, dependency_tests)
+        }
+      }
+    }
+  }
+
+  match analyze_companions_cached(cfg, loaded.modules, st, std, opts, js) {
+    None -> analyze_observed(loaded, std, opts, js, None, dependency_tests)
+    Some(res) -> {
+      let (comp_out, comp_diags, final_spans) = res
+      Program {
+        modules = st.out ++ comp_out,
+        diags = st.diags ++ comp_diags,
+        decl_spans = final_spans,
+        ct_world = st.carry.ct_world
+      }
+    }
+  }
+}
+
+# ---- inline tests ----
+
+test "mod_cache: head_key and impl_key_str distinguish heads deterministically" {
+  assert impl_key_str(1, HInt) != impl_key_str(1, HFloat)
+  assert impl_key_str(1, HAdt(10)) != impl_key_str(1, HOpaque(10))
+  assert impl_key_str(1, HJava("java.lang.String")) == "1/13:java.lang.String"
+}
+
+test "mod_cache: replay_identities and replay_impls reject collisions fail-closed" {
+  let m1 = Minted { owner = "a", path = [Named(FunctionDecl, "f")] }
+  let m2 = Minted { owner = "b", path = [Named(FunctionDecl, "g")] }
+  let base_ids = map.insert(map.empty(), 100, m1)
+  # Same Minted at same id is accepted; different Minted at same id is rejected.
+  match replay_identities(base_ids, [(100, m1), (200, m2)]) {
+    Some(out) -> { assert map.has(out, 200) }
+    None -> panic("identical minted entry should pass")
+  }
+  match replay_identities(base_ids, [(100, m2)]) {
+    None -> ()
+    Some(_) -> panic("colliding minted entry must fail closed")
+  }
+  let dummy_impl = ImplI {
+    scope_params = empty_params(),
+    trait_id = 1,
+    trait_args = [],
+    subject = TyInt,
+    tparams = [],
+    constraints = [],
+    lo = 0,
+    hi = 0,
+    derived = false,
+    owner = Some("a"),
+    src_path = None,
+    provided = [],
+    assoc_bindings = [],
+    eff_bindings = []
+  }
+  let base_impls: Impls = map.insert(map.empty(), (1, HInt), dummy_impl)
+  match replay_impls(base_impls, [((1, HInt), dummy_impl)]) {
+    None -> ()
+    Some(_) -> panic("colliding impl must fail closed")
+  }
+  match replay_impls(base_impls, [((1, HFloat), dummy_impl)]) {
+    Some(out) -> { assert map.has(out, (1, HFloat)) }
+    None -> panic("disjoint impl should succeed")
+  }
+}
+
+test "mod_cache: validate_ct_guards enforces payload, reads, and missed invariants" {
+  let no_syms: Map[String, String] = map.empty()
+  let meta_a = ModHashMeta {
+    body_hash = "bh_a_v1",
+    iface_hash = "ih_a",
+    id_table_slice_hash = "sl_a",
+    sym_hashes = no_syms
+  }
+  let mm = map.insert(map.empty(), "a", meta_a)
+  assert validate_ct_guards(10, true, [("a", "bh_a_v1")], false, "", 10, "up1", mm)
+  # Payload mismatch with ct_has_work == true must miss; with ct_has_work == false may hit.
+  assert not validate_ct_guards(10, true, [("a", "bh_a_v1")], false, "", 99, "up1", mm)
+  assert validate_ct_guards(10, false, [], false, "", 99, "up1", mm)
+  # Stale comptime read body_hash must miss.
+  assert not validate_ct_guards(10, true, [("a", "bh_a_old")], false, "", 10, "up1", mm)
+  # ct.missed == true with changed upstream hash must miss.
+  assert not validate_ct_guards(10, true, [], true, "up_old", 10, "up_new", mm)
+  assert validate_ct_guards(10, true, [], true, "up_same", 10, "up_same", mm)
+}
+
+test "mod_cache: bypass env vars disable caching fail-closed" {
+  let (r0, _) = envmem.with_env_table("/", [], () => mod_cache_disabled())
+  assert not r0
+  let (r1, _) = envmem.with_env_table("/", [("DAWN_NO_CACHE", "1")], () => mod_cache_disabled())
+  assert r1
+  let (r2, _) = envmem.with_env_table("/", [("DAWN_CORE_LINT", "1")], () => mod_cache_disabled())
+  assert r2
+  let (r3, _) = envmem.with_env_table("/", [("DAWN_RC_MODE_FLIPS", "1")], () => mod_cache_disabled())
+  assert r3
+  let (r4, _) = envmem.with_env_table("/", [("DAWN_FRAME_QUIET_MUTANT", "1")], () => mod_cache_disabled())
+  assert r4
+}
