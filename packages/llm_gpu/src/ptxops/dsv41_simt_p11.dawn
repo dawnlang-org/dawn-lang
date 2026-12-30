@@ -1,0 +1,970 @@
+# Pure `!Simt` Phase 11 dual-architecture (`sm_90a` + `sm_100a`) fused kernels
+# for `DeepSeek-V4.1`.
+#
+# Written 100% through typed `!Simt` DSL + `SimtTypedKernel` (`emit_raw_ptx = 0`),
+# using Phase 11 relaxed-system Lamport primitives (`store_global_v4_b32_relaxed_sys`,
+# `lamport_poll_v4_u32`) and high-occupancy BF16 GEMM primitives:
+#
+#   1. `dsv41_simt_lamport_argmax_pair` (`Sm90a` + `Sm100a`, PDL + non-PDL):
+#      Zero-NCCL, zero-global-barrier 4-rank Lamport distributed argmax over
+#      `rank_pair[n_tok, 2]` (`n_tok in 1..48`, `0 B` SMEM). Uses a collision-free
+#      16-bit split packet (`w0..w3` all in `0..65535`, upper 16 bits == `0x0000`,
+#      mathematically disjoint from the `0x80008000` Lamport sentinel for all 2^64
+#      `(f32_bits, token_id)` pairs), immediately resets consumed mailbox slots
+#      back to `0x80008000`, and performs explicit NaN-last ordering (any finite
+#      value or `-Inf` strictly beats `NaN`) with deterministic lowest-ID
+#      tie-breaking across all 4 ranks via warp butterfly shuffles. Eliminates
+#      NCCL `all_gather` on all `T = 1..48` `EXT_BUCKET` decode/extend graphs
+#      and on `n_tok > 256` last-row prefill paths (`last_row_head_only = true`,
+#      such as `g_pf1024`), while full-row `EXT_BUCKET` `T = 128, 256` graphs
+#      (`last_row_head_only = false`) intentionally remain on NCCL `all_gather`.
+#   2. `dsv41_simt_bf16_gemm_k5120_t5` (`Sm90a` + `Sm100a`, PDL + non-PDL):
+#      High-occupancy 5-token-group coalesced BF16 -> F32 GEMM (`K = 5120`,
+#      `Block = 128`, `80 B` static SMEM) tailored for DSpark `k = 5` batched
+#      draft graphs (`M = 5 * B` for `B in {1, 2, 4, 8}`, `M in {5, 10, 20, 40}`),
+#      upgrading all 3 MTP routers (`N = 128`, `4 -> 128..1024` CTAs) from
+#      low-occupancy Tile IR to full-SM weight-reusing PDL execution.
+
+use std/gpu.{DeviceBuffer, GpuStream}
+use std/int/i32.{I32}
+use std/mem
+use std/mem.{Mem}
+use std/narrow.{BF16, F32}
+use std/str
+use ptxops/dsv41_lamport_ptx.{DSV41_LAMPORT_MAX_TOK, Dsv41LamportState}
+use simt/cluster.{lamport_poll_v4_u32, store_global_v4_b32_relaxed_sys}
+use simt/epilogue.{warp_reduce_sum}
+use simt/launch.{SimtLaunchSpec, plan_static_smem_bytes, simt_launch_spec}
+use simt/memory.{load_bf16x8_nc}
+use simt/record.{KernelPlan, Simt, SimtArch, Sm100a, Sm90a}
+use simt/typed_launch.{
+  ReadOnly,
+  ReadWrite,
+  SimtBuf,
+  SimtKernelDef,
+  SimtSlotContract,
+  SimtTypedKernel,
+  U32Arg,
+  WriteOnly,
+  compile_simt_typed,
+  define_simt_record_kernel,
+  launch_simt_typed,
+  marshal_simt_typed,
+  simt_buf,
+  simt_buf_raw,
+  simt_def_plan,
+  simt_def_ptx,
+  simt_typed_compiled,
+  slot_contract,
+  u32_arg,
+  unload_simt_typed,
+}
+use simt/value.{
+  BF16T,
+  F32T,
+  Global,
+  Reg,
+  U32T,
+  U64T,
+  Vec4U32,
+  Vec8,
+  alloc_smem,
+  and_pred,
+  bitcast_u32_to_f32,
+  cta_barrier,
+  cta_x,
+  cta_y,
+  device_range,
+  eq_u32,
+  f32_fma,
+  f32_hex,
+  ge_f32,
+  global_addr,
+  gt_f32,
+  le_f32,
+  load_global_u32,
+  load_shared_f32,
+  lt_u32,
+  lt_u32_reg,
+  mul_wide_u32_imm,
+  or_pred,
+  pdl_launch_dependents,
+  pdl_wait,
+  selp_f32,
+  selp_u32,
+  shfl_bfly_f32,
+  shfl_bfly_u32,
+  store_global_f32,
+  store_global_u32,
+  store_shared_f32,
+  tid_x,
+  u32_add_imm,
+  u32_and_imm,
+  u32_const,
+  zext_u64,
+}
+
+## Symmetric 4-stage Lamport mailbox size (`4 stages * 4 ranks * 48 tok * 10240 B`).
+pub const DSV41_SIMT_LAMPORT_MAILBOX_BYTES: Int = 4 * 4 * DSV41_LAMPORT_MAX_TOK * 10240
+
+## Safe Lamport stage for post-layer-39 distributed argmax: layer 39 FFN
+## completes on stage 3 and next step's layer 0 Attn/FFN use stages 0 and 1,
+## leaving stage 2 separated by 2 full synchronous Lamport barriers in both
+## directions.
+pub(pkg) const DSV41_SIMT_LAMPORT_ARGMAX_STAGE: Int = 2
+
+## Fixed hidden width (`K = 5120`) for `dsv41_simt_bf16_gemm_k5120_t5`.
+pub const DSV41_SIMT_T5_K: Int = 5120
+
+fn p11_err(kind: String, msg: String) -> ForeignError =
+  ForeignError { kind = kind, message = msg, cause = None }
+
+fn p11_sym(base: String, use_pdl: Bool) -> String =
+  if use_pdl { base } else { "${base}_nopdl" }
+
+fn p11_dot8(acc: Reg[F32T], x: Vec8[F32T], w: Vec8[F32T]) -> Reg[F32T] !Simt = {
+  let d0 = f32_fma(x.v0, w.v0, acc)
+  let d1 = f32_fma(x.v1, w.v1, d0)
+  let d2 = f32_fma(x.v2, w.v2, d1)
+  let d3 = f32_fma(x.v3, w.v3, d2)
+  let d4 = f32_fma(x.v4, w.v4, d3)
+  let d5 = f32_fma(x.v5, w.v5, d4)
+  let d6 = f32_fma(x.v6, w.v6, d5)
+  f32_fma(x.v7, w.v7, d6)
+}
+
+# ---- 1. Pure `!Simt` Phase 11 Zero-NCCL 4-Rank Lamport Distributed Argmax ----
+
+## Typed parameter record for `dsv41_simt_lamport_argmax_pair`.
+pub(pkg) type Dsv41SimtLamportArgmaxParams[B_L0, B_L1, B_L2, B_L3, B_PR, B_OUT, U_RK, U_STG, U_NT] = {
+  p_lp0: B_L0,
+  p_lp1: B_L1,
+  p_lp2: B_L2,
+  p_lp3: B_L3,
+  p_pair: B_PR,
+  p_out: B_OUT,
+  p_rank: U_RK,
+  p_stage: U_STG,
+  p_ntok: U_NT,
+}
+derive Product
+
+alias LamportArgmaxHost = Dsv41SimtLamportArgmaxParams[
+  SimtBuf[U32T],
+  SimtBuf[U32T],
+  SimtBuf[U32T],
+  SimtBuf[U32T],
+  SimtBuf[U32T],
+  SimtBuf[U32T],
+  U32Arg,
+  U32Arg,
+  U32Arg,
+]
+
+alias LamportArgmaxDev = Dsv41SimtLamportArgmaxParams[
+  Global[U32T],
+  Global[U32T],
+  Global[U32T],
+  Global[U32T],
+  Global[U32T],
+  Global[U32T],
+  Reg[U32T],
+  Reg[U32T],
+  Reg[U32T],
+]
+
+## Opaque single-use, mailbox-bound, scope-confined witness proving that `>= 2`
+## actual 4-rank synchronous barriers separated from `stage` have executed
+## before launching `dsv41_simt_lamport_argmax_pair`. Backed by a 7-slot scoped
+## `I64Buf@s` (`[consumed, stage, ep_rank, lp0_ptr, lp1_ptr, lp2_ptr, lp3_ptr]`)
+## so it cannot escape `@s`, is bound to the exact 4 symmetric mailbox pointers
+## and `ep_rank`, and is flipped in place to consumed on first launch so any
+## second launch with the same token fails closed (`dsv41.simt_lp_arg_token_reused`).
+pub(pkg) opaque type LamportArgmaxToken[@s] = I64Buf@s
+
+fn validate_lamport_mailbox_ptrs(lp_ptrs: List[Int]) -> Result[Unit, ForeignError] = {
+  if len(lp_ptrs) != 4 {
+    return Err(
+      p11_err(
+        "dsv41.simt_lp_arg_ptrs",
+        "lamport_argmax_pair requires 4 symmetric lamport_ptrs, got ${len(lp_ptrs)}",
+      ),
+    )
+  }
+  let p0 = lp_ptrs[0]
+  let p1 = lp_ptrs[1]
+  let p2 = lp_ptrs[2]
+  let p3 = lp_ptrs[3]
+  if p0 <= 0 || p1 <= 0 || p2 <= 0 || p3 <= 0 {
+    return Err(p11_err("dsv41.simt_lp_arg_ptrs", "lamport_argmax_pair requires non-null positive mailbox pointers"))
+  }
+  if p0 == p1 || p0 == p2 || p0 == p3 || p1 == p2 || p1 == p3 || p2 == p3 {
+    return Err(p11_err("dsv41.simt_lp_arg_ptrs", "lamport_argmax_pair requires 4 distinct symmetric mailbox pointers"))
+  }
+  Ok(())
+}
+
+## Acquire a single-use, mailbox-bound [LamportArgmaxToken] after
+## `synced_barriers` actual executed 4-rank synchronous barriers (`>= 2`) whose
+## last Lamport stage was `prev_synced_stage` (`0..3`, or `-1` when the latest
+## barrier used an independent communicator such as `pf_p2p` or NCCL). Fails
+## closed on invalid/aliased mailbox pointers, same-stage reuse, insufficient
+## barrier separation, or out-of-range rank/stages.
+pub(pkg) fn lamport_argmax_acquire_token[@s](
+  lp_ptrs: List[Int],
+  ep_rank: Int,
+  synced_barriers: Int,
+  prev_synced_stage: Int,
+  target_stage: Int,
+) -> Result[LamportArgmaxToken[s], ForeignError] !Mem[s] = {
+  validate_lamport_mailbox_ptrs(lp_ptrs)?
+  if ep_rank < 0 || ep_rank > 3 {
+    return Err(p11_err("dsv41.simt_lp_arg_bad_rank", "lamport_argmax_pair requires rank in 0..3, got ${ep_rank}"))
+  }
+  if synced_barriers < 2 {
+    return Err(
+      p11_err(
+        "dsv41.simt_lp_arg_barrier_sep",
+        "lamport_argmax_pair requires >= 2 intervening 4-rank barriers, got ${synced_barriers}",
+      ),
+    )
+  }
+  if target_stage < 0 || target_stage > 3 {
+    return Err(p11_err("dsv41.simt_lp_arg_bad_stage", "lamport_argmax_pair requires target_stage in 0..3, got ${target_stage}"))
+  }
+  if prev_synced_stage < -1 || prev_synced_stage > 3 {
+    return Err(
+      p11_err(
+        "dsv41.simt_lp_arg_bad_prev_stage",
+        "lamport_argmax_pair requires prev_synced_stage in -1..3, got ${prev_synced_stage}",
+      ),
+    )
+  }
+  if prev_synced_stage == target_stage {
+    return Err(
+      p11_err(
+        "dsv41.simt_lp_arg_stage_reuse",
+        "lamport_argmax_pair forbids consecutive reuse of stage ${target_stage}",
+      ),
+    )
+  }
+  let buf = mem.new(7)
+  mem.set(buf, 0, 0)
+  mem.set(buf, 1, target_stage)
+  mem.set(buf, 2, ep_rank)
+  mem.set(buf, 3, lp_ptrs[0])
+  mem.set(buf, 4, lp_ptrs[1])
+  mem.set(buf, 5, lp_ptrs[2])
+  mem.set(buf, 6, lp_ptrs[3])
+  let tok: LamportArgmaxToken[s] = buf
+  Ok(tok)
+}
+
+## Verify mailbox binding and single-use state of [LamportArgmaxToken], flipping
+## it to consumed in place. Rejects wrong mailbox/rank (`dsv41.simt_lp_arg_mailbox_mismatch`)
+## and any second consumption of the same token (`dsv41.simt_lp_arg_token_reused`).
+pub(pkg) fn lamport_argmax_consume_token[@s](
+  token: LamportArgmaxToken[s],
+  lp_ptrs: List[Int],
+  ep_rank: Int,
+) -> Result[Int, ForeignError] !Mem[s] = {
+  validate_lamport_mailbox_ptrs(lp_ptrs)?
+  let buf: I64Buf@s = token
+  if ep_rank != mem.at(buf, 2) ||
+    lp_ptrs[0] != mem.at(buf, 3) ||
+    lp_ptrs[1] != mem.at(buf, 4) ||
+    lp_ptrs[2] != mem.at(buf, 5) ||
+    lp_ptrs[3] != mem.at(buf, 6) {
+    return Err(
+      p11_err(
+        "dsv41.simt_lp_arg_mailbox_mismatch",
+        "lamport_argmax_pair token is bound to a different mailbox or ep_rank",
+      ),
+    )
+  }
+  if mem.at(buf, 0) != 0 {
+    return Err(
+      p11_err(
+        "dsv41.simt_lp_arg_token_reused",
+        "lamport_argmax_pair token was already consumed; cannot launch twice without intervening barriers",
+      ),
+    )
+  }
+  mem.set(buf, 0, 1)
+  Ok(mem.at(buf, 1))
+}
+
+## Validate host-side dimensions for `dsv41_simt_lamport_argmax_pair` (fail-closed).
+pub(pkg) fn validate_dsv41_simt_lamport_argmax(
+  rank: Int,
+  stage: Int,
+  n_tok: Int,
+) -> Result[Unit, ForeignError] = {
+  if rank < 0 || rank > 3 {
+    return Err(p11_err("dsv41.simt_lp_arg_bad_rank", "lamport_argmax_pair requires rank in 0..3, got ${rank}"))
+  }
+  if stage < 0 || stage > 3 {
+    return Err(p11_err("dsv41.simt_lp_arg_bad_stage", "lamport_argmax_pair requires stage in 0..3, got ${stage}"))
+  }
+  if n_tok <= 0 || n_tok > DSV41_LAMPORT_MAX_TOK {
+    return Err(p11_err("dsv41.simt_lp_arg_bad_ntok", "lamport_argmax_pair requires n_tok in 1..${DSV41_LAMPORT_MAX_TOK}, got ${n_tok}"))
+  }
+  Ok(())
+}
+
+fn lamport_argmax_contract(
+  spec: SimtLaunchSpec,
+  a: LamportArgmaxHost,
+) -> Result[List[SimtSlotContract], ForeignError] = {
+  let (gx, gy, gz) = spec.grid
+  let rank = a.p_rank.value
+  let stage = a.p_stage.value
+  let n_tok = a.p_ntok.value
+  validate_dsv41_simt_lamport_argmax(rank, stage, n_tok)?
+  if gy != 1 || gz != 1 || gx != n_tok {
+    return Err(p11_err("dsv41.simt_lp_arg_bad_grid", "lamport_argmax_pair grid (${gx},${gy},${gz}) mismatch for n_tok=${n_tok}"))
+  }
+  Ok([
+    slot_contract("p_lp0", min_bytes = DSV41_SIMT_LAMPORT_MAILBOX_BYTES, min_align = 16, access = ReadWrite),
+    slot_contract("p_lp1", min_bytes = DSV41_SIMT_LAMPORT_MAILBOX_BYTES, min_align = 16, access = ReadWrite),
+    slot_contract("p_lp2", min_bytes = DSV41_SIMT_LAMPORT_MAILBOX_BYTES, min_align = 16, access = ReadWrite),
+    slot_contract("p_lp3", min_bytes = DSV41_SIMT_LAMPORT_MAILBOX_BYTES, min_align = 16, access = ReadWrite),
+    slot_contract("p_pair", min_bytes = n_tok * 8, min_align = 4, access = ReadOnly),
+    slot_contract("p_out", min_bytes = n_tok * 4, min_align = 4, access = WriteOnly),
+  ])
+}
+
+fn dsv41_lp_arg_poll_clear(
+  buf: Global[U32T],
+  rd_off: Reg[U64T],
+  sent: Reg[U32T],
+  clr: Vec4U32,
+) -> (Reg[U32T], Reg[U32T]) !Simt = {
+  let rptr = global_addr(buf) + rd_off
+  let got = lamport_poll_v4_u32(rptr, sent, 0)
+  store_global_v4_b32_relaxed_sys(rptr, clr, 0)
+  (got.w0 | (got.w1 << 16), got.w2 | (got.w3 << 16))
+}
+
+fn dsv41_lp_arg_reduce_step(
+  v: Reg[F32T],
+  num: Reg[U32T],
+  id: Reg[U32T],
+  xor_mask: Int,
+) -> (Reg[F32T], Reg[U32T], Reg[U32T]) !Simt = {
+  let pv = shfl_bfly_f32(v, xor_mask)
+  let pnum = shfl_bfly_u32(num, xor_mask)
+  let pid = shfl_bfly_u32(id, xor_mask)
+  # Strict total order `(num, v, -id)`:
+  #   - any finite or -Inf (`num == 1`) strictly beats NaN (`num == 0`),
+  #   - within the same class (`num == pnum`), larger float wins, and exact
+  #     ties (including -0.0 vs +0.0 and all-NaN) break to the lowest `id`.
+  let peer_beats_nan = lt_u32_reg(num, pnum)
+  let same_cls = eq_u32(num ^ pnum, 0)
+  let is_eq = and_pred(ge_f32(pv, v), le_f32(pv, v))
+  let val_win = or_pred(gt_f32(pv, v), and_pred(is_eq, lt_u32_reg(pid, id)))
+  let win = or_pred(peer_beats_nan, and_pred(same_cls, val_win))
+  (selp_f32(win, pv, v), selp_u32(win, pnum, num), selp_u32(win, pid, id))
+}
+
+fn dsv41_lamport_argmax_body(p: LamportArgmaxDev, use_pdl: Bool) -> Unit !Simt = {
+  let tid = tid_x()
+  let tok = cta_x()
+  if use_pdl {
+    pdl_wait()
+  }
+  let valid_tok = and_pred(
+    lt_u32_reg(tok, p.p_ntok),
+    and_pred(lt_u32(p.p_stage, 4), and_pred(lt_u32(p.p_rank, 4), lt_u32(p.p_ntok, 49))),
+  )
+  let stage_base = mul_wide_u32_imm(p.p_stage, 1966080)
+  let tok_off = zext_u64(tok << 4)
+  let sent = u32_const(2147516416)
+  let clr = Vec4U32 { w0 = sent, w1 = sent, w2 = sent, w3 = sent }
+
+  if and_pred(valid_tok, eq_u32(tid, 0)) {
+    let pair_ptr = global_addr(p.p_pair) + zext_u64(tok << 3)
+    let val_bits = load_global_u32(pair_ptr, 0, nc = false)
+    let id_bits = load_global_u32(pair_ptr, 4, nc = false)
+    # 16-bit split encoding: every word has upper 16 bits == 0x0000, so no
+    # word can ever equal sentinel 0x80008000 for any (val_bits, id_bits).
+    let pkt = Vec4U32 {
+      w0 = u32_and_imm(val_bits, 65535),
+      w1 = val_bits >> 16,
+      w2 = u32_and_imm(id_bits, 65535),
+      w3 = id_bits >> 16,
+    }
+    let pub_off = stage_base + mul_wide_u32_imm(p.p_rank, 491520) + tok_off
+    store_global_v4_b32_relaxed_sys(global_addr(p.p_lp0) + pub_off, pkt, 0)
+    store_global_v4_b32_relaxed_sys(global_addr(p.p_lp1) + pub_off, pkt, 0)
+    store_global_v4_b32_relaxed_sys(global_addr(p.p_lp2) + pub_off, pkt, 0)
+    store_global_v4_b32_relaxed_sys(global_addr(p.p_lp3) + pub_off, pkt, 0)
+  }
+
+  # Lanes 0..3 poll their 4 peer rank slots and immediately reset them to sentinel.
+  var my_vb: Reg[U32T] = u32_const(2143289344)
+  var my_id: Reg[U32T] = u32_const(2147483647)
+  if and_pred(valid_tok, lt_u32(tid, 4)) {
+    let rd_off = stage_base + mul_wide_u32_imm(tid, 491520) + tok_off
+    if eq_u32(p.p_rank, 0) {
+      let (vb, ib) = dsv41_lp_arg_poll_clear(p.p_lp0, rd_off, sent, clr)
+      my_vb = vb
+      my_id = ib
+    } else if eq_u32(p.p_rank, 1) {
+      let (vb, ib) = dsv41_lp_arg_poll_clear(p.p_lp1, rd_off, sent, clr)
+      my_vb = vb
+      my_id = ib
+    } else if eq_u32(p.p_rank, 2) {
+      let (vb, ib) = dsv41_lp_arg_poll_clear(p.p_lp2, rd_off, sent, clr)
+      my_vb = vb
+      my_id = ib
+    } else {
+      let (vb, ib) = dsv41_lp_arg_poll_clear(p.p_lp3, rd_off, sent, clr)
+      my_vb = vb
+      my_id = ib
+    }
+  }
+
+  # Classify IEEE-754 NaN (`(bits & 0x7FFFFFFF) > 0x7F800000`) so any finite
+  # value or `-Inf` (`num0 == 1`) strictly beats `NaN` (`num0 == 0`), and
+  # replace NaN payload with `-Inf` (`0xFF800000`) before F32 comparisons.
+  let abs_b = u32_and_imm(my_vb, 2147483647)
+  let is_nan = lt_u32_reg(u32_const(2139095040), abs_b)
+  let v0 = selp_f32(is_nan, f32_hex("FF800000"), bitcast_u32_to_f32(my_vb))
+  let num0 = selp_u32(is_nan, u32_const(0), u32_const(1))
+
+  # Full-warp convergent deterministic NaN-last 4-rank argmax reduction.
+  let (v1, num1, id1) = dsv41_lp_arg_reduce_step(v0, num0, my_id, 2)
+  let (_, _, best_id) = dsv41_lp_arg_reduce_step(v1, num1, id1, 1)
+
+  if and_pred(valid_tok, eq_u32(tid, 0)) {
+    store_global_u32(global_addr(p.p_out) + zext_u64(tok << 2), 0, best_id)
+  }
+  if use_pdl {
+    cta_barrier()
+    pdl_launch_dependents()
+  }
+}
+
+## Build the dual-architecture (`Sm90a` / `Sm100a`) typed `!Simt` def for
+## `dsv41_simt_lamport_argmax_pair`.
+pub(pkg) fn dsv41_simt_lamport_argmax_pair_def(
+  arch: SimtArch,
+  use_pdl: Bool = true,
+) -> Result[SimtKernelDef[LamportArgmaxHost], ForeignError] = {
+  let hp: TypeProxy[LamportArgmaxHost] = TypeProxy
+  let dp: TypeProxy[LamportArgmaxDev] = TypeProxy
+  define_simt_record_kernel(
+    p11_sym("dsv41_simt_lamport_argmax_pair", use_pdl),
+    arch,
+    32,
+    hp,
+    dp,
+    lamport_argmax_contract,
+    p => dsv41_lamport_argmax_body(p, use_pdl),
+    pdl = use_pdl,
+  )
+}
+
+# ---- 2. High-Occupancy 5-Token-Group Coalesced BF16 -> F32 GEMM (`K = 5120`) ----
+
+## Typed parameter record for `dsv41_simt_bf16_gemm_k5120_t5`.
+pub type Dsv41SimtGemmT5Params[B_X, B_W, B_Y, U_N, U_M] = {
+  p_x: B_X,
+  p_w: B_W,
+  p_y: B_Y,
+  n_dim: U_N,
+  m_dim: U_M,
+}
+derive Product
+
+alias GemmT5Host = Dsv41SimtGemmT5Params[SimtBuf[BF16T], SimtBuf[BF16T], SimtBuf[F32T], U32Arg, U32Arg]
+alias GemmT5Dev = Dsv41SimtGemmT5Params[Global[BF16T], Global[BF16T], Global[F32T], Reg[U32T], Reg[U32T]]
+
+## Validate `(m, n, k)` for `dsv41_simt_bf16_gemm_k5120_t5` (fail-closed) and
+## return `(gx, gy) = (n, m / 5)`.
+pub fn validate_dsv41_simt_gemm_t5(m: Int, n: Int, k: Int) -> Result[(Int, Int), ForeignError] = {
+  if k != DSV41_SIMT_T5_K {
+    return Err(p11_err("dsv41.simt_t5_bad_k", "gemm_k5120_t5 requires k=${DSV41_SIMT_T5_K}, got ${k}"))
+  }
+  if m <= 0 || m > 40 || (m % 5) != 0 {
+    return Err(p11_err("dsv41.simt_t5_bad_m", "gemm_k5120_t5 requires m in {5,10,15,20,25,30,35,40}, got ${m}"))
+  }
+  if n <= 0 || n > 65536 {
+    return Err(p11_err("dsv41.simt_t5_bad_n", "gemm_k5120_t5 requires n in 1..65536, got ${n}"))
+  }
+  Ok((n, m / 5))
+}
+
+fn gemm_t5_contract(spec: SimtLaunchSpec, a: GemmT5Host) -> Result[List[SimtSlotContract], ForeignError] = {
+  let (gx, gy, gz) = spec.grid
+  let n = a.n_dim.value
+  let m = a.m_dim.value
+  let (ex_gx, ex_gy) = validate_dsv41_simt_gemm_t5(m, n, DSV41_SIMT_T5_K)?
+  if gz != 1 || gx != ex_gx || gy != ex_gy {
+    return Err(p11_err("dsv41.simt_t5_bad_grid", "gemm_k5120_t5 grid (${gx},${gy},${gz}) mismatch for m=${m}, n=${n}"))
+  }
+  Ok([
+    slot_contract("p_x", min_bytes = m * DSV41_SIMT_T5_K * 2, min_align = 16, access = ReadOnly),
+    slot_contract("p_w", min_bytes = n * DSV41_SIMT_T5_K * 2, min_align = 16, access = ReadOnly),
+    slot_contract("p_y", min_bytes = m * n * 4, min_align = 4, access = WriteOnly),
+  ])
+}
+
+fn dsv41_gemm_k5120_t5_body(p: GemmT5Dev, use_pdl: Bool) -> Unit !Simt = {
+  let tid = tid_x()
+  let warp = tid >> 5
+  let lane = u32_and_imm(tid, 31)
+  let row = cta_x()
+  let cy = cta_y()
+  let tok0 = (cy << 2) + cy
+  let s_red = alloc_smem("s_t5red", 80, align = 16)
+  if use_pdl {
+    pdl_wait()
+  }
+  let valid = and_pred(lt_u32_reg(row, p.n_dim), lt_u32_reg(u32_add_imm(tok0, 4), p.m_dim))
+  var a0: Reg[F32T] = f32_hex("00000000")
+  var a1: Reg[F32T] = f32_hex("00000000")
+  var a2: Reg[F32T] = f32_hex("00000000")
+  var a3: Reg[F32T] = f32_hex("00000000")
+  var a4: Reg[F32T] = f32_hex("00000000")
+  if valid {
+    let t1 = u32_add_imm(tok0, 1)
+    let t2 = u32_add_imm(tok0, 2)
+    let t3 = u32_add_imm(tok0, 3)
+    let t4 = u32_add_imm(tok0, 4)
+    # 5 coalesced K-steps x 128 threads x 8 BF16 = 5120; each weight row loaded once for 5 draft tokens.
+    for ks in device_range(0, 5) {
+      let col = (ks << 10) + (tid << 3)
+      let wv = load_bf16x8_nc(p.p_w, row, DSV41_SIMT_T5_K, col)
+      a0 = p11_dot8(a0, load_bf16x8_nc(p.p_x, tok0, DSV41_SIMT_T5_K, col), wv)
+      a1 = p11_dot8(a1, load_bf16x8_nc(p.p_x, t1, DSV41_SIMT_T5_K, col), wv)
+      a2 = p11_dot8(a2, load_bf16x8_nc(p.p_x, t2, DSV41_SIMT_T5_K, col), wv)
+      a3 = p11_dot8(a3, load_bf16x8_nc(p.p_x, t3, DSV41_SIMT_T5_K, col), wv)
+      a4 = p11_dot8(a4, load_bf16x8_nc(p.p_x, t4, DSV41_SIMT_T5_K, col), wv)
+    }
+  }
+  let r0 = warp_reduce_sum(a0)
+  let r1 = warp_reduce_sum(a1)
+  let r2 = warp_reduce_sum(a2)
+  let r3 = warp_reduce_sum(a3)
+  let r4 = warp_reduce_sum(a4)
+  if eq_u32(lane, 0) {
+    let wbase = s_red.base + (warp << 4) + (warp << 2)
+    store_shared_f32(wbase, r0, 0)
+    store_shared_f32(wbase, r1, 4)
+    store_shared_f32(wbase, r2, 8)
+    store_shared_f32(wbase, r3, 12)
+    store_shared_f32(wbase, r4, 16)
+  }
+  cta_barrier()
+  if and_pred(valid, lt_u32(tid, 5)) {
+    let sb = s_red.base + (tid << 2)
+    let w0 = load_shared_f32(sb, 0)
+    let w1 = load_shared_f32(sb, 20)
+    let w2 = load_shared_f32(sb, 40)
+    let w3 = load_shared_f32(sb, 60)
+    let tot = (w0 + w1) + (w2 + w3)
+    let tok = tok0 + tid
+    let y_idx = zext_u64(tok) * zext_u64(p.n_dim) + zext_u64(row)
+    store_global_f32(global_addr(p.p_y) + (y_idx << 2), 0, tot)
+  }
+  if use_pdl {
+    cta_barrier()
+    pdl_launch_dependents()
+  }
+}
+
+## Build the dual-architecture (`Sm90a` / `Sm100a`) typed `!Simt` def for
+## `dsv41_simt_bf16_gemm_k5120_t5`.
+pub fn dsv41_simt_gemm_k5120_t5_def(
+  arch: SimtArch,
+  use_pdl: Bool = true,
+) -> Result[SimtKernelDef[GemmT5Host], ForeignError] = {
+  let hp: TypeProxy[GemmT5Host] = TypeProxy
+  let dp: TypeProxy[GemmT5Dev] = TypeProxy
+  define_simt_record_kernel(
+    p11_sym("dsv41_simt_bf16_gemm_k5120_t5", use_pdl),
+    arch,
+    128,
+    hp,
+    dp,
+    gemm_t5_contract,
+    p => dsv41_gemm_k5120_t5_body(p, use_pdl),
+    pdl = use_pdl,
+  )
+}
+
+# ---- 3. Phase 11 Bundle, Precompilation & Typed Launchers ----
+
+type Dsv41SimtP11BundleInner = {
+  lp_arg_pdl: SimtTypedKernel[LamportArgmaxHost],
+  lp_arg_nopdl: SimtTypedKernel[LamportArgmaxHost],
+  gemm_t5_pdl: SimtTypedKernel[GemmT5Host],
+  gemm_t5_nopdl: SimtTypedKernel[GemmT5Host],
+  max_local_size_bytes: Int,
+}
+
+## Compiled dual-architecture Phase 11 `!Simt` kernel bundle (opaque so external
+## callers cannot bypass package-internal Lamport stage-isolation guards).
+pub opaque type Dsv41SimtP11Bundle = Dsv41SimtP11BundleInner
+
+fn p11_bundle_inner(b: Dsv41SimtP11Bundle) -> Dsv41SimtP11BundleInner = {
+  let inner: Dsv41SimtP11BundleInner = b
+  inner
+}
+
+## Return the maximum `local_size_bytes` across compiled Phase 11 kernels.
+pub fn dsv41_simt_p11_max_local_size_bytes(b: Dsv41SimtP11Bundle) -> Int =
+  p11_bundle_inner(b).max_local_size_bytes
+
+## Return all Phase 11 `!Simt` kernel plans for architecture `arch` (`4` on both
+## `Sm90a` and `Sm100a`).
+pub fn dsv41_simt_p11_all_plans(arch: SimtArch) -> Result[List[KernelPlan], ForeignError] = {
+  let d0 = dsv41_simt_lamport_argmax_pair_def(arch, use_pdl = true)?
+  let d1 = dsv41_simt_lamport_argmax_pair_def(arch, use_pdl = false)?
+  let d2 = dsv41_simt_gemm_k5120_t5_def(arch, use_pdl = true)?
+  let d3 = dsv41_simt_gemm_k5120_t5_def(arch, use_pdl = false)?
+  Ok([simt_def_plan(d0), simt_def_plan(d1), simt_def_plan(d2), simt_def_plan(d3)])
+}
+
+## Compile all Phase 11 `!Simt` kernels into `cache_dir` for `arch`.
+pub fn compile_dsv41_simt_p11_bundle(
+  arch: SimtArch,
+  cache_dir: String,
+) -> Result[Option[Dsv41SimtP11Bundle], ForeignError] !io = {
+  let d0 = dsv41_simt_lamport_argmax_pair_def(arch, use_pdl = true)?
+  let d1 = dsv41_simt_lamport_argmax_pair_def(arch, use_pdl = false)?
+  let d2 = dsv41_simt_gemm_k5120_t5_def(arch, use_pdl = true)?
+  let d3 = dsv41_simt_gemm_k5120_t5_def(arch, use_pdl = false)?
+  let k0 = compile_simt_typed(d0, cache_root = Some(cache_dir))?
+  let k1 = match compile_simt_typed(d1, cache_root = Some(cache_dir)) {
+    Ok(k) -> k
+    Err(e) -> {
+      let _ = unload_simt_typed(k0)
+      return Err(e)
+    }
+  }
+  let k2 = match compile_simt_typed(d2, cache_root = Some(cache_dir)) {
+    Ok(k) -> k
+    Err(e) -> {
+      let _ = unload_simt_typed(k1)
+      let _ = unload_simt_typed(k0)
+      return Err(e)
+    }
+  }
+  let k3 = match compile_simt_typed(d3, cache_root = Some(cache_dir)) {
+    Ok(k) -> k
+    Err(e) -> {
+      let _ = unload_simt_typed(k2)
+      let _ = unload_simt_typed(k1)
+      let _ = unload_simt_typed(k0)
+      return Err(e)
+    }
+  }
+  let lb0 = match simt_typed_compiled(k0).attrs { Some(a) -> a.local_size_bytes, None -> 0 }
+  let lb1 = match simt_typed_compiled(k1).attrs { Some(a) -> a.local_size_bytes, None -> 0 }
+  let lb2 = match simt_typed_compiled(k2).attrs { Some(a) -> a.local_size_bytes, None -> 0 }
+  let lb3 = match simt_typed_compiled(k3).attrs { Some(a) -> a.local_size_bytes, None -> 0 }
+  let m01 = if lb0 > lb1 { lb0 } else { lb1 }
+  let m23 = if lb2 > lb3 { lb2 } else { lb3 }
+  let max_loc = if m01 > m23 { m01 } else { m23 }
+  let bundle: Dsv41SimtP11Bundle = Dsv41SimtP11BundleInner {
+    lp_arg_pdl = k0,
+    lp_arg_nopdl = k1,
+    gemm_t5_pdl = k2,
+    gemm_t5_nopdl = k3,
+    max_local_size_bytes = max_loc,
+  }
+  Ok(Some(bundle))
+}
+
+## Unload all Phase 11 `!Simt` CUDA modules.
+pub fn unload_dsv41_simt_p11_bundle(b: Dsv41SimtP11Bundle) -> Unit !io = {
+  let bi = p11_bundle_inner(b)
+  let _ = unload_simt_typed(bi.gemm_t5_nopdl)
+  let _ = unload_simt_typed(bi.gemm_t5_pdl)
+  let _ = unload_simt_typed(bi.lp_arg_nopdl)
+  let _ = unload_simt_typed(bi.lp_arg_pdl)
+  ()
+}
+
+## Launch pure `!Simt` Phase 11 zero-NCCL 4-rank Lamport distributed argmax over
+## `rank_pair[n_tok, 2]` -> `argmax_out[n_tok]` for `n_tok in 1..48`.
+## Restricted to `pub(pkg)` and guarded by single-use, mailbox-bound
+## [LamportArgmaxToken] so callers must prove real barrier separation and cannot
+## reuse a token or target a mismatched mailbox.
+pub(pkg) fn launch_dsv41_simt_lamport_argmax_pair[@s](
+  b: Dsv41SimtP11Bundle,
+  lp: Dsv41LamportState,
+  s: GpuStream,
+  rank_pair: DeviceBuffer[I32],
+  argmax_out: DeviceBuffer[I32],
+  n_tok: Int,
+  token: LamportArgmaxToken[s],
+  pdl: Bool = true,
+) -> Result[Unit, ForeignError] !(io | Mem[s]) = {
+  let stage = lamport_argmax_consume_token(token, lp.lamport_ptrs, lp.ep_rank)?
+  validate_dsv41_simt_lamport_argmax(lp.ep_rank, stage, n_tok)?
+  let args: LamportArgmaxHost = Dsv41SimtLamportArgmaxParams {
+    p_lp0 = simt_buf_raw(lp.lamport_ptrs[0], DSV41_SIMT_LAMPORT_MAILBOX_BYTES),
+    p_lp1 = simt_buf_raw(lp.lamport_ptrs[1], DSV41_SIMT_LAMPORT_MAILBOX_BYTES),
+    p_lp2 = simt_buf_raw(lp.lamport_ptrs[2], DSV41_SIMT_LAMPORT_MAILBOX_BYTES),
+    p_lp3 = simt_buf_raw(lp.lamport_ptrs[3], DSV41_SIMT_LAMPORT_MAILBOX_BYTES),
+    p_pair = simt_buf(rank_pair)?,
+    p_out = simt_buf(argmax_out)?,
+    p_rank = u32_arg(lp.ep_rank),
+    p_stage = u32_arg(stage),
+    p_ntok = u32_arg(n_tok),
+  }
+  let bi = p11_bundle_inner(b)
+  let kern = if pdl { bi.lp_arg_pdl } else { bi.lp_arg_nopdl }
+  let spec = simt_launch_spec(simt_typed_compiled(kern).plan, n_tok)
+  launch_simt_typed(kern, s, spec, args)
+}
+
+## Launch pure `!Simt` Phase 11 5-token-group coalesced BF16 -> F32 GEMM (`K = 5120`)
+## for DSpark `k = 5` batched draft layers (`M in {5, 10, 20, 40}`).
+pub fn launch_dsv41_simt_gemm_k5120_t5(
+  b: Dsv41SimtP11Bundle,
+  s: GpuStream,
+  x: DeviceBuffer[BF16],
+  w: DeviceBuffer[BF16],
+  y: DeviceBuffer[F32],
+  m: Int,
+  n: Int,
+  pdl: Bool = true,
+) -> Result[Unit, ForeignError] !io = {
+  let (gx, gy) = validate_dsv41_simt_gemm_t5(m, n, DSV41_SIMT_T5_K)?
+  let args: GemmT5Host = Dsv41SimtGemmT5Params {
+    p_x = simt_buf(x)?,
+    p_w = simt_buf(w)?,
+    p_y = simt_buf(y)?,
+    n_dim = u32_arg(n),
+    m_dim = u32_arg(m),
+  }
+  let bi = p11_bundle_inner(b)
+  let kern = if pdl { bi.gemm_t5_pdl } else { bi.gemm_t5_nopdl }
+  let spec = simt_launch_spec(simt_typed_compiled(kern).plan, gx, gy = gy)
+  launch_simt_typed(kern, s, spec, args)
+}
+
+# ---- 4. Pure CPU Offline Unit Tests (Zero GPU Required) ----
+
+test "dsv41_simt_p11 lamport_argmax_pair lowers cleanly on Sm90a and Sm100a with 0 B SMEM" {
+  for arch in [Sm90a, Sm100a] {
+    let d_pdl = match dsv41_simt_lamport_argmax_pair_def(arch, use_pdl = true) {
+      Ok(d) -> d
+      Err(e) -> panic("lamport_argmax_pair pdl failed: ${e.message}")
+    }
+    let d_nopdl = match dsv41_simt_lamport_argmax_pair_def(arch, use_pdl = false) {
+      Ok(d) -> d
+      Err(e) -> panic("lamport_argmax_pair nopdl failed: ${e.message}")
+    }
+    assert plan_static_smem_bytes(simt_def_plan(d_pdl)) == 0
+    assert plan_static_smem_bytes(simt_def_plan(d_nopdl)) == 0
+    let ptx_pdl = simt_def_ptx(d_pdl)
+    let ptx_nopdl = simt_def_ptx(d_nopdl)
+    assert str.contains(ptx_pdl, "st.relaxed.sys.global.v4.b32")
+    assert str.contains(ptx_pdl, "ld.volatile.global.v4.b32")
+    assert str.contains(ptx_pdl, "shfl.sync.bfly.b32")
+    # Explicit IEEE-754 NaN-last ordering: `(bits & 0x7FFFFFFF) > 0x7F800000` -> `-Inf` (`0fFF800000`).
+    assert str.contains(ptx_pdl, "2147483647")
+    assert str.contains(ptx_pdl, "2139095040")
+    assert str.contains(ptx_pdl, "0fFF800000")
+    assert str.contains(ptx_pdl, "griddepcontrol.wait;")
+    assert str.contains(ptx_pdl, "griddepcontrol.launch_dependents;")
+    assert not str.contains(ptx_nopdl, "griddepcontrol.wait;")
+    assert not str.contains(ptx_nopdl, "griddepcontrol.launch_dependents;")
+  }
+}
+
+test "dsv41_simt_p11 lamport_argmax token enforces single-use, mailbox binding, and barrier separation" {
+  let ptrs_a = [16777216, 33554432, 50331648, 67108864]
+  let ptrs_b = [16777216, 33554432, 50331648, 83886080]
+  mem.with_mem([@s] () => {
+    # Positive control 1: post-40L Lamport (80 barriers, last stage 3 -> stage 2),
+    # consumed once succeeds, then a second consumption of the SAME token fails closed.
+    let tok1 = match lamport_argmax_acquire_token(ptrs_a, 2, 80, 3, DSV41_SIMT_LAMPORT_ARGMAX_STAGE) {
+      Ok(t) -> t
+      Err(e) -> panic("expected valid post-40L Lamport token, got: ${e.message}")
+    }
+    match lamport_argmax_consume_token(tok1, ptrs_a, 2) {
+      Ok(stg) -> { assert stg == 2 }
+      Err(e) -> panic("expected first token consumption to succeed, got: ${e.message}")
+    }
+    # Negative control 1: reusing the same token twice must fail closed.
+    match lamport_argmax_consume_token(tok1, ptrs_a, 2) {
+      Ok(_) -> panic("expected second consumption of same token to fail closed")
+      Err(e) -> { assert e.kind == "dsv41.simt_lp_arg_token_reused" }
+    }
+    # Positive control 2: post-40L independent communicator (prev_stage = -1 -> stage 2)
+    # + Negative control 2: mismatched mailbox pointers or ep_rank must fail closed
+    # without silently consuming the token.
+    let tok2 = match lamport_argmax_acquire_token(ptrs_a, 1, 80, -1, DSV41_SIMT_LAMPORT_ARGMAX_STAGE) {
+      Ok(t) -> t
+      Err(e) -> panic("expected valid post-40L non-Lamport token, got: ${e.message}")
+    }
+    match lamport_argmax_consume_token(tok2, ptrs_b, 1) {
+      Ok(_) -> panic("expected mismatched mailbox pointers to fail closed")
+      Err(e) -> { assert e.kind == "dsv41.simt_lp_arg_mailbox_mismatch" }
+    }
+    match lamport_argmax_consume_token(tok2, ptrs_a, 0) {
+      Ok(_) -> panic("expected mismatched ep_rank to fail closed")
+      Err(e) -> { assert e.kind == "dsv41.simt_lp_arg_mailbox_mismatch" }
+    }
+    match lamport_argmax_consume_token(tok2, ptrs_a, 1) {
+      Ok(stg) -> { assert stg == 2 }
+      Err(e) -> panic("expected valid mailbox consumption after rejected mismatch, got: ${e.message}")
+    }
+    match lamport_argmax_consume_token(tok2, ptrs_a, 1) {
+      Ok(_) -> panic("expected second consumption of tok2 to fail closed")
+      Err(e) -> { assert e.kind == "dsv41.simt_lp_arg_token_reused" }
+    }
+    # Negative control 3: consecutive reuse of the same stage must fail closed.
+    for stg in [0, 1, 2, 3] {
+      match lamport_argmax_acquire_token(ptrs_a, 0, 80, stg, stg) {
+        Ok(_) -> panic("expected consecutive reuse of stage ${stg} to fail closed")
+        Err(e) -> { assert e.kind == "dsv41.simt_lp_arg_stage_reuse" }
+      }
+    }
+    # Negative control 4: fewer than 2 intervening barriers must fail closed.
+    for sb in [0, 1] {
+      match lamport_argmax_acquire_token(ptrs_a, 0, sb, 3, 2) {
+        Ok(_) -> panic("expected synced_barriers=${sb} to fail closed")
+        Err(e) -> { assert e.kind == "dsv41.simt_lp_arg_barrier_sep" }
+      }
+    }
+    # Negative control 5: out-of-range stages, rank, or aliased/null mailbox ptrs.
+    match lamport_argmax_acquire_token(ptrs_a, 0, 80, 3, 4) {
+      Ok(_) -> panic("expected target_stage=4 to fail closed")
+      Err(e) -> { assert e.kind == "dsv41.simt_lp_arg_bad_stage" }
+    }
+    match lamport_argmax_acquire_token(ptrs_a, 0, 80, -2, 2) {
+      Ok(_) -> panic("expected prev_synced_stage=-2 to fail closed")
+      Err(e) -> { assert e.kind == "dsv41.simt_lp_arg_bad_prev_stage" }
+    }
+    match lamport_argmax_acquire_token([16777216, 16777216, 50331648, 67108864], 0, 80, 3, 2) {
+      Ok(_) -> panic("expected aliased mailbox ptrs to fail closed")
+      Err(e) -> { assert e.kind == "dsv41.simt_lp_arg_ptrs" }
+    }
+  })
+}
+
+test "dsv41_simt_p11 lamport_argmax_pair contract validates positive and rejects OOB/aliased/invalid inputs" {
+  let d = match dsv41_simt_lamport_argmax_pair_def(Sm100a, use_pdl = true) {
+    Ok(v) -> v
+    Err(e) -> panic("def failed: ${e.message}")
+  }
+  let good: LamportArgmaxHost = Dsv41SimtLamportArgmaxParams {
+    p_lp0 = simt_buf_raw(16777216, DSV41_SIMT_LAMPORT_MAILBOX_BYTES),
+    p_lp1 = simt_buf_raw(33554432, DSV41_SIMT_LAMPORT_MAILBOX_BYTES),
+    p_lp2 = simt_buf_raw(50331648, DSV41_SIMT_LAMPORT_MAILBOX_BYTES),
+    p_lp3 = simt_buf_raw(67108864, DSV41_SIMT_LAMPORT_MAILBOX_BYTES),
+    p_pair = simt_buf_raw(83886080, 48 * 8),
+    p_out = simt_buf_raw(100663296, 48 * 4),
+    p_rank = u32_arg(2),
+    p_stage = u32_arg(DSV41_SIMT_LAMPORT_ARGMAX_STAGE),
+    p_ntok = u32_arg(48),
+  }
+  let spec = simt_launch_spec(simt_def_plan(d), 48)
+  match marshal_simt_typed(d, spec, good) {
+    Ok(_) -> ()
+    Err(e) -> panic("expected valid lamport_argmax_pair contract, got: ${e.message}")
+  }
+  let good1: LamportArgmaxHost = Dsv41SimtLamportArgmaxParams {
+    ..good,
+    p_pair = simt_buf_raw(83886080, 8),
+    p_out = simt_buf_raw(100663296, 4),
+    p_ntok = u32_arg(1),
+  }
+  match marshal_simt_typed(d, simt_launch_spec(simt_def_plan(d), 1), good1) {
+    Ok(_) -> ()
+    Err(e) -> panic("expected valid n_tok=1 lamport_argmax_pair contract, got: ${e.message}")
+  }
+  let bad_nt = Dsv41SimtLamportArgmaxParams { ..good, p_ntok = u32_arg(49) }
+  match marshal_simt_typed(d, simt_launch_spec(simt_def_plan(d), 49), bad_nt) {
+    Ok(_) -> panic("expected n_tok=49 to fail closed")
+    Err(_) -> ()
+  }
+  let bad_rk = Dsv41SimtLamportArgmaxParams { ..good, p_rank = u32_arg(4) }
+  match marshal_simt_typed(d, spec, bad_rk) {
+    Ok(_) -> panic("expected rank=4 to fail closed")
+    Err(_) -> ()
+  }
+  let bad_stg = Dsv41SimtLamportArgmaxParams { ..good, p_stage = u32_arg(4) }
+  match marshal_simt_typed(d, spec, bad_stg) {
+    Ok(_) -> panic("expected stage=4 to fail closed")
+    Err(_) -> ()
+  }
+  let bad_lp = Dsv41SimtLamportArgmaxParams { ..good, p_lp2 = simt_buf_raw(50331648, 4096) }
+  match marshal_simt_typed(d, spec, bad_lp) {
+    Ok(_) -> panic("expected undersized p_lp2 to fail closed")
+    Err(_) -> ()
+  }
+  let bad_alias = Dsv41SimtLamportArgmaxParams { ..good, p_lp1 = simt_buf_raw(16777216, DSV41_SIMT_LAMPORT_MAILBOX_BYTES) }
+  match marshal_simt_typed(d, spec, bad_alias) {
+    Ok(_) -> panic("expected aliased p_lp1 == p_lp0 to fail closed")
+    Err(_) -> ()
+  }
+  let bad_out = Dsv41SimtLamportArgmaxParams { ..good, p_out = simt_buf_raw(100663296, 47 * 4) }
+  match marshal_simt_typed(d, spec, bad_out) {
+    Ok(_) -> panic("expected undersized p_out to fail closed")
+    Err(_) -> ()
+  }
+}
+
+test "dsv41_simt_p11 gemm_k5120_t5 lowers cleanly on Sm90a and Sm100a and enforces bounds" {
+  for arch in [Sm90a, Sm100a] {
+    let d_pdl = match dsv41_simt_gemm_k5120_t5_def(arch, use_pdl = true) {
+      Ok(d) -> d
+      Err(e) -> panic("gemm_k5120_t5 pdl failed: ${e.message}")
+    }
+    let d_nopdl = match dsv41_simt_gemm_k5120_t5_def(arch, use_pdl = false) {
+      Ok(d) -> d
+      Err(e) -> panic("gemm_k5120_t5 nopdl failed: ${e.message}")
+    }
+    assert plan_static_smem_bytes(simt_def_plan(d_pdl)) == 80
+    assert str.contains(simt_def_ptx(d_pdl), "griddepcontrol.wait;")
+    assert str.contains(simt_def_ptx(d_pdl), "griddepcontrol.launch_dependents;")
+    assert not str.contains(simt_def_ptx(d_nopdl), "griddepcontrol")
+  }
+  let d = match dsv41_simt_gemm_k5120_t5_def(Sm100a, use_pdl = true) {
+    Ok(v) -> v
+    Err(e) -> panic("def failed: ${e.message}")
+  }
+  let good: GemmT5Host = Dsv41SimtGemmT5Params {
+    p_x = simt_buf_raw(1048576, 40 * DSV41_SIMT_T5_K * 2),
+    p_w = simt_buf_raw(16777216, 128 * DSV41_SIMT_T5_K * 2),
+    p_y = simt_buf_raw(268435456, 40 * 128 * 4),
+    n_dim = u32_arg(128),
+    m_dim = u32_arg(40),
+  }
+  let spec = simt_launch_spec(simt_def_plan(d), 128, gy = 8)
+  match marshal_simt_typed(d, spec, good) {
+    Ok(_) -> ()
+    Err(e) -> panic("expected valid gemm_k5120_t5 contract, got: ${e.message}")
+  }
+  # Negative control 1: m not a multiple of 5 or > 40 must fail closed.
+  let bad_m = Dsv41SimtGemmT5Params { ..good, m_dim = u32_arg(6) }
+  match marshal_simt_typed(d, spec, bad_m) {
+    Ok(_) -> panic("expected m=6 to fail closed")
+    Err(_) -> ()
+  }
+  let bad_m45 = Dsv41SimtGemmT5Params { ..good, m_dim = u32_arg(45) }
+  match marshal_simt_typed(d, simt_launch_spec(simt_def_plan(d), 128, gy = 9), bad_m45) {
+    Ok(_) -> panic("expected m=45 to fail closed")
+    Err(_) -> ()
+  }
+  # Negative control 2: undersized p_y must fail closed.
+  let bad_y = Dsv41SimtGemmT5Params { ..good, p_y = simt_buf_raw(268435456, 40 * 128 * 2) }
+  match marshal_simt_typed(d, spec, bad_y) {
+    Ok(_) -> panic("expected undersized p_y to fail closed")
+    Err(_) -> ()
+  }
+  # Negative control 3: grid mismatch must fail closed.
+  match marshal_simt_typed(d, simt_launch_spec(simt_def_plan(d), 128, gy = 4), good) {
+    Ok(_) -> panic("expected gy=4 mismatch for m=40 to fail closed")
+    Err(_) -> ()
+  }
+}
