@@ -68,8 +68,10 @@ def stage_source(source, output, text, backend="jvm", strip_java_deps=False):
 
 
 def native_command(cc, output):
+    net_rt = "runtime/c/dawn_rt_net_kqueue.c" if sys.platform == "darwin" and (output / "runtime/c/dawn_rt_net_kqueue.c").is_file() else "runtime/c/dawn_rt_net_linux.c"
     return [cc, *NATIVE_FLAGS, "-I", str(output / "runtime/c"), "-o", str(output / "dawnc"),
-            str(output / "nmain.c"), str(output / "runtime/c/dawn_rt.c"), "-lm"]
+            str(output / "nmain.c"), str(output / "runtime/c/dawn_rt.c"),
+            str(output / net_rt), str(output / "runtime/c/dawn_rt_domain.c"), "-lm"]
 
 
 def build_native(output, cc_name):
@@ -208,7 +210,13 @@ def selftest():
     print("OK: two private policies, observation schema, and four rejection controls")
     command = native_command("/tool/cc", Path("/private"))
     assert command[1:8] == list(NATIVE_FLAGS)
-    assert command[-3:] == ["/private/nmain.c", "/private/runtime/c/dawn_rt.c", "-lm"]
+    assert command[-5:] == [
+        "/private/nmain.c",
+        "/private/runtime/c/dawn_rt.c",
+        "/private/runtime/c/dawn_rt_net_linux.c",
+        "/private/runtime/c/dawn_rt_domain.c",
+        "-lm",
+    ]
     assert command.count("-o") == 1 and command[command.index("-o") + 1] == "/private/dawnc"
     print("OK: native recipe preserves canonical C flags and fresh runtime/output paths")
 
