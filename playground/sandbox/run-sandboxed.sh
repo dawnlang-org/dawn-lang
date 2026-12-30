@@ -82,11 +82,13 @@ SANDBOX_FSIZE=32M
 # Pinning DAWN_CC_JOBS=1 keeps peak memory well inside 512M without relaxing
 # the cgroup ceiling or host slice budget.
 SANDBOX_CC_JOBS=1
+SANDBOX_COMPILER_JOBS=1
 
 exec systemd-run \
   --quiet --wait --pipe --collect \
   --unit="$unit" \
   --setenv=DAWN_CC_JOBS=$SANDBOX_CC_JOBS \
+  --setenv=DAWN_COMPILER_JOBS=$SANDBOX_COMPILER_JOBS \
   --property=DynamicUser=yes \
   --property=PrivateNetwork=yes \
   --property=PrivateDevices=yes \

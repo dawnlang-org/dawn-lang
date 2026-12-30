@@ -107,7 +107,15 @@ def capture(directory, tc):
             continue
         files = sorted((output / 'deps').glob('*.d'))
         units = list((output / 'units').glob('tu*.c')) or list((output / 'units').glob('main.c'))
-        c.require(len(files) == len(units) + 2, 'depfile', 'every unit, runtime and build-info needs a depfile')
+        unit_text = '\n'.join(c.regular_bytes(u).decode('utf-8', errors='replace') for u in units)
+        rt_count = 1
+        if 'dawn_rt_net_register' in unit_text or 'dawn_io_net_' in unit_text:
+            rt_count += 1
+        if ('dawn_io_domain_' in unit_text or 'dawn_io_tchan_' in unit_text or
+                'dawn_shared_' in unit_text):
+            rt_count += 1
+        c.require(len(files) == len(units) + rt_count + 1, 'depfile',
+                  'every unit, runtime and build-info needs a depfile')
         for path in files:
             raw = c.regular_bytes(path)
             depfiles[path.relative_to(directory).as_posix()] = c.digest(raw)
