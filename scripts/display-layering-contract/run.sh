@@ -237,6 +237,25 @@ cc = os.environ.get("CC") or "cc"
 srcs = sorted(units_dir.glob("tu*.c"))
 if not srcs:
     srcs = [units_dir / "main.c"]
+need_net = False
+need_domain = False
+for src in srcs:
+    data = src.read_bytes()
+    if not need_net and (b"dawn_rt_net_register" in data or b"dawn_io_net_" in data):
+        need_net = True
+    if not need_domain and (
+        b"dawn_io_domain_" in data or b"dawn_io_tchan_" in data
+        or b"dawn_io_shared_" in data or b"dawn_shared_" in data
+    ):
+        need_domain = True
+    if need_net and need_domain:
+        break
+if need_net:
+    net_rt = rt_dir / ("dawn_rt_net_kqueue.c" if sys.platform == "darwin" and (rt_dir / "dawn_rt_net_kqueue.c").is_file() else "dawn_rt_net_linux.c")
+    if net_rt.is_file():
+        srcs.append(net_rt)
+if need_domain and (rt_dir / "dawn_rt_domain.c").is_file():
+    srcs.append(rt_dir / "dawn_rt_domain.c")
 
 flags = [
     "-std=c11", "-Wno-parentheses-equality", "-O0", "-fwrapv", "-fexceptions",

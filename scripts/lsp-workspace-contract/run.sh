@@ -222,7 +222,10 @@ ccflags = [
     "-I",
     str(runtime_dir),
 ]
-rt_h_bytes = rt_h.read_bytes()
+rt_h_hasher = hashlib.sha256()
+for h in sorted(runtime_dir.glob("*.h")):
+    rt_h_hasher.update(b"R:" + h.name.encode("utf-8") + b"\0" + h.read_bytes() + b"\0")
+rt_h_bytes = rt_h_hasher.digest()
 prog_h_bytes = prog_h.read_bytes() if prog_h.is_file() else b""
 base_key = ("\0".join([cc_bin, *ccflags]) + "\0").encode("utf-8")
 
@@ -232,13 +235,36 @@ if not srcs:
     if not main_c.is_file():
         raise SystemExit(f"no translation units in {units_dir}")
     srcs = [main_c]
+need_net = False
+need_domain = False
+for src in srcs:
+    data = src.read_bytes()
+    if not need_net and (b"dawn_rt_net_register" in data or b"dawn_io_net_" in data):
+        need_net = True
+    if not need_domain and (
+        b"dawn_io_domain_" in data or b"dawn_io_tchan_" in data
+        or b"dawn_io_shared_" in data or b"dawn_shared_" in data
+    ):
+        need_domain = True
+    if need_net and need_domain:
+        break
+rt_srcs = {rt_c}
 srcs.append(rt_c)
+if need_net:
+    net_rt = runtime_dir / ("dawn_rt_net_kqueue.c" if sys.platform == "darwin" and (runtime_dir / "dawn_rt_net_kqueue.c").is_file() else "dawn_rt_net_linux.c")
+    if net_rt.is_file():
+        rt_srcs.add(net_rt)
+        srcs.append(net_rt)
+if need_domain and (runtime_dir / "dawn_rt_domain.c").is_file():
+    dom_rt = runtime_dir / "dawn_rt_domain.c"
+    rt_srcs.add(dom_rt)
+    srcs.append(dom_rt)
 
 def obj_for(src: Path) -> tuple[Path, Path]:
     h = hashlib.sha256()
     h.update(base_key)
     h.update(rt_h_bytes)
-    if src != rt_c:
+    if src not in rt_srcs:
         h.update(prog_h_bytes)
     h.update(src.read_bytes())
     return src, cache_dir / f"{h.hexdigest()}.o"
