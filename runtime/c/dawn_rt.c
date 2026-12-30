@@ -4615,6 +4615,19 @@ dawn_array *dawn_array_new(void) {
   return &dawn_empty_array;
 }
 
+dawn_array *dawn_array_from_n(int64_t n, void *const *items) {
+  if (n <= 0) {
+    return &dawn_empty_array;
+  }
+  if (__builtin_expect(n > INT32_MAX, 0)) {
+    dawn_panic(DAWN_LIT("array length overflow"));
+  }
+  dawn_array_buf *b = dawn_array_buf_new((int32_t)n);
+  memcpy(b->data, items, (size_t)n * sizeof(void *));
+  b->high = (int32_t)n;
+  return dawn_array_of(b, (int32_t)n);
+}
+
 /* The bounds panic, worded exactly as the JVM's `array_bounds_panic`
  * (jvm/rtclasses.dawn) words it. A panic message is a value once
  * `catch_panic` hands it back, and a pure one since that barrier stopped

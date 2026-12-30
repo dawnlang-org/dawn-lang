@@ -203,6 +203,39 @@ typedef struct dawn_adt {
 dawn_adt *dawn_adt_new(int32_t tag, int32_t nfields, uint64_t mask);
 dawn_adt *dawn_adt_new_wide(int32_t tag, int32_t nfields, const uint64_t *mask);
 
+/* Compact 1..4-field ADT constructors used by emitc to keep small constructor
+ * and tuple allocations to a single C expression without per-field store lines.
+ * Always delegates to `dawn_adt_new` so `DAWN_RC_CONTRACT` `adt_allocs` stays
+ * exact. */
+static inline dawn_adt *dawn_adt_new1(int32_t tag, uint64_t mask, dawn_slot f0) {
+  dawn_adt *a = dawn_adt_new(tag, 1, mask);
+  a->fields[0] = f0;
+  return a;
+}
+static inline dawn_adt *dawn_adt_new2(int32_t tag, uint64_t mask, dawn_slot f0, dawn_slot f1) {
+  dawn_adt *a = dawn_adt_new(tag, 2, mask);
+  a->fields[0] = f0;
+  a->fields[1] = f1;
+  return a;
+}
+static inline dawn_adt *dawn_adt_new3(int32_t tag, uint64_t mask, dawn_slot f0, dawn_slot f1,
+                                      dawn_slot f2) {
+  dawn_adt *a = dawn_adt_new(tag, 3, mask);
+  a->fields[0] = f0;
+  a->fields[1] = f1;
+  a->fields[2] = f2;
+  return a;
+}
+static inline dawn_adt *dawn_adt_new4(int32_t tag, uint64_t mask, dawn_slot f0, dawn_slot f1,
+                                      dawn_slot f2, dawn_slot f3) {
+  dawn_adt *a = dawn_adt_new(tag, 4, mask);
+  a->fields[0] = f0;
+  a->fields[1] = f1;
+  a->fields[2] = f2;
+  a->fields[3] = f3;
+  return a;
+}
+
 /* ---- small-object slab constants & share-nothing domain head ------------
  *
  * The slab shape constants live here because the bound is a claim about the
@@ -417,6 +450,10 @@ typedef struct {
 } dawn_array;
 
 dawn_array *dawn_array_new(void);
+/* Build a fresh array directly from `n` already-owned items (transfers
+ * ownership of each `items[i]` into the backing buffer without duping).
+ * Returns the shared immortal empty array when `n <= 0`. */
+dawn_array *dawn_array_from_n(int64_t n, void *const *items);
 __attribute__((noreturn)) void dawn_array_bounds_panic(int64_t i, int64_t len);
 #ifdef DAWN_RT_INLINE_RC
 static inline int64_t dawn_array_len(const dawn_array *a) { return (int64_t)a->len; }
