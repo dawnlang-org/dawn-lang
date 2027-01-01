@@ -1,0 +1,815 @@
+# Phase 24 `!Simt` DSL Pilot 24: dual-arch `lop3_b32` 3-input bitwise LUT and
+# Hopper `sm_90a` `wgmma.mma_async.sync.aligned.m64nNk16.f32.f16.f16` RS-mode
+# (register `A` + SMEM `B`) Tensor Core GEMM.
+#
+# Why this pilot exists:
+#   1. Hopper `mma.sync.m16n8k16.f16` caps at 495 TFLOPS (half of Hopper's
+#      989 TFLOPS dense F16 WGMMA ceiling), and KGN16 E2M1 -> f16x2 register
+#      unpacking spends extra ALU cycles when masking and ORing sign/magnitude
+#      separately.
+#   2. `lop3_b32(ws, mask_sgn, mag, 0xEA)` fuses `(ws & 0x80008000) | mag` into
+#      one hardware `LOP3.LUT` on both `Sm90a` and `Sm100a`.
+#   3. `wgmma_mma_async_f16_rs_n(64, ...)` accepts the exact 4-register `A`
+#      fragment layout (`Vec4U32`) unpacked in registers alongside a 128B-swizzled
+#      SMEM `B` descriptor (`WgmmaSwizzle128B`) loaded via `cp.async.ca.L2::256B`,
+#      eliminating `A` SMEM staging while unlocking Hopper's 989 TFLOPS ceiling.
+
+use simt/emit_ptx.{emit_ptx}
+use simt/launch.{SimtLaunchSpec, plan_static_smem_bytes, simt_launch_spec}
+use simt/memory.{
+  cp_async_ca_l2_256b,
+  cp_async_commit_group,
+  cp_async_wait_all,
+}
+use simt/mma.{
+  WgmmaSwizzle128B,
+  fence_proxy_async_shared,
+  ldmatrix_m8n8_x2_trans,
+  mma_sync_m16n8k16_f16,
+  wgmma_commit_group,
+  wgmma_desc_add_bytes,
+  wgmma_fence_aligned,
+  wgmma_make_smem_desc,
+  wgmma_mma_async_f16_rs_n,
+  wgmma_wait_group,
+}
+use simt/record.{
+  KernelPlan,
+  OpWgmmaMmaF16RsN,
+  Simt,
+  SimtArch,
+  Sm100a,
+  Sm90a,
+  record_kernel,
+  simt_emit,
+}
+use simt/typed_launch.{
+  ReadOnly,
+  SimtBuf,
+  SimtKernelDef,
+  SimtSlotContract,
+  U32Arg,
+  WriteOnly,
+  define_simt_record_kernel,
+  marshal_simt_typed,
+  simt_buf_raw,
+  simt_def_plan,
+  simt_def_ptx,
+  slot_contract,
+  u32_arg,
+}
+use simt/value.{
+  B16T,
+  F32T,
+  Global,
+  Reg,
+  U32T,
+  Vec2U32,
+  Vec4F32,
+  Vec4U32,
+  alloc_smem,
+  bitcast_u32_to_f32,
+  cta_barrier,
+  cta_x,
+  cta_y,
+  device_for_limit,
+  eq_u32,
+  f32_const,
+  f32_fma,
+  f32_mul_hex,
+  global_addr,
+  load_global_u32,
+  load_global_v4_u32,
+  lop3_b32,
+  lt_u32_reg,
+  ne_u32,
+  raw_handle,
+  selp_u32,
+  store_global_f32,
+  store_global_v4_u32,
+  tid_x,
+  u32_add_imm,
+  u32_and_imm,
+  u32_const,
+  zext_u64,
+}
+use simt/verify.{verify_plan}
+use std/str
+
+## Pilot 24B Hopper WGMMA RS tile M dimension (`64` rows / 1 warpgroup).
+pub const PILOT24_BM: Int = 64
+
+## Pilot 24B Hopper WGMMA RS tile N dimension (`64` columns = `8` x `Vec4F32`).
+pub const PILOT24_BN: Int = 64
+
+## Pilot 24B K-tile stride (`64` F16 = `128 B`, exact 128B swizzle span = `2` K=32 groups).
+pub const PILOT24_BK: Int = 64
+
+## Pilot 24 CTA thread count (`1` Warpgroup = `128` threads).
+pub const PILOT24_BLOCK: Int = 128
+
+# KGN16 bit-aligned F16x2 masks: magnitude bits [9..11, 25..27], sign bits [15, 31].
+const KGN16_MASK_MAG: Int = 234884608
+const KGN16_MASK_SGN: Int = 2147516416
+# `lop3.b32` truth table for `(a & b) | c`: `(0xF0 & 0xCC) | 0xAA = 0xEA` (`234`).
+const LOP3_AND_OR: Int = 234
+
+fn p24_err(kind: String, msg: String) -> ForeignError =
+  ForeignError { kind = kind, message = msg, cause = None }
+
+fn p24_zero_v4() -> Vec4F32 !Simt =
+  Vec4F32 {
+    v0 = f32_const(0.0),
+    v1 = f32_const(0.0),
+    v2 = f32_const(0.0),
+    v3 = f32_const(0.0),
+  }
+
+fn p24_lane_unpack_mults(tg: Reg[U32T]) -> (Reg[U32T], Reg[U32T]) !Simt = {
+  let tg_b0 = ne_u32(u32_and_imm(tg, 1), 0)
+  let tg_b1 = ne_u32(u32_and_imm(tg, 2), 0)
+  let mult_m = selp_u32(
+    tg_b1,
+    selp_u32(tg_b0, u32_const(512), u32_const(64)),
+    selp_u32(tg_b0, u32_const(8), u32_const(1)),
+  )
+  let mult_s = selp_u32(
+    tg_b1,
+    selp_u32(tg_b0, u32_const(2), u32_const(4)),
+    selp_u32(tg_b0, u32_const(8), u32_const(1)),
+  )
+  (mult_m, mult_s)
+}
+
+# Unpack lane-selected `pair[tg]` from one bit-aligned KGN16 `u32` word into one
+# `f16x2` register (`w_e2m1 * 2^-14`) using `lop3_b32` (`(ws & 0x80008000) | mag`).
+fn p24_unpack_kgn16_lop3(
+  w: Reg[U32T],
+  mult_m: Reg[U32T],
+  mult_s: Reg[U32T],
+  mask_sgn: Reg[U32T],
+) -> Reg[U32T] !Simt = {
+  let mag = u32_and_imm(w * mult_m, KGN16_MASK_MAG)
+  lop3_b32(w * mult_s, mask_sgn, mag, LOP3_AND_OR)
+}
+
+fn p24_unpack_a_k32_lop3(
+  rw0: Vec4U32,
+  rw1: Vec4U32,
+  mult_m: Reg[U32T],
+  mult_s: Reg[U32T],
+  mask_sgn: Reg[U32T],
+) -> (Vec4U32, Vec4U32) !Simt = {
+  let a0 = Vec4U32 {
+    w0 = p24_unpack_kgn16_lop3(rw0.w0, mult_m, mult_s, mask_sgn),
+    w1 = p24_unpack_kgn16_lop3(rw1.w0, mult_m, mult_s, mask_sgn),
+    w2 = p24_unpack_kgn16_lop3(rw0.w1, mult_m, mult_s, mask_sgn),
+    w3 = p24_unpack_kgn16_lop3(rw1.w1, mult_m, mult_s, mask_sgn),
+  }
+  let a1 = Vec4U32 {
+    w0 = p24_unpack_kgn16_lop3(rw0.w2, mult_m, mult_s, mask_sgn),
+    w1 = p24_unpack_kgn16_lop3(rw1.w2, mult_m, mult_s, mask_sgn),
+    w2 = p24_unpack_kgn16_lop3(rw0.w3, mult_m, mult_s, mask_sgn),
+    w3 = p24_unpack_kgn16_lop3(rw1.w3, mult_m, mult_s, mask_sgn),
+  }
+  (a0, a1)
+}
+
+# ---- Kernel 24A: Dual-Arch `lop3_b32` KGN16 E2M1 -> F16x2 Unpack ----
+
+## Typed parameter record for Pilot 24A (`simt_pilot_lop3_kgn16_unpack`).
+pub type Pilot24Lop3Params[B_IN, B_OUT, U_N] = {
+  in_kgn16: B_IN,
+  out_f16x2: B_OUT,
+  n_words: U_N,
+}
+derive Product
+
+## Host argument alias for Pilot 24A (`simt_pilot_lop3_kgn16_unpack`).
+pub alias Pilot24Lop3Host = Pilot24Lop3Params[SimtBuf[U32T], SimtBuf[U32T], U32Arg]
+alias Pilot24Lop3Dev = Pilot24Lop3Params[Global[U32T], Global[U32T], Reg[U32T]]
+
+fn pilot24_lop3_contract(
+  spec: SimtLaunchSpec,
+  a: Pilot24Lop3Host,
+) -> Result[List[SimtSlotContract], ForeignError] = {
+  let n = a.n_words.value
+  let (gx, gy, gz) = spec.grid
+  if n < 1 || gy != 1 || gz != 1 || gx * PILOT24_BLOCK < n {
+    return Err(p24_err("simt.p24_bad_grid", "pilot24_lop3 grid (${gx},${gy},${gz}) insufficient for n_words=${n}"))
+  }
+  Ok([
+    slot_contract("in_kgn16", min_bytes = n * 4, min_align = 4, access = ReadOnly),
+    slot_contract("out_f16x2", min_bytes = n * 16, min_align = 16, access = WriteOnly),
+  ])
+}
+
+fn pilot24_lop3_body(p: Pilot24Lop3Dev) -> Unit !Simt = {
+  let Pilot24Lop3Params { in_kgn16, out_f16x2, n_words } = p
+  let idx = (cta_x() << 7) + tid_x()
+  if lt_u32_reg(idx, n_words) {
+    let w = load_global_u32(global_addr(in_kgn16) + (zext_u64(idx) << 2), 0, nc = true)
+    let mask_sgn = u32_const(KGN16_MASK_SGN)
+    let f0 = p24_unpack_kgn16_lop3(w, u32_const(1), u32_const(1), mask_sgn)
+    let f1 = p24_unpack_kgn16_lop3(w, u32_const(8), u32_const(8), mask_sgn)
+    let f2 = p24_unpack_kgn16_lop3(w, u32_const(64), u32_const(4), mask_sgn)
+    let f3 = p24_unpack_kgn16_lop3(w, u32_const(512), u32_const(2), mask_sgn)
+    let dst = global_addr(out_f16x2) + (zext_u64(idx) << 4)
+    store_global_v4_u32(dst, 0, Vec4U32 { w0 = f0, w1 = f1, w2 = f2, w3 = f3 })
+  }
+}
+
+## Define Pilot 24A (`simt_pilot_lop3_kgn16_unpack`) for `arch` (`Sm90a` or `Sm100a`).
+## Unpacks each KGN16 `u32` word (8 E2M1 nibbles) into 4 `f16x2` words via `lop3_b32`.
+pub fn pilot_lop3_kgn16_def(arch: SimtArch) -> Result[SimtKernelDef[Pilot24Lop3Host], ForeignError] = {
+  let hp: TypeProxy[Pilot24Lop3Host] = TypeProxy
+  let dp: TypeProxy[Pilot24Lop3Dev] = TypeProxy
+  define_simt_record_kernel(
+    "simt_pilot_lop3_kgn16_unpack",
+    arch,
+    PILOT24_BLOCK,
+    hp,
+    dp,
+    pilot24_lop3_contract,
+    pilot24_lop3_body,
+  )
+}
+
+# ---- Kernel 24B: Hopper `sm_90a` `lop3_b32` + `wgmma_mma_async_f16_rs_n(64)` GEMM ----
+
+## Typed parameter record for Pilot 24B (`simt_pilot_wgmma_f16_rs_gemm`).
+## Computes `C[M, N] = A_kgn16[M, K] (with per-32 UE8M0 scales) @ B_f16[N, K]^T`
+## where `B_f16` is pre-scaled by `64.0` (`2^6`) matching Hopper KGN16 scaling.
+pub type Pilot24WgmmaRsParams[B_A, B_SF, B_B, B_C, U_NK, U_NS] = {
+  a_kgn16: B_A,
+  a_scales: B_SF,
+  b_f16: B_B,
+  out_c: B_C,
+  n_k64: U_NK,
+  n_stride: U_NS,
+}
+derive Product
+
+## Host argument alias for Pilot 24B (`simt_pilot_wgmma_f16_rs_gemm`).
+pub alias Pilot24WgmmaRsHost = Pilot24WgmmaRsParams[
+  SimtBuf[U32T],
+  SimtBuf[U32T],
+  SimtBuf[B16T],
+  SimtBuf[F32T],
+  U32Arg,
+  U32Arg,
+]
+
+alias Pilot24WgmmaRsDev = Pilot24WgmmaRsParams[
+  Global[U32T],
+  Global[U32T],
+  Global[B16T],
+  Global[F32T],
+  Reg[U32T],
+  Reg[U32T],
+]
+
+fn pilot24_wgmma_rs_contract(
+  spec: SimtLaunchSpec,
+  a: Pilot24WgmmaRsHost,
+) -> Result[List[SimtSlotContract], ForeignError] = {
+  let (gx, gy, gz) = spec.grid
+  let nk = a.n_k64.value
+  let ns = a.n_stride.value
+  if gx < 1 || gy < 1 || gz != 1 || nk < 1 {
+    return Err(p24_err("simt.p24_rs_bad_grid", "pilot24_wgmma_rs requires 2D grid and n_k64 >= 1"))
+  }
+  let m = gy * PILOT24_BM
+  let n = gx * PILOT24_BN
+  if ns < n {
+    return Err(p24_err("simt.p24_rs_bad_stride", "n_stride ${ns} < grid_x * 64 (${n})"))
+  }
+  Ok([
+    slot_contract("a_kgn16", min_bytes = m * nk * 32, min_align = 16, access = ReadOnly),
+    slot_contract("a_scales", min_bytes = m * nk * 4, min_align = 4, access = ReadOnly),
+    slot_contract("b_f16", min_bytes = n * nk * 128, min_align = 16, access = ReadOnly),
+    slot_contract("out_c", min_bytes = m * ns * 4, min_align = 16, access = WriteOnly),
+  ])
+}
+
+fn pilot24_wgmma_rs_body(p: Pilot24WgmmaRsDev) -> Unit !Simt = {
+  let Pilot24WgmmaRsParams { a_kgn16, a_scales, b_f16, out_c, n_k64, n_stride } = p
+  # 64 rows x 64 F16 (128 B/row) = 8192 B, 1024 B aligned for WgmmaSwizzle128B.
+  let s_b = alloc_smem("s_b", 8192, align = 1024)
+  let tid = tid_x()
+  let warp = tid >> 5
+  let lane = u32_and_imm(tid, 31)
+  let group_id = lane >> 2
+  let tg = u32_and_imm(lane, 3)
+
+  let m_base = cta_y() << 6
+  let n_base = cta_x() << 6
+  let row0 = m_base + (warp << 4) + group_id
+  let row1 = u32_add_imm(row0, 8)
+  let (mult_m, mult_s) = p24_lane_unpack_mults(tg)
+  let mask_sgn = u32_const(KGN16_MASK_SGN)
+
+  let ld_rbase = tid >> 3
+  let ld_c = u32_and_imm(tid, 7)
+  let ld_sw = u32_and_imm(ld_c ^ u32_and_imm(ld_rbase, 7), 7)
+  let s_b_dst = s_b.base + (ld_rbase << 7) + (ld_sw << 4)
+  let r0 = ld_rbase
+  let r1 = u32_add_imm(ld_rbase, 16)
+  let r2 = u32_add_imm(ld_rbase, 32)
+  let r3 = u32_add_imm(ld_rbase, 48)
+  let k_a_bytes = n_k64 << 5
+  let k_b_bytes = n_k64 << 7
+  let db0 = wgmma_make_smem_desc(s_b.base, swizzle = WgmmaSwizzle128B, sbo_bytes = 1024, lbo_bytes = 16)
+  let db1 = wgmma_desc_add_bytes(db0, 32)
+  let db2 = wgmma_desc_add_bytes(db0, 64)
+  let db3 = wgmma_desc_add_bytes(db0, 96)
+
+  let zf = f32_const(0.0)
+  var c0_0 = zf
+  var c0_1 = zf
+  var c0_2 = zf
+  var c0_3 = zf
+  var c1_0 = zf
+  var c1_1 = zf
+  var c1_2 = zf
+  var c1_3 = zf
+  var c2_0 = zf
+  var c2_1 = zf
+  var c2_2 = zf
+  var c2_3 = zf
+  var c3_0 = zf
+  var c3_1 = zf
+  var c3_2 = zf
+  var c3_3 = zf
+  var c4_0 = zf
+  var c4_1 = zf
+  var c4_2 = zf
+  var c4_3 = zf
+  var c5_0 = zf
+  var c5_1 = zf
+  var c5_2 = zf
+  var c5_3 = zf
+  var c6_0 = zf
+  var c6_1 = zf
+  var c6_2 = zf
+  var c6_3 = zf
+  var c7_0 = zf
+  var c7_1 = zf
+  var c7_2 = zf
+  var c7_3 = zf
+
+  for ks in device_for_limit(n_k64) {
+    # Load B[n_base..+63, ks*64..+63] into s_b with 128B swizzle (`c ^ (row & 7)`).
+    # All four 16-row bands share `s_b_dst` with disjoint `smem_off` (`0, 2048, 4096, 6144`).
+    let b_k_off = zext_u64(ks << 7) + zext_u64(ld_c << 4)
+    cp_async_ca_l2_256b(
+      s_b_dst,
+      global_addr(b_f16) + zext_u64((n_base + r0) * k_b_bytes) + b_k_off,
+      u32_const(16),
+      cp_size = 16,
+      smem_off = 0,
+    )
+    cp_async_ca_l2_256b(
+      s_b_dst,
+      global_addr(b_f16) + zext_u64((n_base + r1) * k_b_bytes) + b_k_off,
+      u32_const(16),
+      cp_size = 16,
+      smem_off = 2048,
+    )
+    cp_async_ca_l2_256b(
+      s_b_dst,
+      global_addr(b_f16) + zext_u64((n_base + r2) * k_b_bytes) + b_k_off,
+      u32_const(16),
+      cp_size = 16,
+      smem_off = 4096,
+    )
+    cp_async_ca_l2_256b(
+      s_b_dst,
+      global_addr(b_f16) + zext_u64((n_base + r3) * k_b_bytes) + b_k_off,
+      u32_const(16),
+      cp_size = 16,
+      smem_off = 6144,
+    )
+    cp_async_commit_group()
+    cp_async_wait_all()
+    cta_barrier()
+    fence_proxy_async_shared()
+
+    let a_p0 = global_addr(a_kgn16) + zext_u64(row0 * k_a_bytes + (ks << 5))
+    let a_p1 = global_addr(a_kgn16) + zext_u64(row1 * k_a_bytes + (ks << 5))
+    let sf_w0 = load_global_u32(global_addr(a_scales) + (zext_u64(row0 * n_k64 + ks) << 2), 0, nc = true)
+    let sf_w1 = load_global_u32(global_addr(a_scales) + (zext_u64(row1 * n_k64 + ks) << 2), 0, nc = true)
+
+    # K-group 0 (`k = 0..31`): unpack A with `lop3_b32`, issue 2x `wgmma` RS, fold UE8M0 scale.
+    let rw0_g0 = load_global_v4_u32(a_p0, 0, nc = true)
+    let rw1_g0 = load_global_v4_u32(a_p1, 0, nc = true)
+    let (a_k0, a_k1) = p24_unpack_a_k32_lop3(rw0_g0, rw1_g0, mult_m, mult_s, mask_sgn)
+    let t0 = [
+      p24_zero_v4(),
+      p24_zero_v4(),
+      p24_zero_v4(),
+      p24_zero_v4(),
+      p24_zero_v4(),
+      p24_zero_v4(),
+      p24_zero_v4(),
+      p24_zero_v4(),
+    ]
+    wgmma_fence_aligned()
+    let _ = wgmma_mma_async_f16_rs_n(PILOT24_BN, t0, a_k0, db0, scale_d = 0, trans_b = 0)
+    let _ = wgmma_mma_async_f16_rs_n(PILOT24_BN, t0, a_k1, db1, scale_d = 1, trans_b = 0)
+    wgmma_commit_group()
+    wgmma_wait_group(0)
+
+    let sc0_g0 = f32_mul_hex(bitcast_u32_to_f32(u32_and_imm(sf_w0, 255) << 23), "43800000")
+    let sc1_g0 = f32_mul_hex(bitcast_u32_to_f32(u32_and_imm(sf_w1, 255) << 23), "43800000")
+    c0_0 = f32_fma(t0[0].v0, sc0_g0, c0_0)
+    c0_1 = f32_fma(t0[0].v1, sc0_g0, c0_1)
+    c0_2 = f32_fma(t0[0].v2, sc1_g0, c0_2)
+    c0_3 = f32_fma(t0[0].v3, sc1_g0, c0_3)
+    c1_0 = f32_fma(t0[1].v0, sc0_g0, c1_0)
+    c1_1 = f32_fma(t0[1].v1, sc0_g0, c1_1)
+    c1_2 = f32_fma(t0[1].v2, sc1_g0, c1_2)
+    c1_3 = f32_fma(t0[1].v3, sc1_g0, c1_3)
+    c2_0 = f32_fma(t0[2].v0, sc0_g0, c2_0)
+    c2_1 = f32_fma(t0[2].v1, sc0_g0, c2_1)
+    c2_2 = f32_fma(t0[2].v2, sc1_g0, c2_2)
+    c2_3 = f32_fma(t0[2].v3, sc1_g0, c2_3)
+    c3_0 = f32_fma(t0[3].v0, sc0_g0, c3_0)
+    c3_1 = f32_fma(t0[3].v1, sc0_g0, c3_1)
+    c3_2 = f32_fma(t0[3].v2, sc1_g0, c3_2)
+    c3_3 = f32_fma(t0[3].v3, sc1_g0, c3_3)
+    c4_0 = f32_fma(t0[4].v0, sc0_g0, c4_0)
+    c4_1 = f32_fma(t0[4].v1, sc0_g0, c4_1)
+    c4_2 = f32_fma(t0[4].v2, sc1_g0, c4_2)
+    c4_3 = f32_fma(t0[4].v3, sc1_g0, c4_3)
+    c5_0 = f32_fma(t0[5].v0, sc0_g0, c5_0)
+    c5_1 = f32_fma(t0[5].v1, sc0_g0, c5_1)
+    c5_2 = f32_fma(t0[5].v2, sc1_g0, c5_2)
+    c5_3 = f32_fma(t0[5].v3, sc1_g0, c5_3)
+    c6_0 = f32_fma(t0[6].v0, sc0_g0, c6_0)
+    c6_1 = f32_fma(t0[6].v1, sc0_g0, c6_1)
+    c6_2 = f32_fma(t0[6].v2, sc1_g0, c6_2)
+    c6_3 = f32_fma(t0[6].v3, sc1_g0, c6_3)
+    c7_0 = f32_fma(t0[7].v0, sc0_g0, c7_0)
+    c7_1 = f32_fma(t0[7].v1, sc0_g0, c7_1)
+    c7_2 = f32_fma(t0[7].v2, sc1_g0, c7_2)
+    c7_3 = f32_fma(t0[7].v3, sc1_g0, c7_3)
+
+    # K-group 1 (`k = 32..63`): unpack A with `lop3_b32`, issue 2x `wgmma` RS, fold UE8M0 scale.
+    let rw0_g1 = load_global_v4_u32(a_p0, 16, nc = true)
+    let rw1_g1 = load_global_v4_u32(a_p1, 16, nc = true)
+    let (a_k2, a_k3) = p24_unpack_a_k32_lop3(rw0_g1, rw1_g1, mult_m, mult_s, mask_sgn)
+    let t1 = [
+      p24_zero_v4(),
+      p24_zero_v4(),
+      p24_zero_v4(),
+      p24_zero_v4(),
+      p24_zero_v4(),
+      p24_zero_v4(),
+      p24_zero_v4(),
+      p24_zero_v4(),
+    ]
+    wgmma_fence_aligned()
+    let _ = wgmma_mma_async_f16_rs_n(PILOT24_BN, t1, a_k2, db2, scale_d = 0, trans_b = 0)
+    let _ = wgmma_mma_async_f16_rs_n(PILOT24_BN, t1, a_k3, db3, scale_d = 1, trans_b = 0)
+    wgmma_commit_group()
+    wgmma_wait_group(0)
+
+    let sc0_g1 = f32_mul_hex(bitcast_u32_to_f32(u32_and_imm(sf_w0 >> 8, 255) << 23), "43800000")
+    let sc1_g1 = f32_mul_hex(bitcast_u32_to_f32(u32_and_imm(sf_w1 >> 8, 255) << 23), "43800000")
+    c0_0 = f32_fma(t1[0].v0, sc0_g1, c0_0)
+    c0_1 = f32_fma(t1[0].v1, sc0_g1, c0_1)
+    c0_2 = f32_fma(t1[0].v2, sc1_g1, c0_2)
+    c0_3 = f32_fma(t1[0].v3, sc1_g1, c0_3)
+    c1_0 = f32_fma(t1[1].v0, sc0_g1, c1_0)
+    c1_1 = f32_fma(t1[1].v1, sc0_g1, c1_1)
+    c1_2 = f32_fma(t1[1].v2, sc1_g1, c1_2)
+    c1_3 = f32_fma(t1[1].v3, sc1_g1, c1_3)
+    c2_0 = f32_fma(t1[2].v0, sc0_g1, c2_0)
+    c2_1 = f32_fma(t1[2].v1, sc0_g1, c2_1)
+    c2_2 = f32_fma(t1[2].v2, sc1_g1, c2_2)
+    c2_3 = f32_fma(t1[2].v3, sc1_g1, c2_3)
+    c3_0 = f32_fma(t1[3].v0, sc0_g1, c3_0)
+    c3_1 = f32_fma(t1[3].v1, sc0_g1, c3_1)
+    c3_2 = f32_fma(t1[3].v2, sc1_g1, c3_2)
+    c3_3 = f32_fma(t1[3].v3, sc1_g1, c3_3)
+    c4_0 = f32_fma(t1[4].v0, sc0_g1, c4_0)
+    c4_1 = f32_fma(t1[4].v1, sc0_g1, c4_1)
+    c4_2 = f32_fma(t1[4].v2, sc1_g1, c4_2)
+    c4_3 = f32_fma(t1[4].v3, sc1_g1, c4_3)
+    c5_0 = f32_fma(t1[5].v0, sc0_g1, c5_0)
+    c5_1 = f32_fma(t1[5].v1, sc0_g1, c5_1)
+    c5_2 = f32_fma(t1[5].v2, sc1_g1, c5_2)
+    c5_3 = f32_fma(t1[5].v3, sc1_g1, c5_3)
+    c6_0 = f32_fma(t1[6].v0, sc0_g1, c6_0)
+    c6_1 = f32_fma(t1[6].v1, sc0_g1, c6_1)
+    c6_2 = f32_fma(t1[6].v2, sc1_g1, c6_2)
+    c6_3 = f32_fma(t1[6].v3, sc1_g1, c6_3)
+    c7_0 = f32_fma(t1[7].v0, sc0_g1, c7_0)
+    c7_1 = f32_fma(t1[7].v1, sc0_g1, c7_1)
+    c7_2 = f32_fma(t1[7].v2, sc1_g1, c7_2)
+    c7_3 = f32_fma(t1[7].v3, sc1_g1, c7_3)
+
+    cta_barrier()
+  }
+
+  let col_base = n_base + (tg << 1)
+  let c_row0 = global_addr(out_c) + (zext_u64(row0 * n_stride + col_base) << 2)
+  let c_row1 = global_addr(out_c) + (zext_u64(row1 * n_stride + col_base) << 2)
+  let out_v = [
+    Vec4F32 { v0 = c0_0, v1 = c0_1, v2 = c0_2, v3 = c0_3 },
+    Vec4F32 { v0 = c1_0, v1 = c1_1, v2 = c1_2, v3 = c1_3 },
+    Vec4F32 { v0 = c2_0, v1 = c2_1, v2 = c2_2, v3 = c2_3 },
+    Vec4F32 { v0 = c3_0, v1 = c3_1, v2 = c3_2, v3 = c3_3 },
+    Vec4F32 { v0 = c4_0, v1 = c4_1, v2 = c4_2, v3 = c4_3 },
+    Vec4F32 { v0 = c5_0, v1 = c5_1, v2 = c5_2, v3 = c5_3 },
+    Vec4F32 { v0 = c6_0, v1 = c6_1, v2 = c6_2, v3 = c6_3 },
+    Vec4F32 { v0 = c7_0, v1 = c7_1, v2 = c7_2, v3 = c7_3 },
+  ]
+  var nb = 0
+  while nb < 8 {
+    let off = nb * 32
+    let v = out_v[nb]
+    store_global_f32(c_row0, off, v.v0)
+    store_global_f32(c_row0, off + 4, v.v1)
+    store_global_f32(c_row1, off, v.v2)
+    store_global_f32(c_row1, off + 4, v.v3)
+    nb = nb + 1
+  }
+}
+
+## Define Pilot 24B (`simt_pilot_wgmma_f16_rs_gemm`, Hopper `Sm90a` only).
+## Combines `lop3_b32` KGN16 register unpacking of `A`, 128B-swizzled `cp.async.ca`
+## loading of `B`, and `wgmma_mma_async_f16_rs_n(64)` with per-32 UE8M0 scale folding.
+pub fn pilot_wgmma_f16_rs_def() -> Result[SimtKernelDef[Pilot24WgmmaRsHost], ForeignError] = {
+  let hp: TypeProxy[Pilot24WgmmaRsHost] = TypeProxy
+  let dp: TypeProxy[Pilot24WgmmaRsDev] = TypeProxy
+  define_simt_record_kernel(
+    "simt_pilot_wgmma_f16_rs_gemm",
+    Sm90a,
+    PILOT24_BLOCK,
+    hp,
+    dp,
+    pilot24_wgmma_rs_contract,
+    pilot24_wgmma_rs_body,
+  )
+}
+
+# ---- Pure CPU Unit Tests & Adversarial Negative Controls ----
+
+fn p24_make_acc(n_dim: Int) -> List[Vec4F32] !Simt = {
+  var acc: List[Vec4F32] = []
+  var i = 0
+  while i < n_dim / 8 {
+    acc = acc ++ [p24_zero_v4()]
+    i = i + 1
+  }
+  acc
+}
+
+fn p24_expect_err(pl: KernelPlan, code: String) -> Unit =
+  match verify_plan(pl) {
+    Ok(_) -> panic("expected verifier error ${code}, but plan passed")
+    Err(e) -> if e.code != code { panic("expected ${code}, got ${e.code}: ${e.message}") }
+  }
+
+test "pilot 24 emits verified dual-arch lop3_b32 and Hopper wgmma_f16_rs PTX" {
+  for arch in [Sm90a, Sm100a] {
+    let d24a = match pilot_lop3_kgn16_def(arch) { Ok(d) -> d, Err(e) -> panic(e.message) }
+    let ptx_a = simt_def_ptx(d24a)
+    assert str.contains(ptx_a, "lop3.b32 ")
+    assert str.contains(ptx_a, ", 0xea;")
+    let sp_a = simt_launch_spec(simt_def_plan(d24a), 2)
+    let ok_a: Pilot24Lop3Host = Pilot24Lop3Params {
+      in_kgn16 = simt_buf_raw(1048576, 1024),
+      out_f16x2 = simt_buf_raw(2097152, 4096),
+      n_words = u32_arg(256),
+    }
+    assert match marshal_simt_typed(d24a, sp_a, ok_a) { Ok(_) -> true, Err(_) -> false }
+    let bad_a: Pilot24Lop3Host = Pilot24Lop3Params { ..ok_a, out_f16x2 = simt_buf_raw(2097152, 4080) }
+    assert match marshal_simt_typed(d24a, sp_a, bad_a) { Err(_) -> true, Ok(_) -> false }
+  }
+
+  let d24b = match pilot_wgmma_f16_rs_def() { Ok(d) -> d, Err(e) -> panic(e.message) }
+  let pl_b = simt_def_plan(d24b)
+  assert plan_static_smem_bytes(pl_b) == 8192
+  let ptx_b = simt_def_ptx(d24b)
+  assert str.contains(ptx_b, "lop3.b32 ")
+  assert str.contains(ptx_b, "cp.async.ca.shared.global.L2::256B")
+  assert str.contains(ptx_b, "fence.proxy.async.shared::cta;")
+  assert str.contains(ptx_b, "wgmma.fence.sync.aligned;")
+  assert str.contains(ptx_b, "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 {")
+  assert str.contains(ptx_b, ", 0, 1, 1, 0;")
+  assert str.contains(ptx_b, ", 1, 1, 1, 0;")
+  assert str.contains(ptx_b, "wgmma.commit_group.sync.aligned;")
+  assert str.contains(ptx_b, "wgmma.wait_group.sync.aligned 0;")
+
+  let sp_b = simt_launch_spec(pl_b, 1, gy = 1)
+  let ok_b: Pilot24WgmmaRsHost = Pilot24WgmmaRsParams {
+    a_kgn16 = simt_buf_raw(1048576, 64 * 32),
+    a_scales = simt_buf_raw(2097152, 64 * 4),
+    b_f16 = simt_buf_raw(3145728, 64 * 128),
+    out_c = simt_buf_raw(4194304, 64 * 64 * 4),
+    n_k64 = u32_arg(1),
+    n_stride = u32_arg(64),
+  }
+  assert match marshal_simt_typed(d24b, sp_b, ok_b) { Ok(_) -> true, Err(_) -> false }
+  let bad_b: Pilot24WgmmaRsHost = Pilot24WgmmaRsParams { ..ok_b, n_stride = u32_arg(32) }
+  assert match marshal_simt_typed(d24b, sp_b, bad_b) { Err(_) -> true, Ok(_) -> false }
+
+  # Verify N = 32, 64, 128 and trans_b = 0 / 1 all emit valid Hopper RS PTX.
+  for n_dim in [32, 64, 128] {
+    for tb in [0, 1] {
+      let pl_n = record_kernel("p24_rs_n${n_dim}_tb${tb}", Sm90a, reqntid = 128, body = () => {
+        let s_b = alloc_smem("s_b", 8192, align = 1024)
+        let db = wgmma_make_smem_desc(s_b.base, swizzle = WgmmaSwizzle128B, sbo_bytes = 1024, lbo_bytes = 16)
+        let a = Vec4U32 { w0 = u32_const(0), w1 = u32_const(0), w2 = u32_const(0), w3 = u32_const(0) }
+        let acc = p24_make_acc(n_dim)
+        wgmma_fence_aligned()
+        let _ = wgmma_mma_async_f16_rs_n(n_dim, acc, a, db, scale_d = 1, trans_b = tb)
+        wgmma_commit_group()
+        wgmma_wait_group(0)
+      })
+      let ptx_n = match emit_ptx(pl_n) { Ok(s) -> s, Err(e) -> panic(e.message) }
+      assert str.contains(ptx_n, "wgmma.mma_async.sync.aligned.m64n${n_dim}k16.f32.f16.f16 {")
+      assert str.contains(ptx_n, ", 1, 1, 1, ${tb};")
+    }
+  }
+}
+
+test "phase 24 verifier enforces lop3_b32 bounds, SMEM soundness, and wgmma_f16_rs fail-closed guards" {
+  # 1. lop3_b32 imm8 out of 0..255 rejected.
+  let bad_lop3_lo = record_kernel("bad_lop3_lo", Sm90a, reqntid = 32, body = () => {
+    let z = u32_const(0)
+    let _ = lop3_b32(z, z, z, -1)
+  })
+  p24_expect_err(bad_lop3_lo, "invalid-lop3-imm8")
+
+  let bad_lop3_hi = record_kernel("bad_lop3_hi", Sm100a, reqntid = 32, body = () => {
+    let z = u32_const(0)
+    let _ = lop3_b32(z, z, z, 256)
+  })
+  p24_expect_err(bad_lop3_hi, "invalid-lop3-imm8")
+
+  # 2. lop3_b32 conservatively strips const_u32/u32_ub so it cannot bypass Phase 22 SMEM bounds.
+  let bad_lop3_smem = record_kernel("bad_lop3_smem", Sm90a, reqntid = 32, body = () => {
+    let s = alloc_smem("s", 16, align = 16)
+    let z = u32_const(0)
+    let off = lop3_b32(z, z, z, 255)
+    let _ = ldmatrix_m8n8_x2_trans(s.base + (off << 4), 0)
+  })
+  p24_expect_err(bad_lop3_smem, "ldmatrix-smem-oob")
+
+  # 3. wgmma_mma_async_f16_rs_n rejected on Sm100a.
+  let bad_arch = record_kernel("bad_rs_sm100a", Sm100a, reqntid = 128, body = () => {
+    let s_b = alloc_smem("s_b", 8192, align = 1024)
+    let db = wgmma_make_smem_desc(s_b.base, swizzle = WgmmaSwizzle128B, sbo_bytes = 1024, lbo_bytes = 16)
+    let a = Vec4U32 { w0 = u32_const(0), w1 = u32_const(0), w2 = u32_const(0), w3 = u32_const(0) }
+    let acc = p24_make_acc(64)
+    wgmma_fence_aligned()
+    let _ = wgmma_mma_async_f16_rs_n(64, acc, a, db)
+    wgmma_commit_group()
+    wgmma_wait_group(0)
+  })
+  p24_expect_err(bad_arch, "arch-mismatch-wgmma-on-sm100a")
+
+  # 4. Invalid n_dim, acc count, scale_d, trans_b rejected.
+  for bad_n in [0, 7, 12, 264] {
+    let pl_bad_n = record_kernel("bad_rs_n", Sm90a, reqntid = 128, body = () => {
+      let s_b = alloc_smem("s_b", 8192, align = 1024)
+      let db = wgmma_make_smem_desc(s_b.base, swizzle = WgmmaSwizzle128B, sbo_bytes = 1024, lbo_bytes = 16)
+      let a = Vec4U32 { w0 = u32_const(0), w1 = u32_const(0), w2 = u32_const(0), w3 = u32_const(0) }
+      wgmma_fence_aligned()
+      let _ = wgmma_mma_async_f16_rs_n(bad_n, p24_make_acc(64), a, db)
+      wgmma_commit_group()
+      wgmma_wait_group(0)
+    })
+    p24_expect_err(pl_bad_n, "invalid-wgmma-n")
+  }
+
+  let bad_acc_cnt = record_kernel("bad_rs_acc", Sm90a, reqntid = 128, body = () => {
+    let s_b = alloc_smem("s_b", 8192, align = 1024)
+    let db = wgmma_make_smem_desc(s_b.base, swizzle = WgmmaSwizzle128B, sbo_bytes = 1024, lbo_bytes = 16)
+    let a = Vec4U32 { w0 = u32_const(0), w1 = u32_const(0), w2 = u32_const(0), w3 = u32_const(0) }
+    wgmma_fence_aligned()
+    let _ = wgmma_mma_async_f16_rs_n(64, p24_make_acc(32), a, db)
+    wgmma_commit_group()
+    wgmma_wait_group(0)
+  })
+  p24_expect_err(bad_acc_cnt, "invalid-wgmma-acc")
+
+  let bad_sd = record_kernel("bad_rs_sd", Sm90a, reqntid = 128, body = () => {
+    let s_b = alloc_smem("s_b", 8192, align = 1024)
+    let db = wgmma_make_smem_desc(s_b.base, swizzle = WgmmaSwizzle128B, sbo_bytes = 1024, lbo_bytes = 16)
+    let a = Vec4U32 { w0 = u32_const(0), w1 = u32_const(0), w2 = u32_const(0), w3 = u32_const(0) }
+    wgmma_fence_aligned()
+    let _ = wgmma_mma_async_f16_rs_n(32, p24_make_acc(32), a, db, scale_d = 2)
+    wgmma_commit_group()
+    wgmma_wait_group(0)
+  })
+  p24_expect_err(bad_sd, "invalid-wgmma-scale-d")
+
+  let bad_tb = record_kernel("bad_rs_tb", Sm90a, reqntid = 128, body = () => {
+    let s_b = alloc_smem("s_b", 8192, align = 1024)
+    let db = wgmma_make_smem_desc(s_b.base, swizzle = WgmmaSwizzle128B, sbo_bytes = 1024, lbo_bytes = 16)
+    let a = Vec4U32 { w0 = u32_const(0), w1 = u32_const(0), w2 = u32_const(0), w3 = u32_const(0) }
+    wgmma_fence_aligned()
+    let _ = wgmma_mma_async_f16_rs_n(32, p24_make_acc(32), a, db, trans_b = 2)
+    wgmma_commit_group()
+    wgmma_wait_group(0)
+  })
+  p24_expect_err(bad_tb, "invalid-wgmma-trans-b")
+
+  # 5. Missing fence, missing commit, missing wait rejected.
+  let bad_nofence = record_kernel("bad_rs_nofence", Sm90a, reqntid = 128, body = () => {
+    let s_b = alloc_smem("s_b", 8192, align = 1024)
+    let db = wgmma_make_smem_desc(s_b.base, swizzle = WgmmaSwizzle128B, sbo_bytes = 1024, lbo_bytes = 16)
+    let a = Vec4U32 { w0 = u32_const(0), w1 = u32_const(0), w2 = u32_const(0), w3 = u32_const(0) }
+    let _ = wgmma_mma_async_f16_rs_n(32, p24_make_acc(32), a, db)
+    wgmma_commit_group()
+    wgmma_wait_group(0)
+  })
+  p24_expect_err(bad_nofence, "wgmma-missing-fence")
+
+  let bad_nocommit = record_kernel("bad_rs_nocommit", Sm90a, reqntid = 128, body = () => {
+    let s_b = alloc_smem("s_b", 8192, align = 1024)
+    let db = wgmma_make_smem_desc(s_b.base, swizzle = WgmmaSwizzle128B, sbo_bytes = 1024, lbo_bytes = 16)
+    let a = Vec4U32 { w0 = u32_const(0), w1 = u32_const(0), w2 = u32_const(0), w3 = u32_const(0) }
+    wgmma_fence_aligned()
+    let _ = wgmma_mma_async_f16_rs_n(32, p24_make_acc(32), a, db)
+  })
+  p24_expect_err(bad_nocommit, "wgmma-uncommitted-at-exit")
+
+  let bad_nowait = record_kernel("bad_rs_nowait", Sm90a, reqntid = 128, body = () => {
+    let s_b = alloc_smem("s_b", 8192, align = 1024)
+    let db = wgmma_make_smem_desc(s_b.base, swizzle = WgmmaSwizzle128B, sbo_bytes = 1024, lbo_bytes = 16)
+    let a = Vec4U32 { w0 = u32_const(0), w1 = u32_const(0), w2 = u32_const(0), w3 = u32_const(0) }
+    wgmma_fence_aligned()
+    let _ = wgmma_mma_async_f16_rs_n(32, p24_make_acc(32), a, db)
+    wgmma_commit_group()
+  })
+  p24_expect_err(bad_nowait, "wgmma-unwaited-at-exit")
+
+  # 6. Accumulator alias guards: duplicate Vec4F32 slot, raw a0 == d_regs[0], and functional mma_sync alias.
+  let bad_dup_acc = record_kernel("bad_rs_dup_acc", Sm90a, reqntid = 128, body = () => {
+    let s_b = alloc_smem("s_b", 8192, align = 1024)
+    let db = wgmma_make_smem_desc(s_b.base, swizzle = WgmmaSwizzle128B, sbo_bytes = 1024, lbo_bytes = 16)
+    let a = Vec4U32 { w0 = u32_const(0), w1 = u32_const(0), w2 = u32_const(0), w3 = u32_const(0) }
+    let v = p24_zero_v4()
+    wgmma_fence_aligned()
+    let _ = wgmma_mma_async_f16_rs_n(32, [v, v, p24_zero_v4(), p24_zero_v4()], a, db)
+    wgmma_commit_group()
+    wgmma_wait_group(0)
+  })
+  p24_expect_err(bad_dup_acc, "mma-acc-alias")
+
+  let bad_a_alias_d = record_kernel("bad_rs_a_alias_d", Sm90a, reqntid = 128, body = () => {
+    let s_b = alloc_smem("s_b", 8192, align = 1024)
+    let db = wgmma_make_smem_desc(s_b.base, swizzle = WgmmaSwizzle128B, sbo_bytes = 1024, lbo_bytes = 16)
+    let v0 = p24_zero_v4()
+    let d0 = raw_handle(v0.v0)
+    let u0 = raw_handle(u32_const(0))
+    wgmma_fence_aligned()
+    simt_emit(
+      OpWgmmaMmaF16RsN(
+        8,
+        [d0, raw_handle(v0.v1), raw_handle(v0.v2), raw_handle(v0.v3)],
+        d0, u0, u0, u0,
+        raw_handle(db),
+        1,
+        0,
+      ),
+    )
+    wgmma_commit_group()
+    wgmma_wait_group(0)
+  })
+  p24_expect_err(bad_a_alias_d, "mma-acc-alias")
+
+  let bad_mma_func = record_kernel("bad_rs_mma_func", Sm90a, reqntid = 128, body = () => {
+    let s_b = alloc_smem("s_b", 8192, align = 1024)
+    let db = wgmma_make_smem_desc(s_b.base, swizzle = WgmmaSwizzle128B, sbo_bytes = 1024, lbo_bytes = 16)
+    let a = Vec4U32 { w0 = u32_const(0), w1 = u32_const(0), w2 = u32_const(0), w3 = u32_const(0) }
+    let b = Vec2U32 { w0 = u32_const(0), w1 = u32_const(0) }
+    let f = mma_sync_m16n8k16_f16(p24_zero_v4(), a, b)
+    wgmma_fence_aligned()
+    let _ = wgmma_mma_async_f16_rs_n(8, [f], a, db)
+    wgmma_commit_group()
+    wgmma_wait_group(0)
+  })
+  p24_expect_err(bad_mma_func, "mma-acc-alias")
+
+  # 7. Inside divergent branch rejected.
+  let bad_branch = record_kernel("bad_rs_branch", Sm90a, reqntid = 128, body = () => {
+    let s_b = alloc_smem("s_b", 8192, align = 1024)
+    let db = wgmma_make_smem_desc(s_b.base, swizzle = WgmmaSwizzle128B, sbo_bytes = 1024, lbo_bytes = 16)
+    let a = Vec4U32 { w0 = u32_const(0), w1 = u32_const(0), w2 = u32_const(0), w3 = u32_const(0) }
+    let acc = p24_make_acc(32)
+    wgmma_fence_aligned()
+    if eq_u32(tid_x(), 0) {
+      let _ = wgmma_mma_async_f16_rs_n(32, acc, a, db)
+    }
+    wgmma_commit_group()
+    wgmma_wait_group(0)
+  })
+  p24_expect_err(bad_branch, "wgmma-in-divergent-branch")
+}
