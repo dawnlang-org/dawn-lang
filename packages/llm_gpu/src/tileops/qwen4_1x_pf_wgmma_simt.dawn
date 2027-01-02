@@ -1,0 +1,1221 @@
+# Pure `!Simt` Phase 25 Hopper (`sm_90a`) 3-Warpgroup Warp-Specialized
+# persistent `128 x 128 x 128` native `e4m3 x e4m3 -> bf16` FP8 WGMMA prefill
+# GEMM (`simt_q41x_pf_wgmma_fp8_128x128`) and zero-VRAM static TMA weight cache
+# for Flagship #2 `Qwen4-35B-A3B` 1x R14-A.
+#
+# Why this module exists:
+#   1. Qwen4's dense prefill projections (`win_gdn [M, 12416, 2048]`, `win_qsa
+#      [M, 9216, 2048]`, `wo [M, 2048, 4096]`, `PLE kv_proj [M, 10240, 2048]`,
+#      and `MTP w_in [M, 9216, 2048]`) all satisfy `N % 128 == 0`, `K % 512 == 0`,
+#      and use `1x128` activation / `128x128` weight F32 block scales.
+#   2. With `BK = 128`, each `TmaSwizzle128B` + `WgmmaSwizzle128B` stage loads
+#      one `[128, 128]` A tile (`16 KiB`) + one `[128, 128]` B tile (`16 KiB`)
+#      with only 2 TMA ops. Consumer warpgroups (WG1 + WG2, `setmaxnreg_inc(232)`)
+#      issue 4 consecutive `m64n128k32` WGMMAs (`scale_d = 0, 1, 1, 1`) in one
+#      commit group, needing only ONE 64-FFMA FP32 scale promotion per `BK = 128`
+#      (25% of Tensor-Core cycles, 100% overlapped behind double-buffered
+#      `tmp0`/`tmp1` with `wgmma_wait_group(1)` and ZERO K-loop `bar.sync`).
+#   3. Producer WG0 (`setmaxnreg_dec(40)`) drives TMA on `tid == 0` while Warps
+#      2..3 load row-major `x_s [M, K/128]` (`nc = false`) and `w_s [N/128, K/128]`
+#      (`nc = true`) in 100% coalesced 128-bit `v4.f32` batches (4 `kb` stages
+#      per global load, matching the 4-stage circular SMEM ring) with zero
+#      modifications to upstream quantizers.
+#   4. Dedicated 32 KiB XOR-swizzled BF16 epilogue SMEM (`162.1 KiB <= 227 KiB`)
+#      with `named_barrier_sync(1, 256)` lets WG0 overlap the next tile's TMA
+#      fetches behind `st.global.cs.v4.b32` streaming stores. On `Sm100a`
+#      (Blackwell), `qwen4_1x_pf_wgmma_ptx_catalog` returns `[]` to preserve
+#      Tile IR `tcgen05` with zero overhead.
+
+use std/gpu.{DeviceBuffer}
+use std/narrow.{BF16, F32, F8E4M3FN}
+use std/str
+use cudax/cudax.{
+  CudaArg,
+  TensorMap,
+  TmaL2_128B,
+  TmaOobZero,
+  TmaSwizzle128B,
+  TmaU8,
+  arg_buf,
+  arg_i32,
+  arg_tma,
+  encode_tma_tiled_2d,
+}
+use simt/cluster.{
+  fence_mbarrier_init_cluster,
+  mbar_arrive,
+  mbar_arrive_expect_tx,
+  mbar_wait_parity,
+}
+use simt/launch.{
+  SimtLaunchSpec,
+  plan_dyn_smem_bytes,
+  plan_static_smem_bytes,
+  simt_launch_spec,
+  validate_simt_launch,
+}
+use simt/memory.{store_global_v4_b32_cs}
+use simt/mma.{
+  WgmmaSwizzle128B,
+  fence_proxy_async_shared,
+  wgmma_commit_group,
+  wgmma_desc_add_bytes,
+  wgmma_fence_aligned,
+  wgmma_make_smem_desc,
+  wgmma_mma_async_e4m3_n,
+  wgmma_wait_group,
+}
+use simt/pipeline.{MBarrier, mbar_init, tma_load_2d_mbar}
+use simt/record.{
+  KernelPlan,
+  L2EvictFirst,
+  L2EvictLast,
+  Simt,
+  Sm90a,
+}
+use simt/typed_launch.{
+  ReadOnly,
+  SimtBuf,
+  SimtKernelDef,
+  SimtSlotContract,
+  TensorMapArg,
+  U32Arg,
+  WriteOnly,
+  define_simt_record_kernel,
+  simt_def_plan,
+  simt_def_ptx,
+  slot_contract,
+}
+use simt/value.{
+  BF16T,
+  Bf16Rn,
+  F32T,
+  Global,
+  Reg,
+  U32T,
+  U64T,
+  Vec4F32,
+  alloc_dyn_smem,
+  alloc_smem,
+  cta_barrier,
+  cta_warp_id,
+  cta_warpgroup_id,
+  cta_x,
+  cvt_bf16x2,
+  device_for_reg,
+  div_u32,
+  eq_u32,
+  f32_const,
+  f32_fma,
+  ge_u32,
+  global_addr,
+  load_global_v4_f32,
+  load_shared_f32,
+  load_shared_v4_u32,
+  lt_u32_reg,
+  named_barrier_sync,
+  rem_u32,
+  selp_u32,
+  store_shared_f32,
+  store_shared_u32,
+  tid_x,
+  u32_add_imm,
+  u32_and_imm,
+  u32_const,
+  u32_min_imm,
+  zext_u64,
+}
+use simt/warp.{setmaxnreg_dec, setmaxnreg_inc}
+
+## CTA tile M dimension (`2` consumer warpgroups x `64` rows).
+pub const Q41X_WS_FP8_BM: Int = 128
+
+## CTA tile N dimension (`128` columns = `16` x `Vec4F32` / thread).
+pub const Q41X_WS_FP8_BN: Int = 128
+
+## CTA tile K dimension (`128` FP8 bytes = `1` 128B swizzle span = `1` block scale).
+pub const Q41X_WS_FP8_BK: Int = 128
+
+## Circular TMA pipeline depth (`4` stages matching `v4.f32` scale batching).
+pub const Q41X_WS_FP8_STAGES: Int = 4
+
+## Dynamic SMEM byte budget: `4 * 32 KiB` TMA ring (`128 KiB`) + `32 KiB`
+## dedicated BF16 epilogue buffer = `163,840 B` (`160 KiB`, total `162.1 KiB <= 227 KiB`).
+pub const Q41X_WS_FP8_DYN_SMEM: Int = 163840
+
+## Epilogue byte offset inside `dyn_smem` (`4 * 32768 = 131,072 B`).
+const Q41X_WS_FP8_EPI_OFF: Int = 131072
+
+## Threads per CTA (`3` Warpgroups: WG0 TMA/scale producer + WG1/WG2 WGMMA consumers).
+pub const Q41X_WS_FP8_BLOCK: Int = 384
+
+## Persistent CTA cap matching H200 SM count (`132` SMs).
+pub const Q41X_WS_FP8_MAX_CTAS: Int = 132
+
+## Maximum supported matrix dimension (`M`, `N`, `K`) for R14-A dense FP8 WGMMA.
+pub const Q41X_WS_FP8_MAX_DIM: Int = 32768
+
+## Minimum `M` (chunk tokens) to route dense Hopper FP8 prefill projections to
+## `simt_q41x_pf_wgmma_fp8_128x128` (calibrated on 1x H200 `1830 MHz`).
+pub const Q41X_WS_FP8_MIN_M: Int = 256
+
+## Kernel symbol name registered in `Qwen4CudaxRt.cuda_kernels` on `sm_90a`.
+pub const Q41X_WS_FP8_KERNEL_NAME: String = "simt_q41x_pf_wgmma_fp8_128x128"
+
+fn q41x_ws_err(kind: String, msg: String) -> ForeignError =
+  ForeignError { kind = kind, message = msg, cause = None }
+
+fn q41x_ws_ceil_div(a: Int, b: Int) -> Int = (a + b - 1) / b
+
+## Validated Hopper `128B`-swizzled `[128, 128]` 2D FP8 TMA descriptor with
+## recorded `(rows, cols)` shape and underlying buffer byte-capacity check.
+pub type Qwen41xPfTmaFp8 = {
+  desc: TensorMap,
+  rows: Int,
+  cols: Int,
+  buf_bytes: Int,
+}
+
+## Zero-VRAM host cache (`82` static `128 B` TMA descriptors = `10.25 KiB` host
+## RAM, `0 B` GPU VRAM) covering all `Qwen4-35B-A3B` 1x prefill dense FP8 weights.
+pub type Qwen41xPfTmaCache = {
+  w_in_tmaps: List[Qwen41xPfTmaFp8],
+  w_o_tmaps: List[Qwen41xPfTmaFp8],
+  ple_kv_tmap: Qwen41xPfTmaFp8,
+  mtp_win_tmap: Option[Qwen41xPfTmaFp8],
+}
+
+## Encode a validated `128B`-swizzled `[128, 128]` 2D TMA descriptor over a
+## row-major `[rows, cols]` `F8E4M3FN` buffer (`cols % 128 == 0`, fail-closed on
+## out-of-range dimensions or undersized buffers).
+pub fn make_q41x_pf_tma_fp8(
+  buf: DeviceBuffer[F8E4M3FN],
+  rows: Int,
+  cols: Int,
+) -> Result[Qwen41xPfTmaFp8, ForeignError] !io = {
+  if rows < 1 || rows > Q41X_WS_FP8_MAX_DIM {
+    return Err(q41x_ws_err("qwen4.ws_tma_bad_rows", "q41x_pf_tma requires rows in 1..${Q41X_WS_FP8_MAX_DIM}, got ${rows}"))
+  }
+  if cols < Q41X_WS_FP8_BK || cols > Q41X_WS_FP8_MAX_DIM || (cols % Q41X_WS_FP8_BK) != 0 {
+    return Err(q41x_ws_err("qwen4.ws_tma_bad_cols", "q41x_pf_tma requires 128-aligned cols in 128..${Q41X_WS_FP8_MAX_DIM}, got ${cols}"))
+  }
+  let need = rows * cols
+  let cap = len(buf)
+  if cap < need {
+    return Err(q41x_ws_err("qwen4.ws_tma_oob", "q41x_pf_tma buffer bytes ${cap} < rows*cols (${rows}*${cols}=${need})"))
+  }
+  let desc = encode_tma_tiled_2d(
+    buf,
+    TmaU8,
+    cols,
+    rows,
+    cols,
+    Q41X_WS_FP8_BK,
+    Q41X_WS_FP8_BM,
+    swizzle = TmaSwizzle128B,
+    l2_promo = TmaL2_128B,
+    oob_fill = TmaOobZero,
+  )?
+  Ok(Qwen41xPfTmaFp8 { desc = desc, rows = rows, cols = cols, buf_bytes = cap })
+}
+
+## Decide whether a dense FP8 prefill projection routes to the Hopper `!Simt`
+## Phase 25 3-WG warp-specialized WGMMA kernel (`sm_90a` only).
+pub fn should_use_q41x_ws_fp8_dense(
+  has_ws_kernel: Bool,
+  m_rows: Int,
+  n_cols: Int,
+  k_cols: Int,
+  w_off_tiles: Int,
+) -> Bool =
+  has_ws_kernel &&
+  w_off_tiles == 0 &&
+  m_rows >= Q41X_WS_FP8_MIN_M &&
+  m_rows <= Q41X_WS_FP8_MAX_DIM &&
+  n_cols >= Q41X_WS_FP8_BN &&
+  n_cols <= Q41X_WS_FP8_MAX_DIM &&
+  (n_cols % Q41X_WS_FP8_BN) == 0 &&
+  k_cols >= 512 &&
+  k_cols <= Q41X_WS_FP8_MAX_DIM &&
+  (k_cols % 512) == 0
+
+## Compute the persistent 1D CTA grid count (`min(total_tiles, 132)`) for
+## `simt_q41x_pf_wgmma_fp8_128x128`.
+pub fn q41x_ws_fp8_grid_ctas(m_rows: Int, n_cols: Int) -> Int = {
+  let num_m = q41x_ws_ceil_div(m_rows, Q41X_WS_FP8_BM)
+  let num_n = n_cols / Q41X_WS_FP8_BN
+  let tot = num_m * num_n
+  if tot < 1 { 1 } else if tot < Q41X_WS_FP8_MAX_CTAS { tot } else { Q41X_WS_FP8_MAX_CTAS }
+}
+
+# ---- Typed Kernel Definition (`derive Product`, Zero `U64Arg`, Zero `p_` Prefix) ----
+
+## Typed parameter record for `simt_q41x_pf_wgmma_fp8_128x128`.
+pub type Q41xWsFp8GemmParams[TM_ARG, B_F32, B_BF16, U_ARG] = {
+  tmap_a: TM_ARG,
+  tmap_b: TM_ARG,
+  x_scale: B_F32,
+  w_scale: B_F32,
+  y_out: B_BF16,
+  m_rows: U_ARG,
+  n_cols: U_ARG,
+  k_cols: U_ARG,
+  n_ctas: U_ARG,
+}
+derive Product
+
+alias Q41xWsFp8Host = Q41xWsFp8GemmParams[
+  TensorMapArg,
+  SimtBuf[F32T],
+  SimtBuf[BF16T],
+  U32Arg,
+]
+alias Q41xWsFp8Dev = Q41xWsFp8GemmParams[
+  Reg[U64T],
+  Global[F32T],
+  Global[BF16T],
+  Reg[U32T],
+]
+
+fn q41x_zero_v4() -> Vec4F32 !Simt =
+  Vec4F32 {
+    v0 = f32_const(0.0),
+    v1 = f32_const(0.0),
+    v2 = f32_const(0.0),
+    v3 = f32_const(0.0),
+  }
+
+fn q41x_zero_acc16() -> List[Vec4F32] !Simt = [
+  q41x_zero_v4(), q41x_zero_v4(), q41x_zero_v4(), q41x_zero_v4(),
+  q41x_zero_v4(), q41x_zero_v4(), q41x_zero_v4(), q41x_zero_v4(),
+  q41x_zero_v4(), q41x_zero_v4(), q41x_zero_v4(), q41x_zero_v4(),
+  q41x_zero_v4(), q41x_zero_v4(), q41x_zero_v4(), q41x_zero_v4(),
+]
+
+# 2D L2-swizzled `(bm_id, bn_id)` with `group_m = 8` from linear tile index.
+fn q41x_swizzle_tile(
+  tile_idx: Reg[U32T],
+  num_m: Reg[U32T],
+  num_n: Reg[U32T],
+) -> (Reg[U32T], Reg[U32T]) !Simt = {
+  let g_sz = num_n << 3
+  let gid = div_u32(tile_idx, g_sz)
+  let first_m = gid << 3
+  let g_m = u32_min_imm(num_m - first_m, 8)
+  let rem = tile_idx - gid * g_sz
+  let bm = first_m + rem_u32(rem, g_m)
+  let bn = div_u32(rem, g_m)
+  (bm, bn)
+}
+
+# Issue 4 consecutive `m64n128k32` WGMMAs (`scale_d = 0, 1, 1, 1`) over one
+# `BK = 128` 128B-swizzled SMEM stage into `tmp` and commit them as one group.
+fn q41x_issue_bk128_stage(
+  tmp: List[Vec4F32],
+  da_base: Reg[U64T],
+  db_base: Reg[U64T],
+  stage_idx: Int,
+) -> Unit !Simt = {
+  let st_off = stage_idx * 32768
+  wgmma_fence_aligned()
+  let _ = wgmma_mma_async_e4m3_n(
+    Q41X_WS_FP8_BN,
+    tmp,
+    wgmma_desc_add_bytes(da_base, st_off),
+    wgmma_desc_add_bytes(db_base, st_off),
+    scale_d = 0,
+  )
+  let _ = wgmma_mma_async_e4m3_n(
+    Q41X_WS_FP8_BN,
+    tmp,
+    wgmma_desc_add_bytes(da_base, st_off + 32),
+    wgmma_desc_add_bytes(db_base, st_off + 32),
+    scale_d = 1,
+  )
+  let _ = wgmma_mma_async_e4m3_n(
+    Q41X_WS_FP8_BN,
+    tmp,
+    wgmma_desc_add_bytes(da_base, st_off + 64),
+    wgmma_desc_add_bytes(db_base, st_off + 64),
+    scale_d = 1,
+  )
+  let _ = wgmma_mma_async_e4m3_n(
+    Q41X_WS_FP8_BN,
+    tmp,
+    wgmma_desc_add_bytes(da_base, st_off + 96),
+    wgmma_desc_add_bytes(db_base, st_off + 96),
+    scale_d = 1,
+  )
+  wgmma_commit_group()
+}
+
+# First-stage promotion (`acc = tmp * sc`) using 64 FMULs (`no zero-init needed`).
+fn q41x_promote16_init(
+  tmp: List[Vec4F32],
+  sc0: Reg[F32T],
+  sc1: Reg[F32T],
+) -> List[Vec4F32] !Simt = {
+  var out: List[Vec4F32] = []
+  var nb = 0
+  while nb < 16 {
+    let t = tmp[nb]
+    out = out ++ [Vec4F32 { v0 = t.v0 * sc0, v1 = t.v1 * sc0, v2 = t.v2 * sc1, v3 = t.v3 * sc1 }]
+    nb = nb + 1
+  }
+  out
+}
+
+# Steady-state promotion (`acc += tmp * sc`) using 64 FFMAs per `BK = 128`.
+fn q41x_promote16_fma(
+  acc: List[Vec4F32],
+  tmp: List[Vec4F32],
+  sc0: Reg[F32T],
+  sc1: Reg[F32T],
+) -> List[Vec4F32] !Simt = {
+  var out: List[Vec4F32] = []
+  var nb = 0
+  while nb < 16 {
+    let a = acc[nb]
+    let t = tmp[nb]
+    out = out ++ [Vec4F32 {
+      v0 = f32_fma(t.v0, sc0, a.v0),
+      v1 = f32_fma(t.v1, sc0, a.v1),
+      v2 = f32_fma(t.v2, sc1, a.v2),
+      v3 = f32_fma(t.v3, sc1, a.v3),
+    }]
+    nb = nb + 1
+  }
+  out
+}
+
+fn q41x_load_stage_scales(
+  xs_c0: Reg[U32T],
+  ws_base: Reg[U32T],
+  stage_idx: Int,
+) -> (Reg[F32T], Reg[F32T]) !Simt = {
+  let x0 = load_shared_f32(xs_c0, stage_idx * 512)
+  let x1 = load_shared_f32(xs_c0, stage_idx * 512 + 32)
+  let ws = load_shared_f32(ws_base, stage_idx * 4)
+  (x0 * ws, x1 * ws)
+}
+
+fn q41x_ws_fp8_step4(
+  acc_in: List[Vec4F32],
+  tmp0: List[Vec4F32],
+  tmp1: List[Vec4F32],
+  da_base: Reg[U64T],
+  db_base: Reg[U64T],
+  xs_c0: Reg[U32T],
+  ws_base: Reg[U32T],
+  fmb0: Reg[U32T],
+  fmb1: Reg[U32T],
+  fmb2: Reg[U32T],
+  fmb3: Reg[U32T],
+  emb0: Reg[U32T],
+  emb1: Reg[U32T],
+  emb2: Reg[U32T],
+  emb3: Reg[U32T],
+  ph: Reg[U32T],
+  is_first: Bool,
+) -> List[Vec4F32] !Simt = {
+  mbar_wait_parity(fmb0, ph)
+  q41x_issue_bk128_stage(tmp0, da_base, db_base, 0)
+
+  mbar_wait_parity(fmb1, ph)
+  q41x_issue_bk128_stage(tmp1, da_base, db_base, 1)
+  wgmma_wait_group(1)
+  let (s0a, s0b) = q41x_load_stage_scales(xs_c0, ws_base, 0)
+  mbar_arrive(emb0)
+  let p0 = if is_first {
+    q41x_promote16_init(tmp0, s0a, s0b)
+  } else {
+    q41x_promote16_fma(acc_in, tmp0, s0a, s0b)
+  }
+
+  mbar_wait_parity(fmb2, ph)
+  q41x_issue_bk128_stage(tmp0, da_base, db_base, 2)
+  wgmma_wait_group(1)
+  let (s1a, s1b) = q41x_load_stage_scales(xs_c0, ws_base, 1)
+  mbar_arrive(emb1)
+  let p1 = q41x_promote16_fma(p0, tmp1, s1a, s1b)
+
+  mbar_wait_parity(fmb3, ph)
+  q41x_issue_bk128_stage(tmp1, da_base, db_base, 3)
+  wgmma_wait_group(1)
+  let (s2a, s2b) = q41x_load_stage_scales(xs_c0, ws_base, 2)
+  mbar_arrive(emb2)
+  let p2 = q41x_promote16_fma(p1, tmp0, s2a, s2b)
+
+  wgmma_wait_group(0)
+  let (s3a, s3b) = q41x_load_stage_scales(xs_c0, ws_base, 3)
+  mbar_arrive(emb3)
+  q41x_promote16_fma(p2, tmp1, s3a, s3b)
+}
+
+fn q41x_ws_fp8_tile_kloop(
+  tmp0: List[Vec4F32],
+  tmp1: List[Vec4F32],
+  da_base: Reg[U64T],
+  db_base: Reg[U64T],
+  xs_c0: Reg[U32T],
+  ws_base: Reg[U32T],
+  fmb0: Reg[U32T],
+  fmb1: Reg[U32T],
+  fmb2: Reg[U32T],
+  fmb3: Reg[U32T],
+  emb0: Reg[U32T],
+  emb1: Reg[U32T],
+  emb2: Reg[U32T],
+  emb3: Reg[U32T],
+  k_grps: Reg[U32T],
+  c_ph0: Reg[U32T],
+) -> (List[Vec4F32], Reg[U32T]) !Simt = {
+  let u1 = u32_const(1)
+  let p3 = q41x_ws_fp8_step4(tmp0, tmp0, tmp1, da_base, db_base, xs_c0, ws_base, fmb0, fmb1, fmb2, fmb3, emb0, emb1, emb2, emb3, c_ph0, true)
+  var ph = c_ph0 ^ u1
+
+  var a00: Reg[F32T] = p3[0].v0
+  var a01: Reg[F32T] = p3[0].v1
+  var a02: Reg[F32T] = p3[0].v2
+  var a03: Reg[F32T] = p3[0].v3
+  var a10: Reg[F32T] = p3[1].v0
+  var a11: Reg[F32T] = p3[1].v1
+  var a12: Reg[F32T] = p3[1].v2
+  var a13: Reg[F32T] = p3[1].v3
+  var a20: Reg[F32T] = p3[2].v0
+  var a21: Reg[F32T] = p3[2].v1
+  var a22: Reg[F32T] = p3[2].v2
+  var a23: Reg[F32T] = p3[2].v3
+  var a30: Reg[F32T] = p3[3].v0
+  var a31: Reg[F32T] = p3[3].v1
+  var a32: Reg[F32T] = p3[3].v2
+  var a33: Reg[F32T] = p3[3].v3
+  var a40: Reg[F32T] = p3[4].v0
+  var a41: Reg[F32T] = p3[4].v1
+  var a42: Reg[F32T] = p3[4].v2
+  var a43: Reg[F32T] = p3[4].v3
+  var a50: Reg[F32T] = p3[5].v0
+  var a51: Reg[F32T] = p3[5].v1
+  var a52: Reg[F32T] = p3[5].v2
+  var a53: Reg[F32T] = p3[5].v3
+  var a60: Reg[F32T] = p3[6].v0
+  var a61: Reg[F32T] = p3[6].v1
+  var a62: Reg[F32T] = p3[6].v2
+  var a63: Reg[F32T] = p3[6].v3
+  var a70: Reg[F32T] = p3[7].v0
+  var a71: Reg[F32T] = p3[7].v1
+  var a72: Reg[F32T] = p3[7].v2
+  var a73: Reg[F32T] = p3[7].v3
+  var a80: Reg[F32T] = p3[8].v0
+  var a81: Reg[F32T] = p3[8].v1
+  var a82: Reg[F32T] = p3[8].v2
+  var a83: Reg[F32T] = p3[8].v3
+  var a90: Reg[F32T] = p3[9].v0
+  var a91: Reg[F32T] = p3[9].v1
+  var a92: Reg[F32T] = p3[9].v2
+  var a93: Reg[F32T] = p3[9].v3
+  var aa0: Reg[F32T] = p3[10].v0
+  var aa1: Reg[F32T] = p3[10].v1
+  var aa2: Reg[F32T] = p3[10].v2
+  var aa3: Reg[F32T] = p3[10].v3
+  var ab0: Reg[F32T] = p3[11].v0
+  var ab1: Reg[F32T] = p3[11].v1
+  var ab2: Reg[F32T] = p3[11].v2
+  var ab3: Reg[F32T] = p3[11].v3
+  var ac0: Reg[F32T] = p3[12].v0
+  var ac1: Reg[F32T] = p3[12].v1
+  var ac2: Reg[F32T] = p3[12].v2
+  var ac3: Reg[F32T] = p3[12].v3
+  var ad0: Reg[F32T] = p3[13].v0
+  var ad1: Reg[F32T] = p3[13].v1
+  var ad2: Reg[F32T] = p3[13].v2
+  var ad3: Reg[F32T] = p3[13].v3
+  var ae0: Reg[F32T] = p3[14].v0
+  var ae1: Reg[F32T] = p3[14].v1
+  var ae2: Reg[F32T] = p3[14].v2
+  var ae3: Reg[F32T] = p3[14].v3
+  var af0: Reg[F32T] = p3[15].v0
+  var af1: Reg[F32T] = p3[15].v1
+  var af2: Reg[F32T] = p3[15].v2
+  var af3: Reg[F32T] = p3[15].v3
+
+  for _ in device_for_reg(u1, k_grps, 1) {
+    let acc_in = [
+      Vec4F32 { v0 = a00, v1 = a01, v2 = a02, v3 = a03 },
+      Vec4F32 { v0 = a10, v1 = a11, v2 = a12, v3 = a13 },
+      Vec4F32 { v0 = a20, v1 = a21, v2 = a22, v3 = a23 },
+      Vec4F32 { v0 = a30, v1 = a31, v2 = a32, v3 = a33 },
+      Vec4F32 { v0 = a40, v1 = a41, v2 = a42, v3 = a43 },
+      Vec4F32 { v0 = a50, v1 = a51, v2 = a52, v3 = a53 },
+      Vec4F32 { v0 = a60, v1 = a61, v2 = a62, v3 = a63 },
+      Vec4F32 { v0 = a70, v1 = a71, v2 = a72, v3 = a73 },
+      Vec4F32 { v0 = a80, v1 = a81, v2 = a82, v3 = a83 },
+      Vec4F32 { v0 = a90, v1 = a91, v2 = a92, v3 = a93 },
+      Vec4F32 { v0 = aa0, v1 = aa1, v2 = aa2, v3 = aa3 },
+      Vec4F32 { v0 = ab0, v1 = ab1, v2 = ab2, v3 = ab3 },
+      Vec4F32 { v0 = ac0, v1 = ac1, v2 = ac2, v3 = ac3 },
+      Vec4F32 { v0 = ad0, v1 = ad1, v2 = ad2, v3 = ad3 },
+      Vec4F32 { v0 = ae0, v1 = ae1, v2 = ae2, v3 = ae3 },
+      Vec4F32 { v0 = af0, v1 = af1, v2 = af2, v3 = af3 },
+    ]
+    let r3 = q41x_ws_fp8_step4(acc_in, tmp0, tmp1, da_base, db_base, xs_c0, ws_base, fmb0, fmb1, fmb2, fmb3, emb0, emb1, emb2, emb3, ph, false)
+    ph = ph ^ u1
+    a00 = r3[0].v0
+    a01 = r3[0].v1
+    a02 = r3[0].v2
+    a03 = r3[0].v3
+    a10 = r3[1].v0
+    a11 = r3[1].v1
+    a12 = r3[1].v2
+    a13 = r3[1].v3
+    a20 = r3[2].v0
+    a21 = r3[2].v1
+    a22 = r3[2].v2
+    a23 = r3[2].v3
+    a30 = r3[3].v0
+    a31 = r3[3].v1
+    a32 = r3[3].v2
+    a33 = r3[3].v3
+    a40 = r3[4].v0
+    a41 = r3[4].v1
+    a42 = r3[4].v2
+    a43 = r3[4].v3
+    a50 = r3[5].v0
+    a51 = r3[5].v1
+    a52 = r3[5].v2
+    a53 = r3[5].v3
+    a60 = r3[6].v0
+    a61 = r3[6].v1
+    a62 = r3[6].v2
+    a63 = r3[6].v3
+    a70 = r3[7].v0
+    a71 = r3[7].v1
+    a72 = r3[7].v2
+    a73 = r3[7].v3
+    a80 = r3[8].v0
+    a81 = r3[8].v1
+    a82 = r3[8].v2
+    a83 = r3[8].v3
+    a90 = r3[9].v0
+    a91 = r3[9].v1
+    a92 = r3[9].v2
+    a93 = r3[9].v3
+    aa0 = r3[10].v0
+    aa1 = r3[10].v1
+    aa2 = r3[10].v2
+    aa3 = r3[10].v3
+    ab0 = r3[11].v0
+    ab1 = r3[11].v1
+    ab2 = r3[11].v2
+    ab3 = r3[11].v3
+    ac0 = r3[12].v0
+    ac1 = r3[12].v1
+    ac2 = r3[12].v2
+    ac3 = r3[12].v3
+    ad0 = r3[13].v0
+    ad1 = r3[13].v1
+    ad2 = r3[13].v2
+    ad3 = r3[13].v3
+    ae0 = r3[14].v0
+    ae1 = r3[14].v1
+    ae2 = r3[14].v2
+    ae3 = r3[14].v3
+    af0 = r3[15].v0
+    af1 = r3[15].v1
+    af2 = r3[15].v2
+    af3 = r3[15].v3
+  }
+
+  (
+    [
+      Vec4F32 { v0 = a00, v1 = a01, v2 = a02, v3 = a03 },
+      Vec4F32 { v0 = a10, v1 = a11, v2 = a12, v3 = a13 },
+      Vec4F32 { v0 = a20, v1 = a21, v2 = a22, v3 = a23 },
+      Vec4F32 { v0 = a30, v1 = a31, v2 = a32, v3 = a33 },
+      Vec4F32 { v0 = a40, v1 = a41, v2 = a42, v3 = a43 },
+      Vec4F32 { v0 = a50, v1 = a51, v2 = a52, v3 = a53 },
+      Vec4F32 { v0 = a60, v1 = a61, v2 = a62, v3 = a63 },
+      Vec4F32 { v0 = a70, v1 = a71, v2 = a72, v3 = a73 },
+      Vec4F32 { v0 = a80, v1 = a81, v2 = a82, v3 = a83 },
+      Vec4F32 { v0 = a90, v1 = a91, v2 = a92, v3 = a93 },
+      Vec4F32 { v0 = aa0, v1 = aa1, v2 = aa2, v3 = aa3 },
+      Vec4F32 { v0 = ab0, v1 = ab1, v2 = ab2, v3 = ab3 },
+      Vec4F32 { v0 = ac0, v1 = ac1, v2 = ac2, v3 = ac3 },
+      Vec4F32 { v0 = ad0, v1 = ad1, v2 = ad2, v3 = ad3 },
+      Vec4F32 { v0 = ae0, v1 = ae1, v2 = ae2, v3 = ae3 },
+      Vec4F32 { v0 = af0, v1 = af1, v2 = af2, v3 = af3 },
+    ],
+    ph,
+  )
+}
+
+fn q41x_ws_fp8_producer_tma(
+  dyn_base: Reg[U32T],
+  tmap_a: Reg[U64T],
+  tmap_b: Reg[U64T],
+  fmb0: Reg[U32T],
+  fmb1: Reg[U32T],
+  fmb2: Reg[U32T],
+  fmb3: Reg[U32T],
+  emb0: Reg[U32T],
+  emb1: Reg[U32T],
+  emb2: Reg[U32T],
+  emb3: Reg[U32T],
+  bid: Reg[U32T],
+  n_ctas: Reg[U32T],
+  my_tiles: Reg[U32T],
+  num_m: Reg[U32T],
+  num_n: Reg[U32T],
+  k_grps: Reg[U32T],
+) -> Unit !Simt = {
+  let z0 = u32_const(0)
+  let u1 = u32_const(1)
+  let sa0 = dyn_base
+  let sb0 = u32_add_imm(dyn_base, 16384)
+  let sa1 = u32_add_imm(dyn_base, 32768)
+  let sb1 = u32_add_imm(dyn_base, 49152)
+  let sa2 = u32_add_imm(dyn_base, 65536)
+  let sb2 = u32_add_imm(dyn_base, 81920)
+  let sa3 = u32_add_imm(dyn_base, 98304)
+  let sb3 = u32_add_imm(dyn_base, 114688)
+  var p_ph = z0
+  for lt in device_for_reg(z0, my_tiles, 1) {
+    let tile_idx = bid + lt * n_ctas
+    let (bm_id, bn_id) = q41x_swizzle_tile(tile_idx, num_m, num_n)
+    let m_base = bm_id << 7
+    let n_base = bn_id << 7
+    for kg in device_for_reg(z0, k_grps, 1) {
+      let wait_ph = p_ph ^ u1
+      let k0 = kg << 9
+      mbar_wait_parity(emb0, wait_ph)
+      mbar_arrive_expect_tx(fmb0, 32768)
+      tma_load_2d_mbar(sa0, tmap_a, k0, m_base, fmb0, 16384, l2_hint = L2EvictFirst)
+      tma_load_2d_mbar(sb0, tmap_b, k0, n_base, fmb0, 16384, l2_hint = L2EvictLast)
+
+      mbar_wait_parity(emb1, wait_ph)
+      mbar_arrive_expect_tx(fmb1, 32768)
+      tma_load_2d_mbar(sa1, tmap_a, u32_add_imm(k0, 128), m_base, fmb1, 16384, l2_hint = L2EvictFirst)
+      tma_load_2d_mbar(sb1, tmap_b, u32_add_imm(k0, 128), n_base, fmb1, 16384, l2_hint = L2EvictLast)
+
+      mbar_wait_parity(emb2, wait_ph)
+      mbar_arrive_expect_tx(fmb2, 32768)
+      tma_load_2d_mbar(sa2, tmap_a, u32_add_imm(k0, 256), m_base, fmb2, 16384, l2_hint = L2EvictFirst)
+      tma_load_2d_mbar(sb2, tmap_b, u32_add_imm(k0, 256), n_base, fmb2, 16384, l2_hint = L2EvictLast)
+
+      mbar_wait_parity(emb3, wait_ph)
+      mbar_arrive_expect_tx(fmb3, 32768)
+      tma_load_2d_mbar(sa3, tmap_a, u32_add_imm(k0, 384), m_base, fmb3, 16384, l2_hint = L2EvictFirst)
+      tma_load_2d_mbar(sb3, tmap_b, u32_add_imm(k0, 384), n_base, fmb3, 16384, l2_hint = L2EvictLast)
+
+      p_ph = wait_ph
+    }
+  }
+}
+
+fn q41x_ws_fp8_producer_scales(
+  xs_base: Reg[U32T],
+  ws_base: Reg[U32T],
+  x_scale: Global[F32T],
+  w_scale: Global[F32T],
+  fmb0: Reg[U32T],
+  fmb1: Reg[U32T],
+  fmb2: Reg[U32T],
+  fmb3: Reg[U32T],
+  emb0: Reg[U32T],
+  emb1: Reg[U32T],
+  emb2: Reg[U32T],
+  emb3: Reg[U32T],
+  tid: Reg[U32T],
+  bid: Reg[U32T],
+  n_ctas: Reg[U32T],
+  my_tiles: Reg[U32T],
+  m_rows: Reg[U32T],
+  num_m: Reg[U32T],
+  num_n: Reg[U32T],
+  k_grps: Reg[U32T],
+) -> Unit !Simt = {
+  let z0 = u32_const(0)
+  let u1 = u32_const(1)
+  let stid = u32_min_imm(tid - u32_const(64), 63)
+  let xs_dst = xs_base + (stid << 2)
+  let xs_base_g = global_addr(x_scale)
+  let ws_base_g = global_addr(w_scale)
+  var s_ph = z0
+  for lt in device_for_reg(z0, my_tiles, 1) {
+    let tile_idx = bid + lt * n_ctas
+    let (bm_id, bn_id) = q41x_swizzle_tile(tile_idx, num_m, num_n)
+    let m_base = bm_id << 7
+    let r0 = m_base + stid
+    let r1 = u32_add_imm(r0, 64)
+    let r0_safe = selp_u32(lt_u32_reg(r0, m_rows), r0, z0)
+    let r1_safe = selp_u32(lt_u32_reg(r1, m_rows), r1, z0)
+    let xs_p0 = xs_base_g + (zext_u64(r0_safe * k_grps) << 4)
+    let xs_p1 = xs_base_g + (zext_u64(r1_safe * k_grps) << 4)
+    let ws_p = ws_base_g + (zext_u64(bn_id * k_grps) << 4)
+    for kg in device_for_reg(z0, k_grps, 1) {
+      let wait_ph = s_ph ^ u1
+      let kg_off = zext_u64(kg) << 4
+      let xv0 = load_global_v4_f32(xs_p0 + kg_off, 0, nc = false)
+      let xv1 = load_global_v4_f32(xs_p1 + kg_off, 0, nc = false)
+      let wv = load_global_v4_f32(ws_p + kg_off, 0, nc = true)
+
+      mbar_wait_parity(emb0, wait_ph)
+      store_shared_f32(xs_dst, xv0.v0, 0)
+      store_shared_f32(xs_dst, xv1.v0, 256)
+      if eq_u32(stid, 0) { store_shared_f32(ws_base, wv.v0, 0) }
+      mbar_arrive(fmb0)
+
+      mbar_wait_parity(emb1, wait_ph)
+      store_shared_f32(xs_dst, xv0.v1, 512)
+      store_shared_f32(xs_dst, xv1.v1, 768)
+      if eq_u32(stid, 0) { store_shared_f32(ws_base, wv.v1, 4) }
+      mbar_arrive(fmb1)
+
+      mbar_wait_parity(emb2, wait_ph)
+      store_shared_f32(xs_dst, xv0.v2, 1024)
+      store_shared_f32(xs_dst, xv1.v2, 1280)
+      if eq_u32(stid, 0) { store_shared_f32(ws_base, wv.v2, 8) }
+      mbar_arrive(fmb2)
+
+      mbar_wait_parity(emb3, wait_ph)
+      store_shared_f32(xs_dst, xv0.v3, 1536)
+      store_shared_f32(xs_dst, xv1.v3, 1792)
+      if eq_u32(stid, 0) { store_shared_f32(ws_base, wv.v3, 12) }
+      mbar_arrive(fmb3)
+
+      s_ph = wait_ph
+    }
+  }
+}
+
+fn q41x_ws_fp8_epilogue(
+  dyn_base: Reg[U32T],
+  y_out: Global[BF16T],
+  outs: List[Vec4F32],
+  loc_r0: Reg[U32T],
+  r0_swz: Reg[U32T],
+  t_in_g: Reg[U32T],
+  row_base: Reg[U32T],
+  col_v4: Reg[U32T],
+  m_base: Reg[U32T],
+  bn_id: Reg[U32T],
+  m_rows: Reg[U32T],
+  n_blk128: Reg[U32T],
+) -> Unit !Simt = {
+  # Dedicated 32 KiB XOR-swizzled BF16 epilogue buffer (`+131072..+163840`).
+  # Leading `named_barrier_sync(1, 256)` guarantees all 256 consumers have
+  # finished reading the previous tile's epilogue buffer before overwriting.
+  named_barrier_sync(1, 256)
+  let row_off = (loc_r0 << 8) + (t_in_g << 2)
+  var nb = 0
+  while nb < 16 {
+    let nb_swz = u32_min_imm(u32_const(nb) ^ r0_swz, 15)
+    let sm_p = dyn_base + row_off + (nb_swz << 4)
+    let v = outs[nb]
+    store_shared_u32(sm_p, cvt_bf16x2(Bf16Rn, v.v1, v.v0), Q41X_WS_FP8_EPI_OFF)
+    store_shared_u32(sm_p, cvt_bf16x2(Bf16Rn, v.v3, v.v2), Q41X_WS_FP8_EPI_OFF + 2048)
+    nb = nb + 1
+  }
+  fence_proxy_async_shared()
+  named_barrier_sync(1, 256)
+
+  # 256 consumer threads = 16 rows x 16 threads/row (`16 B`/thread = `256 B`/row),
+  # 8 passes over 128 rows -> 100% coalesced 128-bit streaming stores!
+  var pass = 0
+  while pass < 8 {
+    let r_loc = u32_min_imm(u32_add_imm(row_base, pass * 16), 127)
+    let r_g = m_base + r_loc
+    if lt_u32_reg(r_g, m_rows) {
+      let swz_v4 = u32_min_imm(col_v4 ^ u32_and_imm(r_loc, 7), 15)
+      let sm_r = dyn_base + u32_const(Q41X_WS_FP8_EPI_OFF) + (r_loc << 8) + (swz_v4 << 4)
+      let v4 = load_shared_v4_u32(sm_r)
+      let g_off = (zext_u64(r_g * n_blk128 + bn_id) << 8) + zext_u64(col_v4 << 4)
+      store_global_v4_b32_cs(global_addr(y_out) + g_off, 0, v4)
+    }
+    pass = pass + 1
+  }
+}
+
+fn q41x_ws_fp8_consumer(
+  dyn_base: Reg[U32T],
+  xs_base: Reg[U32T],
+  ws_base: Reg[U32T],
+  y_out: Global[BF16T],
+  fmb0: Reg[U32T],
+  fmb1: Reg[U32T],
+  fmb2: Reg[U32T],
+  fmb3: Reg[U32T],
+  emb0: Reg[U32T],
+  emb1: Reg[U32T],
+  emb2: Reg[U32T],
+  emb3: Reg[U32T],
+  tid: Reg[U32T],
+  wg: Reg[U32T],
+  bid: Reg[U32T],
+  n_ctas: Reg[U32T],
+  my_tiles: Reg[U32T],
+  m_rows: Reg[U32T],
+  num_m: Reg[U32T],
+  num_n: Reg[U32T],
+  k_grps: Reg[U32T],
+) -> Unit !Simt = {
+  let z0 = u32_const(0)
+  let u1 = u32_const(1)
+  setmaxnreg_inc(232)
+  let cwg = wg - u1
+  let wg_a_off = cwg << 13
+  let da_base = wgmma_make_smem_desc(dyn_base + wg_a_off, swizzle = WgmmaSwizzle128B, sbo_bytes = 1024)
+  let db_base = wgmma_make_smem_desc(u32_add_imm(dyn_base, 16384), swizzle = WgmmaSwizzle128B, sbo_bytes = 1024)
+
+  let warp_in_wg = u32_and_imm(tid >> 5, 3)
+  let lane = u32_and_imm(tid, 31)
+  let group_id = lane >> 2
+  let t_in_g = u32_and_imm(lane, 3)
+  let loc_r0 = u32_min_imm((cwg << 6) + (warp_in_wg << 4) + group_id, 119)
+  let r0_swz = u32_and_imm(loc_r0, 7)
+  let xs_c0 = xs_base + (loc_r0 << 2)
+
+  let ctid = tid - u32_const(128)
+  let col_v4 = u32_and_imm(ctid, 15)
+  let row_base = u32_and_imm(ctid >> 4, 15)
+
+  let tmp0 = q41x_zero_acc16()
+  let tmp1 = q41x_zero_acc16()
+  var c_ph = z0
+
+  for lt in device_for_reg(z0, my_tiles, 1) {
+    let tile_idx = bid + lt * n_ctas
+    let (bm_id, bn_id) = q41x_swizzle_tile(tile_idx, num_m, num_n)
+    let m_base = bm_id << 7
+    let (outs, next_ph) = q41x_ws_fp8_tile_kloop(tmp0, tmp1, da_base, db_base, xs_c0, ws_base, fmb0, fmb1, fmb2, fmb3, emb0, emb1, emb2, emb3, k_grps, c_ph)
+    c_ph = next_ph
+    q41x_ws_fp8_epilogue(dyn_base, y_out, outs, loc_r0, r0_swz, t_in_g, row_base, col_v4, m_base, bn_id, m_rows, num_n)
+  }
+}
+
+fn q41x_ws_fp8_gemm_body(p: Q41xWsFp8Dev) -> Unit !Simt = {
+  let Q41xWsFp8GemmParams { tmap_a, tmap_b, x_scale, w_scale, y_out, m_rows, n_cols, k_cols, n_ctas } = p
+  let dyn_smem = alloc_dyn_smem(Q41X_WS_FP8_DYN_SMEM, align = 1024, name = "q41x_ws_smem")
+  let xs_smem = alloc_smem("q41x_ws_xs", 2048, align = 16)
+  let ws_smem = alloc_smem("q41x_ws_ws", 16, align = 16)
+  let full_mb = alloc_smem("q41x_ws_fmb", Q41X_WS_FP8_STAGES * 8, align = 16)
+  let empty_mb = alloc_smem("q41x_ws_emb", Q41X_WS_FP8_STAGES * 8, align = 16)
+
+  let tid = tid_x()
+  let wg = cta_warpgroup_id()
+  let z0 = u32_const(0)
+  let u1 = u32_const(1)
+
+  # Each `full_mb[s]` expects 1 arrive_expect_tx (`32,768 B` TMA) from `tid == 0`
+  # plus 64 arrives from WG0 Warps 2..3 after storing `x_s` + `w_s` into SMEM.
+  # Each `empty_mb[s]` expects 256 arrives from consumer WG1 + WG2 threads.
+  let fmb0 = full_mb.base
+  let fmb1 = u32_add_imm(full_mb.base, 8)
+  let fmb2 = u32_add_imm(full_mb.base, 16)
+  let fmb3 = u32_add_imm(full_mb.base, 24)
+  let emb0 = empty_mb.base
+  let emb1 = u32_add_imm(empty_mb.base, 8)
+  let emb2 = u32_add_imm(empty_mb.base, 16)
+  let emb3 = u32_add_imm(empty_mb.base, 24)
+
+  if eq_u32(tid, 0) {
+    mbar_init(MBarrier { addr = fmb0 }, 65)
+    mbar_init(MBarrier { addr = fmb1 }, 65)
+    mbar_init(MBarrier { addr = fmb2 }, 65)
+    mbar_init(MBarrier { addr = fmb3 }, 65)
+    mbar_init(MBarrier { addr = emb0 }, 256)
+    mbar_init(MBarrier { addr = emb1 }, 256)
+    mbar_init(MBarrier { addr = emb2 }, 256)
+    mbar_init(MBarrier { addr = emb3 }, 256)
+  }
+  fence_proxy_async_shared()
+  fence_mbarrier_init_cluster()
+  cta_barrier()
+
+  let num_m = u32_add_imm(m_rows, 127) >> 7
+  let num_n = n_cols >> 7
+  let k_grps = k_cols >> 9
+  let total_tiles = num_m * num_n
+  let bid = cta_x()
+  let rem_tiles = selp_u32(lt_u32_reg(bid, total_tiles), total_tiles - bid, z0)
+  let my_tiles = div_u32(rem_tiles + n_ctas - u1, n_ctas)
+
+  if eq_u32(wg, 0) {
+    # Producer Warpgroup (WG0): shed registers to 40.
+    # - `tid == 0` drives the 4-stage `128B`-swizzled TMA ring (`32 KiB/stage`).
+    # - Warps 2..3 (`cta_warp_id() >= 2`, 64 threads) load row-major `x_s`
+    #   (`nc = false`) and `w_s` (`nc = true`) in coalesced 128-bit `v4.f32`
+    #   batches covering 4 consecutive `BK = 128` stages at once.
+    setmaxnreg_dec(40)
+    let warp_id = cta_warp_id()
+    if eq_u32(warp_id, 0) {
+      if eq_u32(tid, 0) {
+        q41x_ws_fp8_producer_tma(dyn_smem.base, tmap_a, tmap_b, fmb0, fmb1, fmb2, fmb3, emb0, emb1, emb2, emb3, bid, n_ctas, my_tiles, num_m, num_n, k_grps)
+      }
+    } else if ge_u32(warp_id, 2) {
+      q41x_ws_fp8_producer_scales(xs_smem.base, ws_smem.base, x_scale, w_scale, fmb0, fmb1, fmb2, fmb3, emb0, emb1, emb2, emb3, tid, bid, n_ctas, my_tiles, m_rows, num_m, num_n, k_grps)
+    }
+  } else {
+    q41x_ws_fp8_consumer(dyn_smem.base, xs_smem.base, ws_smem.base, y_out, fmb0, fmb1, fmb2, fmb3, emb0, emb1, emb2, emb3, tid, wg, bid, n_ctas, my_tiles, m_rows, num_m, num_n, k_grps)
+  }
+}
+
+fn q41x_ws_fp8_contract(
+  spec: SimtLaunchSpec,
+  a: Q41xWsFp8Host,
+) -> Result[List[SimtSlotContract], ForeignError] = {
+  let (gx, gy, gz) = spec.grid
+  let m = a.m_rows.value
+  let n = a.n_cols.value
+  let k = a.k_cols.value
+  let n_ctas = a.n_ctas.value
+  if m < 1 || m > Q41X_WS_FP8_MAX_DIM {
+    return Err(q41x_ws_err("qwen4.ws_fp8_bad_m", "ws_fp8 requires m_rows in 1..${Q41X_WS_FP8_MAX_DIM}, got ${m}"))
+  }
+  if n < Q41X_WS_FP8_BN || n > Q41X_WS_FP8_MAX_DIM || (n % Q41X_WS_FP8_BN) != 0 {
+    return Err(q41x_ws_err("qwen4.ws_fp8_bad_n", "ws_fp8 requires 128-aligned n_cols in 128..${Q41X_WS_FP8_MAX_DIM}, got ${n}"))
+  }
+  if k < 512 || k > Q41X_WS_FP8_MAX_DIM || (k % 512) != 0 {
+    return Err(q41x_ws_err("qwen4.ws_fp8_bad_k", "ws_fp8 requires 512-aligned k_cols in 512..${Q41X_WS_FP8_MAX_DIM}, got ${k}"))
+  }
+  let want_ctas = q41x_ws_fp8_grid_ctas(m, n)
+  if gx != want_ctas || gy != 1 || gz != 1 || n_ctas != gx {
+    return Err(q41x_ws_err("qwen4.ws_fp8_bad_grid", "ws_fp8 requires grid (${want_ctas}, 1, 1) and n_ctas == gx, got grid (${gx}, ${gy}, ${gz}), n_ctas=${n_ctas}"))
+  }
+  let k_blks = k / Q41X_WS_FP8_BK
+  let n_blks = n / Q41X_WS_FP8_BN
+  Ok([
+    slot_contract("x_scale", min_bytes = m * k_blks * 4, min_align = 16, access = ReadOnly),
+    slot_contract("w_scale", min_bytes = n_blks * k_blks * 4, min_align = 16, access = ReadOnly),
+    slot_contract("y_out", min_bytes = m * n * 2, min_align = 16, access = WriteOnly),
+  ])
+}
+
+## Define the strongly-typed Hopper `sm_90a` 3-warpgroup persistent warp-specialized
+## FP8 WGMMA dense GEMM kernel (`simt_q41x_pf_wgmma_fp8_128x128`).
+pub fn q41x_pf_wgmma_fp8_128x128_def() -> Result[SimtKernelDef[Q41xWsFp8Host], ForeignError] = {
+  let hp: TypeProxy[Q41xWsFp8Host] = TypeProxy
+  let dp: TypeProxy[Q41xWsFp8Dev] = TypeProxy
+  define_simt_record_kernel(
+    Q41X_WS_FP8_KERNEL_NAME,
+    Sm90a,
+    Q41X_WS_FP8_BLOCK,
+    hp,
+    dp,
+    q41x_ws_fp8_contract,
+    p => q41x_ws_fp8_gemm_body(p),
+  )
+}
+
+## Return the verified [KernelPlan] for `simt_q41x_pf_wgmma_fp8_128x128`.
+pub fn q41x_pf_wgmma_fp8_128x128_plan() -> KernelPlan =
+  match q41x_pf_wgmma_fp8_128x128_def() {
+    Ok(def) -> simt_def_plan(def)
+    Err(e) -> panic("q41x_pf_wgmma_fp8_128x128_def failed: ${e.kind}: ${e.message}")
+  }
+
+## Emit verified `sm_90a` PTX for `simt_q41x_pf_wgmma_fp8_128x128`.
+pub fn q41x_pf_wgmma_fp8_128x128_ptx() -> Result[String, ForeignError] =
+  match q41x_pf_wgmma_fp8_128x128_def() {
+    Ok(def) -> Ok(simt_def_ptx(def))
+    Err(e) -> Err(e)
+  }
+
+## Compile-time PTX catalog for `Qwen4-35B-A3B` 1x prefill 3-WG WS FP8 WGMMA.
+## Emits Hopper `sm_90a` PTX on `sm_90*`; returns `[]` on `sm_100*` (Blackwell)
+## so Tile IR `tcgen05` stays 100% untouched.
+pub fn qwen4_1x_pf_wgmma_ptx_catalog(arch: String) -> Result[List[(String, String)], String] = {
+  if str.contains(arch, "100") || not str.contains(arch, "90") {
+    return Ok([])
+  }
+  match q41x_pf_wgmma_fp8_128x128_ptx() {
+    Ok(ptx) -> Ok([(Q41X_WS_FP8_KERNEL_NAME, ptx)])
+    Err(e) -> Err("qwen4_1x_pf_wgmma_ptx_catalog: ${e.kind}: ${e.message}")
+  }
+}
+
+## Pure-CPU validation of matrix dimensions, TMA descriptor shapes, and scale/output
+## element counts for `simt_q41x_pf_wgmma_fp8_128x128`. Returns `n_ctas` on success.
+pub fn validate_q41x_ws_fp8_launch_caps(
+  tma_a_rows: Int,
+  tma_a_cols: Int,
+  tma_b_rows: Int,
+  tma_b_cols: Int,
+  xs_elems: Int,
+  ws_elems: Int,
+  y_elems: Int,
+  m_rows: Int,
+  n_cols: Int,
+  k_cols: Int,
+) -> Result[Int, ForeignError] = {
+  if m_rows < 1 || m_rows > Q41X_WS_FP8_MAX_DIM {
+    return Err(q41x_ws_err("qwen4.ws_fp8_bad_m", "ws_fp8 launch: invalid m_rows ${m_rows}"))
+  }
+  if n_cols < Q41X_WS_FP8_BN || n_cols > Q41X_WS_FP8_MAX_DIM || (n_cols % Q41X_WS_FP8_BN) != 0 {
+    return Err(q41x_ws_err("qwen4.ws_fp8_bad_n", "ws_fp8 launch: invalid n_cols ${n_cols}"))
+  }
+  if k_cols < 512 || k_cols > Q41X_WS_FP8_MAX_DIM || (k_cols % 512) != 0 {
+    return Err(q41x_ws_err("qwen4.ws_fp8_bad_k", "ws_fp8 launch: invalid k_cols ${k_cols}"))
+  }
+  if tma_a_rows != m_rows || tma_a_cols != k_cols {
+    return Err(q41x_ws_err("qwen4.ws_fp8_tma_a_shape", "ws_fp8 tmap_a shape (${tma_a_rows}, ${tma_a_cols}) != (${m_rows}, ${k_cols})"))
+  }
+  if tma_b_rows != n_cols || tma_b_cols != k_cols {
+    return Err(q41x_ws_err("qwen4.ws_fp8_tma_b_shape", "ws_fp8 tmap_b shape (${tma_b_rows}, ${tma_b_cols}) != (${n_cols}, ${k_cols})"))
+  }
+  let k_blks = k_cols / Q41X_WS_FP8_BK
+  let n_blks = n_cols / Q41X_WS_FP8_BN
+  let need_xs = m_rows * k_blks
+  let need_ws = n_blks * k_blks
+  let need_y = m_rows * n_cols
+  if xs_elems < need_xs {
+    return Err(q41x_ws_err("qwen4.ws_fp8_xs_oob", "ws_fp8 x_scale elems ${xs_elems} < ${need_xs}"))
+  }
+  if ws_elems < need_ws {
+    return Err(q41x_ws_err("qwen4.ws_fp8_ws_oob", "ws_fp8 w_scale elems ${ws_elems} < ${need_ws}"))
+  }
+  if y_elems < need_y {
+    return Err(q41x_ws_err("qwen4.ws_fp8_y_oob", "ws_fp8 y_out elems ${y_elems} < ${need_y}"))
+  }
+  Ok(q41x_ws_fp8_grid_ctas(m_rows, n_cols))
+}
+
+## Validate TMA descriptor shapes, scale/output buffer capacities, and launch
+## geometry, then build `(n_ctas, args)` for `launch_q4_cuda` with `< 1 us`
+## host overhead (suitable for both CUDA Graph capture and eager prefill).
+pub fn build_q41x_ws_fp8_launch_args(
+  tmap_a: Qwen41xPfTmaFp8,
+  tmap_b: Qwen41xPfTmaFp8,
+  x_scale: DeviceBuffer[F32],
+  w_scale: DeviceBuffer[F32],
+  y_out: DeviceBuffer[BF16],
+  m_rows: Int,
+  n_cols: Int,
+  k_cols: Int,
+) -> Result[(Int, List[CudaArg]), ForeignError] !io = {
+  let n_ctas = validate_q41x_ws_fp8_launch_caps(
+    tmap_a.rows,
+    tmap_a.cols,
+    tmap_b.rows,
+    tmap_b.cols,
+    len(x_scale),
+    len(w_scale),
+    len(y_out),
+    m_rows,
+    n_cols,
+    k_cols,
+  )?
+  let args = [
+    arg_tma(tmap_a.desc),
+    arg_tma(tmap_b.desc),
+    arg_buf(x_scale)?,
+    arg_buf(w_scale)?,
+    arg_buf(y_out)?,
+    arg_i32(m_rows),
+    arg_i32(n_cols),
+    arg_i32(k_cols),
+    arg_i32(n_ctas),
+  ]
+  Ok((n_ctas, args))
+}
+
+# ---- Pure-CPU Offline Verification, Emission & Contract Negative-Control Tests ----
+
+fn q41x_count_substr(haystack: String, needle: String) -> Int = {
+  let parts = str.split(haystack, needle)
+  if len(parts) <= 1 { 0 } else { len(parts) - 1 }
+}
+
+test "q41x_pf_wgmma_fp8_128x128 verifies, emits Hopper sm_90a PTX with zero K-loop bar.sync, and skips sm_100a" {
+  let plan = q41x_pf_wgmma_fp8_128x128_plan()
+  assert len(plan.params) == 9
+  assert plan_static_smem_bytes(plan) == 2128
+  assert plan_dyn_smem_bytes(plan) == Q41X_WS_FP8_DYN_SMEM
+  assert plan_static_smem_bytes(plan) + plan_dyn_smem_bytes(plan) <= 232448
+
+  let spec = simt_launch_spec(plan, 132, 1, 1)
+  assert match validate_simt_launch(plan, spec) { Ok(_) -> true, Err(_) -> false }
+
+  let ptx = match q41x_pf_wgmma_fp8_128x128_ptx() {
+    Ok(s) -> s
+    Err(e) -> panic("q41x_pf_wgmma_fp8_128x128 emit failed: ${e.kind}: ${e.message}")
+  }
+  assert str.contains(ptx, ".version 8.5\n.target sm_90a\n")
+  assert str.contains(ptx, ".reqntid 384, 1, 1")
+  assert str.contains(ptx, "setmaxnreg.dec.sync.aligned.u32 40;")
+  assert str.contains(ptx, "setmaxnreg.inc.sync.aligned.u32 232;")
+  assert str.contains(ptx, "mbarrier.init.shared::cta.b64")
+  assert str.contains(ptx, "], 65;")
+  assert str.contains(ptx, "], 256;")
+  assert str.contains(ptx, "mbarrier.arrive.expect_tx.shared::cta.b64 _, [")
+  assert str.contains(ptx, "], 32768;")
+  assert str.contains(ptx, "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint")
+  assert str.contains(ptx, "ld.global.v4.f32")
+  assert str.contains(ptx, "ld.global.nc.v4.f32")
+  assert str.contains(ptx, "wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3")
+  assert str.contains(ptx, "wgmma.wait_group.sync.aligned 1;")
+  assert str.contains(ptx, "wgmma.wait_group.sync.aligned 0;")
+  assert str.contains(ptx, "st.global.cs.v4.b32")
+  assert str.contains(ptx, "bar.sync 1, 256;")
+  # Only the single post-mbar_init CTA barrier may exist; zero bar.sync 0 in K-loop/epilogue.
+  assert q41x_count_substr(ptx, "bar.sync 0;") == 1
+
+  # Arch dispatch: Sm90a returns 1 kernel, Sm100a returns empty list.
+  let cat90 = match qwen4_1x_pf_wgmma_ptx_catalog("sm_90a") { Ok(c) -> c, Err(e) -> panic(e) }
+  assert len(cat90) == 1
+  let cat100 = match qwen4_1x_pf_wgmma_ptx_catalog("sm_100a") { Ok(c) -> c, Err(e) -> panic(e) }
+  assert len(cat100) == 0
+}
+
+test "q41x_pf_wgmma_fp8_128x128 dispatch guard and typed contract enforce strict bounds" {
+  assert should_use_q41x_ws_fp8_dense(true, 4096, 12416, 2048, 0)
+  assert should_use_q41x_ws_fp8_dense(true, 4096, 9216, 2048, 0)
+  assert should_use_q41x_ws_fp8_dense(true, 4096, 2048, 4096, 0)
+  assert should_use_q41x_ws_fp8_dense(true, 4096, 10240, 2048, 0)
+  assert should_use_q41x_ws_fp8_dense(true, 4095, 9216, 2048, 0)
+  assert not should_use_q41x_ws_fp8_dense(false, 4096, 12416, 2048, 0)
+  assert not should_use_q41x_ws_fp8_dense(true, 64, 12416, 2048, 0)
+  assert not should_use_q41x_ws_fp8_dense(true, 4096, 12416, 2048, 1)
+  assert not should_use_q41x_ws_fp8_dense(true, 4096, 12416, 256, 0)
+  assert not should_use_q41x_ws_fp8_dense(true, 4096, 12352, 2048, 0)
+
+  assert q41x_ws_fp8_grid_ctas(4096, 12416) == 132
+  assert q41x_ws_fp8_grid_ctas(256, 2048) == 32
+  assert q41x_ws_fp8_grid_ctas(4095, 9216) == 132
+
+  let def = match q41x_pf_wgmma_fp8_128x128_def() { Ok(d) -> d, Err(e) -> panic(e.message) }
+  let ok_spec = simt_launch_spec(simt_def_plan(def), 132, 1, 1)
+  assert match validate_simt_launch(simt_def_plan(def), ok_spec) { Ok(_) -> true, Err(_) -> false }
+
+  assert match validate_q41x_ws_fp8_launch_caps(4096, 2048, 12416, 2048, 4096 * 16, 97 * 16, 4096 * 12416, 4096, 12416, 2048) {
+    Ok(ctas) -> ctas == 132
+    Err(_) -> false
+  }
+  # Reject misaligned k_cols (< 512 or not 512-aligned).
+  assert match validate_q41x_ws_fp8_launch_caps(4096, 256, 12416, 256, 4096 * 2, 97 * 2, 4096 * 12416, 4096, 12416, 256) {
+    Err(e) -> e.kind == "qwen4.ws_fp8_bad_k"
+    Ok(_) -> false
+  }
+  # Reject TMA descriptor shape mismatch.
+  assert match validate_q41x_ws_fp8_launch_caps(2048, 2048, 12416, 2048, 4096 * 16, 97 * 16, 4096 * 12416, 4096, 12416, 2048) {
+    Err(e) -> e.kind == "qwen4.ws_fp8_tma_a_shape"
+    Ok(_) -> false
+  }
+  assert match validate_q41x_ws_fp8_launch_caps(4096, 2048, 9216, 2048, 4096 * 16, 97 * 16, 4096 * 12416, 4096, 12416, 2048) {
+    Err(e) -> e.kind == "qwen4.ws_fp8_tma_b_shape"
+    Ok(_) -> false
+  }
+  # Reject undersized scale or output buffer.
+  assert match validate_q41x_ws_fp8_launch_caps(4096, 2048, 12416, 2048, 4096 * 16 - 1, 97 * 16, 4096 * 12416, 4096, 12416, 2048) {
+    Err(e) -> e.kind == "qwen4.ws_fp8_xs_oob"
+    Ok(_) -> false
+  }
+  assert match validate_q41x_ws_fp8_launch_caps(4096, 2048, 12416, 2048, 4096 * 16, 97 * 16 - 1, 4096 * 12416, 4096, 12416, 2048) {
+    Err(e) -> e.kind == "qwen4.ws_fp8_ws_oob"
+    Ok(_) -> false
+  }
+  assert match validate_q41x_ws_fp8_launch_caps(4096, 2048, 12416, 2048, 4096 * 16, 97 * 16, 4096 * 12416 - 1, 4096, 12416, 2048) {
+    Err(e) -> e.kind == "qwen4.ws_fp8_y_oob"
+    Ok(_) -> false
+  }
+}
