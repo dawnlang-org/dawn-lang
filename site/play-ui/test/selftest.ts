@@ -270,6 +270,11 @@ expect('lone dollar is plain string text', tokenClasses('"$"'), [['"$"', 'tok-st
 expect('dollar brace is an interpolation', tokenClasses('"${x}"'), [
   ['"', 'tok-string'], ['${', 'tok-interp'], ['x', 'tok-variableName'], ['}', 'tok-interp'], ['"', 'tok-string'],
 ])
+expect('byte string literal has no interpolation', tokenClasses('let req = b"GET $x ${1}\\r\\n"\nlet esc = b"a\\"b\\\\c"\nlet b = "ok"'), [
+  ['let', 'tok-keyword'], ['req', 'tok-variableName'], ['b"GET $x ${1}\\r\\n"', 'tok-string'],
+  ['let', 'tok-keyword'], ['esc', 'tok-variableName'], ['b"a\\"b\\\\c"', 'tok-string'],
+  ['let', 'tok-keyword'], ['b', 'tok-variableName'], ['"ok"', 'tok-string'],
+])
 
 // ---- diagnostics parser, fed real compiler output (strip_dir applied) ----
 const report = `error: main must be pub
@@ -390,6 +395,12 @@ expect('code brace inside interpolation does not end it',
 expect('escaped dollar is text', ctxAt('"\\$args‸"'), 'string')
 expect('cursor between dollar and brace is still string', ctxAt('"$‸{x}"'), 'string')
 expect('after dollar brace is interpolation code', ctxAt('"${‸x}"'), 'interp')
+expect('byte string context is non-interpolated string', [
+  ctxAt('b"GET $x ${|1}"', '|'),
+  ctxAt('b"a\\"|"', '|'),
+  ctxAt('b"a\\"b"|', '|'),
+  ctxAt('b"unterm\nlet x = |1', '|'),
+], ['string', 'string', 'code', 'code'])
 const interpBrace = completeAt('pub fn main() -> Unit !io = println("v=${to_st‸")')
 expect('brace interp completes', interpBrace!.options.some((o) => o.label === 'to_string'), true)
 const ty = completeAt('fn f(s: Str‸')

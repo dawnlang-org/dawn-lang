@@ -179,13 +179,29 @@ b near scripts/tile-gpu-diff/red_diff.dawn
 #     then parse cleanly inside the outer `if key == "path" { ... }` block, so
 #     the surplus `}` cannot be diagnosed until `} else if` at line 439,
 #     3 lines away, #1327).
+#   mime: property too strict (inserting `}` before `}` at line 1440 legally
+#     closes the inner `if` and enclosing `while` early; lines 1442-1452 parse
+#     as valid statements after `while`, the original `while` brace at line 1453
+#     closes the `fn`, and the first error lands at `var body = ""` on line 1455,
+#     #1435).
+#   pipeline: property too strict (inserting `)` before `)` in `tma_load_2d`
+#     closes `OpPipeTmaLoad2d(` early so subsequent lines parse as trailing
+#     arguments to `simt_emit(...)` until the outer `)` 3 lines later, #1435).
+#   typed_launch: property too strict (inserting `}` before `}` at line 550
+#     closes `fn simt_arity` and its enclosing `impl` block early; the remaining
+#     methods at lines 551-671 parse as valid top-level `fn` declarations, so no
+#     syntax error occurs until the original `impl` closing `}` at line 672,
+#     #1435).
 KNOWN_DEFECTS = """\
 b near examples/traits/traits.dawn
 b near packages/bpe/src/bpe.dawn
 b near packages/inflate/src/tar.dawn
 b near packages/llm/src/quant.dawn
+b near packages/llm_gpu/src/simt/pipeline.dawn
+b near packages/llm_gpu/src/simt/typed_launch.dawn
 b near packages/llm_gpu/src/tileops/head.dawn
 b near packages/llm_gpu/src/tileops/kv_ops.dawn
+b near packages/mime/src/mime.dawn
 b near packages/time/src/time.dawn
 b near scripts/checker-corpus/cases/effect_type_args.dawn
 b near scripts/checker-corpus/cases/unused_imports.d/entry.dawn
@@ -214,7 +230,7 @@ class Crash(Exception):
     pass
 
 
-def run_batch(dawn, mode, files, limit):
+def run_batch(dawn, mode, files, limit, keep_deep=True):
     """`dawn <mode> files...` -> {path: section lines}, or Crash with a reason."""
     try:
         p = subprocess.run([dawn, mode] + files, cwd=ROOT, capture_output=True,
@@ -227,7 +243,7 @@ def run_batch(dawn, mode, files, limit):
             if cur is not None:
                 out[cur] = buf
             cur, buf = line[3:-3], []
-        elif cur is not None:
+        elif cur is not None and (keep_deep or not line.startswith("    ")):
             buf.append(line)
     if cur is not None:
         out[cur] = buf
@@ -240,7 +256,7 @@ def run_batch(dawn, mode, files, limit):
     return out
 
 
-def run_all(dawn, mode, files, jobs, chunk=200):
+def run_all(dawn, mode, files, jobs, chunk=200, keep_deep=True):
     """Sections for every file that did not crash, and {file: reason} for those
     that did. A crashing batch is halved until the file is found."""
     sections, crashes = {}, {}
@@ -251,7 +267,7 @@ def run_all(dawn, mode, files, jobs, chunk=200):
         while stack:
             g = stack.pop()
             try:
-                res.update(run_batch(dawn, mode, g, 120 + len(g)))
+                res.update(run_batch(dawn, mode, g, 120 + len(g), keep_deep=keep_deep))
             except Crash as c:
                 if len(g) == 1:
                     bad[g[0]] = str(c)
@@ -714,6 +730,8 @@ def main():
         text = read(at(f))
         clean.append(f)
         info[f] = (text, line_starts(text), root, braced_bodies(root, text), toks)
+    lex0.clear()
+    ast0.clear()
 
     # the mutants, next to their originals
     muts = []
@@ -729,7 +747,10 @@ def main():
             muts.append((f, Mutant(mp, kind, off, shift, neutral, what, partner,
                                    enclosing_openers(code, off) if kind.endswith("bracket") else ())))
 
-    astm, mcrash = run_all(a.dawn, "__parse", [at(m.path) for _, m in muts], a.jobs)
+    # judge_parse only reads diagnostics (`!`) and depth-1 top_decls(root);
+    # dropping depth >= 2 AST lines avoids holding ~20 GB of mutant trees in RAM
+    # on 16 GB CI runners (#1435).
+    astm, mcrash = run_all(a.dawn, "__parse", [at(m.path) for _, m in muts], a.jobs, keep_deep=False)
     to_check, verdicts = [], {"parse": 0, "check": 0}
     for f, m in muts:
         if at(m.path) in mcrash:
@@ -749,12 +770,15 @@ def main():
     # the checker cannot take on its own (a module that is not an entry point
     # of anything that parses alone) leaves its mutants out
     base = sorted({f for f, _ in to_check})
-    _, bcrash = run_all(a.dawn, "__check", [at(f) for f in base], a.jobs, chunk=50)
+    # Use small __check chunks so heavy package-root mutants (e.g. llm_gpu/cli)
+    # finish well within the per-batch timeout instead of repeatedly timing out
+    # and halving (#1435).
+    _, bcrash = run_all(a.dawn, "__check", [at(f) for f in base], a.jobs, chunk=4)
     for f in base:
         if at(f) in bcrash:
             findings.append(("a", "crash-check", f, "unmutated", bcrash[at(f)]))
     to_check = [(f, m) for f, m in to_check if at(f) not in bcrash]
-    _, ccrash = run_all(a.dawn, "__check", [at(m.path) for _, m in to_check], a.jobs, chunk=50)
+    _, ccrash = run_all(a.dawn, "__check", [at(m.path) for _, m in to_check], a.jobs, chunk=4)
     for f, m in to_check:
         verdicts["check"] += 1
         if at(m.path) in ccrash:
