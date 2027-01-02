@@ -145,11 +145,12 @@ fi
 
 run_pkg_unit() {
   local u="$1"
+  local opt="${2:--O0}"
   if [ -n "$dawnc" ]; then
     if [ "$u" = "playground" ] && [ -z "${PLAY_JAVA:-}" ]; then
-      PLAY_JAVA="$play_java_probe" "$head_cli" test -O0 "$u"
+      PLAY_JAVA="$play_java_probe" "$head_cli" test "$opt" "$u"
     else
-      "$head_cli" test -O0 "$u"
+      "$head_cli" test "$opt" "$u"
     fi
   else
     "$head_cli" test "$u"
@@ -190,31 +191,57 @@ else
   # exact original order. Under --dawnc, pre-warm the shared -O0 runtime .o
   # cache once on the smallest package before launching concurrent workers so
   # every worker hits cached dawn_rt.o and avoids oversubscribing clang.
+  #
+  # A single oversized package (more than 25% of total .dawn source bytes)
+  # would otherwise stall on DAWN_CC_JOBS=1 at -O0 long after the rest of the
+  # pool drains, leaving (jobs - 1) cores idle during both serial C compilation
+  # and unoptimized test execution. Under --dawnc, run each oversized unit
+  # sequentially in its own full-core phase with DAWN_CC_JOBS=$jobs at -O2
+  # (dawnc test's default optimization level), and keep the remaining units in
+  # the DAWN_CC_JOBS=1 -O0 parallel pool so total C compilation concurrency
+  # never exceeds $jobs.
+  heavy_indices=()
   dispatch_indices=()
   if command -v python3 >/dev/null 2>&1; then
-    while IFS= read -r idx; do
-      dispatch_indices+=("$idx")
+    while IFS=$'\t' read -r bucket idx; do
+      if [ "$bucket" = "H" ] && [ -n "$dawnc" ]; then
+        heavy_indices+=("$idx")
+      else
+        dispatch_indices+=("$idx")
+      fi
     done < <(python3 -c '
 import pathlib, sys
 def weight(p):
     root = pathlib.Path(p)
     return sum(f.stat().st_size for f in root.rglob("*.dawn") if f.is_file())
-order = sorted(range(len(sys.argv) - 1), key=lambda i: weight(sys.argv[i + 1]), reverse=True)
+weights = [weight(p) for p in sys.argv[1:]]
+total = sum(weights)
+order = sorted(range(len(weights)), key=lambda i: weights[i], reverse=True)
 for i in order:
-    print(i)
+    bucket = "H" if total > 0 and weights[i] * 4 > total else "P"
+    print(f"{bucket}\t{i}")
 ' "${run_units[@]}")
   else
     for i in "${!run_units[@]}"; do dispatch_indices+=("$i"); done
   fi
 
   prewarm_idx=-1
-  if [ -n "$dawnc" ] && [ "${#dispatch_indices[@]}" -gt 1 ]; then
+  if [ -n "$dawnc" ] && [ "${#dispatch_indices[@]}" -gt 0 ]; then
     last_pos=$(( ${#dispatch_indices[@]} - 1 ))
     prewarm_idx="${dispatch_indices[$last_pos]}"
     unset 'dispatch_indices[$last_pos]'
     rc=0
     DAWN_CC_JOBS=1 run_pkg_unit "${run_units[$prewarm_idx]}" > "$work/$prewarm_idx.out" 2>&1 || rc=$?
     printf '%s\n' "$rc" > "$work/$prewarm_idx.rc"
+  fi
+
+  if [ "${#heavy_indices[@]}" -gt 0 ]; then
+    for idx in "${heavy_indices[@]}"; do
+      u="${run_units[$idx]}"
+      rc=0
+      DAWN_CC_JOBS="$jobs" run_pkg_unit "$u" -O2 > "$work/$idx.out" 2>&1 || rc=$?
+      printf '%s\n' "$rc" > "$work/$idx.rc"
+    done
   fi
 
   pool_pids=()
@@ -232,24 +259,26 @@ for i in order:
   pool_pids+=("$!")
   pool_running=$((pool_running + 1))
 
-  for idx in "${dispatch_indices[@]}"; do
-    u="${run_units[$idx]}"
-    while [ "$pool_running" -ge "$jobs" ]; do
-      wait -n || true
-      pool_running=$((pool_running - 1))
+  if [ "${#dispatch_indices[@]}" -gt 0 ]; then
+    for idx in "${dispatch_indices[@]}"; do
+      u="${run_units[$idx]}"
+      while [ "$pool_running" -ge "$jobs" ]; do
+        wait -n || true
+        pool_running=$((pool_running - 1))
+      done
+      (
+        rc=0
+        if [ -n "$dawnc" ]; then
+          DAWN_CC_JOBS=1 run_pkg_unit "$u" > "$work/$idx.out" 2>&1 || rc=$?
+        else
+          run_pkg_unit "$u" > "$work/$idx.out" 2>&1 || rc=$?
+        fi
+        printf '%s\n' "$rc" > "$work/$idx.rc"
+      ) &
+      pool_pids+=("$!")
+      pool_running=$((pool_running + 1))
     done
-    (
-      rc=0
-      if [ -n "$dawnc" ]; then
-        DAWN_CC_JOBS=1 run_pkg_unit "$u" > "$work/$idx.out" 2>&1 || rc=$?
-      else
-        run_pkg_unit "$u" > "$work/$idx.out" 2>&1 || rc=$?
-      fi
-      printf '%s\n' "$rc" > "$work/$idx.rc"
-    ) &
-    pool_pids+=("$!")
-    pool_running=$((pool_running + 1))
-  done
+  fi
   for pid in "${pool_pids[@]}"; do
     wait "$pid" || true
   done
