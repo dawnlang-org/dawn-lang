@@ -298,10 +298,10 @@ def selftest():
             p.name: sha(p) for p in source.iterdir()})))
         native = closure / 'native'
         native.mkdir()
-        for name in ('clean.bin', 'dawn_rt.o'):
+        for name in ('clean.bin', 'clean.jar', 'dawn_rt.o'):
             (native / name).write_bytes(name.encode())
         (native / 'native.json').write_text(json.dumps(dict(files={
-            name: sha(native / name) for name in ('clean.bin', 'dawn_rt.o')})))
+            name: sha(native / name) for name in ('clean.bin', 'clean.jar', 'dawn_rt.o')})))
         verify_prebuilt(closure, build)
         for actual in build.iterdir():
             actual.write_bytes(b'altered compiler closure')
@@ -317,13 +317,16 @@ def selftest():
         else:
             raise AssertionError('accepted rebuilt jar timestamp')
         shutil.copy2(source / jar.name, jar)
-        (native / 'dawn_rt.o').write_bytes(b'altered runtime')
-        try:
-            verify_prebuilt(closure, build)
-        except ValueError:
-            print('PASS closure refusal: altered runtime object')
-        else:
-            raise AssertionError('accepted altered runtime object')
+        for label, fname in [('altered runtime object', 'dawn_rt.o'), ('altered clean jar', 'clean.jar')]:
+            orig = (native / fname).read_bytes()
+            (native / fname).write_bytes(b'altered ' + fname.encode())
+            try:
+                verify_prebuilt(closure, build)
+            except ValueError:
+                print('PASS closure refusal: ' + label)
+            else:
+                raise AssertionError('accepted ' + label)
+            (native / fname).write_bytes(orig)
 
 
 if __name__ == '__main__':
