@@ -98,7 +98,7 @@ def native_identity(snapshot=None):
 def native_seal(directory):
     started = time.monotonic()
     manifest = dict(identity=native_identity(), files={
-        name: sha(directory / name) for name in ('dawn_rt.o', 'clean.bin')})
+        name: sha(directory / name) for name in ('dawn_rt.o', 'clean.bin', 'clean.jar')})
     (directory / 'native.json').write_text(json.dumps(manifest, sort_keys=True) + '\n')
     print('NATIVE_SEAL_METRIC ' + json.dumps(dict(seconds=time.monotonic()-started)), flush=True)
 
@@ -108,7 +108,7 @@ def native_verify(directory, expected=None):
     manifest = json.loads((directory / 'native.json').read_text())
     if manifest['identity'] != (native_identity() if expected is None else expected):
         raise RuntimeError('wrong native source, toolchain or platform identity')
-    if set(manifest['files']) != {'dawn_rt.o', 'clean.bin'}:
+    if set(manifest['files']) != {'dawn_rt.o', 'clean.bin', 'clean.jar'}:
         raise RuntimeError('wrong native closure')
     for name, digest in manifest['files'].items():
         if sha(directory / name) != digest:
@@ -358,14 +358,16 @@ def identity_selftest():
                 raise RuntimeError('accepted ' + name)
         shutil.copytree(TEMP / 'execution-closure/native', directory / 'native')
         native_verify(directory / 'native')
-        with (directory / 'native/clean.bin').open('ab') as stream:
-            stream.write(b'altered')
-        try:
-            native_verify(directory / 'native')
-        except RuntimeError:
-            print('PASS identity refusal: altered clean native', flush=True)
-        else:
-            raise RuntimeError('accepted altered clean native')
+        for label, fname in [('altered clean native', 'clean.bin'), ('altered clean jar', 'clean.jar')]:
+            orig = (directory / 'native' / fname).read_bytes()
+            (directory / 'native' / fname).write_bytes(orig + b'altered')
+            try:
+                native_verify(directory / 'native')
+            except RuntimeError:
+                print('PASS identity refusal: ' + label, flush=True)
+            else:
+                raise RuntimeError('accepted ' + label)
+            (directory / 'native' / fname).write_bytes(orig)
 
 
 if __name__ == '__main__':

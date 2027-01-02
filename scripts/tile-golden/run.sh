@@ -10,7 +10,7 @@
 #   ./scripts/tile-golden/run.sh --record            # re-record the .mlir and .tilebc files
 #   ./scripts/tile-golden/run.sh --shard 1/3         # one round-robin slice of matrix.txt
 #   ./scripts/tile-golden/run.sh --only <item>       # one kernel or one mutant, nothing else
-#   ./scripts/tile-golden/run.sh --prepare <dir>    # build the shared runtime and clean native
+#   ./scripts/tile-golden/run.sh --prepare <dir>    # build the shared runtime, clean native and clean JVM jar
 #   ./scripts/tile-golden/run.sh --prebuilt <dir>   # verify and consume that build
 #
 #   ITEM_TIMES=<file> ./scripts/tile-golden/run.sh   # also append `<item> <seconds>`
@@ -898,6 +898,9 @@ else
 fi
 
 "$root/bin/dawn" --version > /dev/null
+java_bin="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn")"
+[ -n "$java_bin" ] || fail "launcher did not report a Java binary"
+read -r -a jvm_opts <<< "${DAWN_JVM_OPTS:--Xss512m -Xmx2g -XX:+UseSerialGC}"
 
 # The runtime is compiled once; every native build below links this object.
 rt_obj="$work/dawn_rt.o"
@@ -917,6 +920,7 @@ fi
 # helper `.dawn` modules from that family directory into `src/`.
 project() { # dir, package-dir[, kernel-source-rel]
   local dst="$1" pkg="$2" ksrc="${3:-scripts/tile-golden/kernels.dawn}"
+  rm -f "$dst.jar" "$dst.jar.fail.rc" "$dst.jar.fail.out" "$dst.jar.fail.err"
   mkdir -p "$dst/src"
   cp "$root/$ksrc" "$dst/src/main.dawn"
   if [ "$ksrc" != "scripts/tile-golden/kernels.dawn" ]; then
@@ -958,22 +962,35 @@ print("scripts/tile-golden/kernels.dawn")
 PY
 }
 
-# Select (and lazily build once per family source) the clean project and
-# native binary for <ksrc>. Sets clean_proj and clean_bin.
-clean_project_for() { # kernel-source-rel
+# Select (and lazily create once per family source) the clean project dir
+# for <ksrc>. Sets clean_proj without building a native binary, for JVM-only
+# domain probes that reuse the same clean JAR across repeated invocations.
+clean_jvm_project_for() { # kernel-source-rel
   local ksrc="$1"
   if [ "$ksrc" = "scripts/tile-golden/kernels.dawn" ]; then
     clean_proj="$work/clean"
-    clean_bin="$work/clean.bin"
     return 0
   fi
   local slug
   slug="$(printf '%s' "$ksrc" | tr '/.' '__')"
   clean_proj="$work/clean-fam-$slug"
-  clean_bin="$work/clean-fam-$slug.bin"
-  if [ ! -x "$clean_bin" ]; then
+  if [ ! -f "$clean_proj/dawn.toml" ]; then
     project "$clean_proj" "$root/packages/tileir" "$ksrc"
-    build_native "$clean_proj" "$clean_bin"
+  fi
+}
+
+# Select (and lazily build once per family source) the clean project and
+# native binary for <ksrc>. Sets clean_proj and clean_bin.
+clean_project_for() { # kernel-source-rel
+  local ksrc="$1"
+  clean_jvm_project_for "$ksrc"
+  if [ "$ksrc" = "scripts/tile-golden/kernels.dawn" ]; then
+    clean_bin="$work/clean.bin"
+    return 0
+  fi
+  clean_bin="$clean_proj.bin"
+  if [ ! -x "$clean_bin" ]; then
+    build_both "$clean_proj" "$clean_bin"
   fi
 }
 
@@ -982,10 +999,61 @@ fork_pkg() { # dst
   cp -r "$root/packages/tileir" "$1"
 }
 
+# Build a project's executable JVM JAR once per project directory and reuse it
+# across repeated invocations. Compile failures are cached atomically alongside
+# the JAR path so every later call replays the exact exit code and diagnostics.
+ensure_jvm_jar() { # project
+  local project="$1" tmp_jar tmp_out tmp_err brc
+  if [ -f "$project.jar" ]; then
+    return 0
+  fi
+  if [ -f "$project.jar.fail.rc" ]; then
+    return "$(cat "$project.jar.fail.rc")"
+  fi
+  local sid="${BASHPID:-$$}"
+  tmp_jar="$project.jar.tmp.$sid"
+  tmp_out="$project.jar.out.tmp.$sid"
+  tmp_err="$project.jar.err.tmp.$sid"
+  brc=0
+  "$root/bin/dawn" build "$project" -o "$tmp_jar" > "$tmp_out" 2> "$tmp_err" || brc=$?
+  if [ "$brc" -eq 0 ]; then
+    mv -f "$tmp_jar" "$project.jar"
+    rm -f "$tmp_out" "$tmp_err"
+    return 0
+  fi
+  rm -f "$tmp_jar"
+  mv -f "$tmp_out" "$project.jar.fail.out"
+  mv -f "$tmp_err" "$project.jar.fail.err"
+  printf '%s\n' "$brc" > "$project.jar.fail.rc.tmp.$sid"
+  mv -f "$project.jar.fail.rc.tmp.$sid" "$project.jar.fail.rc"
+  return "$brc"
+}
+
 run_jvm() { # project, out, args... ; returns the program's exit code
-  local project="$1" out="$2"
+  local project="$1" out="$2" brc=0
   shift 2
-  "$root/bin/dawn" run "$project" -- "$@" > "$out" 2> "$out.err"
+  ensure_jvm_jar "$project" || brc=$?
+  if [ "$brc" -ne 0 ]; then
+    cp "$project.jar.fail.out" "$out"
+    cp "$project.jar.fail.err" "$out.err"
+    return "$brc"
+  fi
+  "$java_bin" "${jvm_opts[@]}" -XX:-UsePerfData \
+    --add-exports java.base/jdk.internal.vm=ALL-UNNAMED \
+    -jar "$project.jar" "$@" > "$out" 2> "$out.err"
+}
+
+run_jvm_merged() { # project, out, args... ; stdout and stderr merged into out
+  local project="$1" out="$2" brc=0
+  shift 2
+  ensure_jvm_jar "$project" || brc=$?
+  if [ "$brc" -ne 0 ]; then
+    cat "$project.jar.fail.out" "$project.jar.fail.err" > "$out"
+    return "$brc"
+  fi
+  "$java_bin" "${jvm_opts[@]}" -XX:-UsePerfData \
+    --add-exports java.base/jdk.internal.vm=ALL-UNNAMED \
+    -jar "$project.jar" "$@" > "$out" 2>&1
 }
 
 # The clean build is -O2 and the goldens are compared against what it
@@ -997,6 +1065,21 @@ build_native() { # project, bin[, opt]
   "$cc_bin" -std=c11 "${3:--O2}" -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
     -I "$root/runtime/c" -o "$2" "$2.c" "$rt_obj" -lm > "$2.cc" 2>&1 ||
     { cat "$2.cc" >&2; fail "native compile failed for $1"; }
+}
+
+# Build the native binary and executable JVM JAR concurrently so 4-vCPU runners
+# overlap the two independent compiler invocations. Native compile failure still
+# aborts immediately after reaping the JVM build; JVM compile failure is cached
+# atomically by ensure_jvm_jar for run_jvm to replay verbatim.
+build_both() { # project, bin[, opt]
+  local proj="$1" bin="$2" opt="${3:--O2}" jvm_pid nat_pid nrc=0
+  ensure_jvm_jar "$proj" &
+  jvm_pid=$!
+  ( build_native "$proj" "$bin" "$opt" ) &
+  nat_pid=$!
+  wait "$nat_pid" || nrc=$?
+  wait "$jvm_pid" || true
+  [ "$nrc" -eq 0 ] || exit "$nrc"
 }
 
 run_native() { # bin, out, args... ; returns the program's exit code
@@ -1204,14 +1287,20 @@ producer_want="$(sed -n 's/^const PRODUCER: String = "\(.*\)"$/\1/p' "$here/kern
 project "$work/clean" "$root/packages/tileir"
 if [ -n "$prebuilt" ]; then
   cp "$prebuilt/clean.bin" "$work/clean.bin"
+  cp "$prebuilt/clean.jar" "$work/clean.jar"
 else
-build_native "$work/clean" "$work/clean.bin"
+  build_both "$work/clean" "$work/clean.bin"
 fi
 if [ -n "$prepare" ]; then
+  ensure_jvm_jar "$work/clean" || {
+    cat "$work/clean.jar.fail.out" "$work/clean.jar.fail.err" >&2
+    fail "JVM build failed for clean project"
+  }
   cp "$rt_obj" "$prepare/dawn_rt.o"
   cp "$work/clean.bin" "$prepare/clean.bin"
+  cp "$work/clean.jar" "$prepare/clean.jar"
   python3 -B "$root/scripts/tile-prep/full.py" native-seal "$prepare"
-  echo "PASS  prepared runtime and clean native"
+  echo "PASS  prepared runtime, clean native and clean JVM jar"
   exit 0
 fi
 
@@ -1437,7 +1526,7 @@ mutant_project() { # name, module
   [ "$before" != "$after" ] || fail "mutant $name: mutate.py left packages/tileir/src/$module as it was"
   echo "      $name: packages/tileir/src/$module md5 $before -> $after"
   project "$work/m-$name" "$pkg"
-  build_native "$work/m-$name" "$work/m-$name.bin" -O0
+  build_both "$work/m-$name" "$work/m-$name.bin" -O0
 }
 
 # A mutant of a KERNEL, not of packages/tileir: copies whichever kernel source
@@ -3494,7 +3583,7 @@ staged_golden_mutant() { # name, kernel
   local m="$1" k="$2" out backend
   if [ "$m" = staged-invariance ] || [ "$m" = staged-write-leaks ]; then
     kernel_mutant_project "$m"
-    build_native "$work/m-$m" "$work/m-$m.bin" -O0
+    build_both "$work/m-$m" "$work/m-$m.bin" -O0
   else
     mutant_project "$m" dev.dawn
   fi
@@ -3565,7 +3654,7 @@ fi
 flash_output_mutant() { # mutation, entry
   local m="$1" k="$2" backend out
   kernel_mutant_project "$m"
-  build_native "$work/m-$m" "$work/m-$m.bin" -O0
+  build_both "$work/m-$m" "$work/m-$m.bin" -O0
   mutant_run "$m" "$k"
   for backend in jvm native; do
     out="$work/m-$m.$k.$backend"
@@ -3594,7 +3683,7 @@ fi
 flash_policy_mutant() {
   local m="$1" oracle="$2" backend out
   kernel_mutant_project "$m"
-  build_native "$work/m-$m" "$work/m-$m.bin" -O0
+  build_both "$work/m-$m" "$work/m-$m.bin" -O0
   mutant_run "$m" flash_attn_bf16
   for backend in jvm native; do
     out="$work/m-$m.flash_attn_bf16.$backend"
@@ -3627,7 +3716,7 @@ fi
 flash_demo_mutant() {
   local m="$1" backend out
   kernel_mutant_project "$m"
-  build_native "$work/m-$m" "$work/m-$m.bin" -O0
+  build_both "$work/m-$m" "$work/m-$m.bin" -O0
   mutant_run "$m" flash_attn_bf16_demo
   mutant_run_bytecode "$m" flash_attn_bf16_demo
   for backend in jvm native; do
@@ -3706,7 +3795,7 @@ fi
 gemm_mutant() { # mutation, kernel
   local m="$1" k="$2" backend out
   kernel_mutant_project "$m"
-  build_native "$work/m-$m" "$work/m-$m.bin" -O0
+  build_both "$work/m-$m" "$work/m-$m.bin" -O0
   mutant_run "$m" "$k"
   mutant_run_bytecode "$m" "$k"
   for backend in jvm native; do
@@ -3773,13 +3862,13 @@ if run_item rmsnorm-type-rejections; then
     diff -u "$here/rmsnorm-rejected.expected" "$work/rmsnorm-rejected.errors" >&2 || true
     fail "rmsnorm-type-rejections: the expected checker refusals changed"
   }
-  project "$work/rmsnorm-domain" "$root/packages/tileir"
+  clean_jvm_project_for "scripts/tile-golden/kernels.dawn"
   for probe in zero_rows zero_dim dim_over_limit block_non_pow2 block_too_small block_too_large; do
-    if "$root/bin/dawn" run "$work/rmsnorm-domain" -- --rmsnorm-domain-probe "$probe" > "$work/rmsnorm-domain.$probe.out" 2>&1; then
+    if run_jvm_merged "$clean_proj" "$work/rmsnorm-domain.$probe.out" --rmsnorm-domain-probe "$probe"; then
       fail "rmsnorm-type-rejections: invalid domain probe $probe was accepted"
     fi
   done
-  "$root/bin/dawn" run "$work/rmsnorm-domain" -- --rmsnorm-domain-probe ok_all > "$work/rmsnorm-domain.ok.out" 2>&1 || {
+  run_jvm_merged "$clean_proj" "$work/rmsnorm-domain.ok.out" --rmsnorm-domain-probe ok_all || {
     cat "$work/rmsnorm-domain.ok.out" >&2
     fail "rmsnorm-type-rejections: legal BF16/F16/F32 positive controls failed"
   }
@@ -3834,13 +3923,13 @@ if run_item softmax-type-rejections; then
     diff -u "$here/softmax-rejected.expected" "$work/softmax-rejected.errors" >&2 || true
     fail "softmax-type-rejections: the expected checker refusals changed"
   }
-  project "$work/softmax-domain" "$root/packages/tileir"
+  clean_jvm_project_for "scripts/tile-golden/kernels.dawn"
   for probe in zero_rows zero_cols cols_over_limit block_non_pow2 block_too_small block_too_large; do
-    if "$root/bin/dawn" run "$work/softmax-domain" -- --softmax-domain-probe "$probe" > "$work/softmax-domain.$probe.out" 2>&1; then
+    if run_jvm_merged "$clean_proj" "$work/softmax-domain.$probe.out" --softmax-domain-probe "$probe"; then
       fail "softmax-type-rejections: invalid domain probe $probe was accepted"
     fi
   done
-  "$root/bin/dawn" run "$work/softmax-domain" -- --softmax-domain-probe ok_all > "$work/softmax-domain.ok.out" 2>&1 || {
+  run_jvm_merged "$clean_proj" "$work/softmax-domain.ok.out" --softmax-domain-probe ok_all || {
     cat "$work/softmax-domain.ok.out" >&2
     fail "softmax-type-rejections: legal BF16/F16/F32 positive controls failed"
   }
@@ -3895,13 +3984,13 @@ if run_item rope-type-rejections; then
     diff -u "$here/rope-rejected.expected" "$work/rope-rejected.errors" >&2 || true
     fail "rope-type-rejections: the expected checker refusals changed"
   }
-  project "$work/rope-domain" "$root/packages/tileir"
+  clean_jvm_project_for "scripts/tile-golden/kernels.dawn"
   for probe in zero_bh zero_seq max_seq_lt_seq head_dim_96 block_non_pow2 block_too_large; do
-    if "$root/bin/dawn" run "$work/rope-domain" -- --rope-domain-probe "$probe" > "$work/rope-domain.$probe.out" 2>&1; then
+    if run_jvm_merged "$clean_proj" "$work/rope-domain.$probe.out" --rope-domain-probe "$probe"; then
       fail "rope-type-rejections: invalid domain probe $probe was accepted"
     fi
   done
-  "$root/bin/dawn" run "$work/rope-domain" -- --rope-domain-probe ok_all > "$work/rope-domain.ok.out" 2>&1 || {
+  run_jvm_merged "$clean_proj" "$work/rope-domain.ok.out" --rope-domain-probe ok_all || {
     cat "$work/rope-domain.ok.out" >&2
     fail "rope-type-rejections: legal BF16/F16/F32 positive controls failed"
   }
@@ -3956,13 +4045,13 @@ if run_item swiglu-type-rejections; then
     diff -u "$here/swiglu-rejected.expected" "$work/swiglu-rejected.errors" >&2 || true
     fail "swiglu-type-rejections: the expected checker refusals changed"
   }
-  project "$work/swiglu-domain" "$root/packages/tileir"
+  clean_jvm_project_for "scripts/tile-golden/kernels.dawn"
   for probe in zero_rows zero_dim bm_non_pow2 bd_non_pow2 bd_too_small tile_too_large; do
-    if "$root/bin/dawn" run "$work/swiglu-domain" -- --swiglu-domain-probe "$probe" > "$work/swiglu-domain.$probe.out" 2>&1; then
+    if run_jvm_merged "$clean_proj" "$work/swiglu-domain.$probe.out" --swiglu-domain-probe "$probe"; then
       fail "swiglu-type-rejections: invalid domain probe $probe was accepted"
     fi
   done
-  "$root/bin/dawn" run "$work/swiglu-domain" -- --swiglu-domain-probe ok_all > "$work/swiglu-domain.ok.out" 2>&1 || {
+  run_jvm_merged "$clean_proj" "$work/swiglu-domain.ok.out" --swiglu-domain-probe ok_all || {
     cat "$work/swiglu-domain.ok.out" >&2
     fail "swiglu-type-rejections: legal BF16/F16/F32 positive controls failed"
   }
@@ -4017,13 +4106,13 @@ if run_item gqa-fa-type-rejections; then
     diff -u "$here/gqa-fa-rejected.expected" "$work/gqa-fa-rejected.errors" >&2 || true
     fail "gqa-fa-type-rejections: the expected checker refusals changed"
   }
-  project "$work/gqa-fa-domain" "$root/packages/tileir"
+  clean_jvm_project_for "scripts/tile-golden/kernels.dawn"
   for probe in zero_batch zero_seq bad_group bad_d bq_non_pow2 bk_too_small; do
-    if "$root/bin/dawn" run "$work/gqa-fa-domain" -- --gqa-fa-domain-probe "$probe" > "$work/gqa-fa-domain.$probe.out" 2>&1; then
+    if run_jvm_merged "$clean_proj" "$work/gqa-fa-domain.$probe.out" --gqa-fa-domain-probe "$probe"; then
       fail "gqa-fa-type-rejections: invalid domain probe $probe was accepted"
     fi
   done
-  "$root/bin/dawn" run "$work/gqa-fa-domain" -- --gqa-fa-domain-probe ok_all > "$work/gqa-fa-domain.ok.out" 2>&1 || {
+  run_jvm_merged "$clean_proj" "$work/gqa-fa-domain.ok.out" --gqa-fa-domain-probe ok_all || {
     cat "$work/gqa-fa-domain.ok.out" >&2
     fail "gqa-fa-type-rejections: legal BF16/F16 GQA FA positive controls failed"
   }
@@ -4078,13 +4167,13 @@ if run_item splitkv-type-rejections; then
     diff -u "$here/splitkv-rejected.expected" "$work/splitkv-rejected.errors" >&2 || true
     fail "splitkv-type-rejections: the expected checker refusals changed"
   }
-  project "$work/splitkv-domain" "$root/packages/tileir"
+  clean_jvm_project_for "scripts/tile-golden/kernels.dawn"
   for probe in zero_batch zero_splits bad_group bad_d bm_non_pow2 bad_scale; do
-    if "$root/bin/dawn" run "$work/splitkv-domain" -- --split-kv-domain-probe "$probe" > "$work/splitkv-domain.$probe.out" 2>&1; then
+    if run_jvm_merged "$clean_proj" "$work/splitkv-domain.$probe.out" --split-kv-domain-probe "$probe"; then
       fail "splitkv-type-rejections: invalid domain probe $probe was accepted"
     fi
   done
-  "$root/bin/dawn" run "$work/splitkv-domain" -- --split-kv-domain-probe ok_all > "$work/splitkv-domain.ok.out" 2>&1 || {
+  run_jvm_merged "$clean_proj" "$work/splitkv-domain.ok.out" --split-kv-domain-probe ok_all || {
     cat "$work/splitkv-domain.ok.out" >&2
     fail "splitkv-type-rejections: legal BF16/F16 Split-KV positive controls failed"
   }
@@ -4139,13 +4228,13 @@ if run_item ce-type-rejections; then
     diff -u "$here/ce-rejected.expected" "$work/ce-rejected.errors" >&2 || true
     fail "ce-type-rejections: the expected checker refusals changed"
   }
-  project "$work/ce-domain" "$root/packages/tileir"
+  clean_jvm_project_for "scripts/tile-golden/kernels.dawn"
   for probe in zero_rows zero_vocab bad_bv_non_pow2 bad_bv_small bad_bv_large bad_reduce_rows; do
-    if "$root/bin/dawn" run "$work/ce-domain" -- --cross-entropy-domain-probe "$probe" > "$work/ce-domain.$probe.out" 2>&1; then
+    if run_jvm_merged "$clean_proj" "$work/ce-domain.$probe.out" --cross-entropy-domain-probe "$probe"; then
       fail "ce-type-rejections: invalid domain probe $probe was accepted"
     fi
   done
-  "$root/bin/dawn" run "$work/ce-domain" -- --cross-entropy-domain-probe ok_all > "$work/ce-domain.ok.out" 2>&1 || {
+  run_jvm_merged "$clean_proj" "$work/ce-domain.ok.out" --cross-entropy-domain-probe ok_all || {
     cat "$work/ce-domain.ok.out" >&2
     fail "ce-type-rejections: legal BF16/F16/F32 Cross-Entropy positive controls failed"
   }
@@ -4200,13 +4289,13 @@ if run_item ln-type-rejections; then
     diff -u "$here/layernorm-rejected.expected" "$work/ln-rejected.errors" >&2 || true
     fail "ln-type-rejections: the expected checker refusals changed"
   }
-  project "$work/ln-domain" "$root/packages/tileir" "scripts/tile-golden/families/layernorm/kernels.dawn"
+  clean_jvm_project_for "scripts/tile-golden/families/layernorm/kernels.dawn"
   for probe in zero_rows zero_dim dim_over_limit block_non_pow2 block_too_small block_too_large; do
-    if "$root/bin/dawn" run "$work/ln-domain" -- --layernorm-domain-probe "$probe" > "$work/ln-domain.$probe.out" 2>&1; then
+    if run_jvm_merged "$clean_proj" "$work/ln-domain.$probe.out" --layernorm-domain-probe "$probe"; then
       fail "ln-type-rejections: invalid domain probe $probe was accepted"
     fi
   done
-  "$root/bin/dawn" run "$work/ln-domain" -- --layernorm-domain-probe ok_all > "$work/ln-domain.ok.out" 2>&1 || {
+  run_jvm_merged "$clean_proj" "$work/ln-domain.ok.out" --layernorm-domain-probe ok_all || {
     cat "$work/ln-domain.ok.out" >&2
     fail "ln-type-rejections: legal BF16/F16/F32 LayerNorm positive controls failed"
   }
@@ -4261,13 +4350,13 @@ if run_item paged-kv-type-rejections; then
     diff -u "$here/pagedkv-rejected.expected" "$work/pagedkv-rejected.errors" >&2 || true
     fail "paged-kv-type-rejections: the expected checker refusals changed"
   }
-  project "$work/pagedkv-domain" "$root/packages/tileir" "scripts/tile-golden/families/paged_attn/kernels.dawn"
+  clean_jvm_project_for "scripts/tile-golden/families/paged_attn/kernels.dawn"
   for probe in zero_batch bad_group bad_page_size bad_d bad_bk_div bad_scale; do
-    if "$root/bin/dawn" run "$work/pagedkv-domain" -- --paged-attn-domain-probe "$probe" > "$work/pagedkv-domain.$probe.out" 2>&1; then
+    if run_jvm_merged "$clean_proj" "$work/pagedkv-domain.$probe.out" --paged-attn-domain-probe "$probe"; then
       fail "paged-kv-type-rejections: invalid domain probe $probe was accepted"
     fi
   done
-  "$root/bin/dawn" run "$work/pagedkv-domain" -- --paged-attn-domain-probe ok_all > "$work/pagedkv-domain.ok.out" 2>&1 || {
+  run_jvm_merged "$clean_proj" "$work/pagedkv-domain.ok.out" --paged-attn-domain-probe ok_all || {
     cat "$work/pagedkv-domain.ok.out" >&2
     fail "paged-kv-type-rejections: legal BF16/F16 PagedAttention positive controls failed"
   }
@@ -4276,7 +4365,7 @@ fi
 
 if run_item paged-kv-bad-btable-group; then
   kernel_mutant_project paged-kv-bad-btable-group
-  build_native "$work/m-paged-kv-bad-btable-group" "$work/m-paged-kv-bad-btable-group.bin" -O0
+  build_both "$work/m-paged-kv-bad-btable-group" "$work/m-paged-kv-bad-btable-group.bin" -O0
   mutant_run paged-kv-bad-btable-group paged_kv_gqa_p16_d64_bf16
   mutant_run paged-kv-bad-btable-group paged_kv_mqa_wide_g32_bf16
   for backend in jvm native; do
@@ -4314,26 +4403,26 @@ if run_item paged-kv-drop-log2e; then
 fi
 
 if run_item fp8-invalid-plan-reject; then
-  project "$work/fp8-blk-domain" "$root/packages/tileir" "scripts/tile-golden/families/fp8_gemm/kernels.dawn"
+  clean_jvm_project_for "scripts/tile-golden/families/fp8_gemm/kernels.dawn"
   for probe in blk_zero_m blk_zero_k blk_bad_tn blk_bad_tk blk_bad_tm; do
-    if "$root/bin/dawn" run "$work/fp8-blk-domain" -- --fp8-gemm-domain-probe "$probe" > "$work/fp8-blk.$probe.out" 2>&1; then
+    if run_jvm_merged "$clean_proj" "$work/fp8-blk.$probe.out" --fp8-gemm-domain-probe "$probe"; then
       fail "fp8-invalid-plan-reject: invalid primary-track probe $probe was accepted"
     fi
   done
-  "$root/bin/dawn" run "$work/fp8-blk-domain" -- --fp8-gemm-domain-probe ok_all > "$work/fp8-blk.ok.out" 2>&1 || {
+  run_jvm_merged "$clean_proj" "$work/fp8-blk.ok.out" --fp8-gemm-domain-probe ok_all || {
     cat "$work/fp8-blk.ok.out" >&2
     fail "fp8-invalid-plan-reject: positive FP8 GEMM domain control failed"
   }
   echo "PASS  fp8-gemm primary domain: invalid shape/tn/tk/tm refused; legal dual-track accepted"
 fi
 if run_item fp8-mxfp8-bad-block; then
-  project "$work/fp8-mx-domain" "$root/packages/tileir" "scripts/tile-golden/families/fp8_gemm/kernels.dawn"
+  clean_jvm_project_for "scripts/tile-golden/families/fp8_gemm/kernels.dawn"
   for probe in mx_zero_n mx_tk_small mx_tk_non_pow2 mx_tk_not_32; do
-    if "$root/bin/dawn" run "$work/fp8-mx-domain" -- --fp8-gemm-domain-probe "$probe" > "$work/fp8-mx.$probe.out" 2>&1; then
+    if run_jvm_merged "$clean_proj" "$work/fp8-mx.$probe.out" --fp8-gemm-domain-probe "$probe"; then
       fail "fp8-mxfp8-bad-block: invalid MXFP8 block probe $probe was accepted"
     fi
   done
-  "$root/bin/dawn" run "$work/fp8-mx-domain" -- --fp8-gemm-domain-probe ok_all > "$work/fp8-mx.ok.out" 2>&1 || {
+  run_jvm_merged "$clean_proj" "$work/fp8-mx.ok.out" --fp8-gemm-domain-probe ok_all || {
     cat "$work/fp8-mx.ok.out" >&2
     fail "fp8-mxfp8-bad-block: positive MXFP8 domain control failed"
   }
@@ -4389,13 +4478,13 @@ if run_item fp8-mxfp8-bad-k-scale; then
 fi
 
 if run_item llm-bwd-domain-rejections; then
-  project "$work/llm-bwd-domain" "$root/packages/tileir" "scripts/tile-golden/families/llm_bwd/kernels.dawn"
+  clean_jvm_project_for "scripts/tile-golden/families/llm_bwd/kernels.dawn"
   for probe in swiglu_zero_rows swiglu_packed_overflow ce_neg_eps ce_one_eps ce_zero_vocab rms_zero_g rms_g_gt_rows rms_dim_too_big rms_bad_dgamma_bd; do
-    if "$root/bin/dawn" run "$work/llm-bwd-domain" -- --llm-bwd-domain-probe "$probe" > "$work/llm-bwd.$probe.out" 2>&1; then
+    if run_jvm_merged "$clean_proj" "$work/llm-bwd.$probe.out" --llm-bwd-domain-probe "$probe"; then
       fail "llm-bwd-domain-rejections: invalid probe $probe was accepted"
     fi
   done
-  "$root/bin/dawn" run "$work/llm-bwd-domain" -- --llm-bwd-domain-probe ok_all > "$work/llm-bwd.ok.out" 2>&1 || {
+  run_jvm_merged "$clean_proj" "$work/llm-bwd.ok.out" --llm-bwd-domain-probe ok_all || {
     cat "$work/llm-bwd.ok.out" >&2
     fail "llm-bwd-domain-rejections: positive N13a domain control failed"
   }
@@ -4439,13 +4528,13 @@ if run_item rmsnorm-bwd-dgamma-drop-g0; then
 fi
 
 if run_item fabwd-bad-domain-reject; then
-  project "$work/fabwd-domain" "$root/packages/tileir" "scripts/tile-golden/families/fa2_bwd/kernels.dawn"
+  clean_jvm_project_for "scripts/tile-golden/families/fa2_bwd/kernels.dawn"
   for probe in zero_seq_q zero_seq_kv bad_gqa_div bad_d_96 bad_tile_non_pow2 bad_pre_bq bad_scale_zero; do
-    if "$root/bin/dawn" run "$work/fabwd-domain" -- --fa2-bwd-domain-probe "$probe" > "$work/fabwd.$probe.out" 2>&1; then
+    if run_jvm_merged "$clean_proj" "$work/fabwd.$probe.out" --fa2-bwd-domain-probe "$probe"; then
       fail "fabwd-bad-domain-reject: invalid probe $probe was accepted"
     fi
   done
-  "$root/bin/dawn" run "$work/fabwd-domain" -- --fa2-bwd-domain-probe ok_all > "$work/fabwd.ok.out" 2>&1 || {
+  run_jvm_merged "$clean_proj" "$work/fabwd.ok.out" --fa2-bwd-domain-probe ok_all || {
     cat "$work/fabwd.ok.out" >&2
     fail "fabwd-bad-domain-reject: positive N13b domain control failed"
   }
@@ -4492,13 +4581,13 @@ if run_item fabwd-bad-preprocess-delta; then
 fi
 
 if run_item moe-invalid-domain-reject; then
-  project "$work/moe-domain" "$root/packages/tileir" "scripts/tile-golden/families/moe/kernels.dawn"
+  clean_jvm_project_for "scripts/tile-golden/families/moe/kernels.dawn"
   for probe in zero_tokens too_few_experts too_many_experts bad_topk_3 topk_gt_experts ggemm_zero_tiles ggemm_bad_tm combine_bad_bn; do
-    if "$root/bin/dawn" run "$work/moe-domain" -- --moe-domain-probe "$probe" > "$work/moe.$probe.out" 2>&1; then
+    if run_jvm_merged "$clean_proj" "$work/moe.$probe.out" --moe-domain-probe "$probe"; then
       fail "moe-invalid-domain-reject: invalid probe $probe was accepted"
     fi
   done
-  "$root/bin/dawn" run "$work/moe-domain" -- --moe-domain-probe ok_all > "$work/moe.ok.out" 2>&1 || {
+  run_jvm_merged "$clean_proj" "$work/moe.ok.out" --moe-domain-probe ok_all || {
     cat "$work/moe.ok.out" >&2
     fail "moe-invalid-domain-reject: positive N14 domain control failed"
   }
@@ -4542,13 +4631,13 @@ if run_item moe-combine-wrong-slot; then
 fi
 
 if run_item adamw-invalid-domain-reject; then
-  project "$work/adamw-domain" "$root/packages/tileir" "scripts/tile-golden/families/adamw/kernels.dawn"
+  clean_jvm_project_for "scripts/tile-golden/families/adamw/kernels.dawn"
   for probe in zero_n neg_n overflow_i32 bad_bn_64 bad_bn_192 bad_bn_2048 fp32_5arg_bad_bn; do
-    if "$root/bin/dawn" run "$work/adamw-domain" -- --adamw-domain-probe "$probe" > "$work/adamw.$probe.out" 2>&1; then
+    if run_jvm_merged "$clean_proj" "$work/adamw.$probe.out" --adamw-domain-probe "$probe"; then
       fail "adamw-invalid-domain-reject: invalid probe $probe was accepted"
     fi
   done
-  "$root/bin/dawn" run "$work/adamw-domain" -- --adamw-domain-probe ok_all > "$work/adamw.ok.out" 2>&1 || {
+  run_jvm_merged "$clean_proj" "$work/adamw.ok.out" --adamw-domain-probe ok_all || {
     cat "$work/adamw.ok.out" >&2
     fail "adamw-invalid-domain-reject: positive N15 domain control failed"
   }
@@ -4592,13 +4681,13 @@ if run_item adamw-drop-tail-mask; then
 fi
 
 if run_item w4a16-invalid-domain-reject; then
-  project "$work/w4a16-domain" "$root/packages/tileir" "scripts/tile-golden/families/w4a16/kernels.dawn"
+  clean_jvm_project_for "scripts/tile-golden/families/w4a16/kernels.dawn"
   for probe in zero_m bad_n_mod8 bad_group_96 bad_k_mod_g bad_g_mod_bk zero_splits bad_bm bad_bn overflow_i32; do
-    if "$root/bin/dawn" run "$work/w4a16-domain" -- --w4a16-domain-probe "$probe" > "$work/w4a16.$probe.out" 2>&1; then
+    if run_jvm_merged "$clean_proj" "$work/w4a16.$probe.out" --w4a16-domain-probe "$probe"; then
       fail "w4a16-invalid-domain-reject: invalid probe $probe was accepted"
     fi
   done
-  "$root/bin/dawn" run "$work/w4a16-domain" -- --w4a16-domain-probe ok_all > "$work/w4a16.ok.out" 2>&1 || {
+  run_jvm_merged "$clean_proj" "$work/w4a16.ok.out" --w4a16-domain-probe ok_all || {
     cat "$work/w4a16.ok.out" >&2
     fail "w4a16-invalid-domain-reject: positive N16 domain control failed"
   }
@@ -4642,13 +4731,13 @@ if run_item w4a16-splitk-overwrite-acc; then
 fi
 
 if run_item qknorm-invalid-domain-reject; then
-  project "$work/qknorm-domain" "$root/packages/tileir" "scripts/tile-golden/families/qknorm/kernels.dawn"
+  clean_jvm_project_for "scripts/tile-golden/families/qknorm/kernels.dawn"
   for probe in zero_tokens zero_hq zero_hkv bad_head_dim_96 bad_page_size_24 zero_eps neg_eps inf_gamma_offset bad_bh_3 overflow_pool; do
-    if "$root/bin/dawn" run "$work/qknorm-domain" -- --qknorm-domain-probe "$probe" > "$work/qknorm.$probe.out" 2>&1; then
+    if run_jvm_merged "$clean_proj" "$work/qknorm.$probe.out" --qknorm-domain-probe "$probe"; then
       fail "qknorm-invalid-domain-reject: invalid probe $probe was accepted"
     fi
   done
-  "$root/bin/dawn" run "$work/qknorm-domain" -- --qknorm-domain-probe ok_all > "$work/qknorm.ok.out" 2>&1 || {
+  run_jvm_merged "$clean_proj" "$work/qknorm.ok.out" --qknorm-domain-probe ok_all || {
     cat "$work/qknorm.ok.out" >&2
     fail "qknorm-invalid-domain-reject: positive N17 domain control failed"
   }
@@ -4692,13 +4781,13 @@ if run_item qknorm-norm-v-mistake; then
 fi
 
 if run_item ssd-invalid-domain-reject; then
-  project "$work/ssd-domain" "$root/packages/tileir" "scripts/tile-golden/families/ssd/kernels.dawn"
+  clean_jvm_project_for "scripts/tile-golden/families/ssd/kernels.dawn"
   for probe in zero_batch zero_nchunks bad_group_div bad_chunk_size_48 bad_headdim_96 bad_dstate_96 bad_bn_24 bad_pass_bp bad_pass_bn overflow_i32; do
-    if "$root/bin/dawn" run "$work/ssd-domain" -- --ssd-domain-probe "$probe" > "$work/ssd.$probe.out" 2>&1; then
+    if run_jvm_merged "$clean_proj" "$work/ssd.$probe.out" --ssd-domain-probe "$probe"; then
       fail "ssd-invalid-domain-reject: invalid probe $probe was accepted"
     fi
   done
-  "$root/bin/dawn" run "$work/ssd-domain" -- --ssd-domain-probe ok_all > "$work/ssd.ok.out" 2>&1 || {
+  run_jvm_merged "$clean_proj" "$work/ssd.ok.out" --ssd-domain-probe ok_all || {
     cat "$work/ssd.ok.out" >&2
     fail "ssd-invalid-domain-reject: positive N18 domain control failed"
   }
@@ -4742,13 +4831,13 @@ if run_item ssd-bad-group-map; then
 fi
 
 if run_item fp8-fa-invalid-domain-reject; then
-  project "$work/fp8-fa-domain" "$root/packages/tileir" "scripts/tile-golden/families/fp8_fa/kernels.dawn"
+  clean_jvm_project_for "scripts/tile-golden/families/fp8_fa/kernels.dawn"
   for probe in zero_batch zero_seq_q zero_cap_kv bad_gqa_div bad_d_96 bad_bm_48 bad_bn_32 overflow_i32; do
-    if "$root/bin/dawn" run "$work/fp8-fa-domain" -- --fp8-fa-domain-probe "$probe" > "$work/fp8-fa.$probe.out" 2>&1; then
+    if run_jvm_merged "$clean_proj" "$work/fp8-fa.$probe.out" --fp8-fa-domain-probe "$probe"; then
       fail "fp8-fa-invalid-domain-reject: invalid probe $probe was accepted"
     fi
   done
-  "$root/bin/dawn" run "$work/fp8-fa-domain" -- --fp8-fa-domain-probe ok_all > "$work/fp8-fa.ok.out" 2>&1 || {
+  run_jvm_merged "$clean_proj" "$work/fp8-fa.ok.out" --fp8-fa-domain-probe ok_all || {
     cat "$work/fp8-fa.ok.out" >&2
     fail "fp8-fa-invalid-domain-reject: positive N19 domain control failed"
   }
@@ -4805,13 +4894,13 @@ if run_item fp8-fa-swap-head-descales; then
 fi
 
 if run_item n20-invalid-domain-reject; then
-  project "$work/n20-domain" "$root/packages/tileir" "scripts/tile-golden/families/persistent/kernels.dawn"
+  clean_jvm_project_for "scripts/tile-golden/families/persistent/kernels.dawn"
   for probe in zero_m zero_n zero_k bad_gm_zero bad_tm_48 bad_tn_96 mxfp8_cga2 fp8blk_persistent sm90_occ2 moe_zero_tiles moe_bad_gm; do
-    if "$root/bin/dawn" run "$work/n20-domain" -- --n20-domain-probe "$probe" > "$work/n20.$probe.out" 2>&1; then
+    if run_jvm_merged "$clean_proj" "$work/n20.$probe.out" --n20-domain-probe "$probe"; then
       fail "n20-invalid-domain-reject: invalid probe $probe was accepted"
     fi
   done
-  "$root/bin/dawn" run "$work/n20-domain" -- --n20-domain-probe ok_all > "$work/n20.ok.out" 2>&1 || {
+  run_jvm_merged "$clean_proj" "$work/n20.ok.out" --n20-domain-probe ok_all || {
     cat "$work/n20.ok.out" >&2
     fail "n20-invalid-domain-reject: positive N20 domain control failed"
   }
@@ -4839,7 +4928,7 @@ fi
 n20_guardrail_mutant() { # mutant, probe
   local m="$1" probe="$2"
   kernel_mutant_project "$m"
-  build_native "$work/m-$m" "$work/m-$m.bin" -O0
+  build_both "$work/m-$m" "$work/m-$m.bin" -O0
   clean_project_for "scripts/tile-golden/families/persistent/kernels.dawn"
   if run_jvm "$clean_proj" "$work/$m.clean" --n20-domain-probe "$probe"; then
     fail "$m: clean tree accepted guardrail probe $probe"
@@ -4962,7 +5051,7 @@ fi
 entry6_numeric_mutant() {
   local m="$1"
   kernel_mutant_project "$m"
-  build_native "$work/m-$m" "$work/m-$m.bin" -O0
+  build_both "$work/m-$m" "$work/m-$m.bin" -O0
   mutant_run "$m" entry6_dynamic
   mutant_run_bytecode "$m" entry6_dynamic
   for backend in jvm native; do
@@ -5042,7 +5131,7 @@ fi
 read_layout_mutant() {
   local m="$1" k=read_layout_g3 backend out rc=0
   case "$m" in
-    read-n-constant|read-loop-floor|read-no-mask) kernel_mutant_project "$m"; build_native "$work/m-$m" "$work/m-$m.bin" -O0 ;;
+    read-n-constant|read-loop-floor|read-no-mask) kernel_mutant_project "$m"; build_both "$work/m-$m" "$work/m-$m.bin" -O0 ;;
     *) mutant_project "$m" prog.dawn ;;
   esac
   if [ "$m" = read-no-mask ]; then k=read_mask; fi
@@ -5112,7 +5201,7 @@ combiner_contract_checks() { # item, expected red group (empty for clean)
   if [ -n "$red" ]; then python3 "$here/mutate.py" "$m" "$tree"; fi
   project "$tree/probe" "$tree/packages/tileir"
   cp "$here/combiner-contract.dawn" "$tree/probe/src/main.dawn"
-  build_native "$tree/probe" "$tree/probe.bin" -O0
+  build_both "$tree/probe" "$tree/probe.bin" -O0
   for backend in jvm native; do
     out="$tree/$backend.out"
     rc=0
@@ -5155,7 +5244,7 @@ dynamic_geometry_checks() { # item, expected red group (empty for clean)
   if [ -n "$red" ]; then python3 "$here/mutate.py" "$m" "$tree"; fi
   project "$tree/probe" "$root/packages/tileir"
   cp "$here/dynamic-geometry.dawn" "$tree/probe/src/main.dawn"
-  DAWN_STD="$tree/std" build_native "$tree/probe" "$tree/probe.bin" -O0
+  DAWN_STD="$tree/std" build_both "$tree/probe" "$tree/probe.bin" -O0
   for backend in jvm native; do
     out="$tree/$backend.out"
     rc=0
