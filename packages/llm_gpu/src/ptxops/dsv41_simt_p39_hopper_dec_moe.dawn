@@ -21,9 +21,16 @@
 #      H200's 50 MB L2 for activations, and Phase 24 `lop3.b32` unpacks KGN16
 #      weights directly into FP16 Tensor Cores (`989 TFLOPS`).
 #   3. `w13_bn8_bm32` uses `BM = 32` (`grid.x = 18`) and splits K=5120 across
-#      two warp pairs inside each 128-thread CTA (intra-CTA Split-K=2) at
-#      `reg = 48` (`10 CTAs/SM`) with zero global atomics, saturating all 132
-#      H200 SMs smoothly across `nt = 2..48`.
+#      two warp pairs inside each 128-thread CTA (intra-CTA Split-K=2) with
+#      zero global atomics. In real speculative decode (`n_tok in 18..48`),
+#      87%-98% of active expert tiles have `t_cnt in {1, 2}`: because `t_cnt`
+#      is CTA-uniform, `w13_bn8_bm32` (`min_ctas_per_sm = 9`, `reg = 56`,
+#      `local = 0`) and `w2_bn8_bf16` (`min_ctas_per_sm = 10`, `reg = 48`,
+#      `local = 0`) dispatch `t_cnt == 1` and `t_cnt == 2` to zero-`SHFL`,
+#      zero-`IMAD` `cp.async` SMEM-X + `fma.rn.f16x2` fast paths inside the
+#      exact same `6,240 B` / `8,224 B` SMEM footprint, breaking the ALU/MIO
+#      bottleneck from ~61% to 76%-86% of H200 HBM3e roof while `t_cnt >= 3`
+#      (or unaligned `k_dim`) falls back to the `ldmatrix` + `m16n8k16` path.
 #   4. `w2_bn8_bf16` (`BM = 128`, `grid.x = 40`, all 128 threads writing) emits
 #      coalesced 128-bit `st.global.cs.v4.b32` BF16 6-slot outputs
 #      (`61,440 B/tok`), directly unlocking `p17` `lamport_fused_hc`
@@ -112,8 +119,10 @@ use simt/value.{
   f32_mul_hex,
   f32_neg,
   f32_rcp_approx,
+  fma_f16x2,
   ge_s32,
   global_addr,
+  le_u32,
   load_global_f32,
   load_global_s32,
   load_global_u32,
@@ -122,15 +131,18 @@ use simt/value.{
   load_shared_f32,
   load_shared_u32,
   load_shared_v4_f32,
+  load_shared_v4_u32,
   lop3_b32,
   lt_u32,
   lt_u32_reg,
+  mul_f16x2,
   mul_wide_u32_imm,
   ne_u32,
   pack_b16x2,
   pdl_launch_dependents,
   pdl_wait,
   selp_u32,
+  shfl_bfly_f32,
   shfl_idx_f32_reg,
   shfl_idx_u32_reg,
   store_global_u32,
@@ -140,6 +152,7 @@ use simt/value.{
   u32_add_imm,
   u32_and_imm,
   u32_const,
+  unpack_f16x2,
   zext_u64,
 }
 use simt/warp.{warp_prefix_sum_u32}
@@ -171,6 +184,7 @@ pub const DSV41_SIMT_P39_NUM_EXPERTS: Int = 384
 
 const P39_KGN16_MASK_MAG: Int = 234884608
 const P39_KGN16_MASK_SGN: Int = 2147516416
+const P39_KGN16_MASK_M0: Int = 2382401024
 const P39_LOP3_AND_OR: Int = 234
 
 fn p39_err(kind: String, msg: String) -> ForeignError =
@@ -350,6 +364,141 @@ fn p39_epi_swz_32(tok_local: Reg[U32T], local_row: Reg[U32T]) -> Reg[U32T] !Simt
   (tl << 7) + (c_swz << 2)
 }
 
+# Copy one `[8 tokens, <=128 FP16]` (`BK = 128`, `2048 B`) slice into a single
+# flat `2048 B` SMEM tile (`4 x 512 B` per warp), guarding every warp against
+# `n_groups` so tail `k_dim % 128 == 64` (e.g. `k_dim = 576`) never issues an
+# out-of-bounds global read.
+fn p39_cp_x_bk128_flat(
+  sx: SmemTile,
+  warp: Reg[U32T],
+  cp_smem_off: Reg[U32T],
+  cp_row_base: Reg[U64T],
+  bk128_idx: Reg[U32T],
+  n_groups: Reg[U32T],
+  cp_valid: Pred,
+) -> Unit !Simt = {
+  let grp_idx = (bk128_idx << 2) + warp
+  let g_ok = lt_u32_reg(grp_idx, n_groups)
+  let g_safe = selp_u32(g_ok, grp_idx, u32_const(0))
+  let src_sz = selp_u32(and_pred(cp_valid, g_ok), u32_const(16), u32_const(0))
+  cp_async_ca_l2_256b(
+    sx.base + (warp << 9) + cp_smem_off,
+    cp_row_base + mul_wide_u32_imm(g_safe, 64),
+    src_sz,
+    cp_size = 16,
+  )
+  cp_async_commit_group()
+}
+
+# Zero-SHFL / zero-IMAD KGN16 unpack + `fma.rn.f16x2` dot-product helpers for
+# CTA-uniform `t_cnt == 1` and `t_cnt == 2` tiles (each lane owns its output
+# row directly while `X` streams from SMEM).
+fn p39_dot1_init(w: Reg[U32T], xv: Vec4U32) -> (Reg[U32T], Reg[U32T]) !Simt = {
+  let u0 = u32_and_imm(w, P39_KGN16_MASK_M0)
+  let a0 = mul_f16x2(u0, xv.w0)
+  let u1 = u32_and_imm(w << 3, P39_KGN16_MASK_M0)
+  let a1 = mul_f16x2(u1, xv.w1)
+  let u2 = lop3_b32(w << 2, u32_const(P39_KGN16_MASK_SGN), u32_and_imm(w << 6, P39_KGN16_MASK_MAG), P39_LOP3_AND_OR)
+  let b0 = fma_f16x2(u2, xv.w2, a0)
+  let u3 = lop3_b32(w << 1, u32_const(P39_KGN16_MASK_SGN), u32_and_imm(w << 9, P39_KGN16_MASK_MAG), P39_LOP3_AND_OR)
+  let b1 = fma_f16x2(u3, xv.w3, a1)
+  (b0, b1)
+}
+
+fn p39_dot1_acc(
+  w: Reg[U32T],
+  xv: Vec4U32,
+  a0: Reg[U32T],
+  a1: Reg[U32T],
+) -> (Reg[U32T], Reg[U32T]) !Simt = {
+  let u0 = u32_and_imm(w, P39_KGN16_MASK_M0)
+  let c0 = fma_f16x2(u0, xv.w0, a0)
+  let u1 = u32_and_imm(w << 3, P39_KGN16_MASK_M0)
+  let c1 = fma_f16x2(u1, xv.w1, a1)
+  let u2 = lop3_b32(w << 2, u32_const(P39_KGN16_MASK_SGN), u32_and_imm(w << 6, P39_KGN16_MASK_MAG), P39_LOP3_AND_OR)
+  let d0 = fma_f16x2(u2, xv.w2, c0)
+  let u3 = lop3_b32(w << 1, u32_const(P39_KGN16_MASK_SGN), u32_and_imm(w << 9, P39_KGN16_MASK_MAG), P39_LOP3_AND_OR)
+  let d1 = fma_f16x2(u3, xv.w3, c1)
+  (d0, d1)
+}
+
+fn p39_fold_1tok_sm(
+  w: Vec4U32,
+  sc: Reg[F32T],
+  sx_addr: Reg[U32T],
+  acc: Reg[F32T],
+) -> Reg[F32T] !Simt = {
+  let (a0, a1) = p39_dot1_init(w.w0, load_shared_v4_u32(sx_addr))
+  let (b0, b1) = p39_dot1_acc(w.w1, load_shared_v4_u32(u32_add_imm(sx_addr, 16)), a0, a1)
+  let (c0, c1) = p39_dot1_acc(w.w2, load_shared_v4_u32(u32_add_imm(sx_addr, 32)), b0, b1)
+  let (d0, d1) = p39_dot1_acc(w.w3, load_shared_v4_u32(u32_add_imm(sx_addr, 48)), c0, c1)
+  let (f0, f1) = unpack_f16x2(d0)
+  let (f2, f3) = unpack_f16x2(d1)
+  f32_fma((f0 + f1) + (f2 + f3), sc, acc)
+}
+
+fn p39_dot2_sm_init(
+  w: Reg[U32T],
+  sxa: Reg[U32T],
+  sxb: Reg[U32T],
+) -> (Reg[U32T], Reg[U32T], Reg[U32T], Reg[U32T]) !Simt = {
+  let u0 = u32_and_imm(w, P39_KGN16_MASK_M0)
+  let u1 = u32_and_imm(w << 3, P39_KGN16_MASK_M0)
+  let u2 = lop3_b32(w << 2, u32_const(P39_KGN16_MASK_SGN), u32_and_imm(w << 6, P39_KGN16_MASK_MAG), P39_LOP3_AND_OR)
+  let u3 = lop3_b32(w << 1, u32_const(P39_KGN16_MASK_SGN), u32_and_imm(w << 9, P39_KGN16_MASK_MAG), P39_LOP3_AND_OR)
+  let xa = load_shared_v4_u32(sxa)
+  let a0 = fma_f16x2(u2, xa.w2, mul_f16x2(u0, xa.w0))
+  let a1 = fma_f16x2(u3, xa.w3, mul_f16x2(u1, xa.w1))
+  let xb = load_shared_v4_u32(sxb)
+  let b0 = fma_f16x2(u2, xb.w2, mul_f16x2(u0, xb.w0))
+  let b1 = fma_f16x2(u3, xb.w3, mul_f16x2(u1, xb.w1))
+  (a0, a1, b0, b1)
+}
+
+fn p39_dot2_sm_acc(
+  w: Reg[U32T],
+  sxa: Reg[U32T],
+  sxb: Reg[U32T],
+  a0: Reg[U32T],
+  a1: Reg[U32T],
+  b0: Reg[U32T],
+  b1: Reg[U32T],
+) -> (Reg[U32T], Reg[U32T], Reg[U32T], Reg[U32T]) !Simt = {
+  let u0 = u32_and_imm(w, P39_KGN16_MASK_M0)
+  let u1 = u32_and_imm(w << 3, P39_KGN16_MASK_M0)
+  let u2 = lop3_b32(w << 2, u32_const(P39_KGN16_MASK_SGN), u32_and_imm(w << 6, P39_KGN16_MASK_MAG), P39_LOP3_AND_OR)
+  let u3 = lop3_b32(w << 1, u32_const(P39_KGN16_MASK_SGN), u32_and_imm(w << 9, P39_KGN16_MASK_MAG), P39_LOP3_AND_OR)
+  let xa = load_shared_v4_u32(sxa)
+  let na0 = fma_f16x2(u2, xa.w2, fma_f16x2(u0, xa.w0, a0))
+  let na1 = fma_f16x2(u3, xa.w3, fma_f16x2(u1, xa.w1, a1))
+  let xb = load_shared_v4_u32(sxb)
+  let nb0 = fma_f16x2(u2, xb.w2, fma_f16x2(u0, xb.w0, b0))
+  let nb1 = fma_f16x2(u3, xb.w3, fma_f16x2(u1, xb.w1, b1))
+  (na0, na1, nb0, nb1)
+}
+
+fn p39_fold_2tok_sm(
+  w: Vec4U32,
+  sc: Reg[F32T],
+  sxa: Reg[U32T],
+  sxb: Reg[U32T],
+  ca: Reg[F32T],
+  cb: Reg[F32T],
+) -> (Reg[F32T], Reg[F32T]) !Simt = {
+  let (a0, a1, b0, b1) = p39_dot2_sm_init(w.w0, sxa, sxb)
+  let (a2, a3, b2, b3) = p39_dot2_sm_acc(w.w1, u32_add_imm(sxa, 16), u32_add_imm(sxb, 16), a0, a1, b0, b1)
+  let (a4, a5, b4, b5) = p39_dot2_sm_acc(w.w2, u32_add_imm(sxa, 32), u32_add_imm(sxb, 32), a2, a3, b2, b3)
+  let (a6, a7, b6, b7) = p39_dot2_sm_acc(w.w3, u32_add_imm(sxa, 48), u32_add_imm(sxb, 48), a4, a5, b4, b5)
+  let (fa0, fa1) = unpack_f16x2(a6)
+  let (fa2, fa3) = unpack_f16x2(a7)
+  let (fb0, fb1) = unpack_f16x2(b6)
+  let (fb2, fb3) = unpack_f16x2(b7)
+  (
+    f32_fma((fa0 + fa1) + (fa2 + fa3), sc, ca),
+    f32_fma((fb0 + fb1) + (fb2 + fb3), sc, cb),
+  )
+}
+
 # Copy one `[8 tokens, 128 FP16]` (`BK = 128`, `2048 B`) slice into four
 # distinct `512 B` SMEM regions (`s_a..s_d`) using all 4 warps (`128` threads,
 # one `16 B` `cp.async` per thread).
@@ -466,31 +615,6 @@ fn p39_step_bk128_shfl(
 
   let b3 = ldmatrix_m8n8_x4(s_d.base + ld_off, 0, trans = false)
   p39_consume_grp_shfl(w3, s3, b3, gid, mult_m, mult_s, g2, u2)
-}
-
-# 2-group `BK = 64` step with both 512 B `LDG.E.128`s issued upfront.
-fn p39_step_bk64_shfl(
-  s_a: SmemTile,
-  s_b: SmemTile,
-  ld_off: Reg[U32T],
-  pw0: Reg[U64T],
-  ps0: Reg[U64T],
-  step_qw: Reg[U64T],
-  step_sw: Reg[U64T],
-  gid: Reg[U32T],
-  mult_m: Reg[U32T],
-  mult_s: Reg[U32T],
-  c0: Vec4F32,
-  c1: Vec4F32,
-) -> (Vec4F32, Vec4F32) !Simt = {
-  let w0 = load_global_v4_u32_cs(pw0, 0, l2_256b = true)
-  let s0 = p39_load_scale_nc(ps0)
-  let w1 = load_global_v4_u32_cs(pw0 + step_qw, 0, l2_256b = true)
-  let s1 = p39_load_scale_nc(ps0 + step_sw)
-  let b0 = ldmatrix_m8n8_x4(s_a.base + ld_off, 0, trans = false)
-  let (g0, u0) = p39_consume_grp_shfl(w0, s0, b0, gid, mult_m, mult_s, c0, c1)
-  let b1 = ldmatrix_m8n8_x4(s_b.base + ld_off, 0, trans = false)
-  p39_consume_grp_shfl(w1, s1, b1, gid, mult_m, mult_s, g0, u0)
 }
 
 # ---- 2. 1-CTA `BN = 8` Expert Grouper + Tile Builder (`256` threads) ----
@@ -1143,39 +1267,27 @@ pub(pkg) fn dsv41_simt_p39_h90_moe_w13_bn8_def(
 }
 
 # `BM = 32` intra-CTA Split-K=2 `W13` (`128` threads = 2 warp pairs x 2 row warps):
-# all 4 warps cooperate to load `BK = 128` (`4 x 512 B`) per ping-pong stage;
-# warps 0..1 compute even `BK = 64` halves (`k = 0..63`) while warps 2..3
-# compute odd `BK = 64` halves (`k = 64..127`), then reduce in SMEM before SwiGLU.
+# dispatches CTA-uniform `t_cnt == 1` (`k_dim % 1024 == 0`) and `t_cnt == 2`
+# (`k_dim % 512 == 0`) tiles onto zero-SHFL / zero-IMAD `cp.async` SMEM-X +
+# `fma.rn.f16x2` fast paths inside the exact same `6,240 B` SMEM budget, while
+# `t_cnt >= 3` (or smaller `k_dim`) runs the `ldmatrix` + `m16n8k16` path.
+# Zero live values are carried across the three mutually exclusive loops so
+# `ptxas` holds `56` regs (`9 CTAs/SM`, `local = 0`) across all paths.
 fn p39_w13_bm32_body(p: P39W13Dev, use_pdl: Bool) -> Unit !Simt = {
   let Dsv41SimtP39W13Params {
     x_paired_f16, w_q, w_s, sorted_ts, global_w,
     tile_eid, tile_start, tile_cnt, num_tiles, out_inter,
     inter_loc, k_dim, n_tok, max_tiles, swiglu_lim,
   } = p
-  let _ = n_tok
-  let s_p0a = alloc_smem("p39_w13s_p0a", 512, align = 16)
-  let s_p0b = alloc_smem("p39_w13s_p0b", 512, align = 16)
-  let s_p0c = alloc_smem("p39_w13s_p0c", 512, align = 16)
-  let s_p0d = alloc_smem("p39_w13s_p0d", 512, align = 16)
-  let s_p1a = alloc_smem("p39_w13s_p1a", 512, align = 16)
-  let s_p1b = alloc_smem("p39_w13s_p1b", 512, align = 16)
-  let s_p1c = alloc_smem("p39_w13s_p1c", 512, align = 16)
-  let s_p1d = alloc_smem("p39_w13s_p1d", 512, align = 16)
+  let sx0 = alloc_smem("p39_w13s_x0", 2048, align = 16)
+  let sx1 = alloc_smem("p39_w13s_x1", 2048, align = 16)
   let s_red_g = alloc_smem("p39_w13s_red_g", 1024, align = 16)
   let s_red_u = alloc_smem("p39_w13s_red_u", 1024, align = 16)
   let s_ts = alloc_smem("p39_w13s_ts", 32, align = 16)
   let s_tok = alloc_smem("p39_w13s_tok", 32, align = 16)
   let s_tw = alloc_smem("p39_w13s_tw", 32, align = 16)
 
-  let tid = tid_x()
-  let warp = cta_warp_id()
-  let lane = u32_and_imm(tid, 31)
-  let gid = lane >> 2
-  let tg = u32_and_imm(lane, 3)
-  let (mult_m, mult_s) = p39_lane_unpack_mults(tg)
   let z0 = u32_const(0)
-  let m_tile = cta_x()
-  let n_tile = cta_y()
 
   if use_pdl {
     pdl_wait()
@@ -1183,251 +1295,481 @@ fn p39_w13_bm32_body(p: P39W13Dev, use_pdl: Bool) -> Unit !Simt = {
 
   let nt_raw = load_global_u32(global_addr(num_tiles), 0, nc = false)
   let n_tiles = selp_u32(lt_u32_reg(nt_raw, max_tiles), nt_raw, max_tiles)
-  let do_work = selp_u32(lt_u32_reg(n_tile, n_tiles), u32_const(1), z0)
+  let do_work = selp_u32(lt_u32_reg(cta_y(), n_tiles), u32_const(1), z0)
 
   for _ in device_for_reg(z0, do_work, 1) {
-    let t_off = zext_u64(n_tile << 2)
-    let eid_raw = load_global_u32(global_addr(tile_eid) + t_off, 0, nc = false)
-    let t_start = load_global_u32(global_addr(tile_start) + t_off, 0, nc = false)
-    let t_cnt_raw = load_global_u32(global_addr(tile_cnt) + t_off, 0, nc = false)
-    let eid_safe = selp_u32(lt_u32(eid_raw, DSV41_SIMT_P39_NUM_EXPERTS), eid_raw, z0)
+    let t_cnt_raw = load_global_u32(global_addr(tile_cnt) + zext_u64(cta_y() << 2), 0, nc = false)
     let t_cnt = selp_u32(lt_u32(t_cnt_raw, 9), t_cnt_raw, u32_const(8))
+    let is_t1 = selp_u32(
+      and_pred(eq_u32(t_cnt, 1), eq_u32(u32_and_imm(k_dim, 1023), 0)),
+      u32_const(1),
+      z0,
+    )
+    let is_t2 = selp_u32(
+      and_pred(eq_u32(t_cnt, 2), eq_u32(u32_and_imm(k_dim, 511), 0)),
+      u32_const(1),
+      z0,
+    )
+    let is_tc = selp_u32(
+      and_pred(ne_u32(t_cnt, 0), eq_u32(is_t1 + is_t2, 0)),
+      u32_const(1),
+      z0,
+    )
 
-    if lt_u32(tid, 8) {
-      let ti = u32_and_imm(tid, 7)
-      var ts_v: Reg[U32T] = z0
-      var tok_v: Reg[U32T] = z0
-      var tw_v: Reg[F32T] = f32_hex("00000000")
-      if lt_u32_reg(ti, t_cnt) {
-        ts_v = load_global_u32(global_addr(sorted_ts) + zext_u64((t_start + ti) << 2), 0, nc = false)
-        tok_v = div_u32_imm(ts_v, 6)
-        tw_v = load_global_f32(global_addr(global_w) + zext_u64(ts_v << 2), 0, nc = false)
+    # Fast path 1 (`t_cnt == 1`, `k_dim % 1024 == 0`): zero SHFL, zero IMAD,
+    # ping-pong 16-group `cp.async` SMEM-X + `fma.rn.f16x2` + intra-CTA Split-K=2.
+    for _b1 in device_for_reg(z0, is_t1, 1) {
+      let tid = tid_x()
+      let warp = cta_warp_id()
+      let lane = u32_and_imm(tid, 31)
+      let m_tile = cta_x()
+      let t_off = zext_u64(cta_y() << 2)
+      let n6 = (n_tok << 2) + (n_tok << 1)
+      let eid_raw = load_global_u32(global_addr(tile_eid) + t_off, 0, nc = false)
+      let t_start_raw = load_global_u32(global_addr(tile_start) + t_off, 0, nc = false)
+      let eid_safe = selp_u32(lt_u32(eid_raw, DSV41_SIMT_P39_NUM_EXPERTS), eid_raw, z0)
+      let t_start = selp_u32(lt_u32_reg(t_start_raw, n6), t_start_raw, z0)
+      let ts0_raw = load_global_u32(global_addr(sorted_ts) + zext_u64(t_start << 2), 0, nc = false)
+      let ts0 = selp_u32(lt_u32_reg(ts0_raw, n6), ts0_raw, z0)
+      let tok0 = div_u32_imm(ts0, 6)
+      let n_groups = k_dim >> 5
+      let n_half_g = n_groups >> 1
+      let step_sw = inter_loc << 1
+      let step_qw = inter_loc << 5
+      let w_row = u32_and_imm(warp, 1)
+      let w_half = warp >> 1
+      let rb = (m_tile << 1) + w_row
+      let rb_safe = selp_u32(lt_u32_reg(rb, inter_loc >> 4), rb, z0)
+      let k0_grp = selp_u32(eq_u32(w_half, 1), n_half_g, z0)
+      let sw_base = (zext_u64(eid_safe) * zext_u64(n_groups) + zext_u64(k0_grp)) * zext_u64(step_sw) +
+        zext_u64((rb_safe << 5) + lane)
+      var pw: Reg[U64T] = global_addr(w_q) + (sw_base << 4)
+      var ps: Reg[U64T] = global_addr(w_s) + sw_base
+      let cp_half = tid >> 6
+      let cp_base = global_addr(x_paired_f16) +
+        mul_wide_u32_imm(tok0 * n_groups + selp_u32(eq_u32(cp_half, 1), n_half_g, z0), 64) +
+        zext_u64(u32_and_imm(tid, 63) << 4)
+      let cp_sm = tid << 4
+      let my_sm = w_half << 10
+      let n_ch = n_half_g >> 4
+      cp_async_ca_l2_256b(sx0.base + cp_sm, cp_base, u32_const(16), cp_size = 16)
+      cp_async_commit_group()
+      var c: Reg[F32T] = f32_hex("00000000")
+      for ch in device_for_reg(z0, n_ch, 2) {
+        let ch1 = u32_add_imm(ch, 1)
+        let ok1 = lt_u32_reg(ch1, n_ch)
+        cp_async_ca_l2_256b(
+          sx1.base + cp_sm,
+          cp_base + mul_wide_u32_imm(selp_u32(ok1, ch1, z0), 1024),
+          selp_u32(ok1, u32_const(16), z0),
+          cp_size = 16,
+        )
+        cp_async_commit_group()
+        cp_async_wait_group(1)
+        cta_barrier()
+        for g in device_range(0, 8) {
+          let sm0 = sx0.base + my_sm + (g << 7)
+          let w0 = load_global_v4_u32_cs(pw, 0, l2_256b = true)
+          let s0 = p39_load_scale_nc(ps)
+          pw = pw + zext_u64(step_qw)
+          ps = ps + zext_u64(step_sw)
+          let w1 = load_global_v4_u32_cs(pw, 0, l2_256b = true)
+          let s1 = p39_load_scale_nc(ps)
+          pw = pw + zext_u64(step_qw)
+          ps = ps + zext_u64(step_sw)
+          c = p39_fold_1tok_sm(w0, s0, sm0, c)
+          c = p39_fold_1tok_sm(w1, s1, u32_add_imm(sm0, 64), c)
+        }
+        cta_barrier()
+        let ch2 = u32_add_imm(ch, 2)
+        let ok2 = lt_u32_reg(ch2, n_ch)
+        cp_async_ca_l2_256b(
+          sx0.base + cp_sm,
+          cp_base + mul_wide_u32_imm(selp_u32(ok2, ch2, z0), 1024),
+          selp_u32(ok2, u32_const(16), z0),
+          cp_size = 16,
+        )
+        cp_async_commit_group()
+        cp_async_wait_group(1)
+        cta_barrier()
+        if ok1 {
+          for g in device_range(0, 8) {
+            let sm1 = sx1.base + my_sm + (g << 7)
+            let w0 = load_global_v4_u32_cs(pw, 0, l2_256b = true)
+            let s0 = p39_load_scale_nc(ps)
+            pw = pw + zext_u64(step_qw)
+            ps = ps + zext_u64(step_sw)
+            let w1 = load_global_v4_u32_cs(pw, 0, l2_256b = true)
+            let s1 = p39_load_scale_nc(ps)
+            pw = pw + zext_u64(step_qw)
+            ps = ps + zext_u64(step_sw)
+            c = p39_fold_1tok_sm(w0, s0, sm1, c)
+            c = p39_fold_1tok_sm(w1, s1, u32_add_imm(sm1, 64), c)
+          }
+        }
+        cta_barrier()
       }
-      store_shared_u32(s_ts.base + (ti << 2), ts_v, 0)
-      store_shared_u32(s_tok.base + (ti << 2), tok_v, 0)
-      store_shared_f32(s_tw.base + (ti << 2), tw_v, 0)
-    }
-    cta_barrier()
-
-    let cp_r = u32_and_imm(lane >> 2, 7)
-    let cp_c = u32_and_imm(lane, 3)
-    let cp_swz_c = u32_and_imm(cp_c ^ (cp_r >> 1), 3)
-    let cp_smem_off = (cp_r << 6) + (cp_swz_c << 4)
-    let ld_off = p39_ldmatrix_n8_off(lane)
-
-    let n_groups = k_dim >> 5
-    let n_bk128 = k_dim >> 7
-    let n_pairs = n_bk128 >> 1
-    let has_tail = ne_u32(u32_and_imm(n_bk128, 1), 0)
-    let step_sw = zext_u64(inter_loc << 1)
-    let step_qw = zext_u64(inter_loc << 5)
-    let step_sw2 = step_sw + step_sw
-    let step_qw2 = step_qw + step_qw
-    let step_sw4 = step_sw2 + step_sw2
-    let step_qw4 = step_qw2 + step_qw2
-
-    let cp_valid = lt_u32_reg(cp_r, t_cnt)
-    let cp_tok = selp_u32(cp_valid, load_shared_u32(s_tok.base + (cp_r << 2), 0), z0)
-    let cp_row_base = global_addr(x_paired_f16) + mul_wide_u32_imm(cp_tok * n_bk128, 256) + zext_u64(cp_c << 4)
-
-    let w_row = u32_and_imm(warp, 1)
-    let w_half = warp >> 1
-    let rb = (m_tile << 1) + w_row
-    let rb_safe = selp_u32(lt_u32_reg(rb, inter_loc >> 4), rb, z0)
-    let k_init_sw = zext_u64(selp_u32(eq_u32(w_half, 1), inter_loc << 2, z0))
-    let sw_base = (zext_u64(eid_safe) * zext_u64(n_groups)) * zext_u64(inter_loc << 1) +
-      zext_u64((rb_safe << 5) + lane) + k_init_sw
-    var pw: Reg[U64T] = global_addr(w_q) + (sw_base << 4)
-    var ps: Reg[U64T] = global_addr(w_s) + sw_base
-
-    var g0: Reg[F32T] = f32_hex("00000000")
-    var g1: Reg[F32T] = f32_hex("00000000")
-    var g2: Reg[F32T] = f32_hex("00000000")
-    var g3: Reg[F32T] = f32_hex("00000000")
-    var u0: Reg[F32T] = f32_hex("00000000")
-    var u1: Reg[F32T] = f32_hex("00000000")
-    var u2: Reg[F32T] = f32_hex("00000000")
-    var u3: Reg[F32T] = f32_hex("00000000")
-
-    p39_cp_x_bk128(s_p0a, s_p0b, s_p0c, s_p0d, warp, cp_smem_off, cp_row_base, z0, n_bk128, cp_valid)
-
-    for bp in device_for_reg(z0, n_pairs, 1) {
-      let b_even = bp << 1
-      let b_odd = u32_add_imm(b_even, 1)
-      let b_next = u32_add_imm(b_even, 2)
-
-      p39_cp_x_bk128(s_p1a, s_p1b, s_p1c, s_p1d, warp, cp_smem_off, cp_row_base, b_odd, n_bk128, cp_valid)
-      cp_async_wait_group(1)
+      cp_async_wait_all()
+      let slot_off = ((w_row << 5) + lane) << 2
+      if eq_u32(w_half, 1) {
+        store_shared_f32(s_red_g.base + slot_off, c, 0)
+      }
       cta_barrier()
-
       if eq_u32(w_half, 0) {
-        let (ng, nu) = p39_step_bk64_shfl(
-          s_p0a, s_p0b, ld_off, pw, ps, step_qw, step_sw, gid, mult_m, mult_s,
-          Vec4F32 { v0 = g0, v1 = g1, v2 = g2, v3 = g3 },
-          Vec4F32 { v0 = u0, v1 = u1, v2 = u2, v3 = u3 },
-        )
-        g0 = ng.v0
-        g1 = ng.v1
-        g2 = ng.v2
-        g3 = ng.v3
-        u0 = nu.v0
-        u1 = nu.v1
-        u2 = nu.v2
-        u3 = nu.v3
-      } else {
-        let (ng, nu) = p39_step_bk64_shfl(
-          s_p0c, s_p0d, ld_off, pw, ps, step_qw, step_sw, gid, mult_m, mult_s,
-          Vec4F32 { v0 = g0, v1 = g1, v2 = g2, v3 = g3 },
-          Vec4F32 { v0 = u0, v1 = u1, v2 = u2, v3 = u3 },
-        )
-        g0 = ng.v0
-        g1 = ng.v1
-        g2 = ng.v2
-        g3 = ng.v3
-        u0 = nu.v0
-        u1 = nu.v1
-        u2 = nu.v2
-        u3 = nu.v3
+        let full_c = c + load_shared_f32(s_red_g.base + slot_off, 0)
+        let u_val = shfl_bfly_f32(full_c, 16)
+        if lt_u32(lane, 16) {
+          let tw0 = load_global_f32(global_addr(global_w) + zext_u64(ts0 << 2), 0, nc = false)
+          store_shared_f32(
+            s_red_u.base + (((w_row << 4) + lane) << 2),
+            p39_w13_swiglu_scaled(full_c, u_val, tw0, swiglu_lim),
+            0,
+          )
+        }
       }
-      pw = pw + step_qw4
-      ps = ps + step_sw4
       cta_barrier()
-
-      p39_cp_x_bk128(s_p0a, s_p0b, s_p0c, s_p0d, warp, cp_smem_off, cp_row_base, b_next, n_bk128, cp_valid)
-      cp_async_wait_group(1)
-      cta_barrier()
-
-      if eq_u32(w_half, 0) {
-        let (mg, mu) = p39_step_bk64_shfl(
-          s_p1a, s_p1b, ld_off, pw, ps, step_qw, step_sw, gid, mult_m, mult_s,
-          Vec4F32 { v0 = g0, v1 = g1, v2 = g2, v3 = g3 },
-          Vec4F32 { v0 = u0, v1 = u1, v2 = u2, v3 = u3 },
-        )
-        g0 = mg.v0
-        g1 = mg.v1
-        g2 = mg.v2
-        g3 = mg.v3
-        u0 = mu.v0
-        u1 = mu.v1
-        u2 = mu.v2
-        u3 = mu.v3
-      } else {
-        let (mg, mu) = p39_step_bk64_shfl(
-          s_p1c, s_p1d, ld_off, pw, ps, step_qw, step_sw, gid, mult_m, mult_s,
-          Vec4F32 { v0 = g0, v1 = g1, v2 = g2, v3 = g3 },
-          Vec4F32 { v0 = u0, v1 = u1, v2 = u2, v3 = u3 },
-        )
-        g0 = mg.v0
-        g1 = mg.v1
-        g2 = mg.v2
-        g3 = mg.v3
-        u0 = mu.v0
-        u1 = mu.v1
-        u2 = mu.v2
-        u3 = mu.v3
-      }
-      pw = pw + step_qw4
-      ps = ps + step_sw4
-      cta_barrier()
-    }
-    cp_async_wait_all()
-    cta_barrier()
-
-    if has_tail {
-      if eq_u32(w_half, 0) {
-        let (tg_v, tu_v) = p39_step_bk64_shfl(
-          s_p0a, s_p0b, ld_off, pw, ps, step_qw, step_sw, gid, mult_m, mult_s,
-          Vec4F32 { v0 = g0, v1 = g1, v2 = g2, v3 = g3 },
-          Vec4F32 { v0 = u0, v1 = u1, v2 = u2, v3 = u3 },
-        )
-        g0 = tg_v.v0
-        g1 = tg_v.v1
-        g2 = tg_v.v2
-        g3 = tg_v.v3
-        u0 = tu_v.v0
-        u1 = tu_v.v1
-        u2 = tu_v.v2
-        u3 = tu_v.v3
-      } else {
-        let (tg_v, tu_v) = p39_step_bk64_shfl(
-          s_p0c, s_p0d, ld_off, pw, ps, step_qw, step_sw, gid, mult_m, mult_s,
-          Vec4F32 { v0 = g0, v1 = g1, v2 = g2, v3 = g3 },
-          Vec4F32 { v0 = u0, v1 = u1, v2 = u2, v3 = u3 },
-        )
-        g0 = tg_v.v0
-        g1 = tg_v.v1
-        g2 = tg_v.v2
-        g3 = tg_v.v3
-        u0 = tu_v.v0
-        u1 = tu_v.v1
-        u2 = tu_v.v2
-        u3 = tu_v.v3
-      }
-    }
-
-    # Intra-CTA Split-K=2 reduction: warps 2..3 dump their 4+4 FP32 accumulators
-    # into `s_red_g` and `s_red_u` (64 threads x 4 F32 = 1024 B each).
-    let slot_off = ((w_row << 5) + lane) << 4
-    if eq_u32(w_half, 1) {
-      store_shared_f32(s_red_g.base + slot_off, g0, 0)
-      store_shared_f32(s_red_g.base + slot_off, g1, 4)
-      store_shared_f32(s_red_g.base + slot_off, g2, 8)
-      store_shared_f32(s_red_g.base + slot_off, g3, 12)
-      store_shared_f32(s_red_u.base + slot_off, u0, 0)
-      store_shared_f32(s_red_u.base + slot_off, u1, 4)
-      store_shared_f32(s_red_u.base + slot_off, u2, 8)
-      store_shared_f32(s_red_u.base + slot_off, u3, 12)
-    }
-    cta_barrier()
-
-    if eq_u32(w_half, 0) {
-      let rg = load_shared_v4_f32(s_red_g.base + slot_off, 0)
-      let ru = load_shared_v4_f32(s_red_u.base + slot_off, 0)
-      g0 = g0 + rg.v0
-      g1 = g1 + rg.v1
-      g2 = g2 + rg.v2
-      g3 = g3 + rg.v3
-      u0 = u0 + ru.v0
-      u1 = u1 + ru.v1
-      u2 = u2 + ru.v2
-      u3 = u3 + ru.v3
-    }
-    cta_barrier()
-
-    # Reuse `s_red_g` (`1024 B`) as `[8 tokens, 32 F32]` swizzled epilogue tile.
-    if eq_u32(w_half, 0) {
-      let lrow0 = (w_row << 4) + gid
-      let lrow1 = u32_add_imm(lrow0, 8)
-      let c0a = tg << 1
-      let c0b = u32_add_imm(c0a, 1)
-      p39_w13_stage_elem_32(s_red_g, lrow0, c0a, t_cnt, s_tw, g0, u0, swiglu_lim)
-      p39_w13_stage_elem_32(s_red_g, lrow0, c0b, t_cnt, s_tw, g1, u1, swiglu_lim)
-      p39_w13_stage_elem_32(s_red_g, lrow1, c0a, t_cnt, s_tw, g2, u2, swiglu_lim)
-      p39_w13_stage_elem_32(s_red_g, lrow1, c0b, t_cnt, s_tw, g3, u3, swiglu_lim)
-    }
-    cta_barrier()
-
-    # 32 threads = 8 tokens x 4 chunks of 8 FP16 (`32 FP16 = 64 B/token`).
-    if lt_u32(tid, 32) {
-      let tl = u32_and_imm(tid >> 2, 7)
-      let c8 = u32_and_imm(tid, 3)
-      if lt_u32_reg(tl, t_cnt) {
-        let ts = load_shared_u32(s_ts.base + (tl << 2), 0)
-        let c4a = c8 << 1
-        let c4b = u32_add_imm(c4a, 1)
-        let swa = c4a ^ tl
-        let swb = c4b ^ tl
-        let va = load_shared_v4_f32(s_red_g.base + (tl << 7) + (swa << 4), 0)
-        let vb = load_shared_v4_f32(s_red_g.base + (tl << 7) + (swb << 4), 0)
+      if lt_u32(tid, 4) {
+        let c8 = u32_and_imm(tid, 3)
+        let va = load_shared_v4_f32(s_red_u.base + (c8 << 5), 0)
+        let vb = load_shared_v4_f32(s_red_u.base + (c8 << 5) + u32_const(16), 0)
         let pkt = Vec4U32 {
           w0 = pack_b16x2(cvt_f32_to_f16(va.v0), cvt_f32_to_f16(va.v1)),
           w1 = pack_b16x2(cvt_f32_to_f16(va.v2), cvt_f32_to_f16(va.v3)),
           w2 = pack_b16x2(cvt_f32_to_f16(vb.v0), cvt_f32_to_f16(vb.v1)),
           w3 = pack_b16x2(cvt_f32_to_f16(vb.v2), cvt_f32_to_f16(vb.v3)),
         }
-        let m_base8 = m_tile << 2
-        let off = (zext_u64(ts) * zext_u64(inter_loc >> 3) + zext_u64(m_base8 + c8)) << 4
+        let off = (zext_u64(ts0) * zext_u64(inter_loc >> 3) + zext_u64((m_tile << 2) + c8)) << 4
         store_global_v4_b32_cs(global_addr(out_inter) + off, 0, pkt)
+      }
+    }
+
+    # Fast path 2 (`t_cnt == 2`, `k_dim % 512 == 0`): zero SHFL, zero IMAD,
+    # ping-pong 8-group `cp.async` SMEM-X + dual-token `fma.rn.f16x2`.
+    for _b2 in device_for_reg(z0, is_t2, 1) {
+      let tid = tid_x()
+      let warp = cta_warp_id()
+      let lane = u32_and_imm(tid, 31)
+      let m_tile = cta_x()
+      let t_off = zext_u64(cta_y() << 2)
+      let n6 = (n_tok << 2) + (n_tok << 1)
+      let eid_raw = load_global_u32(global_addr(tile_eid) + t_off, 0, nc = false)
+      let t_start_raw = load_global_u32(global_addr(tile_start) + t_off, 0, nc = false)
+      let eid_safe = selp_u32(lt_u32(eid_raw, DSV41_SIMT_P39_NUM_EXPERTS), eid_raw, z0)
+      let t_start0 = selp_u32(lt_u32_reg(t_start_raw, n6), t_start_raw, z0)
+      let t_start1_raw = u32_add_imm(t_start_raw, 1)
+      let t_start1 = selp_u32(lt_u32_reg(t_start1_raw, n6), t_start1_raw, z0)
+      let ts0_raw = load_global_u32(global_addr(sorted_ts) + zext_u64(t_start0 << 2), 0, nc = false)
+      let ts1_raw = load_global_u32(global_addr(sorted_ts) + zext_u64(t_start1 << 2), 0, nc = false)
+      let ts0 = selp_u32(lt_u32_reg(ts0_raw, n6), ts0_raw, z0)
+      let ts1 = selp_u32(lt_u32_reg(ts1_raw, n6), ts1_raw, z0)
+      let tok0 = div_u32_imm(ts0, 6)
+      let tok1 = div_u32_imm(ts1, 6)
+      let n_groups = k_dim >> 5
+      let n_half_g = n_groups >> 1
+      let step_sw = inter_loc << 1
+      let step_qw = inter_loc << 5
+      let w_row = u32_and_imm(warp, 1)
+      let w_half = warp >> 1
+      let rb = (m_tile << 1) + w_row
+      let rb_safe = selp_u32(lt_u32_reg(rb, inter_loc >> 4), rb, z0)
+      let k0_grp = selp_u32(eq_u32(w_half, 1), n_half_g, z0)
+      let sw_base = (zext_u64(eid_safe) * zext_u64(n_groups) + zext_u64(k0_grp)) * zext_u64(step_sw) +
+        zext_u64((rb_safe << 5) + lane)
+      var pw: Reg[U64T] = global_addr(w_q) + (sw_base << 4)
+      var ps: Reg[U64T] = global_addr(w_s) + sw_base
+      let cp_tok = selp_u32(eq_u32(w_row, 0), tok0, tok1)
+      let cp_base = global_addr(x_paired_f16) +
+        mul_wide_u32_imm(cp_tok * n_groups + k0_grp, 64) +
+        zext_u64(lane << 4)
+      let cp_sm = tid << 4
+      let my_sm = w_half << 10
+      let n_ch = n_half_g >> 3
+      cp_async_ca_l2_256b(sx0.base + cp_sm, cp_base, u32_const(16), cp_size = 16)
+      cp_async_commit_group()
+      var ca: Reg[F32T] = f32_hex("00000000")
+      var cb: Reg[F32T] = f32_hex("00000000")
+      for ch in device_for_reg(z0, n_ch, 2) {
+        let ch1 = u32_add_imm(ch, 1)
+        let ok1 = lt_u32_reg(ch1, n_ch)
+        cp_async_ca_l2_256b(
+          sx1.base + cp_sm,
+          cp_base + mul_wide_u32_imm(selp_u32(ok1, ch1, z0), 512),
+          selp_u32(ok1, u32_const(16), z0),
+          cp_size = 16,
+        )
+        cp_async_commit_group()
+        cp_async_wait_group(1)
+        cta_barrier()
+        for g in device_range(0, 4) {
+          let sm0 = sx0.base + my_sm + (g << 7)
+          let w0 = load_global_v4_u32_cs(pw, 0, l2_256b = true)
+          let s0 = p39_load_scale_nc(ps)
+          pw = pw + zext_u64(step_qw)
+          ps = ps + zext_u64(step_sw)
+          let w1 = load_global_v4_u32_cs(pw, 0, l2_256b = true)
+          let s1 = p39_load_scale_nc(ps)
+          pw = pw + zext_u64(step_qw)
+          ps = ps + zext_u64(step_sw)
+          let (na0, nb0) = p39_fold_2tok_sm(w0, s0, sm0, u32_add_imm(sm0, 512), ca, cb)
+          let (na1, nb1) = p39_fold_2tok_sm(w1, s1, u32_add_imm(sm0, 64), u32_add_imm(sm0, 576), na0, nb0)
+          ca = na1
+          cb = nb1
+        }
+        cta_barrier()
+        let ch2 = u32_add_imm(ch, 2)
+        let ok2 = lt_u32_reg(ch2, n_ch)
+        cp_async_ca_l2_256b(
+          sx0.base + cp_sm,
+          cp_base + mul_wide_u32_imm(selp_u32(ok2, ch2, z0), 512),
+          selp_u32(ok2, u32_const(16), z0),
+          cp_size = 16,
+        )
+        cp_async_commit_group()
+        cp_async_wait_group(1)
+        cta_barrier()
+        if ok1 {
+          for g in device_range(0, 4) {
+            let sm1 = sx1.base + my_sm + (g << 7)
+            let w0 = load_global_v4_u32_cs(pw, 0, l2_256b = true)
+            let s0 = p39_load_scale_nc(ps)
+            pw = pw + zext_u64(step_qw)
+            ps = ps + zext_u64(step_sw)
+            let w1 = load_global_v4_u32_cs(pw, 0, l2_256b = true)
+            let s1 = p39_load_scale_nc(ps)
+            pw = pw + zext_u64(step_qw)
+            ps = ps + zext_u64(step_sw)
+            let (na0, nb0) = p39_fold_2tok_sm(w0, s0, sm1, u32_add_imm(sm1, 512), ca, cb)
+            let (na1, nb1) = p39_fold_2tok_sm(w1, s1, u32_add_imm(sm1, 64), u32_add_imm(sm1, 576), na0, nb0)
+            ca = na1
+            cb = nb1
+          }
+        }
+        cta_barrier()
+      }
+      cp_async_wait_all()
+      let slot_off = ((w_row << 5) + lane) << 2
+      if eq_u32(w_half, 1) {
+        store_shared_f32(s_red_g.base + slot_off, ca, 0)
+        store_shared_f32(s_red_g.base + u32_const(256) + slot_off, cb, 0)
+      }
+      cta_barrier()
+      if eq_u32(w_half, 0) {
+        let fa = ca + load_shared_f32(s_red_g.base + slot_off, 0)
+        let fb = cb + load_shared_f32(s_red_g.base + u32_const(256) + slot_off, 0)
+        let ua = shfl_bfly_f32(fa, 16)
+        let ub = shfl_bfly_f32(fb, 16)
+        if lt_u32(lane, 16) {
+          let tw0 = load_global_f32(global_addr(global_w) + zext_u64(ts0 << 2), 0, nc = false)
+          let tw1 = load_global_f32(global_addr(global_w) + zext_u64(ts1 << 2), 0, nc = false)
+          let lr = (w_row << 4) + lane
+          store_shared_f32(s_red_u.base + (lr << 2), p39_w13_swiglu_scaled(fa, ua, tw0, swiglu_lim), 0)
+          store_shared_f32(
+            s_red_u.base + u32_const(128) + (lr << 2),
+            p39_w13_swiglu_scaled(fb, ub, tw1, swiglu_lim),
+            0,
+          )
+        }
+      }
+      cta_barrier()
+      if lt_u32(tid, 8) {
+        let tl = tid >> 2
+        let c8 = u32_and_imm(tid, 3)
+        let ts = selp_u32(eq_u32(tl, 0), ts0, ts1)
+        let base_e = s_red_u.base + (tl << 7) + (c8 << 5)
+        let va = load_shared_v4_f32(base_e, 0)
+        let vb = load_shared_v4_f32(base_e + u32_const(16), 0)
+        let pkt = Vec4U32 {
+          w0 = pack_b16x2(cvt_f32_to_f16(va.v0), cvt_f32_to_f16(va.v1)),
+          w1 = pack_b16x2(cvt_f32_to_f16(va.v2), cvt_f32_to_f16(va.v3)),
+          w2 = pack_b16x2(cvt_f32_to_f16(vb.v0), cvt_f32_to_f16(vb.v1)),
+          w3 = pack_b16x2(cvt_f32_to_f16(vb.v2), cvt_f32_to_f16(vb.v3)),
+        }
+        let off = (zext_u64(ts) * zext_u64(inter_loc >> 3) + zext_u64((m_tile << 2) + c8)) << 4
+        store_global_v4_b32_cs(global_addr(out_inter) + off, 0, pkt)
+      }
+    }
+
+    # General Tensor-Core path (`t_cnt in 3..8`, or unaligned small `k_dim`).
+    for _btc in device_for_reg(z0, is_tc, 1) {
+      let tid = tid_x()
+      let warp = cta_warp_id()
+      let lane = u32_and_imm(tid, 31)
+      let gid = lane >> 2
+      let tg = u32_and_imm(lane, 3)
+      let (mult_m, mult_s) = p39_lane_unpack_mults(tg)
+      let m_tile = cta_x()
+      let t_off = zext_u64(cta_y() << 2)
+      let n6 = (n_tok << 2) + (n_tok << 1)
+      let eid_raw = load_global_u32(global_addr(tile_eid) + t_off, 0, nc = false)
+      let t_start = load_global_u32(global_addr(tile_start) + t_off, 0, nc = false)
+      let eid_safe = selp_u32(lt_u32(eid_raw, DSV41_SIMT_P39_NUM_EXPERTS), eid_raw, z0)
+      if lt_u32(tid, 8) {
+        let ti = u32_and_imm(tid, 7)
+        var ts_v: Reg[U32T] = z0
+        var tok_v: Reg[U32T] = z0
+        var tw_v: Reg[F32T] = f32_hex("00000000")
+        if lt_u32_reg(ti, t_cnt) {
+          let idx_s = selp_u32(lt_u32_reg(t_start + ti, n6), t_start + ti, z0)
+          let ts_raw = load_global_u32(global_addr(sorted_ts) + zext_u64(idx_s << 2), 0, nc = false)
+          ts_v = selp_u32(lt_u32_reg(ts_raw, n6), ts_raw, z0)
+          tok_v = div_u32_imm(ts_v, 6)
+          tw_v = load_global_f32(global_addr(global_w) + zext_u64(ts_v << 2), 0, nc = false)
+        }
+        store_shared_u32(s_ts.base + (ti << 2), ts_v, 0)
+        store_shared_u32(s_tok.base + (ti << 2), tok_v, 0)
+        store_shared_f32(s_tw.base + (ti << 2), tw_v, 0)
+      }
+      cta_barrier()
+
+      let cp_row = u32_and_imm(lane, 7)
+      let cp_c = u32_and_imm(lane >> 3, 3)
+      let cp_valid = lt_u32_reg(cp_row, t_cnt)
+      let cp_tok = load_shared_u32(s_tok.base + (cp_row << 2), 0)
+      let cp_sm_off = p39_ldmatrix_n8_off(lane)
+      let n_groups = k_dim >> 5
+      let n_bk128 = k_dim >> 7
+      let cp_row_base = global_addr(x_paired_f16) +
+        mul_wide_u32_imm(cp_tok * n_groups, 64) +
+        zext_u64(cp_c << 4)
+      let step_sw = zext_u64(inter_loc << 1)
+      let step_qw = zext_u64(inter_loc << 5)
+      let w_row = u32_and_imm(warp, 1)
+      let w_half = warp >> 1
+      let rb = (m_tile << 1) + w_row
+      let rb_safe = selp_u32(lt_u32_reg(rb, inter_loc >> 4), rb, z0)
+      let k_init_sw = zext_u64(selp_u32(eq_u32(w_half, 1), inter_loc << 2, z0))
+      let sw_base = (zext_u64(eid_safe) * zext_u64(n_groups)) * step_sw +
+        zext_u64((rb_safe << 5) + lane) + k_init_sw
+      var pw: Reg[U64T] = global_addr(w_q) + (sw_base << 4)
+      var ps: Reg[U64T] = global_addr(w_s) + sw_base
+      let ld_half_off = w_half << 10
+
+      var g0: Reg[F32T] = f32_hex("00000000")
+      var g1: Reg[F32T] = f32_hex("00000000")
+      var g2: Reg[F32T] = f32_hex("00000000")
+      var g3: Reg[F32T] = f32_hex("00000000")
+      var u0: Reg[F32T] = f32_hex("00000000")
+      var u1: Reg[F32T] = f32_hex("00000000")
+      var u2: Reg[F32T] = f32_hex("00000000")
+      var u3: Reg[F32T] = f32_hex("00000000")
+
+      p39_cp_x_bk128_flat(sx0, warp, cp_sm_off, cp_row_base, z0, n_groups, cp_valid)
+      for bi in device_for_reg(z0, n_bk128, 2) {
+        let b_next = u32_add_imm(bi, 1)
+        p39_cp_x_bk128_flat(sx1, warp, cp_sm_off, cp_row_base, b_next, n_groups, cp_valid)
+        cp_async_wait_group(1)
+        cta_barrier()
+        let w0 = load_global_v4_u32_cs(pw, 0, l2_256b = true)
+        let s0 = p39_load_scale_nc(ps)
+        let w1 = load_global_v4_u32_cs(pw + step_qw, 0, l2_256b = true)
+        let s1 = p39_load_scale_nc(ps + step_sw)
+        let ba0 = ldmatrix_m8n8_x4(sx0.base + ld_half_off + cp_sm_off, 0, trans = false)
+        let ba1 = ldmatrix_m8n8_x4(sx0.base + ld_half_off + u32_const(512) + cp_sm_off, 0, trans = false)
+        let (ga0, ua0) = p39_consume_grp_shfl(
+          w0, s0, ba0, gid, mult_m, mult_s,
+          Vec4F32 { v0 = g0, v1 = g1, v2 = g2, v3 = g3 },
+          Vec4F32 { v0 = u0, v1 = u1, v2 = u2, v3 = u3 },
+        )
+        let (ga1, ua1) = p39_consume_grp_shfl(w1, s1, ba1, gid, mult_m, mult_s, ga0, ua0)
+        pw = pw + (step_qw << 2)
+        ps = ps + (step_sw << 2)
+        cta_barrier()
+        p39_cp_x_bk128_flat(sx0, warp, cp_sm_off, cp_row_base, u32_add_imm(bi, 2), n_groups, cp_valid)
+        cp_async_wait_group(1)
+        cta_barrier()
+        if lt_u32_reg(b_next, n_bk128) {
+          let w2 = load_global_v4_u32_cs(pw, 0, l2_256b = true)
+          let s2 = p39_load_scale_nc(ps)
+          let w3 = load_global_v4_u32_cs(pw + step_qw, 0, l2_256b = true)
+          let s3 = p39_load_scale_nc(ps + step_sw)
+          let bb0 = ldmatrix_m8n8_x4(sx1.base + ld_half_off + cp_sm_off, 0, trans = false)
+          let bb1 = ldmatrix_m8n8_x4(sx1.base + ld_half_off + u32_const(512) + cp_sm_off, 0, trans = false)
+          let (gb0, ub0) = p39_consume_grp_shfl(w2, s2, bb0, gid, mult_m, mult_s, ga1, ua1)
+          let (gb1, ub1) = p39_consume_grp_shfl(w3, s3, bb1, gid, mult_m, mult_s, gb0, ub0)
+          g0 = gb1.v0
+          g1 = gb1.v1
+          g2 = gb1.v2
+          g3 = gb1.v3
+          u0 = ub1.v0
+          u1 = ub1.v1
+          u2 = ub1.v2
+          u3 = ub1.v3
+          pw = pw + (step_qw << 2)
+          ps = ps + (step_sw << 2)
+        } else {
+          g0 = ga1.v0
+          g1 = ga1.v1
+          g2 = ga1.v2
+          g3 = ga1.v3
+          u0 = ua1.v0
+          u1 = ua1.v1
+          u2 = ua1.v2
+          u3 = ua1.v3
+        }
+        cta_barrier()
+      }
+      cp_async_wait_all()
+
+      let slot_off = ((w_row << 5) + lane) << 4
+      if eq_u32(w_half, 1) {
+        store_shared_f32(s_red_g.base + slot_off, g0, 0)
+        store_shared_f32(s_red_g.base + slot_off, g1, 4)
+        store_shared_f32(s_red_g.base + slot_off, g2, 8)
+        store_shared_f32(s_red_g.base + slot_off, g3, 12)
+        store_shared_f32(s_red_u.base + slot_off, u0, 0)
+        store_shared_f32(s_red_u.base + slot_off, u1, 4)
+        store_shared_f32(s_red_u.base + slot_off, u2, 8)
+        store_shared_f32(s_red_u.base + slot_off, u3, 12)
+      }
+      cta_barrier()
+
+      if eq_u32(w_half, 0) {
+        let rg = load_shared_v4_f32(s_red_g.base + slot_off, 0)
+        let ru = load_shared_v4_f32(s_red_u.base + slot_off, 0)
+        g0 = g0 + rg.v0
+        g1 = g1 + rg.v1
+        g2 = g2 + rg.v2
+        g3 = g3 + rg.v3
+        u0 = u0 + ru.v0
+        u1 = u1 + ru.v1
+        u2 = u2 + ru.v2
+        u3 = u3 + ru.v3
+      }
+      cta_barrier()
+
+      if eq_u32(w_half, 0) {
+        let lrow0 = (w_row << 4) + gid
+        let lrow1 = u32_add_imm(lrow0, 8)
+        let c0a = tg << 1
+        let c0b = u32_add_imm(c0a, 1)
+        p39_w13_stage_elem_32(s_red_g, lrow0, c0a, t_cnt, s_tw, g0, u0, swiglu_lim)
+        p39_w13_stage_elem_32(s_red_g, lrow0, c0b, t_cnt, s_tw, g1, u1, swiglu_lim)
+        p39_w13_stage_elem_32(s_red_g, lrow1, c0a, t_cnt, s_tw, g2, u2, swiglu_lim)
+        p39_w13_stage_elem_32(s_red_g, lrow1, c0b, t_cnt, s_tw, g3, u3, swiglu_lim)
+      }
+      cta_barrier()
+
+      if lt_u32(tid, 32) {
+        let tl = u32_and_imm(tid >> 2, 7)
+        let c8 = u32_and_imm(tid, 3)
+        if lt_u32_reg(tl, t_cnt) {
+          let ts = load_shared_u32(s_ts.base + (tl << 2), 0)
+          let c4a = c8 << 1
+          let c4b = u32_add_imm(c4a, 1)
+          let swa = c4a ^ tl
+          let swb = c4b ^ tl
+          let va = load_shared_v4_f32(s_red_g.base + (tl << 7) + (swa << 4), 0)
+          let vb = load_shared_v4_f32(s_red_g.base + (tl << 7) + (swb << 4), 0)
+          let pkt = Vec4U32 {
+            w0 = pack_b16x2(cvt_f32_to_f16(va.v0), cvt_f32_to_f16(va.v1)),
+            w1 = pack_b16x2(cvt_f32_to_f16(va.v2), cvt_f32_to_f16(va.v3)),
+            w2 = pack_b16x2(cvt_f32_to_f16(vb.v0), cvt_f32_to_f16(vb.v1)),
+            w3 = pack_b16x2(cvt_f32_to_f16(vb.v2), cvt_f32_to_f16(vb.v3)),
+          }
+          let m_base8 = m_tile << 2
+          let off = (zext_u64(ts) * zext_u64(inter_loc >> 3) + zext_u64(m_base8 + c8)) << 4
+          store_global_v4_b32_cs(global_addr(out_inter) + off, 0, pkt)
+        }
       }
     }
   }
@@ -1453,6 +1795,7 @@ pub(pkg) fn dsv41_simt_p39_h90_moe_w13_bn8_bm32_def(
     (sp, a) => p39_w13_contract_for(sp, a, 32, 128),
     p => p39_w13_bm32_body(p, use_pdl),
     pdl = use_pdl,
+    min_ctas_per_sm = Some(9),
   )
 }
 
@@ -1553,28 +1896,13 @@ fn p39_w2_body(p: P39W2Dev, use_pdl: Bool) -> Unit !Simt = {
     tile_eid, tile_start, tile_cnt, num_tiles, out_slots,
     n_dim, k_dim, n_tok, max_tiles,
   } = p
-  let _ = n_tok
-  let s_p0a = alloc_smem("p39_w2_p0a", 512, align = 16)
-  let s_p0b = alloc_smem("p39_w2_p0b", 512, align = 16)
-  let s_p0c = alloc_smem("p39_w2_p0c", 512, align = 16)
-  let s_p0d = alloc_smem("p39_w2_p0d", 512, align = 16)
-  let s_p1a = alloc_smem("p39_w2_p1a", 512, align = 16)
-  let s_p1b = alloc_smem("p39_w2_p1b", 512, align = 16)
-  let s_p1c = alloc_smem("p39_w2_p1c", 512, align = 16)
-  let s_p1d = alloc_smem("p39_w2_p1d", 512, align = 16)
+  let sx0 = alloc_smem("p39_w2_x0", 2048, align = 16)
+  let sx1 = alloc_smem("p39_w2_x1", 2048, align = 16)
   let s_epi0 = alloc_smem("p39_w2_epi0", 2048, align = 16)
   let s_epi1 = alloc_smem("p39_w2_epi1", 2048, align = 16)
   let s_ts = alloc_smem("p39_w2_ts", 32, align = 16)
 
-  let tid = tid_x()
-  let warp = cta_warp_id()
-  let lane = u32_and_imm(tid, 31)
-  let gid = lane >> 2
-  let tg = u32_and_imm(lane, 3)
-  let (mult_m, mult_s) = p39_lane_unpack_mults(tg)
   let z0 = u32_const(0)
-  let m_tile = cta_x()
-  let n_tile = cta_y()
 
   if use_pdl {
     pdl_wait()
@@ -1582,212 +1910,392 @@ fn p39_w2_body(p: P39W2Dev, use_pdl: Bool) -> Unit !Simt = {
 
   let nt_raw = load_global_u32(global_addr(num_tiles), 0, nc = false)
   let n_tiles = selp_u32(lt_u32_reg(nt_raw, max_tiles), nt_raw, max_tiles)
-  let do_work = selp_u32(lt_u32_reg(n_tile, n_tiles), u32_const(1), z0)
+  let do_work = selp_u32(lt_u32_reg(cta_y(), n_tiles), u32_const(1), z0)
 
   for _ in device_for_reg(z0, do_work, 1) {
-    let t_off = zext_u64(n_tile << 2)
-    let eid_raw = load_global_u32(global_addr(tile_eid) + t_off, 0, nc = false)
-    let t_start = load_global_u32(global_addr(tile_start) + t_off, 0, nc = false)
-    let t_cnt_raw = load_global_u32(global_addr(tile_cnt) + t_off, 0, nc = false)
-    let eid_safe = selp_u32(lt_u32(eid_raw, DSV41_SIMT_P39_NUM_EXPERTS), eid_raw, z0)
+    let t_cnt_raw = load_global_u32(global_addr(tile_cnt) + zext_u64(cta_y() << 2), 0, nc = false)
     let t_cnt = selp_u32(lt_u32(t_cnt_raw, 9), t_cnt_raw, u32_const(8))
+    let k_ok_fast = and_pred(le_u32(k_dim, 1024), eq_u32(u32_and_imm(k_dim, 63), 0))
+    let is_t1 = selp_u32(and_pred(eq_u32(t_cnt, 1), k_ok_fast), u32_const(1), z0)
+    let is_t2 = selp_u32(and_pred(eq_u32(t_cnt, 2), k_ok_fast), u32_const(1), z0)
+    let is_tc = selp_u32(
+      and_pred(ne_u32(t_cnt, 0), eq_u32(is_t1 + is_t2, 0)),
+      u32_const(1),
+      z0,
+    )
 
-    if lt_u32(tid, 8) {
-      let ti = u32_and_imm(tid, 7)
-      var ts_v: Reg[U32T] = z0
-      if lt_u32_reg(ti, t_cnt) {
-        ts_v = load_global_u32(global_addr(sorted_ts) + zext_u64((t_start + ti) << 2), 0, nc = false)
-      }
-      store_shared_u32(s_ts.base + (ti << 2), ts_v, 0)
-    }
-    cta_barrier()
-
-    let cp_r = u32_and_imm(lane >> 2, 7)
-    let cp_c = u32_and_imm(lane, 3)
-    let cp_swz_c = u32_and_imm(cp_c ^ (cp_r >> 1), 3)
-    let cp_smem_off = (cp_r << 6) + (cp_swz_c << 4)
-    let ld_off = p39_ldmatrix_n8_off(lane)
-
-    let n_groups = k_dim >> 5
-    let n_bk64 = k_dim >> 6
-    let n_bk128 = k_dim >> 7
-    let n_pairs = n_bk128 >> 1
-    let has_tail128 = ne_u32(u32_and_imm(n_bk128, 1), 0)
-    let has_tail64 = ne_u32(u32_and_imm(n_bk64, 1), 0)
-    let step_sw = zext_u64(n_dim)
-    let step_qw = zext_u64(n_dim << 4)
-    let step_sw4 = step_sw << 2
-    let step_qw4 = step_qw << 2
-
-    let cp_valid = lt_u32_reg(cp_r, t_cnt)
-    let cp_ts = selp_u32(cp_valid, load_shared_u32(s_ts.base + (cp_r << 2), 0), z0)
-    let cp_row_base = global_addr(inter_f16) + mul_wide_u32_imm(cp_ts * n_bk64, 128) + zext_u64(cp_c << 4)
-
-    let m_base = m_tile << 7
-    let r_lane = m_base + (warp << 5) + lane
-    let r_safe = selp_u32(lt_u32_reg(r_lane, n_dim), r_lane, z0)
-    let sw_base = (zext_u64(eid_safe) * zext_u64(n_groups)) * zext_u64(n_dim) + zext_u64(r_safe)
-    var pw: Reg[U64T] = global_addr(w_q) + (sw_base << 4)
-    var ps: Reg[U64T] = global_addr(w_s) + sw_base
-
-    var a0: Reg[F32T] = f32_hex("00000000")
-    var a1: Reg[F32T] = f32_hex("00000000")
-    var a2: Reg[F32T] = f32_hex("00000000")
-    var a3: Reg[F32T] = f32_hex("00000000")
-    var b0: Reg[F32T] = f32_hex("00000000")
-    var b1: Reg[F32T] = f32_hex("00000000")
-    var b2: Reg[F32T] = f32_hex("00000000")
-    var b3: Reg[F32T] = f32_hex("00000000")
-
-    p39_cp_x_bk128(s_p0a, s_p0b, s_p0c, s_p0d, warp, cp_smem_off, cp_row_base, z0, n_bk128, cp_valid)
-
-    for bp in device_for_reg(z0, n_pairs, 1) {
-      let b_even = bp << 1
-      let b_odd = u32_add_imm(b_even, 1)
-      let b_next = u32_add_imm(b_even, 2)
-
-      p39_cp_x_bk128(s_p1a, s_p1b, s_p1c, s_p1d, warp, cp_smem_off, cp_row_base, b_odd, n_bk128, cp_valid)
-      cp_async_wait_group(1)
-      cta_barrier()
-
-      let (na, nb) = p39_step_bk128_shfl(
-        s_p0a, s_p0b, s_p0c, s_p0d, ld_off, pw, ps, step_qw, step_sw, gid, mult_m, mult_s,
-        Vec4F32 { v0 = a0, v1 = a1, v2 = a2, v3 = a3 },
-        Vec4F32 { v0 = b0, v1 = b1, v2 = b2, v3 = b3 },
+    # Fast path 1 (`t_cnt == 1`, `k_dim <= 1024`, `k_dim % 64 == 0`): single-shot
+    # `cp.async` stages the entire token activation into `sx0`, then each lane
+    # computes its output row directly via `fma.rn.f16x2` (zero SHFL, zero IMAD).
+    for _b1 in device_for_reg(z0, is_t1, 1) {
+      let tid = tid_x()
+      let m_tile = cta_x()
+      let t_off = zext_u64(cta_y() << 2)
+      let n6 = (n_tok << 2) + (n_tok << 1)
+      let eid_raw = load_global_u32(global_addr(tile_eid) + t_off, 0, nc = false)
+      let t_start_raw = load_global_u32(global_addr(tile_start) + t_off, 0, nc = false)
+      let eid_safe = selp_u32(lt_u32(eid_raw, DSV41_SIMT_P39_NUM_EXPERTS), eid_raw, z0)
+      let t_start = selp_u32(lt_u32_reg(t_start_raw, n6), t_start_raw, z0)
+      let ts0_raw = load_global_u32(global_addr(sorted_ts) + zext_u64(t_start << 2), 0, nc = false)
+      let ts0 = selp_u32(lt_u32_reg(ts0_raw, n6), ts0_raw, z0)
+      let n_groups = k_dim >> 5
+      let p_t0 = global_addr(inter_f16) + mul_wide_u32_imm(ts0 * n_groups, 64)
+      let ok_cp = lt_u32_reg(tid, k_dim >> 3)
+      cp_async_ca_l2_256b(
+        sx0.base + (tid << 4),
+        p_t0 + zext_u64(selp_u32(ok_cp, tid, z0) << 4),
+        selp_u32(ok_cp, u32_const(16), z0),
+        cp_size = 16,
       )
-      pw = pw + step_qw4
-      ps = ps + step_sw4
-      cta_barrier()
-
-      p39_cp_x_bk128(s_p0a, s_p0b, s_p0c, s_p0d, warp, cp_smem_off, cp_row_base, b_next, n_bk128, cp_valid)
-      cp_async_wait_group(1)
-      cta_barrier()
-
-      let (ma, mb) = p39_step_bk128_shfl(
-        s_p1a, s_p1b, s_p1c, s_p1d, ld_off, pw, ps, step_qw, step_sw, gid, mult_m, mult_s, na, nb,
-      )
-      a0 = ma.v0
-      a1 = ma.v1
-      a2 = ma.v2
-      a3 = ma.v3
-      b0 = mb.v0
-      b1 = mb.v1
-      b2 = mb.v2
-      b3 = mb.v3
-      pw = pw + step_qw4
-      ps = ps + step_sw4
-      cta_barrier()
-    }
-    cp_async_wait_all()
-    cta_barrier()
-
-    if has_tail128 {
-      let (ta, tb) = p39_step_bk128_shfl(
-        s_p0a, s_p0b, s_p0c, s_p0d, ld_off, pw, ps, step_qw, step_sw, gid, mult_m, mult_s,
-        Vec4F32 { v0 = a0, v1 = a1, v2 = a2, v3 = a3 },
-        Vec4F32 { v0 = b0, v1 = b1, v2 = b2, v3 = b3 },
-      )
-      a0 = ta.v0
-      a1 = ta.v1
-      a2 = ta.v2
-      a3 = ta.v3
-      b0 = tb.v0
-      b1 = tb.v1
-      b2 = tb.v2
-      b3 = tb.v3
-      pw = pw + step_qw4
-      ps = ps + step_sw4
-    }
-    cta_barrier()
-
-    if has_tail64 {
-      let t_sz = selp_u32(cp_valid, u32_const(16), u32_const(0))
-      let t_bp = cp_row_base + mul_wide_u32_imm(n_bk128, 256)
-      if eq_u32(warp, 0) {
-        cp_async_ca_l2_256b(s_p0a.base + cp_smem_off, t_bp, t_sz, cp_size = 16)
-      } else if eq_u32(warp, 1) {
-        cp_async_ca_l2_256b(s_p0b.base + cp_smem_off, t_bp + zext_u64(u32_const(64)), t_sz, cp_size = 16)
-      }
       cp_async_commit_group()
       cp_async_wait_all()
-    }
-    cta_barrier()
-
-    if has_tail64 {
-      let (ta, tb) = p39_step_bk64_shfl(
-        s_p0a, s_p0b, ld_off, pw, ps, step_qw, step_sw, gid, mult_m, mult_s,
-        Vec4F32 { v0 = a0, v1 = a1, v2 = a2, v3 = a3 },
-        Vec4F32 { v0 = b0, v1 = b1, v2 = b2, v3 = b3 },
-      )
-      a0 = ta.v0
-      a1 = ta.v1
-      a2 = ta.v2
-      a3 = ta.v3
-      b0 = tb.v0
-      b1 = tb.v1
-      b2 = tb.v2
-      b3 = tb.v3
-    }
-
-    let c0a = tg << 1
-    let c0b = u32_add_imm(c0a, 1)
-    let lr0 = (u32_and_imm(warp, 1) << 5) + gid
-    let lr1 = u32_add_imm(lr0, 8)
-    let lr2 = u32_add_imm(lr0, 16)
-    let lr3 = u32_add_imm(lr0, 24)
-    if lt_u32(warp, 2) {
-      p39_w2_stage_elem_64(s_epi0, lr0, c0a, t_cnt, a0)
-      p39_w2_stage_elem_64(s_epi0, lr0, c0b, t_cnt, a1)
-      p39_w2_stage_elem_64(s_epi0, lr1, c0a, t_cnt, a2)
-      p39_w2_stage_elem_64(s_epi0, lr1, c0b, t_cnt, a3)
-      p39_w2_stage_elem_64(s_epi0, lr2, c0a, t_cnt, b0)
-      p39_w2_stage_elem_64(s_epi0, lr2, c0b, t_cnt, b1)
-      p39_w2_stage_elem_64(s_epi0, lr3, c0a, t_cnt, b2)
-      p39_w2_stage_elem_64(s_epi0, lr3, c0b, t_cnt, b3)
-    } else {
-      p39_w2_stage_elem_64(s_epi1, lr0, c0a, t_cnt, a0)
-      p39_w2_stage_elem_64(s_epi1, lr0, c0b, t_cnt, a1)
-      p39_w2_stage_elem_64(s_epi1, lr1, c0a, t_cnt, a2)
-      p39_w2_stage_elem_64(s_epi1, lr1, c0b, t_cnt, a3)
-      p39_w2_stage_elem_64(s_epi1, lr2, c0a, t_cnt, b0)
-      p39_w2_stage_elem_64(s_epi1, lr2, c0b, t_cnt, b1)
-      p39_w2_stage_elem_64(s_epi1, lr3, c0a, t_cnt, b2)
-      p39_w2_stage_elem_64(s_epi1, lr3, c0b, t_cnt, b3)
-    }
-    cta_barrier()
-
-    # Coalesced 128-bit streaming BF16 slot write (`st.global.cs.v4.b32`):
-    # all 128 threads = 8 tokens x 16 chunks of 8 BF16 (`128 BF16 = 256 B/token`).
-    let tl = u32_and_imm(tid >> 4, 7)
-    let c16 = u32_and_imm(tid, 15)
-    if lt_u32_reg(tl, t_cnt) {
-      let ts = load_shared_u32(s_ts.base + (tl << 2), 0)
-      let hi = c16 >> 3
-      let c8 = u32_and_imm(c16, 7)
-      let c4a = c8 << 1
-      let swa = (c4a ^ tl) << 4
-      let swb = (u32_add_imm(c4a, 1) ^ tl) << 4
-      let off = (zext_u64(ts) * zext_u64(n_dim >> 3) + zext_u64((m_tile << 4) + c16)) << 4
-      if eq_u32(hi, 0) {
-        let va = load_shared_v4_f32(s_epi0.base + (tl << 8) + swa, 0)
-        let vb = load_shared_v4_f32(s_epi0.base + (tl << 8) + swb, 0)
+      cta_barrier()
+      let step_qw = n_dim << 4
+      let r_lane = (m_tile << 7) + tid
+      let r_safe = selp_u32(lt_u32_reg(r_lane, n_dim), r_lane, z0)
+      let sw_base = (zext_u64(eid_safe) * zext_u64(n_groups)) * zext_u64(n_dim) + zext_u64(r_safe)
+      var pw: Reg[U64T] = global_addr(w_q) + (sw_base << 4)
+      var ps: Reg[U64T] = global_addr(w_s) + sw_base
+      var c: Reg[F32T] = f32_hex("00000000")
+      for it in device_for_reg(z0, n_groups >> 1, 1) {
+        let off_s = u32_and_imm(it, 15) << 7
+        let w0 = load_global_v4_u32_cs(pw, 0, l2_256b = true)
+        let s0 = p39_load_scale_nc(ps)
+        pw = pw + zext_u64(step_qw)
+        ps = ps + zext_u64(n_dim)
+        let w1 = load_global_v4_u32_cs(pw, 0, l2_256b = true)
+        let s1 = p39_load_scale_nc(ps)
+        pw = pw + zext_u64(step_qw)
+        ps = ps + zext_u64(n_dim)
+        c = p39_fold_1tok_sm(w0, s0, sx0.base + off_s, c)
+        c = p39_fold_1tok_sm(w1, s1, sx0.base + u32_add_imm(off_s, 64), c)
+      }
+      store_shared_f32(s_epi0.base + (tid << 2), f32_mul_hex(c, "43800000"), 0)
+      cta_barrier()
+      if lt_u32(tid, 16) {
+        let base_e = s_epi0.base + (tid << 5)
+        let va = load_shared_v4_f32(base_e, 0)
+        let vb = load_shared_v4_f32(base_e + u32_const(16), 0)
         let pkt = Vec4U32 {
           w0 = cvt_bf16x2(Bf16Rn, va.v1, va.v0),
           w1 = cvt_bf16x2(Bf16Rn, va.v3, va.v2),
           w2 = cvt_bf16x2(Bf16Rn, vb.v1, vb.v0),
           w3 = cvt_bf16x2(Bf16Rn, vb.v3, vb.v2),
         }
+        let off = (zext_u64(ts0) * zext_u64(n_dim >> 3) + zext_u64((m_tile << 4) + tid)) << 4
         store_global_v4_b32_cs(global_addr(out_slots) + off, 0, pkt)
+      }
+    }
+
+    # Fast path 2 (`t_cnt == 2`, `k_dim <= 1024`, `k_dim % 64 == 0`): stages both
+    # token activations into `sx0` and `sx1` once, sharing each weight load
+    # across both tokens via `fma.rn.f16x2`.
+    for _b2 in device_for_reg(z0, is_t2, 1) {
+      let tid = tid_x()
+      let m_tile = cta_x()
+      let t_off = zext_u64(cta_y() << 2)
+      let n6 = (n_tok << 2) + (n_tok << 1)
+      let eid_raw = load_global_u32(global_addr(tile_eid) + t_off, 0, nc = false)
+      let t_start_raw = load_global_u32(global_addr(tile_start) + t_off, 0, nc = false)
+      let eid_safe = selp_u32(lt_u32(eid_raw, DSV41_SIMT_P39_NUM_EXPERTS), eid_raw, z0)
+      let t_start0 = selp_u32(lt_u32_reg(t_start_raw, n6), t_start_raw, z0)
+      let t_start1_raw = u32_add_imm(t_start_raw, 1)
+      let t_start1 = selp_u32(lt_u32_reg(t_start1_raw, n6), t_start1_raw, z0)
+      let ts0_raw = load_global_u32(global_addr(sorted_ts) + zext_u64(t_start0 << 2), 0, nc = false)
+      let ts1_raw = load_global_u32(global_addr(sorted_ts) + zext_u64(t_start1 << 2), 0, nc = false)
+      let ts0 = selp_u32(lt_u32_reg(ts0_raw, n6), ts0_raw, z0)
+      let ts1 = selp_u32(lt_u32_reg(ts1_raw, n6), ts1_raw, z0)
+      let n_groups = k_dim >> 5
+      let p_t0 = global_addr(inter_f16) + mul_wide_u32_imm(ts0 * n_groups, 64)
+      let p_t1 = global_addr(inter_f16) + mul_wide_u32_imm(ts1 * n_groups, 64)
+      let ok_cp = lt_u32_reg(tid, k_dim >> 3)
+      let safe_b = selp_u32(ok_cp, tid, z0) << 4
+      let sz_cp = selp_u32(ok_cp, u32_const(16), z0)
+      cp_async_ca_l2_256b(sx0.base + (tid << 4), p_t0 + zext_u64(safe_b), sz_cp, cp_size = 16)
+      cp_async_ca_l2_256b(sx1.base + (tid << 4), p_t1 + zext_u64(safe_b), sz_cp, cp_size = 16)
+      cp_async_commit_group()
+      cp_async_wait_all()
+      cta_barrier()
+      let step_qw = n_dim << 4
+      let r_lane = (m_tile << 7) + tid
+      let r_safe = selp_u32(lt_u32_reg(r_lane, n_dim), r_lane, z0)
+      let sw_base = (zext_u64(eid_safe) * zext_u64(n_groups)) * zext_u64(n_dim) + zext_u64(r_safe)
+      var pw: Reg[U64T] = global_addr(w_q) + (sw_base << 4)
+      var ps: Reg[U64T] = global_addr(w_s) + sw_base
+      var ca: Reg[F32T] = f32_hex("00000000")
+      var cb: Reg[F32T] = f32_hex("00000000")
+      for it in device_for_reg(z0, n_groups >> 1, 1) {
+        let off_s = u32_and_imm(it, 15) << 7
+        let w0 = load_global_v4_u32_cs(pw, 0, l2_256b = true)
+        let s0 = p39_load_scale_nc(ps)
+        pw = pw + zext_u64(step_qw)
+        ps = ps + zext_u64(n_dim)
+        let w1 = load_global_v4_u32_cs(pw, 0, l2_256b = true)
+        let s1 = p39_load_scale_nc(ps)
+        pw = pw + zext_u64(step_qw)
+        ps = ps + zext_u64(n_dim)
+        let (na0, nb0) = p39_fold_2tok_sm(w0, s0, sx0.base + off_s, sx1.base + off_s, ca, cb)
+        let (na1, nb1) = p39_fold_2tok_sm(
+          w1, s1, sx0.base + u32_add_imm(off_s, 64), sx1.base + u32_add_imm(off_s, 64), na0, nb0,
+        )
+        ca = na1
+        cb = nb1
+      }
+      store_shared_f32(s_epi0.base + (tid << 2), f32_mul_hex(ca, "43800000"), 0)
+      store_shared_f32(s_epi0.base + u32_const(512) + (tid << 2), f32_mul_hex(cb, "43800000"), 0)
+      cta_barrier()
+      if lt_u32(tid, 32) {
+        let tl = tid >> 4
+        let c16 = u32_and_imm(tid, 15)
+        let ts = selp_u32(eq_u32(tl, 0), ts0, ts1)
+        let base_e = s_epi0.base + (tl << 9) + (c16 << 5)
+        let va = load_shared_v4_f32(base_e, 0)
+        let vb = load_shared_v4_f32(base_e + u32_const(16), 0)
+        let pkt = Vec4U32 {
+          w0 = cvt_bf16x2(Bf16Rn, va.v1, va.v0),
+          w1 = cvt_bf16x2(Bf16Rn, va.v3, va.v2),
+          w2 = cvt_bf16x2(Bf16Rn, vb.v1, vb.v0),
+          w3 = cvt_bf16x2(Bf16Rn, vb.v3, vb.v2),
+        }
+        let off = (zext_u64(ts) * zext_u64(n_dim >> 3) + zext_u64((m_tile << 4) + c16)) << 4
+        store_global_v4_b32_cs(global_addr(out_slots) + off, 0, pkt)
+      }
+    }
+
+    # General Tensor-Core path (`t_cnt in 3..8`, or `k_dim > 1024`).
+    for _btc in device_for_reg(z0, is_tc, 1) {
+      let tid = tid_x()
+      let warp = cta_warp_id()
+      let lane = u32_and_imm(tid, 31)
+      let gid = lane >> 2
+      let tg = u32_and_imm(lane, 3)
+      let (mult_m, mult_s) = p39_lane_unpack_mults(tg)
+      let m_tile = cta_x()
+      let t_off = zext_u64(cta_y() << 2)
+      let n6 = (n_tok << 2) + (n_tok << 1)
+      let eid_raw = load_global_u32(global_addr(tile_eid) + t_off, 0, nc = false)
+      let t_start = load_global_u32(global_addr(tile_start) + t_off, 0, nc = false)
+      let eid_safe = selp_u32(lt_u32(eid_raw, DSV41_SIMT_P39_NUM_EXPERTS), eid_raw, z0)
+      if lt_u32(tid, 8) {
+        let ti = u32_and_imm(tid, 7)
+        var ts_v: Reg[U32T] = z0
+        if lt_u32_reg(ti, t_cnt) {
+          let idx_s = selp_u32(lt_u32_reg(t_start + ti, n6), t_start + ti, z0)
+          let ts_raw = load_global_u32(global_addr(sorted_ts) + zext_u64(idx_s << 2), 0, nc = false)
+          ts_v = selp_u32(lt_u32_reg(ts_raw, n6), ts_raw, z0)
+        }
+        store_shared_u32(s_ts.base + (ti << 2), ts_v, 0)
+      }
+      cta_barrier()
+
+      let cp_row = u32_and_imm(lane, 7)
+      let cp_c = u32_and_imm(lane >> 3, 3)
+      let cp_valid = lt_u32_reg(cp_row, t_cnt)
+      let cp_ts = load_shared_u32(s_ts.base + (cp_row << 2), 0)
+      let cp_sm_off = p39_ldmatrix_n8_off(lane)
+      let n_groups = k_dim >> 5
+      let n_full4 = n_groups >> 2
+      let has_tail2 = ne_u32(u32_and_imm(n_groups, 2), 0)
+      let cp_row_base = global_addr(inter_f16) +
+        mul_wide_u32_imm(cp_ts * n_groups, 64) +
+        zext_u64(cp_c << 4)
+      let step_sw = zext_u64(n_dim)
+      let step_qw = zext_u64(n_dim << 4)
+      let r_lane = (m_tile << 7) + tid
+      let r_safe = selp_u32(lt_u32_reg(r_lane, n_dim), r_lane, z0)
+      let sw_base = (zext_u64(eid_safe) * zext_u64(n_groups)) * step_sw + zext_u64(r_safe)
+      var pw: Reg[U64T] = global_addr(w_q) + (sw_base << 4)
+      var ps: Reg[U64T] = global_addr(w_s) + sw_base
+
+      var a0: Reg[F32T] = f32_hex("00000000")
+      var a1: Reg[F32T] = f32_hex("00000000")
+      var a2: Reg[F32T] = f32_hex("00000000")
+      var a3: Reg[F32T] = f32_hex("00000000")
+      var b0: Reg[F32T] = f32_hex("00000000")
+      var b1: Reg[F32T] = f32_hex("00000000")
+      var b2: Reg[F32T] = f32_hex("00000000")
+      var b3: Reg[F32T] = f32_hex("00000000")
+
+      p39_cp_x_bk128_flat(sx0, warp, cp_sm_off, cp_row_base, z0, n_groups, cp_valid)
+      for bi in device_for_reg(z0, n_full4, 2) {
+        let b_next = u32_add_imm(bi, 1)
+        p39_cp_x_bk128_flat(sx1, warp, cp_sm_off, cp_row_base, b_next, n_groups, cp_valid)
+        cp_async_wait_group(1)
+        cta_barrier()
+        let w0 = load_global_v4_u32_cs(pw, 0, l2_256b = true)
+        let s0 = p39_load_scale_nc(ps)
+        let w1 = load_global_v4_u32_cs(pw + step_qw, 0, l2_256b = true)
+        let s1 = p39_load_scale_nc(ps + step_sw)
+        let (p0, q0) = p39_consume_grp_shfl(
+          w0, s0, ldmatrix_m8n8_x4(sx0.base + cp_sm_off, 0, trans = false), gid, mult_m, mult_s,
+          Vec4F32 { v0 = a0, v1 = a1, v2 = a2, v3 = a3 },
+          Vec4F32 { v0 = b0, v1 = b1, v2 = b2, v3 = b3 },
+        )
+        let (p1, q1) = p39_consume_grp_shfl(
+          w1, s1, ldmatrix_m8n8_x4(sx0.base + u32_const(512) + cp_sm_off, 0, trans = false), gid, mult_m, mult_s, p0, q0,
+        )
+        let w2 = load_global_v4_u32_cs(pw + (step_qw << 1), 0, l2_256b = true)
+        let s2 = p39_load_scale_nc(ps + (step_sw << 1))
+        let w3 = load_global_v4_u32_cs(pw + step_qw * zext_u64(u32_const(3)), 0, l2_256b = true)
+        let s3 = p39_load_scale_nc(ps + step_sw * zext_u64(u32_const(3)))
+        let (p2, q2) = p39_consume_grp_shfl(
+          w2, s2, ldmatrix_m8n8_x4(sx0.base + u32_const(1024) + cp_sm_off, 0, trans = false), gid, mult_m, mult_s, p1, q1,
+        )
+        let (p3, q3) = p39_consume_grp_shfl(
+          w3, s3, ldmatrix_m8n8_x4(sx0.base + u32_const(1536) + cp_sm_off, 0, trans = false), gid, mult_m, mult_s, p2, q2,
+        )
+        pw = pw + (step_qw << 2)
+        ps = ps + (step_sw << 2)
+        cta_barrier()
+        p39_cp_x_bk128_flat(sx0, warp, cp_sm_off, cp_row_base, u32_add_imm(bi, 2), n_groups, cp_valid)
+        cp_async_wait_group(1)
+        cta_barrier()
+        if lt_u32_reg(b_next, n_full4) {
+          let w4 = load_global_v4_u32_cs(pw, 0, l2_256b = true)
+          let s4 = p39_load_scale_nc(ps)
+          let w5 = load_global_v4_u32_cs(pw + step_qw, 0, l2_256b = true)
+          let s5 = p39_load_scale_nc(ps + step_sw)
+          let (p4, q4) = p39_consume_grp_shfl(
+            w4, s4, ldmatrix_m8n8_x4(sx1.base + cp_sm_off, 0, trans = false), gid, mult_m, mult_s, p3, q3,
+          )
+          let (p5, q5) = p39_consume_grp_shfl(
+            w5, s5, ldmatrix_m8n8_x4(sx1.base + u32_const(512) + cp_sm_off, 0, trans = false), gid, mult_m, mult_s, p4, q4,
+          )
+          let w6 = load_global_v4_u32_cs(pw + (step_qw << 1), 0, l2_256b = true)
+          let s6 = p39_load_scale_nc(ps + (step_sw << 1))
+          let w7 = load_global_v4_u32_cs(pw + step_qw * zext_u64(u32_const(3)), 0, l2_256b = true)
+          let s7 = p39_load_scale_nc(ps + step_sw * zext_u64(u32_const(3)))
+          let (p6, q6) = p39_consume_grp_shfl(
+            w6, s6, ldmatrix_m8n8_x4(sx1.base + u32_const(1024) + cp_sm_off, 0, trans = false), gid, mult_m, mult_s, p5, q5,
+          )
+          let (p7, q7) = p39_consume_grp_shfl(
+            w7, s7, ldmatrix_m8n8_x4(sx1.base + u32_const(1536) + cp_sm_off, 0, trans = false), gid, mult_m, mult_s, p6, q6,
+          )
+          a0 = p7.v0
+          a1 = p7.v1
+          a2 = p7.v2
+          a3 = p7.v3
+          b0 = q7.v0
+          b1 = q7.v1
+          b2 = q7.v2
+          b3 = q7.v3
+          pw = pw + (step_qw << 2)
+          ps = ps + (step_sw << 2)
+        } else {
+          a0 = p3.v0
+          a1 = p3.v1
+          a2 = p3.v2
+          a3 = p3.v3
+          b0 = q3.v0
+          b1 = q3.v1
+          b2 = q3.v2
+          b3 = q3.v3
+        }
+        cta_barrier()
+      }
+      cp_async_wait_all()
+      cta_barrier()
+
+      if has_tail2 {
+        let wt0 = load_global_v4_u32_cs(pw, 0, l2_256b = true)
+        let st0 = p39_load_scale_nc(ps)
+        let wt1 = load_global_v4_u32_cs(pw + step_qw, 0, l2_256b = true)
+        let st1 = p39_load_scale_nc(ps + step_sw)
+        if eq_u32(u32_and_imm(n_full4, 1), 0) {
+          let (pt0, qt0) = p39_consume_grp_shfl(
+            wt0, st0, ldmatrix_m8n8_x4(sx0.base + cp_sm_off, 0, trans = false), gid, mult_m, mult_s,
+            Vec4F32 { v0 = a0, v1 = a1, v2 = a2, v3 = a3 },
+            Vec4F32 { v0 = b0, v1 = b1, v2 = b2, v3 = b3 },
+          )
+          let (pt1, qt1) = p39_consume_grp_shfl(
+            wt1, st1, ldmatrix_m8n8_x4(sx0.base + u32_const(512) + cp_sm_off, 0, trans = false), gid, mult_m, mult_s, pt0, qt0,
+          )
+          a0 = pt1.v0
+          a1 = pt1.v1
+          a2 = pt1.v2
+          a3 = pt1.v3
+          b0 = qt1.v0
+          b1 = qt1.v1
+          b2 = qt1.v2
+          b3 = qt1.v3
+        } else {
+          let (pt0, qt0) = p39_consume_grp_shfl(
+            wt0, st0, ldmatrix_m8n8_x4(sx1.base + cp_sm_off, 0, trans = false), gid, mult_m, mult_s,
+            Vec4F32 { v0 = a0, v1 = a1, v2 = a2, v3 = a3 },
+            Vec4F32 { v0 = b0, v1 = b1, v2 = b2, v3 = b3 },
+          )
+          let (pt1, qt1) = p39_consume_grp_shfl(
+            wt1, st1, ldmatrix_m8n8_x4(sx1.base + u32_const(512) + cp_sm_off, 0, trans = false), gid, mult_m, mult_s, pt0, qt0,
+          )
+          a0 = pt1.v0
+          a1 = pt1.v1
+          a2 = pt1.v2
+          a3 = pt1.v3
+          b0 = qt1.v0
+          b1 = qt1.v1
+          b2 = qt1.v2
+          b3 = qt1.v3
+        }
+      }
+
+      let c0a = tg << 1
+      let c0b = u32_add_imm(c0a, 1)
+      let lr0 = (u32_and_imm(warp, 1) << 5) + gid
+      let lr1 = u32_add_imm(lr0, 8)
+      let lr2 = u32_add_imm(lr0, 16)
+      let lr3 = u32_add_imm(lr0, 24)
+      if lt_u32(warp, 2) {
+        p39_w2_stage_elem_64(s_epi0, lr0, c0a, t_cnt, a0)
+        p39_w2_stage_elem_64(s_epi0, lr0, c0b, t_cnt, a1)
+        p39_w2_stage_elem_64(s_epi0, lr1, c0a, t_cnt, a2)
+        p39_w2_stage_elem_64(s_epi0, lr1, c0b, t_cnt, a3)
+        p39_w2_stage_elem_64(s_epi0, lr2, c0a, t_cnt, b0)
+        p39_w2_stage_elem_64(s_epi0, lr2, c0b, t_cnt, b1)
+        p39_w2_stage_elem_64(s_epi0, lr3, c0a, t_cnt, b2)
+        p39_w2_stage_elem_64(s_epi0, lr3, c0b, t_cnt, b3)
       } else {
-        let va = load_shared_v4_f32(s_epi1.base + (tl << 8) + swa, 0)
-        let vb = load_shared_v4_f32(s_epi1.base + (tl << 8) + swb, 0)
-        let pkt = Vec4U32 {
-          w0 = cvt_bf16x2(Bf16Rn, va.v1, va.v0),
-          w1 = cvt_bf16x2(Bf16Rn, va.v3, va.v2),
-          w2 = cvt_bf16x2(Bf16Rn, vb.v1, vb.v0),
-          w3 = cvt_bf16x2(Bf16Rn, vb.v3, vb.v2),
+        p39_w2_stage_elem_64(s_epi1, lr0, c0a, t_cnt, a0)
+        p39_w2_stage_elem_64(s_epi1, lr0, c0b, t_cnt, a1)
+        p39_w2_stage_elem_64(s_epi1, lr1, c0a, t_cnt, a2)
+        p39_w2_stage_elem_64(s_epi1, lr1, c0b, t_cnt, a3)
+        p39_w2_stage_elem_64(s_epi1, lr2, c0a, t_cnt, b0)
+        p39_w2_stage_elem_64(s_epi1, lr2, c0b, t_cnt, b1)
+        p39_w2_stage_elem_64(s_epi1, lr3, c0a, t_cnt, b2)
+        p39_w2_stage_elem_64(s_epi1, lr3, c0b, t_cnt, b3)
+      }
+      cta_barrier()
+
+      let tl = u32_and_imm(tid >> 4, 7)
+      let c16 = u32_and_imm(tid, 15)
+      if lt_u32_reg(tl, t_cnt) {
+        let ts = load_shared_u32(s_ts.base + (tl << 2), 0)
+        let hi = c16 >> 3
+        let c8 = u32_and_imm(c16, 7)
+        let c4a = c8 << 1
+        let swa = (c4a ^ tl) << 4
+        let swb = (u32_add_imm(c4a, 1) ^ tl) << 4
+        let off = (zext_u64(ts) * zext_u64(n_dim >> 3) + zext_u64((m_tile << 4) + c16)) << 4
+        if eq_u32(hi, 0) {
+          let va = load_shared_v4_f32(s_epi0.base + (tl << 8) + swa, 0)
+          let vb = load_shared_v4_f32(s_epi0.base + (tl << 8) + swb, 0)
+          let pkt = Vec4U32 {
+            w0 = cvt_bf16x2(Bf16Rn, va.v1, va.v0),
+            w1 = cvt_bf16x2(Bf16Rn, va.v3, va.v2),
+            w2 = cvt_bf16x2(Bf16Rn, vb.v1, vb.v0),
+            w3 = cvt_bf16x2(Bf16Rn, vb.v3, vb.v2),
+          }
+          store_global_v4_b32_cs(global_addr(out_slots) + off, 0, pkt)
+        } else {
+          let va = load_shared_v4_f32(s_epi1.base + (tl << 8) + swa, 0)
+          let vb = load_shared_v4_f32(s_epi1.base + (tl << 8) + swb, 0)
+          let pkt = Vec4U32 {
+            w0 = cvt_bf16x2(Bf16Rn, va.v1, va.v0),
+            w1 = cvt_bf16x2(Bf16Rn, va.v3, va.v2),
+            w2 = cvt_bf16x2(Bf16Rn, vb.v1, vb.v0),
+            w3 = cvt_bf16x2(Bf16Rn, vb.v3, vb.v2),
+          }
+          store_global_v4_b32_cs(global_addr(out_slots) + off, 0, pkt)
         }
-        store_global_v4_b32_cs(global_addr(out_slots) + off, 0, pkt)
       }
     }
   }
@@ -1813,6 +2321,7 @@ pub(pkg) fn dsv41_simt_p39_h90_moe_w2_bn8_bf16_def(
     p39_w2_contract,
     p => p39_w2_body(p, use_pdl),
     pdl = use_pdl,
+    min_ctas_per_sm = Some(10),
   )
 }
 
@@ -2103,6 +2612,14 @@ test "dsv41_simt_p39 emits verified Sm90a BN=8 Decode MoE PTX with lop3, cs load
     assert str.contains(ptx, "st.global.cs.v4.b32")
     assert str.contains(ptx, "cp.async.ca.shared.global.L2::256B")
   }
+  for ptx in [pw13s, pw2] {
+    assert str.contains(ptx, "fma.rn.f16x2")
+    assert str.contains(ptx, "ld.shared.v4.b32")
+  }
+  assert str.contains(pw13s, ".minnctapersm 9")
+  assert str.contains(pw2, ".minnctapersm 10")
+  assert plan_static_smem_bytes(simt_def_plan(dw13s)) <= 6240
+  assert plan_static_smem_bytes(simt_def_plan(dw2)) <= 8224
   assert str.contains(pw2, "cvt.rn.bf16x2.f32")
   assert not should_use_p39_hopper_dec_moe(false, 6, 576, 5120)
   assert not should_use_p39_hopper_dec_moe(false, 12, 576, 5120)
@@ -2173,6 +2690,9 @@ test "dsv41_simt_p39 typed contracts accept valid launches and reject bad grids,
 
   let sp13s = simt_launch_spec(simt_def_plan(dw13s), inter / 32, gy = mt)
   assert match marshal_simt_typed(dw13s, sp13s, w13_ok) { Ok(_) -> true, Err(_) -> false }
+  assert match marshal_simt_typed(dw13s, sp13s, Dsv41SimtP39W13Params { ..w13_ok, k_dim = u32_arg(1024) }) { Ok(_) -> true, Err(_) -> false }
+  assert match marshal_simt_typed(dw13s, sp13s, Dsv41SimtP39W13Params { ..w13_ok, k_dim = u32_arg(512) }) { Ok(_) -> true, Err(_) -> false }
+  assert match marshal_simt_typed(dw13s, sp13s, Dsv41SimtP39W13Params { ..w13_ok, k_dim = u32_arg(128) }) { Ok(_) -> true, Err(_) -> false }
   assert match marshal_simt_typed(dw13s, sp13s, Dsv41SimtP39W13Params { ..w13_ok, k_dim = u32_arg(64) }) { Ok(_) -> false, Err(_) -> true }
 
   let w2_s_bytes = 384 * (inter / 32) * h_dim
@@ -2194,6 +2714,8 @@ test "dsv41_simt_p39 typed contracts accept valid launches and reject bad grids,
   }
   let sp2 = simt_launch_spec(simt_def_plan(dw2), h_dim / 128, gy = mt)
   assert match marshal_simt_typed(dw2, sp2, w2_ok) { Ok(_) -> true, Err(_) -> false }
+  assert match marshal_simt_typed(dw2, sp2, Dsv41SimtP39W2Params { ..w2_ok, k_dim = u32_arg(64) }) { Ok(_) -> true, Err(_) -> false }
+  assert match marshal_simt_typed(dw2, sp2, Dsv41SimtP39W2Params { ..w2_ok, k_dim = u32_arg(32) }) { Ok(_) -> false, Err(_) -> true }
   assert match marshal_simt_typed(dw2, simt_launch_spec(simt_def_plan(dw2), 39, gy = mt), w2_ok) { Ok(_) -> false, Err(_) -> true }
   assert match marshal_simt_typed(dw2, sp2, Dsv41SimtP39W2Params { ..w2_ok, out_slots = simt_buf_raw(33554432, 64) }) { Ok(_) -> false, Err(_) -> true }
 }
