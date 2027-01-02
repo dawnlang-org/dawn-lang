@@ -241,6 +241,22 @@ export const dawnMode = StreamLanguage.define<State>({
       return 'string'
     }
 
+    // ASCII byte string literal: b"...", single-line, backslash escapes, no interpolation
+    if (ch === 'b' && stream.string[stream.pos + 1] === '"') {
+      state.usePhase = 'idle'
+      stream.next()
+      stream.next()
+      while (!stream.eol()) {
+        const c = stream.next()
+        if (c === '\\') {
+          if (!stream.eol()) stream.next()
+        } else if (c === '"') {
+          break
+        }
+      }
+      return 'string'
+    }
+
     // ASCII code literal: b'a', b'\n', b'\x7F'
     if (ch === 'b' && stream.string[stream.pos + 1] === "'") {
       state.usePhase = 'idle'
@@ -389,6 +405,28 @@ export function lexContext(text: string, pos: number): 'code' | 'comment' | 'str
     } else if (ch === '#') {
       comment = true
       i++
+    } else if (ch === 'b' && text[i + 1] === '"' && (i === 0 || !isIdentChar(text[i - 1]))) {
+      // single-line non-interpolated byte string literal b"..."
+      if (i + 2 > pos) break
+      i += 2
+      let closed = false
+      while (i < pos) {
+        const c = text[i]
+        if (c === '\n') {
+          closed = true
+          break
+        } else if (c === '\\') {
+          if (i + 1 < text.length && text[i + 1] !== '\n') i += 2
+          else i += 1
+        } else if (c === '"') {
+          i++
+          closed = true
+          break
+        } else {
+          i++
+        }
+      }
+      if (!closed) return 'string'
     } else if (ch === '"' || ch === '`') {
       stack.push({ kind: 'string', closer: ch })
       i++

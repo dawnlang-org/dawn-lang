@@ -226,6 +226,13 @@ def check_lex(src, toks, base, seg_lex, rd, out, depth=0, end=None):
                     out.append(("lex-seg", o, f"interpolation code {code!r} does not lex on its own"))
                     return
                 check_lex(src, inner, o, seg_lex, rd, out, depth + 1, e)
+        elif t.kind == "BYTE_STRING":
+            for p in range(lo, hi):
+                rd.region[p] = "s"
+            for p in range(lo + 2, hi):
+                rd.ctx[p] = "string"
+            if lo + 1 < hi:
+                rd.ctx[lo + 1] = "*"
         elif t.kind == "CHAR":
             for p in range(lo, hi):
                 rd.region[p] = "x"
@@ -624,6 +631,22 @@ def self_test(dawn):
     expect("(site) markup reads back to classes",
            site_classes('<span class="k">fn</span> a &lt; <span class="s">"x"</span>')
            == ["k", "k", "o", "o", "o", "o", "o", "s", "s", "s"])
+
+    # BYTE_STRING: single-line non-interpolated byte literal b"..." (#1457)
+    bsrc = 'fn g() = b"GET $x ${1}\\r\\n"\n'
+    bp = os.path.join(tmp, "b.dawn")
+    write(bp, bsrc)
+    bfiles, bseg = lex_with_segments(dawn, [bp], tmp, 1)
+    btoks, bdiags = bfiles[bp]
+    brd, bout = read_dawn(bsrc, btoks, lambda code: bseg.get(code))
+    bq = bsrc.index('b"')
+    be = bsrc.index("\n")
+    expect("a byte string reads as one non-interpolated string",
+           not bdiags and not bout and not bseg
+           and "".join(brd.region[bq:be]) == "s" * (be - bq)
+           and brd.ctx[bq] == "code" and brd.ctx[bq + 1] == "*"
+           and brd.ctx[bq + 2] == "string" and brd.ctx[bsrc.index("${") + 2] == "string"
+           and brd.ctx[be] == "code")
     shutil.rmtree(tmp, ignore_errors=True)
     return 1 if bad else 0
 
