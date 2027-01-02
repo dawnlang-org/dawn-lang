@@ -202,7 +202,7 @@ MUTATIONS = {
       out = out ++ [XError(owner_off(cx, lo), owner_off(cx, hi))]
     } else if len(evidence_labels(red)) > 0 {
       let l = evidence_labels(red)[0]
-      let (cx2, tx, answered) = resolve_label_evidence(cx1, l.id, lo, hi)
+      let (cx2, tx, answered) = resolve_evidence_label(cx1, l, lo, hi)
       cx1 = cx2
       if not answered { unanswered = unanswered ++ [l.id] }
       out = out ++ [tx]
